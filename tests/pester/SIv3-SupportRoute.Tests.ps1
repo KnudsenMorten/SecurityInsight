@@ -43,10 +43,4 @@ Describe 'the engines'' own banners' {
         ($l -join "`n") | Should -Match 'github\.com/KnudsenMorten/SecurityInsight/issues'
         ($l -join "`n") | Should -Match 'invardia\.com'
     }
-    It 'every Community launcher states the Pro route too' {
-        $missing = @(Get-ChildItem -Path (Join-Path $script:SIRoot 'launcher') -Recurse -Filter 'launcher.community-vm.ps1' | Where-Object {
-            $s = @(Get-SupportLines $_.FullName) -join "`n"
-            ($s -match 'Support:') -and ($s -match '@') })
-        $missing.Count | Should -Be 0 -Because 'a personal mail address is not the support route'
-    }
 }

@@ -95,6 +95,22 @@ Describe 'the Container Apps environment step looks at the state of an environme
         $order | Should -Be 'GET LIST LIST DELETE GET GET GET PUT GET GET GET' -Because 'both lists are read before the removal, and the create is sent only after Azure answered "not found"'
         (Get-Writes 'PUT')[0].Body.properties.appLogsConfiguration.destination | Should -Be 'azure-monitor' -Because 'it is created as for a new install'
     }
+    It 'Failed and EMPTY, and the install goes on in ANOTHER region: removed in the first one, created in the new one under the same name' {
+        Reset-FakeAzure -EnvReads @((New-Env 'Failed' $script:AzureText), $null, (New-Env 'Succeeded'))
+        $null = Initialize-SIManagedEnvironment -ResourceGroupName 'rg-x' -Name 'cae-x' -Location 'swedencentral' -Sleep $script:NoSleep 6>$null
+        (Get-Writes 'DELETE').Count | Should -Be 1
+        $put = @(Get-Writes 'PUT'); $put.Count | Should -Be 1
+        $put[0].Body.location | Should -Be 'swedencentral'
+        $calls = @($script:ArmCalls | Where-Object { $_.Method -in 'DELETE', 'PUT' } | ForEach-Object { $_.Method }); $calls | Should -Be @('DELETE', 'PUT')
+    }
+    It 'the jobs are created in the region of the environment they run in, not in -Location when the two differ' {
+        Get-SIManagedEnvironmentRegion -Environment ([pscustomobject]@{ location = 'West Europe' }) -Location 'swedencentral' | Should -BeExactly 'westeurope'
+        Get-SIManagedEnvironmentRegion -Environment ([pscustomobject]@{ name = 'cae-x' }) -Location 'swedencentral' | Should -BeExactly 'swedencentral'
+        $boot = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'Bootstrap-ContainerAppJob.ps1'))
+        $at = $boot.IndexOf('$Location = Get-SIManagedEnvironmentRegion -Environment $cae -Location $Location', [StringComparison]::Ordinal)
+        $at | Should -BeGreaterThan $boot.IndexOf('$cae = Initialize-SIManagedEnvironment', [StringComparison]::Ordinal)
+        $at | Should -BeLessThan $boot.IndexOf('New-SIContainerAppJobFromArgs -CreateArgs', [StringComparison]::Ordinal)
+    }
     It 'Canceled and empty is removed and created again too' {
         Reset-FakeAzure -EnvReads @((New-Env 'Canceled'), $null, $null, (New-Env 'Succeeded'))
         (Invoke-Step).properties.provisioningState | Should -Be 'Succeeded'

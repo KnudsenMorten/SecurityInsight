@@ -1082,7 +1082,10 @@ function Test-SIVulnSnapshotComplete {
 #  run was built on), no verdicts, a database that cannot be read -- nothing closes.
 # =====================================================================================================================
 function Get-SIReportCompletenessSql {
-    <# The Detailed collection at the snapshot time (within 5 seconds): its scope and its incomplete reports. Kind 'scope' / 'report' rows. #>
+    <# The Detailed collection at the snapshot time (within 5 seconds): its scope, its incomplete reports, and (#1786) the reports
+       that can't be verified in it -- read in parts that could not be compared with the whole (Unverified, 'cut-unverified').
+       Kind 'scope' / 'report' / 'unverified' rows. A database that cannot tell which Unverified report that is (no HoldKind
+       column): every Unverified one. #>
     @'
 SET NOCOUNT ON;
 DECLARE @t DATETIME2(3) = TRY_CONVERT(DATETIME2(3), @snap, 127);
@@ -1095,24 +1098,33 @@ ORDER BY ABS(DATEDIFF(millisecond, CollectionTime, @t));
 IF @cid IS NULL BEGIN SELECT CAST(NULL AS NVARCHAR(16)) AS Kind, CAST(NULL AS NVARCHAR(256)) AS Name, CAST(NULL AS NVARCHAR(2000)) AS Detail WHERE 1 = 0; RETURN; END
 DECLARE @scope NVARCHAR(16) = NULL;
 EXEC sp_executesql N'SELECT @s = RaPartialScope FROM sidata.Collection WHERE CollectionId = @c', N'@c int, @s nvarchar(16) OUTPUT', @c = @cid, @s = @scope OUTPUT;
+DECLARE @u TABLE (Name NVARCHAR(256) NOT NULL, Detail NVARCHAR(2000) NULL);
+IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL
+    INSERT @u (Name, Detail) EXEC sp_executesql N'SELECT ReportName, Reason FROM sidata.RaReportStatus WHERE CollectionTime = @ct AND Grain = N''Detailed'' AND State = N''Unverified'' AND HoldKind = N''cut-unverified''', N'@ct datetime2(3)', @ct = @ct;
+ELSE
+    INSERT @u (Name, Detail) SELECT ReportName, Reason FROM sidata.RaReportStatus WHERE CollectionTime = @ct AND Grain = N'Detailed' AND State = N'Unverified';
 SELECT CAST(N'scope' AS NVARCHAR(16)) AS Kind, CAST(ISNULL(@scope, N'') AS NVARCHAR(256)) AS Name, CAST((SELECT COUNT(*) FROM sidata.RaReportStatus WHERE CollectionTime = @ct AND Grain = N'Detailed') AS NVARCHAR(2000)) AS Detail
 UNION ALL
-SELECT N'report', ReportName, Reason FROM sidata.RaReportStatus WHERE CollectionTime = @ct AND Grain = N'Detailed' AND State = N'NotComplete';
+SELECT N'report', ReportName, Reason FROM sidata.RaReportStatus WHERE CollectionTime = @ct AND Grain = N'Detailed' AND State = N'NotComplete'
+UNION ALL
+SELECT N'unverified', Name, Detail FROM @u;
 '@
 }
 
 function ConvertFrom-SIReportCompletenessRows {
-    <# PURE. Get-SIReportCompletenessSql's rows -> @{ Known; Scope; Reports (names); Verdicts (count) }. No scope row = not known. #>
+    <# PURE. Get-SIReportCompletenessSql's rows -> @{ Known; Scope; Reports (names); Verdicts (count); Unverified (names); Read }.
+       No scope row = not known, and not read (Read: the collection of the run was found and its list was read). #>
     param([AllowEmptyCollection()][object[]]$Rows = @())
     $g = { param($r, [string]$n) if ($r -is [System.Collections.IDictionary]) { $v = $r[$n] } elseif ($null -ne $r -and $r.PSObject.Properties[$n]) { $v = $r.$n } else { $v = $null }; if ($v -is [System.DBNull]) { $null } else { $v } }
-    $scope = $null; $verdicts = 0; $names = New-Object System.Collections.Generic.List[string]
+    $scope = $null; $verdicts = 0; $names = New-Object System.Collections.Generic.List[string]; $unv = New-Object System.Collections.Generic.List[string]
     foreach ($r in @($Rows)) {
         if ($null -eq $r) { continue }
         $k = [string](& $g $r 'Kind')
         if ($k -eq 'scope') { $scope = ([string](& $g $r 'Name')).Trim().ToLowerInvariant(); [int]::TryParse([string](& $g $r 'Detail'), [ref]$verdicts) | Out-Null }
         elseif ($k -eq 'report') { $n = ([string](& $g $r 'Name')).Trim(); if ($n -and -not $names.Contains($n)) { $names.Add($n) } }
+        elseif ($k -eq 'unverified') { $n = ([string](& $g $r 'Name')).Trim(); if ($n -and -not $unv.Contains($n)) { $unv.Add($n) } }
     }
-    [pscustomobject]@{ Known = ($null -ne $scope -and $verdicts -gt 0); Scope = [string]$scope; Reports = [string[]]$names.ToArray(); Verdicts = $verdicts }
+    [pscustomobject]@{ Known = ($null -ne $scope -and $verdicts -gt 0); Scope = [string]$scope; Reports = [string[]]$names.ToArray(); Verdicts = $verdicts; Unverified = [string[]]$unv.ToArray(); Read = ($null -ne $scope) }
 }
 
 function Read-SIReportCompleteness {
@@ -1122,7 +1134,7 @@ function Read-SIReportCompleteness {
         answers Known = $false (nothing then closes per report).
     #>
     param([scriptblock]$Invoke, $SnapshotTime, [ValidateSet('rows', 'reader')][string]$Mode = 'rows')
-    $none = [pscustomobject]@{ Known = $false; Scope = ''; Reports = [string[]]@(); Verdicts = 0 }
+    $none = [pscustomobject]@{ Known = $false; Scope = ''; Reports = [string[]]@(); Verdicts = 0; Unverified = [string[]]@(); Read = $false }
     if (-not $Invoke -or $null -eq $SnapshotTime -or "$SnapshotTime" -eq '') { return $none }
     try {
         $t = if ($SnapshotTime -is [datetime]) { $SnapshotTime.ToUniversalTime() } else { [datetime]::Parse([string]$SnapshotTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
@@ -1135,16 +1147,32 @@ function Resolve-SIReportScopedComplete {
     <#
         PURE. The completeness verdict per report. -Complete: Test-SIVulnSnapshotComplete's verdict; -Runs: the run-health END
         records it was given; -Reports: Read-SIReportCompleteness. Returns @{ Complete; Reason; FrozenReports; Scoped }:
-          already complete                                        -> as it is, nothing frozen;
+          already complete                                        -> as it is, nothing frozen; #1786: with -Reports given, the
+                                                                     reports that can't be verified are frozen, and a list
+                                                                     that could not be read = NOT complete (nothing closes);
           'success-partial' whose scope is 'reports' (known), with  -> Complete, FrozenReports = the incomplete reports
-          incomplete reports, and nothing else wrong (the same rule
+          incomplete reports, and nothing else wrong (the same rule  (and those that can't be verified)
           read with those runs as 'success': age, covering run)
           anything else                                           -> as it is (not complete), nothing frozen.
     #>
     param([Parameter(Mandatory)]$Complete, [Parameter(Mandatory)][datetime]$SnapshotTime, [AllowEmptyCollection()][object[]]$Runs = @(), $Reports,
           [datetime]$Now = [datetime]::UtcNow, [int]$MaxAgeHours = 26)
     $as = { [pscustomobject]@{ Complete = [bool]$Complete.Complete; Reason = [string]$Complete.Reason; FrozenReports = [string[]]@(); Scoped = $false } }
-    if ([bool]$Complete.Complete) { return (& $as) }
+    $unverified = @()
+    if ($null -ne $Reports -and $Reports.PSObject.Properties['Unverified']) { $unverified = @($Reports.Unverified | Where-Object { "$_".Trim() } | Sort-Object -Unique) }
+    if ([bool]$Complete.Complete) {
+        if ($null -eq $Reports) { return (& $as) }
+        # a collection without verdicts was read too: a report that could not be verified, and whose verdict could not be stored,
+        # makes the run partial (Complete-RAReportCompleteness), so a run that ended well has none
+        $listRead = $(if ($Reports.PSObject.Properties['Read']) { [bool]$Reports.Read } else { [bool]$Reports.Known })
+        if (-not $listRead) {
+            return [pscustomobject]@{ Complete = $false; FrozenReports = [string[]]@(); Scoped = $false
+                                      Reason = 'which reports of the run could not be verified could not be read -- nothing is counted as gone in this run' }
+        }
+        if ($unverified.Count -eq 0) { return (& $as) }
+        return [pscustomobject]@{ Complete = $true; FrozenReports = [string[]]$unverified; Scoped = $true
+                                  Reason = ('complete except {0} report(s) that can''t be verified in this run ({1}) -- what is missing from them is kept as it is and never closed' -f $unverified.Count, ($unverified -join ', ')) }
+    }
     if ($null -eq $Reports -or -not [bool]$Reports.Known -or [string]$Reports.Scope -ne 'reports' -or @($Reports.Reports).Count -eq 0) { return (& $as) }
     $asSuccess = @(@($Runs) | Where-Object { $_ } | ForEach-Object {
         $x = if ($_ -is [System.Collections.IDictionary]) { $h = @{}; foreach ($k in @($_.Keys)) { $h[$k] = $_[$k] }; [pscustomobject]$h } else { $_.PSObject.Copy() }
@@ -1152,8 +1180,10 @@ function Resolve-SIReportScopedComplete {
     $again = Test-SIVulnSnapshotComplete -SnapshotTime $SnapshotTime -Runs $asSuccess -Now $Now -MaxAgeHours $MaxAgeHours
     if (-not $again.Complete) { return (& $as) }
     $names = [string[]]@($Reports.Reports | Sort-Object -Unique)
-    [pscustomobject]@{ Complete = $true; FrozenReports = $names; Scoped = $true
-                       Reason = ('complete except {0} report(s) the run could not complete ({1}) -- what they found is kept as it is and never closed' -f $names.Count, ($names -join ', ')) }
+    $why = 'complete except {0} report(s) the run could not complete ({1}) -- what they found is kept as it is and never closed' -f $names.Count, ($names -join ', ')
+    $more = @($unverified | Where-Object { $names -notcontains $_ })
+    if ($more.Count) { $why += '; and {0} report(s) that can''t be verified in this run ({1}) -- what is missing from them is kept as it is too' -f $more.Count, ($more -join ', ') }
+    [pscustomobject]@{ Complete = $true; FrozenReports = [string[]]@(@($names) + @($more)); Scoped = $true; Reason = $why }
 }
 
 function Test-SIReportFrozen {

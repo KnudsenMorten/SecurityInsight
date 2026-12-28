@@ -12,7 +12,7 @@ public sealed record AssetDetail(string AssetId, string AssetName, string Tier, 
 /// and the tier-0 assets with findings.
 public sealed record TrendPoint(DateOnly Day, double? AverageRiskScore, int Findings, int TopSeverityFindings, int Tier0Exposed);
 /// One day of one security domain: its average risk score per finding and its findings.
-public sealed record DomainTrendPoint(DateOnly Day, string Domain, double? AverageRiskScore, int Findings);
+public sealed record DomainTrendPoint(DateOnly Day, string Domain, double? AverageRiskScore, int Findings, string? CollectionId = null);
 public sealed record VulnerabilityWeek(DateOnly WeekStart, int New, int Fixed, int Reopened, int Open);
 public sealed record VulnerabilityState(IReadOnlyList<VulnerabilityWeek> Weeks, double? MedianDaysToFix);
 /// One run-health record. CollectionTime is the RUN's start -- the same on its Start and its End record; RecordedAt is when
@@ -20,10 +20,15 @@ public sealed record VulnerabilityState(IReadOnlyList<VulnerabilityWeek> Weeks, 
 /// PermissionGaps: the engine's own permission self-check on its END record (JSON: the gaps and what could not be checked;
 /// empty = the record carries no check) -- engine/_shared/SI-PermissionCheck.ps1, read by Get Started > Permissions.
 public sealed record RunHealthRow(DateTimeOffset CollectionTime, string Engine, string Phase, double? DurationSec, string ExitReason, string RunId,
-    DateTimeOffset? RecordedAt = null, string? PermissionGaps = null)
+    DateTimeOffset? RecordedAt = null, string? PermissionGaps = null, string? NotRun = null, string? SkipWhy = null)
 {
     /// The moment of this record: when it was written, else the run's start.
     public DateTimeOffset When => RecordedAt ?? CollectionTime;
+    /// 3.1.122: "Did not run: &lt;reason&gt;" -- a paid job that did nothing because of the licence, as THAT run recorded it (never the
+    /// licence of today). Null = any other run.
+    public string? NotRun { get; init; } = string.IsNullOrWhiteSpace(NotRun) ? null : NotRun.Trim();
+    /// 3.1.122: what a record with exit reason 'skipped' says of itself (its ErrorMessage). Null = nothing, or another exit reason.
+    public string? SkipWhy { get; init; } = string.IsNullOrWhiteSpace(SkipWhy) ? null : SkipWhy.Trim();
 }
 
 public interface IEstateQueries
@@ -37,6 +42,10 @@ public interface IEstateQueries
     Task<QueryResult<IReadOnlyList<DomainTrendPoint>>> DomainTrendAsync(int days, CancellationToken ct);
     Task<QueryResult<VulnerabilityState>> VulnerabilityStateAsync(int weeks, CancellationToken ct);
     Task<QueryResult<IReadOnlyList<RunHealthRow>>> RunHealthAsync(int days, CancellationToken ct);
+    /// Only the runs that did nothing because of the licence (RunHealthRow.NotRun): the RunId of an engine's own record is the job
+    /// execution's name. An implementation without it answers none.
+    Task<QueryResult<IReadOnlyList<RunHealthRow>>> RunsNotRunAsync(int days, CancellationToken ct) =>
+        Task.FromResult(new QueryResult<IReadOnlyList<RunHealthRow>>(Array.Empty<RunHealthRow>(), "", "", DateTimeOffset.UtcNow));
 }
 
 public sealed record ChatTurn(string Role, string Content);

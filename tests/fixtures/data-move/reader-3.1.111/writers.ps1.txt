@@ -1,0 +1,132 @@
+# FROZEN from SecurityInsight-v3.1.111 by New-OldReaderFixture.ps1 -- never edit by hand
+# container/updater/Start-SIUpdater.ps1
+function Save-SIUpdaterInstallStateValue {
+    <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart')][string]$Name, [AllowEmptyString()][string]$Value)
+    if (-not "$Value".Trim()) { return $false }
+    $sql = @'
+IF OBJECT_ID('cfg.InstallState') IS NOT NULL
+BEGIN
+    SET XACT_ABORT ON;
+    BEGIN TRAN;
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name)
+        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Name;
+    ELSE
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (@Name, @Value, NULL, @By);
+    COMMIT;
+END
+'@
+    try { $null = & $Store.Invoke $sql ([ordered]@{ Name = $Name; Value = "$Value"; By = 'caj-si-updater' }) 'nonquery'; $true }
+    catch { Write-UpdLog ("WARNING: {0} could not be recorded in the Pro database: {1}" -f $Name, $_.Exception.Message); $false }
+}
+# container/updater/Start-SIUpdater.ps1
+function Write-UpdLog([string]$m) {
+    # #1344: an image check HOLDS its lines until it knows there is work (SI-UpdaterImageCheck.ps1 Start-SIUpdaterQuiet) --
+    # one that finds nothing writes one line only
+    if ($global:SI_UpdaterQuiet -is [System.Collections.Generic.List[string]]) { $global:SI_UpdaterQuiet.Add(("[{0:u}] {1}" -f [datetime]::UtcNow, $m)); return }
+    Write-Host ("[{0:u}] {1}" -f [datetime]::UtcNow, $m)
+    # #506: a log line after the step moved = the stage moved (silent when no run is tracked)
+    if (Get-Command -Name Step-SIUpdateTrack -ErrorAction SilentlyContinue) { Step-SIUpdateTrack }
+    # #911 (e) / (d): the watch hears the line; the install's lock (when this update holds it) is beaten with the step
+    if (Get-Command -Name Set-SIUpdateWatchLine -ErrorAction SilentlyContinue) { Set-SIUpdateWatchLine -Step ("$global:SI_UpdaterStep") }
+    if (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterLockBeat -What ("$global:SI_UpdaterStep") }
+    # #1735: the steps this run went through -- its ok report names them (SI-UpdaterTelemetry.ps1 Get-SIUpdaterOkReport)
+    if ($global:SI_UpdaterStepsSeen -is [System.Collections.Generic.List[string]] -and "$global:SI_UpdaterStep".Trim() -and -not $global:SI_UpdaterStepsSeen.Contains("$global:SI_UpdaterStep")) { $global:SI_UpdaterStepsSeen.Add("$global:SI_UpdaterStep") }
+}
+$script:SIImageOnlyPendingName = 'ImageOnlyPrunePending'
+# container/updater/_shared/SI-UpdaterImagePrune.ps1
+function Clear-SIUpdaterImageOnlyPending {
+    <# The pending record taken away. Never throws: $true done. #>
+    param($Store)
+    if (-not $Store -or -not $Store.Invoke) { return $false }
+    try { $null = & $Store.Invoke ("IF OBJECT_ID('cfg.InstallState') IS NOT NULL DELETE FROM cfg.InstallState WHERE Name = N'{0}'" -f $script:SIImageOnlyPendingName) @{} 'nonquery'; $true } catch { $false }
+}
+# container/updater/_shared/SI-UpdaterWebApp.ps1
+function Set-SIUpdaterPublicAddress {
+    <# The web app's public address setting from -From (the old web app's default address) to -To, with its change-log row
+       in the same transaction -- ONLY while it still says -From (a person's change in between is kept); read back. Never
+       throws: @{ Ok; Why }. #>
+    param($Store, [Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To)
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return [pscustomobject]@{ Ok = $false; Why = 'there is no database to change the public address in' } }
+        $row = @(& $Store.Invoke "SELECT TOP (1) ValueJson AS Value FROM cfg.Setting WHERE Name = N'SIWeb_PublicBaseUrl' AND Scope = N'engine:management-web';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
+        $raw = if (-not $row) { '' } elseif ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row.PSObject.Properties['Value']) { [string]$row.Value } else { [string]$row }
+        $cur = $null; try { $cur = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $cur = $raw }
+        if ("$cur".Trim().TrimEnd('/') -ine $From.TrimEnd('/')) { return [pscustomobject]@{ Ok = $false; Why = 'the public address setting changed in the meantime' } }
+        $json = ConvertTo-Json -InputObject $To.TrimEnd('/') -Compress
+        $sql = @"
+SET XACT_ABORT ON;
+BEGIN TRAN;
+UPDATE cfg.Setting SET ValueJson = @ValueJson, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater'
+ WHERE Name = N'SIWeb_PublicBaseUrl' AND Scope = N'engine:management-web' AND ValueJson = @OldJson;
+IF @@ROWCOUNT = 1
+    INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
+    VALUES (N'SIWeb_PublicBaseUrl', N'engine:management-web', N'Set', @OldJson, @ValueJson, N'caj-si-updater', N'the web app moved to its standard name');
+COMMIT;
+"@
+        $null = & $Store.Invoke $sql ([ordered]@{ ValueJson = $json; OldJson = $raw }) 'nonquery'
+        if ((Read-SIUpdaterPublicAddress -Store $Store).TrimEnd('/') -ine $To.TrimEnd('/')) { return [pscustomobject]@{ Ok = $false; Why = 'the public address setting does not read back' } }
+        [pscustomobject]@{ Ok = $true; Why = '' }
+    } catch { [pscustomobject]@{ Ok = $false; Why = $_.Exception.Message } }
+}
+# container/updater/_shared/SI-UpdaterWebApp.ps1
+function Read-SIUpdaterPublicAddress {
+    <# The web app's public address setting (SIWeb_PublicBaseUrl, the links in mails); '' when not set or not readable. #>
+    param($Store)
+    if (-not $Store -or -not $Store.Invoke) { return '' }
+    try {
+        $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT TOP (1) ValueJson AS Value FROM cfg.Setting WHERE Name = N'SIWeb_PublicBaseUrl' AND Scope = N'engine:management-web';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
+        if (-not $row) { return '' }
+        $v = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row.PSObject.Properties['Value']) { [string]$row.Value } else { [string]$row }
+        $s = $null; try { $s = $v | ConvertFrom-Json -ErrorAction Stop } catch { $s = $v }
+        "$s".Trim()
+    } catch { '' }
+}
+$script:SIHandoverConnectorTargetPrefix = 'connector:'
+# container/updater/_shared/SI-UpdaterSecretHandover.ps1
+function Complete-SIPendingSecret {
+    <#
+        The secret is in Key Vault: in ONE transaction the setting names the secret (cfg.Setting KeyVaultSecretName, scope
+        'solution'), the change is logged "stored" (never the value) and the pending row is deleted.
+    #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][long]$PendingId, [Parameter(Mandatory)][string]$SettingName,
+          [Parameter(Mandatory)][string]$SecretName, [Parameter(Mandatory)][string]$By)
+    # #822: a CONNECTOR secret (connector:name/ref) -- the connector row already names the secret, so no setting is pointed
+    # at it; both kinds leave the 'secret-stored' line the page reads ("set at ... by ...", never the value)
+    $sql = (Get-SICompletePendingSecretSql -Connector:($SettingName.StartsWith($script:SIHandoverConnectorTargetPrefix, [StringComparison]::Ordinal)))
+    $null = & $Store.Invoke $sql ([ordered]@{ Id = $PendingId; Name = $SettingName; Kv = $SecretName; By = $By }) 'nonquery'
+}
+# container/updater/_shared/SI-UpdaterSecretHandover.ps1
+function Get-SICompletePendingSecretSql {
+    <# PURE. The one transaction that completes a stored secret: a setting is pointed at its name (not a connector secret);
+       the 'secret-stored' line is written; the pending row deleted. #>
+    param([switch]$Connector)
+    $setting = if ($Connector) { '' } else { @'
+DECLARE @old nvarchar(max) = (SELECT COALESCE(ValueJson, N'keyvault:' + KeyVaultSecretName) FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name AND Scope = N'solution');
+IF EXISTS (SELECT 1 FROM cfg.Setting WHERE Name = @Name AND Scope = N'solution')
+    UPDATE cfg.Setting SET ValueJson = NULL, KeyVaultSecretName = @Kv, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Name AND Scope = N'solution';
+ELSE
+    INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@Name, N'solution', NULL, @Kv, @By);
+INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
+VALUES (@Name, N'solution', N'Set', @old, N'keyvault:' + @Kv, @By, N'stored in Key Vault by the updater (handed over in the web app; the value is never recorded)');
+'@ }
+    @"
+SET XACT_ABORT ON;
+BEGIN TRAN;
+EXEC sys.sp_set_session_context @key = N'si.audit.actor', @value = @By;
+EXEC sys.sp_set_session_context @key = N'si.cfg.source', @value = N'gui';
+EXEC sys.sp_set_session_context @key = N'si.cfg.reason', @value = N'secret handed over in the web app, stored in Key Vault by the updater';
+$setting
+INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
+VALUES (@Name, N'secret-stored', N'Set', NULL, N'keyvault:' + @Kv, @By, N'secret set in the web app, stored in Key Vault by the updater (the value is never recorded)');
+DELETE FROM cfg.PendingSecret WHERE PendingId = @Id;
+COMMIT;
+"@
+}
+# engine/pro-settings/SI-ProSettings.ps1
+function Read-SIProSettings {
+    <# Every row of cfg.Setting, one per pipeline item (the reader returns its rows as ONE array -- unrolled here, so
+       @(Read-SIProSettings) counts rows, not result sets). #>
+    param([Parameter(Mandatory)]$Store)
+    & $Store.Invoke 'SELECT Name, Scope, ValueJson, KeyVaultSecretName, CONVERT(varchar(30), CONVERT(bigint, RowVersion)) AS Version FROM cfg.Setting' @{} 'reader' | ForEach-Object { $_ }
+}

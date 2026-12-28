@@ -145,7 +145,7 @@ if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinu
 $ctx = Get-SISetupAzureContext
 if ($ctx -and $ctx.Tenant.Id -and $ctx.Tenant.Id -ne $TenantId) {
     # never start a second sign-in here: inside the wizard's listener nobody watches for a browser prompt
-    throw ("This PowerShell session is signed in to tenant {0}, but the setup targets tenant {1}. Start the wizard again and sign in to tenant {1}: .\Start-SetupWizard.ps1 -TenantId {1}" -f $ctx.Tenant.Id, $TenantId)
+    throw ("This PowerShell session is signed in to tenant {0}, but the setup targets tenant {1}. Run the install command again and sign in to tenant {1}." -f $ctx.Tenant.Id, $TenantId)
 }
 $ctx = Connect-SISetupAzure -TenantId $TenantId -SubscriptionId $SubscriptionId
 _Ok ("Azure sign-in: {0} / {1}" -f $ctx.Account.Id, $(if ($ctx.Subscription) { $ctx.Subscription.Name } else { $SubscriptionId }))
@@ -187,8 +187,9 @@ if ($missing.Count -eq 0) {
             _Warn ("  registering {0} failed: {1}" -f $rp, $_.Exception.Message)
         }
     }
-    _Step "waiting for resource providers to finish registering (up to 4 min)"
-    $deadline = (Get-Date).AddSeconds(240)
+    # INSTALL-PROVIDERS-1 v2: at most 2 minutes; a create that comes too early waits for its provider by itself (Invoke-SIAzRestRequest)
+    _Step "waiting for resource providers to finish registering (up to 2 min)"
+    $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
         $stillPending = @(_RpPending -Namespaces $missing)
         if ($stillPending.Count -eq 0) { _Ok "all providers Registered"; break }

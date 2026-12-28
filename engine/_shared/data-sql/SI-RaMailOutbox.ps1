@@ -315,7 +315,9 @@ function Invoke-SIRaMailOutbox {
                 $prot = Read-SIRaStoredProtection -Invoke $Invoke -CollectionId $cid -Settings $Settings
                 if ($null -eq $prot) { $why = Get-SIProtectionReason 'not-figured' }
             }
-            $body = Set-RAReportMailProtection -BodyHtml ([string](Get-SIRaMailOutboxValue $claimed 'BodyHtml')) -Protection $prot -Reason $why
+            # 3.1.122: the stored score of a run with a report that has no result is not a whole one
+            $of = $null; if ($null -ne $prot -and $null -ne $prot.Lifecycle -and (Get-Command -Name Read-SIFigureMarks -ErrorAction SilentlyContinue)) { $of = Get-SIFigureCompleteness -Marks (Read-SIFigureMarks -Invoke $Invoke -Log $Log) -CollectionId ([string]$cid) }
+            $body = Set-RAReportMailProtection -BodyHtml ([string](Get-SIRaMailOutboxValue $claimed 'BodyHtml')) -Protection $prot -Reason $why -Completeness $of
             $shown = $(if ($null -ne $prot -and $null -ne $prot.Lifecycle) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'within Accepted Lifecycle {0:0.0} %, Actual Risks {1:0.0} % (stored figures of collection {2})', [double]$prot.Lifecycle, [double]$prot.Technical, $cid) }
                        else { Get-SIProtectionNoScoreText -Score $prot -Reason $why })
             $att = @()

@@ -113,10 +113,11 @@ public static class StaleDataWarning
 public sealed record StaleDataNotice(DateTime NewestCompleteUtc, DateTime SinceUtc, TimeSpan Age, int LimitHours, string? RunLine, string? NotShownWhy)
 {
     /// "The newest complete data is from 2026-11-18 03:00 UTC. No new data has been published since then (8 days)."
-    public string Lead => $"The newest complete data is from {SI.Management.Web.Pages.LocalTime.Text(NewestCompleteUtc)}. No new data has been published since then ({StaleDataWarning.Age(Age)}).";
+    /// An Admin reads this; the link after it is the way to the runs.
+    public string Lead => $"The {Figures.NewestData} is from {SI.Management.Web.Pages.LocalTime.Text(NewestCompleteUtc)}. No new data has been published since then ({StaleDataWarning.Age(Age)}).";
 
-    /// An Admin: the way to the runs (the menu path of <paramref name="runsPath"/>).
-    public string AdminText(string runsPath) => $"{Lead} See {runsPath}.";
+    /// 3.1.122: what the figures of that data are made without: with a report without a result the data is not called complete.
+    public SI.Management.Core.ProData.FigureCompleteness Figures { get; init; } = SI.Management.Core.ProData.FigureCompleteness.Whole;
 
     /// Anyone else (a reader, the Wallboard screen): what it means for the figures, and who can see why.
     public string ReaderText(string runsPath) =>

@@ -55,12 +55,21 @@ Describe 'the ring channel is RETIRED: a job still set up for it changes nothing
         Mock Invoke-RestMethod { $script:Calls.Add('http ' + $Uri); throw 'no network in tests' }
         Mock Invoke-SIUpdaterLicenceRequest { $script:Calls.Add('licence') }
     }
-    It 'SI_UPDATER_RING with a feed link (the old ring-1 job): exit 0, no sign-in, no Azure call, no HTTP; the log says how to move' {
-        $out = @(Invoke-SIUpdater -Env (& $script:Env @{ SI_UPDATER_SOURCE = 'feed'; SI_UPDATER_SOURCE_URL = $script:Source }) 6>&1 | ForEach-Object { "$_" })
-        @($out | Where-Object { $_ -match '^\d+$' })[-1] | Should -Be '0'
-        $script:Calls.Count | Should -Be 0
-        ($out -join "`n") | Should -Match 'RETIRED'
-        ($out -join "`n") | Should -Not -Match 'TOPSECRETSIG'
+    It 'SI_UPDATER_RING with a feed link (the old ring-1 job), no SI_Updater_Source row: nothing is updated (DATA-SI3-B011), no HTTP; the link''s secret never said' {
+        Mock Invoke-SIUpdaterFromInvardia { $script:Calls.Add('invardia'); 0 }
+        Mock Get-SIUpdaterDeployed { '3.0.0' }
+        Mock Get-SIUpdaterAutoSwitches { $null }
+        $keep = $global:SI_UpdaterSettings
+        try {
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{}; Secrets = @{}; Error = '' }
+            $e = & $script:Env @{ SI_UPDATER_SOURCE = 'feed'; SI_UPDATER_SOURCE_URL = $script:Source; SI_UPDATER_AUTH = 'ManagedIdentity' }; $e.Remove('SI_UPDATER_CERT_PFX_B64')
+            $out = @(Invoke-SIUpdater -Env $e 6>&1 | ForEach-Object { "$_" })
+            @($out | Where-Object { $_ -match '^\d+$' })[-1] | Should -Be '0'
+            $script:Calls | Should -Not -Contain 'invardia'
+            @($script:Calls | Where-Object { $_ -like 'http *' }).Count | Should -Be 0
+            ($out -join "`n") | Should -Match 'RETIRED'
+            ($out -join "`n") | Should -Not -Match 'TOPSECRETSIG'
+        } finally { $global:SI_UpdaterSettings = $keep }
     }
     It 'nothing that read or wrote channel.json exists any more' {
         foreach ($n in 'Invoke-SIUpdaterFromChannel', 'Get-SIUpdaterChannelDecision', 'Get-SIRingVersion', 'Set-SIUpdateChannelEntry', 'Get-SIFeedChannelName', 'Save-SIUpdaterChannelState', 'Invoke-SIUpdaterSelfRetry') {

@@ -208,10 +208,4 @@ Describe 'WIRING' {
         $script:Ra | Should -Match ([regex]::Escape('-OverlayRows             $global:RiskDefinitionsOverlay'))
         $script:Ra | Should -Match ([regex]::Escape('if (-not $__riPro) {'))
     }
-    It 'the container jobs receive the customer''s rows through the customisation share' {
-        . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerRunState.ps1')
-        Test-SIOverlayPath -RelativePath 'risk-analysis-detection/riskscore.index.custom.csv' | Should -BeTrue
-        Test-SIOverlayPath -RelativePath 'risk-analysis-detection/riskscore.index.custom.sample.csv' | Should -BeFalse
-        Test-SIOverlayPath -RelativePath 'risk-analysis-detection/riskscore.index.locked.csv' | Should -BeFalse
-    }
 }

@@ -352,6 +352,9 @@ function Get-SIReportCause {
     if ($t -match '(?i)more than the source''s count') { return (& $r 'count-more' '') }
     if ($t -match '(?i)the source holds (\d+) row\(s\)[^|]*retrieved (\d+)') {
         if ([long]$Matches[2] -gt [long]$Matches[1]) { return (& $r 'count-more' '') }
+        # 3.1.122: as many rows, but not equal to the whole answer (RA-LaPartedRead.ps1 Complete-RALaReportParts names what differs
+        # after "but"): the class stays, the code is its own (si-ra-0921) -- no row is missing, so si-ra-0907's words are untrue here
+        if ([long]$Matches[2] -eq [long]$Matches[1] -and $t -match '(?i)the source holds \d+ row\(s\)[^|]*retrieved \d+, but ') { return (& $r 'count-less' 'same-count') }
         return (& $r 'count-less' '')
     }
     if ($t -match '(?i)neither stored nor accounted for|far fewer findings|fewer (rows|findings) than|lost (a )?bucket|could not be read \(a query that timed out') { return (& $r 'count-less' '') }
@@ -382,6 +385,8 @@ function Get-SIReportCause {
     # database) keeps its own cause; only the rest lands here. On 3.1.54 every install sent the Defender recommendation
     # snapshot check's "is not recognized" as the unknown si-ra-0900, which reopened another report's cause at Invardia.
     if ($t -match '(?i)a lookup (this report|it) needs could not be read') { return (& $r 'query-defect' 'lookup') }
+    # 3.1.122: read in parts, and the source gave no count to check them with (a reason a rule above knows keeps its own cause)
+    if (Test-SIReportNotCounted $t) { return (& $r 'platform-timeout' '') }
     # not recognised: a product defect until it is given its own code (framework 8.16: a failure without a cause is a defect).
     # #1462: class unclassified, so Invardia keeps each report's unknown failure apart instead of one cause for every report
     & $r 'unclassified' '' $false
@@ -393,7 +398,8 @@ function Resolve-SIReportCauseCode {
         missing optional CI column, si-ra-0103 a KQL reserved word, si-ra-0201 more rows than the count, si-ra-0302 the report
         query too large, si-ra-0303 Risk Analysis out of memory (its generic code), si-set-0401 the settings database, si-data-1404 the
         database is full -- too-large with MissingName 'database', si-ra-0918 a lookup the report needs could not be read --
-        query-defect with MissingName 'lookup'), else the GENERIC code of its class, else -- a cause nothing
+        query-defect with MissingName 'lookup', si-ra-0921 as many rows as the source but not the same ones -- count-less with
+        MissingName 'same-count'), else the GENERIC code of its class, else -- a cause nothing
         recognised -- si-ra-0900. NEVER throws, never returns ''.
     #>
     param([Parameter(Mandatory)]$Cause)
@@ -406,6 +412,7 @@ function Resolve-SIReportCauseCode {
             'missing-column'       { if ($mn -match ('^' + ((Get-SIUplinkCausesState).OptionalCiColumnPattern.Trim('^', '$') -replace '_', '-') + '$')) { return 'si-ra-0102' } }
             'query-defect'         { if ($mn -eq 'syn0002') { return 'si-ra-0103' }; if ($mn -eq 'lookup') { return 'si-ra-0918' } }
             'count-more'           { return 'si-ra-0201' }
+            'count-less'           { if ($mn -eq 'same-count') { return 'si-ra-0921' } }
             'too-large'            { if ($mn -eq 'query-body' -or $mn -eq 'log-analytics-answer') { return 'si-ra-0302' }; if ($mn -eq 'database') { return 'si-data-1404' }
                                      # #711 / 3.1.88: Risk Analysis out of memory keeps its own code
                                      if ($mn -eq [string](Get-SIUplinkCausesState).MemoryMissingName) { return 'si-ra-0303' } }
@@ -802,12 +809,20 @@ function Get-SIReportCauseFacts {
 # Invardia already takes: the item's Detail (identified installs; first, before the engine's own first error line) and the
 # run record's ErrorMessage of a run with reports that are not complete (identified). Anonymous installs send no text.
 
+function Test-SIReportNotCounted {
+    <# PURE. 3.1.122: a report read in parts whose whole the source did not count (RA-LaPartedRead.ps1 Complete-RALaReportParts): it was not
+       checked, no row is known to be missing -- never worded as missing rows. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    ([string]$Text -match '(?i)could not be shown to be whole: the source(?: did not count it|''s count came back without a number)')
+}
+
 function Get-SIReportCauseStep {
     <# PURE. The step of the report the text is about, in plain words. #>
     param([AllowEmptyString()][AllowNull()][string]$State, [AllowEmptyString()][AllowNull()][string]$Text, [AllowEmptyString()][AllowNull()][string]$CauseClass,
           [AllowEmptyString()][AllowNull()][string]$MissingName = '')
     $t = [string]$Text
     if ($CauseClass -eq 'settings-unreachable') { return 'reading its settings' }
+    if (Test-SIReportNotCounted $t) { return 'checking its rows against the source' }
     # 3.1.88: out of memory is too-large + MissingName 'memory'
     if ($CauseClass -eq 'too-large' -and $MissingName -eq [string](Get-SIUplinkCausesState).MemoryMissingName) { return 'holding its rows in memory' }
     if ($t -match '(?i)^\s*its query could not be sent') { return 'sending its query to Microsoft Defender' }
@@ -852,8 +867,13 @@ function Get-SIReportCauseWhy {
         if ($why.Success) { $w = ConvertTo-SIUplinkDetail ($why.Groups['w'].Value.Trim().TrimEnd('.')); if ($w) { return ('a lookup it needs could not be read -- {0}' -f $w) } }
         return 'a lookup it needs could not be read'
     }
+    if (Test-SIReportNotCounted $t) { return 'it was read in parts, and the source could not count the report, so it could not be checked -- no row is known to be missing' }
     # ---- the count against the source / storage (the reasons Risk Analysis keeps in sidata.RaReportStatus) ----------------
     $m = [regex]::Match($t, '(?i)the source holds (?<e>\d+) row\(s\)[^|]*?retrieved (?<r>\d+)')
+    # 3.1.121: as many rows, but not equal to the whole answer (RA-LaPartedRead.ps1 Complete-RALaReportParts) -- the numbers alone would say nothing
+    if ($m.Success -and $t -match '(?i)but they are not the same rows') { return ('the run retrieved {0} rows, as many as the source holds, but not the same rows' -f $m.Groups['r'].Value) }
+    if ($m.Success -and $t -match '(?i)of the source''s have a tier') { return ('the run retrieved {0} rows, as many as the source holds, but not with the same tiers' -f $m.Groups['r'].Value) }
+    if ($m.Success -and $t -match '(?i)but the source''s count \d+ issue') { return ('the run retrieved {0} rows, as many as the source holds, but not with the same number of issues' -f $m.Groups['r'].Value) }
     if ($m.Success) { return ('the source holds {0} rows, the run retrieved {1}' -f $m.Groups['e'].Value, $m.Groups['r'].Value) }
     $m = [regex]::Match($t, '(?i)retrieved (?<r>\d+) row\(s\), more than the source''s count of (?<e>\d+)')
     if ($m.Success) { return ('the run retrieved {0} rows, more than the source''s count of {1} -- nothing is missing' -f $m.Groups['r'].Value, $m.Groups['e'].Value) }
@@ -895,14 +915,15 @@ function Get-SIReportCauseWhy {
             $at = [regex]::Match($t, "(?i)could not be parsed at '(?<tok>[^']{1,40})' on line \[(?<l>\d+),\s*(?<c>\d+)\]")
             if ($at.Success) { return ('the query has a syntax error at ''{0}'' (line {1}, position {2})' -f $at.Groups['tok'].Value, $at.Groups['l'].Value, $at.Groups['c'].Value) }
             if ($mn -eq 'syn0002' -or $t -match '(?i)\bSYN0002\b|syntax error') { return 'the query has a syntax error' }
-            if ($Cause -and $Cause.PSObject.Properties['Known'] -and -not $Cause.Known) { return 'the cause was not recognised -- the run''s log has the error' }
+            if ($Cause -and $Cause.PSObject.Properties['Known'] -and -not $Cause.Known) { return 'the cause was not recognised -- the log of the run has the error' }
             return 'the query failed'
         }
     }
+    if ($cc -eq 'count-less' -and $mn -eq 'same-count') { return 'it has as many rows as the source, but not the same ones' }
     if ($cc -eq 'count-less') { return 'fewer rows were stored than the source holds' }
-    if ($cc -eq 'count-more') { return 'more rows than the source''s count -- nothing is missing' }
+    if ($cc -eq 'count-more') { return 'more rows than the source counts -- nothing is missing' }
     if ("$State" -eq 'NotApplicable') { return 'it does not apply at this install' }
-    'the cause was not recognised -- the run''s log has the error'
+    'the cause was not recognised -- the log of the run has the error'
 }
 
 function Get-SIReportCauseSentence {
@@ -936,11 +957,15 @@ function Get-SIReportCauseSentence {
 
 function Join-SIUplinkCauseDetail {
     <# PURE. An item's Detail: the plain sentence, then " | " and the engine's own first error line (already scrubbed), at
-       most 500 characters; $null when there is neither. #>
+       most 500 characters; $null when there is neither.
+       3.1.121: an apostrophe INSIDE a word (the report's) is left out. Invardia takes a text between two apostrophes as a value
+       and leaves it out of a fix request's signature; a single one therefore hid the whole rest of the text, so two different
+       faults of a report became one request. A quoted name ('of') keeps its marks. #>
     param([AllowNull()][AllowEmptyString()][string]$Sentence, [AllowNull()][AllowEmptyString()][string]$Raw)
     $s = "$Sentence".Trim(); $r = "$Raw".Trim()
     $d = if ($s -and $r) { '{0} | {1}' -f $s, $r } elseif ($s) { $s } elseif ($r) { $r } else { '' }
     if (-not $d) { return $null }
+    $d = [regex]::Replace($d, "(?<=[A-Za-z0-9])'(?=[A-Za-z])", '')
     if ($d.Length -gt (Get-SIUplinkCausesState).DetailMax) { $d = $d.Substring(0, (Get-SIUplinkCausesState).DetailMax) }
     $d
 }
@@ -1084,10 +1109,10 @@ function Add-SIReportRetryAnswer {
 }
 
 function Get-SIUplinkRegion {
-    <# The install's Azure region: SI_Location, else the container's SI_CFG_SI_Location / SI_LOCATION. '' = not known. #>
+    <# The install's Azure region: SI_Location (the setting), else the job's SI_LOCATION. '' = not known. #>
     param([scriptblock]$GetEnv)
     if (-not $GetEnv) { $GetEnv = { param($n) [Environment]::GetEnvironmentVariable($n) } }
-    foreach ($v in @([string]$global:SI_Location, [string](& $GetEnv 'SI_CFG_SI_Location'), [string](& $GetEnv 'SI_LOCATION'))) { if ("$v".Trim()) { return (ConvertTo-SIUplinkId $v) } }
+    foreach ($v in @([string]$global:SI_Location, [string](& $GetEnv 'SI_LOCATION'))) { if ("$v".Trim()) { return (ConvertTo-SIUplinkId $v) } }
     ''
 }
 

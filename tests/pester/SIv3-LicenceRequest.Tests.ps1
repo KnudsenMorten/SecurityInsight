@@ -703,8 +703,10 @@ Describe 'where it runs: the updater job' {
     }
     It 'with a vault it runs one cycle with the job''s settings (base URL, contact) -- against the test host only' {
         $lines = New-Object System.Collections.Generic.List[string]
-        $r = Invoke-SIUpdaterLicenceRequest -Env @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_LICENSE_REQUEST_BASE_URL = $script:TestBase; SI_LICENSE_REQUEST_CONTACT_EMAIL = 'ops@contoso.test' } `
-                -SubscriptionId 'sub' -SIRoot $script:SIRoot -Log { param($m) $lines.Add($m) }.GetNewClosure() -Seams (New-Seams)
+        # DATA-SI3-B011: the address is the setting (or, in a test, the BaseUrl seam) -- a job variable naming it is never read
+        $sm = New-Seams; $sm.BaseUrl = { $script:TestBase }
+        $r = Invoke-SIUpdaterLicenceRequest -Env @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_LICENSE_REQUEST_BASE_URL = 'https://env-is-never-read.test.invalid'; SI_LICENSE_REQUEST_CONTACT_EMAIL = 'ops@contoso.test' } `
+                -SubscriptionId 'sub' -SIRoot $script:SIRoot -Log { param($m) $lines.Add($m) }.GetNewClosure() -Seams $sm
         $r.Action | Should -Be 'knocked'
         (Knocks)[0].Uri | Should -Be "$($script:TestBase)/api/licence-requests"
         ((Knocks)[0].Body | ConvertFrom-Json).contactEmail | Should -Be 'ops@contoso.test'
@@ -888,13 +890,97 @@ Describe 'the installed licence for the web app''s Licence card (cfg.InstallStat
     }
 }
 
+Describe 'an install that asks for no licence: the installed one still counts (3.1.122)' {
+    # Seen live 2026-12-25: recorded Community, not connected to Invardia, a valid Pro licence installed by hand -- never Pro.
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-InstallEdition.ps1')
+        # the install's database: the recorded edition, the licence record, and every write
+        function script:New-EdStore([string]$Edition = 'community', [string]$Summary = '') {
+            $script:Rec = $Edition; $script:Sum = $Summary; $script:Writes = New-Object System.Collections.Generic.List[object]
+            [pscustomobject]@{ Name = 'fake'; Invoke = { param($sql, $p, $mode)
+                if ($sql -match 'EXEC cfg\.InstallEditionSet') { $was = $script:Rec; $script:Rec = [string]$p.Edition; $script:Writes.Add([pscustomobject]@{ What = 'edition'; P = $p }); return [pscustomobject]@{ Outcome = 'Upgraded'; Edition = $script:Rec; Previous = $was } }
+                if ($mode -eq 'reader' -and $sql -match "Name = N'Edition'") { if ($script:Rec) { return [pscustomobject]@{ Value = $script:Rec } } else { return } }
+                if ($mode -eq 'reader' -and $sql -match "Name = N'Licence'") { if ($script:Sum) { return [pscustomobject]@{ Value = $script:Sum } } else { return } }
+                if ($mode -eq 'nonquery' -and $sql -match "Name = N'Licence'") { $script:Writes.Add([pscustomobject]@{ What = 'licence'; P = $p }); return }
+                throw "unexpected statement: $sql" } }
+        }
+        function script:Run-Installed($Store, [switch]$SwitchOff) {
+            $script:Said = New-Object System.Collections.Generic.List[string]; $said = $script:Said
+            $log = { param($m) $said.Add("$m") }.GetNewClosure()
+            $s = New-Seams; $s.CurrentLicence = { Get-SILicense -SecretText "$($script:Secrets['SI-License'])" -TrustedCertsB64 @($script:TestCertB64) -Now $script:T0 }
+            $s.WriteSecret = { param($n, $v) throw "the vault was written: $n" }
+            $e = @{ SI_UPDATER_KEY_VAULT = 'kv-test' }
+            if ($SwitchOff) { Invoke-SIUpdaterLicenceRequest -Env $e -SIRoot $script:SIRoot -Log $log -Seams $s -Store $Store -Switch ([pscustomobject]@{ On = $false; Text = 'off (SI_LicenseRequest_Auto)' }) }
+            else { Invoke-SIUpdaterInstalledLicence -Env $e -SIRoot $script:SIRoot -Log $log -Seams $s -Store $Store -QuietWithoutLicence }
+        }
+        function script:Wrote([string]$What) { @($script:Writes | Where-Object { $_.What -eq $What }) }
+    }
+    BeforeEach { Reset-World; Remove-Variable -Name SI_InstallEdition -Scope Global -ErrorAction SilentlyContinue }
+    It 'THE FAULT: Community, not connected, a valid Pro licence for this tenant -- recorded and Pro, one line, no call to Invardia' {
+        $script:Secrets['SI-License'] = New-LicText -LicenseId 'lic-77'
+        Run-Installed (New-EdStore) | Should -BeNullOrEmpty
+        ((Wrote 'licence')[0].P.Value | ConvertFrom-Json).status | Should -Be 'Valid'
+        @(Wrote 'edition').Count | Should -Be 1
+        (Wrote 'edition')[0].P.Edition | Should -Be 'pro'
+        ((Wrote 'edition')[0].P.Evidence | ConvertFrom-Json).licenceId | Should -Be 'lic-77'
+        $script:Rec | Should -Be 'pro'
+        $w = @($script:Said | Where-Object { $_ -like 'WARNING*' })
+        $w.Count | Should -Be 1
+        $w[0] | Should -Match 'now recorded as SecurityInsight Pro'
+        $w[0] | Should -Match 'the rest of this run already goes by it.*at their next run' -Because 'the log says which run uses the new edition'
+        $script:Calls.Count | Should -Be 0
+    }
+    It 'licence requests switched off takes the same path, with the same result' {
+        $script:Secrets['SI-License'] = New-LicText
+        Run-Installed (New-EdStore) -SwitchOff | Should -BeNullOrEmpty
+        @(Wrote 'licence').Count | Should -Be 1; @(Wrote 'edition').Count | Should -Be 1
+        $script:Calls.Count | Should -Be 0
+    }
+    It 'the licence is recorded, the edition stays: <Why>' -ForEach @(
+        @{ Why = 'another tenant'; Lic = @{ TenantIds = @('99999999-8888-7777-6666-555555555555') } }
+        @{ Why = 'no tenant named'; Lic = @{ TenantIds = @() } }
+        @{ Why = 'its end date is past (grace)'; Lic = @{ FromDays = -400; ToDays = -10 } }
+        @{ Why = 'another signer'; Lic = @{ OtherSigner = $true } }) {
+        $script:Secrets['SI-License'] = New-LicText @Lic
+        Run-Installed (New-EdStore)
+        @(Wrote 'licence').Count | Should -Be 1; @(Wrote 'edition').Count | Should -Be 0
+        @($script:Said | Where-Object { $_ -match 'WARNING' }).Count | Should -Be 0
+        $script:Calls.Count | Should -Be 0
+    }
+    It 'a plain Community install without a licence: nothing written, nothing said, nothing sent -- with and without a database, and on the next run' {
+        foreach ($had in '', '{"status":"Missing"}') {
+            Run-Installed (New-EdStore 'community' $had)
+            $script:Writes.Count | Should -Be 0; $script:Said.Count | Should -Be 0; $script:Calls.Count | Should -Be 0
+        }
+        Run-Installed $null
+        $script:Said.Count | Should -Be 0; $script:Calls.Count | Should -Be 0
+        $script:Secrets['SI-License'] = '-'
+        Run-Installed (New-EdStore); $script:Writes.Count | Should -Be 0; $script:Said.Count | Should -Be 0
+    }
+    It 'a licence recorded earlier that is gone now is recorded as gone' {
+        Run-Installed (New-EdStore 'community' '{"status":"Valid","sku":"Pro"}')
+        ((Wrote 'licence')[0].P.Value | ConvertFrom-Json).status | Should -Be 'Missing'
+        @(Wrote 'edition').Count | Should -Be 0
+    }
+    It 'a vault or a database that cannot be read: one line, no warning, never a failed update' {
+        $lines = New-Object System.Collections.Generic.List[string]; $log = { param($m) $lines.Add("$m") }.GetNewClosure()
+        $s = New-Seams; $s.ReadSecret = { param($n) throw 'the vault does not answer' }
+        { Invoke-SIUpdaterInstalledLicence -Env @{ SI_UPDATER_KEY_VAULT = 'kv-test' } -SIRoot $script:SIRoot -Log $log -Seams $s -Store (New-EdStore) -QuietWithoutLicence } | Should -Not -Throw
+        $lines.Count | Should -Be 1; $lines[0] | Should -Match '^installed licence not recorded: the vault does not answer'
+        $script:Secrets['SI-License'] = New-LicText
+        { Run-Installed ([pscustomobject]@{ Invoke = { throw 'the database does not answer' } }) } | Should -Not -Throw
+        @($script:Said | Where-Object { $_ -match 'WARNING' }).Count | Should -Be 0
+    }
+}
+
 Describe 'GUARD: no test ever reaches invardia.com' {
-    It 'the base URL is a setting: explicit wins, then the global, then the environment, else https://invardia.com' {
+    It 'the base URL is a setting: explicit wins, then the setting (the global), else https://invardia.com -- never the environment' {
         $prev = $env:SI_LICENSE_REQUEST_BASE_URL
         try {
             Get-SILicenceRequestBaseUrl -BaseUrl 'https://a.test.invalid/' | Should -Be 'https://a.test.invalid'
+            # DATA-SI3-B011: the job's environment is never read for the address
             $env:SI_LICENSE_REQUEST_BASE_URL = 'https://env.test.invalid'
-            Get-SILicenceRequestBaseUrl | Should -Be 'https://env.test.invalid'
+            Get-SILicenceRequestBaseUrl | Should -Be 'https://invardia.com' -Because 'the environment is never read'
             $env:SI_LICENSE_REQUEST_BASE_URL = $null
             Get-SILicenceRequestBaseUrl | Should -Be 'https://invardia.com'      # computed only -- nothing is called
             { Get-SILicenceRequestBaseUrl -BaseUrl 'http://plain.test.invalid' } | Should -Throw '*https*'

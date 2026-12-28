@@ -538,6 +538,48 @@ Describe 'the schema: additive, and on a real SQL Server' {
         $null = Read-SIDefenderSoftwareEvidence -DeviceIds @($script:D1) -Invoke $sql -Query { param($kql) @() }
         @($writes | ForEach-Object { @(ConvertFrom-Json $_.devices) } | ForEach-Object State) | Should -Be @('unknown')
     }
+    It '3.1.121 the clean-up of older evidence is bounded per run: it stops at its last batch and says that more is left' {
+        $script:RetCalls = 0
+        $full = { param($q, $p, $m) $script:RetCalls++; @{ Removed = 5000 } }
+        $r = Invoke-SISoftwareEvidenceRetention -Invoke $full -Days 30 -MaxBatches 3
+        ($r.Removed, $r.More, $r.Error, $script:RetCalls) | Should -Be @(15000, $true, $null, 3)
+        $script:RetCalls = 0
+        (Invoke-SISoftwareEvidenceRetention -Invoke $full -Days 30).More | Should -BeTrue
+        $script:RetCalls | Should -Be 200 -Because 'the shipped bound: 200 batches of 5,000 rows in one run'
+        $script:RetCalls = 0
+        $few = { param($q, $p, $m) $script:RetCalls++; @{ Removed = $(if ($script:RetCalls -lt 3) { 10 } else { 0 }) } }
+        $r = Invoke-SISoftwareEvidenceRetention -Invoke $few -Days 30
+        ($r.Removed, $r.More, $script:RetCalls) | Should -Be @(20, $false, 3)
+    }
+    It '3.1.121 the clean-up stops after a finished batch when its time is up -- no error, more is left -- and the next call goes on' {
+        # each batch takes 250 s on this clock: batches at 0, 250 and 500 s, none at 750 s
+        $script:RetRows = 25000; $script:RetSec = 0
+        $slow = { param($q, $p, $m) $x = [Math]::Min(5000, $script:RetRows); $script:RetRows -= $x; $script:RetSec += 250; @{ Removed = $x } }
+        $clock = { $script:RetSec }
+        $r = Invoke-SISoftwareEvidenceRetention -Invoke $slow -Days 30 -Elapsed $clock
+        ($r.Removed, $r.More, $r.Error, $script:RetRows) | Should -Be @(15000, $true, $null, 10000)
+        $script:RetSec = 0
+        $r = Invoke-SISoftwareEvidenceRetention -Invoke $slow -Days 30 -Elapsed $clock
+        ($r.Removed, $r.More, $r.Error, $script:RetRows) | Should -Be @(10000, $false, $null, 0)
+        # one batch always runs, however late the clock is: a backlog always gets smaller
+        $script:RetRows = 25000; $script:RetSec = 9999
+        (Invoke-SISoftwareEvidenceRetention -Invoke $slow -Days 30 -Elapsed $clock).Removed | Should -Be 5000
+    }
+    It '3.1.121 an error of the clean-up is said and never fails the run; the rows already removed are counted (SI_Data_OneModel <Mode>)' -ForEach @(@{ Mode = 'off' }, @{ Mode = 'on' }) {
+        $script:RetCalls = 0
+        $bad = { param($q, $p, $m) $script:RetCalls++; if ($script:RetCalls -gt 1) { throw 'refused (fake)' }; @{ Removed = 5000 } }
+        $r = Invoke-SISoftwareEvidenceRetention -Invoke $bad -Days 30
+        ($r.Removed, $r.Error, $r.More) | Should -Be @(5000, 'refused (fake)', $false)
+        $sql = { param($s, $p, $m) if ($s -match 'INSERT sidata\.SoftwareEvidence') { @([pscustomobject]@{ Written = 0 }) } elseif ($s -match 'nothing was removed') { throw 'refused (fake)' } else { @() } }
+        # (a table with rows: an empty one ends the read before the clean-up)
+        $was = $global:SI_Data_OneModel
+        try {
+            $global:SI_Data_OneModel = $Mode
+            Resolve-SISoftwareEvidenceOneModel -Invoke $sql | Should -Be $Mode
+            $run = Read-SIDefenderSoftwareEvidence -DeviceIds @($script:D1) -Invoke $sql -Query { param($kql) @([pscustomobject]@{ DeviceId = $script:D1; Kind = 'i'; SoftwareVendor = 'wordpress'; SoftwareName = 'wordpress'; SoftwareVersion = '6.4.2' }) }
+        } finally { $global:SI_Data_OneModel = $was }
+        $run.StoreNote | Should -Be 'the older evidence could not be removed: refused (fake)'
+    }
     Context 'real SQL Server' {
         BeforeAll {
             function script:New-LocalInvoke([string]$Db) {
@@ -619,6 +661,62 @@ Describe 'the schema: additive, and on a real SQL Server' {
                 Get-SISoftwareEvidenceStaleDays -Setting '' | Should -Be 30
                 Get-SISoftwareEvidenceStaleDays -Setting '14' | Should -Be 14
             } finally {
+                try { [void](& $master "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
+            }
+        }
+        It '3.1.121 the clean-up runs over the engine''s own database seam (numbers travel as text): only what is older than the staleness days goes, in bounded parts; a value that is no number removes nothing (SI_Data_OneModel <Mode>)' -Skip:(-not $script:LocalSql) -ForEach @(@{ Mode = 'off' }, @{ Mode = 'on' }) {
+            . (Join-Path $script:SIRoot 'engine\data-model\SI-RecordSql.ps1')
+            $wasOneModel = $global:SI_Data_OneModel
+            $db = 'sievr_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+            $master = New-LocalInvoke 'master'
+            [void](& $master "CREATE DATABASE [$db]" @{} 'nonquery')
+            try {
+                $inv = New-LocalInvoke $db
+                [void](& $inv ([IO.File]::ReadAllText((Join-Path $script:SIRoot 'sql\si-data-schema.sql'))) @{} 'nonquery')
+                # the shipped seam (Invoke-SIRecordSqlDb), only its connection is the test server's
+                $cs = "Server=$($env:SI_TEST_LOCALSQL);Database=$db;$($env:SI_TEST_SQL_AUTH);TrustServerCertificate=True;Pooling=false"
+                $seam = [scriptblock]::Create(('param($Sql, $Params, $Mode) Invoke-SIRecordSqlDb -Server sqltest -Database {0} -Sql $Sql -Params $Params -Mode $Mode -Open {{ $c = New-Object System.Data.SqlClient.SqlConnection ''{1}''; $c.Open(); $c }}' -f $db, $cs.Replace("'", "''")))
+                $newest = [datetime]::SpecifyKind([datetime]'2026-11-16T03:00:00', 'Utc')
+                # minutes older than the newest run: 0, one day, just inside 30 days, exactly 30 days, just past, a year
+                $ages = [ordered]@{ a = 0; b = 1440; c = 43199; d = 43200; e = 43201; f = 525600 }
+                foreach ($k in $ages.Keys) {
+                    $dev = ([string]$k) * 40
+                    [void](& $inv "INSERT sidata.SoftwareEvidenceDevice (DeviceId, State, CollectionTime) VALUES (@d, N'read', @t)" @{ d = $dev; t = $newest.AddMinutes(-1 * $ages[$k]) } 'nonquery')
+                    foreach ($i in 1..3) { [void](& $inv "INSERT sidata.SoftwareEvidence (CollectionTime, DeviceId, Vendor, Product, Version, PathType, FullPath, InstallKind) VALUES (@t, @d, N'v', N'p', N'1', N'disk', @p, N'installed')" @{ d = $dev; t = $newest.AddMinutes(-1 * $ages[$k]); p = "C:\x\$i.dll" } 'nonquery') }
+                }
+                # 3.1.121: device a is still read, but its rows did not change for a year (an unchanged row keeps its old time) -- they stay
+                [void](& $inv "UPDATE sidata.SoftwareEvidence SET CollectionTime = @t WHERE LEFT(DeviceId, 1) = N'a'" @{ t = $newest.AddYears(-1) } 'nonquery')
+                # 3.1.122: the newest run writes device a again with the same rows, in the way the switch says: on = an unchanged row
+                # keeps its old time, off = every row is written again with the run's time. The clean-up below answers the same for both.
+                $global:SI_Data_OneModel = $Mode
+                Resolve-SISoftwareEvidenceOneModel -Invoke $inv | Should -Be $Mode
+                $same = @(1..3 | ForEach-Object { [pscustomobject]@{ DeviceId = 'a' * 40; Vendor = 'v'; Product = 'p'; Version = '1'; PathType = 'disk'; FullPath = "C:\x\$_.dll"; InstallKind = 'installed' } })
+                $w = Write-SISoftwareEvidence -Invoke $inv -CollectionTime $newest -Devices @(@{ DeviceId = 'a' * 40; State = 'read'; Rows = 3 }) -Rows $same
+                ($w.Error, $w.Written) | Should -Be @($null, 3)
+                [int](& $inv "SELECT COUNT(*) FROM sidata.SoftwareEvidence WHERE LEFT(DeviceId, 1) = N'a' AND CollectionTime = @t" @{ t = $newest.AddYears(-1) } 'scalar') | Should -Be $(if ($Mode -eq 'on') { 3 } else { 0 })
+                $left = { @(& $inv 'SELECT LEFT(DeviceId, 1) AS D FROM sidata.SoftwareEvidenceDevice ORDER BY DeviceId' @{} 'rows' | ForEach-Object { $_ } | ForEach-Object { [string]$_.D }) -join '' }
+                # a value that is no whole number of at least 1 stops with a clear error and removes nothing
+                foreach ($bad in @(@{ days = ''; batch = '5' }, @{ days = 'x'; batch = '5' }, @{ days = '0'; batch = '5' }, @{ days = '30'; batch = 'x' }, @{ days = '30'; batch = '-1' })) {
+                    { & $seam (Get-SISoftwareEvidenceRetentionSql) $bad 'rows' } | Should -Throw '*must be a whole number of at least 1*nothing was removed*'
+                }
+                & $left | Should -Be 'abcdef'
+                # one bounded part: 2 batches of 2 rows, more is left, nothing newer is touched
+                $r = Invoke-SISoftwareEvidenceRetention -Invoke $seam -Days 30 -Batch 2 -MaxBatches 2
+                ($r.Error, $r.Removed, $r.More) | Should -Be @($null, 4, $true)
+                [int](& $inv "SELECT COUNT(*) FROM sidata.SoftwareEvidence WHERE LEFT(DeviceId, 1) IN (N'a', N'b', N'c', N'd')" @{} 'scalar') | Should -Be 12
+                # 3.1.121: a clean-up that stopped half way shows no old device as read (its rows are partly gone); its state row stays, so the next run finds it
+                & $left | Should -Be 'abcdef'
+                (@(& $inv "SELECT LEFT(DeviceId, 1) AS D FROM sidata.SoftwareEvidenceDevice WHERE State = N'read' ORDER BY DeviceId" @{} 'rows' | ForEach-Object { $_ } | ForEach-Object { [string]$_.D }) -join '') | Should -Be 'abcd'
+                [int](& $inv "SELECT COUNT(*) FROM sidata.vSoftwareEvidence WHERE LEFT(DeviceId, 1) IN (N'e', N'f')" @{} 'scalar') | Should -Be 0
+                # the next run finishes: the two devices past 30 days are gone, rows and state; the one at exactly 30 days stays
+                $r = Invoke-SISoftwareEvidenceRetention -Invoke $seam -Days 30
+                ($r.Error, $r.Removed, $r.More) | Should -Be @($null, 4, $false)
+                & $left | Should -Be 'abcd'
+                [int](& $inv 'SELECT COUNT(*) FROM sidata.SoftwareEvidence' @{} 'scalar') | Should -Be 12
+                (Invoke-SISoftwareEvidenceRetention -Invoke $seam -Days 30).Removed | Should -Be 0
+            } finally {
+                $global:SI_Data_OneModel = $wasOneModel
+                foreach ($c in @($script:SIRecordSqlConnections.Values)) { try { $c.Dispose() } catch { } }
                 try { [void](& $master "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
             }
         }

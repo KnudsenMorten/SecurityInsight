@@ -102,11 +102,11 @@ else if (st.Latest is { } latest && Model.Error is null)
         </form>
     </section>
 
-    @if (Model.Heads.Count == 0) { <p class="hint" data-no-rows>No row matches the filters.</p> }
+    @if (Model.Heads.Count == 0) { <p class="hint" data-no-rows>@Found.Nothing("No row matches the filters.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
     else if (Model.Heads.Count > 1)
     {
         <nav class="summary-jump noprint" aria-label="Tiers">
-            @foreach (var h in Model.Heads) { <a href="#tier-@SI.Management.Web.Pages.Summary.IndexModel.TierParam(h.TierGroup)">@SummaryReport.TierLabel(h.TierGroup) (@Fmt.Int(h.Recommendations))</a> }
+            @foreach (var h in Model.Heads) { <a href="#tier-@SI.Management.Web.Pages.Summary.IndexModel.TierParam(h.TierGroup)">@SummaryReport.TierLabel(h.TierGroup) (@Found.Cell(h.Recommendations))</a> }
         </nav>
     }
     @foreach (var h in Model.Heads)
@@ -119,12 +119,12 @@ else if (st.Latest is { } latest && Model.Error is null)
             <p class="summary-head" data-tier-head>
                 @if (h.Critical + h.High > 0)
                 {
-                    <span><strong>@Fmt.Int(h.Critical)</strong> Critical and <strong>@Fmt.Int(h.High)</strong> High @Plural(h.Critical + h.High, "recommendation", "recommendations") on <strong>@Fmt.Int(h.CriticalHighAssets)</strong> @Plural(h.CriticalHighAssets, "asset", "assets")</span>
-                    <span class="muted"> -- of @Fmt.Int(h.Recommendations) @Plural(h.Recommendations, "recommendation", "recommendations") on @Fmt.Int(h.Assets) @Plural(h.Assets, "asset", "assets") in this tier.</span>
+                    <span><strong>@Found.AtLeast(h.Critical)</strong> Critical and <strong>@Found.AtLeast(h.High)</strong> High @Plural(h.Critical + h.High, "recommendation", "recommendations") on <strong>@Found.AtLeast(h.CriticalHighAssets)</strong> @Plural(h.CriticalHighAssets, "asset", "assets")</span>
+                    <span class="muted"> -- of @Found.AtLeast(h.Recommendations) @Plural(h.Recommendations, "recommendation", "recommendations") on @Found.AtLeast(h.Assets) @Plural(h.Assets, "asset", "assets") in this tier.</span>
                 }
                 else
                 {
-                    <span>No Critical or High recommendation. @Fmt.Int(h.Recommendations) @Plural(h.Recommendations, "recommendation", "recommendations") on @Fmt.Int(h.Assets) @Plural(h.Assets, "asset", "assets").</span>
+                    <span>@(Found.Now.Complete ? "No Critical or High recommendation." : "Critical and High recommendations: " + Found.AtLeast(0) + ".") @Found.AtLeast(h.Recommendations) @Plural(h.Recommendations, "recommendation", "recommendations") on @Found.AtLeast(h.Assets) @Plural(h.Assets, "asset", "assets").</span>
                 }
             </p>
             @* #589: the tier's rows as THE data table, the columns chosen above (one layout for every tier) *@

@@ -104,7 +104,7 @@ Describe 'the shape is exactly the one Invardia accepted' {
         $c = Get-SIHeartbeatFieldsContract
         #   + version: soft(version) (FLEET-TELEMETRY-1, Invardia 9f8e838, live 2026-11-27)
         #   + firstOfModel: soft(bool) (RUN-HISTORY-1 / PERF-REGRESS-1 point 1, accepted before a product sends it; #1567)
-        $c.Fields.LastRun | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel')
+        $c.Fields.LastRun | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel', 'reportsNotComplete', 'reportsNotApplicable')
         #   + steps[].code / class: soft (Invardia back office 1.0.1608, 2026-12-06: a bad value drops only that field)
         $c.LastRunStepFields | Should -Be @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
         $c.LastRunKinds | Should -Be @('full', 'manual', 'scheduled', 'resume')
@@ -171,6 +171,21 @@ Describe 'how the run ended and how it was started' {
         # one real failure beside it: failed
         $rows2 = $rows + @((StepRow 4 'close-loop-mail' 'Failed' $t $t.AddMinutes(2) 'graph-403'))
         (Get-SIHeartbeatLastRun -Rows $rows2 -PublishedRows @()).result | Should -BeExactly 'failed'
+    }
+    It '3.1.122: a paid job that did not run because of the licence is "skipped" in a complete run, whatever the switch (<On>) says; no reason is sent' -ForEach @(@{ On = $false }, @{ On = $true }) {
+        $sw = $On
+        Mock Test-SIHeartbeatLicenceNotRunOn { $sw }
+        ConvertTo-SIHeartbeatLastRunStepResult -State 'Success' -ErrorClass 'licence-not-run' -RunState 'Succeeded' | Should -BeExactly 'skipped'
+        ConvertTo-SIHeartbeatLastRunStepResult -State 'Success' -ErrorClass '' -RunState 'Succeeded' | Should -BeExactly 'ok'
+        $t = $script:T0
+        $row = StepRow 2 'asset-cmdb' 'Success' $t.AddMinutes(5) $t.AddMinutes(6) 'licence-not-run'
+        $row | Add-Member -NotePropertyName Err -NotePropertyValue 'Did not run: the licence has not started yet.'
+        $v = Get-SIHeartbeatLastRun -Rows @((RunRow), (StepRow 1 'identity' 'Success' $t $t.AddMinutes(5)), $row) -PublishedRows @()
+        $v.result | Should -BeExactly 'complete' -Because 'nothing on our side counts such a step as failed'
+        @($v.steps | ForEach-Object { $_.result }) | Should -Be @('ok', 'skipped')
+        @($v.steps | Where-Object { $_.PSObject.Properties['code'] -or $_.PSObject.Properties['class'] }).Count | Should -Be 0
+        Test-SIHeartbeatField -Name 'LastRun' -Value $v | Should -BeNullOrEmpty -Because 'our own field check lets the word through'
+        ($v | ConvertTo-Json -Depth 6) | Should -Not -Match 'licen|Did not run'
     }
     It 'a failed run: result failed, the failed step says failed with its own start and seconds' {
         $t = $script:T0

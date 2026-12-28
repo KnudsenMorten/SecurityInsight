@@ -43,6 +43,8 @@
 if (-not (Get-Command -Name New-SITelemetryRunRecord -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Telemetry.ps1')) }
 if (-not (Get-Command -Name New-AitUplinkReport -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'AitUplink.ps1')) }
 if (-not (Get-Command -Name Get-SITelemetryHeartbeatCounts -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-TelemetryCounts.ps1')) }
+# DATA-SI3-034: the install's recorded edition (the Edition the reports carry), one seam
+if (-not (Get-Command -Name Get-SILicenceHere -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-InstallEdition.ps1')) }
 # the install key goes ONLY to Invardia's own address (Test-SITelemetryEndpointHost)
 if (-not (Get-Command -Name Test-SITelemetryEndpointHost -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-OutboundTrust.ps1')) }
 # CR4 (#654): the guard mode on the identified heartbeat (the stricter period after a release that changed engine code)
@@ -134,15 +136,14 @@ $script:SITelemetrySend = $null; $null = Get-SITelemetrySendState
 # =====================================================================================================================
 function Test-SITelemetryEnabled {
     <#
-        PURE. Is telemetry on? The setting wins when it is set, then the environment variable SI_TELEMETRY_ENABLED,
-        else ON (the owner's decision: on by default, one setting to turn it off). false / 0 / off / no turn it off.
+        PURE. Is telemetry on? The setting SI_Telemetry_Enabled (the settings layer, from the database) when it is set, else ON
+        (the owner's decision: on by default, one setting to turn it off). false / 0 / off / no turn it off. DATA-SI3-030: never
+        the job's environment; -EnvValue is a caller's own value (tests), never read from the process.
     #>
-    param([AllowNull()]$Value = $global:SI_Telemetry_Enabled, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_TELEMETRY_ENABLED)
-    # #918: every test entry point sets SI_TELEMETRY_ENABLED=false (+ SI_TEST_GATE=1) for itself and every engine CHILD process
-    # it starts -- those never send. Inside a Pester session that variable is the gate's, not the test's: such a session never
-    # sends to Invardia anyway (Send-SITelemetryRunEnd needs its own -Transport there), and its suites test the sender with
-    # their own stub, so the gate's process-wide value is not read in it (a value passed with -EnvValue always is).
-    if (-not $PSBoundParameters.ContainsKey('EnvValue') -and "$env:SI_TEST_GATE" -eq '1' -and (Get-Module -Name Pester)) { $EnvValue = $null }
+    param([AllowNull()]$Value = $global:SI_Telemetry_Enabled, [AllowNull()][AllowEmptyString()][string]$EnvValue = '')
+    # #918: a test entry point's CHILD process (SI_TEST_GATE=1 outside a Pester session) never sends. Inside a Pester session the
+    # gate is the test's own: its suites test the sender with their own stub (a value passed with -EnvValue always counts).
+    if (-not $PSBoundParameters.ContainsKey('EnvValue') -and "$env:SI_TEST_GATE" -eq '1' -and -not (Get-Module -Name Pester)) { return $false }
     foreach ($v in @($Value, $EnvValue)) {
         if ($null -eq $v) { continue }
         if ($v -is [bool]) { return $v }
@@ -219,6 +220,26 @@ function Get-SITelemetryLicenceInfo {
         elseif ($sku -match '(?i)^(pro|trial)([^a-z]|$)|(^|[^a-z])msp([^a-z]|$)') { $edition = 'pro' }
     }
     [pscustomobject]@{ Edition = $edition; LicenceState = $state }
+}
+
+function Get-SITelemetryNoProText {
+    <# PURE. Why an install that does not count as Pro reports without its install key, in one sentence that is true for the
+       licence it has. The record decides the edition; the updater changes it (Invoke-SIUpdaterEditionFromLicence): a Valid Pro
+       licence that names this tenant. #>
+    param([AllowNull()]$License, [AllowNull()][AllowEmptyString()][string]$TenantId)
+    if ($null -eq $License) { return 'no SecurityInsight Pro licence could be read in this run, and this install is not recorded as Pro' }
+    $st = "$($License.Status)".Trim(); $why = "$($License.Reason)".Trim()
+    if ((Get-SITelemetryLicenceInfo -License $License).Edition -eq 'community') {
+        return ('no SecurityInsight Pro licence is in force (licence: {0}{1})' -f $(if ($st) { $st } else { 'unknown' }), $(if ($why) { ' -- ' + $why } else { '' }))
+    }
+    $head = 'this installation is recorded as Community although a valid SecurityInsight Pro licence is installed'
+    if ($st -ne 'Valid') { return ('this installation is recorded as Community, and its SecurityInsight Pro licence is no longer valid (licence: {0}{1}) -- it is recorded as Pro once a valid licence is installed' -f $st, $(if ($why) { ' -- ' + $why } else { '' })) }
+    $ids = @(@($License.TenantIds) | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+    $tid = "$TenantId".Trim().ToLowerInvariant()
+    if ($ids -contains $tid) { return ($head + ' -- the next update records it as Pro') }
+    # the tenant is not known in this run: said as a condition, never as a fact
+    if ($ids.Count -and $tid -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return ($head + ' -- the next update records it as Pro when the licence names this tenant') }
+    'this installation is recorded as Community, and the SecurityInsight Pro licence installed does not name this tenant'
 }
 
 function Get-SITelemetryCounts {
@@ -784,14 +805,6 @@ function Get-SITelemetryStateDirectory {
     [System.IO.Path]::Combine($h, '.securityinsight', 'telemetry')
 }
 
-function Test-SITelemetryProInstall {
-    <# PURE (with -GetEnv). Does this install have a Pro database (the setting, or the container's SI_CFG_ variable)? #>
-    param([scriptblock]$GetEnv)
-    if (-not $GetEnv) { $GetEnv = { param($n) [Environment]::GetEnvironmentVariable($n) } }
-    if ("$($global:SI_ProSqlServer)".Trim() -and "$($global:SI_ProSqlDatabase)".Trim()) { return $true }
-    return [bool]("$(& $GetEnv 'SI_CFG_SI_ProSqlServer')".Trim() -and "$(& $GetEnv 'SI_CFG_SI_ProSqlDatabase')".Trim())
-}
-
 function Get-SITelemetryInstallId {
     <#
         The anonymous install id: a random GUID created ONCE and kept in <state>\install-id. It identifies nothing but
@@ -859,9 +872,74 @@ function Set-SITelemetryLastHeartbeat {
     } catch { }
 }
 
+# (3.1.116) THE DAY OF THE RUN-END HEARTBEAT, IN THE DATABASE. The file above does not outlive a container, so every execution
+# sent "today's" heartbeat again and an install whose jobs all stopped at start looked alive at Invardia. The day is one row,
+# cfg.InstallState 'RunEndHeartbeat' { day, status (claimed | sent | failed), atUtc }, claimed in ONE statement before anything is
+# built. Not the setup report's row ('SetupReport'): the heartbeat job writes that one too, and it would hold this one back.
+function Get-SITelemetryRunEndDaySql {
+    <# -Done: how the claim of @Day ended (@Value). Default: claim @Day -- taken when there is no row, a row of another day, or one of
+       this day that FAILED (Invardia did not take it: a later run tries again). Claimed or sent today is never taken again.
+       Answers ONE row: Claimed (1 / 0). #>
+    param([switch]$Done)
+    if ($Done) {
+        return @'
+SET NOCOUNT ON;
+UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'run-end'
+ WHERE Name = N'RunEndHeartbeat' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.day') = @Day;
+SELECT CAST(@@ROWCOUNT AS int) AS Updated;
+'@
+    }
+    @'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @cur NVARCHAR(MAX) = NULL, @has int = 0, @ok int = 0;
+SELECT @cur = Value, @has = 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'RunEndHeartbeat';
+IF @has = 0
+BEGIN
+    INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'RunEndHeartbeat', @Value, NULL, N'run-end');
+    SET @ok = 1;
+END
+ELSE IF ISNULL(CASE WHEN ISJSON(@cur) = 1 THEN JSON_VALUE(@cur, '$.day') END, N'') <> @Day
+     OR ISNULL(CASE WHEN ISJSON(@cur) = 1 THEN JSON_VALUE(@cur, '$.status') END, N'') = N'failed'
+BEGIN
+    UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'run-end' WHERE Name = N'RunEndHeartbeat';
+    SET @ok = 1;
+END
+COMMIT;
+SELECT @ok AS Claimed;
+'@
+}
+
+function Set-SITelemetryRunEndDay {
+    <# The day's row: -Status claimed = the claim ($true only when THIS run got it; THROWS when the database cannot be read or
+       written -- the caller then sends no heartbeat); sent | failed = how it ended. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$NowUtc, [Parameter(Mandatory)][ValidateSet('claimed', 'sent', 'failed')][string]$Status)
+    $u = $NowUtc.ToUniversalTime(); $inv = [Globalization.CultureInfo]::InvariantCulture; $day = $u.ToString('yyyy-MM-dd', $inv)
+    $p = [ordered]@{ Day = $day; Value = ([ordered]@{ day = $day; status = $Status; atUtc = $u.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) } | ConvertTo-Json -Compress) }
+    $row = @(& $Invoke (Get-SITelemetryRunEndDaySql -Done:($Status -ne 'claimed')) $p 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+    $n = if ($row -is [System.Collections.IDictionary]) { @($row.Values)[0] } elseif ($row) { @($row.PSObject.Properties)[0].Value } else { 0 }
+    ([int]$n -gt 0)
+}
+
+function Test-SITelemetryContainerNeedsDay {
+    <# (3.1.116) Whether a container without an open settings database sends no run-end heartbeat: always -- every container job
+       starts with its database named (Start-SIInContainer.ps1 ends the run otherwise), so "not open" is a run that never read its
+       settings. Only a test session, which opens none, goes by the state file. #>
+    -not (Get-Module -Name Pester)
+}
+
+function Test-SITelemetryRunStarted {
+    <# PURE. Did the run get past its start checks? No: ExitReason settings-error, or a run context that says NotStarted (the settings
+       layer stopped it, a wake-up that failed before its run). Such a run sends its run record and NEVER a heartbeat. #>
+    param([AllowNull()]$RunContext, [AllowEmptyString()][AllowNull()][string]$ExitReason)
+    if ("$ExitReason" -eq 'settings-error') { return $false }
+    -not ($RunContext -and $RunContext.PSObject.Properties['NotStarted'] -and [bool]$RunContext.NotStarted)
+}
+
 function Get-SITelemetryEndpoint {
-    <# The report address: SI_Telemetry_Endpoint, else SI_TELEMETRY_ENDPOINT, else '' (= the framework default, Invardia's). #>
-    $e = @([string]$global:SI_Telemetry_Endpoint, [string]$env:SI_TELEMETRY_ENDPOINT) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    <# The report address: the setting SI_Telemetry_Endpoint, else '' (= the framework default, Invardia's). Never the job's environment. #>
+    $e = @([string]$global:SI_Telemetry_Endpoint) | Where-Object { "$_".Trim() } | Select-Object -First 1
     return "$e".Trim()
 }
 
@@ -1037,7 +1115,9 @@ function Get-SITelemetryContext {
         injected (tests): -License (a Get-SILicense status), -InstallKey, -GetEnv, -StateDirectory, -Vars (runtime
         identity), -TenantId, -Version. Returns Mode (anonymous | identified), Endpoint, AccessCode, Edition, LicenceState,
         Version, Hosting, RuntimeIdentity, InstallId (anonymous only), TenantId (identified only), StateDirectory.
-        The install key is looked up ONLY for a Pro / trial licence: a Community install never touches a Key Vault here.
+        The install key is looked up ONLY for a Pro / trial licence, a connected install, or -- an install with no recorded
+        edition yet and a Community licence (DATA-SI3-034) -- once, to tell whether it is a Pro install: an install recorded
+        as Community that is not connected never touches a Key Vault here.
     #>
     param([AllowNull()]$License, [AllowNull()][AllowEmptyString()][string]$InstallKey, [scriptblock]$GetEnv, [string]$StateDirectory,
           [System.Collections.IDictionary]$Vars, [AllowEmptyString()][string]$TenantId, [string]$Version, [switch]$Refresh,
@@ -1069,18 +1149,35 @@ function Get-SITelemetryContext {
         if (Get-Command -Name Get-SILicense -ErrorAction SilentlyContinue) { try { $License = Get-SILicense 3>$null } catch { $License = $null } }
     }
     $li = Get-SITelemetryLicenceInfo -License $License
-    # the edition the opt-in rule reads: the caller's, else the LICENCE's -- never the database guess below (both editions have
-    # the database since 2026-10-18, so it no longer tells a Pro install from a Community one)
+    # the edition the opt-in rule reads: the caller's, else the LICENCE's; at a recorded Community install only a licence that counts here
+    # (3.1.122, Get-SILicenceHere: the updater's rule). Never "has a database" (both editions have one since 2026-10-18).
+    # ON PURPOSE the updater and the reports still differ in one place: a recorded Pro install whose licence is expired, unreadable or missing,
+    # and that did not say yes, keeps its update route and its key, and its reports stay not connected (decided 2026-12-25: Invardia watches
+    # expired licences on its own side)
     $connEdition = if ($Edition) { $Edition } else { [string]$li.Edition }
+    $npTid = $null; $hasTid = $PSBoundParameters.ContainsKey('TenantId')
+    $tidHere = { if ($hasTid) { "$TenantId" }
+                 elseif (Get-Command -Name Get-SIRunTenantId -ErrorAction SilentlyContinue) { try { [string](Get-SIRunTenantId) } catch { '' } } else { '' } }
     if ($Edition) { $li = [pscustomobject]@{ Edition = $Edition; LicenceState = $li.LicenceState } }
-    # framework PRO-COMMUNITY-SAME: the edition the install RECORDED (SI_Edition, written by the installer) wins over the guess
-    # below -- both editions have the database, so the database alone no longer tells them apart
-    elseif ($li.Edition -eq 'community' -and "$global:SI_Edition".Trim().ToLowerInvariant() -eq 'community') { }
-    elseif ($li.Edition -eq 'community' -and (Test-SITelemetryProInstall -GetEnv $GetEnv)) {
-        # An install WITH a Pro database is Pro even when this run could not read its licence (it failed before, or its
-        # identity cannot read the vault): reported as Pro with the licence state as found -- never as an anonymous
-        # Community install (fix request 85bd728f: three Pro installs reported as six Community ones).
-        $li = [pscustomobject]@{ Edition = 'pro'; LicenceState = $li.LicenceState }
+    else {
+        # DATA-SI3-034: the edition reported (the EXISTING Edition field, same values) is the install's RECORDED edition
+        # (engine\_shared\SI-InstallEdition.ps1) -- never "a database is configured": every install has one since 2026-10-18,
+        # so a Community install with a database reported as Pro. A Pro install whose licence could not be read in this run
+        # still reports as Pro (fix request 85bd728f) -- by its record, or with no record yet by its install key.
+        $recorded = Get-SIRecordedEdition -GetEnv $GetEnv
+        # BY DESIGN a recorded community wins over a valid Pro licence: the record decides the edition, the licence only
+        # unlocks features. The one-way community -> pro flip on a VALID Pro licence naming this tenant is the data bundle's
+        # (cfg.InstallEditionSet by the updater, audited; Invardia's ruling) -- not done here.
+        if ($recorded.Edition -eq 'community') {
+            if ($li.Edition -ne 'community') { $npTid = & $tidHere; if (-not (Get-SILicenceHere -License $License -TenantId $npTid).Counts) { $connEdition = 'community' } }
+            $li = [pscustomobject]@{ Edition = 'community'; LicenceState = $li.LicenceState } }
+        elseif ($recorded.Edition -eq 'pro') { if ($li.Edition -eq 'community') { $li = [pscustomobject]@{ Edition = 'pro'; LicenceState = $li.LicenceState } } }
+        elseif ($li.Edition -eq 'community') {
+            # no record yet (the design's default): pro when the install has an Invardia install key, else the licence's
+            $probe = if ($PSBoundParameters.ContainsKey('InstallKey')) { "$InstallKey".Trim() }
+                     else { $kp = $null; try { $kp = Get-SITelemetryInstallKey -WithReason } catch { $kp = $null }; if ($kp -is [string]) { $kp.Trim() } elseif ($kp) { "$($kp.Key)".Trim() } else { '' } }
+            if ($probe -match '^inv-[^\s]{8,}$') { $li = [pscustomobject]@{ Edition = 'pro'; LicenceState = $li.LicenceState } }
+        }
     }
     $hosting = Get-SITelemetryHosting -GetEnv $GetEnv
     $rt = Get-SITelemetryRuntimeIdentity -Hosting $hosting -Vars $Vars
@@ -1099,8 +1196,9 @@ function Get-SITelemetryContext {
         if ($key -and $key -notmatch '^inv-[^\s]{8,}$') { $anonWhy = 'the value stored as the install key (SI-Invardia-InstallKey) is not an Invardia install key' }
         if ($key -notmatch '^inv-[^\s]{8,}$') { $key = '' }   # not an Invardia install key: report anonymously, never with it
     } else {
-        $anonWhy = $(if ($null -eq $License) { 'no SecurityInsight Pro licence could be read in this run, and this install has no Pro database set' }
-                     else { ('no SecurityInsight Pro licence is in force (licence: {0}{1})' -f $(if ("$($License.Status)".Trim()) { [string]$License.Status } else { 'unknown' }), $(if ("$($License.Reason)".Trim()) { ' -- ' + [string]$License.Reason } else { '' })) })
+        # (the tenant is asked for only when a Pro licence is there: the sentence depends on it)
+        if ($null -eq $npTid -and (Get-SITelemetryLicenceInfo -License $License).Edition -ne 'community') { $npTid = & $tidHere }
+        $anonWhy = Get-SITelemetryNoProText -License $License -TenantId "$npTid"
     }
     Initialize-SIAitUplinkScope
     # THE INSTALL KEY GOES ONLY TO INVARDIA (https, invardia.com or a subdomain): a report address set to anything else is
@@ -1464,12 +1562,16 @@ function Send-SITelemetryRunEnd {
           # #1618: the Pro database the setup report's day is read from / recorded in (cfg.InstallState 'SetupReport'); default:
           # the outbox's database outside a test session -- the test seam
           [scriptblock]$SetupDayInvoke,
+          # (3.1.116) the Pro database the run-end heartbeat's day is claimed in (Set-SITelemetryRunEndDay), either mode; default: the
+          # one the run has open, never in a test session -- the test seam
+          [scriptblock]$HeartbeatDayInvoke,
           # #1624: { param($Kql) } -> the engines' newest run-end records { Engine; At; Gaps } for the setup report's
           # Permissions (default: Invoke-SITelemetryLaQuery -- never in a test session) -- the test seam
           [scriptblock]$PermissionRuns)
     $supSeen = ''
     $envSeen = $false
     $keptRun = $false
+    $hbDay = $null
     $out = { param($s, $sent, $why) [pscustomobject]@{ Status = $s; Sent = @($sent); Reason = $why; SupersededBy = $supSeen; Kept = [bool]$keptRun } }
     try {
         if (-not (Test-SITelemetryEnabled)) { return (& $out 'disabled' @() 'telemetry is switched off (SI_Telemetry_Enabled)') }
@@ -1730,6 +1832,19 @@ function Send-SITelemetryRunEnd {
         $hbDue =Test-SITelemetryHeartbeatDue -LastSentDate (Get-SITelemetryLastHeartbeat -StateDirectory $Context.StateDirectory) -NowUtc $nowUtc
         # a halted process sends nothing: no heartbeat and no setup report are built (only the run record, for the outbox)
         if ($halted) { $hbDue = $false }
+        # (3.1.116) a run that never got past its start checks says nothing about the install being alive: only its run record goes
+        if ($hbDue -and -not (Test-SITelemetryRunStarted -RunContext $RunContext -ExitReason $exit)) { $hbDue = $false }
+        # (3.1.116) at most once a day per install: the day is claimed in the database. It cannot be read or written = no heartbeat
+        # (the heartbeat job is the sign of life; a later run asks again). A container whose database is not open keeps no day at
+        # all, so it sends none either. A machine that keeps its files goes by the file above.
+        $hbDay = $null
+        if ($hbDue -and -not $NoHeartbeat) {
+            $dayInvoke = if ($HeartbeatDayInvoke) { $HeartbeatDayInvoke } else { Get-SIUplinkOutboxInvoke }
+            if ($dayInvoke) {
+                try { $hbDue = [bool](Set-SITelemetryRunEndDay -Invoke $dayInvoke -NowUtc $nowUtc -Status 'claimed') } catch { $hbDue = $false }
+                if ($hbDue) { $hbDay = $dayInvoke }
+            } elseif ([string]$Context.Hosting -eq 'container' -and (Test-SITelemetryContainerNeedsDay)) { $hbDue = $false }
+        }
         if ($hbDue -and -not $NoHeartbeat) {
             # #424: users / guests / devices, Pro (identified) only. A count that cannot be computed is left out.
             $hbCounts = $null
@@ -1862,6 +1977,8 @@ function Send-SITelemetryRunEnd {
                 # STOP at the first answer that is not ok -- for the rest of this process. No retry in the run. The RUN record,
                 # when it was not taken (this one, or the one after a refused heartbeat), is kept in the outbox (framework 8.4)
                 $global:SI_TelemetryHalted = $true
+                # the heartbeat itself was not taken: the day is given back, a later run tries again
+                if ($hbDay -and [string]$w.Kind -eq 'heartbeat') { try { $null = Set-SITelemetryRunEndDay -Invoke $hbDay -NowUtc $nowUtc -Status 'failed' } catch { }; $hbDay = $null }
                 $why = ConvertTo-AitUplinkRedacted -Text ("$($r.Reason)")
                 $keptRun = & $keepRun $why
                 if (-not $global:SI_TelemetryWarned) {
@@ -1892,6 +2009,7 @@ function Send-SITelemetryRunEnd {
             }
             if ($w.Kind -eq 'heartbeat') {
                 Set-SITelemetryLastHeartbeat -StateDirectory $Context.StateDirectory -NowUtc $nowUtc
+                if ($hbDay) { try { $null = Set-SITelemetryRunEndDay -Invoke $hbDay -NowUtc $nowUtc -Status 'sent' } catch { }; $hbDay = $null }
                 try {
                     $how = if ($anon) { 'anonymous: no tenant, host name or error text' } else { 'identified by this install''s key' }
                     Write-Host (" [INFO] The Invardia support link sent today's health report ({0}). To turn the Invardia support link off, set `$global:SI_Telemetry_Enabled = `$false." -f $how)
@@ -1904,6 +2022,8 @@ function Send-SITelemetryRunEnd {
         # heard of the failure. Out of memory while preparing: let go of what can be let go and try ONCE more with the run
         # report alone (no heartbeat counts, no setup report -- the smallest report there is). Once per process.
         $prepErr = $_
+        # a day claimed for a heartbeat that never went out is given back
+        if ($hbDay) { try { $null = Set-SITelemetryRunEndDay -Invoke $hbDay -NowUtc $nowUtc -Status 'failed' } catch { }; $hbDay = $null }
         $isOom = $false; try { $isOom = [bool]((Get-Command -Name Test-SIOutOfMemoryText -ErrorAction SilentlyContinue) -and (Test-SIOutOfMemoryText $prepErr)) } catch { $isOom = $true }
         if ($isOom -and -not $script:SITelemetryOomRetried) {
             $script:SITelemetryOomRetried = $true

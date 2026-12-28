@@ -1182,6 +1182,12 @@ function Invoke-SIRecordSqlDb {
     $key = ('{0}|{1}' -f $Server, $Database).ToLowerInvariant()
     $waits = if ($PSBoundParameters.ContainsKey('StatementWaits')) { @($StatementWaits) } elseif (Get-Command -Name Get-SISqlStatementRetryWaits -ErrorAction SilentlyContinue) { @(Get-SISqlStatementRetryWaits) } else { @() }
     $reopened = $false; $try = 0
+    # The two holders are created HERE too, not only when this file loads (3.1.121): `$script:` is the scope of the SCRIPT that is
+    # running, and a script started from another one (the heartbeat's sign-in methods part) finds these functions already there, so
+    # it never loads this file itself -- there the holders were $null ("Cannot index into a null array") and no statement ran.
+    # As auth\Get-SIGraphToken.ps1 does for its token cache.
+    if ($null -eq $script:SIRecordSqlConnections) { $script:SIRecordSqlConnections = @{} }
+    if ($null -eq $script:SISqlInfoMessages) { $script:SISqlInfoMessages = New-Object System.Collections.Generic.List[string] }
     while ($true) {
         $cn = $script:SIRecordSqlConnections[$key]
         if ($null -eq $cn -or $cn.State -ne [System.Data.ConnectionState]::Open) {

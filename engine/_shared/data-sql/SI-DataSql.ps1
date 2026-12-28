@@ -129,6 +129,8 @@ function New-SIDataSqlInvoke {
     $beatType = $null; try { $beatType = Get-SIWaitBeatType } catch { $beatType = $null }
     $beatMarkSql = ''; if (Get-Command -Name 'Get-SIStepProgressMarkSql' -ErrorAction SilentlyContinue) { $beatMarkSql = [string](Get-SIStepProgressMarkSql) }
     $beatMarkCs = Get-SIDataSqlBeatMarkTarget -TestConnection:([bool]$Connect)
+    # a call can run longer than its token lives (a day): the mark renews it at the job's own identity endpoint
+    $beatRenew = $null; if (-not $TokenSeam) { try { $beatRenew = Get-SIWaitBeatRenewal } catch { $beatRenew = $null } }
     # #738: what a reader on ANOTHER thread needs to make the same connection (Risk Analysis reads its next page while it
     # posts the current one): the connection string and a current token -- values, never this script block
     $connInfo = {
@@ -254,7 +256,7 @@ function New-SIDataSqlInvoke {
                 $__wbArgs = @{ What = (& $beatWhat -Database $db -Mode $mode -Sql $sql); BeatType = $beatType; MarkSql = $beatMarkSql }
                 if ($global:SI_WaitBeatEveryMs -is [int] -and [int]$global:SI_WaitBeatEveryMs -gt 0) { $__wbArgs['FirstMs'] = [int]$global:SI_WaitBeatEveryMs; $__wbArgs['EveryMs'] = [int]$global:SI_WaitBeatEveryMs }   # tests only
                 # the mark: the settings database, with this seam's token (taken now, so the first call of a seam marks too)
-                if ($beatMarkCs) { $__mt = ''; try { $__mt = [string](& $tok $false) } catch { $__mt = '' }; if ($__mt) { $__wbArgs['ConnectionString'] = $beatMarkCs; $__wbArgs['AccessToken'] = $__mt } }
+                if ($beatMarkCs) { $__mt = ''; try { $__mt = [string](& $tok $false) } catch { $__mt = '' }; if ($__mt) { $__wbArgs['ConnectionString'] = $beatMarkCs; $__wbArgs['AccessToken'] = $__mt; if ($beatRenew) { $__wbArgs['RenewUri'] = $beatRenew.Uri; $__wbArgs['RenewHeader'] = $beatRenew.Header } } }
                 $__wb = & $beatStart @__wbArgs
             } catch { $__wb = $null }
         }

@@ -24,10 +24,12 @@ public sealed class ReportsModel : PageModel
     private readonly ChangeService _changes;
     private readonly ILogger<ReportsModel> _log;
     private readonly TimeProvider _clock;
+    private readonly SI.Management.Web.Collection.ISwitchedOffReports _off;
+    private readonly SI.Management.Web.Jobs.IFlowStore _flow;
     // the app's clock (TimeProvider, registered in Program.cs): the kept result's age ("2 days old") is read against it, so a
     // test with a fixed clock never ages
-    public ReportsModel(IRunReportsStore store, ISourceAcceptStore accepts, SourceAcceptChanges builder, ChangeService changes, ILogger<ReportsModel> log, TimeProvider clock)
-    { _store = store; _accepts = accepts; _builder = builder; _changes = changes; _log = log; _clock = clock; }
+    public ReportsModel(IRunReportsStore store, ISourceAcceptStore accepts, SourceAcceptChanges builder, ChangeService changes, ILogger<ReportsModel> log, TimeProvider clock, SI.Management.Web.Collection.ISwitchedOffReports off, SI.Management.Web.Jobs.IFlowStore flow)
+    { _off = off; _flow = flow; _store = store; _accepts = accepts; _builder = builder; _changes = changes; _log = log; _clock = clock; }
 
     [BindProperty(SupportsGet = true)] public string? RunId { get; set; }
     [BindProperty] public string? Report { get; set; }
@@ -36,6 +38,11 @@ public sealed class ReportsModel : PageModel
     [BindProperty] public string? Reason { get; set; }
     public RunReportsView View { get; private set; } = RunReportsView.Missing;
     public IReadOnlyList<SourceAccept> Accepts { get; private set; } = Array.Empty<SourceAccept>();
+    /// 3.1.121: the reports switched off in Settings (OffKnown false = they could not be read).
+    public IReadOnlyList<SI.Management.Core.ProData.SwitchedOffReport> Off { get; private set; } = [];
+    public bool OffKnown { get; private set; } = true;
+    /// 3.1.121: the newest pipeline run when it stopped before its reports (only on the page of the newest run).
+    public SI.Management.Web.Jobs.FlowRun? StoppedBefore { get; private set; }
     public string? Error { get; private set; }
     public List<string> Problems { get; } = new();
     public DateTime NowUtc => _clock.GetUtcNow().UtcDateTime;
@@ -50,6 +57,10 @@ public sealed class ReportsModel : PageModel
             _log.LogError(ex, "the report verdicts could not be read");
             Error = "The report verdicts could not be read from the database: " + ViewerError.Text(ex);
         }
+        (OffKnown, Off) = await _off.ReadAsync(ct);
+        if (string.IsNullOrWhiteSpace(RunId))
+            try { StoppedBefore = await _flow.LastPipelineRunAsync(ct) is { } run && SI.Management.Web.Jobs.JobFlow.StoppedBeforeReports(run) ? run : null; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the last pipeline run could not be read"); }
         try { Accepts = await _accepts.ActiveAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the source acceptances could not be read"); }
     }

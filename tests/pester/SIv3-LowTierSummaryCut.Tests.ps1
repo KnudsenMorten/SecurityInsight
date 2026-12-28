@@ -230,7 +230,11 @@ Describe '#751 the failing shape: _ciPeer already cut for the run, _deviceTierOw
 
     It 'the key query of the old code -- _ciPeer empty, _deviceTierOwn WHOLE -- is refused as the live run was' {
         Set-FixtureCap
-        { Assert-RAHybridQueryFits -Query $script:OldKeyQuery -BucketCount 8 } | Should -Throw '*_deviceTierOwn*needed whole in every part*more than a query to Microsoft Defender can carry*'
+        # the cap is 64 bytes under what no slice count shrinks, and 265 bytes of that are in no named piece: 3.1.122 asks for
+        # more parts ONCE (only a piece with a name ends a report), and more parts leave it as large as it was -- then refused
+        $script:_RAUnnamedRest = $null
+        { Assert-RAHybridQueryFits -Query $script:OldKeyQuery -BucketCount 8 } | Should -Throw '*413 Request Entity Too Large: the query is asked in more parts*'
+        { Assert-RAHybridQueryFits -Query $script:OldKeyQuery -BucketCount 16 } | Should -Throw '*_deviceTierOwn*needed whole in every part*more than a query to Microsoft Defender can carry*'
     }
 
     It 'unsliced (1 part, whole lookups): the answer is the old one-row-per-CI answer' {

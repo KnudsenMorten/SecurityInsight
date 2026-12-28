@@ -25,12 +25,21 @@ public sealed class IndexModel : PageModel
     private readonly UpdateStateReader _updates;
     private readonly InstalledLicenceReader _installed;
     private readonly InstallKeyClaimAgain _claimAgain;
+    private readonly UpdaterManualStepAccept? _manualStep;
     private readonly SettingsSaver _saver;
     private readonly IDetailedWorkbookSize _workbookSize;
 
     public IndexModel(SettingsCatalog catalog, ISettingsStoreReader reader, SettingsWriter writer, LicenceRequestReader licence, UpdateStateReader updates,
-        InstalledLicenceReader installed, InstallKeyClaimAgain claimAgain, SettingsSaver saver, IDetailedWorkbookSize workbookSize, ILogger<IndexModel> log)
-    { _catalog = catalog; _reader = reader; _writer = writer; _licence = licence; _updates = updates; _installed = installed; _claimAgain = claimAgain; _saver = saver; _workbookSize = workbookSize; _log = log; }
+        InstalledLicenceReader installed, InstallKeyClaimAgain claimAgain, SettingsSaver saver, IDetailedWorkbookSize workbookSize, ILogger<IndexModel> log,
+        UpdaterManualStepAccept? manualStep = null)
+    { _catalog = catalog; _reader = reader; _writer = writer; _licence = licence; _updates = updates; _installed = installed; _claimAgain = claimAgain; _saver = saver; _workbookSize = workbookSize; _log = log; _manualStep = manualStep; }
+
+    /// DATA-SI3-B011: the releases held for a manual step an Admin may accept, and the acceptances the updater has not taken yet.
+    public IReadOnlyList<ManualStepHold> ManualStepHolds { get; private set; } = Array.Empty<ManualStepHold>();
+    public IReadOnlyList<ManualStepAcceptance> ManualStepAccepted { get; private set; } = Array.Empty<ManualStepAcceptance>();
+    [BindProperty] public string? StepKind { get; set; }
+    [BindProperty] public long StepSequence { get; set; }
+
 
     /// The rows of the newest complete detailed collection (null = not known): above DetailedWorkbookLimit.RowLimit the
     /// detailed Excel switch is greyed out.
@@ -100,6 +109,10 @@ public sealed class IndexModel : PageModel
         try { pending = await _claimAgain.PendingAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the claim-again request failed"); }
         InstallKey = InstallKeyClaimAgain.Describe(Updates, pending);
+        ManualStepHolds = UpdaterManualStepAccept.Holds(Updates);
+        if (_manualStep is not null && ManualStepHolds.Count > 0)
+            try { ManualStepAccepted = await _manualStep.PendingAsync(ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the manual-step acceptances failed"); }
         try { DetailedRows = await _workbookSize.ReadRowsAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the detailed results' size failed"); DetailedRows = null; }
         InDatabase = rows.Count;
@@ -173,6 +186,45 @@ public sealed class IndexModel : PageModel
         {
             _log.LogWarning(ex, "the claim-again request failed");
             message = "The request could not be saved: " + ViewerError.Text(ex);
+            audit?.Set(AuditOutcomes.Error, message);
+        }
+        TempData["toast"] = message;
+        TempData["toastKind"] = ok ? "ok" : "error";
+        var cat = Request.HasFormContentType ? Request.Form["cat"].ToString() : "";
+        return Redirect(Url.Page("Index", new { cat = string.IsNullOrEmpty(cat) ? null : cat })! + "#updates");
+    }
+
+    /// <summary>
+    /// DATA-SI3-B011: "The manual step is done -- accept it" (Settings &gt; Updates, Admin). Offered only for a release the
+    /// updater holds for a manual step, for exactly that kind and sequence. Writes one approved row (cfg.ConfigApproval, Kind
+    /// update-manual-step, with who accepted) that the updater takes once on its next run. Audited.
+    /// </summary>
+    [Audited("update.manual-step.accept")]
+    public async Task<IActionResult> OnPostAcceptManualStepAsync(CancellationToken ct)
+    {
+        var audit = AuditScope.Current;
+        var kind = (StepKind ?? "").Trim().ToLowerInvariant();
+        if (audit is not null) { audit.Target = $"/Admin/Settings?handler=AcceptManualStep|{kind}:{StepSequence}"; audit.Reason = "the release's manual step is done -- accept it"; }
+        string message; var ok = false;
+        try
+        {
+            var state = await _updates.ReadAsync(ct);
+            var hold = UpdaterManualStepAccept.Holds(state).FirstOrDefault(h => h.Kind == kind && h.Sequence == StepSequence);
+            if (_manualStep is null) { message = "Nothing was accepted: this web app cannot record the acceptance."; audit?.Set(AuditOutcomes.Error, message); }
+            else if (hold is null) { message = "Nothing was accepted: no release is held for a manual step with that sequence any more."; audit?.Set(AuditOutcomes.Refused, message); }
+            else if ((await _manualStep.PendingAsync(ct)).Any(a => a.Kind == kind && a.Sequence == StepSequence)) { message = "This manual step is accepted already -- the updater job applies the release on its next run."; audit?.Set(AuditOutcomes.Refused, message); }
+            else
+            {
+                await _manualStep.AcceptAsync(kind, StepSequence, User.ChangeName(), audit?.CorrelationId, ct);
+                if (audit is not null) { audit.BeforeJson = JsonSerializer.Serialize(new { hold = hold.Text }); audit.AfterJson = UpdaterManualStepAccept.Payload(kind, StepSequence); }
+                message = $"Accepted: the updater job applies the {kind} release (sequence {StepSequence}) on its next run (every night, or start the job now). This page shows the outcome.";
+                ok = true;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex, "the manual-step acceptance failed");
+            message = "The acceptance could not be saved: " + ViewerError.Text(ex);
             audit?.Set(AuditOutcomes.Error, message);
         }
         TempData["toast"] = message;

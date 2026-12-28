@@ -292,29 +292,13 @@ Describe 'Risk Analysis refuses to post a snapshot whose key columns are empty o
     }
 }
 
-Describe 'Bootstrap passes the config''s settings to the jobs even when the config was loaded before' {
-    It 'Get-SIConfigFileSettingNames reads every $global: assignment from the file -- nothing is run' {
+Describe 'Bootstrap passes no setting to the jobs any more (DATA-SI3-B004)' {
+    It 'the file-reading helper is gone, and Bootstrap copies no assigned name onto a job -- each job carries only its pointer' {
         . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
-        $f = Join-Path $TestDrive 'SecurityInsight.custom.ps1'
-        Set-Content -LiteralPath $f -Encoding UTF8 -Value @'
-$global:SI_RiskAnalysis_DcrName_Detailed = 'dcr-si-r1-pro-ca-risk-analysis-detailed'
-[string]$global:SI_ProSqlServer = 'server.database.windows.net'
-if ($true) { $global:SI_DcrResourceGroup = 'rg-si-r1-pro-ca' }
-$local = 'not a setting'
-$env:NOT_A_SETTING = 1
-throw 'this file is never run'
-'@
-        $global:SI_RiskAnalysis_DcrName_Detailed = 'already-loaded'   # the session had loaded the config before
-        try {
-            $n = @(Get-SIConfigFileSettingNames -Path $f)
-            $n -join ',' | Should -Be 'SI_RiskAnalysis_DcrName_Detailed,SI_ProSqlServer,SI_DcrResourceGroup'
-        } finally { Remove-Variable -Scope Global -Name SI_RiskAnalysis_DcrName_Detailed -ErrorAction SilentlyContinue }
-        @(Get-SIConfigFileSettingNames -Path (Join-Path $TestDrive 'none.ps1')).Count | Should -Be 0
-    }
-    It 'WIRING: Bootstrap adds the names the file assigns to the names that appeared when it loaded the file' {
+        Get-Command -Name Get-SIConfigFileSettingNames -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
         $src = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
-        $src | Should -Match '\$configSetNames = @\(@\(\$configSetNames\) \+ @\(Get-SIConfigFileSettingNames -Path \$customFile\)'
-        $src.IndexOf('Get-SIConfigFileSettingNames -Path $customFile') | Should -BeLessThan $src.IndexOf('$cfgNames = @($configSetNames')
+        $src | Should -Not -Match 'Get-SIConfigFileSettingNames|\$cfgNames = @\(\$configSetNames'
+        $src | Should -Match 'Get-SIJobPointerEnvArgs -Server \$SqlServer -Database \$SqlDatabase -KeyVault \$KeyVaultName'
     }
 }
 }

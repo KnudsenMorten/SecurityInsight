@@ -26,7 +26,8 @@ public sealed class CsvFileResult : FileStreamResult
 public sealed class CsvSink
 {
     private readonly TextWriter _w;
-    internal CsvSink(TextWriter w) => _w = w;
+    private readonly bool _ageColumn;
+    internal CsvSink(TextWriter w, bool ageColumn = false) { _w = w; _ageColumn = ageColumn; }
 
     /// The records written so far (after the header).
     public long Rows { get; private set; }
@@ -36,7 +37,7 @@ public sealed class CsvSink
     /// One record.
     public async Task RowAsync(IEnumerable<string?> cells)
     {
-        await _w.WriteLineAsync(Line(cells));
+        await _w.WriteLineAsync(Line(_ageColumn ? cells.Append(null) : cells));
         Rows++;
     }
 
@@ -55,8 +56,17 @@ public static class CsvExport
 {
     public const string ContentType = "text/csv; charset=utf-8";
 
-    public static async Task<IActionResult> FileAsync(string name, IReadOnlyList<string> headers, Func<CsvSink, Task> write, CancellationToken ct)
+    /// <summary>
+    /// 3.1.121: a CSV has no Export sheet, so its HEADER says it when a report in it is not from this run: one last column
+    /// whose heading is the sentence of the page and whose cells are empty. Every row keeps as many cells as the header has.
+    /// A file whose reports are all from the run is unchanged.
+    /// </summary>
+    public static async Task<string?> AgeHeadingAsync(string? collectionId, CancellationToken ct) =>
+        await SI.Management.Web.Collection.ReportAgeView.ExportAsync(collectionId, ct) is { } age ? SI.Management.Core.ProData.FigureCompleteness.Sentence(age) : null;
+
+    public static async Task<IActionResult> FileAsync(string name, IReadOnlyList<string> headers, Func<CsvSink, Task> write, CancellationToken ct, string? collectionId = null)
     {
+        var ageHeading = await AgeHeadingAsync(collectionId, ct);
         var path = Path.Combine(Path.GetTempPath(), "si-export-" + Guid.NewGuid().ToString("N") + ".csv");
         var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.DeleteOnClose);
         try
@@ -64,8 +74,8 @@ public static class CsvExport
             long rows;
             await using (var w = new StreamWriter(file, new UTF8Encoding(true), 64 * 1024, leaveOpen: true))
             {
-                var sink = new CsvSink(w);
-                await sink.HeaderAsync(headers);
+                var sink = new CsvSink(w, ageHeading is not null);
+                await sink.HeaderAsync(ageHeading is null ? headers : headers.Append(ageHeading));
                 await write(sink);
                 ct.ThrowIfCancellationRequested();
                 rows = sink.Rows;

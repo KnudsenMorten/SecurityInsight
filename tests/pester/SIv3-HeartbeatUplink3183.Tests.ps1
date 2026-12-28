@@ -103,7 +103,9 @@ Describe '#1568 ONE-SENDER-1 D: Mail.sender / mode / drift' {
         $layer = $sc.IndexOf('$proLayer = Invoke-SIProSettingsLayer -Engine (Get-SIProSettingsEngineName -ContainerEngine $engine)')
         $layer | Should -BeGreaterThan 0
         $layer | Should -BeLessThan $sc.IndexOf('if ($dispatchDirect) {')
-        $sc | Should -Match 'if \(\(Test-Path -LiteralPath \$proSettingsModule\) -and \$global:SI_ProSqlServer -and \$global:SI_ProSqlDatabase\) \{' -Because 'no engine (the heartbeat included) is left out of the layer'
+        # DATA-SI3-B004: the layer is REQUIRED for every engine (no module = the job stops; no "if a database" condition)
+        $sc | Should -Match 'if \(-not \(Test-Path -LiteralPath \$proSettingsModule\)\) \{' -Because 'no engine (the heartbeat included) is left out of the layer'
+        $sc | Should -Not -Match '\(Test-Path -LiteralPath \$proSettingsModule\) -and \$global:SI_ProSqlServer'
     }
     It 'Mail passes the agreed shape with them (after the six, in order) and refuses a bad one' {
         $rows = @([pscustomobject]@{ K = 'state'; Name = 'MailLastSent'; S = $null; T1 = $script:Now.AddHours(-1); T2 = $null; N1 = $null; Txt = '{"utc":"2026-12-05T09:00:00Z","mode":"sharedMailbox","from":"si@contoso.example"}' })
@@ -282,7 +284,7 @@ Describe '#1567 HB-EDGE-1: a heartbeat at each run''s start and end' {
         # its exit -- container only, the short seam (no -Arm), inside try
         $cb = $runner.Substring($runner.IndexOf('if ($Cancel) {'))
         $cb = $cb.Substring(0, $cb.IndexOf('exit $(if (@($cx.StopFailed).Count) { 1 } else { 0 })'))
-        $cb | Should -Match "if \(\`$cx\.Outcome -eq 'Cancelled' -and \`$HostKind -eq 'Container' -and \`$armSeams -and [^\r\n]*\) \{\s*\r?\n\s*try \{"
+        $cb | Should -Match "if \(\`$cx\.Outcome -eq 'Cancelled' -and \`$armSeams -and [^\r\n]*\) \{\s*\r?\n\s*try \{"
         $cb | Should -Match "\`$cxEdge = Start-SIHeartbeatEdge -Base \(\[string\]\`$armSeams\.Base\) -Edge 'run-end' -FlowRunId \(\[string\]\`$cx\.FlowRunId\)"
         $cb.IndexOf('Start-SIHeartbeatEdge') | Should -BeGreaterThan $cb.IndexOf('Send-SIForceCancelledRunRecord') -Because 'the forced cancel''s run record goes first'
         $hb = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\heartbeat\Invoke-SIHeartbeat.ps1'))

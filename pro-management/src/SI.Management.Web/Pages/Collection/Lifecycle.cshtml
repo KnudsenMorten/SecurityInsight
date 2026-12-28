@@ -21,7 +21,7 @@
             <div class="stat-row" data-closeloop-lifecycle>
                 @foreach (var (action, label) in new[] { ("Open", "opened"), ("Close", "closed by SecurityInsight"), ("EngineerClose", "closed by an engineer"), ("Reopen", "reopened") })
                 {
-                    <div class="stat"><div class="n">@Fmt.Int(Model.Count(Model.EventCounts, "events", action))</div><div class="l">@label</div></div>
+                    <div class="stat"><div class="n">@Found.AtLeast(Model.Count(Model.EventCounts, "events", action), Found.Now.On("vulnerability"))</div><div class="l">@label</div></div>
                 }
             </div>
             @if (Model.Days.Count > 0)
@@ -30,7 +30,7 @@
                     <table data-sortable data-lifecycle-days>
                         <caption class="hint">Per day, the two weeks up to this collection and the days after it</caption>
                         <thead><tr><th scope="col">Day</th><th scope="col" class="num">Opened</th><th scope="col" class="num">Closed</th><th scope="col" class="num">Reopened</th><th scope="col" class="num">Open at end of day</th></tr></thead>
-                        <tbody>@foreach (var d in Model.Days) { <tr><td>@Fmt.Day(d.Day)</td><td class="num">@Fmt.Int(d.Opened)</td><td class="num">@Fmt.Int(d.Closed)</td><td class="num">@Fmt.Int(d.Reopened)</td><td class="num">@(d.OpenAtEndOfDay is { } o ? Fmt.Int(o) : "")</td></tr> }</tbody>
+                        <tbody>@foreach (var d in Model.Days) { var of = Found.During(d.Day, d.Day).On("vulnerability"); <tr><td>@Fmt.Day(d.Day)</td><td class="num">@Found.Cell(d.Opened, of)</td><td class="num">@Found.Cell(d.Closed, of)</td><td class="num">@Found.Cell(d.Reopened, of)</td><td class="num">@(d.OpenAtEndOfDay is { } o ? Found.Cell(o, of) : "")</td></tr> }</tbody>
                     </table>
                 </div>
             }

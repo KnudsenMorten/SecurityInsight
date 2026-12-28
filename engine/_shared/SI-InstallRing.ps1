@@ -30,7 +30,9 @@
 
 $script:SIInstallRingStateName = 'Ring'
 $script:SIUpdateRingSettingName = 'SI_UpdateRing'
-$script:SIInstallRingSources = @('parameter', 'updater', 'setting', 'resource-group')
+# DATA-SI3-B011 (3.1.112): 'move' -- the settings move recorded the ring the updater job carried (SI_UPDATER_RING) once, before
+# the release whose updater no longer reads that job value (container\updater\_shared\SI-UpdaterDataMove.ps1)
+$script:SIInstallRingSources = @('parameter', 'updater', 'move', 'setting', 'resource-group')
 
 function ConvertTo-SIUpdateRing {
     <#
@@ -63,7 +65,7 @@ function Resolve-SIInstallRing {
         updater resolved; -RingSource says which); -Setting = SI_UpdateRing; -ResourceGroupName = the install's resource
         group. Returns @{ Ring; Source; Weak; Problems } -- Ring $null = nothing known (write nothing).
     #>
-    param([AllowNull()]$Ring, [ValidateSet('parameter', 'updater')][string]$RingSource = 'parameter', [AllowNull()]$Setting,
+    param([AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move')][string]$RingSource = 'parameter', [AllowNull()]$Setting,
           [AllowNull()][AllowEmptyString()][string]$ResourceGroupName)
     $problems = New-Object System.Collections.Generic.List[string]
     $given = ConvertTo-SIUpdateRing $Ring
@@ -182,7 +184,7 @@ function Invoke-SIRecordInstallRing {
         -ConfigSetting = $global:SI_UpdateRing from the configuration), record it, say what happened. NEVER throws:
         returns @{ Written; Ring; Source; Reason; Problems }.
     #>
-    param([Parameter(Mandatory)]$Store, [AllowNull()]$Ring, [ValidateSet('parameter', 'updater')][string]$RingSource = 'parameter',
+    param([Parameter(Mandatory)]$Store, [AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move')][string]$RingSource = 'parameter',
           [AllowNull()]$ConfigSetting, [AllowNull()][AllowEmptyString()][string]$ResourceGroupName, [string]$Channel = '',
           [Parameter(Mandatory)][string]$SetBy, [datetime]$NowUtc = [datetime]::UtcNow)
     $out = [pscustomobject]@{ Written = $false; Ring = $null; Source = ''; Reason = ''; Problems = @() }

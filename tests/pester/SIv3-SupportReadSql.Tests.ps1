@@ -291,7 +291,8 @@ Describe 'the database setup job''s step' {
         $j.Ok | Should -BeTrue -Because 'a bad value is said, never a refused run'; $j.SupportRead | Should -Be ''; $j.SupportReadNote | Should -Match 'not a client id'
         (Read-SIDbInitInput -Env @{ SI_DBINIT_SERVER = 'server.database.windows.net'; SI_DBINIT_PRINCIPALS = $p }).SupportRead | Should -Be ''
         $src = [IO.File]::ReadAllText((Join-Path $script:Root 'setup\_shared\SI-DbInitJob.ps1'))
-        $src | Should -Match 'SQLLP_REASON\|SUPPORT_READ\)\$'
+        # the run's passthrough list names SUPPORT_READ (a member; #1775 added SUPPORT_LEVEL after it)
+        $src | Should -Match '\^SI_DBINIT_\((?:[A-Z_]+\|)*SUPPORT_READ(?:\|[A-Z_]+)*\)\$'
         $src | Should -Match '(?s)# 3f\. #1637.*NEVER part of.*Invoke-SIDbInitSupportRead.*# 4\. THE READ-BACK'
         $v = New-SISupportReadRecordValue -State 'partial' -Run 'abc' -Views 8 -Why ('x' * 600)
         $v.Length | Should -BeLessOrEqual 400; ($v | ConvertFrom-Json).state | Should -Be 'partial'

@@ -2,7 +2,8 @@
 <#
     THE TIER-RULE DRY RUN for the Settings page: if the staged rule changes were written, which assets would change
     tier? Measured against the LAST PROFILE SNAPSHOT -- SI_<Engine>_Profile_CL where CollectionTime is the newest.
-    Nothing is written: no rule, no config, no log. The only sign-in is the snapshot read (see Read-SITierSnapshot.ps1).
+    Nothing is written: no rule, no config, no log. The snapshot is read by the caller (DATA-SI3-B004: the old reader that
+    loaded an install's settings files and signed in is gone) and passed in; this file is pure.
 
     🔒 THE ENGINE'S OWN CODE DECIDES, NOT A COPY OF IT.
       * Rules are compiled by the engine's loader, Get-SIRuleSet (the proposed text goes through it exactly as the
@@ -358,7 +359,7 @@ function Invoke-SITierDryRunDiff {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-#  THE SNAPSHOT QUERY -- pure text; the read itself is a separate seam (Read-SITierSnapshot)
+#  THE SNAPSHOT QUERY -- pure text; the read itself is the caller's
 # ---------------------------------------------------------------------------------------------------------------
 function Get-SITierSnapshotTable {
     <# The engine's profile table, from its locked schema (the same name the engine writes to). #>
@@ -409,58 +410,9 @@ function Get-SITierSnapshotKql {
     ) -join "`n"
 }
 
-function Read-SITierSnapshot {
-    <#
-        THE SIGN-IN SEAM. Reads the last snapshot of each engine in a SEPARATE Windows PowerShell process
-        (Read-SITierSnapshot.ps1): the install's config is loaded and the engines' SPN signs in there, so no credential
-        and no config global ever enters the wizard's own process. Returns @{ error; auth; engines = @{ <engine> =
-        @{ snapshotTime; rows } } }. -Connection (TenantId, ClientId, CertificateThumbprint, WorkspaceResourceId) signs in
-        with that certificate instead of the install's config.
-    #>
-    param([Parameter(Mandatory)][string]$SIRoot, [Parameter(Mandatory)][string[]]$Engines, [int]$LookbackDays = 30,
-          [string]$SolutionVersion, [hashtable]$Connection, [int]$TimeoutSec = 600)
-    $script = Join-Path $PSScriptRoot 'Read-SITierSnapshot.ps1'
-    $queries = [ordered]@{}
-    foreach ($e in $Engines) { $queries[$e] = Get-SITierSnapshotKql -Engine $e -Table (Get-SITierSnapshotTable -SIRoot $SIRoot -Engine $e) -LookbackDays $LookbackDays -SolutionVersion $SolutionVersion }
-    $req = [ordered]@{ installPath = $SIRoot; queries = $queries }
-    if ($Connection) { $req['connection'] = $Connection }
-    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(($req | ConvertTo-Json -Depth 6 -Compress)))
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $psi.Arguments = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Request {1}' -f $script, $b64)
-    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-    # A Windows PowerShell child must not inherit a pwsh 7 module path -- it loses the Cert: drive and the Az modules.
-    $psi.EnvironmentVariables['PSModulePath'] = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $out = $proc.StandardOutput.ReadToEnd()
-    if (-not $proc.WaitForExit($TimeoutSec * 1000)) { try { $proc.Kill() } catch { }; return [pscustomobject]@{ error = 'the snapshot read did not finish in time' } }
-    $m = [regex]::Match($out, '#SI-SNAPSHOT#([A-Za-z0-9+/=]+)#')
-    if (-not $m.Success) {
-        $tail = (($out + "`n" + $errTask.Result) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
-        return [pscustomobject]@{ error = ('the snapshot read failed: {0}' -f $tail) }
-    }
-    ConvertFrom-Json -InputObject ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($m.Groups[1].Value)))
-}
-
 # ---------------------------------------------------------------------------------------------------------------
 #  COMPILE -- the engine's own loader, on the proposed text
 # ---------------------------------------------------------------------------------------------------------------
-function Import-SIDryRunEngine {
-    <# The engine code the dry run calls, from the INSTALL being edited (that is the code that will run): the loader + evaluator. #>
-    param([Parameter(Mandatory)][string]$SIRoot)
-    $style = Join-Path $SIRoot 'engine\asset-profiling\_shared\Write-SIStyle.ps1'
-    @(
-        $(if (Test-Path -LiteralPath $style) { $style })
-        # SecurityInsight's own YAML reader (the rule loader reads YAML; no powershell-yaml module)
-        (Join-Path $SIRoot 'engine\_shared\SI-Yaml.ps1')
-        (Join-Path $SIRoot 'engine\asset-profiling\shared\RuleEval.ps1')
-        (Join-Path $SIRoot 'engine\asset-profiling\shared\Get-SIRuleSet.ps1')
-        # the version stamp the install's rows carry (SolutionVersion) -- the engine's own resolution, not a copy
-        (Join-Path $SIRoot 'engine\asset-profiling\shared\SI-SolutionVersion.ps1')
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
-}
-
 function ConvertTo-SICompiledRule {
     <#
         A rule TEXT -> the engine's compiled rule per target engine (Get-SIRuleSet must be loaded). The loader reads files,
@@ -493,116 +445,6 @@ function ConvertTo-SICompiledRule {
     $out
 }
 
-function Read-SIRuleEntryText {
-    <# The text of one rule file the view lists ('overlay:<rel>' or a path under the install). #>
-    param([Parameter(Mandatory)][string]$SIRoot, [string]$OverlayRoot, $Entry)
-    if (-not $Entry -or -not $Entry.path) { return $null }
-    $p = if ($Entry.path -like 'overlay:*') { Join-Path $OverlayRoot $Entry.path.Substring(8) } else { Join-Path $SIRoot $Entry.path }
-    if (-not (Test-Path -LiteralPath $p)) { return $null }
-    [System.IO.File]::ReadAllText($p)
-}
-
 # ---------------------------------------------------------------------------------------------------------------
 #  THE DRY RUN -- plan (validate) -> compile before/after -> read the snapshot -> diff
 # ---------------------------------------------------------------------------------------------------------------
-function Invoke-SITierDryRun {
-    <#
-        The staged rule changes (the page's own change objects: @{ action; id; engine; relDir; text }) against the last
-        snapshot. Writes nothing. -SnapshotReader is the seam: { param([string[]]$Engines) -> @{ error; engines } }
-        (default: Read-SITierSnapshot, which signs in). Returns the per-engine diffs merged, or @{ error } / @{ refused }.
-    #>
-    param([Parameter(Mandatory)][string]$SIRoot, [string]$OverlayRoot, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Changes,
-          [scriptblock]$SnapshotReader)
-    if (@($Changes).Count -eq 0) { return [pscustomobject]@{ error = 'no rule change is staged' } }
-    $plan = Invoke-SIRulePlan -SIRoot $SIRoot -OverlayRoot $OverlayRoot -Changes $Changes
-    if (@($plan.refused).Count) { return [pscustomobject]@{ refused = $plan.refused; error = 'some changes were refused -- fix them before a dry run' } }
-    foreach ($f in (Import-SIDryRunEngine -SIRoot $SIRoot)) { . $f }
-    $view = @(Get-SIRuleView -SIRoot $SIRoot -OverlayRoot $OverlayRoot)
-    $perEngine = @{}; foreach ($e in $script:SIDryRunEngines) { $perEngine[$e] = New-Object System.Collections.Generic.List[object] }
-    $files = @{}
-    foreach ($f in $plan.files) {
-        $engine = $f.key.Split('/')[0]; $id = $f.key.Substring($engine.Length + 1)
-        $row = $view | Where-Object { $_.id -eq $id -and $_.engine -eq $engine } | Select-Object -First 1
-        $req = @($Changes | Where-Object { [string]$_.id -eq $id -and ([string]$_.engine).ToLowerInvariant() -eq $engine }) | Select-Object -First 1
-        $relDir = if ($row) { [string]$row.relDir } else { [string]$req.relDir }
-        $effEntry = if ($row) { if ($row.overlay) { $row.overlay } elseif ($row.custom) { $row.custom } else { $row.locked } } else { $null }
-        $beforeText = Read-SIRuleEntryText -SIRoot $SIRoot -OverlayRoot $OverlayRoot -Entry $effEntry
-        $afterText = switch ($f.action) {
-            'disable' { $null }
-            'remove'  {
-                # what is in force once the page's own file is gone: an in-tree custom file under an overlay one, else the shipped rule
-                if ($row.overlay -and $row.custom) { Read-SIRuleEntryText -SIRoot $SIRoot -OverlayRoot $OverlayRoot -Entry $row.custom }
-                elseif ($row.locked) { Read-SIRuleEntryText -SIRoot $SIRoot -OverlayRoot $OverlayRoot -Entry $row.locked }
-                else { $null }
-            }
-            default   { [string]$f.NewText }
-        }
-        $b = ConvertTo-SICompiledRule -RuleFolder $engine -RelDir $relDir -Id $id -Text $beforeText
-        $a = ConvertTo-SICompiledRule -RuleFolder $engine -RelDir $relDir -Id $id -Text $afterText
-        $files[$f.key] = $(if ($effEntry) { $p = if ($effEntry.path -like 'overlay:*') { Join-Path $OverlayRoot $effEntry.path.Substring(8) } else { Join-Path $SIRoot $effEntry.path }; $p } else { $null })
-        foreach ($e in $script:SIDryRunEngines) {
-            if (-not $b.ContainsKey($e)) { continue }
-            if ($null -eq $b[$e] -and $null -eq $a[$e]) { continue }
-            $perEngine[$e].Add([pscustomobject]@{ Key = $f.key; Id = $id; Action = $f.action; Before = $b[$e]; After = $a[$e]; Note = '' })
-        }
-    }
-    $engines = @($script:SIDryRunEngines | Where-Object { $perEngine[$_].Count -gt 0 })
-    if ($engines.Count -eq 0) {
-        return [pscustomobject]@{ error = $null; engines = @(); evaluated = 0; changed = @(); pinned = @(); notEvaluable = @(); changes = @()
-            counts = [pscustomobject]@{ moreCritical = 0; lessCritical = 0; unchanged = 0; pinned = 0; notEvaluable = 0 }
-            notes = @('No staged change affects a tiered engine (endpoint, identity, azure) -- nothing to measure.') }
-    }
-    $version = $null
-    if (Get-Command -Name Get-SISolutionVersion -ErrorAction SilentlyContinue) { $version = [string](Get-SISolutionVersion); if ($version -eq '(dev)') { $version = $null } }
-    if (-not $SnapshotReader) { $SnapshotReader = { param([string[]]$Engines, [string]$SolutionVersion) Read-SITierSnapshot -SIRoot $SIRoot -Engines $Engines -SolutionVersion $SolutionVersion } }
-    $snap = & $SnapshotReader $engines $version
-    if (-not $snap -or $snap.error) { return [pscustomobject]@{ error = $(if ($snap) { [string]$snap.error } else { 'the snapshot read returned nothing' }) } }
-    $results = New-Object System.Collections.Generic.List[object]
-    $notes = New-Object System.Collections.Generic.List[string]
-    foreach ($n in @($snap.notes)) { if ($n) { $notes.Add(('config: {0}' -f $n)) } }
-    foreach ($e in $engines) {
-        $es = $snap.engines.$e
-        $rows = @(); $time = $null
-        if ($es) { $rows = @($es.rows | Where-Object { $null -ne $_ }); $time = [string]$es.snapshotTime }
-        if ($rows.Count -eq 0) { $notes.Add(("{0}: no profile snapshot in the last 30 days -- nothing to measure" -f $e)); continue }
-        $wroteBy = Get-SIDryRunField $rows[0] 'SolutionVersion'
-        $newest = Get-SIDryRunField $rows[0] 'NewestInTable'
-        if ($version -and $wroteBy -ne $version) {
-            $notes.Add(("{0}: no run of this install's version ({1}) in the last 30 days -- measured against the newest run ({2}), written by {3}" -f $e, $version, $time, $(if ($wroteBy) { "version $wroteBy" } else { 'a version that does not stamp its rows' })))
-        } elseif ($newest -and $time -and $newest -ne $time) {
-            $notes.Add(("{0}: measured against this install's newest run ({1}); a newer run ({2}) in the same table came from another install" -f $e, $time, $newest))
-        }
-        # A rule changed after the snapshot was taken is not what the snapshot was computed with.
-        $chg = $perEngine[$e].ToArray()
-        $snapAt = [datetime]::MinValue
-        if ($time) { try { $snapAt = [datetime]::Parse($time, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal) } catch { } }
-        foreach ($c in $chg) {
-            $fp = $files[$c.Key]
-            if ($fp -and (Test-Path -LiteralPath $fp) -and $snapAt -gt [datetime]::MinValue -and (Get-Item -LiteralPath $fp).LastWriteTimeUtc -gt $snapAt) {
-                # a file time, not a content check (a copy or checkout also moves it) -- so said as a possibility
-                $c.Note = 'its file was modified after this snapshot was taken -- if its content changed, the snapshot reflects the earlier version'
-            }
-        }
-        $d = Invoke-SITierDryRunDiff -Engine $e -Rows $rows -Changes $chg
-        $d | Add-Member -NotePropertyName snapshotTime -NotePropertyValue $time -Force
-        $results.Add($d)
-    }
-    $all = $results.ToArray()
-    [pscustomobject]@{
-        error = $null; auth = $(if ($snap.auth) { [string]$snap.auth } else { $null }); version = $version
-        engines = @($all | ForEach-Object { [pscustomobject]@{ engine = $_.engine; snapshotTime = $_.snapshotTime; evaluated = $_.evaluated; explained = $_.explained; counts = $_.counts } })
-        evaluated = [int](@($all | ForEach-Object { $_.evaluated }) | Measure-Object -Sum).Sum
-        changes = @($all | ForEach-Object { foreach ($c in $_.changes) { $c | Add-Member -NotePropertyName engine -NotePropertyValue $_.engine -Force -PassThru } })
-        changed = @($all | ForEach-Object { $_.changed } | Sort-Object engine, oldTier, asset)
-        pinned = @($all | ForEach-Object { $_.pinned })
-        notEvaluable = @($all | ForEach-Object { $_.notEvaluable })
-        counts = [pscustomobject]@{
-            moreCritical = [int](@($all | ForEach-Object { $_.counts.moreCritical }) | Measure-Object -Sum).Sum
-            lessCritical = [int](@($all | ForEach-Object { $_.counts.lessCritical }) | Measure-Object -Sum).Sum
-            unchanged    = [int](@($all | ForEach-Object { $_.counts.unchanged }) | Measure-Object -Sum).Sum
-            pinned       = [int](@($all | ForEach-Object { $_.counts.pinned }) | Measure-Object -Sum).Sum
-            notEvaluable = [int](@($all | ForEach-Object { $_.counts.notEvaluable }) | Measure-Object -Sum).Sum
-        }
-        notes = $notes.ToArray()
-    }
-}

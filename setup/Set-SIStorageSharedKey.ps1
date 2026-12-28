@@ -42,7 +42,9 @@ param(
     [string]$ResourceGroupName,
     [string]$SubscriptionId,
     [string]$TenantId,
-    [string]$ConfigPath,
+    [string]$ConfigPath,           # RETIRED (DATA-SI3-B004): refused with one line -- the install's database is read instead
+    [string]$SqlServer,
+    [string]$SqlDatabase,
     [ValidateRange(1, 90)][int]$Days = 7,
     [Parameter(ParameterSetName = 'Disable', Mandatory)][switch]$Disable,
     [Parameter(ParameterSetName = 'Enable', Mandatory)][switch]$Enable
@@ -59,11 +61,13 @@ $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-StorageSharedKey.ps1'))
 if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
 
-# ---- which account: the parameters, else the install's config ----
+# ---- which account: the parameters, else the install's settings (its DATABASE -- never a file; DATA-SI3-B004) ----
+if ("$ConfigPath".Trim()) { throw '-ConfigPath is no longer read: give -StorageAccountName, -ResourceGroupName and -SubscriptionId, or -SqlServer / -SqlDatabase of the install.' }
 if (-not $StorageAccountName -or -not $ResourceGroupName -or -not $SubscriptionId) {
-    if (-not $ConfigPath) { $ConfigPath = Join-Path $siRoot 'config\SecurityInsight.custom.ps1' }
-    if (Test-Path -LiteralPath $ConfigPath) {
-        . $ConfigPath
+    if ($SqlServer -and $SqlDatabase) {
+        . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+        if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure -TenantId $TenantId -SubscriptionId $SubscriptionId }
+        $null = Use-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -Script 'Set-SIStorageSharedKey'
         $ws = [string]$global:SI_WorkspaceResourceId
         if (-not $StorageAccountName) { $StorageAccountName = [string]$global:SI_StorageAccount }
         if (-not $SubscriptionId) { $SubscriptionId = if ($global:SI_AzSubscriptionId) { [string]$global:SI_AzSubscriptionId } elseif ($ws) { ($ws -split '/')[2] } }
@@ -72,8 +76,8 @@ if (-not $StorageAccountName -or -not $ResourceGroupName -or -not $SubscriptionI
         }
     }
 }
-foreach ($need in @(@{ V = $StorageAccountName; N = 'StorageAccountName (or SI_StorageAccount in the config)' },
-                    @{ V = $ResourceGroupName; N = 'ResourceGroupName (or SI_StorageResourceGroup in the config)' })) {
+foreach ($need in @(@{ V = $StorageAccountName; N = 'StorageAccountName (or SI_StorageAccount in the install''s settings)' },
+                    @{ V = $ResourceGroupName; N = 'ResourceGroupName (or SI_StorageResourceGroup in the install''s settings)' })) {
     if ([string]::IsNullOrWhiteSpace([string]$need.V)) { throw ('Missing {0}.' -f $need.N) }
 }
 

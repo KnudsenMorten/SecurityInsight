@@ -18,7 +18,7 @@
          (/si/setup/_shared/SI-UpdateRest.ps1); every Azure call after it is ARM / data-plane REST;
       2. the licence request step (#239) and the customer's two switches;
       3. the install key (claimed automatically when missing), then the signed manifests of kind templates and code for
-         the environment's ring (SI_UPDATER_RING, else cfg.InstallState 'Ring'; no ring = no pull, said in plain words):
+         the environment's ring (cfg.InstallState 'Ring'; no ring = no pull, said in plain words):
          signature against the embedded keys, product, kind, the SIGNED ring, sequence (no replay), size + SHA-256;
       4. a newer code release: wait while a manual deploy or an SI run is in progress, then the archive is extracted and
          its setup/Invoke-SIContainerUpdate.ps1 -Apply builds + rolls every SI job (the database step and the template gate
@@ -38,20 +38,23 @@
     (_shared/SI-UpdaterCommunity.ps1) and takes the public release zip. Every install takes a new version at its NIGHTLY
     run; faster only by the owner's "Update now".
 
-    SI's OWN UPDATE FEED IS RETIRED (2026-10-06): no storage container, no channel.json, no feed link. An updater still
-    configured for it (SI_UPDATER_SOURCE = feed, or SI_UPDATER_SOURCE_URL without SI_UPDATER_SOURCE = invardia) changes
-    NOTHING -- no sign-in, no read -- and says how to move (setup\Install-SIUpdaterJob.ps1 -Source invardia).
+    SI's OWN UPDATE FEED IS RETIRED (2026-10-06): no storage container, no channel.json, no feed link (an updater still set up
+    for it never pulls an image with this code). DATA-SI3-B011: the source is the setting SI_Updater_Source; a job that still
+    carries the feed link (its old SI_UPDATER_SOURCE / _SOURCE_URL) changes NOTHING until that setting is recorded.
 
     Runs on PowerShell 7 in the container; every decision is 5.1-compatible so the offline gate exercises it.
 
-    Configuration (environment): SI_UPDATER_TENANT_ID, SI_UPDATER_CLIENT_ID, SI_UPDATER_SUBSCRIPTION_ID,
-      SI_UPDATER_RESOURCE_GROUP, SI_UPDATER_ACR, SI_UPDATER_KEY_VAULT, [SI_UPDATER_RING = 0..3], [SI_UPDATER_AUTH],
-      [SI_UPDATER_CERT_PFX_B64 + SI_UPDATER_CERT_PASSWORD (certificate sign-in)], [SI_UPDATER_BLOCK = e.g. 'engine-image'],
-      [SI_UPDATER_PRO_SQL_SERVER, SI_UPDATER_PRO_SQL_DATABASE], [SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT],
-      [SI_UPDATER_ACCEPT_MANUAL_STEP], [SI_UPDATER_WAIT_MINUTES], [SI_UPDATER_SELF_UPDATE], [SI_UPDATER_INVARDIA_BASE_URL].
+    The job's environment carries ONLY the pointer, the sign-in and the topology: SI_UPDATER_TENANT_ID, SI_UPDATER_CLIENT_ID,
+      SI_UPDATER_SUBSCRIPTION_ID, SI_UPDATER_RESOURCE_GROUP, SI_UPDATER_ACR, SI_UPDATER_KEY_VAULT, [SI_UPDATER_AUTH],
+      [SI_UPDATER_CERT_PFX_B64 + SI_UPDATER_CERT_PASSWORD (certificate sign-in)], SI_UPDATER_PRO_SQL_SERVER,
+      SI_UPDATER_PRO_SQL_DATABASE, plus the per-execution arguments (SI_UPDATER_MODE, ...).
+    DATA-SI3-B011 (framework DATA-IN-SQL-1): the ring, the gates and the switches are read from the database ONLY
+      (Get-SIUpdaterSetting, engine/_shared/SI-ProAutomation.ps1; cfg.InstallState 'Ring'); a control switch the database
+      cannot give takes its safe value. The one-shot acceptances are rows: the Template releases page (templates), the
+      'claim it again' request and the manual-step acceptance on Settings > Updates (cfg.ConfigApproval).
     THE CUSTOMER'S SWITCHES (owner decision 2026-10-05; engine/_shared/SI-ProAutomation.ps1), both ON by default:
-      SI_LicenseRequest_Auto    (job: SI_LICENSE_REQUEST_AUTO)    the licence request step; off = Invardia is not asked.
-      SI_InvardiaUpdate_Enabled (job: SI_INVARDIA_UPDATE_ENABLED) the Invardia pull; off = no install key claim, no template
+      SI_LicenseRequest_Auto    the licence request step; off = Invardia is not asked.
+      SI_InvardiaUpdate_Enabled the Invardia pull; off = no install key claim, no template
                                 pack, no feature release -- but security releases from Invardia are installed also when this
                                 is off (#1722, framework UPDATE-1.6 (g), owner decision 6d1ec645: "Yes, security releases install
                                 anyway"; SI-ProAutomation.ps1 SecurityPassesSwitch). Every update call then carries
@@ -59,8 +62,7 @@
                                 before it, also features that were held back. A hold, a release that needs a manual step and a
                                 stopped updater always win. Microsoft's security images are not part of this switch: they
                                 install in any case. Rings 0 and 1 carry no security mark: an install there gets nothing.
-      The Pro settings database (the Settings page) wins over the job's environment; a database that cannot be read
-      skips both steps for that run.
+      A database that cannot be read skips both steps for that run (security releases still pass).
 #>
 [CmdletBinding()]
 param([switch]$DefineOnly)
@@ -107,12 +109,25 @@ if (Test-Path -LiteralPath $siWebGraph) { . $siWebGraph }
 # editions have the database
 $siDbStep = Join-Path $PSScriptRoot '_shared/SI-UpdaterDatabase.ps1'
 if (Test-Path -LiteralPath $siDbStep) { . $siDbStep }
+# #1764 (framework SQL-VA-BASELINE-1 v3): Defender's SQL vulnerability-assessment baseline for this install's own grants
+$siVaStep = Join-Path $PSScriptRoot '_shared/SI-UpdaterSqlVaBaseline.ps1'
+if (Test-Path -LiteralPath $siVaStep) { . $siVaStep }
 # the secret hand-over -- the web app never writes a secret; this run stores what it handed over (SI-UpdaterSecretHandover.ps1)
 # SI #1268: the environment report's Azure facts, read by the updater (the web app holds no Reader on the resource group)
 $siEnvFacts = Join-Path $PSScriptRoot '_shared/SI-UpdaterEnvFacts.ps1'
 if (Test-Path -LiteralPath $siEnvFacts) { . $siEnvFacts }
 $siHandover = Join-Path $PSScriptRoot '_shared/SI-UpdaterSecretHandover.ps1'
 if (Test-Path -LiteralPath $siHandover) { . $siHandover }
+# a secret has an end date only when its content really ends (SECRET-EXPIRY-1): the names, the rules and the step at the end of the run
+$siSecretDates = Join-Path $PSScriptRoot '_shared/SI-UpdaterSecretExpiry.ps1'
+if (Test-Path -LiteralPath $siSecretDates) { . $siSecretDates }
+# DATA-SI3-B004: the post-roll step that takes the direct write on cfg.Setting away once the web app runs this release
+$siSetDeny = Join-Path $PSScriptRoot '_shared/SI-UpdaterSettingDeny.ps1'
+if (Test-Path -LiteralPath $siSetDeny) { . $siSetDeny }
+# DATA-SI3-B004: the settings move -- its pre-roll runs in the RELEASE's own setup\Invoke-SIContainerUpdate.ps1 (step 1d, before the
+# build: an older updater runs it too); here only its post-roll follow-ups (the updater's own moved values, the one edition alert)
+$siDataMove = Join-Path $PSScriptRoot '_shared/SI-UpdaterDataMove.ps1'
+if (Test-Path -LiteralPath $siDataMove) { . $siDataMove }
 # The two switches the customer has (automatic licence request, Pro updates from Invardia -- both ON by default) and the
 # licence notice: engine/_shared/SI-ProAutomation.ps1, carried under /si (from a checkout: this solution's copy).
 $siAutoRoot = Find-SIUpdaterLicenceRoot
@@ -435,6 +450,61 @@ function Invoke-SIUpdaterKeyVaultPurgeStep {
     } catch { Write-UpdLog ('WARNING: Key Vault purge protection: not checked ({0}) -- the next update tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterRegistryAdminStep {
+    <#
+        THE REGISTRY'S ADMIN USER AT EXISTING INSTALLS: on every update run (both editions; not in an apply-settings run) the
+        install's own container registry (-AcrName, in the install's resource group only) is brought to the state a new
+        install ends in (setup\_shared\SI-SecurityBaseline.ps1 Invoke-SIRegistryAdminConverge): off already = one line;
+        recorded in one tag on the registry, then turned off, each read back, only when no job and no app pulls with its
+        password. What is not finished -- a job or app that still pulls with it (named), support's own record that it stays
+        on, a read that was not complete, a refusal (of the record too), a change that does not read back -- is a
+        WARNING line and a warning on the run report (si-upd-0832), never a failed or held update; the next update checks
+        again. A registry that is not the install's own is not touched, said in the log.
+        $global:SI_UpdaterCheckNote = the line 'off' or 'turned off': the message of the check stage in the update's run report
+        (SI-UpdaterRunTrack.ps1) when this run opens one -- a neutral fact, never a warning.
+        The release's private-registry step (setup\Invoke-SIContainerUpdate.ps1 1b) leaves the admin user to this step.
+        The updater holds Contributor on the resource group (Install-SIUpdaterJob) -- no new right. NEVER throws.
+        Seams (tests): -Arm { param($Method, $Path, $Body) }, -Lib (the library file), -Sleep. Returns the result or $null.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [AllowEmptyString()][string]$AcrName = '',
+          [scriptblock]$Arm, [string]$Lib = '', [scriptblock]$Sleep)
+    $global:SI_UpdaterCheckNote = ''
+    $code = 'si-upd-0832'
+    try {
+        $acr = ("$AcrName".Trim() -split '\.')[0]
+        if ($acr -notmatch '^[A-Za-z0-9]{1,50}$') { throw 'the updater job names no container registry' }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-SecurityBaseline.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { throw 'the release''s security-baseline file is missing' }
+        # dot-sourced and called HERE, in this scope (never from a .GetNewClosure() block: see Invoke-SIUpdaterSupportQueue)
+        . $file
+        if (-not $Arm) {
+            $Arm = {
+                param([string]$Method, [string]$Path, $Body, [int]$Seconds = 0)
+                # a read-back names the seconds it may take: ONE try that ends within them (the usual call tries 4 times, 120 s each)
+                if ($Method -eq 'GET' -and $Seconds -gt 0) { return ((Invoke-SIAzRestRequest -Method GET -Uri ('https://management.azure.com' + $Path) -Audience Arm -TimeoutSec $Seconds -MaxAttempts 1 -What 'read the registry back').Content | ConvertFrom-Json) }
+                if ($Seconds -gt 0) {
+                    # a write with its own limit (3.1.121): two tries of that many seconds; a refusal is said as everywhere else
+                    $w = Invoke-SIAzRestRequest -Method $Method -Uri ('https://management.azure.com' + $Path) -Audience Arm -Body (ConvertTo-Json -InputObject $Body -Depth 10 -Compress) -TimeoutSec $Seconds -MaxAttempts 2 -AllowStatus 400, 403, 404, 405, 409, 412, 423 -What 'change the registry'
+                    if ([int]$w.StatusCode -ge 400) { throw ('{0} {1} failed: {2}' -f $Method, ($Path -replace '\?.*$', ''), (Format-SIRestFailure -Response @{ Status = [int]$w.StatusCode; Body = [string]$w.Content })) }
+                    return
+                }
+                Invoke-SIUpdaterArm -Method $Method -Path $Path -Body $Body -AllowNotFound:($Method -eq 'GET')
+            }
+        }
+        $a = @{ Arm = $Arm; RegistryId = ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ContainerRegistry/registries/{2}' -f $SubscriptionId, $ResourceGroup, $acr) }
+        if ($Sleep) { $a.Sleep = $Sleep }
+        $r = Invoke-SIRegistryAdminConverge @a
+        if ($r.Action -in 'already', 'off') { $global:SI_UpdaterCheckNote = [string]$r.Line }
+        if ($r.Action -in 'already', 'off', 'not-own') { Write-UpdLog $r.Line }
+        else { Write-UpdLog ('WARNING: {0} ({1})' -f $r.Line, $code); Add-SIUpdaterFailureIf 'settings' $r.Line $code }
+        $r
+    } catch {
+        $t = 'container registry: the admin user was not checked ({0}). Nothing was changed; the next update tries again' -f (("$($_.Exception.Message)") -split "`n")[0]
+        Write-UpdLog ('WARNING: {0} ({1})' -f $t, $code); Add-SIUpdaterFailureIf 'settings' $t $code
+        $null
+    }
+}
+
 function Invoke-SIUpdaterSqlAuditStep {
     <#
         #1559 SQL AUDITING AT EXISTING INSTALLS (owner 2026-12-04: "most important is that we can troubleshoot in full and can
@@ -524,9 +594,9 @@ function Invoke-SIUpdaterRgTagStep {
         apply-settings run) the install's resource group gets every MISSING tag with the SAME value the guided installer sets,
         when that value is PROVEN (setup\_shared\SI-RgTags.ps1 Invoke-SIRgTagConverge), merged (no other tag changes) and READ
         BACK. A tag with a value is never changed; a value the updater cannot prove is never written (review A3 / B S7).
-        THE EDITION the updater knows (when the resource group's name does not record it): Community from the job's
-        SI_UPDATER_SOURCE; Pro when the install has its Pro database (-Store) AND a licence installed (SI-License in the
-        install's Key Vault; -Licensed is the seam).
+        THE EDITION LABEL (when the resource group's name does not record it): the install's recorded edition (cfg.InstallState
+        'Edition', DATA-SI3-030); none recorded yet: Pro when the install has its database (-Store) AND a licence installed
+        (SI-License in the install's Key Vault; -Licensed is the seam). A tag is written as a label, never read for a decision.
         THE OWNER only from the owner tag of the install's OWN other resources (exactly one distinct value) -- never a guessed
         person, never the Activity Log. Owner missing: a WARNING line on every update, and the record cfg.InstallState
         'RgOwnerTag' (state missing) -- the hourly heartbeat's Warnings carry si-upd-0807 from it while it holds (framework
@@ -547,10 +617,11 @@ function Invoke-SIUpdaterRgTagStep {
         if (-not $List) { $List = { param([string]$Path) Invoke-SIUpdaterArm -Path $Path -List } }
         $read = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
         $hasStore = [bool]($Store -and $Store.Invoke)
-        # the edition the updater KNOWS: Community from SI_UPDATER_SOURCE; Pro from the Pro database AND the installed licence
+        # the edition LABEL the tag carries (written, never read for a decision): the install's recorded edition (cfg.InstallState
+        # 'Edition', DATA-SI3-030); no record yet: Pro from the database AND the installed licence, else not written
         $ed = ''
-        if ((& $read 'SI_UPDATER_SOURCE').ToLowerInvariant() -eq 'community') { $ed = 'community' }
-        elseif ($hasStore) {
+        if ($hasStore -and (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) { try { $ed = [string](Get-SIRecordedEdition -Store $Store).Edition } catch { $ed = '' } }
+        if (-not $ed -and $hasStore) {
             $lic = $false
             if ($Licensed) { try { $lic = [bool](& $Licensed) } catch { $lic = $false } }
             elseif ((& $read 'SI_UPDATER_KEY_VAULT') -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) {
@@ -1094,7 +1165,7 @@ function Invoke-SIUpdaterWebJobRightsStep {
         . $file
         if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, [string]$ApiVersion) Invoke-SIUpdaterArm -Method $Method -Path $Path -ApiVersion $ApiVersion -AllowNotFound:($Method -eq 'GET') } }
         $r = if ($Sleep) { Invoke-SIWebJobRightsConverge -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sleep $Sleep } else { Invoke-SIWebJobRightsConverge -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
-        foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l -match 'NOT removed|NOT CHECKED|support step') { 'WARNING: ' + $l } else { $l }) }
+        foreach ($l in @($r.Lines)) { Write-UpdLog $(if ($l -notlike 'WARNING:*' -and $l -match 'NOT removed|NOT CHECKED|support step') { 'WARNING: ' + $l } else { $l }) }
         foreach ($f in @($r.Failed)) { Add-SIUpdaterFailureIf 'web-rights' ('the internet-facing identity {0} still holds "{1}" on {2}' -f $f.Identity, $f.Role, $f.Scope) }
         foreach ($f in @($(if ($r.PSObject.Properties['Shared']) { $r.Shared }))) { Add-SIUpdaterFailureIf 'web-rights' ('the identity {0} is shared by the internet-facing app {1} and the job(s) {2} and holds "{3}" on {4} -- detach it from the app' -f $f.Identity, $f.App, $f.Jobs, $f.Role, $f.Scope) }
         $r
@@ -1122,7 +1193,7 @@ function Invoke-SIUpdaterAiSettingsStep {
         OPENAI_ENDPOINT / OPENAI_DEPLOYMENT / OPENAI_APIVERSION from the database settings; with AI off the web app's two are
         removed. A PATCH only where a value differs (a new web revision only then), read back. Never a key. Settings that
         could not be read = nothing changed. On every run, also an apply-settings run (a saved setting arrives there).
-        SI_UPDATER_AI_SETTINGS = plan on the job: the plan only. NEVER throws.
+        The setting SI_Updater_AiSettings = plan: the plan only (DATA-SI3-B011: the database only; the job's SI_UPDATER_AI_SETTINGS decides nothing). NEVER throws.
         Seams (tests): -Arm { param($Method, $Path, $ApiVersion, $Body) }, -Lib, -Sleep, -SettingRows + -SettingsKnown.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, $Store, [hashtable]$Env = @{},
@@ -1136,7 +1207,7 @@ function Invoke-SIUpdaterAiSettingsStep {
         . $file
         if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, [string]$ApiVersion, $Body) Invoke-SIUpdaterArm -Method $Method -Path $Path -ApiVersion $ApiVersion -Body $Body -AllowNotFound:($Method -eq 'GET') } }
         if ($null -eq $SettingRows) { $read = Read-SIUpdaterAiSettingRows -Store $Store; $SettingRows = @($read.Rows); $SettingsKnown = [bool]$read.Known }
-        $mode = if ($Env.ContainsKey('SI_UPDATER_AI_SETTINGS')) { [string]$Env['SI_UPDATER_AI_SETTINGS'] } else { [string][Environment]::GetEnvironmentVariable('SI_UPDATER_AI_SETTINGS') }
+        $mode = if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_AiSettings' } else { '' }
         $plan = ("$mode".Trim() -ieq 'plan')
         $global:SI_UpdaterStep = 'settings'
         $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
@@ -1507,7 +1578,7 @@ function Invoke-SIUpdaterTemplateGate {
         job) the approved release's OWN setup/Publish-SITemplates.ps1 plans its templates against the install's recorded
         template fingerprint. When the content in force would change, ONLY THE TEMPLATES wait (Proceed = $false): nothing of
         them is written until an Admin accepts the change on the web app's Template releases page or
-        SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT names exactly the fingerprint printed here. The code update never waits for
+        -AcceptFingerprint (a test seam; no job setting fills it -- DATA-SI3-B011) names exactly the fingerprint printed here. The code update never waits for
         it (owner 2026-11-09: nothing but a running run holds an update -- Invoke-SIUpdaterRoll rolls the code and records
         the template change as pending). The publish itself runs after the roll (Publish-SIUpdaterTemplates) and records
         the fingerprint only after it verified the write.
@@ -1539,7 +1610,7 @@ function Invoke-SIUpdaterTemplateGate {
         return [pscustomobject]@{ Proceed = $true; Accept = $true; Fingerprint = $plan.Fingerprint; Reason = ('template change accepted for fingerprint {0}' -f $short); Plan = $plan }
     }
     [pscustomobject]@{ Proceed = $false; Accept = $false; Fingerprint = $plan.Fingerprint
-        Reason = ('the template change waits for an Admin: this release changes {0} configuration template(s) in force (fingerprint {1}); none of them is written until it is accepted on the Template releases page, or with SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT = {1} on the updater job. The code update goes on.' -f @($plan.Changes).Count, $short)
+        Reason = ('the template change waits for an Admin: this release changes {0} configuration template(s) in force (fingerprint {1}); none of them is written until it is accepted on the Template releases page. The code update goes on.' -f @($plan.Changes).Count, $short)
         Plan = $plan }
 }
 
@@ -1555,7 +1626,7 @@ function Publish-SIUpdaterTemplates {
 function Invoke-SIUpdaterPendingTemplates {
     <#
         A template change that waited while the code of the INSTALLED release (-SIRoot) rolled, accepted later with
-        SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT: the same gate again, then the publish (written, read back, recorded).
+        -AcceptFingerprint (a test seam): the same gate again, then the publish (written, read back, recorded).
         (An Admin's accept on the Template releases page publishes through the templates job instead.)
         Returns @{ Done; Fingerprint; Reason }: Done = published, or nothing waits any more. Throws when the publish fails.
     #>
@@ -1591,7 +1662,7 @@ function Invoke-SIUpdaterTemplatePackGate {
         One VERIFIED template pack file through the INSTALLED release's own publish script (-SIRoot): staged in
         cfg.TemplatePackStaged and planned against the install -- the same fingerprint gate for every source (the feed's
         template channel, the `templates` manifest kind on Invardia's update platform). Content in force does not move -> published (verified, recorded);
-        it moves -> HELD until the web app's Template releases page or SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT accepts it.
+        it moves -> HELD until the web app's Template releases page accepts it.
         Returns @{ Channel; Action = published | held; Version; Fingerprint; Reason }. Throws when the publish fails.
     #>
     param([Parameter(Mandatory)][string]$SIRoot, [Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$PackFile, [Parameter(Mandatory)][string]$PackVersion,
@@ -1619,7 +1690,7 @@ function Invoke-SIUpdaterTemplatePackGate {
         return (& $out 'held' $fp ('HELD: {0}. It is staged on the Template releases page.' -f $plan.Reason))
     }
     if (-not $plan.Allowed -and -not $accepted) {
-        return (& $out 'held' $fp ("HELD: template pack {0} changes {1} template(s) in force{2} (selection fingerprint {3}). Nothing was written. It is staged: release it in the web app's Template releases page, or set SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT = {3} on the updater job." -f $PackVersion, @($plan.Changes).Count, $(if ($plan.Affected) { ", $($plan.Affected) of them overridden or switched off by you" } else { '' }), $short))
+        return (& $out 'held' $fp ("HELD: template pack {0} changes {1} template(s) in force{2} (selection fingerprint {3}). Nothing was written. It is staged: release it in the web app's Template releases page." -f $PackVersion, @($plan.Changes).Count, $(if ($plan.Affected) { ", $($plan.Affected) of them overridden or switched off by you" } else { '' }), $short))
     }
     $a = @{ InstallPath = $SIRoot; Store = $Store; PackPath = $PackFile; Apply = $true; PassThru = $true }
     if ($accepted) { $a.AcceptFingerprint = $AcceptFingerprint }
@@ -1681,7 +1752,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart', 'SecretDates')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -1768,10 +1839,13 @@ function Save-SIUpdaterReleaseScopes {
 
 function Save-SIUpdaterStateRow {
     <# A control state (-State ok | missing; $null / '' = not known, nothing written) into cfg.InstallState -Name as
-       {"state":"...","checkedUtc":"..."} -- the heartbeat's setup report reads it (secret-handover). Never throws. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('SecretHandover')][string]$Name, [AllowNull()][AllowEmptyString()][string]$State)
+       {"state":"...","checkedUtc":"..."[,"expiresUtc":"..."]} -- the heartbeat's setup report reads it (secret-handover); from
+       expiresUtc (the hand-over key's date) the heartbeat warns 90 days ahead, also when updates stand still. Never throws. #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('SecretHandover')][string]$Name, [AllowNull()][AllowEmptyString()][string]$State, [AllowNull()]$ExpiresUtc)
     if (-not "$State".Trim()) { return $false }
-    $v = [ordered]@{ state = "$State".Trim(); checkedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress
+    $v = [ordered]@{ state = "$State".Trim(); checkedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($ExpiresUtc) { $v.expiresUtc = ([datetime]$ExpiresUtc).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    $v = $v | ConvertTo-Json -Compress
     Save-SIUpdaterInstallStateValue -Store $Store -Name $Name -Value $v
 }
 
@@ -1950,7 +2024,7 @@ function Invoke-SIUpdaterRoll {
         $pendText = ''; $pendFp = ''
         if ($code -eq 0 -and $tplPending) {
             $pendFp = [string]$tplPending.Fingerprint
-            $pendText = 'the code is updated; the template change waits for an Admin (fingerprint {0}): accept it on the Template releases page, or with SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT on the updater job' -f $(if ($pendFp) { $pendFp.Substring(0, [Math]::Min(12, $pendFp.Length)) } else { 'unknown' })
+            $pendText = 'the code is updated; the template change waits for an Admin (fingerprint {0}): accept it on the Template releases page' -f $(if ($pendFp) { $pendFp.Substring(0, [Math]::Min(12, $pendFp.Length)) } else { 'unknown' })
             Write-UpdLog ("configuration templates: {0}" -f $pendText)
         }
         return [pscustomobject]@{ Code = $code; Held = $false; Reason = ''; TemplatesPending = $pendText; TemplatesPendingFingerprint = $pendFp }
@@ -2038,7 +2112,7 @@ function Get-SIUpdaterSourceKind {
 function Get-SIUpdaterAutoSwitches {
     <#
         The customer's two switches for this run (SI-ProAutomation.ps1): the Pro settings database first (-Store; a store
-        that could not be opened = -StoreFailed), then the job's environment, else ON. An unreadable database turns both
+        that could not be opened = -StoreFailed), else ON -- never the job's environment (DATA-SI3-B011). An unreadable database turns both
         Invardia steps off for this run -- a switch set to off there is never overruled. Without SI-ProAutomation.ps1 in the
         image (an image built before the switches): $null, and both steps run as before.
     #>
@@ -2158,16 +2232,33 @@ function Get-SIUpdaterFeedRetiredReason {
     'SecurityInsight''s own update feed is RETIRED -- Pro updates come only from Invardia''s platform (signed manifests, the ring SI released to). Nothing was changed. Move this updater with: setup\Install-SIUpdaterJob.ps1 -Source invardia -UpdateRing <0-3> ... -Apply (it removes the feed link from the job).'
 }
 
+function Resolve-SIUpdaterSourceSetting {
+    <#
+        PURE. DATA-SI3-B011: the update SOURCE of this install. -Setting: SI_Updater_Source from the install's database
+        ('' = no row, or the database not read). -JobSource / -JobSourceUrl: the job's OLD SI_UPDATER_SOURCE / SI_UPDATER_SOURCE_URL
+        -- read ONLY as the fail-safe while no row exists (accepted.json knownLeftovers): a job that still carries SI's retired
+        feed updates NOTHING, never Invardia. Returns @{ Run ($false = change nothing); Source ('' | invardia | community | feed);
+        Line }.
+    #>
+    param([AllowEmptyString()][string]$Setting, [AllowEmptyString()][string]$JobSource, [AllowEmptyString()][string]$JobSourceUrl)
+    $s = "$Setting".Trim().ToLowerInvariant()
+    $retired = 'SecurityInsight''s own update feed is RETIRED -- updates come only from Invardia''s platform (signed manifests, the ring SI released to). Nothing was changed.'
+    if ($s -eq 'feed') { return [pscustomobject]@{ Run = $false; Source = 'feed'; Line = ('update source: feed (the setting SI_Updater_Source). {0} Set SI_Updater_Source to invardia (or community) on the Settings page to take releases from Invardia.' -f $retired) } }
+    if ($s -in 'invardia', 'community') { return [pscustomobject]@{ Run = $true; Source = $s; Line = ('update source: {0} (the setting SI_Updater_Source)' -f $s) } }
+    # no row: the job's old values decide ONLY whether this is a retired-feed job -- then nothing changes until the setting is there
+    $kind = try { Get-SIUpdaterSourceKind -Source $JobSource -SourceUrl $JobSourceUrl } catch { 'feed' }
+    if ($kind -eq 'feed') { return [pscustomobject]@{ Run = $false; Source = ''; Line = ('update source: not recorded, and this updater job still carries SecurityInsight''s retired update feed. {0} Set SI_Updater_Source (invardia or community) on the Settings page, or move the job with setup\Install-SIUpdaterJob.ps1 -Source invardia ... -Apply.' -f $retired) } }
+    [pscustomobject]@{ Run = $true; Source = ''; Line = '' }
+}
+
 function Invoke-SIUpdaterCore {
     param([hashtable]$Env = @{})
     $get = { param($k, $d = '') $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { $d } else { "$v".Trim() } }
-    # SI's own feed is retired: an updater still set up for it changes nothing (no sign-in, no read) and says how to move.
-    $retired = Get-SIUpdaterFeedRetiredReason -Source (& $get 'SI_UPDATER_SOURCE') -SourceUrl (& $get 'SI_UPDATER_SOURCE_URL')
-    if ($retired) { Write-UpdLog $retired; return 0 }
+    # (DATA-SI3-B011: the source is the setting SI_Updater_Source; the job's old SI_UPDATER_SOURCE / _SOURCE_URL only keep a
+    # retired-feed job from changing anything while no row exists -- Resolve-SIUpdaterSourceSetting, after the settings read)
     $tenant = & $get 'SI_UPDATER_TENANT_ID'; $client = & $get 'SI_UPDATER_CLIENT_ID'; $sub = & $get 'SI_UPDATER_SUBSCRIPTION_ID'
     $rg = & $get 'SI_UPDATER_RESOURCE_GROUP'; $acrName = & $get 'SI_UPDATER_ACR'
     $pfx = & $get 'SI_UPDATER_CERT_PFX_B64'; $pfxPw = & $get 'SI_UPDATER_CERT_PASSWORD'
-    $blocked = @((& $get 'SI_UPDATER_BLOCK') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     # #350 / #222: SI_UPDATER_AUTH = ManagedIdentity signs in as the job's user-assigned identity (SI_UPDATER_CLIENT_ID = its
     # client id) -- no certificate in the vault at all, as PIM's ca-pim-update. Default: the SPN by certificate.
     $auth = Get-SIUpdaterAuthMode -Auth (& $get 'SI_UPDATER_AUTH')
@@ -2203,6 +2294,24 @@ function Invoke-SIUpdaterCore {
     # #427 / #1735: the telemetry switch on the Settings page and what earlier reports said, read when this run is reported -- the
     # 15-minute check included (it ends before the steps below)
     $script:SIUpdaterProStore = $proStore
+    # DATA-SI3-B011: the updater's settings (the gates, the switches, the addresses) -- read ONCE, from the database only. Not
+    # readable: every control switch takes its safe value (Get-SIUpdaterSetting), the others the code's own default
+    # (a test session that set its own settings and opened no database keeps them: the tests' one seam for the settings --
+    # gated on Pester on the line below, the guard's class-E rule, DATA-IN-SQL-1 2b; listed in accepted.json knownLeftovers)
+    $keepTestSettings = [bool](-not $proStore -and -not $proStoreError -and $global:SI_UpdaterSettings -and (Get-Module -Name Pester))
+    if (-not $keepTestSettings) { $global:SI_UpdaterSettings = if ($proStoreError) { [pscustomobject]@{ Ok = $false; Values = @{}; Secrets = @{}; Error = $proStoreError } }
+                                 elseif ($proStore -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { Read-SIProSolutionSettings -Store $proStore }
+                                 else { [pscustomobject]@{ Ok = $false; Values = @{}; Secrets = @{}; Error = 'the database pointer is not on the updater job' } } }
+    # the licence request's address: the setting, checked by the licence client against Invardia's own hosts (Get-SILicenceRequestBaseUrl)
+    $global:SI_LicenseRequest_BaseUrl = if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_LicenseRequest_BaseUrl' } else { '' }
+    # DATA-SI3-B011: THE UPDATE SOURCE -- the setting SI_Updater_Source. Until a row exists, an updater job that still carries
+    # SI's retired feed (its old SI_UPDATER_SOURCE = feed, or a feed link SI_UPDATER_SOURCE_URL) changes NOTHING -- never Invardia
+    # (the one fail-safe read of the job's old values; accepted.json knownLeftovers)
+    $srcPick = Resolve-SIUpdaterSourceSetting -Setting $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Source' } else { '' }) -JobSource (& $get 'SI_UPDATER_SOURCE') -JobSourceUrl (& $get 'SI_UPDATER_SOURCE_URL')
+    if ($srcPick.Line) { Write-UpdLog $srcPick.Line }
+    if (-not $srcPick.Run) { return 0 }
+    # SI_Updater_Block: the releases the customer never takes (control switch; failSafe = none blocked; a security release passes)
+    $blocked = @($(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Block' } else { '' }) -split '[,\s]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })   # components only ('engine-image', space or comma separated)
     # 3.1.92: a post-roll database setup that did not run (pending for THIS code's version) is run by the updater's NEXT run
     # of any kind -- the image check, a plain or scheduled run -- never only by the next update (the post-roll run does its
     # own). Under the install's lock, never beside a run of the job; read back; still pending = si-upd-0814 again
@@ -2300,9 +2409,13 @@ function Invoke-SIUpdaterCore {
         # the updater lacks its Key Vault right (the updater setup not re-run with its role grants): the customer's action,
         # reported as such (kv-403, Outcome warning, the exact command) -- never an update failure
         foreach ($t in @($(if ($ho.PSObject.Properties['CustomerAction']) { $ho.CustomerAction }))) { if (Get-Command -Name Add-SIUpdaterCustomerAction -ErrorAction SilentlyContinue) { Add-SIUpdaterCustomerAction -Step 'secret-handover' -Text $t -Class 'kv-403' } }
+        # the hand-over key ends within 90 days and has no successor (or has ended): a warning with its code, never a failed update
+        if ($ho.PSObject.Properties['KeyWarning'] -and $ho.KeyWarning) { Write-UpdLog ('WARNING: {0} ({1})' -f $ho.KeyWarning, $script:SIHandoverKeyWarnCode); Add-SIUpdaterFailureIf 'secret-handover' $ho.KeyWarning $script:SIHandoverKeyWarnCode }
         # the setup report's secret-handover control (cfg.InstallState 'SecretHandover', read by the heartbeat)
-        if ($proStore -and (Get-Command -Name Get-SIHandoverControlState -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterStateRow -Store $proStore -Name 'SecretHandover' -State (Get-SIHandoverControlState -Result $ho) }
+        if ($proStore -and (Get-Command -Name Get-SIHandoverControlState -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterStateRow -Store $proStore -Name 'SecretHandover' -State (Get-SIHandoverControlState -Result $ho) -ExpiresUtc $(if ($ho.PSObject.Properties['Key'] -and $ho.Key) { $ho.Key.ExpiresUtc }) }
     }
+    # the end dates of the secrets are set when this run ends (Complete-SIUpdaterSecretDates): it is signed in and it is not a check
+    $global:SI_UpdaterSecretDates = @{ KeyVault = (& $get 'SI_UPDATER_KEY_VAULT'); SubscriptionId = "$sub"; ResourceGroup = "$rg" }
     # THE WEB APP'S SIGN-IN KEYS, ENCRYPTED (Pro, every run until done): its Key Vault key, the web identity's use of THAT key
     # only, then DataProtection__KeyVaultKeyId on the web app (setup\_shared\SI-WebKeyRing.ps1). Never a failed update.
     if ($proStore -and $updMode -ne 'apply-settings' -and (Get-Command -Name Invoke-SIUpdaterWebKeyRing -ErrorAction SilentlyContinue) -and (& $get 'SI_UPDATER_KEY_VAULT')) {
@@ -2340,8 +2453,17 @@ function Invoke-SIUpdaterCore {
                 # so it is exactly Invoke-RestMethod (-ErrorAction Stop) -- no direct call in this file (the raw-call ratchet)
                 $pcGet = { param([string]$Uri, [hashtable]$Headers) Invoke-SIRestMethod -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 15 }
                 # SEC-RELEASE-TIMELINE-1 (3.1.92): the security image release overview, at most hourly, recorded for the web app's page (never throws)
-                $sirLib = Join-Path $siAutoRoot 'setup/_shared/SI-SecurityImageReleases.ps1'; if (Test-Path -LiteralPath $sirLib) { try { . $sirLib; $sir = Invoke-SISecurityImageReleaseRead -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL'); if ($sir.Line) { Write-UpdLog $(if ($sir.Action -eq 'failed') { 'WARNING: ' + $sir.Line } else { $sir.Line }) } } catch { Write-UpdLog ('WARNING: security image release overview: not read ({0})' -f $_.Exception.Message) } }
-                $pc = Invoke-SISupportPortalConsent -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (& $get 'SI_UPDATER_INVARDIA_BASE_URL')
+                # 3.1.122: recorded Community, no yes to "Connect this install to Invardia" and no licence that counts here -- the stored key is
+                # not sent for this overview (a page of dates; the images themselves come another way, without a key). The last record stays.
+                $sirKey = $pcKey
+                if ($sirKey -and (Get-Command -Name Get-SIUpdaterForceLicence -ErrorAction SilentlyContinue)) {
+                    $sirLic = Get-SIUpdaterForceLicence -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -CommunityOnly
+                    if ($sirLic -and -not $sirLic.UseKey) { $sirKey = '' }
+                }
+                $sirLib = Join-Path $siAutoRoot 'setup/_shared/SI-SecurityImageReleases.ps1'; if ((Test-Path -LiteralPath $sirLib) -and ($sirKey -or -not $pcKey)) { try { . $sirLib; $sir = Invoke-SISecurityImageReleaseRead -Get $pcGet -Sql $proStore.Invoke -InstallKey $sirKey -BaseUrl (Get-SIUpdaterBaseUrl); if ($sir.Line) { Write-UpdLog $(if ($sir.Action -eq 'failed') { 'WARNING: ' + $sir.Line } else { $sir.Line }) } } catch { Write-UpdLog ('WARNING: security image release overview: not read ({0})' -f $_.Exception.Message) } }
+                # the stored key IS sent here, also at a Community installation without its yes: the customer asked for this support, and
+                # without the read a support level they withdrew in the portal would stay on
+                $pc = Invoke-SISupportPortalConsent -Get $pcGet -Sql $proStore.Invoke -InstallKey $pcKey -BaseUrl (Get-SIUpdaterBaseUrl)
                 # #1637: the Support app id Invardia named in THIS answer -- the only one the support query gives the Sender right to
                 $global:SI_UpdaterInvardiaSupportAppId = if ($pc -and $pc.PSObject.Properties['AppId']) { [string]$pc.AppId } else { '' }
                 $global:SI_UpdaterInvardiaEnvironmentId = if ($pc -and $pc.PSObject.Properties['EnvironmentId']) { [string]$pc.EnvironmentId } else { '' }
@@ -2368,6 +2490,26 @@ function Invoke-SIUpdaterCore {
                     $mr = Invoke-SISupportConsentMirror -ProSql $proStore.Invoke -Open { param([string]$Database) (New-SIUpdaterProStore -Server $__siMirrorServer -Database $Database -SubscriptionId $__siMirrorSub).Invoke }
                     foreach ($l in @($mr.Lines)) { Write-UpdLog $l }
                 }
+                # #1775 (framework SUPPORT-ACCESS-1): the level None (or a change back) reaches the databases NOW: the database
+                # setup job removes the Support app's and the support read's users (or makes them again), read back -- started
+                # by this run only when there is something to do (setup\_shared\SI-DbInitJob.ps1 Invoke-SIDbInitSupportLevel)
+                if ($pc.Action -ne 'planned' -and (Get-Command -Name Invoke-SIUpdaterSupportLevelDbInit -ErrorAction SilentlyContinue)) {
+                    $global:SI_UpdaterStep = 'support-consent'
+                    $slSleep = if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { { param($s) Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'the database setup job' } } else { { param($s) Start-Sleep -Seconds $s } }
+                    $slRes = Invoke-SIUpdaterSupportLevelDbInit -SIRoot $siAutoRoot -Store $proStore -ResourceGroup $rg -SubscriptionId $sub -Env $Env -Seams @{ Sleep = $slSleep }
+                    if ($slRes -and [string]$slRes.Action -eq 'ok' -and -not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { $auLib2 = Join-Path $siAutoRoot 'engine/pro-settings/SI-Audit.ps1'; if (Test-Path -LiteralPath $auLib2) { try { . $auLib2 } catch { } } }
+                    if ($slRes -and [string]$slRes.Action -eq 'ok' -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
+                        try {
+                            $slRec = [string](@(& $proStore.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'DbJobSupportLevel';" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } else { $_.Value } }) | Select-Object -First 1)
+                            $slO = if ($slRec) { $slRec | ConvertFrom-Json } else { $null }
+                            if ($slO -and [string]$slO.state -in 'removed', 'restored') {
+                                $null = Write-SIAuditEvent -Invoke $proStore.Invoke -Action 'support.consent.applied' -Actor 'caj-si-updater' -ActorSource 'job' -Target '/cfg/SupportConsent' -Reason 'the level set in the Invardia portal' `
+                                    -OutcomeText $(if ([string]$slO.level -eq 'none') { 'support level None: the Invardia Support app''s read-only user and the support read''s user removed from every SecurityInsight database, read back' } else { 'support level no longer None: the Invardia Support app''s read-only user made again where None removed it, read back' }) `
+                                    -After ([ordered]@{ level = [string]$slO.level; state = [string]$slO.state; app = [string]$slO.app; read = $(if ($slO.PSObject.Properties['read']) { [string]$slO.read } else { '' }) })
+                            }
+                        } catch { Write-UpdLog ('support level: the audit row could not be written ({0})' -f $_.Exception.Message) }
+                    }
+                }
             } catch { Write-UpdLog ('WARNING: support consent (Invardia portal): not applied ({0}) -- the next run tries again' -f $_.Exception.Message) }
         }
         # the queue Invardia puts a support request on (made when missing, read back; never fails the run)
@@ -2387,6 +2529,12 @@ function Invoke-SIUpdaterCore {
         if (Get-Command -Name Invoke-SIUpdaterSupportStandingRecheck -ErrorAction SilentlyContinue) {
             $global:SI_UpdaterStep = 'support-standing'
             $null = Invoke-SIUpdaterSupportStandingRecheck -SIRoot $siAutoRoot -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -Server $proSql
+        }
+        # #1764 (framework SQL-VA-BASELINE-1 v3): Defender's SQL vulnerability-assessment baseline -- recorded only for an exact
+        # match of the newest scan, the live sets and this install's own grants; a row no longer expected taken out; nothing
+        # while a support session is open. Never fails the run (no step name of its own: it adds no failure)
+        if ($proStore -and $siAutoRoot -and (Get-Command -Name Invoke-SIUpdaterSqlVaBaselineStep -ErrorAction SilentlyContinue)) {
+            $null = Invoke-SIUpdaterSqlVaBaselineStep -SIRoot $siAutoRoot -Store $proStore -SubscriptionId $sub -ResourceGroup $rg -Server $proSql
         }
         # #1547: the signed support procedures that are an EARLIER release's text, per product database -- read only; said as a
         # Support-app step (Invardia re-signs them through the Support app); this release's text everywhere = nothing said
@@ -2449,6 +2597,10 @@ function Invoke-SIUpdaterCore {
     # #1151 (6) SEC-03: the install's Key Vault to purge protection ON (both editions; read, PATCH only when off, read back with
     # retries; one-way, said). Never fails or holds the update.
     $null = Invoke-SIUpdaterKeyVaultPurgeStep -Env $Env -SubscriptionId $sub -ResourceGroup $rg
+    # the install's own container registry to admin user OFF (both editions; only when nothing pulls with its password, a
+    # complete read first, read back). Never fails or holds the update.
+    $global:SI_UpdaterStep = 'settings'
+    $null = Invoke-SIUpdaterRegistryAdminStep -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName
     # #1559: SQL auditing to the new-install state (on; the change groups; SI's own engine / web / MCP traffic left out by one
     # filter; a foreign audit target left as it is), read back. Never fails or holds the update.
     $global:SI_UpdaterStep = 'settings'
@@ -2483,9 +2635,8 @@ function Invoke-SIUpdaterCore {
     $global:SI_UpdaterStep = 'licence'
     # framework PRO-COMMUNITY-SAME (opt-in, owner 2026-11-11): the licence request carries the tenant -- a Community install that
     # did not say yes to "Connect this install to Invardia" (SI_Invardia_Connect) never asks; a Pro install asks, as before
-    $connGet = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
-    $connRoute = (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition (Get-SIUpdaterInstallEdition -SubscriptionId $sub -ResourceGroup $rg) -Source (& $connGet 'SI_UPDATER_SOURCE')).Route
-    $licenceAsk = Test-SIUpdaterInvardiaConnected -Route $connRoute -Get $connGet
+    $connRoute = (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition (Get-SIUpdaterInstallEdition -SubscriptionId $sub -ResourceGroup $rg -Store $proStore) -Source $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Source' } else { '' })).Route
+    $licenceAsk = Test-SIUpdaterInvardiaConnected -Route $connRoute
     $global:SI_UpdaterConnected = $licenceAsk
     # SI_UPDATER_LICENCE_PULL = request:pro-business | request:pro-enterprise | request:previous (Invardia 2026-11-20): a licence
     # request of that edition filed ONCE, then pulled on each update until Invardia delivers; installed only when it verifies
@@ -2497,7 +2648,11 @@ function Invoke-SIUpdaterCore {
                     -Switch $(if ($switches) { $switches['SI_LicenseRequest_Auto'] } else { $null })
     }
     if ($updMode -eq 'post-roll') { $lr = $null }   # #1262: the post-roll run asks for no licence (see below)
-    elseif (-not $licenceAsk) { Write-UpdLog ('licence request: ' + (Get-SIInvardiaConnectSkipText -What 'no licence request')); $lr = $null }
+    elseif (-not $licenceAsk) { Write-UpdLog ('licence request: ' + (Get-SIInvardiaConnectSkipText -What 'no licence request')); $lr = $null
+        # an installed licence counts without the yes: verified offline and recorded, and a valid Pro licence for this tenant makes
+        # the install Pro. BEFORE the update step, which reads the edition again. No licence installed: nothing said or written.
+        $null = Invoke-SIUpdaterInstalledLicence -Env $Env -SubscriptionId $sub -Log { param($m) Write-UpdLog $m } -Store $proStore -QuietWithoutLicence
+    }
     else {
     $lr = Invoke-SIUpdaterLicenceRequest -Env $Env -SubscriptionId $sub -Log { param($m) Write-UpdLog $m } -Store $proStore `
                 -Switch $(if ($switches) { $switches['SI_LicenseRequest_Auto'] } else { $null })
@@ -2550,13 +2705,40 @@ function Invoke-SIUpdaterCore {
     if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }
     $secArg = @{}; if ($secOnly) { $secArg.SecurityOnly = $true }
     $rcInvardia = (Invoke-SIUpdaterFromInvardia -Env $Env @secArg -SubscriptionId $sub -ResourceGroup $rg -AcrName $acrName -Blocked $blocked -Store $proStore `
-                -Deployed (Get-SIUpdaterDeployed -ResourceGroup $rg -AcrName $acrName -SubscriptionId $sub -Env $Env) -AcceptFingerprint (& $get 'SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT'))
+                -Deployed (Get-SIUpdaterDeployed -ResourceGroup $rg -AcrName $acrName -SubscriptionId $sub -Env $Env))   # DATA-SI3-B011: a template change is accepted on the Template releases page only (never a job setting)
     # (updates off and no security release installed: none of the steps that follow an update)
     if ($secOnly -and -not $global:SI_UpdaterSecurityRelease) { return $rcInvardia }
     Invoke-SIUpdaterWebAppStepsAfter -Rc $rcInvardia -Env $Env -Store $proStore -SubscriptionId $sub -ResourceGroup $rg
     # after a roll that ended well: the schema step may have re-stated the vulnerable-item view (idempotent: unchanged = nothing)
     if ("$(@($rcInvardia)[-1])".Trim() -eq '0') { $null = Invoke-SIUpdaterVulnViewStep -Store $proStore }
     return $rcInvardia
+}
+
+function Invoke-SIUpdaterDataMovePostRoll {
+    <#
+        DATA-SI3-B004 / 030 in the post-roll run (_shared/SI-UpdaterDataMove.ps1 Invoke-SIDataMovePostRoll): the edition alert the
+        settings move left pending, as this run's report (si-upd-0830, a warning -- once), and the install record's wiring filled
+        again (the updater job's own moved values STAY on it in 3.1.112: expand first, contract later). The pointer helpers come from the solution's container\_shared\SI-ContainerConfig.ps1 (loaded here, in this
+        function's scope only). No database, no move file, no solution root: nothing. Never throws.
+    #>
+    param([hashtable]$Env = @{}, $Store, [string]$SubscriptionId, [string]$ResourceGroup)
+    try {
+        if (-not $Store -or -not $siAutoRoot -or -not (Get-Command -Name Invoke-SIDataMovePostRoll -ErrorAction SilentlyContinue)) { return $null }
+        $cc = [IO.Path]::Combine($siAutoRoot, 'container', '_shared', 'SI-ContainerConfig.ps1')
+        if (-not (Get-Command -Name ConvertTo-SIJobPointerEnv -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $cc)) { . $cc }
+        $rel = ''; try { $rel = ([IO.File]::ReadAllText([IO.Path]::Combine($siAutoRoot, 'VERSION'))).Trim() } catch { $rel = '' }
+        if (-not $rel) { return $null }
+        $jobsPath = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider 'Microsoft.App/jobs'
+        $seams = @{
+            ListJobs = { @(Invoke-SIUpdaterArm -Path $jobsPath -List -ApiVersion '2025-07-01' | Where-Object { $_ }) }
+            PatchJob = { param($Name, $Body)
+                try { $null = Invoke-SIUpdaterArm -Method PATCH -Path ('{0}/{1}' -f $jobsPath, $Name) -Body $Body -ApiVersion '2025-07-01'; [pscustomobject]@{ Status = 200; Body = '' } }
+                catch { [pscustomobject]@{ Status = 400; Body = $_.Exception.Message } } }
+            Log      = { param($m) Write-UpdLog $m }
+            Send     = { param($Text, $Code) Write-UpdLog ('WARNING: ' + $Text); Add-SIUpdaterFailureIf 'post-roll' $Text $Code }
+        }
+        Invoke-SIDataMovePostRoll -Seams $seams -Store $Store -Root $siAutoRoot -UpdaterRoot $PSScriptRoot -Release $rel -UpdaterJob (Get-SIUpdaterInstallName -Role updater -Env $Env)
+    } catch { Write-UpdLog ('settings move: the follow-ups did not run ({0}) -- the next post-roll run tries again' -f $_.Exception.Message); $null }
 }
 
 function Invoke-SIUpdaterPostRollRun {
@@ -2582,6 +2764,12 @@ function Invoke-SIUpdaterPostRollRun {
         $global:SI_UpdaterStep = 'post-roll'
     }
     Invoke-SIUpdaterWebAppStepsAfter -Rc 0 -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    # DATA-SI3-B004 (coordinator 2026-12-22, decision 2 (a)): AFTER the roll only -- the web app and the updater run this release,
+    # so nothing writes cfg.Setting directly any more: the direct write is taken away (idempotent; waits while the web app is older)
+    if (Get-Command -Name Invoke-SIUpdaterSettingDenyStep -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterSettingDenyStep -SIRoot $siAutoRoot -Store $Store -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
+    # DATA-SI3-B004 / 030: the settings move's follow-ups in the release's own code -- the edition alert it left (once), and the
+    # updater job's own moved values off the job (only those no code of this release reads). Never fails the run.
+    $null = Invoke-SIUpdaterDataMovePostRoll -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     # the release's schema step may have re-stated the vulnerable-item view to today's columns: the switched-on ones again
     $null = Invoke-SIUpdaterVulnViewStep -Store $Store
     # SI #1414 THE LAST STEP, in the release's own code: nothing old answers -- one active revision per container app with an
@@ -2716,12 +2904,10 @@ function Invoke-SIUpdaterBuiltInAuthStep {
           [scriptblock]$FrontDataClean, [hashtable]$FrontRegistry, [scriptblock]$FrontKeyVault, [string]$FrontVaultName)
     try {
         # SECURE-WEB-1 (3.1.82, owner + Invardia: ON BY DEFAULT, NO OPT-OUT -- as PIM and EPS): every update applies it and
-        # reads it back. The job setting SI_Updater_BuiltInAuth is no longer read as a switch: off / plan / redirect / any
-        # other word is said once and the sign-in is applied all the same.
-        $v = if ($Env.ContainsKey('SI_Updater_BuiltInAuth')) { "$($Env['SI_Updater_BuiltInAuth'])" } else { "$([Environment]::GetEnvironmentVariable('SI_Updater_BuiltInAuth'))" }
+        # reads it back. No switch (the job setting SI_Updater_BuiltInAuth was retired in 3.1.82 and is not read -- DATA-SI3-B011).
+        $v = ''
         $mode = Get-SIBuiltInAuthUpdaterMode -Value $v
         if (-not $Converge -and -not (Get-Command -Name Invoke-SIBuiltInAuthConverge -ErrorAction SilentlyContinue)) { Write-UpdLog 'WARNING: built-in sign-in: not checked -- its library is not loaded; the next update tries again'; return $null }
-        if ("$v".Trim() -and "$v".Trim() -notmatch '^(?i)apply$') { Write-UpdLog ("built-in sign-in: the updater job's SI_Updater_BuiltInAuth='{0}' is no longer read -- Microsoft's sign-in is applied on every install" -f "$v".Trim()) }
         $last = @($Rc)[-1]
         if ($null -ne $last -and "$last".Trim() -ne '0') { Write-UpdLog 'built-in sign-in: not checked -- this update did not complete; the next update checks it'; return $null }
         $global:SI_UpdaterStep = 'post-roll'
@@ -2755,7 +2941,7 @@ function Invoke-SIUpdaterBuiltInAuthStep {
             if ($r.PSObject.Properties['WebIdentityName'] -and "$($r.WebIdentityName)".Trim()) { $args2['IdentityName'] = "$($r.WebIdentityName)".Trim() }
             if ($Probe) { $args2['Probe'] = $Probe }
             $k = & $KeyRingMove $args2
-            foreach ($l in @($k.Lines)) { if ("$l".Trim()) { Write-UpdLog $(if ($k.Ok) { "$l" } else { 'WARNING: ' + "$l" }) } }
+            foreach ($l in @($k.Lines)) { if ("$l".Trim()) { Write-UpdLog $(if ($k.Ok -or "$l" -like 'WARNING:*') { "$l" } else { 'WARNING: ' + "$l" }) } }
             foreach ($s in @($(if ($k -and $k.PSObject.Properties['Support']) { $k.Support }))) {
                 if ("$s".Trim() -and (Get-Command -Name Add-SIUpdaterCustomerAction -ErrorAction SilentlyContinue)) { Add-SIUpdaterCustomerAction -Step 'post-roll' -Text ('Support-app step: ' + "$s") -Class 'arm-403' }
             }
@@ -2906,7 +3092,7 @@ function Invoke-SIUpdaterFailureReport {
     <#
         #1735: the ONE report of this run, and the ok report of an update that ended well (Send-SIUpdaterFailureReports).
         #427: at the end of the run, every failure it recorded (and a non-zero exit with none recorded) goes to Invardia's
-        uplink: the telemetry switch (the Settings page, then SI_TELEMETRY_ENABLED on the job), identified with the install
+        uplink: the telemetry switch (the Settings page only -- DATA-SI3-B011), identified with the install
         key from the Key Vault when there is one, anonymous otherwise. Never throws, never changes the exit code.
         -ReadKey { } -> the install key ('' = none) -- the test seam; default: the Key Vault secret over REST (only when a
         failure is to be reported).
@@ -2923,7 +3109,9 @@ function Invoke-SIUpdaterFailureReport {
         if ($clean -and -not $global:SI_UpdaterCompleted) { return @() }
         $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }
         $settings = $null
-        if ($script:SIUpdaterProStore -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { try { $settings = Read-SIProSolutionSettings -Store $script:SIUpdaterProStore } catch { $settings = $null } }
+        # (the settings this run read once, at its start -- else read now)
+        if ($global:SI_UpdaterSettings -and $global:SI_UpdaterSettings.PSObject.Properties['Ok'] -and $global:SI_UpdaterSettings.Ok) { $settings = $global:SI_UpdaterSettings }
+        elseif ($script:SIUpdaterProStore -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { try { $settings = Read-SIProSolutionSettings -Store $script:SIUpdaterProStore } catch { $settings = $null } }
         $mode = & $get 'SI_UPDATER_MODE'
         if (-not $Memory) { try { $Memory = Get-SIUpdaterReportMemory -Store $script:SIUpdaterProStore -Mode $mode -Env $Env } catch { $Memory = $null } }
         # nothing installed, nothing recorded, and nothing said earlier that is still open: no report, and nothing more is read
@@ -2932,15 +3120,11 @@ function Invoke-SIUpdaterFailureReport {
             $m0 = ConvertFrom-SIUpdaterReportMemory $keptNow
             if (-not $m0.Failed -and -not $m0.Steps.Count) { return @() }
         }
-        $tev = & $get 'SI_TELEMETRY_ENABLED'
-        # #918: in a Pester session the process-wide value is the test gate's (SI_TEST_GATE=1), not the test's
-        if (-not $Env.ContainsKey('SI_TELEMETRY_ENABLED') -and "$env:SI_TEST_GATE" -eq '1' -and (Get-Module -Name Pester)) { $tev = '' }
-        $on = Test-SIUpdaterTelemetryOn -Settings $settings -EnvValue $tev
+        # DATA-SI3-B011: the Settings switch only (never the job's SI_TELEMETRY_ENABLED)
+        $on = Test-SIUpdaterTelemetryOn -Settings $settings
         # B-M2 / F2 (owner, relayed by Invardia: "consent comes first"): the queue start's codes (si-upd-0811 / 0812 / 0816) reach
         # Invardia on THIS path -- the updater's own run report, independent of the engine (the heartbeat's copy also reports
-        # them). The customer's opt-out wins, the Settings switch OR the job's SI_TELEMETRY_ENABLED: then they are not sent here.
-        # Documented residual: the engine could set the job variable to off (a value on a job template it can still change);
-        # the heartbeat copy still reports, and the variable must be true / false (anything else is drift, si-upd-0812).
+        # them). The customer's opt-out on the Settings page wins: then they are not sent here.
         $onlyCodes = @()
         $key = ''; $iid = ''
         if ($on) {
@@ -2959,6 +3143,18 @@ function Invoke-SIUpdaterFailureReport {
         if ($PriorHealth -and (Get-Command -Name Send-SIUpdaterFailureReports).Parameters.ContainsKey('PriorHealth')) { $a.PriorHealth = $PriorHealth }
         Send-SIUpdaterFailureReports @a
     } catch { @() }
+}
+
+function Complete-SIUpdaterSecretDates {
+    <# The last step of an update run: the end dates of the secrets (SI-UpdaterSecretExpiry.ps1), after everything this run stored. Only
+       when the run came past its secret hand-over (a check, a wake or a run that ended before it sets none). Never throws. #>
+    param([AllowEmptyString()][string]$SIRoot)
+    try {
+        $w = $global:SI_UpdaterSecretDates; $global:SI_UpdaterSecretDates = $null
+        if (-not $w -or -not (Get-Command -Name Invoke-SIUpdaterSecretDates -ErrorAction SilentlyContinue)) { return }
+        $null = Invoke-SIUpdaterSecretDates -Rest (Get-SIUpdaterRest) -KeyVault $w.KeyVault -Store $script:SIUpdaterProStore -Settings $global:SI_UpdaterSettings `
+                    -SubscriptionId $w.SubscriptionId -ResourceGroup $w.ResourceGroup -SIRoot $SIRoot -Log { param($m) Write-UpdLog $m }
+    } catch { Write-UpdLog ('WARNING: secret end dates: {0}' -f $_.Exception.Message) }
 }
 
 if (-not $DefineOnly) {
@@ -2990,6 +3186,7 @@ if (-not $DefineOnly) {
         }
         # #506: the tracked run's last stage (done / failed / rolled back / waiting); never changes the exit code
         try { if (Get-Command -Name Stop-SIUpdateTrack -ErrorAction SilentlyContinue) { $null = Stop-SIUpdateTrack -ExitCode $rc } } catch { }
+        Complete-SIUpdaterSecretDates -SIRoot "$siAutoRoot"
         if (Get-Command -Name Stop-SIUpdateWatch -ErrorAction SilentlyContinue) { Stop-SIUpdateWatch }
         $null = Invoke-SIUpdaterFailureReport -ExitCode $rc -StartedAt $updStarted
         # the update's own sign of life ends with it (a later update or the pipeline never waits 15 minutes for a finished one)

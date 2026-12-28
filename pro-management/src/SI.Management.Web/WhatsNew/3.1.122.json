@@ -1,0 +1,42 @@
+{
+  "version": "3.1.122",
+  "date": "2026-12-27",
+  "type": "feature",
+  "summary": "Large reports are read completely, and a score or count says when a report behind it has no result yet.",
+  "new": [
+    {
+      "title": "The web app runs on demand",
+      "text": "The web app of a new installation starts when somebody opens it, and the price estimate follows. Existing installations keep their choice."
+    },
+    {
+      "title": "End dates of the licence and certificate",
+      "text": "The licence and your own certificate show their real end date in the Key Vault. If you set an end date on a credential you saved, SecurityInsight keeps it and reminds you from 30 days ahead."
+    },
+    {
+      "title": "A saved change waits for sign-in keys",
+      "text": "When Microsoft's sign-in keys cannot be read, a saved change waits and is checked again by itself. The page says why no new run starts, and a mail tells you when it takes long."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Large reports are read in smaller parts",
+      "text": "Large device, identity and Azure recommendation reports are divided to fit what Microsoft Defender accepts, and compared with their source. A report that cannot be compared says so, and no finding is closed on it."
+    },
+    {
+      "title": "Figures say when a report is missing",
+      "text": "A score reads \"at most\" and a count \"at least\" while a report has no result, and the report is named. Pages, files and mails name each report that is not from the last run, with its date."
+    },
+    {
+      "title": "Licence: recognized, not known, did not run",
+      "text": "A valid Pro licence counts without a connection to Invardia. A licence that cannot be read for a moment is \"not known\", and a job stopped by the licence shows \"Did not run\" with the reason."
+    },
+    {
+      "title": "Mail rights only where mail is sent",
+      "text": "Only the identities that send mail get the right to send mail. Rights given earlier are named, not removed."
+    },
+    {
+      "title": "Known: some large summaries stay incomplete",
+      "text": "At very large installations, some attack path summaries and the summaries of Azure and Defender recommendations can still be not complete. They are shown as not complete, with the reason."
+    }
+  ]
+}

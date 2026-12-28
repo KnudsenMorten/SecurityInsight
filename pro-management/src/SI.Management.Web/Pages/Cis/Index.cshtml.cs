@@ -393,7 +393,7 @@ public class IndexModel : PageModel
         var col = Catalog.Find(c.Key);
         if (col is { Dynamic: true }) return CiDoc.Text(row.TryGetValue(c.Key, out var v) ? Convert.ToString(v, CultureInfo.InvariantCulture) : null);
         if (c.Key == "RiskFactors") return string.Join("; ", CollectionPageModel.Text(c, row, csv).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-        return CollectionPageModel.Text(c, row, csv);
+        return Found.CiColumn(c.Key, row) ?? CollectionPageModel.Text(c, row, csv);
     }
 
     /// A cell as the grid shows it: long text is cut at 160 characters -- except the tier explanation, which is one sentence
@@ -406,7 +406,7 @@ public class IndexModel : PageModel
 
     public object? CellExcel(GridColumn c, IReadOnlyDictionary<string, object?> row) =>
         SI.Management.Web.Columns.GridLayout.IsExtra(c) ? SI.Management.Web.Columns.GridLayout.Excel(row, c.Key)
-        : Catalog.Find(c.Key) is { Dynamic: true } ? ExcelExport.Blank(CellText(c, row, csv: true)) : CollectionPageModel.ExcelValue(c, row);
+        : Catalog.Find(c.Key) is { Dynamic: true } ? ExcelExport.Blank(CellText(c, row, csv: true)) : Found.CiColumn(c.Key, row) ?? CollectionPageModel.ExcelValue(c, row);
 
     /// #856 a nameless CI's fallback (its IP / MAC address or source id), from the hidden column every CI statement carries;
     /// null when the CI has a name. Shown marked in the grid -- never as the name in an export.

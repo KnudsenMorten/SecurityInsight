@@ -63,6 +63,8 @@ DECLARE @s nvarchar(400);
 SET @s = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@n); EXEC (@s);
 SET @s = N'ALTER ROLE db_datawriter ADD MEMBER ' + QUOTENAME(@n); EXEC (@s);
 SET @s = N'ALTER ROLE db_ddladmin ADD MEMBER ' + QUOTENAME(@n); EXEC (@s);
+-- security review 3.1.112 findings 1 + 2: the settings writer's marker role (no right of its own; sql\si-pro-settings.sql creates it)
+IF DATABASE_PRINCIPAL_ID(N'si_setting_writer') IS NOT NULL AND ISNULL(IS_ROLEMEMBER(N'si_setting_writer', @n), 0) = 0 BEGIN SET @s = N'ALTER ROLE si_setting_writer ADD MEMBER ' + QUOTENAME(@n); EXEC (@s); END
 $sec
 SELECT @n AS UserName,
        IS_ROLEMEMBER(N'db_ddladmin', @n) AS DdlAdmin, IS_ROLEMEMBER(N'db_securityadmin', @n) AS SecurityAdmin,

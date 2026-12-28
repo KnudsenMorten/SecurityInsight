@@ -43,9 +43,10 @@ public sealed record RiskScorePanel(ExecKpi? Kpi, string Grain, DateTimeOffset? 
     /// What the panel shows: stored | risk-analysis | pending | none.
     public string Source => Stored ? "stored" : FromKpi ? "risk-analysis" : Pending ? "pending" : "none";
 
-    /// A cell as shown: the count, or "–" while the view's counts are pending.
-    public string Cell(string domain, string column) => Pending ? "–" : Fmt.Int(Count(domain, column));
-    public string TotalCell(string column) => Pending ? "–" : Fmt.Int(TotalCount(column));
+    /// A cell as shown: the count, or "–" while the view's counts are pending. 3.1.122: a domain asks for its own reports, so a
+    /// missing endpoint report leaves Identity and Azure plain; its own row and the total are "at least".
+    public string Cell(string domain, string column) => Pending ? "–" : Found.AtLeast(Count(domain, column), Found.Now.InDomain(domain));
+    public string TotalCell(string column) => Pending ? "–" : Found.AtLeast(TotalCount(column));
 
     /// The view's name, for the caption.
     public string ViewName => View == "technical" ? ExecutiveFigures.ActualName : ExecutiveFigures.LifecycleName;
@@ -74,7 +75,7 @@ public sealed record RiskScorePanel(ExecKpi? Kpi, string Grain, DateTimeOffset? 
 
     /// What the table counts, for its caption.
     public string Counts => Stored
-        ? (View == "technical" ? "every open finding of the run (exempted left out)" : "the open findings past their accepted time to fix, on active assets -- the ones this score counts as risks")
+        ? (View == "technical" ? "every open finding of the run (exempted left out)" : "the open findings past their accepted time to fix, on active assets: the ones this score counts as risks")
         : Grain == RiskExecGrain.Detailed ? "findings" : "distinct assets";
 
     /// The caption of a pending table: what it will count and when.

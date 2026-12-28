@@ -813,7 +813,7 @@ Describe '(3) the setup: the condition, the read-back, the pin, the executions, 
         # F2 (owner via Invardia: consent first): the customer's opt-out wins for the security codes too -- no forcing
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $src | Should -Not -Match ([regex]::Escape("(Test-SIUpdaterTelemetryOn -Settings `$settings -EnvValue '')"))
-        $src | Should -Match 'The customer''s opt-out wins'
+        $src | Should -Match 'The customer''s opt-out on the Settings page wins'
     }
     It 'a system-assigned identity on caj-si-updater is drift' {
         $u = New-WKUpdaterJob; $u.identity.type = 'SystemAssigned, UserAssigned'
@@ -1095,7 +1095,8 @@ Describe '(3) the setup: the condition, the read-back, the pin, the executions, 
         $null = Send-SIUpdaterFailureReports -On $false -Send { param($Step, $Text) $sent.Add($Step); [pscustomobject]@{ Status = 'sent' } }.GetNewClosure()
         $sent.Count | Should -Be 0 -Because 'the opt-out (Settings switch or the job''s SI_TELEMETRY_ENABLED) wins'
         $global:SI_UpdaterFailures = [System.Collections.Generic.List[object]]::new()
-        Test-SIUpdaterTelemetryOn -Settings $null -EnvValue 'false' | Should -BeFalse
+        Test-SIUpdaterTelemetryOn -Settings ([pscustomobject]@{ Ok = $true; Values = @{ SI_Telemetry_Enabled = 'false' }; Secrets = @{}; Error = '' }) | Should -BeFalse
+        Test-SIUpdaterTelemetryOn -Settings $null -EnvValue 'false' | Should -BeTrue -Because 'DATA-SI3-B011: the job''s SI_TELEMETRY_ENABLED is never read (not read = the safe value, on)'
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1')) | Should -Match 'THIS copy is computed by the engine -- a CONVENIENCE only'
     }
     It 'A-L3: a read-back record that cannot be read is not-checked, never "no record"; B-L2: other principals with a queue data role on a wake queue are reported' {

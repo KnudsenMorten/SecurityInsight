@@ -18,7 +18,8 @@ $script:SIHoldKindsCache = $null
 
 function Get-SIHoldKinds {
     <# The list, read once per process (-Path: the test seam, never cached). @{ Version; EscalateAfterDetailedRuns; Kinds =
-       @(@{ Kind; Code; EscalationCode; AcceptEmpty }) }. No kinds when the file cannot be read. #>
+       @(@{ Kind; Code; EscalationCode; AcceptEmpty; Uplink }) }. No kinds when the file cannot be read.
+       Uplink (#1786): $false = the kind's codes are not sent to Invardia (for a new kind, until it has taken them in); absent = sent. #>
     param([string]$Path)
     if (-not $Path -and $null -ne $script:SIHoldKindsCache) { return $script:SIHoldKindsCache }
     $p = $Path
@@ -28,7 +29,7 @@ function Get-SIHoldKinds {
         $j = [System.IO.File]::ReadAllText($p).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop
         $n = 3; if ($j.PSObject.Properties['escalateAfterDetailedRuns'] -and [int]$j.escalateAfterDetailedRuns -ge 1) { $n = [int]$j.escalateAfterDetailedRuns }
         $kinds = @(@($j.kinds) | Where-Object { $_ -and "$($_.kind)".Trim() -and "$($_.code)" -match '^si-[a-z]{2,8}-\d{4}$' -and "$($_.escalationCode)" -match '^si-[a-z]{2,8}-\d{4}$' } | ForEach-Object {
-            [pscustomobject]@{ Kind = "$($_.kind)".Trim(); Code = "$($_.code)".Trim().ToLowerInvariant(); EscalationCode = "$($_.escalationCode)".Trim().ToLowerInvariant(); AcceptEmpty = [bool]$_.acceptEmpty }
+            [pscustomobject]@{ Kind = "$($_.kind)".Trim(); Code = "$($_.code)".Trim().ToLowerInvariant(); EscalationCode = "$($_.escalationCode)".Trim().ToLowerInvariant(); AcceptEmpty = [bool]$_.acceptEmpty; Uplink = $(if ($_.PSObject.Properties['uplink']) { [bool]$_.uplink } else { $true }) }
         })
         $out = [pscustomobject]@{ Version = [int]$j.version; EscalateAfterDetailedRuns = $n; Kinds = $kinds }
     } catch { }
@@ -56,6 +57,13 @@ function Get-SIHoldKindCode {
     if (-not $k) { return '' }
     if ($Escalated) { return [string]$k.EscalationCode }
     [string]$k.Code
+}
+
+function Test-SIHoldKindUplink {
+    <# May the codes of -Kind go out to Invardia? Not for a kind outside the list, nor one the list says "uplink": false of. #>
+    param([AllowNull()][AllowEmptyString()][string]$Kind)
+    $k = Get-SIHoldKind -Kind $Kind
+    [bool]($k -and $k.Uplink)
 }
 
 function Test-SIHoldKindAcceptEmpty {

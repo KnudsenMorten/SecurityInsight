@@ -3,6 +3,8 @@
 @{
     ViewData["Title"] = "Executive overview";
     var since = Model.First is { } f0 && Model.Latest is { } l0 && l0.Day != f0.Day ? Fmt.Day(f0.Day) : null;
+    var now = Found.Of(Model.Latest?.CollectionId);
+    ChangeSince Chg(double? a, double? b, ChangeKind kind) => Found.Change(ChangeSince.Of(a, b, Better.Lower, kind, since), Model.Latest?.CollectionId, Model.First?.CollectionId);
 }
 <h1>Executive overview</h1>
 <partial name="_ExportPdf" model="@("Executive overview - risk trend")" />
@@ -19,22 +21,22 @@
 <div class="tiles">
     <div class="tile">
         <div class="label">Average risk score per finding (lower is better)</div>
-        <div class="value">@(Model.Latest is { } l ? Fmt.Score(l.AverageRiskScore) : "–")</div>
-        @if (since is not null) { <partial name="_ChangeSince" model="ChangeSince.Of(Model.Latest!.AverageRiskScore, Model.First!.AverageRiskScore, Better.Lower, ChangeKind.Score, since)" /> }
+        <div class="value">@(Model.Latest is { } l ? Found.Average(l.AverageRiskScore, now) : "–")</div>
+        @if (since is not null) { <partial name="_ChangeSince" model="Chg(Model.Latest!.AverageRiskScore, Model.First!.AverageRiskScore, ChangeKind.Score)" /> }
     </div>
     <div class="tile">
         <div class="label">Findings</div>
-        <div class="value">@(Model.Latest is { } l2 ? Fmt.Int(l2.Findings) : "–")</div>
-        @if (since is not null) { <partial name="_ChangeSince" model="ChangeSince.Of(Model.Latest!.Findings, Model.First!.Findings, Better.Lower, ChangeKind.Count, since)" /> }
+        <div class="value">@(Model.Latest is { } l2 ? Found.AtLeast(l2.Findings, now) : "–")</div>
+        @if (since is not null) { <partial name="_ChangeSince" model="Chg(Model.Latest!.Findings, Model.First!.Findings, ChangeKind.Count)" /> }
     </div>
     <div class="tile">
         <div class="label">Very High + High findings</div>
-        <div class="value">@(Model.Latest is { } l5 ? Fmt.Int(l5.TopSeverityFindings) : "–")</div>
-        @if (since is not null) { <partial name="_ChangeSince" model="ChangeSince.Of(Model.Latest!.TopSeverityFindings, Model.First!.TopSeverityFindings, Better.Lower, ChangeKind.Count, since)" /> }
+        <div class="value">@(Model.Latest is { } l5 ? Found.AtLeast(l5.TopSeverityFindings, now) : "–")</div>
+        @if (since is not null) { <partial name="_ChangeSince" model="Chg(Model.Latest!.TopSeverityFindings, Model.First!.TopSeverityFindings, ChangeKind.Count)" /> }
     </div>
     <div class="tile">
         <div class="label">Tier-0 assets with findings</div>
-        <div class="value">@(Model.Latest?.Tier0Assets is { } t0 ? Fmt.Int(t0) : "–")</div>
+        <div class="value">@Found.AtLeast(Model.Latest?.Tier0Assets, now)</div>
         <div class="delta"><a href="@Url.Page("/Management/Tier0")">Tier-0 exposure</a></div>
     </div>
     <div class="tile">
@@ -54,7 +56,8 @@
                 <tbody>
                     @foreach (var p in Model.Points.Reverse())
                     {
-                        <tr><td>@Fmt.Day(p.Day)</td><td class="num">@Fmt.Score(p.AverageRiskScore)</td><td class="num">@Fmt.Int(p.Findings)</td><td class="num">@Fmt.Int(p.TopSeverityFindings)</td><td class="num">@(p.Tier0Assets is { } t ? Fmt.Int(t) : "–")</td></tr>
+                        var of = Found.Of(p.CollectionId);
+                        <tr><td>@Fmt.Day(p.Day)</td><td class="num">@Found.Average(p.AverageRiskScore, of)</td><td class="num">@Found.Cell(p.Findings, of)</td><td class="num">@Found.Cell(p.TopSeverityFindings, of)</td><td class="num">@Found.Cell(p.Tier0Assets, of)</td></tr>
                     }
                 </tbody>
             </table>

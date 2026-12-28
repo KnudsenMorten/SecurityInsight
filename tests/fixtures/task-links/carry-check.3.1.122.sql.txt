@@ -1,0 +1,11 @@
+IF @why IS NULL
+    UPDATE ow SET Ok = 1
+    FROM #ow AS ow JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ow.OwnerKey
+    WHERE bi.InputHash = ow.H AND (bi.Stable = 1 OR bi.Stable IS NULL)
+      -- every link of the base worked out from its collection finds its finding row again (it always does when the rows are equal)
+      AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskFinding AS bl
+                      WHERE bl.CollectionId = @b AND bl.OwnerKey = ow.OwnerKey AND bl.InThisCollection = 1
+                        AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskLinkInput AS li
+                                        JOIN sidata.RemediationTaskRowStage AS brs ON brs.BuildId = @bbid AND brs.FindingId = li.FindingId
+                                        JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.OwnerKey = bl.OwnerKey AND rs.FindingKey = li.FindingKey AND rs.RowHash = brs.RowHash
+                                        WHERE li.CollectionId = @b AND li.TaskId = bl.TaskId AND li.FindingKey = bl.FindingKey));

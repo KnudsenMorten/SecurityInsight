@@ -1,0 +1,45 @@
+{
+  "version": "3.1.112",
+  "date": "2026-12-23",
+  "type": "feature",
+  "summary": "Your settings live only in your installation's database, with history; the guided install is the only way to install.",
+  "new": [
+    {
+      "title": "Settings live in your database, with history",
+      "text": "Every job, the updater, the web app and every setup script read the settings from your installation's database and write them there. Every change keeps the earlier version, who made it and why."
+    },
+    {
+      "title": "The update holds rather than mixing settings",
+      "text": "Before any job gets this version, the update moves the jobs' settings into the database and compares every value. If one would change, the update is held and its status says what happens next.",
+      "action": "If an update is held, your installation keeps its version: a connected installation needs nothing from you, otherwise send the update log to support."
+    },
+    {
+      "title": "The guided install is the only install",
+      "text": "The unattended setup and the local setup wizard are retired, and a server (VM or Azure Arc) installation is no longer offered. Every installation runs as Azure Container Apps jobs with its own database.",
+      "action": "Install with the two lines of the guided install (Install-SecurityInsight)."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Ring, switches and acceptances from the database",
+      "text": "The update ring, the updater's switches and the acceptance of a manual step come from your installation's record and the Settings page. The ring the job carried is recorded once, and a ring you choose later stands."
+    },
+    {
+      "title": "Edition and Invardia connection from your record",
+      "text": "The edition is recorded once, and Pro only with a valid Pro licence for your tenant, never back. A Pro installation is always connected to Invardia; a Community installation exactly as its answer to Connect says."
+    },
+    {
+      "title": "Setup scripts and your old settings files",
+      "text": "A setup script's first run moves your settings files into the database and keeps each read-only as .imported. A line that sets a value by code and differs from the database stops the script, naming setting, file and line.",
+      "action": "Set that value on the Settings page or with the Set-SIProSetting setup script, or remove the line from the file, then run the script again."
+    },
+    {
+      "title": "Rolling back to 3.1.111 is supported",
+      "text": "Your jobs keep their earlier values, unread, and the updater lifts the block on direct settings writes before it rolls back. If that lift does not succeed, nothing is rolled back and the update status says so."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Running the install again keeps exclusions, weights, tier rules, overrides and connectors changed in the web app. A Community installation is no longer named Pro, and settings and their audit record are protected further."
+    }
+  ]
+}

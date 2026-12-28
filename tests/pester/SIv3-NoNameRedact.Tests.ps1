@@ -4,10 +4,10 @@
 
     A value is shown only for a name on an allow-list -- a non-secret setting of the shipped catalog or the caller's own
     explicit list -- and only when the name does not look like a secret: ONE shared rule, engine\_shared\SI-Redact.ps1,
-    used by the config snapshot (launcher\_lib\Initialize-LauncherConfig.ps1), the audit trail (engine\pro-settings\
-    SI-Audit.ps1), the first-run settings notice (engine\_shared\SI-FirstRun.ps1) and the deviation report
-    (engine\_shared\SI-DeviationReport.ps1). Name-based "is this a secret" patterns (a deny-list) missed the licence, storage
-    keys and any free-form value.
+    used by the audit trail (engine\pro-settings\SI-Audit.ps1) and the first-run settings notice (engine\_shared\
+    SI-FirstRun.ps1); the config snapshot (Initialize-LauncherConfig.ps1) and the deviation report's settings-file reader
+    went with the settings file in 3.1.112 (DATA-SI3-B004 / B007). Name-based "is this a secret" patterns (a deny-list)
+    missed the licence, storage keys and any free-form value.
     What this file pins:
       * THE GUARD: no shipped PowerShell (tests, diagnostics and the release kit excluded) holds a name-based secret pattern
         -- a string that joins three or more secret words with '|' -- except the one in SI-Redact.ps1, the text scrubbers
@@ -30,7 +30,12 @@ BeforeAll {
         'setup/_shared/SI-SecurityBaseline.ps1'          = 'FINDS a secret in a job''s environment (a finding)'
         'engine/pro-settings/Build-SISettingsCatalog.ps1' = 'sets the catalog''s secret flag when it is built (the shared check still applies on top)'
         (Get-SIProPartRelative -Name 'cmdb.connector') = 'refuses an inline secret in a connector definition (an input check)'
+        # DATA-SI3-B004: the settings move replays 3.1.110's OWN reader rules (frozen) to know what a job saw -- which job variables
+        # never travelled as plain values, and which it keeps out of its snapshot. It can only HIDE a value (never show one).
+        'container/updater/_shared/SI-UpdaterDataMove.ps1' = 'the settings move: 3.1.110''s frozen secret-name rule and the snapshot''s never-kept names (it can only hide)'
     }
+    # a listed file holds ONE pattern, unless named here with its count and why
+    $script:AllowedCount = @{ 'container/updater/_shared/SI-UpdaterDataMove.ps1' = 2 }
     function script:Find-SINameRedactPatterns {
         param([string]$Root)
         $hits = New-Object System.Collections.Generic.List[object]
@@ -58,10 +63,10 @@ Describe 'THE GUARD: no name-based redaction in shipped code (DATA-SI3-040)' {
     It 'every name-based secret pattern is the shared one or on the closed list -- one per listed file' {
         $bad = @($script:Hits | Where-Object { -not $script:Allowed.Contains($_.File) } | ForEach-Object { '{0}:{1}' -f $_.File, $_.Line })
         $bad | Should -BeNullOrEmpty -Because 'a value shown or recorded is decided by the allow-list in engine\_shared\SI-Redact.ps1, never by a name pattern of its own'
-        foreach ($g in @($script:Hits | Group-Object File)) { $g.Count | Should -Be 1 -Because "$($g.Name) may hold its ONE listed pattern only" }
+        foreach ($g in @($script:Hits | Group-Object File)) { $want = if ($script:AllowedCount.ContainsKey($g.Name)) { $script:AllowedCount[$g.Name] } else { 1 }; $g.Count | Should -Be $want -Because "$($g.Name) may hold its listed pattern(s) only" }
     }
     It 'the closed list holds nothing stale: each listed file still has its one pattern' {
-        foreach ($k in $script:Allowed.Keys) { @($script:Hits | Where-Object File -eq $k).Count | Should -Be 1 -Because "$k is listed: $($script:Allowed[$k])" }
+        foreach ($k in $script:Allowed.Keys) { $want = if ($script:AllowedCount.ContainsKey($k)) { $script:AllowedCount[$k] } else { 1 }; @($script:Hits | Where-Object File -eq $k).Count | Should -Be $want -Because "$k is listed: $($script:Allowed[$k])" }
     }
     It 'the scan finds a name pattern when there is one (it is not blind)' {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sinnr-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -102,7 +107,8 @@ Describe 'the shared rule: shown only when allow-listed AND not secret-looking' 
         }
         # every non-secret catalog setting the check still hides is a certificate thumbprint -- on purpose
         $still = @($script:Cat.Keys | Where-Object { $script:Cat[$_] -and (Test-SIRedactSecretName -Name $_) } | Sort-Object)
-        $still | Should -Be @('SI_SPN_CertThumbprint', 'SpnCertificateThumbprint')
+        # (and SI_Uplink_SendLicenceWords -- a send switch the catalog gained in 3.1.112 whose name carries 'licen': hidden, the safe way)
+        $still | Should -Be @('SI_SPN_CertThumbprint', 'SI_Uplink_SendLicenceWords', 'SpnCertificateThumbprint')
     }
     It 'the PowerShell check and the web app''s are the SAME word list (AuditRedaction.SecretNamePattern)' {
         $cs = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'pro-management\src\SI.Management.Web\Audit\AuditCore.cs'))
@@ -135,7 +141,7 @@ Describe 'the first-run settings notice and the deviation report show a value on
         ConvertTo-SISettingDisplay -Name 'AutoBucketMax' -Value 4096 | Should -Be '4096'
         ConvertTo-SISettingDisplay -Name 'Custom_RelayUrl' -Value $null | Should -Be '(not set)'
     }
-    It 'the deviation report reads no value of a setting outside the allow-list' {
+    It 'the deviation report reads no setting value from the install folder at all (DATA-SI3-B004: settings live in the database)' {
         . (Join-Path $script:SIRoot 'engine\_shared\SI-DeviationReport.ps1')
         $t = Join-Path ([IO.Path]::GetTempPath()) ('sidevr-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
@@ -143,11 +149,8 @@ Describe 'the first-run settings notice and the deviation report show a value on
             Set-Content -LiteralPath (Join-Path $t 'launcher\_lib\SecurityInsight.shared-defaults.ps1') -Value "`$global:Custom_RelayUrl = 'https://default'`n`$global:WorkspaceName = 'log-si'"
             Set-Content -LiteralPath (Join-Path $t 'config\SecurityInsight.custom.ps1') -Value "`$global:Custom_RelayUrl = 'RELAYVAL-1'`n`$global:WorkspaceName = 'log-custom'"
             $r = Read-SICommunityDeviationInput -SIRoot $t -CatalogPath (Join-Path $script:SIRoot 'config\settings.catalog.locked.json')
-            $relay = @($r.Settings | Where-Object Name -eq 'Custom_RelayUrl')[0]
-            $relay.Secret | Should -BeTrue
-            $relay.Value | Should -BeNullOrEmpty
-            ($r.Settings | Out-String) | Should -Not -Match 'RELAYVAL'
-            @($r.Settings | Where-Object Name -eq 'WorkspaceName')[0].Value | Should -Be 'log-custom'
+            @($r.Settings) | Should -BeNullOrEmpty
+            ($r | Out-String) | Should -Not -Match 'RELAYVAL|log-custom'
         } finally { Remove-Item -Recurse -Force -LiteralPath $t -ErrorAction SilentlyContinue }
     }
 }

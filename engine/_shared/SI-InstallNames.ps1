@@ -312,6 +312,17 @@ function New-SIInstallNamesRecord {
         if (Test-SIInstallNameValue $new) { $out[$r] = $new } elseif (Test-SIInstallNameValue $cur) { $out[$r] = $cur }
         if ($out.Contains($r) -and $out[$r] -cne $cur) { $changed = $true }
     }
+    # DATA-SI3-B004 (review 3.1.112 B2): every OTHER key of the stored record is kept as stored -- the install's wiring
+    # (ledgerSqlServer, ledgerDatabase, managementAppId: setup and the settings move write them) is never dropped by the
+    # updater's own write of the role names
+    $roles = @(Get-SIInstallNameRoles)
+    $curObj = if ($Current -is [string]) { ConvertFrom-SIInstallNamesValue -Value $Current } else { $Current }
+    $curKeys = if ($null -eq $curObj) { @() } elseif ($curObj -is [System.Collections.IDictionary]) { @($curObj.Keys | ForEach-Object { [string]$_ }) } else { @($curObj.PSObject.Properties | ForEach-Object { $_.Name }) }
+    foreach ($k in $curKeys) {
+        if ($roles -contains $k -or $k -eq 'recordedUtc') { continue }
+        $v = if ($curObj -is [System.Collections.IDictionary]) { $curObj[$k] } else { $curObj.$k }
+        if ($null -ne $v -and "$v".Trim()) { $out[$k] = "$v".Trim() }
+    }
     $out['recordedUtc'] = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     @{ Record = $out; Value = ($out | ConvertTo-Json -Compress); Changed = $changed }
 }
@@ -349,4 +360,62 @@ BEGIN
 END
 '@
     try { $null = & $Store.Invoke $sql ([ordered]@{ Value = "$Value"; By = $By }) 'nonquery'; $true } catch { $false }
+}
+
+# =====================================================================================================================
+#  THE INSTALL'S WIRING (DATA-SI3-B004, review 3.1.112 B2) -- names that are not customer settings and that no Settings page
+#  shows: the identity ledger's server and database and the web app's sign-in app, kept in the same record
+#  (cfg.InstallState 'InstallNames': ledgerSqlServer, ledgerDatabase, managementAppId -- written by the guided install and by
+#  the settings move from what every engine job carried as SI_CFG_*), and the vulnerability close-loop's database (its
+#  connector row in cfg.Connector). The engines and setup read them as the globals they always read.
+# =====================================================================================================================
+$script:SIInstallWiringKeys = [ordered]@{
+    ledgerSqlServer = 'SI_LedgerSqlServer'
+    ledgerDatabase  = 'SI_LedgerDatabase'
+    managementAppId = 'SI_Management_AppId'
+}
+
+function Get-SIInstallWiringKeys {
+    <# PURE. Record key -> the global it sets (ledgerSqlServer -> SI_LedgerSqlServer, ...). #>
+    $script:SIInstallWiringKeys
+}
+
+function Get-SIInstallWiring {
+    <# PURE. -Record (the InstallNames record: object, hashtable or JSON) and -ConnectorSettings (the vulnerability SQL connector's
+       SettingsJson, text or object) -> the globals they give: @{ SI_LedgerSqlServer; SI_LedgerDatabase; SI_Management_AppId;
+       SI_VulnSync_SqlServer; SI_VulnSync_SqlDatabase } -- only the ones with a value. #>
+    param([AllowNull()]$Record, [AllowNull()]$ConnectorSettings)
+    $out = [ordered]@{}
+    foreach ($k in $script:SIInstallWiringKeys.Keys) { $v = Get-SIInstallNameProp -Record $Record -Role $k; if ($v) { $out[$script:SIInstallWiringKeys[$k]] = $v } }
+    $cs = $ConnectorSettings
+    if ($cs -is [string]) { try { $cs = if ($cs.Trim()) { ConvertFrom-Json -InputObject $cs } else { $null } } catch { $cs = $null } }
+    if ($cs) {
+        $srv = "$(Get-SIInstallNameProp -Record $cs -Role 'server')".Trim(); $db = "$(Get-SIInstallNameProp -Record $cs -Role 'database')".Trim()
+        if ($srv -and $db) { $out['SI_VulnSync_SqlServer'] = $srv; $out['SI_VulnSync_SqlDatabase'] = $db }
+    }
+    $out
+}
+
+function Set-SIInstallWiringGlobals {
+    <# The wiring (Get-SIInstallWiring) read over -Store -- the InstallNames record and the vulnerability SQL connector row -- set
+       as globals, each only where the global has no value yet. Never throws; returns the names set. #>
+    param($Store)
+    $set = New-Object System.Collections.Generic.List[string]
+    if (-not $Store -or -not $Store.Invoke) { return @() }
+    try {
+        $rec = Read-SIInstallNamesRecord -Store $Store
+        $conn = $null
+        try {
+            $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.Connector') IS NOT NULL SELECT TOP (1) SettingsJson FROM cfg.Connector WHERE LOWER(Kind) = N'sql' AND (Direction IS NULL OR LOWER(Direction) IN (N'', N'vulnerability')) AND Enabled = 1 ORDER BY Name;" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
+            if ($row) { $conn = if ($row -is [System.Collections.IDictionary]) { [string]$row['SettingsJson'] } else { [string]$row.SettingsJson } }
+        } catch { $conn = $null }
+        $w = Get-SIInstallWiring -Record $rec -ConnectorSettings $conn
+        foreach ($n in @($w.Keys)) {
+            $cur = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+            if ($null -ne $cur -and "$cur".Trim()) { continue }
+            Set-Variable -Name $n -Scope Global -Value ([string]$w[$n])
+            $set.Add($n)
+        }
+    } catch { }
+    $set.ToArray()
 }

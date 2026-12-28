@@ -415,3 +415,24 @@ Describe '3.1.86 review: the setup report the heartbeat owns -- its licence, its
         $src | Should -Match 'Resolve-SIUplinkLicenceWordsSwitch -Ring \$ring -RingUnknownOn'
     }
 }
+
+Describe '#1774 la-ingestion during a step longer than 6 hours' {
+    BeforeAll {
+        $script:WireOf = { param([object[]]$Rows)
+            $src = @(ConvertTo-SIHeartbeatSourcesWire -Sources @(Get-SIHeartbeatSources -Rows $Rows -NowUtc $script:Now))
+            New-Wire @{ Sources = [object[]]$src } }
+        $script:Good = @('identity', 'endpoint', 'azure', 'exposure-graph') | ForEach-Object { [pscustomobject]@{ K = 'good'; T = $script:Now.AddHours(-7); E = $_; X = ''; M = ''; N = $null } }
+    }
+    It 'no run-health row in 6 h but the job log has rows: ok, with the measured lag' {
+        $w = & $script:WireOf (@($script:Good) + @([pscustomobject]@{ K = 'lag'; T = $script:Now; E = ''; X = ''; M = ''; N = $null }, [pscustomobject]@{ K = 'lagJob'; T = $script:Now; E = ''; X = ''; M = ''; N = 300.0 }))
+        $s = & $script:Map $w (New-Facts)
+        $s['la-ingestion'].State | Should -Be 'ok'
+        $s['la-ingestion'].Note | Should -Match 'ingestion lag 5 min'
+    }
+    It 'no row in any SI table in 6 h: unknown, said' {
+        $w = & $script:WireOf (@($script:Good) + @([pscustomobject]@{ K = 'lag'; T = $script:Now; E = ''; X = ''; M = ''; N = $null }, [pscustomobject]@{ K = 'lagJob'; T = $script:Now; E = ''; X = ''; M = ''; N = $null }))
+        $s = & $script:Map $w (New-Facts)
+        $s['la-ingestion'].State | Should -Be 'unknown'
+        $s['la-ingestion'].Note | Should -Match 'no SI table \(run health or the job log\) has a row of the last 6 hours'
+    }
+}

@@ -116,7 +116,7 @@ SELECT N'Saved' AS Outcome;
             return await new ItemOverrideRepository(_sql).WriteConfigDocumentAsync(w.Kind, w.Key, w.Action, w.Body, w.ExpectedVersion, by, w.Reason, ct);
         var reason = string.IsNullOrWhiteSpace(w.Reason) ? null : w.Reason.Trim();
         if (reason is { Length: > 400 }) reason = reason[..400];
-        var rows = await _sql.QueryAsync(WriteSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(WriteSql, new Dictionary<string, object?>
         {
             ["Kind"] = w.Kind, ["Key"] = w.Key, ["Action"] = w.Action, ["Body"] = w.Action == "Reset" ? null : w.Body,
             ["Expected"] = w.ExpectedVersion, ["By"] = by.Length > 256 ? by[..256] : by, ["Reason"] = reason,

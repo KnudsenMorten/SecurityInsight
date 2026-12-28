@@ -32,7 +32,7 @@
 
     The settings SecurityInsight reads (SI_Mail_Mode, SI_Mail_From, SI_Mail_ProbeMailbox, and the SMTP settings) are
     printed at the end. Pro: set them on Settings > E-mail (or the web app's "Set up mail" flow does all of this with a
-    click). Community: put them in config\SecurityInsight.custom.ps1.
+    click). Community: the same Settings page (every install has its database).
 
     WHO RUNS IT
       sharedMailbox: an account (or app) with the Exchange Administrator role, or -- narrowest -- an Exchange role group
@@ -85,15 +85,11 @@ param(
     # '<MailboxName>-Sender'. The role assignments are named '<MailboxName>-MailSend-<app id>'.
     [string]$ScopeName = '',
     # SecurityInsight's sending identities: service principal OBJECT ids. Or resolved from -SubscriptionId +
-    # -ResourceGroup: every user-assigned identity there, and the system-assigned identity of every container app,
-    # container apps job and web app there.
+    # -ResourceGroup: ONLY the identities the jobs that send mail sign in as (Get-SIMailJobDecision: decided by the job,
+    # never by the identity's name). Every other identity there is named and gets nothing.
     [string[]]$IdentityObjectId = @(),
     [string]$SubscriptionId,
     [string]$ResourceGroup,
-    # identities in -ResourceGroup that never send mail are left out: asset tagging, and the INTERNET-FACING apps' identities --
-    # the web app (ca-si-management, id-si-web / uami-si-management) and the MCP server -- which never hold Mail.Send
-    # (SECURE-WEB-1, framework 12.11f: an internet-facing identity holds no right to send mail as a mailbox)
-    [string]$ExcludeIdentityPattern = '(?i)tagging|mcp|web|management',
     # A mailbox OUTSIDE the scope, to prove the restriction. Empty = the signed-in person (when it has a mailbox).
     [string]$ProbeMailbox,
     # smtp
@@ -118,13 +114,129 @@ param(
     # install passes a short value and defers the rest to Get Started -- a slow Exchange never holds an install)
     [ValidateRange(0, 3600)][int]$TimeoutSeconds = 900,
     # tests: define the functions and stop
-    [switch]$LoadFunctionsOnly
+    [switch]$LoadFunctionsOnly,
+    # no longer used: accepted so that a saved command still runs, and ignored (the job decides who sends mail)
+    [Parameter(DontShow)][string]$ExcludeIdentityPattern
 )
 
 # =====================================================================================================================
 #  PURE helpers (tested offline: tests\pester\SIv3-MailSetup.Tests.ps1)
 # =====================================================================================================================
 $script:SIMailSystemMailboxGuid = 'bb558c35-97f1-4cb9-8ff7-d53741dc928c'
+
+# WHO SENDS MAIL -- the one place in this script (published as ONE file, so it carries the rule itself). The same answers as
+# setup\_shared\SI-IdentityMove.ps1 (MailSender) and setup\_shared\si-identity-rights.json (Application Mail.Send):
+# tests\pester\SIv3-MailSenders.Tests.ps1 fails when they differ, or when an identity or a job is added without an answer here.
+function Get-SIMailIdentityDecisions {
+    <# PURE. Per identity role: does a job that signs in as it send mail? #>
+    [ordered]@{
+        engine = $true; updater = $true
+        web = $false; mcp = $false; tagging = $false; dbinit = $false; sql = $false; keys = $false
+        'image-patch' = $false; watch = $false; 'support-read' = $false
+    }
+}
+
+function Get-SIMailJobDecisions {
+    <# PURE. Per job (its name without caj-si-): can it send mail? A job that is not here is unknown: named, never granted. #>
+    $d = [ordered]@{}
+    foreach ($k in 'risk-analysis', 'risk-analysis-detailed', 'close-loop-mail', 'asset-datasync', 'asset-cmdb', 'asset-cmdb-sql', 'asset-vulnerabilities', 'asset-vulns-servicenow',
+        'data-out', 'flow', 'heartbeat', 'verification', 'ptc', 'privilege-tier-classifier', 'identity', 'azure', 'endpoint', 'publicip', 'asset-correlation', 'asset-trend', 'updater') { $d[$k] = $true }
+    foreach ($k in 'asset-tagging', 'asset-properties', 'templates', 'schema', 'config-backup', 'signin-methods', 'support-grant', 'job-requests', 'support-query', 'supportsql', 'supportread',
+        'dbinit', 'index-build', 'image-check', 'image-update', 'updater-wake') { $d[$k] = $false }
+    $d
+}
+
+function Get-SIMailJobDecision {
+    <# PURE. 'sends' | 'no-mail' | 'unknown' for one job (ARM shape). A one-time support job is never a sender, whatever it was copied from. #>
+    param($Job)
+    $tags = Get-SIMailProp $Job @('tags')
+    if ("$(Get-SIMailProp $tags @('si-one-time-job'))".Trim()) { return 'no-mail' }
+    $n = "$(Get-SIMailProp $Job @('name'))".Trim().ToLowerInvariant()
+    if (-not $n.StartsWith('caj-si-')) { return 'unknown' }
+    $n = $n.Substring(7)
+    $d = Get-SIMailJobDecisions
+    if (-not $d.Contains($n)) {
+        if ($n -match '^(ra|raworker)-[a-z0-9-]+$') { return 'sends' }
+        if ($n -match '^(identity|azure|endpoint|publicip|asset-correlation)-(producer|worker)$') { $n = $Matches[1] } else { return 'unknown' }
+    }
+    if ($d[$n]) { 'sends' } else { 'no-mail' }
+}
+
+function Get-SIMailProp {
+    <# PURE. A nested property of an object or a dictionary; $null when a step is missing. #>
+    param($Object, [string[]]$Path)
+    foreach ($p in $Path) {
+        if ($null -eq $Object) { return $null }
+        if ($Object -is [System.Collections.IDictionary]) { $Object = $Object[$p]; continue }
+        $m = $Object.PSObject.Properties[$p]; if (-not $m) { return $null }; $Object = $m.Value
+    }
+    $Object
+}
+
+function Resolve-SIMailSenders {
+    <#
+        PURE. The identities that get the send right: those the jobs that send mail SIGN IN AS (the client id the job's own
+        settings name: SI_UAMI_CLIENTID, the updater's SI_UPDATER_CLIENT_ID; else the only identity attached). -Jobs /
+        -Identities: ARM shape. Returns @{ Senders = @{ PrincipalId; Name; Jobs }[]; Skipped = @{ PrincipalId; Name; Why }[];
+        Unresolved = lines (a job that sends mail whose identity cannot be told); Roles = @{ engine; updater } found }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Jobs = @(), [AllowEmptyCollection()][object[]]$Identities = @())
+    $names = @{}; foreach ($m in @($Identities | Where-Object { $_ })) { $names["$(Get-SIMailProp $m @('properties', 'principalId'))".ToLowerInvariant()] = "$(Get-SIMailProp $m @('name'))" }
+    $send = [ordered]@{}; $other = @{}; $unres = New-Object System.Collections.Generic.List[string]; $roles = @{ engine = $false; updater = $false }
+    foreach ($j in @($Jobs | Where-Object { $_ })) {
+        $jn = "$(Get-SIMailProp $j @('name'))"
+        $dec = Get-SIMailJobDecision -Job $j
+        $att = New-Object System.Collections.Generic.List[object]
+        $ua = Get-SIMailProp $j @('identity', 'userAssignedIdentities')
+        if ($ua) {
+            $keys = if ($ua -is [System.Collections.IDictionary]) { @($ua.Keys) } else { @($ua.PSObject.Properties | ForEach-Object { $_.Name }) }
+            foreach ($k in $keys) { $v = Get-SIMailProp $ua @([string]$k); $att.Add([pscustomobject]@{ Name = ([string]$k -split '/')[-1]; PrincipalId = "$(Get-SIMailProp $v @('principalId'))"; ClientId = "$(Get-SIMailProp $v @('clientId'))" }) }
+        }
+        if ("$(Get-SIMailProp $j @('identity', 'type'))" -match 'SystemAssigned') { $att.Add([pscustomobject]@{ Name = $jn; PrincipalId = "$(Get-SIMailProp $j @('identity', 'principalId'))"; ClientId = '' }) }
+        if ($dec -ne 'sends') { foreach ($a in $att) { if ($a.PrincipalId) { $other[$a.PrincipalId.ToLowerInvariant()] = @(@($other[$a.PrincipalId.ToLowerInvariant()]) + $jn | Where-Object { $_ }) } }; continue }
+        $isUpd = $jn -ieq 'caj-si-updater'; $var = if ($isUpd) { 'SI_UPDATER_CLIENT_ID' } else { 'SI_UAMI_CLIENTID' }
+        $cid = ''
+        foreach ($e in @(Get-SIMailProp (@(Get-SIMailProp $j @('properties', 'template', 'containers'))[0]) @('env'))) { if ($e -and "$(Get-SIMailProp $e @('name'))" -ieq $var) { $cid = "$(Get-SIMailProp $e @('value'))".Trim(); break } }
+        $hit = $null
+        if ($cid) { $hit = @($att | Where-Object { $_.ClientId -and $_.ClientId -ieq $cid })[0] } elseif ($att.Count -eq 1) { $hit = $att[0] }
+        if (-not $hit -or -not $hit.PrincipalId) {
+            $unres.Add(('{0} sends mail, but which identity it signs in as could not be told ({1}) -- nothing was granted for it; pass its object id with -IdentityObjectId' -f $jn, $(if ($cid) { 'its settings name {0}, which is not attached to it' -f $cid } elseif ($att.Count) { '{0} identities are attached and none is named' -f $att.Count } else { 'no managed identity is attached' })))
+            continue
+        }
+        $roles[$(if ($isUpd) { 'updater' } else { 'engine' })] = $true
+        $key = $hit.PrincipalId.ToLowerInvariant()
+        if (-not $send.Contains($key)) { $send[$key] = [pscustomobject]@{ PrincipalId = $hit.PrincipalId; Name = $(if ($names[$key]) { $names[$key] } else { $hit.Name }); Jobs = New-Object System.Collections.Generic.List[string] } }
+        $send[$key].Jobs.Add($jn)
+    }
+    $skip = foreach ($k in @(@($names.Keys) + @($other.Keys) | Where-Object { $_ } | Sort-Object -Unique)) {
+        if ($send.Contains($k)) { continue }
+        [pscustomobject]@{ PrincipalId = $k; Name = $(if ($names[$k]) { $names[$k] } else { @($other[$k])[0] })
+                           Why = $(if ($other[$k]) { 'no job that sends mail signs in as it (attached to {0})' -f (@($other[$k] | Select-Object -Unique) -join ', ') } else { 'no job of this install that sends mail signs in as it' }) }
+    }
+    [pscustomobject]@{ Senders = @($send.Values); Skipped = @($skip); Unresolved = $unres.ToArray(); Roles = $roles }
+}
+
+function Get-SIMailExcessGrants {
+    <#
+        PURE. Who else may send as this mailbox: the Application Mail.Send assignments on a scope that filters it (or on no
+        scope: every mailbox) held by an identity that is not in -Senders (@{ AppId; ObjectId }). One line each: the identity,
+        the right, the scope, why it is unused. NOTHING is removed here: a right goes only through setup\_shared\SI-RightRemoval.ps1.
+    #>
+    param([object[]]$Assignments = @(), [object[]]$Scopes = @(), [object[]]$ExoServicePrincipals = @(), [Parameter(Mandatory)][string]$Address, [string]$ScopeName, [object[]]$Senders = @(), [object[]]$Skipped = @())
+    $on = @(@($ScopeName) + @(Get-SIMailScopesFor -Scopes $Scopes -Address $Address) | Where-Object { $_ } | Select-Object -Unique)
+    $ok = @(foreach ($s in @($Senders)) { Get-SIMailExoIds -ExoServicePrincipals $ExoServicePrincipals -AppId "$($s.AppId)" -ObjectId "$($s.ObjectId)" })
+    foreach ($a in @($Assignments | Where-Object { $_ -and "$($_.Role)" -eq 'Application Mail.Send' })) {
+        $scope = "$($a.CustomResourceScope)".Trim()
+        if ($scope -and $on -notcontains $scope) { continue }
+        $who = @("$($a.App)", "$($a.RoleAssignee)" | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim().ToLowerInvariant() })
+        if (@($who | Where-Object { $ok -contains $_ }).Count) { continue }
+        $sp = @($ExoServicePrincipals | Where-Object { $_ -and @(@("$($_.AppId)", "$($_.ObjectId)", "$($_.Identity)", "$($_.Name)") | Where-Object { $_ -and $who -contains $_.ToLowerInvariant() }).Count })[0]
+        $sk = if ($sp) { @($Skipped | Where-Object { $_.PrincipalId -ieq "$($sp.ObjectId)" })[0] } else { $null }
+        $name = if ($sk) { $sk.Name } elseif ($sp -and "$($sp.DisplayName)") { "$($sp.DisplayName)" } else { "$($a.RoleAssignee)$(if (-not "$($a.RoleAssignee)") { $a.App })" }
+        [pscustomobject]@{ Identity = $name; Right = 'Application Mail.Send'; Scope = $(if ($scope) { $scope } else { 'every mailbox (no scope)' }); Assignment = "$($a.Name)"
+                           Why = $(if ($sk) { $sk.Why } else { 'no job of this install that sends mail signs in as it' }) }
+    }
+}
 
 function New-SIMailExoRequestBody {
     <# PURE. The InvokeCommand body for one Exchange cmdlet, as the Exchange Online module sends it. #>
@@ -643,6 +755,15 @@ function Get-SIMailVerifyVerdict {
     [pscustomobject]@{ Good = $good; State = $(if ($good) { 'verified' } else { 'not-verified' }); Text = $text }
 }
 
+function Get-SIMailServicePrincipal {
+    <# One sending identity as Microsoft Entra ID holds it. An identity made minutes ago can be missing there for a while: "not
+       found" is waited for and read again (about two minutes in all); any other error is thrown at once. -Read / -Sleep: tests. #>
+    param([Parameter(Mandatory)][string]$ObjectId, [scriptblock]$Read, [scriptblock]$Sleep)
+    if (-not $Read) { $Read = { param($Uri) Invoke-SIMailRest -Uri $Uri -Token $script:GraphToken } }
+    $spUri = "https://graph.microsoft.com/v1.0/servicePrincipals/{0}?`$select=id,appId,displayName,servicePrincipalType" -f $ObjectId
+    Invoke-SIRetryNotThereYet -Action { & $Read $spUri } -Sleep $Sleep -What ('the identity {0} in Microsoft Entra ID' -f $ObjectId)
+}
+
 if ($LoadFunctionsOnly) { return }
 
 #Requires -Version 7.0   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -696,6 +817,19 @@ function Invoke-SIMailRest {
 
 function Get-SIMailErrorText($er) { ("{0} {1}" -f $er.Exception.Message, $er.ErrorDetails.Message) -replace '\s+', ' ' }
 
+function Get-SIMailArmAll {
+    <# Every page of an ARM list. A read that fails throws. #>
+    param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$Token)
+    $u = $Uri; $items = @(); $n = 0
+    while ($u) {
+        if (++$n -gt 50) { throw ('more than 50 pages reading {0}' -f $Uri) }
+        $r = Invoke-SIMailRest -Uri $u -Token $Token
+        $items += @(@($r.value) | Where-Object { $null -ne $_ })
+        $u = if ($r.PSObject.Properties['nextLink']) { [string]$r.nextLink } else { $null }
+    }
+    $items
+}
+
 function Get-SIMailGraphAll {
     param([Parameter(Mandatory)][string]$Path)
     $u = if ($Path -like 'http*') { $Path } else { 'https://graph.microsoft.com/v1.0/' + $Path }
@@ -715,7 +849,7 @@ Write-Host ('=' * 78) -ForegroundColor Cyan
 
 if ($Mode -eq 'none') {
     $result.settings = Get-SIMailSettingsToSet -Mode 'none'
-    Note 'SecurityInsight sends no mail. Set SI_Mail_Mode = none (Settings > E-mail, or config\SecurityInsight.custom.ps1).' 'Yellow'
+    Note 'SecurityInsight sends no mail. Set SI_Mail_Mode = none (Settings > E-mail).' 'Yellow'
     $result.ok = $true; Save-Result; return
 }
 
@@ -830,27 +964,28 @@ Note ('SecurityInsight sends as {0}' -f $address) 'Green'
 
 Step '[2] SecurityInsight''s sending identities'
 $oids = @($IdentityObjectId | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if (-not $oids.Count -and $SubscriptionId -and $ResourceGroup) {
-    try {
-        $armTok = Get-SIMailToken -Resource 'https://management.azure.com'
-        $base = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers' -f $SubscriptionId, $ResourceGroup
-        foreach ($u in @(
-                @{ Uri = "$base/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31"; Kind = 'uami' },
-                @{ Uri = "$base/Microsoft.App/containerApps?api-version=2024-03-01"; Kind = 'sys' },
-                @{ Uri = "$base/Microsoft.App/jobs?api-version=2024-03-01"; Kind = 'sys' },
-                @{ Uri = "$base/Microsoft.Web/sites?api-version=2023-12-01"; Kind = 'sys' })) {
-            $list = @(); try { $list = @((Invoke-SIMailRest -Uri $u.Uri -Token $armTok).value) } catch { }
-            foreach ($r in $list) {
-                $p = if ($u.Kind -eq 'uami') { "$($r.properties.principalId)" } elseif ($r.identity -and "$($r.identity.type)" -match 'SystemAssigned') { "$($r.identity.principalId)" } else { '' }
-                if ($p -and $oids -notcontains $p -and -not ($ExcludeIdentityPattern -and "$($r.name)" -match $ExcludeIdentityPattern)) { $oids += $p; Note ('{0}: {1} -> {2}' -f $(if ($u.Kind -eq 'uami') { 'managed identity' } else { 'system identity of' }), $r.name, $p) 'DarkGray' }
-            }
-        }
-    } catch { Stop-SIMail ('the identities in {0} could not be read: {1}' -f $ResourceGroup, (Get-SIMailErrorText $_)) }
+if ($PSBoundParameters.ContainsKey('ExcludeIdentityPattern')) { Note '-ExcludeIdentityPattern is no longer used and was ignored: only the identities of the jobs that send mail get the right' 'Yellow' }
+$senders = $null
+if ($SubscriptionId -and $ResourceGroup) {
+    # a list that cannot be read is NEVER "nobody sends": the run stops and says which read failed
+    $base = 'https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers' -f $SubscriptionId, $ResourceGroup
+    $lists = @{}
+    foreach ($u in @(@{ Key = 'jobs'; What = 'the jobs'; Uri = "$base/Microsoft.App/jobs?api-version=2024-03-01" }, @{ Key = 'identities'; What = 'the managed identities'; Uri = "$base/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31" })) {
+        try { $lists[$u.Key] = @(Get-SIMailArmAll -Uri $u.Uri -Token (Get-SIMailToken -Resource 'https://management.azure.com')) }
+        catch { Stop-SIMail ('{0} in {1} could not be read, so which identities send mail is not known and nothing was granted: {2}' -f $u.What, $ResourceGroup, (Get-SIMailErrorText $_)) }
+    }
+    $senders = Resolve-SIMailSenders -Jobs $lists['jobs'] -Identities $lists['identities']
+    foreach ($s in $senders.Skipped) { Note ('skipped: {0} -- {1}' -f $s.Name, $s.Why) 'DarkGray'; Add-Step ('skipped:' + $s.Name) 'no-mail' $s.Why }
+    foreach ($l in $senders.Unresolved) { Note $l 'Yellow'; Add-Step 'sender-unknown' 'not-granted' $l }
+    if (-not $oids.Count) {
+        foreach ($s in $senders.Senders) { $oids += $s.PrincipalId; Note ('{0}: the identity of {1}' -f $s.Name, ($s.Jobs -join ', ')) 'DarkGray' }
+        foreach ($r in 'engine', 'updater') { if (-not $senders.Roles[$r]) { Note ('no {0} job that sends mail was found in {1} -- run this again when it is there' -f $r, $ResourceGroup) 'Yellow'; Add-Step ('sender:' + $r) 'not-found' $ResourceGroup } }
+    }
 }
 if (-not $oids.Count) { Stop-SIMail 'no sending identity: pass -IdentityObjectId (service principal object ids), or -SubscriptionId + -ResourceGroup of the install' }
 $identities = @()
 foreach ($o in $oids) {
-    try { $sp = Invoke-SIMailRest -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals/{0}?`$select=id,appId,displayName,servicePrincipalType" -f $o) -Token $script:GraphToken }
+    try { $sp = Get-SIMailServicePrincipal -ObjectId $o }
     catch { Stop-SIMail ('service principal {0} was not found: {1}' -f $o, (Get-SIMailErrorText $_)) }
     $identities += [pscustomobject]@{ ObjectId = [string]$sp.id; AppId = [string]$sp.appId; DisplayName = [string]$sp.displayName; Type = [string]$sp.servicePrincipalType }
     Note ('sends as {0} (app id {1}, object id {2})' -f $sp.displayName, $sp.appId, $sp.id) 'Green'
@@ -870,6 +1005,17 @@ foreach ($i in $identities) {
         catch { Stop-SIMail ('the tenant-wide Mail.Send on {0} could not be removed: {1}' -f $i.DisplayName, (Get-SIMailErrorText $_)) }
     }
     Note ('{0}: tenant-wide Mail.Send REMOVED' -f $i.DisplayName) 'Green'; Add-Step ('graph-mailsend:' + $i.AppId) 'removed' ''
+}
+
+# an identity that sends no mail and still holds it: named (identity, right, scope, why), not removed here
+$result.excessGrants = @()
+foreach ($x in @($senders | Where-Object { $_ } | ForEach-Object { $_.Skipped } | Where-Object { $oids -notcontains $_.PrincipalId })) {
+    try { $held = @(Select-SIMailTenantWideMailSend -Assignments @(Get-SIMailGraphAll -Path ('servicePrincipals/{0}/appRoleAssignments' -f $x.PrincipalId)) -GraphSpId $graphSp.id -MailSendRoleId $mailSendRole.id) }
+    catch { Note ('{0}: whether it holds a tenant-wide Mail.Send could not be read ({1})' -f $x.Name, (Get-SIMailErrorText $_)) 'Yellow'; Add-Step ('excess-grant:' + $x.Name) 'not-read' 'Microsoft Graph Mail.Send'; continue }
+    if (-not $held.Count) { continue }
+    $l = '{0} holds Microsoft Graph Mail.Send on every mailbox of the tenant and does not need it: {1} -- not removed here' -f $x.Name, $x.Why
+    Note $l 'Yellow'; Add-Step ('excess-grant:' + $x.Name) 'kept' $l
+    $result.excessGrants += [pscustomobject]@{ Identity = $x.Name; Right = 'Microsoft Graph Mail.Send'; Scope = 'every mailbox of the tenant'; Assignment = (@($held | ForEach-Object { "$($_.id)" }) -join ', '); Why = $x.Why }
 }
 
 Step '[4] Exchange: read what exists'
@@ -938,6 +1084,19 @@ if ($exoDenied) {
 $ScopeName = Resolve-SIMailScopeName -ScopeName $ScopeName -MailboxName $MailboxName -Address $address -Scopes @($reads['Get-ManagementScope'])
 $result.scope = $ScopeName
 Note ('Exchange scope: {0}' -f $ScopeName) 'DarkGray'
+# who else may send as this mailbox: named, never removed here
+if ($exoRead) {
+    if ($null -eq $senders) { Note 'who else may send as this mailbox is not checked: -SubscriptionId and -ResourceGroup were not given' 'DarkGray' }
+    else {
+        $mine = @(@($identities | ForEach-Object { [pscustomobject]@{ AppId = $_.AppId; ObjectId = $_.ObjectId } }) + @($senders.Senders | ForEach-Object { [pscustomobject]@{ AppId = ''; ObjectId = $_.PrincipalId } }))
+        $exoExcess = @(Get-SIMailExcessGrants -Assignments @($reads['Get-ManagementRoleAssignment']) -Scopes @($reads['Get-ManagementScope']) -ExoServicePrincipals @($reads['Get-ServicePrincipal']) -Address $address -ScopeName $ScopeName -Senders $mine -Skipped $senders.Skipped)
+        $result.excessGrants += $exoExcess
+        foreach ($x in $exoExcess) {
+            $l = '{0} holds {1} on {2} (assignment {3}) and does not need it: {4} -- not removed here' -f $x.Identity, $x.Right, $x.Scope, $x.Assignment, $x.Why
+            Note $l 'Yellow'; Add-Step ('excess-grant:' + $x.Identity) 'kept' $l
+        }
+    }
+}
 $plan = @(New-SIMailExoPlan -MailboxExists $mailboxExists -MailboxKnown $exoRead -CreateMailbox $CreateMailbox -Address $address -MailboxName $MailboxName -DisplayName $DisplayName -ScopeName $ScopeName `
             -Identities $identities -ExoServicePrincipals @($reads['Get-ServicePrincipal']) -Scopes @($reads['Get-ManagementScope']) -Assignments @($reads['Get-ManagementRoleAssignment']) `
             -MailboxAddresses $(if ($mailboxExists -and $mb -and $mb.PSObject.Properties['EmailAddresses']) { @($mb.EmailAddresses | ForEach-Object { [string]$_ }) } else { @() }))
@@ -1039,7 +1198,7 @@ else {
 $result.settings = Get-SIMailSettingsToSet -Mode sharedMailbox -Address $address -ProbeMailbox $ProbeMailbox
 Step 'settings for SecurityInsight'
 foreach ($k in $result.settings.Keys) { Note ('{0} = {1}' -f $k, $result.settings[$k]) 'White' }
-Note 'Pro: Settings > E-mail (or the "Set up mail" flow). Community: config\SecurityInsight.custom.ps1. SecurityInsight re-checks the restriction itself before it sends.' 'DarkGray'
+Note 'Settings > E-mail (or the "Set up mail" flow), both editions. SecurityInsight re-checks the restriction itself before it sends.' 'DarkGray'
 $result.ok = [bool]($verified -or -not $Apply)
 Save-Result
 Write-Host ''

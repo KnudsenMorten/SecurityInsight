@@ -1,14 +1,15 @@
 #Requires -Version 5.1
 <#
     ONE SIGN-IN DECISION, MANAGED IDENTITY FIRST, ON EVERY HOST (#222, operator 2026-10-03).
-    auth/SI-AuthMethod.ps1 decides; auth/SI-ManagedIdentity.ps1 gets the token from the host's identity endpoint:
+    The container entry point decides from the job's own env (DATA-SI3-B007: the server loader's decision,
+    auth/SI-AuthMethod.ps1, is gone with the server route); auth/SI-ManagedIdentity.ps1 gets the token from the host's identity endpoint:
     a container (IDENTITY_ENDPOINT + IDENTITY_HEADER), an Azure VM (169.254.169.254), an Azure Arc server
     (IDENTITY_ENDPOINT + IMDS_ENDPOINT, 401 challenge file). Existing SPN installs keep their SPN.
 #>
 
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-    . (Join-Path $script:SIRoot 'auth\SI-AuthMethod.ps1')
+
     . (Join-Path $script:SIRoot 'auth\SI-ManagedIdentity.ps1')
     $script:EnvNames = 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', 'IMDS_ENDPOINT'
     function script:Save-Env { $h = @{}; foreach ($n in $script:EnvNames) { $h[$n] = [Environment]::GetEnvironmentVariable($n) }; $h }
@@ -23,46 +24,6 @@ BeforeAll {
     function script:Reset-MiState {
         foreach ($n in 'SI_UseManagedIdentity', 'SI_UAMI_ClientId', 'SI_PreferUami', 'UseManagedIdentity', 'SI_AuthMethodResolved') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
         $script:SIManagedIdentityTokenCache = @{}
-    }
-}
-
-Describe 'the decision: explicit wins; without it, existing SPN installs keep their SPN; otherwise managed identity' {
-    It 'an explicit SI_AuthMethod wins, in its short forms too' {
-        (Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'ManagedIdentity'; SI_SPN_AppId = 'a'; SI_SPN_CertThumbprint = 't' }).Mode | Should -Be 'ManagedIdentity'
-        (Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'mi' }).Mode | Should -Be 'ManagedIdentity'
-        (Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'Cert' }).Mode | Should -Be 'Certificate'
-        (Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'Secret' }).Mode | Should -Be 'Secret'
-        (Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'ManagedIdentity' }).Explicit | Should -BeTrue
-    }
-    It 'an unknown value is refused, not guessed' {
-        { Resolve-SIAuthMethod -Globals @{ SI_AuthMethod = 'Kerberos' } } | Should -Throw '*not a sign-in method*'
-    }
-    It 'unset: an internal install keeps its platform identity; a configured SPN keeps that SPN' {
-        (Resolve-SIAuthMethod -Globals @{ AutomationFramework = $true }).Mode | Should -Be 'AutomationFramework'
-        (Resolve-SIAuthMethod -Globals @{ SI_SPN_AppId = 'a'; SI_SPN_CertThumbprint = 't' }).Mode | Should -Be 'Certificate'
-        (Resolve-SIAuthMethod -Globals @{ SI_SPN_AppId = 'a'; SI_SPN_Secret = 's' }).Mode | Should -Be 'Secret'
-        (Resolve-SIAuthMethod -Globals @{ SpnClientId = 'a'; SpnSecretName = 'kv-secret' }).Mode | Should -Be 'Secret'
-    }
-    It 'unset with no SPN: the managed identity is the default' {
-        $d = Resolve-SIAuthMethod -Globals @{}
-        $d.Mode | Should -Be 'ManagedIdentity'
-        $d.Reason | Should -Match 'default'
-        (Resolve-SIAuthMethod -Globals @{ SI_ManagedIdentityClientId = 'cid' }).ClientId | Should -Be 'cid'
-        (Resolve-SIAuthMethod -Globals @{ SI_UAMI_ClientId = 'legacy' }).ClientId | Should -Be 'legacy'
-    }
-    It 'managed identity sets every switch the rest of SI reads; an explicit SPN choice clears them' {
-        Reset-MiState
-        try {
-            $null = Set-SIAuthMethodGlobals -Globals @{ SI_AuthMethod = 'ManagedIdentity'; SI_ManagedIdentityClientId = 'cid' }
-            $global:SI_UseManagedIdentity | Should -BeTrue
-            $global:SI_UAMI_ClientId | Should -Be 'cid'
-            $global:SI_PreferUami | Should -BeTrue
-            $global:UseManagedIdentity | Should -BeTrue
-            Test-SIUseManagedIdentity | Should -BeTrue
-            $null = Set-SIAuthMethodGlobals -Globals @{ SI_AuthMethod = 'Certificate' }
-            $global:SI_UseManagedIdentity | Should -BeFalse
-            $global:UseManagedIdentity | Should -BeFalse
-        } finally { Reset-MiState }
     }
 }
 
@@ -120,48 +81,10 @@ Describe 'the host''s identity endpoint' {
 }
 
 Describe 'WIRING -- every host decides once, before any engine runs' {
-    It 'the VM launchers load the identity helpers and apply the decision in the config loader' {
-        $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'launcher\_lib\Initialize-LauncherConfig.ps1')
-        $c | Should -Match "\. \(Join-Path \`$__siAuthDir 'SI-AuthMethod\.ps1'\)"
-        $c | Should -Match "\. \(Join-Path \`$__siAuthDir 'SI-ManagedIdentity\.ps1'\)"
-        $c | Should -Match '\$__auth = Set-SIAuthMethodGlobals'
-    }
-    It 'the helpers land in the LAUNCHER''s scope (file level, not inside the function) -- executed' {
-        $script:lc = Join-Path $script:SIRoot 'launcher\_lib\Initialize-LauncherConfig.ps1'
-        $probe = & { . $script:lc; [bool](Get-Command Set-SIAuthMethodGlobals -ErrorAction SilentlyContinue) -and [bool](Get-Command Get-SIManagedIdentityToken -ErrorAction SilentlyContinue) }
-        $probe | Should -BeTrue
-    }
-    It 'the auth state puts the managed identity FIRST and does not require a client id' {
-        $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'launcher\_lib\Get-SIAuthState.ps1')
-        $c.IndexOf('# ---- Managed Identity branch ----') | Should -BeLessThan $c.IndexOf('# ---- AutomationFramework branch')
-        $c | Should -Match 'if \(\[bool\]\$global:SI_UseManagedIdentity\)'
-    }
-    It 'the auth state, executed: no client id = system-assigned; an internal install is NOT moved by a leftover container flag' {
-        . (Join-Path $script:SIRoot 'launcher\_lib\Get-SIAuthState.ps1')
-        $names = 'SI_UseManagedIdentity', 'SI_UAMI_ClientId', 'SI_PreferUami', 'AutomationFramework', 'SpnTenantId', 'SpnClientId', 'SpnCertificateThumbprint'
-        $saved = @{}; foreach ($n in $names) { $saved[$n] = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue; Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
-        try {
-            $global:SI_UseManagedIdentity = $true
-            $s = Get-SIAuthState
-            $s.AuthMode | Should -Be 'MI'
-            $s.AuthParams.ContainsKey('ManagedIdentityClientId') | Should -BeFalse
-            $global:SI_UAMI_ClientId = 'uami-1'
-            (Get-SIAuthState).AuthParams['ManagedIdentityClientId'] | Should -Be 'uami-1'
-            Remove-Variable -Name SI_UseManagedIdentity -Scope Global
-            $global:SI_PreferUami = $true; $global:AutomationFramework = $true
-            $global:SpnTenantId = 't'; $global:SpnClientId = 'a'; $global:SpnCertificateThumbprint = 'th'
-            (Get-SIAuthState).AuthMode | Should -Be 'AF'
-            $global:AutomationFramework = $false
-            (Get-SIAuthState).AuthMode | Should -Be 'MI' -Because 'the legacy flag + client id still means managed identity on a non-internal install'
-        } finally {
-            foreach ($n in $names) { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue; if ($null -ne $saved[$n]) { Set-Variable -Name $n -Scope Global -Value $saved[$n] } }
-        }
-    }
-    It 'a VM or Arc identity is granted from the SAME plan as a container job, and nothing changes without -Apply' {
+    It 'a given identity is granted from the SAME plan as a container job, and nothing changes without -Apply (the VM / Arc sets went with the server route, DATA-SI3-B007)' {
         $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'setup\Grant-SIIdentity.ps1')
         $c | Should -Match 'Get-SIContainerIdentityGrantPlan -Mode ManagedIdentity'
-        $c | Should -Match "ParameterSetName = 'Vm'"
-        $c | Should -Match "ParameterSetName = 'Arc'"
+        $c | Should -Not -Match "ParameterSetName = '(Vm|Arc)'"
         $c | Should -Match "ParameterSetName = 'Uami'"
         foreach ($w in 'New-SIRoleAssignment', 'New-SIGraphAppRoleAssignment') {
             $i = $c.IndexOf($w); $i | Should -BeGreaterThan 0
@@ -221,10 +144,5 @@ Describe 'WIRING -- every host decides once, before any engine runs' {
         $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'auth\Get-SIKvSecret.ps1')
         $c.IndexOf('SI_ManagedIdentityClientId') | Should -BeLessThan $c.IndexOf('elseif ($global:SI_KvMiClientId)')
         $c | Should -Match 'Connect-SIAzAccount -Identity -AccountId \$kvMi'
-    }
-    It 'every Community launcher signs in as the user-assigned identity when a client id is set (asset-tagging is SPN-only and says so)' {
-        foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'launcher') -Recurse -Filter 'launcher.community-vm.ps1' | Where-Object { $_.Directory.Name -ne 'asset-tagging' }) {
-            (Get-Content -Raw -LiteralPath $f.FullName) | Should -Match 'Connect-SIAzAccount -Identity @miArgs' -Because $f.FullName
-        }
     }
 }

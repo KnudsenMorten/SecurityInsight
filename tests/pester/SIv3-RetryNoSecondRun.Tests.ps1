@@ -28,6 +28,8 @@ BeforeDiscovery {
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
+    # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     $script:Map = Get-SIJobFlowMap
     $script:SavedStart = $global:SI_Pipeline_StartTime; $script:SavedTz = $global:SI_Pipeline_TimeZone
     $global:SI_Pipeline_StartTime = $null; $global:SI_Pipeline_TimeZone = $null

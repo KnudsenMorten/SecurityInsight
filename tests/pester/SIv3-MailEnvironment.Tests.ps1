@@ -31,7 +31,7 @@ BeforeAll {
         ([ordered]@{ name = $Name; id = 'e-1'; kind = $Kind; handle = $Handle; tenantId = $TenantId; displayName = $(if ($Display) { $Display } else { $null }); readUtc = '2026-11-12T05:30:00Z' } | ConvertTo-Json -Compress)
     }
     function script:EnvOf([hashtable]$Extra = @{}, $Record = (Rec)) {
-        $g = @{ SIWeb_EnvironmentName = 'PROD'; SI_UpdateRing = 2; SI_ProSqlServer = 'sql.example' }
+        $g = @{ SIWeb_EnvironmentName = 'PROD'; SI_UpdateRing = 2; SI_ProSqlServer = 'sql.example'; SI_Edition = 'pro' }
         if ($null -ne $Record) { $g.SI_MailInvardiaEnvironment = $Record }
         foreach ($k in $Extra.Keys) { $g[$k] = $Extra[$k] }
         Get-SIMailEnvironment -Globals $g
@@ -48,7 +48,7 @@ BeforeAll {
         [pscustomobject]@{ StatusCode = 202; Body = '' }
     }.GetNewClosure()
     $script:MailG = @{ SI_Mail_Mode = 'sharedMailbox'; SI_Mail_From = 'securityinsight@contoso.example'; SI_Mail_ProbeMailbox = 'someone@contoso.example'
-                       SIWeb_EnvironmentName = 'PROD'; SI_UpdateRing = 2; SI_ProSqlServer = 'sql.example'; SIWeb_TenantName = 'Contoso'; SI_SPN_TenantId = $script:Tid
+                       SIWeb_EnvironmentName = 'PROD'; SI_UpdateRing = 2; SI_ProSqlServer = 'sql.example'; SI_Edition = 'pro'; SIWeb_TenantName = 'Contoso'; SI_SPN_TenantId = $script:Tid
                        SI_MailInvardiaEnvironment = (Rec) }
     $global:SI_MailForwardMap = @{}
     function script:Send-Test([hashtable]$G = $script:MailG, [string]$Subject = 'Data quality alert', [switch]$NoPdf, [string]$Severity = 'Warning') {

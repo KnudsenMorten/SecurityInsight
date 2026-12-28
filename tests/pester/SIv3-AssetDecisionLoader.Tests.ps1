@@ -419,12 +419,17 @@ Describe 'THE WIRING -- because both ends being correct is exactly what hid this
         $src | Should -Match '\$global:SI_AssetDecisions\s*='
     }
 
-    It 'the load happens AFTER the customer config, which is what sets the paths' {
+    It 'the load happens AFTER the settings that set the paths: the host''s settings layer, before the engine starts (DATA-SI3-B004)' {
         $src = Get-Content -Raw (Join-Path $script:SIRoot 'engine\asset-profiling\Invoke-SIEngineRun.ps1')
-        $cfg = $src.IndexOf('loading customer config')
-        $imp = $src.IndexOf('Import-SIAssetDecisions')
-        $cfg | Should -BeGreaterThan 0
-        $imp | Should -BeGreaterThan $cfg
+        # the engine reads no settings file of its own -- nothing can set the paths again after the load
+        $src | Should -Not -Match 'loading customer config'
+        $src | Should -Not -Match '\.\s+\$customConfigPath'
+        $src.IndexOf('Import-SIAssetDecisions') | Should -BeGreaterThan 0
+        # the paths are set by the container entry's settings layer (the database), which runs BEFORE the orchestrator starts the engine
+        $entry = Get-Content -Raw (Join-Path $script:SIRoot 'container\Start-SIInContainer.ps1')
+        $layer = $entry.IndexOf('$proLayer = Invoke-SIProSettingsLayer')
+        $layer | Should -BeGreaterThan 0
+        $layer | Should -BeLessThan $entry.IndexOf('Invoke-SIContainerOrchestrator -OrchestratorScript $orchestrator -OrchestratorArgs $orchArgs')
     }
 
     It 'the loader failing cannot take the run down' {

@@ -935,7 +935,28 @@ function Get-RARequestWireBytes {
        character JSON has to escape. Never an over-estimate -- the decision built on it must be certain. #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return 0 }
-    return ([System.Text.Encoding]::UTF8.GetByteCount($Text) + [regex]::Matches($Text, '["\\\r\n\t]').Count)
+    # 3.1.122: a measurement that fails STOPS with its own error -- never a smaller number (a request judged by a number that
+    # is too small for its lookup and right for the whole looks as if text nobody knows were in every part)
+    try { return ([long][System.Text.Encoding]::UTF8.GetByteCount($Text) + (Get-RAEscapedCharCount -Text $Text)) }
+    catch {
+        $oom = Test-RAOutOfMemoryError -Err $_
+        $ex = New-Object System.InvalidOperationException(('the size of a request could not be measured ({0}) -- it is not judged by a guess' -f $(if ($oom) { 'Risk Analysis ran out of memory counting it' } else { [string]$_.Exception.Message })), $_.Exception)
+        if ($oom) { $ex.Data['SIRAOutOfMemory'] = $true }
+        throw $ex
+    }
+}
+
+function Get-RAEscapedCharCount {
+    <# PURE. How many characters of the text JSON escapes with one byte (quote, backslash, CR, LF, tab). Counted in pieces, and
+       without an object per hit: [regex]::Matches(<57 MB>).Count made about 6.6 million of them, and PowerShell answers a
+       property whose getter fails (.Count, when memory runs out) with nothing instead of an error -- the sum was then too small. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Piece = 65536)
+    if ([string]::IsNullOrEmpty($Text)) { return [long]0 }
+    $n = [long]0
+    for ($i = 0; $i -lt $Text.Length; $i += $Piece) {
+        $n += [regex]::Replace($Text.Substring($i, [Math]::Min($Piece, $Text.Length - $i)), '[^"\\\r\n\t]+', '').Length
+    }
+    return $n
 }
 
 function Format-RAByteSize {
@@ -958,6 +979,46 @@ function Get-RAWholeLookupText {
     if ($names.Count -eq 1) { return ('the lookup {0} is needed whole in every part of the query' -f $names[0]) }
     $head = @($names[0..($names.Count - 2)]) -join ', '
     return ('the lookups {0} and {1} are needed whole in every part of the query' -f $head, $names[$names.Count - 1])
+}
+
+function Get-RAUncutTextPieces {
+    <# PURE. What the part of a request that no slice count shrinks is made of: @{ Name; Bytes } per piece, largest first --
+       the text from one top-level "let <name> =" to the next (the last one reaches to the end of the query). A piece that is
+       a lookup split per slice (or cut to the slice's keys) counts only what it holds BEYOND the bytes recorded for it, so
+       text that got into a lookup some other way shows up under its name. Names and sizes only, never content.
+       3.1.122: a refusal of 6.3 MB of "query text" on 23 Dec named no lookup, and nothing said what the text was. #>
+    param([AllowNull()][AllowEmptyString()][string]$Query, [AllowNull()][object[]]$Lookups)
+    if ([string]::IsNullOrEmpty($Query)) { return @() }
+    $split = @{}
+    foreach ($l in @($Lookups)) { if ($null -ne $l -and -not [bool]$l.Whole) { $split[[string]$l.Name] = [long]$l.WireBytes } }
+    $lets = @([regex]::Matches($Query, '(?m)^[ \t]*let[ \t]+(\w+)[ \t]*='))   # an array: a failure while they are read is an error, never "none"
+    $sum = @{}
+    $add = {
+        param([string]$Name, [int]$From, [int]$To)
+        if ($To -gt $From) { $sum[$Name] = [long]$sum[$Name] + [long](Get-RARequestWireBytes -Text $Query.Substring($From, $To - $From)) }
+    }
+    & $add 'the start of the query' 0 $(if ($lets.Count) { $lets[0].Index } else { $Query.Length })
+    for ($i = 0; $i -lt $lets.Count; $i++) {
+        & $add $lets[$i].Groups[1].Value $lets[$i].Index $(if ($i + 1 -lt $lets.Count) { $lets[$i + 1].Index } else { $Query.Length })
+    }
+    $out = foreach ($n in @($sum.Keys)) {
+        $b = [long]$sum[$n]
+        if ($split.ContainsKey($n)) { $b = [long][Math]::Max(0, $b - $split[$n]) }
+        if ($b -gt 0) { @{ Name = [string]$n; Bytes = $b } }
+    }
+    return @($out | Sort-Object -Property @{ Expression = { [long]$_.Bytes }; Descending = $true }, @{ Expression = { [string]$_.Name } })
+}
+
+function Format-RAUncutTextPieces {
+    <# PURE. "; the largest pieces of the query text: _x 6.1 MB, _y 80 KB, _z 12 KB" (at most three). '' when the lookups that go whole
+       already explain the size (the rest of the text is under 64 KB): then the message names them and nothing is added. #>
+    param([AllowNull()][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][hashtable]$Shape)
+    $whole = [long]0; $names = @{}
+    foreach ($l in @($Shape.Lookups)) { if ($null -ne $l -and [bool]$l.Whole) { $whole += [long]$l.WireBytes; $names[[string]$l.Name] = $true } }
+    if (([long]$Shape.FixedBytes - $whole) -lt 64KB) { return '' }
+    $p = @(Get-RAUncutTextPieces -Query $Query -Lookups $Shape.Lookups | Where-Object { -not $names.ContainsKey([string]$_.Name) } | Select-Object -First 3)
+    if ($p.Count -eq 0) { return '' }
+    return ('; the largest pieces of the query text: ' + (@($p | ForEach-Object { '{0} {1}' -f [string]$_.Name, (Format-RAByteSize -Bytes ([long]$_.Bytes)) }) -join ', '))
 }
 
 function New-RALookupTooLargeError {
@@ -1082,6 +1143,57 @@ function New-RARequestTooLargeNotBuiltError {
     $ex = New-Object System.InvalidOperationException([string]::Format($inv, "the lookup {0} ({1:N0} rows) is more than one query to Microsoft Defender can carry ({2}), so its text is not built -- 413 Request Entity Too Large: the query is asked in more parts", $Lookup, $Rows, (Format-RAByteSize -Bytes $CapBytes)))
     $ex.Data['SIRARequestTooLarge'] = $true
     return $ex
+}
+
+function Get-RANeededSliceCount {
+    <# PURE. 3.1.122: how many query slices a lookup split per slice needs, from its rows and their measured size, BEFORE the
+       first slice is sent: rows x bytes per row against what a request is planned to carry without the rest of the query
+       (Get-RAHuntingPlanningBudgetBytes less -OverheadBytes, at least 64 KB). The next power of two; 1 when nothing is known. #>
+    param([long]$Rows, [double]$BytesPerRow, [long]$OverheadBytes = 0)
+    if ($Rows -le 0 -or $BytesPerRow -le 0) { return 1 }
+    $budget = [double][Math]::Max([long]64KB, [long](Get-RAHuntingPlanningBudgetBytes) - $OverheadBytes)
+    $need = [Math]::Min([double]$Rows, [Math]::Ceiling(([double]$Rows * $BytesPerRow) / $budget))
+    $p = 1
+    while ($p -lt $need -and $p -lt 1073741824) { $p = $p * 2 }
+    return [int]$p
+}
+
+function New-RASliceLookupNotBuiltError {
+    <# 3.1.122. A lookup split per slice whose rows of THIS slice are more than one request can carry: its text is not built
+       (live, a large install: 57 MB of text for each of 2 slices, built and counted only to be refused, and the worker ran out
+       of memory on it). The error is the service's own size refusal (New-RARequestTooLargeNotBuiltError) and carries the slice
+       count the whole lookup needs (Data SIRANeededSlices), worked out from a sample of its rows. What the bucket loop judges
+       a split by is recorded as for a request that was built: the split part is what splitting shrinks. #>
+    param([Parameter(Mandatory)][string]$Lookup, [Parameter(Mandatory)][object[]]$SliceRows, [long]$TotalRows, [string]$BodyKql, $ColumnTypes, [long]$CapBytes, [int]$BucketCount, [long]$OverheadBytes = 0)
+    $n = $SliceRows.Count; $step = [int][Math]::Max(1, [Math]::Floor($n / 200))
+    $sample = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $n -and $sample.Count -lt 200; $i += $step) { $sample.Add($SliceRows[$i]) }
+    $text = Convert-RowsToKqlDatatable -LetVarName $Lookup -Rows $sample.ToArray() -BodyKqlForSchemaHint $BodyKql -ColumnTypes $ColumnTypes
+    $perRow = [double](Get-RARequestWireBytes -Text $text) / [double][Math]::Max(1, $sample.Count)
+    $bytes = [long][Math]::Max([double]$CapBytes, [Math]::Ceiling($perRow * $n))
+    $ex = New-RARequestTooLargeNotBuiltError -Lookup $Lookup -Rows $n -CapBytes $CapBytes
+    $ex.Data['SIRANeededSlices'] = [int](Get-RANeededSliceCount -Rows ([Math]::Max($TotalRows, [long]$n)) -BytesPerRow $perRow -OverheadBytes $OverheadBytes)
+    $script:_RAHybridLastRequest = @{ BodyBytes = ($bytes + $OverheadBytes); FixedBytes = $OverheadBytes; HashBytes = $bytes; CutBytes = 0L; BucketCount = $BucketCount
+        Lookups = @(@{ Name = $Lookup; Rows = [int]$n; WireBytes = $bytes; Whole = $false; Cut = $false; TotalRows = [int]$TotalRows; Placeholder = $false }) }
+    $script:_LastHybridInlineBytes = [int][Math]::Min([long][int]::MaxValue, $bytes)
+    return $ex
+}
+
+function Get-RAFirstSliceCount {
+    <# PURE. 3.1.122: the first slice of a report was not built because it is too large -- the slice count to start the report
+       with instead (nothing was asked yet, so nothing is asked twice). 0 = go on as before: the error names no count, the
+       count is not at least twice this one, or it is over the cap. #>
+    param([AllowNull()][object]$Err, [int]$Current, [int]$Cap)
+    $ex = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception } elseif ($Err -is [System.Exception]) { $Err } else { $null }
+    while ($null -ne $ex) {
+        if ($ex.Data -and $ex.Data.Contains('SIRANeededSlices')) {
+            $n = [int]$ex.Data['SIRANeededSlices']
+            if ($n -ge (2 * [Math]::Max(1, $Current)) -and $n -le $Cap) { return $n }
+            return 0
+        }
+        $ex = $ex.InnerException
+    }
+    return 0
 }
 
 function New-RASliceGroupOutOfMemoryError {
@@ -1307,6 +1419,26 @@ function Format-RAFixedLookupLoss {
         $n, (Format-RAByteSize -Bytes $Bytes), (Format-RAByteSize -Bytes $CapBytes))
 }
 
+function Format-RARequestSizeParts {
+    <# PURE. What a refused request is made of, for the RUN LOG: every lookup by name with its rows and size, largest first, then
+       the rest (the query text). "_ciPeer 1.0 MB (6,972 of 288,137 rows, cut to the slice's keys), _ciLink 575 bytes (3 of
+       541,937 rows, split per slice), query text 52 KB; together 1.1 MB, one request can carry 1.0 MB". The customer's reason
+       (Format-RAFixedLookupLoss) stays without internal names. '' without a request shape. #>
+    param([AllowNull()]$Shape, [long]$CapBytes = 0)
+    if ($null -eq $Shape -or -not ($Shape -is [System.Collections.IDictionary]) -or [long]$Shape['BodyBytes'] -le 0) { return '' }
+    if ($CapBytes -le 0) { $CapBytes = [long](Get-RAHuntingRequestCapBytes) }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture; $sum = [long]0
+    $ls = @(@($Shape['Lookups']) | Where-Object { $null -ne $_ } | Sort-Object -Property @{ Expression = { [long]$_.WireBytes }; Descending = $true })
+    $p = @(foreach ($l in $ls) {
+        $sum += [long]$l.WireBytes
+        $of = if ($l.ContainsKey('TotalRows') -and [long]$l.TotalRows -gt [long]$l.Rows) { [string]::Format($inv, '{0:N0} of {1:N0} rows', [long]$l.Rows, [long]$l.TotalRows) } else { [string]::Format($inv, '{0:N0} rows', [long]$l.Rows) }
+        $how = if ([bool]$l.Whole) { 'whole in every part' } elseif ($l.ContainsKey('Cut') -and [bool]$l.Cut) { 'cut to the slice''s keys' } else { 'split per slice' }
+        '{0} {1} ({2}, {3})' -f [string]$l.Name, (Format-RAByteSize -Bytes ([long]$l.WireBytes)), $of, $how
+    })
+    $p += ('query text {0}' -f (Format-RAByteSize -Bytes ([long][Math]::Max(0, [long]$Shape['BodyBytes'] - $sum))))
+    return ('{0}; together {1}, one request can carry {2}' -f ($p -join ', '), (Format-RAByteSize -Bytes ([long]$Shape['BodyBytes'])), (Format-RAByteSize -Bytes $CapBytes))
+}
+
 function Get-RAFixedLookupMeasure {
     <#
         #1557 PURE. A smaller slice was refused. Its measure of the lookups cut to its KEYS, against the slice it was split from:
@@ -1315,13 +1447,15 @@ function Get-RAFixedLookupMeasure {
                     slowly to fit within four more splits; no parent measure = $false -- one level is never a verdict;
           OverLimit the refusal was for SIZE (413) and the part a finer slice hash does not shrink (query text + whole lookups +
                     these) is at or over what one request can carry (-CapBytes);
-          Reason    the plain loss reason (Format-RAFixedLookupLoss), set when NotShrunk and OverLimit.
+          Reason    the plain loss reason (Format-RAFixedLookupLoss), set when NotShrunk and OverLimit;
+          AtLimit   3.1.122: as OverLimit, from 90% of the limit -- the service refuses the whole request with its wrapping, so a
+                    slice can be refused while its measured text is just under (the lookups are then the reason all the same).
         The pass makes the slice a named loss (or lets #880 stop it with this reason) only when this slice AND its parent were
         both NotShrunk and OverLimit -- two splits in a row (as #880 / #1216 judge over two levels); its siblings go on. Live
         2026-12-03 (the largest install): two lookups, 996 KB + 848 KB, in 29 slices at every depth from 6 to 12.
     #>
     param([AllowNull()][object]$Err, $Shape, [long]$ParentCutBytes = -1, [long]$CapBytes = 0)
-    $out = @{ CutBytes = -1L; NotShrunk = $false; OverLimit = $false; Reason = '' }
+    $out = @{ CutBytes = -1L; NotShrunk = $false; OverLimit = $false; AtLimit = $false; Reason = '' }
     if ($null -eq $Shape -or -not ($Shape -is [System.Collections.IDictionary]) -or -not $Shape.Contains('CutBytes')) { return $out }
     if ($CapBytes -le 0) { $CapBytes = [long](Get-RAHuntingRequestCapBytes) }
     $cut = [long]$Shape['CutBytes']; $fixed = [long]$Shape['FixedBytes']
@@ -1331,6 +1465,7 @@ function Get-RAFixedLookupMeasure {
     $msg = if ($Err -is [System.Management.Automation.ErrorRecord]) { [string]$Err.Exception.Message + ' ' + [string]$Err.ErrorDetails } else { [string]$Err }
     if ($msg -notmatch '(?i)\b413\b|request entity too large|RequestEntityTooLarge') { return $out }
     $out.OverLimit = (($fixed + $cut) -ge $CapBytes)
+    $out.AtLimit = ($cut -gt 0 -and [double]($fixed + $cut) -ge 0.9 * [double]$CapBytes)
     if ($out.NotShrunk -and $out.OverLimit) {
         $n = @(@($Shape['Lookups']) | Where-Object { $null -ne $_ -and ([bool]$_['Whole'] -or ($_.Contains('Cut') -and [bool]$_['Cut'])) }).Count
         $out.Reason = Format-RAFixedLookupLoss -Lookups $n -Bytes ($fixed + $cut) -CapBytes $CapBytes
@@ -1338,19 +1473,66 @@ function Get-RAFixedLookupMeasure {
     return $out
 }
 
+function Get-RAUnnamedRestBytes {
+    <# PURE. 3.1.122: the part of what "no slice count can shrink" (Shape.FixedBytes) that nobody can NAME: it is the rest of a
+       subtraction (the whole request minus the lookups split per slice), so a wrong number in either looks like text that is
+       in every part. Named = the lookups that go whole, and the query's own pieces that are not a split lookup. #>
+    param([AllowNull()][AllowEmptyString()][string]$Query, [Parameter(Mandatory)][hashtable]$Shape)
+    $named = [long]0; $known = @{}
+    foreach ($l in @($Shape.Lookups)) {
+        if ($null -eq $l) { continue }
+        $known[[string]$l.Name] = $true
+        if ([bool]$l.Whole) { $named += [long]$l.WireBytes }
+    }
+    foreach ($p in @(Get-RAUncutTextPieces -Query $Query -Lookups $Shape.Lookups)) { if (-not $known.ContainsKey([string]$p.Name)) { $named += [long]$p.Bytes } }
+    return [long][Math]::Max(0, [long]$Shape.FixedBytes - $named)
+}
+
+function Test-RAUnnamedRestAskFiner {
+    <# 3.1.122: a request is over the limit only because of a rest nobody can name -- is it asked in more parts? Yes the first
+       time in a report, and yes for as long as the rest gets smaller with more parts (it is then part of what splitting
+       shrinks). No when more parts left it as large as it was (at least three quarters of it): then no slice count helps. #>
+    param([long]$Rest, [int]$BucketCount)
+    $m = $script:_RAUnnamedRest; $report = [int]$script:_HybridCacheReport
+    if ($null -eq $m -or [int]$m.Report -ne $report) { $script:_RAUnnamedRest = @{ Report = $report; Count = $BucketCount; Rest = $Rest }; return $true }
+    if ($BucketCount -le [int]$m.Count) { return $true }   # another part of the same size: nothing to compare yet
+    if ([double]$Rest -ge 0.75 * [double]$m.Rest) { return $false }
+    $script:_RAUnnamedRest = @{ Report = $report; Count = $BucketCount; Rest = $Rest }
+    return $true
+}
+
+function New-RARequestRestUnnamedError {
+    <# The refusal for that case: worded and marked as the service's own size refusal (New-RARequestTooLargeNotBuiltError), so
+       the bucket loop asks the query in more parts. The request is over the limit in any case and is not sent. #>
+    param([long]$BodyBytes, [long]$Rest, [long]$CapBytes)
+    $ex = New-Object System.InvalidOperationException(('the query is {0}, more than one query to Microsoft Defender can carry ({1}); {2} of it is in no lookup or text that is too large by itself -- 413 Request Entity Too Large: the query is asked in more parts' -f (Format-RAByteSize -Bytes $BodyBytes), (Format-RAByteSize -Bytes $CapBytes), (Format-RAByteSize -Bytes $Rest)))
+    $ex.Data['SIRARequestTooLarge'] = $true
+    return $ex
+}
+
 function Assert-RAHybridQueryFits {
     <# CERTAIN decision, before anything is sent. Records the shape of this request for the MEASURED decision
        (Get-RARefusedRequestVerdict) and throws when the part no slice count can shrink is by itself at or over
-       what one request can carry. Only for a sliced query: an unsliced one is sent and answered as before. #>
+       what one request can carry. Only for a sliced query: an unsliced one is sent and answered as before.
+       3.1.122: "cannot make it fit" is only said when a piece with a NAME is too large. A rest nobody can name is asked in
+       more parts first (Test-RAUnnamedRestAskFiner) -- live 23 Dec: given up at part 1 of 2, and it does fit in more. #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Query, [int]$BucketCount = 0)
     $shape = Get-RAHybridRequestShape -Query $Query -BucketCount $BucketCount
     $script:_RAHybridLastRequest = $shape
     if ($BucketCount -le 1) { return }
     $cap = [long](Get-RAHuntingRequestCapBytes)
     if ([long]$shape.FixedBytes -lt $cap) { return }
+    $rest = [long](Get-RAUnnamedRestBytes -Query $Query -Shape $shape)
+    if (([long]$shape.FixedBytes - $rest) -lt $cap -and (Test-RAUnnamedRestAskFiner -Rest $rest -BucketCount $BucketCount)) {
+        # counted with what splitting shrinks, so the slices after this one are not judged as "cannot get smaller" either
+        $shape.FixedBytes = [long]$shape.FixedBytes - $rest
+        $shape.HashBytes  = [long]$shape.HashBytes + $rest
+        throw (New-RARequestRestUnnamedError -BodyBytes ([long]$shape.BodyBytes) -Rest $rest -CapBytes $cap)
+    }
+    Write-Warn2 ('the request of this query slice is too large (si-ra-0302): {0}' -f (Format-RARequestSizeParts -Shape $shape -CapBytes $cap))
     $what = Get-RAWholeLookupText -Lookups $shape.Lookups
-    throw (New-RALookupTooLargeError -Message ("{0} -- with the query text that is {1} in every part, more than a query to Microsoft Defender can carry ({2}), so splitting the query into more parts cannot make it fit" -f `
-        $what, (Format-RAByteSize -Bytes ([long]$shape.FixedBytes)), (Format-RAByteSize -Bytes $cap)))
+    throw (New-RALookupTooLargeError -Message ("{0} -- with the query text that is {1} in every part, more than a query to Microsoft Defender can carry ({2}), so splitting the query into more parts cannot make it fit{3}" -f `
+        $what, (Format-RAByteSize -Bytes ([long]$shape.FixedBytes)), (Format-RAByteSize -Bytes $cap), (Format-RAUncutTextPieces -Query $Query -Shape $shape)))
 }
 
 function Get-RARefusedRequestVerdict {
@@ -1369,6 +1551,7 @@ function Get-RARefusedRequestVerdict {
     if ($null -eq $r -or [long]$r.BodyBytes -le 0 -or [int]$r.BucketCount -le 1) { return $null }
     $shrinks = [long]$r.BodyBytes - [long]$r.FixedBytes
     if ([double]$shrinks -gt ([double]$r.BodyBytes * $SliverShare)) { return $null }
+    Write-Warn2 ('the request of this query slice is too large (si-ra-0302): {0}' -f (Format-RARequestSizeParts -Shape $r))
     $what = Get-RAWholeLookupText -Lookups $r.Lookups
     return ("{0} -- Microsoft Defender refused the query at {1} as too large, and {2} of that is the same in every part, more than a query to Microsoft Defender can carry, so splitting the query into more parts cannot make it fit" -f `
         $what, (Format-RAByteSize -Bytes ([long]$r.BodyBytes)), (Format-RAByteSize -Bytes ([long]$r.FixedBytes)))
@@ -1432,6 +1615,85 @@ function Get-RALookupKeyQuery {
     $let = Get-RALookupCutLetName -Head $head
     if ($let) { $q = $q + ';' + $nl + $let }
     return $q
+}
+
+function Add-RALookupPartFilter {
+    <# PURE. 3.1.122: one PART of a slice whose needed lookup rows alone are over the request limit (one account that signs in
+       to very many devices: no finer cut by the account makes that smaller). The slice's rows are divided by the lookup keys
+       they need: a filter before the cut point keeps the rows whose keys hash to -PartIndex of -PartCount. The key question
+       carries the same filter, so the part is sent with only its own rows' lookup rows. Every row has exactly one such hash
+       (tostring of the key array is never null), so the parts together are the slice, no row twice and none left out.
+       Unchanged for one part; $null when the query cannot be divided this way (Test-RALookupPartPossible). #>
+    param([Parameter(Mandatory)][string]$Query, [long]$PartCount = 1, [long]$PartIndex = 0)
+    if ($PartCount -le 1) { return $Query }
+    $decl = @(Get-RALookupNeededKeyDeclarations -Query $Query)
+    $at = [regex]::Matches($Query, '(?m)^[ \t]*//__SI_LOOKUP_KEYS_HERE__[ \t]*\r?$')
+    if ($decl.Count -eq 0 -or @($at).Count -ne 1) { return $null }
+    $k = [regex]::Match(([string]$decl[0]['KeysKql']).Trim(), '(?s)\A(?<pre>.*?)\|\s*project\s+__siNeeded\s*=\s*(?<x>pack_array\([^\r\n]*\))\s*\z')
+    if (-not $k.Success) { return $null }
+    $f = $k.Groups['pre'].Value.Trim()
+    if ($f) { $f += "`n" }
+    $f += '| where (tolong(strcat("0x", substring(hash_sha256(tostring({0})), 0, 8))) % {1}) == {2}   // lookup part' -f $k.Groups['x'].Value, $PartCount, $PartIndex
+    return $Query.Insert($at[0].Index, $f + "`n")
+}
+
+function Test-RALookupPartPossible {
+    <# PURE. Can a slice of this query be divided by the lookup keys its rows need, -PartCount ways (Add-RALookupPartFilter)?
+       Only when what is made of its rows is still right: one asset can then be in several parts (Get-RAPartedSummaryVerdict). #>
+    # -ReportName: the engine puts the groups of a report named *_Summary* together again, no other report's. Without a name: as a Summary.
+    param([Parameter(Mandatory)][string]$Query, [long]$PartCount, [string]$ReportName = '')
+    if ($PartCount -gt 1048576) { return $false }
+    $at = $Query.IndexOf('//__SI_LOOKUP_KEYS_HERE__')
+    if ($at -ge 0 -and (Get-Command -Name Get-RAPartedSummaryVerdict -ErrorAction SilentlyContinue) -and (Get-RAPartedSummaryVerdict -Text $Query.Substring($at) -Before $Query.Substring(0, $at) -RowsMerged (-not $ReportName -or $ReportName -like '*_Summary*'))) { return $false }
+    return ($null -ne (Add-RALookupPartFilter -Query $Query -PartCount $PartCount -PartIndex 0))
+}
+
+# 3.1.122 DEFENDER REFUSES THE PART FILTER: the slice falls back to a named loss (NOT COMPLETE), never fewer rows as whole; the
+# report tries it once a run. The refusals of this run, by report (one process; a new run starts with none).
+if ($null -eq $script:RALookupPartRefusals) { $script:RALookupPartRefusals = @{} }
+function Get-RALookupPartRefusal { param([string]$Report) if ($null -ne $script:RALookupPartRefusals -and $script:RALookupPartRefusals.ContainsKey($Report)) { return [string]$script:RALookupPartRefusals[$Report] } return '' }
+function Set-RALookupPartRefusal {
+    param([string]$Report, [string]$Why)
+    if ($null -eq $script:RALookupPartRefusals) { $script:RALookupPartRefusals = @{} }
+    if (-not $script:RALookupPartRefusals.ContainsKey($Report)) { $script:RALookupPartRefusals[$Report] = $(if ([string]::IsNullOrWhiteSpace($Why)) { 'no reason given' } else { $Why }) }
+}
+function Test-RALookupPartRefused {
+    <# PURE. Did Defender refuse a lookup part itself? -Action is the one classifier's answer (Get-RABucketFailureAction): a query
+       it cannot read (Defect), a table it says it does not know (Absent: the slice above was accepted up to its size, so that is
+       no missing source here) or any other error (Fail). A throttle or a timeout is retried (Retry), a size is split (Split); what
+       SecurityInsight itself could not build is its own named loss. #>
+    param([string]$Action, [AllowNull()][object]$Err)
+    if ($Action -notin @('Defect', 'Absent', 'Fail')) { return $false }
+    if ($null -ne $Err -and (Test-RAReportCannotRunError -Err $Err)) { return $false }
+    $m = if ($Err -is [System.Management.Automation.ErrorRecord]) { [string]$Err.Exception.Message } else { [string]$Err }
+    return ($m -notmatch '^could not be built in memory \(si-ra-0303\)')
+}
+function New-RALookupPartSlice {
+    <# PURE. One query slice asked in parts by its lookup keys: its label, the largest lookup cut to its keys (the reason it is
+       divided), Refused (Defender refused the filter) and Short (a part of it was not read for another reason). #>
+    param([string]$Label, [AllowNull()]$Shape)
+    $n = ''
+    if ($Shape -is [System.Collections.IDictionary]) {
+        $l = @(@($Shape['Lookups']) | Where-Object { $null -ne $_ -and $_.Contains('Cut') -and [bool]$_['Cut'] } | Sort-Object -Property @{ Expression = { [long]$_['WireBytes'] }; Descending = $true }) | Select-Object -First 1
+        if ($null -ne $l) { $n = [string]$l['Name'] }
+    }
+    return @{ Label = $Label; Lookup = $n; Refused = $false; Short = $false }
+}
+function Format-RALookupPartWhy { param([string]$Why) $w = (([string]$Why) -replace '\s+', ' ').Trim(); if ($w.Length -gt 200) { $w = $w.Substring(0, 200) + '...' } return $w }
+function Format-RALookupPartLoss {
+    <# PURE. The named loss of such a slice when Defender refused the filter (the code first, as Format-RAFixedLookupLoss). #>
+    param([Parameter(Mandatory)]$Slice, [string]$Why)
+    return ("query slice {0}: refused as too large (si-ra-0302) -- its lookup {1} alone is over what a query to Microsoft Defender can carry, and Microsoft Defender refused to read it in parts ({2}); this slice's findings are unknown for this run, not resolved" -f $Slice.Label, $Slice.Lookup, (Format-RALookupPartWhy -Why $Why))
+}
+function Format-RALookupPartSummary {
+    <# PURE. The one run log line per report that used the parts: how many slices, and how it ended. #>
+    param([string]$ReportName, [object[]]$Slices, [string]$Refusal)
+    $all = @($Slices); $ref = @($all | Where-Object { [bool]$_.Refused }).Count
+    $short = @($all | Where-Object { -not [bool]$_.Refused -and [bool]$_.Short }).Count
+    $t = "lookup parts: '{0}' -- {1} query slice(s) with a lookup over the request limit were divided by the lookup keys: {2} read completely" -f $ReportName, $all.Count, ($all.Count - $ref - $short)
+    if ($ref -gt 0) { $t += (', {0} NOT COMPLETE because Microsoft Defender refused the parts ({1})' -f $ref, (Format-RALookupPartWhy -Why $Refusal)) }
+    if ($short -gt 0) { $t += (', {0} NOT COMPLETE because a part could not be read (named above)' -f $short) }
+    return $t
 }
 
 function Get-RALookupCutLetName {
@@ -1865,7 +2127,16 @@ function Resolve-ProfileCLLetBlocks {
             $_lookupWhole = [bool]($script:_HybridBucketGroupsWhole -and $script:_HybridBucketGroupsWhole.ContainsKey($groupCacheKey))
             $_lookupRows  = $bucketRows.Count
             if ($_lookupWhole -and $_declared.ContainsKey($varName)) { $datatableLet = & $_buildDeclaredWhole $bucketRows }
-            else { $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows $bucketRows -BodyKqlForSchemaHint $bodyKql -TypeReferenceRows @($allRows) -ColumnTypes $colTypes }
+            elseif ($_lookupWhole) { $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows $bucketRows -BodyKqlForSchemaHint $bodyKql -TypeReferenceRows @($allRows) -ColumnTypes $colTypes }
+            else {
+                # 3.1.122: bounded by what one request can carry -- the text of a slice that is certainly refused is never built
+                $__cap = [long](Get-RAHuntingRequestCapBytes)
+                $datatableLet = Convert-RowsToKqlDatatable -LetVarName $varName -Rows $bucketRows -BodyKqlForSchemaHint $bodyKql -TypeReferenceRows @($allRows) -ColumnTypes $colTypes -MaxChars $__cap
+                if ($null -eq $datatableLet) {
+                    throw (New-RASliceLookupNotBuiltError -Lookup $varName -SliceRows $bucketRows -TotalRows (@($allRows).Count) -BodyKql $bodyKql -ColumnTypes $colTypes -CapBytes $__cap -BucketCount $BucketCount `
+                        -OverheadBytes ([long][Math]::Min([double]($__cap / 2), [double]$Query.Length)))
+                }
+            }
             if (-not $_ph.On) { Write-Info ("[hybrid] '{0}' bucket {1}/{2}: {3}/{4} row(s) inlined ({5} bytes; CL-bucketed via SHA256)" -f $varName, ($BucketIndex + 1), $BucketCount, $bucketRows.Count, $allRows.Count, $datatableLet.Length) }
             # v2.2.361 -- record measured bytes-per-row so the AutoBucket escalation
             # handler can size buckets to ~70% of the nginx 1MB cap empirically,

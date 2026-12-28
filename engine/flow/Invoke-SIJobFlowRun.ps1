@@ -7,25 +7,20 @@
 .DESCRIPTION
     The Daily pipeline = Collect -> Correlate -> Deliver (config\job-flow.locked.json). A schedule belongs to the
     pipeline; "Run now" works on the pipeline, on one stage or on one step. Nothing ever runs over anything else: every
-    run -- scheduled or Run now, from the web app or on the VM -- takes the install's ONE lock; a request that finds it
+    run -- scheduled or Run now -- takes the install's ONE lock; a request that finds it
     busy waits in the queue (engine\_shared\SI-Pipeline.ps1).
 
-    Container (caj-si-flow, -HostKind Container): the job's timer wakes this runner every 5 minutes. Each step's
-    Container Apps job is started through Azure Resource Manager as the job's own identity (Container Apps Jobs
-    Contributor on the jobs' resource group -- Bootstrap grants it), and polled until it ends.
-    VM (-HostKind Vm, one scheduled task every 5 minutes -- setup\Install-SIFlowTask.ps1): each step's launcher in its
-    own PowerShell process. Run now on a VM: .\engine\flow\Invoke-SIJobFlowRun.ps1 -HostKind Vm -Stage correlate
-    (or -Step asset-datasync, or -Force for the whole pipeline) -- queued when a run is going, run when it is free.
+    The runner is the job caj-si-flow: its timer wakes it every 5 minutes. Each step's Container Apps job is started
+    through Azure Resource Manager as the job's own identity (Container Apps Jobs Contributor on the jobs' resource group
+    -- Bootstrap grants it), and polled until it ends. (The server route -- a scheduled task and the launchers -- is gone,
+    DATA-SI3-B007.)
 
-    The definition: the Pro database (cfg.JobFlow, written by Operations > Jobs) when one is configured; else
-    config\job-flow.custom.json (a VM's file; a container gets it from the install's storage with the other
-    customisation files); else the default pipeline over the jobs that are installed. A schema-1 flow is read as a
-    pipeline (migrated in memory, lossless). Mode 'schedules' = the jobs run on their own timers: the schedule does
-    nothing here (a request made explicitly still runs).
-
-    The run record: cfg.FlowRun + cfg.FlowStepRun (Pro), else <storage>/sistate/flow/flow-run.json (a container), else
-    data\flow\flow-run.json (a VM). The lock + queue: cfg.PipelineLock + cfg.PipelineQueue (Pro), else
-    sistate/flow/pipeline.lock + pipeline-queue.json (a container), else data\flow\ (a VM). Plus one run-health row per
+    Everything lives in the settings database only (DATA-SI3-B004, framework DATA-IN-SQL-1): the definition (cfg.JobFlow,
+    written by Operations > Jobs; none stored = the default pipeline over the jobs that are installed), the run record
+    (cfg.FlowRun + cfg.FlowStepRun), the lock and the queue (cfg.PipelineLock + cfg.PipelineQueue). Without the database
+    the runner does nothing (one ERROR line, exit 1). A schema-1 flow is read as a pipeline (migrated in memory, lossless).
+    Mode 'schedules' = the jobs run on their own timers: the schedule does nothing here (a request made explicitly still
+    runs). Plus one run-health row per
     step and per run (SI_RunHealth_CL; Engine 'flow' / 'flow:<step>'), the audit trail (Pro: job.flow.run) and ONE
     telemetry run per run (#226).
 
@@ -36,22 +31,21 @@
     (who), optionally SI_FLOW_CANCEL_RUN=<run id> -- the run is marked cancelled (never resumed), its running job
     executions are stopped, the lock is released at once and the cancel is on the audit trail; this execution then ends
     (the next queued request starts on the next wake-up). Web app: Operations > Jobs, "Cancel this run". Support: start
-    caj-si-flow once with these values (VM: -Cancel -CancelReason '<why>').
+    caj-si-flow once with these values.
     Exit 0: every run succeeded, or there was nothing to do (or it waits in the queue), or its only failures were steps
     Microsoft throttled (#532, THROTTLE-IS-NORMAL); 1: a run failed or stopped.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Container', 'Vm')][string]$HostKind = 'Container',
+
     [string]$FromStep = $env:SI_FLOW_FROM_STEP,
     [string]$Stage = $env:SI_FLOW_STAGE,
     [string]$Step = $env:SI_FLOW_STEP,
     [switch]$Force,
     [string]$Trigger = $(if ($env:SI_FLOW_TRIGGER) { $env:SI_FLOW_TRIGGER } else { 'schedule' }),
-    # who asked for a Run now (the web app passes the person; on a VM the Windows account)
+    # who asked for a Run now (the web app passes the person)
     [string]$RequestedBy = $(if ($env:SI_AUDIT_STARTED_BY) { $env:SI_AUDIT_STARTED_BY } else { '' }),
-    # VM: which launcher flavour each step runs (community-vm | internal-vm)
-    [string]$Flavour = 'community-vm',
+
     # 3.1.66 (moved on purpose 2026-12-01: owner 'if they block time let them go too'): 10 s, was 30 -- a step that ended
     # starts the next one up to 20 s sooner; one execution read per running step per poll (well within ARM's read rate)
     [int]$PollSeconds = 10,
@@ -75,16 +69,18 @@ $housekeepingOnly = ("$env:SI_FLOW_HOUSEKEEPING_ONLY" -in @('1', 'true', 'yes'))
 # #700: the version this runner runs -- recorded on every new run, so the updater can tell a run of another version
 $siVersion = ''
 try { $vf = Join-Path $siRoot 'VERSION'; if (Test-Path -LiteralPath $vf) { $siVersion = ([IO.File]::ReadAllText($vf)).Trim() } } catch { $siVersion = '' }
-# VM: the install's config (workspace, endpoint, sign-in) -- for the run-health rows. The steps load it themselves.
-if ($HostKind -eq 'Vm' -and -not $global:SI_WorkspaceResourceId) {
-    $cfg = Join-Path $siRoot 'config/SecurityInsight.custom.ps1'
-    if (Test-Path -LiteralPath $cfg) { try { . $cfg } catch { Write-Warning ('[pipeline] the config could not be loaded ({0}) -- run health is not recorded' -f $_.Exception.Message) } }
-}
+
 $say = { param($Level, $Message) $c = switch ($Level) { 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { 'Gray' } }; Write-Host ('[pipeline] {0}' -f $Message) -ForegroundColor $c }
 
-# ---- the Pro database (definition + run records + lock + queue + audit), when this install has one ----
+# ---- the settings database (definition + run records + lock + queue + audit) -- the ONLY store (DATA-SI3-B004/B007) ----
+# Every install has it (#750 (a)); the run record, the lock and the queue were kept in the storage account or a file when it
+# was missing -- that route is gone: without the database the runner does nothing (one ERROR line, exit 1).
 $proStore = $null
-if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
+if (-not ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase)) {
+    & $say 'ERROR' 'this runner has no database pointer (SI_SQL_SERVER / SI_SQL_DATABASE) -- its runs, lock and queue live only in the settings database, so NOTHING is run. Run the update (it writes the pointer onto every job), or start the job plainly.'
+    exit 1
+}
+. {
     try {
         # The database store comes from the settings layer (engine/pro-settings/SI-ProSettings.ps1), which BOTH editions ship
         # (#750 (a)): the Community edition has the database and the web app, so its runs, lock, queue ("Run now") and
@@ -104,67 +100,51 @@ if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
         }
         $au = Join-Path $siRoot 'engine/pro-settings/SI-Audit.ps1'
         if ($proStore -and (Test-Path -LiteralPath $au) -and -not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { . $au }
-    } catch { & $say 'WARN' ('the Pro database could not be opened ({0}) -- the pipeline runs from the file / default definition' -f $_.Exception.Message); $proStore = $null }
+    } catch { & $say 'ERROR' ('the settings database could not be opened ({0}) -- NOTHING is run (the runs, the lock and the queue live only there); the next wake-up tries again' -f $_.Exception.Message); exit 1 }
 }
+if (-not $proStore) { & $say 'ERROR' 'the settings database could not be opened (engine/pro-settings/SI-ProSettings.ps1 is missing) -- NOTHING is run'; exit 1 }
 
-# ---- the seams: ARM (container) or local processes (VM) ----
-if ($HostKind -eq 'Container') {
-    $sub = if ($env:SI_FLOW_SUBSCRIPTIONID) { $env:SI_FLOW_SUBSCRIPTIONID } else { [string]$global:SI_AzSubscriptionId }
-    $rg  = if ($env:SI_FLOW_RESOURCEGROUP) { $env:SI_FLOW_RESOURCEGROUP } else { [string]$global:SI_Bootstrap_ResourceGroupName }
-    if (-not $sub -or -not $rg) { throw 'the pipeline does not know where its jobs are: SI_FLOW_SUBSCRIPTIONID / SI_FLOW_RESOURCEGROUP (Bootstrap sets them on caj-si-flow)' }
-    if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-AzRest.ps1') }
-    $seams = New-SIJobFlowArmSeams -SubscriptionId $sub -ResourceGroup $rg
-    # the plain ARM seams, kept: collecting in parts wraps $seams below, and the wrapper has no Arm / Base of its own
-    $armSeams = $seams
-    # RIGHTS-1 7b: which jobs are the engine's own / started through their queue (loaded at this file's scope)
-    if (-not (Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-EngineJobScope.ps1') }
-    # framework UPDATE-NOW point 8: an execution started WITHOUT the job's own settings (an ARM start whose template named only
-    # SI_FLOW_FORCE / SI_FLOW_TRIGGER replaced the environment) would keep its run outside cfg.FlowRun -- invisible to the
-    # heartbeat and the web app. The job's own settings are read; one it carries that this execution lacks = nothing is run.
-    # A read that fails changes nothing (the runner goes on as before).
-    if (-not $proStore) {
-        $rsf = Join-Path $siRoot 'engine/_shared/SI-RunnerSettings.ps1'
-        if (Test-Path -LiteralPath $rsf) {
-            if (-not (Get-Command -Name Get-SIRunnerMissingSettings -ErrorAction SilentlyContinue)) { . $rsf }
-            $ownJob = $null
-            try { $ownJob = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $(if ($env:CONTAINER_APP_JOB_NAME) { [string]$env:CONTAINER_APP_JOB_NAME } else { Get-SIJobFlowJobName 'flow' })) $null } catch { $ownJob = $null }
-            $rsMiss = @(Get-SIRunnerMissingSettings -Job $ownJob)
-            if ($rsMiss.Count) { & $say 'ERROR' (Get-SIRunnerMissingSettingsLine -Missing $rsMiss -Job $(if ($env:CONTAINER_APP_JOB_NAME) { [string]$env:CONTAINER_APP_JOB_NAME } else { 'caj-si-flow' })); exit 1 }
-        }
-    }
-    # the runner's own health check, on a run somebody asked for (a scheduled wake-up proves the timer is on): "neither mode"
-    # -- caj-si-flow without its timer and no job of the pipeline on its own -- means nothing runs by itself. Said plainly;
-    # every update repairs it (Invoke-SIJobOrchestrationRepair).
-    if (-not $Cancel -and ($Force -or $Stage -or $Step -or $FromStep -or "$env:SI_FLOW_DRAIN" -in @('1', 'true', 'yes'))) {
+# ---- the seams: ARM ----
+$sub = if ($env:SI_FLOW_SUBSCRIPTIONID) { $env:SI_FLOW_SUBSCRIPTIONID } else { [string]$global:SI_AzSubscriptionId }
+$rg  = if ($env:SI_FLOW_RESOURCEGROUP) { $env:SI_FLOW_RESOURCEGROUP } else { [string]$global:SI_Bootstrap_ResourceGroupName }
+if (-not $sub -or -not $rg) { throw 'the pipeline does not know where its jobs are: SI_FLOW_SUBSCRIPTIONID / SI_FLOW_RESOURCEGROUP (Bootstrap sets them on caj-si-flow)' }
+if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-AzRest.ps1') }
+$seams = New-SIJobFlowArmSeams -SubscriptionId $sub -ResourceGroup $rg
+# the plain ARM seams, kept: collecting in parts wraps $seams below, and the wrapper has no Arm / Base of its own
+$armSeams = $seams
+# RIGHTS-1 7b: which jobs are the engine's own / started through their queue (loaded at this file's scope)
+if (-not (Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-EngineJobScope.ps1') }
+# (framework UPDATE-NOW point 8) an execution started without the job's own environment has no pointer: the entry point
+# stops it before this runner (container/_shared/SI-ContainerConfig.ps1, Resolve-SIContainerPointer).
+# the runner's own health check, on a run somebody asked for (a scheduled wake-up proves the timer is on): "neither mode"
+# -- caj-si-flow without its timer and no job of the pipeline on its own -- means nothing runs by itself. Said plainly;
+# every update repairs it (Invoke-SIJobOrchestrationRepair).
+if (-not $Cancel -and ($Force -or $Stage -or $Step -or $FromStep -or "$env:SI_FLOW_DRAIN" -in @('1', 'true', 'yes'))) {
+    try {
+        # every page (Azure lists 20 jobs a page -- a job on page 2 counts too)
+        $armJobs = New-Object System.Collections.Generic.List[object]; $p = $seams.Base; $pg = 0
+        while ($p -and $pg -lt 50) { $r = & $seams.Arm 'GET' $p $null; $pg++; foreach ($v in @($r.value)) { if ($v) { $armJobs.Add($v) } }; $p = if ($r -and $r.PSObject.Properties['nextLink'] -and $r.nextLink) { [string]$r.nextLink } else { $null } }
+        $nm = Test-SIJobOrchestrationNeitherMode -Jobs (ConvertTo-SIJobFlowTriggerList -ArmJobs $armJobs.ToArray())
+        if ($nm.Neither) { & $say 'WARN' ('{0} -- this run was started by hand; the next update switches the install to the pipeline (now: setup\Switch-SIJobOrchestration.ps1 -Mode flow -Apply)' -f $nm.Why) }
+    } catch { }
+}
+$installed = @()
+try { $installed = @($seams.List() | Where-Object { $_ -like 'caj-si-*' }) } catch { & $say 'WARN' ('the jobs could not be listed ({0})' -f $_.Exception.Message) }
+# #475: KEDA for the Collect stage -- an engine with a producer job runs as producer + workers, and its step follows the
+# run's parts (Add-SIJobFlowCollectParts); the engine counts as installed by its producer
+$producers = @($installed | Where-Object { $_ -match '^caj-si-.+-producer$' })
+if ($producers.Count -and [string]$global:SI_StorageAccount) {
+    if (-not (Get-Command -Name New-SICollectBlobStore -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-CollectParts.ps1') }
+    $seams = Add-SIJobFlowCollectParts -Seams $seams -Store (New-SICollectBlobStore -Account ([string]$global:SI_StorageAccount)) -ProducerJobs $producers
+    # #576: a running collection in parts shows its parts done of all on Operations > Jobs (best effort, never fails a poll)
+    if ($proStore) {
         try {
-            # every page (Azure lists 20 jobs a page -- a job on page 2 counts too)
-            $armJobs = New-Object System.Collections.Generic.List[object]; $p = $seams.Base; $pg = 0
-            while ($p -and $pg -lt 50) { $r = & $seams.Arm 'GET' $p $null; $pg++; foreach ($v in @($r.value)) { if ($v) { $armJobs.Add($v) } }; $p = if ($r -and $r.PSObject.Properties['nextLink'] -and $r.nextLink) { [string]$r.nextLink } else { $null } }
-            $nm = Test-SIJobOrchestrationNeitherMode -Jobs (ConvertTo-SIJobFlowTriggerList -ArmJobs $armJobs.ToArray())
-            if ($nm.Neither) { & $say 'WARN' ('{0} -- this run was started by hand; the next update switches the install to the pipeline (now: setup\Switch-SIJobOrchestration.ps1 -Mode flow -Apply)' -f $nm.Why) }
-        } catch { }
+            if (-not (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-StepPhase.ps1') }
+            $seams.Progress = { param($PKey, $PExec, $PDone, $PTotal) Write-SIStepProgress -Invoke $proStore.Invoke -Job ([string]$PKey) -Execution ([string]$PExec) -Phase 'collecting in parts' -Done $PDone -Total $PTotal }
+        } catch { & $say 'WARN' ('the collection''s progress is not shown in this run ({0})' -f $_.Exception.Message) }
     }
-    $installed = @()
-    try { $installed = @($seams.List() | Where-Object { $_ -like 'caj-si-*' }) } catch { & $say 'WARN' ('the jobs could not be listed ({0})' -f $_.Exception.Message) }
-    # #475: KEDA for the Collect stage -- an engine with a producer job runs as producer + workers, and its step follows the
-    # run's parts (Add-SIJobFlowCollectParts); the engine counts as installed by its producer
-    $producers = @($installed | Where-Object { $_ -match '^caj-si-.+-producer$' })
-    if ($producers.Count -and [string]$global:SI_StorageAccount) {
-        if (-not (Get-Command -Name New-SICollectBlobStore -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-CollectParts.ps1') }
-        $seams = Add-SIJobFlowCollectParts -Seams $seams -Store (New-SICollectBlobStore -Account ([string]$global:SI_StorageAccount)) -ProducerJobs $producers
-        # #576: a running collection in parts shows its parts done of all on Operations > Jobs (best effort, never fails a poll)
-        if ($proStore) {
-            try {
-                if (-not (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-StepPhase.ps1') }
-                $seams.Progress = { param($PKey, $PExec, $PDone, $PTotal) Write-SIStepProgress -Invoke $proStore.Invoke -Job ([string]$PKey) -Execution ([string]$PExec) -Phase 'collecting in parts' -Done $PDone -Total $PTotal }
-            } catch { & $say 'WARN' ('the collection''s progress is not shown in this run ({0})' -f $_.Exception.Message) }
-        }
-        foreach ($p in $producers) { $base = $p -replace '-producer$', ''; if ($installed -notcontains $base) { $installed += $base } }
-        & $say 'INFO' ('collect in parts (producer + workers): {0}' -f ((@($producers | ForEach-Object { ($_ -replace '^caj-si-', '') -replace '-producer$', '' })) -join ', '))
-    }
-} else {
-    $seams = New-SIJobFlowVmSeams -Root $siRoot -Flavour $Flavour
-    $installed = @(Get-SIJobFlowVmInstalled -Root $siRoot -Flavour $Flavour)
+    foreach ($p in $producers) { $base = $p -replace '-producer$', ''; if ($installed -notcontains $base) { $installed += $base } }
+    & $say 'INFO' ('collect in parts (producer + workers): {0}' -f ((@($producers | ForEach-Object { ($_ -replace '^caj-si-', '') -replace '-producer$', '' })) -join ', '))
 }
 
 # ---- CR8 step 2, SIGNED REQUESTS ENFORCED (framework 12.11f item 2, OPEN-04): FIRST, before anything acts -- the people's
@@ -179,6 +159,8 @@ if ($proStore -and -not $housekeepingOnly) {
         $sgr = Join-Path $siRoot 'engine/_shared/SI-SignedRequests.ps1'
         if (Test-Path -LiteralPath $sgr) {
             . $sgr
+            # 3.1.122: a hold is told as a guard event (page, mail, Invardia); without the guard code the hold is the same, only not told
+            if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) { try { . (Join-Path $siRoot 'engine/_shared/SI-Guard.ps1') } catch { & $say 'WARN' ('signed requests: a hold is not told as a guard event ({0})' -f $_.Exception.Message) } }
             $sgTenant = @([string]$global:SI_SPN_TenantId, [string]$global:AzureTenantId, [string]$env:SI_TENANT_ID) | Where-Object { $_ } | Select-Object -First 1
             $sgRes = Invoke-SISignedRequestEnforcement -Invoke $proStore.Invoke -TenantId ([string]$sgTenant) -Audience ([string]$global:SI_Web_SignInClientId) -Version $siVersion -Log $say
             if ($sgRes -and $sgRes.Hold) { $signedHold.Text = [string]$sgRes.Hold }
@@ -186,10 +168,11 @@ if ($proStore -and -not $housekeepingOnly) {
     } catch { & $say 'WARN' ('signed requests: not checked in this wake-up ({0})' -f $_.Exception.Message) }
 }
 # ---- framework UPDATE-NOW: A FORCED UPDATE HOLDS NEW RUNS (engine\_shared\SI-ForceUpdate.ps1). From the moment the updater's
-# forced path cancels the running run until its update is installed and read back, cfg.InstallState 'UpdateForce' holds every
-# NEW run (schedule, catch-up, Run now -- the queue loop's -StartHold, as the signed-request hold) and the job trigger / start
-# requests wait. Never the cancel itself (SI_FLOW_CANCEL), never for ever: a hold past its time holds nothing and is a WARNING.
-# A hold that cannot be read holds nothing.
+# forced path starts waiting for the running run (v4, 2026-12-23: it never cancels it -- the run that is going goes on and is
+# resumed as always) until its update is installed and read back, cfg.InstallState 'UpdateForce' holds every NEW run
+# (schedule, catch-up, Run now -- the queue loop's -StartHold, as the signed-request hold) and the job trigger / start
+# requests wait. Never a person's cancel (SI_FLOW_CANCEL), never for ever: a hold past its time holds nothing and is a
+# WARNING. A hold that cannot be read holds nothing.
 $forceHold = $false
 if ($proStore -and -not $housekeepingOnly -and -not $Cancel) {
     try {
@@ -206,7 +189,7 @@ if ($proStore -and -not $housekeepingOnly -and -not $Cancel) {
 # -- applied first, as this job's own identity, the trigger and tags only, read back, each row recorded. Never stops the run.
 # They wait while a change without a verified signed request holds the pipeline (above), and while a forced update holds it.
 if ($signedHold.Text) { & $say 'INFO' $(if ($forceHold -and $signedHold.Text -match '^a forced update') { 'job trigger and job start requests wait while a forced update holds the pipeline' } else { 'job trigger and job start requests wait while the pipeline is held for a change without a verified signed request' }) }
-if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeepingOnly -and -not $signedHold.Text) {
+if ($proStore -and $armSeams -and -not $housekeepingOnly -and -not $signedHold.Text) {
     try {
         $jtr = Join-Path $siRoot 'engine/_shared/SI-JobTriggerRequests.ps1'
         if (Test-Path -LiteralPath $jtr) {
@@ -245,7 +228,7 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $housekeep
 # and bound to the request, so the job takes its values (engine\_shared\SI-JobStartRequest.ps1). ALSO in a wake-up during a
 # run: the check is the mail job outbox-only, it sends nothing and never touches the running run; while the mail job itself
 # runs, the request waits for a later wake-up. A request names the FULL job name; the seam's Start takes the plain key (3.1.97, #1695).
-if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $signedHold.Text) {
+if ($proStore -and $armSeams -and -not $signedHold.Text) {
     try {
         $jsr = Join-Path $siRoot 'engine/_shared/SI-JobStartRequest.ps1'
         if (Test-Path -LiteralPath $jsr) {
@@ -261,25 +244,24 @@ if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and -not $signedHol
 
 # ---- the definition ----
 $pipeDefinition = $null; $source = ''
-$sqlFlow = if ($proStore) { New-SIJobFlowSqlStore -Invoke $proStore.Invoke } else { $null }
+$sqlFlow = New-SIJobFlowSqlStore -Invoke $proStore.Invoke
 if ($sqlFlow) {
     try { $row = $sqlFlow.ReadDefinition(); if ($row) { $pipeDefinition = ConvertFrom-SIJobFlowJson -Json $row.Json; if ($row.Mode) { $pipeDefinition.Mode = $row.Mode.ToLowerInvariant() }; $source = 'the Pro database (cfg.JobFlow)' } }
     catch { & $say 'WARN' ('cfg.JobFlow could not be read ({0}) -- apply the Pro database schema again (it only adds)' -f $_.Exception.Message) }
 }
-$file = Join-Path $siRoot 'config/job-flow.custom.json'
-if (-not $pipeDefinition -and (Test-Path -LiteralPath $file)) { $pipeDefinition = ConvertFrom-SIJobFlowJson -Json ([IO.File]::ReadAllText($file)); $source = 'config/job-flow.custom.json' }
+
 if (-not $pipeDefinition) { $pipeDefinition = New-SIDefaultJobFlow -Installed $installed; $source = 'the default pipeline' }
 & $say 'INFO' ('{0}: {1} -- {2} stage(s), {3} step(s), runs {4}' -f $pipeDefinition.Name, $source, @(Get-SIPipelineStages -Definition $pipeDefinition).Count, @($pipeDefinition.Steps).Count, (Get-SIJobFlowCadenceText -Definition $pipeDefinition))
 $tzCheck = Resolve-SIPipelineTimeZone (Get-SIPipelineTimeZoneId $pipeDefinition)
 if ($tzCheck.Fallback) { & $say 'WARN' $tzCheck.Why }
 if ($pipeDefinition.PSObject.Properties['Migrated'] -and $pipeDefinition.Migrated) {
-    & $say 'INFO' ('the stored pipeline was brought up to date as it was read (saving it on Operations > Jobs, or as config/job-flow.custom.json, stores it so):')
+    & $say 'INFO' ('the stored pipeline was brought up to date as it was read (saving it on Operations > Jobs stores it so):')
     foreach ($n in @($pipeDefinition.MigrationNotes)) { & $say 'INFO' ('  ' + $n) }
 }
 
 # ---- what was asked (a Run now) ----
 $pipeRequest = $null
-$who = if ($RequestedBy) { $RequestedBy } elseif ($HostKind -eq 'Vm') { [Environment]::UserName } else { '' }
+$who = if ($RequestedBy) { $RequestedBy } else { '' }
 # 3.1.109 (live 2026-12-20): the request names the job execution that asks -- a retried replica of it (the platform replaced
 # the pod) finds that execution's row and queues nothing again (Enqueue: SameExecution). A VM has no execution name: as before.
 $pipeExecution = [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME
@@ -335,10 +317,9 @@ $wkLock = if ($housekeepingOnly) { 'housekeeping' } else { 'wakeup' }
 $wkWhat = if ($housekeepingOnly) { 'clean-up of old data' } else { 'the wake-up''s upkeep: the copies the pages show, the clean-up of old data' }
 $wkBeatFn = ${function:Update-SIExecutionLockBeat}; $wkEnterFn = ${function:Enter-SIExecutionLock}
 $wkState = @{ Store = $null; Held = $false; Last = [datetime]::MinValue }
-if ($HostKind -eq 'Container' -and $wkHolder -and $wkBeatFn -and -not $Cancel) {
+if ($wkHolder -and $wkBeatFn -and -not $Cancel) {
     try {
-        if ($proStore) { $wkState.Store = New-SIExecutionLockStore -Invoke $proStore.Invoke }
-        elseif ([string]$global:SI_StorageAccount) { $wkState.Store = New-SIExecutionLockStore -Docs (New-SIExecutionLockBlobDocs -Account ([string]$global:SI_StorageAccount)) }
+        $wkState.Store = New-SIExecutionLockStore -Invoke $proStore.Invoke
         if ($wkState.Store) {
             $wkState.Held = if ($housekeepingOnly) { [bool](& $wkBeatFn -Store $wkState.Store -Lock $wkLock -Holder $wkHolder -What $wkWhat) }
                             else { [bool](& $wkEnterFn -Store $wkState.Store -Lock $wkLock -Holder $wkHolder -What $wkWhat) }
@@ -479,7 +460,7 @@ $siWakeSend = {
     # part B: -Values (the index build's window values; asset tagging's EXECUTION) and -Action (start | stop)
     # -WithinSeconds: one time limit for all tries of the send together (0 = the storage calls' own retries)
     param([string]$Target, [string]$Mode, [string]$Reason, [System.Collections.IDictionary]$Values, [string]$Action = 'start', [int]$WithinSeconds = 0)
-    if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { return $null }
+    if (-not $proStore -or -not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) { return $null }
     if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
     if (-not $siWakeState.Account) { return $null }
     # part B: this target's own queue must be proven ready (the updater's read-back); else the caller starts it as before
@@ -501,13 +482,13 @@ if ($armSeams -and $armSeams.PSObject.Properties['WakeSend']) {
 # each try within the note's own limit (SI-WakeSend.ps1 NoteSeconds)
 $siDirectStart = { param([string]$Target) if ($proStore -and -not (Add-SIDirectStartMark -Invoke $proStore.Invoke -Target $Target -LimitSeconds ((Get-SIWakeSendSeconds -Name NoteSeconds)))) { & $say 'WARN' ('the direct start of {0} could not be written into the run''s record' -f $Target) } }
 $siWakeOn = {
-    if ($HostKind -ne 'Container' -or -not $proStore -or -not (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { return $false }
+    if (-not $proStore -or -not (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { return $false }
     if (-not $siWakeState.Read) { $siWakeState.Read = $true; $siWakeState.Account = Get-SIWakeAccount -Invoke $proStore.Invoke }
     [bool]$siWakeState.Account
 }
 $imageOnlyWake = {
     param([string]$UpdaterJob)
-    if ($HostKind -ne 'Container' -or -not $proStore -or -not $armSeams) { return }
+    if (-not $proStore -or -not $armSeams) { return }
     try {
         if (-not "$UpdaterJob".Trim()) {
             if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1') }
@@ -558,7 +539,7 @@ if ($housekeepingOnly) {
             # an update waits: the updater's wait mark on its job (a container), read at most once a minute; a read that fails
             # counts as waiting (the pass pauses -- it never works beside an update it could not rule out). A VM: no mark.
             $hkStWait = @{ At = [datetime]::MinValue; Waits = $false; Job = '' }
-            if ($HostKind -eq 'Container' -and $armSeams) {
+            if ($armSeams) {
                 if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1') }
                 $hkStWait.Job = [string](Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store $proStore))
             }
@@ -622,15 +603,8 @@ if ($pipeDefinition.Mode -eq 'schedules' -and -not $pipeRequest -and -not $Cance
 
 # ---- the run record, the lock and the queue ----
 $runStore = $null; $control = $null
-if ($sqlFlow) { $runStore = $sqlFlow; $control = New-SIPipelineSqlControl -Invoke $proStore.Invoke -LockLog { param($l, $m) & $say $l $m } }
-elseif ($HostKind -eq 'Container' -and [string]$global:SI_StorageAccount) {
-    if (-not (Get-Command -Name Get-SIBlobContent -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-AzRest.ps1') }
-    $runStore = New-SIJobFlowBlobStore -Account ([string]$global:SI_StorageAccount)
-    $control = New-SIPipelineDocControl -Docs (New-SIPipelineBlobDocs -Account ([string]$global:SI_StorageAccount)) -Kind 'blob'
-} else {
-    $runStore = New-SIJobFlowFileStore -Path (Join-Path $siRoot 'data/flow/flow-run.json')
-    $control = New-SIPipelineDocControl -Docs (New-SIPipelineFileDocs -Folder (Join-Path $siRoot 'data/flow')) -Kind 'file'
-}
+# DATA-SI3-B004/B007: the settings database only -- never the storage account or a file
+$runStore = $sqlFlow; $control = New-SIPipelineSqlControl -Invoke $proStore.Invoke -LockLog { param($l, $m) & $say $l $m }
 $lockHolder = if ($env:CONTAINER_APP_JOB_EXECUTION_NAME) { [string]$env:CONTAINER_APP_JOB_EXECUTION_NAME } else { '{0}:{1}:{2}' -f $env:COMPUTERNAME, $PID, ([guid]::NewGuid().ToString('n').Substring(0, 8)) }
 
 # ---- #700: CANCEL THE RUNNING RUN, and nothing else (the web app's "Cancel this run", or support starting this job once
@@ -642,43 +616,39 @@ $lockHolder = if ($env:CONTAINER_APP_JOB_EXECUTION_NAME) { [string]$env:CONTAINE
 # worker job that started since the step did is stopped. Called when a step is cancelled, ends without success, or is closed
 # Interrupted -- live 2026-10-22: a Detailed step closed Interrupted at 09:40Z kept its worker querying until 10:30.
 $stopWorkers = $null
-if ($HostKind -eq 'Container') {
-        $stopWorkers = {
-            param($Job, $SinceUtc, $Execution)
-            $errs = New-Object System.Collections.Generic.List[string]
-            foreach ($w in @(Get-SIJobFlowWorkerJobs -Job $Job -Installed @($installed))) {
-                if ([string]$w.RunsFolder -and [string]$global:SI_StorageAccount) {
-                    try {
-                        if (-not (Get-Command -Name Close-SICollectRunsOf -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-CollectParts.ps1') }
-                        $cr = Close-SICollectRunsOf -Store (New-SICollectBlobStore -Account ([string]$global:SI_StorageAccount)) -Engine ([string]$w.RunsFolder) -ProducerExecution ([string]$Execution) -SinceUtc $SinceUtc `
-                                  -Why ('the pipeline ended step {0} -- this run is over; its workers write nothing more for it' -f (Get-SIJobFlowKey $Job))
-                        if (@($cr.Closed).Count) { & $say 'WARN' ('{0}: {1} queue run(s) closed for its workers ({2})' -f (Get-SIJobFlowKey $Job), @($cr.Closed).Count, (@($cr.Closed) -join ', ')) }
-                        if ([string]$cr.Why) { $errs.Add(('{0}: its queue runs could not be closed ({1})' -f $w.RunsFolder, $cr.Why)) }
-                    } catch { $errs.Add(('{0}: its queue runs could not be closed ({1})' -f $w.RunsFolder, $_.Exception.Message)) }
-                }
-                $wk = [string]$w.Job
-                if (-not $wk) { continue }
-                $r = $null
-                try { $r = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $wk) $null } catch { if ("$($_.Exception.Message)" -match '404|ResourceNotFound|not found') { continue } else { $errs.Add(('{0}: {1}' -f $wk, $_.Exception.Message)); continue } }
-                foreach ($e in @($r.value | Where-Object { $_ -and $_.properties -and [string]$_.properties.status -in @('Running', 'Processing') })) {
-                    if ($SinceUtc -and $e.properties.startTime -and ([datetime]$e.properties.startTime).ToUniversalTime() -lt ([datetime]$SinceUtc).ToUniversalTime().AddMinutes(-5)) { continue }
-                    try { $null = & $armSeams.Arm 'POST' ('{0}/{1}/stop/{2}' -f $armSeams.Base, $wk, [string]$e.name) @{}; & $say 'WARN' ('{0}: its worker {1} was stopped' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
-                    catch {
-                        # it ended between the list and the stop (400 "job execution ... not found"): already stopped, not a failure
-                        if (Test-SIJobFlowStopAlreadyEnded -Message ([string]$_.Exception.Message)) { & $say 'INFO' ('{0}: its worker {1} had already ended' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
-                        else { $errs.Add(('{0} {1}: {2}' -f $wk, [string]$e.name, $_.Exception.Message)) }
-                    }
+$stopWorkers = {
+        param($Job, $SinceUtc, $Execution)
+        $errs = New-Object System.Collections.Generic.List[string]
+        foreach ($w in @(Get-SIJobFlowWorkerJobs -Job $Job -Installed @($installed))) {
+            if ([string]$w.RunsFolder -and [string]$global:SI_StorageAccount) {
+                try {
+                    if (-not (Get-Command -Name Close-SICollectRunsOf -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-CollectParts.ps1') }
+                    $cr = Close-SICollectRunsOf -Store (New-SICollectBlobStore -Account ([string]$global:SI_StorageAccount)) -Engine ([string]$w.RunsFolder) -ProducerExecution ([string]$Execution) -SinceUtc $SinceUtc `
+                              -Why ('the pipeline ended step {0} -- this run is over; its workers write nothing more for it' -f (Get-SIJobFlowKey $Job))
+                    if (@($cr.Closed).Count) { & $say 'WARN' ('{0}: {1} queue run(s) closed for its workers ({2})' -f (Get-SIJobFlowKey $Job), @($cr.Closed).Count, (@($cr.Closed) -join ', ')) }
+                    if ([string]$cr.Why) { $errs.Add(('{0}: its queue runs could not be closed ({1})' -f $w.RunsFolder, $cr.Why)) }
+                } catch { $errs.Add(('{0}: its queue runs could not be closed ({1})' -f $w.RunsFolder, $_.Exception.Message)) }
+            }
+            $wk = [string]$w.Job
+            if (-not $wk) { continue }
+            $r = $null
+            try { $r = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $wk) $null } catch { if ("$($_.Exception.Message)" -match '404|ResourceNotFound|not found') { continue } else { $errs.Add(('{0}: {1}' -f $wk, $_.Exception.Message)); continue } }
+            foreach ($e in @($r.value | Where-Object { $_ -and $_.properties -and [string]$_.properties.status -in @('Running', 'Processing') })) {
+                if ($SinceUtc -and $e.properties.startTime -and ([datetime]$e.properties.startTime).ToUniversalTime() -lt ([datetime]$SinceUtc).ToUniversalTime().AddMinutes(-5)) { continue }
+                try { $null = & $armSeams.Arm 'POST' ('{0}/{1}/stop/{2}' -f $armSeams.Base, $wk, [string]$e.name) @{}; & $say 'WARN' ('{0}: its worker {1} was stopped' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
+                catch {
+                    # it ended between the list and the stop (400 "job execution ... not found"): already stopped, not a failure
+                    if (Test-SIJobFlowStopAlreadyEnded -Message ([string]$_.Exception.Message)) { & $say 'INFO' ('{0}: its worker {1} had already ended' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
+                    else { $errs.Add(('{0} {1}: {2}' -f $wk, [string]$e.name, $_.Exception.Message)) }
                 }
             }
-            if ($errs.Count) { throw ($errs -join '; ') }
         }
-}
+        if ($errs.Count) { throw ($errs -join '; ') }
+    }
 # the runner that holds the lock for the run: another execution of this job (container), or a runner process on this
 # machine (VM: holder <computer>:<pid>:<tag>) -- never this execution / process itself
-$stopRunner = if ($HostKind -eq 'Container') {
+$stopRunner = . {
     { param($Holder) if ([string]$Holder -match '^caj-si-flow-[a-z0-9\-]+$') { $null = & $armSeams.Arm 'POST' ('{0}/{1}/stop/{2}' -f $armSeams.Base, (Get-SIJobFlowJobName 'flow'), [string]$Holder) @{} } else { throw ("'{0}' is not an execution of the pipeline job" -f $Holder) } }
-} else {
-    { param($Holder) $hp = ([string]$Holder) -split ':'; if ($hp.Count -ge 2 -and $hp[0] -eq $env:COMPUTERNAME -and [int]$hp[1] -ne $PID) { Stop-Process -Id ([int]$hp[1]) -Force -ErrorAction SilentlyContinue } }
 }
 # one audit record per cancel: who, why ($cancelAuditBy / $cancelAuditWhy, set by the caller), what was stopped, whether the
 # lock was released. No GetNewClosure: a closure cannot see the functions this script dot-sourced.
@@ -710,9 +680,10 @@ if ($Cancel) {
         $cx = Invoke-SIPipelineCancelRun @cancelArgs
     } catch { & $say 'ERROR' ('the pipeline run could not be cancelled: {0}' -f $_.Exception.Message); exit 1 }
     & $say $(if ($cx.Outcome -eq 'Cancelled' -and -not @($cx.StopFailed).Count) { 'INFO' } else { 'WARN' }) $cx.Text
-    # framework UPDATE-NOW point 7 + 8.16: a run a FORCED update cancelled (SI_FLOW_CANCEL_FORCED=1, set only by the updater's
-    # forced path) sends ONE run record -- Outcome warning, ErrorClass force-cancelled, Reports [ si-flow-1207 ] -- where a
-    # cancelled run otherwise sends none. Never fails the cancel.
+    # framework UPDATE-NOW point 7 + 8.16: a run cancelled under a force (SI_FLOW_CANCEL_FORCED=1 on the cancel) sends ONE run
+    # record -- Outcome warning, ErrorClass force-cancelled, Reports [ si-flow-1207 ] -- where a cancelled run otherwise sends
+    # none. Never fails the cancel. UPDATE-NOW v4 (2026-12-23): an update, forced or not, never cancels a run any more -- the
+    # updater never sets this mark; it stays for a run the owner / operator stops as a separate act, and older updaters.
     if ($cx.Outcome -eq 'Cancelled' -and "$env:SI_FLOW_CANCEL_FORCED" -in @('1', 'true', 'yes')) {
         try {
             if (-not (Get-Command -Name Send-SIForceCancelledRunRecord -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-ForceUpdate.ps1') }
@@ -722,10 +693,10 @@ if ($Cancel) {
             & $say 'INFO' ('the run record of the run the forced update cancelled: {0}{1}' -f $fc.Status, $(if ($fc.PSObject.Properties['Reason'] -and "$($fc.Reason)".Trim()) { ' -- ' + $fc.Reason } else { '' }))
         } catch { & $say 'WARN' ('the run record of the run the forced update cancelled was not sent ({0})' -f $_.Exception.Message) }
     }
-    # #1567 HB-EDGE-1 (3.1.83 review round 2): a CANCELLED run (a person's cancel or a forced update's) ends here, before the
+    # #1567 HB-EDGE-1 (3.1.83 review round 2): a CANCELLED run (a person's cancel; a forced update cancels none since v4) ends here, before the
     # edge block below -- its run-end heartbeat goes from here, so Invardia's Pipeline shows the cancel at once. Container only,
     # the short seam (Start-SIHeartbeatEdge without -Arm: one attempt, 20 s, no busy-retry); never fails the cancel.
-    if ($cx.Outcome -eq 'Cancelled' -and $HostKind -eq 'Container' -and $armSeams -and "$($armSeams.Base)".Trim()) {
+    if ($cx.Outcome -eq 'Cancelled' -and $armSeams -and "$($armSeams.Base)".Trim()) {
         try {
             if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
             $cxEdge = Start-SIHeartbeatEdge -Base ([string]$armSeams.Base) -Edge 'run-end' -FlowRunId ([string]$cx.FlowRunId)
@@ -746,9 +717,9 @@ if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue) -
 # inside Invoke-SIJobFlow / Invoke-SIPipelineDrain, whose own variables it would see first.
 # 3.1.83 review: the two ARM calls are SHORT (Start-SIHeartbeatEdge without -Arm = Invoke-SIHeartbeatEdgeArm: one attempt,
 # 20 seconds, no busy-retry) -- never the runner's long ARM seam inside a customer's run. A CANCELLED run ($Cancel, above: a
-# person's cancel or a forced update's) ends before this block and sends its run-end heartbeat from the cancel branch.
+# person's cancel -- an update never cancels a run, UPDATE-NOW v4) ends before this block and sends its run-end heartbeat from the cancel branch.
 $siEdgeOn = $false; $siEdgeBase = ''; $siEdgeSent = @{}; $siEdgeSay = $say
-if ($HostKind -eq 'Container' -and $armSeams -and "$($armSeams.Base)".Trim()) {
+if ($armSeams -and "$($armSeams.Base)".Trim()) {
     try {
         if (-not (Get-Command -Name Start-SIHeartbeatEdge -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
         if (-not (Get-Command -Name Test-SIHeartbeatEdgeDue -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-HeartbeatEdgeCap.ps1') }
@@ -846,40 +817,38 @@ $onStep = {
 
 # ---- working rule 4: a step whose container never ran the engine (an Azure platform failure) is started again ----
 $retry = @{}
-if ($HostKind -eq 'Container') {
-    $retry.StartEvidence = New-SIJobFlowStartEvidence -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -StorageAccount ([string]$global:SI_StorageAccount)
-    $nn = 0
-    $cfgRetries = if ($env:SI_FLOW_START_RETRIES) { $env:SI_FLOW_START_RETRIES } else { [string]$global:SI_Flow_StartRetries }
-    if ($cfgRetries -and [int]::TryParse($cfgRetries, [ref]$nn) -and $nn -ge 0 -and $nn -le 3) { $retry.StartRetries = $nn }
-    $cfgBackoff = if ($env:SI_FLOW_START_RETRY_BACKOFF) { $env:SI_FLOW_START_RETRY_BACKOFF } else { [string]$global:SI_Flow_StartRetryBackoffSeconds }
-    if ($cfgBackoff -and [int]::TryParse($cfgBackoff, [ref]$nn) -and $nn -ge 0 -and $nn -le 900) { $retry.StartRetryBackoffSeconds = $nn }
-    # ---- a running step that shows no sign of progress for 2 hours is REPORTED once (log + run health), never stopped: the
-    # probe reads when its job last wrote a console log line or a run-health record (Log Analytics, as the job's identity)
-    $retry.Progress = New-SIJobFlowProgressProbe -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -PartsJobs @($producers)
-    # ---- self-healing: a step whose job was stopped at its own run limit gets the limit raised by the update's sizing rule
-    # (setup\_shared\SI-JobSizing.ps1 -- the same code the update runs) and is started again once in the same run. The
-    # pipeline changes the job as its own identity (Container Apps Jobs Contributor on the jobs' resource group, the right
-    # it already has to start them); a run limit the customer set (SI_Bootstrap_ReplicaTimeout_<Engine>) is kept.
-    try {
-        $sizingLib = Join-Path $siRoot 'setup/_shared/SI-JobSizing.ps1'
-        if (Test-Path -LiteralPath $sizingLib) {
-            . $sizingLib
-            $healRest = New-SIUpdateRestSeam
-            $healGlobals = @{}
-            foreach ($gvar in @(Get-Variable -Scope Global -ErrorAction Ignore | Where-Object { $_.Name -match '^SI_Bootstrap_ReplicaTimeout_' })) { if ($null -ne $gvar.Value) { $healGlobals[$gvar.Name] = $gvar.Value } }
-            # RIGHTS-1 7b part B: a job of ANOTHER identity (asset tagging as a step) is never changed by the engine --
-            # its run limit is the update's to raise (its sizing step); the step is not started again in this run
-            $retry.RaiseLimit = { param($Hit)
-                $hj = [string]$Hit.JobName; if ($hj -and $hj -notlike 'caj-si-*') { $hj = 'caj-si-' + $hj }
-                if ((Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue) -and (Test-SIEngineJobQueueStart -Job $hj)) {
-                    return [pscustomobject]@{ Restart = $false; Raised = $false; OldSeconds = [int]$Hit.LimitSeconds; NewSeconds = 0; Lines = @()
-                                              Why = ('{0} runs as another identity -- the engine never changes it; the next update raises its run limit' -f $hj) }
-                }
-                Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg -JobName ([string]$Hit.JobName) -HitLimitSeconds ([int]$Hit.LimitSeconds) -Globals $healGlobals
+$retry.StartEvidence = New-SIJobFlowStartEvidence -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -StorageAccount ([string]$global:SI_StorageAccount)
+$nn = 0
+$cfgRetries = if ($env:SI_FLOW_START_RETRIES) { $env:SI_FLOW_START_RETRIES } else { [string]$global:SI_Flow_StartRetries }
+if ($cfgRetries -and [int]::TryParse($cfgRetries, [ref]$nn) -and $nn -ge 0 -and $nn -le 3) { $retry.StartRetries = $nn }
+$cfgBackoff = if ($env:SI_FLOW_START_RETRY_BACKOFF) { $env:SI_FLOW_START_RETRY_BACKOFF } else { [string]$global:SI_Flow_StartRetryBackoffSeconds }
+if ($cfgBackoff -and [int]::TryParse($cfgBackoff, [ref]$nn) -and $nn -ge 0 -and $nn -le 900) { $retry.StartRetryBackoffSeconds = $nn }
+# ---- a running step that shows no sign of progress for 2 hours is REPORTED once (log + run health), never stopped: the
+# probe reads when its job last wrote a console log line or a run-health record (Log Analytics, as the job's identity)
+$retry.Progress = New-SIJobFlowProgressProbe -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -PartsJobs @($producers)
+# ---- self-healing: a step whose job was stopped at its own run limit gets the limit raised by the update's sizing rule
+# (setup\_shared\SI-JobSizing.ps1 -- the same code the update runs) and is started again once in the same run. The
+# pipeline changes the job as its own identity (Container Apps Jobs Contributor on the jobs' resource group, the right
+# it already has to start them); a run limit the customer set (SI_Bootstrap_ReplicaTimeout_<Engine>) is kept.
+try {
+    $sizingLib = Join-Path $siRoot 'setup/_shared/SI-JobSizing.ps1'
+    if (Test-Path -LiteralPath $sizingLib) {
+        . $sizingLib
+        $healRest = New-SIUpdateRestSeam
+        $healGlobals = @{}
+        foreach ($gvar in @(Get-Variable -Scope Global -ErrorAction Ignore | Where-Object { $_.Name -match '^SI_Bootstrap_ReplicaTimeout_' })) { if ($null -ne $gvar.Value) { $healGlobals[$gvar.Name] = $gvar.Value } }
+        # RIGHTS-1 7b part B: a job of ANOTHER identity (asset tagging as a step) is never changed by the engine --
+        # its run limit is the update's to raise (its sizing step); the step is not started again in this run
+        $retry.RaiseLimit = { param($Hit)
+            $hj = [string]$Hit.JobName; if ($hj -and $hj -notlike 'caj-si-*') { $hj = 'caj-si-' + $hj }
+            if ((Get-Command -Name Test-SIEngineJobQueueStart -ErrorAction SilentlyContinue) -and (Test-SIEngineJobQueueStart -Job $hj)) {
+                return [pscustomobject]@{ Restart = $false; Raised = $false; OldSeconds = [int]$Hit.LimitSeconds; NewSeconds = 0; Lines = @()
+                                          Why = ('{0} runs as another identity -- the engine never changes it; the next update raises its run limit' -f $hj) }
             }
+            Invoke-SIJobRunLimitHeal -Rest $healRest -SubscriptionId $sub -ResourceGroup $rg -JobName ([string]$Hit.JobName) -HitLimitSeconds ([int]$Hit.LimitSeconds) -Globals $healGlobals
         }
-    } catch { & $say 'WARN' ('a step stopped at its run limit is not started again in this run: the job sizing could not be loaded ({0})' -f $_.Exception.Message) }
-}
+    }
+} catch { & $say 'WARN' ('a step stopped at its run limit is not started again in this run: the job sizing could not be loaded ({0})' -f $_.Exception.Message) }
 # #882: a step the pipeline ends without success, cancels or closes Interrupted leaves no worker running for it
 if ($stopWorkers) { $retry.StopWorkers = $stopWorkers }
 
@@ -909,8 +878,7 @@ if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
 }
 
 # ---- the failed step's own run log (its class + first error lines go into the run's report) ----
-$stepLogs = if ($HostKind -eq 'Container') { New-SIJobFlowStepLogReader -StorageAccount ([string]$global:SI_StorageAccount) }
-            else { New-SIJobFlowStepLogReader -LogRoot $(if ($global:SI_LauncherLogRoot) { [string]$global:SI_LauncherLogRoot } else { Join-Path $siRoot 'logs' }) }
+$stepLogs = . { New-SIJobFlowStepLogReader -StorageAccount ([string]$global:SI_StorageAccount) }
 # 3.0.30: the same reader at the step's close -- a step whose engine wrote its run log is named by that log's last ERROR line
 $retry.StepLogs = $stepLogs
 
@@ -996,7 +964,8 @@ $pipeRunOne = {
         $flowRemeasure = New-SIGuardFlowRemeasure -Read $rmFind -Base ([string]$armSeams.Base) -SinceUtc ([datetime]::UtcNow) -Beat $pipeBeat
     }
     if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForFlow -Result $pipeResult -Remeasure $flowRemeasure) -Common @{ Engine = 'flow'; RunId = [string]$pipeResult.FlowRunId; Invoke = $(if ($proStore) { $proStore.Invoke } else { $null }) } }
-    $pipeSummary = Get-SIJobFlowSummary -State $pipeResult
+    # 3.1.122: what goes to Invardia (this line, StepsOk) never counts a job that did not run because of the licence as a good step
+    $pipeSummary = Get-SIJobFlowSummary -State $pipeResult -Reported
     $pipeText = Get-SIPipelineStatusText -State $pipeResult -Definition $pipeDefinition
     # #1392: a step a person's CANCEL closed (Interrupted, class 'cancelled') did not fail -- on 3.1.50 the cancel closed ptc,
     # whose execution had already ended Succeeded, and the report called it "failed (unknown)" with a stray line of its log
@@ -1009,7 +978,7 @@ $pipeRunOne = {
     $pipeCtx.RunId = $pipeResult.FlowRunId; $pipeCtx.StartedAt = $pipeResult.StartedUtc; $pipeCtx.CollectionTime = $pipeResult.StartedUtc
     # the run report's StepsOk (2026-10-29): every step that succeeded in this run, by its key -- a later ok report closes
     # the tickets of the steps it lists
-    $pipeCtx | Add-Member -NotePropertyName StepsOk -NotePropertyValue ([string[]]@($pipeResult.Steps | Where-Object { $_ -and [string]$_.State -eq 'Success' } | ForEach-Object { Get-SIJobFlowKey ([string]$_.Job) } | Where-Object { $_ })) -Force
+    $pipeCtx | Add-Member -NotePropertyName StepsOk -NotePropertyValue ([string[]]@($pipeResult.Steps | Where-Object { $_ -and [string]$_.State -eq 'Success' -and -not (Test-SIJobFlowLicenceNotRun $_) } | ForEach-Object { Get-SIJobFlowKey ([string]$_.Job) } | Where-Object { $_ })) -Force
     $pipeStepLine = ''
     if ($pipeBad.Count) {
         $pipeCtx.FailedStep = Get-SIJobFlowKey ([string]$pipeBad[0].Job)
@@ -1120,7 +1089,7 @@ $pipeRunOne = {
 # The updater never installs while a pipeline run is going (owner 2026-10-23, its run gate; replaces the 2026-10-12 rule
 # that it installed at once); the pipeline does not start while an update runs -- it ends this wake-up (what waits stays
 # queued; a due slot stays due) and the next wake-up tries again.
-$updateRunning = if ($HostKind -eq 'Container') {
+$updateRunning = . {
     # CR5 step 1 (#655): the updater job's name from the install record (cfg.InstallState 'InstallNames'), else today's name
     . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1')
     $updaterJobName = Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store $proStore)
@@ -1170,8 +1139,6 @@ $updateRunning = if ($HostKind -eq 'Container') {
         }
         [string]$upd.Running
     }
-} else {
-    { Get-SIPipelineUpdateRunning -Processes @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop | ForEach-Object { [string]$_.CommandLine }) }
 }
 
 # ---- 2026-10-23: AN UPDATE WAITS FOR THE PIPELINE (a container): the updater found a run going and left its wait mark on
@@ -1180,7 +1147,7 @@ $updateRunning = if ($HostKind -eq 'Container') {
 # starts after it, on the new build. Reading the mark fails = nothing is held back. This identity starts the pipeline's
 # jobs already ("Container Apps Jobs Contributor" on the jobs' resource group, Bootstrap-ContainerAppJob.ps1) -- no new right.
 $updateWaits = $null; $startUpdate = $null
-if ($HostKind -eq 'Container' -and $updaterJobName) {
+if ($updaterJobName) {
     if (-not (Get-Command -Name New-SIUpdateNowStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
     $updateWaits = {
         $j = $null
@@ -1225,7 +1192,7 @@ if ($HostKind -eq 'Container' -and $updaterJobName) {
 # flow job's image now -- an update rolls a new image into the job; a runner that started before it finishes what it runs
 # and leaves the queue to the next wake-up (a new execution, on the new image). Unreadable = current (never stops a run).
 $codeCurrent = $null
-if ($HostKind -eq 'Container' -and "$env:CONTAINER_APP_JOB_NAME".Trim()) {
+if ("$env:CONTAINER_APP_JOB_NAME".Trim()) {
     $flowJobName = "$env:CONTAINER_APP_JOB_NAME".Trim()
     $readFlowImage = {
         try { $j = & $armSeams.Arm 'GET' ('{0}/{1}' -f $armSeams.Base, $flowJobName) $null; [string](@($j.properties.template.containers)[0].image) } catch { '' }
@@ -1246,7 +1213,7 @@ if ($HostKind -eq 'Container' -and "$env:CONTAINER_APP_JOB_NAME".Trim()) {
 # #1316 follow-up: on an install whose runs go back to back, a long-waiting index is built in the gap before a SCHEDULED run
 # (Get-SIIndexBuildWindowDecision -StartDue) -- this wake-up then starts no run ($ixHoldsRun) and the run starts late.
 $ixHoldsRun = ''
-if ($HostKind -eq 'Container' -and $updaterJobName -and $proStore -and $runStore -and $updateRunning) {
+if ($updaterJobName -and $proStore -and $runStore -and $updateRunning) {
     try {
         if (-not (Get-Command -Name Get-SIIndexBuildWindowDecision -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-IndexBuild.ps1') }
         $ixRows = @(Read-SIIndexBuildRows -Invoke $proStore.Invoke)
@@ -1417,7 +1384,7 @@ if ($runStore -and $runStore.PSObject.Methods['CloseEndedRunSteps']) {
 # row still says Running with that execution. The run then goes on by the normal rules: the runner that holds it takes the
 # close over at its next poll, or the next runner resumes it (a failed step's dependants are skipped, the run ends).
 # Only reads executions and writes the one row: nothing is ever stopped here. A list that cannot be read closes nothing.
-if ($HostKind -eq 'Container' -and $armSeams -and $armSeams.PSObject.Methods['Executions'] -and $runStore -and $runStore.PSObject.Methods['CloseOpenStep']) {
+if ($armSeams -and $armSeams.PSObject.Methods['Executions'] -and $runStore -and $runStore.PSObject.Methods['CloseOpenStep']) {
     try {
         $eoRun = $runStore.Load()
         if ($eoRun -and [string]$eoRun.State -notin $script:SIJobFlow.RunFinished) {
@@ -1540,6 +1507,7 @@ try {
         # once; a fault after a run was started always). The run-health row is written every time.
         $wakeSaid = @{}
         if (-not $wake.RunStarted) {
+            $failCtx | Add-Member -NotePropertyName NotStarted -NotePropertyValue $true -Force   # no heartbeat with this report (Test-SITelemetryRunStarted)
             $wakeErr = [string]$_.Exception.Message
             try {
                 $wakeDue = Test-SIFlowWakeFailureDue -Invoke $(if ($proStore) { $proStore.Invoke } else { $null }) -Self "$env:CONTAINER_APP_JOB_EXECUTION_NAME" -Text $wakeErr -NowUtc ([datetime]::UtcNow) `
@@ -1570,7 +1538,7 @@ if ($upkeepDo.Run) {
 # open step, no data sync, no data out), no update runs or waits, and the verification job neither runs nor started in the last
 # 6 h, the verification job is started ONCE with SI_DATAHEALTH_ON_OWN=1 -- only the data health check, on the stored data.
 # Never during a run; never fails or holds this wake-up.
-if ($HostKind -eq 'Container' -and $proStore -and $armSeams -and $drain -and [string]$drain.Outcome -notin @('Busy', 'Blocked')) {
+if ($proStore -and $armSeams -and $drain -and [string]$drain.Outcome -notin @('Busy', 'Blocked')) {
     try {
         if (-not (Get-Command -Name Invoke-SIDataHealthOnOwnCheck -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/data-health/_shared/SI-DataHealthOnOwn.ps1') }
         if (-not (Get-Command -Name Get-SIDataHousekeepingBusy -ErrorAction SilentlyContinue)) {

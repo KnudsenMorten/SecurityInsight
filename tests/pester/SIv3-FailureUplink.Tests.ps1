@@ -148,9 +148,9 @@ Describe 'the updater: every failure recorded with its step, reported at the end
         foreach ($a in 'none', 'waiting', 'knocked', 'pending', 'installed', 'network') { Get-SIUpdaterLicenceFailure -Result ([pscustomobject]@{ Action = $a; Message = 'm' }) | Should -Be '' }
         Get-SIUpdaterLicenceFailure -Result $null | Should -Be ''
     }
-    It 'the switch: the Settings page wins over the job''s environment; nothing set = on' {
+    It 'the switch: the Settings page only (DATA-SI3-B011: the job''s SI_TELEMETRY_ENABLED is never read); nothing set = on' {
         Test-SIUpdaterTelemetryOn -Settings $null -EnvValue '' | Should -BeTrue
-        Test-SIUpdaterTelemetryOn -Settings $null -EnvValue 'false' | Should -BeFalse
+        Test-SIUpdaterTelemetryOn -Settings $null -EnvValue 'false' | Should -BeTrue -Because 'the job''s variable is never read'
         Test-SIUpdaterTelemetryOn -Settings ([pscustomobject]@{ Values = @{ SI_Telemetry_Enabled = $true } }) -EnvValue 'false' | Should -BeTrue
         Test-SIUpdaterTelemetryOn -Settings ([pscustomobject]@{ Values = @{ SI_Telemetry_Enabled = $false } }) -EnvValue 'true' | Should -BeFalse
     }
@@ -232,15 +232,20 @@ $global:LASTEXITCODE = 1
         $r.Count | Should -Be 1
         $r[0].Step | Should -Be 'signin'
     }
-    It 'Invoke-SIUpdaterFailureReport: the job''s SI_TELEMETRY_ENABLED=false sends nothing; on, the install key is read only then' {
+    It 'Invoke-SIUpdaterFailureReport: the setting SI_Telemetry_Enabled off sends nothing (the job''s variable is never read); on, the install key is read only then' {
         $sent = New-Object System.Collections.Generic.List[object]; $reads = @{ N = 0 }
         $send = { param($Step, $Text) $sent.Add($Step); [pscustomobject]@{ Status = 'ok' } }.GetNewClosure()
         $read = { $reads.N++; 'inv-TESTKEY-0123456789' }.GetNewClosure()
         Add-SIUpdaterFailure -Step 'download' -Text 'code REFUSED: sha256 mismatch'
-        $null = Invoke-SIUpdaterFailureReport -ExitCode 1 -Env @{ SI_TELEMETRY_ENABLED = 'false' } -ReadKey $read -Send $send
-        $sent.Count | Should -Be 0; $reads.N | Should -Be 0
-        $null = Invoke-SIUpdaterFailureReport -ExitCode 1 -Env @{} -ReadKey $read -Send $send
-        $sent.Count | Should -Be 1; $reads.N | Should -Be 1
+        $keep = $global:SI_UpdaterSettings
+        try {
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Telemetry_Enabled = $false }; Secrets = @{}; Error = '' }
+            $null = Invoke-SIUpdaterFailureReport -ExitCode 1 -Env @{} -ReadKey $read -Send $send
+            $sent.Count | Should -Be 0; $reads.N | Should -Be 0
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{}; Secrets = @{}; Error = '' }
+            $null = Invoke-SIUpdaterFailureReport -ExitCode 1 -Env @{ SI_TELEMETRY_ENABLED = 'false' } -ReadKey $read -Send $send
+            $sent.Count | Should -Be 1 -Because 'the job''s SI_TELEMETRY_ENABLED is never read'; $reads.N | Should -Be 1
+        } finally { $global:SI_UpdaterSettings = $keep }
     }
     It 'WIRING: the release''s update script leaves its stage and first warning; the updater reports at the end of every run' {
         $cu = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1')

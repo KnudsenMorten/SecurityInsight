@@ -265,7 +265,7 @@ Describe 'the Azure OpenAI key reaches the jobs as a Key Vault reference (#215, 
         # the containers never require the key
         $ra = Get-Content -Raw (Join-Path $script:SIRoot 'container\Start-RiskAnalysisInContainer.ps1')
         $ra | Should -Not -Match "Get-RequiredEnv 'OPENAI_APIKEY'"
-        $ra | Should -Match "Get-OptionalEnv 'OPENAI_APIKEY' ''"
+        $ra | Should -Match 'apiKey = \(& \$GetEnv ''OPENAI_APIKEY''\)'   # (review 3.1.114 S2: read after the settings layer, through its seam -- Get-OptionalEnv by default)
     }
 }
 
@@ -369,7 +369,7 @@ Describe 'no managed-identity branch without the switch (WIRING over the engine 
             ForEach-Object { $_.FullName.Substring($script:SIRoot.Length + 1).Replace('\', '/') } | Sort-Object)
         # + the guided install's Pro steps, which lend the installer's own token for the length of one SQL script and restore
         # the switch -- only where that file exists (the Community copy does not carry it; SI-CommunityPayload guards this name).
-        $want = @('auth/SI-AuthMethod.ps1', 'container/Start-RiskAnalysisInContainer.ps1', 'container/Start-SIInContainer.ps1')
+        $want = @('container/Start-RiskAnalysisInContainer.ps1', 'container/Start-SIInContainer.ps1')   # (auth/SI-AuthMethod.ps1, the server route's, is gone -- DATA-SI3-B007)
         # (since 2026-10-18 the database steps -- and this hook -- are in SI-GuidedInstallData.ps1, which both versions carry)
         $proSteps = 'setup/_shared/SI-GuidedInstallData.ps1'
         if (Test-Path -LiteralPath (Join-Path $script:SIRoot $proSteps)) { $want += $proSteps }

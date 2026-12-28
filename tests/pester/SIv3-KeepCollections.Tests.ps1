@@ -32,6 +32,7 @@ BeforeAll {
     . (Join-Path $script:Root 'engine\_shared\data-sql\SI-DataModel.ps1')
     . (Join-Path $script:Root 'engine\_shared\data-sql\SI-DataSql.ps1')
     . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataSummaryGroups.ps1')
+    . (Join-Path $script:Root 'engine\_shared\SI-FigureCompleteness.ps1')
     . (Join-Path $script:Root 'engine\_shared\SI-ProtectionScore.ps1')
     . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataKeyFigures.ps1')
     $script:Schema = Get-Content -Raw -LiteralPath (Join-Path $script:Root 'sql\si-data-schema.sql')
@@ -365,6 +366,23 @@ Describe 'on a real SQL Server: 7 kept, the shown set = 7, the count stored for 
                 $p2 = @(& $inv (Get-SIDataSummaryGroupsPendingSql -Keep 2) @{ Hash = 'h' } 'reader' | ForEach-Object { $_ })
                 @($p2 | ForEach-Object { [int]$_['Shown'] }) | Should -Be @(1, 1, 1, 1, 0, 0, 0) -Because 'with 2: the newer ones, the published one and the one before it'
             } finally { Set-SIDataRetiredReady -Ready $false }
+
+            # 3.1.122 A DAY OF A TREND ALWAYS HAS ITS MARK: the collection of the 1st lost its finding rows above; its day totals
+            # and the mark "made without this report" stay, with the time of the run -- and both go with the collection
+            [void](& $inv "INSERT sidata.FindingDaily ([Day], CollectionId, Tier, Severity, SecurityDomain, ReportName, Findings, Assets, ScoreTotal) SELECT CONVERT(date, CollectionTime), CollectionId, 1, N'High', N'Endpoint', N'R', 3, 3, 15 FROM sidata.Collection WHERE CollectionId IN (1, 9);
+INSERT sidata.CollectionPartial (CollectionId, Reason, ReleasedBy) VALUES (1, N'x', N'per report'); INSERT sidata.CollectionReportCarry (CollectionId, ReportName, CarriedRows, ThisRunRows) VALUES (1, N'Device_Missing_CVEs_Detailed', 0, 0);" @{} 'nonquery')
+            [void](& $inv (Get-SIDataMarkPartialSql) @{ CollectionId = 9; Reason = 'y'; By = 'per report'; ReleasedUtc = '' } 'scalar')   # the next mark clears nothing of it
+            @((Invoke-SIDataCollectionRetention -Invoke $inv -KeepCollections 7 -Log $script:Quiet).Removed).Count | Should -Be 0
+            $mk = Read-SIFigureMarks -Invoke $inv
+            Get-SIFigureTail (Get-SIFigureCompleteness -Marks $mk -CollectionId '1') | Should -Be 'without: Device missing CVEs'
+            (Get-SIFigureCompletenessDuring -Marks $mk -FromUtc '2026-11-01' -ToUtc '2026-11-02').Complete | Should -BeFalse
+            (Get-SIFigureCompletenessDuring -Marks $mk -FromUtc '2026-11-02' -ToUtc '2026-11-08').Complete | Should -BeTrue -Because 'a mark counts in the days of its own run only'
+            & $cnt 'SELECT COUNT(*) FROM sidata.FindingDaily WHERE CollectionId = 1' | Should -Be 1
+            { & $inv 'DELETE FROM sidata.Collection WHERE CollectionId = 1' @{} 'nonquery' } | Should -Throw -Because 'the collection cannot go while a day total of it is stored'
+            [void](Remove-SIDataCollection -Invoke $inv -CollectionId 1 -BatchSize ([ref][long]100))
+            & $cnt '(SELECT COUNT(*) FROM sidata.FindingDaily WHERE CollectionId = 1)' | Should -Be 0
+            & $cnt '(SELECT COUNT(*) FROM sidata.CollectionPartial WHERE CollectionId = 1)' | Should -Be 0
+            & $cnt '(SELECT COUNT(*) FROM sidata.CollectionPartial WHERE CollectionId = 9)' | Should -Be 1
 
             # the wake-up keeps what the data sync decided: a stored 3 removes down to 3, never further
             [void](& $inv (Get-SIDataKeepStateWriteSql) @{ Value = '3|2026-11-09T08:00:00.000' } 'nonquery')

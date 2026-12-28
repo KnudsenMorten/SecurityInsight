@@ -2,16 +2,13 @@
 <#
     SecurityInsight -- how CONTAINER hosting receives its configuration (pure; no Azure, no network).
 
-    The container is deliberately its own configuration layer: it never loads config\SecurityInsight.custom.ps1
-    (the image must not carry a tenant's values; see Start-SIInContainer.ps1). Each setting arrived as one
-    hand-written env-var mapping, so ~45 of the settings a VM honours never reached a container at all
-    (2026-09-30 config review, #187), and neither did trend or the Pro engines (#170).
-
-    ONE GUARDED CHANNEL instead (#170/#187): Bootstrap-ContainerAppJob.ps1 passes named, NON-SECRET settings
-    from the customer's config as  SI_CFG_<GlobalName>=<value>  (JSON when the value is not a plain string);
-    the container restores each as $global:<GlobalName> with its type. Secrets never travel this way -- a
-    name that looks like one is refused on both ends -- and nothing here may override the credentials the
-    container's own env vars supply.
+    The container never loads a settings file, and since DATA-SI3-B004 (framework DATA-IN-SQL-1) no setting reaches it
+    through its environment either. A job carries only its POINTER -- the settings database (SI_SQL_SERVER,
+    SI_SQL_DATABASE) and the Key Vault (SI_KEY_VAULT) -- plus its sign-in, its targets and its secrets as Key Vault
+    references. Every setting comes from the settings database (engine\pro-settings\SI-ProSettings.ps1,
+    Invoke-SIProSettingsLayer) over the catalog's shipped defaults. A job without the pointer stops at its start
+    (Resolve-SIContainerPointer) and never reads settings from files or storage. Bootstrap and the update write the
+    pointer onto every job (Get-SIJobPointerEnvArgs, ConvertTo-SIJobPointerEnv).
 
     Also here, because each is a decision the entrypoints must make identically:
       * AI: on only when Azure OpenAI is actually configured, and only if asked for (#184);
@@ -25,10 +22,8 @@ if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Jo
 # PUB-6: the paid engines' scripts are named through the ONE seam (engine/_shared/SI-ProParts.ps1), never here
 if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../engine/_shared/SI-ProParts.ps1') }
 
-$script:SIConfigEnvPrefix = 'SI_CFG_'
-
-# Names the container's own env vars own. A passthrough value for any of these is ignored: the explicit
-# credential / target a Container App Job was given must never be overridden by a copied config value.
+# Names the container's own env vars own. A stored setting for any of these is ignored: the explicit credential, target
+# and pointer a Container App Job was given must never be overridden by the settings database.
 $script:SIConfigProtected = @(
     'SI_SPN_AppId', 'SI_SPN_Secret', 'SI_SPN_TenantId', 'SI_SPN_ObjectId',
     # #209: the job's sign-in identity is decided by the container from its own env, never by a copied setting.
@@ -38,22 +33,15 @@ $script:SIConfigProtected = @(
     'OpenAI_apiKey', 'OpenAI_endpoint', 'OpenAI_deployment', 'OpenAI_apiVersion',
     'SI_License', 'SHODAN_ApiKey', 'SI_Shodan_ApiKey',
     # The internal platform framework module exists only on an internal VM -- never in a container.
-    # Live 2026-10-02: an internal install's AutomationFramework = $true travelled as SI_CFG_AutomationFramework and
-    # the tier classifier failed in the container looking for that module.
-    'AutomationFramework'
-)
-
-# OPENAI-CAP (owner 2026-11-21): the AI switches never travel as a copied SI_CFG_ value -- AI runs only when a PERSON
-# switches it on in the Settings (the Pro settings database, which still applies them). A config file's SI_EnableAI or
-# BuildSummaryByAI = $true is how the internal install's engines called Azure OpenAI on every run unasked.
-$script:SIConfigPassthroughRefused = @(
-    'SI_EnableAI', 'SI_EnableAI_endpoint', 'SI_EnableAI_azure', 'SI_EnableAI_identity', 'SI_EnableAI_publicip',
-    # (the container jobs' own AI-summary setting is setup-only: setup turns it into the job's SI_RA_BUILD_SUMMARY_BY_AI)
-    'BuildSummaryByAI', 'SI_PrivilegeTierClassifier_RunAI'
+    'AutomationFramework',
+    # DATA-SI3-B004: the job's POINTER -- the settings database never points a job at another vault. (The database names
+    # themselves are no catalog setting: the settings layer refuses a stored row for them anyway.)
+    'SI_KeyVaultName'
 )
 
 # Known NON-secret settings whose names happen to match the secret filter below (a token LIMIT, a tenant id). Exact names
-# only -- the filter stays broad for everything else, so a new name that looks like a credential is still refused.
+# only -- the filter stays broad for everything else, so a catalog default for a name that looks like a credential is
+# never applied.
 $script:SIConfigNotSecret = @('AI_MaxTokens', 'AI_MaxTokensPerRequest', 'OpenAI_MaxTokensPerRequest', 'SI_IdentityTokenTenantId', 'SI_AI_DailyTokenBudget')
 
 function Test-SIConfigNameIsSecret {
@@ -62,81 +50,6 @@ function Test-SIConfigNameIsSecret {
     param([Parameter(Mandatory)][string]$Name)
     if ($script:SIConfigNotSecret -contains $Name) { return $false }
     return ($Name -match '(?i)(secret|password|passwd|pwd|apikey|api_key|token|credential|connectionstring|sas|privatekey|pfx|thumbprint|storagekey|accountkey|license)')
-}
-
-function ConvertTo-SIConfigEnvValue {
-    <# PURE. A config value as an env-var string: plain strings as-is, everything else as compact JSON. #>
-    param([AllowNull()][object]$Value)
-    if ($null -eq $Value) { return 'null' }
-    if ($Value -is [string]) { return $Value }
-    if ($Value -is [bool]) { return $(if ($Value) { 'true' } else { 'false' }) }
-    return (ConvertTo-Json -InputObject $Value -Compress -Depth 6)
-}
-
-function ConvertFrom-SIConfigEnvValue {
-    <#
-      PURE. The inverse. JSON arrays/objects/numbers/booleans/null are decoded; anything else stays a string,
-      so a plain value such as 'westeurope' or '0 4 * * *' is never mangled.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Text)
-    if ($null -eq $Text) { return $null }
-    $t = $Text.Trim()
-    if ($t -eq 'null') { return $null }
-    if ($t -eq 'true') { return $true }
-    if ($t -eq 'false') { return $false }
-    if ($t -match '^-?\d+$') { return [int64]$t }
-    if ($t -match '^-?\d+\.\d+$') { return [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture) }
-    if ($t.StartsWith('[') -or $t.StartsWith('{')) {
-        # A list of plain words (no quotes, no nesting) is read without ConvertFrom-Json: decoding it would throw, and even
-        # a caught throw writes a "TerminatingError(ConvertFrom-Json)" line into the run's transcript at every container
-        # start -- the line that then stood as the failure text of a step that failed for another reason. A list of JSON
-        # literals only (numbers, true / false / null) is valid JSON and still goes through ConvertFrom-Json.
-        if ($t -match '^\[\s*\]$') { return , @() }
-        if ($t -match '^\[\s*[^\[\]{}",]+(\s*,\s*[^\[\]{}",]+)*\s*\]$') {
-            $words = @($t.Substring(1, $t.Length - 2).Split(',') | ForEach-Object { $_.Trim() })
-            if (@($words | Where-Object { $_ -notmatch '^(-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null)$' }).Count -gt 0) { return , $words }
-        }
-        try {
-            $v = ConvertFrom-Json -InputObject $t
-            if ($t.StartsWith('[')) { return , @($v) }
-            return $v
-        } catch {
-            # A list whose quotes were lost on the way: Bootstrap run on WINDOWS passes the job's environment through
-            # az.cmd, and its argument parsing drops the double quotes inside --env-vars, so ["LA","Excel"] arrives as
-            # [LA,Excel] (live 2026-10-06, Community rehearsal from the support host: every profiler wrote to "0/0
-            # sinks" -- nothing reached Log Analytics). A list of plain words is read back as that list.
-            if ($t -match '^\[\s*[^\[\]{}",]+(\s*,\s*[^\[\]{}",]+)*\s*\]$') {
-                return , @($t.Substring(1, $t.Length - 2).Split(',') | ForEach-Object { $_.Trim() })
-            }
-            if ($t -match '^\[\s*\]$') { return , @() }
-            return $Text
-        }
-    }
-    return $Text
-}
-
-function Get-SIConfigEnvArgs {
-    <#
-      PURE (Bootstrap side). For each requested global that the customer actually set, one
-      'SI_CFG_<Name>=<value>' env arg. Secret-looking and container-owned names are REFUSED and reported.
-      -Ignore: names skipped without a word -- settings that no longer exist (the settings catalog's "retired"
-      list), so a value left for one in a configuration is neither passed nor reported.
-      Returns @{ EnvArgs; Refused; Missing }.
-    #>
-    param(
-        [AllowEmptyCollection()][string[]]$Names = @(),
-        [Parameter(Mandatory)][hashtable]$Globals,
-        [AllowEmptyCollection()][string[]]$Ignore = @()
-    )
-    $envArgs = New-Object System.Collections.Generic.List[string]
-    $refused = New-Object System.Collections.Generic.List[string]
-    $missing = New-Object System.Collections.Generic.List[string]
-    foreach ($n in @($Names | Where-Object { $_ -and @($Ignore) -notcontains $_ } | Select-Object -Unique)) {
-        if ((Test-SIConfigNameIsSecret -Name $n) -or ($script:SIConfigProtected -contains $n) -or ($script:SIConfigPassthroughRefused -contains $n)) { $refused.Add($n); continue }
-        if (-not $Globals.ContainsKey($n)) { $missing.Add($n); continue }
-        $envArgs.Add(('{0}{1}={2}' -f $script:SIConfigEnvPrefix, $n, (ConvertTo-SIConfigEnvValue -Value $Globals[$n])))
-    }
-    [pscustomobject]@{ EnvArgs = $envArgs.ToArray(); Refused = $refused.ToArray(); Missing = $missing.ToArray() }
 }
 
 # Settings that no longer exist. A value left for one in a customer's configuration is ignored without a word. The
@@ -152,6 +65,12 @@ $script:SIRetiredSettings += @('SI_ProtectionScore_Severities', 'SI_ProtectionSc
 $script:SIRetiredSettings += @('SI_Update_ForceNamedOnly')
 # DATA-SI3-B013: AI requests and the asset data in them are never saved to disk -- the switch that did so is gone
 $script:SIRetiredSettings += @('SI_DumpAIPayload')
+# DATA-SI3-B004 (branch A's catalog): the update feed's retired updater switches -- a leftover value is ignored without a word
+$script:SIRetiredSettings += @('SI_Updater_AllowDowngrade', 'SI_Updater_BuiltInAuth', 'SI_Updater_Hold')
+# DATA-SI3-B004 / B007 (3.1.112): the server sign-in rebuild, the settings file's own path and the VM launcher's trend weeks
+$script:SIRetiredSettings += @('SI_RebuildAuthBlock', 'SI_CustomConfigPath', 'SI_Trend_Weeks')
+# 3.1.112: read only to say they do nothing (eeadb40e23) -- retired, never offered
+$script:SIRetiredSettings += @('SI_EnableAI_publicip', 'SI_SchemaAuditRowCap', 'SI_TagActivityRowCap')
 
 function Get-SIRetiredSettingNames {
     <# PURE. The settings that no longer exist (see $script:SIRetiredSettings). #>
@@ -162,9 +81,9 @@ function Get-SIRetiredSettingNames {
 # SI_CFG_<name> when the install has a Pro database: the pipeline runner reads the start time from the database (cfg.JobFlow /
 # cfg.Setting), and a copy in the job's environment went stale the moment someone changed it (live: the job said 22:00
 # Europe/Paris while the runs started at 19:00 Europe/Amsterdam). Every v3 install, Community included, has the database; only
-# an install without one (none since v3) takes its job's environment as the source, and there these still travel. The update
-# removes them from existing jobs of an install with a database (setup\_shared\
-# SI-NightlySchedule.ps1, Invoke-SINightlyJobEnvCleanup).
+# an install without one (none since v3) took its job's environment as the source. 3.1.112 (DATA-SI3-B004): no setting is copied
+# onto a job any more, and the settings move takes these -- with every other SI_CFG_ entry -- off the jobs once they run the release that reads the database only (container\updater\_shared\
+# SI-UpdaterDataMove.ps1, step 4c of setup\Invoke-SIContainerUpdate.ps1).
 $script:SIConfigDbOwned = @('SI_Pipeline_StartTime', 'SI_Pipeline_TimeZone')
 
 function Get-SIConfigDbOwnedNames {
@@ -198,60 +117,6 @@ function Get-SIUnwiredOptionalJobSecretNames {
     return @('shodan-key', 'openai-apikey', 'smtp-password' | Where-Object { $have -contains $_ -and $wired -notcontains $_ })
 }
 
-function Get-SIConfigFileSettingNames {
-    <#
-      PURE (Bootstrap side, #294). The settings a config file SETS: every `$global:<Name> = ...` assignment in it, read
-      from the file's syntax tree -- nothing is run. Bootstrap passes these to every job as SI_CFG_<name>.
-      Why not "the globals that appeared when the file was loaded": when the caller had loaded the config already (a
-      deploy that imported the settings into the Pro database first, in the same session), every global existed before,
-      so NONE appeared -- 0 settings went to every job, and on ring 1 (2026-10-04/05) the jobs ran without the customer's
-      configuration: default rule names, no Pro settings database, and a Risk Analysis snapshot posted through a rule
-      that dropped its key columns. A file that cannot be parsed returns nothing (the caller still has the other method).
-    #>
-    param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return @() }
-    $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
-    if ($null -eq $ast) { return @() }
-    $assigns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $out = New-Object System.Collections.Generic.List[string]
-    foreach ($a in $assigns) {
-        $left = $a.Left
-        if ($left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $left = $left.Child }
-        if ($left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
-        $vp = $left.VariablePath
-        if (-not $vp.IsGlobal) { continue }
-        $name = $vp.UserPath.Substring($vp.UserPath.IndexOf(':') + 1)
-        if ($name -match '^[A-Za-z_][A-Za-z0-9_]*$' -and $seen.Add($name)) { [void]$out.Add($name) }
-    }
-    return $out.ToArray()
-}
-
-function Import-SIConfigFromEnv {
-    <#
-      Container side. Sets $global:<Name> for every SI_CFG_<Name> env var, except secret-looking and
-      container-owned names. -Environment is a name->value hashtable (the process environment by default,
-      a test seam otherwise). Returns @{ Applied; Refused }.
-    #>
-    param([hashtable]$Environment)
-    if (-not $Environment) {
-        $Environment = @{}
-        foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $Environment[[string]$e.Key] = [string]$e.Value }
-    }
-    $applied = New-Object System.Collections.Generic.List[string]
-    $refused = New-Object System.Collections.Generic.List[string]
-    foreach ($k in @($Environment.Keys | Sort-Object)) {
-        if (-not ([string]$k).StartsWith($script:SIConfigEnvPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        $name = ([string]$k).Substring($script:SIConfigEnvPrefix.Length)
-        if (-not $name -or $name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $refused.Add($name); continue }
-        if ((Test-SIConfigNameIsSecret -Name $name) -or ($script:SIConfigProtected -contains $name) -or ($script:SIConfigPassthroughRefused -contains $name)) { $refused.Add($name); continue }
-        Set-Variable -Name $name -Scope Global -Value (ConvertFrom-SIConfigEnvValue -Text ([string]$Environment[$k]))
-        $applied.Add($name)
-    }
-    [pscustomobject]@{ Applied = $applied.ToArray(); Refused = $refused.ToArray() }
-}
-
 function Resolve-SIContainerAi {
     <#
       PURE (#184). Azure OpenAI is OPTIONAL: configured only when endpoint and deployment are present (#1257: NO KEY is
@@ -276,13 +141,98 @@ function Resolve-SIContainerAi {
 }
 
 # ==================================================================================================================
-#  CONTAINER PARITY WITH THE VM LAUNCHERS
+#  THE JOB'S POINTER (DATA-SI3-B004, framework DATA-IN-SQL-1 point 1)
 # ==================================================================================================================
-# A VM launcher layers: shipped defaults -> the customer's config -> launcher/<engine>/LauncherConfig.defaults.ps1 ->
-# launcher/<engine>/LauncherConfig.custom.ps1 -> CLI switches. A container job gets the same layers this way:
-#   * the engine's shipped LauncherConfig.defaults.ps1 is loaded by the entry point BEFORE the customer's settings;
-#   * the customer's config AND the engine's LauncherConfig.custom.ps1 travel as SI_CFG_<name> (per job);
-#   * a job env var the entry point owns wins only when it is PRESENT -- an absent one never overwrites a setting.
+# The ONLY configuration a job carries in its environment besides its sign-in, targets and secrets: where its settings
+# database is (and its Key Vault). Everything else is read from that database. No pointer = the job does nothing.
+$script:SIJobPointerNames = [ordered]@{ Server = 'SI_SQL_SERVER'; Database = 'SI_SQL_DATABASE'; KeyVault = 'SI_KEY_VAULT' }
+
+function Resolve-SIContainerPointer {
+    <#
+        PURE (with -Environment; the process environment otherwise). The job's pointer: @{ Ok; Server; Database; KeyVault;
+        Line }. Ok only when the server AND the database are named. Not ok = Line, the one sentence the entry point says
+        before it stops -- it never falls back to a settings file, a copied setting or the storage account.
+    #>
+    param([System.Collections.IDictionary]$Environment)
+    $read = { param($n) if ($Environment) { [string]$Environment[$n] } else { [string][Environment]::GetEnvironmentVariable($n) } }
+    $srv = "$(& $read 'SI_SQL_SERVER')".Trim(); $db = "$(& $read 'SI_SQL_DATABASE')".Trim(); $kv = "$(& $read 'SI_KEY_VAULT')".Trim()
+    if ($srv -and $srv -notmatch '\.') { $srv += '.database.windows.net' }
+    $missing = @(@(if (-not $srv) { 'SI_SQL_SERVER' }) + @(if (-not $db) { 'SI_SQL_DATABASE' }))
+    $line = if ($missing.Count) {
+        ('[config] this job has no database pointer ({0} missing) -- it reads its settings only from the settings database and never from a file, a copied setting or the storage account, so it does nothing. Run the update (it writes the pointer onto every job), or start the job plainly: a start whose template replaces the job''s environment leaves the pointer out.' -f ($missing -join ', '))
+    } else { '' }
+    [pscustomobject]@{ Ok = ($missing.Count -eq 0); Server = $srv; Database = $db; KeyVault = $kv; Line = $line }
+}
+
+function Get-SIRaStartRequestValues {
+    <#
+        PURE (with -Environment; the process environment otherwise). The Risk Analysis values ONE execution's start request
+        set (a certification run: no Log Analytics copy, no mail) -- per-execution values, never settings. Only the names
+        the claimed request itself carried (-Names, Invoke-SIJobStartRequestIsolated's .Names) count: a job variable of the
+        same name is ignored (DATA-SI3-B004). Returns an ordered name -> value map of the globals to set.
+    #>
+    param([AllowEmptyCollection()][object[]]$Names = @(), [System.Collections.IDictionary]$Environment)
+    $map = [ordered]@{ SI_RA_SEND_TO_LOG_ANALYTICS = 'SendToLogAnalytics'; SI_RA_SEND_MAIL = 'SendMail' }
+    $have = @($Names | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $out = [ordered]@{}
+    foreach ($k in $map.Keys) {
+        if ($have -notcontains $k) { continue }
+        $v = if ($Environment) { [string]$Environment[$k] } else { [string][Environment]::GetEnvironmentVariable($k) }
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        $out[$map[$k]] = Test-SITruthy $v.Trim()
+    }
+    $out
+}
+
+function Get-SIContainerSettingsExclusions {
+    <# PURE. The names the settings database may not set in this job ($script:SIConfigProtected); the Key Vault name only when
+       the job's pointer names one (an older job without SI_KEY_VAULT still takes the stored SI_KeyVaultName). #>
+    param([string]$PointerKeyVault)
+    if ("$PointerKeyVault".Trim()) { return @($script:SIConfigProtected) }
+    @($script:SIConfigProtected | Where-Object { $_ -ne 'SI_KeyVaultName' })
+}
+
+function Get-SIJobPointerEnvArgs {
+    <# PURE. The pointer as a job's env args ('NAME=value'), for Bootstrap and the update. A server without a dot is
+       completed to Azure SQL's name. An empty server or database is refused: every v3 install has its database. #>
+    param([AllowEmptyString()][string]$Server, [AllowEmptyString()][string]$Database, [AllowEmptyString()][string]$KeyVault)
+    $srv = "$Server".Trim(); $db = "$Database".Trim(); $kv = "$KeyVault".Trim()
+    if (-not $srv -or -not $db) { throw 'the jobs need the settings database: give its server and database (-SqlServer, -SqlDatabase) -- every SecurityInsight 3 install has one' }
+    if ($srv -notmatch '\.') { $srv += '.database.windows.net' }
+    $a = @(('SI_SQL_SERVER={0}' -f $srv), ('SI_SQL_DATABASE={0}' -f $db))
+    if ($kv) { $a += ('SI_KEY_VAULT={0}' -f $kv) }
+    $a   # unrolled: the caller collects with @() (a wrapped array reached the job as one "System.String[]" entry)
+}
+
+function ConvertTo-SIJobPointerEnv {
+    <#
+        PURE. A job template's env list (ARM shape: @{ name; value } or @{ name; secretRef }) brought to the pointer-only
+        form: every copied setting (a name starting SI_CFG_) removed, the pointer names set to -Server / -Database /
+        -KeyVault (replaced where present, added where not), every other entry -- sign-in, targets, secret references,
+        per-job values -- kept byte for byte and in its order. Returns @{ Env; Removed (names); Set (names) }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Env = @(), [AllowEmptyString()][string]$Server, [AllowEmptyString()][string]$Database, [AllowEmptyString()][string]$KeyVault)
+    $want = [ordered]@{}
+    foreach ($a in (Get-SIJobPointerEnvArgs -Server $Server -Database $Database -KeyVault $KeyVault)) { $k, $v = $a -split '=', 2; $want[$k] = $v }
+    $out = New-Object System.Collections.Generic.List[object]; $removed = New-Object System.Collections.Generic.List[string]; $seen = @{}
+    foreach ($e in @($Env | Where-Object { $null -ne $_ })) {
+        $n = if ($e -is [System.Collections.IDictionary]) { [string]$e['name'] } else { [string]$e.name }
+        if ($n -like 'SI_CFG_*') { $removed.Add($n); continue }
+        if ($want.Contains($n)) {
+            if ($seen.ContainsKey($n)) { continue }
+            $seen[$n] = $true; $out.Add([ordered]@{ name = $n; value = $want[$n] }); continue
+        }
+        $out.Add($e)
+    }
+    foreach ($k in $want.Keys) { if (-not $seen.ContainsKey($k)) { $out.Add([ordered]@{ name = $k; value = $want[$k] }) } }
+    [pscustomobject]@{ Env = $out.ToArray(); Removed = $removed.ToArray(); Set = @($want.Keys) }
+}
+
+# ==================================================================================================================
+#  THE ENGINE'S SHIPPED DEFAULTS
+# ==================================================================================================================
+# A container job's settings: the catalog's shipped defaults, then the engine's shipped launcher\<engine>\
+# LauncherConfig.defaults.ps1, then the stored settings (the settings database), which win.
 
 function Get-SIEngineSettingSuffix {
     <# PURE. The per-engine suffix of a setting name, as the VM launchers spell it: endpoint -> Endpoint, publicip ->
@@ -320,7 +270,7 @@ function Get-SIContainerEngineDefaultsPath {
 # container takes from its own env vars), and the Pro settings layer sets a global only for a STORED row -- so a setting
 # nobody stored was $null in a container, and a switch whose code read $null as "off" ran off although its shipped
 # default is on (found 2026-11-07 for the two identity scope switches). The entry points therefore set, FIRST -- before
-# the engine's defaults file, the customer's SI_CFG_* values and the stored cfg.Setting rows, which all still win --
+# the engine's defaults file and the stored cfg.Setting rows, which both still win --
 # every catalog setting's global from config\settings.catalog.locked.json "default", only where the global is unset.
 # Left out: secrets, settings without a default, the names the container states from its own env vars
 # ($script:SIConfigProtected), the web app's settings (SIWeb_*: the Pro layer fills those only when unset), and the
@@ -378,61 +328,6 @@ function Set-SIContainerCatalogDefaults {
     [pscustomobject]@{ Applied = $applied.ToArray(); Kept = $kept.ToArray() }
 }
 
-$script:SIRunspaceNoise = @('?', '^', '$', '_', 'args', 'input', 'this', 'Error', 'LASTEXITCODE', 'Matches', 'MyInvocation', 'PSItem',
-    'PWD', 'StackTrace', 'PSBoundParameters', 'PSCmdlet', 'PSCommandPath', 'PSScriptRoot', 'foreach', 'switch', 'ExecutionContext',
-    'Host', 'PID', 'PSDebugContext', 'NestedPromptLevel', 'ConsoleFileName', 'ShellId')
-
-function Read-SILauncherCustomSettings {
-    <#
-        Bootstrap side. The settings a launcher\<engine>\LauncherConfig.custom.ps1 sets, as name -> value -- read in its
-        OWN runspace, so one engine's file never changes Bootstrap's globals or another job's settings. A file that fails
-        part-way returns what it set before the failure, with the error. Returns @{ Settings; Errors }.
-    #>
-    param([Parameter(Mandatory)][string]$Path)
-    $settings = @{}
-    $errors = New-Object System.Collections.Generic.List[string]
-    if (-not (Test-Path -LiteralPath $Path)) { return [pscustomobject]@{ Settings = $settings; Errors = @() } }
-    $ps = [powershell]::Create()
-    try {
-        $probe = {
-            param($File, $Noise)
-            # A fresh runspace holds only PowerShell's own variables, so every name the file adds is one of its settings.
-            $before = @{}
-            foreach ($v in (Get-Variable -Scope Global)) { $before[$v.Name] = $true }
-            $failure = $null
-            try { . $File } catch { $failure = $_.Exception.Message }
-            $after = @{}
-            foreach ($v in (Get-Variable -Scope Global)) {
-                if ($before.ContainsKey($v.Name) -or $Noise -contains $v.Name -or $v.Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-                $after[$v.Name] = $v.Value
-            }
-            [pscustomobject]@{ Settings = $after; Failure = $failure }
-        }
-        $null = $ps.AddScript($probe.ToString(), $true).AddArgument($Path).AddArgument($script:SIRunspaceNoise)
-        $res = @($ps.Invoke())
-        foreach ($e in @($ps.Streams.Error)) { $errors.Add([string]$e) }
-        if ($res.Count) {
-            if ($res[-1].Failure) { $errors.Add([string]$res[-1].Failure) }
-            foreach ($k in @($res[-1].Settings.Keys)) { if ($k -notlike 'SI_Bootstrap_*') { $settings[$k] = $res[-1].Settings[$k] } }
-        }
-    } catch {
-        $errors.Add($_.Exception.Message)
-    } finally { $ps.Dispose() }
-    [pscustomobject]@{ Settings = $settings; Errors = $errors.ToArray() }
-}
-
-function Merge-SIConfigEnvArgs {
-    <# PURE. The job's SI_CFG_* list: -Base (the customer's config) with -Override (the engine's own launcher config) winning
-       name by name -- one entry per name, so a job never carries the same variable twice. #>
-    param([AllowEmptyCollection()][string[]]$Base = @(), [AllowEmptyCollection()][string[]]$Override = @())
-    $over = @{}
-    foreach ($a in @($Override | Where-Object { $_ })) { $over[($a -split '=', 2)[0]] = $true }
-    $out = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @($Base | Where-Object { $_ })) { if (-not $over.ContainsKey(($a -split '=', 2)[0])) { $out.Add($a) } }
-    foreach ($a in @($Override | Where-Object { $_ })) { $out.Add($a) }
-    return , $out.ToArray()
-}
-
 function Test-SITruthy {
     <# PURE. $true, 1, 'true', '1', 'yes' (any case) -> $true; everything else -> $false. #>
     param([AllowNull()][object]$Value)
@@ -441,44 +336,31 @@ function Test-SITruthy {
     return ("$Value".Trim() -match '^(?i)(true|1|yes)$')
 }
 
-function Get-SIProcessEnvironment {
-    $h = @{}
-    foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $h[[string]$e.Key] = [string]$e.Value }
-    return $h
-}
-
 function Resolve-SIContainerRunOptions {
     <#
-        PURE. What a profiler run collects and where it sends it -- the VM launcher's per-engine settings
-        (SI_AssetLimit_<Engine>, SI_Sinks_<Engine>, SI_ForceFullRun_<Engine>, from the customer's config, the engine's
-        launcher config or the Pro settings database) unless the job's own env var (SI_ASSET_LIMIT, SI_SINKS,
-        SI_FORCE_FULL_RUN) is PRESENT. Neither -> the VM default (all assets, JSON + Excel + LA, incremental).
-        Returns @{ AssetLimit; Sinks; ForceFullRun; Source } -- Source names where each came from.
+        PURE. What a profiler run collects and where it sends it -- the per-engine settings SI_AssetLimit_<Engine>,
+        SI_Sinks_<Engine>, SI_ForceFullRun_<Engine> and the install-wide SI_ForceFullRun, from the settings database over
+        the catalog's defaults (DATA-SI3-B004: a job's own environment never sets them). Not set -> all assets, JSON +
+        Excel + LA, incremental. Returns @{ AssetLimit; Sinks; ForceFullRun; Source } -- Source names where each came from.
     #>
-    param([Parameter(Mandatory)][string]$Engine, [hashtable]$Globals = @{}, [hashtable]$Environment)
-    if (-not $Environment) { $Environment = Get-SIProcessEnvironment }
+    param([Parameter(Mandatory)][string]$Engine, [hashtable]$Globals = @{})
     $sfx = Get-SIEngineSettingSuffix -Engine $Engine
-    $ev = { param($n) if ($Environment.ContainsKey($n) -and -not [string]::IsNullOrWhiteSpace([string]$Environment[$n])) { ([string]$Environment[$n]).Trim() } else { $null } }
     $gv = { param($n) if ($Globals.ContainsKey($n)) { $Globals[$n] } else { $null } }
     $src = [ordered]@{}
 
     $limit = 0; $src.AssetLimit = 'default'
-    $e = & $ev 'SI_ASSET_LIMIT'; $g = & $gv ('SI_AssetLimit_{0}' -f $sfx)
-    if ($null -ne $e -and $e -match '^\d+$') { $limit = [int]$e; $src.AssetLimit = 'SI_ASSET_LIMIT' }
-    elseif ($null -ne $g -and "$g".Trim() -match '^\d+$') { $limit = [int]"$g"; $src.AssetLimit = ('SI_AssetLimit_{0}' -f $sfx) }
+    $g = & $gv ('SI_AssetLimit_{0}' -f $sfx)
+    if ($null -ne $g -and "$g".Trim() -match '^\d+$') { $limit = [int]"$g"; $src.AssetLimit = ('SI_AssetLimit_{0}' -f $sfx) }
 
     $sinks = @('JSON', 'Excel', 'LA'); $src.Sinks = 'default'
-    $e = & $ev 'SI_SINKS'; $g = @(& $gv ('SI_Sinks_{0}' -f $sfx) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($null -ne $e) { $sinks = @($e.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }); $src.Sinks = 'SI_SINKS' }
-    elseif ($g.Count) { $sinks = @($g | ForEach-Object { ([string]$_).Trim() }); $src.Sinks = ('SI_Sinks_{0}' -f $sfx) }
+    $g = @(& $gv ('SI_Sinks_{0}' -f $sfx) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($g.Count) { $sinks = @($g | ForEach-Object { ([string]$_).Trim() }); $src.Sinks = ('SI_Sinks_{0}' -f $sfx) }
 
-    # Same order as the VM launcher (#257): the job's env var, else the engine's own switch when it is ON, else the
-    # tenant-wide SI_ForceFullRun, else an explicit engine OFF, else incremental. The tenant-wide switch used to be
-    # ignored here, so a container job never did the full run the config asked for.
+    # (#257) the engine's own switch when it is ON, else the install-wide SI_ForceFullRun, else an explicit engine OFF,
+    # else incremental.
     $force = $false; $src.ForceFullRun = 'default'
-    $e = & $ev 'SI_FORCE_FULL_RUN'; $g = & $gv ('SI_ForceFullRun_{0}' -f $sfx); $t = & $gv 'SI_ForceFullRun'
-    if ($null -ne $e) { $force = Test-SITruthy $e; $src.ForceFullRun = 'SI_FORCE_FULL_RUN' }
-    elseif ($null -ne $g -and (Test-SITruthy $g)) { $force = $true; $src.ForceFullRun = ('SI_ForceFullRun_{0}' -f $sfx) }
+    $g = & $gv ('SI_ForceFullRun_{0}' -f $sfx); $t = & $gv 'SI_ForceFullRun'
+    if ($null -ne $g -and (Test-SITruthy $g)) { $force = $true; $src.ForceFullRun = ('SI_ForceFullRun_{0}' -f $sfx) }
     elseif ($null -ne $t -and (Test-SITruthy $t)) { $force = $true; $src.ForceFullRun = 'SI_ForceFullRun' }
     elseif ($null -ne $g) { $force = $false; $src.ForceFullRun = ('SI_ForceFullRun_{0}' -f $sfx) }
 
@@ -550,33 +432,6 @@ function Resolve-SIRecommendationsRefresh {
            elseif ($reason) { 'the publishing process ended {0}' -f $reason }
            else { 'the publishing process did not say how it ended' }
     [pscustomobject]@{ Refreshed = $false; Reason = ($why + ' (its run-health record azure-recommendations says why)') }
-}
-
-function Get-SIContainerRaEnvOverrides {
-    <#
-        PURE. The Risk Analysis settings a job's env vars set -- ONLY those whose env var is PRESENT. An absent env var
-        returns nothing, so the customer's setting (or the VM launcher's default, loaded first) stands. Returns an ordered
-        name -> value map of the globals to set.
-    #>
-    param([hashtable]$Environment)
-    if (-not $Environment) { $Environment = Get-SIProcessEnvironment }
-    $out = [ordered]@{}
-    $map = [ordered]@{
-        SI_RA_TABLE_SUMMARY = @('SI_RiskAnalysis_TableName_Summary', 'string'); SI_RA_TABLE_DETAILED = @('SI_RiskAnalysis_TableName_Detailed', 'string')
-        SI_RA_SEND_TO_LOG_ANALYTICS = @('SendToLogAnalytics', 'bool'); SI_RA_SEND_MAIL = @('SendMail', 'bool')
-        SI_RA_BUILD_SUMMARY_BY_AI = @('BuildSummaryByAI', 'bool'); SI_RA_AUTO_BUCKET = @('AutoBucketCount', 'bool')
-        SI_RA_AUTO_BUCKET_MAX = @('AutoBucketMax', 'int'); SI_RA_AUTO_BUCKET_CACHE = @('AutoBucketCache', 'bool')
-    }
-    foreach ($k in $map.Keys) {
-        if (-not $Environment.ContainsKey($k) -or [string]::IsNullOrWhiteSpace([string]$Environment[$k])) { continue }
-        $v = ([string]$Environment[$k]).Trim()
-        switch ($map[$k][1]) {
-            'bool'   { $out[$map[$k][0]] = Test-SITruthy $v }
-            'int'    { if ($v -match '^\d+$') { $out[$map[$k][0]] = [int]$v } }
-            default  { $out[$map[$k][0]] = $v }
-        }
-    }
-    return $out
 }
 
 # THE RETRY LIMIT (2026-10-23): every ENGINE job -- a job the pipeline starts -- has replicaRetryLimit 0. Live: Azure
@@ -988,17 +843,16 @@ function Get-SIRiskAnalysisJobPlan {
 
 function Get-SIRaJobEnvArgs {
     <#
-        PURE. A Risk Analysis job's own env vars. SI_RA_SEND_TO_LOG_ANALYTICS / SI_RA_BUILD_SUMMARY_BY_AI are written ONLY
-        when setup was told (-RiskAnalysisSendToLogAnalytics / -RiskAnalysisBuildSummaryByAI, or SI_RiskAnalysis_* in the
-        config): $null = not decided here, so the customer's own setting -- or the VM default (send to Log Analytics: ON)
-        -- decides in the container.
+        PURE. A Risk Analysis job's own env vars: what the job IS (its report template and mode, where it exports to).
+        DATA-SI3-B004: the Log Analytics copy and the AI summary are SETTINGS (SendToLogAnalytics, BuildSummaryByAI in the
+        settings database) and are never written onto a job: -SendToLogAnalytics / -BuildSummaryByAI are accepted for the
+        callers and ignored here (setup stores the choice as a setting).
     #>
     param([Parameter(Mandatory)][string]$Template, [Parameter(Mandatory)][string]$Mode,
           [AllowNull()][object]$SendToLogAnalytics = $null, [AllowNull()][object]$BuildSummaryByAI = $null, [string]$ExportDestination)
     $a = New-Object System.Collections.Generic.List[string]
     $a.Add("SI_RA_REPORT_TEMPLATE=$Template"); $a.Add("SI_RA_MODE=$Mode")
-    if ($null -ne $SendToLogAnalytics) { $a.Add(('SI_RA_SEND_TO_LOG_ANALYTICS={0}' -f [int][bool]$SendToLogAnalytics)) }
-    if ($null -ne $BuildSummaryByAI)   { $a.Add(('SI_RA_BUILD_SUMMARY_BY_AI={0}' -f [int][bool]$BuildSummaryByAI)) }
+
     if (-not [string]::IsNullOrWhiteSpace($ExportDestination)) { $a.Add("SI_RA_EXPORT_DESTINATION=$ExportDestination") }
     # #873 E: a 256 MB .NET gen0 budget (hex) -- fewer GC pauses while a slice's rows are scored; a runtime setting, no row
     # changes (setup\_shared\SI-RaGcSetting.ps1 gives existing installs the same on every update; its queue worker copies it)
@@ -1245,7 +1099,7 @@ function Get-SIContainerEngineDispatch {
         'flow' {
             # #269: the daily job flow (caj-si-flow): starts the other jobs through ARM, one step after the other.
             # Env SI_FLOW_FORCE / SI_FLOW_FROM_STEP / SI_FLOW_TRIGGER are read by the runner itself.
-            return [pscustomobject]@{ Script = 'engine/flow/Invoke-SIJobFlowRun.ps1'; Args = @{ HostKind = 'Container' }; Skip = $null }
+            return [pscustomobject]@{ Script = 'engine/flow/Invoke-SIJobFlowRun.ps1'; Args = @{}; Skip = $null }
         }
         'templates-publish' {
             # #235: caj-si-templates -- MANUAL trigger only. The web app starts it after an Admin accepted a template

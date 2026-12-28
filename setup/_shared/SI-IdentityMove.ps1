@@ -464,20 +464,174 @@ function Test-SIIdentityMoveForbiddenForRole {
     ($script:SIInternetFacingRoles -contains "$Role".Trim().ToLowerInvariant()) -and $script:SIInternetFacingForbiddenRoleGuids.ContainsKey("$RoleGuid".Trim().ToLowerInvariant())
 }
 
-function Get-SIIdentityMoveAzureCopyPlan {
-    <# PURE. The old principal's Azure role assignments (-Old) the new one (-New) does not hold yet: same role definition
-       (by GUID), same scope. Assignments of other principals in the lists are ignored (-OldPrincipalId / -NewPrincipalId).
-       -Role (web / mcp = internet-facing): a forbidden role (SECURE-WEB-1) is never in the plan, whatever the old one held. #>
-    param([object[]]$Old = @(), [object[]]$New = @(), [Parameter(Mandatory)][string]$OldPrincipalId, [Parameter(Mandatory)][string]$NewPrincipalId, [string]$Role = '')
+# the RBAC Administrator condition check (review 3.1.113 S-5) lives in the live-rights library beside this file
+if (-not (Get-Command -Name Test-SILiveRightsRbacCondition -ErrorAction SilentlyContinue)) { $siMoveLr = Join-Path $PSScriptRoot 'SI-LiveRights.ps1'; if (Test-Path -LiteralPath $siMoveLr) { . $siMoveLr } }
+
+# framework UPDATER-LEAST-PRIV-1 point 4: the UPDATER's broad roles are held ONLY at the install's resource group (or inside it:
+# the registry) -- the move never copies one at a wider scope (the subscription, a management group, the tenant root):
+$script:SIUpdaterRgOnlyRoleGuids = @{
+    'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'
+    'f58310d9-a9f6-439a-9e8d-f62e7b41a168' = 'Role Based Access Control Administrator'
+}
+
+function Test-SIIdentityMoveInsideRg {
+    <# PURE. Is -Scope the install's resource group (-InstallRgId) or inside it? '' -InstallRgId = never. #>
+    param([AllowEmptyString()][string]$Scope, [AllowEmptyString()][string]$InstallRgId)
+    $rg = "$InstallRgId".Trim().TrimEnd('/').ToLowerInvariant()
+    if (-not $rg) { return $false }
+    $s = "$Scope".Trim().TrimEnd('/').ToLowerInvariant()
+    ($s -eq $rg) -or $s.StartsWith($rg + '/')
+}
+
+function Test-SIIdentityMoveInstallRegistry {
+    <# PURE. Is -Scope one of the install's registries (-RegistryNames: the names in front of .azurecr.io) or inside it --
+       wherever it lives (setup\Install-SIUpdaterJob.ps1 grants the updater Contributor on the registry's own id)? #>
+    param([AllowEmptyString()][string]$Scope, [AllowEmptyCollection()][string[]]$RegistryNames = @())
+    $s = "$Scope".Trim().TrimEnd('/').ToLowerInvariant()
+    foreach ($n in @($RegistryNames | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })) {
+        if ($s -match ('^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/microsoft\.containerregistry/registries/' + [regex]::Escape($n) + '(/|$)')) { return $true }
+    }
+    $false
+}
+
+# security review 3.1.113 S2: roles the UPDATER is NEVER given by a move, at any scope (they could assign any role, Owner too)
+$script:SIUpdaterNeverRoleGuids = @{
+    '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner'
+    '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9' = 'User Access Administrator'
+}
+
+function Get-SIMoveRbacResourceConditions {
+    <# The EXACT condition texts the rights list approves for the updater's Role Based Access Control Administrator on a resource
+       (its rows with a conditionText: the install registry, the support-query queue) -- security review 3.1.113 S2. None when
+       the list is not there (then such a right is never copied). Never throws. #>
+    try {
+        if (-not (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue)) { $rr = Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'; if (Test-Path -LiteralPath $rr) { . $rr } }
+        if (-not (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue)) { return @() }
+        $l = Read-SIRightsList
+        $id = @(@($l.identities) | Where-Object { $_ -and "$($_.role)" -eq 'updater' })[0]
+        [string[]]@(@($id.rights) | Where-Object { $_ -and "$($_.roleDefinitionId)" -ieq 'f58310d9-a9f6-439a-9e8d-f62e7b41a168' -and $_.PSObject.Properties['conditionText'] -and "$($_.conditionText)".Trim() } | ForEach-Object { [string]$_.conditionText })
+    } catch { @() }
+}
+
+function Get-SIIdentityMoveRbacConditionCheck {
+    <# PURE. framework UPDATER-LEAST-PRIV-1 / RIGHTS-1 (review 3.1.113 S-5): may the updater's Role Based Access Control
+       Administrator assignment -A be copied? AT the resource group (or narrowed to it): only with SecurityInsight's condition
+       (Test-SILiveRightsRbacCondition, -AllowedRoleIds from the rights list); on a resource inside it or on the install's
+       registry (the support-query grants): only with EXACTLY a condition the rights list approves for it (-ResourceConditions;
+       security review 3.1.113 S2 -- white space aside, never "any condition"; $null = read from the rights list). @{ Ok; Why }. #>
+    param([Parameter(Mandatory)]$A, [switch]$AtResourceGroup, [AllowEmptyCollection()][string[]]$AllowedRoleIds = @(), [AllowNull()][string[]]$ResourceConditions = $null)
+    $cond = "$(if ($A.PSObject.Properties['Condition']) { $A.Condition })"
+    if (-not $AtResourceGroup) {
+        if (-not $cond.Trim()) { return [pscustomobject]@{ Ok = $false; Why = 'it has no condition' } }
+        if ($null -eq $ResourceConditions) { $ResourceConditions = @(Get-SIMoveRbacResourceConditions) }
+        $norm = { param($s) [regex]::Replace("$s", '\s+', ' ').Trim() }
+        if (@($ResourceConditions | Where-Object { (& $norm $_) -ieq (& $norm $cond) }).Count) { return [pscustomobject]@{ Ok = $true; Why = '' } }
+        return [pscustomobject]@{ Ok = $false; Why = 'its condition is not the one the approved rights list gives it on this resource' }
+    }
+    if (-not (Get-Command -Name Test-SILiveRightsRbacCondition -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Ok = $false; Why = 'SecurityInsight''s condition could not be checked here' } }
+    Test-SILiveRightsRbacCondition -Condition $cond -AllowedRoleIds @($AllowedRoleIds)
+}
+
+function Get-SIIdentityMoveAzureCopySplit {
+    <#
+        PURE. The old principal's Azure role assignments (-Old) the new one (-New) does not hold yet: same role definition (by
+        GUID), same scope. Assignments of other principals in the lists are ignored (-OldPrincipalId / -NewPrincipalId).
+        -Role (web / mcp = internet-facing): a forbidden role (SECURE-WEB-1) is never in the plan, whatever the old one held.
+        -Role updater (framework UPDATER-LEAST-PRIV-1 point 4; reviews 3.1.113 B1 / S-6 / S-5):
+          * Contributor and Role Based Access Control Administrator are copied only AT the install's resource group
+            (-InstallRgId), on a resource inside it, or on the install's registry (-InstallRegistryNames) wherever it lives;
+            one held anywhere else (the subscription, a management group, the tenant root, another resource group) is SKIPPED
+            (Wider);
+          * when the old one holds that role NOT EXACTLY AT the resource group, the plan gives it AT the resource group (same
+            role, same condition: narrowed, never widened) -- from an assignment it skipped, so a registry right next to a
+            subscription right still leaves the updater its right at the resource group;
+          * an RBAC Administrator is copied (or narrowed) only with SecurityInsight's condition (-AllowedRbacRoleIds; on a
+            resource or the registry: a condition of its own) -- else SKIPPED (BadCondition) and the right stays missing.
+        No -InstallRgId = neither role is planned for the updater (never widen on a missing fact).
+        Returns @{ Plan = @(...); Wider = @(...); BadCondition = @(@{ A; Why }) }.
+    #>
+    param([object[]]$Old = @(), [object[]]$New = @(), [Parameter(Mandatory)][string]$OldPrincipalId, [Parameter(Mandatory)][string]$NewPrincipalId, [string]$Role = '',
+          [AllowEmptyString()][string]$InstallRgId = '', [AllowEmptyCollection()][string[]]$InstallRegistryNames = @(), [AllowEmptyCollection()][string[]]$AllowedRbacRoleIds = @(),
+          # the exact conditions approved for an RBAC Administrator on a resource ($null = read from the rights list; review S2)
+          [AllowNull()][string[]]$ResourceConditions = $null)
     $have = @($New | Where-Object { $_ -and $_.PrincipalId -ieq $NewPrincipalId })
     $seen = @{}
-    foreach ($a in @($Old | Where-Object { $_ -and $_.PrincipalId -ieq $OldPrincipalId })) {
+    $plan = New-Object System.Collections.Generic.List[object]; $wider = New-Object System.Collections.Generic.List[object]; $badCond = New-Object System.Collections.Generic.List[object]
+    $never = New-Object System.Collections.Generic.List[object]
+    $rgOnly = ("$Role".Trim().ToLowerInvariant() -eq 'updater')
+    $rg = "$InstallRgId".Trim().TrimEnd('/')
+    $rbac = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
+    $olds = @($Old | Where-Object { $_ -and $_.PrincipalId -ieq $OldPrincipalId })
+    $addPlan = { param($x)
+        $k = ('{0}|{1}' -f $x.RoleGuid, "$($x.Scope)".TrimEnd('/').ToLowerInvariant())
+        if ($seen.ContainsKey($k)) { return }; $seen[$k] = $true
+        if (@($have | Where-Object { $_.RoleGuid -eq $x.RoleGuid -and (Test-SIIdentityMoveSameScope $_.Scope $x.Scope) }).Count) { return }
+        $plan.Add($x) }
+    $narrowFrom = @{}
+    foreach ($a in $olds) {
         if (Test-SIIdentityMoveForbiddenForRole -Role $Role -RoleGuid ([string]$a.RoleGuid)) { continue }
-        $key = ('{0}|{1}' -f $a.RoleGuid, "$($a.Scope)".TrimEnd('/').ToLowerInvariant())
-        if ($seen.ContainsKey($key)) { continue }; $seen[$key] = $true
-        if (@($have | Where-Object { $_.RoleGuid -eq $a.RoleGuid -and (Test-SIIdentityMoveSameScope $_.Scope $a.Scope) }).Count) { continue }
-        $a
+        $g = "$($a.RoleGuid)".Trim().ToLowerInvariant()
+        # security review 3.1.113 S2: Owner / User Access Administrator are NEVER copied for the updater, at any scope (Never)
+        if ($rgOnly -and $script:SIUpdaterNeverRoleGuids.ContainsKey($g)) { $never.Add($a); continue }
+        if (-not ($rgOnly -and $script:SIUpdaterRgOnlyRoleGuids.ContainsKey($g))) { & $addPlan $a; continue }
+        $atRg = $rg -and (Test-SIIdentityMoveSameScope ([string]$a.Scope) $rg)
+        $inScope = $rg -and ((Test-SIIdentityMoveInsideRg -Scope ([string]$a.Scope) -InstallRgId $rg) -or (Test-SIIdentityMoveInstallRegistry -Scope ([string]$a.Scope) -RegistryNames $InstallRegistryNames))
+        if (-not $inScope) {
+            $wider.Add($a)
+            if (-not $narrowFrom.ContainsKey($g)) { $narrowFrom[$g] = New-Object System.Collections.Generic.List[object] }
+            $narrowFrom[$g].Add($a)
+            continue
+        }
+        if ($g -eq $rbac) {
+            $cv = Get-SIIdentityMoveRbacConditionCheck -A $a -AtResourceGroup:$atRg -AllowedRoleIds $AllowedRbacRoleIds -ResourceConditions $ResourceConditions
+            if (-not $cv.Ok) { $badCond.Add([pscustomobject]@{ A = $a; Why = $cv.Why }); continue }
+        }
+        & $addPlan $a
     }
+    # NARROW: a role the old identity holds, but not EXACTLY at the resource group, is given AT the resource group (once per role)
+    if ($rg) {
+        foreach ($g in @($narrowFrom.Keys)) {
+            if (@($olds | Where-Object { "$($_.RoleGuid)".Trim().ToLowerInvariant() -eq $g -and (Test-SIIdentityMoveSameScope ([string]$_.Scope) $rg) }).Count) { continue }
+            $src = $null; $why = ''
+            foreach ($c in $narrowFrom[$g]) {
+                if ($g -ne $rbac) { $src = $c; break }
+                $cv = Get-SIIdentityMoveRbacConditionCheck -A $c -AtResourceGroup -AllowedRoleIds $AllowedRbacRoleIds
+                if ($cv.Ok) { $src = $c; break } else { $why = $cv.Why }
+            }
+            $first = $narrowFrom[$g][0]   # (taken out first: an index inside the hashtable literal fails with "Argument types do not match")
+            if (-not $src) { $badCond.Add([pscustomobject]@{ A = $first; Why = $why }); continue }
+            $n = $src.PSObject.Copy()
+            $n | Add-Member -NotePropertyName Scope -NotePropertyValue $rg -Force
+            $n | Add-Member -NotePropertyName Id -NotePropertyValue '' -Force
+            & $addPlan $n
+        }
+    }
+    [pscustomobject]@{ Plan = $plan.ToArray(); Wider = $wider.ToArray(); BadCondition = $badCond.ToArray(); Never = $never.ToArray() }
+}
+
+function Get-SIIdentityMoveAzureCopyPlan {
+    <# PURE. The assignments step 3 copies (Get-SIIdentityMoveAzureCopySplit -- see there). #>
+    param([object[]]$Old = @(), [object[]]$New = @(), [Parameter(Mandatory)][string]$OldPrincipalId, [Parameter(Mandatory)][string]$NewPrincipalId, [string]$Role = '',
+          [AllowEmptyString()][string]$InstallRgId = '', [AllowEmptyCollection()][string[]]$InstallRegistryNames = @(), [AllowEmptyCollection()][string[]]$AllowedRbacRoleIds = @())
+    @((Get-SIIdentityMoveAzureCopySplit -Old $Old -New $New -OldPrincipalId $OldPrincipalId -NewPrincipalId $NewPrincipalId -Role $Role -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds).Plan)
+}
+
+function Get-SIIdentityMoveAzureWiderSkips {
+    <# PURE. The updater's assignments step 3 leaves out because they sit outside the install's resource group (see
+       Get-SIIdentityMoveAzureCopySplit). #>
+    param([object[]]$Old = @(), [object[]]$New = @(), [Parameter(Mandatory)][string]$OldPrincipalId, [Parameter(Mandatory)][string]$NewPrincipalId, [string]$Role = '',
+          [AllowEmptyString()][string]$InstallRgId = '', [AllowEmptyCollection()][string[]]$InstallRegistryNames = @(), [AllowEmptyCollection()][string[]]$AllowedRbacRoleIds = @())
+    @((Get-SIIdentityMoveAzureCopySplit -Old $Old -New $New -OldPrincipalId $OldPrincipalId -NewPrincipalId $NewPrincipalId -Role $Role -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds).Wider)
+}
+
+function Get-SIIdentityMoveRoleText {
+    <# PURE. An Azure role by its GUID in plain words: its name where SecurityInsight knows it, else the GUID. #>
+    param([AllowEmptyString()][string]$RoleGuid)
+    $g = "$RoleGuid".Trim().ToLowerInvariant()
+    if ($script:SIUpdaterRgOnlyRoleGuids.ContainsKey($g)) { return $script:SIUpdaterRgOnlyRoleGuids[$g] }
+    if ($script:SIUpdaterNeverRoleGuids.ContainsKey($g)) { return $script:SIUpdaterNeverRoleGuids[$g] }
+    if ($script:SIInternetFacingForbiddenRoleGuids.ContainsKey($g)) { return $script:SIInternetFacingForbiddenRoleGuids[$g] }
+    "$RoleGuid"
 }
 
 function Get-SIIdentityMoveAzureAssignmentBody {
@@ -1341,7 +1495,8 @@ function Invoke-SIMoveEnsure {
 
 function Get-SIMoveCopyPlans {
     <# PURE over the inventory: everything step 3 still has to give the new identity. #>
-    param([Parameter(Mandatory)]$Inventory, [Parameter(Mandatory)][string]$TenantId, [object[]]$Vaults = @(), $NewIdentity)
+    param([Parameter(Mandatory)]$Inventory, [Parameter(Mandatory)][string]$TenantId, [object[]]$Vaults = @(), $NewIdentity, [AllowEmptyString()][string]$InstallRgId = '',
+          [AllowEmptyCollection()][string[]]$InstallRegistryNames = @(), [AllowEmptyCollection()][string[]]$AllowedRbacRoleIds = @())
     $sel = $Inventory.Selection; $o = $Inventory.OldRights; $n = $Inventory.NewRights
     $newId = if ($NewIdentity) { $NewIdentity } else { $sel.New }
     $newPid = [string]$newId.PrincipalId
@@ -1350,13 +1505,54 @@ function Get-SIMoveCopyPlans {
     $sql = @{}
     foreach ($db in @($Inventory.Sql.Databases.Keys)) { $sql[$db] = Get-SIIdentityMoveSqlCopy -Rows $Inventory.Sql.Databases[$db] -NewName $sel.Standard -NewClientId $newId.ClientId }
     [pscustomobject]@{
-        Azure    = @(Get-SIIdentityMoveAzureCopyPlan -Old $o.Azure -New $nAz -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid -Role ([string]$sel.Role))
+        Azure    = @(Get-SIIdentityMoveAzureCopyPlan -Old $o.Azure -New $nAz -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid -Role ([string]$sel.Role) -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds)
+        # UPDATER-LEAST-PRIV-1 point 4: the updater's broad roles held outside the install's resource group -- never copied;
+        # its RBAC Administrator without SecurityInsight's condition -- never copied (review 3.1.113 S-5)
+        Wider    = @(Get-SIIdentityMoveAzureWiderSkips -Old $o.Azure -New $nAz -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid -Role ([string]$sel.Role) -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds)
+        BadCondition = @((Get-SIIdentityMoveAzureCopySplit -Old $o.Azure -New $nAz -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid -Role ([string]$sel.Role) -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds).BadCondition)
+        # security review 3.1.113 S2: Owner / User Access Administrator of the updater -- never copied, at any scope
+        Never    = @((Get-SIIdentityMoveAzureCopySplit -Old $o.Azure -New $nAz -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid -Role ([string]$sel.Role) -InstallRgId $InstallRgId -InstallRegistryNames $InstallRegistryNames -AllowedRbacRoleIds $AllowedRbacRoleIds).Never)
         AppRoles = @(Get-SIIdentityMoveAppRoleCopyPlan -Old $o.AppRoles -New $nAr)
         DirRoles = @(Get-SIIdentityMoveDirRoleCopyPlan -Old $o.DirRoles -New $nDr)
         Fic      = $ficNeeded
         Sql      = $sql
         Kv       = @(Get-SIIdentityMoveKvCopyPlan -Vaults $Vaults -OldPrincipalId $sel.Old.PrincipalId -NewPrincipalId $newPid)
     }
+}
+
+function Get-SIMoveInstallRegistryNames {
+    <# PURE. The install's registries by name (in front of .azurecr.io), from its apps' and jobs' registries (-Ctx.Apps / Jobs). #>
+    param([hashtable]$Ctx)
+    if (-not $Ctx) { return @() }
+    $names = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($r in @(@($Ctx.Apps) + @($Ctx.Jobs) | Where-Object { $_ })) {
+        foreach ($g in @(Get-SIMoveProp $r @('properties', 'configuration', 'registries'))) {
+            $srv = "$(Get-SIMoveProp $g @('server'))".Trim().ToLowerInvariant()
+            if ($srv -match '^([a-z0-9]+)\.azurecr\.io$') { $null = $names.Add($Matches[1]) }
+        }
+    }
+    [string[]]@($names)
+}
+
+function Get-SIMoveRbacAllowedRoleIds {
+    <# The role ids SecurityInsight's condition on the updater's RBAC Administrator may name -- from the approved rights list's row
+       updater.azure.RoleAssignmentWrite (setup\_shared\SI-RightRemoval.ps1 Read-SIRightsList, SI-LiveRights.ps1). None when the
+       list is not there (a copy without it never copies that right: the condition cannot be checked). Never throws. #>
+    try {
+        if (-not (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue)) { $rr = Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'; if (Test-Path -LiteralPath $rr) { . $rr } }
+        if (-not (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Get-SILiveRightsAllowedRbacRoleIds -ErrorAction SilentlyContinue)) { return @() }
+        $l = Read-SIRightsList
+        $row = @(@(@($l.identities) | Where-Object { $_ -and "$($_.role)" -eq 'updater' })[0].rights | Where-Object { $_ -and "$($_.id)" -eq 'updater.azure.RoleAssignmentWrite' })[0]
+        if (-not $row) { return @() }
+        [string[]]@(Get-SILiveRightsAllowedRbacRoleIds -Row $row)
+    } catch { @() }
+}
+
+function Get-SIMoveInstallRgId {
+    <# PURE. The install's resource group id from -Ctx ('' while it is not known). #>
+    param([hashtable]$Ctx)
+    if (-not $Ctx -or -not "$($Ctx.SubscriptionId)".Trim() -or -not "$($Ctx.ResourceGroup)".Trim()) { return '' }
+    '/subscriptions/{0}/resourceGroups/{1}' -f "$($Ctx.SubscriptionId)".Trim(), "$($Ctx.ResourceGroup)".Trim()
 }
 
 function Test-SIMoveFicPresent {
@@ -1387,7 +1583,7 @@ function Invoke-SIMoveCopyRights {
         $target = [pscustomobject]@{ Name = $sel.Standard; Id = ''; ClientId = '00000000-0000-0000-0000-000000000000'; PrincipalId = '00000000-0000-0000-0000-000000000000' }
         $lines.Add(('{0} does not exist yet: every right below is copied to it once it does' -f $sel.Standard))
     }
-    $plans = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults -NewIdentity $target
+    $plans = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults -NewIdentity $target -InstallRgId (Get-SIMoveInstallRgId -Ctx $Ctx) -InstallRegistryNames (Get-SIMoveInstallRegistryNames -Ctx $Ctx) -AllowedRbacRoleIds (Get-SIMoveRbacAllowedRoleIds)
     $newPid = $target.PrincipalId
     $moveState = $null
     if ($Ctx.StateDatabase) { try { $moveState = Read-SIMoveState -Ctx $Ctx } catch { $moveState = $null } }
@@ -1407,6 +1603,22 @@ function Invoke-SIMoveCopyRights {
                 -How 'x'))
             $lines.Add(('support step: the rights this update may not read are copied by the Support app ({0})' -f ($unread -join '; ')))
         }
+    }
+    # framework UPDATER-LEAST-PRIV-1 point 4: the updater's broad role held WIDER than the install's resource group is never copied
+    # -- one line each (the finding: Invardia's Support app removes the wider one; the live-rights read reports it)
+    foreach ($a in @($plans.Wider | Where-Object { $_ })) {
+        $sc = if ("$($a.Scope)".Trim().TrimEnd('/')) { "$($a.Scope)".Trim() } else { '/' }
+        $lines.Add(('WARNING: not copied: {0} of {1} at {2} -- wider than declared; Invardia support removes it' -f (Get-SIIdentityMoveRoleText ([string]$a.RoleGuid)), $sel.Old.Name, $sc))
+    }
+    # review 3.1.113 S-5: the updater's RBAC Administrator without SecurityInsight's condition is never copied -- the right stays
+    # missing (the live-rights read says so; Invardia support gives it with the condition)
+    foreach ($x in @($(if ($plans.PSObject.Properties['Never']) { $plans.Never }) | Where-Object { $_ })) {
+        $scx = if ("$($x.Scope)".Trim().TrimEnd('/')) { "$($x.Scope)".Trim() } else { '/' }
+        $lines.Add(('WARNING: not copied: {0} of {1} at {2} -- the updater is never given this role (UPDATER-LEAST-PRIV-1); Invardia support removes the old one' -f (Get-SIIdentityMoveRoleText ([string]$x.RoleGuid)), $sel.Old.Name, $scx))
+    }
+    foreach ($b in @($(if ($plans.PSObject.Properties['BadCondition']) { $plans.BadCondition }) | Where-Object { $_ })) {
+        $sc = if ("$($b.A.Scope)".Trim().TrimEnd('/')) { "$($b.A.Scope)".Trim() } else { '/' }
+        $lines.Add(('WARNING: not copied: {0} of {1} at {2} -- {3}; it stays missing until Invardia support gives it with SecurityInsight''s condition' -f (Get-SIIdentityMoveRoleText ([string]$b.A.RoleGuid)), $sel.Old.Name, $sc, $b.Why))
     }
     foreach ($a in $plans.Azure) {
         $sc = if ("$($a.Scope)".Trim()) { $a.Scope } else { '/' }
@@ -1541,7 +1753,7 @@ function Invoke-SIMoveCopyRights {
     if ($Ctx.Apply -and -not $stop) {
         $Inventory.NewRights = Read-SIMoveRights -Ctx $Ctx -Identity $sel.New
         if ($Ctx.SqlServer -and "$($Ctx.SqlVia)" -ne 'dbjob') { $Inventory.Sql = Read-SIMoveSqlRows -Ctx $Ctx -OldClientId $sel.Old.ClientId -NewClientId $sel.New.ClientId }
-        $after = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults
+        $after = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults -InstallRgId (Get-SIMoveInstallRgId -Ctx $Ctx) -InstallRegistryNames (Get-SIMoveInstallRegistryNames -Ctx $Ctx) -AllowedRbacRoleIds (Get-SIMoveRbacAllowedRoleIds)
         $openAz = @($after.Azure | Where-Object { $a = $_; -not @($cust | Where-Object { $_.Kind -eq 'azure-role' -and $_.Key -like ("azure-role:{0}:*" -f $a.RoleGuid) }).Count })
         $openGraph = if (@($cust | Where-Object Kind -eq 'graph-app-roles').Count) { @() } else { @($after.AppRoles) }
         $openDir = @($after.DirRoles | Where-Object { $a = $_; -not @($cust | Where-Object { $_.Key -eq ("directory-role:{0}" -f $a.roleDefinitionId) }).Count })
@@ -1591,13 +1803,35 @@ function Invoke-SIMoveSwitch {
     }
     if (-not $Rollback -and -not $CopyResult) {
         # switch run on its own: the copy is checked again from the inventory (and Exchange from the move record / -ConfirmCustomerStep)
-        $plans = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults
+        $plans = Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults -InstallRgId (Get-SIMoveInstallRgId -Ctx $Ctx) -InstallRegistryNames (Get-SIMoveInstallRegistryNames -Ctx $Ctx) -AllowedRbacRoleIds (Get-SIMoveRbacAllowedRoleIds)
         $mailOpen = $false
         if ($Inventory.Mail.SharedMailbox -and (Get-SIIdentityMoveRoleTable)[$role].MailSender -and $Confirmed -notcontains 'exchange') {
             $mailOpen = -not [string](Get-SIMoveProp (Read-SIMoveState -Ctx $Ctx) @('roles', $role, 'exchangeUtc'))
         }
         if (-not (Test-SIMoveCopyComplete -Plans $plans) -or $mailOpen) {
             return New-SIIdentityMoveStepResult -Step switch -State waits -Lines @(('the new identity does not hold every right of the old one yet{0}: run copy-rights first' -f $(if ($mailOpen) { ' (Exchange Mail.Send not confirmed)' } else { '' })))
+        }
+    }
+    # review 3.1.113 N2: the UPDATER is never switched while its Role Based Access Control Administrator does not carry
+    # SecurityInsight's condition (the copy left it out: BadCondition) -- one line, the role waits; Invardia support gives the
+    # right with the condition, then the switch goes on
+    $switchNote = ''
+    if (-not $Rollback -and "$role" -eq 'updater') {
+        $pl = if ($CopyResult -and $CopyResult.PSObject.Properties['Data'] -and $CopyResult.Data) { $CopyResult.Data } else { Get-SIMoveCopyPlans -Inventory $Inventory -TenantId $Ctx.TenantId -Vaults $Ctx.Vaults -InstallRgId (Get-SIMoveInstallRgId -Ctx $Ctx) -InstallRegistryNames (Get-SIMoveInstallRegistryNames -Ctx $Ctx) -AllowedRbacRoleIds (Get-SIMoveRbacAllowedRoleIds) }
+        $bc = @($(if ($pl -and $pl.PSObject.Properties['BadCondition']) { $pl.BadCondition }) | Where-Object { $_ })
+        if ($bc.Count) {
+            $b0 = $bc[0]; $sc0 = if ("$($b0.A.Scope)".Trim().TrimEnd('/')) { "$($b0.A.Scope)".Trim() } else { '/' }
+            # review 3.1.113 R1: what lets the switch go on is the NEW identity holding the RBAC Administrator AT the install's
+            # resource group WITH SecurityInsight's condition -- once it does, the hold is released (the old one stays uncopied
+            # and is said, for Invardia support's clean-up)
+            $rgH = Get-SIMoveInstallRgId -Ctx $Ctx; $allowedH = @(Get-SIMoveRbacAllowedRoleIds); $newPidH = [string]$sel.New.PrincipalId
+            $nAzH = if ($Inventory.PSObject.Properties['NewRights'] -and $Inventory.NewRights) { @($Inventory.NewRights.Azure) } else { @() }
+            $newOk = @($nAzH | Where-Object { $_ -and $_.PrincipalId -ieq $newPidH -and "$($_.RoleGuid)".Trim().ToLowerInvariant() -eq 'f58310d9-a9f6-439a-9e8d-f62e7b41a168' -and $rgH -and (Test-SIIdentityMoveSameScope ([string]$_.Scope) $rgH) -and
+                                     (Get-SIIdentityMoveRbacConditionCheck -A $_ -AtResourceGroup -AllowedRoleIds $allowedH).Ok }).Count
+            if (-not $newOk) {
+                return New-SIIdentityMoveStepResult -Step switch -State $(if ($Ctx.Apply) { 'waits' } else { 'planned' }) -Lines @(('the updater is not switched: {0} holds no Role Based Access Control Administrator at the install''s resource group with SecurityInsight''s condition (the old identity''s at {1}: {2}, not copied) -- the switch goes on once Invardia support gives {0} that right with the condition' -f $sel.Standard, $sc0, $b0.Why))
+            }
+            $switchNote = ('WARNING: the old identity''s Role Based Access Control Administrator at {0} does not carry SecurityInsight''s condition ({1}): never copied -- {2} holds it with the condition; Invardia support removes the old one' -f $sc0, $b0.Why, $sel.Standard)
         }
     }
     if (-not $Rollback -and "$($Ctx.Mode)" -eq 'updater') {
@@ -1616,6 +1850,7 @@ function Invoke-SIMoveSwitch {
     }
     $from = if ($Rollback) { $sel.New } else { $sel.Old }; $to = if ($Rollback) { $sel.Old } else { $sel.New }
     $lines = New-Object System.Collections.Generic.List[string]; $wait = $false; $stop = $false
+    if ($switchNote) { $lines.Add($switchNote) }
     # the switch time is taken BEFORE the first write: the revision a web app makes from the switch (and a run started from
     # here on) is the proof -- a time taken after the write would make that revision older than the switch, and the role
     # would wait for the next release's revision
@@ -1702,9 +1937,11 @@ function Set-SIMoveSetting {
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$Value, [string]$Old = '')
     if (-not (Get-Command -Name Set-SIProSetting -ErrorAction SilentlyContinue)) {
         # the updater image carries no settings layer: the one row is changed only where it still holds the OLD value (never
-        # a blind write); the caller reads it back (Get-SIIdentityMoveSettingPlan finds nothing left)
-        $q = "SET NOCOUNT ON; UPDATE cfg.Setting SET ValueJson = {2} WHERE Name = {0} AND Scope = {1} AND LOWER(ValueJson) = LOWER({3});" -f `
-            (ConvertTo-SIMoveSqlText $Name), (ConvertTo-SIMoveSqlText $Scope), (ConvertTo-SIMoveSqlText ($Value | ConvertTo-Json -Compress)), (ConvertTo-SIMoveSqlText ("$Old" | ConvertTo-Json -Compress))
+        # a blind write); the caller reads it back (Get-SIIdentityMoveSettingPlan finds nothing left). DATA-SI3-B004: through
+        # cfg.SettingSet, the one writer of cfg.Setting (@ExpectedValueJson: Stale -- nothing written -- when it no longer holds it)
+        $q = "SET NOCOUNT ON; EXEC cfg.SettingSet @Name = {0}, @Scope = {1}, @Action = N'Set', @ValueJson = {2}, @ExpectedValueJson = {3}, @ChangedBy = {4}, @Reason = {5}, @Quiet = 1;" -f `
+            (ConvertTo-SIMoveSqlText $Name), (ConvertTo-SIMoveSqlText $Scope), (ConvertTo-SIMoveSqlText ($Value | ConvertTo-Json -Compress)), (ConvertTo-SIMoveSqlText ("$Old" | ConvertTo-Json -Compress)),
+            (ConvertTo-SIMoveSqlText ([string]$script:SIMove.ChangedBy)), (ConvertTo-SIMoveSqlText ([string]$(if ($Ctx.Reason) { "$($Ctx.Reason)" } else { 'identity move' })))
         $null = Invoke-SIMoveSql -Server $Ctx.SqlServer -Database $Ctx.StateDatabase -Query $q -Reason $Ctx.Reason -Change
         return
     }
@@ -1823,14 +2060,25 @@ function Invoke-SIMoveCleanup {
         if ($refs.Count) { return New-SIIdentityMoveStepResult -Step clean-up -State stop -Lines @(('{0} still names {1} ({2}): nothing is removed' -f $u.Name, $old.Name, ($refs -join ', '))) }
     }
     $o = $Inventory.OldRights
-    $do = { param([string]$What, [scriptblock]$Act)
+    # -RefusedLine: what a 403 says instead of the plain customer-step line (the customer step itself stays)
+    $do = { param([string]$What, [scriptblock]$Act, [string]$RefusedLine = '')
         if (-not $Ctx.Apply) { $lines.Add("plan: remove $What"); return }
         $a = & $Act
         if ($a.Status -in 200, 202, 204, 404) { $lines.Add("removed: $What") }
-        elseif ($a.Status -eq 403) { $script:SIMoveCleanupCustomer += , $What; $lines.Add("customer step: remove $What") }
+        elseif ($a.Status -eq 403) { $script:SIMoveCleanupCustomer += , $What; $lines.Add($(if ($RefusedLine) { $RefusedLine } else { "customer step: remove $What" })) }
         else { Set-Variable -Name stop -Value $true -Scope 1; $lines.Add(('FAILED: remove {0}: HTTP {1}' -f $What, $a.Status)) } }
     $script:SIMoveCleanupCustomer = @()
-    foreach ($a in @($o.Azure)) { $id = $a.Id; & $do ('Azure role {0} at {1}' -f $a.RoleGuid, $(if ($a.Scope) { $a.Scope } else { '/' })) { Invoke-SIMoveArm -Method DELETE -Path ($id + '?api-version=' + $script:SIMove.RoleApi) -Reason $Ctx.Reason } }
+    foreach ($a in @($o.Azure)) {
+        $id = $a.Id; $sc = $(if ($a.Scope) { $a.Scope } else { '/' })
+        # framework UPDATER-LEAST-PRIV-1: in the update, a refused delete = the updater's role-assignment right allows no delete --
+        # ONE warning naming the assignment (cleanup pending); a Support-app run keeps its customer-step line
+        # (review 3.1.113 S2) a 403 outside the install's resource group = the updater holds no right there at all; inside it = the
+        # role-assignment right allows no delete
+        $rl = if ("$($Ctx.Mode)" -ne 'updater') { '' }
+              elseif (-not (Test-SIIdentityMoveInsideRg -Scope ([string]$a.Scope) -InstallRgId (Get-SIMoveInstallRgId -Ctx $Ctx))) { 'WARNING: cleanup pending -- the role assignment "{0}" of {1} at {2} lies outside the install''s resource group, where the updater holds no right; Invardia support removes it.' -f (Get-SIIdentityMoveRoleText ([string]$a.RoleGuid)), $old.Name, $sc }
+              else { 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' -f (Get-SIIdentityMoveRoleText ([string]$a.RoleGuid)), $old.Name, $sc }
+        & $do ('Azure role {0} at {1}' -f $a.RoleGuid, $sc) { Invoke-SIMoveArm -Method DELETE -Path ($id + '?api-version=' + $script:SIMove.RoleApi) -Reason $Ctx.Reason } $rl
+    }
     foreach ($a in @($o.AppRoles)) { $id = [string]$a.id; & $do ('Graph app role {0}' -f $a.appRoleId) { Invoke-SIMoveGraph -Method DELETE -Uri ("servicePrincipals/{0}/appRoleAssignments/{1}" -f $old.PrincipalId, $id) -Reason $Ctx.Reason } }
     foreach ($a in @($o.DirRoles)) { $id = [string]$a.id; & $do ('Entra role {0}' -f $a.roleDefinitionId) { Invoke-SIMoveGraph -Method DELETE -Uri ("roleManagement/directory/roleAssignments/{0}" -f $id) -Reason $Ctx.Reason } }
     foreach ($a in @($o.Fic)) { $id = [string]$a.id; & $do ('federated credential {0}' -f $a.name) { Invoke-SIMoveGraph -Method DELETE -Uri ("applications/{0}/federatedIdentityCredentials/{1}" -f $o.SignInAppObjectId, $id) -Reason $Ctx.Reason } }

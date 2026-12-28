@@ -20,6 +20,9 @@ public sealed class SignedRequestStatus
     public const string RefusedSql = "SELECT COUNT(*) AS N FROM cfg.AuditEvent WHERE Action = N'signedrequest.change.refuse' AND TsUtc >= DATEADD(DAY, -14, SYSUTCDATETIME());";
     /// the newest reason SecurityInsight gave (once a day) for not adopting by itself yet
     public const string WaitSql = "SELECT TOP (1) Reason, TsUtc FROM cfg.AuditEvent WHERE Action = N'signedrequest.adoption.auto-wait' AND TsUtc >= DATEADD(DAY, -2, SYSUTCDATETIME()) ORDER BY TsUtc DESC;";
+    /// 3.1.122: the newest word on changes that wait because Microsoft's sign-in keys cannot be read (the engine's two actions)
+    public const string KeyWaitAction = "signedrequest.change.wait";
+    public const string KeyWaitSql = "SELECT TOP (1) Action, Reason FROM cfg.AuditEvent WHERE Action IN (N'signedrequest.change.wait', N'signedrequest.change.wait-over') ORDER BY TsUtc DESC;";
     /// who adopted when SecurityInsight adopted by itself (the engine's $script:SISignedAutoActor)
     public const string AutoActor = "SecurityInsight";
     public const int Days = 14;
@@ -38,6 +41,8 @@ public sealed class SignedRequestStatus
     public long WouldRefuse { get; private set; }
     public long Refused { get; private set; }
     public string? WaitReason { get; private set; }
+    /// why changes wait and no new run starts (the engine's sentence), null = nothing waits for the keys
+    public string? KeyWait { get; private set; }
     /// #1375: how the engine said a SuperAdmin switched it back to observe only ("switched back to observe only by ..."), else null
     public string? Reverted { get; private set; }
     public const string RevertedPrefix = "switched back to observe only";
@@ -74,7 +79,11 @@ public sealed class SignedRequestStatus
             foreach (var r in await sql.QueryAsync(RequestsSql, none, ct))
                 s.Requests.Add(new Request(r.GetValueOrDefault("RequestedBy") as string ?? "", Time(r.GetValueOrDefault("RequestedUtc")), r.GetValueOrDefault("Decision") as string, r.GetValueOrDefault("Reason") as string));
             s.WouldRefuse = Count((await sql.QueryAsync(WouldSql, none, ct)).FirstOrDefault());
-            if (s.Adopted) s.Refused = Count((await sql.QueryAsync(RefusedSql, none, ct)).FirstOrDefault());
+            if (s.Adopted)
+            {
+                s.Refused = Count((await sql.QueryAsync(RefusedSql, none, ct)).FirstOrDefault());
+                if ((await sql.QueryAsync(KeyWaitSql, none, ct)).FirstOrDefault() is { } kw && kw.GetValueOrDefault("Action") as string == KeyWaitAction) s.KeyWait = kw.GetValueOrDefault("Reason") as string;
+            }
             else s.WaitReason = (await sql.QueryAsync(WaitSql, none, ct)).FirstOrDefault()?.GetValueOrDefault("Reason") as string;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -86,7 +95,7 @@ public sealed class SignedRequestStatus
     }
 
     /// The states of the one line.
-    public enum LineState { Unknown, NotRecorded, Protected, Observing, WouldRefuse, Waiting, Reverted }
+    public enum LineState { Unknown, NotRecorded, Protected, Observing, WouldRefuse, Waiting, Reverted, KeysWait }
 
     /// PURE. The state of the line and its words (plain, the page's own terms).
     public static (LineState State, string Text) Line(SignedRequestStatus s, DateTime nowUtc)
@@ -94,6 +103,7 @@ public sealed class SignedRequestStatus
         static string D(DateTime? d) => d is { } x ? x.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "?";
         if (s.Error is not null) return (LineState.Unknown, "Signed requests: the state could not be read -- try again in a few minutes.");
         if (!s.Recorded) return (LineState.NotRecorded, "Signed requests: not recorded yet -- the pipeline runner records the configuration at its next wake-up.");
+        if (s.Adopted && !string.IsNullOrWhiteSpace(s.KeyWait)) return (LineState.KeysWait, "Signed requests: " + s.KeyWait.Trim());
         if (s.Adopted)
         {
             var by = string.Equals(s.AdoptedBy, AutoActor, StringComparison.OrdinalIgnoreCase)

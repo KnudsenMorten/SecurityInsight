@@ -16,6 +16,14 @@ public sealed record ProtectionModel(IReadOnlyList<double> Shares, int VeryHigh,
 {
     public static readonly ProtectionModel Default = new([40, 30, 20, 10], 25, 10, 3, 1, 20);
 
+    /// 3.1.122: one more finding never raises the score. True while a higher severity never costs fewer points than a lower one: a
+    /// fix counts once, at its highest severity, so a High finding can take the place of a Medium one. Only then is a score made
+    /// without a report "at most"; else it is not known.
+    public bool OnlyFalls => Read && VeryHigh >= High && High >= Medium && Medium >= Low;
+
+    /// False = the settings could not be read: the shipped values are shown, and nothing is said to be proven by them.
+    public bool Read { get; init; } = true;
+
     /// PURE. The model from the setting rows (each value as the engine parses it).
     public static ProtectionModel From(IReadOnlyList<SI.Management.Web.Settings.SettingRow> rows)
     {

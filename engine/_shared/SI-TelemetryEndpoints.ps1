@@ -59,9 +59,9 @@ $script:SITelemetryEndpointRules = $null; $null = Get-SITelemetryEndpointRulesSt
 function Get-SITelemetryEndpointRules { (Get-SITelemetryEndpointRulesState) }
 
 function Test-SITelemetrySendEndpoints {
-    <# The send gate: $global:SI_Telemetry_SendEndpoints, else the environment variable SI_TELEMETRY_SENDENDPOINTS; ON
-       when neither is set (Invardia accepts install links), otherwise on only for true / 1 / on / yes. #>
-    param([AllowNull()]$Value = $global:SI_Telemetry_SendEndpoints, [AllowNull()][AllowEmptyString()][string]$EnvValue = [Environment]::GetEnvironmentVariable('SI_TELEMETRY_SENDENDPOINTS'))
+    <# The send gate: $global:SI_Telemetry_SendEndpoints (the setting; DATA-SI3-030: never the job's environment); ON
+       when it is not set (Invardia accepts install links), otherwise on only for true / 1 / on / yes. #>
+    param([AllowNull()]$Value = $global:SI_Telemetry_SendEndpoints, [AllowNull()][AllowEmptyString()][string]$EnvValue = '')
     $v = if ($null -ne $Value -and "$Value".Trim() -ne '') { "$Value" } else { "$EnvValue" }
     if (-not $v.Trim()) { return $true }
     return ($v.Trim().ToLowerInvariant() -in @('true', '1', 'on', 'yes', '$true'))

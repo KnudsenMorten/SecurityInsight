@@ -11,6 +11,9 @@ function fetchCounts(url) {
     .catch(function () { return null; });
 }
 
+// a count as it reads: a 0 is "not known" when a report of the collection has no result (the server says so in "none")
+function countText(n, res) { return n === 0 && res && res.none ? String(res.none) : formatNumber(n); }
+
 function byValue(res) {
   var m = {};
   ((res && res.values) || []).forEach(function (v) { m[String(v.value).toLowerCase()] = v.n; });
@@ -46,7 +49,7 @@ function decorateList(det, res) {
     var n = counts[String(box.value).toLowerCase()] || 0;
     var span = lab.querySelector("[data-value-count]");
     if (!span) { span = document.createElement("span"); span.className = "value-count"; span.setAttribute("data-value-count", ""); lab.appendChild(span); }
-    span.textContent = " (" + formatNumber(n) + ")";
+    span.textContent = " (" + countText(n, res) + ")";
     lab.setAttribute("data-count", String(n));
     lab.classList.toggle("value-empty", n === 0);
   });
@@ -58,7 +61,7 @@ function decorateList(det, res) {
   if (allLab && res && typeof res.total === "number") {
     var t = allLab.querySelector("[data-value-count]");
     if (!t) { t = document.createElement("span"); t.className = "value-count"; t.setAttribute("data-value-count", ""); allLab.appendChild(t); }
-    t.textContent = " (" + formatNumber(res.total) + ")";
+    t.textContent = " (" + countText(res.total, res) + ")";
   }
   det.setAttribute("data-counted", "1");
 }
@@ -77,7 +80,7 @@ function decorateSelect(sel, res) {
     var base = o.getAttribute("data-label") || o.textContent;
     o.setAttribute("data-label", base);
     var n = o.value === "" ? total : (counts[String(o.value).toLowerCase()] || 0);
-    o.textContent = base + " (" + formatNumber(n) + ")";
+    o.textContent = base + " (" + countText(n, res) + ")";
     o.setAttribute("data-count", String(n));
     o.classList.toggle("value-empty", o.value !== "" && n === 0);
   });

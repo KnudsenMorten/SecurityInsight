@@ -42,9 +42,9 @@ else
                 <dt>Class</dt><dd>@ci.Class</dd>
                 <dt>Type</dt><dd>@ci.AssetType</dd>
                 <dt>Tier</dt><dd><span class="tierdot t@(DetailModel.TierDot(ci.Tier))"></span>@DetailModel.TierText(ci.Tier)</dd>
-                <dt>Risk score</dt><dd>@Fmt.Score(ci.RiskScore)</dd>
-                <dt>Weighted risk score</dt><dd>@Fmt.Score(ci.WeightedRiskScore)</dd>
-                <dt>Open findings</dt><dd>@Fmt.Int(ci.OpenFindings)</dd>
+                <dt>Risk score</dt><dd>@Found.Highest(ci.RiskScore)</dd>
+                <dt>Weighted risk score</dt><dd>@Found.Highest(ci.WeightedRiskScore)</dd>
+                <dt>Open findings</dt><dd>@Found.AtLeast(ci.OpenFindings)</dd>
                 <dt>Internet exposed</dt><dd>@(ci.InternetExposed is null ? "" : ci.InternetExposed.Value ? "yes" : "no")</dd>
                 @* #406 the lifecycle with its evidence: since when, how many days not seen, and why (V3-DATA-MODEL 2.5.5) *@
                 <dt>Lifecycle</dt><dd data-ci-lifecycle-state="@ci.Lifecycle">@CiLifecycleDefinitions.Label(ci.Lifecycle)@if (doc.LifecycleSince is { } lsince) { <text> since </text><span data-ci-lifecycle-since>@Fmt.Time((DateTime?)lsince)</span> }@if (ci.Lifecycle is "not_seen" or "retired" && doc.NotSeenDays is { } nsd) { <text> -- not seen for </text><span data-ci-not-seen-days>@Fmt.Int(nsd)</span><text> day(s)</text> }</dd>
@@ -311,13 +311,13 @@ else
             var fTotal = d.FindingsTotal ?? d.FindingsSkip + d.Findings.Count;
             var fPage = d.FindingsSkip / CiSql.FindingsPageSize + 1;
         }
-        <h2 id="h-findings" data-findings-total="@fTotal">Findings (@Fmt.Int(fTotal))</h2>
+        <h2 id="h-findings" data-findings-total="@fTotal">Findings (@Found.AtLeast(fTotal))</h2>
         @* #1219 (4) a detection excepted on this server: its findings stay, marked here *@
         @if (Model.Software is { } swx && swx.Active.Count > 0)
         {
             <p class="notice warn" role="status" data-findings-excepted>Detection excepted on this server: @(string.Join("; ", swx.Active.Select(e => "rule " + e.RuleId + " for " + e.Software))). The findings of the software stay and are listed below.</p>
         }
-        @if (d.Findings.Count == 0 && fTotal == 0) { <p class="hint">No finding of the newest collection is on this CI.</p> }
+        @if (d.Findings.Count == 0 && fTotal == 0) { <p class="hint">@Found.Nothing("No finding of the newest collection is on this CI.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {
             @if (fTotal > d.Findings.Count || d.FindingsSkip > 0)
@@ -348,9 +348,9 @@ else
             var lc = gr.FindingCounts ?? new CiFindingCounts(gr.FindingsSkip + gr.Findings.Count, gr.Findings.Count(f => f.Status is "open" or "reopened" && !f.Excluded), gr.Findings.Count(f => f.Overdue));
             var lPage = gr.FindingsSkip / CiGraphSql.FindingsPageSize + 1;
         }
-        <h2 id="h-lifecycle" data-lifecycle-total="@lc.Total">Findings and their lifecycle: @Fmt.Int(lc.Total) in all (@Fmt.Int(lc.Open) open, @Fmt.Int(lc.Overdue) overdue)</h2>
+        <h2 id="h-lifecycle" data-lifecycle-total="@lc.Total">Findings and their lifecycle: @Found.AtLeast(lc.Total) in all (@Found.Counted(lc.Open, "open", "open"), @Found.Counted(lc.Overdue, "overdue", "overdue"))</h2>
         @if (!gr.Schema.FindingModel) { <p class="hint">Not available yet: the data sync of this release has not run.</p> }
-        else if (gr.Findings.Count == 0 && lc.Total == 0) { <p class="hint">No finding has been recorded on this CI.</p> }
+        else if (gr.Findings.Count == 0 && lc.Total == 0) { <p class="hint">@Found.Nothing("No finding has been recorded on this CI.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {
             @if (lc.Total > gr.Findings.Count || gr.FindingsSkip > 0)
@@ -398,7 +398,8 @@ else
                         <tbody>
                             @foreach (var t in d.Trend)
                             {
-                                <tr><td>@Fmt.Day(t.Day)</td><td>@DetailModel.TierText(t.Tier)</td><td class="num" data-value="@Fmt.Raw(t.RiskScore)">@Fmt.Score(t.RiskScore)</td><td class="num" data-value="@Fmt.Raw(t.WeightedRiskScore)">@Fmt.Score(t.WeightedRiskScore)</td><td class="num" data-value="@(t.OpenFindings is { } n ? Fmt.Raw(n) : "")">@Fmt.Int(t.OpenFindings)</td></tr>
+                                var of = Found.During(t.Day, t.Day);
+                                <tr><td>@Fmt.Day(t.Day)</td><td>@DetailModel.TierText(t.Tier)</td><td class="num" data-value="@Fmt.Raw(t.RiskScore)">@Found.HighestCell(t.RiskScore, of)</td><td class="num" data-value="@Fmt.Raw(t.WeightedRiskScore)">@Found.HighestCell(t.WeightedRiskScore, of)</td><td class="num" data-value="@(t.OpenFindings is { } n ? Fmt.Raw(n) : "")">@Found.Cell(t.OpenFindings, of)</td></tr>
                             }
                         </tbody>
                     </table>

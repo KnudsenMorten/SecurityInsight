@@ -61,6 +61,36 @@ public sealed class ExecutiveFigures
 
     public bool Ready => Missing is null && Now.Count > 0;
 
+    // ---- 3.1.122: is a figure complete -- asked of FigureCompleteness, for the run shown, the run compared with and every run of the trend
+    public FigureCompleteness Completeness { get; init; } = FigureCompleteness.Whole;
+    public FigureCompleteness BeforeCompleteness { get; init; } = FigureCompleteness.Whole;
+    public Func<string, FigureCompleteness> CompletenessOf { get; init; } = _ => FigureCompleteness.Whole;
+
+    /// The figures that are not made of findings (the inventory's own fields): a report without a result does not touch them.
+    private static bool FromInventory(string block, string figure) => block == "coverage" || (block == "identity" && figure is "users_without_mfa" or "stale_admins");
+    /// The figures made of CVE findings only.
+    private static bool OfCves(string block, string figure) => (block == "patching" && figure != "sla_breaches") || (block == "patches" && figure.Contains("_cve_", StringComparison.Ordinal))
+        || figure is "known_exploited" or "internet_very_high_cve" || (block == "patches" && figure == "cycle_cve");
+    private static FigureCompleteness Rule(FigureCompleteness c, string block, string figure) =>
+        FromInventory(block, figure) ? FigureCompleteness.Whole : OfCves(block, figure) ? c.On("vulnerability") : c;
+    private FigureCompleteness Rule(KeyFigureRow? r) => r is null ? Completeness : Rule(Completeness, r.Block, r.Figure);
+    private FigureCompleteness ModeRule(string mode) => ModeCode(mode) == "all" ? Completeness : Completeness.On("vulnerability");
+
+    /// A count of a line ("at least 12") and of a table cell (the table says it once under it); a share.
+    private string Cnt(KeyFigureRow? r, long? v) => Rule(r).Count(v, x => Fmt.Int(x));
+    private string Cell(KeyFigureRow r, long? v) => Rule(r).Cell(v, x => Fmt.Int(x));
+    private string Share(KeyFigureRow r) => Rule(r).Other(Pct((long?)r.Value, r.Total));
+    private static string? Join(params string?[] notes) => string.Join("; ", notes.Where(n => !string.IsNullOrWhiteSpace(n))) is { Length: > 0 } s ? s : null;
+
+    /// A Protection Score with its band ("96.5 % · Very Good"); not complete: "at most 96.5 %", no band.
+    public string Score(KeyFigureRow? r) => Completeness.Complete || r is not { Available: true, Value: { } v } ? ShowScore(r) : Completeness.Score(Fmt.Pct(v, 1), Model.OnlyFalls);
+    /// The band of a score: none while the score is not complete (no colour, no better or worse).
+    public ProtectionBand Band(double? score) => ProtectionBands.Of(Completeness.Complete ? score : null);
+
+    private static FigureTable Table(FigureCompleteness c, string key, string title, IReadOnlyList<string> headers, IReadOnlyList<IReadOnlyList<string>> rows,
+        IReadOnlyList<string?>? Hrefs = null, string? Note = null, IReadOnlyList<double>? Bars = null) =>
+        new(key, title, headers, rows, Hrefs, rows.Count == 0 || c.Complete ? Note : Join(c.TableNote, Note), Bars);
+
     /// The blocks of the Executive report, in their fixed order (owner 2026-10-19), and the topics' keys.
     public static readonly IReadOnlyList<(string Key, string Title)> Blocks =
     [
@@ -123,7 +153,7 @@ public sealed class ExecutiveFigures
         var a = Get(block, figure, dim1, dim2); var b = Was(block, figure, dim1, dim2);
         if (a is not { Available: true } || b is not { Available: true } || Since is null) return null;
         double? V(KeyFigureRow r) => assets ? r.Assets : r.Value;
-        return ChangeSince.Of(V(a), V(b), better, kind, Since);
+        return ChangeSince.Of(V(a), V(b), better, kind, Since) with { Instead = Rule(Completeness, block, figure).InsteadOfChange(Rule(BeforeCompleteness, block, figure)) };
     }
 
     /// The headline line of one headline key -- what BOTH pages show (one source).
@@ -134,8 +164,10 @@ public sealed class ExecutiveFigures
         var r = Get(h.Block, h.Figure, dim);
         var pct = key.StartsWith("protection_", StringComparison.Ordinal);
         var change = Change(h.Block, h.Figure, h.Better, dim, kind: pct ? ChangeKind.Percent : ChangeKind.Count);
-        return new FigureLine(key, h.Label, pct ? ShowScore(r) : Show(r), pct ? ScoreChange(change) : change,
-            TopicHref(h.Topic) + (key == "protection_technical" ? "&view=technical" : ""), r is { Available: false } ? r.Note : null, r?.Value);
+        var rule = Rule(Completeness, h.Block, h.Figure);
+        var shown = pct ? Score(r) : r is { Available: true } ? Cnt(r, r.Value is { } hv ? (long)Math.Round(hv) : null) : Show(r);
+        return new FigureLine(key, h.Label, shown, pct ? ScoreChange(change) : change,
+            TopicHref(h.Topic) + (key == "protection_technical" ? "&view=technical" : ""), r is { Available: false } ? r.Note : rule.Complete ? null : rule.Tail, shown == FigureCompleteness.NotKnown ? null : r?.Value);
     }
 
     /// <summary>
@@ -188,7 +220,7 @@ public sealed class ExecutiveFigures
     /// The headline numbers side by side: "In monthly cycle: N findings on M devices", one per cycle that has findings.
     public IReadOnlyList<FigureLine> CycleLines(string mode) =>
         Cycles.Where(c => c.Code != "all").Select(c => Get("patches", "cycle_" + ModeCode(mode), c.Code) is { } r
-            ? new FigureLine("cycle." + c.Code, c.Label, Fmt.Int((long)(r.Value ?? 0)) + " findings on " + Fmt.Int(r.Assets) + " devices",
+            ? new FigureLine("cycle." + c.Code, c.Label, Cnt(r, (long)(r.Value ?? 0)) + " findings on " + Cnt(r, r.Assets) + " devices",
                 Change("patches", "cycle_" + ModeCode(mode), Better.Lower, c.Code), TopicHref("patches", ModeCode(mode)) + "&cycle=" + c.Code, Raw: r.Value)
             : null).Where(l => l is not null).Select(l => l!).ToList();
     /// The Executive report top to bottom: every chosen block in the fixed order; the patching block is followed by its three
@@ -227,20 +259,22 @@ public sealed class ExecutiveFigures
     {
         var all = Cell(mode, "all", "(all)", "(all)");
         var noun = ModeCode(mode) == "all" ? "findings" : "missing CVEs";
+        var rule = ModeRule(mode);
+        string OnDevices(KeyFigureRow g) => Cnt(g, (long)(g.Value ?? 0)) + " on " + Cnt(g, g.Assets) + " devices" + (rule.Complete ? " (" + Pct((long?)g.Value, (long?)all?.Value) + ")" : "");
         var tiles = new List<FigureLine>
         {
-            new("total", "Total " + noun, all is null ? "–" : Fmt.Int((long)(all.Value ?? 0)) + " on " + Fmt.Int(all.Assets) + " devices",
-                Change("patches", Fig("matrix", mode, "all"), Better.Lower, "(all)", "(all)"), TopicHref("patches", ModeCode(mode)), Raw: all?.Value),
+            new("total", "Total " + noun, all is null ? "–" : Cnt(all, (long)(all.Value ?? 0)) + " on " + Cnt(all, all.Assets) + " devices",
+                Change("patches", Fig("matrix", mode, "all"), Better.Lower, "(all)", "(all)"), TopicHref("patches", ModeCode(mode)), rule.Complete ? null : rule.Tail, Raw: all?.Value),
         };
         foreach (var (code, label, means) in PatchGroups)
         {
             var c = Cell(mode, code, "(all)", "(all)");
-            tiles.Add(new FigureLine("group." + code, label, c is null ? "0" : Fmt.Int((long)(c.Value ?? 0)) + " on " + Fmt.Int(c.Assets) + " devices (" + Pct((long?)c.Value, (long?)all?.Value) + ")",
+            tiles.Add(new FigureLine("group." + code, label, c is null ? (rule.Complete ? "0" : FigureCompleteness.NotKnown) : OnDevices(c),
                 Change("patches", Fig("matrix", mode, code), Better.Lower, "(all)", "(all)"), TopicHref("patches", ModeCode(mode)) + "&cycle=" + code, means, c?.Value));
         }
         // #906 never hide findings: the ones no group takes (an update whose month cannot be read) are a 4th tile whenever there are any
         if (Unclassified(mode) is { } u)
-            tiles.Add(new FigureLine("group." + UnknownGroup.Code, UnknownGroup.Label, Fmt.Int((long)(u.Value ?? 0)) + " on " + Fmt.Int(u.Assets) + " devices (" + Pct((long?)u.Value, (long?)all?.Value) + ")",
+            tiles.Add(new FigureLine("group." + UnknownGroup.Code, UnknownGroup.Label, OnDevices(u),
                 Change("patches", Fig("matrix", mode, UnknownGroup.Code), Better.Lower, "(all)", "(all)"), TopicHref("patches", ModeCode(mode)) + "&cycle=" + UnknownGroup.Code, UnknownGroup.Means, u.Value));
         return tiles;
     }
@@ -256,18 +290,19 @@ public sealed class ExecutiveFigures
     private FigureLine Side(string mode, string cycle, string dc, string label, bool devicesFirst)
     {
         var r = Cell(mode, cycle, "(all)", dc);
-        var findings = Fmt.Int((long)(r?.Value ?? 0)); var devices = Fmt.Int(r?.Assets ?? 0); var vh = Fmt.Int(r?.VeryHigh ?? 0);
+        var rule = ModeRule(mode); string C(long v) => rule.Count(v, x => Fmt.Int(x));
+        var findings = C((long)(r?.Value ?? 0)); var devices = C(r?.Assets ?? 0); var vh = C(r?.VeryHigh ?? 0);
         var text = devicesFirst ? devices + " devices behind (" + findings + " findings, " + vh + " Very High)" : findings + " findings on " + devices + " devices (" + vh + " Very High)";
         return new FigureLine(cycle + "." + dc, label, text, Change("patches", Fig("matrix", mode, cycle), Better.Lower, "(all)", dc, assets: devicesFirst),
-            CiFindings(AssetTypeOf(dc) is { } at ? new[] { ("f.AssetType", at), ("f.FindingKey", ModeCode(mode) == "all" ? "" : "CVE-") } : Array.Empty<(string, string)>()), Raw: devicesFirst ? r?.Assets : r?.Value);
+            CiFindings(AssetTypeOf(dc) is { } at ? new[] { ("f.AssetType", at), ("f.FindingKey", ModeCode(mode) == "all" ? "" : "CVE-") } : Array.Empty<(string, string)>()), rule.Complete ? null : rule.Tail, Raw: devicesFirst ? r?.Assets : r?.Value);
     }
 
     private FigureTable Devices(string mode, string cycle, string title)
     {
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == Fig("devices", mode, cycle)).OrderByDescending(r => r.Value).Take(15).ToList();
-        return new FigureTable("devices-" + cycle, title, ["Device", "Type", "Findings", ModeCode(mode) == "all" ? "Fixes / software" : "Updates / software", "Very High"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim2, r.Note ?? "", Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Items), Fmt.Int(r.VeryHigh)]).ToList(),
-            rows.Select(r => (string?)("/Collection/Asset?key=" + Uri.EscapeDataString(r.Dim1))).ToList(), rows.Count == 0 ? "No device in this group." : null, rows.Select(r => r.Value ?? 0).ToList());
+        return Table(ModeRule(mode), "devices-" + cycle, title, ["Device", "Type", "Findings", ModeCode(mode) == "all" ? "Fixes / software" : "Updates / software", "Very High"],
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim2, r.Note ?? "", Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Items), Cell(r, r.VeryHigh)]).ToList(),
+            rows.Select(r => (string?)("/Collection/Asset?key=" + Uri.EscapeDataString(r.Dim1))).ToList(), rows.Count == 0 ? ModeRule(mode).Nothing("No device in this group.") : null, rows.Select(r => r.Value ?? 0).ToList());
     }
 
     /// The fixes of a group, as the mail lists them: "KB5124008 · September 2026 Security Updates · 23.610 on 36 clients", oldest first for catch-up.
@@ -276,11 +311,11 @@ public sealed class ExecutiveFigures
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == Fig("fix", mode, cycle) && r.Dim1 != "(no single update)").ToList();
         rows = oldestFirst ? rows.OrderBy(r => Array.IndexOf(LagOrder, r.Note ?? "") is var i and >= 0 ? -i : 0).ThenByDescending(r => r.Value).ToList() : rows.OrderByDescending(r => r.Value).ToList();
         rows = rows.Take(15).ToList();
-        string On(KeyFigureRow r) => Fmt.Int((long)(r.Value ?? 0)) + " on " + (r.Clients is > 0 ? Fmt.Int(r.Clients) + " clients" : "") + (r.Clients is > 0 && r.Servers is > 0 ? " + " : "") + (r.Servers is > 0 ? Fmt.Int(r.Servers) + " servers" : "")
-            + (r.Clients is not > 0 && r.Servers is not > 0 ? Fmt.Int(r.Assets) + " devices" : "");
-        return new FigureTable("fixes-" + cycle, title, ["Update", "Name", "Findings", "Behind", ModeCode(mode) == "all" ? "Recommendations" : "CVEs"],
-            rows.Select(r => (IReadOnlyList<string>)["KB" + r.Dim1.TrimStart('K', 'B'), r.Dim2, On(r), r.Note ?? "", Fmt.Int(r.Items)]).ToList(),
-            rows.Select(r => (string?)null).ToList(), rows.Count == 0 ? "No update in this group." : null, rows.Select(r => r.Value ?? 0).ToList());
+        string On(KeyFigureRow r) => Cell(r, (long)(r.Value ?? 0)) + " on " + (r.Clients is > 0 ? Cell(r, r.Clients) + " clients" : "") + (r.Clients is > 0 && r.Servers is > 0 ? " + " : "") + (r.Servers is > 0 ? Cell(r, r.Servers) + " servers" : "")
+            + (r.Clients is not > 0 && r.Servers is not > 0 ? Cell(r, r.Assets) + " devices" : "");
+        return Table(ModeRule(mode), "fixes-" + cycle, title, ["Update", "Name", "Findings", "Behind", ModeCode(mode) == "all" ? "Recommendations" : "CVEs"],
+            rows.Select(r => (IReadOnlyList<string>)["KB" + r.Dim1.TrimStart('K', 'B'), r.Dim2, On(r), r.Note ?? "", Cell(r, r.Items)]).ToList(),
+            rows.Select(r => (string?)null).ToList(), rows.Count == 0 ? ModeRule(mode).Nothing("No update in this group.") : null, rows.Select(r => r.Value ?? 0).ToList());
     }
 
     /// The sections of the topic (one group when <paramref name="cycle"/> names one), each with its suggested action.
@@ -288,13 +323,15 @@ public sealed class ExecutiveFigures
     {
         var list = new List<ReportBlock>();
         var want = CycleCode(cycle);
-        string Count(KeyFigureRow? r) => Fmt.Int((long)(r?.Value ?? 0));
+        var rule = ModeRule(mode);
+        string Count(KeyFigureRow? r) => rule.Count((long)(r?.Value ?? 0), x => Fmt.Int(x));
+        string Devs(KeyFigureRow r) => rule.Count(r.Assets, x => Fmt.Int(x));
         if (want is "all" or "cycle")
         {
             var g = Cell(mode, "cycle", "(all)", "(all)");
             var top = Now.Where(r => r.Block == "patches" && r.Figure == Fig("fix", mode, "cycle") && r.Dim1 != "(no single update)").OrderByDescending(r => r.Value).FirstOrDefault();
-            var action = g is not { Value: > 0 } ? "Nothing waits for the monthly rollout."
-                : "Let the monthly rollout finish" + (top is null ? "" : " (" + top.Dim2 + ")") + ": " + Count(g) + " findings on " + Fmt.Int(g.Assets) + " devices close with this month's updates; check again after the rollout.";
+            var action = g is not { Value: > 0 } ? rule.Nothing("Nothing waits for the monthly rollout.")
+                : "Let the monthly rollout finish" + (top is null ? "" : " (" + top.Dim2 + ")") + ": " + Count(g) + " findings on " + Devs(g) + " devices close with this month's updates; check again after the rollout.";
             list.Add(new ReportBlock("group-cycle", "1. In monthly cycle -- normal rollout",
                 [Side(mode, "cycle", "Client", "Clients", false), Side(mode, "cycle", "Server", "Servers", false),
                  new FigureLine("cycle.note", "What to expect", "should fall to near zero after the rollout; what is left becomes catch-up"),
@@ -306,8 +343,8 @@ public sealed class ExecutiveFigures
             var g = Cell(mode, "catchup", "(all)", "(all)");
             var oldest = Now.Where(r => r.Block == "patches" && r.Figure == Fig("fix", mode, "catchup") && r.Dim1 != "(no single update)")
                 .OrderBy(r => Array.IndexOf(LagOrder, r.Note ?? "") is var i and >= 0 ? -i : 0).ThenByDescending(r => r.Value).FirstOrDefault();
-            var action = g is not { Value: > 0 } ? "No device is behind the monthly cycle."
-                : "Find out why " + Fmt.Int(g.Assets) + " devices are not taking updates" + (oldest is null ? "" : "; start with " + "KB" + oldest.Dim1.TrimStart('K', 'B') + " (" + (oldest.Note ?? "") + "): " + Count(oldest) + " findings on " + Fmt.Int(oldest.Assets) + " devices") + ".";
+            var action = g is not { Value: > 0 } ? rule.Nothing("No device is behind the monthly cycle.")
+                : "Find out why " + Devs(g) + " devices are not taking updates" + (oldest is null ? "" : "; start with " + "KB" + oldest.Dim1.TrimStart('K', 'B') + " (" + (oldest.Note ?? "") + "): " + Count(oldest) + " findings on " + Devs(oldest) + " devices") + ".";
             list.Add(new ReportBlock("group-catchup", "2. Catch-up -- devices behind",
                 [Side(mode, "catchup", "Client", "Clients behind", true), Side(mode, "catchup", "Server", "Servers behind", true),
                  new FigureLine("catchup.question", "The question", "why are these devices not taking updates?"),
@@ -318,8 +355,8 @@ public sealed class ExecutiveFigures
         {
             var g = Cell(mode, "nofix", "(all)", "(all)");
             var sw = Now.Where(r => r.Block == "patches" && r.Figure == Fig("software", mode, "nofix")).OrderByDescending(r => r.Value).FirstOrDefault();
-            var action = g is not { Value: > 0 } ? "Every finding here has a recommended update."
-                : "Name an owner for these updates" + (sw is null ? "" : ": " + sw.Dim1 + " carries " + Count(sw) + " findings on " + Fmt.Int(sw.Assets) + " devices") + ".";
+            var action = g is not { Value: > 0 } ? rule.Nothing("Every finding here has a recommended update.")
+                : "Name an owner for these updates" + (sw is null ? "" : ": " + sw.Dim1 + " carries " + Count(sw) + " findings on " + Devs(sw) + " devices") + ".";
             list.Add(new ReportBlock("group-nofix", "3. No single update / no fix -- browsers, third-party, configuration",
                 [Side(mode, "nofix", "Client", "Clients", false), Side(mode, "nofix", "Server", "Servers", false), new FigureLine("nofix.action", "Suggested action", action)],
                 [Components(mode, "nofix"), Software(mode, 15, "nofix"), Devices(mode, "nofix", "Single machines far behind")]));
@@ -328,12 +365,12 @@ public sealed class ExecutiveFigures
         if (want is "unknown" || (want is "all" && Unclassified(mode) is not null))
         {
             var g = Cell(mode, UnknownGroup.Code, "(all)", "(all)");
-            var note = g is not { Value: > 0 } ? "Every finding has a known patch cycle."
-                : Count(g) + " findings on " + Fmt.Int(g.Assets) + " devices have no known patch cycle: they are counted in none of the three groups above.";
+            var note = g is not { Value: > 0 } ? rule.Nothing("Every finding has a known patch cycle.")
+                : Count(g) + " findings on " + Devs(g) + " devices have no known patch cycle: they are counted in none of the three groups above.";
             list.Add(new ReportBlock("group-unknown", "4. " + UnknownGroup.Label,
                 [Side(mode, UnknownGroup.Code, "Client", "Clients", false), Side(mode, UnknownGroup.Code, "Server", "Servers", false),
                  new FigureLine("unknown.note", "Not in the groups", note),
-                 new FigureLine("unknown.action", "Suggested action", g is not { Value: > 0 } ? "Nothing to do." : "Look at the recommended updates of these findings: SI cannot read the month they were released in.")],
+                 new FigureLine("unknown.action", "Suggested action", g is not { Value: > 0 } ? rule.Nothing("Nothing to do.") : "Look at the recommended updates of these findings: SI cannot read the month they were released in.")],
                 [GroupFixes(mode, UnknownGroup.Code, "The updates without a readable month", oldestFirst: false), Components(mode, UnknownGroup.Code), Software(mode, 15, UnknownGroup.Code)]));
         }
         return list;
@@ -427,10 +464,11 @@ public sealed class ExecutiveFigures
     private FigureLine Line(string block, string figure, string label, Better better, string dim1 = "", bool assets = true, bool total = false, string? href = null)
     {
         var r = Get(block, figure, dim1);
-        var v = Show(r, assets);
-        if (total && r is { Available: true, Total: { } t } && t > 0) v += " of " + Fmt.Int(t) + " (" + Pct(assets ? r.Assets : (long?)Math.Round(r.Value ?? 0), t) + ")";
+        var rule = Rule(Completeness, block, figure);
+        var v = rule.Complete || r is not { Available: true } ? Show(r, assets) : Cnt(r, assets ? r.Assets : r.Value is { } n ? (long)Math.Round(n) : null);
+        if (v != FigureCompleteness.NotKnown && total && r is { Available: true, Total: { } t } && t > 0) v += " of " + Fmt.Int(t) + (rule.Complete ? " (" + Pct(assets ? r.Assets : (long?)Math.Round(r.Value ?? 0), t) + ")" : "");   // a share is not known without every report
         return new FigureLine(block + "." + figure + (dim1.Length > 0 ? "." + dim1 : ""), label, v, Change(block, figure, better, dim1, assets: assets), r is { Available: true } ? href : null,
-            r is { Available: false } ? r.Note : r is null ? "Not available yet: this figure is written by the next data sync." : null, assets ? r?.Assets : r?.Value);
+            r is { Available: false } ? r.Note : r is null ? "Not available yet: this figure is written by the next data sync." : rule.Complete ? null : rule.Tail, v == FigureCompleteness.NotKnown ? null : assets ? r?.Assets : r?.Value);
     }
 
     private ReportBlock Patching(string title, string mode)
@@ -440,20 +478,22 @@ public sealed class ExecutiveFigures
         // with their share and devices; the total follows as "the three together"
         var lines = new List<FigureLine>(PatchTiles(mode).Where(l => l.Key != "total"));
         var all = Get("patching", "missing_patches", "(all)", "(all)");
+        var cves = ModeRule("cve");
+        string Num(KeyFigureRow? r, bool assets = false) => r is { Available: true } ? Cnt(r, assets ? r.Assets : r.Value is { } n ? (long)Math.Round(n) : null) : Show(r, assets);
         lines.AddRange(
         [
-            new("patching.missing", Unclassified(mode) is null ? "All three together" : "All four together", Show(all) + " on " + Show(all, assets: true) + " of " + Fmt.Int(all?.Total) + " devices",
+            new("patching.missing", Unclassified(mode) is null ? "All three together" : "All four together", Num(all) + " on " + Num(all, true) + " of " + Fmt.Int(all?.Total) + " devices",
                 Change("patching", "missing_patches", Better.Lower, "(all)", "(all)"), Detailed(("view", "cve"), ("f.Cve", "CVE-")),
-                "one monthly cumulative update can close hundreds of CVEs per device: read the three groups, not the total", all?.Value),
-            new("patching.vhdevices", "Devices with a Very High CVE", Show(Get("patching", "very_high_cve_devices", "(all)", "(all)"), assets: true)
-                + " (" + Pct(Get("patching", "very_high_cve_devices", "(all)", "(all)")?.Assets, Get("patching", "very_high_cve_devices", "(all)", "(all)")?.Total) + ")",
-                Change("patching", "very_high_cve_devices", Better.Lower, "(all)", "(all)", assets: true), Detailed(("view", "cve"), ("f.Cve", "CVE-"), ("f.Severity", "Very High"))),
+                Join(cves.Complete ? null : cves.Tail, "one monthly cumulative update can close hundreds of CVEs per device: read the three groups, not the total"), all?.Value),
+            new("patching.vhdevices", "Devices with a Very High CVE", Num(Get("patching", "very_high_cve_devices", "(all)", "(all)"), true)
+                + (cves.Complete ? " (" + Pct(Get("patching", "very_high_cve_devices", "(all)", "(all)")?.Assets, Get("patching", "very_high_cve_devices", "(all)", "(all)")?.Total) + ")" : ""),
+                Change("patching", "very_high_cve_devices", Better.Lower, "(all)", "(all)", assets: true), Detailed(("view", "cve"), ("f.Cve", "CVE-"), ("f.Severity", "Very High")), cves.Complete ? null : cves.Tail),
             Line("patching", "known_exploited", "Known-exploited CVEs open", Better.Lower, assets: false, href: Detailed(("view", "exploited"), ("f.HasExploit", "1"))),
             Line("patching", "known_exploited_servers", "Servers with a known-exploited CVE", Better.Lower, total: true),
             Line("patching", "opened_30d", "Vulnerabilities opened in the last " + Days(Window(KeyFigureWindows.RecentDays)), Better.Lower, assets: false),
             Line("patching", "fixed_30d", "Vulnerabilities fixed in the last " + Days(Window(KeyFigureWindows.RecentDays)), Better.Higher, assets: false),
-            new("patching.mttr", "Mean time to fix (days, last " + Days(Window(KeyFigureWindows.MeanTimeToFixDays)) + ")", Get("patching", "mean_days_to_fix") is { Available: true, Value: { } d } ? d.ToString("N1", ScoreFormat.Culture) : Show(Get("patching", "mean_days_to_fix")),
-                Change("patching", "mean_days_to_fix", Better.Lower, kind: ChangeKind.Percent), Note: Get("patching", "mean_days_to_fix") is { Available: false } m ? m.Note : null),
+            new("patching.mttr", "Mean time to fix (days, last " + Days(Window(KeyFigureWindows.MeanTimeToFixDays)) + ")", Get("patching", "mean_days_to_fix") is { Available: true, Value: { } d } ? cves.Other(d.ToString("N1", ScoreFormat.Culture)) : Show(Get("patching", "mean_days_to_fix")),
+                Change("patching", "mean_days_to_fix", Better.Lower, kind: ChangeKind.Percent), Note: Get("patching", "mean_days_to_fix") is { Available: false } m ? m.Note : cves.Complete ? null : cves.Tail),
         ]);
         var tables = new List<FigureTable> { Matrix(mode), GroupFixes(mode, "catchup", "Catch-up: the fixes, oldest and largest first", oldestFirst: true), FixLag(mode), Age(), Sla() };
         return new ReportBlock("patching", title, lines, tables.Where(t => t.Rows.Count > 0 || t.Note is not null).ToList());
@@ -472,9 +512,9 @@ public sealed class ExecutiveFigures
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == fig && r.Dim1 != "(all)" && r.Dim2 != "(all)")
             .OrderBy(r => r.Dim1 == "Unknown" ? 1 : 0).ThenByDescending(r => r.Value).ToList();
         if (rows.Count == 0) return OldMatrix(mode);
-        return new FigureTable("matrix", mode == "all" ? "All security findings on devices, by OS family and device type" : "Missing patches (CVEs) by OS family and device type",
+        return Table(ModeRule(mode), "matrix", mode == "all" ? "All security findings on devices, by OS family and device type" : "Missing patches (CVEs) by OS family and device type",
             ["OS family", "Device type", "Findings", "Devices", mode == "all" ? "Recommendations" : "CVEs", "Very High", "Share"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, r.Dim2, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Items), Fmt.Int(r.VeryHigh), Pct((long?)r.Value, r.Total)]).ToList(),
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, r.Dim2, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Cell(r, r.Items), Cell(r, r.VeryHigh), Share(r)]).ToList(),
             rows.Select(r => (string?)CiFindings(AssetTypeOf(r.Dim2) is { } at ? new[] { ("f.AssetType", at), ("f.FindingKey", mode == "all" ? "" : "CVE-") } : new[] { ("f.FindingKey", mode == "all" ? "" : "CVE-") })).ToList(),
             "A number opens the findings of that device type; the OS family filter follows with the OS family field.",
             rows.Select(r => r.Value ?? 0).ToList());
@@ -484,8 +524,8 @@ public sealed class ExecutiveFigures
     private FigureTable OldMatrix(string mode)
     {
         var rows = Now.Where(r => r.Block == "patching" && r.Figure == "missing_patches" && r.Dim1 != "(all)" && r.Dim2 != "(all)").OrderByDescending(r => r.Value).ToList();
-        return new FigureTable("matrix", "Missing patches by OS family and device type", ["OS family", "Device type", "Missing patches", "Devices with one", "Devices"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, r.Dim2, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Total)]).ToList(),
+        return Table(ModeRule(mode), "matrix", "Missing patches by OS family and device type", ["OS family", "Device type", "Missing patches", "Devices with one", "Devices"],
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, r.Dim2, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Fmt.Int(r.Total)]).ToList(),
             Note: mode == "all" ? "All security findings per OS family come with the next data sync." : null);
     }
 
@@ -493,8 +533,8 @@ public sealed class ExecutiveFigures
     {
         var rows = Now.Where(r => r.Block == "patching" && r.Figure == "cve_age").ToList();
         if (rows.Count == 1 && !rows[0].Available) return new FigureTable("age", "Age of open CVE findings", [], [], Note: "Not available yet: " + rows[0].Note + ".");
-        return new FigureTable("age", "Age of open CVE findings", ["Age", "Findings", "Devices", "Share"],
-            rows.OrderBy(r => AgeBandDays(r.Dim1)).ThenBy(r => r.Dim1, StringComparer.Ordinal).Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Pct((long?)r.Value, r.Total)]).ToList());
+        return Table(ModeRule("cve"), "age", "Age of open CVE findings", ["Age", "Findings", "Devices", "Share"],
+            rows.OrderBy(r => AgeBandDays(r.Dim1)).ThenBy(r => r.Dim1, StringComparer.Ordinal).Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Share(r)]).ToList());
     }
 
     /// #859: an age band's days ("older than 45 days" -> 45), so the bands the install chose sort by age, not as text.
@@ -508,8 +548,8 @@ public sealed class ExecutiveFigures
         // owner 2026-11-10: with no source due date the data sync gives every finding one -- first seen + the accepted time to fix
         // of its asset type -- and says so in the (all) row's note, which the table repeats
         var basis = rows.FirstOrDefault(r => r.Dim1 == "(all)")?.Note;
-        return new FigureTable("sla", "Past the due date, per severity", ["Severity", "Past due", "Devices", "With a due date"],
-            rows.OrderBy(r => r.Dim1 == "(all)" ? 9 : SeverityOrder.Rank(r.Dim1)).Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Total)]).ToList(),
+        return Table(Completeness, "sla", "Past the due date, per severity", ["Severity", "Past due", "Devices", "With a due date"],
+            rows.OrderBy(r => r.Dim1 == "(all)" ? 9 : SeverityOrder.Rank(r.Dim1)).Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Fmt.Int(r.Total)]).ToList(),
             Note: string.IsNullOrWhiteSpace(basis) ? null : "Due date: " + basis + ".");
     }
 
@@ -520,8 +560,8 @@ public sealed class ExecutiveFigures
     {
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == Fig("fixlag", mode, cycle))
             .OrderBy(r => Array.IndexOf(LagOrder, r.Dim1) is var i and >= 0 ? i : 9).ToList();
-        return new FigureTable("fixlag", "How far behind the missing updates are", ["Update", "Findings", "Devices", "Servers", "Clients", "Updates"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Servers), Fmt.Int(r.Clients), Fmt.Int(r.Items)]).ToList(),
+        return Table(ModeRule(mode), "fixlag", "How far behind the missing updates are", ["Update", "Findings", "Devices", "Servers", "Clients", "Updates"],
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Cell(r, r.Servers), Cell(r, r.Clients), Cell(r, r.Items)]).ToList(),
             Note: rows.Count == 0 ? null : "\"current\" = this month's update; the month is read from the update's name (\"not known\" when it names none).");
     }
 
@@ -529,10 +569,10 @@ public sealed class ExecutiveFigures
     public FigureTable Fixes(string mode, int top = 15, string cycle = "all")
     {
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == Fig("fix", mode, cycle)).OrderByDescending(r => r.Value).Take(top).ToList();
-        return new FigureTable("fixes", "Fixes by reach", ["Update", "Fix", "Findings closed", "Share", "Devices", "Servers", "Clients", mode == "all" ? "Recommendations" : "CVEs", "Behind"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim1 == "(no single update)" ? "no single update" : "KB" + r.Dim1.TrimStart('K', 'B'), r.Dim2, Fmt.Int((long)(r.Value ?? 0)), Pct((long?)r.Value, r.Total),
-                Fmt.Int(r.Assets), Fmt.Int(r.Servers), Fmt.Int(r.Clients), Fmt.Int(r.Items), r.Note ?? ""]).ToList(),
-            rows.Select(r => (string?)null).ToList(), rows.Count == 0 ? "No missing update in this collection." : null, rows.Select(r => r.Value ?? 0).ToList());
+        return Table(ModeRule(mode), "fixes", "Fixes by reach", ["Update", "Fix", "Findings closed", "Share", "Devices", "Servers", "Clients", mode == "all" ? "Recommendations" : "CVEs", "Behind"],
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim1 == "(no single update)" ? "no single update" : "KB" + r.Dim1.TrimStart('K', 'B'), r.Dim2, Cell(r, (long)(r.Value ?? 0)), Share(r),
+                Cell(r, r.Assets), Cell(r, r.Servers), Cell(r, r.Clients), Cell(r, r.Items), r.Note ?? ""]).ToList(),
+            rows.Select(r => (string?)null).ToList(), rows.Count == 0 ? ModeRule(mode).Nothing("No missing update in this collection.") : null, rows.Select(r => r.Value ?? 0).ToList());
     }
 
     public FigureTable Components(string mode, string cycle = "all")
@@ -540,17 +580,17 @@ public sealed class ExecutiveFigures
         var fig = Fig("component", mode, cycle);
         var all = Now.Where(r => r.Block == "patches" && r.Figure == fig).ToList();
         var comps = all.Where(r => r.Dim2 == "(all)").OrderByDescending(r => r.Value).ToList();
-        string Of(string comp, string dc) => Fmt.Int((long)(all.FirstOrDefault(r => r.Dim1 == comp && r.Dim2 == dc)?.Value ?? 0));
-        return new FigureTable("components", "By component", ["Component", "Findings", "Servers", "Clients", "Other", "Devices", "Very High", "Share"],
-            comps.Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Of(r.Dim1, "Server"), Of(r.Dim1, "Client"), Of(r.Dim1, "Other"), Fmt.Int(r.Assets), Fmt.Int(r.VeryHigh), Pct((long?)r.Value, r.Total)]).ToList(),
+        string Of(string comp, string dc) => ModeRule(mode).Cell((long)(all.FirstOrDefault(r => r.Dim1 == comp && r.Dim2 == dc)?.Value ?? 0), x => Fmt.Int(x));
+        return Table(ModeRule(mode), "components", "By component", ["Component", "Findings", "Servers", "Clients", "Other", "Devices", "Very High", "Share"],
+            comps.Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Of(r.Dim1, "Server"), Of(r.Dim1, "Client"), Of(r.Dim1, "Other"), Cell(r, r.Assets), Cell(r, r.VeryHigh), Share(r)]).ToList(),
             Bars: comps.Select(r => r.Value ?? 0).ToList());
     }
 
     public FigureTable Software(string mode, int top = 15, string cycle = "all")
     {
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == Fig("software", mode, cycle)).OrderByDescending(r => r.Value).Take(top).ToList();
-        return new FigureTable("software", "Top affected software", ["Software", "Findings", "Devices", "Servers", "Clients"],
-            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Servers), Fmt.Int(r.Clients)]).ToList(),
+        return Table(ModeRule(mode), "software", "Top affected software", ["Software", "Findings", "Devices", "Servers", "Clients"],
+            rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Cell(r, r.Servers), Cell(r, r.Clients)]).ToList(),
             Bars: rows.Select(r => r.Value ?? 0).ToList());
     }
 
@@ -561,8 +601,8 @@ public sealed class ExecutiveFigures
         var os = pivot != "devices";
         var rows = Now.Where(r => r.Block == "patches" && r.Figure == fig && (os ? r.Dim1 != "(all)" && r.Dim2 == "(all)" : r.Dim1 == "(all)" && r.Dim2 != "(all)"))
             .OrderByDescending(r => r.Value).ToList();
-        return new FigureTable("by-" + (os ? "os" : "device"), os ? "By OS family" : "By device type", [os ? "OS family" : "Device type", "Findings", "Devices", mode == "all" ? "Recommendations" : "CVEs", "Very High", "Share"],
-            rows.Select(r => (IReadOnlyList<string>)[os ? r.Dim1 : r.Dim2, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets), Fmt.Int(r.Items), Fmt.Int(r.VeryHigh), Pct((long?)r.Value, r.Total)]).ToList(),
+        return Table(ModeRule(mode), "by-" + (os ? "os" : "device"), os ? "By OS family" : "By device type", [os ? "OS family" : "Device type", "Findings", "Devices", mode == "all" ? "Recommendations" : "CVEs", "Very High", "Share"],
+            rows.Select(r => (IReadOnlyList<string>)[os ? r.Dim1 : r.Dim2, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets), Cell(r, r.Items), Cell(r, r.VeryHigh), Share(r)]).ToList(),
             rows.Select(r => (string?)(os ? null : CiFindings(AssetTypeOf(r.Dim2) is { } at ? new[] { ("f.AssetType", at) } : Array.Empty<(string, string)>()))).ToList(), Bars: rows.Select(r => r.Value ?? 0).ToList());
     }
 
@@ -570,9 +610,9 @@ public sealed class ExecutiveFigures
     {
         var rows = Now.Where(r => r.Block == "cloud" && r.Figure == "high_recommendations").OrderByDescending(r => r.Value).ToList();
         return new ReportBlock("cloud", title, [],
-            [new FigureTable("cloud", "Very High / High recommendations on cloud resources, per subscription", ["Subscription", "Recommendations open", "Resources"],
-                rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Fmt.Int((long)(r.Value ?? 0)), Fmt.Int(r.Assets)]).ToList(),
-                Note: rows.Count == 0 ? "No Very High or High recommendation on a cloud resource in this collection." : null, Bars: rows.Select(r => r.Value ?? 0).ToList())]);
+            [Table(Completeness, "cloud", "Very High / High recommendations on cloud resources, per subscription", ["Subscription", "Recommendations open", "Resources"],
+                rows.Select(r => (IReadOnlyList<string>)[r.Dim1, Cell(r, (long)(r.Value ?? 0)), Cell(r, r.Assets)]).ToList(),
+                Note: rows.Count == 0 ? Completeness.Nothing("No Very High or High recommendation on a cloud resource in this collection.") : null, Bars: rows.Select(r => r.Value ?? 0).ToList())]);
     }
 
     private static string? S(IReadOnlyDictionary<string, object?> r, string k) => r.TryGetValue(k, out var v) && v is not null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null;
@@ -580,10 +620,10 @@ public sealed class ExecutiveFigures
 
     private ReportBlock ToDo(string title)
     {
-        var fixes = new FigureTable("topfixes", "Top 5 fixes by reach", ["Fix", "Kind", "Assets", "Findings closed", "Risk removed"],
+        var fixes = Table(Completeness, "topfixes", "Top 5 fixes by reach", ["Fix", "Kind", "Assets", "Findings closed", "Risk removed"],
             TopFixes.Select(r => (IReadOnlyList<string>)[S(r, "Fix") ?? "", S(r, "Kind") ?? "", Fmt.Int((long)N(r, "Assets")), Fmt.Int((long)N(r, "Findings")), Fmt.Score(N(r, "RiskRemoved"))]).ToList(),
             TopFixes.Select(r => S(r, "RemediationKey") is { } k ? (string?)Detailed(("fix", k)) : null).ToList(), TopFixes.Count == 0 ? "The remediations of this collection are being prepared." : null);
-        var assets = new FigureTable("topassets", "Top 5 assets to fix", ["#", "Asset", "Tier", "What to do", "Findings closed"],
+        var assets = Table(Completeness, "topassets", "Top 5 assets to fix", ["#", "Asset", "Tier", "What to do", "Findings closed"],
             TopAssets.Select(r => (IReadOnlyList<string>)[S(r, "AssetRank") ?? "", S(r, "AssetName") ?? "", S(r, "Tier") is { } t && t != ProDataFilters.Unclassified ? "Tier " + t : "Unclassified", S(r, "Fix") ?? "", Fmt.Int((long)N(r, "Findings"))]).ToList(),
             TopAssets.Select(r => S(r, "AssetKey") is { } a ? (string?)("/Collection/Asset?key=" + Uri.EscapeDataString(a)) : null).ToList(), TopAssets.Count == 0 ? "The remediations of this collection are being prepared." : null);
         // catch-up first (owner 2026-10-19): the devices behind the monthly cycle are the work; the monthly rollout needs none
@@ -619,26 +659,27 @@ public sealed class ExecutiveFigures
         var state = TaskState!;
         var marked = Convert.ToString(state["MarkedId"], CultureInfo.InvariantCulture);
         var all = TaskSince.FirstOrDefault(r => S(r, "Channel") is null or "");
+        string Tk(long n) => Completeness.Count(n, x => Fmt.Int(x));
         var lines = new List<FigureLine>
         {
-            new("tasks.open", "Open remediation tasks", all is null ? "0" : Fmt.Int(L(all, "OpenTasks")) + " on " + Fmt.Int(L(all, "OpenAssets")) + " assets",
-                Href: "/Remediations/TaskActions?c=" + Uri.EscapeDataString(marked ?? ""), Raw: all is null ? 0 : L(all, "OpenTasks")),
-            new("tasks.opened", Previous is null ? "Opened in this run" : "Opened since the last report", Fmt.Int(all is null ? 0 : L(all, "Opened"))),
-            new("tasks.fixed", Previous is null ? "Closed as fixed in this run" : "Closed as fixed since the last report", Fmt.Int(all is null ? 0 : L(all, "ClosedFixed"))),
+            new("tasks.open", "Open remediation tasks", Tk(all is null ? 0 : L(all, "OpenTasks")) + (all is null ? "" : " on " + Tk(L(all, "OpenAssets")) + " assets"),
+                Href: "/Remediations/TaskActions?c=" + Uri.EscapeDataString(marked ?? ""), Note: Completeness.Complete ? null : Completeness.Tail, Raw: all is null ? 0 : L(all, "OpenTasks")),
+            new("tasks.opened", Previous is null ? "Opened in this run" : "Opened since the last report", Tk(all is null ? 0 : L(all, "Opened"))),
+            new("tasks.fixed", Previous is null ? "Closed as fixed in this run" : "Closed as fixed since the last report", Tk(all is null ? 0 : L(all, "ClosedFixed"))),
         };
         if (all is not null && all.TryGetValue("OldestOpen", out var oo) && oo is DateTime old && state.TryGetValue("MarkedTime", out var mtv) && mtv is DateTime mt)
-            lines.Add(new FigureLine("tasks.oldest", "Oldest open task", Fmt.Int((long)Math.Max(0, (mt - old).TotalDays)) + " days"));
+            lines.Add(new FigureLine("tasks.oldest", "Oldest open task", Tk((long)Math.Max(0, (mt - old).TotalDays)) + " days"));
         foreach (var (name, tip) in RemediationTaskReports.Channels)
             if (TaskSince.FirstOrDefault(r => S(r, "Channel") == name) is { } ch && L(ch, "OpenTasks") > 0)
-                lines.Add(new FigureLine("tasks.tool." + name.ToLowerInvariant().Replace(' ', '-'), name, Fmt.Int(L(ch, "OpenTasks")) + " open tasks on " + Fmt.Int(L(ch, "OpenAssets")) + " assets", Note: tip,
+                lines.Add(new FigureLine("tasks.tool." + name.ToLowerInvariant().Replace(' ', '-'), name, Tk(L(ch, "OpenTasks")) + " open tasks on " + Tk(L(ch, "OpenAssets")) + " assets", Note: tip,
                     Href: "/Remediations/TaskGroups?by=Channel&c=" + Uri.EscapeDataString(marked ?? "")));
         var rows = TaskTop.Take(TopActions).ToList();
-        var table = new FigureTable("topactions", topTitle, headers,
+        var table = Table(Completeness, "topactions", topTitle, headers,
             rows.Select(r => (IReadOnlyList<string>)[S(r, "Action") ?? "", S(r, "Channel") ?? "", Fmt.Int(L(r, "Assets")), Fmt.Int(L(r, "Tier01Assets")),
                 S(r, "HighestSeverity") ?? "", S(r, "HighestRiskRating") ?? "–", Fmt.Int(L(r, "Cves"))]).ToList(),
             rows.Select(r => S(r, "TaskGroup") is { } g ? (string?)("/Remediations/Tasks?c=" + Uri.EscapeDataString(marked ?? "") + "&f.TaskGroup=" + g + "&f.State=open") : null).ToList(),
-            rows.Count == 0 ? "No open remediation task." : "Candidates for one fleet-wide deployment (open on at least " + Fmt.Int(L(state, "MinAssets")) + " assets) first, then by the weighted risk each action removes. The full list: " + NavModel.PathOf("/Remediations/TaskActions") + ".",
-            Bars: rows.Select(r => (double)L(r, "Assets")).ToList()) { MailRows = TopActions };
+            rows.Count == 0 ? Completeness.Nothing("No open remediation task.") : "Candidates for one fleet-wide deployment (open on at least " + Fmt.Int(L(state, "MinAssets")) + " assets) first, then by the weighted risk each action removes. The full list: " + NavModel.PathOf("/Remediations/TaskActions") + ".",
+            Bars: rows.Select(r => (double)L(r, "Assets")).ToList()) with { MailRows = TopActions };
         return (lines, table);
     }
 
@@ -646,11 +687,12 @@ public sealed class ExecutiveFigures
     {
         // the newest first: a mail shows the first rows of a table, and those must be the latest collections
         var byCollection = Trend.GroupBy(p => p.CollectionId).OrderByDescending(g => g.First().CollectionTime).ToList();
-        string V(IEnumerable<KeyFigurePoint> g, string f) => g.FirstOrDefault(p => p.Figure == f) is { Available: true, Value: { } v } ? Fmt.Int((long)Math.Round(v)) : "–";
-        string P(IEnumerable<KeyFigurePoint> g, string f) => g.FirstOrDefault(p => p.Figure == f) is { Available: true, Value: { } v } ? Fmt.Pct(v, 1) : "–";
+        string V(IEnumerable<KeyFigurePoint> g, string f) => g.FirstOrDefault(p => p.Figure == f) is { Available: true, Value: { } v } ? Rule(CompletenessOf(g.First().CollectionId), "headline", f).Count((long)Math.Round(v), x => Fmt.Int(x)) : "–";
+        string P(IEnumerable<KeyFigurePoint> g, string f) => g.FirstOrDefault(p => p.Figure == f) is { Available: true, Value: { } v } ? CompletenessOf(g.First().CollectionId).Score(Fmt.Pct(v, 1), Model.OnlyFalls) : "–";
+        string Day(IGrouping<string, KeyFigurePoint> g) => Fmt.Day(DateOnly.FromDateTime(g.First().CollectionTime)) + (CompletenessOf(g.Key) is { Complete: false } c ? ", " + c.Tail : "");
         return new ReportBlock("trend", title, [],
             [new FigureTable("trend", "The last 90 days", ["Collection", LifecycleName, ActualName, "Very High + High", "Known exploited CVEs", "Open findings"],
-                byCollection.Select(g => (IReadOnlyList<string>)[Fmt.Day(DateOnly.FromDateTime(g.First().CollectionTime)), P(g, "protection_lifecycle"), P(g, "protection_technical"), V(g, "very_high_high"), V(g, "known_exploited"), V(g, "open_findings")]).ToList(),
+                byCollection.Select(g => (IReadOnlyList<string>)[Day(g), P(g, "protection_lifecycle"), P(g, "protection_technical"), V(g, "very_high_high"), V(g, "known_exploited"), V(g, "open_findings")]).ToList(),
                 Note: byCollection.Count < 2 ? "The trend grows with every collection: the key figures are kept per collection from this release on." : null)]);
     }
 
@@ -700,7 +742,9 @@ public sealed class ExecutiveFigures
     private static readonly string[] ProtectionTypes = ["Devices", "Identities", "Cloud resources", "Public IPs"];
     private static readonly string[] ProtectionTiers = ["Tier 0", "Tier 1", "Tier 2", "Tier 3", "Unclassified"];
 
-    private string PctCell(string view, string dim1, string dim2) => Get("protection", view, dim1, dim2) is { Available: true, Value: { } v } ? Fmt.Pct(v, 1) : "–";
+    private string PctCell(string view, string dim1, string dim2) => Get("protection", view, dim1, dim2) is { Available: true, Value: { } v } ? Completeness.Score(Fmt.Pct(v, 1), Model.OnlyFalls) : "–";
+    /// The assets in good standing: another finding only takes one away.
+    private string Good(long? n) => n is { } x ? Completeness.Score(Fmt.Int(x)) : "–";
 
     /// The protection score block: both views as headline lines (always both), then -- for the chosen view first -- the
     /// split by asset type and by tier, asset type x tier for the chosen view, and where each finding's age came from.
@@ -712,10 +756,10 @@ public sealed class ExecutiveFigures
         FigureLine Head(string code, string label)
         {
             var r = Get("headline", "protection_" + code);
-            var shown = ShowScore(r) + (r is { Available: true, Total: { } t } && t > 0 ? " (" + Fmt.Int(r.Assets) + " of " + Fmt.Int(t) + " assets in good standing)" : "");
+            var shown = Score(r) + (r is { Available: true, Total: { } t } && t > 0 ? " (" + Good(r.Assets) + " of " + Fmt.Int(t) + " assets in good standing)" : "");
             return new FigureLine("protection." + code, label, shown, ScoreChange(Change("headline", "protection_" + code, Better.Higher, kind: ChangeKind.Percent)),
                 TopicHref("protection") + (code == "technical" ? "&view=technical" : ""),
-                r is null ? "Not available yet: this figure is written by the next data sync." : r is { Available: false } ? r.Note : null, r?.Value);
+                r is null ? "Not available yet: this figure is written by the next data sync." : r is { Available: false } ? r.Note : Completeness.Complete ? null : Completeness.Tail, r?.Value);
         }
         var noDate = Get("protection", "agebasis", "no date (counted)");
         // owner 2026-10-20 ("the toggle is also confusing as it just flips the 2 numbers around, but the numbers below doesnt
@@ -729,24 +773,24 @@ public sealed class ExecutiveFigures
         if (noDate is { Available: true })
             // #860 (owner 2026-10-21: "a risk detected can also be easy to say: we have a risk with no first seen date") -- its own count, never hidden
             // #1382: "of" the findings the score counts (every severity since #1361 -- the age rows count the scored findings)
-            lines.Add(new FigureLine("protection.nodate", NoDateLabel, Fmt.Int((long)Math.Round(noDate.Value ?? 0)) + " of " + Fmt.Int(noDate.Total) + " open findings the score counts",
+            lines.Add(new FigureLine("protection.nodate", NoDateLabel, Cnt(noDate, (long)Math.Round(noDate.Value ?? 0)) + " of " + Cnt(noDate, noDate.Total) + " open findings the score counts",
                 Note: "no update release date, no first-seen date from the source and not seen by SecurityInsight before: we cannot tell how old they are, so they always count, in both views", Raw: noDate.Value));
         var other = v == "technical" ? "lifecycle" : "technical";
         string Words(string code) => ProtectionViews.First(p => p.Code == code).Label;
         var byType = new FigureTable("protection-types", "By asset type", ["Asset type", Words(v), Words(other), "In good standing", "Assets in scope"],
             ProtectionTypes.Where(t => Get("protection", v, t, "(all)") is not null)
-                .Select(t => (IReadOnlyList<string>)[t, PctCell(v, t, "(all)"), PctCell(other, t, "(all)"), Fmt.Int(Get("protection", v, t, "(all)")?.Assets), Fmt.Int(Get("protection", v, t, "(all)")?.Total)]).ToList(),
+                .Select(t => (IReadOnlyList<string>)[t, PctCell(v, t, "(all)"), PctCell(other, t, "(all)"), Good(Get("protection", v, t, "(all)")?.Assets), Fmt.Int(Get("protection", v, t, "(all)")?.Total)]).ToList(),
             Bars: ProtectionTypes.Where(t => Get("protection", v, t, "(all)") is not null).Select(t => Get("protection", v, t, "(all)")?.Value ?? 0).ToList());
         var byTier = new FigureTable("protection-tiers", "By tier", ["Tier", Words(v), Words(other), "In good standing", "Assets in scope"],
             ProtectionTiers.Where(t => Get("protection", v, "(all)", t) is not null)
-                .Select(t => (IReadOnlyList<string>)[t, PctCell(v, "(all)", t), PctCell(other, "(all)", t), Fmt.Int(Get("protection", v, "(all)", t)?.Assets), Fmt.Int(Get("protection", v, "(all)", t)?.Total)]).ToList());
+                .Select(t => (IReadOnlyList<string>)[t, PctCell(v, "(all)", t), PctCell(other, "(all)", t), Good(Get("protection", v, "(all)", t)?.Assets), Fmt.Int(Get("protection", v, "(all)", t)?.Total)]).ToList());
         var tiers = ProtectionTiers.Where(t => Get("protection", v, "(all)", t) is not null).ToList();
         var matrix = new FigureTable("protection-matrix", Words(v) + ": asset type x tier", ["Asset type", .. tiers],
             ProtectionTypes.Where(t => Get("protection", v, t, "(all)") is not null)
                 .Select(t => (IReadOnlyList<string>)[t, .. tiers.Select(x => PctCell(v, t, x))]).ToList());
-        var basis = new FigureTable("protection-age", "Where a finding's age came from", ["Age from", "Findings", "Assets"],
+        var basis = Table(Completeness, "protection-age", "Where a finding's age came from", ["Age from", "Findings", "Assets"],
             new[] { "fix release", "source first seen", "SI first detected", "no date (counted)" }.Select(b => Get("protection", "agebasis", b) is { } r
-                ? (IReadOnlyList<string>)[BasisWords(b, r.Note), Fmt.Int((long)Math.Round(r.Value ?? 0)), Fmt.Int(r.Assets)] : null).Where(r => r is not null).Select(r => r!).ToList(),
+                ? (IReadOnlyList<string>)[BasisWords(b, r.Note), Cell(r, (long)Math.Round(r.Value ?? 0)), Cell(r, r.Assets)] : null).Where(r => r is not null).Select(r => r!).ToList(),
             Note: "The age of a finding is the first that is known: the fix's release date, the source's own first-seen, the day SecurityInsight first saw it. A finding with none is a risk.");
         var how = new FigureLine("protection.how", "How it is counted",
             "the average health of the active assets (devices, identities, cloud resources, public IPs; groups left out) -- 100 less "
@@ -802,7 +846,7 @@ public sealed class ExecutiveFigures
                 life = AcceptedLifecycle.From(rows);
                 model = ProtectionModel.From(rows);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; model = model with { Read = false }; }
         }
         return (life.Words, life, model);
     }
@@ -864,8 +908,12 @@ public sealed class ExecutiveFigures
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; taskState = null; }
+            // 3.1.122 which reports the figures are made without, per run -- the same marks as the run line of every page
+            var facts = services.GetService(typeof(IReportAgeSource)) is IReportAgeSource ages ? await ages.ReadAsync(ct) : null;
+            FigureCompleteness Of(string id) => facts is null ? FigureCompleteness.Whole : FigureCompleteness.Of(facts, id);
             var f = new ExecutiveFigures
             {
+                Completeness = Of(cur.CollectionId), BeforeCompleteness = prev is null ? FigureCompleteness.Whole : Of(prev.CollectionId), CompletenessOf = Of,
                 Grace = grace, Lifecycle = life, Model = model,
                 TaskState = taskState, TaskTop = taskTop, TaskSince = taskSince,
                 Current = cur, Previous = prev, Now = now.Data, Before = before, Trend = trend.Data, TopFixes = fixes, TopAssets = assets,

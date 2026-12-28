@@ -25,8 +25,8 @@
         all (SI-InvardiaRetry.ps1, framework rule 2026-12-04: invardia.com answers 503 while it deploys); then as above. A
         Retry-After above 120 s, or unreadable, is not waited for: the answer decides at once (429 -> waiting; the next scheduled check asks)
     THE RING IS SECURITYINSIGHT'S (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and
-      WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the updater's
-      SI_UPDATER_RING, else the ring recorded for the install (cfg.InstallState 'Ring', #308). With no ring known, NO pull is
+      WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the ring
+      recorded for the install (cfg.InstallState 'Ring', #308; DATA-SI3-B011: never the job's environment). With no ring known, NO pull is
       made and the result says why (Action 'off'). Invardia answers with what SI released to that ring.
     VERIFY before anything is used:
       * the signature: RS256 (RSASSA-PKCS1-v1_5, SHA-256) over the base64-DECODED manifest bytes (UPDATE-1.2), against the TRUSTED
@@ -69,10 +69,11 @@ $script:SIInvardiaUpdateKeysFile      = [IO.Path]::Combine($PSScriptRoot, 'SI-In
 #  Pure helpers
 # =====================================================================================================================
 function Get-SIInvardiaUpdateBaseUrl {
-    <# Where Invardia is: -BaseUrl, else $global:SI_InvardiaUpdate_BaseUrl, else $env:SI_UPDATER_INVARDIA_BASE_URL, else
-       https://invardia.com. HTTPS only (the install key travels in a header). No trailing slash. Throws on http://. #>
+    <# Where Invardia is: -BaseUrl (the updater passes the setting SI_InvardiaUpdate_BaseUrl), else
+       $global:SI_InvardiaUpdate_BaseUrl (the settings layer), else https://invardia.com -- never the job's environment
+       (DATA-SI3-B011). HTTPS only (the install key travels in a header). No trailing slash. Throws on http://. #>
     param([string]$BaseUrl)
-    $u = @($BaseUrl, [string]$global:SI_InvardiaUpdate_BaseUrl, [string]$env:SI_UPDATER_INVARDIA_BASE_URL) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    $u = @($BaseUrl, [string]$global:SI_InvardiaUpdate_BaseUrl) | Where-Object { "$_".Trim() } | Select-Object -First 1
     if (-not $u) { $u = $script:SIInvardiaUpdateDefaultBase }
     $u = "$u".Trim().TrimEnd('/')
     if ($u -notmatch '^https://[^/\s]+') { throw ("the update address must be an https:// URL, not '{0}'" -f $u) }
@@ -141,7 +142,7 @@ function ConvertTo-SIInvardiaRunningVersion {
 }
 
 function Test-SIInvardiaSendRunningVersion {
-    <# PURE. Does the manifest pull carry runningVersion? -Value: SI_UPDATER_SEND_RUNNING_VERSION; off / 0 / false / no = NO,
+    <# PURE. Does the manifest pull carry runningVersion? -Value: the setting SI_Updater_SendRunningVersion; off / 0 / false / no = NO,
        anything else (absent included) = YES -- default ON since 3.1.87 (framework IMAGE-PATCH-FOR-RUNNING-CODE-1; Invardia
        confirmed its manifest side serves it). #>
     param([AllowNull()][AllowEmptyString()][string]$Value)
@@ -175,7 +176,7 @@ function Get-SIInvardiaNoRingReason {
     <# PURE. Why no Pro pull is made when this environment has no update ring (UPDATE-1.7), in plain words. #>
     param([AllowNull()]$Ring)
     $what = if ($null -ne $Ring -and "$Ring".Trim()) { "'$Ring' is not 0, 1, 2 or 3" } else { 'none is set' }
-    "this environment has no update ring ($what) -- SecurityInsight decides which ring an environment is in, so no update is asked for until one is set: SI_UPDATER_RING on the updater job (setup\Install-SIUpdaterJob.ps1 -UpdateRing <0-3>), or setup\Set-SIInstallRing.ps1 -Ring <0-3> / 'Update ring' on the Settings page"
+    "this environment has no update ring ($what) -- SecurityInsight decides which ring an environment is in, so no update is asked for until one is set: 'Update ring' on the Settings page, or setup\Set-SIInstallRing.ps1 -Ring <0-3>"
 }
 
 function ConvertFrom-SIInvardiaBase64 {
@@ -599,7 +600,7 @@ function Request-SIInvardiaManifest {
         [string]$KeyHeader,
         # The version this install runs (kind code): a manifest whose minFromVersion is newer HOLDS (UPDATE-1.2).
         [AllowEmptyString()][string]$RunningVersion = '',
-        # UPDATE-1.7: this environment's own ring (SI_UPDATER_RING / cfg.InstallState 'Ring'); none = no pull
+        # UPDATE-1.7: this environment's own ring (cfg.InstallState 'Ring'); none = no pull
         [AllowNull()]$Ring = $null,
         [int]$TimeoutSec = 60,
         # CR3 (#657): the wave of the code this install applied ('' = none) and its version -- never moved back after a wave
@@ -648,8 +649,9 @@ function Request-SIInvardiaManifest {
         # 503 / 429: asked again after Retry-After (up to 120 s, 30 s without one; above 120 s or unreadable: given up -- the next scheduled check
         # applies), at most -MaxAttempts; then the last answer decides below exactly as before. The pull is a READ -- Invardia
         # changes nothing for it -- so asking again doubles nothing.
-        # the running code version goes unless SI_UPDATER_SEND_RUNNING_VERSION is off (default ON since 3.1.87; -Seams.SendRunningVersion: tests)
-        $sendRv = if ($Seams.Contains('SendRunningVersion')) { [bool](& $Seams.SendRunningVersion) } else { Test-SIInvardiaSendRunningVersion -Value $env:SI_UPDATER_SEND_RUNNING_VERSION }
+        # the running code version goes unless the setting SI_Updater_SendRunningVersion is off (default ON since 3.1.87; DATA-SI3-B011:
+        # never the job's environment; -Seams.SendRunningVersion: tests)
+        $sendRv = if ($Seams.Contains('SendRunningVersion')) { [bool](& $Seams.SendRunningVersion) } else { Test-SIInvardiaSendRunningVersion -Value $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_SendRunningVersion' } else { [string]$global:SI_Updater_SendRunningVersion }) }
         # (#1722: with updates off the running version always goes, with featureUpdatesOff: true -- the contract needs both)
         $body0 = if ($FeatureUpdatesOff) { New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $RunningVersion -FeatureUpdatesOff }
                  else { New-SIInvardiaManifestBody -Kind $Kind -Licence ([string]$lic) -Ring $ringN -RunningVersion $(if ($sendRv) { $RunningVersion } else { '' }) }
@@ -706,7 +708,7 @@ function Request-SIInvardiaManifest {
 # ---- RING-AUTHORITY-1 (framework; owner decision 2026-11-30 "Invardia's record (Recommended)") ----------------------------
 # The ring a PRO install runs is Invardia's RECORD of it -- the same rule as PIM (Resolve-PimInvardiaRingAuthority) and EPS
 # (Resolve-EpsUpdateRing). The updater asks POST /head WITHOUT a ring; Invardia answers for the recorded ring and names it.
-# The install's own ring (SI_UPDATER_RING / cfg 'Ring' / the Update ring setting) is used ONLY when: Invardia cannot be
+# The install's own ring (cfg 'Ring' / the Update ring setting) is used ONLY when: Invardia cannot be
 # reached (no answer / a timeout, 408, a 5xx other than 503), /head answers 409 noRingOnRecord, or an OLDER Invardia answers
 # 422 { fields: ['ring'] } -- then the call is made again WITH the own ring and that ring is kept for the run. A 503 or 429
 # that UPDATE-RETRY-AFTER-1 gave up on is BUSY: this check is given up -- no repeat, no manifest pull, no further Invardia call
@@ -1123,7 +1125,7 @@ function ConvertTo-SIInvardiaUpdateStateJson {
             if ("$($k.appliedWave)".Trim()) { $c[$kind]['wave'] = [ordered]@{ name = "$($k.appliedWave)"; version = $k.appliedVersion; ring = $k.appliedRing } }
         }
         if ($State.claimResult -and $State.claimResult -notin @('claimed', 'present', 'bundle')) { $c['claim'] = $State.claimResult }
-        # the last 'claim the install key again' (an Admin on the Settings page, or SI_UPDATER_CLAIM_AGAIN) and its outcome
+        # the last 'claim the install key again' (an Admin on the Settings page) and its outcome
         if ($State.claimAgainResult) { $c['claimAgain'] = $State.claimAgainResult; $c['claimAgainUtc'] = (& $iso $State.claimAgainUtc) }
         $c['error'] = (& $short $State.lastError)
         # 2026-10-23: the update waits for a pipeline run -- the heartbeat warns when it has waited more than 24 hours
@@ -1350,7 +1352,7 @@ function Request-SIInvardiaInstallKey {
         if (Test-SIInvardiaInstallKeyFormat $have) { $have = $null; return (& $out 'present' 'the install key is in the Key Vault' 0 $true) }
         $have = $null
         if (-not $Force -and $State.claimResult -eq 'conflict') {
-            return [pscustomobject]@{ Action = 'held'; Reason = ("not claimed again: an earlier claim was refused ({0}) -- ask Invardia support for a reset of this install's key, then claim it again once (Settings > Updates in the web app, or SI_UPDATER_CLAIM_AGAIN=1 on one updater run)" -f $State.claimReason); StatusCode = 0; HasKey = $false; Environment = ''; TelemetryEnabled = $null }
+            return [pscustomobject]@{ Action = 'held'; Reason = ("not claimed again: an earlier claim was refused ({0}) -- ask Invardia support for a reset of this install's key, then claim it again once (Settings > Updates in the web app)" -f $State.claimReason); StatusCode = 0; HasKey = $false; Environment = ''; TelemetryEnabled = $null }
         }
         if (-not $Seams['TenantId']) { throw "the install key claim needs the 'TenantId' seam" }
         $tenant = $null
@@ -1604,7 +1606,79 @@ function ConvertTo-SIRingTestGate {
     # boolean, is left out; at most 400 items
     $cfIn = & $g 'conformance'
     if ($null -ne $cfIn) { $out['conformance'] = @(ConvertTo-SIRingConformance -Items @($cfIn)) }
+    # PERF-REGRESS-1 point 4 (Invardia TESTGATE-PERF-1): the speed proof a testGate carries stays in it when it has Invardia's
+    # exact shape; a malformed one is LEFT OUT (soft, as Invardia drops it -- never a refused ring call)
+    $pfIn = & $g 'perf'
+    if ($null -ne $pfIn) { $pf = ConvertTo-SIRingPerf -Perf $pfIn; if ($pf.Perf) { $out['perf'] = $pf.Perf } }
     $out
+}
+
+function ConvertTo-SIRingPerf {
+    <#
+        PURE (PERF-REGRESS-1 point 4; Invardia TESTGATE-PERF-1, packages/core/src/testgate.ts parsePerfWhy -- the same checks, in
+        the same order). testGate.perf as Invardia keeps it:
+          { state: a word ^[a-z0-9][a-z0-9-]{0,29}$ (lower-cased); proofRun: plain text 1-200; steps: 1-12 of { step: plain text
+            1-60, no two the same (case ignored); medianSec: 0-604800 or null; proofSec: 0-604800 } }
+        plain text = trimmed, no < >, no control character. Returns @{ Perf (the [ordered] perf, seconds to 3 decimals; $null
+        when malformed); Why (Invardia's reason word: notAnObject | state | proofRun | steps | step | medianSec | proofSec |
+        duplicateStep; '' when it reads); Index }.
+    #>
+    param([AllowNull()]$Perf)
+    $no = { param($w, $i) [pscustomobject]@{ Perf = $null; Why = $w; Index = $i } }
+    $p = $Perf
+    if ($p -is [string]) { try { $p = ConvertFrom-SIJsonText -Text $p } catch { return (& $no 'notAnObject' $null) } }
+    if ($null -eq $p -or $p -is [string] -or $p -is [ValueType] -or ($p -is [System.Collections.IEnumerable] -and $p -isnot [System.Collections.IDictionary])) { return (& $no 'notAnObject' $null) }
+    $g = { param($o, $k) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $plain = { param($v, [int]$max) if ($v -isnot [string]) { return $null }; $t = $v.Trim(); if (-not $t -or $t.Length -gt $max) { return $null }
+               foreach ($ch in $t.ToCharArray()) { $n = [int]$ch; if ($ch -eq '<' -or $ch -eq '>' -or $n -lt 32 -or $n -eq 127) { return $null } }; $t }
+    $secs = { param($v) if ($null -eq $v -or $v -is [string] -or $v -is [bool] -or $v -isnot [ValueType]) { return $null }
+              try { $d = [double]$v } catch { return $null }; if ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt 0 -or $d -gt 604800) { return $null }; [Math]::Round($d, 3) }
+    $st = & $g $p 'state'
+    if ($st -isnot [string] -or $st.Trim().ToLowerInvariant() -cnotmatch '^[a-z0-9][a-z0-9-]{0,29}$') { return (& $no 'state' $null) }
+    $run = & $plain (& $g $p 'proofRun') 200
+    if (-not $run) { return (& $no 'proofRun' $null) }
+    # read by plain assignment: a scriptblock's output, or an 'if' used as a value, would unroll a one-step list into the step
+    $stepsIn = $null
+    if ($p -is [System.Collections.IDictionary]) { $stepsIn = $p['steps'] } elseif ($p.PSObject.Properties['steps']) { $stepsIn = $p.steps }
+    if ($null -eq $stepsIn -or $stepsIn -is [string] -or $stepsIn -is [System.Collections.IDictionary] -or $stepsIn -isnot [System.Collections.IEnumerable]) { return (& $no 'steps' $null) }
+    $arr = @($stepsIn)
+    if (-not $arr.Count -or $arr.Count -gt 12) { return (& $no 'steps' $null) }
+    $seen = @{}; $out = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        $s = $arr[$i]
+        if ($null -eq $s -or $s -is [string] -or $s -is [ValueType] -or ($s -is [System.Collections.IEnumerable] -and $s -isnot [System.Collections.IDictionary])) { return (& $no 'step' $i) }
+        $name = & $plain (& $g $s 'step') 60
+        if (-not $name) { return (& $no 'step' $i) }
+        if ($seen.ContainsKey($name.ToLowerInvariant())) { return (& $no 'duplicateStep' $i) }
+        $seen[$name.ToLowerInvariant()] = $true
+        # medianSec must be THERE: a number, or null (no earlier run); left out = malformed (Invardia: undefined is no number)
+        $hasM = if ($s -is [System.Collections.IDictionary]) { $s.Contains('medianSec') } else { $null -ne $s.PSObject.Properties['medianSec'] }
+        $mRaw = & $g $s 'medianSec'; $m = & $secs $mRaw
+        if (-not $hasM -or ($null -ne $mRaw -and $null -eq $m)) { return (& $no 'medianSec' $i) }
+        $pr = & $secs (& $g $s 'proofSec')
+        if ($null -eq $pr) { return (& $no 'proofSec' $i) }
+        $out.Add([ordered]@{ step = $name; medianSec = $m; proofSec = $pr })
+    }
+    [pscustomobject]@{ Perf = [ordered]@{ state = $st.Trim().ToLowerInvariant(); proofRun = $run; steps = @($out.ToArray()) }; Why = ''; Index = $null }
+}
+
+function Test-SIRingNoteToOwner {
+    <#
+        PURE (framework RELEASE-ASK-PLAIN-1; Invardia packages/core/src/releaseaskplain.ts parseNoteToOwner). May -Note go as the
+        ring call's noteToOwner? Plain words of 1-600 characters (no control / format character, no < >, no line break), no web
+        link (no '://', no 'www.'); only on a ring 2 / 3 call and never on an image-only call (Invardia answers 422 'noteToOwner'
+        otherwise). Returns @{ Ok; Why; Note (trimmed) }.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Note, [int]$Ring, [switch]$ImageOnly)
+    $t = "$Note".Trim()
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Why = $w; Note = $t } }
+    if (-not $t) { return (& $no 'noteToOwner is empty') }
+    if ($Ring -lt 2) { return (& $no 'noteToOwner goes on a ring 2 / 3 call only') }
+    if ($ImageOnly) { return (& $no 'noteToOwner never goes with an image-only call') }
+    if ($t.Length -gt 600) { return (& $no 'noteToOwner is over 600 characters') }
+    if ($t -match '[<>\p{Cc}\p{Cf}]') { return (& $no 'noteToOwner holds a < >, a line break or a control character') }
+    if ($t.Contains('://') -or $t.ToLowerInvariant().Contains('www.')) { return (& $no 'noteToOwner holds a web link') }
+    [pscustomobject]@{ Ok = $true; Why = ''; Note = $t }
 }
 
 function ConvertTo-SIRingConformance {
@@ -1824,8 +1898,13 @@ function New-SIInvardiaRingReleaseRequest {
           [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabel = '',
           # the label the release's diff gives (Resolve-SIRingChangeLabel's Computed): the label sent (-ChangeLabel or the one the
           # testGate carries) LOWER than it is REFUSED here -- never under-label (text 0 < image 1 < logic 2 < data 3)
-          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabelComputed = '')
+          [ValidateSet('', 'text', 'logic', 'data', 'image')][string]$ChangeLabelComputed = '',
+          # framework RELEASE-ASK-PLAIN-1: the product's plain words, first on the owner's ring 2 / 3 question (PERF-REGRESS-1's
+          # information steps, New-SIPerfOwnerNote). '' = not sent. Malformed, on ring 0 / 1 or with -ImageOnly = REFUSED here
+          # (Invardia would answer 422 and release nothing) -- Test-SIRingNoteToOwner.
+          [AllowEmptyString()][string]$NoteToOwner = '')
     if ("$Version".Trim() -notmatch '^\d{1,12}(\.\d{1,12}){1,5}$') { throw "not a release version: '$Version'" }
+    if ("$NoteToOwner".Trim()) { $nt = Test-SIRingNoteToOwner -Note $NoteToOwner -Ring $Ring -ImageOnly:$ImageOnly; if (-not $nt.Ok) { throw ("refused: the ring {0} call's {1} (RELEASE-ASK-PLAIN-1)" -f $Ring, $nt.Why) } }
     if ($null -ne $ProvenBy -and -not $ImageOnly) { throw 'provenBy goes with an image-only ring call only' }
     $hasReviews = -not ($null -eq $Reviews -or ($Reviews -is [string] -and -not "$Reviews".Trim()))
     if ($hasReviews -and $null -eq $TestGate) { throw 'refused: reviews go INSIDE testGate (TWO-AGENT-CHECK-1) -- a ring call with reviews needs its testGate' }
@@ -1871,6 +1950,7 @@ function New-SIInvardiaRingReleaseRequest {
         $b['imageDiff'] = ConvertTo-SIRingImageDiff -ImageDiff $ImageDiff
         if ($null -ne $ProvenBy) { $b['provenBy'] = ConvertTo-SIRingProvenBy -ProvenBy $ProvenBy -Version $Version }
     }
+    if ("$NoteToOwner".Trim()) { $b['noteToOwner'] = "$NoteToOwner".Trim() }
     $h = [ordered]@{ Accept = 'application/json' }
     if ($AccessToken) { $h['Authorization'] = 'Bearer ' + $AccessToken }
     [pscustomobject]@{ Method = 'POST'; Uri = ('{0}/api/releases/{1}/{2}/rings/{3}' -f $base, $script:SIInvardiaUpdateProduct, $Kind, $Ring)

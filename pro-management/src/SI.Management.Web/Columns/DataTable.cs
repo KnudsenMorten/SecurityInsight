@@ -48,6 +48,9 @@ public sealed class DataTable
     public IReadOnlyList<string>? Shipped { get; init; }
     /// The words above an empty table.
     public string Empty { get; init; } = "None.";
+    /// 3.1.122: false = the table's counts are not made of findings (the CMDB's own), so a 0 of them is always a 0.
+    public bool OfFindings { get; init; } = true;
+    private string? NotKnown(DataColumn c, object row) => OfFindings && c.Number ? SI.Management.Web.Pages.Found.Now.Column(c.Key, c.Value(row)) : null;
     /// Extra attributes of the table element (e.g. data-exemptions for the page's own scripts and tests).
     public string? Marker { get; init; }
     /// HTML of its own for a column of the page (key -> the cell); a column without one is its text, linked when it has a link.
@@ -137,6 +140,7 @@ public sealed class DataTable
         if (DataColumnKeys.IsExtra(key)) return DataViewLayout.Text(Value(row, key));
         var c = Column(key);
         if (c is null) return "";
+        if (NotKnown(c, row) is { } nk) return nk;
         if (!csv && c.Text is not null) return c.Text(row) ?? "";
         return Format(c.Value(row), csv);
     }
@@ -156,6 +160,7 @@ public sealed class DataTable
     public object? Excel(object row, string key)
     {
         var v = Value(row, key);
+        if (!DataColumnKeys.IsExtra(key) && Column(key) is { } c && NotKnown(c, row) is { } nk) return nk;
         return v switch
         {
             null => null,

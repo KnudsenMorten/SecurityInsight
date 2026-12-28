@@ -101,7 +101,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         ];
         var t = new SI.Management.Web.Columns.DataTable
         {
-            Id = id, View = view, Title = title, Rows = rows, Marker = "data-services",
+            Id = id, View = view, Title = title, Rows = rows, Marker = "data-services", OfFindings = false,
             RowAttributes = o => new Dictionary<string, string?> { ["data-service"] = S(o).Number },
             // then the CMDB source's other columns under their own names; one named like a column above ("Status") says where it is from
             Columns = [.. own, .. SI.Management.Web.Columns.DataTable.Bag(rows, o => S(o).Extra(), "Csv", taken: own.Select(c => c.Label), what: "CMDB source")],

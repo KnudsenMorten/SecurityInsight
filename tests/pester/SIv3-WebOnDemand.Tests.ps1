@@ -72,6 +72,28 @@ Describe 'WEBAPP-ONDEMAND-1 point 1: the default is on demand; 24 x 7 only where
         # the updater's apply stays the one read-modify-write PATCH (WEBAPP-ALWAYSON-APPLY-1): the default writes no tag
         (& $script:Read 'setup\_shared\SI-JobSizing.ps1') | Should -Match ([regex]::Escape("`$writeTag = (`$ao.Source -eq 'setting' -and `$aoTag -ne `$aoVal)"))
     }
+    It '3.1.122: the install form''s default IS the product''s; the answer of the form is passed on as it was given' {
+        $p = @(((& $script:Read 'setup\install-parameters.json') | ConvertFrom-Json).parameters | Where-Object { $_.key -eq 'webAppAlwaysOn' })
+        $p.Count | Should -Be 1
+        $p[0].default | Should -BeOfType [bool]
+        $p[0].default | Should -Be ([bool]$script:SIWebAppAlwaysOnDefault) -Because 'a form that was not touched installs what the product does by itself'
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1')
+        $t = ConvertTo-SIInstallAlwaysOnText -Values @{ webAppAlwaysOn = $p[0].default }
+        (Resolve-SIWebAppAlwaysOn -Setting $t).MinReplicas | Should -Be 0
+        (Resolve-SIWebAppAlwaysOn -Setting (ConvertTo-SIInstallAlwaysOnText -Values @{ webAppAlwaysOn = $true })).MinReplicas | Should -Be 1
+    }
+    It '3.1.122: an update never changes the choice of an install (its tag <Tag>)' -ForEach @(@{ Tag = 'true'; Min = 1 }, @{ Tag = 'false'; Min = 0 }) {
+        $script:AoPatches = 0; $min = $Min; $tag = $Tag
+        $app = [pscustomobject]@{ id = '/x'; tags = [pscustomobject]@{ 'invardia-webapp-alwayson' = $tag }; properties = [pscustomobject]@{ provisioningState = 'Succeeded'; template = [pscustomobject]@{
+            containers = @([pscustomobject]@{ name = 'web'; image = 'i'; resources = [pscustomobject]@{ cpu = 1.0; memory = '2Gi' } })
+            scale = [pscustomobject]@{ minReplicas = $min; maxReplicas = 3; rules = @([pscustomobject]@{ name = 'http-on-demand'; http = [pscustomobject]@{ metadata = [pscustomobject]@{ concurrentRequests = '50' } } }) } } } }
+        $b = New-SIWebAppSizePatchBody -App $app -MinReplicas ([int](Resolve-SIWebAppAlwaysOn -Setting '' -Tag $tag).MinReplicas)
+        if ($b) { ($b | ConvertFrom-Json).properties.template.scale.minReplicas | Should -Be $min }
+        (Resolve-SIWebAppAlwaysOn -Setting '' -Tag $tag).MinReplicas | Should -Be $min
+        # the update asks for the Settings page's value only (never the form's default), and the install writes the answer as the tag
+        (& $script:Read 'setup\Invoke-SIContainerUpdate.ps1') | Should -Not -Match 'install-parameters\.json.*webAppAlwaysOn'
+        (& $script:Read 'pro-management\deploy\Deploy-SIManagement.ps1') | Should -Match ([regex]::Escape("@{ 'invardia-webapp-alwayson' = `$WebAppAlwaysOn }"))
+    }
     It 'point 1: a new install follows the same rule (Deploy-SIManagement resolves WebAppAlwaysOn through Resolve-SIWebAppAlwaysOn)' {
         $d = & $script:Read 'pro-management\deploy\Deploy-SIManagement.ps1'
         $d | Should -Match ([regex]::Escape('$webMin = [int](Resolve-SIWebAppAlwaysOn -Setting $WebAppAlwaysOn).MinReplicas'))

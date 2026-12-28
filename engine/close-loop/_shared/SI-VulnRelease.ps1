@@ -5,8 +5,11 @@
 
     When the close limit halts a vulnerability connector run, the closes it held are stored as a RELEASE CANDIDATE: the
     run id, the counts (per asset, per CVE) and the finding ids (cfg.GuardRelease in the Pro database; a JSON file under
-    state\vuln-held-closes on an install without one). An Admin releases THAT set once -- Operations > Guards (safety checks) ("Release
-    these closes"), the link in the guard mail, or on a VM:  Invoke-SIVulnLoop.ps1 -ReleaseHeldCloses <runId>.
+    state\vuln-held-closes on an install without one). A SuperAdmin releases THAT set once -- Operations > Guards (safety
+    checks) ("Release these closes", the plan they saw, an optional reason), or the link in the guard mail. GUARD-1 (#1776):
+    the command line (Invoke-SIVulnLoop.ps1 -ReleaseHeldCloses <runId>, SI_VulnSync_ReleaseRunId, Invoke-SICmdbSql.ps1
+    -ReleaseHandoffChange, Invoke-SIAssetProperties.ps1 -ReleaseCollectionChange) NEVER releases: it only APPLIES a release
+    given there now; a set still held is refused, said and audited (Invoke-SIGuardReleaseFromCommandLine).
     The connector's next run (or the run the release starts) then:
       * re-checks that the newest results are COMPLETE -- otherwise the release waits;
       * closes exactly the released findings that are STILL ABSENT and still qualify for a close -- a finding that came
@@ -20,7 +23,7 @@ $script:SIVulnReleaseDays = 7
 
 function Get-SIVulnReleaseSql {
     <# The statements over cfg.GuardRelease (sql\si-pro-settings.sql). Fixed text, every value a parameter. #>
-    param([Parameter(Mandatory)][ValidateSet('Exists', 'Insert', 'Open', 'Approve', 'SetState', 'Expire', 'Supersede')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Exists', 'Insert', 'Open', 'State', 'SetState', 'Expire', 'Supersede')][string]$Name)
     switch ($Name) {
         'Exists'   { "SELECT CASE WHEN OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL THEN 1 ELSE 0 END AS HasTable;" }
         'Insert'   { @'
@@ -29,9 +32,14 @@ INSERT cfg.GuardRelease (GuardId, Connector, ConnectorKind, RunId, ExpiresUtc, H
 VALUES (@GuardId, @Connector, @ConnectorKind, @RunId, DATEADD(day, @Days, SYSUTCDATETIME()), @HeldCount, @SummaryJson, @ItemsJson, N'held');
 '@ }
         'Open'     { "SELECT ReleaseId, GuardId, Connector, ConnectorKind, RunId, HeldUtc, ExpiresUtc, HeldCount, ItemsJson, State, ReleasedBy, ReleasedUtc FROM cfg.GuardRelease WHERE Connector = @Connector AND State IN (N'held', N'released') AND ExpiresUtc > SYSUTCDATETIME();" }
-        # GUARD-1.6 (#404): a release from the command line is bound to the held plan as it is now and ends after one run or
-        # 24 hours, like one from the web app (which a SuperAdmin gives, with a reason)
-        'Approve'  { "UPDATE cfg.GuardRelease SET State = N'released', ReleasedBy = @By, ReleasedUtc = SYSUTCDATETIME(), ReleaseReason = N'released on the command line', PlanHash = CurrentPlanHash, ReleaseUntilUtc = DATEADD(HOUR, 24, SYSUTCDATETIME()), ReleaseScope = N'run' WHERE RunId = @RunId AND (@Connector = N'' OR Connector = @Connector) AND State = N'held' AND ExpiresUtc > SYSUTCDATETIME(); SELECT @@ROWCOUNT AS Released;" }
+        # GUARD-1 (#1776): READ ONLY -- the sets of one run as they are now (after 'Expire'). The command line never releases:
+        # it APPLIES a release a SuperAdmin gave on Operations > Guards (safety checks) (who, why and the plan they saw are on the row)
+        'State'    { @'
+IF COL_LENGTH(N'cfg.GuardRelease', N'ReleaseReason') IS NULL
+    SELECT ReleaseId, GuardId, Connector, RunId, State, ReleasedBy, CAST(NULL AS nvarchar(1000)) AS ReleaseReason FROM cfg.GuardRelease WHERE RunId = @RunId;
+ELSE
+    EXEC sp_executesql N'SELECT ReleaseId, GuardId, Connector, RunId, State, ReleasedBy, ReleaseReason FROM cfg.GuardRelease WHERE RunId = @RunId;', N'@RunId nvarchar(128)', @RunId = @RunId;
+'@ }
         'SetState' { "UPDATE cfg.GuardRelease SET State = @State, AppliedUtc = SYSUTCDATETIME(), AppliedRunId = @AppliedRunId, AppliedText = LEFT(@Text, 1000) WHERE ReleaseId = @ReleaseId AND State = N'released';" }
         # #448 (operator 2026-10-09: "noone can use the system due to these blockings"): ONLY CURRENT HOLDS. A newer run of
         # the same check decided again under today's rules, so the older HELD sets of that check and connector are closed
@@ -85,7 +93,8 @@ function New-SIVulnReleaseStore {
         (one JSON file per connector and run, for an install without a Pro database). Methods:
           Save(set)                       store a held set (once per connector and run)
           Open(connector)                 its held / released, unexpired candidates (expired ones are marked expired first)
-          Approve(runId, connector, by)   held -> released; answers how many
+          StateOf(runId)                  READ ONLY: the sets of one run as they are now (GUARD-1, #1776: there is no release
+                                          method -- a SuperAdmin releases a set on Operations > Guards (safety checks))
           Finish(release, state, runId, text)   released -> applied
     #>
     param([scriptblock]$Invoke, [string]$Folder)
@@ -135,21 +144,31 @@ function New-SIVulnReleaseStore {
         & $this.Invoke (Get-SIVulnReleaseSql 'Expire') @{} 'nonquery'
         , @(& $this.Invoke (Get-SIVulnReleaseSql 'Open') ([ordered]@{ Connector = $connector }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } })
     }
-    $s | Add-Member -MemberType ScriptMethod -Name Approve -Value {
-        param([string]$runId, [string]$connector, [string]$by)
-        if (-not $this.Ready()) { return 0 }
+    # GUARD-1 (#1776): READ ONLY -- the sets one run holds, as they are now (an expired set / a release whose plan changed or
+    # whose time ran out is put back first, exactly as every apply path does). There is NO release method: a held set is
+    # released only by a SuperAdmin on Operations > Guards (safety checks) (the web app's own write), never by a job or the command line.
+    $s | Add-Member -MemberType ScriptMethod -Name StateOf -Value {
+        param([string]$runId)
+        if (-not $this.Ready()) { return , @() }
+        $out = New-Object System.Collections.ArrayList
         if ($this.Folder) {
-            $n = 0
             foreach ($fi in @(Get-ChildItem -LiteralPath $this.Folder -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
                 $d = $this.ReadFile($fi.FullName)
-                if ([string]$d.RunId -ne $runId -or [string]$d.State -ne 'held' -or ($connector -and [string]$d.Connector -ne $connector)) { continue }
-                if ([datetime]::Parse([string]$d.ExpiresUtc, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime() -le [datetime]::UtcNow) { continue }
-                $d.State = 'released'; $d.ReleasedBy = $by; $d.ReleasedUtc = [datetime]::UtcNow.ToString('o'); $this.WriteFile($fi.FullName, $d); $n++
+                if ([string]$d.RunId -ne $runId) { continue }
+                if ([string]$d.State -in 'held', 'released' -and [datetime]::Parse([string]$d.ExpiresUtc, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime() -le [datetime]::UtcNow) { $d.State = 'expired'; $this.WriteFile($fi.FullName, $d) }
+                [void]$out.Add([pscustomobject]@{ ReleaseId = $fi.FullName; GuardId = [string]$d.GuardId; Connector = [string]$d.Connector; RunId = [string]$d.RunId; State = [string]$d.State
+                                                  ReleasedBy = [string]$d.ReleasedBy; ReleaseReason = $(if ($d.PSObject.Properties['ReleaseReason']) { [string]$d.ReleaseReason } else { '' }) })
             }
-            return $n
+            return , $out.ToArray()
         }
-        $r = @(& $this.Invoke (Get-SIVulnReleaseSql 'Approve') ([ordered]@{ RunId = $runId; Connector = [string]$connector; By = $by }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
-        [int]$(if ($r -is [System.Collections.IDictionary]) { $r['Released'] } elseif ($r) { $r.Released } else { 0 })
+        & $this.Invoke (Get-SIVulnReleaseSql 'Expire') @{} 'nonquery'
+        foreach ($r in @(& $this.Invoke (Get-SIVulnReleaseSql 'State') ([ordered]@{ RunId = $runId }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })) {
+            $g = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+            $txt = { param($n) $v = & $g $n; if ($null -eq $v -or $v -is [DBNull]) { '' } else { [string]$v } }
+            [void]$out.Add([pscustomobject]@{ ReleaseId = (& $g 'ReleaseId'); GuardId = (& $txt 'GuardId'); Connector = (& $txt 'Connector'); RunId = (& $txt 'RunId'); State = (& $txt 'State')
+                                              ReleasedBy = (& $txt 'ReleasedBy'); ReleaseReason = (& $txt 'ReleaseReason') })
+        }
+        , $out.ToArray()
     }
     $s | Add-Member -MemberType ScriptMethod -Name Finish -Value {
         param($release, [string]$state, [string]$runId, [string]$text)
@@ -197,6 +216,52 @@ function New-SIVulnReleaseStore {
         , $closed.ToArray()
     }
     $s
+}
+
+function Invoke-SIGuardReleaseFromCommandLine {
+    <#
+        GUARD-1 (#1776; Invardia ruling 2026-12-23): a run id named on the command line (or in the job's environment) is
+        NEVER released here. A job run has no signed-in person, so nothing it is given proves who asks or what plan they saw.
+        Only a SuperAdmin on Operations > Guards (safety checks) releases a held set -- the SuperAdmin check, the plan they saw
+        (its hash; a changed plan puts it back to held) and the optional reason (empty = "Released by <name>") are on the row
+        and on the audit trail from there. This function READS the run's sets (Store.StateOf) and:
+          released                   said: applied by this run, released by <who> (<reason>)
+          held (still, or held again) REFUSED: one line, and ONE audit row guard.release.approve, source job, outcome refused
+          nothing / expired / applied one line, nothing else
+        -What: the words for the set ('the close set', 'the hand-off batch', ...). -Invoke: the Pro database seam for the
+        audit row ($null = no audit possible, said). -Job: the job's name on the audit row. -Log { param($level, $msg) }.
+        Returns @{ Outcome (released | refused | none | failed); Released; Held; Line }. Never throws.
+    #>
+    param($Store, [Parameter(Mandatory)][string]$RunId, [string]$What = 'the held set', [scriptblock]$Invoke, [string]$Job = 'SecurityInsight job',
+          [scriptblock]$Log = { param($l, $m) Write-Host $m })
+    $res = { param($o, $r, $h, $line) [pscustomobject]@{ Outcome = $o; Released = [int]$r; Held = [int]$h; Line = $line } }
+    $run = ([string]$RunId).Trim()
+    if (-not $run) { return (& $res 'none' 0 0 '') }
+    if (-not $Store) { $l = ('release   : run {0}: no store of held sets here -- nothing applied (release it on Operations > Guards (safety checks))' -f $run); & $Log 'WARN' $l; return (& $res 'failed' 0 0 $l) }
+    try { $rows = @($Store.StateOf($run)) }
+    catch { $l = ('release   : the sets of run {0} could not be read ({1}) -- nothing applied' -f $run, (($_.Exception.Message -split "`n")[0])); & $Log 'WARN' $l; return (& $res 'failed' 0 0 $l) }
+    $rel = @($rows | Where-Object { $_ -and [string]$_.State -eq 'released' })
+    $held = @($rows | Where-Object { $_ -and [string]$_.State -eq 'held' })
+    if ($held.Count) {
+        $l = ('release   : NOT released -- {0} of run {1} is held ({2} set(s)). A held set is released only by a SuperAdmin on Operations > Guards (safety checks), for the plan they see there; this run then applies it. Nothing was released from the command line.' -f $What, $run, $held.Count)
+        & $Log 'WARN' $l
+        if ($Invoke -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
+            $actor = if (Get-Command -Name Get-SIAuditActor -ErrorAction SilentlyContinue) { Get-SIAuditActor -Job $Job } else { $Job }
+            [void](Write-SIAuditEvent -Invoke $Invoke -Action 'guard.release.approve' -Actor $actor -ActorSource 'job' -NoAttribution -Target ('release/' + $run) -Outcome 'refused' `
+                -OutcomeText ('{0} of run {1} was named on the command line: refused -- only a SuperAdmin releases a held set, on Operations > Guards (safety checks)' -f $What, $run) `
+                -After ([ordered]@{ run = $run; held = $held.Count; guards = (@($held | ForEach-Object { [string]$_.GuardId } | Select-Object -Unique) -join ', ') }) -Log $Log)
+        } else { & $Log 'WARN' ('release   : the refusal of run {0} could not be put on the audit trail (no Pro database here)' -f $run) }
+    }
+    if ($rel.Count) {
+        $who = (@($rel | ForEach-Object { $b = [string]$_.ReleasedBy; $w = [string]$_.ReleaseReason; if ($w) { '{0} ({1})' -f $b, $w } else { $b } } | Select-Object -Unique) -join '; ')
+        $l2 = ('release   : {0} of run {1} was released on Operations > Guards (safety checks) by {2} -- applied by this run' -f $What, $run, $who)
+        & $Log 'OK' $l2
+        if (-not $held.Count) { return (& $res 'released' $rel.Count 0 $l2) }
+    }
+    if ($held.Count) { return (& $res 'refused' $rel.Count $held.Count $l) }
+    $l3 = ('release   : run {0} has no held or released set waiting (already applied, expired, or not a held run)' -f $run)
+    & $Log 'INFO' $l3
+    & $res 'none' 0 0 $l3
 }
 
 function Get-SIVulnReleasedSysIds {

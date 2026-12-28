@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Grants a VM's or an Azure Arc server's MANAGED IDENTITY everything SecurityInsight needs (#222).
+    Grants a MANAGED IDENTITY (or an app registration) everything SecurityInsight needs (#222).
 
 .DESCRIPTION
     Managed identity is the default sign-in (SI_AuthMethod = 'ManagedIdentity'). Container setup grants the job
-    identity itself (Bootstrap-ContainerAppJob.ps1 -GrantIdentityRoles); this script does the same for the identity a
-    VM or an Arc server runs as -- the SAME plan (container\_shared\SI-ContainerConfig.ps1, Get-SIContainerIdentityGrantPlan):
+    identity itself (Bootstrap-ContainerAppJob.ps1 -GrantIdentityRoles); this script does the same for a given identity
+    -- the SAME plan (container\_shared\SI-ContainerConfig.ps1, Get-SIContainerIdentityGrantPlan):
       * Reader on the collection scope(s) (default: the SI subscription)
       * Monitoring Metrics Publisher on the DCR resource group, Log Analytics Reader on the workspace(s)
       * the storage data roles on SI's own storage account
@@ -19,13 +19,12 @@
     identity, never on the collection identity (which stays read only): Defender for Endpoint Machine.ReadWrite.All,
     Tag Contributor at -TaggingScopes (default the reader scopes), Entra custom security attribute assignment, plus the
     reads its rules need and SI's own workspace and storage for its activity log. Opt-in: nothing writes until the
-    identity holds these AND the Pro setting SI_Pro_AssetTagging_Apply (or, on a server, -Apply / SI_AssetTagging_Apply = $true) asks.
+    identity holds these AND the setting SI_Pro_AssetTagging_Apply asks.
+    DATA-SI3-B007 (3.1.112): no SecurityInsight 3.x install runs on a VM or an Arc server -- the VM and Arc identities are gone.
 
     Which identity:
       -PrincipalId <object id>                              any managed identity, by its object (principal) id
       -IdentityName <name> -IdentityResourceGroup <rg>      a USER-assigned identity
-      -VmName <name> -VmResourceGroup <rg>                  an Azure VM's SYSTEM-assigned identity
-      -ArcMachineName <name> -ArcResourceGroup <rg>         an Azure Arc server's identity
       -AppId <client id>                                    an app registration that signs in with a certificate, by its
                                                             application (client) id -- never looked up by its name
 
@@ -46,8 +45,6 @@
     environment's audit log.
 
 .EXAMPLE
-    .\Grant-SIIdentity.ps1 -VmName vm-si -VmResourceGroup rg-si -KeyVaultName kv-si -AllowSchemaCreate -Apply
-.EXAMPLE
     .\Grant-SIIdentity.ps1 -AppId <application (client) id> -SubscriptionId <subscription id> -WorkspaceResourceId <workspace resource id> -AllowSchemaCreate -Apply
 .EXAMPLE
     .\Grant-SIIdentity.ps1 -IdentityName <asset tagging's identity> -IdentityResourceGroup <resource group> -Tagging -Apply
@@ -62,14 +59,15 @@ param(
     [Parameter(ParameterSetName = 'Principal', Mandatory)][string]$PrincipalId,
     [Parameter(ParameterSetName = 'Uami', Mandatory)][string]$IdentityName,
     [Parameter(ParameterSetName = 'Uami', Mandatory)][string]$IdentityResourceGroup,
-    [Parameter(ParameterSetName = 'Vm', Mandatory)][string]$VmName,
-    [Parameter(ParameterSetName = 'Vm', Mandatory)][string]$VmResourceGroup,
-    [Parameter(ParameterSetName = 'Arc', Mandatory)][string]$ArcMachineName,
-    [Parameter(ParameterSetName = 'Arc', Mandatory)][string]$ArcResourceGroup,
     # an app registration (certificate sign-in): its application (client) id; its service principal is found by that id
     [Parameter(ParameterSetName = 'AppId', Mandatory)][ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')][string]$AppId,
+    # RETIRED (DATA-SI3-B004): no settings file is read -- given, it is refused with one line
     [string]$ConfigPath,
-    # the subscription to work in; given, it wins over the config (the guided install passes its own answer)
+    # DATA-SI3-B004: the install's database (its settings are read there when -WorkspaceResourceId is not given); not given =
+    # the updater job of -JobsResourceGroup / -IdentityResourceGroup names it
+    [string]$SqlServer,
+    [string]$SqlDatabase,
+    # the subscription to work in; given, it wins over the install's settings (the guided install passes its own answer)
     [string]$SubscriptionId,
     [string[]]$ReaderScopes,
     [string]$KeyVaultName,
@@ -152,15 +150,21 @@ if ($OnlyAppPermissions) {
     $ws = ''; $dcrRgId = ''; $stgId = ''; $kvId = ''
 }
 else {
-if (-not $ConfigPath) { $ConfigPath = Join-Path $siRoot 'config\SecurityInsight.custom.ps1' }
-if (Test-Path -LiteralPath $ConfigPath) { . $ConfigPath }
-elseif (-not $WorkspaceResourceId) { throw "config not found: $ConfigPath (or give -WorkspaceResourceId and the other install values)" }
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): NO settings file. The install's values are the parameters; not given, they are read
+# from the install's database (its updater job names it) -- never from a file in this folder or the one this was started from.
+if ("$ConfigPath".Trim()) { throw '-ConfigPath is no longer read: give -WorkspaceResourceId (and -StorageAccountName, -DcrResourceGroup), or -SqlServer / -SqlDatabase of the install.' }
+if (-not $WorkspaceResourceId) {
+    . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+    $instRg = if ($JobsResourceGroup) { $JobsResourceGroup } elseif ($IdentityResourceGroup) { $IdentityResourceGroup } else { '' }
+    $instSub = if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }
+    $null = Use-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $instSub -ResourceGroupName $instRg -Script 'Grant-SIIdentity'
+}
 if ($WorkspaceResourceId) { $global:SI_WorkspaceResourceId = $WorkspaceResourceId }
 if ($StorageAccountName) { $global:SI_StorageAccount = $StorageAccountName }
 if ($StorageResourceGroup) { $global:SI_StorageResourceGroup = $StorageResourceGroup }
 if ($DcrResourceGroup) { $global:SI_DcrResourceGroup = $DcrResourceGroup }
 $ws = [string]$global:SI_WorkspaceResourceId
-if (-not $ws) { throw 'SI_WorkspaceResourceId is not set in the config.' }
+if (-not $ws) { throw 'The install''s workspace is not known: give -WorkspaceResourceId (or set SI_WorkspaceResourceId on the Settings page).' }
 $sub = if ($SubscriptionId) { $SubscriptionId } elseif ($global:SI_AzSubscriptionId) { [string]$global:SI_AzSubscriptionId } else { ($ws -split '/')[2] }
 $dcrRg = if ($global:SI_DcrResourceGroup) { [string]$global:SI_DcrResourceGroup } else { ($ws -split '/')[4] }
 $dcrRgId = '/subscriptions/{0}/resourceGroups/{1}' -f $sub, $dcrRg
@@ -182,11 +186,6 @@ if (-not $ReaderScopes) { $ReaderScopes = @("/subscriptions/$sub") }
 $principal = switch ($PSCmdlet.ParameterSetName) {
     'Principal' { $PrincipalId }
     'Uami'      { (Get-SIUserAssignedIdentity -ResourceGroupName $IdentityResourceGroup -Name $IdentityName -SubscriptionId $sub).PrincipalId }
-    'Vm'        { $vm = Get-SIVirtualMachine -ResourceGroupName $VmResourceGroup -Name $VmName -SubscriptionId $sub
-                  if (-not $vm.Identity -or -not $vm.Identity.principalId) { throw "VM '$VmName' has no system-assigned identity -- turn it on first (Azure portal: the VM -> Identity), or use -IdentityName for a user-assigned one." }
-                  [string]$vm.Identity.principalId }
-    'Arc'       { $m = Get-SIArmResource -ResourceId ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.HybridCompute/machines/{2}' -f $sub, $ArcResourceGroup, $ArcMachineName) -ApiVersion '2022-12-27'
-                  [string]$m.Identity.principalId }
     'AppId'     { $sp = Find-SIGraphServicePrincipal -AppId $AppId
                   if (-not $sp -or -not $sp.id) { throw "No enterprise application (service principal) with the application id $AppId was found in this tenant." }
                   [string]$sp.id }
@@ -210,7 +209,7 @@ $plan = if ($Tagging) {
         -WorkspaceResourceId $ws -DefenderWorkspaceResourceId ([string]$global:SI_DefenderWorkspaceResourceId) -StorageAccountId $stgId `
         -OpenAIKeyVaultId $kvId)
     # SI #1268: a container install's engine identity starts the jobs (the daily flow) -- Container Apps Jobs Contributor PER
-    # ENGINE-OWN JOB (owner decision 3ef43d9b), read back below; a VM / Arc identity (no SI job there) gets none
+    # ENGINE-OWN JOB (owner decision 3ef43d9b), read back below; an identity with no SI job gets none
     $jobsRg = if ("$JobsResourceGroup".Trim()) { "$JobsResourceGroup".Trim() } elseif ("$IdentityResourceGroup".Trim()) { "$IdentityResourceGroup".Trim() } else { '' }
     if ($jobsRg -and -not $OnlyAppPermissions) {
         $jobsList = @()
@@ -370,6 +369,6 @@ if ($missing) {
     foreach ($t in $tasks) { Write-Host ('  ' + $t) -ForegroundColor Yellow }
 } else { Write-Host '  All grants present.' -ForegroundColor Green }
 Write-Host ''
-if ($PSCmdlet.ParameterSetName -ne 'AppId') { Write-Host '  In config\SecurityInsight.custom.ps1:  $global:SI_AuthMethod = ''ManagedIdentity''  (and $global:SI_ManagedIdentityClientId for a user-assigned identity)' }
+if ($PSCmdlet.ParameterSetName -ne 'AppId') { Write-Host '  The install signs in as this identity: SI_AuthMethod = ManagedIdentity (and SI_ManagedIdentityClientId for a user-assigned identity) on the Settings page.' }
 exit [int]($missing -gt 0)
 } finally { Stop-SIScriptRun -Run $siRun }

@@ -10,8 +10,7 @@ BeforeDiscovery {
     $script:_V22Root       = $_v22
     $script:_LauncherRoot  = Join-Path $_v22 'launcher'
     $script:_ContainerRoot = Join-Path $_v22 'container'
-    $script:_LauncherPs1   = Get-ChildItem -Path $script:_LauncherRoot -Filter 'launcher.*-vm.ps1' -Recurse -File -ErrorAction SilentlyContinue
-    $script:_InternalLaunchers = $script:_LauncherPs1 | Where-Object Name -eq 'launcher.internal-vm.ps1'
+
 }
 
 BeforeAll {
@@ -28,12 +27,9 @@ BeforeAll {
 Describe 'LauncherTopology' {
 # ============================================================================
 
-    It '<_> has launcher.community-vm.ps1' -ForEach @('endpoint','identity','azure','publicip','risk-analysis','privilege-tier-classifier','asset-trend','asset-tagging') {
-        Test-Path (Join-Path $script:LauncherRoot "$_\launcher.community-vm.ps1") | Should -BeTrue
-    }
-
-    It '<_> has launcher.internal-vm.ps1' -Tag 'PrivateRepo' -ForEach @('endpoint','identity','azure','publicip','risk-analysis','privilege-tier-classifier','asset-trend','asset-tagging') {
-        Test-Path (Join-Path $script:LauncherRoot "$_\launcher.internal-vm.ps1") | Should -BeTrue
+    It 'no server (VM) launcher ships any more (DATA-SI3-B007): the engines run as container jobs only' {
+        @(Get-ChildItem -Path $script:LauncherRoot -Filter 'launcher.*-vm.ps1' -Recurse -File -ErrorAction SilentlyContinue).Count | Should -Be 0
+        Test-Path (Join-Path $script:LauncherRoot '_lib\Initialize-LauncherConfig.ps1') | Should -BeFalse
     }
 
     It '<_> has launcher.manifest.json with required fields' -ForEach @('endpoint','identity','azure','publicip','risk-analysis','privilege-tier-classifier','asset-trend','asset-tagging') {
@@ -52,30 +48,6 @@ Describe 'LauncherTopology' {
         Test-Path (Join-Path $script:LauncherRoot "$_\LauncherConfig.custom.sample.ps1") | Should -BeTrue
     }
 
-    It 'every launcher.*-vm.ps1 tokenizes' {
-        # Single test (avoids -ForEach + script:var scope-leak). Walks all launchers, reports any parse fail.
-        $launchers = Get-ChildItem -Path $script:LauncherRoot -Filter 'launcher.*-vm.ps1' -Recurse -File
-        $bad = @()
-        foreach ($l in $launchers) {
-            $err = $null
-            [void][System.Management.Automation.PSParser]::Tokenize((Get-Content -Raw -LiteralPath $l.FullName), [ref]$err)
-            if ($err -and $err.Count) { $bad += "$($l.Directory.Name)/$($l.Name): $($err[0].Message)" }
-        }
-        $bad | Should -BeNullOrEmpty -Because "$($bad.Count) launcher(s) failed to tokenize: $($bad -join '; ')"
-    }
-
-    It 'every internal-vm launcher loads LauncherConfig.defaults.ps1 (direct dot-source OR via Initialize-LauncherConfig)' {
-        $internals = Get-ChildItem -Path $script:LauncherRoot -Filter 'launcher.internal-vm.ps1' -Recurse -File
-        $missing = @()
-        foreach ($l in $internals) {
-            $body = Get-Content -Raw -LiteralPath $l.FullName
-            # Accept either the direct dot-source pattern OR the Initialize-LauncherConfig helper (preferred new pattern).
-            if ($body -notmatch 'LauncherConfig\.locked\.ps1' -and $body -notmatch 'Initialize-LauncherConfig') {
-                $missing += $l.Directory.Name
-            }
-        }
-        $missing | Should -BeNullOrEmpty -Because "$($missing.Count) internal-vm launcher(s) miss BOTH LauncherConfig.defaults.ps1 dot-source AND Initialize-LauncherConfig: $($missing -join ', ')"
-    }
 }
 
 # ============================================================================
@@ -118,7 +90,7 @@ Describe 'ContainerArtifacts' {
 Describe 'BootstrapEntrypoints' {
 # ============================================================================
 
-    It '<_> exists + parses' -ForEach @('Bootstrap-Auth.ps1','Bootstrap-Storage.ps1','Bootstrap-ContainerAppJob.ps1','Setup-SecurityInsight-Unattended.ps1') {
+    It '<_> exists + parses' -ForEach @('Bootstrap-ContainerAppJob.ps1') {
         $p = Join-Path $script:V22Root $_
         Test-Path $p | Should -BeTrue
         $err = $null
@@ -126,10 +98,8 @@ Describe 'BootstrapEntrypoints' {
         if ($err -and $err.Count) { throw ("Parse error: " + $err[0].Message) }
     }
 
-    It 'Bootstrap-Auth.ps1 references SI_SPN auth machinery' {
-        $body = Get-Content -Raw -LiteralPath (Join-Path $script:V22Root 'Bootstrap-Auth.ps1')
-        # Loosened: file uses SI_SPN_AppId / SI_SPN_Secret. Cert-auth path planned but not landed yet.
-        $body | Should -Match 'SI_SPN_'
+    It '<_> is retired with the file and server routes (DATA-SI3-B007: the guided install is the only way to install)' -ForEach @('Bootstrap-Auth.ps1','Bootstrap-Storage.ps1','Setup-SecurityInsight-Unattended.ps1') {
+        Test-Path (Join-Path $script:V22Root $_) | Should -BeFalse
     }
 }
 

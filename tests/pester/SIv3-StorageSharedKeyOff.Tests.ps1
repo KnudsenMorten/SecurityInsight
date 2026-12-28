@@ -4,8 +4,8 @@
 
     Operator 2026-10-05: "shared storage off new, use mi". What must hold:
       * every install path that CREATES the storage account creates it with allowSharedKeyAccess = false,
-        defaultToOAuthAuthentication = true, TLS 1.2 and no public blob access (Bootstrap-Storage end to end on a fake
-        Azure Resource Manager; Initialize-SIInfra through the same create gate --
+        defaultToOAuthAuthentication = true, TLS 1.2 and no public blob access (Initialize-SIInfra through the one create gate;
+        Bootstrap-Storage.ps1 is retired with the server-install route, DATA-SI3-B007 --
         a collection run creates no storage account at all);
       * an EXISTING account is not changed automatically: setup\Set-SIStorageSharedKey.ps1 reports, and -Disable switches
         it off only when nothing still uses a key (key / SAS traffic, a queue scaler without an identity, an older
@@ -68,7 +68,7 @@ Describe 'every install path that creates the storage account creates it with sh
     }
 
     It 'WIRING -- <_> creates the account through the one create gate (New-SIAzStorageAccount)' -ForEach @(
-        'Bootstrap-Storage.ps1', 'setup\ConfigWizard\backend\Initialize-SIInfra.ps1'
+        'setup\ConfigWizard\backend\Initialize-SIInfra.ps1'   # (DATA-SI3-B007: Bootstrap-Storage.ps1 retired with the server-install route)
     ) {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot $_), [ref]$null, [ref]$null)
         $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-SIAzStorageAccount' }, $true))
@@ -84,45 +84,6 @@ Describe 'every install path that creates the storage account creates it with sh
             $c | Should -Not -Match 'New-SIAzStorageAccount|''storage''\s*,\s*''account''\s*,\s*''create'''
         }
         (Get-Content -LiteralPath (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1') -Raw) | Should -Match "RelativePath 'setup/ConfigWizard/backend/Initialize-SIInfra.ps1'"
-    }
-
-    Context 'Bootstrap-Storage end to end on a fake Azure Resource Manager -- a NEW account' {
-        BeforeAll {
-            . (Join-Path $script:SIRoot 'setup\_shared\SI-SetupAzure.ps1')
-            $script:keepEngine = $global:SI_AzureAccess_Engine; $script:keepIngest = $global:SI_LogIngest_Engine
-        }
-        AfterAll {
-            $global:SI_AzureAccess_Engine = $script:keepEngine; $global:SI_LogIngest_Engine = $script:keepIngest
-            Remove-Variable -Scope Global -Name SI_AzRestState, SISkoFake -ErrorAction SilentlyContinue
-        }
-        It 'PUTs the account with allowSharedKeyAccess = false, defaultToOAuthAuthentication = true, TLS 1.2, no public blob' {
-            $global:SISkoFake = [System.Collections.Generic.List[object]]::new()
-            Mock Connect-SISetupAzure { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-1'; Name = 'sub one' }; Tenant = [pscustomobject]@{ Id = 't1' } } }
-            Mock Get-SISetupSubscriptionId { 'sub-1' }
-            Mock Get-SIAzRestSubscriptionId { 'sub-1' }
-            Mock Get-SIAzStorageAccount { $null }
-            Mock New-SIAzStorageContextRest { [pscustomobject]@{ StorageAccountName = 'stsitest01' } }
-            Mock Start-Sleep { }
-            Mock Invoke-SIArm {
-                $m = if ($Method) { $Method } else { 'GET' }
-                $global:SISkoFake.Add([pscustomobject]@{ Method = $m; Path = $Path; Body = $Body })
-                if ($Path -like '*/managementPolicies/default') { if ($m -eq 'GET') { return $null }; return [pscustomobject]@{ id = $Path; properties = $Body.properties } }
-                if ($Path -match '/storageAccounts/[^/]+$' -and $m -eq 'GET') {
-                    return [pscustomobject]@{ name = 'stsitest01'; id = $Path; location = 'westeurope'; properties = [pscustomobject]@{ provisioningState = 'Succeeded'; primaryEndpoints = [pscustomobject]@{ blob = 'https://stsitest01.blob.core.windows.net/' } } }
-                }
-                if ($m -eq 'GET') { return $null }
-                return [pscustomobject]@{ name = ($Path -split '/')[-1]; id = $Path }
-            }
-            $null = & (Join-Path $script:SIRoot 'Bootstrap-Storage.ps1') -ResourceGroupName 'rg-si' -StorageAccountName 'stsitest01' -Engines 'endpoint' 6>$null
-            $put = @($global:SISkoFake | Where-Object { $_.Method -eq 'PUT' -and $_.Path -match '/storageAccounts/stsitest01$' })
-            $put.Count | Should -Be 1
-            $p = $put[0].Body.properties
-            $p.allowSharedKeyAccess | Should -BeFalse
-            $p.defaultToOAuthAuthentication | Should -BeTrue
-            $p.minimumTlsVersion | Should -Be 'TLS1_2'
-            $p.allowBlobPublicAccess | Should -BeFalse
-            @($global:SISkoFake | Where-Object { $_.Path -match '(?i)listKeys|listAccountSas' }).Count | Should -Be 0
-        }
     }
 }
 

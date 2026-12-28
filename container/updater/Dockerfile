@@ -8,7 +8,7 @@
 # (installed as a .NET tool under /usr/share/powershell, /usr/bin/pwsh links to it) on the .NET 10 runtime. The old
 # powershell:lts-ubuntu-22.04 image carried PowerShell 7.4 on .NET 8, both out of support on 2026-11-10. Runs as root,
 # as the old base did (no USER is set). Pinned by digest (release\Update-SIBaseImageDigests.ps1).
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:5545bf4f5f5188257bfb050ddc66001bb2307f92d198d637108ffd9e397ec644
 # so that the base's packages are built anew once
 LABEL org.securityinsight.base-packages="2026-12-17"
 
@@ -81,6 +81,8 @@ COPY config/settings.catalog.locked.json /si/config/
 # ... and SI_UPDATER_OUTPUTS: the output column writer (the web app's own statement), the output maps and the data-out
 # catalog the allow-list is derived from -- not the data model's other templates
 COPY engine/pro-settings/SI-OutputColumnWrite.ps1 /si/engine/pro-settings/
+# DATA-SI3-B004: the post-roll step that takes the direct write on cfg.Setting away (container/updater/_shared/SI-UpdaterSettingDeny.ps1)
+COPY engine/pro-settings/SI-SettingWriteDeny.ps1 engine/pro-settings/SI-SettingsHistory.ps1 /si/engine/pro-settings/
 COPY data-model/outputs/ /si/data-model/outputs/
 COPY config/data-out.locked.json /si/config/
 # ... and SI_UPDATER_REPORTS (owner 2026-11-19): the shipped report catalog and the mandatory controls the allow-list is

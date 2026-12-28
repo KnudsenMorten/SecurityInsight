@@ -54,6 +54,13 @@ public sealed class CatalogSetting
     [JsonPropertyName("setupOnly")] public bool SetupOnly { get; init; }
     public const string SetupOnlyNote = "Changed by running setup";
 
+    /// DATA-SI3-B004 (framework DATA-IN-SQL-1 point 2b): a CONTROL SWITCH -- it can silence a control (a guard, an alert, a
+    /// gate). A change is applied at once by one person -- no second approval (owner 2026-12-22) -- and is audited
+    /// (settings.control.changed, written by cfg.SettingSet) and alerted (SettingsWriter.ControlAlertLine).
+    [JsonPropertyName("control")] public bool Control { get; init; }
+    /// The value that holds when a control switch cannot be read on a path that goes on; its safe value.
+    [JsonPropertyName("failSafe")] public JsonElement? FailSafe { get; init; }
+
     /// "More info" (framework SETTING-INFO-1) as the catalog carries it; null for the web app's own settings, which get it
     /// from <see cref="SettingInfoComposer"/> -- read <see cref="MoreInfo"/>.
     [JsonPropertyName("info")] public SettingInfo? Info { get; init; }

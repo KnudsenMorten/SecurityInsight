@@ -216,7 +216,8 @@ public sealed class GetStartedModel : PageModel
         // the free version (owner 2026-10-18): a paid step is not a step of this install -- posting it is refused, server side,
         // never quietly mapped to another step
         if (GetStartedGuide.Steps.FirstOrDefault(s => s.Id.Equals(Step, StringComparison.OrdinalIgnoreCase)) is { } paidStep && GetStartedGuide.IsProStep(paidStep) && Result.Steps.All(x => x.Step.Id != paidStep.Id))
-            return SI.Management.Web.Licensing.ProFeaturePageFilter.Refuse(Request, SI.Management.Web.Licensing.ProFeatures.ForPage(paidStep.Href.Split('?', '#')[0]) ?? SI.Management.Web.Licensing.ProFeatures.Licence);
+            return SI.Management.Web.Licensing.ProFeaturePageFilter.Refuse(Request, SI.Management.Web.Licensing.ProFeatures.ForPage(paidStep.Href.Split('?', '#')[0]) ?? SI.Management.Web.Licensing.ProFeatures.Licence,
+                await HttpContext.RequestServices.GetRequiredService<SI.Management.Web.Licensing.IProLicence>().WhyNotAsync(ct));
         Index = Result.IndexOf(Step);
         var step = Current.Step;
         if (dir == "prev") return Redirect(Href(Previous?.Id ?? step.Id));

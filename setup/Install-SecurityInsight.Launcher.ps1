@@ -172,8 +172,8 @@
 .PARAMETER SupportAccess
     troubleshoot (default) or setup.
 .PARAMETER InstallId
-    The install's name (default securityinsight): its state folder ~/clouddrive/invardia/<installId> keeps the answers,
-    so the install continues with -Resume alone.
+    The install's name (default securityinsight): its state folder, one per tenant and subscription, keeps the answers,
+    so the install continues with -Resume alone (with more than one saved install: -Resume -TenantId -SubscriptionId).
 .PARAMETER ConfigPath
     Kept for compatibility only: a file with the answers, keyed as in setup\install-parameters.json. A parameter given
     wins over it. Not needed: every setting is a parameter.
@@ -188,7 +188,8 @@
     Continue an install that stopped: the release downloaded before is used again (when it is still there), and the
     installer skips the steps already done, with the answers of its first run (a parameter given now changes that one).
 .PARAMETER StatePath
-    The folder for the install's state file. Default: ~/clouddrive/invardia/<installId> (kept by Cloud Shell).
+    The folder for the install's state file. Default: ~/clouddrive/invardia/<installId>.<tenant id>.<subscription id>
+    (one folder per tenant and subscription). A folder that holds another tenant's or subscription's install is refused.
 .PARAMETER Version
     Not used: kept so that older install lines still run. Both editions install the release Invardia serves to the
     install's update ring (-UpdateRing).
@@ -373,6 +374,17 @@ function Get-SILauncherNotePath {
     [IO.Path]::Combine($h, '.invardia', 'securityinsight-launcher.json')
 }
 
+function Get-SILauncherNoteKey {
+    <# PURE. The install's name in the note: the install id, and one short code per tenant and subscription (a hash: the note
+       names no tenant), so two installs on one computer never share an entry. #>
+    param([string]$InstallId, [string]$TenantId, [string]$SubscriptionId)
+    $k = if ("$InstallId".Trim()) { "$InstallId".Trim().ToLowerInvariant() } else { 'securityinsight' }
+    if (-not "$TenantId".Trim() -or -not "$SubscriptionId".Trim()) { return $k }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(('{0}|{1}' -f "$TenantId".Trim(), "$SubscriptionId".Trim()).ToLowerInvariant())) } finally { $sha.Dispose() }
+    '{0}#{1}' -f $k, (-join ($h[0..5] | ForEach-Object { $_.ToString('x2') }))
+}
+
 function Read-SILauncherNote {
     param([string]$Path)
     $o = @{}
@@ -385,7 +397,7 @@ function Read-SILauncherNote {
 }
 
 function Write-SILauncherNote {
-    <# The note: per install id, the download folder and its version only -- never a parameter, never a secret. #>
+    <# The note: per install (Get-SILauncherNoteKey), the download folder and its version only -- never a parameter, never a secret. #>
     param([string]$Path, [hashtable]$Note)
     $d = [IO.Path]::GetDirectoryName($Path)
     if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
@@ -764,24 +776,56 @@ function Test-SILauncherPackage {
     [pscustomobject]@{ Ok = $true; Reason = ''; Manifest = $m; Version = "$($m.version)".Trim(); DownloadUrl = $dl; Sequence = $chk.Sequence; Kind = $Kind }
 }
 
+function Get-SILauncherStoredInstall {
+    <#
+        The saved install -Resume continues, from the state folders' config.json (written by the installer; the same folders
+        and the same choice as its Resolve-SIInstallDirectConfig): -StatePath, else ~/clouddrive/invardia/<installId>.<tenant
+        id>.<subscription id> and the folder <installId> of an older release. -TenantId / -SubscriptionId: only that one.
+        Returns @{ Found; TenantId; SubscriptionId; SupportAppId } -- the last three only when exactly one fits. Reads only,
+        never throws.
+    #>
+    param([string]$StatePath, [string]$InstallId = 'securityinsight', [string]$TenantId, [string]$SubscriptionId)
+    $o = @{ Found = 0; TenantId = ''; SubscriptionId = ''; SupportAppId = '' }
+    try {
+        $id = if ("$InstallId".Trim()) { "$InstallId".Trim() } else { 'securityinsight' }
+        $explicit = [bool]"$StatePath".Trim()
+        if ($explicit) { $dirs = @("$StatePath".Trim()) } else {
+            $h = if ($HOME) { $HOME } else { [Environment]::GetFolderPath('UserProfile') }
+            $root = [IO.Path]::Combine($h, 'clouddrive', 'invardia')
+            $dirs = @()
+            if ([IO.Directory]::Exists($root)) {
+                $rx = '^' + [regex]::Escape($id) + '\.[0-9a-f-]{36}\.[0-9a-f-]{36}$'
+                $dirs = @([IO.Directory]::GetDirectories($root) | Where-Object { [IO.Path]::GetFileName($_) -match $rx } | Sort-Object)
+            }
+            $dirs += [IO.Path]::Combine($root, $id)
+        }
+        $t = "$TenantId".Trim(); $s = "$SubscriptionId".Trim(); $found = [ordered]@{}
+        foreach ($d in $dirs) {
+            $p = [IO.Path]::Combine($d, 'config.json')
+            if (-not [IO.File]::Exists($p)) { continue }
+            $c = $null; try { $c = [IO.File]::ReadAllText($p) | ConvertFrom-Json } catch { continue }
+            $get = { param($n) if ($c -and $c.PSObject.Properties[$n]) { "$($c.$n)".Trim().ToLowerInvariant() } else { '' } }
+            $ct = & $get 'tenantId'; $cs = & $get 'subscriptionId'
+            if (-not $explicit -and (-not $ct -or -not $cs)) { continue }
+            if (($t -and $ct -and $ct -ne $t) -or ($s -and $cs -and $cs -ne $s)) { continue }
+            $k = $ct + '|' + $cs
+            if (-not $found.Contains($k)) { $found[$k] = @{ TenantId = $ct; SubscriptionId = $cs; SupportAppId = (& $get 'supportAppId') } }
+        }
+        $o.Found = $found.Count
+        if ($found.Count -eq 1) { $f = @($found.Values)[0]; foreach ($n in 'TenantId', 'SubscriptionId', 'SupportAppId') { $o[$n] = $f[$n] } }
+    } catch { }
+    $o
+}
+
 function Get-SILauncherSavedSupportAppId {
     <#
         Framework INSTALL-HANDOFF (review N2): on -Resume the launcher is the FIRST reader of the hand-over, but -Resume alone
         does not name -SupportAppId -- it is in the install's saved answers (the state folder's config.json, written by the
         first run: Resolve-SIInstallDirectConfig). Returns that supportAppId (a GUID) or ''. Never throws.
     #>
-    param([string]$StatePath, [string]$InstallId = 'securityinsight')
-    try {
-        $dir = if ("$StatePath".Trim()) { "$StatePath".Trim() } else {
-            $h = if ($HOME) { $HOME } else { [Environment]::GetFolderPath('UserProfile') }
-            [IO.Path]::Combine($h, 'clouddrive', 'invardia', $(if ("$InstallId".Trim()) { "$InstallId".Trim() } else { 'securityinsight' }))
-        }
-        $p = [IO.Path]::Combine($dir, 'config.json')
-        if (-not [IO.File]::Exists($p)) { return '' }
-        $c = [IO.File]::ReadAllText($p) | ConvertFrom-Json
-        $v = if ($c -and $c.PSObject.Properties['supportAppId']) { "$($c.supportAppId)".Trim() } else { '' }
-        if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return $v.ToLowerInvariant() }
-    } catch { }
+    param([string]$StatePath, [string]$InstallId = 'securityinsight', [string]$TenantId, [string]$SubscriptionId)
+    $v = [string](Get-SILauncherStoredInstall -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId).SupportAppId
+    if ($v -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { return $v }
     ''
 }
 
@@ -790,8 +834,10 @@ function Clear-SILauncherHandoff {
         Framework INSTALL-HANDOFF (review M1 / LOW 3): the hand-over never outlives the launcher -- whatever way it ends (the
         installer returned, a refusal, a download or check failure): SI_HANDOFF_TOKENS is removed if it is still set, a
         sign-in made FROM the hand-over is ended (its tokens and any fallback refresh token), and the held hand-over and its
-        Support app id are dropped. Any other sign-in (a person's own browser or Cloud Shell sign-in) is kept. Never throws.
+        Support app id are dropped. Any other sign-in (a person's own browser or Cloud Shell sign-in) is kept. The note to the
+        installer that this launcher started it is removed. Never throws.
     #>
+    Remove-Variable -Scope Global -Name SI_SetupLauncherRun -ErrorAction SilentlyContinue
     try { [Environment]::SetEnvironmentVariable('SI_HANDOFF_TOKENS', $null); Remove-Item -Path 'env:SI_HANDOFF_TOKENS' -ErrorAction SilentlyContinue } catch { }
     try {
         # read the state as it is (Get-SISignInState would MAKE an empty one when there is none)
@@ -812,7 +858,17 @@ $dir = ''
 $codeDir = ''
 $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
 # review N2: on -Resume the Support app id comes from the saved answers -- BEFORE the hand-over is read (the sign-in below)
-if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId }
+if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId }
+# -Resume without the two ids: the ONE saved install (its tenant is the one signed in to); more than one is asked below
+$savedCount = 0
+if ($Resume -and -not "$ConfigPath".Trim() -and (-not "$TenantId".Trim() -or -not "$SubscriptionId".Trim())) {
+    $savedInstall = Get-SILauncherStoredInstall -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId
+    $savedCount = [int]$savedInstall.Found
+    if ($savedCount -eq 1) {
+        if (-not "$TenantId".Trim()) { $TenantId = $savedInstall.TenantId }
+        if (-not "$SubscriptionId".Trim()) { $SubscriptionId = $savedInstall.SubscriptionId }
+    }
+}
 try {
 do {
     # ---- SQLADMIN-SUPPORT-NEVER-1 (3.1.99): never as the Invardia Support app -- refused before anything is read or downloaded ----
@@ -825,6 +881,8 @@ do {
         if (-not $supState) { Write-Host 'With -ViaSupportApp, run the install inside a Connect-InvardiaSupport session for this tenant. Nothing was downloaded or installed.' -ForegroundColor Red; $code = 3; break }
         if ("$TenantId".Trim() -and "$($supState.TenantId)".Trim() -ne "$TenantId".Trim()) { Write-Host ('The support session is for tenant {0}, not for -TenantId {1}: connect the session to this tenant first. Nothing was downloaded or installed.' -f $supState.TenantId, $TenantId) -ForegroundColor Red; $code = 3; break }
     }
+    # ---- -Resume with more than one saved install: which one is asked, never guessed ----
+    if ($savedCount -gt 1) { Write-Host ('{0} installs are saved here. Say which one to continue: run the same command with -TenantId ''<tenant id>'' -SubscriptionId ''<subscription id>''. Nothing was downloaded or installed.' -f $savedCount) -ForegroundColor Red; $code = 3; break }
     # ---- framework SUPPORT-JIT-SUB-GRANT-1: -SupportGrantsSubscription is checked here too, before anything is downloaded ----
     $grantSub = ''; $grantHeld = $false
     if ($SupportGrantsSubscription) {
@@ -841,7 +899,7 @@ do {
     if (-not $runInstaller) { $runInstaller = { param([string]$Path, [hashtable]$Arguments) $global:LASTEXITCODE = 0; & $Path @Arguments | Out-Host; [int]$LASTEXITCODE } }
     $tempRoot = if ("$($seam['TempRoot'])".Trim()) { "$($seam['TempRoot'])" } else { [IO.Path]::GetTempPath() }
     $notePath = Get-SILauncherNotePath -NoteDir "$($seam['NoteDir'])"
-    $noteKey = if ("$InstallId".Trim()) { "$InstallId".Trim().ToLowerInvariant() } else { 'securityinsight' }
+    $noteKey = Get-SILauncherNoteKey -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId
     $steps = 5   # the same steps for both editions
 
     # ---- 1. -Resume: the folder of the first run -- used again ONLY when it is the release this launcher installs now ----
@@ -1024,6 +1082,8 @@ do {
     # ring 0 included)
     if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
+    # the installer's ready lines name this file, the one the person has: said in memory only, good for this run
+    $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim() }
     if ($SupportGrantsSubscription -and -not $WhatIfPreference) {
         # framework SUPPORT-JIT-SUB-GRANT-1: the Support app's Contributor on the install subscription for this run only
         Write-Host ('The Invardia Support app gives itself Contributor on subscription {0} for this run only (removed when the installer ends).' -f $grantSub)
@@ -1043,7 +1103,7 @@ do {
         Write-Host 'The downloaded release folder is removed (-KeepDownload keeps it).'
     } elseif ("$dir".Trim() -or $tree) {
         Write-Host ('Release files: {0}' -f $tree)
-        if ($code -ne 0 -and -not $grantHeld) { Write-Host '  The same command with -Resume continues from here.' -ForegroundColor Yellow }
+        if ($code -ne 0 -and -not $grantHeld) { Write-Host '  The same command with -Resume continues from here; when a line above names a change, run that line.' -ForegroundColor Yellow }
     }
 } while ($false)
 } finally {

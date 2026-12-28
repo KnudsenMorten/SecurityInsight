@@ -150,11 +150,6 @@ Describe 'certificate auth works on the community path' {
     It 'the Graph token bridge carries the thumbprint' {
         $script:EngineSrc | Should -Match 'SI_SPN_CertThumbprint\s*=\s*\$global:SpnCertificateThumbprint'
     }
-    It 'the community launcher no longer refuses a certificate' {
-        $src = Get-Content -LiteralPath (Join-Path $script:SIRoot 'launcher\privilege-tier-classifier\launcher.community-vm.ps1') -Raw
-        $src | Should -Not -Match 'certificate auth is not supported'
-        $src | Should -Match "authMethodUsed = 'SPN-Certificate'"
-    }
 }
 
 Describe 'WIRING -- the container dispatches the classifier after it is configured' {

@@ -12,7 +12,12 @@
 
       1. THE KEY PAIR: an RSA 3072 KEY in the install's Key Vault (SI_UPDATER_KEY_VAULT), 'SI-Settings-Handover' --
          a Key Vault key is never exportable, so the private half never leaves the vault; its PUBLIC half and version are
-         published in cfg.SecretHandoverKey for the web app. Created once (keys/create), read on every run (keys/get).
+         published in cfg.SecretHandoverKey for the web app. Read on every run (keys/get). EXPIRY (3.1.121): every version
+         made here expires two years after it was made, and a new version is made once a year (a version without a date gets
+         a dated successor on the first run), so a valid one is always there. A new version that cannot be made leaves the
+         present one in use. An EXPIRED version still decrypts (Microsoft Learn, "About keys", Date-time controlled
+         operations: decrypt and unwrap work outside the nbf / exp window), so a waiting row is never lost to a date. An
+         older version without a date gets one once no waiting row was encrypted with it.
       2. APPLY: every cfg.PendingSecret row -- the data key unwrapped INSIDE the vault (keys/decrypt), the secret decrypted
          here (AES-GCM, bound to the setting, the secret name and the key version), written to Key Vault (secrets PUT, the
          same right the licence step uses), the setting pointed at the secret's NAME (cfg.Setting KeyVaultSecretName), the
@@ -30,9 +35,47 @@
     Nothing here throws into the run: each step returns what it did, in words.
 #>
 
+# a settings write is run again as a whole when the settings' history refuses it (in the updater's image the engine files are under /si)
+foreach ($siRetryLib in [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1'), '/si/engine/_shared/SI-SqlRetry.ps1') {
+    if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $siRetryLib)) { . $siRetryLib }
+}
 $script:SIHandoverKeyName = 'SI-Settings-Handover'
 $script:SIKvApi = '7.4'
 $script:SIHandoverOverdueDays = 3
+# the key's dates: a version lives two years, its successor is made one year before it ends, a warning comes from 90 days before
+$script:SIHandoverKeyLifeDays = 730
+$script:SIHandoverKeyRenewDays = 365
+$script:SIHandoverKeyWarnDays = 90
+$script:SIHandoverOldKeyMinDays = 30     # an older version's date is never nearer than this
+$script:SIHandoverKeyWarnCode = 'si-upd-0833'
+
+function ConvertTo-SIHandoverUnix {
+    <# PURE. A UTC time as whole seconds since 1970 (Key Vault's date form). #>
+    param([Parameter(Mandatory)][datetime]$Time)
+    [long][Math]::Floor(($Time.ToUniversalTime() - [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalSeconds)
+}
+
+function ConvertFrom-SIHandoverUnix {
+    <# PURE. Key Vault's seconds since 1970 -> a UTC time; $null when there is none. #>
+    param([AllowNull()]$Seconds)
+    $n = [long]0
+    if ($null -eq $Seconds -or -not [long]::TryParse("$Seconds", [ref]$n) -or $n -le 0) { return $null }
+    try { [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddSeconds($n) } catch { $null }
+}
+
+function Test-SIHandoverKeyRenewalDue {
+    <#
+        PURE. Must a new version of the hand-over key be made now? Yes when the present one has no expiry date, or when that
+        date is a year away or less (= the version is a year old). Never when the present version was made within the last day:
+        a second run the same day, or a vault whose clock is a little ahead, makes no second version.
+    #>
+    param([AllowNull()]$Attributes, [Parameter(Mandatory)][datetime]$Now)
+    $exp = ConvertFrom-SIHandoverUnix $(if ($Attributes) { $Attributes.exp } else { $null })
+    $made = ConvertFrom-SIHandoverUnix $(if ($Attributes) { $Attributes.created } else { $null })
+    if ($made -and ($Now - $made).TotalDays -lt 1 -and -not ($exp -and $exp -le $Now)) { return $false }
+    if (-not $exp) { return $true }
+    ($exp - $Now).TotalDays -le $script:SIHandoverKeyRenewDays
+}
 
 function ConvertTo-SIB64Url {
     <# PURE. base64url (no padding). #>
@@ -124,35 +167,111 @@ SELECT N'Published' AS Outcome;
     $r = $rows[0]; if ($r -is [System.Collections.IDictionary]) { [string]$r['Outcome'] } else { [string]$r.Outcome }
 }
 
+function Get-SIHandoverPublishedExpiry {
+    <# The expiry date of the key version the web app uses now, from what was published (cfg.SecretHandoverKey) -- for a run
+       that cannot read the vault. $null = no date there, or not readable. #>
+    param($Store)
+    if (-not $Store) { return $null }
+    try {
+        $rows = @(& $Store.Invoke "IF OBJECT_ID(N'cfg.SecretHandoverKey') IS NOT NULL SELECT TOP (1) PublicJwk FROM cfg.SecretHandoverKey WHERE IsCurrent = 1 ORDER BY PublishedAt DESC" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+        if (-not $rows.Count) { return $null }
+        ConvertFrom-SIHandoverUnix (([string](Get-SIRowValue $rows[0] 'PublicJwk')) | ConvertFrom-Json).exp
+    } catch { $null }
+}
+
 function Initialize-SIUpdaterHandoverKey {
     <#
-        Step 1: the hand-over key in -VaultName (created when missing: RSA 3072, never exportable) and its public half
-        published for the web app. Returns @{ Ok; KeyVersion; Created; Reason; NeedsSetup (the updater lacks its Key Vault right:
-        a customer action, not a failure -- ring 1 2026-10-10) }.
+        Step 1: the hand-over key in -VaultName and its public half, with its expiry date, published for the web app. A new
+        version (RSA 3072, never exportable, expires two years from now) is made when the key is missing and when it is due
+        (Test-SIHandoverKeyRenewalDue). A new version that cannot be made leaves the present one published and in use; with
+        no version still valid the web app refuses to take a secret, and Ok is $false. Returns
+        @{ Ok; KeyVersion; Created; Reason; NeedsSetup (the updater lacks its Key Vault right: a customer action, not a
+        failure -- ring 1 2026-10-10); ExpiresUtc ($null = no date); RenewalFailed (why no new version could be made, or '') }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$VaultName, $Store)
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$VaultName, $Store, [datetime]$Now = [datetime]::UtcNow)
     $base = 'https://{0}.vault.azure.net/keys/{1}' -f $VaultName, $script:SIHandoverKeyName
-    $out = { param($ok, $ver, $created, $why, $setup = $false) [pscustomobject]@{ Ok = $ok; KeyVersion = $ver; Created = $created; Reason = $why; NeedsSetup = [bool]$setup } }
-    $created = $false
+    $exp = $null; $renewWhy = ''
+    $out = { param($ok, $ver, $created, $why, $setup = $false) [pscustomobject]@{ Ok = $ok; KeyVersion = $ver; Created = $created; Reason = $why; NeedsSetup = [bool]$setup; ExpiresUtc = $exp; RenewalFailed = $renewWhy } }
+    $good = { param($a) $a.Status -ge 200 -and $a.Status -lt 300 -and $a.Json -and $a.Json.key }
+    $created = $false; $renewStatus = 0
     $g = Invoke-SIHandoverKv -Rest $Rest -Uri ('{0}?api-version={1}' -f $base, $script:SIKvApi)
-    if ($g.Status -eq 404) {
-        $body = [ordered]@{ kty = 'RSA'; key_size = 3072; key_ops = @('decrypt', 'encrypt'); attributes = [ordered]@{ enabled = $true; exportable = $false }
+    $have = & $good $g
+    if ($g.Status -eq 404 -or ($have -and (Test-SIHandoverKeyRenewalDue -Attributes $g.Json.attributes -Now $Now))) {
+        $body = [ordered]@{ kty = 'RSA'; key_size = 3072; key_ops = @('decrypt', 'encrypt')
+            attributes = [ordered]@{ enabled = $true; exportable = $false; exp = (ConvertTo-SIHandoverUnix $Now.AddDays($script:SIHandoverKeyLifeDays)) }
             tags = [ordered]@{ purpose = 'SecurityInsight secret hand-over: the web app encrypts, the updater decrypts in the vault' } }
-        $g = Invoke-SIHandoverKv -Rest $Rest -Method POST -Uri ('{0}/create?api-version={1}' -f $base, $script:SIKvApi) -Body $body
-        $created = $true
+        $n = Invoke-SIHandoverKv -Rest $Rest -Method POST -Uri ('{0}/create?api-version={1}' -f $base, $script:SIKvApi) -Body $body
+        if (-not $have -or (& $good $n)) { $g = $n; $created = [bool](& $good $n) }
+        else { $renewStatus = $n.Status; $renewWhy = 'a new version of the hand-over key could not be made: ' + (Get-SIHandoverPlainReason -Status $n.Status -What key) }
     }
-    if ($g.Status -lt 200 -or $g.Status -ge 300 -or -not $g.Json -or -not $g.Json.key) {
+    if (-not (& $good $g)) {
+        $exp = Get-SIHandoverPublishedExpiry -Store $Store
         return (& $out $false '' $created ('The secure hand-over is not ready: ' + (Get-SIHandoverPlainReason -Status $g.Status -What key)) ($g.Status -in @(401, 403)))
     }
     $k = $g.Json.key
+    $exp = ConvertFrom-SIHandoverUnix $(if ($g.Json.attributes) { $g.Json.attributes.exp } else { $null })
     $ver = ([string]$k.kid).TrimEnd('/').Split('/')[-1]
     if (-not $ver -or -not $k.n -or -not $k.e) { return (& $out $false '' $created 'The secure hand-over is not ready: the hand-over key in your Key Vault is not an RSA key. It is made again on the next run.') }
     if ($Store) {
-        $jwk = ConvertTo-Json -InputObject ([ordered]@{ kty = 'RSA'; n = [string]$k.n; e = [string]$k.e }) -Compress
+        # the date travels WITH the public half (one text, one write): no other column, and an older web app does not read it
+        $pub = [ordered]@{ kty = 'RSA'; n = [string]$k.n; e = [string]$k.e }
+        if ($exp) { $pub.exp = ConvertTo-SIHandoverUnix $exp }
+        $jwk = ConvertTo-Json -InputObject $pub -Compress
         try { $null = Publish-SIHandoverKey -Store $Store -KeyVersion $ver -KeyName $script:SIHandoverKeyName -PublicJwk $jwk }
         catch { return (& $out $false $ver $created ('The secure hand-over key could not be published in the Pro database: ' + $_.Exception.Message)) }
     }
-    & $out $true $ver $created ('secure hand-over key {0} (version {1})' -f $(if ($created) { 'created' } else { 'present' }), $ver)
+    if ($exp -and $exp -le $Now) {
+        return (& $out $false $ver $created ('The secure hand-over takes no new secret: its key expired on {0:yyyy-MM-dd} and {1}' -f $exp, $(if ($renewWhy) { $renewWhy } else { 'the vault gave no new version with a later date.' })) ($renewStatus -in @(401, 403)))
+    }
+    & $out $true $ver $created ('secure hand-over key {0} (version {1}{2})' -f $(if ($created) { 'created' } else { 'present' }), $ver, $(if ($exp) { ', expires {0:yyyy-MM-dd}' -f $exp } else { ', without an expiry date' }))
+}
+
+function Get-SIHandoverKeyWarning {
+    <# PURE. The text of the expiry warning (si-upd-0833) from 90 days before the hand-over key's date, '' before that or
+       without a date. #>
+    param([AllowNull()]$Key, [Parameter(Mandatory)][datetime]$Now)
+    if (-not $Key -or -not $Key.PSObject.Properties['ExpiresUtc'] -or -not $Key.ExpiresUtc) { return '' }
+    $left = ([datetime]$Key.ExpiresUtc - $Now).TotalDays
+    if ($left -gt $script:SIHandoverKeyWarnDays) { return '' }
+    $why = if ("$($Key.RenewalFailed)".Trim()) { [string]$Key.RenewalFailed } elseif (-not $Key.Ok) { [string]$Key.Reason } else { 'no new version has been made yet.' }
+    if ($left -le 0) { return ('the key that protects secrets pasted in the web app expired on {0:yyyy-MM-dd}: the web app takes no new secret until it is renewed. Secrets that wait are still stored. {1}' -f $Key.ExpiresUtc, $why) }
+    'the key that protects secrets pasted in the web app expires on {0:yyyy-MM-dd} and is not renewed yet; until then everything works. {1}' -f $Key.ExpiresUtc, $why
+}
+
+function Set-SIHandoverOldKeyExpiry {
+    <#
+        The older versions of the hand-over key WITHOUT an expiry date get one: two years after they were made, never nearer
+        than 30 days from now (so never in the past). Not the version in use (-CurrentVersion), and not one that a waiting row
+        (cfg.PendingSecret) was encrypted with. Waiting rows or versions that cannot be read = nothing is changed. The date of a
+        version that has one is never changed. Same right as making the key. Never throws; returns the lines to log.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$VaultName, [Parameter(Mandatory)]$Store,
+          [Parameter(Mandatory)][string]$CurrentVersion, [datetime]$Now = [datetime]::UtcNow)
+    try {
+        $open = New-Object System.Collections.Generic.List[object]
+        $root = 'https://{0}.vault.azure.net/' -f $VaultName
+        $next = '{0}keys/{1}/versions?api-version={2}' -f $root, $script:SIHandoverKeyName, $script:SIKvApi
+        for ($page = 0; $next -and $page -lt 20; $page++) {
+            $l = Invoke-SIHandoverKv -Rest $Rest -Uri $next
+            if ($l.Status -lt 200 -or $l.Status -ge 300 -or -not $l.Json) { return 'the older versions of the hand-over key could not be read -- the next run looks again' }
+            foreach ($i in @($l.Json.value | Where-Object { $_ })) {
+                $v = ([string]$i.kid).TrimEnd('/').Split('/')[-1]
+                if ($v -match '^[0-9A-Za-z]{1,64}$' -and $v -cne $CurrentVersion -and -not (ConvertFrom-SIHandoverUnix $i.attributes.exp)) { $open.Add([pscustomobject]@{ Version = $v; Created = (ConvertFrom-SIHandoverUnix $i.attributes.created) }) }
+            }
+            $next = [string]$l.Json.nextLink
+            if ($next -and -not $next.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $next = '' }   # only ever this vault
+        }
+        if (-not $open.Count) { return }
+        $waiting = @(Get-SIPendingSecretRows -Store $Store | ForEach-Object { [string](Get-SIRowValue $_ 'KeyVersion') })
+        foreach ($o in $open) {
+            if ($waiting -ccontains $o.Version) { 'version {0} of the hand-over key has no expiry date yet: a waiting secret was encrypted with it' -f $o.Version; continue }
+            $date = $Now.AddDays($script:SIHandoverOldKeyMinDays)
+            if ($o.Created -and $o.Created.AddDays($script:SIHandoverKeyLifeDays) -gt $date) { $date = $o.Created.AddDays($script:SIHandoverKeyLifeDays) }
+            $p = Invoke-SIHandoverKv -Rest $Rest -Method PATCH -Uri ('{0}keys/{1}/{2}?api-version={3}' -f $root, $script:SIHandoverKeyName, $o.Version, $script:SIKvApi) -Body ([ordered]@{ attributes = [ordered]@{ exp = (ConvertTo-SIHandoverUnix $date) } })
+            if ($p.Status -ge 200 -and $p.Status -lt 300) { 'the older version {0} of the hand-over key now expires on {1:yyyy-MM-dd}' -f $o.Version, $date }
+            else { 'WARNING: the older version {0} of the hand-over key got no expiry date: {1}' -f $o.Version, (Get-SIHandoverPlainReason -Status $p.Status -What key) }
+        }
+    } catch { 'the older versions of the hand-over key were not dated ({0}) -- the next run looks again' -f (("$($_.Exception.Message)") -split "`n")[0] }
 }
 
 function Get-SIPendingSecretRows {
@@ -212,21 +331,18 @@ function Complete-SIPendingSecret {
     # #822: a CONNECTOR secret (connector:name/ref) -- the connector row already names the secret, so no setting is pointed
     # at it; both kinds leave the 'secret-stored' line the page reads ("set at ... by ...", never the value)
     $sql = (Get-SICompletePendingSecretSql -Connector:($SettingName.StartsWith($script:SIHandoverConnectorTargetPrefix, [StringComparison]::Ordinal)))
-    $null = & $Store.Invoke $sql ([ordered]@{ Id = $PendingId; Name = $SettingName; Kv = $SecretName; By = $By }) 'nonquery'
+    $null = Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Mode nonquery -Sql $sql -Params ([ordered]@{ Id = $PendingId; Name = $SettingName; Kv = $SecretName; By = $By })
 }
 
 function Get-SICompletePendingSecretSql {
     <# PURE. The one transaction that completes a stored secret: a setting is pointed at its name (not a connector secret);
        the 'secret-stored' line is written; the pending row deleted. #>
     param([switch]$Connector)
+    # DATA-SI3-B004: the setting is written ONLY through cfg.SettingSet, the one writer of cfg.Setting (its change-log row in the
+    # same transaction; nothing written when it already names this secret)
     $setting = if ($Connector) { '' } else { @'
-DECLARE @old nvarchar(max) = (SELECT COALESCE(ValueJson, N'keyvault:' + KeyVaultSecretName) FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name AND Scope = N'solution');
-IF EXISTS (SELECT 1 FROM cfg.Setting WHERE Name = @Name AND Scope = N'solution')
-    UPDATE cfg.Setting SET ValueJson = NULL, KeyVaultSecretName = @Kv, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Name AND Scope = N'solution';
-ELSE
-    INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@Name, N'solution', NULL, @Kv, @By);
-INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
-VALUES (@Name, N'solution', N'Set', @old, N'keyvault:' + @Kv, @By, N'stored in Key Vault by the updater (handed over in the web app; the value is never recorded)');
+EXEC cfg.SettingSet @Name = @Name, @Scope = N'solution', @Action = N'Set', @KvName = @Kv, @ChangedBy = @By,
+     @Reason = N'stored in Key Vault by the updater (handed over in the web app; the value is never recorded)';
 '@ }
     @"
 SET XACT_ABORT ON;
@@ -280,9 +396,10 @@ function Invoke-SIUpdaterPendingSecrets {
                 if ($null -eq $plain) {
                     $why = 'it could not be decrypted (it was changed after it was handed over). Paste the key again.'
                 } else {
-                    $put = Invoke-SIHandoverKv -Rest $Rest -Method PUT -Uri ('https://{0}.vault.azure.net/secrets/{1}?api-version={2}' -f $SecretVault, $secret, $script:SIKvApi) `
-                               -Body ([ordered]@{ value = $plain; contentType = ('SecurityInsight: {0}' -f $setting) })
-                    $plain = $null
+                    $new = [ordered]@{ value = $plain; contentType = ('SecurityInsight: {0}' -f $setting) }
+                    # no end date: only the customer knows when this value ends (framework SECRET-EXPIRY-1)
+                    $put = Invoke-SIHandoverKv -Rest $Rest -Method PUT -Uri ('https://{0}.vault.azure.net/secrets/{1}?api-version={2}' -f $SecretVault, $secret, $script:SIKvApi) -Body $new
+                    $plain = $null; $new = $null
                     if ($put.Status -lt 200 -or $put.Status -ge 300) { $why = Get-SIHandoverPlainReason -Status $put.Status -What secret }
                     else {
                         try {
@@ -354,7 +471,7 @@ function Remove-SIUpdaterWebSecretGrant {
         Step 3 (CONVERGE-DEFAULTS): the web app's "Key Vault Secrets Officer" at exactly the vault (Select-SIWebSecretGrant)
         is removed. Returns @{ Removed; Reason }. Never throws; a refusal is said in plain words (and reported).
     #>
-    param([Parameter(Mandatory)][string]$VaultId, [AllowEmptyCollection()][string[]]$PrincipalIds)
+    param([Parameter(Mandatory)][string]$VaultId, [AllowEmptyCollection()][string[]]$PrincipalIds, [AllowEmptyString()][string]$ResourceGroupId = '')
     $removed = 0
     foreach ($principal in @($PrincipalIds | Where-Object { $_ })) {
         $list = @()
@@ -363,12 +480,26 @@ function Remove-SIUpdaterWebSecretGrant {
         foreach ($a in @(Select-SIWebSecretGrant -Assignments $list -PrincipalId $principal -VaultId $VaultId)) {
             try { $null = Invoke-SIUpdaterArm -Method DELETE -Path ([string]$a.id) -ApiVersion '2022-04-01' -AllowNotFound; $removed++ }
             catch {
-                $st = if ("$($_.Exception.Message)" -match 'HTTP (\d{3})') { [int]$Matches[1] } else { 0 }
-                return [pscustomobject]@{ Removed = $removed; Reason = ('The web app still holds the right to write secrets in your Key Vault: ' + (Get-SIHandoverPlainReason -Status $st -What grant)) }
+                $em = "$($_.Exception.Message)"
+                $st = if ($em -match 'HTTP (\d{3})') { [int]$Matches[1] } else { 0 }
+                # framework UPDATER-LEAST-PRIV-1: a refused delete (the updater's role-assignment right allows no delete) -- ONE
+                # warning line naming the assignment; the caller logs it. The report below is unchanged.
+                $warn = ''
+                if ($st -in 401, 403 -or $em -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') {
+                    $sc = ''; try { $sc = "$($a.properties.scope)".Trim() } catch { $sc = '' }; if (-not $sc) { $sc = $VaultId }
+                    # (review 3.1.113 S2) 401 = a sign-in failure; 403 outside the install's resource group = no right there at all;
+                    # 403 inside = the role-assignment right allows no delete
+                    $rgL = "$ResourceGroupId".Trim().TrimEnd('/').ToLowerInvariant(); $scL = $sc.TrimEnd('/').ToLowerInvariant()
+                    $fmt = if ($st -eq 401 -or $em -match '(?i)\b401\b') { 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.' }
+                           elseif ($rgL -and $scL -ne $rgL -and -not $scL.StartsWith($rgL + '/')) { 'WARNING: cleanup pending -- the role assignment "{0}" of {1} at {2} lies outside the install''s resource group, where the updater holds no right; Invardia support removes it.' }
+                           else { 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' }
+                    $warn = $fmt -f 'Key Vault Secrets Officer', $principal, $sc
+                }
+                return [pscustomobject]@{ Removed = $removed; Reason = ('The web app still holds the right to write secrets in your Key Vault: ' + (Get-SIHandoverPlainReason -Status $st -What grant)); Warning = $warn }
             }
         }
     }
-    [pscustomobject]@{ Removed = $removed; Reason = $(if ($removed) { 'the web app''s right to write secrets in your Key Vault was removed (it hands secrets to the updater now)' } else { '' }) }
+    [pscustomobject]@{ Removed = $removed; Reason = $(if ($removed) { 'the web app''s right to write secrets in your Key Vault was removed (it hands secrets to the updater now)' } else { '' }); Warning = '' }
 }
 
 function Get-SIUpdaterSecretVault {
@@ -390,30 +521,37 @@ function Get-SIUpdaterSecretVault {
 function Invoke-SIUpdaterSecretHandover {
     <#
         The three steps, in order, for one run. Never throws. Returns @{ Key; Apply; Grant; Report (texts for the run's
-        failure report) }. -Log { param($m) }. -WebApp: the web app's container app (SI_UPDATER_WEB_APP, ca-si-management).
+        failure report); KeyWarning (the key's expiry warning, si-upd-0833, or '') }. -Log { param($m) }. -WebApp: the web app's
+        container app (SI_UPDATER_WEB_APP, ca-si-management).
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, $Store, [Parameter(Mandatory)][string]$KeyVault, [string]$SubscriptionId, [string]$ResourceGroup,
           [string]$WebApp = 'ca-si-management', [scriptblock]$Log = { param($m) }, [datetime]$Now = [datetime]::UtcNow)
     $report = New-Object System.Collections.Generic.List[string]
     $action = New-Object System.Collections.Generic.List[string]
-    $key = $null; $apply = $null; $grant = $null
+    $key = $null; $apply = $null; $grant = $null; $keyWarn = ''
     try {
-        if (-not $Store) { & $Log 'secret hand-over: no Pro database on this install -- nothing to hand over'; return [pscustomobject]@{ Key = $null; Apply = $null; Grant = $null; Report = @(); CustomerAction = @() } }
-        $key = Initialize-SIUpdaterHandoverKey -Rest $Rest -VaultName $KeyVault -Store $Store
+        if (-not $Store) { & $Log 'secret hand-over: no Pro database on this install -- nothing to hand over'; return [pscustomobject]@{ Key = $null; Apply = $null; Grant = $null; Report = @(); CustomerAction = @(); KeyWarning = '' } }
+        $key = Initialize-SIUpdaterHandoverKey -Rest $Rest -VaultName $KeyVault -Store $Store -Now $Now
         & $Log ('secret hand-over: {0}' -f $key.Reason)
+        $keyWarn = Get-SIHandoverKeyWarning -Key $key -Now $Now
+        # long before the date a refused new version is a line in the log: the present one is used, and the next run tries again
+        if ($key.RenewalFailed -and -not $keyWarn) { & $Log ('secret hand-over: WARNING {0} The present version stays in use{1}.' -f $key.RenewalFailed, $(if ($key.ExpiresUtc) { ' until {0:yyyy-MM-dd}' -f $key.ExpiresUtc } else { '' })) }
         # ring 1 2026-10-10 (Invardia fix request): the updater may not use its hand-over key yet = the install has not re-run
         # the updater setup with its role grants since the hand-over arrived. EXPECTED, the customer's action -- never an
         # update failure: reported as a customer action (kv-403) with the exact command (the run's own words stay plain).
         if (-not $key.Ok -and $key.NeedsSetup) { $action.Add(('{0} Command: {1}' -f $key.Reason, (Get-SIHandoverSetupCommand -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup))) }
-        elseif (-not $key.Ok) { $report.Add($key.Reason) }
+        elseif (-not $key.Ok -and -not $keyWarn) { $report.Add($key.Reason) }   # an expired key is said by its own warning
         $apply = Invoke-SIUpdaterPendingSecrets -Rest $Rest -Store $Store -KeyVault $KeyVault -SecretVault (Get-SIUpdaterSecretVault -Store $Store -UpdaterVault $KeyVault) -Now $Now
         foreach ($l in @($apply.Lines)) { & $Log ('secret hand-over: {0}' -f $l) }
         foreach ($o in @($apply.Overdue)) { & $Log ('secret hand-over: REPORTED -- {0}' -f $o); $report.Add($o) }
+        # after the waiting secrets are stored: an older version none of them needs any more gets its date
+        if ($key.Ok -and $key.ExpiresUtc) { foreach ($l in @(Set-SIHandoverOldKeyExpiry -Rest $Rest -VaultName $KeyVault -Store $Store -CurrentVersion $key.KeyVersion -Now $Now)) { if ($l) { & $Log ('secret hand-over: {0}' -f $l) } } }
         if ($SubscriptionId -and $WebApp) {
             $vid = Get-SIUpdaterVaultId -VaultName $KeyVault -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
             if ($vid) {
-                $grant = Remove-SIUpdaterWebSecretGrant -VaultId $vid -PrincipalIds @(Get-SIUpdaterWebPrincipalIds -WebApp $WebApp -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId)
+                $grant = Remove-SIUpdaterWebSecretGrant -VaultId $vid -PrincipalIds @(Get-SIUpdaterWebPrincipalIds -WebApp $WebApp -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup)
                 if ($grant.Reason) { & $Log ('secret hand-over: {0}' -f $grant.Reason) }
+                if ($grant.PSObject.Properties['Warning'] -and "$($grant.Warning)".Trim()) { & $Log ([string]$grant.Warning) }
                 if ($grant.Reason -and -not $grant.Removed) { $report.Add($grant.Reason) }
             }
         }
@@ -421,7 +559,7 @@ function Invoke-SIUpdaterSecretHandover {
         & $Log ('secret hand-over: WARNING {0}' -f $_.Exception.Message)
         $report.Add(('the secret hand-over step stopped: {0}' -f $_.Exception.Message))
     }
-    [pscustomobject]@{ Key = $key; Apply = $apply; Grant = $grant; Report = $report.ToArray(); CustomerAction = $action.ToArray() }
+    [pscustomobject]@{ Key = $key; Apply = $apply; Grant = $grant; Report = $report.ToArray(); CustomerAction = $action.ToArray(); KeyWarning = [string]$keyWarn }
 }
 
 function Invoke-SIUpdaterWebKeyRing {

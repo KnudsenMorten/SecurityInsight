@@ -95,6 +95,8 @@
             <dt>Update source</dt><dd>@us.SourceText</dd>
             <dt>Last check</dt><dd>@Fmt.Time(us.LastCheckUtc ?? us.UpdatedAt)</dd>
             @if (us.Code is not null) { <dt>Code</dt><dd data-kind="code">@us.Code.Summary</dd> }
+            @* 3.1.122: an update that waits says so, with why and since when *@
+            @if (us.WaitsSinceUtc is { } wait) { <dt>Waiting</dt><dd data-update-waits>An update waits since @Fmt.Time(wait)@(us.WaitsWhy is null ? "." : ": " + us.WaitsWhy) <span class="hint">The updater tries again by itself; nobody has to start it.</span></dd> }
             @* CR3 (#657): a pre-release wave -- the version runs here early, with no ring move; never moved back *@
             @if (us.Code?.Wave is { } wave)
             {
@@ -122,6 +124,25 @@
         @foreach (var h in us.Holds)
         {
             <p class="notice warn" role="status" data-hold="true"><strong>On hold</strong> -- @h</p>
+        }
+        @* DATA-SI3-B011: a release held for a manual step is accepted here (a row the updater takes once), never on the job *@
+        @foreach (var ms in Model.ManualStepHolds)
+        {
+            var done = Model.ManualStepAccepted.FirstOrDefault(a => a.Kind == ms.Kind && a.Sequence == ms.Sequence);
+            if (done is not null)
+            {
+                <p class="hint" data-manual-step-accepted="@ms.Kind:@ms.Sequence">Manual step accepted@(string.IsNullOrWhiteSpace(done.ApprovedBy) ? "" : " by " + done.ApprovedBy) -- the updater job applies the @ms.Kind release (sequence @ms.Sequence) on its next run.</p>
+            }
+            else
+            {
+                <form method="post" asp-page-handler="AcceptManualStep" class="actions" data-manual-step="@ms.Kind:@ms.Sequence">
+                    <input type="hidden" name="cat" value="@Model.LicenceCategoryId" />
+                    <input type="hidden" name="StepKind" value="@ms.Kind" />
+                    <input type="hidden" name="StepSequence" value="@ms.Sequence" />
+                    <button type="submit">The manual step is done -- accept the @ms.Kind release (sequence @ms.Sequence)</button>
+                    <span class="hint">The updater job applies it once on its next run; your name is recorded with the acceptance.</span>
+                </form>
+            }
         }
         @if (us.Refused)
         {

@@ -5,7 +5,7 @@
 }
 <h1>Part of SecurityInsight Pro</h1>
 <div class="notice warn" role="status" data-pro-only="@Model.Feature">
-    <strong>@Model.Title</strong> is part of SecurityInsight Pro. This installation has no Pro licence, so the page is not
+    <strong>@Model.Title</strong> is part of SecurityInsight Pro. @if (Model.WhyNot is { } why) { <span data-pro-why>@why</span> <text>The page is not</text> } else { <text>This installation has no Pro licence, so the page is not</text> }
     available here and nothing was done. Everything that shows your risk -- the collection, the assets, Risk Analysis and its
     views, settings and jobs -- works without one.
 </div>

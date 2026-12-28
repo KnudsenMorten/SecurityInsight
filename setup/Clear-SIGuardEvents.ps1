@@ -63,7 +63,7 @@ if (-not $AcknowledgeAll) { throw 'nothing to do: give -AcknowledgeAll (every op
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1'))
 if (-not $Store) {
-    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (or load config\SecurityInsight.custom.ps1: SI_ProSqlServer / SI_ProSqlDatabase)' }
+    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
     $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
 }
 

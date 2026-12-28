@@ -262,7 +262,7 @@ else
         <section class="card" aria-labelledby="h-hist">
             <h2 id="h-hist">History</h2>
             @if (Model.HistoryOnlyNote.Length > 0) { <p class="hint" data-history-only>@Model.HistoryOnlyNote</p> }
-            @if (Model.History.Count == 0) { <p class="hint">No finding of this CI in any loaded collection.</p> }
+            @if (Model.History.Count == 0) { <p class="hint">@Found.Nothing("No finding of this CI in any loaded collection.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
             else
             {
                 <div class="table-wrap">
@@ -272,7 +272,7 @@ else
                             @foreach (var h in Model.History)
                             {
                                 <tr><td><a href="/Collection/Asset?c=@Uri.EscapeDataString(h.CollectionId)&key=@Uri.EscapeDataString(Model.Key!)" aria-current="@(h.CollectionId == Model.Current?.CollectionId ? "true" : "false")">@Fmt.Time(h.CollectionTime)</a></td>
-                                    <td class="num" data-value="@Fmt.Raw(h.Findings)">@Fmt.Int(h.Findings)</td><td class="num" data-value="@Fmt.Raw(h.TotalRisk)">@Fmt.Score(h.TotalRisk)</td><td class="num" data-value="@Fmt.Raw(h.MaxRisk)">@Fmt.Score(h.MaxRisk)</td></tr>
+                                    <td class="num" data-value="@Fmt.Raw(h.Findings)">@Found.Cell(h.Findings, Found.Of(h.CollectionId))</td><td class="num" data-value="@Fmt.Raw(h.TotalRisk)">@Found.HighestCell(h.TotalRisk, Found.Of(h.CollectionId))</td><td class="num" data-value="@Fmt.Raw(h.MaxRisk)">@Found.HighestCell(h.MaxRisk, Found.Of(h.CollectionId))</td></tr>
                             }
                         </tbody>
                     </table>
@@ -282,13 +282,13 @@ else
         <section class="card" aria-labelledby="h-vi">
             <h2 id="h-vi">In the vulnerability close-loop</h2>
             @if (Model.VulnNote is not null) { <p class="hint">@Model.VulnNote</p> }
-            else if (Model.VulnItems.Count == 0) { <p class="hint">The close-loop holds no item for this CI.</p> }
+            else if (Model.VulnItems.Count == 0) { <p class="hint">@Found.Nothing("The close-loop holds no item for this CI.", Found.Now.On("vulnerability"))</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
             else
             {
                 var vOpen = Model.VulnItems[0].OpenTotal ?? Model.VulnItems.Count(v => v.State == "Open");
                 var vClosed = Model.VulnItems[0].ClosedTotal ?? Model.VulnItems.Count(v => v.State != "Open");
                 var vShown = Math.Min(Model.VulnItems.Count, 100);
-                <p class="hint">@Fmt.Int(vOpen) open, @Fmt.Int(vClosed) closed.@if (vShown < vOpen + vClosed) { <text> The @Fmt.Int(vShown) shown are the first, open first.</text> }</p>
+                <p class="hint">@Found.Counted(vOpen, "open", "open", Found.Now.On("vulnerability")), @Found.Counted(vClosed, "closed", "closed", Found.Now.On("vulnerability")).@if (vShown < vOpen + vClosed) { <text> The @Fmt.Int(vShown) shown are the first, open first.</text> }</p>
                 <div class="table-wrap">
                     <table data-sortable data-vuln-items>
                         <thead><tr><th scope="col">Finding</th><th scope="col">Kind</th><th scope="col">Severity</th><th scope="col">State</th><th scope="col">Since</th><th scope="col">Closed</th></tr></thead>

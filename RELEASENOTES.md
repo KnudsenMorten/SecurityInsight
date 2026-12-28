@@ -13,6 +13,264 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.125 — At large installations, the check for unchanged remediation tasks no longer takes many hours
+
+This is 3.1.122 with two fixes. Everything listed under 3.1.122 below applies here too. Versions 3.1.123 and 3.1.124 were not
+released.
+
+### Fixes
+- **fix: faster check for unchanged remediation tasks.** At installations with millions of findings, the step that checks which
+  remediation tasks are unchanged could take minutes on one day and many hours on another. It now reads the data a fixed number
+  of times and keeps the same tasks.
+- **fix: the page about running jobs keeps showing progress in a very long run.** After about a day, a run that was still
+  working could look as if it had stopped. Its sign of progress now goes on until the run ends.
+
+A run that is working when the update arrives is not stopped. The new version starts with the next run, and that
+first run works out all remediation tasks again.
+
+## v3.1.122 — Large reports complete, and honest figures when a report is missing
+
+This is 3.1.121 with fixes and three improvements. Everything listed under 3.1.121 below applies here too.
+
+### Changed
+- **The web app of a new installation runs on demand.** It starts when somebody opens it, and the price estimate follows.
+  Existing installations keep their choice.
+- **The licence and your own certificate show their end date in the Key Vault.** The licence gets the end of its last grace day,
+  the certificate its own end date. A secret that has no end gets no date. If you set an end date on a credential you saved
+  yourself, SecurityInsight keeps it and reminds you in the web app from 30 days ahead.
+- **A saved change waits while Microsoft's sign-in keys cannot be read.** It is checked again by itself, and the page says why
+  no new run starts. SecurityInsight sends a mail when a change waits long or is refused.
+
+### Fixes
+- **fix: large device and identity reports are read in smaller parts.** A request that is larger than Microsoft Defender
+  accepts is divided, and a part that cannot be read is named.
+- **fix: the detailed report of Azure recommendations works at very large installations.** SecurityInsight accounts for every
+  recommendation, and only then the report counts as complete.
+- **fix: the reports about many Global Administrators read only the people who hold the role.**
+- **fix: the reports about sign-ins to internet-exposed devices read only those devices.** Where one device belongs to two
+  assets, the report can now show a row for each.
+- **fix: every report that is read in parts is compared with its source.** If that is not possible, the report says so, and
+  no finding is closed on it.
+- **fix: the score and the counts say when a report has no result yet.** A score reads "at most", a count "at least", and the
+  missing report is named. Such a day is not compared with a day that has every report.
+- **fix: every page and file names a report that is not from the last run, with its date.**
+- **fix: the Risk Analysis mail names each report that was not completed and the date of its last complete result.**
+- **fix: a job that did not run because of the licence says so.** It is shown as "Did not run" with the reason.
+- **fix: an installed Pro licence counts at an installation that is not connected to Invardia.** A Community installation with
+  a valid Pro licence for its tenant becomes Pro.
+- **fix: a licence that cannot be read for a moment is "not known".** Updates go on, and the next run asks again.
+- **fix: only the identities that send mail get the right to send mail.** Rights given earlier are named, not removed.
+
+### Known
+- **Some summary reports can still be not complete at very large installations.** These are attack path summaries, the summary of
+  Azure recommendations and the summary of Defender recommendations. They are shown as not complete, with the reason.
+
+## v3.1.121 — Clean-up, background reads and mails that finish, and Microsoft's image updates for every part of a new installation
+
+This is 3.1.119 with fixes only. Everything listed under 3.1.119, 3.1.117, 3.1.116 and 3.1.115 below applies here too.
+
+### Fixes
+- **fix: older software evidence is cleaned up every night.** A clean-up takes at most about ten minutes; what is left goes
+  with the next nights. The evidence of devices that are still read stays.
+- **fix: the daily vulnerability mail carries its PDF.** The mail and its PDF show the same content.
+- **fix: the background reads finish their work.** The reads of sign-in methods, people searches and group names now reach the
+  database when the regular health check starts them.
+- **fix: the key that protects secrets you paste in the web app is renewed every year.** The update does it by itself, and
+  SecurityInsight says so 90 days ahead if a renewal is late. Secrets that wait to be stored are kept.
+- **fix: the update keeps its record of the database setup complete.** This also holds for an installation that has been
+  running for a long time.
+- **fix: every part of a new installation gets the updates of Microsoft's images.** Setup now ends by labelling every app and
+  job with the version it runs. A label that cannot be written is named with what to do; the installation still finishes.
+- **fix: fewer updates are held when settings move to the database.** The same value written in two ways, or a standard value
+  that only some jobs carry, no longer counts as a difference. A real difference still holds the update.
+- **fix: removing your own certificate authority is done in a safe order.** The certificate is taken off every app and job,
+  then the stored copy is switched off, and the removal is reported as done only when everything is read back. If a step
+  fails, the script names the apps that are without the certificate and the exact command to run again.
+- **fix: setup goes on while Azure is still registering a service.** It waits longer where Azure needs it and says what it
+  waits for. Setting up the web app also goes on when a role assignment is already there. A refusal from Azure still stops it.
+- **fix: large identity reports are checked before they are used.** When such a report is read in several parts, it is
+  compared with its source. If the two differ, the report keeps its last complete result and is shown as not complete.
+  Such a report can show more rows than before. A finding that was closed can open again.
+
+## v3.1.119 — The update checks more of the installation's own setup
+
+This is 3.1.117 with one change to the update. Everything listed under 3.1.117, 3.1.116 and 3.1.115 below applies here too.
+
+### Fixes
+- **fix: an update checks more of the installation's own Azure setup, corrects it where needed and says in the update
+  report what it found.** Where something could not be read, the report says so, and the next update checks it again.
+
+## v3.1.117 — Microsoft's newest .NET images
+
+This is 3.1.116 on Microsoft's newest .NET images, with no other change. Everything listed under 3.1.116 and 3.1.115 below
+applies here too.
+
+### Fixes
+- **fix: SecurityInsight is built on Microsoft's .NET SDK 10.0.405 image of 24 December 2026.** An installation that already
+  runs this image keeps it when it updates.
+
+## v3.1.116 — Community installations update themselves; one daily health report
+
+This is 3.1.115 with two fixes. Everything listed under 3.1.115 below applies here too.
+
+### Fixes
+- **fix: a Community installation updates itself from the first day.** An installation made with this version finds and installs
+  new versions by itself. For a Community installation made with version 3.1.115 or older, run the install command from the
+  SecurityInsight website once more; from then on it updates itself. Settings and data are kept.
+- **fix: the daily health report goes to Invardia once a day.** An installation that is connected to Invardia sends one health
+  report a day at the end of a run, also when many jobs run that day. A run that stopped at its start checks sends its own run
+  report only, so Invardia support sees sooner that something needs attention. What the report holds has not changed.
+
+## v3.1.115 — Updates that never leave your jobs without settings, and an installer that resumes where it stopped
+
+This update also brings everything listed under 3.1.114 and 3.1.112 below: tighter rights for Invardia support and the updater, and your settings in your installation's database with their history. 3.1.113 was not released.
+
+### Action needed
+- **If an update is held, your installation keeps running its version.** The update moves your settings into the database before
+  any job gets the new version and compares every value; if one would change, it is held. An installation that is connected to
+  Invardia needs nothing from you: Invardia support puts it right. If yours is not connected, send the update log to support.
+  Setup scripts and your own configuration files: see "Action needed" under 3.1.112.
+
+### Fixes
+- **fix: the version you run keeps working until the new one has taken over.** Settings that only the new version knows are
+  kept with the update's own record until your jobs and the updater run it, and are written to your settings then. An update
+  that is held, fails or is stopped half way leaves your jobs running, and the next update goes on from there.
+- **fix: a rollback keeps every setting you made.** When your installation goes back to 3.1.111, settings that version does
+  not know -- also those you set yourself -- are kept aside with their value, who set them and when. The next update puts your
+  values back, and the change history names who set them. If a setting cannot be kept aside, the rollback is not started and says which setting it is.
+- **fix: the installer keeps each installation's answers and progress apart.** They are saved per tenant and subscription, so
+  resuming always continues the right installation; one that belongs to another tenant, subscription or resource group is
+  refused before anything is written. For a second installation in the same subscription, give it its own `-InstallId`.
+- **fix: when a region has no capacity, the installer says so and how to go on.** You get a plain message and a ready line to
+  run: try again later, or continue in another region with `-Resume -Location <region>`. What is already made stays where it
+  is. An installation with private networking stays in the region of its virtual network.
+- **fix: Run now and Stop work in the web app of a new installation.** The installer now sets up the queue that carries these
+  requests. Did you first install 3.1.111 or later, and do the buttons do nothing? Then download the installer again and run
+  your install command without `-Resume`; they work after the updater's next run. Always use the newly downloaded installer
+  for this, not the copy you installed with. If the installation is older, or uses the ServiceNow job, write to support first.
+- **fix: running the install command again on a finished installation keeps its identities and its automatic updates.**
+  Does the installation have extra identities from an earlier run? Then run the new installer once, without `-Resume`: the
+  jobs use the right identity again, and the installer lists the extra ones and says which ones an administrator should
+  delete. At its end the installer checks that the automatic updates really run.
+
+## v3.1.114 — Tighter rights for Invardia and the updater, and a clean SQL vulnerability assessment
+
+This update also brings everything listed under 3.1.112 below, which was not released on its own: your settings move into your installation's database with their history, and the action needed there applies.
+
+3.1.113 was not released; its changes ship in this release and are listed here.
+
+### Security
+- **security: support level None in the Invardia portal now means no Invardia access at all.** The Invardia Support app's
+  read-only database user and the support read's database user are removed from every SecurityInsight database at the updater's next
+  full run after the change (not within minutes), and nothing makes them again while the level is None; the support query then says "not used" and raises no alert. Setting the level
+  back makes them again. Your own administrators' access is never changed.
+- **security: the updater's rights are checked at the scope they are approved for.** A right it holds above your
+  installation's resource group (the subscription or a management group) is reported as wider than approved, and it is never
+  copied when an identity moves to its standard name. A role assignment the updater may not remove is named once in its log,
+  with what it is and where it sits. The security review pack now lists the updater's role-assignment right and says plainly
+  that the release signature the updater checks is today's boundary.
+- **security: a held set is released only by a SuperAdmin on Operations > Guards (safety checks).** The command-line release
+  options of the vulnerability connector, the CMDB hand-off and the asset properties job now only apply a release given there
+  (who released it, why, and the plan they saw are kept); a set that is still held is refused, said in the job log and
+  recorded on the audit trail. Invardia support's acceptance of a guard no longer releases held sets either.
+- **security: Microsoft Defender's SQL vulnerability assessment no longer flags SecurityInsight's own database access.** The
+  checks for database owners, members of high-impact database roles and signed procedures listed the access SecurityInsight
+  gives itself by design. Each installation now records which database access it gave, and the updater accepts exactly those
+  rows in Defender's baseline -- only when Defender's latest scan, the database and the record all agree. Anything else stays
+  a finding: an extra database owner, or access an earlier version gave that this version no longer gives. Access that is
+  removed comes out of the baseline again. Nothing is recorded while an Invardia support session is open, a baseline you set
+  yourself is left as it is, and every change is on the audit trail.
+
+### Fixes
+- **fix: an update to this version moves your settings into the database without stopping on settings that the Risk
+  Analysis jobs carried differently.** Where a Risk Analysis job carried another value than the setting you stored, or than
+  its other Risk Analysis jobs, the update now keeps the value your installation really ran with and goes on, instead of
+  holding. Nothing changes in how your jobs run. A value set on purpose on a job, over a stored setting, still holds the
+  update until support has looked at it. If your installation is not connected to Invardia and its update waits for this
+  reason, the update log now says so plainly and tells you where to get help.
+- **fix: an update never stops a running collection run, also when Invardia support starts it at once.** An update ordered
+  for your installation goes first but waits for the run that is going: no new run starts and runs that have not started yet
+  are cancelled, the running run finishes, and the update is installed right after it, followed by one full run. If the run
+  is still going after the update's waiting time, the update says "not updated: still running" and tries again at its next
+  check, every 15 minutes, until it is in.
+- **fix: the daily setup report measures Log Analytics ingestion also while a long step runs.** A step that ran longer than
+  six hours left the ingestion check "not measured"; it now measures the delay from the jobs' own log lines when no step has
+  ended in the last six hours, and says "not measured" only when nothing of SecurityInsight reached the workspace in that time.
+
+### Changed
+- **A release waits when a step of its proof run did not run.** Before a release goes past the first update ring, every step
+  that normally runs is compared with the proof run; a step that could have run and did not now holds the release just like
+  a step that got slower.
+## v3.1.112 — Your settings live in your installation's database, with their history
+
+### Action needed
+- **Install only with the guided install.** The guided install (the two lines at the top of this page, Install-SecurityInsight)
+  is now the only way to install SecurityInsight. The unattended setup (Setup-SecurityInsight-Unattended) and the local
+  setup wizard are retired: they made no database, and every installation has one. A server (VM or Azure Arc) installation
+  is no longer offered -- every SecurityInsight 3 installation runs as Azure Container Apps jobs.
+- **If a setup script stops on a value "set by code".** The first time you run a setup script of this version, it moves the
+  settings in your own configuration files into the database and keeps each file read-only as `<name>.imported`. A line
+  that sets a value by code (a Key Vault read, a condition, a calculation) cannot be moved as it is: the script compares
+  the value it gives with the database's, and when they differ it stops (exit code 2) and names the setting, the file and
+  the line. Do one of these, then run the script again: set the value on the Settings page of the web app, or with
+  `setup\Set-SIProSetting.ps1` (it is never stopped by this check), or remove that line from the file. A value that already
+  matches the database is only noted.
+
+### Changed
+- **Your settings live only in your installation's database, with their history.** Every job, the updater, the web app
+  and every setup script read the settings from the installation's database and write them there -- never from or to a
+  settings file, a value copied onto a job, or a resource group tag. Each job is told where its database and Key Vault
+  are, and stops with one clear line when it does not know them. The values your jobs ran with until now stay on them,
+  unread, so a rollback to 3.1.111 still works; a later version takes them off. Every setting, configuration document, override
+  and connector keeps every earlier version, and each change records who made it and why.
+  The history starts after the database setup job's next run (it runs with every update).
+- **The update holds rather than mix old and new settings.** Before any job gets this version, the update stores each setting
+  the database did not have yet (a setting you changed in the web app is never touched) and compares every value before and
+  after. If one value would change, or the database or the jobs cannot be read, the update is held: nothing changes and your
+  installation keeps its version. A connected installation needs nothing from you: Invardia support gets the names and puts it
+  right. If yours is not connected, send the update log to support. The next nightly update goes on by itself.
+  Once your settings are in the database this step never runs again, so a later change on the Settings page always stands.
+- **Your installation's wiring is kept.** The identity ledger and the web app's sign-in app are kept as your installation's own
+  record, and the vulnerability close-loop's target as its connector, with the mode it ran with: a close-loop that only planned
+  still only plans, and an installation without a close-loop target gets no connector.
+- **The update ring, the updater's switches and your acceptances come from the database.** A ring, a block or a switch left
+  on the updater job no longer counts: the ring is the one recorded for your installation (Settings > Update ring), and the
+  ring the updater job carried is recorded as that ring once, so nothing moves, and a ring you choose later is never put
+  back. A release that needs a manual step is
+  accepted on Settings > Updates ("The manual step is done"), with your name recorded; a template change on the Template
+  releases page.
+- **The edition and the connection to Invardia are decided by your installation's own record.** The edition is recorded
+  once, from a valid Pro licence for your tenant first, then what the installation was set up as; a valid Pro licence for
+  your tenant moves a Community installation to Pro (recorded in the audit trail), never back, and a setup script records
+  Pro only with such a licence. A Pro installation is always connected to Invardia; a Community installation exactly as
+  its "Connect this install to Invardia" answer says -- the answer your installation gave is kept, and the updater
+  follows it too.
+- **A switch that can silence a check is always on record.** Switching off a guard, a guard's mail, Pro updates or another
+  check is saved at once and is now also an entry in the audit trail (who, when, the old and the new value), whoever
+  makes the change and however, and an alert line in the log. If such a switch cannot be read, its safe value applies.
+
+- **No block on settings writes; every change of a check's switch is audited.** Settings are written through one
+  procedure, but nothing is blocked: a change of a check's switch is recorded in the audit trail and raises an alert,
+  also when it is made straight in the database.
+- **Rolling back to 3.1.111.** A rollback to 3.1.111 is supported: 3.1.111's web app writes settings straight into the
+  database, which keeps working. To roll back by hand, roll back the images.
+
+### Security
+- **security: the audit trail keeps a value hidden even when it only looks hidden.** A value that merely starts like the
+  trail's own "(hidden ...)" mark is now hidden again; only the exact marks the trail writes itself pass unchanged.
+- **security: settings and their audit record are protected further.** Only the updater, the web app and setup write a
+  setting, every change of a check's switch is on the audit record, and a secret setting keeps only the name of its
+  Key Vault secret.
+
+### Fixes
+- **fix: running the install again keeps everything you changed in the web app.** Besides settings, your exclusions,
+  weights, tier rules, template overrides and connectors changed in the web app are kept and listed.
+- **fix: a Community installation is no longer named Pro because it has a database.** The edition chosen at install decides
+  the edition in mails, in the status reports to Invardia and in the one-time notices.
+- **fix: Risk Analysis uses the Community default again on a Community installation.** Without your own choice of report
+  agreement mode, the Summary report shows the Detailed report's key figures again. To keep each report's own figures, set
+  "AI summary mode" to PerReport on the Settings page.
+
 ## v3.1.111 — Security update: keys and passwords stay in your Key Vault, and nothing private is written to disk or logs
 
 ### Action needed

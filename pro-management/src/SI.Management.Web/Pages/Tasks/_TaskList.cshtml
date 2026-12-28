@@ -52,7 +52,7 @@
         <h2 id="h-tasks"><span data-task-total>@Fmt.Int(r.Total)</span> task(s)</h2>
         @if (r.Rows.Count == 0)
         {
-            <p class="hint" data-tasks-none>No task matches.</p>
+            <p class="hint" data-tasks-none>No task matches.</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" />
         }
         else
         {

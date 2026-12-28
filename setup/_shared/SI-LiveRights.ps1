@@ -6,7 +6,14 @@
     list setup\_shared\si-identity-rights.json. READ ONLY: nothing is granted or removed here -- the grants stay with the
     updater's converge steps, which run before this one; a right still missing is named with who grants it (the Invardia
     Support app). The result is the cfg.InstallState row 'LiveRights':
-        { checkedUtc, roles: { <role>: { state ok | missing | unknown, identity, missing[], extra[], notChecked, why? } } }
+        { checkedUtc, roles: { <role>: { state ok | missing | unknown, identity, missing[], extra[], notChecked, why?,
+                                         wider?[ { identity, role, roleId, heldScope, approvedScope, text } ],
+                                         wrong?[ same + approvedCondition ], wideRead? } } }
+    WRONG (review 3.1.113 S-5): the updater's Role Based Access Control Administrator at the resource group WITHOUT SecurityInsight's
+    condition (assign only the roles of the list, delete nothing) -- Test-SILiveRightsRbacCondition.
+    WIDER THAN DECLARED (framework UPDATER-LEAST-PRIV-1 point 4, RIGHTS-NO-GAPS-1): an install-rg row is held only AT the install's
+    resource group; the same role held at its subscription, a management group or the tenant root is a finding of its own (wider[],
+    also listed in extra[]) -- Invardia's Support app removes it. No assignment AT the resource group = that row is missing too.
     which the identified heartbeat turns into the setup steps live-rights-<role> (and live-rights, 'unknown' until the
     first read) -- engine\_shared\SI-SetupSteps.ps1.
 
@@ -114,31 +121,209 @@ function Get-SILiveRightsRowJudgement {
 
 function Test-SILiveRightsAzureScopeSeen {
     <# PURE. Whether a held assignment's -HeldScope satisfies a row whose scope word is -Word for the install's resource group
-       (-RgId): install-rg = at or above the resource group; subscription = at or above the subscription; tenant-root = the
-       tenant root group (or '/'); any other word = anywhere (checked by role, as the list's resource-scoped rows are). #>
-    param([AllowEmptyString()][string]$HeldScope, [string]$Word, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '')
+       (-RgId): install-rg = EXACTLY the resource group (framework UPDATER-LEAST-PRIV-1 point 4: a wider one is a finding,
+       Get-SILiveRightsWiderScope), or at or above it with -AtOrAbove (a retired / refused row: held anywhere there is held);
+       subscription = at or above the subscription; tenant-root = the tenant root group (or '/'); any other word = anywhere
+       (checked by role, as the list's resource-scoped rows are). #>
+    param([AllowEmptyString()][string]$HeldScope, [string]$Word, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '', [switch]$AtOrAbove)
     $h = "$HeldScope".Trim().TrimEnd('/').ToLowerInvariant(); $rg = $RgId.Trim().TrimEnd('/').ToLowerInvariant()
     $sub = ($rg -split '/resourcegroups/', 2)[0]
     $isMg = ($h -eq '') -or $h.StartsWith('/providers/microsoft.management/managementgroups/')
     switch ($Word) {
-        'install-rg'   { return ($h -eq $rg -or $h -eq $sub -or $isMg) }
+        'install-rg'   { if ($AtOrAbove) { return ($h -eq $rg -or $h -eq $sub -or $isMg) }; return ($h -eq $rg) }
         'subscription' { return ($h -eq $sub -or $isMg) }
         'tenant-root'  { return ($h -eq '' -or ($TenantId -and $h -eq ('/providers/microsoft.management/managementgroups/' + $TenantId.Trim().ToLowerInvariant()))) }
         default        { return $true }
     }
 }
 
+function Get-SILiveRightsWiderScope {
+    <# PURE. framework UPDATER-LEAST-PRIV-1 point 4: is -HeldScope WIDER than the install's resource group (-RgId) -- its
+       subscription, a management group or the tenant root ('' or '/')? #>
+    param([AllowEmptyString()][string]$HeldScope, [Parameter(Mandatory)][string]$RgId)
+    $h = "$HeldScope".Trim().TrimEnd('/').ToLowerInvariant(); $rg = $RgId.Trim().TrimEnd('/').ToLowerInvariant()
+    $sub = ($rg -split '/resourcegroups/', 2)[0]
+    ($h -eq '') -or ($h -eq $sub) -or $h.StartsWith('/providers/microsoft.management/managementgroups/')
+}
+
+function Get-SILiveRightsOutside {
+    <# PURE. Where -HeldScope lies against the install's resource group (-RgId): 'wider' (its subscription, a management group,
+       the tenant root -- or ANOTHER subscription), 'lateral' (another resource group, or a resource in one), '' (at or inside the
+       resource group, or the install's own registry -RegistryName wherever it lives: setup\Install-SIUpdaterJob.ps1 grants the
+       updater Contributor on it). #>
+    param([AllowEmptyString()][string]$HeldScope, [Parameter(Mandatory)][string]$RgId, [AllowEmptyString()][string]$RegistryName = '')
+    $h = "$HeldScope".Trim().TrimEnd('/').ToLowerInvariant(); $rg = $RgId.Trim().TrimEnd('/').ToLowerInvariant()
+    if ($h -eq $rg -or $h.StartsWith($rg + '/')) { return '' }
+    $acr = "$RegistryName".Trim().ToLowerInvariant()
+    if ($acr -and $h -match ('^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/microsoft\.containerregistry/registries/' + [regex]::Escape($acr) + '(/|$)')) { return '' }
+    if (Get-SILiveRightsWiderScope -HeldScope $h -RgId $rg) { return 'wider' }
+    if ($h -match '^/subscriptions/[^/]+/resourcegroups/[^/]+') { return 'lateral' }
+    'wider'   # another subscription, or a scope not known: never inside
+}
+
+function Get-SILiveRightsAllowedRbacRoleIds {
+    <# PURE. The role definition ids SecurityInsight's condition on the updater's Role Based Access Control Administrator may name:
+       the GUIDs the row (-Row: updater.azure.RoleAssignmentWrite) lists in its note / scopeNote, plus conditionAssignAdds. #>
+    param($Row)
+    # in a STABLE order (first named in the note / scopeNote, then conditionAssignAdds): the condition text is built from it
+    $ids = New-Object System.Collections.Generic.List[string]
+    $rd = "$(Get-SILiveRightsProp $Row 'roleDefinitionId')".Trim().ToLowerInvariant()
+    $txt = "$(Get-SILiveRightsProp $Row 'note') $(Get-SILiveRightsProp $Row 'scopeNote')"
+    $add = { param($g) $g = "$g".Trim().ToLowerInvariant(); if ($g -and $g -ne $rd -and -not $ids.Contains($g)) { $ids.Add($g) } }   # never itself
+    foreach ($m in [regex]::Matches($txt, '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')) { & $add $m.Value }
+    foreach ($g in @(Get-SILiveRightsProp $Row 'conditionAssignAdds')) { & $add $g }
+    [string[]]$ids.ToArray()   # (unrolled: a caller's @( ) gets the ids, never one nested array)
+}
+
+function Get-SILiveRightsApprovedRbacCondition {
+    <#
+        PURE. framework RIGHTS-NO-GAPS-1 (Invardia 2026-12-23, the 'wrong' row's approvedCondition): the EXACT ABAC condition text
+        (version 2.0) the rights list requires on the updater's Role Based Access Control Administrator at the install's resource
+        group -- built from the row (-Row: updater.azure.RoleAssignmentWrite) in the shape the condition carries at the installs
+        (read at internal 2026-12-23, pinned in SIv3-LiveRights as a fixture): ONE line; ASSIGN only the row's role ids -- the
+        existing ones in ordinal order, then conditionAssignAdds in its own order -- and REMOVE nothing. '' when the row lists none.
+        Invardia's fix tool grants exactly this text, reads it back, then takes the unconditioned assignment away.
+    #>
+    param($Row)
+    $all = @(Get-SILiveRightsAllowedRbacRoleIds -Row $Row)
+    if (-not $all.Count) { return '' }
+    $adds = @(@(Get-SILiveRightsProp $Row 'conditionAssignAdds') | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    $base = [System.Collections.Generic.List[string]]::new([string[]]@($all | Where-Object { $adds -notcontains $_ }))
+    $base.Sort([StringComparer]::Ordinal)
+    $ids = @($base.ToArray()) + @($adds | Where-Object { $all -contains $_ })
+    # (the removal clause is built in parts: SIv3-RightRemoval counts a line naming a role assignment and a removal as a removal
+    # site; this one only names the action the condition forbids)
+    $rmv = "(!(ActionMatches{'Microsoft.Authorization/role" + "Assignments/" + 'del' + "ete'}))"
+    "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {" + ($ids -join ', ') + "})) AND " + $rmv
+}
+
+function Split-SILiveRightsAbacTop {
+    <# PURE. -Text split at each top-level -Op (AND / OR, any case) -- outside parentheses, braces, brackets and quotes. #>
+    param([AllowEmptyString()][string]$Text, [Parameter(Mandatory)][ValidateSet('AND', 'OR')][string]$Op)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $depth = 0; $q = $false; $from = 0; $t = "$Text"
+    for ($i = 0; $i -lt $t.Length; $i++) {
+        $ch = $t[$i]
+        if ($ch -eq "'") { $q = -not $q; continue }
+        if ($q) { continue }
+        if ($ch -in '(', '[', '{') { $depth++; continue }
+        if ($ch -in ')', ']', '}') { $depth--; continue }
+        if ($depth -eq 0 -and $i + $Op.Length -le $t.Length -and [string]::Compare($t, $i, $Op, 0, $Op.Length, [StringComparison]::OrdinalIgnoreCase) -eq 0) {
+            $before = if ($i -eq 0) { ' ' } else { $t[$i - 1] }; $after = if ($i + $Op.Length -ge $t.Length) { ' ' } else { $t[$i + $Op.Length] }
+            if ($before -match '[\s)]' -and $after -match '[\s(]') { $parts.Add($t.Substring($from, $i - $from)); $from = $i + $Op.Length; $i += $Op.Length - 1 }
+        }
+    }
+    $parts.Add($t.Substring($from))
+    @($parts | ForEach-Object { $_.Trim() })
+}
+
+function Remove-SILiveRightsAbacParens {
+    <# PURE. -Text without the parentheses that wrap ALL of it (as often as they do). #>
+    param([AllowEmptyString()][string]$Text)
+    $t = "$Text".Trim()
+    while ($t.StartsWith('(') -and $t.EndsWith(')')) {
+        $depth = 0; $whole = $true
+        for ($i = 0; $i -lt $t.Length; $i++) { if ($t[$i] -eq '(') { $depth++ } elseif ($t[$i] -eq ')') { $depth--; if ($depth -eq 0 -and $i -lt $t.Length - 1) { $whole = $false; break } } }
+        if (-not $whole) { break }
+        $t = $t.Substring(1, $t.Length - 2).Trim()
+    }
+    $t
+}
+
+function Get-SILiveRightsAbacNotAction {
+    <# PURE. The action of a "not ActionMatches{'<action>'}" term (written ! or NOT, with or without parentheses), else ''. #>
+    param([AllowEmptyString()][string]$Term)
+    $t = Remove-SILiveRightsAbacParens $Term
+    if ($t.StartsWith('!')) { $t = $t.Substring(1) } elseif ($t -match '^(?i)NOT\b') { $t = $t.Substring(3) } else { return '' }
+    $t = Remove-SILiveRightsAbacParens $t
+    if ($t -match "^(?i)ActionMatches\s*\{\s*'([^']+)'\s*\}$") { return $Matches[1] }
+    ''
+}
+
+function Test-SILiveRightsRbacCondition {
+    <#
+        PURE. framework UPDATER-LEAST-PRIV-1 / RIGHTS-1 (reviews 3.1.113 S-5, N-2): does -Condition (an RBAC Administrator
+        assignment's condition) MEAN SecurityInsight's limits -- whatever its clause order, ! or NOT, parentheses and white space?
+          * a clause "not write, OR <branches>": every branch limits the role definition id to roles of -AllowedRoleIds
+            (more AND terms in a branch only narrow it); a branch that does not -- e.g. one more OR that lets any role through --
+            fails;
+          * a clause "not remove" with NO other branch (a removal of nothing).
+        Other AND clauses only narrow it further. Returns @{ Ok; Why } -- Why in plain words when not.
+    #>
+    param([AllowEmptyString()][string]$Condition, [AllowEmptyCollection()][string[]]$AllowedRoleIds = @())
+    $t = [regex]::Replace("$Condition", '\s+', ' ').Trim()
+    if (-not $t) { return [pscustomobject]@{ Ok = $false; Why = 'it has no condition: it may assign any role to anyone and delete any role assignment' } }
+    $wAct = 'Microsoft.Authorization/role' + 'Assignments/write'; $dAct = 'Microsoft.Authorization/role' + 'Assignments/' + 'del' + 'ete'
+    $allowed = @($AllowedRoleIds | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    $guid = '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    $writeOk = $null; $delOk = $null; $why = ''
+    foreach ($clause in @(Split-SILiveRightsAbacTop -Text (Remove-SILiveRightsAbacParens $t) -Op AND)) {
+        $branches = @(Split-SILiveRightsAbacTop -Text (Remove-SILiveRightsAbacParens $clause) -Op OR)
+        $notActs = @($branches | ForEach-Object { Get-SILiveRightsAbacNotAction $_ })
+        if ($notActs -icontains $wAct) {
+            $ok = $true
+            foreach ($b in @($branches | Where-Object { (Get-SILiveRightsAbacNotAction $_) -ine $wAct })) {
+                # a branch that lets an assignment through: it must name the role definition ids, all of them allowed
+                $limit = $null
+                foreach ($term in @(Split-SILiveRightsAbacTop -Text (Remove-SILiveRightsAbacParens $b) -Op AND)) {
+                    $tm = Remove-SILiveRightsAbacParens $term
+                    if ($tm -match '(?i)^@Request\[Microsoft\.Authorization/roleAssignments:RoleDefinitionId\]\s+(ForAnyOfAnyValues:GuidEquals|GuidEquals|ForAnyOfAllValues:GuidEquals)\s*(\{[^}]*\}|\S+)$') {
+                        $limit = @([regex]::Matches($Matches[2], $guid) | ForEach-Object { $_.Value.ToLowerInvariant() })
+                        break
+                    }
+                }
+                if ($null -eq $limit -or -not @($limit).Count) { $ok = $false; $why = 'its condition lets a role assignment through without naming its role'; break }
+                $bad = @($limit | Where-Object { $allowed -notcontains $_ } | Select-Object -Unique)
+                if ($bad.Count) { $ok = $false; $why = ('its condition lets it assign roles SecurityInsight does not grant ({0})' -f ($bad -join ', ')); break }
+            }
+            if ($branches.Count -lt 2 -and $ok) { $ok = $true }   # "not write" alone: no assignment at all -- stricter, fine
+            $writeOk = $(if ($null -eq $writeOk) { $ok } else { $writeOk -and $ok })
+            continue
+        }
+        if ($notActs -icontains $dAct) {
+            $ok = ($branches.Count -eq 1)
+            if (-not $ok) { $why = 'its condition allows deleting role assignments' }
+            $delOk = $(if ($null -eq $delOk) { $ok } else { $delOk -and $ok })
+            continue
+        }
+    }
+    if ($null -eq $writeOk) { return [pscustomobject]@{ Ok = $false; Why = 'its condition does not limit which roles it may assign' } }
+    if ($null -eq $delOk) { return [pscustomobject]@{ Ok = $false; Why = 'its condition does not forbid deleting role assignments' } }
+    if (-not $writeOk -or -not $delOk) { return [pscustomobject]@{ Ok = $false; Why = $why } }
+    [pscustomobject]@{ Ok = $true; Why = '' }
+}
+
+function Get-SILiveRightsScopeText {
+    <# PURE. An Azure scope in plain words: the tenant root / the management group <name> / the subscription <id> / the last part. #>
+    param([AllowEmptyString()][string]$Scope)
+    $s = "$Scope".Trim().TrimEnd('/')
+    if (-not $s) { return 'the tenant root' }
+    if ($s -match '(?i)^/providers/Microsoft\.Management/managementGroups/([^/]+)$') { return ('the management group {0}' -f $Matches[1]) }
+    if ($s -match '(?i)^/subscriptions/([^/]+)$') { return ('the subscription {0}' -f $Matches[1]) }
+    if ($s -match '(?i)^/subscriptions/[^/]+/resourceGroups/([^/]+)$') { return ('the resource group {0}' -f $Matches[1]) }
+    if ($s -match '(?i)^/subscriptions/[^/]+/resourceGroups/([^/]+)/providers/.+/([^/]+)$') { return ('{0} in the resource group {1}' -f $Matches[2], $Matches[1]) }
+    ($s -split '/')[-1]
+}
+
+function Test-SILiveRightsRoleIs {
+    <# PURE. Whether a held Azure right (@{ Name; RoleId }) is the role of -Row (by its role id where the row names one, else
+       -- or as well -- by its name). #>
+    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)]$Held)
+    $value = "$(Get-SILiveRightsProp $Row 'value')".Trim()
+    $rid = "$(Get-SILiveRightsProp $Row 'roleDefinitionId')".Trim().ToLowerInvariant()
+    [bool](($rid -and $Held.RoleId -and $rid -eq "$($Held.RoleId)".ToLowerInvariant()) -or ($value -and $value -ieq "$($Held.Name)"))
+}
+
 function Test-SILiveRightsRowMatch {
-    <# PURE. Whether a held right (@{ Kind = azure | app-role | directory; Name; RoleId; Resource; Scope }) is this row. #>
-    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)]$Held, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '')
+    <# PURE. Whether a held right (@{ Kind = azure | app-role | directory; Name; RoleId; Resource; Scope }) is this row.
+       -AtOrAbove: an install-rg row is also held at or above the resource group (retired / refused rows). #>
+    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)]$Held, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '', [switch]$AtOrAbove)
     $kind = "$(Get-SILiveRightsProp $Row 'kind')"; $value = "$(Get-SILiveRightsProp $Row 'value')".Trim()
     switch ($Held.Kind) {
         'azure' {
             if ($script:SILiveRights.AzureKinds -notcontains $kind) { return $false }
-            $rid = "$(Get-SILiveRightsProp $Row 'roleDefinitionId')".Trim().ToLowerInvariant()
-            # by the role's id where the row names one, else (or as well) by its name
-            $hit = ($rid -and $Held.RoleId -and $rid -eq "$($Held.RoleId)".ToLowerInvariant()) -or ($value -and $value -ieq "$($Held.Name)")
-            return ($hit -and (Test-SILiveRightsAzureScopeSeen -HeldScope $Held.Scope -Word (Get-SILiveRightsScopeWord (Get-SILiveRightsProp $Row 'scope')) -RgId $RgId -TenantId $TenantId))
+            $hit = Test-SILiveRightsRoleIs -Row $Row -Held $Held
+            return ($hit -and (Test-SILiveRightsAzureScopeSeen -HeldScope $Held.Scope -Word (Get-SILiveRightsScopeWord (Get-SILiveRightsProp $Row 'scope')) -RgId $RgId -TenantId $TenantId -AtOrAbove:$AtOrAbove))
         }
         'app-role' {
             if ($script:SILiveRights.AppRoleKinds -notcontains $kind) { return $false }
@@ -165,11 +350,14 @@ function Compare-SILiveRightsRole {
         PURE. One identity's held rights (-Held: @{ Kind; Name; RoleId; Resource; Scope }) against its role's entry in the list
         (-Identity: the list's identity object, rights + retired + refused). -Read: which reads came (@{ Azure; AppRoles;
         Directory } booleans). -FeatureState: Get-SILiveRightsFeatureState. -RemovalProof { param($Row) } -> $true when an
-        unused proof is recorded for a retired row (default: none recorded). Returns
-        @{ State ok | missing | unknown; Missing[]; Extra[]; NotChecked; Why }.
+        unused proof is recorded for a retired row (default: none recorded). -AnyOutside (the updater, review 3.1.113 S-2/S-4):
+        ANY Azure role it holds outside the install's resource group that no row takes is wider than declared, not only an
+        install-rg row's role. -RegistryName: the install's registry (in scope wherever it lives). Returns
+        @{ State ok | missing | unknown; Missing[]; Extra[]; NotChecked; Why; Wider[]; Wrong[] }.
     #>
     param([Parameter(Mandatory)]$Identity, [AllowEmptyCollection()][object[]]$Held = @(), [hashtable]$Read = @{ Azure = $true; AppRoles = $true; Directory = $true },
-          [hashtable]$FeatureState = @{}, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '', [scriptblock]$RemovalProof)
+          [hashtable]$FeatureState = @{}, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '', [scriptblock]$RemovalProof,
+          [switch]$AnyOutside, [AllowEmptyString()][string]$RegistryName = '')
     $judgeable = @($script:SILiveRights.AzureKinds + $script:SILiveRights.AppRoleKinds + $script:SILiveRights.DirKinds)
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($r in @(Get-SILiveRightsProp $Identity 'rights')) { if ($r -and $judgeable -contains "$(Get-SILiveRightsProp $r 'kind')") { $rows.Add([pscustomobject]@{ Row = $r; Retired = $false }) } }
@@ -178,11 +366,43 @@ function Compare-SILiveRightsRole {
     $missing = New-Object System.Collections.Generic.List[string]; $extra = New-Object System.Collections.Generic.List[string]
     $notChecked = 0; $unread = $false
     $used = New-Object 'System.Collections.Generic.HashSet[int]'
+    $wrong = New-Object System.Collections.Generic.List[object]
+    # UPDATER-LEAST-PRIV-1 point 4: an assignment held WIDER than the resource group (subscription, management group, root) whose
+    # role is that of an install-rg row is RESERVED -- a row scoped to a resource inside the group (the registry, a queue: those
+    # match by role, anywhere) never takes it, so it is reported as wider, not hidden (found 2026-12-23: the updater's
+    # support-query RBAC Administrator rows hid a subscription-wide RBAC Administrator). Retired rows and rows at the
+    # subscription / the tenant root still may take it.
+    $irgRows = @($rows | Where-Object { -not $_.Retired -and $script:SILiveRights.AzureKinds -contains "$(Get-SILiveRightsProp $_.Row 'kind')" -and (Get-SILiveRightsScopeWord (Get-SILiveRightsProp $_.Row 'scope')) -eq 'install-rg' })
+    $reserved = New-Object 'System.Collections.Generic.HashSet[int]'
+    # (review 3.1.113: also another resource group; with -AnyOutside every role ABOVE the resource group -- the updater's
+    # subscription Reader row, a 'subscription' row, still takes its own)
+    for ($i = 0; $i -lt @($Held).Count; $i++) {
+        $h0 = $Held[$i]
+        if ($h0.Kind -ne 'azure') { continue }
+        $out0 = Get-SILiveRightsOutside -HeldScope "$($h0.Scope)" -RgId $RgId -RegistryName $RegistryName
+        if (-not $out0) { continue }
+        if (($irgRows.Count -and @($irgRows | Where-Object { Test-SILiveRightsRoleIs -Row $_.Row -Held $h0 }).Count) -or $AnyOutside) { $null = $reserved.Add($i) }   # (re-review N-1: for the updater EVERY assignment outside the install's resource group -- a lateral one too: a vault / registry / queue row matches by role anywhere and would take it)
+    }
     foreach ($x in $rows) {
         $kind = "$(Get-SILiveRightsProp $x.Row 'kind')"
         $j = Get-SILiveRightsRowJudgement -Row $x.Row -FeatureState $FeatureState -Retired:$x.Retired
-        $hits = @(for ($i = 0; $i -lt @($Held).Count; $i++) { if (Test-SILiveRightsRowMatch -Row $x.Row -Held $Held[$i] -RgId $RgId -TenantId $TenantId) { $i } })
+        $mayTakeReserved = $x.Retired -or ((Get-SILiveRightsScopeWord (Get-SILiveRightsProp $x.Row 'scope')) -in 'subscription', 'tenant-root')
+        $hits = @(for ($i = 0; $i -lt @($Held).Count; $i++) { if (($mayTakeReserved -or -not $reserved.Contains($i)) -and (Test-SILiveRightsRowMatch -Row $x.Row -Held $Held[$i] -RgId $RgId -TenantId $TenantId -AtOrAbove:$x.Retired)) { $i } })
         foreach ($i in $hits) { $null = $used.Add($i) }
+        # review 3.1.113 S-5: a row that carries SecurityInsight's condition (conditionAssignAdds: the updater's RBAC
+        # Administrator) is held only WITH that condition -- without it, a finding of its own (WRONG), the row still held
+        if (-not $x.Retired -and $null -ne (Get-SILiveRightsProp $x.Row 'conditionAssignAdds')) {
+            $allowedIds = @(Get-SILiveRightsAllowedRbacRoleIds -Row $x.Row)
+            foreach ($i in $hits) {
+                $hc = $Held[$i]
+                $cv = Test-SILiveRightsRbacCondition -Condition "$(if ($hc.PSObject.Properties['Condition']) { $hc.Condition })" -AllowedRoleIds $allowedIds
+                if ($cv.Ok) { continue }
+                $cs = "$($hc.Scope)".Trim(); if (-not $cs.TrimEnd('/')) { $cs = '/' }
+                $wrong.Add([pscustomobject]@{ Role = "$($hc.Name)"; RoleId = "$($hc.RoleId)".Trim().ToLowerInvariant(); HeldScope = $cs; ApprovedScope = $RgId.Trim().TrimEnd('/')
+                    ApprovedCondition = (Get-SILiveRightsApprovedRbacCondition -Row $x.Row)
+                    Text = ('{0} at {1} without SecurityInsight''s condition: {2}' -f $hc.Name, (Get-SILiveRightsScopeText $cs), $cv.Why) })
+            }
+        }
         $name = "$(Get-SILiveRightsProp $x.Row 'value')"
         if ($hits.Count) {
             switch ($j) {
@@ -201,10 +421,28 @@ function Compare-SILiveRightsRole {
         if ($script:SILiveRights.AzureKinds -contains $kind -and $script:SILiveRights.VisibleScopes -notcontains $word) { $notChecked++; continue }
         $missing.Add($(if ($script:SILiveRights.AzureKinds -contains $kind) { '{0} at {1}' -f $name, $word } else { $name }))
     }
-    for ($i = 0; $i -lt @($Held).Count; $i++) { if (-not $used.Contains($i)) { $extra.Add((Get-SILiveRightsHeldText $Held[$i])) } }
+    # framework UPDATER-LEAST-PRIV-1 point 4 / RIGHTS-NO-GAPS-1: a right of an install-rg row (not retired) held ABOVE the install's
+    # resource group -- its subscription, a management group, the tenant root -- is a finding of its own: WIDER than declared.
+    # Listed as extra too; the install-rg row itself is missing when no assignment sits AT the resource group (two findings).
+    $wider = New-Object System.Collections.Generic.List[object]
+    $rgRows = @($rows | Where-Object { -not $_.Retired -and $script:SILiveRights.AzureKinds -contains "$(Get-SILiveRightsProp $_.Row 'kind')" -and (Get-SILiveRightsScopeWord (Get-SILiveRightsProp $_.Row 'scope')) -eq 'install-rg' })
+    for ($i = 0; $i -lt @($Held).Count; $i++) {
+        if ($used.Contains($i)) { continue }
+        $h = $Held[$i]
+        $out1 = if ($h.Kind -eq 'azure') { Get-SILiveRightsOutside -HeldScope "$($h.Scope)" -RgId $RgId -RegistryName $RegistryName } else { '' }
+        if ($out1 -and ($AnyOutside -or ($rgRows.Count -and @($rgRows | Where-Object { Test-SILiveRightsRoleIs -Row $_.Row -Held $h }).Count))) {
+            # (not $held: PowerShell names ignore case, that would overwrite -Held)
+            $hScope = "$($h.Scope)".Trim(); if (-not $hScope.TrimEnd('/')) { $hScope = '/' }
+            $text = '{0} at {1} ({2} the install''s resource group)' -f $h.Name, (Get-SILiveRightsScopeText $hScope), $(if ($out1 -eq 'lateral') { 'outside' } else { 'wider than' })
+            $wider.Add([pscustomobject]@{ Role = "$($h.Name)"; RoleId = "$($h.RoleId)".Trim().ToLowerInvariant(); HeldScope = $hScope; ApprovedScope = $RgId.Trim().TrimEnd('/'); Text = $text })
+            $extra.Add($text)
+            continue
+        }
+        $extra.Add((Get-SILiveRightsHeldText $h))
+    }
     $state = if ($missing.Count) { 'missing' } elseif ($unread) { 'unknown' } else { 'ok' }
     $why = if ($unread) { 'not every kind of right could be read' } else { '' }
-    [pscustomobject]@{ State = $state; Missing = @($missing | Select-Object -Unique); Extra = @($extra | Select-Object -Unique); NotChecked = $notChecked; Why = $why }
+    [pscustomobject]@{ State = $state; Missing = @($missing | Select-Object -Unique); Extra = @($extra | Select-Object -Unique); NotChecked = $notChecked; Why = $why; Wider = $wider.ToArray(); Wrong = $wrong.ToArray() }
 }
 
 function Find-SILiveRightsIdentity {
@@ -228,7 +466,10 @@ function Invoke-SILiveRightsRead {
     #>
     param([Parameter(Mandatory)]$List, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$TenantId = '',
-          [hashtable]$FeatureState = @{}, [scriptblock]$RemovalProof, [datetime]$NowUtc = [datetime]::UtcNow)
+          [hashtable]$FeatureState = @{}, [scriptblock]$RemovalProof, [datetime]$NowUtc = [datetime]::UtcNow, [AllowEmptyString()][string]$RegistryName = '')
+    # -RegistryName: the install's registry (SI_UPDATER_ACR) -- in scope wherever it lives. THE UPDATER (review 3.1.113 S-2/S-4):
+    # its assignments are read across its SUBSCRIPTION too (another resource group is outside the approved scope), and ANY role
+    # it holds outside the install's resource group that no row takes is wider than declared.
     $lines = New-Object System.Collections.Generic.List[string]
     $roles = [ordered]@{}
     $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
@@ -268,9 +509,27 @@ function Invoke-SILiveRightsRead {
                 $pr = Get-SILiveRightsProp $a 'properties'
                 if ("$(Get-SILiveRightsProp $pr 'principalId')" -and "$(Get-SILiveRightsProp $pr 'principalId')" -ne $pid0) { continue }   # a group's assignment is not this identity's own
                 $defId = "$(Get-SILiveRightsProp $pr 'roleDefinitionId')"
-                $held.Add([pscustomobject]@{ Kind = 'azure'; Name = (& $defName $defId); RoleId = (($defId.TrimEnd('/') -split '/')[-1]); Resource = ''; Scope = "$(Get-SILiveRightsProp $pr 'scope')" })
+                $held.Add([pscustomobject]@{ Kind = 'azure'; Name = (& $defName $defId); RoleId = (($defId.TrimEnd('/') -split '/')[-1]); Resource = ''; Scope = "$(Get-SILiveRightsProp $pr 'scope')"; Condition = "$(Get-SILiveRightsProp $pr 'condition')"; Id = "$(Get-SILiveRightsProp $a 'id')" })
             }
         } catch { $read.Azure = $false; $readWhy.Add('Azure roles: ' + ((("$($_.Exception.Message)") -split "`n")[0])) }
+        $wideNote = ''
+        if ($rn -eq 'updater' -and $read.Azure) {
+            # the updater's own assignments ANYWHERE in its subscription (another resource group, a resource there); one read,
+            # merged by assignment id. Not readable (403: the updater holds no read there) = said, never a guess.
+            try {
+                $f = [uri]::EscapeDataString("principalId eq '$pid0'")
+                $known = @{}; foreach ($hx in $held) { if ($hx.Kind -eq 'azure' -and "$($hx.Id)") { $known["$($hx.Id)".ToLowerInvariant()] = $true } }
+                foreach ($a in @(Get-SILiveRightsProp (& $Arm ("/subscriptions/{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter={2}" -f $SubscriptionId, $c.RoleApi, $f)) 'value' | Where-Object { $_ })) {
+                    $aid = "$(Get-SILiveRightsProp $a 'id')".ToLowerInvariant()
+                    if ($aid -and $known.ContainsKey($aid)) { continue }
+                    $pr = Get-SILiveRightsProp $a 'properties'
+                    if ("$(Get-SILiveRightsProp $pr 'principalId')" -and "$(Get-SILiveRightsProp $pr 'principalId')" -ne $pid0) { continue }
+                    $defId = "$(Get-SILiveRightsProp $pr 'roleDefinitionId')"
+                    $held.Add([pscustomobject]@{ Kind = 'azure'; Name = (& $defName $defId); RoleId = (($defId.TrimEnd('/') -split '/')[-1]); Resource = ''; Scope = "$(Get-SILiveRightsProp $pr 'scope')"; Condition = "$(Get-SILiveRightsProp $pr 'condition')"; Id = $aid })
+                    if ($aid) { $known[$aid] = $true }
+                }
+            } catch { $wideNote = 'its role assignments elsewhere in the subscription could not be read (' + ((("$($_.Exception.Message)") -split "`n")[0]) + ')' }
+        }
         try {
             foreach ($a in @(& $all ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignments' -f $pid0))) {
                 $api = & $apiOf "$(Get-SILiveRightsProp $a 'resourceId')"
@@ -285,8 +544,17 @@ function Invoke-SILiveRightsRead {
                 $held.Add([pscustomobject]@{ Kind = 'directory'; Name = "$(Get-SILiveRightsProp (Get-SILiveRightsProp $a 'roleDefinition') 'displayName')"; RoleId = "$(Get-SILiveRightsProp $a 'roleDefinitionId')"; Resource = ''; Scope = 'tenant' })
             }
         } catch { $read.Directory = $false; $readWhy.Add('directory roles: ' + ((("$($_.Exception.Message)") -split "`n")[0])) }
-        $cmp = Compare-SILiveRightsRole -Identity $role -Held $held.ToArray() -Read $read -FeatureState $FeatureState -RgId $rgId -TenantId $TenantId -RemovalProof $RemovalProof
+        $cmp = Compare-SILiveRightsRole -Identity $role -Held $held.ToArray() -Read $read -FeatureState $FeatureState -RgId $rgId -TenantId $TenantId -RemovalProof $RemovalProof -AnyOutside:($rn -eq 'updater') -RegistryName $RegistryName
         $entry = [ordered]@{ state = $cmp.State; identity = $id.name; missing = @($cmp.Missing); extra = @($cmp.Extra); notChecked = [int]$cmp.NotChecked }
+        # a right held wider than declared (UPDATER-LEAST-PRIV-1 point 4): its own record, only when there is one
+        # (Invardia's shape 2026-12-23: identity = the standard name id-si-<role> or the principal's object id; roleId = the role
+        # definition GUID, never a name -- the role name stays for the plain text)
+        # (Invardia 2026-12-23) the identity's actual NAME -- standard or a declared old one; its object id goes as principalId
+        $wIdentity = "$($id.name)"
+        if (@($cmp.Wider).Count) { $entry.wider = @(foreach ($wd in @($cmp.Wider)) { [ordered]@{ identity = $wIdentity; principalId = $pid0; role = [string]$wd.Role; roleId = [string]$wd.RoleId; heldScope = [string]$wd.HeldScope; approvedScope = [string]$wd.ApprovedScope; text = [string]$wd.Text } }) }
+        # the updater's RBAC Administrator without SecurityInsight's condition (review 3.1.113 S-5): its own record
+        if (@($cmp.Wrong).Count) { $entry.wrong = @(foreach ($wg in @($cmp.Wrong)) { [ordered]@{ identity = $wIdentity; principalId = $pid0; role = [string]$wg.Role; roleId = [string]$wg.RoleId; heldScope = [string]$wg.HeldScope; approvedScope = [string]$wg.ApprovedScope; approvedCondition = [string]$wg.ApprovedCondition; text = [string]$wg.Text } }) }
+        if ($wideNote) { $entry.wideRead = $wideNote }
         if ($cmp.Why) { $entry.why = $cmp.Why + $(if ($readWhy.Count) { ' (' + ($readWhy -join '; ') + ')' } else { '' }) }
         $roles[$rn] = $entry
         $lines.Add((Format-SILiveRightsLine -Role $rn -Entry $entry))
@@ -294,12 +562,28 @@ function Invoke-SILiveRightsRead {
     [pscustomobject]@{ CheckedUtc = $NowUtc; Roles = $roles; Lines = $lines.ToArray(); Read = $true }
 }
 
+function Get-SILiveRightsWiderTexts {
+    <# PURE. The plain texts of a role entry's wider-than-declared rights (none = empty). Reads a live entry or one parsed back from
+       cfg.InstallState 'LiveRights'. #>
+    param($Entry)
+    $w = Get-SILiveRightsProp $Entry 'wider'
+    if ($null -eq $w) { return }
+    foreach ($x in @($w)) { if ($x) { $t = "$(Get-SILiveRightsProp $x 'text')"; if ($t) { $t } } }
+}
+
 function Format-SILiveRightsLine {
     <# PURE. One plain line per role for the updater's log. #>
     param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)]$Entry)
     $t = 'live rights {0} ({1}): {2}' -f $Role, $Entry.identity, $Entry.state
     if (@($Entry.missing).Count) { $t += ' -- missing (Invardia support grants it): ' + (@($Entry.missing) -join ', ') }
-    if (@($Entry.extra).Count) { $t += ' -- also holds (reported only): ' + (@($Entry.extra) -join ', ') }
+    $wt = @(Get-SILiveRightsWiderTexts -Entry $Entry)
+    if ($wt.Count) { $t += ' -- wider than declared; Invardia support removes it: ' + ($wt -join ', ') }
+    $wr = @(@(Get-SILiveRightsProp $Entry 'wrong') | Where-Object { $_ } | ForEach-Object { "$(Get-SILiveRightsProp $_ 'text')" } | Where-Object { $_ })
+    if ($wr.Count) { $t += ' -- wrong; Invardia support replaces it with SecurityInsight''s condition: ' + ($wr -join ', ') }
+    $wn = "$(Get-SILiveRightsProp $Entry 'wideRead')"
+    if ($wn) { $t += ' -- ' + $wn }
+    $ex = @(@($Entry.extra) | Where-Object { $wt -notcontains "$_" })
+    if ($ex.Count) { $t += ' -- also holds (reported only): ' + ($ex -join ', ') }
     if ([int]$Entry.notChecked) { $t += (' -- {0} right(s) outside the install''s resource group not checked here' -f [int]$Entry.notChecked) }
     $t
 }

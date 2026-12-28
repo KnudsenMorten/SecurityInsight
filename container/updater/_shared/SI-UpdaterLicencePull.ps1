@@ -250,7 +250,7 @@ function Invoke-SIUpdaterLicencePull {
             }
             if (-not $Connected) { & $refuse 'this install is not connected to Invardia (SI_Invardia_Connect), so Invardia is not asked'; return (& $done) }
             if ($Switch -and -not $Switch.On) { & $refuse 'licence requests are switched off at this install (SI_LicenseRequest_Auto), so Invardia is not asked'; return (& $done) }
-            $base = Get-SILicenceRequestBaseUrl -BaseUrl (& $read 'SI_LICENSE_REQUEST_BASE_URL')
+            $base = Get-SILicenceRequestBaseUrl -BaseUrl ''
             $http = if ($s['Http']) { $s['Http'] } else { { param($u, $b, $t, $k, $i) Invoke-SILicenceRequestHttp -Uri $u -Body $b -Token $t -InstallKey $k -InstallId $i } }
             # framework UPDATE-RETRY-AFTER-1: the knock and the pull honour 503 / 429 + Retry-After (Invoke-SIInvardiaRetry, loaded
             # with SI-LicenceRequest.ps1); RetrySleep { param($Seconds) } is the wait (tests; default Start-Sleep)

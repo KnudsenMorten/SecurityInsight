@@ -91,7 +91,7 @@
                         var ordered = Model.Dim == "severity" ? dayCells.OrderBy(c => c.Dimension, Model.GroupOrder) : dayCells.OrderByDescending(Model.Value);
                         foreach (var c in ordered)
                         {
-                            <tr><td>@Fmt.Day(c.Day)</td><td>@if (Model.Dim == "tier" && c.Dimension == ProDataFilters.Unclassified) { <a class="tier-link" href="@SI.Management.Web.Pages.Tiers.TierLinks.Unclassified" title="@SI.Management.Web.Pages.Tiers.TierLinks.Title">@Model.Label(c.Dimension)</a> } else { @Model.Label(c.Dimension) }</td><td class="num">@Fmt.Int(c.Findings)</td><td class="num">@Fmt.Int(c.Assets)</td><td class="num">@Fmt.Score(c.ScoreAverage)</td><td class="num">@Fmt.Score(c.ScoreMax)</td><td class="num">@Fmt.Int(c.TopSeverityFindings)</td><td><a href="@Model.Drill(c)">findings</a></td></tr>
+                            <tr><td>@Fmt.Day(c.Day)</td><td>@if (Model.Dim == "tier" && c.Dimension == ProDataFilters.Unclassified) { <a class="tier-link" href="@SI.Management.Web.Pages.Tiers.TierLinks.Unclassified" title="@SI.Management.Web.Pages.Tiers.TierLinks.Title">@Model.Label(c.Dimension)</a> } else { @Model.Label(c.Dimension) }</td><td class="num">@Found.Cell(c.Findings, Model.Of(c))</td><td class="num">@Found.Cell(c.Assets, Model.Of(c))</td><td class="num">@Found.Average(c.ScoreAverage, Model.Of(c))</td><td class="num">@Found.HighestCell(c.ScoreMax, Model.Of(c))</td><td class="num">@Found.Cell(c.TopSeverityFindings, Model.Of(c))</td><td><a href="@Model.Drill(c)">findings</a></td></tr>
                         }
                     }
                 </tbody>

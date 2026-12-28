@@ -81,35 +81,18 @@ public sealed record WriteResult(WriteStatus Status, string Message, long? NewVe
 /// </summary>
 public sealed class SettingsWriter
 {
+    /// DATA-SI3-B004: the write goes through cfg.SettingSet, the ONE writer of cfg.Setting (sql\si-pro-settings.sql): under
+    /// lock, the RowVersion the operator read is checked (@CheckVersion = 1 -- a row that moved on, or appeared since it was
+    /// read, is Stale and nothing is written), then the upsert / the Reset's removal and its cfg.ChangeLog row; the answer is
+    /// the row READ BACK as stored in the same transaction (SETTINGS-PAGE-1). The v2.2 import check stays in front of it, in
+    /// this batch's transaction. The web app holds no write right on the table itself.
     public const string WriteSql = """
 SET XACT_ABORT ON;
 BEGIN TRAN;
 """ + "\n" + V1Parity.SettingsGuardSql + "\n" + """
-DECLARE @cur bigint = NULL, @old nvarchar(max) = NULL;
-SELECT @cur = CONVERT(bigint, RowVersion), @old = COALESCE(ValueJson, N'keyvault:' + KeyVaultSecretName)
-  FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name AND Scope = @Scope;
-IF (@Expected IS NULL AND @cur IS NOT NULL) OR (@Expected IS NOT NULL AND (@cur IS NULL OR @cur <> @Expected))
-BEGIN
-    COMMIT;
-    SELECT N'Stale' AS Outcome, @cur AS Version;
-    RETURN;
-END;
-IF @Action = N'Reset'
-    DELETE FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;
-ELSE IF @cur IS NOT NULL
-    UPDATE cfg.Setting SET ValueJson = @ValueJson, KeyVaultSecretName = @Kv, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By
-     WHERE Name = @Name AND Scope = @Scope;
-ELSE
-    INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@Name, @Scope, @ValueJson, @Kv, @By);
-INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
-VALUES (@Name, @Scope, @Action, @old, COALESCE(@ValueJson, N'keyvault:' + @Kv), @By, @Reason);
--- SETTINGS-PAGE-1 (NO-SILENT-ACTION-1): the row READ BACK as stored, in the same transaction after the write -- the answer
--- is what the table holds, never the request echoed back (a Reset reads back no row)
-DECLARE @new bigint = NULL, @storedRow bit = 0, @storedValue nvarchar(max) = NULL, @storedKv nvarchar(256) = NULL;
-SELECT @new = CONVERT(bigint, RowVersion), @storedRow = 1, @storedValue = ValueJson, @storedKv = KeyVaultSecretName
-  FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;
+EXEC cfg.SettingSet @Name = @Name, @Scope = @Scope, @Action = @Action, @ValueJson = @ValueJson, @KvName = @Kv,
+     @ChangedBy = @By, @Reason = @Reason, @ExpectedVersion = @Expected, @CheckVersion = 1;
 COMMIT;
-SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedValue AS StoredValueJson, @storedKv AS StoredKeyVaultSecretName;
 """;
 
     /// Key Vault secret names: 1-127 of letters, digits and dashes.
@@ -147,8 +130,13 @@ SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedVal
     /// minute, and a saved setting drops it so the next page shows the new value (null in tests that build a writer by hand).
     private readonly Microsoft.Extensions.Caching.Memory.IMemoryCache? _cache;
 
+    /// DATA-SI3-B004: the local alert line of a changed CONTROL SWITCH (null in tests that build a writer by hand). The
+    /// durable record is the audit row settings.control.changed that cfg.SettingSet writes in the change's own transaction.
+    private readonly Microsoft.Extensions.Logging.ILogger<SettingsWriter>? _log;
+
     public SettingsWriter(ISqlExecutor sql, SettingsCatalog catalog, SI.Management.Web.Audit.IChangeAttributionWriter? attribution = null,
-        Microsoft.Extensions.Caching.Memory.IMemoryCache? cache = null) { _sql = sql; _catalog = catalog; _attribution = attribution; _cache = cache; }
+        Microsoft.Extensions.Caching.Memory.IMemoryCache? cache = null, Microsoft.Extensions.Logging.ILogger<SettingsWriter>? log = null)
+    { _sql = sql; _catalog = catalog; _attribution = attribution; _cache = cache; _log = log; }
 
     /// <summary>Validate a change. Returns the prepared change, or the reason it is refused. Sends nothing.</summary>
     public (PreparedChange? Prepared, string? Refusal) Prepare(SettingWrite c)
@@ -192,6 +180,9 @@ SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedVal
     /// The value a setting holds now at one scope (the v2.2 import check: a switch that is already on is not switched on).
     public const string CurrentValueSql = "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT ValueJson FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;";
 
+    /// <summary>Write one change. A CONTROL SWITCH (DATA-SI3-B004) is written at once by the one person who changes it -- no
+    /// second approval (owner 2026-12-22: "there should be no second approval"); cfg.SettingSet writes its audit row
+    /// settings.control.changed, and this writer adds the local alert line (<see cref="ControlAlertLine"/>).</summary>
     public async Task<WriteResult> WriteAsync(SettingWrite change, string changedBy, CancellationToken ct)
     {
         var (p, refusal) = Prepare(change);
@@ -236,7 +227,7 @@ SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedVal
         };
         V1Parity.AddGuardParams(parameters, paritySeen, parityConfirm, changedBy.Length > 256 ? changedBy[..256] : changedBy, parityWasOn);
         IReadOnlyList<SqlRow> rows;
-        try { rows = await _sql.QueryAsync(WriteSql, parameters, ct); }
+        try { rows = await _sql.WriteUnitAsync(WriteSql, parameters, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException && ex.Message.Contains(V1Parity.ChangedWhileWritten, StringComparison.Ordinal))
         {
             return new WriteResult(WriteStatus.Refused, $"{p.Change.Name}: not switched on -- {V1Parity.ChangedWhileWritten}; nothing was written -- review it again");
@@ -247,13 +238,23 @@ SELECT N'Saved' AS Outcome, @new AS Version, @storedRow AS StoredRow, @storedVal
             return new WriteResult(WriteStatus.Refused, $"{p.Change.Name}: not switched on -- the v2.2 import check could not be recorded with it; nothing was written -- try again ({V1Parity.Plain(ex.Message)})");
         }
         var outcome = rows.Count > 0 ? rows[0].Str("Outcome") : null;
+        // DATA-SI3-B004: a control switch's change is applied at once and ALERTED -- the audit row is the procedure's, this is
+        // the local log line (the wire event settings.control-changed stays off until Invardia says its side is live)
+        if (outcome == "Saved" && p.Setting.Control && _log is not null)
+            _log.LogWarning("{Alert}", ControlAlertLine(p, rows[0].Str("OldValue"), changedBy));
         return outcome switch
         {
-            "Saved" => await SavedAsync(p, changedBy, rows[0], ct),
+            "Saved" or "Same" => await SavedAsync(p, changedBy, rows[0], ct),
             "Stale" => new WriteResult(WriteStatus.Stale, $"{p.Change.Name} ({p.Change.Scope}) changed since you read it -- nothing was written; reload and review again"),
             _ => throw new InvalidOperationException("the settings write returned no outcome"),
         };
     }
+
+    /// PURE. DATA-SI3-B004: the local alert line of a control switch's change -- the same words as the PowerShell writer's
+    /// Send-SIControlChangedAlert (engine\pro-settings\SI-ProSettingWrite.ps1).
+    public static string ControlAlertLine(PreparedChange p, string? oldValue, string changedBy) =>
+        $"ALERT: control switch {p.Change.Name} ({p.Change.Scope}) {(p.Change.Action == "Reset" ? "reset" : "changed")}: {oldValue ?? "(not set)"} -> "
+        + $"{(p.Change.Action == "Reset" ? "(default)" : p.KeyVaultSecretName is { } kv ? "keyvault:" + kv : p.ValueJson ?? "(default)")}; changed by {changedBy} (audit trail: settings.control.changed)";
 
     /// PURE. The stored row the write batch read back (SETTINGS-PAGE-1): whether a row is there, and its values.
     internal static (bool Row, string? ValueJson, string? Kv) StoredOf(SqlRow r)

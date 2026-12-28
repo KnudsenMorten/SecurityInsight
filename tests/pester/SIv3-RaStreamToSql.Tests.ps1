@@ -551,6 +551,24 @@ Describe 'the stream in SQL (real SQL Server)' -Skip:(-not $script:HasSql) {
         $t0.si_affected_software | Should -Be 'Edge 1;Chrome 2;Zoom 3'
     }
 
+    It '#1786 streamed: the asset count of a group in two buckets is the sum of both, read back from the stage' {
+        $q = [string]($script:Catalog.Reports | Where-Object ReportName -eq 'Identity_NoMFA_Summary').ReportQuery
+        $share = { param($assets)
+            [pscustomobject][ordered]@{ SecurityDomain = 'Identity'; Category = 'Users'; Subcategory = 'MFA'; ConfigurationName = 'No MFA'; ConfigurationId = 'X-1'; CriticalityTier = 0; CriticalityTierLevel = 'tier 0'
+                SecuritySeverity = 'High'; cmdbCriticality = ''; cmdbDataSensitivity = ''; AssetCount = @($assets).Count; TotalIssues = @($assets).Count; ImpactedAssets = (@($assets) -join ';')
+                ImpactedAssetPairs = [object[]]@($assets | ForEach-Object { "$_|id-$_" }); RiskFactor_Consequence = 3; RiskFactor_Probability = 1; RiskFactor_Probability_Detailed = 'NoMFA'; AssetId = "id-$(@($assets)[0])" } }
+        $s = New-RAStream -Invoke $script:Seam -Grain Summary -CollectionTime ([datetime]'2026-10-13T04:00:00Z') -RunId 'r4' -Log $script:NoLog
+        $null = Start-RAStreamReport -Stream $s -ReportName 'Identity_NoMFA_Summary' -Staged $true -Query $q
+        $null = Add-RAStreamStage -Stream $s -Rows @(& $share @('a', 'b', 'c')) -Bucket '1/2'
+        $null = Add-RAStreamStage -Stream $s -Rows @(& $share @('d', 'e')) -Bucket '2/2'
+        $script:Sum4 = New-Object System.Collections.Generic.List[object]
+        $null = Invoke-RAStreamStagePages -Stream $s -TargetChars 1 -OnPage { param($rows, $n) foreach ($r in @((Merge-RASummaryBucketRows -Rows @($rows) -Query $q).Rows)) { $script:Sum4.Add($r) } }
+        $script:Sum4.Count | Should -Be 1
+        [int]$script:Sum4[0].AssetCount | Should -Be 5 -Because 'it was 3: the largest bucket only'
+        [int]$script:Sum4[0].TotalIssues | Should -Be 5
+        @($script:Sum4[0].ImpactedAssetPairs).Count | Should -Be 5
+    }
+
     It 'the CI context of ONE bucket comes from sidata.Ci: by an id the CI carries, or a name only one current CI has' {
         $doc1 = '{"si_ci_id":"ci-1","si_asset_name":"srv01","si_tier":0,"si_link_mde":"mde-1"}'
         $doc2 = '{"si_ci_id":"ci-2","si_asset_name":"dup","si_tier":2}'

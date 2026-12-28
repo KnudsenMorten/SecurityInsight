@@ -474,11 +474,11 @@ Describe 'the Summary step: off by default, its mail settings move to the manage
         Get-SISummaryStepStateFromJson -Json 'not json' | Should -Be 'unknown'
         Get-SISummaryStepDefaultState | Should -Be 'off'
     }
-    It 'reads the Pro database first, else the file, else the default; -StoredOnly never guesses' {
+    It 'reads the settings database, else the default (no file, DATA-SI3-B004); -StoredOnly never guesses' {
         $db = { param($q, $p, $m) if ($q -match 'cfg\.JobFlow') { , @(@{ DefinitionJson = '{"mode":"flow","steps":[{"job":"risk-analysis","enabled":true}]}' }) } }
-        Get-SISummaryStepState -Invoke $db -FlowFile 'C:\nope.json' | Should -Be 'on'
-        Get-SISummaryStepState -Invoke { param($q, $p, $m) , @() } -FlowFile 'C:\nope.json' | Should -Be 'off'
-        Get-SISummaryStepState -Invoke { param($q, $p, $m) , @() } -FlowFile 'C:\nope.json' -StoredOnly | Should -Be 'unknown'
+        Get-SISummaryStepState -Invoke $db | Should -Be 'on'
+        Get-SISummaryStepState -Invoke { param($q, $p, $m) , @() } | Should -Be 'off'
+        Get-SISummaryStepState -Invoke { param($q, $p, $m) , @() } -StoredOnly | Should -Be 'unknown'
         Get-SISummaryStepState -Invoke { param($q, $p, $m) throw 'down' } | Should -Be 'unknown'
     }
     It 'the management mail gets the Summary recipients while the step is off -- never twice, nothing moves otherwise' {

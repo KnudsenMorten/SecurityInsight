@@ -113,7 +113,7 @@ public sealed class ConnectorsModel : PageModel
             x.Sheet(info, "Written per close-loop run", new[] { "Run", "First write", "Last write", "Opened", "Closed", "Reopened", "Seen" },
                 Applied.Select(a => new object?[] { a.RunId, a.FirstAt, a.LastAt, a.Opened, a.Closed, a.Reopened, a.Seen }));
             x.Sheet(info, "Connector engine runs", new[] { "Engine", "When", "Phase", "Outcome", "Duration (s)", "Run" },
-                Health.Select(h => new object?[] { h.Engine, h.CollectionTime, h.Phase, h.ExitReason.Length == 0 ? "ok" : h.ExitReason, h.DurationSec, h.RunId }));
+                Health.Select(h => new object?[] { h.Engine, h.CollectionTime, h.Phase, h.NotRun ?? RunHealthModel.Skip(h)?.Text ?? (h.ExitReason.Length == 0 ? "ok" : h.ExitReason), h.DurationSec, h.RunId }));
             x.Sheet(info, "Recorded by the data sync", new[] { "Run", "Engine", "Started", "Ended", "Verdict" },
                 Runs.Select(r => new object?[] { r.RunId, r.Engine, r.StartedAt, r.EndedAt, r.Verdict }));
             x.Sheet(info, "Plan, halts and push summaries", new[] { "When", "Execution", "Halted", "Line" },

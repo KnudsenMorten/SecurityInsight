@@ -28,7 +28,29 @@
 
 # Columns that identify ONE asset. Bucketing partitions the assets, so a dcount over one of these is
 # additive across buckets.
-$script:RA_AssetIdentityColumns = @('PrimaryEntityId','DeviceKey','AssetName','AssetId','SI_AssetId','AadDeviceId','DeviceId','MdeDeviceId','UserNodeId','IdentityNodeId','FinalTargetId','NodeId','DeviceNodeId','AccountObjectId','EntraObjectId')
+# si_ci_id (#1786): the catalog reports count their assets as dcount(si_ci_id); without it here a group read in several
+# slices kept the count of its largest slice, below the assets it lists.
+$script:RA_AssetIdentityColumns = @('si_ci_id','PrimaryEntityId','DeviceKey','AssetName','AssetId','SI_AssetId','AadDeviceId','DeviceId','MdeDeviceId','UserNodeId','IdentityNodeId','FinalTargetId','NodeId','DeviceNodeId','AccountObjectId','EntraObjectId')
+
+function Get-RAKqlBareText {
+    <# PURE. 3.1.122. A KQL text without its comments, every string literal replaced by "#<n>" -- in ONE pass, so a // inside a
+       string is no comment and a quote inside a comment is no string. "..." and '...' (also @ and three-character forms).
+       Returns @{ Text; Literals; Whole }: Literals[n] = the text between the quotes as written; Whole = $false when a quote is
+       never closed (then the text is not understood). #>
+    param([AllowEmptyString()][string]$Query)
+    $lits = New-Object System.Collections.Generic.List[string]; $st = @{ Whole = $true }
+    $rx = '//[^\r\n]*|```(?s:.*?)```|~~~(?s:.*?)~~~|@"(?:[^"]|"")*"|@''(?:[^'']|'''')*''|"(?:[^"\\\r\n]|\\.)*"|''(?:[^''\\\r\n]|\\.)*''|["'']'
+    $text = [regex]::Replace($Query, $rx, {
+        param($m) $v = $m.Value
+        if ($v[0] -eq '/') { return '' }
+        if ($v.Length -eq 1) { $st.Whole = $false; return $v }
+        $skip = if ($v[0] -eq '@') { 2 } elseif ($v[0] -eq '"' -or $v[0] -eq "'") { 1 } else { 3 }
+        $end = if ($skip -eq 3) { 3 } else { 1 }
+        $lits.Add($v.Substring($skip, $v.Length - $skip - $end))
+        return ('"#' + ($lits.Count - 1) + '"')
+    })
+    return @{ Text = $text; Literals = $lits; Whole = [bool]$st.Whole }
+}
 
 function Get-RASummaryMergePlan {
     <# Parse the query's FINAL `summarize ... by` into { Keys; Agg (col -> rule); Derived (col -> list col) }.
@@ -37,9 +59,8 @@ function Get-RASummaryMergePlan {
 
     # comments and string literals out (a "|" or "," inside them must not split anything) -- but keep
     # each literal's text in a side table so strcat_array's delimiter can be read back.
-    $lits = New-Object System.Collections.Generic.List[string]
-    $q = [regex]::Replace($Query, '//[^\r\n]*', '')
-    $q = [regex]::Replace($q, '"((?:[^"\\\r\n]|\\.)*)"', { param($m) $lits.Add($m.Groups[1].Value); '"#' + ($lits.Count - 1) + '"' })
+    $bare = Get-RAKqlBareText -Query $Query
+    $lits = $bare.Literals; $q = [string]$bare.Text
 
     $ms = [regex]::Matches($q, '\|\s*summarize\b')
     if ($ms.Count -eq 0) { return $null }
@@ -81,24 +102,41 @@ function Get-RASummaryMergePlan {
     }
     if ($keys.Count -eq 0) { return $null }
 
+    # one call and nothing around it: "sum(x) / count()" starts like a sum and is none
+    function _oneCall([string]$s) {
+        $open = [regex]::Match($s, '^[A-Za-z_]\w*\s*\('); if (-not $open.Success) { return $false }
+        $d = 1
+        for ($k = $open.Length; $k -lt $s.Length; $k++) {
+            if ($s[$k] -eq '(') { $d++ } elseif ($s[$k] -eq ')') { $d--; if ($d -eq 0) { return ($k -eq $s.Length - 1) } }
+        }
+        $false
+    }
+
     $agg = @{}
+    # what the summarize also works out and this plan has no rule for (a column without a name, arg_max(x, *))
+    $unread = New-Object System.Collections.Generic.List[string]
     foreach ($item in (_splitTop $aggText)) {
         if ($item -match '^(?s)arg_max\s*\(\s*([A-Za-z_]\w*)\s*,(.*)\)$') {
             $measure = $Matches[1]
             $agg[$measure] = @{ Kind = 'max' }
             foreach ($comp in ($Matches[2] -split ',')) {
                 $n = $comp.Trim()
-                if ($n -match '^[A-Za-z_]\w*$') { $agg[$n] = @{ Kind = 'argmax'; Measure = $measure } }
+                if ($n -match '^[A-Za-z_]\w*$') { $agg[$n] = @{ Kind = 'argmax'; Measure = $measure } } else { $unread.Add($item) }
             }
             continue
         }
-        if ($item -notmatch '^(?s)([A-Za-z_]\w*)\s*=\s*(.*)$') { continue }
+        if ($item -notmatch '^(?s)([A-Za-z_]\w*)\s*=\s*(.*)$') { $unread.Add($item); continue }
         $name = $Matches[1]; $expr = $Matches[2].Trim()
         $sorted = $false
         if ($expr -match '^(?s)array_sort_asc\s*\((.*)\)$') { $sorted = $true; $expr = $Matches[1].Trim() }
         $fn = if ($expr -match '^([A-Za-z_]\w*)\s*\(') { $Matches[1].ToLowerInvariant() } else { '' }
         $rule = switch ($fn) {
-            { $_ -in 'make_set','make_list','make_set_if','make_list_if' } { @{ Kind = 'union'; Sorted = $sorted; Arg = $(if ($expr -match '^\w+\s*\(\s*([A-Za-z_]\w*)\s*[,)]') { $Matches[1] } else { '' }) } }
+            { $_ -in 'make_set','make_list','make_set_if','make_list_if' } {
+                $u = @{ Kind = 'union'; Sorted = $sorted; Arg = $(if ($expr -match '^\w+\s*\(\s*([A-Za-z_]\w*)\s*[,)]') { $Matches[1] } else { '' }); PairArg = '' }
+                # make_set(strcat(<name>, "|", <id column>)): the ids can be counted from the merged list (its last part)
+                if ($fn -eq 'make_set' -and $expr -match '^(?s)make_set\s*\(\s*strcat\s*\(.*,\s*"#(\d+)"\s*,\s*([A-Za-z_]\w*)\s*\)\s*\)$' -and $lits[[int]$Matches[1]] -eq '|') { $u.PairArg = $Matches[2] }
+                $u
+            }
             'strcat_array' {
                 $lm = [regex]::Matches($expr, '"#(\d+)"')
                 $delim = if ($lm.Count -gt 0) { $lits[[int]$lm[$lm.Count - 1].Groups[1].Value] } else { ';' }
@@ -110,6 +148,9 @@ function Get-RASummaryMergePlan {
             { $_ -in 'dcount','dcountif' } { @{ Kind = 'dcount'; Arg = $(if ($expr -match '^\w+\s*\(\s*([A-Za-z_]\w*)\s*[,)]') { $Matches[1] } else { '' }) } }
             default { @{ Kind = 'first' } }
         }
+        $rule.Fn = $fn; $rule.OneCall = (_oneCall $expr)
+        # a list with a limit on its length ("make_set(x, 100)"): its members cannot be counted from it
+        $rule.Capped = $rule.Kind -eq 'union' -and $expr -match '^(?s)\w+\s*\((.*)\)$' -and (_splitTop $Matches[1]).Count -gt $(if ($fn -like '*_if') { 2 } else { 1 })
         $agg[$name] = $rule
     }
 
@@ -178,17 +219,136 @@ function Get-RASummaryMergePlan {
                 if ($ok -and $parts.Count -gt 0) { $derived[$name] = @{ Kind = 'iffstrcat'; Cond = $cond; Parts = $parts.ToArray(); Else = [string]$lits[[int]$ic.Groups[3].Value] }; $derivedOrder.Add($name); continue }
             }
             $ids = @([regex]::Matches(([regex]::Replace($expr, '"#\d+"', '')), '\b([A-Za-z_]\w*)\b(?!\s*\()') | ForEach-Object { $_.Groups[1].Value } |
-                     Where-Object { $_ -notmatch $fnNames -and $_ -notmatch '^\d' } | Sort-Object -Unique)
+                     Where-Object { $_ -notmatch $fnNames -and $_ -notmatch '^\d' })
+            # #1786: column_ifexists("X", ...) reads X too (the risk weights read their field that way); a name that is no
+            # column here is a constant
+            $ids += @([regex]::Matches($expr, '\bcolumn_ifexists\s*\(\s*"#(\d+)"') | ForEach-Object { $lits[[int]$_.Groups[1].Value] } |
+                      Where-Object { $agg.ContainsKey($_) -or $derived.ContainsKey($_) -or $keys -contains $_ })
+            $ids = @($ids | Sort-Object -Unique)
             $aggRefs = @($ids | Where-Object { $agg.ContainsKey($_) -or $derived.ContainsKey($_) })
             $otherRefs = @($ids | Where-Object { -not $agg.ContainsKey($_) -and -not $derived.ContainsKey($_) -and $keys -notcontains $_ })
-            if ($aggRefs.Count -eq 0 -and $otherRefs.Count -eq 0) { $derived[$name] = @{ Kind = 'key' }; continue }
+            # nothing but group columns and constants, or what was built from those: the same in every row of the group
+            if ($otherRefs.Count -eq 0 -and @($aggRefs | Where-Object { $agg.ContainsKey($_) -or $derived[$_].Kind -ne 'key' }).Count -eq 0) { $derived[$name] = @{ Kind = 'key' }; continue }
             if ($otherRefs.Count -eq 0 -and $aggRefs.Count -eq 1 -and $agg.ContainsKey($aggRefs[0]) -and $agg[$aggRefs[0]].Kind -eq 'max') {
-                $derived[$name] = @{ Kind = 'argmax'; Measure = $aggRefs[0] }; continue
+                # Number: the maximum itself with a number for "none" -- its own largest value is right also when the measure is taken away
+                $derived[$name] = @{ Kind = 'argmax'; Measure = $aggRefs[0]; Number = ($expr -match '^coalesce\s*\(\s*[A-Za-z_]\w*\s*,\s*[\d.]+\s*\)$') }; continue
             }
             $derived[$name] = @{ Kind = 'unknown' }
         }
     }
-    [pscustomobject]@{ Keys = @($keys); Agg = $agg; Derived = $derived; DerivedOrder = $derivedOrder.ToArray() }
+    [pscustomobject]@{ Keys = @($keys); Agg = $agg; Derived = $derived; DerivedOrder = $derivedOrder.ToArray(); Unread = $unread.ToArray() }
+}
+
+function Get-RAPartedSummaryVerdict {
+    <# PURE. 3.1.122. Query slices partition the ASSETS; the parts of ONE slice (Add-RALookupPartFilter) partition its ROWS, so
+       one asset can be in several parts. Is a report still right when its rows are put together from such parts? '' = yes, and
+       only when EVERYTHING was understood; else the reason (the slice is then left as a named loss, NOT COMPLETE, never a number
+       that is too high or rows that are missing). -Text: the query from the point the parts are divided at. -Before: the query
+       up to that point (needed when the divided rows are a let that a later statement goes on with).
+       For every report, Detailed too -- the rows must go through steps that look at one row at a time:
+         * a join only of a kind that starts from the divided side (inner, leftouter, leftsemi, leftanti): the other side comes
+           whole in every part, so the rows only it has (rightouter, fullouter, rightanti, rightsemi) and the rows of a union
+           would come once per part, and a join without a kind keeps one left row per key of EACH part;
+         * a step, or a function over neighbouring rows, that is not in the list below is not judged: refused.
+       One summarize, and every column of it merges exactly over a split asset: count / countif / sum / sumif (each row is in one
+       part, a join before it that makes several rows of one included), max / min / arg_max, sets and joined texts (a union),
+       any / take_any, and a dcount whose values can be counted again from a merged list of them. After it only columns worked out
+       again from the merged row, and a filter on the group columns alone: a filter on a number of the group (having) would judge
+       each part's number, not the sum.
+       -RowsMerged $false: the rows of this report are never put together again (only a Summary report's are): then no summarize. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [AllowEmptyString()][string]$Before = '', [bool]$RowsMerged = $true)
+    $bare = Get-RAKqlBareText -Query $Text
+    if (-not $bare.Whole) { return 'a text in it has no end quote' }
+    $q = [string]$bare.Text
+    # the steps at the top level: name, the whole text, and the text without what is in brackets
+    $steps = New-Object System.Collections.Generic.List[object]; $open = New-Object System.Collections.Generic.Stack[char]
+    $flat = New-Object System.Text.StringBuilder; $from = 0; $stmt = 0; $first = $true; $bad = $false
+    $close = @{ [char]'(' = [char]')'; [char]'[' = [char]']'; [char]'{' = [char]'}' }
+    for ($i = 0; $i -le $q.Length; $i++) {
+        $ch = if ($i -lt $q.Length) { $q[$i] } else { [char]0 }
+        if ($i -lt $q.Length -and $close.ContainsKey($ch)) { $open.Push($close[$ch]); continue }
+        if ($i -lt $q.Length -and ($ch -eq ')' -or $ch -eq ']' -or $ch -eq '}')) { if ($open.Count -eq 0 -or $open.Pop() -ne $ch) { $bad = $true; break }; continue }
+        if ($open.Count -gt 0) { if ($i -eq $q.Length) { $bad = $true }; continue }
+        if ($i -lt $q.Length -and $ch -ne '|' -and $ch -ne ';') { [void]$flat.Append($ch); continue }
+        $f = $flat.ToString().Trim(); $w = $q.Substring($from, $i - $from).Trim()
+        if (-not $first -or $w) { $steps.Add([pscustomobject]@{ Statement = $stmt; Source = $first; Name = [regex]::Match($f, '^[A-Za-z][\w-]*').Value.ToLowerInvariant(); Flat = $f; Whole = $w }) }
+        [void]$flat.Clear(); $from = $i + 1; $first = $false
+        if ($ch -eq ';') { $stmt++; $first = $true }
+    }
+    if ($bad) { return 'its brackets cannot be read' }
+    $sums = @($steps | Where-Object { -not $_.Source -and $_.Name -eq 'summarize' })
+    if ($sums.Count -gt 1) { return 'it summarizes rows that are already summarized' }
+    # a later statement: only the one that goes on with the divided rows themselves, named once
+    if (@($steps | Where-Object { $_.Statement -gt 0 }).Count -gt 0) {
+        $lets = [regex]::Matches([string](Get-RAKqlBareText -Query $Before).Text, '(?m)^\s*let\s+([A-Za-z_]\w*)\s*=')
+        $name = if ($lets.Count -gt 0) { $lets[$lets.Count - 1].Groups[1].Value } else { '' }
+        $src = @($steps | Where-Object { $_.Statement -gt 0 -and $_.Source })
+        $uses = if ($name) { [regex]::Matches($q, ('\b{0}\b' -f [regex]::Escape($name))).Count } else { 0 }
+        if (-not $name -or $src.Count -ne 1 -or $src[0].Whole -cne $name -or $uses -ne 1) { return 'its divided rows are used in another statement' }
+    }
+    $oneRow = 'where', 'filter', 'extend', 'project', 'project-away', 'project-rename', 'project-keep', 'project-reorder', 'mv-expand', 'mvexpand', 'mv-apply', 'parse', 'parse-where', 'parse-kv', 'join', 'lookup', 'order', 'sort', 'summarize'
+    foreach ($s in $steps) {
+        if ($s.Source) { continue }
+        if ($oneRow -notcontains $s.Name) { return ("its rows go through '{0}'" -f $(if ($s.Name) { $s.Name } else { 'a step that cannot be read' })) }
+        if ($s.Name -in 'join', 'lookup') {
+            $k = [regex]::Match($s.Flat, '\bkind\s*=\s*(\w+)').Groups[1].Value.ToLowerInvariant()
+            if ($s.Name -eq 'lookup' -and -not $k) { $k = 'leftouter' }
+            if ($k -notin 'inner', 'leftouter', 'leftsemi', 'leftanti', 'leftantisemi', 'anti') { return ("its rows go through a join of kind '{0}'" -f $(if ($k) { $k } else { 'innerunique' })) }
+        }
+    }
+    $rowFn = [regex]::Match($q, '\b(row_number|row_cumsum|row_rank_dense|row_rank_min|row_window_session|prev|next)\s*\(')
+    if ($rowFn.Success) { return ("it works out a value from neighbouring rows ({0})" -f $rowFn.Groups[1].Value) }
+    if ($sums.Count -eq 0) { return '' }
+    if (-not $RowsMerged) { return 'it summarizes, and only the groups of a Summary report are put together again' }
+    $plan = Get-RASummaryMergePlan -Query $Text
+    if ($null -eq $plan) { return 'its groups cannot be read' }
+    if ($plan.Unread.Count -gt 0) { return ('its summarize works out something that cannot be read: {0}' -f (([string]$plan.Unread[0]) -replace '\s+', ' ')) }
+    # is a list still on the merged row? A step after the summarize can take it away, and then nothing can be counted from it
+    $after = @($steps | Select-Object -Skip ($steps.IndexOf($sums[0]) + 1))
+    $kept = { param([string]$col)
+        foreach ($s in $after) {
+            $named = $s.Whole -match ('(?<![\w.]){0}(?!\w)' -f [regex]::Escape($col))
+            if ($s.Name -eq 'project-away' -and ($named -or $s.Whole.Contains('*'))) { return $false }
+            if ($s.Name -in 'project', 'project-keep' -and -not $named) { return $false }
+        }
+        $true }
+    foreach ($c in @($plan.Agg.Keys | Sort-Object)) {
+        $r = $plan.Agg[$c]
+        if ($r.Kind -eq 'argmax' -or ($r.Kind -eq 'max' -and -not $r.Fn)) { continue }
+        if (-not $r.OneCall) { return ("its {0} is worked out from more than one number, which parts of one asset cannot be added up to" -f $c) }
+        if ([string]$r.Fn -in 'make_set', 'make_set_if', 'strcat_array', 'max', 'maxif', 'min', 'minif', 'count', 'countif', 'sum', 'sumif', 'any', 'take_any') { continue }
+        if ([string]$r.Fn -eq 'dcount' -and $r.Arg -and @($plan.Agg.Keys | Where-Object { $l = $plan.Agg[$_]; $l.Kind -eq 'union' -and [string]$l.Fn -eq 'make_set' -and -not $l.Capped -and ([string]$l.Arg -eq $r.Arg -or ([string]$l.PairArg -eq $r.Arg -and $script:RA_AssetIdentityColumns -contains $r.Arg)) -and (& $kept $_) }).Count -gt 0 -and
+            # the merge counts from a list of the same column: a shortened or conditional one beside it could be the one it takes
+            @($plan.Agg.Keys | Where-Object { $l = $plan.Agg[$_]; $l.Kind -eq 'union' -and [string]$l.Arg -eq $r.Arg -and ($l.Capped -or [string]$l.Fn -ne 'make_set') }).Count -eq 0) { continue }
+        return ("its {0} is a {1} that parts of one asset cannot be added up to" -f $c, $(if ($r.Fn) { $r.Fn } else { 'value' }))
+    }
+    foreach ($c in @($plan.Derived.Keys | Sort-Object)) {
+        $d = $plan.Derived[$c]
+        if ($d.Kind -eq 'unknown') { return ("its {0} cannot be worked out again from the merged row" -f $c) }
+        # a number or list written over by a later step: the merge would still treat it as what the summarize made. A maximum
+        # worked out again from itself alone (coalesce(X, 0)) keeps the row that holds it, and a constant is the same in every part
+        if ($plan.Agg.ContainsKey($c) -and -not ($d.Kind -eq 'argmax' -and $d.Measure -eq $c) -and -not ($d.Kind -eq 'key' -and $plan.Agg[$c].Kind -in 'max', 'min', 'first')) { return ("its {0} is written over after the summarize" -f $c) }
+        # worked out again from a column that a later step takes away: the group would stay one row per part
+        $needs = @(switch ($d.Kind) { 'count' { $d.Src } 'argmax' { if ($d.Measure -ne $c -and -not $d.Number) { $d.Measure } } 'strcat' { @($d.Parts | ForEach-Object { $_.Col }) } 'iffstrcat' { $d.Cond; @($d.Parts | ForEach-Object { $_.Col }) } })
+        foreach ($n in @($needs | Where-Object { $_ })) { if (-not (& $kept $n)) { return ("its {0} is worked out from {1}, which is taken away after the summarize" -f $c, $n) } }
+        if ($plan.Keys -contains $c -and $plan.Derived[$c].Kind -ne 'key') { return ("its group column {0} is worked out from a number of the group" -f $c) }
+    }
+    # after the summarize
+    $groupCols = @($plan.Keys) + @($plan.Derived.Keys | Where-Object { $plan.Derived[$_].Kind -eq 'key' })
+    $words = 'and', 'or', 'not', 'in', 'has', 'has_cs', 'hasprefix', 'hassuffix', 'contains', 'contains_cs', 'startswith', 'startswith_cs', 'endswith', 'endswith_cs', 'matches', 'regex', 'between', 'true', 'false', 'null', 'where', 'filter'
+    for ($i = $steps.IndexOf($sums[0]) + 1; $i -lt $steps.Count; $i++) {
+        $s = $steps[$i]
+        if ($s.Source -or $s.Name -in 'extend', 'order', 'sort', 'project-away', 'project-reorder', 'project-keep') { continue }
+        if ($s.Name -eq 'project' -and $s.Flat -notmatch '=') { continue }
+        if ($s.Name -notin 'where', 'filter') { return ("after its summarize the rows go through '{0}'" -f $s.Name) }
+        # a filter: every name in it is a group column (a function's name is followed by its bracket); column_ifexists reads one too
+        $ids = @([regex]::Matches(([regex]::Replace($s.Whole, '"#\d+"', '')), '(?<![\w.])([A-Za-z_]\w*)\b(?!\s*\()') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $words -notcontains $_ })
+        $ids += @([regex]::Matches($s.Whole, '\bcolumn_ifexists\s*\(\s*"#(\d+)"') | ForEach-Object { [string]$bare.Literals[[int]$_.Groups[1].Value] })
+        foreach ($id in $ids) { if ($groupCols -notcontains $id) { return ("it filters its groups by {0}, which is not a group column" -f $id) } }
+        $agg = [regex]::Match($s.Whole, '\b(toscalar|materialize)\s*\(')
+        if ($agg.Success) { return ("it filters its groups by a {0}" -f $agg.Groups[1].Value) }
+    }
+    return ''
 }
 
 function Get-RASummaryGroupKey {
@@ -219,6 +379,16 @@ function Merge-RASummaryBucketRows {
     # a whole number as [long] while it fits one; a larger value stays the number it is (never an overflow)
     function _whole([double]$d) { if ([Math]::Abs($d) -lt 9.2e18) { [long]$d } else { $d } }
     function _isEmpty($v) { $null -eq $v -or ($v -is [string] -and $v -eq '') }
+    # which of two values that are no numbers is the larger: two points in time ([datetime] or ISO text), two durations, else text
+    function _cmp($a, $b) {
+        $time = { param($v) if ($v -is [datetime]) { return $v.ToUniversalTime() }; $t = [datetime]::MinValue
+            if ([string]$v -match '^\d{4}-\d\d-\d\d' -and [datetime]::TryParse([string]$v, $inv, [System.Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$t)) { return $t }; $null }
+        $x = & $time $a; $y = & $time $b
+        if ($null -ne $x -and $null -ne $y) { return $x.CompareTo($y) }
+        $s1 = [timespan]::Zero; $s2 = [timespan]::Zero
+        if ([timespan]::TryParse([string]$a, $inv, [ref]$s1) -and [timespan]::TryParse([string]$b, $inv, [ref]$s2)) { return $s1.CompareTo($s2) }
+        [string]::CompareOrdinal([string]$a, [string]$b)
+    }
     # an array value may arrive as a real array (advanced hunting) or as JSON text (Log Analytics direct)
     function _asList($v) {
         if ($null -eq $v) { return @{ Items = @(); Json = $false } }
@@ -293,6 +463,8 @@ function Merge-RASummaryBucketRows {
             if ($null -eq $rule -or $rule.Kind -ne 'max') { continue }
             $best = $null; $bestRow = $g[0]
             foreach ($r in $g) { $n = _num $r.$c; if ($null -ne $n -and ($null -eq $best -or $n -gt $best)) { $best = $n; $bestRow = $r } }
+            # no numbers at all (max(Timestamp)): the latest time, not the first row's
+            if ($null -eq $best) { $bv = $null; foreach ($r in $g) { $v = $r.$c; if (-not (_isEmpty $v) -and ($null -eq $bv -or (_cmp $v $bv) -gt 0)) { $bv = $v; $bestRow = $r } } }
             $winner[$c] = $bestRow
         }
 
@@ -304,7 +476,7 @@ function Merge-RASummaryBucketRows {
             switch ($kind) {
                 'max'    { $m.$c = $winner[$c].$c }
                 'argmax' { if ($winner.ContainsKey($rule.Measure)) { $m.$c = $winner[$rule.Measure].$c } }
-                'min'    { $best = $null; $bv = $vals[0]; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n -and ($null -eq $best -or $n -lt $best)) { $best = $n; $bv = $v } elseif ($null -eq $n -and -not (_isEmpty $v) -and $null -eq $best -and ([string]$v -lt [string]$bv -or (_isEmpty $bv))) { $bv = $v } }; $m.$c = $bv }
+                'min'    { $best = $null; $bv = $vals[0]; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n -and ($null -eq $best -or $n -lt $best)) { $best = $n; $bv = $v } elseif ($null -eq $n -and -not (_isEmpty $v) -and $null -eq $best -and ((_isEmpty $bv) -or (_cmp $v $bv) -lt 0)) { $bv = $v } }; $m.$c = $bv }
                 'sum'    { $t = 0.0; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n) { $t += $n } }; $m.$c = if ($vals[0] -is [double] -or $vals[0] -is [decimal]) { $t } else { _whole $t } }
                 'union'  {
                     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -340,7 +512,16 @@ function Merge-RASummaryBucketRows {
             $vals = @($g | ForEach-Object { $_.PSObject.Properties[$c].Value })
             $setCol = @($plan.Agg.Keys | Where-Object { $plan.Agg[$_].Kind -eq 'union' -and $plan.Agg[$_].Arg -and $plan.Agg[$_].Arg -eq $rule.Arg -and $m.PSObject.Properties[$_] }) | Select-Object -First 1
             if ($setCol) { $m.$c = [long]@((_asList $m.$setCol).Items).Count }
-            elseif ($script:RA_AssetIdentityColumns -contains $rule.Arg) { $t = 0.0; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n) { $t += $n } }; $m.$c = _whole $t }
+            elseif ($script:RA_AssetIdentityColumns -contains $rule.Arg) { $t = 0.0; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n) { $t += $n } }
+                # 3.1.122: parts of ONE slice (Add-RALookupPartFilter) can hold the same asset twice -- where the report lists
+                # "name|id", the assets are counted from that merged list; never more than the sum
+                $pairCol = @($plan.Agg.Keys | Where-Object { $plan.Agg[$_].Kind -eq 'union' -and $plan.Agg[$_].PairArg -and $plan.Agg[$_].PairArg -eq $rule.Arg -and $m.PSObject.Properties[$_] }) | Select-Object -First 1
+                if ($pairCol) {
+                    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                    foreach ($pv in @((_asList $m.$pairCol).Items)) { $ps = [string]$pv; [void]$ids.Add($ps.Substring($ps.LastIndexOf('|') + 1)) }
+                    if ($ids.Count -gt 0 -and [double]$ids.Count -lt $t) { $t = [double]$ids.Count }
+                }
+                $m.$c = _whole $t }
             else { $best = $null; foreach ($v in $vals) { $n = _num $v; if ($null -ne $n -and ($null -eq $best -or $n -gt $best)) { $best = $n } }; if ($null -ne $best) { $m.$c = _whole $best } }
         }
         foreach ($c in $cols) {

@@ -11,8 +11,8 @@
     THE ONE SWITCH. A run uses the managed identity when $global:SI_UseManagedIdentity = $true.
         $global:SI_UAMI_ClientId = '<client id>'   optional: a USER-assigned identity; empty = the host's
                                                     system-assigned identity
-    Who sets it: the container entry points (when the job has an identity endpoint), and on a VM the sign-in
-    decision in the config loader (auth/SI-AuthMethod.ps1). When it is off, every function below either is
+    Who sets it: the container entry points (when the job has an identity endpoint; the server route and its sign-in
+    decision are gone, DATA-SI3-B007). When it is off, every function below either is
     never called or returns "not mine" -- the secret and certificate paths are exactly what they were.
     The host decides the endpoint (Get-SIManagedIdentityHost): container IDENTITY_ENDPOINT + IDENTITY_HEADER;
     Azure Arc IDENTITY_ENDPOINT + IMDS_ENDPOINT (401 challenge file); otherwise the Azure VM endpoint.

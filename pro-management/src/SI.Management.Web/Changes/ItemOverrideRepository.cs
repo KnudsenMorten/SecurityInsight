@@ -126,7 +126,7 @@ SELECT N'Saved' AS Outcome;
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         var r = string.IsNullOrWhiteSpace(reason) ? "" : reason.Trim();
         if (r.Length > 400) r = r[..400];
-        var rows = await _sql.QueryAsync(ConfigDocumentWriteSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(ConfigDocumentWriteSql, new Dictionary<string, object?>
         {
             ["Kind"] = kind, ["Key"] = key, ["Action"] = action, ["Body"] = action == "Set" ? (body ?? "").TrimStart((char)0xFEFF) : null,
             ["Expected"] = expectedVersion, ["By"] = by.Length > 256 ? by[..256] : by, ["Reason"] = r,
@@ -258,7 +258,7 @@ SELECT N'Saved' AS Outcome;
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         var reason = string.IsNullOrWhiteSpace(w.Reason) ? "" : w.Reason.Trim();
         if (reason.Length > 400) reason = reason[..400];
-        var rows = await _sql.QueryAsync(WriteSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(WriteSql, new Dictionary<string, object?>
         {
             ["Kind"] = w.Kind, ["Key"] = w.ItemKey, ["State"] = w.State, ["Body"] = w.State == StateOverride ? (w.Body ?? "").TrimStart((char)0xFEFF) : null,
             ["Format"] = Format, ["By"] = by.Length > 256 ? by[..256] : by, ["Reason"] = reason,

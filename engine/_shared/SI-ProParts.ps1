@@ -56,6 +56,8 @@ function Get-SIProPartTable {
         'rights.list'            = 'setup/_shared/si-identity-rights.json'
         # the web app's own tests (never in any install; #1755's guard skips them)
         'web.tests'              = 'pro-management/tests'
+        # the nightly run's measured seconds (beside the suites, vendor only; the quick gate reads them where they are)
+        'tests.nightlyseconds'   = 'tests/pester/suite-durations.nightly.json'
         # the vendor's release kit and tools (never in any install; free TESTS read them only where they are)
         'release.kit'            = 'release'
         'release.productinfo'    = 'release/product-info'

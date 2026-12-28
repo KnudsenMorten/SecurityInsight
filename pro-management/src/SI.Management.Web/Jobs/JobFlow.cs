@@ -950,6 +950,17 @@ public static class JobFlow
     public const string ClassifierSkippedClass = "classifier-skipped";
     public static bool IsClassifierSkipped(FlowStepRun x) => x.State == "Skipped" && x.ErrorClass == ClassifierSkippedClass;
 
+    /// 3.1.122: the runner's class for a paid job that did nothing because of the licence (SI-JobFlow.ps1 LicenceNotRunClass). The step's
+    /// Error is the job's own "Did not run: ..." -- what THAT run did, never the licence of today. Neither good nor failed.
+    public const string LicenceNotRunClass = "licence-not-run";
+    public const string NotRunLabel = "Did not run";
+    public static bool IsLicenceNotRun(FlowStepRun? r) => r is not null && r.State == "Success" && r.ErrorClass == LicenceNotRunClass;
+
+    /// The jobs whose whole run can end so (the runner's LicenceJobs, and the mail job's ServiceNow check).
+    private static readonly HashSet<string> LicenceJobs = new(StringComparer.OrdinalIgnoreCase)
+        { "asset-cmdb", "asset-cmdb-sql", "asset-vulnerabilities", "asset-vulns-servicenow", "close-loop-mail" };
+    public static bool CanEndNotRun(string? job) => !string.IsNullOrEmpty(job) && LicenceJobs.Contains(StepKey(job));
+
     public static StageStatus StageSummary(IEnumerable<FlowStepRun?> steps)
     {
         var s = steps.Where(x => x is not null).Select(x => x!).ToList();
@@ -963,10 +974,20 @@ public static class JobFlow
             : s.Any(x => x.State is "Failed" or "TimedOut" or "Interrupted" && !IsThrottled(x)) ? "failed"
             : s.Any(IsThrottled) ? "throttled"
             : s.Any(x => x.State == "Skipped" && !IsClassifierSkipped(x)) ? "skipped"
+            : s.Any(IsLicenceNotRun) && s.All(x => x.State is "Success" or "Disabled" || IsClassifierSkipped(x))
+                ? (s.Any(x => x.State == "Success" && !IsLicenceNotRun(x)) ? "partly run" : "did not run")
             : s.All(x => x.State is "Success" or "Disabled" || IsClassifierSkipped(x)) ? "succeeded"
             : "waiting";
         return new(state, a, state == "running" ? null : b);
     }
+
+    /// 3.1.121: a finished whole-pipeline run whose Detailed Risk Analysis was never started -- it has no reports to count (not "0
+    /// not complete"). From the step's own record; a step switched off, or one before the point the run started from, is not that.
+    public const string StoppedBeforeReportsText = "The run stopped before its reports";
+    public static bool StoppedBeforeReports(FlowRun? run) => run is { Finished: true, Scope: "pipeline" or "from-step" }
+        && run.Steps.FirstOrDefault(s => (s.Job.StartsWith("caj-si-", StringComparison.OrdinalIgnoreCase) ? s.Job[7..] : s.Job).Equals("risk-analysis-detailed", StringComparison.OrdinalIgnoreCase)) is
+            { StartedUtc: null, State: "Waiting" or "Skipped" or "Failed" or "Interrupted" or "TimedOut" } step
+        && step.ErrorClass != "before-rerun";
 
     /// "45 s" / "8 min" / "1 h 05 min".
     public static string DurationText(TimeSpan d) => d.TotalSeconds < 60 ? $"{(int)d.TotalSeconds} s"

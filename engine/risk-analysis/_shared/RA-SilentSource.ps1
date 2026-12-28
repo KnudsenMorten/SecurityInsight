@@ -147,17 +147,33 @@ function Invoke-RASourceCounts {
 # report has no data source here -- it finishes as "no data source" and its query is not sent.
 $script:RAVulnOnlyReports = @('Device_Missing_CVEs_Detailed', 'Device_Missing_CVEs_Summary')
 
+function Get-RAGraphVulnCountKql {
+    <# PURE. The second source of those reports: Defender's Exposure Graph. It has rows in every tenant (identities, cloud
+       resources), so its table count says nothing; the reports take from it only a vulnerability ON a device. One row: the
+       devices and the vulnerabilities in the graph. One of them 0 = the graph has nothing for these reports. #>
+    @'
+ExposureGraphNodes
+| summarize SIDevices = countif(tostring(coalesce(NodeProperties.rawData.deviceCategory, NodeProperties.raw.deviceCategory, NodeProperties.deviceCategory)) == "Endpoint"),
+            SIVulnerabilities = countif(NodeLabel startswith "cve")
+'@
+}
+
 function Get-RANoVulnSourceWhy {
     <#
         PURE. #1742: why -Report finishes as "no data source" without sending its query, or '' (send it as usual).
-          -Map     report -> tables (Get-RASourceTableMap .Reports)
-          -Counts  this run's source counts (Invoke-RASourceCounts: Counts, Failed, Routes)
+          -Map        report -> tables (Get-RASourceTableMap .Reports)
+          -Counts     this run's source counts (Invoke-RASourceCounts: Counts, Failed, Routes)
+          -GraphVuln  the graph's own count (Get-RAGraphVulnCountKql): the smaller of its devices and its vulnerabilities;
+                      -1 = not counted. Needed only when the report reads the graph and the graph has rows.
         Only a report of $script:RAVulnOnlyReports; only when it reads at least one DeviceTvm* table and EVERY DeviceTvm*
-        table and DeviceInfo it reads was COUNTED this run (its route did not fail) with 0 rows. Anything not known = ''.
+        table and DeviceInfo it reads was COUNTED this run (its route did not fail) with 0 rows, and the graph has nothing
+        for it. Anything not known = '' (3.1.122: a table it needs that has rows is never passed over -- the query is sent,
+        and an error it gets stays the report's error).
+        That empty tables are why advanced hunting answers HTTP 500 is the LIKELY cause, not proven.
         A table that had rows before and counts 0 now is still judged silent at the end of the run (Invoke-RASilentSourceCheck)
         and holds the report there -- this only keeps a query that cannot answer from being sent.
     #>
-    param([AllowEmptyString()][AllowNull()][string]$Report, [hashtable]$Map = @{}, $Counts)
+    param([AllowEmptyString()][AllowNull()][string]$Report, [hashtable]$Map = @{}, $Counts, [long]$GraphVuln = -1)
     if (-not $Report -or $script:RAVulnOnlyReports -notcontains $Report) { return '' }
     if ($null -eq $Counts -or $null -eq $Map -or -not $Map.ContainsKey($Report)) { return '' }
     $vuln = @(@($Map[$Report]) | Where-Object { [string]$_ -match '^DeviceTvm' -or [string]$_ -eq 'DeviceInfo' } | Sort-Object -Unique)
@@ -169,7 +185,61 @@ function Get-RANoVulnSourceWhy {
         if (-not $cnt.ContainsKey($t)) { return '' }
         if ([long]$cnt[$t] -ne 0) { return '' }
     }
-    ('no data source: Defender vulnerability management has no data in this tenant -- {0} have no rows this run, so the query was not sent' -f ($vuln -join ', '))
+    if (@($Map[$Report]) -contains 'ExposureGraphNodes') {
+        if ($null -ne $failed -and $null -ne $routes -and $failed.ContainsKey([string]$routes['ExposureGraphNodes'])) { return '' }
+        if (-not $cnt.ContainsKey('ExposureGraphNodes')) { return '' }
+        if ([long]$cnt['ExposureGraphNodes'] -ne 0 -and $GraphVuln -ne 0) { return '' }
+    }
+    ('no data source yet: Defender vulnerability management has no data in this tenant -- {0} have no rows this run, so the query was not sent; it is looked at again at every run' -f ($vuln -join ', '))
+}
+
+function Resolve-RANoDataSourceReports {
+    <#
+        3.1.122: the reports of this run that have NO DATA SOURCE YET -- @{ report -> why }, decided ONCE, by the job that
+        counted the source tables, before any report runs. A queue worker has no counts of its own: until 3.1.121 it sent the
+        query all the same and got HTTP 500, run after run. The answer travels to the workers in the run's manifest.
+          -CountGraph    { rows of Get-RAGraphVulnCountKql }: asked at most once, only when a report's own tables are all empty
+          -ReadLastGood  { param($Names) report -> @{ Rows } }: the last complete result (Read-RAStreamLastGood)
+        Only a report WITHOUT findings at its last complete result (or without one) is in the answer: absence is not
+        remediation, one that had findings is sent and held as before. A count or a read that fails puts nothing in it.
+        Never throws.
+    #>
+    param([AllowEmptyCollection()][string[]]$Names = @(), $Map, $Counts, [scriptblock]$CountGraph, [scriptblock]$ReadLastGood, [scriptblock]$Log)
+    $out = @{}
+    try {
+        if ($null -eq $Map -or $null -eq $Counts -or $null -eq $ReadLastGood) { return $out }
+        $cand = @(@($Names) | Where-Object { $_ -and (Get-RANoVulnSourceWhy -Report $_ -Map $Map -Counts $Counts -GraphVuln 0) } | Select-Object -Unique)
+        if (-not $cand.Count) { return $out }
+        $graph = -1L
+        if ($CountGraph -and $Counts.Counts.ContainsKey('ExposureGraphNodes') -and [long]$Counts.Counts['ExposureGraphNodes'] -ne 0) {
+            try {
+                $row = @(& $CountGraph | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                if ($row.Count -eq 1) {
+                    $d = -1L; $v = -1L
+                    if ([long]::TryParse([string]$row[0].SIDevices, [ref]$d) -and [long]::TryParse([string]$row[0].SIVulnerabilities, [ref]$v)) { $graph = [Math]::Min($d, $v) }
+                }
+            } catch { if ($Log) { & $Log 'WARN' ('source count: the vulnerabilities in the Exposure Graph could not be counted ({0}) -- the reports are sent as usual' -f $_.Exception.Message) } }
+        }
+        $why = @{}
+        foreach ($n in $cand) { $w = [string](Get-RANoVulnSourceWhy -Report $n -Map $Map -Counts $Counts -GraphVuln $graph); if ($w) { $why[$n] = $w } }
+        if (-not $why.Count) { return $out }
+        $last = & $ReadLastGood ([string[]]@($why.Keys))
+        if ($null -eq $last) { $last = @{} }
+        foreach ($n in @($why.Keys | Sort-Object)) {
+            if ($last.Contains($n)) {
+                $rows = 0L
+                if (-not [long]::TryParse(([string]$last[$n].Rows).Trim(), [ref]$rows) -or $rows -ne 0) {
+                    if ($Log) { & $Log 'INFO' ("report '{0}': its source tables have no rows this run, and it had findings before (or that is not known) -- it is sent as usual, nothing of it is closed for this" -f $n) }
+                    continue
+                }
+            }
+            $out[$n] = $why[$n]
+        }
+    } catch {
+        if ($Log) { & $Log 'WARN' ('source count: whether a report has no data source yet could not be decided this run ({0}) -- every report is sent as usual' -f $_.Exception.Message) }
+        return @{}
+    }
+    $out
 }
 
 function Format-RASourceCountLine {
@@ -530,8 +600,8 @@ function Add-RAUnreadableSliceHolds {
             (Test-RALostSliceWhy) -- any other failure keeps it a real failure;
           * it is not held for another reason already (-Store; that hold's own rule decides), not flagged by the row-count
             guard (-Flagged), not held back (#877, -HeldBack).
-        Whether it HAS a last complete result is not known here: the database decides it (CollectionHeldOnly requires the
-        data sync's carry FROM a last complete result; without one the run stays unpublished, as before). Adds to -Store
+        Whether it HAS a last complete result is not known here: the database decides it right after (Remove-RAHoldWithoutResult
+        takes the hold of a report without one out again; CollectionHeldOnly requires the data sync's carry FROM one). Adds to -Store
         (Add-RADeliberateHold); outputs the reports it held.
     #>
     param([Parameter(Mandatory)][hashtable]$Store, [AllowEmptyCollection()][object[]]$Failures = @(), [AllowEmptyCollection()][string[]]$BucketLoss = @(),
@@ -549,6 +619,39 @@ function Add-RAUnreadableSliceHolds {
         if ($Store.ContainsKey($r)) { $held.Add($r) }
     }
     $held.ToArray()   # pipeline output: none = nothing (callers wrap it in @())
+}
+
+function Remove-RAHoldWithoutResult {
+    <#
+        3.1.122. A report is held AT its last complete result -- one that has no earlier result has nothing to be held at. The
+        database says so (-Streak, Read-RAStreamHoldStreak: read, and no kept result): its hold is taken out of -Store, so it is
+        a report that is NOT COMPLETE everywhere -- the counts, the run record, its stored verdict, the mail and Run health.
+        A kept result that could not be READ changes nothing (never by guess). Outputs the reports it took out.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Store, [hashtable]$Streak = @{})
+    if ($null -eq $Streak) { return }
+    foreach ($r in @($Store.Keys | Sort-Object)) {
+        $s = $Streak[[string]$r]
+        if ($null -eq $s -or -not $s.PSObject.Properties['KeptRead'] -or -not $s.KeptRead -or $s.KeptResultAt) { continue }
+        $Store.Remove($r)
+        [string]$r
+    }
+}
+
+function Get-RARunNotCompleteNames {
+    <#
+        PURE. The reports of this run that are not complete: @{ All; Counted; Held }. All = every report with the verdict
+        NotComplete (-Done, report -> state) or named in the run's own list (-Incomplete, @{ Report; Why } -- a silent source or a
+        short role read gets its verdict only when the run is marked in). Held = those held on purpose at their last complete
+        result (-HeldNow, Split-RAReportFailures .Held) and not escalated; Counted = All without Held.
+    #>
+    param([hashtable]$Done = @{}, [AllowEmptyCollection()][object[]]$Incomplete = @(), [AllowEmptyCollection()][object[]]$HeldNow = @())
+    $all = New-Object 'System.Collections.Generic.SortedSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($k in @($Done.Keys)) { if ([string]$Done[$k] -eq 'NotComplete') { [void]$all.Add([string]$k) } }
+    foreach ($i in @($Incomplete | Where-Object { $_ })) { if ([string]$i.Report) { [void]$all.Add([string]$i.Report) } }
+    $h = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($x in @($HeldNow | Where-Object { $_ })) { if ([string]$x.Report -and -not $x.Escalated) { [void]$h.Add([string]$x.Report) } }
+    [pscustomobject]@{ All = [string[]]@($all); Counted = [string[]]@($all | Where-Object { -not $h.Contains($_) }); Held = [string[]]@($all | Where-Object { $h.Contains($_) }) }
 }
 
 function Split-RAReportFailures {

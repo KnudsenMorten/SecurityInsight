@@ -126,6 +126,7 @@ BeforeAll {
     function script:Invoke-ComCheck($World, $Store, [string]$Deployed = '3.0.1', [int]$Ring = 3) {
         $global:SI_UpdaterQuiet = $null; $global:SI_ImageCheckIdle = $null
         $e = @{ SI_UPDATER_RING = "$Ring"; SI_UPDATER_MODE = 'image-check' }
+        $ringRec = "$($e['SI_UPDATER_RING'])"; $World.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
         $out = @(Invoke-SIUpdaterFromInvardia -Env $e -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Store $Store -Deployed $Deployed `
                     -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
         $lines = @($out | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" } | Where-Object { $_.Trim() })

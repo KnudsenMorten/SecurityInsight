@@ -6,9 +6,9 @@
       a value is shown ONLY when its name is on an ALLOW-list -- a non-secret setting of the shipped settings catalog
       (config\settings.catalog.locked.json) or the caller's own explicit list -- AND the name does not look like a
       secret. Every other value is hidden and shows only its length.
-    Callers: launcher\_lib\Initialize-LauncherConfig.ps1 (the config snapshot in logs\), engine\pro-settings\SI-Audit.ps1
-    (a job's Before / After on the audit trail), engine\_shared\SI-FirstRun.ps1 (the one-time settings notice),
-    engine\_shared\SI-DeviationReport.ps1 (the deviation report's settings). The web app keeps its own C# twin with the
+    Callers: engine\pro-settings\SI-Audit.ps1 (a job's Before / After on the audit trail), engine\_shared\SI-FirstRun.ps1
+    (the one-time settings notice). (The config snapshot and the deviation report's settings-file reader went with the
+    settings file in 3.1.112, DATA-SI3-B004 / B007.) The web app keeps its own C# twin with the
     same rules (pro-management\src\SI.Management.Web\Audit\AuditCore.cs, AuditRedaction).
     The secret-name check below can only HIDE a value, never show one. tests\pester\SIv3-NoNameRedact.Tests.ps1 fails
     on any other name-based "is this a secret" pattern in shipped code.

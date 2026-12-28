@@ -186,6 +186,7 @@ $script:newGrant = $false
 
 # #521: the REST layer (setup's one sign-in, ARM, the registry build) -- no az CLI, no module
 . (Join-Path $PSScriptRoot 'SI-ManagementArm.ps1')
+if (-not (Get-Command -Name Get-SIImageMarkTags -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'setup\_shared\SI-UpdateRest.ps1') }
 . (Join-Path $siRoot 'setup\_shared\SI-SecurityBaseline.ps1')
 # the web app's start-only jobs rights stay an explicit choice (-JobsStartOnly, or SI_SECURITY_BASELINE_NEW_INSTALL=1 said
 # in so many words): the baseline's new default (ON, 2026-10-31) covers the registry and SQL auditing, not this
@@ -227,13 +228,20 @@ function Grant-Role {
     if ($PrincipalId -like '<*' -or $Scope -like '<*') { Write-Call 'PUT' $put; return }
     if ($script:lookups) {
         Write-Call 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?$filter=principalId eq ''{1}''' -f $Scope, $PrincipalId)
-        if (Test-SIRoleAssignmentPresent -ObjectId $PrincipalId -Scope $Scope -RoleDefinitionName $Role) {
+        # whether it is there could not be told: the grant is tried (as Bootstrap-ContainerAppJob.ps1 does), its own answer decides
+        $have = $false; try { $have = [bool](Test-SIRoleAssignmentPresent -ObjectId $PrincipalId -Scope $Scope -RoleDefinitionName $Role) } catch { $have = $false }
+        if ($have) {
             Write-Host ('  {0} on {1}: already granted' -f $Role, ($Scope -split '/')[-1]); return
         }
     }
     Write-Call 'PUT' $put
     if (-not $Apply) { return }
-    $null = New-SIRoleAssignment -ObjectId $PrincipalId -Scope $Scope -RoleDefinitionName $Role -PrincipalType ServicePrincipal
+    try { $null = New-SIRoleAssignment -ObjectId $PrincipalId -Scope $Scope -RoleDefinitionName $Role -PrincipalType ServicePrincipal }
+    catch {
+        # the read missed it (or it was given in the meantime): it is there, not a failure (as Install-SIUpdaterJob.ps1)
+        if ("$($_.Exception.Message)" -notmatch '(?i)RoleAssignmentExists|already exists') { throw }
+        Write-Host ('  {0} on {1}: already granted' -f $Role, ($Scope -split '/')[-1]); return
+    }
     $script:newGrant = $true
 }
 
@@ -257,7 +265,9 @@ function Set-ContainerApp {
           # the MCP is closed to the internet until a person-only MCP replaces it) -- a re-run never reopens it
           [ValidateSet('', 'Internal', 'External')][string]$AppIngress = '',
           # #1510: the minimum replicas of a NEW app (the web app 1, always; the MCP app 0 when AI is off)
-          [int]$MinReplicas = 1, [hashtable]$Tags = @{})
+          [int]$MinReplicas = 1, [hashtable]$Tags = @{},
+          # the version -FullImage was built from; '' = this run did not build it, so it is not known
+          [string]$CodeVersion = '')
     $path = Get-SIManagementContainerAppPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     $external = ($(if ($AppIngress) { $AppIngress } else { $Ingress }) -eq 'External')
     Write-Call 'GET' $path
@@ -279,6 +289,8 @@ function Set-ContainerApp {
     if (-not $existing) {
         Write-Call 'PUT' ('{0}  (api {1}: {2} ingress first, port 8080, identity, registry, settings)' -f $path, $appApi, $(if ($stageExternal) { 'external' } else { 'internal' }))
         if ($Apply) {
+            # the image's labels in the SAME write (the shared image update reads them)
+            if ($CodeVersion) { $marked = Get-SIImageMarkTags -Tags $Tags -Image $FullImage -CodeVersion $CodeVersion; $Tags = @{}; foreach ($k in @($marked.Keys)) { $Tags[$k] = $marked[$k] } }
             $body = New-SIManagementContainerAppBody -Name $Name -Location $script:location -EnvironmentId $caeId -Image $FullImage -RegistryServer $loginServer `
                         -IdentityId $Identity.Id -External $stageExternal -Settings $Settings -Sticky:$Sticky -Cpu $Cpu -Memory $Memory -WorkloadProfileName $script:workloadProfile -MinReplicas $MinReplicas -Tags $Tags
             $app = Invoke-SIManagementArmWrite -Method PUT -Path $path -Body $body
@@ -289,6 +301,10 @@ function Set-ContainerApp {
         if ($Apply) {
             $body = Merge-SIManagementContainerAppUpdate -App $existing -IdentityId $Identity.Id -RegistryServer $loginServer -External $stageExternal `
                         -Sticky:$Sticky -Image $FullImage -SetEnv $Settings
+            # another image = its labels move with it, every other tag as read; not known = the version is emptied, never left
+            # naming the image before
+            $hadImage = [string](Get-SIManagementProp @(Get-SIManagementProp $existing @('properties', 'template', 'containers'))[0] @('image'))
+            if ($body -and ($CodeVersion -or $hadImage -cne $FullImage)) { $body.tags = Get-SIImageMarkTags -Tags (Get-SIManagementProp $existing @('tags')) -Image $FullImage -CodeVersion $CodeVersion }
             if ($body) { $app = Invoke-SIManagementArmWrite -Method PATCH -Path $path -Body $body }
             else { $app = $existing }
         }
@@ -515,13 +531,15 @@ function New-Settings($Identity, [switch]$Web) {
 if (-not (Get-Command -Name Resolve-SIWebAppAlwaysOn -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'setup\_shared\SI-JobSizing.ps1') }
 $webMin = [int](Resolve-SIWebAppAlwaysOn -Setting $WebAppAlwaysOn).MinReplicas
 $webTags = if ($WebAppAlwaysOn) { @{ 'invardia-webapp-alwayson' = $WebAppAlwaysOn } } else { @{} }
-$webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags
+# the version of the images this run built (its own VERSION, staged into the build)
+$codeVersion = if ($SkipBuild) { '' } else { ([IO.File]::ReadAllText((Join-Path $siRoot 'VERSION'))).Trim() }
+$webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags -CodeVersion $codeVersion
 $fqdn = Get-AppFqdn $webApp $AppName
 $mcpApp = $null; $mcpFqdn = $null
 if (-not $NoMcp) {
     # #1510: the MCP server runs only while AI is on (SI_EnableAI) -- minimum replicas 1 then, else 0
     $mcpMin = if ($McpMinReplicas -ge 0) { [Math]::Min(1, $McpMinReplicas) } elseif ("$global:SI_EnableAI".Trim() -match '^(?i)(1|true|on|yes)$') { 1 } else { 0 }
-    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage ('{0}/{1}' -f $loginServer, $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal -MinReplicas $mcpMin
+    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage ('{0}/{1}' -f $loginServer, $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal -MinReplicas $mcpMin -CodeVersion $codeVersion
     $mcpFqdn = [string](Get-SIManagementProp $mcpApp @('properties', 'configuration', 'ingress', 'fqdn'))
     if (-not $mcpFqdn) { $mcpFqdn = '{0}.internal.<environment-domain>' -f $McpAppName }
 }

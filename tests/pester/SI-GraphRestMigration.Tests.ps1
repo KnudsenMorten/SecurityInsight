@@ -293,18 +293,6 @@ Describe 'the migrated engines no longer call the SDK' {
         }
     }
 
-    It '🔒 the community-VM launchers no longer touch the Graph SDK' {
-        # They probed for Microsoft.Graph.Authentication with -AutoInstall and opened a session in each
-        # of three auth branches, purely so the ENGINE would inherit it. No engine reads an ambient
-        # session any more -- verified: zero live Get-MgContext anywhere under engine/. So the probe
-        # was installing the SDK on community VMs to satisfy a dependency that no longer exists.
-        foreach ($f in (Get-ChildItem (Join-Path $script:SIRootDir 'launcher') -Recurse -Filter 'launcher.community-vm.ps1')) {
-            $code = [regex]::Replace((Get-Content $f.FullName -Raw), '(?s)<#.*?#>', '')
-            $code = ($code -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-            $code | Should -Not -Match 'Microsoft\.Graph' -Because "$($f.Directory.Name) should not pull the Graph SDK"
-            $code | Should -Not -Match '\-Mg[A-Za-z]'
-        }
-    }
 
     It '🔴 nothing in engine/ depends on an AMBIENT Graph session' {
         # This is the property that made removing the launcher connects safe. If an engine ever starts

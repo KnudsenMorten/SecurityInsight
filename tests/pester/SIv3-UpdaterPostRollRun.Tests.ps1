@@ -25,6 +25,8 @@ BeforeAll {
     $script:PrevBase = $env:SI_UPDATER_INVARDIA_BASE_URL
     $script:TestBase = 'https://invardia.test'
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:TestBase
+    # DATA-SI3-B011: the address is the setting SI_InvardiaUpdate_BaseUrl (the updater reads settings only) -- the tests' one seam
+    $global:SI_InvardiaUpdate_BaseUrl = $script:TestBase; $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_InvardiaUpdate_BaseUrl = $script:TestBase }; Secrets = @{}; Error = '' }
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterRunGate.ps1')
@@ -103,6 +105,7 @@ BeforeAll {
         $global:SI_UpdaterFailures = New-Object System.Collections.Generic.List[object]
         $e = @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_UPDATER_RING = '1'; CONTAINER_APP_JOB_EXECUTION_NAME = 'upd-x1' }
         foreach ($k in $Env.Keys) { $e[$k] = $Env[$k] }
+        $ringRec = "$($e['SI_UPDATER_RING'])"; $World.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
         $log = @(Invoke-SIUpdaterFromInvardia -Env $e -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Store $null -Deployed '3.0.0' `
                     -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
         [pscustomobject]@{ Code = (@($log | Where-Object { $_ -is [int] }) | Select-Object -Last 1); Log = (@($log | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" }) -join "`n") }
@@ -145,6 +148,7 @@ BeforeAll {
 
 AfterAll {
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:PrevBase
+    Remove-Variable -Name SI_InvardiaUpdate_BaseUrl, SI_UpdaterSettings -Scope Global -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $script:Marker -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $script:Z301 -ErrorAction SilentlyContinue
     if ($script:Rsa) { $script:Rsa.Dispose() }
@@ -159,6 +163,7 @@ Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the
             $global:SI_UpdaterRecordedVersion = $Recorded
             try {
                 $e = @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_UPDATER_RING = '1'; CONTAINER_APP_JOB_EXECUTION_NAME = 'upd-x1' }
+                $ringRec = "$($e['SI_UPDATER_RING'])"; $World.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
                 $log = @(Invoke-SIUpdaterFromInvardia -Env $e -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Store $null -Deployed '3.0.1' `
                             -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
             } finally { $global:SI_UpdaterRecordedVersion = $null }

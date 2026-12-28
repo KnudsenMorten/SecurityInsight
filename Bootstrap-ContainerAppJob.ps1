@@ -13,9 +13,10 @@
     Pre-requisites:
       * NOTHING installed: no az CLI, no PowerShell module (#521 / #305). Every Azure call is ARM / data-plane REST
         (setup\_shared\SI-SetupAzure.ps1 + SI-SetupArm.ps1), signed in by setup itself.
-      * Customer's config/SecurityInsight.custom.ps1 already populated
-        with SI_StorageAccount/Key, SI_Graph_*, SI_LogIngest_*,
-        SI_WorkspaceResourceId, SI_DceName, SI_DcrResourceGroup, OpenAI_*
+      * DATA-SI3-B004 (framework DATA-IN-SQL-1): NO settings file. Every value comes from the CALLER -- the parameters
+        (the database pointer -SqlServer / -SqlDatabase, -KeyVaultName, the names) and -Settings (the install's settings as
+        the caller read them: the guided install's answers, or the install's database). Nothing is read from this folder or
+        from the folder it is started in; nothing is written back to a file.
       * a sign-in: the guided install's, the Invardia support session's tokens, Azure Cloud Shell or the browser (asked here)
 
     Schedule trigger uses cron (UTC). Default schedule: daily at 04:00 UTC
@@ -31,16 +32,14 @@ param(
     #
     # Layered resolution (last word wins):
     #   1. param-block default (shipping)
-    #   2. $global:SI_Bootstrap_<ParamName> / $global:SI_RiskAnalysis_<Suffix> in
-    #      config/SecurityInsight.custom.ps1
+    #   2. SI_Bootstrap_<ParamName> / SI_RiskAnalysis_<Suffix> in -Settings (the install's settings, given by the caller)
     #   3. -<ParamName> on the CLI
     # LOCKED: the name defaults below (resource group, registry, environment, identity) are what every earlier release
     # created. A re-run against an install whose config does not name them relies on them, so they stay as they are.
-    # NEW installs get rg-si-<ring>-<edition>-ca names from setup, which passes them here and saves them in the config.
+    # NEW installs get rg-si-<ring>-<edition>-ca names from setup, which passes them here and records them in the database.
     [Parameter()][string]$ResourceGroupName  = 'rg-securityinsight',
-    # v2.2.356 -- no implicit westeurope default. Pass -Location explicitly
-    # OR set $global:SI_Bootstrap_Location / $global:SI_Location in
-    # config/SecurityInsight.custom.ps1. Solution is used worldwide.
+    # v2.2.356 -- no implicit westeurope default. Pass -Location explicitly (or SI_Bootstrap_Location / SI_Location in
+    # -Settings). Solution is used worldwide.
     [Parameter()][string]$Location           = '',
     [Parameter()][string]$AcrName            = 'acrsecurityinsight',
     [Parameter()][string]$EnvName            = 'cae-securityinsight',
@@ -188,9 +187,17 @@ param(
     # The subscription to work in. Given, it wins over every config value and global (the guided install passes its own
     # answer: live 2026-10-06 a session's ring-1 SI_AzSubscriptionId was used instead). Empty: the config decides, as before.
     [Parameter()][string]$SubscriptionId = '',
-    # The config file to read (and to save the container hosting in). Given, ONLY that file is used -- no fallback to
-    # the working folder. The guided install passes the file it wrote for this install. Empty: config\SecurityInsight.custom.ps1.
-    [Parameter()][string]$ConfigPath = '',
+    # DATA-SI3-B004: THE INSTALL'S DATABASE (every v3 install has one, Community included) -- the pointer every job carries
+    # (with -KeyVaultName: these three and nothing else of the configuration, Get-SIJobPointerEnvArgs). The guided install
+    # passes the names it is about to create (the database need not exist yet: Bootstrap never opens it). Server and database
+    # are required -- missing, the script stops before it creates anything.
+    [Parameter()][string]$SqlServer = '',
+    [Parameter()][string]$SqlDatabase = '',
+    # the install's Key Vault (the jobs' secrets are Key Vault references into it)
+    [Parameter()][string]$KeyVaultName = '',
+    # the install's settings, as the caller read them (name -> value; the guided install's answers, or cfg.Setting). Never a
+    # file: Bootstrap reads no settings of its own.
+    [Parameter()][hashtable]$Settings = @{},
     # #681 (private networking, an option of the guided install): a NEW Container Apps environment is created in this subnet
     # of the customer's virtual network (delegated to Microsoft.App/environments); -EnvironmentInternal: with no public
     # address (the web app is then reachable from the customer's network only). Empty: as before, no virtual network.
@@ -211,36 +218,24 @@ $ErrorActionPreference = 'Stop'
 $cliBound = @{}
 foreach ($k in $PSBoundParameters.Keys) { $cliBound[$k] = $true }
 
-# Load customer config -- bootstrap pulls secrets from here to wire into the Job.
-# Resolved relative to this script's location so it works wherever the repo is
-# checked out (C:\SecurityInsight for end users, C:\SCRIPTS\AutomateIT\... for
-# the upstream dev tree). Falls back to CWD\config\SecurityInsight.custom.ps1
-# for invocations from other directories.
-$customFile = Join-Path $PSScriptRoot 'config\SecurityInsight.custom.ps1'
-if ($ConfigPath) {
-    if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "The config file '$ConfigPath' (-ConfigPath) was not found." }
-    $customFile = $ConfigPath
-} elseif (-not (Test-Path $customFile)) {
-    $cwdFallback = Join-Path (Get-Location) 'config\SecurityInsight.custom.ps1'
-    if (Test-Path $cwdFallback) {
-        $customFile = $cwdFallback
-    } else {
-        throw "$customFile not found -- run the Setup Wizard's Phase 3 (or Bootstrap-Auth.ps1) first to generate config\SecurityInsight.custom.ps1"
-    }
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): NO SETTINGS FILE. The install's settings are what the CALLER gives (-Settings, plus the
+# pointer and the names as parameters) -- never config\SecurityInsight.custom.ps1, never a file in the folder this script was
+# started from. They are made visible to the rest of this script exactly as the file once made them (one global each).
+foreach ($k in @($Settings.Keys)) { if ("$k" -match '^[A-Za-z_][A-Za-z0-9_]*$') { Set-Variable -Name ([string]$k) -Scope Global -Value $Settings[$k] } }
+if ("$KeyVaultName".Trim()) { $global:SI_KeyVaultName = "$KeyVaultName".Trim() }
+# every v3 install has its database (owner #480 / #750(a)): the jobs need the pointer, so it must be given
+if (-not "$SqlServer".Trim() -or -not "$SqlDatabase".Trim()) {
+    throw 'Bootstrap-ContainerAppJob: the install''s database is not given -- pass -SqlServer and -SqlDatabase (the guided install passes them). Settings are never read from a file.'
 }
-# #170/#187: remember WHICH settings the customer's config sets -- those (the non-secret ones) are passed to
-# every job as SI_CFG_<name>, so a container honours the same settings a VM does.
-$globalsBeforeConfig = @{}; foreach ($v in (Get-Variable -Scope Global)) { $globalsBeforeConfig[$v.Name] = $true }
-. $customFile
-$configSetNames = @(Get-Variable -Scope Global | Where-Object { -not $globalsBeforeConfig.ContainsKey($_.Name) } | ForEach-Object { $_.Name })
+# the pointer as the rest of this script reads it, and the names the caller gave (the jobs' own settings list until the container
+# side reads the database only -- DATA-SI3-B004)
+$configSetNames = @(@($Settings.Keys | ForEach-Object { [string]$_ }) + @(if ([string]$global:SI_KeyVaultName) { 'SI_KeyVaultName' }) | Where-Object { $_ } | Select-Object -Unique)
+$global:SI_ProSqlServer = "$SqlServer".Trim(); $global:SI_ProSqlDatabase = "$SqlDatabase".Trim(); $configSetNames = @($configSetNames) + @('SI_ProSqlServer', 'SI_ProSqlDatabase')
 . (Join-Path $PSScriptRoot 'container\_shared\SI-ContainerConfig.ps1')
-# #294: ALSO every setting the file assigns, read from the file itself -- when this session had loaded the config already
-# (a deploy that imported the settings into the Pro database first), no global "appeared" above and NOTHING went to the
-# jobs: they ran on default names, without the Pro settings database (ring 1, 2026-10-04/05).
-$configSetNames = @(@($configSetNames) + @(Get-SIConfigFileSettingNames -Path $customFile) | Where-Object { $_ } | Select-Object -Unique)
+# DATA-SI3-B004: the jobs' pointer, checked before anything is created (Get-SIJobPointerEnvArgs refuses an empty one).
+$jobPointerEnv = @(Get-SIJobPointerEnvArgs -Server $SqlServer -Database $SqlDatabase -KeyVault $KeyVaultName)
 
-# layered-config resolver. CLI explicit > $global:SI_Bootstrap_*
-# / $global:SI_RiskAnalysis_* (custom file) > shipping default. After this
+# layered resolver. CLI explicit > SI_Bootstrap_* / SI_RiskAnalysis_* (-Settings, the caller's) > shipping default. After this
 # block, the param-block locals carry the effective values.
 function _Apply-CustomDefault {
     param(
@@ -262,7 +257,7 @@ _Apply-CustomDefault -ParamName 'Location'                 -GlobalName 'SI_Boots
 # No implicit westeurope default -- solution is used worldwide.
 if ([string]::IsNullOrWhiteSpace($Location) -and $global:SI_Location) { $Location = [string]$global:SI_Location }
 if ([string]::IsNullOrWhiteSpace($Location)) {
-    throw "Location is not set. Pass -Location <azure-region>, or set `$global:SI_Bootstrap_Location (preferred for container infra) or `$global:SI_Location (solution-wide) in config\SecurityInsight.custom.ps1. Examples: westeurope, eastus, eastus2, southcentralus, australiaeast, southeastasia."
+    throw "Location is not set. Pass -Location <azure-region> (or SI_Bootstrap_Location / SI_Location in -Settings). Examples: westeurope, eastus, eastus2, southcentralus, australiaeast, southeastasia."
 }
 _Apply-CustomDefault -ParamName 'AcrName'                  -GlobalName 'SI_Bootstrap_AcrName'
 _Apply-CustomDefault -ParamName 'EnvName'                  -GlobalName 'SI_Bootstrap_EnvName'
@@ -510,21 +505,10 @@ $haveOpenAiSettings = -not (@('OpenAI_endpoint','OpenAI_deployment') |
     Where-Object { [string]::IsNullOrWhiteSpace((Get-Variable -Name $_ -ValueOnly -Scope Global -ErrorAction SilentlyContinue)) })
 if ($haveOpenAiSettings -and [string]::IsNullOrWhiteSpace([string]$global:OpenAI_apiVersion)) { $global:OpenAI_apiVersion = '2024-08-01-preview' }
 $shodanForJobs = @($global:SI_Shodan_ApiKey, $global:SHODAN_ApiKey | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) | Select-Object -First 1
-# The customer's non-secret settings for every job (#170/#187). Secret-looking and container-owned names are
-# refused by Get-SIConfigEnvArgs; bootstrap's own SI_Bootstrap_* knobs and very large values are not passed.
-$cfgNames = @($configSetNames | Where-Object { $_ -notlike 'SI_Bootstrap_*' })
-$cfgGlobals = @{}; foreach ($n in $cfgNames) { $cfgGlobals[$n] = Get-Variable -Name $n -ValueOnly -Scope Global -ErrorAction SilentlyContinue }
-# Settings that no longer exist (Get-SIRetiredSettingNames) are skipped without a word: a value left in a config is not used.
+# DATA-SI3-B004: no setting is copied onto a job any more (the SI_CFG_ channel is gone) -- each job carries its pointer
+# ($jobPointerEnv) and reads every setting from the settings database.
+# Settings that no longer exist (Get-SIRetiredSettingNames).
 $retiredSettings = @(Get-SIRetiredSettingNames)
-# #986: on a Pro install the pipeline's start time lives in the Pro database only -- never copied into a job's environment
-# (a copy there went stale and misled whoever read the job). Both editions have the database; only an install without one
-# keeps passing it.
-if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) { $retiredSettings = @($retiredSettings) + @(Get-SIConfigDbOwnedNames) }
-$cfgPass = Get-SIConfigEnvArgs -Names $cfgNames -Globals $cfgGlobals -Ignore $retiredSettings
-$cfgEnvArgs = @($cfgPass.EnvArgs | Where-Object { $_.Length -le 4096 })
-$cfgTooLarge = @($cfgPass.EnvArgs | Where-Object { $_.Length -gt 4096 } | ForEach-Object { ($_ -split '=', 2)[0] })
-Write-Host ('[config] {0} setting(s) from {1} go to every job{2}' -f $cfgEnvArgs.Count, (Split-Path -Leaf $customFile), $(if (@($cfgPass.Refused).Count) { "; NOT passed (secrets travel only as secrets): $(@($cfgPass.Refused) -join ', ')" } else { '' }))
-if ($cfgTooLarge.Count) { Write-Warning ('[config] too large for an environment variable, not passed: {0}' -f ($cfgTooLarge -join ', ')) }
 
 # The classifier with or without Azure OpenAI: without it, it downloads the daily classified catalog (owner 2026-11-11).
 $engineSel = Select-SIBootstrapEngines -Engines $Engines -HaveOpenAi ([bool]$haveOpenAiSettings)
@@ -549,18 +533,6 @@ foreach ($why in @($raPlan.Refused)) { Write-Warning ('[risk-analysis] not deplo
 $raJobs = @{}
 foreach ($j in @($raPlan.Jobs)) { $raJobs[$j.Engine] = $j; if ($Engines -notcontains $j.Engine) { $Engines = @($Engines) + @($j.Engine) } }
 
-# Each engine's own launcher\<engine>\LauncherConfig.custom.ps1 -- on a VM it overrides the config for that engine
-# only. Read in isolation, passed to that engine's job(s) only, on top of the config's settings. Secrets are refused.
-$engineCfgArgs = @{}
-foreach ($folder in @($Engines | ForEach-Object { Get-SIContainerEngineLauncherFolder -Engine $_ } | Where-Object { $_ } | Select-Object -Unique)) {
-    $lcPath = Join-Path $PSScriptRoot ('launcher\{0}\LauncherConfig.custom.ps1' -f $folder)
-    if (-not (Test-Path -LiteralPath $lcPath)) { continue }
-    $lc = Read-SILauncherCustomSettings -Path $lcPath
-    foreach ($e in @($lc.Errors)) { Write-Warning ('[config] launcher\{0}\LauncherConfig.custom.ps1: {1}' -f $folder, $e) }
-    $lcPass = Get-SIConfigEnvArgs -Names @($lc.Settings.Keys) -Globals $lc.Settings -Ignore $retiredSettings
-    $engineCfgArgs[$folder] = @($lcPass.EnvArgs | Where-Object { $_.Length -le 4096 })
-    Write-Host ('[config] {0} setting(s) from launcher\{1}\LauncherConfig.custom.ps1 go to its job(s){2}' -f @($engineCfgArgs[$folder]).Count, $folder, $(if (@($lcPass.Refused).Count) { "; NOT passed (secrets travel only as secrets): $(@($lcPass.Refused) -join ', ')" } else { '' }))
-}
 # #209: what the config must carry depends on the sign-in. Secret: exactly as before. Certificate: the SPN's
 # ids, no secret. Managed identity: nothing (the identity is Bootstrap's own).
 $spnRequired = @(Get-SIBootstrapRequiredSpnGlobals -Mode $authMode)
@@ -579,7 +551,7 @@ if (-not $haveNewSpn -and $authMode -ne 'Secret') {
 }
 foreach ($req in $reqGlobals) {
     if ([string]::IsNullOrWhiteSpace((Get-Variable -Name $req -ValueOnly -Scope Global -ErrorAction SilentlyContinue))) {
-        throw "Required global `$global:$req is empty in $customFile (run Bootstrap-Auth.ps1 first to populate from KV)"
+        throw "Required setting $req is not given (-Settings) -- the sign-in needs it"
     }
 }
 
@@ -622,7 +594,7 @@ $azCtxTenantId = if ($azCtx -and $azCtx.Tenant) { [string]$azCtx.Tenant.Id } els
 $subPick = Resolve-SIBootstrapSubscription -Globals @{
     SI_Bootstrap_SubscriptionId = $global:SI_Bootstrap_SubscriptionId; SI_AzSubscriptionId = $global:SI_AzSubscriptionId
     SI_WorkspaceResourceId = $global:SI_WorkspaceResourceId } -ContextSubscriptionId $azCtxSubId -Explicit $SubscriptionId
-if (-not $subPick.SubscriptionId) { throw 'No subscription: set SI_AzSubscriptionId (or SI_Bootstrap_SubscriptionId) in config\SecurityInsight.custom.ps1, or sign in to Azure first.' }
+if (-not $subPick.SubscriptionId) { throw 'No subscription: pass -SubscriptionId, or sign in to Azure first.' }
 $subId = $subPick.SubscriptionId
 $script:SIBootstrapSubscriptionId = $subId
 if ($azCtxSubId -ne $subId) { $null = Set-SIAzContext -Subscription $subId }
@@ -693,16 +665,22 @@ foreach ($rp in @('Microsoft.App','Microsoft.OperationalInsights','Microsoft.Con
     $state = if ($p) { [string]$p.RegistrationState } else { '' }
     if ($state -ne 'Registered') {
         Write-Host ('       Registering {0} ...' -f $rp)
-        $registered = $false
+        $registered = $false; $accepted = $false
         try {
             $null = Register-SIResourceProvider -ProviderNamespace $rp -SubscriptionId $subId
-            # registration finishes in the background: wait for it (minutes at most) before the first resource of the provider
-            for ($w = 0; $w -lt 30; $w++) {
+            # registration finishes in the background: waited for at most 2 minutes. Accepted and still Registering then = go on
+            # (INSTALL-PROVIDERS-1 v2): a create that comes too early waits for it by itself (Invoke-SIAzRestRequest)
+            for ($w = 0; $w -lt 12; $w++) {
                 $p = Get-SIResourceProvider -ProviderNamespace $rp -SubscriptionId $subId -ErrorAction SilentlyContinue
                 if ($p -and [string]$p.RegistrationState -eq 'Registered') { $registered = $true; break }
+                $accepted = [bool]($p -and [string]$p.RegistrationState -eq 'Registering')
                 Start-Sleep -Seconds 10
             }
         } catch { $registered = $false }
+        if (-not $registered -and $accepted) {
+            Write-Host ('       {0,-35} {1}' -f $rp, 'still registering (Azure finishes it in the background; setup goes on)')
+            continue
+        }
         if (-not $registered) {
             Write-Warning ("{0} is not registered and this identity cannot register it (a subscription action). CUSTOMER TASK, once: register the resource provider {0} on subscription {1} (Azure portal: the subscription > Resource providers > {0} > Register)." -f $rp, $subId)
             Write-Host ('       {0,-35} {1}' -f $rp, 'NOT registered (customer task)')
@@ -766,6 +744,7 @@ Write-Host '[3/5] Ensuring Container Apps Environment ...'
 # measured 2026-10-03; the internal tenant carried three such orphans from earlier environments.
 $cae = Initialize-SIManagedEnvironment -ResourceGroupName $ResourceGroupName -Name $EnvName -Location $Location -SubscriptionId $subId -InfrastructureSubnetId $InfrastructureSubnetId -Internal:$EnvironmentInternal
 if (-not $cae) { throw ("could not create or read the Container Apps environment '{0}' in '{1}'." -f $EnvName, $ResourceGroupName) }
+$Location = Get-SIManagedEnvironmentRegion -Environment $cae -Location $Location   # what is made from here on goes where the environment is
 # #220: an environment that logs through Azure Monitor gets the diagnostic setting into the SI workspace (idempotent PUT).
 if ($cae -and [string]$cae.properties.appLogsConfiguration.destination -eq 'azure-monitor' -and $global:SI_WorkspaceResourceId) {
     Set-SIEnvironmentLogSetting -EnvironmentId ([string]$cae.id) -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId)
@@ -900,7 +879,7 @@ $licenceVault = $null
 # the Pro install it is (identified); it never refuses without one -- it then sends nothing.
 $licensedEngines = @('asset-correlation', 'asset-properties', 'asset-cmdb', 'asset-vulnerabilities', 'asset-vulnerabilities-servicenow', 'asset-datasync', 'close-loop-mail', 'asset-tagging', 'asset-cmdb-sql', 'verification', 'heartbeat', 'data-out')
 # #218: Risk Analysis mail, decided from the customer's own config.
-$raMail = Get-SIContainerRaMailPlan -Globals $cfgGlobals
+$raMail = Get-SIContainerRaMailPlan -Globals $bootGlobals   # (DATA-SI3-B004: the config read is the only source until branch D moves it to SQL)
 if ($authMode -ne 'Secret') {
     Write-Host ('[3b] Ensuring the jobs'' identity {0} ...' -f $ManagedIdentityName)
     $jobIdentity = New-SIUserAssignedIdentity -ResourceGroupName $ResourceGroupName -Name $ManagedIdentityName -Location $Location -SubscriptionId $subId
@@ -1104,21 +1083,8 @@ if ($Engines -contains 'asset-tagging') {
     $taggingRegistryArgs = Get-SIRegistryPullArgs -Mode ManagedIdentity -IdentityResourceId ([string]$taggingIdentity.id) -AcrName $AcrName
 }
 
-# ---- 3d. The install's customisation files, for the jobs ----
-# CMDB.csv, custom Risk Analysis queries, exclusions, enrichment rules, schema overlays, decision files: the image never
-# carries them (a shared artifact must not hold a tenant's files), so they go to the 'sioverlay' container of the install's
-# storage account and every job restores them at start. Community needs no licence for this. A Pro install with the
-# settings database keeps its configuration there instead. A failure here never stops setup.
-. (Join-Path $PSScriptRoot 'container\_shared\SI-ContainerRunState.ps1')
-if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'engine\pro-settings\SI-ProSettings.ps1'))) {
-    Write-Host '[3d] Customisation files: this install keeps its configuration in the Pro settings database -- nothing to share.'
-} else {
-    Write-Host '[3d] Sharing the install''s customisation files with the jobs ...'
-    # blob data plane over REST (the update's REST seam, setup\_shared\SI-UpdateRest.ps1), as setup's own sign-in (Storage Blob
-    # Data Contributor on the account) -- no az, no key
-    $overlayPub = Publish-SIContainerOverlay -Root $PSScriptRoot -AccountName ([string]$global:SI_StorageAccount) -Rest (New-SIUpdateRestSeam)
-    if (@($overlayPub.Failed).Count) { Write-Warning ('       {0}' -f $overlayPub.Message) } else { Write-Host ('       {0}' -f $overlayPub.Message) }
-}
+# ---- 3d. (DATA-SI3-B004/B007) no customisation files are copied to the storage account any more: every job reads its
+# settings and the customer's own items from the settings database. ----
 
 # ---- 4. Container App Jobs (one per engine) ----
 # How the jobs pull the image. A managed-identity install pulls AS the identity (AcrPull, in the grant plan) -- no
@@ -1280,12 +1246,9 @@ foreach ($engine in $Engines) {
     $envArgs += @($jobEnv.EnvArgs)
     # SCHED-1.1: every job can find its own executions -- a second execution while the first runs starts nothing
     $envArgs += @(Get-SIBootstrapJobGuardEnvArgs -SubscriptionId $subId -ResourceGroup $ResourceGroupName)
-    # The config's settings, with this engine's own LauncherConfig.custom.ps1 winning name by name (as on a VM).
-    $engFolder = Get-SIContainerEngineLauncherFolder -Engine $engine
-    # Assign first: the helper returns its array with `return , $a`, and @( ) around that call wraps it -- an EMPTY list
-    # (a Pro install keeps its settings in SQL) then became one '' element and `az` refused the job (2026-10-04, r1-pro-ca).
-    $cfgMerged = Merge-SIConfigEnvArgs -Base $cfgEnvArgs -Override $(if ($engFolder -and $engineCfgArgs.ContainsKey($engFolder)) { @($engineCfgArgs[$engFolder]) } else { @() })
-    $envArgs += @($cfgMerged | Where-Object { $_ })
+    # DATA-SI3-B004: the job's POINTER (its settings database and Key Vault) -- from this script's parameters, never a
+    # settings file -- and no setting: the job reads every setting from that database.
+    $envArgs += @($jobPointerEnv | Where-Object { $_ })
     # #184: each optional part only when configured.
     # #215: the key as a Key Vault reference when a vault + identity are known, else the configured value, else no AI.
     # 2026-10-06: a Key Vault reference only when the vault HOLDS the secret (Resolve-SIJobKeyVaultSecret) -- an optional
@@ -1771,26 +1734,16 @@ Write-Host ''
 Write-Host '[5/5] Done.'
 Write-Host ''
 
-# Save where the containers live (#166). The update hook that runs after every sync
-# (setup\Invoke-SIContainerUpdate.ps1) finds the container hosting ONLY through these values in the
-# config; without them it reports "no container hosting" and the jobs never move to a new version.
+# DATA-SI3-B004: where the containers live is recorded in the install's DATABASE by the caller that has it (the guided install's
+# settings step, Upgrade-SIToPro, Invoke-SIContainerUpdate -Save) -- Bootstrap writes no file.
 . (Join-Path $PSScriptRoot 'setup\_shared\SI-ContainerUpdate.ps1')
-$siConfig = if ($ConfigPath) { $customFile } else { Join-Path $PSScriptRoot 'config\SecurityInsight.custom.ps1' }
-if (Test-Path -LiteralPath $siConfig) {
-    $saved = Save-SIContainerHostingConfig -ConfigPath $siConfig -SubscriptionId $subId -ResourceGroupName $ResourceGroupName `
-        -AcrName $AcrName -EnvName $EnvName -Location $Location
-    Write-Host ('Container hosting saved in config\SecurityInsight.custom.ps1 ({0}) -- updates will find it.' -f $(if ($saved.Changed) { 'written' } else { 'unchanged' }))
-} else {
-    Write-Host 'No config\SecurityInsight.custom.ps1 yet. Add these lines to it so updates can find the containers:' -ForegroundColor Yellow
-    Write-Host (Get-SIContainerHostingBlock -SubscriptionId $subId -ResourceGroupName $ResourceGroupName -AcrName $AcrName -EnvName $EnvName -Location $Location)
-}
 # Both editions run these containers; say how THIS install gets new releases (PIM's deploy says the same).
-$updaterJob = if (Test-Path -LiteralPath $siConfig) { Get-SIContainerHostingValue -Text ([IO.File]::ReadAllText($siConfig)) -Name 'SI_Bootstrap_UpdaterJob' } else { '' }
+$updaterJob = [string]$global:SI_Bootstrap_UpdaterJob
 Write-Host ''
 Get-SIContainerUpdateGuidance -UpdaterJob $updaterJob | ForEach-Object { Write-Host $_ }
 # #250: Pro -- the default templates, installed as template pack 1.0 (the schema, names and CMDB ownership as
 # configuration, the pack staged and recorded). Best effort here: the next update run does the same.
-if (-not $SkipTemplateInstall -and @($Engines) -contains 'templates-publish' -and [string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase) {
+if (-not $SkipTemplateInstall -and @($Engines) -contains 'templates-publish' -and "$SqlServer".Trim() -and "$SqlDatabase".Trim()) {
     Write-Host ''
     Write-Host '[Pro] Installing the default templates (template pack 1.0) in the Pro database ...'
     try {
@@ -1803,7 +1756,7 @@ if (-not $SkipTemplateInstall -and @($Engines) -contains 'templates-publish' -an
 # #308: Pro -- the install's update ring, recorded in the Pro database so the web app shows it before any updater run.
 # SI_UpdateRing (setting / config) wins; else the ring in the resource-group name (never over a ring already recorded).
 # The guided install records it in its own step, as the person installing (it passes -SkipTemplateInstall).
-if (-not $SkipTemplateInstall -and [string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'setup\Set-SIInstallRing.ps1'))) {
+if (-not $SkipTemplateInstall -and "$SqlServer".Trim() -and "$SqlDatabase".Trim() -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'setup\Set-SIInstallRing.ps1'))) {
     try {
         $ringRes = & (Join-Path $PSScriptRoot 'setup\Set-SIInstallRing.ps1') -ResourceGroupName $ResourceGroupName -SetBy 'bootstrap' -PassThru | Select-Object -Last 1
         if ($ringRes -and $null -eq $ringRes.Ring) { Write-Host '[Pro] Update ring: not known here -- set SI_UpdateRing (0-3) on the Settings page, or run .\setup\Set-SIInstallRing.ps1 -Ring <0-3>.' -ForegroundColor Yellow }
@@ -1813,7 +1766,7 @@ if (-not $SkipTemplateInstall -and [string]$global:SI_ProSqlServer -and [string]
 }
 # Pro -- the tenant's own name (Entra organization, read through Microsoft Graph as setup's sign-in), recorded in
 # the Pro database so the web app's header shows TENANT by name. Never typed by hand; never fails the bootstrap.
-if (-not $SkipTemplateInstall -and [string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'setup\Set-SIInstallTenant.ps1'))) {
+if (-not $SkipTemplateInstall -and "$SqlServer".Trim() -and "$SqlDatabase".Trim() -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'setup\Set-SIInstallTenant.ps1'))) {
     try {
         $tenantRes = & (Join-Path $PSScriptRoot 'setup\Set-SIInstallTenant.ps1') -SetBy 'bootstrap' -PassThru | Select-Object -Last 1
         if ($tenantRes -and -not $tenantRes.Written) { Write-Host ('[Pro] Tenant name: {0}' -f $tenantRes.Reason) -ForegroundColor Yellow }

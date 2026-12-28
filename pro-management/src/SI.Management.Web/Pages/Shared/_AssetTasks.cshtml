@@ -7,14 +7,14 @@
     string T(IReadOnlyDictionary<string, object?> r, string k) => AssetTasksView.Text(r, k);
 }
 <section class="card" aria-labelledby="h-tasks-@v.For" data-remediation-tasks="@v.For" data-tasks-total="@v.Total">
-    <h2 id="h-tasks-@v.For">@(v.Finding ? "Remediation task" + (v.Total == 1 ? "" : "s") + " of this finding" : "Remediation tasks") (@Fmt.Int(v.Total))</h2>
+    <h2 id="h-tasks-@v.For">@(v.Finding ? "Remediation task" + (v.Total == 1 ? "" : "s") + " of this finding" : "Remediation tasks") (@(v.Finding ? Fmt.Int(v.Total) : Found.AtLeast(v.Total)))</h2>
     @if (v.Note is not null)
     {
         <p class="hint" data-tasks-note>@v.Note</p>
     }
     else if (v.Total == 0)
     {
-        <p class="hint" data-tasks-none>@(v.Finding ? "This finding is not part of a remediation task." : "This asset has no remediation task.")</p>
+        <p class="hint" data-tasks-none>@(v.Finding ? "This finding is not part of a remediation task." : Found.Nothing("This asset has no remediation task."))</p>
     }
     else
     {
@@ -43,7 +43,7 @@
                             <td>@kind</td>
                             <td>@if (state == "open") { <span class="badge warn">open</span> } else { <span class="badge good">closed</span>@if (why.Length > 0) { <text> </text><span class="muted">@why</span> } }</td>
                             <td>@sev</td>
-                            <td class="num" data-value="@riskText">@Fmt.Score(risk)</td>
+                            <td class="num" data-value="@riskText">@Found.HighestCell(risk)</td>
                             <td class="num" data-value="@findings">@findings</td>
                             @if (v.Finding)
                             {

@@ -30,8 +30,6 @@
 # SPN + secret in Key Vault
 # $global:SpnTenantId      = '<your-tenant-guid>'
 # $global:SpnClientId      = '<your-app-registration-client-id>'
-# $global:SpnKeyVaultName  = '<your-keyvault-name>'
-# $global:SpnSecretName    = '<your-secret-name-in-keyvault>'
 
 # ---------------------------------------------------------------------------
 # OPTIONAL

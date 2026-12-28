@@ -78,6 +78,7 @@
 # the MAIL-2 layout (the mail), the row-count guard (its threshold reports and report hand-offs) -- loaded, not copied
 $__siDqEngine = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SIDataQualityEngineRoot = $__siDqEngine
+if (-not (Get-Command -Name Get-SIFigureLine -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-FigureCompleteness.ps1')) }
 if (-not (Get-Command -Name New-SIMailLayout -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($__siDqEngine, '_shared', 'SI-MailLayout.ps1')) }
 # #636: the Risk Analysis Summary step is optional and off by default -- no Summary numbers and no Summary warnings while it is off
 # MAIL-TRUE-BEFORE-SENT-1: the mail is read again at its source right before it leaves (config\alarm-mails.locked.json)
@@ -1220,6 +1221,15 @@ function Get-SIDataQualityPlainLabel {
     ($p -replace '\bCIs\b', 'assets') -replace '\bCI\b', 'asset'
 }
 
+function Test-SIDataQualityNotKnown {
+    <# PURE. 3.1.122: the findings of a report that has no result in this run (-Completeness, SI-FigureCompleteness.ps1): its 0 is
+       "not known", never a drop to 0. #>
+    param($Anomaly, $Completeness)
+    if ((Test-SIFigureComplete $Completeness) -or [string]$Anomaly.Key -notmatch '^rows\.[^.]+\.(.+)$') { return $false }
+    $r = $Matches[1]
+    ([double]$Anomaly.Now -eq 0) -and ((-not $Completeness.Known) -or $Completeness.Partial -or @($Completeness.Missing | Where-Object { $_.Report -eq $r }).Count -gt 0)
+}
+
 function Get-SIDataQualityInShort {
     <#
         PURE. The three answers a reader needs first (owner 2026-10-21, SUP-2026-00231; plain words owner 2026-11-16:
@@ -1228,11 +1238,11 @@ function Get-SIDataQualityInShort {
         code words. Returns the three lines.
     #>
     param([AllowEmptyCollection()][object[]]$Anomalies = @(), [string]$When = 'the latest run', [int]$Numbers = 0,
-          [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture)
+          [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture, $Completeness)
     $a = @($Anomalies)
     $dir = Get-SIDataQualityDirection -Anomalies $a
     $how = switch ($dir) { 'mixed' { 'different from usual' } 'rise' { 'higher than usual' } default { 'lower than usual' } }
-    $largest = $a | Sort-Object @{ Expression = { [math]::Abs([double]$_.ChangePct) }; Descending = $true } | Select-Object -First 1
+    $largest = $a | Where-Object { -not (Test-SIDataQualityNotKnown $_ $Completeness) } | Sort-Object @{ Expression = { [math]::Abs([double]$_.ChangePct) }; Descending = $true } | Select-Object -First 1
     $big = if ($largest) {
         (' The biggest change: {0} -- {1} now, usually {2} ({3}).' -f (Get-SIDataQualityPlainLabel $largest), (Format-SIDataQualityNumber $largest.Now $largest.Kind $Culture),
             (Format-SIDataQualityNumber $largest.Expected $largest.Kind $Culture), ((Format-SIDataQualityChange $largest $Culture) -replace ' of all active CIs$', ' of all active assets'))
@@ -1260,7 +1270,9 @@ function ConvertTo-SIDataQualityMail {
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Anomalies, $CollectionTime, [string]$WebBaseUrl, [string]$TenantTag,
           [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture, [int]$MaxRows = 10, [string]$RunId,
-          [AllowEmptyCollection()][string[]]$Entered = @(), [AllowEmptyCollection()][string[]]$Left = @(), $LastMail)
+          [AllowEmptyCollection()][string[]]$Entered = @(), [AllowEmptyCollection()][string[]]$Left = @(), $LastMail,
+          # 3.1.122: what this run was made without (SI-FigureCompleteness.ps1); $null = complete
+          $Completeness)
     $enc = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
     $L = $script:SIMailLayout
     $a = @($Anomalies)
@@ -1270,9 +1282,9 @@ function ConvertTo-SIDataQualityMail {
     $ctU = ConvertTo-SIDataQualityUtc $CollectionTime; $when = if ($ctU) { $ctU.ToString('yyyy-MM-dd HH:mm', $script:SIDataQuality.Invariant) + ' UTC' } else { 'the latest run' }
     # owner 2026-10-21 (SUP-2026-00231, "Hard to understand"): the three answers first -- what happened, is anything lost,
     # does anyone have to act -- then why, what you can do, and the numbers last
-    $short = @(Get-SIDataQualityInShort -Anomalies $a -When $when -Numbers $numbers -Culture $Culture)
+    $short = @(Get-SIDataQualityInShort -Anomalies $a -When $when -Numbers $numbers -Culture $Culture -Completeness $Completeness)
     $sentence = $short[0] -replace '^What happened: ', ''
-    $largest = $a | Sort-Object @{ Expression = { [math]::Abs([double]$_.ChangePct) }; Descending = $true } | Select-Object -First 1
+    $largest = $a | Where-Object { -not (Test-SIDataQualityNotKnown $_ $Completeness) } | Sort-Object @{ Expression = { [math]::Abs([double]$_.ChangePct) }; Descending = $true } | Select-Object -First 1
     $panel = if ("$WebBaseUrl" -match '^https://') { "$WebBaseUrl".TrimEnd('/') + $script:SIDataQuality.PanelPath } else { '' }
     # the Details button opens the panel on THIS run (its warnings, the likely cause with links, Re-run from here)
     if ($panel -and $RunId) { $panel += '?run=' + [uri]::EscapeDataString($RunId) }
@@ -1288,6 +1300,7 @@ function ConvertTo-SIDataQualityMail {
         [void]$body.Append((ConvertTo-SIMailLineHtml -Topic $s.Substring(0, $i) -Html (& $enc $s.Substring($i + 2))))
     }
     [void]$body.Append('</div>')
+    if (-not (Test-SIFigureComplete $Completeness)) { [void]$body.Append((ConvertTo-SIMailParagraphHtml -Text (Get-SIFigureLine $Completeness))) }
     # what is different from the last mail (this mail goes out only when the warnings change) -- not on the first mail
     $lmU = ConvertTo-SIDataQualityUtc $LastMail
     if ($lmU -and (@($Entered).Count -or @($Left).Count)) {
@@ -1322,6 +1335,9 @@ function ConvertTo-SIDataQualityMail {
     foreach ($x in @($a | Select-Object -First $MaxRows)) {
         $line = ConvertTo-SIMailLineHtml -Topic ([string]$x.Label) -Html ('<strong>{0}</strong> now, usually {1} (last 3 runs), change {2}' -f `
             (& $enc (Format-SIDataQualityNumber $x.Now $x.Kind $Culture)), (& $enc (Format-SIDataQualityExpected $x $Culture)), (& $enc (Format-SIDataQualityChange $x $Culture)))
+        if (Test-SIDataQualityNotKnown $x $Completeness) {
+            $line = ConvertTo-SIMailLineHtml -Topic ([string]$x.Label) -Html ('<strong>{0}</strong> now, usually {1} (last 3 runs)' -f (Format-SIFigureCell -Of $Completeness -Value 0 -Shown '0'), (& $enc (Format-SIDataQualityExpected $x $Culture)))
+        }
         [void]$nums.Append(($line -replace '^<p ', ('<p data-key="{0}" ' -f (& $enc $x.Key))))
         # ONE warning per source: its fields are listed under it, each with its 3 earlier values and now
         $fl = @(Get-SIDataQualityFields $x)
@@ -1366,12 +1382,13 @@ function ConvertTo-SIDataQualityNormalMail {
         mail warned about), when the last mail was, and that nothing needs doing. The same layout and Details button as
         the alert (ConvertTo-SIDataQualityMail). Returns @{ Subject; Html; Text }.
     #>
-    param([AllowEmptyCollection()][string[]]$Left = @(), $CollectionTime, $LastMail, [string]$WebBaseUrl, [string]$TenantTag, [string]$RunId)
+    param([AllowEmptyCollection()][string[]]$Left = @(), $CollectionTime, $LastMail, [string]$WebBaseUrl, [string]$TenantTag, [string]$RunId, $Completeness)
     $L = $script:SIMailLayout
     $headline = 'Data quality: back to normal'
     $ctU = ConvertTo-SIDataQualityUtc $CollectionTime; $when = if ($ctU) { $ctU.ToString('yyyy-MM-dd HH:mm', $script:SIDataQuality.Invariant) + ' UTC' } else { 'the latest run' }
     $lmU = ConvertTo-SIDataQualityUtc $LastMail
     $sentence = ('The pipeline run of {0} was compared with the expected range from the last 3 runs, and every key number is within it again.' -f $when)
+    if (-not (Test-SIFigureComplete $Completeness)) { $sentence += ' ' + (Get-SIFigureLine $Completeness) }
     $panel = if ("$WebBaseUrl" -match '^https://') { "$WebBaseUrl".TrimEnd('/') + $script:SIDataQuality.PanelPath } else { '' }
     if ($panel -and $RunId) { $panel += '?run=' + [uri]::EscapeDataString($RunId) }
     $body = New-Object System.Text.StringBuilder
@@ -1766,11 +1783,12 @@ function Invoke-SIDataQuality {
         if (-not @($rcp.To).Count) { & $skip 'no-recipients' 'the data-quality mail has no recipients (set SI_Pro_DataQuality_Mail_To, SI_GuardMail_To or MailTo) -- not sent' 'WARN'; return [pscustomobject]$res }
         $tag = if (Get-Command -Name Get-SIGuardTenantTag -ErrorAction SilentlyContinue) { Get-SIGuardTenantTag -Globals $Globals } else { '' }
         $lastAt = if ($lastMailed) { $lastMailed.ComputedAt } else { $null }
+        $figOf = Get-SIFigureCompleteness -Marks (Read-SIFigureMarks -Invoke $Invoke -Log $Log)   # 3.1.122: the newest run's
         $mail = if ($anomalies.Count) {
             ConvertTo-SIDataQualityMail -Anomalies $anomalies -CollectionTime $fp.CollectionTime -WebBaseUrl $settings.WebBaseUrl -TenantTag $tag -Culture $culture -RunId $RunId `
-                -Entered @($diff.Entered) -Left @($diff.Left) -LastMail $lastAt
+                -Entered @($diff.Entered) -Left @($diff.Left) -LastMail $lastAt -Completeness $figOf
         } else {
-            ConvertTo-SIDataQualityNormalMail -Left @($diff.Left) -CollectionTime $fp.CollectionTime -LastMail $lastAt -WebBaseUrl $settings.WebBaseUrl -TenantTag $tag -RunId $RunId
+            ConvertTo-SIDataQualityNormalMail -Left @($diff.Left) -CollectionTime $fp.CollectionTime -LastMail $lastAt -WebBaseUrl $settings.WebBaseUrl -TenantTag $tag -RunId $RunId -Completeness $figOf
         }
         # MAIL-TRUE-BEFORE-SENT-1: read again right before it leaves -- a newer run measured since = no longer the install's
         # numbers: not mailed ('not-true', the counter); this run's row missing or the read failing = not mailed to a person

@@ -5,8 +5,9 @@
       * ONE TABLE: for every catalog setting with a default (secrets left out), the container start path -- the catalog
         defaults (Set-SIContainerCatalogDefaults), never launcher\_lib\SecurityInsight.shared-defaults.ps1 -- leaves the
         global at the catalog default, by the catalog's own type; the few left out are named, each with its reason;
-      * the order: a value already there is kept, the customer's SI_CFG_* values and a stored cfg.Setting row still win;
-      * both container entry points apply them before the engine's defaults file and the customer's values, and neither
+      * the order: a value already there is kept, a stored cfg.Setting row still wins (DATA-SI3-B004: no copied SI_CFG_
+        value any more -- the settings database is the one source);
+      * both container entry points apply them before the engine's defaults file and the stored settings, and neither
         loads the shared-defaults file;
       * the catalog and the shared defaults never disagree where both state a value.
     Offline; globals restored after; PS 5.1 + pwsh 7.
@@ -81,12 +82,15 @@ Describe 'the order: what is there wins' {
         @($r.Kept) | Should -Contain 'SI_ActiveStaleDays'
         $global:SI_Identity_SkipNeverSyncedDisabledAd | Should -BeTrue -Because 'the one left unset gets its default'
     }
-    It 'the customer''s SI_CFG_* value, imported after the defaults, wins' {
+    It 'NEGATIVE -- a copied SI_CFG_* value on the job is no source any more: the catalog default stands until a row is stored' {
         Clear-CatalogGlobals
-        $null = Set-SIContainerCatalogDefaults -CatalogPath $script:CatalogPath
-        $null = Import-SIConfigFromEnv -Environment @{ SI_CFG_SI_Identity_SkipDeletedGroups = 'false'; SI_CFG_SI_ActiveStaleDays = '14' }
-        $global:SI_Identity_SkipDeletedGroups | Should -BeFalse
-        [int]$global:SI_ActiveStaleDays | Should -Be 14
+        $keep = [Environment]::GetEnvironmentVariable('SI_CFG_SI_Identity_SkipDeletedGroups')
+        try {
+            [Environment]::SetEnvironmentVariable('SI_CFG_SI_Identity_SkipDeletedGroups', 'false')
+            $null = Set-SIContainerCatalogDefaults -CatalogPath $script:CatalogPath
+            $global:SI_Identity_SkipDeletedGroups | Should -BeTrue
+            Get-Command -Name Import-SIConfigFromEnv -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        } finally { [Environment]::SetEnvironmentVariable('SI_CFG_SI_Identity_SkipDeletedGroups', $keep) }
     }
     It 'a stored cfg.Setting row, laid over by the Pro settings layer, wins' {
         . ([IO.Path]::Combine($script:SIRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
@@ -101,16 +105,15 @@ Describe 'the order: what is there wins' {
 }
 
 Describe 'the container entry points apply them first, and never load the shared defaults' {
-    It '<_>: the catalog defaults come before the engine''s defaults file and the customer''s values' -ForEach @('container/Start-SIInContainer.ps1', 'container/Start-RiskAnalysisInContainer.ps1') {
+    It '<_>: the catalog defaults come before the engine''s defaults file and the stored settings' -ForEach @('container/Start-SIInContainer.ps1', 'container/Start-RiskAnalysisInContainer.ps1') {
         $text = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, $_))
         $cd = $text.IndexOf('Set-SIContainerCatalogDefaults')
         $cd | Should -BeGreaterThan 0
         $ed = $text.IndexOf('Get-SIContainerEngineDefaultsPath')
-        $cfg = $text.IndexOf('Import-SIConfigFromEnv')
         $cd | Should -BeLessThan $ed
-        $cd | Should -BeLessThan $cfg
+        $text | Should -Not -Match 'Import-SIConfigFromEnv'
         $pro = $text.IndexOf('Invoke-SIProSettingsLayer')
-        if ($pro -ge 0) { $cd | Should -BeLessThan $pro }
+        $pro | Should -BeGreaterThan $ed
         $text | Should -Not -Match 'SecurityInsight\.shared-defaults\.ps1'
     }
 }

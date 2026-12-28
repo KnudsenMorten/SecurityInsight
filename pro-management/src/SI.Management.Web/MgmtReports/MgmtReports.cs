@@ -173,10 +173,19 @@ public static class MgmtSummaryComposer
 
     /// A plain summary when the AI summary is off: the protection score (both views), the weakest asset type, the counts.
     /// #636 (owner 2026-10-19): the protection score replaced the old 0-100 KPI here too.
-    public static string PlainSummary(ExecKpi k)
+    public static string PlainSummary(ExecKpi k, FigureCompleteness? completeness = null, bool onlyFalls = false)
     {
+        var of = completeness ?? FigureCompleteness.Whole;
         var inv = CultureInfo.InvariantCulture;
         var p = k.Protection;
+        // 3.1.122: a score made without a report has no band and no weakest type is named
+        if (!of.Complete)
+        {
+            string S(double v) => of.Score(string.Format(inv, "{0:0.0} %", v), onlyFalls);
+            return (p is null ? "The Protection Score comes with the next Detailed run. "
+                : $"{SI.Management.Web.RiskExec.ExecutiveFigures.LifecycleName}: {S(p.Lifecycle)}; {SI.Management.Web.RiskExec.ExecutiveFigures.ActualName}: {S(p.Technical)} -- higher is better. ")
+                + $"Very high findings: {of.Count(k.TotalCount("Critical"), n => n.ToString("N0", inv))}; high findings: {of.Count(k.TotalCount("High"), n => n.ToString("N0", inv))}.";     // (the mail's summary block names the report)
+        }
         var head = p is null ? "The Protection Score comes with the next Detailed run. "
             : string.Format(inv, "{0}: {1:0.0} % ({2}); {3}: {4:0.0} % ({5}) -- higher is better. ", SI.Management.Web.RiskExec.ExecutiveFigures.LifecycleName, p.Lifecycle,
                 ProtectionBands.Of(p.Lifecycle).Name, SI.Management.Web.RiskExec.ExecutiveFigures.ActualName, p.Technical, ProtectionBands.Of(p.Technical).Name)
@@ -191,9 +200,17 @@ public static class MgmtSummaryComposer
     /// its own ("Also new this week"), left out entirely when nothing is new.
     public static Composed Compose(MgmtReport r, ExecPresentation view, IReadOnlyList<LifecycleDay> daily, DateTime nowUtc, CultureInfo culture, string? tenant = null,
         NewContextLine? newContext = null, SI.Management.Web.RiskExec.ExecutiveFigures? keyFigures = null, int seenDays = 30, int catchUpDays = 30,
-        SI.Management.Web.RiskExec.AcceptedLifecycle? lifecycle = null)
+        SI.Management.Web.RiskExec.AcceptedLifecycle? lifecycle = null, string? reportAge = null, ReportAgeFacts? facts = null)
     {
         string N(long v) => v.ToString("N0", culture);
+        // 3.1.122: is a figure of the mail complete -- the same question and words as every page (FigureCompleteness)
+        var of = facts is null ? FigureCompleteness.Whole : FigureCompleteness.Of(facts, null);
+        var falls = keyFigures?.Model.OnlyFalls ?? false;
+        var age = facts is null ? null : ReportAge.For(facts, null);
+        var oneLine = of.NamedBy(age) && view.Figures?.Kpi is not null;
+        string Q(long v) => of.Count(v, N);
+        string S(double? v) => v is null ? "–" : of.Score(Pct(v, culture), falls);
+        ProtectionBand Band(double? v) => ProtectionBands.Of(of.Complete ? v : null);
         var f = view.Figures;
         var sb = new StringBuilder();
         var subject = $"{r.Name} · {nowUtc:yyyy-MM-dd}";   // MAIL-3 (#653): the transport names the environment and the product
@@ -201,8 +218,10 @@ public static class MgmtSummaryComposer
         // counts, the weakest asset type (no table anywhere)
         if (f?.Kpi is { } ks)
         {
-            var lines = new List<string> { ProtectionLine(ks.Protection, culture), $"<strong>Findings:</strong> {N(ks.TotalCount("Critical"))} very high, {N(ks.TotalCount("High"))} high" };
-            if (ks.Protection?.ByType.Where(x => x.Lifecycle is not null).OrderBy(x => x.Lifecycle).FirstOrDefault() is { } weak)
+            var lines = new List<string> { ProtectionLine(ks.Protection, S, Band, of.Complete), $"<strong>Findings:</strong> {of.Counted(ks.TotalCount("Critical"), N, "very high", "very high")}, {of.Counted(ks.TotalCount("High"), N, "high", "high")}" };
+            // once in the mail: the run, the report without a result and what that means, in one line (then not again below)
+            if (!of.Complete) lines.Add(E(oneLine ? FigureCompleteness.Sentence(age!) : of.Line));
+            if (of.Complete && ks.Protection?.ByType.Where(x => x.Lifecycle is not null).OrderBy(x => x.Lifecycle).FirstOrDefault() is { } weak)
                 lines.Add($"<strong>Weakest asset type:</strong> {E(weak.Type)} at {E(Pct(weak.Lifecycle, culture))} within Accepted Lifecycle");
             sb.Append(MailLayout.Summary(lines));
         }
@@ -216,6 +235,8 @@ public static class MgmtSummaryComposer
             var from = view.FromLeader ? $"figures from the {E(view.Leader)} report, as in the Risk Analysis mails" : $"the {E(f.Grain)} report's figures";
             sb.Append($"<p style=\"{Font}font-size:12px;color:#5a6a7a;margin:0 0 12px 0;\">Data: {from}, generated {f.FiguresGeneratedAt:yyyy-MM-dd HH:mm} UTC.</p>");
         }
+        // 3.1.121: a report that is not from the run is named with its date, in the words every page uses
+        if (!oneLine && !string.IsNullOrWhiteSpace(reportAge)) sb.Append($"<p data-mail-report-age style=\"{Font}font-size:12px;color:#5a6a7a;margin:0 0 12px 0;\">{E(reportAge)}</p>");
         if (r.Kpi && f?.Kpi is { } k)
         {
             sb.Append(H2("Protection Score"));
@@ -223,19 +244,20 @@ public static class MgmtSummaryComposer
             if (k.Protection is { } p)
             {
                 // owner 2026-10-20: the value in its band's words and colour (ProtectionBands), never a fixed green; the two names
-                var bl = ProtectionBands.Of(p.Lifecycle); var bt = ProtectionBands.Of(p.Technical);
+                var bl = Band(p.Lifecycle); var bt = Band(p.Technical);
+                string Named(double? v, ProtectionBand b) => E(S(v)) + (of.Complete ? " &middot; " + E(b.Name) : "");
                 // owner 2026-10-20 ("make the headline bigger and the % Very good smaller (balanced)"): each name above its value,
                 // the name the larger words, the value balanced with it; the accepted lifecycle's actual values under it
                 sb.Append($"<div data-mail-ps-cap style=\"{Font}font-size:18px;font-weight:700;color:#1a2b3c;line-height:1.25;\">{E(SI.Management.Web.RiskExec.ExecutiveFigures.LifecycleName)}</div>");
-                sb.Append($"<div data-mail-ps-value data-band=\"{bl.Tone}\" style=\"{Font}font-size:26px;font-weight:700;color:{bl.Ink};line-height:1.2;margin:2px 0;\">{E(Pct(p.Lifecycle, culture))} &middot; {E(bl.Name)}</div>");
+                sb.Append($"<div data-mail-ps-value data-band=\"{bl.Tone}\" style=\"{Font}font-size:26px;font-weight:700;color:{bl.Ink};line-height:1.2;margin:2px 0;\">{Named(p.Lifecycle, bl)}</div>");
                 // #1382 (owner 2026-11-25: "this is for executives"): the plain words of the score tiles (ExecWords) -- the formula
                 // with the install's values (keyFigures' model; none = the words name no number) and the one difference per view
                 var model = keyFigures?.Model;
                 if ((lifecycle ?? keyFigures?.Lifecycle) is { } life)
                     sb.Append($"<div data-lifecycle-line style=\"{Font}font-size:12px;color:#5a6a7a;margin:0 0 10px 0;\">{E(SI.Management.Web.RiskExec.ExecWords.LifecycleLine(life, model))}</div>");
-                sb.Append($"<div style=\"{Font}font-size:15px;color:#333;margin:4px 0;\"><strong style=\"color:#1a2b3c;\">{E(SI.Management.Web.RiskExec.ExecutiveFigures.ActualName)}:</strong> <strong data-band=\"{bt.Tone}\" style=\"color:{bt.Ink};\">{E(Pct(p.Technical, culture))} &middot; {E(bt.Name)}</strong></div>");
+                sb.Append($"<div style=\"{Font}font-size:15px;color:#333;margin:4px 0;\"><strong style=\"color:#1a2b3c;\">{E(SI.Management.Web.RiskExec.ExecutiveFigures.ActualName)}:</strong> <strong data-band=\"{bt.Tone}\" style=\"color:{bt.Ink};\">{Named(p.Technical, bt)}</strong></div>");
                 sb.Append($"<div data-actual-line style=\"{Font}font-size:12px;color:#5a6a7a;margin:0 0 8px 0;\">{E(SI.Management.Web.RiskExec.ExecWords.ActualLine(model))}</div>");
-                sb.Append($"<div style=\"{Font}font-size:11px;color:#8a99aa;\">Out of 100 &middot; higher is better &middot; {N(p.NoDate)} of {N(p.Findings)} counted findings have no start date and always count</div>");
+                sb.Append($"<div style=\"{Font}font-size:11px;color:#8a99aa;\">Out of 100 &middot; higher is better &middot; {of.Other(N(p.NoDate) + " of " + N(p.Findings))} counted findings have no start date and always count</div>");
             }
             else sb.Append(Para("The Protection Score comes with the next Detailed run (it is computed from the Detailed findings and the CIs)."));
             sb.Append("</div>");
@@ -245,7 +267,7 @@ public static class MgmtSummaryComposer
                 sb.Append($"<div style=\"{Font}font-size:13px;color:#333;line-height:1.55;\">{SI.Management.Web.RiskExec.ExecNarrative.ToHtml(f.AISummaryText)}</div>");
                 sb.Append($"<p style=\"{Font}font-size:11px;color:#888;font-style:italic;\">This narrative was generated by AI and may contain mistakes.</p>");
             }
-            else sb.Append(Para(E(PlainSummary(k))));
+            else sb.Append(Para(E(PlainSummary(k, of, falls))));
         }
         if (r.Domains && f?.Kpi is { } kd)
         {
@@ -254,31 +276,43 @@ public static class MgmtSummaryComposer
             // per-domain 0-100 score is retired with the old KPI -- the protection score per asset type is above
             sb.Append("<div data-mail-domains>");
             foreach (var (key, label) in ExecKpi.Domains)
-                sb.Append(Row(label, N(kd.Count(key, "Total")), N(kd.Count(key, "Critical")), N(kd.Count(key, "High")), N(kd.Count(key, "Medium")), N(kd.Count(key, "Low"))));
-            sb.Append(Row("Total", N(kd.TotalCount("Total")), N(kd.TotalCount("Critical")), N(kd.TotalCount("High")), N(kd.TotalCount("Medium")), N(kd.TotalCount("Low"))));
+            {
+                var ofDomain = of.InDomain(key);
+                string D(string severity) => ofDomain.Count(kd.Count(key, severity), N);
+                sb.Append(Row(label, D("Total"), D("Critical"), D("High"), D("Medium"), D("Low")));
+            }
+            sb.Append(Row("Total", Q(kd.TotalCount("Total")), Q(kd.TotalCount("Critical")), Q(kd.TotalCount("High")), Q(kd.TotalCount("Medium")), Q(kd.TotalCount("Low"))));
             sb.Append("</div>");
             if (kd.Protection is { ByType.Count: > 0 } pt)
             {
                 sb.Append(H3("Protection Score by asset type"));
                 foreach (var x in pt.ByType)
-                    sb.Append(MailLayout.Line(x.Type, html: $"{E(Pct(x.Lifecycle, culture))} within Accepted Lifecycle &middot; {E(Pct(x.Technical, culture))} Actual Risks &middot; {N(x.Assets)} assets"));
+                    sb.Append(MailLayout.Line(x.Type, html: $"{E(S(x.Lifecycle))} within Accepted Lifecycle &middot; {E(S(x.Technical))} Actual Risks &middot; {N(x.Assets)} assets"));
             }
             // #636: the mail reads the Detailed figures only -- no Summary-vs-Detailed note (it named distinct-asset counts the mail no longer shows)
         }
         if (r.Timeline)
         {
             var today = DateOnly.FromDateTime(nowUtc);
+            // the counts of a week are made of every run of the week, by the reports about vulnerabilities
+            FigureCompleteness Over(DateOnly a, DateOnly b) => facts is null ? FigureCompleteness.Whole
+                : FigureCompleteness.During(facts, a.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), b.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)).On("vulnerability");
+            // "not known" is neither good nor bad: no colour
+            static string Coloured(string shown, string color) => FigureCompleteness.Tone(shown, color) is { Length: > 0 } c ? $"<span style=\"color:{c};\">{shown}</span>" : shown;
             sb.Append(H2("Vulnerabilities opened and closed"));
             foreach (var (title, days) in new[] { ("Last month, per week", 30), ("Last 3 months, per week", 91) })
             {
                 var weeks = Weeks(daily, today, days);
                 sb.Append(H3(title));
-                if (weeks.All(w => w.Opened == 0 && w.Closed == 0 && w.OpenAtEnd is null)) { sb.Append(Para("No vulnerability changes were recorded in this period.")); continue; }
+                if (weeks.All(w => w.Opened == 0 && w.Closed == 0 && w.OpenAtEnd is null)) { sb.Append(Para(E(Over(today.AddDays(1 - days), today).Nothing("No vulnerability changes were recorded in this period.")))); continue; }
                 // #728: one line per week (no table): "Week of 2026-10-05: 12 opened, 8 closed, 340 open at week end"
                 sb.Append($"<div data-weeks=\"{days}\">");
                 foreach (var w in weeks)
+                {
+                    var wk = Over(w.Monday, w.Monday.AddDays(6));
                     sb.Append(MailLayout.Line($"Week of {w.Monday:yyyy-MM-dd}", html:
-                        $"<span style=\"color:#8a3d00;\">{N(w.Opened)} opened</span>, <span style=\"color:#1b5e20;\">{N(w.Closed)} closed</span>, {(w.OpenAtEnd is { } o ? N(o) : "–")} open at week end"));
+                        $"{Coloured(wk.Counted(w.Opened, N, "opened", "opened"), "#8a3d00")}, {Coloured(wk.Counted(w.Closed, N, "closed", "closed"), "#1b5e20")}, {wk.Count(w.OpenAtEnd, N)} open at week end"));
+                }
                 sb.Append("</div>");
             }
             sb.Append($"<p style=\"{Font}font-size:11px;color:#5a6a7a;\">Opened = first seen after the connector's first snapshot (that snapshot is the baseline); closed = closed by SecurityInsight or an engineer.</p>");
@@ -339,10 +373,10 @@ public static class MgmtSummaryComposer
     private static string Pct(double? v, CultureInfo culture) => v is { } x ? x.ToString("0.0", culture) + " %" : "–";
 
     /// #636: the protection score as the summary's first line -- both views, the accepted lifecycle first.
-    private static string ProtectionLine(ExecProtection? p, CultureInfo culture) => p is null
+    private static string ProtectionLine(ExecProtection? p, Func<double?, string> shown, Func<double?, ProtectionBand> band, bool complete) => p is null
         ? "<strong>Protection Score:</strong> comes with the next Detailed run"
-        : $"<strong>{E(SI.Management.Web.RiskExec.ExecutiveFigures.LifecycleName)}:</strong> {E(Pct(p.Lifecycle, culture))} &middot; {E(ProtectionBands.Of(p.Lifecycle).Name)}<br>"
-          + $"<strong>{E(SI.Management.Web.RiskExec.ExecutiveFigures.ActualName)}:</strong> {E(Pct(p.Technical, culture))} &middot; {E(ProtectionBands.Of(p.Technical).Name)}";
+        : $"<strong>{E(SI.Management.Web.RiskExec.ExecutiveFigures.LifecycleName)}:</strong> {E(shown(p.Lifecycle))}{(complete ? " &middot; " + E(band(p.Lifecycle).Name) : "")}<br>"
+          + $"<strong>{E(SI.Management.Web.RiskExec.ExecutiveFigures.ActualName)}:</strong> {E(shown(p.Technical))}{(complete ? " &middot; " + E(band(p.Technical).Name) : "")}";
     private static string Para(string html) => $"<p style=\"{Font}font-size:14px;color:#333;line-height:1.55;margin:0 0 12px 0;\">{html}</p>";
     private static string H2(string t) => MailLayout.Heading(t);
     private static string H3(string t) => $"<h3 style=\"{Font}font-size:14px;font-weight:700;color:#5a6a7a;margin:16px 0 8px 0;\">{E(t)}</h3>";
@@ -520,7 +554,9 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
         var life = kf?.Lifecycle ?? (services is null ? null : await SI.Management.Web.RiskExec.AcceptedLifecycle.ReadAsync(services, ct));
         // #636: the Detailed report's figures while the Summary step is off (the default); a Summary report keeps its own only while the step is on
         return MgmtSummaryComposer.Compose(r, RiskExecSelector.Select(all, r.Grain, summaryOn), days, Now, culture, newContext: await NewContextAsync(r, ct), keyFigures: kf,
-            seenDays: seen, catchUpDays: catchUp, lifecycle: life);
+            seenDays: seen, catchUpDays: catchUp, lifecycle: life,
+            reportAge: (await SI.Management.Web.Collection.ReportAgeView.OfAsync(services, null, ct))?.Sentence(),
+            facts: services?.GetService(typeof(IReportAgeSource)) is IReportAgeSource ages ? await ages.ReadAsync(ct) : null);
     }
 
     /// Queues one send. Scheduled sends claim their period first, so a period is never sent twice.

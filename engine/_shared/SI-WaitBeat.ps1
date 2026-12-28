@@ -26,6 +26,8 @@ using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
+using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace SecurityInsight.Wait
@@ -36,12 +38,22 @@ namespace SecurityInsight.Wait
         private Timer _timer;
         private bool _done;
         private readonly Type _connType;
-        private readonly string _cs, _token, _markSql, _exec, _job;
+        private readonly string _cs, _markSql, _exec, _job;
+        private string _token;
+        private DateTime _tokenUtc = DateTime.UtcNow;
+        private bool _tokenRefused;
+        private readonly object _renewGate = new object();
         private readonly bool _console;
         public readonly string What;
         public readonly DateTime SinceUtc;
         public int Beats;
         public int Marks;
+        // A call can outlive the token it began with (a day): the mark then asks the job's own identity endpoint for a current one,
+        // after RenewAfterMinutes and after a mark that failed. The endpoint keeps its own copy, so asking is cheap. Empty = never.
+        public string RenewUri = "";
+        public string RenewHeader = "";
+        public double RenewAfterMinutes = 30;
+        public int Renewals;
         public string LastError = "";
         public readonly List<string> Lines = new List<string>();
 
@@ -50,6 +62,29 @@ namespace SecurityInsight.Wait
             What = what; SinceUtc = DateTime.UtcNow; _console = console;
             _connType = connType; _cs = connectionString; _token = token; _markSql = markSql; _exec = execution; _job = job;
             _timer = new Timer(Fire, null, Math.Max(1, firstMs), Math.Max(1, everyMs));
+        }
+
+        // the token for one mark; two beats at once ask only one question (the second waits for the first one's answer)
+        private string CurrentToken()
+        {
+            lock (_renewGate) { try { RenewToken(); } catch (Exception e) { lock (_gate) { LastError = e.Message; } } return _token; }
+        }
+        private void Refused(string used) { lock (_renewGate) { if (used == _token) _tokenRefused = true; } }
+
+        private void RenewToken()
+        {
+            if (string.IsNullOrEmpty(_token) || string.IsNullOrEmpty(RenewUri) || string.IsNullOrEmpty(RenewHeader)) return;
+            if (!_tokenRefused && (DateTime.UtcNow - _tokenUtc).TotalMinutes < RenewAfterMinutes) return;
+            using (var http = new HttpClient())
+            {
+                http.Timeout = TimeSpan.FromSeconds(10);   // limit-ok: the beat's own question -- without an answer it keeps the token it has
+                http.DefaultRequestHeaders.TryAddWithoutValidation("X-IDENTITY-HEADER", RenewHeader);
+                string body = http.GetStringAsync(RenewUri).GetAwaiter().GetResult();
+                Match m = Regex.Match(body, "\"access_token\"\\s*:\\s*\"([^\"\\\\]+)\"");
+                if (!m.Success) throw new InvalidOperationException("the identity endpoint returned no token for the progress mark");
+                _token = m.Groups[1].Value; _tokenUtc = DateTime.UtcNow; _tokenRefused = false;
+                lock (_gate) { Renewals++; }
+            }
         }
 
         public bool Stopped { get { lock (_gate) { return _done && _timer == null; } } }
@@ -67,11 +102,12 @@ namespace SecurityInsight.Wait
             }
             if (_console) { try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch { } }
             if (_connType == null || string.IsNullOrEmpty(_cs) || string.IsNullOrEmpty(_exec) || string.IsNullOrEmpty(_markSql)) return;
+            string used = CurrentToken();
             try
             {
                 using (DbConnection cn = (DbConnection)Activator.CreateInstance(_connType, _cs))
                 {
-                    if (!string.IsNullOrEmpty(_token)) { var p = _connType.GetProperty("AccessToken"); if (p != null) p.SetValue(cn, _token, null); }
+                    if (!string.IsNullOrEmpty(used)) { var p = _connType.GetProperty("AccessToken"); if (p != null) p.SetValue(cn, used, null); }
                     cn.Open();
                     using (DbCommand cmd = cn.CreateCommand())
                     {
@@ -84,7 +120,7 @@ namespace SecurityInsight.Wait
                 }
                 lock (_gate) { Marks++; }
             }
-            catch (Exception e) { lock (_gate) { LastError = e.Message; } }
+            catch (Exception e) { Refused(used); lock (_gate) { LastError = e.Message; } }
         }
 
         public void Dispose()
@@ -94,7 +130,9 @@ namespace SecurityInsight.Wait
             if (t != null)
             {
                 // waits for a beat under way (its mark), so nothing of it runs after the call has returned
-                using (var w = new ManualResetEvent(false)) { if (t.Dispose(w)) { w.WaitOne(15000); } }
+                // (a beat still at work after 15 s signals the handle later: then it is left to it, never closed under it)
+                var w = new ManualResetEvent(false);
+                if (!t.Dispose(w) || w.WaitOne(15000)) { w.Dispose(); }
             }
             lock (_gate) { _timer = null; }
         }
@@ -133,6 +171,20 @@ function Get-SIWaitBeatWhat {
     'the database {0} ({1})' -f $Database, $m
 }
 
+function Get-SIWaitBeatRenewal {
+    <# PURE over the environment. Where a mark gets a current database token while ONE call runs longer than a token lives: the
+       container job's own identity endpoint (the question of Get-SIManagedIdentityToken, auth\SI-ManagedIdentity.ps1). Returns
+       @{ Uri; Header }, or $null where the token does not come from there (a certificate, an install's own sign-in, another host). #>
+    param([string]$ClientId = [string]$global:SI_UAMI_ClientId, [scriptblock]$GetEnv)
+    if (-not $global:SI_UseManagedIdentity -or $global:SI_InstallTokenProvider -is [scriptblock]) { return $null }
+    if (-not $GetEnv) { $GetEnv = { param($n) [Environment]::GetEnvironmentVariable($n) } }
+    $ep = [string](& $GetEnv 'IDENTITY_ENDPOINT'); $hd = [string](& $GetEnv 'IDENTITY_HEADER')
+    if (-not $ep -or -not $hd) { return $null }
+    $uri = '{0}?resource={1}&api-version=2019-08-01' -f $ep, [uri]::EscapeDataString('https://database.windows.net/')
+    if ("$ClientId".Trim()) { $uri += '&client_id=' + [uri]::EscapeDataString("$ClientId".Trim()) }
+    @{ Uri = $uri; Header = $hd }
+}
+
 function Start-SIWaitBeat {
     <#
         The beat for ONE call (see the header). -What: what the call waits on (Get-SIWaitBeatWhat for SQL). -FirstSeconds /
@@ -147,7 +199,10 @@ function Start-SIWaitBeat {
           [string]$Job = [string]$env:CONTAINER_APP_JOB_NAME, [switch]$Quiet,
           # #1670: the compiled beat type and the mark's SQL, resolved by the caller while they are in scope -- given, the beat
           # looks no function up by name (a seam's closure calls it where SI-WaitBeat.ps1's functions may not be visible)
-          [type]$BeatType, [AllowEmptyString()][string]$MarkSql)
+          [type]$BeatType, [AllowEmptyString()][string]$MarkSql,
+          # the job's own identity endpoint and its header (Get-SIWaitBeatRenewal): a mark of a call longer than its token's life
+          # asks there for a current one; empty = the mark keeps the token it was given
+          [string]$RenewUri, [string]$RenewHeader, [double]$RenewAfterMinutes = 30)
     try {
         $t = $(if ($BeatType) { $BeatType } else { Get-SIWaitBeatType })
         if ($null -eq $t) { return $null }
@@ -161,7 +216,9 @@ function Start-SIWaitBeat {
             elseif (Get-Command -Name Get-SIStepProgressMarkSql -ErrorAction SilentlyContinue) { $wbSql = Get-SIStepProgressMarkSql }
             if (-not "$Job".Trim()) { $Job = ([string]$Execution -replace '-[a-z0-9]+$', '') }
         }
-        return (New-Object -TypeName $t.FullName -ArgumentList @($What, [int]$FirstMs, [int]$EveryMs, (-not [bool]$Quiet), $ct, [string]$ConnectionString, [string]$AccessToken, [string]$wbSql, [string]$Execution, [string]$Job))
+        $beat = New-Object -TypeName $t.FullName -ArgumentList @($What, [int]$FirstMs, [int]$EveryMs, (-not [bool]$Quiet), $ct, [string]$ConnectionString, [string]$AccessToken, [string]$wbSql, [string]$Execution, [string]$Job)
+        if ($RenewUri -and $RenewHeader) { $beat.RenewAfterMinutes = $RenewAfterMinutes; $beat.RenewHeader = $RenewHeader; $beat.RenewUri = $RenewUri }
+        return $beat
     } catch { return $null }
 }
 

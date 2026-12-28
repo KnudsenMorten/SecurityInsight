@@ -1,0 +1,29 @@
+{
+  "version": "3.1.121",
+  "date": "2026-12-25",
+  "type": "fix-only",
+  "summary": "Clean-up, background reads and mails finish, and updates of Microsoft's images reach every part of a new installation.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Clean-up, background reads and mail finish",
+      "text": "Older software evidence is cleaned up every night, and the daily vulnerability mail carries its PDF. The background reads of sign-in methods, people searches and group names reach the database."
+    },
+    {
+      "title": "The key for pasted secrets is renewed yearly",
+      "text": "The update renews the key that protects secrets you paste in the web app, and SecurityInsight says so 90 days ahead if a renewal is late. Secrets that wait to be stored are kept."
+    },
+    {
+      "title": "The update keeps its database record complete",
+      "text": "The update keeps its record of the database setup complete, also for an installation that has been running for a long time. The same setting written in two ways does not hold an update; a real difference does."
+    },
+    {
+      "title": "Setup finishes every part of the installation",
+      "text": "Setup labels every app and job, so Microsoft's image updates reach all of them, and goes on while Azure registers a service. Removing your own certificate authority is reported as done only when everything is read back."
+    },
+    {
+      "title": "Large reports are compared with their source",
+      "text": "When a large identity report is read in several parts, it is compared with its source before it is used. If the two differ, the report keeps its last complete result and is shown as not complete."
+    }
+  ]
+}

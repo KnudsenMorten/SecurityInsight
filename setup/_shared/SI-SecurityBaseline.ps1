@@ -7,7 +7,8 @@
       - an EXISTING install: setup\Set-SICr8QuickWins.ps1, run through the Invardia Support app, one environment at a time
         (check first, a rollback record, read back after every change).
     The product updater changes none of this (§12.23 P8: "the updater changes no security; it only checks for drift") --
-    EXCEPT Key Vault purge protection (#1151) and SQL auditing (#1559), which it converges on every update.
+    EXCEPT Key Vault purge protection (#1151), SQL auditing (#1559) and the registry's admin user
+    (Invoke-SIRegistryAdminConverge), which it converges on every update.
 
       1. the container registry's admin user OFF -- a static user name + password that can PUSH the image every job runs;
          only when no job and no app pulls with it (a managed-identity install pulls as its identity). Reversible.
@@ -53,8 +54,9 @@ $script:SIBaselineAuditKeptRoles     = @('updater', 'dbinit', 'tagging')
 
 # ON by default for a NEW install (2026-10-31, security audit): the registry's admin user off (only when every job and app
 # pulls as its managed identity) and SQL auditing on. Off for one install: SI_SECURITY_BASELINE_NEW_INSTALL=0. An EXISTING
-# install is not changed by this (owner decision: it gets the baseline from setup\Set-SISecurityBaseline.ps1, one
-# environment at a time). NOT YET PROVEN on a fresh test install -- the release that carries this needs that proof.
+# install is not changed by this switch: the updater converges the registry's admin user, SQL auditing and Key Vault purge
+# protection on every update, whatever the switch says; setup\Set-SISecurityBaseline.ps1 does the same by hand, one
+# environment at a time. NOT YET PROVEN on a fresh test install -- the release that carries this needs that proof.
 $script:SIBaselineNewInstallDefault = $true
 # Key Vault purge protection is ONE-WAY (Azure never turns it off again). Owner decision 2026-11-03 (by mail): "On
 # everywhere" -- ON by default for every new install (SI_SECURITY_BASELINE_KV_PURGE_PROTECTION=0 opts a test install out);
@@ -72,10 +74,10 @@ function ConvertFrom-SIBaselineSwitch {
 
 function Test-SISecurityBaselineNewInstall {
     <# PURE over the switch. True when a new install builds the security baseline (the registry's admin user off, SQL
-       auditing on): SI_SECURITY_BASELINE_NEW_INSTALL = 1 / true / on / yes; 0 / false / off / no turns it off; anything
-       else (unset included) = the built-in default (ON, see above). Key Vault purge protection has its own switch
+       auditing on): the setting SI_SecurityBaseline_NewInstall (control switch; DATA-SI3-B004: never the environment) =
+       1 / true / on / yes; 0 / false / off / no turns it off; anything else (unset included) = the built-in default (ON). Key Vault purge protection has its own switch
        (Test-SISecurityBaselinePurgeProtection). #>
-    param([AllowNull()][string]$Value = $env:SI_SECURITY_BASELINE_NEW_INSTALL, [bool]$Default = $script:SIBaselineNewInstallDefault)
+    param([AllowNull()][string]$Value = $global:SI_SecurityBaseline_NewInstall, [bool]$Default = $script:SIBaselineNewInstallDefault)
     ConvertFrom-SIBaselineSwitch -Value $Value -Default $Default
 }
 
@@ -83,17 +85,17 @@ function Test-SISecurityBaselineAppliesTo {
     <# PURE. Does setup apply the new-install baseline to THIS resource? Only to one THIS install created (-CreatedByThisInstall:
        the registry made in this run; the database server whose creation the guided install recorded), and only while the
        new-install switch is on. Running setup again over a live install (a re-run, "run the install command again") never
-       changes a resource it did not create -- an existing install gets the baseline from setup\Set-SISecurityBaseline.ps1,
-       one environment at a time (owner decision; the updater changes no security, framework 12.23 P8). 2026-11-01. #>
-    param([bool]$CreatedByThisInstall, [AllowNull()][string]$Value = $env:SI_SECURITY_BASELINE_NEW_INSTALL, [bool]$Default = $script:SIBaselineNewInstallDefault)
+       changes a resource it did not create -- an existing install gets the baseline from the updater, on every update
+       (Invoke-SIRegistryAdminConverge and its peers below), or from setup\Set-SISecurityBaseline.ps1. 2026-11-01. #>
+    param([bool]$CreatedByThisInstall, [AllowNull()][string]$Value = $global:SI_SecurityBaseline_NewInstall, [bool]$Default = $script:SIBaselineNewInstallDefault)
     [bool]$CreatedByThisInstall -and (Test-SISecurityBaselineNewInstall -Value $Value -Default $Default)
 }
 
 function Test-SISecurityBaselinePurgeProtection {
     <# PURE over the switch. True when a new install's Key Vault is created with purge protection (ONE-WAY):
-       SI_SECURITY_BASELINE_KV_PURGE_PROTECTION = 0 / false / off / no turns it off; anything else = the built-in default
+       the setting SI_SecurityBaseline_KvPurgeProtection = 0 / false / off / no turns it off (never the environment); anything else = the built-in default
        (ON, owner 2026-11-03). #>
-    param([AllowNull()][string]$Value = $env:SI_SECURITY_BASELINE_KV_PURGE_PROTECTION, [bool]$Default = $script:SIBaselinePurgeProtectionDefault)
+    param([AllowNull()][string]$Value = $global:SI_SecurityBaseline_KvPurgeProtection, [bool]$Default = $script:SIBaselinePurgeProtectionDefault)
     ConvertFrom-SIBaselineSwitch -Value $Value -Default $Default
 }
 
@@ -144,6 +146,39 @@ function Get-SIBaselineArmList {
     $items.ToArray()
 }
 
+function Get-SIBaselineArmListComplete {
+    <# Every item of an ARM list, or it THROWS: a page that does not answer, a page without its list, an item without its
+       configuration, a next page that is not Azure's or repeats, more than -MaxPages pages. For a caller that acts on what is
+       NOT in the list (Get-SIBaselineArmList returns what it got). -Path includes the api-version. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Path, [int]$MaxPages = 200)
+    $items = New-Object System.Collections.Generic.List[object]
+    $seen = @{}; $next = $Path; $n = 0
+    while ($next) {
+        $n++
+        if ($n -gt $MaxPages) { throw ('the list has more than {0} pages' -f $MaxPages) }
+        if ($seen.ContainsKey($next)) { throw ('page {0} names a page that was read already' -f ($n - 1)) }
+        $seen[$next] = $true
+        $page = & $Arm 'GET' $next $null
+        if ($null -eq $page) { throw ('page {0} gave no answer' -f $n) }
+        # assigned as plain statements: an empty list must stay a list, never become $null
+        $value = $null
+        if ($page -is [System.Collections.IDictionary]) { $value = $page['value'] }
+        elseif ($page.PSObject.Properties['value']) { $value = $page.PSObject.Properties['value'].Value }
+        if ($null -eq $value) { throw ('page {0} carries no list' -f $n) }
+        foreach ($v in @($value)) {
+            if ($null -eq (Get-SIBaselineProp $v @('properties', 'configuration'))) { throw ('page {0} holds an item without its configuration' -f $n) }
+            $items.Add($v)
+        }
+        $nl = ([string](Get-SIBaselineProp $page @('nextLink'))).Trim()
+        $next = ''
+        if ($nl) {
+            $next = $nl -replace '^https://([a-z0-9-]+\.)*management\.azure\.com(:443)?(?=/)', ''
+            if (-not $next.StartsWith('/')) { throw ('page {0} names a next page that is not Azure Resource Manager''s' -f $n) }
+        }
+    }
+    $items.ToArray()
+}
+
 function Read-SIBaselineBack {
     <# Reads -Path back until -Test is true about it (an ARM change may finish a moment after its answer), at most -Tries
        reads, -PauseSeconds apart. Returns the last read. #>
@@ -160,6 +195,12 @@ function Read-SIBaselineBack {
 
 # ============================================================================================================== 1. REGISTRY
 
+function ConvertTo-SIBaselineServerName {
+    <# PURE. A registry's server as a job names it, comparable: lower case, no scheme, no path. #>
+    param([AllowNull()][AllowEmptyString()][string]$Server)
+    ((([string]$Server).Trim().ToLowerInvariant()) -replace '^https?://', '') -replace '/.*$', ''
+}
+
 function Get-SIRegistryAdminDecision {
     <#
         PURE. -Registry: the registry as ARM returns it (properties.adminUserEnabled, properties.loginServer). -Apps: the
@@ -171,12 +212,12 @@ function Get-SIRegistryAdminDecision {
     $p = Get-SIBaselineProp $Registry @('properties')
     if (-not $p) { return @{ Action = 'none'; Reason = 'no container registry was found'; Users = @() } }
     if (-not [bool](Get-SIBaselineProp $p @('adminUserEnabled'))) { return @{ Action = 'none'; Reason = 'the registry''s admin user is already off'; Users = @() } }
-    $server = ([string](Get-SIBaselineProp $p @('loginServer'))).Trim().ToLowerInvariant()
+    $server = ConvertTo-SIBaselineServerName ([string](Get-SIBaselineProp $p @('loginServer')))
     $users = New-Object System.Collections.Generic.List[string]
     foreach ($a in @($Apps | Where-Object { $null -ne $_ })) {
         foreach ($r in @(Get-SIBaselineProp $a @('properties', 'configuration', 'registries'))) {
             if ($null -eq $r) { continue }
-            $rs = ([string](Get-SIBaselineProp $r @('server'))).Trim().ToLowerInvariant()
+            $rs = ConvertTo-SIBaselineServerName ([string](Get-SIBaselineProp $r @('server')))
             $pw = ([string](Get-SIBaselineProp $r @('passwordSecretRef'))).Trim()
             if ($pw -and (-not $server -or -not $rs -or $rs -eq $server)) { $users.Add([string](Get-SIBaselineProp $a @('name'))); break }
         }
@@ -194,17 +235,187 @@ function Get-SIRegistryAdminPatchBody {
     @{ properties = @{ adminUserEnabled = $Enabled } }
 }
 
+# THE RECORD ON THE REGISTRY ITSELF (3.1.119): the tag below, written with Azure's tags call as a MERGE of this ONE tag -- no
+# other tag is read back into a write, sent or changed. Written BEFORE the setting it speaks of; without it nothing is changed.
+#   "off by update <UTC date>"        the update turned it off, after its own check that no job and no app used it
+#   "off by support <UTC date>"       support turned it off (Set-SISecurityBaseline)
+#   "kept on by support <UTC date>"   support turned it on again (Set-SISecurityBaseline -Rollback): the updater leaves it on
+# Only these exact texts count; any other value is no record. A record says nothing about the setting: that is always read.
+$script:SIRegistryAdminTag = 'SI-RegistryAdminUser'
+# (3.1.121) each of the two writes is told how many seconds one try may take (-Arm's 4th value): the updater keeps to it, two tries
+# at most, so a step whose calls all hang ends well before the 15 minutes without a sign of life
+$script:SIRegistryAdminWriteSeconds = 60
+
+function Get-SIRegistryAdminMarkText {
+    <# PURE. The record's text, with the UTC date. #>
+    param([Parameter(Mandatory)][ValidateSet('off by update', 'off by support', 'kept on by support')][string]$What, [datetime]$Now = [datetime]::UtcNow)
+    '{0} {1}' -f $What, $Now.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-SIRegistryAdminMark {
+    <# PURE. The record on -Registry (as ARM returns it): @{ State = 'off' | 'held' | 'none'; By; Date; Text }. The tags are
+       ENUMERATED, never asked for by a member name: a customer's tag may be called Keys or Count. #>
+    param($Registry)
+    $tags = Get-SIBaselineProp $Registry @('tags')
+    $text = ''
+    if ($tags -is [System.Collections.IDictionary]) { foreach ($e in $tags.GetEnumerator()) { if ([string]$e.Key -ieq $script:SIRegistryAdminTag) { $text = [string]$e.Value } } }
+    elseif ($null -ne $tags) { foreach ($e in $tags.PSObject.Properties) { if ($e.Name -ieq $script:SIRegistryAdminTag) { $text = [string]$e.Value } } }
+    $m = [regex]::Match($text, '\A(off by update|off by support|kept on by support) ([0-9]{4}-[0-9]{2}-[0-9]{2})\z')
+    $d = [datetime]::MinValue
+    if (-not $m.Success -or -not [datetime]::TryParseExact($m.Groups[2].Value, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { return @{ State = 'none'; By = ''; Date = ''; Text = $text } }
+    @{ State = $(if ($m.Groups[1].Value -ceq 'kept on by support') { 'held' } else { 'off' }); By = ($m.Groups[1].Value -split ' ')[-1]; Date = $m.Groups[2].Value; Text = $text }
+}
+
+function Read-SIRegistryAdminBack {
+    <# Reads the registry after a change: @{ On = $true / $false as Azure answers it, $null when the last read gave no answer
+       or no value; Mark = the record's text }. Stops at the first read that says what is asked for (-Enabled and / or
+       -MarkText); at most 6 reads 5 seconds apart and 2 MINUTES IN ALL: every read is told how many seconds it may take
+       (-Arm's 4th value: what is left, 30 at most), and none starts after them. NEVER throws. -Clock (tests): seconds since
+       the start. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Path, [AllowNull()]$Enabled = $null, [string]$MarkText = '',
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Clock)
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not $Clock) { $Clock = { $watch.Elapsed.TotalSeconds } }
+    $limit = 120
+    for ($i = 1; ; $i++) {
+        $read = $null; $mark = ''
+        try {
+            $o = & $Arm 'GET' $Path $null ([int][Math]::Max(1, [Math]::Min(30, [Math]::Floor($limit - [double](& $Clock)))))
+            $read = Get-SIBaselineProp $o @('properties', 'adminUserEnabled'); $mark = [string](Get-SIRegistryAdminMark $o).Text
+        } catch { $read = $null }
+        if ($null -ne $read -and ($null -eq $Enabled -or [bool]$read -eq [bool]$Enabled) -and (-not $MarkText -or $mark -ceq $MarkText)) { break }
+        if ($i -ge 6 -or ([double](& $Clock) + 5) -ge $limit) { break }
+        & $Sleep 5
+    }
+    @{ On = $(if ($null -eq $read) { $null } else { [bool]$read }); Mark = $mark }
+}
+
 function Set-SIRegistryAdmin {
-    <# Switches the registry's admin user (-Enabled) and READS IT BACK. Returns @{ Ok; Line }. Never throws for a read-back
-       that disagrees (Ok = $false, said); throws when Azure refuses the change. #>
+    <# Switches the registry's admin user (-Enabled) and READS IT BACK; nothing else is sent. Returns @{ Ok; Line; On }. Never
+       throws for a read-back that disagrees or does not answer (Ok = $false, said); throws when Azure refuses the change. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][bool]$Enabled, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     $path = '{0}?api-version={1}' -f $RegistryId.TrimEnd('/'), $script:SIBaselineAcrApi
-    $null = & $Arm 'PATCH' $path (Get-SIRegistryAdminPatchBody -Enabled $Enabled)
-    $back = Read-SIBaselineBack -Arm $Arm -Path $path -Sleep $Sleep -Test { param($o) [bool](Get-SIBaselineProp $o @('properties', 'adminUserEnabled')) -eq $Enabled }
-    $now = [bool](Get-SIBaselineProp $back @('properties', 'adminUserEnabled'))
-    $name = ($RegistryId -split '/')[-1]
-    if ($now -eq $Enabled) { return @{ Ok = $true; Line = ('the admin user of registry {0} is {1} (read back)' -f $name, $(if ($Enabled) { 'ON' } else { 'OFF' })) } }
-    @{ Ok = $false; Line = ('the admin user of registry {0} still reads {1} after the change' -f $name, $(if ($now) { 'ON' } else { 'OFF' })) }
+    $null = & $Arm 'PATCH' $path (Get-SIRegistryAdminPatchBody -Enabled $Enabled) $script:SIRegistryAdminWriteSeconds
+    # a value that is not in the answer is not "off": only a read true / false counts
+    $back = Read-SIRegistryAdminBack -Arm $Arm -Path $path -Enabled $Enabled -Sleep $Sleep; $on = $back.On
+    $name = ($RegistryId.TrimEnd('/') -split '/')[-1]
+    if ($null -eq $on) { return @{ Ok = $false; On = $null; Mark = $back.Mark; Line = ('the admin user of registry {0} could not be read back after the change' -f $name) } }
+    $said = if ($on) { 'ON' } else { 'OFF' }
+    if ($on -ne $Enabled) { return @{ Ok = $false; On = $on; Mark = $back.Mark; Line = ('the admin user of registry {0} still reads {1} after the change' -f $name, $said) } }
+    @{ Ok = $true; On = $on; Mark = $back.Mark; Line = ('the admin user of registry {0} is {1} (read back)' -f $name, $said) }
+}
+
+function Set-SIRegistryAdminRecorded {
+    <#
+        The record FIRST (-MarkText, a merge of that one tag), read back; then the admin user (-Enabled), read back.
+        @{ Ok; Stage = 'record' | 'admin'; On; Why; Line }: Stage 'record' = the record is not there, so the admin user was NOT
+        touched. A call that gave an error is read back first: its answer can be lost while the change was made. Why = that
+        error ('' = none). Other = the record's text when the last read shows ANOTHER one than this call wrote (3.1.121: support and
+        an update in the same seconds), else ''. NEVER throws. Line is the support script's; the updater says it in its own words.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][bool]$Enabled, [Parameter(Mandatory)][string]$MarkText,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $id = $RegistryId.TrimEnd('/'); $name = ($id -split '/')[-1]; $path = '{0}?api-version={1}' -f $id, $script:SIBaselineAcrApi
+    $first = { param($e) (("$($e.Exception.Message)") -split "`n")[0].Trim() }
+    $why = ''
+    try { $null = & $Arm 'PATCH' ('{0}/providers/Microsoft.Resources/tags/default?api-version=2021-04-01' -f $id) ([ordered]@{ operation = 'Merge'; properties = [ordered]@{ tags = [ordered]@{ ($script:SIRegistryAdminTag) = $MarkText } } }) $script:SIRegistryAdminWriteSeconds }
+    catch { $why = & $first $_ }
+    if ((Read-SIRegistryAdminBack -Arm $Arm -Path $path -MarkText $MarkText -Sleep $Sleep).Mark -cne $MarkText) {
+        if (-not $why) { $why = 'it does not read back' }
+        return @{ Ok = $false; Stage = 'record'; On = $null; Why = $why; Other = ''; Line = ('the admin user of registry {0} was NOT changed: its record, the tag {1}, could not be written first ({2})' -f $name, $script:SIRegistryAdminTag, $why) }
+    }
+    $why = ''
+    try { $x = Set-SIRegistryAdmin -Arm $Arm -RegistryId $id -Enabled $Enabled -Sleep $Sleep }
+    catch {
+        $why = & $first $_
+        $back = Read-SIRegistryAdminBack -Arm $Arm -Path $path -Enabled $Enabled -Sleep $Sleep; $on = $back.On
+        $x = @{ Ok = ($null -ne $on -and $on -eq $Enabled); On = $on; Mark = $back.Mark; Line = ('the admin user of registry {0} {1} ({2})' -f $name, $(if ($null -eq $on) { 'could not be read after the change gave an error' } elseif ($on -eq $Enabled) { 'is {0} (read back), though the change gave an error' -f $(if ($on) { 'ON' } else { 'OFF' }) } else { 'was not changed: it still reads {0}' -f $(if ($on) { 'ON' } else { 'OFF' }) }), $why) }
+    }
+    $rec = if ($x.Ok) { ', recorded on the registry as "{0}" (tag {1})' } else { ' -- the record "{0}" (tag {1}) is on the registry already; it changes nothing by itself' }
+    # the same read that said on / off holds the record too: another one than ours = somebody else wrote it in the same seconds
+    $other = if ($null -ne $x.On -and [string]$x.Mark -cne $MarkText) { if ([string]$x.Mark) { [string]$x.Mark } else { 'no record' } } else { '' }
+    if ($other) { $rec = ' -- BUT its record was changed at the same time: the tag {1} was written as "{0}" and now reads "{2}". Read the registry again and decide which one holds' }
+    @{ Ok = $x.Ok; Stage = 'admin'; On = $x.On; Why = $why; Other = $other; Line = $x.Line + ($rec -f $MarkText, $script:SIRegistryAdminTag, $other) }
+}
+
+function Invoke-SIRegistryAdminConverge {
+    <#
+        THE UPDATER'S CALL, on every update: the install's OWN registry (-RegistryId, in the install's resource group) to
+        admin user OFF -- the state a new install ends in.
+          already      it is off: one line, no list read, no write
+          off          recorded on the registry (the tag SI-RegistryAdminUser), then turned off, each read back -- only when
+                       no job and no container app of the resource group pulls with the registry's password
+                       (Get-SIRegistryAdminDecision)
+          held         support's record says it is kept on: left on, nothing changed, said
+          kept         a job or app pulls with it: left on, every one named
+          not-own      not in the install's resource group, or no job of the install pulls from it: not touched
+          not-checked  the registry, the jobs or the apps could not be read completely: nothing changed
+          refused      the record could not be written (nothing was turned off), or the change gave an error and the registry
+                       still reads on
+          unconfirmed  the change does not read back, or it gave an error and the registry cannot be read
+          other-record it is off, but its record was changed by somebody else in the same seconds (support's way back): said
+        A record "off" while the user is on means nothing: the next update tries again and writes the new date.
+        A record is written BEFORE the change, and the change can be refused: its date says when the update looked and found no
+        use, never since when the user is off.
+        'No job and no app used it' is said of this installation only, and only when the update's own check made the change:
+        use from outside it cannot be seen.
+        Every Line is sent on the run report through the uplink's redaction: no ':' or '=' right after the word password.
+        Idempotent. NEVER THROWS. Returns [pscustomobject]@{ Registry; Action; Users; Line }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$RegistryId, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [datetime]$Now = [datetime]::UtcNow)
+    $id = $RegistryId.Trim().TrimEnd('/')
+    $name = ($id -split '/')[-1]
+    $done = { param($Action, $Text, $Users = @()) [pscustomobject]@{ Registry = $name; Action = $Action; Users = @($Users); Line = ('container registry {0}: {1}' -f $name, $Text) } }
+    $holdText = { param($Date) 'the admin user stays on, recorded as kept on by Invardia support since {0} -- the update changes nothing while that record stands' -f $Date }
+    $what = 'the registry'
+    try {
+        $reg = & $Arm 'GET' ('{0}?api-version={1}' -f $id, $script:SIBaselineAcrApi) $null
+        if ($null -eq $reg) { return (& $done 'not-own' 'it is not in the install''s own resource group -- its admin user was not touched') }
+        $on = Get-SIBaselineProp $reg @('properties', 'adminUserEnabled')
+        $server = ([string](Get-SIBaselineProp $reg @('properties', 'loginServer'))).Trim()
+        if ($null -eq $on -or -not $server) { throw 'the answer does not say whether the admin user is on, or names no login server' }
+        $mark = Get-SIRegistryAdminMark $reg
+        if (-not [bool]$on) {
+            $since = if ($mark.State -eq 'held') { ', but recorded as kept on by Invardia support since {0}' }
+                     elseif ($mark.By -eq 'update') { ' -- the update''s check of {0} found that no job and no app of this installation used it; use from outside the installation is not known' }
+                     else { '' }
+            return (& $done 'already' ('the admin user is off (read)' + ($since -f $mark.Date)))
+        }
+        if ($mark.State -eq 'held') { return (& $done 'held' (& $holdText $mark.Date)) }
+        $app = '{0}/providers/Microsoft.App' -f ($id -replace '(?i)/providers/Microsoft\.ContainerRegistry/.*$', '')
+        $what = 'the jobs'
+        $jobs = @(Get-SIBaselineArmListComplete -Arm $Arm -Path ('{0}/jobs?api-version={1}' -f $app, $script:SIBaselineAppApi))
+        $what = 'the container apps'
+        $apps = @(Get-SIBaselineArmListComplete -Arm $Arm -Path ('{0}/containerApps?api-version={1}' -f $app, $script:SIBaselineAppApi))
+        $what = 'who pulls from it'
+        $own = $false
+        foreach ($j in $jobs) { foreach ($r in @(Get-SIBaselineProp $j @('properties', 'configuration', 'registries'))) { if ((ConvertTo-SIBaselineServerName ([string](Get-SIBaselineProp $r @('server')))) -eq (ConvertTo-SIBaselineServerName $server)) { $own = $true } } }
+        if (-not $own) { return (& $done 'not-own' 'no job of this install pulls its image from it -- its admin user was not touched') }
+        $d = Get-SIRegistryAdminDecision -Registry $reg -Apps ($jobs + $apps)
+        if ($d.Action -eq 'keep') { return (& $done 'kept' ('the admin user stays on -- still used to pull the image by {0}. They must pull as their managed identity first; the next update checks again' -f (@($d.Users) -join ', ')) $d.Users) }
+        if ($d.Action -ne 'off') { throw 'no decision could be made' }
+        # read again right before the first write: support may have recorded that it stays on while the lists were read
+        $what = 'the registry'
+        $fresh = & $Arm 'GET' ('{0}?api-version={1}' -f $id, $script:SIBaselineAcrApi) $null
+        if ($null -eq $fresh) { throw 'it gave no answer right before the change' }
+        $mark = Get-SIRegistryAdminMark $fresh
+        if ($mark.State -eq 'held') { return (& $done 'held' (& $holdText $mark.Date)) }
+    } catch { return (& $done 'not-checked' ('the admin user was not checked -- {0} could not be read completely ({1}). Nothing was changed; the next update tries again' -f $what, (("$($_.Exception.Message)") -split "`n")[0].Trim())) }
+    $x = Set-SIRegistryAdminRecorded -Arm $Arm -RegistryId $id -Enabled $false -MarkText (Get-SIRegistryAdminMarkText -What 'off by update' -Now $Now) -Sleep $Sleep
+    if ($x.Stage -eq 'record') {
+        $by = if ($x.Why -match '(?i)RequestDisallowedByPolicy|disallowed by policy') { 'an Azure policy refused its record' } else { 'its record could not be written first' }
+        return (& $done 'refused' ('the admin user was left on -- {0}, the tag {1} on the registry ({2}). Nothing was turned off; the next update tries again' -f $by, $script:SIRegistryAdminTag, $x.Why))
+    }
+    if ($x.Other) {
+        $om = Get-SIRegistryAdminMark @{ tags = @{ $script:SIRegistryAdminTag = $x.Other } }
+        if ([bool]$x.On -and $om.State -eq 'held') { return (& $done 'held' (& $holdText $om.Date)) }
+        if ($x.Ok) { return (& $done 'other-record' ('the admin user was turned off and read back, but its record was changed at the same time{0} (the tag {1} on the registry). When it is needed, support turns it on again' -f $(if ($om.State -eq 'held') { ' and now says kept on by Invardia support since {0}' -f $om.Date } else { '' }), $script:SIRegistryAdminTag)) }
+    }
+    if ($x.Ok) { return (& $done 'off' ('the admin user was turned off and read back -- no job and no app of this installation used it; use from outside the installation is not known (recorded in the registry''s tag {0})' -f $script:SIRegistryAdminTag)) }
+    if (-not $x.Why) { return (& $done 'unconfirmed' 'the admin user was asked to be turned off, but it does not read back as off -- the next update checks again') }
+    if ($null -eq $x.On) { return (& $done 'unconfirmed' ('turning the admin user off is not confirmed -- the change gave an error ({0}) and the registry could not be read after it; the next update checks again' -f $x.Why)) }
+    & $done 'refused' ('the admin user could not be turned off ({0}). The next update tries again' -f $x.Why)
 }
 
 # ============================================================================================================== 2. KEY VAULT
@@ -836,7 +1047,7 @@ function Set-SIWebChangeMode {
 
 # ============================================================================================================== 6. SECRETS IN SETTINGS (report)
 
-$script:SIBaselineNotSecret = @('AI_MaxTokens', 'AI_MaxTokensPerRequest', 'OpenAI_MaxTokensPerRequest', 'SI_IdentityTokenTenantId', 'SI_CFG_AI_MaxTokens', 'SI_CFG_AI_MaxTokensPerRequest', 'SI_CFG_OpenAI_MaxTokensPerRequest')
+$script:SIBaselineNotSecret = @('AI_MaxTokens', 'AI_MaxTokensPerRequest', 'OpenAI_MaxTokensPerRequest', 'SI_IdentityTokenTenantId')
 
 function Get-SIPlainSecretFindings {
     <#

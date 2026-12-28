@@ -34,6 +34,7 @@
     PURE planning (Get-SISnowDataOutPlan) over a SQL seam.
 #>
 
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
 $script:SISnowDataOut = @{
     By       = 'SecurityInsight update'
     NewName  = 'servicenow-data-out'
@@ -355,11 +356,9 @@ BEGIN
     SELECT N'stale' AS Outcome;
     RETURN;
 END;
-IF EXISTS (SELECT 1 FROM cfg.Setting WHERE Name = @N AND Scope = N'solution')
-    UPDATE cfg.Setting SET ValueJson = @V, KeyVaultSecretName = NULL, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @N AND Scope = N'solution';
-ELSE
-    INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@N, N'solution', @V, NULL, @By);
-INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason) VALUES (@N, N'solution', N'Set', @old, @V, @By, LEFT(@Reason, 400));
+-- DATA-SI3-B004: through cfg.SettingSet, the one writer of cfg.Setting (the row and its change-log row, in this transaction)
+DECLARE @why nvarchar(400) = LEFT(@Reason, 400);
+EXEC cfg.SettingSet @Name = @N, @Scope = N'solution', @Action = N'Set', @ValueJson = @V, @ChangedBy = @By, @Reason = @why, @Quiet = 1;
 COMMIT;
 SELECT N'changed' AS Outcome;
 '@ }
@@ -404,7 +403,7 @@ function Invoke-SISnowDataOutConnectorOn {
         $run = {
             param($stmt, $item)
             $q = Get-SISnowDataOutSql -Statement $stmt -Item $item
-            $o = [string](@(& $norm (& $Sql $q.Sql $q.Params 'reader')) | ForEach-Object { $_.Outcome } | Select-Object -First 1)
+            $o = [string](@(& $norm (Invoke-SISqlWriteUnit -Invoke $Sql -Sql $q.Sql -Params $q.Params -Mode reader)) | ForEach-Object { $_.Outcome } | Select-Object -First 1)
             if ($o -eq 'changed') { $done.Add([string]$item.Name) }
             elseif ($o -eq 'conflict') { $warn.Add(("connectors: '{0}' was not changed -- two ServiceNow data-out connectors would have been switched on" -f $item.Name)) }
             else { $warn.Add(("connectors: '{0}' changed while the update read it -- not touched; the next update looks again" -f $item.Name)) }

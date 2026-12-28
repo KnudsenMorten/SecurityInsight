@@ -218,7 +218,7 @@ ORDER BY f.FindingId;
         if (writes.Count == 0) return new WriteResult(WriteStatus.Refused, "nothing to write -- the edited index is the committed one");
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         var (sql, p) = CommitBatch(writes, expectedStamp, by, reason);
-        var rows = await _sql.QueryAsync(sql, p, ct);
+        var rows = await _sql.WriteUnitAsync(sql, p, ct);
         return (rows.Count > 0 ? rows[0].Str("Outcome") : null) switch
         {
             "Saved" => new WriteResult(WriteStatus.Saved, $"risk index saved: {writes.Count} row change(s)"),

@@ -79,8 +79,9 @@ Describe 'which suites cover a change' {
         $real = Get-SIFastGateMap -Path (Join-Path $script:SIRoot 'tests\pester\fast-gate.map.json')
         @($real.Explicit | Where-Object { $_.Exclusive -and 'docs/REQUIREMENTS.md' -match $_.Pattern }).Count | Should -Be 1
     }
-    It 'short or generic names are not used as search keys (a 5-letter file would match half the suites)' {
-        @(Get-SIFastGateKeys -RelativePath 'a/b.ps1').Count | Should -Be 0
+    It 'a file is searched by its name; its stem only from 8 characters (a short stem would match half the suites)' {
+        # 3.1.122: a short file name is a key too (ui.js was left out, and nothing was ever selected for it) -- as a whole name only
+        Get-SIFastGateKeys -RelativePath 'a/b.ps1' | Should -Be @('b.ps1')
         Get-SIFastGateKeys -RelativePath 'engine/_shared/SI-FastRoll.ps1' | Should -Be @('SI-FastRoll.ps1', 'SI-FastRoll')
     }
 }

@@ -261,12 +261,17 @@ Describe 'a run that did not publish in full does not report success (run health
         $src | Should -Match "SI-RunOutcome\.ps1"
         $src.IndexOf('$exitReason   = $__outcome.ExitReason') | Should -BeLessThan $src.IndexOf("-ExitReason `$exitReason")
     }
-    It 'WIRING: no profiling or Risk Analysis launcher prints "completed successfully" over a partial run' {
+    It 'WIRING: no profiling or Risk Analysis entry point prints "completed successfully" over a partial run' {
+        # 3.1.112 (DATA-IN-SQL-1, B007): the VM launchers are retired -- every engine runs in its container entry point
         foreach ($e in 'endpoint', 'identity', 'azure', 'publicip', 'risk-analysis') {
-            foreach ($k in 'community-vm', 'internal-vm') {
-                $l = Get-Content -Raw (Join-Path $script:SIRoot "launcher\$e\launcher.$k.ps1")
-                $l | Should -Match "if \(\`$global:SI_LastRunExitReason -eq 'success-partial'\) \{[^\r\n]*PARTIAL[^\r\n]*\} else \{ Write-Ok `"Engine completed successfully`" \}" -Because "$e $k"
-            }
+            foreach ($k in 'community-vm', 'internal-vm') { Test-Path -LiteralPath (Join-Path $script:SIRoot "launcher\$e\launcher.$k.ps1") | Should -BeFalse -Because "$e $k is retired" }
+        }
+        # the container keeps the run's OWN word: a partial run ends with ExitReason success-partial (never plain success),
+        # and no container entry point prints "completed successfully"
+        $cc = Get-Content -Raw (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
+        $cc | Should -Match ([regex]::Escape("if (`$Reason -in 'success', 'success-partial') { return [pscustomobject]@{ Exit = 0; ExitReason = `$Reason; ExitCode = `$code } }"))
+        foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'container') -Recurse -File -Filter *.ps1)) {
+            (Get-Content -Raw -LiteralPath $f.FullName) | Should -Not -Match '(?i)completed successfully' -Because $f.Name
         }
     }
 }
@@ -404,7 +409,11 @@ Describe 'Risk Analysis: a result that did not reach Log Analytics in full is a 
     }
     It 'WIRING: the pipeline reads a step''s exit (never run health), and the steps that read the Detailed result need that step' {
         $jf = Get-Content -Raw (Join-Path $script:SIRoot 'engine\_shared\SI-JobFlow.ps1')
-        $jf | Should -Match "if \(\`$p\.ExitCode -eq 0\) \{ 'Succeeded' \} else \{ 'Failed' \}"
+        # 3.1.112 (B007): the VM step runner (a process's exit code) is retired; a container step's result is its execution's
+        # own status from ARM (the job's exit), read per execution, else from the job's execution list (#945) -- never run health
+        $jf | Should -Not -Match "if \(\`$p\.ExitCode -eq 0\) \{ 'Succeeded' \} else \{ 'Failed' \}"
+        $jf | Should -Match ([regex]::Escape("`$r = & `$this.Arm 'GET' ('{0}/{1}/executions/{2}' -f `$this.Base, (Get-SIJobFlowJobName `$Job), `$Execution) `$null; if (`$r -and `$r.PSObject.Properties['properties'] -and `$r.properties) { `$st = [string]`$r.properties.status }"))
+        $jf | Should -Match ([regex]::Escape('$st = Get-SIJobFlowExecutionStatusOf -Executions @($list) -Execution ([string]$Execution)'))
         $map = Get-Content -Raw (Join-Path $script:SIRoot 'config\job-flow.locked.json') | ConvertFrom-Json
         foreach ($k in 'asset-vulnerabilities', 'asset-vulns-servicenow', 'asset-datasync') {
             @(@($map.jobs | Where-Object { $_.key -eq $k })[0].needs) | Should -Contain 'risk-analysis-detailed' -Because $k

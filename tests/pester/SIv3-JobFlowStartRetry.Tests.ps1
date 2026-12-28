@@ -299,6 +299,37 @@ Describe 'the runner: everything else is a real failure and is never retried' {
             $script:Ev.Probes.Count | Should -Be 0 -Because 'a run that succeeds is never probed'
         }
     }
+    It '3.1.122: a paid job whose run log says "Did not run: ..." ends Success with its own class and words; nothing fails, and it is counted as a good run nowhere' {
+        foreach ($says in $true, $false) {
+            $p = @{ Definition = (New-SIDefaultJobFlow -Installed @('identity', 'asset-cmdb') -Map $script:Map); Seams = (New-SIJobFlowArmSeams -SubscriptionId 'sub' -ResourceGroup 'rg' -Arm (New-RetryArm))
+                    Save = { param($s) }; Now = $script:NowSb; Sleep = $script:SleepSb; Log = $script:LogSb; Map = $script:Map; PollSeconds = 30; Previous = $null; Force = $true; StartRetries = 1
+                    StartEvidence = (New-Evidence) }
+            if (@($p.Definition.Steps.Job) -notcontains 'asset-cmdb') { $p.Definition.Steps = @($p.Definition.Steps) + @(New-SIJobFlowStep -Job 'asset-cmdb' -Stage (Get-SIPipelineStageOf -Job 'asset-cmdb' -Map $script:Map)) }
+            $script:Clock = $script:T0; $script:Sleeps = New-Object System.Collections.Generic.List[int]; $script:Logs.Clear()
+            $script:LogReads = New-Object System.Collections.Generic.List[string]; $script:Says = $says
+            $p.StepLogs = { param($Job, $StartedUtc, $EndedUtc) $script:LogReads.Add([string]$Job)
+                [pscustomobject]@{ Name = 'x.log'; Lines = @('[INFO] start', $(if ($script:Says) { ' [LICENCE] Did not run: the licence has not started yet.' } else { '[INFO] done' })) } }
+            $r = Invoke-SIJobFlow @p
+            $s = Get-Step $r 'asset-cmdb'
+            $s.State | Should -Be 'Success'; $r.State | Should -Be 'Succeeded'
+            @($script:LogReads) | Should -Be @('asset-cmdb') -Because 'only a job that can end so has its log read'
+            @(Get-SIGuardCallsForFlow -Result $r | Where-Object { $_.GuardId -like 'flow.step.*' }).Count | Should -Be 0 -Because 'no mail and no ticket'
+            if ($says) {
+                $s.ErrorClass | Should -Be 'licence-not-run'; $s.Error | Should -Be 'Did not run: the licence has not started yet.'
+                Get-SIJobFlowStepExitReason $s | Should -Be 'skipped'
+                Get-SIJobFlowSummary -State $r -NotRun | Should -Be '1 did not run, 1 success'
+                Get-SIJobFlowSummary -State $r -Reported | Should -Be '1 skipped, 1 success' -Because 'the reported line says the step as LastRun does, never as a good one'
+            } else { $s.ErrorClass | Should -BeNullOrEmpty; Get-SIJobFlowStepExitReason $s | Should -Be 'success' }
+        }
+        Test-SIUplinkLicenceNotRunOn | Should -BeTrue -Because 'Invardia takes the word in Jobs[].lastResult and counts it as no failure'
+        # the run's report: the step is in neither good-step number, with no switch
+        $run = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'engine', 'flow', 'Invoke-SIJobFlowRun.ps1'))
+        $run | Should -Match ([regex]::Escape('$pipeSummary = Get-SIJobFlowSummary -State $pipeResult -Reported'))
+        $run | Should -Match 'NotePropertyName StepsOk [^\r\n]*-eq ''Success'' -and -not \(Test-SIJobFlowLicenceNotRun \$_\)'
+        # the earlier runs a step is compared with leave it out
+        [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'container', 'updater', '_shared', 'SI-UpdaterHungStep.ps1')) | Should -Match "s\.State = N'Success' AND ISNULL\(s\.ErrorClass, N''\) <> N'licence-not-run'"
+        [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1')) | Should -Match "WHEN s\.ErrorClass = N'licence-not-run' THEN N'NotRun' ELSE s\.State END AS State"
+    }
     It '3.0.30 WIRING: the container runner hands its step log reader to the step close' {
         $src = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'engine', 'flow', 'Invoke-SIJobFlowRun.ps1'))
         $src | Should -Match ([regex]::Escape('$retry.StepLogs = $stepLogs'))
@@ -583,9 +614,9 @@ Describe 'the evidence probe (container) and the record' {
         Get-SIJobFlowAttempts ([pscustomobject]@{ Execution = '' }) | Should -Be 0
         Get-SIJobFlowAttempts ([pscustomobject]@{ Execution = 'x'; Attempts = [DBNull]::Value }) | Should -Be 1
     }
-    It 'the runner script gives the probe to the container flow only, with the configurable count' {
+    It 'the runner script gives the probe to the flow (container-only since DATA-SI3-B007), with the configurable count' {
         $src = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'engine', 'flow', 'Invoke-SIJobFlowRun.ps1'))
-        $src | Should -Match "if \(\`$HostKind -eq 'Container'\) \{\s+\`$retry.StartEvidence = New-SIJobFlowStartEvidence"
+        $src | Should -Match "\`$retry = @\{\}\s+\`$retry.StartEvidence = New-SIJobFlowStartEvidence"
         $src | Should -Match 'SI_FLOW_START_RETRIES'
         $src | Should -Match 'foreach \(\$k in \$retry\.Keys\) \{ \$pArgs\[\$k\] = \$retry\[\$k\] \}'
     }

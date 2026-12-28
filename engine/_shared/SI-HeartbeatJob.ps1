@@ -1131,6 +1131,8 @@ function Send-SIHeartbeatTick {
           [AllowNull()]$SignedRequestsField,
           # #1395 LAST-RUN-1: the rows LastRun is built from (tests; default: read through -ClaimInvoke / -DataInvoke)
           [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
+          # 3.1.121: the reports of the last run and the switched-off reports (tests)
+          [object[]]$LastRunReportRows, [object[]]$LastRunOffRows,
           # #1540: the session record's row (tests; default: read through -ClaimInvoke, the Pro database)
           [AllowNull()][object[]]$SupportSessionRows,
           # owner 2026-12-16: the updater's SupportChanges record (tests; default: read through -ClaimInvoke when the switch is on)
@@ -1293,7 +1295,10 @@ function Send-SIHeartbeatTick {
         # job sends nothing else); no step checked = no field. Never costs the tick.
         try {
             $ssRows = if ($PSBoundParameters.ContainsKey('SetupStepRows')) { @($SetupStepRows) } else { @(Read-SISetupStepRows -Invoke $ClaimInvoke) }
-            $steps = @(Get-SISetupSteps -StateRows $ssRows -SupportGrant $sgs -NowUtc $nowUtc)
+            # review 3.1.113 C-1: the live-rights wider / wrong rows name the install's OWN resource group (its job settings,
+            # Get-SIHeartbeatArmScope) -- never a stored value; not known = those rows are not sent
+            $ssRg = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $sc = Get-SIHeartbeatArmScope; if ("$($sc.Sub)".Trim() -and "$($sc.Rg)".Trim()) { $ssRg = '/subscriptions/{0}/resourceGroups/{1}' -f "$($sc.Sub)".Trim(), "$($sc.Rg)".Trim() } } } catch { $ssRg = '' }
+            $steps = @(Get-SISetupSteps -StateRows $ssRows -SupportGrant $sgs -NowUtc $nowUtc -InstallRgId $ssRg)
             if ($steps.Count) { $w | Add-Member -NotePropertyName 'setupSteps' -NotePropertyValue $steps -Force }
         } catch { if ($w.PSObject.Properties['setupSteps']) { $w.PSObject.Properties.Remove('setupSteps') } }
 
@@ -1354,7 +1359,7 @@ function Send-SIHeartbeatTick {
             $hbFacts = @{}
             $fa = @{ Ring = $ring; NowUtc = $nowUtc; Switch = $FieldSwitch; CfgInvoke = $ClaimInvoke; DataInvoke = $DataInvoke; Facts = $hbFacts
                      Counts = $(if ($hbCounts -is [System.Collections.IDictionary]) { $hbCounts } else { @{} }) }
-            foreach ($k in 'CfgRows', 'SecurityRows', 'SourceRows', 'Arm', 'RunQuery', 'Installed', 'LastRunRows', 'LastRunPublishedRows', 'WebAppHealthApp', 'WebAppHealthQuery') { if ($PSBoundParameters.ContainsKey($k)) { $fa[$k] = $PSBoundParameters[$k] } }
+            foreach ($k in 'CfgRows', 'SecurityRows', 'SourceRows', 'Arm', 'RunQuery', 'Installed', 'LastRunRows', 'LastRunPublishedRows', 'LastRunReportRows', 'LastRunOffRows', 'WebAppHealthApp', 'WebAppHealthQuery') { if ($PSBoundParameters.ContainsKey($k)) { $fa[$k] = $PSBoundParameters[$k] } }
             $fields = New-SIHeartbeatFields @fa
             foreach ($k in @($fields.Keys)) { $w | Add-Member -NotePropertyName $k -NotePropertyValue $fields[$k] -Force }
             # #1618 (framework UPLINK-SETUP): the daily setup report's controls from THIS heartbeat's reads -- taken here, before

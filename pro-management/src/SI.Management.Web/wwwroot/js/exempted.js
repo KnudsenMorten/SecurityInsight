@@ -11,19 +11,22 @@
     var main = document.getElementById('main');
     if (!main) return;
     var key = 'exempted';
+    // Only a same-site link ("/path", never "//host" or "/\host") is changed; null = leave it. The link is resolved against
+    // this page's own origin and refused unless it stays there. What is written back is its path + query + fragment, so a path
+    // that would be read as another host on its own (the resolver turns "/.//host" into "//host") is left alone too.
     function carry(href) {
-        if (!href || href.charAt(0) !== '/' || href.charAt(1) === '/') return href;
-        var hash = '', i = href.indexOf('#');
-        if (i >= 0) { hash = href.slice(i); href = href.slice(0, i); }
-        var q = href.indexOf('?');
-        if (q >= 0 && ('&' + href.slice(q + 1)).indexOf('&' + key + '=') >= 0) return href + hash;
-        return href + (q >= 0 ? '&' : '?') + key + '=' + value + hash;
+        if (!href || href.charAt(0) !== '/' || href.charAt(1) === '/' || href.charAt(1) === '\\') return null;
+        var url;
+        try { url = new URL(href, window.location.origin); } catch (e) { return null; }
+        if (url.origin !== window.location.origin || url.pathname.indexOf('//') === 0) return null;
+        if (url.searchParams.has(key)) return null;
+        url.searchParams.set(key, value);
+        return url.pathname + url.search + url.hash;
     }
     main.querySelectorAll('a[href]').forEach(function (a) {
         if (a.hasAttribute('data-exempted-tick')) return;
-        var h = a.getAttribute('href');
-        var c = carry(h);
-        if (c !== h) a.setAttribute('href', c);
+        var c = carry(a.getAttribute('href'));
+        if (c !== null) a.setAttribute('href', c);
     });
     main.querySelectorAll('form').forEach(function (f) {
         if ((f.getAttribute('method') || 'get').toLowerCase() !== 'get') return;

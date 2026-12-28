@@ -11,8 +11,7 @@
     // a collection an Admin released although its run was incomplete is MARKED PARTIAL wherever it is shown
     var marks = await PartialMarks.MarksAsync(default);
     var currentMark = Model.Current is { } cur && marks.TryGetValue(cur.CollectionId, out var cm) ? cm : null;
-    // per report (owner 2026-10-19): only on a page that shows one of those reports, in plain words; the cause for Admins only
-    var partialNotice = SI.Management.Web.Collection.PartialNotice.For(currentMark, Model.PagePath, User.IsAdmin());
+    // (a report its run could not finish is said by the run line of the layout, _RunLine.cshtml)
     // a collection calculated while a source was on its last good collection says so -- unless the page's own banner (the
     // state of the sources NOW, in the layout) already says the same of the newest collection
     var srcNow = await SourceNotes.CurrentAsync(default);
@@ -76,7 +75,7 @@
     @* #284: a failed or timed-out read says so in the page, with the reference that finds it in the log *@
     <div class="notice error" role="alert" data-view-error="@(Model.TimedOut ? "timeout" : "failed")" data-ref="@Model.ErrorRef">@Model.Error@if (Model.TimedOut) { <text> </text><a href="@Model.Link()">Try again</a> }</div>
 }
-@if (partialNotice is not null) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="partialNotice" /> }
+@if (currentMark is { PerReport: false }) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="currentMark" /> }
 @if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 @foreach (var srcNote in srcShow) { <div class="notice warn" role="status" data-utc data-collection-source="@srcNote.Source">When this collection was calculated: @(srcNote.Text(t => Fmt.When(t)))</div> }
 @if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }

@@ -97,7 +97,13 @@ BeforeAll {
         ($web + 'Changes/TemplateConformance.cs|@Kind')             = 'webitem'
         ($web + 'Reports/ReportStore.cs|@kd{i}')                    = 'report'
         ($web + 'ChangeJournal/ConfigApplier.cs|@LogKind')          = 'journal'
+        # DATA-SI3-B004: the one settings writer cfg.SettingSet takes its change-log kind as @LogKind -- passed ONLY by the web app's
+        # ConfigApplier (its undo / restore source, the journal list); every PowerShell writer leaves it NULL (checked below)
+        'sql/si-pro-settings.sql|@LogKind'                          = 'journal'
     }
+    $script:LogKindCallers = @(foreach ($d in 'engine', 'setup', 'container') {
+        foreach ($f in (Get-ChildItem -LiteralPath ([IO.Path]::Combine($script:SIRoot, $d)) -Recurse -File -Filter *.ps1)) { if ([IO.File]::ReadAllText($f.FullName) -match '@LogKind\b') { $f.FullName.Substring($script:SIRoot.Length + 1) } }
+    })
     $script:Kinds = @(
         foreach ($x in $script:Writers) {
             if (-not $x.Kind) { continue }
@@ -123,6 +129,8 @@ Describe 'every kind written to the change log fits in its column' {
         $unknown | Should -BeNullOrEmpty -Because 'name the closed list its values come from in this file, so that each of them is measured'
         $seen = @($script:Writers | ForEach-Object { '{0}|{1}' -f $_.File, $_.Kind })
         @($script:Known.Keys | Where-Object { $_ -notin $seen }) | Should -BeNullOrEmpty -Because 'no entry for a writer that is gone'
+        $script:LogKindCallers | Should -BeNullOrEmpty -Because 'cfg.SettingSet''s @LogKind comes only from the web app''s ConfigApplier (the journal list) -- a PowerShell caller would need its own list here'
+        [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'pro-management/src/SI.Management.Web/ChangeJournal/ConfigApplier.cs')) | Should -Match '@LogKind = @LogKind' -Because 'the web app passes it to cfg.SettingSet'
     }
     It 'every item kind the web app writes is one of the engine''s' {
         @($script:Lists.webitem + $script:Lists.report | Where-Object { $_ -notin $script:Lists.item } | Select-Object -Unique) | Should -BeNullOrEmpty

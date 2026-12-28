@@ -24,9 +24,12 @@ BeforeAll {
 }
 
 Describe 'the default Azure role set is Reader only' {
-    It 'New-SISpn still adds Tag Contributor only under its switch' {
-        (Get-Content -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\New-SISpn.ps1') -Raw) |
-            Should -Match "(?s)if \(\`$IncludeTagContributor\) \{\s*\`$tenantRolePairs \+= @\{Name='Tag Contributor'"
+    It 'Tag Contributor is added only under its switch (New-SISpn is retired in 3.1.112; Bootstrap''s write grants are opt-in)' {
+        # 3.1.112 (DATA-IN-SQL-1): the wizard's SPN backend is retired; the one grant of Tag Contributor left is the asset
+        # tagging identity's WRITE grant, applied by Bootstrap only with -GrantTaggingRoles (the guided install's opt-in)
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\New-SISpn.ps1') | Should -BeFalse
+        $b = Get-Content -LiteralPath (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1') -Raw
+        $b | Should -Match ([regex]::Escape('Invoke-SIIdentityGrantPlan -Plan @($taggingPlan | Where-Object { $_.Write }) -PrincipalId $taggingIdentity.principalId -Apply:$GrantTaggingRoles'))
     }
     It 'no shipped script hard-codes Reader + Tag Contributor as a default any more' {
         $hits = Get-ChildItem $script:SIRoot -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' } |

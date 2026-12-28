@@ -1371,10 +1371,10 @@ function Select-SIColumnstoreRowsNotHeld {
 }
 
 function Get-SIColumnstorePartitionSwitch {
-    <# SI_Data_RetireByPartition where the caller has no value of its own: $global:, else SI_CFG_SI_Data_RetireByPartition / the
-       job's SI_INDEXBUILD_PARTITIONSWITCH; not set = ON (Test-SIIndexBuildPartitionSwitch's rule). #>
+    <# SI_Data_RetireByPartition where the caller has no value of its own: $global: (the setting), else the job's
+       SI_INDEXBUILD_PARTITIONSWITCH (the runner's per-execution value); not set = ON (Test-SIIndexBuildPartitionSwitch's rule). #>
     $g = $null; try { $g = Get-Variable -Name 'SI_Data_RetireByPartition' -Scope Global -ValueOnly -ErrorAction Stop } catch { $g = $null }
-    if ($null -eq $g -or ($g -isnot [bool] -and "$g".Trim() -eq '')) { $g = [Environment]::GetEnvironmentVariable('SI_CFG_SI_Data_RetireByPartition') }
+
     if ($null -eq $g -or ($g -isnot [bool] -and "$g".Trim() -eq '')) { $g = [Environment]::GetEnvironmentVariable('SI_INDEXBUILD_PARTITIONSWITCH') }
     if ($null -eq $g -or ($g -isnot [bool] -and "$g".Trim() -eq '')) { return $true }
     Test-SIIndexBuildPartitionSwitch -Value $g

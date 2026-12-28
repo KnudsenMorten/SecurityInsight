@@ -106,20 +106,61 @@ Describe 'the feed is RETIRED: no feed path is reachable (operator 2026-10-06, "
         Mock Invoke-RestMethod { $script:Calls.Add('http ' + $Uri); throw 'no network in tests' }
         Mock Invoke-SIUpdaterLicenceRequest { $script:Calls.Add('licence') }
     }
-    It 'SI_UPDATER_SOURCE = feed: exit 0, NOTHING done -- no sign-in, no Azure call, no HTTP -- and the log says how to move' {
-        $e = & $script:Env; $e.SI_UPDATER_SOURCE = 'feed'; $e.SI_UPDATER_SOURCE_URL = $script:Source
-        $out = @(Invoke-SIUpdater -Env $e 6>&1 | ForEach-Object { "$_" })
-        $rc = @($out | Where-Object { $_ -match '^\d+$' }) | Select-Object -Last 1
-        $rc | Should -Be '0'
-        $script:Calls.Count | Should -Be 0
-        ($out -join "`n") | Should -Match 'own update feed is RETIRED'
-        ($out -join "`n") | Should -Match 'Install-SIUpdaterJob\.ps1 -Source invardia'
-        ($out -join "`n") | Should -Not -Match 'TOPSECRETSIG'
+    It 'DATA-SI3-B011: a job that still carries the retired feed (SI_UPDATER_SOURCE = feed, a feed link, or an unknown source) and NO SI_Updater_Source row updates NOTHING -- never Invardia' {
+        Mock Invoke-SIUpdaterFromInvardia { $script:Calls.Add('invardia'); 0 }
+        Mock Get-SIUpdaterDeployed { '3.0.0' }
+        Mock Get-SIUpdaterAutoSwitches { $null }
+        $keep = $global:SI_UpdaterSettings
+        try {
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{}; Secrets = @{}; Error = '' }   # the database read, no row
+            foreach ($case in @(@{ S = 'feed'; U = $script:Source }, @{ S = $null; U = $script:Source }, @{ S = 'feed'; U = $null }, @{ S = 'github'; U = $null })) {
+                $script:Calls.Clear()
+                $e = & $script:Env; if ($case.S) { $e.SI_UPDATER_SOURCE = $case.S }; if ($case.U) { $e.SI_UPDATER_SOURCE_URL = $case.U }
+                $out = @(Invoke-SIUpdater -Env $e 6>&1 | ForEach-Object { "$_" })
+                @($out | Where-Object { $_ -match '^\d+$' })[-1] | Should -Be '0'
+                $script:Calls | Should -Not -Contain 'invardia' -Because ('source {0}, link {1}: no row = nothing changes' -f $case.S, [bool]$case.U)
+                @($script:Calls | Where-Object { $_ -like 'http *' -or $_ -like 'arm PUT*' -or $_ -like 'arm PATCH*' }).Count | Should -Be 0
+                ($out -join "`n") | Should -Match 'retired update feed'
+                ($out -join "`n") | Should -Not -Match 'TOPSECRETSIG'
+            }
+            # the database could not be read: the same -- a feed job never falls through to Invardia
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $false; Values = @{}; Secrets = @{}; Error = 'down' }
+            $script:Calls.Clear(); $e = & $script:Env; $e.SI_UPDATER_SOURCE = 'feed'
+            $null = Invoke-SIUpdater -Env $e 6>$null
+            $script:Calls | Should -Not -Contain 'invardia'
+        } finally { $global:SI_UpdaterSettings = $keep }
     }
-    It 'a feed link without SI_UPDATER_SOURCE (an old job): the same -- nothing done' {
-        $e = & $script:Env; $e.SI_UPDATER_SOURCE_URL = $script:Source
-        $null = Invoke-SIUpdater -Env $e 6>$null
-        $script:Calls.Count | Should -Be 0
+    It 'DATA-SI3-B011: with the setting, the feed job follows it -- invardia / community runs the client, feed changes nothing' {
+        Mock Invoke-SIUpdaterFromInvardia { $script:Calls.Add('invardia'); 0 }
+        Mock Get-SIUpdaterDeployed { '3.0.0' }
+        Mock Get-SIUpdaterAutoSwitches { $null }
+        $keep = $global:SI_UpdaterSettings
+        try {
+            foreach ($v in 'invardia', 'community') {
+                $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Updater_Source = $v }; Secrets = @{}; Error = '' }
+                $script:Calls.Clear(); $e = & $script:Env; $e.SI_UPDATER_SOURCE = 'feed'; $e.SI_UPDATER_SOURCE_URL = $script:Source
+                $out = @(Invoke-SIUpdater -Env $e 6>&1 | ForEach-Object { "$_" })
+                @($out | Where-Object { $_ -match '^\d+$' })[-1] | Should -Be '0'
+                $script:Calls | Should -Contain 'invardia' -Because "SI_Updater_Source = $v"
+                ($out -join "`n") | Should -Match "update source: $v \(the setting SI_Updater_Source\)"
+                ($out -join "`n") | Should -Not -Match 'TOPSECRETSIG'
+            }
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Updater_Source = 'feed' }; Secrets = @{}; Error = '' }
+            $script:Calls.Clear(); $e = & $script:Env
+            $out = @(Invoke-SIUpdater -Env $e 6>&1 | ForEach-Object { "$_" })
+            $script:Calls | Should -Not -Contain 'invardia' -Because 'the setting says feed'
+            ($out -join "`n") | Should -Match 'update source: feed \(the setting SI_Updater_Source\)'
+        } finally { $global:SI_UpdaterSettings = $keep }
+    }
+    It 'Resolve-SIUpdaterSourceSetting: the row decides; no row = only a feed job stops; the job never makes it Invardia' {
+        (Resolve-SIUpdaterSourceSetting -Setting '' -JobSource '' -JobSourceUrl '').Run | Should -BeTrue
+        (Resolve-SIUpdaterSourceSetting -Setting '' -JobSource 'invardia' -JobSourceUrl '').Run | Should -BeTrue
+        (Resolve-SIUpdaterSourceSetting -Setting '' -JobSource 'feed' -JobSourceUrl '').Run | Should -BeFalse
+        (Resolve-SIUpdaterSourceSetting -Setting '' -JobSource '' -JobSourceUrl 'https://x').Run | Should -BeFalse
+        (Resolve-SIUpdaterSourceSetting -Setting '' -JobSource 'nonsense' -JobSourceUrl '').Run | Should -BeFalse -Because 'not known = the safe side'
+        $r = Resolve-SIUpdaterSourceSetting -Setting 'Invardia' -JobSource 'feed' -JobSourceUrl 'https://x'
+        ($r.Run, $r.Source) | Should -Be @($true, 'invardia')
+        (Resolve-SIUpdaterSourceSetting -Setting 'feed' -JobSource '' -JobSourceUrl '').Run | Should -BeFalse
     }
     It 'SI_UPDATER_SOURCE = invardia with a leftover feed link: the Invardia path runs, the link is never read' {
         Mock Invoke-SIUpdaterFromInvardia { $script:Calls.Add('invardia'); 0 }
@@ -133,8 +174,7 @@ Describe 'the feed is RETIRED: no feed path is reachable (operator 2026-10-06, "
     It 'missing configuration is refused, not guessed; an unknown source is refused' {
         $e = & $script:Env; $e.Remove('SI_UPDATER_KEY_VAULT')
         { Invoke-SIUpdater -Env $e } | Should -Throw '*SI_UPDATER_KEY_VAULT*'
-        $e = & $script:Env; $e.SI_UPDATER_SOURCE = 'github'
-        { Invoke-SIUpdater -Env $e } | Should -Throw "*must be 'invardia' or 'feed'*"
+        # (DATA-SI3-030: the job's SI_UPDATER_SOURCE is never read -- an unknown value refuses nothing and decides nothing)
     }
     It 'no feed reader or ring-channel function exists in the updater any more' {
         foreach ($n in $script:RetiredFunctions) { Get-Command -Name $n -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because "$n read or decided from SI's retired feed" }
@@ -264,7 +304,7 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         @($upd[0].Args.RemoveEnv) | Should -Contain 'SI_UPDATER_SOURCE_URL'
         @($upd[0].Args.RemoveSecrets) | Should -Contain 'src-url'
         $env = @($upd[0].Args.SetEnv) -join ' '
-        $env | Should -Match 'SI_UPDATER_SOURCE=invardia'; $env | Should -Match 'SI_UPDATER_RING=1'
+        $env | Should -Not -Match 'SI_UPDATER_SOURCE='; $env | Should -Not -Match 'SI_UPDATER_RING=' -Because 'DATA-SI3-B011: the ring and the edition are recorded in the database, never on the job'
         $env | Should -Not -Match 'src-url|SI_UPDATER_SOURCE_URL'
     }
     It '-Apply creates the job: schedule, a Key Vault REFERENCE for the certificate, source invardia, the subscription on every call' {
@@ -276,7 +316,7 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         $t | Should -Not -Match 'SI_UPDATER_RING|SI_UPDATER_PRO_SQL'   # not asked for = not set
         $t | Should -Match 'cert-pfx=keyvaultref:https://kv\.vault\.azure\.net/secrets/spn-pfx,identityref:/sub/uami'
         $t | Should -Not -Match 'src-url|SI_UPDATER_SOURCE_URL'
-        $t | Should -Match 'SI_UPDATER_SOURCE=invardia'
+        $t | Should -Not -Match 'SI_UPDATER_SOURCE=' -Because 'DATA-SI3-030: the route is the recorded edition'
         $t | Should -Match 'SI_UPDATER_CERT_PFX_B64=secretref:cert-pfx'
         $t | Should -Not -Match 'SI_UPDATER_REPO|SI_UPDATER_GITHUB_TOKEN|SI_UPDATER_SOURCE_REF'
         $t | Should -Not -Match '--subscription|--output' -Because 'ConvertFrom-SIJobCreateArgs refuses a flag it does not know'
@@ -315,10 +355,10 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         # (the job is READ first -- an existing one keeps its image; nothing is created or changed)
         @(Calls 'New-SIContainerAppJobFromArgs').Count + @(Calls 'Update-SIContainerAppJob').Count | Should -Be 0
     }
-    It '#350: -UpdateRing and the Pro database become the job''s SI_UPDATER_RING and SI_UPDATER_PRO_SQL_* settings' {
+    It '#350: the Pro database becomes the job''s SI_UPDATER_PRO_SQL_* pointer; -UpdateRing is recorded in the database, never SI_UPDATER_RING on the job (DATA-SI3-B011)' {
         & $script:Installer @script:InstArgs -UpdateRing 1 -ProSqlServer 'sql.example.net' -ProSqlDatabase 'sqldb-si-pro' -Apply *> $null
         $t = @(Calls 'New-SIContainerAppJobFromArgs')[0].Text
-        $t | Should -Match 'SI_UPDATER_RING=1'
+        $t | Should -Not -Match 'SI_UPDATER_RING='
         $t | Should -Match 'SI_UPDATER_PRO_SQL_SERVER=sql\.example\.net'
         $t | Should -Match 'SI_UPDATER_PRO_SQL_DATABASE=sqldb-si-pro'
     }

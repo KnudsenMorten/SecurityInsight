@@ -533,7 +533,10 @@ function Step-SIUpdateTrack {
         foreach ($n in $chain) {
             $now = Get-SIUpdateTrackNow
             $dur = if ($t.StageAt) { [long][Math]::Max(0, ($now - [datetime]$t.StageAt).TotalMilliseconds) } else { $null }
-            if ($t.Stage) { $null = Send-SIUpdateTrackEvent -Stage $t.Stage -State 'ok' -DurationMs $dur -At $now }
+            # the check stage says what the updater's own checks found right ($global:SI_UpdaterCheckNote), once: the event's own message
+            $note = ''
+            if ($t.Stage -eq 'check') { $note = [string](Get-Variable -Name SI_UpdaterCheckNote -Scope Global -ValueOnly -ErrorAction Ignore); $global:SI_UpdaterCheckNote = '' }
+            if ($t.Stage) { $null = Send-SIUpdateTrackEvent -Stage $t.Stage -State 'ok' -DurationMs $dur -At $now -Message $note }
             $t.Stage = $n; $t.StageAt = $now
             if ($n -ne 'check' -and -not $t.Began) { $t.Began = $true }
             # #1743 (3): a kept run is written again when its stage moves -- the end a later start sends for it names that stage
@@ -649,17 +652,13 @@ function Stop-SIUpdateTrack {
 }
 
 function Test-SIUpdateTrackOn {
-    <# The telemetry switch for the tracking: the Pro Settings page first, then the job's SI_TELEMETRY_ENABLED, else on. #>
+    <# The telemetry switch for the tracking: the Pro Settings page, else on (DATA-SI3-B011: never the job's environment). #>
     param($Store, [hashtable]$Env = @{})
     try {
         $settings = $null
         if ($Store -and (Get-Command -Name Read-SIProSolutionSettings -ErrorAction SilentlyContinue)) { try { $settings = Read-SIProSolutionSettings -Store $Store } catch { $settings = $null } }
-        $ev = if ($Env.ContainsKey('SI_TELEMETRY_ENABLED')) { [string]$Env['SI_TELEMETRY_ENABLED'] } else { [Environment]::GetEnvironmentVariable('SI_TELEMETRY_ENABLED') }
-        # #918: in a Pester session the process-wide value is the test gate's (SI_TEST_GATE=1), not the test's
-        if (-not $Env.ContainsKey('SI_TELEMETRY_ENABLED') -and "$env:SI_TEST_GATE" -eq '1' -and (Get-Module -Name Pester)) { $ev = $null }
-        if (Get-Command -Name Test-SIUpdaterTelemetryOn -ErrorAction SilentlyContinue) { return [bool](Test-SIUpdaterTelemetryOn -Settings $settings -EnvValue $ev) }
-        $s = "$ev".Trim().ToLowerInvariant()
-        return -not ($s -in @('false', '0', 'off', 'no', 'disabled'))
+        if (Get-Command -Name Test-SIUpdaterTelemetryOn -ErrorAction SilentlyContinue) { return [bool](Test-SIUpdaterTelemetryOn -Settings $settings) }
+        return $true
     } catch { return $true }
 }
 
@@ -674,17 +673,19 @@ function Invoke-SIUpdaterTrackHook {
           -What current   -A = the reason (nothing to apply)
         -Seams: the update client's (ReadSecret reads the install key, SI-Invardia-InstallKey); -KeptRun / -KeepRun: the open run's record
         in the update state and how it is written there (#1743 (3)); -Transport / -Now: tests.
+        -NoKey (3.1.122): a recorded Community install without its yes and without a licence that counts here -- a stored install key is not
+        read, so no run is opened and nothing is sent.
     #>
     param([Parameter(Mandatory)][ValidateSet('open', 'waiting', 'applied', 'current')][string]$What, $A, $B, [System.Collections.IDictionary]$Seams, $Store,
           [hashtable]$Env = @{}, [AllowEmptyString()][AllowNull()][string]$Deployed, [AllowNull()]$Ring, [AllowEmptyString()][AllowNull()][string]$BaseUrl,
-          [scriptblock]$Transport, [scriptblock]$Now, $StartedUtc, [AllowEmptyString()][AllowNull()][string]$KeptRun, [scriptblock]$KeepRun)
+          [scriptblock]$Transport, [scriptblock]$Now, $StartedUtc, [AllowEmptyString()][AllowNull()][string]$KeptRun, [scriptblock]$KeepRun, [switch]$NoKey)
     try {
         switch ($What) {
             'open' {
                 $code = $A; $dec = $B
                 $target = if ($dec -and $dec.Act -and $code) { "$($code.Version)" } elseif ("$Deployed".Trim()) { "$Deployed" } elseif ($code) { "$($code.Version)" } else { '' }
                 $key = ''
-                if ($Seams -and $Seams['ReadSecret']) { try { $key = "$(& $Seams.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { $key = '' } }
+                if (-not $NoKey -and $Seams -and $Seams['ReadSecret']) { try { $key = "$(& $Seams.ReadSecret 'SI-Invardia-InstallKey')".Trim() } catch { $key = '' } }
                 $log = { param($m) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-Host ("[{0:u}] {1}" -f [datetime]::UtcNow, $m) } else { Write-Host $m } }
                 $started = if ($StartedUtc) { $StartedUtc } elseif ($global:SI_UpdaterRunStartedUtc) { $global:SI_UpdaterRunStartedUtc } else { $null }
                 $a = @{ On = (Test-SIUpdateTrackOn -Store $Store -Env $Env); InstallKey = $key; BaseUrl = $BaseUrl; Ring = $Ring; FromVersion = $Deployed; ToVersion = $target

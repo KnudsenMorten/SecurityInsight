@@ -3,9 +3,10 @@
     CONTAINER HOSTING RECEIVES THE CUSTOMER'S SETTINGS, RUNS TREND + THE PRO ENGINES, AND NO LONGER DEMANDS
     AZURE OPENAI OR A STORAGE KEY (#170, #184, #185, #187 -- operator decisions 2026-09-30).
 
-    The container never loads config\SecurityInsight.custom.ps1 (the image must not carry tenant values), so
-    each setting used to need its own env-var mapping -- ~45 never had one. One guarded channel now carries
-    the customer's NON-SECRET settings as SI_CFG_<name>; secrets travel only as secrets.
+    The container never loads config\SecurityInsight.custom.ps1 (the image must not carry tenant values). Since
+    DATA-SI3-B004 no setting travels on a job either (the SI_CFG_<name> channel is gone): a job carries its POINTER
+    (the settings database and Key Vault), its sign-in, targets and secrets; every setting comes from the settings
+    database (SIv3-DataReadersEngine.Tests.ps1).
 #>
 
 BeforeAll {
@@ -16,67 +17,24 @@ BeforeAll {
     }
 }
 
-Describe 'settings travel as SI_CFG_<name> -- and round-trip with their type' {
+Describe 'no setting travels on a job (DATA-SI3-B004: the SI_CFG_ channel is gone)' {
 
-    It 'strings, numbers, booleans, arrays and null survive the trip' {
-        $globals = @{ SI_Location = 'westeurope'; SI_ActiveStaleDays = 30; SI_IncludeFirstPartySpns = $true
-                      SI_AzureSubscriptionExcludePatterns = @('*Visual Studio*', '*Students*'); SI_Cron = '0 4 * * *'; SI_Nothing = $null }
-        $r = Get-SIConfigEnvArgs -Names @($globals.Keys) -Globals $globals
-        $env = @{}; foreach ($a in $r.EnvArgs) { $k, $v = $a -split '=', 2; $env[$k] = $v }
-        $env.Keys | ForEach-Object { $_ | Should -Match '^SI_CFG_' }
-        try {
-            $imp = Import-SIConfigFromEnv -Environment $env
-            @($imp.Applied).Count | Should -Be 6
-            $global:SI_Location | Should -BeExactly 'westeurope'
-            $global:SI_ActiveStaleDays | Should -Be 30
-            $global:SI_IncludeFirstPartySpns | Should -BeTrue
-            @($global:SI_AzureSubscriptionExcludePatterns) -join '|' | Should -Be '*Visual Studio*|*Students*'
-            $global:SI_Cron | Should -BeExactly '0 4 * * *'
-            $global:SI_Nothing | Should -BeNullOrEmpty
-        } finally {
-            foreach ($n in $globals.Keys) { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
+    It 'the channel''s functions are gone from the container configuration' {
+        foreach ($f in 'Get-SIConfigEnvArgs', 'Import-SIConfigFromEnv', 'ConvertTo-SIConfigEnvValue', 'ConvertFrom-SIConfigEnvValue', 'Get-SIConfigFileSettingNames', 'Read-SILauncherCustomSettings', 'Merge-SIConfigEnvArgs') {
+            Get-Command -Name $f -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because $f
         }
     }
 
-    It 'a single-element array stays an array' {
-        $v = ConvertFrom-SIConfigEnvValue -Text (ConvertTo-SIConfigEnvValue -Value @('LA'))
-        , $v | Should -BeOfType [object[]]
-        @($v).Count | Should -Be 1
+    It 'secret-looking names are still recognised (a catalog default for one is never applied); container-owned names stay protected' {
+        foreach ($n in 'SI_SPN_Secret', 'SMTPPassword', 'OpenAI_apiKey', 'SI_ArchiveAccountKey', 'SI_License') { Test-SIConfigNameIsSecret -Name $n | Should -BeTrue -Because $n }
+        Test-SIConfigNameIsSecret -Name 'SI_Keep' | Should -BeFalse
+        Test-SIConfigNameIsSecret -Name 'AI_MaxTokens' | Should -BeFalse -Because 'a token LIMIT is no credential'
+        foreach ($n in 'SI_SPN_Secret', 'SI_StorageAccount', 'SI_WorkspaceResourceId') { $script:SIConfigProtected | Should -Contain $n }
     }
 
-    It 'a list whose quotes az.cmd dropped on Windows ([LA,Excel], live 2026-10-06 Community rehearsal) is read back as the list -- never as one unknown sink' {
-        $v = ConvertFrom-SIConfigEnvValue -Text '[LA,Excel]'
-        , $v | Should -BeOfType [object[]]
-        @($v) | Should -Be @('LA', 'Excel')
-        $v1 = ConvertFrom-SIConfigEnvValue -Text '[ LA ]'; @($v1) | Should -Be @('LA')
-        $v2 = ConvertFrom-SIConfigEnvValue -Text '[*Visual Studio*, *Students*]'; @($v2) | Should -Be @('*Visual Studio*', '*Students*')
-        $v3 = ConvertFrom-SIConfigEnvValue -Text '["LA","Excel"]'; @($v3) | Should -Be @('LA', 'Excel') -Because 'the intact form is unchanged'
-        ConvertFrom-SIConfigEnvValue -Text '{x y}' | Should -BeExactly '{x y}' -Because 'what is not JSON and not a plain list stays text'
-        ConvertFrom-SIConfigEnvValue -Text 'SI_{0}_Profile' | Should -BeExactly 'SI_{0}_Profile'
-    }
-
-    It 'secret-looking names are REFUSED on both ends; container-owned names too' {
-        $globals = @{ SI_SPN_Secret = 'x'; SMTPPassword = 'x'; OpenAI_apiKey = 'x'; SI_ArchiveAccountKey = 'x'; SI_License = 'x'
-                      SI_WorkspaceResourceId = '/subs/x'; SI_Keep = 'ok' }
-        $r = Get-SIConfigEnvArgs -Names @($globals.Keys) -Globals $globals
-        @($r.EnvArgs).Count | Should -Be 1
-        $r.EnvArgs[0] | Should -Be 'SI_CFG_SI_Keep=ok'
-        @($r.Refused).Count | Should -Be 6
-        # container side: a crafted env var cannot override a credential either
-        $imp = Import-SIConfigFromEnv -Environment @{ SI_CFG_SI_SPN_Secret = 'evil'; SI_CFG_SI_StorageAccount = 'evil'; SI_CFG_SI_Ok2 = 'fine' }
-        try {
-            @($imp.Applied) | Should -Be @('SI_Ok2')
-            @($imp.Refused).Count | Should -Be 2
-            (Get-Variable -Name SI_SPN_Secret -Scope Global -ValueOnly -ErrorAction SilentlyContinue) | Should -Not -Be 'evil'
-        } finally { Remove-Variable -Name SI_Ok2 -Scope Global -ErrorAction SilentlyContinue }
-    }
-
-    It '🔴 the internal platform-framework switch never travels to a container, and a crafted one is not applied (live 2026-10-02)' {
-        $r = Get-SIConfigEnvArgs -Names @('AutomationFramework', 'SI_Keep') -Globals @{ AutomationFramework = $true; SI_Keep = 'ok' }
-        @($r.Refused) | Should -Contain 'AutomationFramework'
-        @($r.EnvArgs) | Should -Not -Contain 'SI_CFG_AutomationFramework=True'
-        $imp = Import-SIConfigFromEnv -Environment @{ SI_CFG_AutomationFramework = 'True' }
-        @($imp.Refused) | Should -Contain 'AutomationFramework'
+    It '🔴 the internal platform-framework switch can never reach a container: the database cannot set it either (live 2026-10-02)' {
+        $script:SIConfigProtected | Should -Contain 'AutomationFramework'
+        @(Get-SIContainerSettingsExclusions -PointerKeyVault 'kv') | Should -Contain 'AutomationFramework'
     }
 
     It '🔴 WIRING -- the Risk Analysis container sets the names its run-health record reads, before the engine runs (live 2026-10-02)' {
@@ -90,22 +48,16 @@ Describe 'settings travel as SI_CFG_<name> -- and round-trip with their type' {
         }
     }
 
-    It '🔴 WIRING -- BOTH container entry points apply the customer settings, before they sign in (live 2026-10-02: Risk Analysis ignored them)' {
+    It '🔴 WIRING -- BOTH container entry points read the pointer before they sign in, and import no SI_CFG_ setting' {
         foreach ($f in 'container\Start-SIInContainer.ps1', 'container\Start-RiskAnalysisInContainer.ps1') {
-            $src = Get-Content -Raw (Join-Path $script:SIRoot $f)
-            $i = $src.IndexOf('= Import-SIConfigFromEnv')
-            $i | Should -BeGreaterThan 0 -Because "$f must import the SI_CFG_ settings"
-            $auth = $src.IndexOf('Resolve-SIContainerAuthMode')
-            if ($auth -gt 0 -and $f -like '*RiskAnalysis*') { $i | Should -BeLessThan $auth }
+            $src = Get-Code $f
+            $i = $src.IndexOf('= Resolve-SIContainerPointer')
+            $i | Should -BeGreaterThan 0 -Because "$f must read the job's pointer"
+            $src.IndexOf('Resolve-SIContainerAuthMode') | Should -BeGreaterThan $i
+            $src | Should -Not -Match 'Import-SIConfigFromEnv|SI_CFG_'
         }
     }
-
-    It 'a name that is not a valid variable name is refused, never evaluated' {
-        $imp = Import-SIConfigFromEnv -Environment @{ 'SI_CFG_a;b' = '1'; 'SI_CFG_$(x)' = '1' }
-        @($imp.Applied).Count | Should -Be 0
-    }
 }
-
 Describe 'storage and AI are optional (#184)' {
 
     It 'storage has no key mode to resolve: the signed-in identity is the only way in (#307)' {
@@ -210,9 +162,10 @@ Describe 'trend and the Pro engines are dispatched exactly as their VM launchers
 
 Describe 'WIRING -- the entrypoints and Bootstrap actually use it' {
 
-    It 'the worker entrypoint imports settings first, decides storage and AI, and dispatches trend + Pro' {
+    It 'the worker entrypoint reads its pointer first, decides storage and AI, and dispatches trend + Pro' {
         $c = Get-Code 'container\Start-SIInContainer.ps1'
-        $c | Should -Match 'Import-SIConfigFromEnv'
+        $c | Should -Match 'Resolve-SIContainerPointer'
+        $c | Should -Not -Match 'Import-SIConfigFromEnv'
         $c | Should -Not -Match 'Resolve-SIContainerStorageMode|SI_STORAGE_KEY'
         $c | Should -Match 'Resolve-SIContainerAi'
         $c | Should -Match 'Get-SIContainerEngineDispatch'
@@ -221,20 +174,21 @@ Describe 'WIRING -- the entrypoints and Bootstrap actually use it' {
         $c | Should -Not -Match "Get-RequiredEnv 'OPENAI_"
         $c | Should -Match 'SHODAN_API_KEY'
         $c | Should -Match 'SI_LICENSE'
-        # settings first, credentials after (so the credentials always win)
-        $c.IndexOf('Import-SIConfigFromEnv') | Should -BeLessThan $c.IndexOf("Get-RequiredEnv 'SI_SPN_APPID'")
+        # the pointer first, credentials after
+        $c.IndexOf('Resolve-SIContainerPointer') | Should -BeLessThan $c.IndexOf("Get-RequiredEnv 'SI_SPN_APPID'")
     }
     It 'the producer and the run-log upload reach storage with the identity, never a key' {
         Get-Code 'container\Invoke-ShardProducer.ps1' | Should -Not -Match "Get-RequiredEnv 'SI_STORAGE_KEY'"
         Get-Code 'launcher\_lib\Publish-LauncherTranscript.ps1' | Should -Match 'New-SIStorageContext -AccountName \$account\)'
     }
-    It 'Bootstrap no longer requires a key or OpenAI, passes the config, the Shodan key and the licence, and schedules trend LAST' {
+    It 'Bootstrap no longer requires a key or OpenAI, passes the pointer (never the config), the Shodan key and the licence, and schedules trend LAST' {
         $c = Get-Code 'Bootstrap-ContainerAppJob.ps1'
         $req = [regex]::Match($c, '(?s)\$reqGlobals = @\((.*?)\)').Groups[1].Value
         $req | Should -Not -BeNullOrEmpty
         $req | Should -Not -Match 'SI_StorageKey' -Because 'storage is reached with the identity (#307)'
         $req | Should -Not -Match 'OpenAI_' -Because 'Azure OpenAI is optional (#184)'
-        $c | Should -Match 'Get-SIConfigEnvArgs'
+        $c | Should -Match 'Get-SIJobPointerEnvArgs'
+        $c | Should -Not -Match 'Get-SIConfigEnvArgs'
         $c | Should -Match 'SHODAN_API_KEY=secretref:shodan-key'
         $c | Should -Match 'SI_LICENSE=secretref:si-license'
         $c | Should -Match "'asset-trend'\s+\{ \`$ScheduleTrend \}"
@@ -270,9 +224,8 @@ Describe 'Risk Analysis mail in containers (#218)' {
     }
     It 'the SMTP password itself never travels as a plain setting' {
         Test-SIConfigNameIsSecret -Name 'SMTPPassword' | Should -BeTrue
-        $r = Get-SIConfigEnvArgs -Names @('SMTPPassword', 'SmtpServer') -Globals @{ SMTPPassword = 'x'; SmtpServer = 'smtp.example' }
-        @($r.Refused) | Should -Contain 'SMTPPassword'
-        @($r.EnvArgs) -join ' ' | Should -Match 'SI_CFG_SmtpServer=smtp.example'
+        # a job carries no setting at all any more (DATA-SI3-B004) -- the password only as a Key Vault reference
+        Get-Code 'Bootstrap-ContainerAppJob.ps1' | Should -Not -Match 'SMTPPassword='
     }
     It 'the identity is granted ONE Key Vault role when the SMTP password shares a vault with the OpenAI key' {
         $plan = Get-SIContainerIdentityGrantPlan -Mode 'ManagedIdentity' -OpenAIKeyVaultId '/kv/a' -SmtpKeyVaultId '/kv/a'
@@ -282,18 +235,18 @@ Describe 'Risk Analysis mail in containers (#218)' {
     }
     It 'WIRING -- Bootstrap gives the RA jobs the password as a Key Vault reference, and warns at setup when it cannot' {
         $c = Get-Code 'Bootstrap-ContainerAppJob.ps1'
-        $c | Should -Match '\$raMail = Get-SIContainerRaMailPlan -Globals \$cfgGlobals'
+        $c | Should -Match '\$raMail = Get-SIContainerRaMailPlan -Globals \$bootGlobals'
         $c | Should -Match "if \(\`$isRiskAnalysis -and \`$raMail\.NeedsPassword\)"
         $c | Should -Match "Resolve-SIJobKeyVaultSecret -Alias 'smtp-password'"
         $c | Should -Match 'SMTP_PASSWORD=secretref:smtp-password'
         $c | Should -Match '-SmtpKeyVaultId'
         $c | Should -Match "\[mail\] Risk Analysis mail is ON in the config, but no SMTP password reaches"
     }
-    It 'WIRING -- the RA entry point maps the secret to the global the engine pre-flight checks, after the settings import' {
+    It 'WIRING -- the RA entry point maps the secret to the global the engine pre-flight checks, after its pointer' {
         $c = Get-Code 'container\Start-RiskAnalysisInContainer.ps1'
         $c | Should -Match "Get-OptionalEnv 'SMTP_PASSWORD'"
         $c | Should -Match '\$global:SMTPPassword = \$smtpPassword'
-        $c.IndexOf('Import-SIConfigFromEnv') | Should -BeLessThan $c.IndexOf("Get-OptionalEnv 'SMTP_PASSWORD'")
+        $c.IndexOf('Resolve-SIContainerPointer') | Should -BeLessThan $c.IndexOf("Get-OptionalEnv 'SMTP_PASSWORD'")
         # 3.1.83 (#1603): the pre-flight is Resolve-SIReportMailPreflight on Get-SIMailSettings, which reads the password global;
         # a missing password skips the mail with one warning, it no longer stops the run
         Get-Code 'engine\risk-analysis\Invoke-RiskAnalysis.ps1' | Should -Match 'Resolve-SIReportMailPreflight -SendMail \(\[bool\]\$global:Report_SendMail\) -Settings \$script:RAMailSettings' -Because 'the pre-flight is what the password must satisfy'

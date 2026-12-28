@@ -24,16 +24,16 @@
 </ul>
 
 <div class="tiles">
-    <div class="tile"><div class="label">New (@Model.Days d)</div><div class="value">@Fmt.Int(Model.Opened)</div></div>
+    <div class="tile"><div class="label">New (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Opened, Model.OfPeriod)</div></div>
     @if (Model.ReasonsKnown)
     {
-        <div class="tile" data-closed-fixed><div class="label">Fixed (@Model.Days d)</div><div class="value">@Fmt.Int(Model.ClosedFixed ?? 0)</div></div>
-        <div class="tile" data-closed-retired><div class="label">Closed: asset retired (@Model.Days d)</div><div class="value">@Fmt.Int(Model.ClosedRetired ?? 0)</div></div>
-        <div class="tile" data-closed-other><div class="label">Closed: other reason (@Model.Days d)</div><div class="value">@Fmt.Int(Model.ClosedOther ?? 0)</div></div>
+        <div class="tile" data-closed-fixed><div class="label">Fixed (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.ClosedFixed ?? 0, Model.OfPeriod)</div></div>
+        <div class="tile" data-closed-retired><div class="label">Closed: asset retired (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.ClosedRetired ?? 0, Model.OfPeriod)</div></div>
+        <div class="tile" data-closed-other><div class="label">Closed: other reason (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.ClosedOther ?? 0, Model.OfPeriod)</div></div>
     }
-    else { <div class="tile" data-closed-any><div class="label">Closed, any reason (@Model.Days d)</div><div class="value">@Fmt.Int(Model.Closed)</div></div> }
-    <div class="tile"><div class="label">Reopened (@Model.Days d)</div><div class="value">@Fmt.Int(Model.Reopened)</div></div>
-    <div class="tile"><div class="label">Open now</div><div class="value">@(Model.OpenNow is { } o ? Fmt.Int(o) : "–")</div></div>
+    else { <div class="tile" data-closed-any><div class="label">Closed, any reason (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Closed, Model.OfPeriod)</div></div> }
+    <div class="tile"><div class="label">Reopened (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Reopened, Model.OfPeriod)</div></div>
+    <div class="tile"><div class="label">Open now</div><div class="value">@Found.AtLeast(Model.OpenNow, Model.OfNow)</div></div>
 </div>
 
 <div class="grid-2">
@@ -55,7 +55,8 @@
             <tbody>
                 @foreach (var b in Model.Buckets.Reverse())
                 {
-                    <tr><td>@b.Label</td><td class="num">@Fmt.Int(b.Opened)</td><td class="num">@Fmt.Int(b.Closed)</td><td class="num">@(b.ClosedFixed is { } cf ? Fmt.Int(cf) : "–")</td><td class="num">@(b.ClosedRetired is { } cr ? Fmt.Int(cr) : "–")</td><td class="num">@(b.ClosedOther is { } co ? Fmt.Int(co) : "–")</td><td class="num">@Fmt.Int(b.Reopened)</td><td class="num">@(b.OpenAtEnd is { } x ? Fmt.Int(x) : "–")</td></tr>
+                    var of = Model.Of(b);
+                    <tr><td>@b.Label</td><td class="num">@Found.Cell(b.Opened, of)</td><td class="num">@Found.Cell(b.Closed, of)</td><td class="num">@Found.Cell(b.ClosedFixed, of)</td><td class="num">@Found.Cell(b.ClosedRetired, of)</td><td class="num">@Found.Cell(b.ClosedOther, of)</td><td class="num">@Found.Cell(b.Reopened, of)</td><td class="num">@Found.Cell(b.OpenAtEnd, of)</td></tr>
                 }
             </tbody>
         </table>
@@ -66,7 +67,7 @@
     <section class="card" aria-labelledby="h-sev">
         <h2 id="h-sev">Open now by severity and asset tier</h2>
         @if (!Model.OpenKnown) { <p class="hint" data-open-pending>@SI.Management.Web.Pages.Management.ClosureModel.OpenPendingText</p> }
-        else if (Model.Open.Count == 0) { <p class="hint">No open vulnerability.</p> }
+        else if (Model.Open.Count == 0) { <p class="hint">@Found.Nothing("No open vulnerability.", Model.OfNow)</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {
             <div class="table-wrap">
@@ -78,8 +79,8 @@
                             var row = Model.Open.Where(o => o.Tier == t).ToList();
                             if (row.Count == 0) { continue; }
                             <tr><th scope="row"><span class="tierdot t@(t)"></span>@SI.Management.Web.Pages.Tiers.TierLinks.Label(t)</th>
-                                @foreach (var s in sev) { var n = row.Where(o => o.Severity == s).Sum(o => o.Items); <td>@(n > 0 ? Fmt.Int(n) : "")</td> }
-                                <td>@Fmt.Int(row.Sum(o => o.Items))</td></tr>
+                                @foreach (var s in sev) { var n = row.Where(o => o.Severity == s).Sum(o => o.Items); <td>@(n > 0 || !Model.OfNow.Complete ? Found.Cell(n, Model.OfNow) : "")</td> }
+                                <td>@Found.Cell(row.Sum(o => o.Items), Model.OfNow)</td></tr>
                         }
                     </tbody>
                 </table>

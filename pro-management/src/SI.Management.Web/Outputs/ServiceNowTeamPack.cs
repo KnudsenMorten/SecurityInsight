@@ -86,6 +86,7 @@ public sealed class ServiceNowTeamPack(OutputRowPreview items, OutputMapStore ma
         var (target, columns, rows, source) = await SampleAsync(e, scope, resolved, ct);
         var header = columns.Select(c => c.Name).ToList();
         var now = DateTime.UtcNow;
+        var age = await SI.Management.Web.Collection.ReportAgeView.ExportAsync(null, ct);
         var path = Path.Combine(Path.GetTempPath(), "si-snow-pack-" + Guid.NewGuid().ToString("N") + ".xlsx");
         var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.DeleteOnClose);
         using (var x = new XlsxWriter(fs, "SecurityInsight " + e.Label + " -- for the ServiceNow team", now))
@@ -103,6 +104,7 @@ public sealed class ServiceNowTeamPack(OutputRowPreview items, OutputMapStore ma
                 new object?[] { "Sample rows (sheet 'Sample rows')", (long)rows.Count },
                 new object?[] { "Sample from", source + (scope is null ? "" : "; the scope of the ServiceNow vulnerability connector: " + scope.Describe()) },
                 new object?[] { "Made (UTC)", now },
+                new object?[] { "Reports not from this run", age is null ? "none" : SI.Management.Core.ProData.FigureCompleteness.Sentence(age) },
                 new object?[] { "Secrets", "none -- this file holds no instance, user, password or secret name" },
             });
             var schema = columns.Select((c, i) =>

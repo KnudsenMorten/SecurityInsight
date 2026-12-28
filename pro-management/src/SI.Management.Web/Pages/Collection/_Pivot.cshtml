@@ -145,7 +145,7 @@
                             @for (var i = 0; i < q.Values.Count; i++) { var v = l.Total.Length > i ? l.Total[i] : null; <td class="num total" data-value="@Fmt.Raw(v)">@WeightedRiskModel.Measure(q.Values[i], v)</td> }
                         </tr>
                     }
-                    @if (t.Lines.Count == 0 && q.Rows.Count > 0) { <tr><td colspan="@(q.Rows.Count + (cols.Count + 1) * q.Values.Count)" class="hint">No finding matches.</td></tr> }
+                    @if (t.Lines.Count == 0 && q.Rows.Count > 0) { <tr><td colspan="@(q.Rows.Count + (cols.Count + 1) * q.Values.Count)" class="hint">@Found.Nothing("No finding matches.")<partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /></td></tr> }
                 </tbody>
                 <tfoot>
                     <tr data-pivot-total>

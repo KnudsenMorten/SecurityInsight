@@ -1709,6 +1709,51 @@ END');
 IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
 GRANT EXECUTE ON OBJECT::cfg.AuditRetentionApply TO public;
 
+-- DATA-SI3-040 (3.1.112, Invardia ruling 2026-12-23: the trail stays append-only, old rows are NOT rewritten). The audit
+-- rows written BEFORE the allow-list (3.1.111) may hold a value the allow-list would hide now. THE CUTOVER: the first time
+-- this schema is applied by a 3.1.112 or later update (or setup), the install records when -- cfg.InstallState
+-- 'AuditAllowListSince' (ISO 8601 UTC), once, never moved. Every row before it counts as written before the allow-list.
+INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy)
+SELECT N'AuditAllowListSince', CONVERT(NVARCHAR(33), SYSUTCDATETIME(), 126), N'3.1.112', N'SecurityInsight update'
+WHERE NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'AuditAllowListSince');
+
+-- DATA-SI3-040 (security review 3.1.112 finding 3): the cutover is NEVER MOVED, by any writer but an admin (db_owner): an UPDATE of
+-- it is refused, and a cutover inserted again must be "now" (the schema's own insert-once) -- an engine, the updater or anyone
+-- else that could write cfg.InstallState can never put it in the past and unmask the older rows. A DELETE stays allowed: it is
+-- the safe direction (no cutover = every row masked).
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_AuditAllowList ON cfg.InstallState AFTER INSERT, UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''AuditAllowListSince'') OR (UPDATE(Name) AND EXISTS (SELECT 1 FROM deleted) AND EXISTS (SELECT 1 FROM inserted WHERE Name = N''AuditAllowListSince''))
+        THROW 51466, N''cfg.InstallState: the support masking cutover (AuditAllowListSince) is never moved'', 1;
+    -- (3.1.115) ONLY the row of the cutover itself is read as a date: every other record is any text of any length, and reading a long one as
+    -- a date failed the write of that record (a cutover longer than a date is refused as before)
+    IF EXISTS (SELECT 1 FROM (SELECT CASE WHEN Name = N''AuditAllowListSince'' AND LEN(Value) <= 40 THEN CONVERT(NVARCHAR(40), LEFT(Value, 40)) END AS CutAt FROM inserted WHERE Name = N''AuditAllowListSince'') AS c
+               WHERE TRY_CONVERT(DATETIME2(3), c.CutAt, 126) IS NULL OR TRY_CONVERT(DATETIME2(3), c.CutAt, 126) < DATEADD(MINUTE, -5, SYSUTCDATETIME()))
+        THROW 51467, N''cfg.InstallState: a support masking cutover (AuditAllowListSince) is only ever recorded as now'', 1;
+END');
+
+-- THE SUPPORT READ OF THE TRAIL, MASKED: who, what and when of every row; the before / after values only of a row written
+-- at or after the cutover -- an older row's values read "(masked: written before the allow-list)"; no cutover recorded =
+-- every row masked. Owned by the schema owner (ownership chaining: it reads the trail whatever the column DENY below).
+-- The install's own readers (the web app's audit page, the SuperAdmin view) keep reading cfg.AuditEvent itself, unchanged.
+EXEC (N'CREATE OR ALTER VIEW cfg.vAuditEventSupport AS
+SELECT a.Id, a.TsUtc, a.RecordType, a.Action, a.Actor, a.ActorSource, a.Target, a.Reason, a.Outcome, a.OutcomeText,
+       CASE WHEN a.BeforeJson IS NULL THEN NULL WHEN m.Since IS NOT NULL AND a.TsUtc >= m.Since THEN a.BeforeJson ELSE N''"(masked: written before the allow-list)"'' END AS BeforeJson,
+       CASE WHEN a.AfterJson IS NULL THEN NULL WHEN m.Since IS NOT NULL AND a.TsUtc >= m.Since THEN a.AfterJson ELSE N''"(masked: written before the allow-list)"'' END AS AfterJson,
+       a.CorrelationId, a.WhatIf, a.ScopeDomain, a.ScopeDepartmentId, a.ChangeLogId
+FROM cfg.AuditEvent AS a
+OUTER APPLY (SELECT TRY_CONVERT(DATETIME2(3), s.Value, 126) AS Since FROM cfg.InstallState AS s WHERE s.Name = N''AuditAllowListSince'') AS m');
+
+-- The Support app's read-only role reads no table data. A column DENY on the trail's two value columns keeps them out of every
+-- Support app session, also one where a just-in-time grant adds db_owner (a DENY binds a db_owner member). A NARROWER grant,
+-- no new right: the masked view above is what such a session reads. The role is made by the support grant's admin step
+-- (engine\pro-settings\SI-SupportGrantSql.ps1), which states the same DENY. Dynamic SQL on purpose: a column DENY to a non-component
+-- role is no row of the signed grant procedure's list (SI-GrantProcedure.ps1 Get-SISchemaSecurityRows), so never a line-start DENY.
+IF DATABASE_PRINCIPAL_ID(N'si_support_read') IS NOT NULL AND OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL AND (IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1)
+    EXEC (N'DENY SELECT ON OBJECT::cfg.AuditEvent (BeforeJson, AfterJson) TO si_support_read;');
+
 -- #302 (framework AUDIT-1.1): WHO ASKED FOR A CHANGE THAT A JOB CARRIES OUT. When the web app hands work to a job -- a
 -- staged change committed (settings, documents, rules, tags, schema overlays, reports, CMDB links, connectors, template
 -- conformance), a setting saved, an exemption request approved, a held close set released, a template release, a job or
@@ -2011,16 +2056,41 @@ END');
 -- 3.1.110: 'InstallNames' too -- the install's own names by role, written by the updater (and an identity move), read by the
 -- updater's finders and the web app's Get Started commands (an engine that could write it could point them at another
 -- identity).
+-- 3.1.111 (DATA-SI3-B004): 'Edition' too -- the recorded edition, written only through cfg.InstallEditionSet by setup and the updater;
+-- and 'SettingWriteDeny' -- the updater's record of the settings write DENY (an engine that could write it could keep the DENY off).
+-- And 'DataMove' -- the settings move's state (held / done, the pending edition alert): an engine that could write it could mark a
+-- move done that never compared, or silence the alert. 3.1.112 (security review N1): 'Licence' and 'LicenceRequest' too -- the verified licence summary (written by the updater after its signature check, and by the guided install as db_owner) decides Pro; an engine that could write it could make a Community install Pro.
+-- 3.1.113 (security review B1, #1775): 'SupportApp', 'SupportConsentPortal' and 'DbJobSupportLevel' too -- the recorded Support app, the
+-- portal's level and the database setup job's support level record steer what the job (dbo) removes or makes again for the
+-- Support app; they are written by the updater, the database setup job and setup (db_owner) only.
+-- 3.1.113 (security review S4): 'LiveRights' (the updater's live read of every identity's rights: the heartbeat's wider / wrong rows come
+-- from it -- an engine write could empty a finding) and 'SqlVaBaseline' (the hash of the Defender baselines the updater wrote: a forged
+-- hash would make a customer's own baseline look like the updater's) -- both written by the updater only.
+-- 3.1.115 (DATA-SI3-B004): 'DataMove' has its OWN trigger as well (cfg.TR_InstallState_DataMove, below, in this same batch): a rollback
+-- applies the older release's schema, whose text of this trigger does not name the row -- the new trigger is unknown to it and stays.
+-- The record starts empty with the first trigger that names it (no release before 3.1.112 writes it) and stays from then on. A trigger
+-- whose text cannot be read = the schema stops here, nothing is rolled.
+DECLARE @siDataMoveMine BIT = CASE WHEN OBJECT_ID(N'cfg.TR_InstallState_DataMove') IS NOT NULL OR OBJECT_DEFINITION(OBJECT_ID(N'cfg.TR_InstallState_UpdaterRows')) LIKE N'%''DataMove''%' THEN 1 ELSE 0 END;
+IF @siDataMoveMine = 0 AND OBJECT_ID(N'cfg.TR_InstallState_UpdaterRows') IS NOT NULL AND OBJECT_DEFINITION(OBJECT_ID(N'cfg.TR_InstallState_UpdaterRows')) IS NULL
+    THROW 51468, N'cfg.InstallState: the text of the trigger TR_InstallState_UpdaterRows cannot be read -- the schema is not applied', 1;
 EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_UpdaterRows ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON;
     IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
     IF (SELECT COUNT(*) FROM (SELECT Name FROM inserted UNION ALL SELECT Name FROM deleted) AS x
-        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'', N''InstallNames'')) > 0
+        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'', N''InstallNames'', N''Edition'', N''SettingWriteDeny'', N''DataMove'', N''Licence'', N''LicenceRequest'', N''SupportApp'', N''SupportConsentPortal'', N''DbJobSupportLevel'', N''LiveRights'', N''SqlVaBaseline'')) > 0
         THROW 51463, N''cfg.InstallState: the update ring and the update state are written by the updater only'', 1;
     IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''SupportClaimSeen'')
         THROW 51465, N''cfg.InstallState: the record that the claim of signed support requests was in place is only ever added'', 1;
 END');
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_DataMove ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    IF EXISTS (SELECT 1 FROM inserted WHERE Name = N''DataMove'') OR EXISTS (SELECT 1 FROM deleted WHERE Name = N''DataMove'')
+        THROW 51469, N''cfg.InstallState: the record of the settings move is written by the updater only'', 1;
+END');
+EXEC sp_executesql N'UPDATE cfg.InstallState SET Value = N''{}'', UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N''SecurityInsight update'' WHERE Name = N''DataMove'' AND Value <> N''{}'' AND @mine = 0', N'@mine bit', @mine = @siDataMoveMine;
 
 -- A STAGED TEMPLATE PACK NEVER CHANGES ONCE STAGED: its version, origin, SHA-256 and text stay as staged, and the signed
 -- manifest kept with it is only ever ADDED (never changed or taken away). An update that does more is refused, whoever
@@ -4604,3 +4674,467 @@ CREATE INDEX IX_GuardEvent_Key ON cfg.GuardEvent (GuardKey, Id) INCLUDE (Outcome
 -- The change log newest first over every name (the settings history and change log without a name): the same narrow walk.
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ChangeLog_Recent' AND object_id = OBJECT_ID('cfg.ChangeLog'))
 CREATE INDEX IX_ChangeLog_Recent ON cfg.ChangeLog (ChangeId DESC) INCLUDE (Name, ChangedAt);
+
+-- =============================================================================================
+-- DATA-SI3-B004 (framework DATA-IN-SQL-1 point 2b): SETTINGS KEEP THEIR HISTORY, ONE WRITER, CONTROL SWITCHES, THE EDITION.
+-- =============================================================================================
+-- (1) cfg.Setting carries WHY a value changed and WHO APPROVED it (UpdatedBy is the person who changed it). Nullable, no
+--     default: every row and every writer stays as it was.
+IF COL_LENGTH('cfg.Setting', 'ChangedReason') IS NULL
+ALTER TABLE cfg.Setting ADD ChangedReason NVARCHAR(400) NULL;
+
+IF COL_LENGTH('cfg.Setting', 'ApprovedBy') IS NULL
+ALTER TABLE cfg.Setting ADD ApprovedBy NVARCHAR(256) NULL;
+
+-- (2) SYSTEM-VERSIONED (temporal): the settings, the documents, the item overrides and the connectors
+--     keep every earlier version of every row in their history table (cfg.<Table>History), written by SQL Server
+--     itself in the writing transaction -- whoever wrote. The period columns are HIDDEN: SELECT *, the snapshot view, the
+--     backups and every reader see the columns they saw before. Two guarded steps per table (each a no-op once done): the
+--     period columns, then versioning ON. They keep their history for as long as the install exists. The install's own
+--     state (cfg.InstallState) has the period columns only: many jobs write it at the same time (engine\pro-settings\
+--     SI-SettingsHistory.ps1 says why it is not versioned).
+--     Run in batches of their own (EXEC): the period columns do not exist when this file is compiled.
+--     Switching versioning ON needs more than the updater's rights (db_ddladmin + db_datawriter -- proven on the test server):
+--     the step below runs only for a caller that holds CONTROL on the table; the updater skips it (one info line, never a hold)
+--     and the DATABASE SETUP JOB caj-si-dbinit switches it on with its admin-group rights (engine\pro-settings\
+--     SI-SettingsHistory.ps1, step 'settings-history': the period columns first when missing, then versioning on).
+IF COL_LENGTH('cfg.Setting', 'ValidFrom') IS NULL AND OBJECT_ID('cfg.Setting') IS NOT NULL
+EXEC (N'ALTER TABLE cfg.Setting ADD
+    ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_Setting_ValidFrom DEFAULT SYSUTCDATETIME(),
+    ValidTo   DATETIME2(7) GENERATED ALWAYS AS ROW END   HIDDEN NOT NULL CONSTRAINT DF_Setting_ValidTo   DEFAULT CONVERT(DATETIME2(7), ''9999-12-31 23:59:59.9999999''),
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);');
+
+IF COL_LENGTH('cfg.Setting', 'ValidFrom') IS NOT NULL AND OBJECTPROPERTY(OBJECT_ID('cfg.Setting'), 'TableTemporalType') = 0 AND HAS_PERMS_BY_NAME(N'cfg.Setting', N'OBJECT', N'CONTROL') = 1
+EXEC (N'ALTER TABLE cfg.Setting SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.SettingHistory, DATA_CONSISTENCY_CHECK = ON));');
+
+IF COL_LENGTH('cfg.Document', 'ValidFrom') IS NULL AND OBJECT_ID('cfg.Document') IS NOT NULL
+EXEC (N'ALTER TABLE cfg.Document ADD
+    ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_Document_ValidFrom DEFAULT SYSUTCDATETIME(),
+    ValidTo   DATETIME2(7) GENERATED ALWAYS AS ROW END   HIDDEN NOT NULL CONSTRAINT DF_Document_ValidTo   DEFAULT CONVERT(DATETIME2(7), ''9999-12-31 23:59:59.9999999''),
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);');
+
+IF COL_LENGTH('cfg.Document', 'ValidFrom') IS NOT NULL AND OBJECTPROPERTY(OBJECT_ID('cfg.Document'), 'TableTemporalType') = 0 AND HAS_PERMS_BY_NAME(N'cfg.Document', N'OBJECT', N'CONTROL') = 1
+EXEC (N'ALTER TABLE cfg.Document SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.DocumentHistory, DATA_CONSISTENCY_CHECK = ON));');
+
+IF COL_LENGTH('cfg.ItemOverride', 'ValidFrom') IS NULL AND OBJECT_ID('cfg.ItemOverride') IS NOT NULL
+EXEC (N'ALTER TABLE cfg.ItemOverride ADD
+    ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_ItemOverride_ValidFrom DEFAULT SYSUTCDATETIME(),
+    ValidTo   DATETIME2(7) GENERATED ALWAYS AS ROW END   HIDDEN NOT NULL CONSTRAINT DF_ItemOverride_ValidTo   DEFAULT CONVERT(DATETIME2(7), ''9999-12-31 23:59:59.9999999''),
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);');
+
+IF COL_LENGTH('cfg.ItemOverride', 'ValidFrom') IS NOT NULL AND OBJECTPROPERTY(OBJECT_ID('cfg.ItemOverride'), 'TableTemporalType') = 0 AND HAS_PERMS_BY_NAME(N'cfg.ItemOverride', N'OBJECT', N'CONTROL') = 1
+EXEC (N'ALTER TABLE cfg.ItemOverride SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.ItemOverrideHistory, DATA_CONSISTENCY_CHECK = ON));');
+
+IF COL_LENGTH('cfg.Connector', 'ValidFrom') IS NULL AND OBJECT_ID('cfg.Connector') IS NOT NULL
+EXEC (N'ALTER TABLE cfg.Connector ADD
+    ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_Connector_ValidFrom DEFAULT SYSUTCDATETIME(),
+    ValidTo   DATETIME2(7) GENERATED ALWAYS AS ROW END   HIDDEN NOT NULL CONSTRAINT DF_Connector_ValidTo   DEFAULT CONVERT(DATETIME2(7), ''9999-12-31 23:59:59.9999999''),
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);');
+
+IF COL_LENGTH('cfg.Connector', 'ValidFrom') IS NOT NULL AND OBJECTPROPERTY(OBJECT_ID('cfg.Connector'), 'TableTemporalType') = 0 AND HAS_PERMS_BY_NAME(N'cfg.Connector', N'OBJECT', N'CONTROL') = 1
+EXEC (N'ALTER TABLE cfg.Connector SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.ConnectorHistory, DATA_CONSISTENCY_CHECK = ON));');
+
+IF COL_LENGTH('cfg.InstallState', 'ValidFrom') IS NULL AND OBJECT_ID('cfg.InstallState') IS NOT NULL
+EXEC (N'ALTER TABLE cfg.InstallState ADD
+    ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_InstallState_ValidFrom DEFAULT SYSUTCDATETIME(),
+    ValidTo   DATETIME2(7) GENERATED ALWAYS AS ROW END   HIDDEN NOT NULL CONSTRAINT DF_InstallState_ValidTo   DEFAULT CONVERT(DATETIME2(7), ''9999-12-31 23:59:59.9999999''),
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);');
+
+-- (2b) si_setting_writer (security review 3.1.112 findings 1 + 2, DATA-SI3-B004): a role with NO right of its own. It marks exactly
+--     the principals that could write cfg.Setting directly before this release -- every user with a direct INSERT / UPDATE grant on
+--     the table (the web app's user of an older install), and the updater's user when IT applies this schema -- never the engine.
+--     cfg.SettingSet admits db_owner, si_updater, si_web and this role only (never a bare db_datawriter or si_audit_writer), and the
+--     post-roll DENY on cfg.Setting binds its members (the updater cannot DENY itself: it is bound through this role). Created and
+--     filled only by a caller with the right to (the owner, or the updater while it holds db_securityadmin); idempotent. New
+--     installs add the web app's user (pro-management\deploy\SI-ManagementGrants.ps1) and the updater's
+--     (engine\pro-settings\SI-ProSchema.ps1 Get-SIUpdaterDatabaseAccessSql).
+IF DATABASE_PRINCIPAL_ID(N'si_setting_writer') IS NULL AND (IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1)
+EXEC (N'CREATE ROLE si_setting_writer AUTHORIZATION dbo');
+
+IF DATABASE_PRINCIPAL_ID(N'si_setting_writer') IS NOT NULL AND (IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1)
+BEGIN
+    DECLARE @swUsers TABLE (n sysname NOT NULL PRIMARY KEY);
+    INSERT @swUsers (n)
+    SELECT DISTINCT p.name FROM sys.database_permissions AS dp JOIN sys.database_principals AS p ON p.principal_id = dp.grantee_principal_id
+     WHERE dp.class = 1 AND dp.major_id = OBJECT_ID(N'cfg.Setting') AND dp.permission_name IN (N'INSERT', N'UPDATE') AND dp.state IN ('G', 'W')
+       AND p.type NOT IN ('R', 'A') AND p.principal_id > 4 AND ISNULL(IS_ROLEMEMBER(N'si_engine', p.name), 0) = 0;
+    IF ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) = 0 AND USER_NAME() <> N'dbo' AND ISNULL(IS_ROLEMEMBER(N'si_engine'), 0) = 0
+       AND NOT EXISTS (SELECT 1 FROM @swUsers WHERE n = USER_NAME())
+        INSERT @swUsers (n) VALUES (USER_NAME());
+    DECLARE @swName sysname, @swSql nvarchar(400);
+    DECLARE swCur CURSOR LOCAL FAST_FORWARD FOR SELECT n FROM @swUsers;
+    OPEN swCur; FETCH NEXT FROM swCur INTO @swName;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        IF ISNULL(IS_ROLEMEMBER(N'si_setting_writer', @swName), 0) = 0 BEGIN SET @swSql = N'ALTER ROLE si_setting_writer ADD MEMBER ' + QUOTENAME(@swName); EXEC (@swSql); END
+        FETCH NEXT FROM swCur INTO @swName;
+    END
+    CLOSE swCur; DEALLOCATE swCur;
+END
+
+-- (2c) THE CONTROL SWITCHES (framework 2b: a switch that can silence a control), ONE list: the settings catalog's control entries
+--     (config\settings.catalog.locked.json "control" / "failSafe" -- SIv3-SettingStore.Tests.ps1 holds the two equal, name for
+--     name). cfg.SettingSet takes a switch's safe value from it, and cfg.TR_Setting_ControlAudit writes the audit row
+--     settings.control.changed for EVERY change of one, whoever writes the table (security review 3.1.112 finding 4).
+EXEC (N'CREATE OR ALTER FUNCTION cfg.SettingControlSwitch() RETURNS TABLE AS RETURN
+    -- >>> CONTROL SWITCHES (config\settings.catalog.locked.json control / failSafe)
+    SELECT v.Name, v.FailSafe FROM (VALUES
+        (N''SI_DataHealth_Enabled'', N''true''), (N''SI_Guard_AssetPropertiesCollectionChange_Enabled'', N''true''),
+        (N''SI_Guard_AssetPropertiesCollectionChange_Mail'', N''true''), (N''SI_Guard_AuditRetentionRefused_Enabled'', N''true''), (N''SI_Guard_AuditRetentionRefused_Mail'', N''true''), (N''SI_Guard_CiBuildConcurrent_Enabled'', N''true''),
+        (N''SI_Guard_CiBuildConcurrent_Mail'', N''true''), (N''SI_Guard_CmdbHandoffMassChange_Enabled'', N''true''), (N''SI_Guard_CmdbHandoffMassChange_Mail'', N''true''), (N''SI_Guard_CmdbServicenowCreateGate_Enabled'', N''true''),
+        (N''SI_Guard_CmdbServicenowCreateGate_Mail'', N''true''), (N''SI_Guard_CmdbServicenowServiceModel_Enabled'', N''true''), (N''SI_Guard_CmdbServicenowServiceModel_Mail'', N''true''), (N''SI_Guard_CmdbServicenowUnreachable_Enabled'', N''true''),
+        (N''SI_Guard_CmdbServicenowUnreachable_Mail'', N''true''), (N''SI_Guard_CmdbSqlCollapse_Enabled'', N''true''), (N''SI_Guard_CmdbSqlCollapse_Mail'', N''true''), (N''SI_Guard_CmdbSqlEmptySnapshot_Enabled'', N''true''),
+        (N''SI_Guard_CmdbSqlEmptySnapshot_Mail'', N''true''), (N''SI_Guard_CmdbSqlNoCorrelationMap_Enabled'', N''true''), (N''SI_Guard_CmdbSqlNoCorrelationMap_Mail'', N''true''), (N''SI_Guard_CmdbSqlSnapshotIncomplete_Enabled'', N''true''),
+        (N''SI_Guard_CmdbSqlSnapshotIncomplete_Mail'', N''true''), (N''SI_Guard_CmdbSqlStale_Enabled'', N''true''), (N''SI_Guard_CmdbSqlStale_Mail'', N''true''), (N''SI_Guard_CollectionSourceAssetDrop_Enabled'', N''true''),
+        (N''SI_Guard_CollectionSourceAssetDrop_Mail'', N''true''), (N''SI_Guard_DataoutServicenowPushHeld_Enabled'', N''true''), (N''SI_Guard_DataoutServicenowPushHeld_Mail'', N''true''), (N''SI_Guard_DataPublishedStale_Enabled'', N''true''),
+        (N''SI_Guard_DataPublishedStale_Mail'', N''true''), (N''SI_Guard_DatasyncAssetKindDropped_Enabled'', N''true''), (N''SI_Guard_DatasyncAssetKindDropped_Mail'', N''true''), (N''SI_Guard_DatasyncCollectionHeld_Enabled'', N''true''),
+        (N''SI_Guard_DatasyncCollectionHeld_Mail'', N''true''), (N''SI_Guard_DatasyncCollectionRefused_Enabled'', N''true''), (N''SI_Guard_DatasyncCollectionRefused_Mail'', N''true''), (N''SI_Guard_DatasyncCollectionShortRead_Enabled'', N''true''),
+        (N''SI_Guard_DatasyncCollectionShortRead_Mail'', N''true''), (N''SI_Guard_ExemptionBulkRefused_Enabled'', N''true''), (N''SI_Guard_ExemptionBulkRefused_Mail'', N''true''), (N''SI_Guard_FlowRunCatchUp_Enabled'', N''true''),
+        (N''SI_Guard_FlowRunCatchUp_Mail'', N''true''), (N''SI_Guard_FlowStepInterrupted_Enabled'', N''true''), (N''SI_Guard_FlowStepInterrupted_Mail'', N''true''), (N''SI_Guard_FlowStepSkipped_Enabled'', N''true''),
+        (N''SI_Guard_FlowStepSkipped_Mail'', N''true''), (N''SI_Guard_FlowStepStartFailed_Enabled'', N''true''), (N''SI_Guard_FlowStepStartFailed_Mail'', N''true''), (N''SI_Guard_IngestRowsShortCount_Enabled'', N''true''),
+        (N''SI_Guard_IngestRowsShortCount_Mail'', N''true''), (N''SI_Guard_JobExecutionPreviousRunning_Enabled'', N''true''), (N''SI_Guard_JobExecutionPreviousRunning_Mail'', N''true''), (N''SI_Guard_JobRunThrottledStuck_Enabled'', N''true''),
+        (N''SI_Guard_JobRunThrottledStuck_Mail'', N''true''), (N''SI_Guard_LicenceStateGrace_Enabled'', N''true''), (N''SI_Guard_LicenceStateGrace_Mail'', N''true''), (N''SI_Guard_LicenceStateInvalid_Enabled'', N''true''),
+        (N''SI_Guard_LicenceStateInvalid_Mail'', N''true''), (N''SI_Guard_RaBucketCountJump_Enabled'', N''true''), (N''SI_Guard_RaBucketCountJump_Mail'', N''true''), (N''SI_Guard_RaOutputColumnEmptied_Enabled'', N''true''),
+        (N''SI_Guard_RaOutputColumnEmptied_Mail'', N''true''), (N''SI_Guard_RaOutputRowDrop_Enabled'', N''true''), (N''SI_Guard_RaOutputRowDrop_Mail'', N''true''), (N''SI_Guard_SchemaGateRefused_Enabled'', N''true''),
+        (N''SI_Guard_SchemaGateRefused_Mail'', N''true''), (N''SI_Guard_UpdateSchemaFailed_Enabled'', N''true''), (N''SI_Guard_UpdateSchemaFailed_Mail'', N''true''), (N''SI_Guard_VulnConnectorCloseCeiling_Enabled'', N''true''),
+        (N''SI_Guard_VulnConnectorCloseCeiling_Mail'', N''true''), (N''SI_Guard_VulnConnectorCollapse_Enabled'', N''true''), (N''SI_Guard_VulnConnectorCollapse_Mail'', N''true''), (N''SI_Guard_VulnConnectorEmptySnapshot_Enabled'', N''true''),
+        (N''SI_Guard_VulnConnectorEmptySnapshot_Mail'', N''true''), (N''SI_Guard_VulnConnectorRefused_Enabled'', N''true''), (N''SI_Guard_VulnConnectorRefused_Mail'', N''true''), (N''SI_Guard_VulnConnectorRunIncomplete_Enabled'', N''true''),
+        (N''SI_Guard_VulnConnectorRunIncomplete_Mail'', N''true''), (N''SI_Guard_VulnConnectorScopeChanged_Enabled'', N''true''), (N''SI_Guard_VulnConnectorScopeChanged_Mail'', N''true''), (N''SI_Guard_VulnConnectorSnapshotIncomplete_Enabled'', N''true''),
+        (N''SI_Guard_VulnConnectorSnapshotIncomplete_Mail'', N''true''), (N''SI_Guard_VulnConnectorTargetIncomplete_Enabled'', N''true''), (N''SI_Guard_VulnConnectorTargetIncomplete_Mail'', N''true''), (N''SI_GuardMail_Enabled'', N''true''),
+        (N''SI_Guard_SignedrequestKeysWait_Enabled'', N''true''), (N''SI_Guard_SignedrequestKeysWait_Mail'', N''true''), (N''SI_Guard_SignedrequestChangeRefused_Enabled'', N''true''), (N''SI_Guard_SignedrequestChangeRefused_Mail'', N''true''),
+        (N''SI_Guards_Enabled'', N''true''), (N''SI_Inside_Exempt'', N''[]''), (N''SI_InvardiaUpdate_Enabled'', N''true''),
+        (N''SI_SecurityBaseline_KvPurgeProtection'', N''true''),
+        (N''SI_SecurityBaseline_NewInstall'', N''true''), (N''SI_Telemetry_Enabled'', N''true''), (N''SI_Updater_Block'', N''[]''), (N''SI_Updater_SqlLeastPrivilege'', N''"apply"''), (N''SI_Uplink_SizingLiveRead'', N''true'')
+    ) AS v (Name, FailSafe)
+    -- <<< CONTROL SWITCHES
+');
+
+-- (3) THE ONE WRITER OF cfg.Setting. Every product writer -- Set-SIProSetting (setup, the import, the updater's control-plane
+--     step), the web app's settings save and its undo / restore, the updater's own steps and the release's setup steps --
+--     writes a setting ONLY through this procedure; the web app and the updater lose their direct write right on the table
+--     (DENY, applied after the roll -- container\updater\_shared\SI-UpdaterSettingDeny.ps1). dbo-owned: its own statements
+--     pass by ownership chaining. In ONE transaction (the caller's when it has one open -- the web app's v2.2 import check
+--     and its read-back stay in its batch): the row read under lock; Stale (the version or the value the caller read moved
+--     on), Kept (@IfAbsent and a row is there) or Same (the value is already stored: nothing written, no change-log row, no
+--     history row); else the write, its cfg.ChangeLog row and -- for a CONTROL SWITCH -- one audit row
+--     settings.control.changed (who, when, the value before and after). A control switch (framework 2b: a switch that can
+--     silence a control) is applied at once, whoever changes it -- no second approval (owner 2026-12-22: "there should be
+--     no second approval"); @ApprovedBy stays an optional column. The list below is the settings catalog's control entries
+--     (config\settings.catalog.locked.json "control" / "failSafe") -- SIv3-SettingStore.Tests.ps1 holds the two equal, name
+--     for name.
+--     Answers one row (Outcome, Version, StoredRow, StoredValueJson, StoredKeyVaultSecretName, OldValue, Control) and @Result;
+--     @Quiet = 1 answers only @Result (a caller whose own batch answers with a row of its own).
+--     The engine never writes a setting (si_engine is refused, as its DENY on the table already says).
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.SettingSet
+    @Name NVARCHAR(128), @Scope NVARCHAR(64), @Action NVARCHAR(8) = N''Set'',
+    @ValueJson NVARCHAR(MAX) = NULL, @KvName NVARCHAR(256) = NULL,
+    @ChangedBy NVARCHAR(256), @Reason NVARCHAR(400) = NULL, @ApprovedBy NVARCHAR(256) = NULL,
+    @ExpectedVersion BIGINT = NULL, @CheckVersion BIT = 0, @ExpectedValueJson NVARCHAR(MAX) = NULL, @IfAbsent BIT = 0,
+    @LogKind NVARCHAR(16) = NULL, @Quiet BIT = 0, @Result NVARCHAR(16) = NULL OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 1 AND ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1
+        THROW 51970, N''the engine never writes a setting -- nothing was written'', 1;
+    -- security review 3.1.112 finding 2: an explicit allow list -- setup / an admin (db_owner), the updater (si_updater, or
+    -- si_setting_writer on an install without the signed grant procedure) and the web app (si_web, or si_setting_writer: an older
+    -- install''s web user with its direct grant). Never a bare db_datawriter, never si_audit_writer (the audit trail''s role).
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_updater''), 0) <> 1
+       AND ISNULL(IS_ROLEMEMBER(N''si_web''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_setting_writer''), 0) <> 1
+        THROW 51971, N''only setup, the updater or the web app writes a setting -- nothing was written'', 1;
+    SET @ChangedBy = LTRIM(RTRIM(@ChangedBy)); SET @ApprovedBy = NULLIF(LTRIM(RTRIM(@ApprovedBy)), N'''');
+    SET @Reason = NULLIF(LTRIM(RTRIM(@Reason)), N'''');
+    IF @ChangedBy IS NULL OR @ChangedBy = N'''' THROW 51972, N''a setting change names who made it -- nothing was written'', 1;
+    IF @Action IS NULL OR @Action NOT IN (N''Set'', N''Reset'') THROW 51973, N''a setting change is Set or Reset -- nothing was written'', 1;
+    IF @Name IS NULL OR LEN(@Name) = 0 OR @Scope IS NULL OR NOT (@Scope = N''solution'' OR @Scope LIKE N''engine:_%'')
+        THROW 51974, N''a setting change names the setting and its scope (solution or engine:<folder>) -- nothing was written'', 1;
+    IF @Action = N''Set'' AND @ValueJson IS NOT NULL AND @KvName IS NOT NULL
+        THROW 51975, N''a setting holds a value or a Key Vault secret name, never both -- nothing was written'', 1;
+    IF @Action = N''Set'' AND @ValueJson IS NULL AND @KvName IS NULL SET @ValueJson = N''null'';
+    -- security review 3.1.112 (later list, item 10): a SECRET setting holds a Key Vault secret NAME, never a value -- refused here for
+    -- every caller, so no secret ever reaches cfg.Setting, cfg.ChangeLog, the audit trail or cfg.SettingHistory (which keeps it)
+    -- >>> SECRET SETTINGS (config\settings.catalog.locked.json "secret": true -- SIv3-SettingStore.Tests.ps1 holds the two equal)
+    IF @Action = N''Set'' AND @ValueJson IS NOT NULL AND @ValueJson <> N''null'' AND @Name IN (N''OpenAI_apiKey'', N''SHODAN_ApiKey'', N''SI_Bootstrap_UseClientSecret'', N''SI_Graph_Secret'', N''SI_LogIngest_Secret'', N''SI_Shodan_ApiKey'', N''SI_SPN_Secret'', N''SMTPPassword'', N''SpnClientSecret'', N''SpnSecretName'')
+        THROW 51978, N''a secret setting holds the NAME of its Key Vault secret, never a value -- nothing was written'', 1;
+    -- <<< SECRET SETTINGS
+    IF @Action = N''Set'' AND @ValueJson IS NOT NULL AND ISJSON(N''['' + @ValueJson + N'']'') <> 1
+        THROW 51976, N''the value is not JSON -- nothing was written'', 1;
+    IF @Action = N''Reset'' BEGIN SET @ValueJson = NULL; SET @KvName = NULL; END
+    -- the control switches: ONE list, cfg.SettingControlSwitch() (security review 3.1.112 finding 4: the audit trigger reads it too)
+    DECLARE @failSafe NVARCHAR(400) = (SELECT FailSafe FROM cfg.SettingControlSwitch() WHERE Name = @Name);
+    DECLARE @own BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @own = 1 BEGIN TRAN;
+    DECLARE @exists BIT = 0, @cur BIGINT = NULL, @curValue NVARCHAR(MAX) = NULL, @curKv NVARCHAR(256) = NULL;
+    SELECT @exists = 1, @cur = CONVERT(BIGINT, RowVersion), @curValue = ValueJson, @curKv = KeyVaultSecretName
+      FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name AND Scope = @Scope;
+    DECLARE @old NVARCHAR(MAX) = CASE WHEN @exists = 1 THEN COALESCE(@curValue, N''keyvault:'' + @curKv) END;
+    DECLARE @outcome NVARCHAR(16) = NULL;
+    IF @CheckVersion = 1 AND ((@ExpectedVersion IS NULL AND @exists = 1) OR (@ExpectedVersion IS NOT NULL AND (@exists = 0 OR @cur <> @ExpectedVersion)))
+        SET @outcome = N''Stale'';
+    ELSE IF @ExpectedValueJson IS NOT NULL AND (@exists = 0 OR LOWER(ISNULL(@curValue, N'''')) <> LOWER(@ExpectedValueJson))
+        SET @outcome = N''Stale'';
+    ELSE IF @IfAbsent = 1 AND @exists = 1
+        SET @outcome = N''Kept'';
+    ELSE IF @Action = N''Reset'' AND @exists = 0
+        SET @outcome = N''Same'';
+    ELSE IF @Action = N''Set'' AND @exists = 1
+         AND ((@KvName IS NOT NULL AND @curValue IS NULL AND @curKv = @KvName)
+           OR (@KvName IS NULL AND @curKv IS NULL AND @curValue COLLATE Latin1_General_BIN2 = @ValueJson COLLATE Latin1_General_BIN2))
+        SET @outcome = N''Same'';
+    IF @outcome IS NULL
+    BEGIN
+        -- the journal trigger (cfg.TR_Setting_Journal) records the reason and the approver of THIS write
+        DECLARE @prevReason SQL_VARIANT = SESSION_CONTEXT(N''si.cfg.reason''), @prevApproved SQL_VARIANT = SESSION_CONTEXT(N''si.cfg.approvedBy'');
+        IF @Reason IS NOT NULL EXEC sys.sp_set_session_context @key = N''si.cfg.reason'', @value = @Reason;
+        IF @ApprovedBy IS NOT NULL EXEC sys.sp_set_session_context @key = N''si.cfg.approvedBy'', @value = @ApprovedBy;
+        -- security review 3.1.112 finding 4: the control-switch audit row is written by cfg.TR_Setting_ControlAudit for EVERY writer;
+        -- this write tells it who and why (a write without these keys is recorded as a direct write to the table)
+        DECLARE @prevVia SQL_VARIANT = SESSION_CONTEXT(N''si.cfg.via''), @prevBy SQL_VARIANT = SESSION_CONTEXT(N''si.cfg.changedBy''), @prevWhy SQL_VARIANT = SESSION_CONTEXT(N''si.cfg.auditReason'');
+        EXEC sys.sp_set_session_context @key = N''si.cfg.via'', @value = N''SettingSet'';
+        EXEC sys.sp_set_session_context @key = N''si.cfg.changedBy'', @value = @ChangedBy;
+        EXEC sys.sp_set_session_context @key = N''si.cfg.auditReason'', @value = @Reason;
+        IF @Action = N''Reset''
+            DELETE FROM cfg.Setting WHERE Name = @Name AND Scope = @Scope;
+        ELSE IF @exists = 1
+            UPDATE cfg.Setting SET ValueJson = @ValueJson, KeyVaultSecretName = @KvName, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@ChangedBy, 256),
+                   ChangedReason = @Reason, ApprovedBy = @ApprovedBy
+             WHERE Name = @Name AND Scope = @Scope;
+        ELSE
+            INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy, ChangedReason, ApprovedBy)
+            VALUES (@Name, @Scope, @ValueJson, @KvName, LEFT(@ChangedBy, 256), @Reason, @ApprovedBy);
+        INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
+        VALUES (@Name, @Scope, @LogKind, @Action, @old, CASE WHEN @Action = N''Reset'' THEN NULL ELSE COALESCE(@ValueJson, N''keyvault:'' + @KvName) END, LEFT(@ChangedBy, 256), @Reason);
+        EXEC sys.sp_set_session_context @key = N''si.cfg.via'', @value = @prevVia;
+        EXEC sys.sp_set_session_context @key = N''si.cfg.changedBy'', @value = @prevBy;
+        EXEC sys.sp_set_session_context @key = N''si.cfg.auditReason'', @value = @prevWhy;
+        EXEC sys.sp_set_session_context @key = N''si.cfg.reason'', @value = @prevReason;
+        EXEC sys.sp_set_session_context @key = N''si.cfg.approvedBy'', @value = @prevApproved;
+        SET @outcome = N''Saved'';
+    END
+    -- the row READ BACK as stored, in the same transaction (the web app shows this, never the request); @Quiet = 1: only the
+    -- @Result output (a caller whose own batch answers with its own row)
+    SET @Result = @outcome;
+    IF @Quiet = 0
+    SELECT @outcome AS Outcome, CONVERT(BIGINT, s.RowVersion) AS Version, CASE WHEN s.Name IS NULL THEN 0 ELSE 1 END AS StoredRow,
+           s.ValueJson AS StoredValueJson, s.KeyVaultSecretName AS StoredKeyVaultSecretName, @old AS OldValue,
+           CASE WHEN @failSafe IS NULL THEN 0 ELSE 1 END AS Control
+      FROM (SELECT 1 AS One) AS one LEFT JOIN cfg.Setting AS s ON s.Name = @Name AND s.Scope = @Scope;
+    IF @own = 1 COMMIT;
+END');
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT EXECUTE ON OBJECT::cfg.SettingSet TO public;
+
+-- (3b) EVERY CHANGE OF A CONTROL SWITCH IS AUDITED, WHOEVER MAKES IT (security review 3.1.112 finding 4, DATA-SI3-B004): one
+--     audit row settings.control.changed per changed control row -- written here, for every writer of cfg.Setting: through
+--     cfg.SettingSet (who and why come from it) or straight into the table (an admin, a db_owner support session, an older
+--     web app or updater during the update window): then the actor is sql:<database user> and the reason says so. A write
+--     that leaves the value as it was writes nothing. Dbo-owned: its insert into the trail passes by ownership chaining.
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_Setting_ControlAudit ON cfg.Setting AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @via NVARCHAR(32) = CAST(SESSION_CONTEXT(N''si.cfg.via'') AS NVARCHAR(32));
+    DECLARE @by NVARCHAR(256) = CASE WHEN @via = N''SettingSet'' THEN CAST(SESSION_CONTEXT(N''si.cfg.changedBy'') AS NVARCHAR(256)) END;
+    DECLARE @why NVARCHAR(400) = CASE WHEN @via = N''SettingSet'' THEN CAST(SESSION_CONTEXT(N''si.cfg.auditReason'') AS NVARCHAR(400))
+                                      ELSE N''written to the table directly, not through cfg.SettingSet'' END;
+    DECLARE @asrc NVARCHAR(16) = CAST(SESSION_CONTEXT(N''si.audit.source'') AS NVARCHAR(16));
+    IF @asrc NOT IN (N''web'', N''job'', N''engine'', N''setup'', N''api'', N''portal'') SET @asrc = NULL;
+    INSERT cfg.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, BeforeJson, AfterJson, CorrelationId)
+    SELECT N''settings.control.changed'',
+           LEFT(COALESCE(@by, N''sql:'' + USER_NAME()), 256), @asrc, LEFT(x.Name + N'' ('' + x.Scope + N'')'', 400), @why, N''ok'',
+           (SELECT x.Name AS name, x.Scope AS scope, x.OldValue AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES),
+           (SELECT x.Name AS name, x.Scope AS scope, x.Act AS action, x.NewValue AS value, c.FailSafe AS failSafe, LEFT(COALESCE(@by, N''sql:'' + USER_NAME()), 256) AS changedBy,
+                   x.ApprovedBy AS approvedBy, CASE WHEN @by IS NULL THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS direct FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES),
+           CAST(SESSION_CONTEXT(N''si.audit.cid'') AS NVARCHAR(64))
+      FROM (SELECT COALESCE(i.Name, d.Name) AS Name, COALESCE(i.Scope, d.Scope) AS Scope,
+                   CASE WHEN d.Name IS NULL THEN NULL ELSE COALESCE(d.ValueJson, N''keyvault:'' + d.KeyVaultSecretName) END AS OldValue,
+                   CASE WHEN i.Name IS NULL THEN NULL ELSE COALESCE(i.ValueJson, N''keyvault:'' + i.KeyVaultSecretName) END AS NewValue,
+                   CASE WHEN i.Name IS NULL THEN N''Reset'' ELSE N''Set'' END AS Act, i.ApprovedBy
+              FROM inserted AS i FULL OUTER JOIN deleted AS d ON d.Name = i.Name AND d.Scope = i.Scope) AS x
+      JOIN cfg.SettingControlSwitch() AS c ON c.Name = x.Name
+     WHERE ISNULL(x.OldValue, N''<none>'') COLLATE Latin1_General_BIN2 <> ISNULL(x.NewValue, N''<none>'') COLLATE Latin1_General_BIN2;
+END');
+
+-- (4) THE RECORDED EDITION: one cfg.InstallState row 'Edition' (community | pro), written ONLY through this procedure, by setup,
+--     the guided install and the updater. The edition chosen at install decides the update route, the consent default, the
+--     telemetry edition, the database size, the mail header and the AI summary default; a licence only unlocks Pro
+--     features. One-way: community -> pro (Upgrade-SIToPro, or the updater on a valid Pro licence naming this tenant --
+--     Invardia ruling 2026-12-22); NEVER pro -> community. The evidence (JSON) and the reason go to the audit trail.
+--     Outcome Recorded | Same | Upgraded -- the caller raises the one alert on
+--     Upgraded. TR_InstallState_Edition below holds the same rules for every writer (never removed, never back to community).
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.InstallEditionSet @Edition NVARCHAR(16), @SetBy NVARCHAR(256), @Reason NVARCHAR(400), @Evidence NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 1 AND ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1
+        THROW 51980, N''the engine never records the edition -- nothing was written'', 1;
+    -- security review 3.1.112 finding 2: setup / an admin (db_owner) and the updater only (si_updater, or si_setting_writer when
+    -- it is not the web app: no si_web, no si_audit_writer) -- never a bare db_datawriter
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_updater''), 0) <> 1
+       AND NOT (ISNULL(IS_ROLEMEMBER(N''si_setting_writer''), 0) = 1 AND ISNULL(IS_ROLEMEMBER(N''si_web''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_audit_writer''), 0) <> 1)
+        THROW 51981, N''only setup or the updater records the edition -- nothing was written'', 1;
+    SET @Edition = LOWER(LTRIM(RTRIM(@Edition))); SET @SetBy = LTRIM(RTRIM(@SetBy)); SET @Reason = LTRIM(RTRIM(@Reason));
+    IF @Edition IS NULL OR @Edition NOT IN (N''community'', N''pro'') THROW 51982, N''the edition is community or pro -- nothing was written'', 1;
+    IF @SetBy IS NULL OR @SetBy = N'''' OR @Reason IS NULL OR @Reason = N'''' THROW 51983, N''the edition is recorded with who set it and why -- nothing was written'', 1;
+    IF @Evidence IS NULL OR ISJSON(@Evidence) <> 1 THROW 51984, N''the edition is recorded with its evidence (JSON) -- nothing was written'', 1;
+    BEGIN TRAN;
+    DECLARE @cur NVARCHAR(MAX) = (SELECT LOWER(LTRIM(RTRIM(Value))) FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N''Edition'');
+    DECLARE @outcome NVARCHAR(16);
+    IF @cur = @Edition SET @outcome = N''Same'';
+    ELSE IF @cur = N''pro'' AND @Edition = N''community''
+        THROW 51985, N''the recorded edition never goes from pro back to community -- nothing was written'', 1;
+    ELSE
+    BEGIN
+        IF @cur IS NULL
+            INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N''Edition'', @Edition, NULL, LEFT(@SetBy, 256));
+        ELSE
+            UPDATE cfg.InstallState SET Value = @Edition, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@SetBy, 256) WHERE Name = N''Edition'';
+        DECLARE @asrc NVARCHAR(16) = CAST(SESSION_CONTEXT(N''si.audit.source'') AS NVARCHAR(16));
+        IF @asrc NOT IN (N''web'', N''job'', N''engine'', N''setup'', N''api'', N''portal'') SET @asrc = NULL;
+        INSERT cfg.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, BeforeJson, AfterJson, CorrelationId)
+        VALUES (N''install.edition.set'', LEFT(@SetBy, 256), @asrc, N''Edition (install)'', LEFT(@Reason, 400), N''ok'',
+                (SELECT @cur AS edition FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES),
+                (SELECT @Edition AS edition, JSON_QUERY(CASE WHEN LEFT(LTRIM(@Evidence), 1) IN (N''{'', N''['') THEN @Evidence ELSE N''['' + @Evidence + N'']'' END) AS evidence FOR JSON PATH, WITHOUT_ARRAY_WRAPPER),
+                CAST(SESSION_CONTEXT(N''si.audit.cid'') AS NVARCHAR(64)));
+        SET @outcome = CASE WHEN @cur IS NULL THEN N''Recorded'' ELSE N''Upgraded'' END;
+    END
+    COMMIT;
+    SELECT @outcome AS Outcome, @Edition AS Edition, @cur AS Previous;
+END');
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT EXECUTE ON OBJECT::cfg.InstallEditionSet TO public;
+
+-- The recorded edition for EVERY writer of the table: never removed (nor renamed away), never back from pro, only
+-- community | pro. (The engine may not write it at all: TR_InstallState_UpdaterRows.)
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_InstallState_Edition ON cfg.InstallState AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''Edition'') AND NOT EXISTS (SELECT 1 FROM inserted WHERE Name = N''Edition'')
+        THROW 51986, N''cfg.InstallState: the recorded edition is never removed'', 1;
+    IF EXISTS (SELECT 1 FROM deleted AS d JOIN inserted AS i ON i.Name = d.Name WHERE d.Name = N''Edition''
+               AND LOWER(LTRIM(RTRIM(d.Value))) = N''pro'' AND LOWER(LTRIM(RTRIM(i.Value))) <> N''pro'')
+        THROW 51987, N''cfg.InstallState: the recorded edition never goes from pro back to community'', 1;
+    IF EXISTS (SELECT 1 FROM inserted WHERE Name = N''Edition'' AND LOWER(LTRIM(RTRIM(Value))) NOT IN (N''community'', N''pro''))
+        THROW 51988, N''cfg.InstallState: the recorded edition is community or pro'', 1;
+END');
+
+-- (5) THE MOVE'S RECORDS (DATA-SI3-B004, written by the updater's pre-roll step): what every job's environment held before the
+--     release that stops reading it (names only for Key Vault references, never a secret), and the row-by-row comparison of
+--     the effective value before and after. APPEND-ONLY: nobody updates or removes a row (DENY to public; the later release
+--     that drops the rows older than one proven cycle does it through a procedure of its own).
+IF OBJECT_ID('cfg.DataMoveSnapshot') IS NULL
+CREATE TABLE cfg.DataMoveSnapshot (
+    SnapshotId      BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_DataMoveSnapshot PRIMARY KEY,
+    MoveId          NVARCHAR(64)    NOT NULL,
+    JobName         NVARCHAR(128)   NOT NULL,
+    EnvJson         NVARCHAR(MAX)   NOT NULL,
+    ReleaseVersion  NVARCHAR(32)    NOT NULL,
+    TakenAt         DATETIME2(0)    NOT NULL CONSTRAINT DF_DataMoveSnapshot_TakenAt DEFAULT SYSUTCDATETIME(),
+    TakenBy         NVARCHAR(256)   NOT NULL,
+    CONSTRAINT CK_DataMoveSnapshot_Env CHECK (ISJSON(EnvJson) = 1)
+);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DataMoveSnapshot_Move' AND object_id = OBJECT_ID('cfg.DataMoveSnapshot'))
+CREATE INDEX IX_DataMoveSnapshot_Move ON cfg.DataMoveSnapshot (MoveId, JobName);
+
+IF OBJECT_ID('cfg.DataMoveResult') IS NULL
+CREATE TABLE cfg.DataMoveResult (
+    ResultId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_DataMoveResult PRIMARY KEY,
+    MoveId          NVARCHAR(64)    NOT NULL,
+    Name            NVARCHAR(128)   NOT NULL,
+    Scope           NVARCHAR(64)    NOT NULL,
+    BeforeJson      NVARCHAR(MAX)   NULL,
+    BeforeSource    NVARCHAR(64)    NULL,
+    AfterJson       NVARCHAR(MAX)   NULL,
+    AfterSource     NVARCHAR(64)    NULL,
+    Same            BIT             NOT NULL,
+    ComparedAt      DATETIME2(0)    NOT NULL CONSTRAINT DF_DataMoveResult_ComparedAt DEFAULT SYSUTCDATETIME()
+);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DataMoveResult_Move' AND object_id = OBJECT_ID('cfg.DataMoveResult'))
+CREATE INDEX IX_DataMoveResult_Move ON cfg.DataMoveResult (MoveId, Same);
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+DENY UPDATE, DELETE ON OBJECT::cfg.DataMoveSnapshot TO public;
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+DENY UPDATE, DELETE ON OBJECT::cfg.DataMoveResult TO public;
+
+-- DATA-SI3-B004: the updater writes the move's records (container\updater\_shared\SI-UpdaterDataMove.ps1) -- SELECT and INSERT for
+-- its role si_updater, nothing more; UPDATE / DELETE stay denied above. The role is made here when missing (as the install's
+-- database step and the grant procedure's admin run make it: no right of its own), so each GRANT stands in the guarded form and
+-- is a row of the signed grant procedure's list.
+IF DATABASE_PRINCIPAL_ID(N'si_updater') IS NULL AND (IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1)
+EXEC (N'CREATE ROLE si_updater AUTHORIZATION dbo');
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT SELECT, INSERT ON OBJECT::cfg.DataMoveSnapshot TO [si_updater];
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT SELECT, INSERT ON OBJECT::cfg.DataMoveResult TO [si_updater];
+
+-- >>> SQL-VA-BASELINE-1 GRANT RECORD (setup\_shared\SI-SqlVaBaseline.ps1, Get-SISqlVaSchemaSql) -- do not edit by hand
+
+-- the grant record: what THIS install's database job granted (a fixed-role membership or a signature), per database
+IF OBJECT_ID(N'cfg.SqlGrantRecord') IS NULL
+CREATE TABLE cfg.SqlGrantRecord (
+    RecordId       BIGINT          IDENTITY(1,1) NOT NULL CONSTRAINT PK_SqlGrantRecord PRIMARY KEY,
+    DatabaseName   SYSNAME         NOT NULL,
+    Kind           NVARCHAR(10)    NOT NULL CONSTRAINT CK_SqlGrantRecord_Kind CHECK (Kind IN (N'role', N'signature')),
+    Component      NVARCHAR(32)    NOT NULL CONSTRAINT CK_SqlGrantRecord_Component CHECK (Component IN (N'engine', N'web', N'mcp', N'tagging', N'updater', N'support-signer', N'grant-signer')),
+    PrincipalName  SYSNAME         NOT NULL,
+    PrincipalSid   VARBINARY(85)   NOT NULL,
+    PrincipalType  CHAR(1)         NOT NULL,
+    RoleName       SYSNAME         NULL,
+    ModuleName     NVARCHAR(260)   NULL,
+    CertThumbprint VARBINARY(64)   NULL,
+    ModuleSha      VARBINARY(32)   NULL,
+    Release        NVARCHAR(32)    NOT NULL,
+    RunId          NVARCHAR(128)   NOT NULL,
+    GrantedUtc     DATETIME2(0)    NOT NULL CONSTRAINT DF_SqlGrantRecord_GrantedUtc DEFAULT SYSUTCDATETIME(),
+    RevokedUtc     DATETIME2(0)    NULL,
+    RevokedRunId   NVARCHAR(128)   NULL
+);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_SqlGrantRecord_Active' AND object_id = OBJECT_ID('cfg.SqlGrantRecord'))
+CREATE UNIQUE INDEX UX_SqlGrantRecord_Active ON cfg.SqlGrantRecord (DatabaseName, Kind, PrincipalSid, RoleName, ModuleName) WHERE RevokedUtc IS NULL;
+
+-- the live sets of the three checks, as the database job read them (it sees every member); replaced per database per run
+IF OBJECT_ID(N'cfg.SqlVaLiveSet') IS NULL
+CREATE TABLE cfg.SqlVaLiveSet (
+    LiveId         BIGINT          IDENTITY(1,1) NOT NULL CONSTRAINT PK_SqlVaLiveSet PRIMARY KEY,
+    DatabaseName   SYSNAME         NOT NULL,
+    Kind           NVARCHAR(10)    NOT NULL CONSTRAINT CK_SqlVaLiveSet_Kind CHECK (Kind IN (N'read', N'member', N'signature')),
+    RoleName       SYSNAME         NULL,
+    PrincipalName  SYSNAME         NULL,
+    PrincipalSid   VARBINARY(85)   NULL,
+    PrincipalType  CHAR(1)         NULL,
+    ModuleName     NVARCHAR(260)   NULL,
+    SignerName     SYSNAME         NULL,
+    CertThumbprint VARBINARY(64)   NULL,
+    ModuleSha      VARBINARY(32)   NULL,
+    KeyRemoved     BIT             NULL,
+    JitOpen        INT             NULL,
+    Release        NVARCHAR(32)    NULL,
+    RunId          NVARCHAR(128)   NOT NULL,
+    ReadUtc        DATETIME2(0)    NOT NULL CONSTRAINT DF_SqlVaLiveSet_ReadUtc DEFAULT SYSUTCDATETIME()
+);
+
+-- only the database owner writes them (the database job, through the SQL admin group): the engine, the web app, the MCP
+-- server, asset tagging and the updater (db_datawriter) are refused -- the updater only reads them
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SqlGrantRecord_Owner ON cfg.SqlGrantRecord AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    THROW 51871, N''cfg.SqlGrantRecord: the grant record is written by the database setup job only'', 1;
+END');
+
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SqlVaLiveSet_Owner ON cfg.SqlVaLiveSet AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    THROW 51872, N''cfg.SqlVaLiveSet: the live sets are written by the database setup job only'', 1;
+END');
+
+-- <<< SQL-VA-BASELINE-1 GRANT RECORD

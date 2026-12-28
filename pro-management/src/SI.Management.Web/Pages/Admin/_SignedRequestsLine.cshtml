@@ -10,8 +10,8 @@
 @{
     var s = await SignedRequestStatus.LoadAsync(Sql, Log, Context.RequestAborted);
     var (state, text) = SignedRequestStatus.Line(s, DateTime.UtcNow);
-    var warn = state is SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted;
-    var cls = state switch { SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted => "notice warn", SignedRequestStatus.LineState.Unknown => "notice error", _ => "notice" };
+    var warn = state is SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted or SignedRequestStatus.LineState.KeysWait;
+    var cls = state switch { SignedRequestStatus.LineState.WouldRefuse or SignedRequestStatus.LineState.Reverted or SignedRequestStatus.LineState.KeysWait => "notice warn", SignedRequestStatus.LineState.Unknown => "notice error", _ => "notice" };
 }
 <section id="@SignedRequestStatus.Anchor" aria-label="Signed requests" data-signed-line data-signed-state="@state.ToString().ToLowerInvariant()">
     <p class="@cls" role="@(warn ? "alert" : "status")">@text</p>

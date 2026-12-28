@@ -17,6 +17,8 @@ BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-JobFlow.ps1')
+    # DATA-SI3-B004/B007: the file-backed pipeline documents are a TEST double now (the runner keeps them in SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     $script:Map = Get-SIJobFlowMap
     $script:Installed = @('updater', 'ptc', 'identity', 'azure', 'endpoint', 'publicip', 'risk-analysis', 'risk-analysis-detailed', 'asset-datasync')
     function script:J([string]$Name, [string]$Trigger, [string]$Cron = '', [string]$Remembered = '') { [pscustomobject]@{ Name = $Name; TriggerType = $Trigger; Cron = $Cron; RememberedCron = $Remembered } }
@@ -147,16 +149,6 @@ Describe 'Bootstrap, Install-SIUpdaterJob and the VM keep the updater on its own
         # the PATCH comes BEFORE the update (the read-modify-write sets a cron only on a Schedule job)
         $s.IndexOf("ConvertTo-SIArmJobTrigger -Job `$existing") | Should -BeLessThan $s.IndexOf("-Cron `$Schedule -Image `$image")
     }
-    It 'VM: the flow task never disables the updater''s task, and gives back one an earlier setup disabled' {
-        $d = New-SIDefaultJobFlow -Installed @('ptc') -Map $script:Map -StartTime '22:00' -TimeZone 'UTC'
-        $d.Steps = @((New-SIJobFlowStep -Job 'updater' -Stage 'collect')) + @($d.Steps)   # a stale custom definition
-        $tasks = @([pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = '1. Update'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\Update-SecurityInsight.ps1 -Apply' })
-        $r = Get-SIFlowTaskReplacePlan -Tasks $tasks -Definition $d -Map $script:Map   # returns its array as one object
-        $r.Count | Should -Be 0
-        $s = Get-Code 'setup\Install-SIFlowTask.ps1'
-        $s | Should -Match 'Test-SIJobFlowOwnSchedule -Job \(\[string\]\$_\.Job\)'
-        $s | Should -Match 'Enable-ScheduledTask -TaskPath \$t\.TaskPath'
-    }
 }
 
 Describe 'the pipeline never starts while an update runs (and the updater never starts under the pipeline)' {
@@ -205,22 +197,20 @@ Describe 'the pipeline never starts while an update runs (and the updater never 
         $code | Should -Match '\$updaterJobName = Get-SIInstallName -Role updater -Record \(Read-SIInstallNamesRecord -Store \$proStore\)'
         $code.IndexOf('$armSeams = $seams') | Should -BeLessThan $code.IndexOf('Add-SIJobFlowCollectParts') -Because 'kept before the wrapper replaces $seams'
     }
-    It 'what counts as a running update: a Running / Processing execution of the updater, or Update-SecurityInsight.ps1 on a VM' {
+    It 'what counts as a running update: a Running / Processing execution of the updater' {
         $now = [datetime]::SpecifyKind([datetime]'2026-10-06T03:10:00', 'Utc')
         $ex = { param($n, $s, $t) [pscustomobject]@{ name = $n; properties = [pscustomobject]@{ status = $s; startTime = $t } } }
         Get-SIPipelineUpdateRunning -Executions @((& $ex 'u-1' 'Succeeded' '2026-10-05T03:00:00Z')) -NowUtc $now | Should -BeNullOrEmpty
         Get-SIPipelineUpdateRunning -Executions @((& $ex 'u-2' 'Running' '2026-10-06T03:00:00Z')) -NowUtc $now | Should -Match 'caj-si-updater execution u-2'
         Get-SIPipelineUpdateRunning -Executions @((& $ex 'u-3' 'Processing' '2026-10-06T03:00:00Z')) -NowUtc $now | Should -Match 'u-3'
         Get-SIPipelineUpdateRunning -Executions @((& $ex 'u-4' 'Running' '2026-10-05T03:00:00Z')) -NowUtc $now | Should -BeNullOrEmpty -Because 'older than the updater can run: Azure''s stale record'
-        Get-SIPipelineUpdateRunning -Processes @('powershell.exe -File C:\SI\engine\flow\Invoke-SIJobFlowRun.ps1', 'powershell.exe -File "C:\SI\Update-SecurityInsight.ps1" -Apply') | Should -Match 'Update-SecurityInsight\.ps1 is running'
         Get-SIPipelineUpdateRunning | Should -BeNullOrEmpty
     }
-    It 'the runner asks before it starts anything: the updater''s executions (container), its script (VM)' {
+    It 'the runner asks before it starts anything: the updater''s executions' {
         $s = Get-Code 'engine\flow\Invoke-SIJobFlowRun.ps1'
         $s | Should -Match '/\{1\}/executions'' -f \$armSeams\.Base, \$updaterJobName'
         # 2026-11-06 (no fresh beat = dead): the container asks the liveness rule over the executions AND the lock rows
         $s | Should -Match 'Get-SIPipelineUpdateLiveness -Executions @\(\$r\.value\) -Locks \$updLocks -LocksKnown \$updKnown'
-        $s | Should -Match 'Get-SIPipelineUpdateRunning -Processes'
         $s | Should -Match 'Invoke-SIPipelineDrain .*-UpdateRunning \$updateRunning'
     }
     It 'a running pipeline run HOLDS the update (owner 2026-10-23, replaces the 2026-10-12 rule): the run gate decides, before the roll' -Tag 'PrivateRepo' {
@@ -233,7 +223,7 @@ Describe 'the pipeline never starts while an update runs (and the updater never 
         $s | Should -Match 'owner 2026-10-23'
         $s | Should -Match 'REPLACES the rule of\s+(#\s+)?2026-10-12'
         $s | Should -Match 'Invoke-SIUpdaterInvardiaPreRoll .*-WaitMinutes \$waitMin -SIRoot \$si'
-        $s | Should -Match "SI_UPDATER_WAIT_MINUTES"
+        $s | Should -Match "Get-SIUpdaterSettingText -Name 'SI_Updater_WaitMinutes'"   # DATA-SI3-B011: the setting, never the job variable
         # the gate comes before the roll, the size step and the template publish
         $s.IndexOf('$gr = & $passGate') | Should -BeLessThan $s.IndexOf('$roll = Invoke-SIUpdaterRoll')
         $s.IndexOf('$grS = & $passGate') | Should -BeLessThan $s.IndexOf('$null = Invoke-SIUpdaterSizingPass')

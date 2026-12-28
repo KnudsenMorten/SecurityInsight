@@ -1,0 +1,40 @@
+{
+  "version": "3.1.115",
+  "date": "2026-12-24",
+  "type": "security",
+  "summary": "Settings move into your database, Invardia's and the updater's rights are tighter, and updates and installs recover by themselves.",
+  "new": [
+    {
+      "title": "Settings live in your database, with history",
+      "text": "Every job, the updater, the web app and every setup script use the settings in your installation's database. Every change keeps the earlier version, who made it and why.",
+      "action": "If an update is held, your installation keeps its version: a connected installation needs nothing from you, otherwise send the update log to support."
+    },
+    {
+      "title": "The guided install is the only install",
+      "text": "The unattended setup, the local setup wizard and server installations are retired. Every installation runs as Azure Container Apps jobs with its own database.",
+      "action": "Install with the two lines of the guided install (Install-SecurityInsight)."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Your version works until the new one runs",
+      "text": "Settings only the new version knows wait until your jobs and the updater run it. An update that is held, fails or stops leaves your jobs running, and a rollback keeps every setting you made."
+    },
+    {
+      "title": "The installer resumes the right installation",
+      "text": "Answers and progress are kept per tenant and subscription. When a region has no capacity, the installer says so and gives the line to try later or continue in another region."
+    },
+    {
+      "title": "Tighter rights for Invardia and the updater",
+      "text": "Support level None removes Invardia's database access from every SecurityInsight database at the updater's next full run. The updater's rights are checked at their approved scope."
+    },
+    {
+      "title": "Safety checks and switches on record",
+      "text": "A set held by a safety check is released only by a SuperAdmin on Operations > Guards. Every change of a switch that can silence a check is on the audit trail."
+    },
+    {
+      "title": "Defender's SQL assessment and running collections",
+      "text": "Microsoft Defender's SQL assessment accepts exactly the database access SecurityInsight gives itself; anything else stays a finding. An update waits for a running collection to finish."
+    }
+  ]
+}

@@ -369,7 +369,9 @@ Describe 'WIRING: the run' {
         (Get-Code 'engine\asset-profiling\shared\SI-RunAccessCheck.ps1') | Should -Match "(?s)function Write-SIRunAccessNote \{.{0,900}try \{.{0,700}\} catch \{ Write-Verbose"
     }
     It 'setup no longer writes the setting that switched the old step into a new configuration' {
-        foreach ($rel in 'setup\ConfigWizard\backend\Write-SICustomConfig.ps1', 'setup\ConfigWizard\app.js') { (Get-Code $rel) | Should -Not -Match 'SI_PrestageInfra' }
+        # 3.1.112 (DATA-IN-SQL-1): the setup wizard that wrote it is retired; the setup that remains writes it nowhere either
+        foreach ($rel in 'setup\ConfigWizard\backend\Write-SICustomConfig.ps1', 'setup\ConfigWizard\app.js') { Test-Path -LiteralPath (Join-Path $script:SIRoot $rel) | Should -BeFalse -Because "$rel is retired" }
+        foreach ($rel in 'setup\_shared\SI-GuidedInstall.ps1', 'setup\_shared\SI-GuidedInstallData.ps1', 'Bootstrap-ContainerAppJob.ps1') { (Get-Code $rel) | Should -Not -Match 'SI_PrestageInfra' -Because $rel }
     }
 }
 
@@ -452,12 +454,13 @@ Describe 'GUARD: no collection source assigns a role or creates a resource group
 }
 
 Describe 'setup creates what a new install needs, and grants the narrow roles -- not plain Contributor' {
-    It 'Initialize-SIInfra (the guided install and the unattended setup run it) creates the resource groups, the workspace, the endpoint and the storage account' {
+    It 'Initialize-SIInfra (the guided install runs it) creates the resource groups, the workspace, the endpoint and the storage account' {
         $c = Get-Code 'setup\ConfigWizard\backend\Initialize-SIInfra.ps1'
         foreach ($call in 'New-SIAzResourceGroup', 'New-SIAzOperationalInsightsWorkspace', 'New-SIAzStorageAccount') { $c | Should -Match ([regex]::Escape($call)) }
         $c | Should -Match 'Invoke-SIArm -Method PUT -Path \$dcePath'
         (Get-Code 'setup\_shared\SI-GuidedInstall.ps1') | Should -Match "RelativePath 'setup/ConfigWizard/backend/Initialize-SIInfra.ps1'"
-        (Get-Code 'Setup-SecurityInsight-Unattended.ps1') | Should -Match '\$infraOut = & \$cmdletInitInfra @infraArgs'
+        # 3.1.112: the unattended setup is retired -- the guided install is the one setup that runs it
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1') | Should -BeFalse
     }
     It '<_> grants no plain Contributor any more, and grants the roles a run needs to create its tables and rules' -ForEach @(
         'setup\ConfigWizard\backend\Initialize-SIInfra.ps1', 'setup\Validate-SILogAnalytics.ps1'

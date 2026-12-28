@@ -375,6 +375,7 @@ function Get-SICiAllNativeRules {
 # ---------------------------------------------------------------------------------------------------
 
 $script:SICiDefaultTierTagPattern = '(?i)tier[_-]?(?<tier>[0-3])(--SI)?'
+function Get-SICiDefaultTierTagPattern { '(?i)tier[_-]?(?<tier>[0-3])(--SI)?' }   # (3.1.114: read through this function -- $script: resolves in the CALLING script; SI-RiskFactorCatalog.ps1 says why)
 
 function ConvertTo-SICiTagTierRules {
     <#
@@ -389,7 +390,7 @@ function ConvertTo-SICiTagTierRules {
         valid regex, gives no rules and a warning -- never a rule that matches every device.
     #>
     param([AllowNull()][string]$TagPattern, [int]$StartOrder = 900000)
-    if ([string]::IsNullOrWhiteSpace($TagPattern)) { $TagPattern = $script:SICiDefaultTierTagPattern }
+    if ([string]::IsNullOrWhiteSpace($TagPattern)) { $TagPattern = Get-SICiDefaultTierTagPattern }
     try { $null = New-Object System.Text.RegularExpressions.Regex($TagPattern) }
     catch { Write-Warning ("CI rules: the tier tag pattern '{0}' is not a valid regex ({1}) -- tier tags are not used." -f $TagPattern, $_.Exception.Message); return @() }
     $group = New-Object System.Text.RegularExpressions.Regex('\(\?(?:<tier>|''tier'')(?:\\.|\[(?:\\.|[^\]\\])*\]|[^()\\])*\)')

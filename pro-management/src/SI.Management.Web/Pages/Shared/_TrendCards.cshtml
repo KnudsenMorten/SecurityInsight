@@ -19,14 +19,19 @@ else
             var last = TrendCardMath.LastIndex(c);
             <li class="tcard @c.Tone" data-tcard="@c.Key">
                 <h3 class="tcard-h">@if (c.Href is not null) { <a href="@c.Href">@c.Label</a> } else { @c.Label }</h3>
-                @if (today is null)
+                @if (Model.TodayNotKnown)
+                {
+                    <div class="tcard-value muted" data-today="" data-not-known>@SI.Management.Core.ProData.FigureCompleteness.NotKnown</div>
+                    <div class="tcard-day muted">@Fmt.Day(Model.Days[^1]), @Model.Of(Model.Days.Count - 1).Tail</div>
+                }
+                else if (today is null)
                 {
                     <div class="tcard-value muted" data-today="">–</div>
                     <p class="tcard-none muted">No data yet</p>
                 }
                 else
                 {
-                    <div class="tcard-value" data-today="@Fmt.Raw(today)">@TrendCardMath.Show(Model, today)</div>
+                    <div class="tcard-value" data-today="@Fmt.Raw(today)">@TrendCardMath.ShowOn(Model, last, today)</div>
                     <div class="tcard-day muted">@(day is { } dd ? Fmt.Day(dd) : "")</div>
                     <dl class="tcard-chg">
                         <div>

@@ -201,9 +201,8 @@ foreach ($c in @($script:SIMissingJobCatalog)) {
     if ($script:SIMissingJobSecrets.ContainsKey($c.Engine)) { $c | Add-Member -NotePropertyName Secrets -NotePropertyValue ([string[]]@($script:SIMissingJobSecrets[$c.Engine])) }
 }
 # Env a donor carries for ITS engine only -- never copied to a job of another engine.
-# #986: SI_CFG_SI_Pipeline_StartTime / _TimeZone too -- only the pipeline runner reads them (never a job made here), and on a
-# Pro install the database is their one source: a copy in a new job's environment is a stale copy waiting to mislead
-$script:SIMissingJobDonorOnlyEnv = '^(SI_ENGINE|SI_SHARD_COUNT|SI_ROLE|SI_VULN_TARGET|SI_FLOW_SUBSCRIPTIONID|SI_FLOW_RESOURCEGROUP|SI_TRIGGER_FROM_QUEUE|SI_QUEUE_LEASE_SECONDS|SI_QUEUE_NAME|SMTP_PASSWORD|SHODAN_API_KEY|SI_RA_[A-Z0-9_]+|SI_CFG_SI_Pipeline_StartTime|SI_CFG_SI_Pipeline_TimeZone)='
+# (DATA-SI3-B004: no setting travels on a job any more; a donor carries only its pointer, which every job needs)
+$script:SIMissingJobDonorOnlyEnv = '^(SI_ENGINE|SI_SHARD_COUNT|SI_ROLE|SI_VULN_TARGET|SI_FLOW_SUBSCRIPTIONID|SI_FLOW_RESOURCEGROUP|SI_TRIGGER_FROM_QUEUE|SI_QUEUE_LEASE_SECONDS|SI_QUEUE_NAME|SMTP_PASSWORD|SHODAN_API_KEY|SI_RA_[A-Z0-9_]+)='
 
 # 2026-10-22 (review B1): a secret an EXISTING job needs and only another kind of job carries -- the data sync sends the Risk
 # Analysis Detailed mail with its stored Protection Score (engine\_shared\data-sql\SI-RaMailOutbox.ps1), so it needs the SMTP

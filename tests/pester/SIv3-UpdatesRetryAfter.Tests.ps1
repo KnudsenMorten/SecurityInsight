@@ -510,8 +510,9 @@ Describe 'the wiring: each call to Invardia''s update API sits inside Invoke-SII
             # Invardia's shared image-update job, vendored BYTE FOR BYTE and wired to nothing until 3.1.94 (pinned by
             # SIv3-SharedImageVendor 'wired to nothing'); its own 429 / Retry-After handling is Invardia's
             'engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1' = 'vendored, not called by SecurityInsight'
-            # the VM Community client of the 2.2 hand-over: Invoke-SICommunityUpdate has no caller in v3 (Update-SecurityInsight.ps1 is a stub)
-            'engine/_shared/SI-CommunityUpdate.ps1'              = 'retired VM client, not called'
+            # the signed-release checks (DATA-SI3-B007: the VM client that called Invardia from here is gone); the manifest
+            # address it builds is fetched by the updater (container/updater/_shared/SI-UpdaterCommunity.ps1, wrapped)
+            'engine/_shared/SI-CommunityUpdate.ps1'              = 'the release checks only, no call'
         }
         $found = New-Object System.Collections.Generic.List[string]
         foreach ($dir in 'engine', 'container', 'setup', 'release', 'auth', 'ops', 'diagnostics', 'vendor') {
@@ -719,8 +720,8 @@ Describe 'the two dead helpers (UPDATE-RETRY-AFTER-1 builder, 3.1.81)' {
         @($hits.Name) | Should -BeNullOrEmpty
         . (Join-Path $script:SIRoot 'engine\_shared\SI-CommunityUpdate.ps1')
         Get-Command -Name Invoke-SICommunityManifestHttp -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
-        # the retired client's default seam says so instead of calling Invardia unwrapped
-        { & (New-SICommunityUpdateSeams).GetManifest 'https://invardia.test/api/updates/securityinsight/community/3' } | Should -Throw '*retired*'
+        # the retired client's seams are gone with it (DATA-SI3-B007)
+        Get-Command -Name New-SICommunityUpdateSeams -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }
     It 'Invardia''s verifier keeps Invoke-InvardiaManifestPull (byte-identical shared file, pinned by SIv3-InstallIdS16) -- and SecurityInsight never calls it' {
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\InvardiaUpdate.verify.ps1')) | Should -Match 'function Invoke-InvardiaManifestPull'

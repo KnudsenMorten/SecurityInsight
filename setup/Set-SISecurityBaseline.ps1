@@ -7,8 +7,8 @@
     An EXISTING install gets these by a scripted cut-over per environment, run by Invardia support inside that
     environment's Support session (framework DOCS/REQUIREMENTS.md §12.23 P8). The pattern is setup\_shared\
     SI-SupportCutover.ps1: every Azure call goes through the session's recording commands (the customer's audit log); the
-    product updater changes none of this. A NEW install gets the same from setup only while SI_SECURITY_BASELINE_NEW_INSTALL
-    is on.
+    product updater converges the registry, the vault and the auditing step on every update. A NEW install gets
+    the same from setup only while SI_SECURITY_BASELINE_NEW_INSTALL is on.
 
     PLAN BY DEFAULT: prints the install's shape (resource group, image, identities with client ids, the SQL server and its
     Entra admin, the database users with their roles, the admin group's members), the read-only proof, and what each step
@@ -38,6 +38,9 @@
     The proof also REPORTS (never changes) a secret held in plain settings: an environment variable that looks like a
     credential with a plain value, or a Container Apps secret that is not a Key Vault reference.
       -Rollback <record> -Apply   puts back what that record says was there before (newest first).
+      -Rollback registry-admin-off -ResourceGroup <rg> -Apply   turns the registry's admin user on again WITHOUT a record file
+                                    (an update turned it off). Both ways are recorded on the registry, and updates respect that
+                                    record, until registry-admin-off is applied here again.
     A step with nothing to do says "nothing to do" and writes nothing. Every change is read back and the new state printed.
     ONE rollback record per run: a JSON file here (the path is printed) and a short copy in the install
     (cfg.InstallState 'SecurityBaselineCutover'). After -Apply the script waits -ObserveMinutes (default 6), then counts the
@@ -49,6 +52,7 @@
     .\Set-SISecurityBaseline.ps1 -ResourceGroup <rg>
     .\Set-SISecurityBaseline.ps1 -ResourceGroup <rg> -Apply -Steps registry-admin-off,sql-audit
     .\Set-SISecurityBaseline.ps1 -Rollback <record.json> -Apply
+    .\Set-SISecurityBaseline.ps1 -Rollback registry-admin-off -ResourceGroup <rg> -Apply
 
 .LINK
     https://invardia.com/docs/si/scripts/Set-SISecurityBaseline/
@@ -61,7 +65,8 @@ param(
     [string]$SubscriptionId,
     [switch]$Apply,
     [string[]]$Steps = @(),
-    # a rollback record written by an earlier -Apply: put back what it recorded (with -Apply; without it, only shown)
+    # a rollback record written by an earlier -Apply: put back what it recorded (with -Apply; without it, only shown) -- or
+    # the step name registry-admin-off (with -ResourceGroup): the registry's admin user on again, whoever turned it off
     [string]$Rollback = '',
     # overrides when the jobs do not name them (never guessed from a name pattern)
     [string]$WorkspaceResourceId = '',
@@ -99,7 +104,8 @@ if (-not $Environment) { $Environment = if ($sess -and [string]$sess.Environment
 if (-not $RecordDirectory) { $RecordDirectory = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'si', 'logs', 'cutover') }
 
 # ---------------------------------------------------------------------------------------------------- ROLLBACK
-if ($Rollback.Trim()) {
+$registryBack = $Rollback.Trim() -ieq 'registry-admin-off'   # answered below, once the install's registry is found
+if ($Rollback.Trim() -and -not $registryBack) {
     $rb = [IO.File]::ReadAllText($Rollback) | ConvertFrom-Json
     Write-SIBaselineLine ('== ROLLBACK of {0} ({1}) from {2} -- applied: {3}' -f $rb.environment, $rb.resourceGroup, $Rollback, (@($rb.applied) -join ', ')) 'Yellow'
     if (-not $Apply) { Write-SIBaselineLine 'PLAN ONLY -- nothing was changed. Add -Apply to put the recorded values back.' 'Yellow'; return [pscustomobject]@{ Mode = 'rollback-plan'; Results = @() } }
@@ -109,7 +115,17 @@ if ($Rollback.Trim()) {
         $b = $rb.before.$step
         try {
             $r = switch ([string]$step) {
-                'registry-admin-off' { Set-SIRegistryAdmin -Arm $A -RegistryId ([string]$b.registryId) -Enabled ([bool]$b.adminUserEnabled) -Sleep $Sleep }
+                'registry-admin-off' {
+                    $d = @{ Action = 'none' }
+                    if (-not [bool]$b.adminUserEnabled) {
+                        # OFF again: who pulls with its password is asked NOW, like the step does (a list that is not complete stops it)
+                        $ap = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App' -f $rb.subscriptionId, $rb.resourceGroup
+                        $pulls = @(foreach ($t in 'jobs', 'containerApps') { Get-SIBaselineArmListComplete -Arm $A -Path ('{0}/{1}?api-version={2}' -f $ap, $t, $script:SIBaselineAppApi) })
+                        $d = Get-SIRegistryAdminDecision -Registry (& $A 'GET' ('{0}?api-version={1}' -f [string]$b.registryId, $script:SIBaselineAcrApi) $null) -Apps $pulls
+                    }
+                    if ($d.Action -eq 'keep') { @{ Ok = $false; Line = ('NOT turned off again: {0}' -f $d.Reason) } }
+                    else { Set-SIRegistryAdminRecorded -Arm $A -RegistryId ([string]$b.registryId) -Enabled ([bool]$b.adminUserEnabled) -MarkText (Get-SIRegistryAdminMarkText -What $(if ([bool]$b.adminUserEnabled) { 'kept on by support' } else { 'off by support' })) -Sleep $Sleep }
+                }
                 'keyvault-purge-protection' { @{ Ok = $true; Line = 'purge protection is ONE-WAY: Azure never turns it off -- nothing to put back' } }
                 'sql-audit' { Restore-SISqlServerAudit -Arm $A -ServerId ([string]$b.serverId) -Before $b.auditing -DiagnosticExisted ([bool]$b.diagnosticExisted) }
                 'web-jobs-start-only' {
@@ -137,7 +153,8 @@ if (-not $ResourceGroup) { throw 'Give -ResourceGroup: the install''s resource g
 if (-not $SubscriptionId) { $SubscriptionId = if ($sess) { [string]$sess.SubscriptionId } else { '' } }
 if (-not $SubscriptionId) { throw 'Give -SubscriptionId: the Support session names no subscription.' }
 $want = @(Resolve-SICutoverSteps -Steps $Steps -Known $script:SIBaselineSteps)
-if ($Apply -and -not $want.Count) { throw ('-Apply needs -Steps: name the steps to make ({0}). Nothing was changed.' -f ($script:SIBaselineSteps -join ', ')) }
+if ($registryBack -and $want.Count) { throw 'Give -Rollback or -Steps, not both. Nothing was changed.' }
+if ($Apply -and -not $want.Count -and -not $registryBack) { throw ('-Apply needs -Steps: name the steps to make ({0}). Nothing was changed.' -f ($script:SIBaselineSteps -join ', ')) }
 
 $shape = Get-SIInstallShape -Arm $A -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName $SqlServerName -FindSqlInResourceGroup
 if (-not @($shape.Jobs).Count) { throw ('No Container Apps job was found in {0} (subscription {1}) -- is this the install''s resource group? Nothing was changed.' -f $ResourceGroup, $SubscriptionId) }
@@ -161,6 +178,25 @@ if (-not $reg -and $servers.Count -eq 1) {
 if ($reg) { $ctx['registry'] = $reg; $plan['registry-admin-off'] = Get-SIRegistryAdminDecision -Registry $reg -Apps $all }
 elseif ($servers.Count -gt 1) { $plan['registry-admin-off'] = @{ Action = 'skip'; Reason = ('the jobs pull from more than one registry ({0}) -- give -RegistryName' -f ($servers -join ', ')) } }
 else { $plan['registry-admin-off'] = @{ Action = 'skip'; Reason = 'the install''s container registry was not found (give -RegistryName)' } }
+# THE WAY BACK without a record file: the admin user on, with support's record on the registry (updates respect it)
+if ($registryBack) {
+    if (-not $reg) { throw ('{0}. Nothing was changed.' -f $plan['registry-admin-off'].Reason) }
+    if (-not $Apply) {
+        Write-SIBaselineLine ('registry-admin-off         WOULD TURN ON the admin user of registry {0} and record it as "{1}" (tag {2}): every update then leaves it on' -f [string]$reg.name, (Get-SIRegistryAdminMarkText -What 'kept on by support'), $script:SIRegistryAdminTag) 'White'
+        Write-SIBaselineLine 'PLAN ONLY -- nothing was changed. Add -Apply to turn it on.' 'Yellow'
+        return [pscustomobject]@{ Mode = 'rollback-plan'; Results = @() }
+    }
+    $x = Set-SIRegistryAdminRecorded -Arm $A -RegistryId ([string]$reg.id) -Enabled $true -MarkText (Get-SIRegistryAdminMarkText -What 'kept on by support') -Sleep $Sleep
+    Write-SIBaselineLine ('{0,-26} {1}' -f 'registry-admin-off', $x.Line) $(if ($x.Ok) { 'Green' } else { 'Red' })
+    return [pscustomobject]@{ Mode = 'rollback'; Results = @([pscustomobject]@{ Step = 'registry-admin-off'; Ok = [bool]$x.Ok; Line = $x.Line }) }
+}
+# support's own "kept on" record: said in the plan; the step clears it, also when the admin user was turned off by hand
+$regMark = Get-SIRegistryAdminMark $reg
+if ($reg -and $regMark.State -eq 'held') {
+    $d0 = $plan['registry-admin-off']
+    if ([string]$d0.Action -eq 'none') { $plan['registry-admin-off'] = @{ Action = 'off'; Reason = ('the admin user is off already, but the registry still says "{0}" -- that record is replaced' -f $regMark.Text) } }
+    else { $d0.Reason = 'the registry says "{0}"; {1}' -f $regMark.Text, $d0.Reason }
+}
 # vault: the one the jobs name, and only in the install's resource group
 $kvName = if ($KeyVaultName) { $KeyVaultName } else { $shape.KeyVaultName }
 $kv = if ($kvName) { & $A 'GET' ('{0}/providers/Microsoft.KeyVault/vaults/{1}?api-version={2}' -f $rgPath, $kvName, $script:SIBaselineKvApi) $null } else { $null }
@@ -241,7 +277,7 @@ foreach ($k in $want) {
     try {
         # the before-value is written FIRST (a change that fails half-way is rolled back too)
         switch ($k) {
-            'registry-admin-off' { $record.before[$k] = [ordered]@{ registryId = [string]$ctx['registry'].id; adminUserEnabled = $true } }
+            'registry-admin-off' { $record.before[$k] = [ordered]@{ registryId = [string]$ctx['registry'].id; adminUserEnabled = [bool](Get-SIBaselineProp $ctx['registry'] @('properties', 'adminUserEnabled')) } }
             'keyvault-purge-protection' { $record.before[$k] = [ordered]@{ vaultId = [string]$ctx['vault'].id; enablePurgeProtection = $false; oneWay = $true } }
             'sql-audit' { $s = $ctx['sql']; $record.before[$k] = [ordered]@{ serverId = $s.ServerId; auditing = (Get-SIBaselineProp $s.Auditing @('properties')); diagnosticExisted = ($s.DiagnosticExisted -or [string]$d.Action -eq 'retention'); workspaceResourceId = $s.Workspace } }
             # the assignments this step adds are written to the record AS THEY ARE MADE (names fixed up front), so a step that
@@ -253,7 +289,7 @@ foreach ($k in $want) {
         $record.applied = @($record.applied) + @($k)
         $script:SIBaselineSaved = Save-SICutoverRecord -Record $record -Path $recPath -Sql $seams.Sql -StateName 'SecurityBaselineCutover'
         $r = switch ($k) {
-            'registry-admin-off' { $x = Set-SIRegistryAdmin -Arm $A -RegistryId ([string]$ctx['registry'].id) -Enabled $false -Sleep $Sleep; @{ Ok = $x.Ok; Lines = @($x.Line) } }
+            'registry-admin-off' { $x = Set-SIRegistryAdminRecorded -Arm $A -RegistryId ([string]$ctx['registry'].id) -Enabled $false -MarkText (Get-SIRegistryAdminMarkText -What 'off by support') -Sleep $Sleep; @{ Ok = $x.Ok; Lines = @($x.Line) } }
             'keyvault-purge-protection' { $x = Set-SIKeyVaultPurgeProtection -Arm $A -VaultId ([string]$ctx['vault'].id) -Sleep $Sleep; @{ Ok = $x.Ok; Lines = @($x.Line) } }
             'sql-audit' {
                 $s = $ctx['sql']

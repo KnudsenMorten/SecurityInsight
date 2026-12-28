@@ -143,13 +143,18 @@ function Invoke-SISupportQueryJob {
     $conn = $null; $seam = $null; $outcome = $null
     try {
         # 1. the database as the read identity, and the install's OWN values from it
-        try { $conn = & $OpenSql } catch { $conn = $null; & $Log ('the database could not be opened as the read identity: ' + ($_.Exception.GetType().Name)) }
+        $openFailed = $false
+        try { $conn = & $OpenSql } catch { $conn = $null; $openFailed = $true; & $Log ('the database could not be opened as the read identity: ' + ($_.Exception.GetType().Name)) }
         $seam = if ($conn) { New-SupportQuerySqlSession -Connection $conn } else { { param($Op) throw 'support-query: no database session' } }
         $pack = $null; try { $pack = Read-SupportQueryPack -Path $PackPath -Sha256 $PackSha256 } catch { $pack = $null }
         $inst = $null
         # (without a session the seam throws: the view cannot be read, every value stays empty and a request is refused)
         if ($pack) { try { $inst = & $ReadInstall $seam $pack } catch { $inst = $null } }
         if (-not $inst) { $inst = ConvertFrom-SISupportQueryInstallRow -Row $null }
+        # #1775 (framework SUPPORT-ACCESS-1): at support level None the read identity's database user is REMOVED by design (no
+        # Invardia access) -- its sign-in is refused and nothing can be read. That is "not used", never a failure or an alert:
+        # exit 0, no request taken (it stays on the queue and expires; Invardia sends none at None)
+        if ($openFailed -and -not $inst.SupportAppId) { & $Log 'not used: support level is None or the support read has no database access yet -- at support level None its database user is removed by design (no Invardia access); no request is taken'; return 0 }
         if (-not $inst.Ok) { & $Log ('the install''s own values could not be read ({0}) -- a request is refused, nothing is read' -f $(if ($inst.Why) { $inst.Why } else { 'no database session' })) }
         # 2. no Support app recorded: nothing could be answered -- the request is NOT taken (it stays on the queue and expires)
         if (-not $inst.SupportAppId) { & $Log 'no Invardia Support app is recorded at this install -- no request is taken (nothing could be answered)'; return 0 }

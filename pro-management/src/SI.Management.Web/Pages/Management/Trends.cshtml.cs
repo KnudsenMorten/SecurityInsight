@@ -68,9 +68,19 @@ public sealed class TrendsModel : PageModel
 
     private static string? Or(string? joined) => joined is null ? null : string.Join(" or ", ProDataFilters.Values(joined));
 
-    /// A combined value as the chart draws it: a risk score measure as a whole number (the shared score format).
-    public double? Shown(IEnumerable<TrendCell> cells) =>
-        Measure is TrendMeasures.Score or TrendMeasures.MaxScore ? ScoreFormat.Round(Combine(cells)) : Combine(cells);
+    /// A combined value as the chart draws it: a risk score measure as a whole number (the shared score format). 3.1.122: the
+    /// average of a day without a report's result is not known: a gap, never a point.
+    public double? Shown(IEnumerable<TrendCell> cells) => cells.ToList() is var all && Measure == TrendMeasures.Score && all.Any(c => !Of(c).Complete) ? null
+        : Measure is TrendMeasures.Score or TrendMeasures.MaxScore ? ScoreFormat.Round(Combine(all)) : Combine(all);
+
+    /// 3.1.122: is a cell's figure complete -- its own run's, and only the reports the trend counts.
+    public FigureCompleteness Of(TrendCell c) => Dim == TrendDimensions.Report && c.Dimension.Length > 0 ? OfDay(c).OnReport(c.Dimension)
+        : Dim == TrendDimensions.Domain && c.Dimension.Length > 0 ? OfDay(c).InDomain(c.Dimension) : OfDay(c);
+    private FigureCompleteness OfDay(TrendCell c)
+    {
+        var of = Found.Of(c.CollectionId);
+        return Chosen("rep") is { Count: > 0 } reps ? FigureCompleteness.All(reps.Select(of.OnReport)) : of;
+    }
 
     public async Task OnGetAsync(CancellationToken ct)
     {
@@ -119,8 +129,8 @@ public sealed class TrendsModel : PageModel
             x.Sheet(info, "Trend", new[] { "Day", group, "Findings", "Assets with findings", "Average risk score per finding", "Highest risk score", "Very High + High findings", "Collection" },
                 Cells.OrderBy(c => c.Day).ThenBy(c => c.Dimension, GroupOrder).Select(c => new object?[]
                 {
-                    c.Day, Dim == TrendDimensions.Tier ? ExcelExport.Tier(c.Dimension) : Label(c.Dimension), c.Findings, c.Assets,
-                    c.ScoreAverage, c.ScoreMax, c.TopSeverityFindings, c.CollectionId,
+                    c.Day, Dim == TrendDimensions.Tier ? ExcelExport.Tier(c.Dimension) : Label(c.Dimension), Of(c).Value(c.Findings), Of(c).Value(c.Assets),
+                    Of(c).Complete ? c.ScoreAverage : FigureCompleteness.NotKnown, Of(c).Value(c.ScoreMax), Of(c).Value(c.TopSeverityFindings), c.CollectionId,
                 }));
             return Task.CompletedTask;
         }, ct);
@@ -164,7 +174,11 @@ public sealed class TrendsModel : PageModel
             return new TrendCard(g, Label(g), tone, href, values);
         }).ToList();
         var kind = Measure is TrendMeasures.Score or TrendMeasures.MaxScore ? TrendValueKind.Score : TrendValueKind.Count;
-        Cards = new TrendCardSet("trend-cards", $"{MeasureLabel} by {(Dim == TrendDimensions.None ? "day" : Dim)}, last {Days} days", days, cards, kind);
+        Cards = new TrendCardSet("trend-cards", $"{MeasureLabel} by {(Dim == TrendDimensions.None ? "day" : Dim)}, last {Days} days", days, cards, kind)
+        {
+            Average = Measure == TrendMeasures.Score,
+            Completeness = days.Select(d => FigureCompleteness.All(Cells.Where(c => c.Day == d).DistinctBy(c => c.CollectionId).Select(Of))).ToList(),
+        };
     }
 
     private void Build()

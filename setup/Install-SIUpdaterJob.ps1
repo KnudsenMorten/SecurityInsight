@@ -16,7 +16,8 @@
          as the SPN, by certificate;
       3. creates or updates the job: scheduled, one replica, the SPN's certificate as a Key Vault REFERENCE (or none
          with -UseManagedIdentity; this script never reads or passes a secret value), the customer's own hosting values
-         and the update ring (-UpdateRing -> SI_UPDATER_RING) as environment;
+         as environment; the update ring, the edition and the blocks are RECORDED in the install's database (step 3b,
+         DATA-SI3-B011 / 030), never put on the job;
       4. creates or updates the image check job caj-si-image-check next to it: every 15 minutes ('*/15 * * * *' UTC) it asks
          Invardia for a newer image-only (security) release of the ring and installs only that, at once -- the updater's own
          image, identity and settings (no new right). A code release stays on the nightly update.
@@ -66,7 +67,8 @@ param(
     # RETIRED (2026-10-06): SI's own update feed. Kept only to refuse it clearly -- Pro updates come only from Invardia.
     [string]$SourceUrlSecretName,
     # #240: the install's edition for the one update client -- invardia (Pro) or community (the Community edition: without a
-    # licence the client reads Invardia's anonymous Community route). 'feed' is refused: the feed is retired.
+    # licence the client reads Invardia's anonymous Community route). 'feed' is refused: the feed is retired. DATA-SI3-030: it is
+    # recorded in the install's database (cfg.InstallState 'Edition', only when none is recorded yet), never on the job.
     [ValidateSet('invardia', 'community', 'feed')][string]$Source = 'invardia',
     [string]$SpnClientId,                                      # the SPN's app id (not with -UseManagedIdentity)
     [Parameter(Mandatory)][string]$TenantId,
@@ -78,13 +80,14 @@ param(
     # given is a timer of your own (no tags). The daily pipeline starts after it, 19:00 in the same zone.
     [string]$Schedule   = '',
     [string]$Region     = '',
-    # #350 / UPDATE-1.7: the update ring this environment pulls for (SI_UPDATER_RING, 0-3) -- daily, like every ring.
-    # -1 = not set: the updater uses the ring recorded for the install (cfg.InstallState 'Ring'); none = no pull.
+    # #350 / UPDATE-1.7: the update ring this environment pulls for (0-3) -- daily, like every ring. DATA-SI3-B011: RECORDED in the
+    # install's database (cfg.InstallState 'Ring', the updater's only source), never put on the job. -1 = not set: the ring
+    # recorded for the install stays; none = no pull.
     [ValidateRange(-1, 9)][int]$UpdateRing = -1,
     # Pro: the settings database the updater reads the customer's switches from and records its state in (the header shows it)
     [string]$ProSqlServer,
     [string]$ProSqlDatabase,
-    [string]$Block      = '',                    # capabilities this customer blocks, e.g. 'engine-image'
+    [string]$Block      = '',                    # capabilities this customer blocks, e.g. 'engine-image' -- the setting SI_Updater_Block (DATA-SI3-B011)
     [string]$JobName    = 'caj-si-updater',
     # the updater identity's name: the guided install passes the name it gave the install; not given = BY ROLE (#1755): the
     # identity this install already has in the resource group (an earlier release's name included), else id-si-updater
@@ -133,8 +136,10 @@ function Grant-SIUpdaterJobRole {
        but it is COUNTED ($script:SIUpdaterGrantsFailed): the run says at its end which rights are missing and ends in an
        error -- an updater without them fails at night, so "installed" would be untrue. #>
     param([Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][string]$Scope)
+    # whether it is there could not be told: the grant is tried (as Bootstrap-ContainerAppJob.ps1 does), its own answer decides
+    $have = $false; try { $have = [bool](Test-SIRoleAssignmentPresent -ObjectId $ObjectId -Scope $Scope -RoleDefinitionName $Role) } catch { $have = $false }
     try {
-        if (Test-SIRoleAssignmentPresent -ObjectId $ObjectId -Scope $Scope -RoleDefinitionName $Role) { return 'present' }
+        if ($have) { return 'present' }
         $null = New-SIRoleAssignment -ObjectId $ObjectId -Scope $Scope -RoleDefinitionName $Role -PrincipalType ServicePrincipal
         'granted'
     } catch {
@@ -226,8 +231,8 @@ if ($Source -eq 'feed' -or "$SourceUrlSecretName".Trim()) {
 }
 if (-not $UseManagedIdentity -and (-not "$CertSecretName".Trim() -or -not "$SpnClientId".Trim())) { throw 'Sign-in by certificate needs -CertSecretName and -SpnClientId (or pass -UseManagedIdentity).' }
 # ONE UPDATE CLIENT FOR BOTH EDITIONS (framework PRO-COMMUNITY-SAME, 2026-11-11): every copy carries the same client
-# (container/updater/_shared/SI-UpdaterInvardia.ps1). -Source records the install's edition on the job (SI_UPDATER_SOURCE:
-# invardia = Pro, community = the Community edition); the client then asks Invardia's install route when the install has a
+# (container/updater/_shared/SI-UpdaterInvardia.ps1). -Source names the install's edition (invardia = Pro,
+# community = the Community edition) -- DATA-SI3-030: recorded in the database (step 3b), never on the job; the client then asks Invardia's install route when the install has a
 # licence, else -- a Community install -- Invardia's anonymous Community route. Nothing else differs; rings 0-3 for both.
 if (-not (Test-Path -LiteralPath (Join-Path $solRoot 'container/updater/_shared/SI-UpdaterInvardia.ps1'))) { throw 'this copy carries no update client -- use a newer release.' }
 if ($UpdateRing -gt 3) { throw "-UpdateRing $UpdateRing is not an update ring (0-3)." }
@@ -250,8 +255,8 @@ Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Ima
 if ($UseManagedIdentity) { Info ("sign-in: the job's managed identity {0} -- no certificate" -f $IdentityName) }
 else { Info ("secret by Key Vault reference: {0}/{1} (SPN certificate)" -f $KeyVaultName, $CertSecretName) }
 Info ("update source: Invardia -- the same update client for both editions; the install key (SI-Invardia-InstallKey, claimed automatically when missing) and the update state are read from {0} at run time{1}" -f $KeyVaultName, $(if ($Source -eq 'community') { '; without a licence it reads Invardia''s anonymous Community route for its ring (the release zip checked by the signed size and SHA-256)' } else { '' }))
-if ($Block) { Info "customer blocks: $Block" }
-if ($UpdateRing -ge 0) { Info ("update ring {0} (SI_UPDATER_RING): every run asks Invardia for what SecurityInsight released to ring {0}; the signed manifest must name ring {0} (UPDATE-1.7)" -f $UpdateRing) }
+if ($Block) { Info "customer blocks: $Block (the setting SI_Updater_Block, written in the install's database)" }
+if ($UpdateRing -ge 0) { Info ("update ring {0} (recorded in the install's database): every run asks Invardia for what SecurityInsight released to ring {0}; the signed manifest must name ring {0} (UPDATE-1.7)" -f $UpdateRing) }
 else { Info 'no -UpdateRing: the updater uses the ring recorded for the install (cfg.InstallState ''Ring'', or Update ring on the Settings page); with none recorded it asks Invardia for NOTHING (UPDATE-1.7: SecurityInsight decides the ring)' }
 if ($ProSqlServer -and $ProSqlDatabase) { Info ("Pro database: {0}/{1} -- every update applies the release's schema and grants there first; the updater's identity needs db_datareader, db_datawriter, db_ddladmin and db_securityadmin ({2})" -f $ProSqlServer, $ProSqlDatabase, $(if ($GrantSql) { 'given by -GrantSql' } else { 'pass -GrantSql, or run setup\Grant-SIUpdaterDatabase.ps1 -Apply once' })) }
 if (-not $Apply) {
@@ -354,11 +359,11 @@ $secretArgs = @()
 if (-not $UseManagedIdentity) { $secretArgs += ("cert-pfx=keyvaultref:{0}secrets/{1},identityref:{2}" -f $kv.properties.vaultUri, $CertSecretName, $uami.id) }
 $envArgs = @(
     "SI_UPDATER_TENANT_ID=$TenantId", "SI_UPDATER_CLIENT_ID=$SpnClientId", "SI_UPDATER_SUBSCRIPTION_ID=$sub",
-    "SI_UPDATER_RESOURCE_GROUP=$ResourceGroupName", "SI_UPDATER_ACR=$AcrName", "SI_UPDATER_BLOCK=$Block",
-    "SI_UPDATER_KEY_VAULT=$KeyVaultName", "SI_UPDATER_SOURCE=$Source"
+    "SI_UPDATER_RESOURCE_GROUP=$ResourceGroupName", "SI_UPDATER_ACR=$AcrName", "SI_UPDATER_KEY_VAULT=$KeyVaultName"
 )
+# DATA-SI3-B011 / 030 (framework DATA-IN-SQL-1): the ring, the edition and the blocks are NOT job settings -- step 3b records them in
+# the install's database; the job carries only its sign-in, its pointer and its topology
 if ($UseManagedIdentity) { $envArgs += 'SI_UPDATER_AUTH=ManagedIdentity' } else { $envArgs += 'SI_UPDATER_CERT_PFX_B64=secretref:cert-pfx' }
-if ($UpdateRing -ge 0) { $envArgs += "SI_UPDATER_RING=$UpdateRing" }
 if ($ProSqlServer -and $ProSqlDatabase) { $envArgs += @("SI_UPDATER_PRO_SQL_SERVER=$ProSqlServer", "SI_UPDATER_PRO_SQL_DATABASE=$ProSqlDatabase") }
 # CR5 step 1 (framework section 12.11c item 6, #655): the names of the install's own web app, MCP server and this job, on the job --
 # the updater records them in the install record (cfg.InstallState 'InstallNames') and every lookup reads them from there,
@@ -390,7 +395,8 @@ if (-not $existing) {
     # #171: an updater installed before 3.0.0 carried a GitHub token; #240 / feed retired 2026-10-06: a job that still carries
     # the feed link. Their env vars and secrets go -- in the SAME whole-job write as the update (READ-MODIFY-WRITE: the job is
     # read, its secret values read back, the changes applied, ONE PUT), so no secret is ever left referenced. Absent = nothing.
-    $legacyEnv = @('SI_UPDATER_GITHUB_TOKEN', 'SI_UPDATER_REPO', 'SI_UPDATER_SOURCE_REF', 'SI_UPDATER_SOURCE_URL')
+    # (DATA-SI3-B011: SI_UPDATER_SOURCE goes too -- the source is the setting SI_Updater_Source; the old value would keep the job idle)
+    $legacyEnv = @('SI_UPDATER_GITHUB_TOKEN', 'SI_UPDATER_REPO', 'SI_UPDATER_SOURCE_REF', 'SI_UPDATER_SOURCE_URL', 'SI_UPDATER_SOURCE')
     $haveEnv = @()
     $containers = @($existing.properties.template.containers | Where-Object { $_ })
     if ($containers.Count) { $haveEnv = @($containers[0].env | Where-Object { $_ } | ForEach-Object { [string]$_.name }) }
@@ -404,7 +410,9 @@ if (-not $existing) {
     # the zone the timer is set for, recorded on the job (the update's one-time step then has nothing to move)
     if ($nightlyTags.Count) { $sizeArgs.Tags = $nightlyTags }
     $null = Update-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $JobName -SubscriptionId $sub @sizeArgs `
-                -Cron $Schedule -Image $image -SetEnv $envArgs -RemoveEnv $dropEnv -SetSecrets $secretArgs -RemoveSecrets $dropSecrets
+                -Cron $Schedule -Image $image -SetEnv $envArgs -RemoveEnv $dropEnv -SetSecrets $secretArgs -RemoveSecrets $dropSecrets `
+                -AddIdentity ([string]$uami.Id) -RegistryServer ([string]$acr.loginServer) -RegistryIdentity ([string]$uami.Id)
+    # (3.1.115: the job always HOLDS the identity it is told to sign in as -- else every token call answers 400 -- and pulls its image as it)
     if ($dropEnv.Count) { Info ("removed the legacy repository settings: {0}" -f ($dropEnv -join ', ')) }
     if ($dropSecrets -contains 'gh-token') { Info 'removed the legacy GitHub token secret (gh-token) from the job' }
     if ($dropSecrets -contains 'src-url') { Info 'removed the update feed link (src-url) from the job -- it now takes releases from Invardia' }
@@ -424,6 +432,45 @@ if ($ic.Ok -and $ic.Reason -notmatch 'WARNING:') { Info $ic.Reason } else { Writ
 # (Sender), the receiver's Processor + Reader, and the engine's account-wide queue roles narrowed so they never reach a wake
 # queue or si-support-query (setup\_shared\SI-UpdaterWakeSetup.ps1), read back. Every update keeps it so. Needs caj-si-flow
 # (made by Bootstrap): a first install without it gets it from its first update.
+Step '3b. The ring, the edition and the blocks in the install''s database'
+# DATA-SI3-B011 / 030: what an earlier release put on the job is recorded where the updater reads it -- never on the job
+if ($ProSqlServer -and $ProSqlDatabase -and ($UpdateRing -ge 0 -or "$Block".Trim() -or $PSBoundParameters.ContainsKey('Source'))) {
+    try {
+        . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+        . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-InstallEdition.ps1'))
+        . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-InstallRing.ps1'))
+        $ijStore = New-SISetupSqlStore -Server $ProSqlServer -Database $ProSqlDatabase
+        $ijBy = 'setup: Install-SIUpdaterJob'
+        if ($UpdateRing -ge 0) { $rr = Invoke-SIRecordInstallRing -Store $ijStore -Ring $UpdateRing -RingSource parameter -ResourceGroupName $ResourceGroupName -SetBy $ijBy; Info ("update ring: {0}" -f $rr.Reason) }
+        # the edition only when none is recorded yet (the guided install and Upgrade-SIToPro record it themselves; one way only).
+        # S5 (review 3.1.112, DATA-SI3-030): only when the person NAMED the source (-Source; its default never decides), and pro
+        # ONLY with a valid Pro licence naming this tenant (Test-SIProLicenceSummary) -- a Community install run without -Source,
+        # or with -Source invardia and no licence, is never recorded Pro (the record never goes back)
+        if ($PSBoundParameters.ContainsKey('Source') -and -not [string](Get-SIRecordedEdition -Store $ijStore).Edition) {
+            $ed = Get-SIEditionToRecordForUpdater -SourceGiven $true -Source $Source -LicenceSummary (Read-SIInstallLicenceSummary -Store $ijStore)
+            if ($ed) {
+                $er = Set-SIRecordedEdition -Store $ijStore -Edition $ed -SetBy $ijBy -Reason $(if ($ed -eq 'pro') { 'the updater job was installed for Pro, with a valid Pro licence for this tenant' } else { 'the updater job was installed for this edition' }) -Evidence @{ source = 'Install-SIUpdaterJob -Source'; value = "$Source"; licence = $(if ($ed -eq 'pro') { 'valid, this tenant' } else { 'not needed' }) }
+                Info ("edition: {0} ({1})" -f $ed, $er.Outcome)
+            } else { Info 'edition: not recorded -- Pro is recorded only with a valid SecurityInsight Pro licence for this tenant (the updater records it on its next run once one is installed)' }
+        }
+        # the update source, when the person installing named it (-Source): the setting SI_Updater_Source (DATA-SI3-B011)
+        if ($PSBoundParameters.ContainsKey('Source')) {
+            . ([IO.Path]::Combine($solRoot, 'engine', 'pro-settings', 'SI-ProSettingWrite.ps1'))
+            $catS = @(([IO.File]::ReadAllText([IO.Path]::Combine($solRoot, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings)
+            try { Set-SIProSetting -Store $ijStore -Catalog $catS -Name 'SI_Updater_Source' -Scope 'solution' -Action Set -Value "$Source" -ChangedBy $ijBy -Reason 'Install-SIUpdaterJob -Source'; Info "update source recorded: $Source (SI_Updater_Source)" }
+            catch { Write-Warning ("the update source was not recorded ({0}) -- set SI_Updater_Source on the Settings page" -f $_.Exception.Message) }
+        }
+        if ("$Block".Trim()) {
+            . ([IO.Path]::Combine($solRoot, 'engine', 'pro-settings', 'SI-ProSettingWrite.ps1'))
+            $cat = @(([IO.File]::ReadAllText([IO.Path]::Combine($solRoot, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings)
+            try { Set-SIProSetting -Store $ijStore -Catalog $cat -Name 'SI_Updater_Block' -Scope 'solution' -Action Set -Value @("$Block" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -ChangedBy $ijBy -Reason 'Install-SIUpdaterJob -Block'; Info "customer blocks recorded: $Block" }
+            catch { Write-Warning ("the blocks were not recorded ({0}) -- set SI_Updater_Block on the Settings page (a control switch: a second person approves it)" -f $_.Exception.Message) }
+        }
+    } catch {
+        Write-Warning ("the ring / edition could not be recorded in the install's database ({0}) -- record the ring with setup\Set-SIInstallRing.ps1 -Ring <0-3>; the updater follows what is recorded" -f $_.Exception.Message)
+    }
+}
+
 Step '3c. The queue start of the updater, the image check and dbinit'
 . (Join-Path $PSScriptRoot '_shared/SI-UpdaterWakeSetup.ps1')
 $wkArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion '2025-07-01' -Body $Body -AllowNotFound:($Method -eq 'GET') }

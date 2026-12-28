@@ -382,8 +382,12 @@ Describe 'WIRING' {
         # on for every install (owner 2026-10-10); SI_UPDATER_KEDA_CONVERT = off keeps an install on the plan only
         $h | Should -Match ([regex]::Escape("-match '^(?i)(0|false|off|no)$')"))
         $h | Should -Match ([regex]::Escape('$kcWhatIf = (-not $Apply -or $DetectOnly -or -not $kcOn)'))
-        $h | Should -Match ([regex]::Escape("GetEnvironmentVariable('SI_UPDATER_KEDA_CONVERT')"))
-        $h | Should -Match ([regex]::Escape("GetEnvironmentVariable('SI_UPDATER_USE_KEDA')"))
+        # DATA-SI3-B011: the opt-out is the database setting SI_Updater_KedaConvert; SI_Bootstrap_UseKEDA comes from the database
+        # (in -Globals) -- the updater job's variables are never read
+        $h | Should -Match ([regex]::Escape("`$kcOn = -not ((Get-SIUpdateSetting -Name 'SI_Updater_KedaConvert') -match '^(?i)(0|false|off|no)$')"))
+        $h | Should -Match ([regex]::Escape("-UpdaterUseKeda '' -WhatIf:`$kcWhatIf"))
+        $h | Should -Not -Match ([regex]::Escape("GetEnvironmentVariable('SI_UPDATER_KEDA_CONVERT')"))
+        $h | Should -Not -Match ([regex]::Escape("GetEnvironmentVariable('SI_UPDATER_USE_KEDA')"))
         $fn = [regex]::Match($h, '(?s)function Invoke-SIUpdateKedaConvert \{.*?\r?\n\}').Value
         $fn | Should -Match 'catch \{ Warn'
     }

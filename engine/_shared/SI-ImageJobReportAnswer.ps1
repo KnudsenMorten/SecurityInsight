@@ -8,8 +8,9 @@
     sent either, and the tool's log says why. A value nobody knows is 'off'. So a customer's "off" always reaches the job at its next run, also while SecurityInsight's own checks are stopped.
 
     The setting is SI_Telemetry_Enabled, decided as everywhere in SecurityInsight: the Settings page (cfg.Setting, scope
-    'solution') wins; not set there = the job's SI_TELEMETRY_ENABLED; not set there either = on. An install that said no to "Connect
-    this install to Invardia" (SI_Invardia_Connect off, the same two places) sends nothing: 'off', whatever the first setting says.
+    'solution'); not set = on. DATA-SI3-030 (framework DATA-IN-SQL-1): the database ONLY, never the job's environment. The
+    connection to Invardia: a Pro install (cfg.InstallState 'Edition' = pro) is always connected; any other install only when
+    SI_Invardia_Connect says yes -- not set = NOT connected (privacy): 'off', whatever the first setting says.
 
     RULES OF THE TOOL: it runs in a runspace inside the tool's own process with 30 seconds in all. So: one output object, nothing on
     the error stream, no change of an environment variable or the working folder, no exit call, every connection closed. The sign-in is the job's
@@ -39,7 +40,7 @@ try {
             try {
                 $cn.AccessToken = $Token; $cn.Open()
                 $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 7   # limit-ok: the image tool gives this script 30 s in all; no answer in time = nothing is sent in this run
-                $cmd.CommandText = "SELECT Name, ValueJson, KeyVaultSecretName FROM cfg.Setting WHERE Scope = N'solution' AND Name IN (N'SI_Telemetry_Enabled', N'SI_Invardia_Connect');"
+                $cmd.CommandText = "SELECT Name, ValueJson, KeyVaultSecretName FROM cfg.Setting WHERE Scope = N'solution' AND Name IN (N'SI_Telemetry_Enabled', N'SI_Invardia_Connect') UNION ALL SELECT N'(edition)', Value, NULL FROM cfg.InstallState WHERE Name = N'Edition';"
                 $rd = $cmd.ExecuteReader()
                 while ($rd.Read()) { [pscustomobject]@{ Name = $rd.GetString(0); Value = $(if ($rd.IsDBNull(1)) { $null } else { $rd.GetString(1) }); Secret = $(if ($rd.IsDBNull(2)) { '' } else { $rd.GetString(2) }) } }
                 $rd.Close()
@@ -50,15 +51,16 @@ try {
     if ($server -notmatch '^[A-Za-z0-9-]+(\.database\.windows\.net)?$') { throw 'the database server is not an Azure SQL server' }
     $token = "$(& $GetToken $clientId)".Trim(); if (-not $token) { throw 'no sign-in' }
     $rows = @(& $ReadSetting $server $database $token)
-    # one setting's word: the Settings page, then the job's variables; '' = set nowhere
-    $word = { param([string]$Name, [string[]]$Vars)
+    # one setting's word: the Settings page only ('' = not set); DATA-SI3-030: never the job's environment
+    $word = { param([string]$Name)
         $r = @($rows | Where-Object { "$($_.Name)" -eq $Name }); if ($r.Count -gt 1) { throw 'the setting is there twice' }
         if ($r.Count -and "$($r[0].Secret)".Trim()) { throw 'the setting names a secret' }
         $w = ''; if ($r.Count) { $v = $r[0].Value; try { $v = "$v" | ConvertFrom-Json -ErrorAction Stop } catch { $v = $r[0].Value }; $w = "$v" }
-        foreach ($e in $Vars) { if (-not $w.Trim()) { $w = "$([Environment]::GetEnvironmentVariable($e))" } }
         $w.Trim().Trim('$').ToLowerInvariant() }
-    $text = & $word 'SI_Telemetry_Enabled' @('SI_TELEMETRY_ENABLED'); $conn = & $word 'SI_Invardia_Connect' @('SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT')
-    # only a clear yes (or nothing set anywhere: the default is on) is on -- a value nobody knows is off; the connection likewise
-    if ((-not $text -or $text -in 'true', '1', 'on', 'yes', 'enabled') -and (-not $conn -or $conn -in 'true', '1', 'on', 'yes', 'connected')) { $siAnswer = 'on' }
+    $text = & $word 'SI_Telemetry_Enabled'; $conn = & $word 'SI_Invardia_Connect'; $edition = & $word '(edition)'
+    # telemetry: a clear yes, or not set (the default is on); a value nobody knows is off. The connection: a Pro install always;
+    # any other install only on a clear yes
+    $connected = ($edition -eq 'pro') -or ($conn -in 'true', '1', 'on', 'yes', 'connected')
+    if ((-not $text -or $text -in 'true', '1', 'on', 'yes', 'enabled') -and $connected) { $siAnswer = 'on' }
 } catch { $siAnswer = 'unknown' }
 $siAnswer

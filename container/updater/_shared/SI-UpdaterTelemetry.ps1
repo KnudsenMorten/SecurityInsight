@@ -22,6 +22,29 @@
 $script:SIUpdaterTelemetry = @{ Max = 5 }
 if ($null -eq $global:SI_UpdaterFailures) { $global:SI_UpdaterFailures = New-Object System.Collections.Generic.List[object] }
 
+function Resolve-SIUpdaterTelemetryEdition {
+    <#
+        DATA-SI3-034. The edition the updater's reports carry (the EXISTING Edition field), in order:
+          1. the install's RECORDED edition (engine\_shared\SI-InstallEdition.ps1: cfg.InstallState 'Edition', read through
+             the updater's database store -- DATA-SI3-030: never the job's environment, never a tag)
+          2. no record: 'pro' when the updater has an install key, else 'community'
+        Being CONNECTED, or having an install key, never makes a Community install Pro (a connected Community install has
+        its own key, framework PRO-COMMUNITY-SAME). -Recorded: a Get-SIRecordedEdition result (default: read now);
+        -GetEnv: accepted for the callers, never read. -Store: the database (default the updater's own). 'pro' | 'community'.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$InstallKey, $Recorded, [scriptblock]$GetEnv, $Store = $script:SIUpdaterProStore)
+    if ($null -eq $Recorded) {
+        if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) {
+            foreach ($c in @('/si/engine/_shared/SI-InstallEdition.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-InstallEdition.ps1'))) { if (Test-Path -LiteralPath $c) { . $c; break } }
+        }
+        $Recorded = if (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue) { Get-SIRecordedEdition -Store $Store } else { [pscustomobject]@{ Edition = ''; Source = 'none' } }
+    }
+    $r = if ($Recorded -and $Recorded.PSObject.Properties['Edition']) { ([string]$Recorded.Edition).Trim().ToLowerInvariant() } else { '' }
+    if ($r -in 'pro', 'community') { return $r }
+    if ("$InstallKey".Trim()) { return 'pro' }
+    'community'
+}
+
 function Add-SIUpdaterFailure {
     <# Records one failure of this run (-Step, -Text; -Code its error-catalogue code when the caller knows it, e.g.
        si-upd-0803 -- SUP-2026-00198). The same step and text twice is one failure. Never throws.
@@ -122,7 +145,7 @@ function Get-SIUpdaterFailures {
 }
 
 # a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
-$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827'); Steps = @('updater-wake', 'build-pool') }
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827', 'si-upd-0832', 'si-upd-0830', 'si-upd-0833'); Steps = @('updater-wake', 'build-pool') }
 # the steps of the roll itself (its database, templates, build, roll and restore)
 $script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
 
@@ -198,12 +221,13 @@ function Get-SIUpdaterLicenceFailure {
 function Test-SIUpdaterTelemetryOn {
     <#
         PURE. The telemetry switch for the updater's reports: the Pro Settings page's SI_Telemetry_Enabled (-Settings, a
-        Read-SIProSolutionSettings result) wins when it is set, then the job's SI_TELEMETRY_ENABLED (-EnvValue), else ON.
+        Read-SIProSolutionSettings result) when it is set, else ON (also its safe value when the database cannot be read: a
+        control switch, failSafe on). DATA-SI3-B011: never the job's environment -- -EnvValue is accepted and never read.
     #>
     param($Settings, [AllowEmptyString()][AllowNull()][string]$EnvValue)
     $v = $null
     if ($Settings -and $Settings.PSObject.Properties['Values'] -and $Settings.Values -and $Settings.Values.ContainsKey('SI_Telemetry_Enabled')) { $v = $Settings.Values['SI_Telemetry_Enabled'] }
-    foreach ($x in @($v, $EnvValue)) {
+    foreach ($x in @($v)) {
         if ($null -eq $x) { continue }
         if ($x -is [bool]) { return $x }
         $s = ([string]$x).Trim().Trim('$').ToLowerInvariant()
@@ -485,7 +509,8 @@ function Send-SIUpdaterFailureReports {
             # framework PRO-COMMUNITY-SAME (opt-in): the run's connection decides (Start-SIUpdater / SI-UpdaterInvardia set it) -- a
             # connected install reports as before (anonymously without a key); one that did not say yes reports nothing (the
             # telemetry client's Connected gate, engine\_shared\SI-InvardiaConnect.ps1)
-            $edition = if ("$InstallKey".Trim()) { 'pro' } elseif ($global:SI_UpdaterConnected -eq $true) { 'pro' } elseif ($global:SI_UpdaterConnected -eq $false) { 'community' } else { '' }
+            # DATA-SI3-034: the RECORDED edition (no record yet: pro with an install key) -- never "connected = pro"
+            $edition = Resolve-SIUpdaterTelemetryEdition -InstallKey "$InstallKey"
             # the ring: what this updater run resolved (its own state), else the setting -- framework §8.4 / §8.7
             $ctxArgs = @{ License = $null; InstallKey = "$InstallKey"; TenantId = "$TenantId"; Edition = $edition; UpdaterRing = $global:SI_UpdaterResolvedRing }
             # Invardia S16: the lasting id rides on the identified reports (a telemetry client without the parameter: left out)

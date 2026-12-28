@@ -590,12 +590,3 @@ function Exit-SIExecutionInstallLockOf {
     } catch { $false }
 }
 
-function New-SIExecutionLockBlobDocs {
-    <# The document seam over the install's storage (<account>/sistate/flow/<name>) -- the same place as the pipeline's lock. #>
-    param([Parameter(Mandatory)][string]$Account, [string]$Container = 'sistate', [string]$Prefix = 'flow/')
-    $o = [pscustomobject]@{ Account = $Account; Container = $Container; Prefix = $Prefix }
-    $o | Add-Member -MemberType ScriptMethod -Name Read -Value { param($Name) $b = Get-SIBlobContent -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name) -AllowMissing; if (-not $b -or $b.Length -eq 0) { $null } else { [Text.Encoding]::UTF8.GetString($b) } }
-    $o | Add-Member -MemberType ScriptMethod -Name Write -Value { param($Name, $Text) $null = Set-SIBlobContent -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name) -Bytes ([Text.Encoding]::UTF8.GetBytes([string]$Text)) -ContentType 'application/json' }
-    $o | Add-Member -MemberType ScriptMethod -Name Delete -Value { param($Name) try { Remove-SIBlob -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name) } catch { } }
-    $o
-}

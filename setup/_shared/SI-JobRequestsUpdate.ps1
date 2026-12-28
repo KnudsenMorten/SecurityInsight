@@ -12,7 +12,8 @@
          ONLY (scope .../storageAccounts/<account>/queueServices/default/queues/si-job-requests -- never the account, never the
          resource group), for every managed identity of the web app (ca-si-management or its recorded name). A PUT with a
          stable assignment name; refused (the updater's role-assignment right may not give this role) = one support-step
-         line, nothing else changes.
+         line, nothing else changes. A NEW install has it from the installer (Set-SIJobRequestQueueRight, the web app step of
+         setup\_shared\SI-GuidedInstallData.ps1): this step then only finds it.
       4. ONLY when 1-3 read back: cfg.InstallState 'JobRequestQueue' = the queue's address. The web app reads that row: set =
          its buttons put a request on the queue; not set (or '') = the buttons work as before. Anything not read back sets the
          row to '' -- the web app is never sent to a queue nobody reads.
@@ -91,6 +92,65 @@ BEGIN
     ELSE INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$n', @Value, N'caj-si-updater');
 END
 "@
+}
+
+function Set-SIJobRequestQueueRight {
+    <#
+        THE INSTALLER'S HALF (3.1.115): the queue si-job-requests, and the web app's ONE right on it -- "Storage Queue Data Message
+        Sender", on that queue only -- given with the INSTALLING PERSON's sign-in. A new install's updater holds no right to give
+        roles, so its own step (Invoke-SIJobRequestsConverge) can only read the right back there; it does, and then turns the web
+        app's buttons to the queue. The assignment has the same stable name, so nobody ever makes a second one.
+        In this order, each READ BACK: the queue (made when it is not there), then the right (found when it is there -- a second
+        run changes nothing). A refusal (401 / 403) is final at once; anything else is tried again, at most -Tries times with
+        -WaitSeconds between (the queue and the right each).
+        Returns @{ Ok; Failed ('' | queue | right); Refused; Queue (none | present | created); Role (none | present | granted);
+        Scope; Why }. NEVER throws. -Arm / -Sleep: as in the header.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$PrincipalId, [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep)
+    $c = $script:SIJobRequestsUpdate
+    if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
+    $max = [Math]::Max(1, $Tries)
+    $scope = Get-SIJobRequestQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount
+    $res = [ordered]@{ Ok = $false; Failed = ''; Refused = $false; Queue = 'none'; Role = 'none'; Scope = $scope; Why = '' }
+    $first = { param($e) (("$($e.Exception.Message)") -split "`n")[0].Trim() }
+    $isNo = { param([string]$t) $t -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden' }
+
+    # ---- the queue: a right can only be given on a queue that is there ----
+    $qPath = '{0}?api-version={1}' -f $scope, $c.StorageApi
+    $there = $false; $put = $false; $why = ''
+    for ($i = 1; $i -le $max; $i++) {
+        try {
+            if (& $Arm 'GET' $qPath $null) { $there = $true; break }
+            if (-not $put) { $null = & $Arm 'PUT' $qPath ([ordered]@{ properties = [ordered]@{} }); $put = $true; if (& $Arm 'GET' $qPath $null) { $there = $true; break } }
+            $why = 'it was made but does not read back yet'
+        } catch { $why = & $first $_; if (& $isNo $why) { $res.Refused = $true; break } }
+        if ($i -lt $max) { & $Sleep $WaitSeconds }
+    }
+    if (-not $there) { $res.Failed = 'queue'; $res.Why = $why; return [pscustomobject]$res }
+    $res.Queue = if ($put) { 'created' } else { 'present' }
+
+    # ---- the right, on that queue only ----
+    $listPath = '{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $scope, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $holds = {
+        @(@(Get-SISupportGrantProp (& $Arm 'GET' $listPath $null) @('value')) | Where-Object {
+            $_ -and ([string](Get-SISupportGrantProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $c.SenderRole) -and
+            ([string](Get-SISupportGrantProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope }).Count -gt 0
+    }
+    $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $scope, (Get-SIJobRequestAssignmentName -Scope $scope -PrincipalId $PrincipalId), $c.AuthApi
+    $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = ('/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $c.SenderRole); principalId = $PrincipalId; principalType = 'ServicePrincipal' } }
+    $put = $false; $why = ''
+    for ($i = 1; $i -le $max; $i++) {
+        try {
+            if (& $holds) { $res.Ok = $true; break }
+            if (-not $put) { $null = & $Arm 'PUT' $aPath $body; $put = $true; if (& $holds) { $res.Ok = $true; break } }
+            $why = 'it was given but does not read back yet'
+        } catch { $why = & $first $_; if (& $isNo $why) { $res.Refused = $true; break } }
+        if ($i -lt $max) { & $Sleep $WaitSeconds }
+    }
+    if (-not $res.Ok) { $res.Failed = 'right'; $res.Why = $why; return [pscustomobject]$res }
+    $res.Role = if ($put) { 'granted' } else { 'present' }
+    [pscustomobject]$res
 }
 
 function Invoke-SIJobRequestsConverge {

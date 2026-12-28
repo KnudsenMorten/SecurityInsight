@@ -138,7 +138,7 @@
                 <tbody>
                     @foreach (var r in Model.Incomplete)
                     {
-                        <tr><td>@r.Report</td><td>@r.Grain, @Fmt.Time(r.CollectionTime)</td><td class="num">@(r.Stored is { } st ? Fmt.Int(st) + (r.Expected is { } ex ? " of " + Fmt.Int(ex) : "") : "--")</td><td>@(r.Reason ?? "not stated")</td></tr>
+                        <tr><td>@r.Report@if (r.Since is { } since) {<br /><span class="hint" data-not-complete-since>Not complete since @Fmt.Time(DateTime.SpecifyKind(since, DateTimeKind.Utc), "date")</span>}</td><td>@r.Grain, @Fmt.Time(r.CollectionTime)</td><td class="num">@(r.Stored is { } st ? Fmt.Int(st) + (r.Expected is { } ex ? " of " + Fmt.Int(ex) : "") : "--")</td><td>@(r.Reason ?? "not stated")</td></tr>
                     }
                 </tbody>
             </table>
@@ -154,7 +154,7 @@
                 <tbody>
                     @foreach (var r in Model.HeldReports)
                     {
-                        <tr data-report="@r.Report"><td>@r.Report</td><td>@r.Grain, @Fmt.Time(r.CollectionTime)</td>
+                        <tr data-report="@r.Report"><td>@r.Report@if (r.Since is { } since) {<br /><span class="hint" data-not-complete-since>Not complete since @Fmt.Time(DateTime.SpecifyKind(since, DateTimeKind.Utc), "date")</span>}</td><td>@r.Grain, @Fmt.Time(r.CollectionTime)</td>
                             <td><span class="badge @(r.Escalated ? "bad" : "warn")">@(r.Escalated ? "Held " + r.HeldRuns + " runs in a row -- support told" : "Held: last good result kept")</span></td>
                             <td data-kept-at>@if (r.KeptResultAt is { } k) {<text>@Fmt.Time(DateTime.SpecifyKind(k, DateTimeKind.Utc)) (@r.KeptAge(DateTime.UtcNow))</text>} else {<text>none</text>}</td><td>@(r.Reason ?? "not stated")</td></tr>
                     }

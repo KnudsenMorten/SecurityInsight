@@ -149,17 +149,44 @@ $ranges = @{ SI_Pro_DataRetentionDays = @{ min = 1 }; SI_PatchCycle_CatchUpDays 
             SI_RA_SliceMerge = @{ type = 'enum'; values = @('off', 'on') }; SI_RA_PartsBudgetSeconds = @{ min = 1 }
             # #1320: how the vulnerability connector compares (on = only what changed, the default)
             SI_VulnLoop_ChangedSet = @{ type = 'enum'; values = @('on', 'off', 'shadow') } }
+# DATA-SI3-B004 / B011: the settings that were only a job's environment value until now (the readers move in the same bundle)
+$ranges['SI_Updater_WaitMinutes'] = @{ min = 1 }
+$ranges['SI_Updater_SqlLeastPrivilege'] = @{ type = 'enum'; values = @('plan', 'apply', 'off') }
+$ranges['SI_Updater_Source'] = @{ type = 'enum'; values = @('invardia', 'community', 'feed') }   # DATA-SI3-B011: the update source
+# SI_Updater_Block names COMPONENTS the updater skips, never versions; the code knows one: engine-image (Start-SIUpdater.ps1,
+# SI-UpdaterInvardia.ps1). A list is checked as its items joined by a space (Test-SISettingValue / SettingValidator).
+$ranges['SI_Updater_Block'] = @{ pattern = '^engine-image( engine-image)*$'; patternHint = 'engine-image (the only component the updater can skip)' }
+$ranges['SI_LogIngest_ParallelPosts'] = @{ min = 0; max = 8 }
+$ranges['SI_ExportUpload_Parallel'] = @{ min = 0; max = 8 }
+$ranges['SI_RA_ScoringThreads'] = @{ min = 0 }
 
-# Settings ONLY setup reads (Bootstrap-ContainerAppJob.ps1, Bootstrap-Auth.ps1, setup\*): marked setupOnly. Held to the code by
+# Settings ONLY setup reads (Bootstrap-ContainerAppJob.ps1, setup\*): marked setupOnly. Held to the code by
 # SIv3-SettingsHonoured.Tests.ps1 (every one is read by setup only, and every catalog setting read by setup only is listed).
 $setupOnly = @('SI_Bootstrap_Engines', 'SI_Bootstrap_EnvName', 'SI_Bootstrap_GrantTaggingRoles', 'SI_Bootstrap_ImageTag', 'SI_Bootstrap_KedaMaxReplicas',
     'SI_Bootstrap_Location', 'SI_Bootstrap_ParallelismAzure', 'SI_Bootstrap_ParallelismEndpoint', 'SI_Bootstrap_ParallelismIdentity',
     'SI_Bootstrap_ParallelismSchemaDiscovery', 'SI_Bootstrap_ScheduleAssetTagging', 'SI_Bootstrap_ScheduleAzure', 'SI_Bootstrap_ScheduleConfigBackup',
     'SI_Bootstrap_ScheduleEndpoint', 'SI_Bootstrap_ScheduleIdentity', 'SI_Bootstrap_ScheduleRiskAnalysis', 'SI_Bootstrap_ScheduleSchemaDiscovery',
     'SI_Bootstrap_ScheduleTrend', 'SI_Bootstrap_SkipImageBuild', 'SI_Bootstrap_TaggingIdentityName', 'SI_Bootstrap_TaggingScopes',
-    'SI_Bootstrap_TriggerNowAfter', 'SI_Bootstrap_UseClientSecret', 'SI_Bootstrap_UseManagedIdentity', 'SI_LicenseRequest_Edition', 'SI_RebuildAuthBlock',
+    'SI_Bootstrap_TriggerNowAfter', 'SI_Bootstrap_UseClientSecret', 'SI_Bootstrap_UseManagedIdentity', 'SI_LicenseRequest_Edition',
     'SI_RiskAnalysis_BuildSummaryByAI', 'SI_RiskAnalysis_ExportContainer', 'SI_RiskAnalysis_ExportDestination', 'SI_RiskAnalysis_ExportPrefix',
     'SI_RiskAnalysis_Mode', 'SI_RiskAnalysis_ReportTemplate', 'SI_RiskAnalysis_SendToLogAnalytics')
+
+# DATA-SI3-B004 (framework DATA-IN-SQL-1 point 2b): THE CONTROL SWITCHES -- a setting that can silence a control (a guard, an
+# alert, a gate, a mail a control depends on). The catalog marks it "control": true with its "failSafe": the value that holds
+# when the setting cannot be read on a path that goes on. A change is applied at once by the one person who makes it -- no
+# second approval (owner 2026-12-22: "there should be no second approval") -- and every change of one is an audit row
+# (settings.control.changed) and an alert. Every guard's own switches (SI_Guard_<X>_Enabled / _Mail) are controls with failSafe true.
+# Held by SIv3-SettingControl.Tests.ps1 (the procedure's list in sql\si-pro-settings.sql is this list, name for name).
+$controlRe = '^SI_Guard_[A-Za-z0-9]+_(Enabled|Mail)$'
+$controlSwitches = [ordered]@{
+    SI_Guards_Enabled = $true; SI_GuardMail_Enabled = $true; SI_DataHealth_Enabled = $true
+    # (the report mails' own switches are NOT controls: turning a report mail off silences no guard -- coordinator 2026-12-22)
+    SI_InvardiaUpdate_Enabled = $true; SI_Telemetry_Enabled = $true
+    SI_SecurityBaseline_NewInstall = $true; SI_SecurityBaseline_KvPurgeProtection = $true; SI_Inside_Exempt = @()
+    SI_Updater_Block = @(); SI_Updater_SqlLeastPrivilege = 'apply'
+    # an emergency switch of the status report: 'off' from any route wins; it fails safe ON (SI-HeartbeatFields.ps1)
+    SI_Uplink_SizingLiveRead = $true
+}
 
 function Get-Entries([string]$Path, [string]$Engine, [string]$Kind) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -355,8 +382,13 @@ $settings = foreach ($g in @($all | Where-Object { $retired -notcontains $_.Name
     # read only by setup (owner 2026-10-10: "show setup-time settings read-only with a note"): the Pro Settings page shows it
     # read-only, "changed by running setup" -- a value stored in the database would change nothing until setup runs again
     if ($setupOnly -contains $name) { $entry['setupOnly'] = $true }
+    # DATA-SI3-B004: a control switch and its fail-safe value (see $controlSwitches)
+    if ($controlSwitches.Contains($name)) { $entry['control'] = $true; $entry['failSafe'] = $controlSwitches[$name] }
+    elseif ($name -match $controlRe) { $entry['control'] = $true; $entry['failSafe'] = $true }
     $entry
 }
+$missingControl = @($controlSwitches.Keys | Where-Object { $n = $_; -not @($settings | Where-Object { $_.name -eq $n }).Count })
+if ($missingControl.Count) { throw ("control switch(es) not in the catalog (add them to a shipped file or remove them from `$controlSwitches): {0}" -f ($missingControl -join ', ')) }
 
 # a licensed setting the shipped files no longer have protects nothing -- say so, so the list is kept true
 $staleLicensed = @($licensedFeatureOf.Keys | Where-Object { $n = $_; -not @($settings | Where-Object { $_.name -eq $n }).Count } | Sort-Object)

@@ -9,11 +9,11 @@
     {
         <section class="card" aria-label="This service" data-service="@s.ServiceKey">
             <dl class="kv">
-                <dt>Weighted risk</dt><dd>@SI.Management.Core.ProData.ScoreFormat.Whole(s.WeightedTotal)</dd>
-                <dt>Per asset</dt><dd>@SI.Management.Core.ProData.ScoreFormat.Whole(s.WeightedPerAsset)</dd>
-                <dt>Assets</dt><dd>@Fmt.Int(s.Assets)@(s.SharedAssets > 0 ? $" ({Fmt.Int(s.SharedAssets)} also in another service)" : "")</dd>
-                <dt>Findings</dt><dd>@Fmt.Int(s.Findings): @Fmt.Int(s.Critical) Very High, @Fmt.Int(s.High) high, @Fmt.Int(s.Medium) medium, @Fmt.Int(s.Low) low</dd>
-                <dt>By tier</dt><dd>tier 0: @Fmt.Int(s.Tier0), tier 1: @Fmt.Int(s.Tier1), tier 2: @Fmt.Int(s.Tier2), tier 3: @Fmt.Int(s.Tier3), @if (s.TierUnclassified > 0) { <a class="tier-link" href="@SI.Management.Web.Pages.Tiers.TierLinks.Unclassified" title="@SI.Management.Web.Pages.Tiers.TierLinks.Title">unclassified</a><text>: @Fmt.Int(s.TierUnclassified)</text> } else { <text>unclassified: @Fmt.Int(s.TierUnclassified)</text> }</dd>
+                <dt>Weighted risk</dt><dd>@Found.Highest(s.WeightedTotal)</dd>
+                <dt>Per asset</dt><dd>@Found.Average(s.WeightedPerAsset)</dd>
+                <dt>Assets</dt><dd>@Found.AtLeast(s.Assets)@(s.SharedAssets > 0 ? $" ({Fmt.Int(s.SharedAssets)} also in another service)" : "")</dd>
+                <dt>Findings</dt><dd>@Found.AtLeast(s.Findings): @Found.Counted(s.Critical, "Very High", "Very High"), @Found.Counted(s.High, "high", "high"), @Found.Counted(s.Medium, "medium", "medium"), @Found.Counted(s.Low, "low", "low")</dd>
+                <dt>By tier</dt><dd>tier 0: @Found.Cell(s.Tier0), tier 1: @Found.Cell(s.Tier1), tier 2: @Found.Cell(s.Tier2), tier 3: @Found.Cell(s.Tier3), @if (s.TierUnclassified > 0) { <a class="tier-link" href="@SI.Management.Web.Pages.Tiers.TierLinks.Unclassified" title="@SI.Management.Web.Pages.Tiers.TierLinks.Title">unclassified</a><text>: @Found.Cell(s.TierUnclassified)</text> } else { <text>unclassified: @Found.Cell(s.TierUnclassified)</text> }</dd>
                 @if (!s.IsNoService) { <dt>Service id</dt><dd>@s.ServiceKey</dd> }
                 @if (s.Sources is not null) { <dt>Placed by</dt><dd>@s.Sources</dd> }
             </dl>
@@ -22,7 +22,7 @@
 }
 else if (Model.State is { } st && st.DerivedAt is not null)
 {
-    <p class="hint" data-services-summary>@Fmt.Int(st.Services) service(s) in this collection; @Fmt.Int(st.UnplacedAssets) asset(s) with findings are in no service.</p>
+    <p class="hint" data-services-summary>@Fmt.Int(st.Services) service(s) in this collection; @Found.AtLeast(st.UnplacedAssets) asset(s) with findings are in no service.</p>
 }
 @if (Model.Grid is not null) { <partial name="_Grid" model="Model" /> }
 <partial name="_Queries" model="Model" />

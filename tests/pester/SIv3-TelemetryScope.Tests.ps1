@@ -54,6 +54,8 @@ foreach (`$c in `$cap) { 'wire=' + [string]`$c.R.Job + '|' + [string]`$c.R.Editi
         $entry = Join-Path $script:Work ('entry-' + [guid]::NewGuid().ToString('N') + '.ps1')
         Set-Content -LiteralPath $entry -Encoding UTF8 -Value @"
 `$ErrorActionPreference = 'Continue'
+# DATA-SI3-030: a test gate's child process never sends. This child sends to its own stub only (-Transport), so its gate is off
+`$env:SI_TEST_GATE = `$null
 . '$script:RunHealth'
 'entryFn=' + [string][bool](Get-Command -Name Send-SITelemetryRunEnd -ErrorAction SilentlyContinue)
 & '$engine'

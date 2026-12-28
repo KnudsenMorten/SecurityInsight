@@ -33,6 +33,10 @@
       -RemoveSecurityAdmin  a SEPARATE, LATER run, only after the procedure is proven: the read-back green AND the
                             updater's own record of an update through the procedure with no failed row. Then
                             db_securityadmin is removed from the updater (one transaction that refuses without the record).
+      -LiftSettingWriteDeny DATA-SI3-B004: lifts the DENY on cfg.Setting (si_web, si_updater and the users the record names)
+                            -- ONLY one THIS release recorded (cfg.InstallState 'SettingWriteDeny'), with -LiftReason; a
+                            rollback BELOW this release cannot lift it (run this release's script first). The record
+                            then says 'lifted' and this release's post-roll run leaves it lifted.
       -Rollback             puts db_securityadmin back if the record says the updater had it, takes the updater out of
                             si_updater if it was not there before, clears the record. The procedure and its certificate
                             stay (without si_updater's member nobody runs it); an update then takes today's path again.
@@ -60,6 +64,10 @@ param(
     [Parameter(ParameterSetName = 'Install')][string]$Steps = 'record;roles;procedure;sign;rights;updater',
     [Parameter(ParameterSetName = 'Remove')][switch]$RemoveSecurityAdmin,
     [Parameter(ParameterSetName = 'Rollback')][switch]$Rollback,
+    # DATA-SI3-B004: THE WAY BACK for the settings write DENY (engine\pro-settings\SI-SettingWriteDeny.ps1) -- only a DENY THIS
+    # release recorded; -LiftReason says why (10 characters or more). A rollback below this release cannot lift it.
+    [Parameter(ParameterSetName = 'LiftSettingWriteDeny')][switch]$LiftSettingWriteDeny,
+    [Parameter(ParameterSetName = 'LiftSettingWriteDeny')][string]$LiftReason = '',
     # TEST SEAM: param([string]$Query, [string]$Reason, [bool]$ReadOnly) -> the rows. Default: Invoke-InvardiaSupportSql.
     [scriptblock]$SqlCall,
     [switch]$PassThru
@@ -194,6 +202,23 @@ COMMIT TRANSACTION;
         $result.State = $after
         $result.Ok = ($after.UpdaterRoles -notcontains 'db_securityadmin') -and ($after.UpdaterRoles -contains 'si_updater')
         $result.Lines = @(('the updater user now has: {0}' -f ($after.UpdaterRoles -join ', ')))
+    }
+    'LiftSettingWriteDeny' {
+        # DATA-SI3-B004: the settings write DENY lifted -- only one this SAME release recorded (the record's version = this
+        # script's VERSION: a re-run of this release's own repair path), with a reason; read back. Nothing else changes.
+        . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SettingWriteDeny.ps1'))
+        $release = ''; try { $release = ([IO.File]::ReadAllText([IO.Path]::Combine($siRoot, 'VERSION'))).Trim() } catch { $release = '' }
+        if (-not $release) { throw 'Refused: this copy of SecurityInsight names no VERSION -- nothing was sent.' }
+        $recRows = Invoke-Step -Purpose 'read the settings write DENY record (read-only)' -ReadOnly -Query (Get-SISettingWriteDenyRecordSql -Read)
+        $rec = if (@($recRows).Count) { $r0 = @($recRows)[0]; if ($r0 -is [System.Collections.IDictionary] -or $r0 -is [System.Data.DataRow]) { [string]$r0['Value'] } else { [string]$r0.Value } } else { '' }
+        $principals = @(); try { $principals = @(($rec | ConvertFrom-Json).principals) } catch { $principals = @() }
+        # review 3.1.112 (rollback): the direct write grants the DENY replaced are given back
+        $restore = @(); try { $restore = @(($rec | ConvertFrom-Json).directGrant | Where-Object { $_ }) } catch { $restore = @() }
+        $sql = Get-SISettingWriteDenyLiftSql -Release $release -Principals $principals -RestoreGrants $restore -By 'Install-SIGrantProcedure -LiftSettingWriteDeny' -Reason $LiftReason
+        if (-not $Apply) { Write-Host '  PLAN lift the settings write DENY (only one this release recorded)' -ForegroundColor Cyan; $result.Ok = $true; $result.Lines = @(('PLAN only -- the record says: {0}. Re-run with -Apply.' -f $(if ($rec) { $rec } else { 'no record' }))); break }
+        $back = Invoke-Step -Purpose ('lift the settings write DENY of {0} -- {1}' -f $release, $LiftReason) -Query $sql
+        $result.Ok = $true
+        $result.Lines = @(('lifted: {0}' -f $(if (@($back).Count) { $b0 = @($back)[0]; if ($b0 -is [System.Collections.IDictionary] -or $b0 -is [System.Data.DataRow]) { [string]$b0['Record'] } else { [string]$b0.Record } } else { 'the record did not read back' })))
     }
     'Rollback' {
         $sql = @"

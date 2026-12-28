@@ -34,6 +34,14 @@
                             {
                                 <td>Started -- no end row yet</td>
                             }
+                            else if (r.NotRun is { } notRun)
+                            {
+                                <td><span class="state warn" data-verdict="not-run">@notRun</span></td>
+                            }
+                            else if (SI.Management.Web.Pages.Admin.RunHealthModel.Skip(r) is { } skip)
+                            {
+                                <td class="wrap"><span class="@(skip.Warn ? "state warn" : "state")" data-verdict="skipped">@skip.Text</span></td>
+                            }
                             else if (SI.Management.Web.Pages.Admin.RunHealthModel.IsDryRun(r.ExitReason))
                             {
                                 <td><span>Dry run</span> · nothing was published</td>
@@ -67,7 +75,7 @@
             <tbody>
                 @foreach (var r in Model.AllRuns)
                 {
-                    <tr><td>@Fmt.Time(r.When)</td><td>@r.Engine</td><td>@r.Phase</td><td class="num" data-value="@Fmt.Raw(r.DurationSec)">@(r.DurationSec is { } d ? Fmt.Num(d, 0) : "–")</td><td class="wrap">@r.ExitReason</td><td class="wrap"><code>@r.RunId</code></td></tr>
+                    <tr><td>@Fmt.Time(r.When)</td><td>@r.Engine</td><td>@r.Phase</td><td class="num" data-value="@Fmt.Raw(r.DurationSec)">@(r.DurationSec is { } d ? Fmt.Num(d, 0) : "–")</td><td class="wrap">@(r.NotRun ?? SI.Management.Web.Pages.Admin.RunHealthModel.Skip(r)?.Text ?? r.ExitReason)</td><td class="wrap"><code>@r.RunId</code></td></tr>
                 }
             </tbody>
         </table>

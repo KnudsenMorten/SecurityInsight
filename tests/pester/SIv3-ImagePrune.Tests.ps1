@@ -223,6 +223,7 @@ Describe 'IMAGE-PRUNE NEGATIVE: never before a healthy read-back; a failed or un
         $f.Calls.Count | Should -Be 0
         $script:Written.Count | Should -Be 0
         Should -Invoke Get-SIUpdaterRegistry -Times 0 -Exactly
+        Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue
     }
 }
 
@@ -448,26 +449,28 @@ Describe 'IMAGE-PRUNE: the switch SI_Updater_ImagePrune (on by default)' {
         foreach ($v in 'on', 'true', 'yes', '1') { (Get-SIUpdaterImagePruneMode -Value $v).On | Should -BeTrue }
         (Get-SIUpdaterImagePruneMode -Value 'maybe').Reason | Should -Match 'not on or off'
     }
-    It 'read from the configuration, else the job''s SI_CFG_SI_Updater_ImagePrune, else SI_UPDATER_IMAGE_PRUNE' {
+    It 'read from the settings only (the settings layer''s value, else the database the updater read) -- never the job''s variables (DATA-SI3-B011)' {
         $keep = $global:SI_Updater_ImagePrune
         try {
-            Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue
-            (Get-SIUpdaterImagePruneSetting -Get { param($n) @{ SI_CFG_SI_Updater_ImagePrune = 'off'; SI_UPDATER_IMAGE_PRUNE = 'on' }[$n] }) | Should -Be 'off'
-            (Get-SIUpdaterImagePruneSetting -Get { param($n) @{ SI_UPDATER_IMAGE_PRUNE = 'off' }[$n] }) | Should -Be 'off'
-            (Get-SIUpdaterImagePruneSetting -Get { param($n) '' }) | Should -Be ''
-            $global:SI_Updater_ImagePrune = 'off'
-            (Get-SIUpdaterImagePruneSetting -Get { param($n) 'on' }) | Should -Be 'off'
-        } finally { if ($null -ne $keep) { $global:SI_Updater_ImagePrune = $keep } else { Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue } }
+            Remove-Variable -Name SI_Updater_ImagePrune, SI_UpdaterSettings -Scope Global -ErrorAction SilentlyContinue
+            (Get-SIUpdaterImagePruneSetting -Get { param($n) @{ SI_CFG_SI_Updater_ImagePrune = 'off'; SI_UPDATER_IMAGE_PRUNE = 'off' }[$n] }) | Should -Be '' -Because 'a job variable is never read'
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Updater_ImagePrune = 'off' }; Secrets = @{}; Error = '' }
+            (Get-SIUpdaterImagePruneSetting) | Should -Be 'off'
+            $global:SI_Updater_ImagePrune = 'on'
+            (Get-SIUpdaterImagePruneSetting) | Should -Be 'on'
+        } finally { Remove-Variable -Name SI_UpdaterSettings -Scope Global -ErrorAction SilentlyContinue; if ($null -ne $keep) { $global:SI_Updater_ImagePrune = $keep } else { Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue } }
     }
     It 'off: nothing is read or deleted' {
+        $global:SI_Updater_ImagePrune = 'off'
         $f = New-StandardRegistry
         $r = Invoke-SIUpdaterImagePrune -On $false -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true
         $r.Done | Should -BeFalse; $f.Calls.Count | Should -Be 0
         Mock Write-UpdLog { }
         Mock Get-SIUpdaterRegistry { throw 'must not be read' }
-        $null = Invoke-SIUpdaterImagePruneStep -ResourceGroup 'rg-si' -AcrName 'acrsi' -SubscriptionId 'sub' -Healthy $true -Before (& $script:Prev) -After (& $script:Cur) -RunningRefs @() -Registry $f.Seam -Get { param($n) if ($n -eq 'SI_CFG_SI_Updater_ImagePrune') { 'off' } else { '' } }
+        $null = Invoke-SIUpdaterImagePruneStep -ResourceGroup 'rg-si' -AcrName 'acrsi' -SubscriptionId 'sub' -Healthy $true -Before (& $script:Prev) -After (& $script:Cur) -RunningRefs @() -Registry $f.Seam
         $f.Calls.Count | Should -Be 0
         Should -Invoke Get-SIUpdaterRegistry -Times 0 -Exactly
+        Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue
     }
 }
 
@@ -1035,7 +1038,10 @@ Describe 'SEC-LANE-1: after a PROVEN image-only swap only what runs stays (owner
         $f.Deleted.Count | Should -Be 0
         @($f.Calls | Where-Object { $_ -like 'DELETE*' }).Count | Should -Be 0
         $g = New-StandardRegistry
-        $null = Invoke-SIUpdaterImageOnlyCleanup -ResourceGroup 'rg-si' -AcrName 'acrsi' -SubscriptionId 'sub' -Healthy $true -Registry $g.Seam -After (& $script:Cur) -RunningRefs @() -RegistryResourceGroup 'rg-si' -Get { param($n) if ($n -eq 'SI_UPDATER_IMAGE_PRUNE') { 'off' } else { '' } } -WriteSecret { param($n, $v) } 6>$null
+        # DATA-SI3-B011: the switch is the setting SI_Updater_ImagePrune (the global the updater set from the database), never the job's variable
+        $global:SI_Updater_ImagePrune = 'off'
+        try { $null = Invoke-SIUpdaterImageOnlyCleanup -ResourceGroup 'rg-si' -AcrName 'acrsi' -SubscriptionId 'sub' -Healthy $true -Registry $g.Seam -After (& $script:Cur) -RunningRefs @() -RegistryResourceGroup 'rg-si' -Get { param($n) '' } -WriteSecret { param($n, $v) } 6>$null }
+        finally { Remove-Variable -Name SI_Updater_ImagePrune -Scope Global -ErrorAction SilentlyContinue }
         $g.Deleted.Count | Should -Be 0
     }
     It 'what runs that cannot be read back, or a registry outside the install''s resource group: nothing deleted' {

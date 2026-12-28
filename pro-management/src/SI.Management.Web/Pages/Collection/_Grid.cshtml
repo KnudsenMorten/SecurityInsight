@@ -69,18 +69,18 @@
 }
 <section class="card" aria-labelledby="@gid-h">
     @* #1386: the header's one line already says the count -- the heading stays, for screen readers and aria-describedby *@
-    <h2 id="@gid-h" class="@(ReferenceEquals(ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.CountedGridKey], g) ? "sr-only" : null)">@Fmt.Int(g.Total) @(g.Total == 1 ? GridToolbar.Singular(noun) : GridToolbar.Plural(noun))</h2>
+    <h2 id="@gid-h" class="@(ReferenceEquals(ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.CountedGridKey], g) ? "sr-only" : null)">@SI.Management.Web.Pages.Collection.ViewHead.Count(g.Total, noun)</h2>
 
     @if (opening is not null)
     {
         @* owner 2026-10-19 (agreed): raw rows without a filter -- the counts that narrow it, the grid still below *@
         <div class="opening-counts" data-opening-counts>
-            <p class="opening-line"><strong>@Fmt.Int(g.Total) @GridToolbar.Plural(noun)</strong> — pick a domain, severity or asset to narrow</p>
+            <p class="opening-line"><strong>@Found.Counted(g.Total, GridToolbar.Plural(noun), GridToolbar.Plural(noun))</strong> — pick a domain, severity or asset to narrow</p>
             @foreach (var grp in opening)
             {
                 <div class="opening-group" role="group" aria-label="@grp.Label">
                     <span class="opening-label">@grp.Label</span>
-                    @foreach (var v in grp.Values) { <a class="opening-value" href="@v.Href" data-opening-value="@v.Value">@v.Label <span class="value-count">@Fmt.Int(v.Findings)</span></a> }
+                    @foreach (var v in grp.Values) { <a class="opening-value" href="@v.Href" data-opening-value="@v.Value">@v.Label <span class="value-count">@Found.Cell(v.Findings)</span></a> }
                 </div>
             }
         </div>
@@ -257,17 +257,18 @@
             <tbody>
                 @if (g.Rows.Count == 0)
                 {
-                    <tr><td colspan="@(cols.Count + 1)" class="hint">No row matches.</td></tr>
+                    <tr><td colspan="@(cols.Count + 1)" class="hint">@Found.Nothing("No row matches.")<partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /></td></tr>
                 }
                 @foreach (var row in g.Rows)
                 {
                     var key = row.TryGetValue(keyCol, out var kv) ? Convert.ToString(kv, System.Globalization.CultureInfo.InvariantCulture) : null;
-                    // the row's start tag is written out: the row-click hook (data-row-drawer) is on a row ONLY when the page
-                    // gives it an address -- an empty one would mark every row of every grid as clickable
+                    // the row-click hook (data-row-drawer) is on a row ONLY when the page gives it an address -- an empty one
+                    // would mark every row of every grid as clickable: Columns/RowDrawerTagHelper leaves an empty one out.
+                    // Razor writes and encodes every value (no markup is built from data by hand).
                     var drawer = Model.RowDrawer(row);
-                    <text>@Html.Raw("<tr data-key=\"" + HtmlEncoder.Encode(key ?? "") + "\"" + (string.IsNullOrEmpty(drawer) ? "" : " data-row-drawer=\"" + HtmlEncoder.Encode(drawer) + "\"") + ">")</text>
+                    <tr data-key="@(key ?? "")" data-row-drawer="@drawer">
                         <td class="sel"><input form="@gid-s" type="checkbox" name="sel" value="@key" data-select-row data-expand="@Model.RowExpand(row)" checked="@(st.Selected.Contains(key ?? ""))" aria-label="Select this row" /></td>
-                        foreach (var c in cols)
+                        @foreach (var c in cols)
                         {
                             var text = Model.CellText(c, row);
                             if (SI.Management.Web.Columns.GridLayout.IsExtra(c))
@@ -301,7 +302,7 @@
                                 else if (href is not null) { <a href="@href">@text</a> } else { @* #1386: the whole text -- the cell shows two lines (grid-cells.js), the rest on hover and one click away *@ @text }
                             </td>
                         }
-                    <text>@Html.Raw("</tr>")</text>
+                    </tr>
                 }
             </tbody>
         </table>

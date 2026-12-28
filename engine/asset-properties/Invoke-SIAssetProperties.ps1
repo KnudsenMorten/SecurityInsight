@@ -33,8 +33,8 @@ param(
     [int]$RowLimit = 0,
     [string]$JsonOutPath,
 
-    # Release, ONCE, the collection-change hold of the run with this id (the run id the guard mail and Operations >
-    # Guards show). Applied by the next run of the profiler that read the held source.
+    # The run id of a collection-change hold (the guard mail and Operations > Guards (safety checks) show it). GUARD-1 (#1776): it is
+    # released only by a SuperAdmin on Operations > Guards (safety checks); here it is only read -- a hold still held is refused (said, audited).
     [string]$ReleaseCollectionChange
 )
 
@@ -49,11 +49,15 @@ if ($ReleaseCollectionChange) {
         $proInvoke = $null
         if (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue) { $proInvoke = Get-SIGuardProInvoke }
         $store = if ($proInvoke) { New-SIVulnReleaseStore -Invoke $proInvoke } else { New-SIVulnReleaseStore -Folder ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'state', 'asset-properties-held')) }
+        # GUARD-1 (#1776): the command line never releases a held collection change -- a SuperAdmin does, on Operations >
+        # Guards (safety checks); a hold released there is applied by the next run of the profiler that read it; one still
+        # held is refused here (said, audited)
         if ($DryRun) {
-            Write-Host ('[INFO] dry run -- the hold of run {0} would be released once' -f $ReleaseCollectionChange) -ForegroundColor Gray
+            Write-Host ('[INFO] dry run -- the hold of run {0} is read, nothing else' -f $ReleaseCollectionChange) -ForegroundColor Gray
         } else {
-            $n = $store.Approve($ReleaseCollectionChange, '', ('command line ({0})' -f [Environment]::UserName))
-            Write-Host ('[OK]   released the collection-change hold of run {0} for {1} source(s) -- applied by the next run of the profiler that read it' -f $ReleaseCollectionChange, $n) -ForegroundColor Green
+            if ($proInvoke -and -not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { try { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'pro-settings/SI-Audit.ps1') } catch { } }
+            $null = Invoke-SIGuardReleaseFromCommandLine -Store $store -RunId ([string]$ReleaseCollectionChange) -What 'the collection-change hold' -Invoke $proInvoke -Job 'asset properties' `
+                -Log { param($l, $m) Write-Host $(switch ($l) { 'WARN' { '[WARN] ' + $m } 'OK' { '[OK]   ' + $m } default { '[INFO] ' + $m } }) }
         }
     } catch {
         throw ('asset-properties: the hold of run {0} could not be released -- {1}' -f $ReleaseCollectionChange, $_.Exception.Message)

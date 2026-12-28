@@ -27,6 +27,12 @@ BeforeAll {
     function script:Invoke-Setup { param([switch]$Remove, [switch]$WhatIf, [string]$Pem = $script:Pem)
         $script:Said = [System.Collections.Generic.List[string]]::new()
         Invoke-SICustomerTrustSetup -Rest $script:CtRest -SubscriptionId $script:CtW.Sub -ResourceGroup $script:CtW.Rg -Pem $Pem -Remove:$Remove -WhatIf:$WhatIf -Sleep $script:Sleep -Out { param($l) $script:Said.Add($l) } }
+    function script:Assert-CtHowToGoOn {
+        # the exact command, with this install's own values, and the way back
+        $cmd = '.\Set-SICustomerTrustCa.ps1 {0} -ResourceGroupName ''' + $script:CtW.Rg + ''' -SubscriptionId ''' + $script:CtW.Sub + ''' -VaultName ''' + $script:CtW.VaultName + ''''
+        $script:Said | Should -Contain ('To finish the removal, run this command again: ' + ($cmd -f '-Remove'))
+        $script:Said | Should -Contain ('To put the certificate back instead: ' + ($cmd -f '-Path ''<your CA file.pem>'''))
+    }
     function script:Invoke-Converge { param($Previous = $null, [string]$Mode = 'KeyVaultRef')
         Invoke-SICustomerTrustConverge -Rest $script:CtRest -SubscriptionId $script:CtW.Sub -ResourceGroup $script:CtW.Rg -VaultName $script:CtW.VaultName -Previous $Previous -Mode $Mode -Sleep $script:Sleep }
     function script:Get-CtProps { param([string]$Name)
@@ -172,7 +178,7 @@ Describe 'the setup (Set-SICustomerTrustCa.ps1): ARM only, checked first, privat
         $script:Said | Should -Contain ('NOT DONE: the secret customer-trust-ca was deleted earlier and is still in the vault''s deleted secrets, which this script cannot recover. Ask an admin of your Azure subscription to recover it (Key Vault {0} > Secrets > Manage deleted secrets > customer-trust-ca > Recover), then run this command again. Nothing was written.' -f $w.VaultName)
         @($w.Calls | Where-Object { $_.Method -eq 'PATCH' -and $_.Uri -match 'Microsoft\.App' }).Count | Should -Be 0
     }
-    It 'REMOVE: the layer off every app and job, read back; then the marker on the vault and the secret DISABLED by ARM (never deleted, never purged); no data-plane call' {
+    It 'REMOVE: the layer off every app and job, read back; then the secret DISABLED by ARM (never deleted, never purged) and the marker on the vault; no data-plane call' {
         $w = New-CtWorld
         $null = Invoke-Setup
         $w.Calls.Clear()
@@ -198,10 +204,101 @@ Describe 'the setup (Set-SICustomerTrustCa.ps1): ARM only, checked first, privat
         $r = Invoke-Setup -Remove
         $r.ExitCode | Should -Be 1
         $script:Said | Should -Contain 'NOT DONE: the secret customer-trust-ca is kept, because an app or job still carries the layer (disabling it would stop that app''s next start). Run -Remove again.'
-        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeTrue -Because 'A-S4: the marker is set FIRST, so the updater carries nothing meanwhile'
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeFalse -Because 'nothing else is changed while an app still carries it: no disable, no marker'
         $w.Secret.enabled | Should -BeTrue
+        $script:Said | Should -Contain 'Not confirmed off: ca-si-mcp.'
+        $now = @($script:Said | Where-Object { $_ -like 'Now without your company''s CA certificate: *' })
+        $now.Count | Should -Be 1
+        foreach ($n in @($w.Res.Keys | Where-Object { $_ -ne 'ca-si-mcp' })) { $now[0] | Should -Match ([regex]::Escape($n)) -Because 'it was taken off before the stop' }
+        $now[0] | Should -Not -Match 'ca-si-mcp'
+        Assert-CtHowToGoOn
     }
-    It 'A-S4 REMOVE: the marker FIRST; a layer written again while -Remove runs is listed again and taken off after the secret is disabled' {
+    It 'REMOVE, a half-way stop (<What>): it says what stands now, claims nothing it did not read back, and gives the exact command' -ForEach @(
+        @{ What = 'the disable is refused'; Do = { $w.ArmSecretPatchStatus = 403 }; Line = 'NOT DONE: the secret customer-trust-ca could not be confirmed as disabled (*). This run wrote no removal marker.'; Enabled = $true; Marked = $false }
+        @{ What = 'the disable went through, its read-back fails'; Do = { $w.OnDisable = { $script:CtW.ArmSecretStatus = 500 } }; Line = 'NOT DONE: the secret customer-trust-ca could not be confirmed as disabled (*). This run wrote no removal marker.'; Enabled = $false; Marked = $false }
+        @{ What = 'the marker went through, its read-back fails'; Do = { $w.OnMark = { $script:CtW.VaultStatus = 500 } }; Line = 'WARNING: the removal marker on the Key Vault kv-si-abc123 could not be confirmed (*); it may be set or not. The secret customer-trust-ca is disabled, so SecurityInsight does not put the certificate back.'; Enabled = $false; Marked = $true }
+        @{ What = 'the second listing fails'; Do = { $w.OnDisable = { $script:CtW.ListStatus = 500 } }; Line = 'NOT DONE: the secret is disabled, but the install''s apps and jobs could not be listed again (*), so it is not known whether one got the certificate back meanwhile.'; Enabled = $false; Marked = $true }
+        @{ What = 'the second take-off fails'; Do = { $w.OnDisable = {
+                $j = $script:CtW.Res['caj-si-flow']; $script:CtW.PatchStatus['caj-si-flow'] = 403
+                $j.properties.configuration.secrets = @(@($j.properties.configuration.secrets) + @(@{ name = 'customer-trust-ca'; keyVaultUrl = ('https://{0}.vault.azure.net/secrets/customer-trust-ca' -f $script:CtW.VaultName); identity = $script:CtW.Engine })) } }
+            Line = 'NOT DONE: not confirmed off after the secret was disabled: caj-si-flow. Such an app or job can fail at its next start.'; Enabled = $false; Marked = $true; Left = 'caj-si-flow' }
+    ) {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        . $Do
+        $r = Invoke-Setup -Remove
+        $r.ExitCode | Should -Be 1
+        $w.Secret.enabled | Should -Be $Enabled
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -Be $Marked
+        @($script:Said | Where-Object { $_ -like $Line }).Count | Should -Be 1 -Because ($script:Said -join "`n")
+        @($script:Said | Where-Object { $_ -match '(?i)nothing else was changed|marker was not set|was not disabled' }).Count | Should -Be 0
+        $now = @($script:Said | Where-Object { $_ -like 'Now without your company''s CA certificate: *' })
+        $now.Count | Should -Be 1
+        foreach ($n in @($w.Res.Keys)) { if ($n -eq $Left) { $now[0] | Should -Not -Match $n } else { $now[0] | Should -Match $n } }
+        Assert-CtHowToGoOn
+        # the named command finishes it
+        $w.ArmSecretPatchStatus = 0; $w.ArmSecretStatus = 0; $w.VaultStatus = 0; $w.ListStatus = 0; $w.OnDisable = $null; $w.OnMark = $null; $w.PatchStatus.Clear()
+        (Invoke-Setup -Remove).ExitCode | Should -Be 0 -Because ($script:Said -join "`n")
+        foreach ($n in @($w.Res.Keys)) { Get-CtLayerSecret $n | Should -BeNullOrEmpty -Because $n }
+        $w.Secret.enabled | Should -BeFalse
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeTrue
+    }
+    It 'REMOVE that cannot read the install gives the command too; a preview gives the preview''s' {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        $w.ListStatus = 500
+        (Invoke-Setup -Remove).ExitCode | Should -Be 1
+        $script:Said | Should -Contain ('To finish the removal, run this command again: .\Set-SICustomerTrustCa.ps1 -Remove -ResourceGroupName ''{0}'' -SubscriptionId ''{1}''' -f $w.Rg, $w.Sub)
+        (Invoke-Setup -Remove -WhatIf).ExitCode | Should -Be 1
+        $script:Said | Should -Contain ('Then run this command again: .\Set-SICustomerTrustCa.ps1 -Remove -ResourceGroupName ''{0}'' -SubscriptionId ''{1}'' -WhatIf' -f $w.Rg, $w.Sub)
+    }
+    It 'one app''s write that Azure answers with an error of its own is "could not be confirmed", never "not changed"' {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        $w.PatchStatus['ca-si-mcp'] = 503
+        (Invoke-Setup -Remove).ExitCode | Should -Be 1
+        @($script:Said | Where-Object { $_ -like 'app ca-si-mcp: the change was sent but could not be confirmed -- *' }).Count | Should -Be 1
+        $w.PatchStatus['ca-si-mcp'] = 403
+        (Invoke-Setup -Remove).ExitCode | Should -Be 1
+        @($script:Said | Where-Object { $_ -like 'app ca-si-mcp: not changed -- *' }).Count | Should -Be 1
+    }
+    It 'CUSTOMER-TRUST-LAYER-1 point 16: an updater run that read the secret before -Remove disabled it puts nothing on after that' {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        # the layer is missing on two jobs, so the updater run writes both; -Remove's disable lands during the first write
+        foreach ($n in 'caj-si-dbinit', 'caj-si-flow') {
+            $x = Set-SICustomerTrustOnResource -Rest $script:CtRest -Target ([pscustomobject]@{ Name = $n; Kind = 'job'; Id = $w.Res[$n].id; Resource = $w.Res[$n] }) -Action Remove -Sleep $script:Sleep
+            $x.Ok | Should -BeTrue
+        }
+        $script:Wrote = [System.Collections.Generic.List[string]]::new()
+        $w.OnPatch['caj-si-dbinit'] = { $script:Wrote.Add('caj-si-dbinit'); $script:CtW.Secret.enabled = $false }
+        $w.OnPatch['caj-si-flow'] = { $script:Wrote.Add('caj-si-flow'); $script:CtW.Secret.enabled = $false }
+        $u = Invoke-Converge
+        $script:Wrote.Count | Should -Be 1 -Because 'the second job must not get a reference to a disabled secret: it could not start'
+        $u.Record | Should -BeNullOrEmpty -Because 'the previous record stays; the next run decides'
+        @($u.Failures).Count | Should -Be 0
+        @($u.Lines | Where-Object { $_ -like '*was switched off while this run went on -- nothing more is put on*' }).Count | Should -Be 1
+    }
+    It '3.1.121: the secret cannot be read again before a write: nothing more is put on, and it is reported as not readable (<Status>)' -ForEach @(@{ Status = 500 }, @{ Status = 403 }, @{ Status = 429 }) {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        foreach ($n in 'caj-si-dbinit', 'caj-si-flow') {
+            (Set-SICustomerTrustOnResource -Rest $script:CtRest -Target ([pscustomobject]@{ Name = $n; Kind = 'job'; Id = $w.Res[$n].id; Resource = $w.Res[$n] }) -Action Remove -Sleep $script:Sleep).Ok | Should -BeTrue
+        }
+        $script:Wrote = [System.Collections.Generic.List[string]]::new(); $script:CtStatus = $Status
+        foreach ($n in 'caj-si-dbinit', 'caj-si-flow') { $w.OnPatch[$n] = { $script:Wrote.Add('x'); $script:CtW.ArmSecretStatus = $script:CtStatus } }
+        $u = Invoke-Converge
+        $script:Wrote.Count | Should -Be 1
+        $u.Changed | Should -BeTrue
+        $u.Record.decision | Should -Be 'keep'
+        $u.Block.state | Should -Be 'unreadable'; $u.Block.enabled | Should -BeTrue
+        @($u.Failures | Where-Object { $_ -like '*could not be read again -- nothing more is put on*' }).Count | Should -Be 1
+        # read again by the next run: the rest is put on and the record is whole
+        $w.ArmSecretStatus = 0; $w.OnPatch.Clear()
+        (Invoke-Converge -Previous ($u.Record | ConvertTo-Json -Depth 12 | ConvertFrom-Json)).Record.decision | Should -Be 'carry'
+        foreach ($n in 'caj-si-dbinit', 'caj-si-flow') { Get-CtLayerSecret $n | Should -Not -BeNullOrEmpty }
+    }
+    It 'CUSTOMER-TRUST-LAYER-1 REMOVE order: disable, read back, THEN the marker, read back; a layer written again while -Remove runs is listed again and taken off' {
         $w = New-CtWorld
         $null = Invoke-Setup
         $w.Calls.Clear()
@@ -209,16 +306,57 @@ Describe 'the setup (Set-SICustomerTrustCa.ps1): ARM only, checked first, privat
         $w.OnDisable = {
             # a writer races -Remove: the layer back on one job right when the secret is disabled
             $script:Marks.Add([string]$script:CtW.Vault.tags['si-customer-trust-removed'])
+            $script:CtW.Vault.tags['set-meanwhile'] = 'yes'
             $j = $script:CtW.Res['caj-si-flow']
             $j.properties.configuration.secrets = @(@($j.properties.configuration.secrets) + @(@{ name = 'customer-trust-ca'; keyVaultUrl = ('https://{0}.vault.azure.net/secrets/customer-trust-ca' -f $script:CtW.VaultName); identity = $script:CtW.Engine }))
         }
         $r = Invoke-Setup -Remove
         $r.ExitCode | Should -Be 0 -Because ($script:Said -join "`n")
-        $script:Marks[0] | Should -Match '^removed-' -Because 'the marker was already on the vault when the secret was disabled'
+        $script:Marks[0] | Should -BeNullOrEmpty -Because 'the marker is written only after the secret is disabled'
         Get-CtLayerSecret 'caj-si-flow' | Should -BeNullOrEmpty -Because 'the second pass took it off'
-        $setAt = [array]::IndexOf(@($w.Calls | ForEach-Object { "$($_.Method) $($_.Uri)" }), @($w.Calls | Where-Object { $_.Method -eq 'PATCH' -and $_.Uri -match '/vaults/[^/?]+\?' } | ForEach-Object { "$($_.Method) $($_.Uri)" })[0])
-        $firstStrip = [array]::IndexOf(@($w.Calls | ForEach-Object { "$($_.Method) $($_.Uri)" }), @($w.Calls | Where-Object { $_.Method -eq 'PATCH' -and $_.Uri -match 'Microsoft\.App' } | ForEach-Object { "$($_.Method) $($_.Uri)" })[0])
-        $setAt | Should -BeLessThan $firstStrip -Because 'the marker is written before any app or job is changed'
+        $w.Vault.tags['set-meanwhile'] | Should -Be 'yes' -Because 'a tag another writer set while -Remove ran is kept'
+        $seq = @($w.Calls | ForEach-Object {
+            $k = if ($_.Uri -match '/vaults/[^/?]+/secrets/customer-trust-ca') { 'secret' } elseif ($_.Uri -match '/vaults/[^/?]+\?') { 'vault' } elseif ($_.Uri -match 'Microsoft\.App/(jobs|containerApps)/') { 'app' } else { '' }
+            if ($k) { '{0} {1}' -f $_.Method, $k } })
+        $disable = [array]::IndexOf($seq, 'PATCH secret')
+        $marker = [array]::IndexOf($seq, 'PATCH vault')
+        $firstStrip = [array]::IndexOf($seq, 'PATCH app')
+        $firstStrip | Should -BeGreaterOrEqual 0
+        $firstStrip | Should -BeLessThan $disable -Because 'the layer comes off every app and job before the secret is disabled'
+        $disable | Should -BeLessThan $marker -Because 'disable first, THEN the marker'
+        @($seq[($disable + 1)..($marker - 1)]) | Should -Contain 'GET secret' -Because 'the disable is read back before the marker is written'
+        @($seq[($marker + 1)..($seq.Count - 1)]) | Should -Contain 'GET vault' -Because 'the marker is read back'
+    }
+    It 'CUSTOMER-TRUST-LAYER-1: a marker that cannot be written after the disable = a WARNING, NOT DONE; the secret stays disabled and nothing is carried; -Remove again finishes it' {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        $w.VaultPatchStatus = 403
+        $r = Invoke-Setup -Remove
+        $r.ExitCode | Should -Be 1
+        $w.Secret.enabled | Should -BeFalse -Because 'the disable came first and was read back'
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeFalse
+        @($script:Said | Where-Object { $_ -like 'WARNING: the removal marker on the Key Vault kv-si-abc123 could not be confirmed (*); it may be set or not. The secret customer-trust-ca is disabled, so SecurityInsight does not put the certificate back.' }).Count | Should -Be 1
+        Assert-CtHowToGoOn
+        foreach ($n in @($w.Res.Keys)) { Get-CtLayerSecret $n | Should -BeNullOrEmpty -Because $n }
+        # the updater meets a disabled secret WITHOUT the marker: never carried, never a deliberate off
+        $w.VaultPatchStatus = 0
+        $u = Invoke-Converge
+        $u.Record.decision | Should -Not -BeLike 'carry*' -Because 'a disabled secret without the marker is never carried'
+        $u.Record.decision | Should -Not -Be 'strip-deliberate' -Because 'without the marker it is not a deliberate removal'
+        foreach ($n in @($w.Res.Keys)) { Get-CtLayerSecret $n | Should -BeNullOrEmpty -Because "$n must not get the layer back onto a disabled secret" }
+        (Invoke-Setup -Remove).ExitCode | Should -Be 0 -Because ($script:Said -join "`n")
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeTrue
+    }
+    It 'CUSTOMER-TRUST-LAYER-1: a secret that cannot be disabled = NOT DONE and no marker (never a marker beside an enabled secret)' {
+        $w = New-CtWorld
+        $null = Invoke-Setup
+        $w.ArmSecretStatus = 403
+        $r = Invoke-Setup -Remove
+        $r.ExitCode | Should -Be 1
+        $w.Secret.enabled | Should -BeTrue
+        (Test-CustomerTrustRemovalTag -Tags $w.Vault.tags -Product 'si').Marked | Should -BeFalse
+        @($script:Said | Where-Object { $_ -like 'NOT DONE: the secret customer-trust-ca could not be confirmed as disabled (*). This run wrote no removal marker.' }).Count | Should -Be 1
+        Assert-CtHowToGoOn
     }
 }
 

@@ -30,7 +30,9 @@
 #>
 
 $script:SIProConfigSIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if (-not (Get-Command Test-SISettingValue -ErrorAction SilentlyContinue)) {
+# (a script started by one that has these files loaded finds their functions, not their values: a file is loaded here unless its own
+#  value is there too -- without it a row or a check would work with empty lists)
+if (-not (Get-Command Test-SISettingValue -ErrorAction SilentlyContinue) -or $null -eq $script:SIJsonPatterns) {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Settings.ps1'))
 }
 # SecurityInsight's own YAML reader (no powershell-yaml module).
@@ -52,7 +54,7 @@ if (-not (Get-Command -Name ConvertTo-SIRiskIndexFirstMatch -ErrorAction Silentl
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared', 'RA-RiskIndexOrder.ps1'))
 }
 # #559: the index keyed by the SI generic fields, and the 2.2 -> SI translation of rows stored with the old columns.
-if (-not (Get-Command -Name ConvertTo-SIRiskIndexSiRows -ErrorAction SilentlyContinue)) {
+if (-not (Get-Command -Name ConvertTo-SIRiskIndexSiRows -ErrorAction SilentlyContinue) -or $null -eq $script:SIRiskIndexSiColumns) {
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared', 'RA-RiskIndexSi.ps1'))
 }
 # the customer's overrides keyed the pre-v2 way are translated on the next template publish (CONVERGE-DEFAULTS)
@@ -65,7 +67,7 @@ if (-not (Get-Command -Name Test-SIRiskIndexShippedCopy -ErrorAction SilentlyCon
 # #456: the data model (field catalog, provider mappings, ...) as 'datamodel' template items -- rows, validation, the run's folder.
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-DataModelTemplateRows.ps1'))
 # #274: the output scope per destination (validation and the file the engines read).
-if (-not (Get-Command -Name Test-SIOutputScopeBody -ErrorAction SilentlyContinue)) {
+if (-not (Get-Command -Name Test-SIOutputScopeBody -ErrorAction SilentlyContinue) -or $null -eq $script:SIOutputScopeDestinations) {
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-OutputScope.ps1'))
 }
 
@@ -385,6 +387,9 @@ function Test-SIProItem {
                 $ac = [string](& $prop 'asset_class')
                 if ($ac -and @('device_server', 'device_client', 'device', 'identity', 'cloud_resource', 'public_ip') -notcontains $ac) { $why.Add(("asset_class '{0}' (device_server, device_client, device, identity, cloud_resource, public_ip or blank)" -f $ac)) }
             }
+            # a row that matches everything is a customer's choice only when it says what everything scores: without a base it says nothing
+            $bases = @('AssetBase', 'VulnerabilityBase'); if ($isV22) { $bases = @('RiskConsequenceScore_SecuritySeverity', 'RiskProbablityScore_CriticialityTierLevel') }
+            if ((Get-SIRiskIndexKey -Row $o -V22:$isV22) -match '^row/\|*$' -and -not (@($bases | ForEach-Object { ([string](& $prop $_)).Trim() }) -join '')) { $why.Add('the row names no finding and gives no base score') }
             # an empty dimension is a wildcard row (the shipped index has rows matched by configuration id at any severity)
             # a repeated row keeps its place as '<dimensions>#<n>' (the engine's index keeps every row, so a repeat is kept too)
             if ($why.Count -eq 0 -and ($Key -replace '#\d+$', '') -cne (Get-SIRiskIndexKey -Row $o -V22:$isV22)) { $why.Add(("the key must be '{0}' (or '{0}#<n>' for a repeated row) -- it is made of the row's dimension columns" -f (Get-SIRiskIndexKey -Row $o -V22:$isV22))) }
@@ -1197,8 +1202,8 @@ INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, 
 VALUES (@Key, 'item', @Kind, CASE WHEN @State = 'inherit' THEN 'Reset' ELSE 'Set' END, @old, @State + COALESCE(':' + @Body, ''), @By, @Reason);
 COMMIT;
 '@
-    & $Store.Invoke $sql ([ordered]@{ Kind = $Kind; Key = $Key; State = $State; Body = $text; Format = $Format
-        BaseVersion = $(if ($BaseVersion) { $BaseVersion } else { $null }); BaseHash = $(if ($BaseHash) { $BaseHash } else { $null }); By = $ChangedBy; Reason = $Reason }) 'nonquery'
+    Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Mode nonquery -Sql $sql -Params ([ordered]@{ Kind = $Kind; Key = $Key; State = $State; Body = $text; Format = $Format
+        BaseVersion = $(if ($BaseVersion) { $BaseVersion } else { $null }); BaseHash = $(if ($BaseHash) { $BaseHash } else { $null }); By = $ChangedBy; Reason = $Reason })
 }
 
 function New-SIProExemption {

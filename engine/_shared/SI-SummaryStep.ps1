@@ -5,7 +5,7 @@
     pipeline").
 
     The Summary step (job 'risk-analysis') is OFF by default in both editions (config\job-flow.locked.json defaultEnabled);
-    a customer switches it on per install with the step's own switch (Operations > Jobs, or config\job-flow.custom.json).
+    a customer switches it on per install with the step's own switch (Operations > Jobs).
     What reads this:
       * the Detailed run's mail (Invoke-RiskAnalysis.ps1): the Summary mail settings (RiskAnalysis_Summary_SendMail / _To)
         move to the management mail -- the Detailed mail -- while the Summary step is not on (a customer who switches it on
@@ -19,7 +19,7 @@
       'on'       the stored pipeline runs it;
       'unknown'  the jobs run on their own timers (mode schedules), or the pipeline could not be read -- a caller then keeps
                  what it did before (nothing moves).
-    PURE except Get-SISummaryStepState's reads (the -Invoke seam, a file).
+    PURE except Get-SISummaryStepState's read (the -Invoke seam).
 #>
 
 $script:SISummaryStepJob = 'risk-analysis'
@@ -57,13 +57,12 @@ function Get-SISummaryStepDefaultState {
 function Get-SISummaryStepState {
     <#
         The Summary step's state for this install. -Invoke (Pro): the Pro database seam { param($sql, $params, $mode) } --
-        cfg.JobFlow 'daily'. -FlowFile (a VM / Community): config\job-flow.custom.json. Neither stored: the shipped default.
+        cfg.JobFlow 'daily' (the only place a pipeline is stored, DATA-SI3-B004). None stored: the shipped default.
         A read that fails = 'unknown'. Never throws. -StoredOnly: only what the database says ('unknown' when it holds no
         pipeline) -- for the readers that must never hide a step on a guess (the data sync's Summary load, the data quality,
         the status report).
     #>
-    param([scriptblock]$Invoke, [string]$Mode = 'reader', [string]$FlowFile = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'config', 'job-flow.custom.json'),
-          [switch]$StoredOnly)
+    param([scriptblock]$Invoke, [string]$Mode = 'reader', [switch]$StoredOnly)
     try {
         if ($Invoke) {
             $rows = @(& $Invoke "IF OBJECT_ID(N'cfg.JobFlow') IS NOT NULL SELECT DefinitionJson FROM cfg.JobFlow WHERE FlowId = N'daily';" @{} $Mode | ForEach-Object { $_ } | Where-Object { $_ })
@@ -73,7 +72,7 @@ function Get-SISummaryStepState {
             }
         }
         if ($StoredOnly) { return 'unknown' }
-        if ($FlowFile -and (Test-Path -LiteralPath $FlowFile)) { return (Get-SISummaryStepStateFromJson -Json ([IO.File]::ReadAllText($FlowFile))) }
+
         return (Get-SISummaryStepDefaultState)
     } catch { return 'unknown' }
 }

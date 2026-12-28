@@ -341,6 +341,8 @@ function New-SIGuardEvent {
     param(
         [Parameter(Mandatory)][string]$GuardId,
         [Parameter(Mandatory)][string]$Outcome,
+        # 3.1.122: the caller's own severity (critical | warning); not given = the outcome's, as for every other guard
+        [string]$Severity,
         [string]$Engine, [string]$Job, [string]$Subject, [string]$Detail,
         [object[]]$Values = @(), [long]$HeldCount = 0, [string]$Action, [string]$Link,
         [string]$RunId, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Source = 'job',
@@ -351,6 +353,10 @@ function New-SIGuardEvent {
     if ($GuardId -notmatch (Get-SIGuardState).IdPattern) { throw ("'{0}' is not a guard id (area.object.what, lower-case)" -f $GuardId) }
     $def = Get-SIGuardDefinition -Id $GuardId
     $sev = Get-SIGuardSeverity -Outcome $Outcome
+    if ($Severity) {
+        if (@('critical', 'warning') -cnotcontains $Severity) { throw ("'{0}' is not a guard severity (critical, warning)" -f $Severity) }
+        $sev = $Severity
+    }
     if ((Get-SIGuardState).Sources -notcontains $Source) { throw ("'{0}' is not a guard source ({1})" -f $Source, ((Get-SIGuardState).Sources -join ', ')) }
     if ($HeldCount -lt 0) { $HeldCount = 0 }
     $vals = New-Object System.Collections.Generic.List[object]
@@ -813,6 +819,19 @@ function Get-SIGuardMailSeverity {
     'Action needed'
 }
 
+function Get-SIGuardHeldSentence {
+    <# PURE. What a mail says about what was held. A change that waits for its check is not "processed again on the next good
+       run", and a refused one never is: those two guards have their own words (3.1.122). #>
+    param([Parameter(Mandatory)]$Event, [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture)
+    $n = Format-SIGuardNumber ([long]$Event.HeldCount) $Culture
+    switch ([string]$Event.GuardId) {
+        'signedrequest.keys.wait' { return ('{0} change(s) wait. Nothing was refused and nothing is lost: nobody has to make them again.' -f $n) }
+        'signedrequest.change.refused' { return ('{0} change(s) hold the next pipeline run until each is undone, or made again signed in.' -f $n) }
+    }
+    if ([long]$Event.HeldCount -gt 0) { return ('{0} item(s) were held back. Nothing was lost: they stay as they were and are processed again on the next good run.' -f $n) }
+    'Nothing was changed by this step, so nothing was lost.'
+}
+
 function ConvertTo-SIGuardMail {
     <#
         PURE. The guard mail: subject "<severity word>: <what was protected>" (+ "still tripping, N times"),
@@ -847,8 +866,7 @@ function ConvertTo-SIGuardMail {
     # CR4 (#654): a trip in the stricter period after a release says so calmly -- expected, temporary, with the numbers
     $strictText = if ($Event.PSObject.Properties['Strict'] -and $Event.Strict -and (Get-Command -Name Format-SIGuardStrictSentence -ErrorAction SilentlyContinue)) { Format-SIGuardStrictSentence -Strict $Event.Strict } else { '' }
     $table = if (@($rows).Count) { '<div data-guard-values style="margin:0 0 12px 0;font-size:14px;">' + (@($rows) -join '') + '</div>' } else { '' }
-    $held = if ($Event.HeldCount -gt 0) { ('{0} item(s) were held back. Nothing was lost: they stay as they were and are processed again on the next good run.' -f (Format-SIGuardNumber ([long]$Event.HeldCount) $Culture)) }
-            else { 'Nothing was changed by this step, so nothing was lost.' }
+    $held = Get-SIGuardHeldSentence -Event $Event -Culture $Culture
     $tripLine = if ($Trip.StillTripping) { ('This has happened {0} times since {1:yyyy-MM-dd HH:mm} UTC; you get at most one mail a day about it.' -f $Trip.TripCount, ([datetime]$Trip.FirstSeenUtc)) } else { '' }
     $font = 'font-family:Segoe UI,Arial,sans-serif;'
     $p = { param($s) '<p style="margin:0 0 12px 0;">' + $s + '</p>' }
@@ -1119,6 +1137,7 @@ function Send-SIGuardEvent {
     param(
         [Parameter(Mandatory)][string]$GuardId,
         [Parameter(Mandatory)][string]$Outcome,
+        [string]$Severity,   # New-SIGuardEvent -Severity: not given = the outcome's
         [string]$Engine, [string]$Job, [string]$Subject, [string]$Detail,
         [object[]]$Values = @(), [long]$HeldCount = 0, [string]$Action, [string]$Link, [string]$RunId, [string]$Source = 'job',
         [scriptblock]$Invoke, $StateStore, [scriptblock]$MailTransport, [scriptblock]$TelemetryTransport, $TelemetryContext,
@@ -1150,7 +1169,7 @@ function Send-SIGuardEvent {
         $isTest = [bool](Get-Module -Name Pester)
         if (-not $global:SI_GuardRunId) { $global:SI_GuardRunId = [guid]::NewGuid().ToString() }
         if (-not $Engine) { $Engine = Get-SIGuardCallerEngine }
-        $ev = New-SIGuardEvent -GuardId $GuardId -Outcome $Outcome -Engine $Engine -Job $Job -Subject $Subject -Detail $Detail -Values $Values `
+        $ev = New-SIGuardEvent -GuardId $GuardId -Outcome $Outcome -Severity $Severity -Engine $Engine -Job $Job -Subject $Subject -Detail $Detail -Values $Values `
                 -HeldCount $HeldCount -Action $Action -Link $Link -RunId $RunId -NowUtc $nowUtc -Source $Source -ReportNote $ReportNote
         # CR4 (#654): a limit halved in the stricter period after a release (Resolve-SIGuardLimit) rides on the event
         if (Get-Command -Name Add-SIGuardStrictToEvent -ErrorAction SilentlyContinue) { try { $ev = Add-SIGuardStrictToEvent -Event $ev } catch { } }

@@ -113,10 +113,12 @@ public sealed class EstateToolbox
     private readonly IEstateQueries _q;
     private readonly ISettingsReader _settings;
     private readonly IProDataQueries? _pro;
+    private readonly IReportAgeSource? _ages;
     private readonly ConcurrentDictionary<string, (DateTimeOffset At, ValueSet Values)> _values = new(StringComparer.Ordinal);
 
-    public EstateToolbox(IEstateQueries queries, ISettingsReader settings, IProDataQueries? proData = null)
+    public EstateToolbox(IEstateQueries queries, ISettingsReader settings, IProDataQueries? proData = null, IReportAgeSource? ages = null)
     {
+        _ages = ages;
         _q = queries;
         _settings = settings;
         _pro = proData;
@@ -179,11 +181,26 @@ public sealed class EstateToolbox
         var args = ParseArgs(argumentsJson, spec);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(CallTimeout);
-        try { return await RunAsync(name, args, caller, limit.Token).ConfigureAwait(false); }
+        try { return await WithAgeAsync(name, args, await RunAsync(name, args, caller, limit.Token).ConfigureAwait(false), limit.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && limit.IsCancellationRequested)
         {
             throw new TimeoutException($"'{name}' took longer than {(int)CallTimeout.TotalSeconds} seconds and was stopped -- ask a narrower question.");
         }
+    }
+
+    /// The tools whose answer holds no report's findings.
+    public static readonly IReadOnlySet<string> NoReportData = new HashSet<string>(StringComparer.Ordinal) { RunHealth, SettingsRead };
+
+    /// 3.1.121: an answer about findings says when a report in the shown run is from an earlier one ("notes"), with the words
+    /// the pages use -- so a reply never presents a carried report as today's.
+    private async Task<ToolOutput> WithAgeAsync(string name, Args args, ToolOutput o, CancellationToken ct)
+    {
+        if (_ages is null || NoReportData.Contains(name) || o.Source == "not-configured") return o;
+        var age = ReportAge.For(await _ages.ReadAsync(ct).ConfigureAwait(false), ProDataFilters.Id(args.Str("collectionId"), "collection"));
+        if (age is null || age.Quiet || JsonNode.Parse(o.ResultJson) is not JsonObject root) return o;
+        if (root["notes"] is not JsonArray notes) root["notes"] = notes = new JsonArray();
+        notes.Add((JsonNode)JsonValue.Create("how old the data is -- say it in the answer: " + FigureCompleteness.Sentence(age)));
+        return o with { ResultJson = root.ToJsonString(Json) };
     }
 
     private async Task<ToolOutput> RunAsync(string name, Args args, ToolCaller caller, CancellationToken ct)

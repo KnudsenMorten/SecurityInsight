@@ -143,15 +143,26 @@ Describe 'what this install reports as' {
         (Get-SITelemetryLicenceInfo ([pscustomobject]@{ Status = 'Expired'; Sku = 'Pro' })) | ForEach-Object { $_.Edition | Should -Be 'community'; $_.LicenceState | Should -Be 'expired' }
         (Get-SITelemetryLicenceInfo $null).LicenceState | Should -Be 'none'
     }
-    It 'Community (not connected to Invardia): anonymous with the public community code -- and the install key is NEVER looked up' {
+    It 'Community (recorded, not connected to Invardia): anonymous with the public community code -- and the install key is NEVER looked up' {
         Mock Get-SITelemetryInstallKey { throw 'a Community install must not read a Key Vault for telemetry' }
         $savedConn = $global:SI_Invardia_Connect; $global:SI_Invardia_Connect = $null
-        try { $c = Get-SITelemetryContext -License $null -StateDirectory (Join-Path $TestDrive 'c1') -Vars @{ UseMi = $true } -GetEnv { param($n) $null } -Version '3.0.0' } finally { $global:SI_Invardia_Connect = $savedConn }
+        # DATA-SI3-034: the install's RECORDED edition (every guided install records it); an install with NO record yet looks
+        # the key up once to tell a Pro install (the design's "no record" rule -- the next case)
+        # (DATA-SI3-030: the record is the settings layer's copy of cfg.InstallState 'Edition', never the job's SI_CFG_SI_Edition)
+        $global:SI_InstallEdition = 'community'
+        try { $c = Get-SITelemetryContext -License $null -StateDirectory (Join-Path $TestDrive 'c1') -Vars @{ UseMi = $true } -GetEnv { param($n) $null } -Version '3.0.0' } finally { Remove-Variable -Name SI_InstallEdition -Scope Global -ErrorAction SilentlyContinue; $global:SI_Invardia_Connect = $savedConn }
         $c.Connected | Should -BeFalse -Because 'nothing identifying leaves it without its yes'
         $c.Mode | Should -Be 'anonymous'; $c.AccessCode | Should -Be 'invardia-community-telemetry-v1'; $c.Edition | Should -Be 'community'
         $c.TenantId | Should -Be ''
         $c.InstallId | Should -Match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         Should -Invoke Get-SITelemetryInstallKey -Times 0 -Exactly
+    }
+    It 'DATA-SI3-034: an install with NO recorded edition and no Pro licence looks its install key up ONCE (no key: Community, anonymous)' {
+        Mock Get-SITelemetryInstallKey { [pscustomobject]@{ Key = ''; Reason = 'the install''s Key Vault is not known to this job' } }
+        $savedConn = $global:SI_Invardia_Connect; $global:SI_Invardia_Connect = $null
+        try { $c = Get-SITelemetryContext -License $null -StateDirectory (Join-Path $TestDrive 'c1b') -Vars @{ UseMi = $true } -GetEnv { param($n) $null } -Version '3.0.0' } finally { $global:SI_Invardia_Connect = $savedConn }
+        $c.Edition | Should -Be 'community'; $c.Mode | Should -Be 'anonymous'; $c.Connected | Should -BeFalse
+        Should -Invoke Get-SITelemetryInstallKey -Times 1 -Exactly
     }
     It 'Pro with its install key: identified, the key is the credential; Pro without a key (or a malformed one) reports anonymously' {
         $lic = [pscustomobject]@{ Status = 'Valid'; Sku = 'Pro' }
@@ -200,18 +211,30 @@ Describe 'the install id' {
     }
 }
 
-Describe 'a Pro install that could not read its licence (fix request 85bd728f)' {
-    AfterEach { Remove-Variable -Name SI_ProSqlServer, SI_ProSqlDatabase -Scope Global -ErrorAction SilentlyContinue }
-    It 'reports as Pro (licence state as found), never as an anonymous Community install' {
-        $pro = @{ SI_CFG_SI_ProSqlServer = 'pro-db.example.invalid'; SI_CFG_SI_ProSqlDatabase = 'sqldb-si-pro' }
+Describe 'a Pro install that could not read its licence (fix request 85bd728f) -- by its RECORDED edition (DATA-SI3-034)' {
+    BeforeEach { Remove-Variable -Name SI_ProSqlServer, SI_ProSqlDatabase, SI_Edition, SI_InstallEdition -Scope Global -ErrorAction SilentlyContinue }
+    AfterEach { Remove-Variable -Name SI_ProSqlServer, SI_ProSqlDatabase, SI_Edition, SI_InstallEdition -Scope Global -ErrorAction SilentlyContinue }
+    It 'recorded as Pro (cfg.InstallState ''Edition'', the settings layer''s copy): reports as Pro (licence state as found), never as an anonymous Community install; the job''s SI_CFG_SI_Edition decides nothing' {
+        $pro = @{ SI_CFG_SI_Edition = 'community'; SI_CFG_SI_ProSqlServer = 'pro-db.example.invalid'; SI_CFG_SI_ProSqlDatabase = 'sqldb-si-pro' }
+        $global:SI_InstallEdition = 'pro'
         $c = Get-SITelemetryContext -License $null -InstallKey '' -StateDirectory (Join-Path $TestDrive 'pr1') -GetEnv ({ param($n) $pro[$n] }.GetNewClosure()) -Version '3.0.0'
         $c.Edition | Should -Be 'pro'
         $c.LicenceState | Should -Be 'none'
-        Test-SITelemetryProInstall -GetEnv ({ param($n) $pro[$n] }.GetNewClosure()) | Should -BeTrue
     }
-    It 'an install without a Pro database stays Community' {
-        Test-SITelemetryProInstall -GetEnv { param($n) $null } | Should -BeFalse
+    It 'no record yet but an Invardia install key: Pro' {
+        $c = Get-SITelemetryContext -License $null -InstallKey 'inv-0123456789abcdef' -StateDirectory (Join-Path $TestDrive 'pr3') -GetEnv { param($n) $null } -Version '3.0.0' -Endpoints @() -EnvironmentName 'x'
+        $c.Edition | Should -Be 'pro'
+    }
+    It 'THE DEFECT: a Community install WITH a database reports community -- recorded, or with no record and no key' {
+        $db = @{ SI_CFG_SI_ProSqlServer = 'sql.example.invalid'; SI_CFG_SI_ProSqlDatabase = 'sqldb-si-pro' }
+        $global:SI_ProSqlServer = 'sql.example.invalid'; $global:SI_ProSqlDatabase = 'sqldb-si-pro'
+        (Get-SITelemetryContext -License $null -InstallKey '' -StateDirectory (Join-Path $TestDrive 'pr4') -GetEnv ({ param($n) $db[$n] }.GetNewClosure()) -Version '3.0.0').Edition | Should -Be 'community'
+        $global:SI_InstallEdition = 'community'
+        (Get-SITelemetryContext -License $null -InstallKey 'inv-0123456789abcdef' -StateDirectory (Join-Path $TestDrive 'pr5') -GetEnv ({ param($n) $db[$n] }.GetNewClosure()) -Version '3.0.0' -Endpoints @() -EnvironmentName 'x').Edition | Should -Be 'community' -Because 'the record decides, also for a connected Community install with its own key'
+    }
+    It 'an install with neither a record nor a key stays Community; the database decides nothing' {
         (Get-SITelemetryContext -License $null -StateDirectory (Join-Path $TestDrive 'pr2') -GetEnv { param($n) $null }).Edition | Should -Be 'community'
+        Get-Command -Name Test-SITelemetryProInstall -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'the "has a Pro database" check is gone'
     }
 }
 
@@ -316,6 +339,100 @@ Describe 'the heartbeat: once per UTC day' {
     }
 }
 
+Describe '3.1.116: the run-end heartbeat goes once a day per install, also from containers, and never for a run that did not start' {
+    BeforeAll {
+        # a container: every execution has its own, empty disk
+        function script:New-ContainerCtx([string]$Mode = 'identified') { $c = New-Ctx $Mode (Join-Path $TestDrive ('ct-' + [guid]::NewGuid().ToString('N'))); $c.Hosting = 'container'; $c }
+        # the install's database: the one row, answered as the shipped statements answer
+        function script:New-DayDb {
+            $s = @{ Row = $null; Calls = (New-Object System.Collections.Generic.List[string]) }
+            $s.Invoke = { param($sql, $p, $mode)
+                $s.Calls.Add([string]$sql)
+                if ($sql -notmatch "N'RunEndHeartbeat'") { throw 'another statement than the day''s' }
+                $cur = if ($s.Row) { $s.Row | ConvertFrom-Json } else { $null }
+                if ($sql -match 'AS Updated') { if ($cur -and [string]$cur.day -eq [string]$p.Day) { $s.Row = [string]$p.Value; return , @(@{ Updated = 1 }) }; return , @(@{ Updated = 0 }) }
+                if ($null -eq $cur -or [string]$cur.day -ne [string]$p.Day -or [string]$cur.status -eq 'failed') { $s.Row = [string]$p.Value; return , @(@{ Claimed = 1 }) }
+                , @(@{ Claimed = 0 }) }.GetNewClosure()
+            $s
+        }
+        # the setup report travels with an identified install's heartbeat: counted on its own (Get-SetupCount)
+        function script:Get-Kinds { @($script:Posts | ForEach-Object { [string]$_.Record.Kind } | Where-Object { $_ -ne 'setup' }) -join ',' }
+        function script:Get-SetupCount { @($script:Posts | Where-Object { [string]$_.Record.Kind -eq 'setup' }).Count }
+        function script:Send-End([string]$Exit = 'success', $Db, $Ctx, $Run, [string]$At = '2026-12-23T10:00:00Z', $Transport = $script:StubOk) {
+            $a = @{ RunContext = $(if ($Run) { $Run } else { New-RunCtx }); ExitReason = $Exit; ErrorMessage = $(if ($Exit -eq 'success') { '' } else { 'boom' }); Context = $(if ($Ctx) { $Ctx } else { New-ContainerCtx })
+                    Transport = $Transport; Now = [datetime]::Parse($At, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal'); HeartbeatCounts = { @{} } }
+            if ($Db) { $a.HeartbeatDayInvoke = $Db.Invoke }
+            Send-SITelemetryRunEnd @a 3>$null 6>$null
+        }
+    }
+    BeforeEach { Reset-Telemetry }
+
+    It 'a run that ended with settings-error sends its run record and no heartbeat (<Mode>)' -TestCases @(@{ Mode = 'identified' }, @{ Mode = 'anonymous' }) {
+        param($Mode)
+        $db = New-DayDb
+        $null = Send-End 'settings-error' $db (New-ContainerCtx $Mode)
+        Get-Kinds | Should -Be 'run'
+        Get-SetupCount | Should -Be 0 -Because 'no setup report without the heartbeat it travels with'
+        $script:Posts[0].Record.Outcome | Should -Be 'failed'
+        $db.Calls.Count | Should -Be 0 -Because 'the day is left for a run that starts'
+        $null = Send-End 'success' $db (New-ContainerCtx $Mode)
+        Get-Kinds | Should -Be 'run,heartbeat,run'
+    }
+    It 'a run that says it did not start (an install not finished, a wake-up that failed) sends no heartbeat; its record still goes' {
+        $run = New-RunCtx; $run | Add-Member -NotePropertyName NotStarted -NotePropertyValue $true
+        $null = Send-End 'success-partial' (New-DayDb) $null $run
+        $null = Send-End 'error' (New-DayDb) $null $run
+        Get-Kinds | Should -Be 'run,run'
+    }
+    It 'a run that started and FAILED still sends the day''s heartbeat: the install is alive' {
+        $null = Send-End 'error' (New-DayDb)
+        Get-Kinds | Should -Be 'heartbeat,run'
+    }
+    It 'three containers on one day send ONE heartbeat, the next day one again (<Mode>: also an install without a heartbeat job is heard every day)' -TestCases @(@{ Mode = 'identified' }, @{ Mode = 'anonymous' }) {
+        param($Mode)
+        $db = New-DayDb
+        foreach ($t in '2026-12-23T00:05:00Z', '2026-12-23T10:00:00Z', '2026-12-23T23:59:00Z', '2026-12-24T00:05:00Z') { $null = Send-End 'success' $db (New-ContainerCtx $Mode) $null $t }
+        Get-Kinds | Should -Be 'heartbeat,run,run,run,heartbeat,run'
+        Get-SetupCount | Should -BeLessOrEqual 2 -Because 'at most one a day, with the heartbeat'
+        ($db.Row | ConvertFrom-Json).status | Should -Be 'sent'
+    }
+    It 'a heartbeat Invardia did not take gives the day back: a later run tries again' {
+        $db = New-DayDb
+        $null = Send-End 'success' $db -Transport { param($Record, $Endpoint, $AccessCode, $TimeoutSec) [pscustomobject]@{ Status = 'failed'; Reason = 'uplink POST failed: 503' } }
+        ($db.Row | ConvertFrom-Json).status | Should -Be 'failed'
+        $global:SI_TelemetryHalted = $null
+        $null = Send-End 'success' $db
+        Get-Kinds | Should -Be 'heartbeat,run'
+    }
+    It 'the database cannot be read: no heartbeat, the run record goes' {
+        $null = Send-End 'success' @{ Invoke = { param($sql, $p, $mode) throw 'the database is not reachable' } }
+        Get-Kinds | Should -Be 'run'
+    }
+    It 'a container whose database is not open sends none; a machine that keeps its files goes on by the file' {
+        Test-SITelemetryContainerNeedsDay | Should -BeFalse -Because 'a test session opens no database'
+        Mock Test-SITelemetryContainerNeedsDay { $true }   # as in a real container
+        $null = Send-End 'success'; Get-Kinds | Should -Be 'run'
+        $null = Send-End 'success' $null (New-ContainerCtx anonymous); Get-Kinds | Should -Be 'run,run'
+        Reset-Telemetry
+        $vm = New-Ctx identified (Join-Path $TestDrive 'vm-116')
+        $null = Send-End 'success' $null $vm; $null = Send-End 'success' $null $vm
+        Get-Kinds | Should -Be 'heartbeat,run,run'
+    }
+    It '-NoHeartbeat never claims the day' {
+        $db = New-DayDb
+        $null = Send-SITelemetryRunEnd -RunContext (New-RunCtx) -ExitReason 'success' -Context (New-ContainerCtx) -Transport $script:StubOk -NoHeartbeat -HeartbeatDayInvoke $db.Invoke
+        $db.Calls.Count | Should -Be 0; Get-Kinds | Should -Be 'run'
+    }
+    It 'WIRING: the settings layer and the pipeline''s failed wake-up mark the run as not started' {
+        . (Join-Path $script:SIRoot 'engine\pro-settings\SI-ProSettings.ps1')
+        $seen = @{}
+        $null = Send-SIProSettingsFailureRow -Engine 'endpoint' -Message 'x' -Send { param($c, $e, $m) $seen.Ctx = $c; $seen.Exit = $e } 6>$null
+        $seen.Exit | Should -Be 'settings-error'; $seen.Ctx.NotStarted | Should -BeTrue
+        $flow = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
+        $flow | Should -Match '(?s)if \(-not \$wake\.RunStarted\) \{\s+\$failCtx \| Add-Member -NotePropertyName NotStarted -NotePropertyValue \$true.*?Send-SIRunHealthRow -RunContext \$failCtx -Phase End'
+    }
+}
+
 Describe 'OPT-OUT sends nothing' {
     BeforeEach { Reset-Telemetry }
     AfterEach { $global:SI_Telemetry_Enabled = $null }
@@ -331,13 +448,12 @@ Describe 'OPT-OUT sends nothing' {
         Should -Invoke Get-SITelemetryContext -Times 0 -Exactly
         Test-Path -LiteralPath $dir | Should -BeFalse
     }
-    It 'the environment variable SI_TELEMETRY_ENABLED=false does the same when the setting is not set' {
+    It 'DATA-SI3-030: the environment variable SI_TELEMETRY_ENABLED=false is NOT read -- only the setting switches telemetry off' {
         $saved = $env:SI_TELEMETRY_ENABLED; $savedGate = $env:SI_TEST_GATE
         try {
             # (#918: the gate's own marker is taken away for this test -- it asks what an install does with the variable)
             $env:SI_TELEMETRY_ENABLED = 'false'; $env:SI_TEST_GATE = $null
-            (Send-SITelemetryRunEnd -RunContext (New-RunCtx) -ExitReason 'success' -Context (New-Ctx anonymous (Join-Path $TestDrive 'off2')) -Transport $script:StubOk).Status | Should -Be 'disabled'
-            $script:Posts.Count | Should -Be 0
+            (Send-SITelemetryRunEnd -RunContext (New-RunCtx) -ExitReason 'success' -Context (New-Ctx anonymous (Join-Path $TestDrive 'off2')) -Transport $script:StubOk).Status | Should -Not -Be 'disabled' -Because 'the job''s variable decides nothing'
         } finally { $env:SI_TELEMETRY_ENABLED = $saved; $env:SI_TEST_GATE = $savedGate }
     }
 }

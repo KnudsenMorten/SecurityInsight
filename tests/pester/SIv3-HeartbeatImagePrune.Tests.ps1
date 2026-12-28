@@ -175,7 +175,8 @@ Describe 'on the heartbeat: Update carries it before revisions; a problem never 
         $rec = ConvertTo-SIUpdaterImagePruneValue -Result $script:Result -NowUtc $script:At -Version '3.1.53'
         $rev = [pscustomobject][ordered]@{ single = $true; activeRevisions = 1; apps = 2; readUtc = '2026-11-26T09:59:00Z' }
         $f = New-SIHeartbeatFields -Ring 0 -NowUtc $script:Now -Switch $script:OnlyUpdate -CfgRows @((UpdRow), (StateRow $rec)) -Installed '3.1.53' -Revisions $rev -Log { param($l) }
-        @($f['Update'].PSObject.Properties.Name) | Should -Be @('installed', 'available', 'lastUpdaterRunUtc', 'lastUpdaterResult', 'nextUpdateUtc', 'imagePrune', 'revisions')
+        # (#1722 + DATA-SI3-B011: the hold keys come from the settings rows alone now -- read here, so 'hold' follows, the LAST key)
+        @($f['Update'].PSObject.Properties.Name) | Should -Be @('installed', 'available', 'lastUpdaterRunUtc', 'lastUpdaterResult', 'nextUpdateUtc', 'imagePrune', 'revisions', 'hold')
         $f['Update'].imagePrune.version | Should -BeExactly '3.1.53'
         @($f['Update'].imagePrune.repos).Count | Should -Be 2
         ($f['Update'] | ConvertTo-Json -Depth 8 -Compress) | Should -Match '"imagePrune":\{"done":true,"deleted":7,"atUtc":"2026-11-26T03:12:00Z","version":"3.1.53","repos":\[\{"repo":"si-orchestrator","before":4,"kept":1,"children":0,"deleted":3,"left":1,"failed":0\}'

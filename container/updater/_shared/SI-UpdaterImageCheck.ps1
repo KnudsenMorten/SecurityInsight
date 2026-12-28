@@ -387,12 +387,13 @@ function Invoke-SIUpdaterDeadIdentities {
        Invoke-SIDeadIdentityCleanup: fail closed, identity-only PATCH, read back) -- on every updater run right after the image
        check job is kept present, and after an image check's swap. Each problem is a WARNING line and an updater failure report
        (step settings). Quiet when every identity exists. Never throws. -Rest: seam. #>
-    # -Switch: the off-switch's value (default: SI_UPDATER_IDENTITY_CLEANUP of this job's environment; off = nothing checked)
-    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Rest, [AllowNull()][string]$Switch = $([Environment]::GetEnvironmentVariable('SI_UPDATER_IDENTITY_CLEANUP')))
+    # -Switch: the off-switch's value (default: the setting SI_Updater_IdentityCleanup in the database -- DATA-SI3-B011, never the
+    # job's environment; off = nothing checked)
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Rest, [AllowNull()][string]$Switch = $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_IdentityCleanup' } else { '' }))
     $soft = { param($t) Write-UpdLog $t; if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'settings' -Text $t } }
     try {
         if (-not (Get-Command -Name Invoke-SIDeadIdentityCleanup -ErrorAction SilentlyContinue)) { & $soft 'identities: the clean-up of deleted identities is not in this image (setup\_shared\SI-LiveIdentities.ps1 not loaded) -- nothing checked'; return $null }
-        if (-not (Test-SIDeadIdentityCleanupOn $Switch)) { Write-UpdLog 'identities: the clean-up of deleted identities is switched off (SI_UPDATER_IDENTITY_CLEANUP = off) -- nothing checked'; return $null }
+        if (-not (Test-SIDeadIdentityCleanupOn $Switch)) { Write-UpdLog 'identities: the clean-up of deleted identities is switched off (SI_Updater_IdentityCleanup = off) -- nothing checked'; return $null }
         if (-not $Rest) { if (-not (Get-Command -Name Get-SIUpdaterRest -ErrorAction SilentlyContinue)) { return $null }; $Rest = Get-SIUpdaterRest }
         $r = Invoke-SIDeadIdentityCleanup -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
         $quiet = (-not @($r.Removed).Count -and -not @($r.Problems).Count -and -not @($r.Held).Count -and -not @($r.Soft).Count -and -not @($r.Lines | Where-Object { $_ -match 'nothing removed|exists \(its own read' }).Count)

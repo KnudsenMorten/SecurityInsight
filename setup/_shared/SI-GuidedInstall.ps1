@@ -144,6 +144,8 @@ $script:SIInstallDirectoryAdminRoles = @{
     'e8611ab8-c189-46e8-94e1-60213ab1f814' = 'Privileged Role Administrator'
     '62e90394-69f5-4237-9190-012177145e10' = 'Global Administrator'
 }
+# ...and the roles that can consent to the web app's sign-in for the whole organisation (besides the two above)
+$script:SIInstallConsentAdminRoles = @('9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3', '158c047a-c907-4556-b7ef-446551a6b5f7')   # Application Administrator, Cloud Application Administrator
 # The Microsoft Graph application permissions with which an APP (the install signed in as an app, #413) can grant app
 # roles to SecurityInsight's identity: AppRoleAssignment.ReadWrite.All, RoleManagement.ReadWrite.Directory.
 $script:SIInstallGraphGrantAppRoles = @('06b708a9-e830-4db3-a914-8e69da51d44f', '9e3f62cf-ca93-4989-b6ce-bf83c28f9fe8')
@@ -547,6 +549,7 @@ function Resolve-SIInstallDefaultResourceGroup {
         $facts = Get-SIInstallProp $Prior 'facts'
         $names = Get-SIInstallProp $facts 'names'
         $rec = [string](Get-SIInstallProp $names 'ResourceGroup')
+        if (-not $rec.Trim()) { $rec = [string](Get-SIInstallProp $Prior 'resourceGroup') }   # a run that stopped before the names: the group is still known
         if ($rec.Trim()) { return @{ ResourceGroup = $rec.Trim(); Source = 'recorded' } }
         if ($names -or @(Get-SIInstallProp $Prior 'completed') -contains 'resource-group') { return @{ ResourceGroup = $old; Source = 'earlier-run' } }
     }
@@ -613,24 +616,26 @@ function Resolve-SIInstallEarlierDefaultGroup {
     $old
 }
 
+function Test-SIInstallGroupIsOurs {
+    <# PURE. Does the group carry SecurityInsight's own group tags (product 'si', or purpose 'SecurityInsight')? A group tagged by
+       anything else never counts. (DATA-SI3-030: the 'edition' tag is a label and is never read.) #>
+    param([AllowNull()]$Group)
+    $tags = Get-SIInstallProp $Group 'Tags'
+    if ($null -eq $tags) { return $false }
+    $prod = "$(Get-SIInstallProp $tags 'product')".Trim().ToLowerInvariant()
+    $purp = "$(Get-SIInstallProp $tags 'purpose')".Trim().ToLowerInvariant()
+    [bool]($prod -eq 'si' -or $purp -eq 'securityinsight')
+}
+
 function Get-SIInstallGroupEdition {
     <#
-        PURE. Which SecurityInsight edition a resource group already holds, or $null (empty, not SecurityInsight's, or unknown).
-        -Group: the group as Get-SIAzResourceGroup returns it (its Tags); -InRg: its resources (Name + ResourceType / Type).
-          1. the group's tags -- the 7 tags every install's group carries: product 'si' (or purpose 'SecurityInsight') with
-             edition 'community' / 'pro'. A group tagged by anything else never counts.
-          2. no such tags (a group made by hand before the install): the edition in the earlier names of SecurityInsight's
-             resources in it (sql-si-prod-community-ca-..., cae-si-r1-pro-ca, stsiprodcommunityca01, ...). One edition only;
-             both seen = unknown ($null), never a stop on a guess.
+        PURE. Which SecurityInsight edition a resource group already holds, or $null (empty, not SecurityInsight's, or unknown) --
+        for the one line a run says, never a decision (DATA-SI3-030: the install's edition is its RECORD, cfg.InstallState
+        'Edition'; a resource group tag is never read for it). -InRg: its resources (Name + ResourceType / Type): the edition in
+        the earlier names of SecurityInsight's resources in it (sql-si-prod-community-ca-..., cae-si-r1-pro-ca,
+        stsiprodcommunityca01, ...). One edition only; both seen = unknown ($null), never a stop on a guess. -Group: accepted.
     #>
     param([AllowNull()]$Group, [AllowNull()][AllowEmptyCollection()][object[]]$InRg = @())
-    $tags = Get-SIInstallProp $Group 'Tags'
-    if ($null -ne $tags) {
-        $prod = "$(Get-SIInstallProp $tags 'product')".Trim().ToLowerInvariant()
-        $purp = "$(Get-SIInstallProp $tags 'purpose')".Trim().ToLowerInvariant()
-        $ed   = "$(Get-SIInstallProp $tags 'edition')".Trim().ToLowerInvariant()
-        if (($prod -eq 'si' -or $purp -eq 'securityinsight') -and $ed -in @('community', 'pro')) { return $ed }
-    }
     $seen = @{}
     foreach ($r in @($InRg | Where-Object { $_ })) {
         $nm = "$(Get-SIInstallProp $r 'Name')".ToLowerInvariant()
@@ -656,10 +661,8 @@ function Assert-SIInstallGroupEdition {
     try {
         $g = Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $rg; ErrorAction = 'SilentlyContinue' })
         if (-not $g) { return }
-        $inRg = @()
-        $tagEd = Get-SIInstallGroupEdition -Group $g
-        if (-not $tagEd) { $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $rg; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' }) | Where-Object { $_ }) }
-        $have = if ($tagEd) { $tagEd } else { Get-SIInstallGroupEdition -Group $null -InRg $inRg }
+        $inRg = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIArmResource' -Arguments ([ordered]@{ ResourceGroupName = $rg; SubscriptionId = $sub; ErrorAction = 'SilentlyContinue' }) | Where-Object { $_ })
+        $have = Get-SIInstallGroupEdition -Group $null -InRg $inRg
     } catch { return $null }
     if (-not $have -or $have -eq [string]$Ctx.Edition) { return $have }
     $label = @{ community = 'Community'; pro = 'Pro' }
@@ -696,6 +699,8 @@ function Resolve-SIInstallExistingNames {
         that answered (empty or not) decides the names.
         CR5 (#655 step 2) -- the COMPONENT names (web app, MCP server, updater job, their identities, asset tagging's
         identity, the engine's identity) and the sign-in app's display name: the names an earlier run recorded (facts.names);
+        else, when the group holds a component under a name only the NEW scheme has (3.1.115: the install command run again on an
+        install made with the new names), each component keeps the name it has there, and the others get the new names;
         else, when the resource group holds ANY of today's components (an existing install), TODAY's names for all of them
         and today's display name -- an existing install is never renamed, never half-renamed, and never gets a second
         identity or web app next to its own; else, when the group exists but could not be read, today's names too (an
@@ -796,7 +801,7 @@ function Resolve-SIInstallExistingNames {
             # review round 2 (item 2): an EMPTY group with nothing recorded gets the 6-hex names ONLY when it carries SecurityInsight's
             # own group tags (product si: an install of an earlier release made it -- its resources may simply not be listable);
             # an untagged group someone made ready for the install (#223, the Support app's least-privilege mode) is a NEW install: 12 hex
-            if (Get-SIInstallGroupEdition -Group $rgObj) { $uses6 = $true; $Ctx.Facts['namesShortTokenWhy'] = 'the resource group carries SecurityInsight''s tags and its listing was empty' }
+            if (Test-SIInstallGroupIsOurs -Group $rgObj) { $uses6 = $true; $Ctx.Facts['namesShortTokenWhy'] = 'the resource group carries SecurityInsight''s tags and its listing was empty' }
         }
         if ($uses6 -and [string]$n['InstallToken'] -cmatch '^[0-9a-f]{12}$' -and -not ([string]$n['InstallToken']).StartsWith($recTok, [StringComparison]::Ordinal)) {
             # the recorded token came from another install id than today's derivation: the record wins
@@ -845,8 +850,23 @@ function Resolve-SIInstallExistingNames {
     }
     elseif (@($keys | Where-Object { [string]$n[$_] -cne [string]$legacy[$_] }).Count) {
         . $list
+        # 3.1.115 (live 2026-12-24): the install command run again (no -Resume, so nothing recorded) on an install made with the NEW
+        # names. The updater job and the MCP server carry the same name in both schemes, so the check below took it for an earlier
+        # install, made a second set of identities beside its own and moved the updater to one of them. A component that is there
+        # under a name ONLY the new scheme has decides first, component by component: the new name when it is there (also when a
+        # run of that fault left the earlier one beside it), the earlier name when only that is there, else the new name.
+        $newOnly = @{}; $oldOnly = @{}
+        foreach ($k in $keys) {
+            if (-not [string]$n[$k] -or [string]$n[$k] -ceq [string]$legacy[$k]) { continue }
+            $type = $script:SIInstallComponentNameTypes[$k]
+            $there = @($inRg | Where-Object { [string](Get-SIInstallProp $_ 'ResourceType') -eq $type -or [string](Get-SIInstallProp $_ 'Type') -eq $type } | ForEach-Object { [string](Get-SIInstallProp $_ 'Name') })
+            if ($there -contains [string]$n[$k]) { $newOnly[$k] = $true } elseif ([string]$legacy[$k] -and $there -contains [string]$legacy[$k]) { $oldOnly[$k] = $true }
+        }
         $existing = Test-SIInstallHasTodayComponents -InRg $inRg -Legacy $legacy
-        if ($existing -or $readFailed) {
+        if ($newOnly.Count) {
+            foreach ($k in $keys) { if ($oldOnly[$k]) { $kept += [string]$legacy[$k]; $n[$k] = [string]$legacy[$k] } }
+        }
+        elseif ($existing -or $readFailed) {
             foreach ($k in $keys) { if ([string]$n[$k] -cne [string]$legacy[$k]) { $kept += [string]$legacy[$k]; $n[$k] = [string]$legacy[$k] } }
             # the display names too: an existing install's directory objects are renamed by the update (SI-DisplayNames.ps1),
             # never by a setup run -- a setup run finds them under either name and leaves the name they have
@@ -1169,44 +1189,9 @@ function Get-SIInstallTaskLines {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# The config file the engines read (config\SecurityInsight.custom.ps1): the guided-install block
+# DATA-SI3-B004: the guided install writes NO settings file (the install's settings are a table written to its database:
+# Update-SIInstallConfigFile / Write-SIInstallSettingsToDatabase)
 # ---------------------------------------------------------------------------------------------------------------
-function ConvertTo-SIInstallPsLiteral {
-    <# PURE. A value as PowerShell source: single-quoted text (quotes doubled, as Write-SICustomConfig does), $true/$false, numbers, @(...). #>
-    param([AllowNull()]$Value)
-    if ($null -eq $Value) { return "''" }
-    if ($Value -is [bool]) { if ($Value) { return '$true' } else { return '$false' } }
-    if ($Value -is [int] -or $Value -is [long]) { return [string]$Value }
-    if ($Value -isnot [string] -and $Value -is [System.Collections.IEnumerable]) { return ('@({0})' -f ((@($Value) | ForEach-Object { ConvertTo-SIInstallPsLiteral $_ }) -join ',')) }
-    $s = [string]$Value
-    foreach ($q in @([char]0x27, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)) { $s = $s.Replace([string]$q, [string]$q + [string]$q) }
-    "'" + $s + "'"
-}
-
-function Get-SIInstallConfigBlock {
-    <# PURE. The marked block of settings the guided install owns in the config file. #>
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Settings)
-    $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine('# >>> SecurityInsight guided install >>>  (written by setup\Install-SecurityInsight.ps1; re-running the install rewrites this block)')
-    foreach ($k in $Settings.Keys) { $null = $sb.AppendLine(('$global:{0} = {1}' -f $k, (ConvertTo-SIInstallPsLiteral $Settings[$k]))) }
-    $null = $sb.Append('# <<< SecurityInsight guided install <<<')
-    $sb.ToString()
-}
-
-function Set-SIInstallConfigBlock {
-    <# Writes (or replaces) the guided-install block at the end of the config file. Everything else in the file is kept. #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][System.Collections.IDictionary]$Settings)
-    $block = Get-SIInstallConfigBlock -Settings $Settings
-    $text = if (Test-Path -LiteralPath $Path) { [IO.File]::ReadAllText($Path) } else { '' }
-    $re = '(?ms)^# >>> SecurityInsight guided install >>>.*?^# <<< SecurityInsight guided install <<<[^\r\n]*'
-    if ([regex]::IsMatch($text, $re)) { $text = [regex]::Replace($text, $re, { param($m) $block }) }
-    else { $text = $text.TrimEnd() + $(if ($text.Trim()) { [Environment]::NewLine + [Environment]::NewLine } else { '' }) + $block + [Environment]::NewLine }
-    $dir = Split-Path -Parent $Path
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    # UTF-8 with a BOM, like Write-SICustomConfig: Windows PowerShell 5.1 reads a file without one in the ANSI code page.
-    [IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding($true)))
-}
-
 # ---------------------------------------------------------------------------------------------------------------
 # Seams: every call that leaves this process
 # ---------------------------------------------------------------------------------------------------------------
@@ -1508,6 +1493,62 @@ function Get-SIInstallJobNames {
     @($r.Value) | Where-Object { $_ } | ForEach-Object { [string](Get-SIInstallProp $_ 'name') } | Where-Object { $_ }
 }
 
+function Get-SIInstallRefusalWords {
+    <# PURE. Why an Azure call did not work, in our own words with Azure's status and code only (never its text, which can name
+       people, ids and other resources; the whole error is in the install log). '' for no error. #>
+    param([AllowNull()][AllowEmptyString()][string]$ErrorText)
+    if ([string]::IsNullOrWhiteSpace($ErrorText)) { return '' }
+    $status = [regex]::Match($ErrorText, '(?i)\bHTTP(?: Status)?:?\s*([1-5]\d\d)\b(?:\s*\(([A-Za-z]{3,60})\))?')
+    $code = [regex]::Match($ErrorText, '"code"\s*:\s*"([A-Za-z][A-Za-z0-9_.-]{2,79})"').Groups[1].Value
+    if (-not $code) { $code = $status.Groups[2].Value }
+    $said = @(@($status.Groups[1].Value, $code) | Where-Object { $_ }) -join ' '
+    if ($said) { 'Azure answered {0}' -f $said } else { 'Azure did not do it; the reason is in the install log' }
+}
+
+function Set-SIInstallImageMarks {
+    <#
+        THE LABELS OF THE IMAGES, at the end of every run (Pro and Community, a resume and a re-run too): every app and job of the
+        install that runs a SecurityInsight image gets invardia-image and invardia-code-version, and they are read back. The
+        shared image update takes only what carries them (Invoke-SIImageUpdateJobEnsure), so without them a new install's web app,
+        MCP server, updater, image check and index build waited for the next SecurityInsight update.
+        One list and one rule, the updater's own (SI-ImageUpdateJob.ps1): Get-SIImageUpdateResources, the version from
+        Resolve-SIImageUpdateCodeVersions -- the image's own release tag, else the label its creator wrote with the image; no
+        version of this package or of the install's record is handed to it, so a label is never a guess and an image of another
+        version keeps its own. Written by Merge: every other tag stays.
+        Never throws and never fails the install. -WhatIf: said, nothing written. Returns @{ Missing (names); Why }.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [switch]$WhatIf, [int]$Tries = 3)
+    $ans = { param($m, $w) [pscustomobject]@{ Missing = @($m); Why = [string]$w } }
+    try {
+        $lib = [IO.Path]::Combine($Ctx.SIRoot, 'setup', '_shared', 'SI-ImageUpdateJob.ps1')
+        if (-not (Get-Command -Name Get-SIImageUpdateTagPlan -ErrorAction SilentlyContinue)) { if (-not (Test-Path -LiteralPath $lib)) { return (& $ans @() '') }; . $lib }
+        $n = Get-SIImageUpdateJobNames; $rg = [string]$Ctx.Names.ResourceGroup
+        $rgPath = '/subscriptions/{0}/resourceGroups/{1}' -f [string]$Ctx.Values['subscriptionId'], $rg
+        $reg = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerRegistry' -Arguments ([ordered]@{ ResourceGroupName = $rg; Name = [string]$Ctx.Names.Acr })
+        $login = [string](Get-SIInstallProp $reg.Value 'loginServer'); if (-not $login) { $login = [string](Get-SIInstallProp (Get-SIInstallProp $reg.Value 'properties') 'loginServer') }
+        if (-not $login) { $login = '{0}.azurecr.io' -f ([string]$Ctx.Names.Acr).ToLowerInvariant() }
+        $refused = @{}; $res = @(); $plan = @()
+        for ($t = 0; ; $t++) {
+            $jobs = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerAppJobList' -Arguments ([ordered]@{ ResourceGroupName = $rg })
+            $apps = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Path = ('{0}/providers/Microsoft.App/containerApps' -f $rgPath); ApiVersion = $n.AppApi; List = $true })
+            if (-not $jobs.Ok -or -not $apps.Ok) { return (& $ans @('the apps and jobs of the install') $(if (-not $jobs.Ok) { $jobs.Error } else { $apps.Error })) }
+            $res = @(Resolve-SIImageUpdateCodeVersions -Resources @(Get-SIImageUpdateResources -Jobs @($jobs.Value) -Apps @($apps.Value) -LoginServer $login))
+            $plan = @(Get-SIImageUpdateTagPlan -Resources $res)
+            $open = @($plan | Where-Object { -not $refused.ContainsKey($_.Name) })
+            if (-not $open.Count -or $t -ge $Tries) { break }
+            if ($WhatIf) { Write-SIInstallConsole -Ctx $Ctx -Text ('   What if: write the image labels of {0}' -f (@($open | ForEach-Object { $_.Name }) -join ', ')) -Color 'DarkGray'; return (& $ans @() '') }
+            foreach ($p in $open) {
+                $w = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Invoke-SIArm' -Arguments ([ordered]@{ Method = 'PATCH'; Path = ($p.Id + '/providers/Microsoft.Resources/tags/default'); ApiVersion = $n.TagsApi; Body = (New-SITagMergeBody -Tags $p.Tags) })
+                if (-not $w.Ok) { $refused[$p.Name] = $w.Error }
+            }
+            # read back by the next round's lists: Azure can show a new tag a moment later
+            & $Ctx.Seams.Sleep 5
+        }
+        $missing = @(@($plan | ForEach-Object { $_.Name }) + @($res | Where-Object { -not $_.CodeVersion } | ForEach-Object { $_.Name }) | Sort-Object -Unique)
+        & $ans $missing $(if ($refused.Count) { @($refused.Values)[0] } else { '' })
+    } catch { & $ans @('the apps and jobs of the install') ([string]$_.Exception.Message) }
+}
+
 function Invoke-SIInstallGraph {
     param([Parameter(Mandatory)]$Ctx, [string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, $Body)
     # the token is asked for on EVERY call (the sign-in keeps it until shortly before it expires): one kept for the whole
@@ -1681,12 +1722,181 @@ function Write-SIInstallConsole {
 # ---------------------------------------------------------------------------------------------------------------
 # State file and events
 # ---------------------------------------------------------------------------------------------------------------
-function Get-SIInstallStateDirectory {
-    <# The state folder: -StatePath, or ~/clouddrive/invardia/<installId> (Cloud Shell keeps clouddrive between sessions). #>
-    param([string]$StatePath, [Parameter(Mandatory)][string]$InstallId)
-    if ($StatePath) { return $StatePath }
+function Get-SIInstallStateRoot {
+    <# The folder that holds the installs' state folders: ~/clouddrive/invardia (Cloud Shell keeps clouddrive between sessions). #>
     $home_ = if ($HOME) { $HOME } else { [Environment]::GetFolderPath('UserProfile') }
-    [IO.Path]::Combine($home_, 'clouddrive', 'invardia', $InstallId)
+    [IO.Path]::Combine($home_, 'clouddrive', 'invardia')
+}
+
+function Get-SIInstallStateDirectory {
+    <#
+        PURE. The state folder's path: -StatePath, else ~/clouddrive/invardia/<installId>.<tenant id>.<subscription id> -- one
+        per tenant and subscription. Without the two ids: ~/clouddrive/invardia/<installId>, the folder of releases before
+        3.1.115. WHICH folder a run uses is decided by Resolve-SIInstallStateFolder.
+    #>
+    param([string]$StatePath, [Parameter(Mandatory)][string]$InstallId, [string]$TenantId, [string]$SubscriptionId)
+    if ($StatePath) { return $StatePath }
+    $leaf = $InstallId
+    if ("$TenantId".Trim() -and "$SubscriptionId".Trim()) {
+        $part = { param($x) ("$x".Trim().ToLowerInvariant() -replace '[^0-9a-z-]', '_') }
+        $leaf = '{0}.{1}.{2}' -f $InstallId, (& $part $TenantId), (& $part $SubscriptionId)
+    }
+    [IO.Path]::Combine((Get-SIInstallStateRoot), $leaf)
+}
+
+function Get-SIInstallFolderOwner {
+    <#
+        Whose install a state folder holds, read from its files (nothing is written). Returns @{ Exists; HasConfig; TenantId;
+        SubscriptionId (config.json's own); Tenants; Subscriptions (every id the two files name); Proven }.
+          config.json  tenantId + subscriptionId
+          state.json   tenantId + subscriptionId (written since 3.1.115); an older one: the subscription in the ids of the
+                       resources the install made itself (never a workspace or network that may be somewhere else)
+        Proven: the state itself names its subscription; there is no state; or an older state that names none was
+        demonstrably written by the run that wrote config.json (config.json not written after that run started).
+    #>
+    param([Parameter(Mandatory)][string]$Directory)
+    $o = @{ Exists = $false; HasConfig = $false; TenantId = ''; SubscriptionId = ''; Tenants = @(); Subscriptions = @(); Proven = $false }
+    $norm = { param($x) "$x".Trim().ToLowerInvariant() }
+    $cf = [IO.Path]::Combine($Directory, 'config.json'); $sf = [IO.Path]::Combine($Directory, 'state.json')
+    $o.HasConfig = [IO.File]::Exists($cf); $hasState = [IO.File]::Exists($sf)
+    $o.Exists = ($o.HasConfig -or $hasState)
+    if (-not $o.Exists) { return $o }
+    $tenants = @(); $subs = @()
+    if ($o.HasConfig) {
+        $c = $null; try { $c = [IO.File]::ReadAllText($cf) | ConvertFrom-Json } catch { $c = $null }
+        $o.TenantId = & $norm (Get-SIInstallProp $c 'tenantId'); $o.SubscriptionId = & $norm (Get-SIInstallProp $c 'subscriptionId')
+        $tenants += $o.TenantId; $subs += $o.SubscriptionId
+    }
+    if (-not $hasState) { $o.Proven = [bool]($o.TenantId -and $o.SubscriptionId) }
+    else {
+        $s = $null; try { $s = [IO.File]::ReadAllText($sf) | ConvertFrom-Json } catch { $s = $null }
+        $stTenant = & $norm (Get-SIInstallProp $s 'tenantId'); $stSubs = @(& $norm (Get-SIInstallProp $s 'subscriptionId'))
+        $facts = Get-SIInstallProp $s 'facts'
+        foreach ($k in 'identityResourceId', 'keyVaultId', 'sqlServerId', 'containerEnvironmentId') {
+            if ([string](Get-SIInstallProp $facts $k) -match '(?i)^/subscriptions/([0-9a-f-]{36})(/|$)') { $stSubs += $Matches[1].ToLowerInvariant() }
+        }
+        $stSubs += & $norm (Get-SIInstallProp (Get-SIInstallProp $s 'outputs') 'subscriptionId')
+        $stSubs = @($stSubs | Where-Object { $_ })
+        $tenants += $stTenant; $subs += $stSubs
+        if ($stSubs.Count) { $o.Proven = $true }
+        elseif ($s -and $o.TenantId -and $o.SubscriptionId) {
+            try {
+                $started = Get-SIInstallProp $s 'startedAt'
+                if ($started -isnot [datetime]) { $started = [datetime]::Parse([string]$started, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+                $cw = [IO.File]::GetLastWriteTimeUtc($cf)
+                # two minutes: the file share's clock is not this machine's
+                $o.Proven = ($cw -le [IO.File]::GetLastWriteTimeUtc($sf)) -and ($cw -le $started.ToUniversalTime().AddMinutes(2))
+            } catch { $o.Proven = $false }
+        }
+    }
+    $o.Tenants = @($tenants | Where-Object { $_ } | Select-Object -Unique)
+    $o.Subscriptions = @($subs | Where-Object { $_ } | Select-Object -Unique)
+    $o
+}
+
+function Test-SIInstallFolderOwner {
+    <# PURE. Is the folder (-Owner: Get-SIInstallFolderOwner) this tenant's and subscription's install: 'same' | 'other' |
+       'unknown'. One id that differs = 'other'; an id not given is not compared. #>
+    param([Parameter(Mandatory)][hashtable]$Owner, [string]$TenantId, [string]$SubscriptionId)
+    $t = "$TenantId".Trim().ToLowerInvariant(); $s = "$SubscriptionId".Trim().ToLowerInvariant()
+    if ($t -and @($Owner.Tenants | Where-Object { $_ -ne $t }).Count) { return 'other' }
+    if ($s -and @($Owner.Subscriptions | Where-Object { $_ -ne $s }).Count) { return 'other' }
+    if ($Owner.Proven -and @($Owner.Subscriptions).Count) { return 'same' }
+    'unknown'
+}
+
+function Get-SIInstallStoredInstalls {
+    <# The installs of -InstallId with saved answers (config.json) in the default place, one per tenant and subscription:
+       @{ Directory; TenantId; SubscriptionId }. The folder of an older release counts too; the install's own folder wins. #>
+    param([Parameter(Mandatory)][string]$InstallId)
+    $root = Get-SIInstallStateRoot
+    $dirs = @()
+    if ([IO.Directory]::Exists($root)) {
+        $rx = '^' + [regex]::Escape($InstallId) + '\.[0-9a-f-]{36}\.[0-9a-f-]{36}$'
+        $dirs = @([IO.Directory]::GetDirectories($root) | Where-Object { [IO.Path]::GetFileName($_) -match $rx } | Sort-Object)
+    }
+    $dirs += [IO.Path]::Combine($root, $InstallId)
+    $seen = @{}
+    foreach ($d in $dirs) {
+        $w = Get-SIInstallFolderOwner -Directory $d
+        if (-not $w.HasConfig -or -not $w.TenantId -or -not $w.SubscriptionId) { continue }
+        $k = $w.TenantId + '|' + $w.SubscriptionId
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        [pscustomobject]@{ Directory = $d; TenantId = $w.TenantId; SubscriptionId = $w.SubscriptionId }
+    }
+}
+
+function Get-SIInstallFolderGroup {
+    <# The resource group of the install a state folder holds: @{ Names; Made }. Made: the install has made (or taken) it --
+       state.json's resourceGroup (kept by every later run), or an older state's finished step. Names: that group; when no
+       run recorded one, the names it can have (the answer, else the default ones). An empty Names = no install there. #>
+    param([Parameter(Mandatory)][string]$Directory)
+    $read = { param($f) $p = [IO.Path]::Combine($Directory, $f); if ([IO.File]::Exists($p)) { try { [IO.File]::ReadAllText($p) | ConvertFrom-Json } catch { $null } } }
+    $c = & $read 'config.json'; $s = & $read 'state.json'
+    if (-not $c -and -not $s) { return @{ Names = @(); Made = $false } }
+    $facts = Get-SIInstallProp $s 'facts'
+    $rec = "$(Get-SIInstallProp (Get-SIInstallProp $facts 'names') 'ResourceGroup')".Trim()
+    $answer = "$(Get-SIInstallProp $c 'resourceGroup')".Trim(); $kept = "$(Get-SIInstallProp $s 'resourceGroup')".Trim()
+    $earlier = @('community', 'pro' | ForEach-Object { Get-SIInstallEarlierDefaultResourceGroup -Edition $_ })
+    $made = [bool]($kept -or @(Get-SIInstallProp $s 'completed') -contains 'resource-group' -or (Get-SIInstallProp $facts 'infra'))
+    $names = if ($kept) { @($kept) } elseif ($made -and $rec) { @($rec) } elseif ($answer) { @($answer) } elseif ($rec) { @($rec) } elseif ($made) { $earlier } else { @('rg-si') + $earlier }
+    @{ Names = @($names); Made = $made }
+}
+
+function Get-SIInstallOtherGroupText {
+    <# '' = -ResourceGroup (one the person NAMED) is the saved install's own, or nothing is saved in -Directory; else why this
+       run stops: one state folder holds one install, so a second one in the same subscription needs a name of its own.
+       -Resume may still name another group for a saved install that has not made one yet. #>
+    param([Parameter(Mandatory)][string]$Directory, [string]$ResourceGroup, [switch]$Resume)
+    $want = "$ResourceGroup".Trim(); if (-not $want) { return '' }
+    $g = Get-SIInstallFolderGroup -Directory $Directory
+    if (-not @($g.Names).Count -or @($g.Names) -contains $want -or ($Resume -and -not $g.Made)) { return '' }
+    'The install saved in {0} uses the resource group {1}, and this run names {2}. Nothing was changed. To run the saved install again, use -ResourceGroup ''{1}''. For a second install in this subscription, give it a name of its own with -InstallId ''<name>'' (and its own folder, when you use -StatePath).{3}' -f `
+        $Directory, @($g.Names)[0], $want, $(if (-not $g.Made) { ' To change the resource group of the saved install, add -Resume.' } else { '' })
+}
+
+function Resolve-SIInstallStateFolder {
+    <#
+        WHICH state folder this install (tenant + subscription) uses. Another tenant's or subscription's folder is never read
+        for this install and never written:
+          -StatePath            exactly that folder; refused when it holds another tenant's or subscription's install
+          the install's own     ~/clouddrive/invardia/<installId>.<tenant id>.<subscription id>
+          an older release's    ~/clouddrive/invardia/<installId>, still used when it demonstrably holds THIS install; else it
+                                is left as it is, said in one line
+        -Resume with no saved install of this tenant and subscription, while another one IS saved: refused.
+        -ResourceGroup (only one the person named): refused when the saved install uses another one (Get-SIInstallOtherGroupText).
+        Returns @{ Ok; Directory; Message }. Writes nothing.
+    #>
+    param([Parameter(Mandatory)][string]$InstallId, [string]$StatePath, [string]$TenantId, [string]$SubscriptionId, [string]$ResourceGroup, [switch]$Resume)
+    $use = {
+        param($d)
+        $why = Get-SIInstallOtherGroupText -Directory $d -ResourceGroup $ResourceGroup -Resume:$Resume
+        if ($why) { @{ Ok = $false; Directory = ''; Message = $why } } else { @{ Ok = $true; Directory = $d; Message = '' } }
+    }
+    $foreign = 'The folder {0} holds the install of another tenant or subscription: it is not used and nothing in it is changed. {1}'
+    if ("$StatePath".Trim()) {
+        if ((Test-SIInstallFolderOwner -Owner (Get-SIInstallFolderOwner -Directory $StatePath) -TenantId $TenantId -SubscriptionId $SubscriptionId) -eq 'other') {
+            return @{ Ok = $false; Directory = ''; Message = ($foreign -f $StatePath, 'Give another -StatePath, or leave it out: every tenant and subscription then has a folder of its own.') }
+        }
+        return (& $use $StatePath)
+    }
+    $own = Get-SIInstallStateDirectory -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId
+    $ow = Get-SIInstallFolderOwner -Directory $own
+    if ($ow.Exists) {
+        if ((Test-SIInstallFolderOwner -Owner $ow -TenantId $TenantId -SubscriptionId $SubscriptionId) -eq 'other') {
+            return @{ Ok = $false; Directory = ''; Message = ($foreign -f $own, 'Give a folder for this install with -StatePath.') }
+        }
+        return (& $use $own)
+    }
+    $old = Get-SIInstallStateDirectory -InstallId $InstallId
+    $oldOwner = Get-SIInstallFolderOwner -Directory $old
+    $is = if ($oldOwner.Exists) { Test-SIInstallFolderOwner -Owner $oldOwner -TenantId $TenantId -SubscriptionId $SubscriptionId } else { '' }
+    if ($is -eq 'same') { return (& $use $old) }
+    if ($Resume -and ($is -eq 'other' -or @(Get-SIInstallStoredInstalls -InstallId $InstallId | Where-Object { $_.TenantId -ne "$TenantId".Trim() -or $_.SubscriptionId -ne "$SubscriptionId".Trim() }).Count)) {
+        return @{ Ok = $false; Directory = ''; Message = ('-Resume continues a saved install, and what is saved here is for another tenant or subscription than tenant {0}, subscription {1}. It is left as it is and nothing was changed. Run the same command without -Resume to start this install, or name the saved one with -TenantId and -SubscriptionId.' -f "$TenantId".Trim(), "$SubscriptionId".Trim()) }
+    }
+    @{ Ok = $true; Directory = $own; Message = $(if ($is) { 'The folder {0} {1}: it is left as it is, and this install uses {2}.' -f $old, $(if ($is -eq 'other') { 'holds the install of another tenant or subscription' } else { 'does not say which tenant and subscription it is for' }), $own } else { '' }) }
 }
 
 function Get-SIInstallParameterMap {
@@ -1720,24 +1930,48 @@ function Resolve-SIInstallDirectConfig {
         No parameter given: -ConfigPath as it is, or with -Resume the state folder's config.json.
         The one secret a -ConfigPath file may carry (installKey, from Invardia's bundle) is NEVER written into the state
         folder's copy: it is returned as InstallKey, for Invoke-SIGuidedInstall -InstallKey (in memory only).
-        -Bound: the script's $PSBoundParameters. @{ Ok; ConfigPath; Message; InstallKey }.
+        The state folder is the install's own, per tenant and subscription (Resolve-SIInstallStateFolder). -Resume without
+        -TenantId / -SubscriptionId continues the ONE saved install; with more than one it asks which, never guesses.
+        -Bound: the script's $PSBoundParameters. @{ Ok; ConfigPath; Message; InstallKey; StateDirectory } (StateDirectory: the
+        folder decided here, for the run; '' = not decided, -ConfigPath as it is).
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Bound, [Parameter(Mandatory)][string]$InstallId, [string]$StatePath,
           [switch]$PreflightOnly, [switch]$Resume, [string]$ConfigPath, [string]$SpecPath)
     $map = Get-SIInstallParameterMap -SpecPath $SpecPath
     $boundKeys = @($Bound.Keys)   # $PSBoundParameters has no public Contains(); its Keys work for it and a hashtable alike
     $given = @($map.Keys | Where-Object { $boundKeys -contains $_ })
-    $fail = { param($m) @{ Ok = $false; ConfigPath = $null; Message = $m; InstallKey = '' } }
+    $fail = { param($m) @{ Ok = $false; ConfigPath = $null; Message = $m; InstallKey = ''; StateDirectory = '' } }
     $hasFile = [bool]"$ConfigPath".Trim()
-    $stored = [IO.Path]::Combine((Get-SIInstallStateDirectory -StatePath $StatePath -InstallId $InstallId), 'config.json')
+    $stored = ''; $storedDir = ''
+    if ($Resume -and -not $hasFile) {
+        # the saved install -Resume continues: the one of the tenant and subscription given, else the only one there is
+        $rt = if ($boundKeys -contains 'TenantId') { "$($Bound['TenantId'])".Trim() } else { '' }
+        $rs = if ($boundKeys -contains 'SubscriptionId') { "$($Bound['SubscriptionId'])".Trim() } else { '' }
+        if (-not $rt -or -not $rs) {
+            if ("$StatePath".Trim()) { $w = Get-SIInstallFolderOwner -Directory $StatePath; if (-not $rt) { $rt = $w.TenantId }; if (-not $rs) { $rs = $w.SubscriptionId } }
+            else {
+                $saved = @(Get-SIInstallStoredInstalls -InstallId $InstallId | Where-Object { (-not $rt -or $_.TenantId -eq $rt) -and (-not $rs -or $_.SubscriptionId -eq $rs) })
+                if ($saved.Count -gt 1) {
+                    return (& $fail ('{0} installs are saved here ({1}). Say which one to continue: run the same command with -TenantId ''<tenant id>'' -SubscriptionId ''<subscription id>''. Nothing was changed.' -f $saved.Count, ((@($saved | ForEach-Object { 'tenant {0}, subscription {1}' -f $_.TenantId, $_.SubscriptionId })) -join '; ')))
+                }
+                if ($saved.Count -eq 1) { $rt = $saved[0].TenantId; $rs = $saved[0].SubscriptionId }
+            }
+        }
+        if ("$StatePath".Trim() -or ($rt -and $rs)) {
+            $rf = Resolve-SIInstallStateFolder -InstallId $InstallId -StatePath $StatePath -TenantId $rt -SubscriptionId $rs -Resume
+            if (-not $rf.Ok) { return (& $fail $rf.Message) }
+            $storedDir = $rf.Directory; $stored = [IO.Path]::Combine($storedDir, 'config.json')
+        }
+    }
+    $hasStored = [bool]($stored -and (Test-Path -LiteralPath $stored))
     if (-not $given.Count) {
-        if ($hasFile) { return @{ Ok = $true; ConfigPath = $ConfigPath; Message = ''; InstallKey = '' } }
-        if ($Resume -and (Test-Path -LiteralPath $stored)) { return @{ Ok = $true; ConfigPath = $stored; Message = ('Continuing the install with its answers from {0}' -f $stored); InstallKey = '' } }
+        if ($hasFile) { return @{ Ok = $true; ConfigPath = $ConfigPath; Message = ''; InstallKey = ''; StateDirectory = '' } }
+        if ($hasStored) { return @{ Ok = $true; ConfigPath = $stored; Message = ('Continuing the install with its answers from {0}' -f $stored); InstallKey = ''; StateDirectory = $storedDir } }
         return (& $fail 'Tell the install where to go: -TenantId ''<tenant id>'' -SubscriptionId ''<subscription id>'' -- every other setting is a parameter too (Get-Help ./setup/Install-SecurityInsight.ps1 -Full).')
     }
     # the base the given parameters are laid over
     $cfg = [ordered]@{}
-    $basePath = if ($hasFile) { $ConfigPath } elseif ($Resume -and (Test-Path -LiteralPath $stored)) { $stored } else { '' }
+    $basePath = if ($hasFile) { $ConfigPath } elseif ($hasStored) { $stored } else { '' }
     if ($basePath) {
         if (-not (Test-Path -LiteralPath $basePath)) { return (& $fail ('config.json not found: {0}' -f $basePath)) }
         try { $raw = [IO.File]::ReadAllText($basePath) | ConvertFrom-Json } catch { return (& $fail ('config.json is not valid JSON: {0}' -f $_.Exception.Message)) }
@@ -1762,7 +1996,10 @@ function Resolve-SIInstallDirectConfig {
         return (& $fail 'Also needed with -CollectionScope managementGroup: -ManagementGroupId ''<management group id>''')
     }
     $id = [string]$cfg['installId']
-    $dir = Get-SIInstallStateDirectory -StatePath $StatePath -InstallId $id
+    # decided BEFORE anything is written: another tenant's or subscription's folder is never written over
+    $folder = Resolve-SIInstallStateFolder -InstallId $id -StatePath $StatePath -TenantId ([string]$cfg['tenantId']) -SubscriptionId ([string]$cfg['subscriptionId']) -ResourceGroup ([string]$cfg['resourceGroup']) -Resume:$Resume
+    if (-not $folder.Ok) { return (& $fail $folder.Message) }
+    $dir = $folder.Directory
     $json = ConvertTo-Json -InputObject $cfg -Depth 6
     if ($PreflightOnly) {
         $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-install-{0}-{1}.json' -f $id, [guid]::NewGuid().ToString('N')))
@@ -1772,7 +2009,8 @@ function Resolve-SIInstallDirectConfig {
     }
     [IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding $false))
     $msg = if ($PreflightOnly) { '' } else { ('Your answers are kept in {0} (run the same install again with -Resume)' -f $path) }
-    @{ Ok = $true; ConfigPath = $path; Message = $msg; InstallKey = $installKey }
+    $msg = (@($folder.Message, $msg) | Where-Object { $_ }) -join [Environment]::NewLine
+    @{ Ok = $true; ConfigPath = $path; Message = $msg; InstallKey = $installKey; StateDirectory = $dir }
 }
 
 function Read-SIInstallState {
@@ -1795,184 +2033,6 @@ function Save-SIInstallState {
     [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
     Move-Item -LiteralPath $tmp -Destination $f
-    # the install's settings file is kept with the state too (a product script a step ran may have changed it)
-    $null = Save-SIInstallConfigCopy -Ctx $Ctx
-}
-
-# ---------------------------------------------------------------------------------------------------------------
-# The install's settings file is KEPT WITH THE STATE. The install writes config\SecurityInsight.custom.ps1 into the
-# package copy it runs from, and Invardia's bootstrap unpacks every release into its own folder
-# (<installation folder>\package-<version>\...): a resume with a newer release starts in a copy that has no such file,
-# although the state says the steps that wrote it are done. So every write is also saved next to state.json, and a
-# resume takes it back from there -- or, for an install whose earlier runs kept no such copy, from the earlier package
-# folder next to the state folder. The file carries names and ids only (the secrets are in the Key Vault).
-# ---------------------------------------------------------------------------------------------------------------
-function Get-SIInstallConfigCopyPath {
-    <# PURE. Where the install's settings file is kept with its state. #>
-    param([Parameter(Mandatory)][string]$StateDirectory)
-    [IO.Path]::Combine($StateDirectory, 'SecurityInsight.custom.ps1')
-}
-
-function Write-SIInstallFileAtomic {
-    <# Temp file + move, as the state file: a crash never leaves half a file. #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
-    $dir = Split-Path -Parent $Path
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $tmp = $Path + '.tmp'
-    [IO.File]::WriteAllBytes($tmp, $Bytes)
-    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-    Move-Item -LiteralPath $tmp -Destination $Path
-}
-
-function Test-SIInstallSameBytes {
-    <# PURE. #>
-    param([AllowNull()][byte[]]$A, [AllowNull()][byte[]]$B)
-    if ($null -eq $A -or $null -eq $B) { return $false }
-    if ($A.Length -ne $B.Length) { return $false }
-    [Convert]::ToBase64String($A) -ceq [Convert]::ToBase64String($B)
-}
-
-function Get-SIInstallConfigCopyBytes {
-    <#
-        What is kept with the state for the settings file at -Path: the file as it is. The install writes no secret into
-        it (they go to the Key Vault); a value a person typed into it by hand under a secret's name (..Secret / ..Password /
-        ..ApiKey / ..StorageKey / ..SasToken = '...') is NOT part of the copy.
-    #>
-    param([Parameter(Mandatory)][string]$Path)
-    [byte[]]$bytes = [IO.File]::ReadAllBytes($Path)
-    if ($bytes.Length) {
-        $secretLine = '(?im)^[ \t]*\$(global:)?\w*(Secret|Password|ApiKey|StorageKey|SasToken)[ \t]*=[ \t]*[''"][^''"\r\n]+[''"][^\r\n]*(\r?\n|$)'
-        $text = [IO.File]::ReadAllText($Path)
-        if ([regex]::IsMatch($text, $secretLine)) {
-            $clean = [regex]::Replace($text, $secretLine, '')
-            [byte[]]$body = (New-Object System.Text.UTF8Encoding($false)).GetBytes($clean)
-            [byte[]]$bom = @(0xEF, 0xBB, 0xBF)
-            $bytes = New-Object byte[] ($bom.Length + $body.Length)
-            [Array]::Copy($bom, 0, $bytes, 0, $bom.Length)
-            [Array]::Copy($body, 0, $bytes, $bom.Length, $body.Length)
-        }
-    }
-    , $bytes
-}
-
-function Save-SIInstallConfigCopy {
-    <#
-        Saves the install's settings file next to state.json when it is there and differs from the copy kept. Never throws
-        (a copy that cannot be written never stops a step) and writes nothing in a checks-only run. $true when it wrote.
-    #>
-    param([Parameter(Mandatory)]$Ctx)
-    try {
-        if ($Ctx.PreflightOnly) { return $false }
-        $src = [string]$Ctx.ConfigPath
-        $dir = [string]$Ctx.StateDirectory
-        if (-not $src -or -not $dir -or -not (Test-Path -LiteralPath $src)) { return $false }
-        $bytes = Get-SIInstallConfigCopyBytes -Path $src
-        if (-not $bytes.Length) { return $false }
-        $dst = Get-SIInstallConfigCopyPath -StateDirectory $dir
-        if (Test-Path -LiteralPath $dst) {
-            $have = [IO.File]::ReadAllBytes($dst)
-            if (Test-SIInstallSameBytes -A $bytes -B $have) { return $false }
-        }
-        Write-SIInstallFileAtomic -Path $dst -Bytes $bytes
-        return $true
-    } catch { return $false }
-}
-
-function Find-SIInstallEarlierConfig {
-    <#
-        The settings file an EARLIER package copy of this install holds: the package-* folders next to the state folder are
-        searched for SOLUTIONS\SecurityInsight\config\SecurityInsight.custom.ps1 (or this install's own
-        SecurityInsight.custom.<installId>.ps1), at most six folders below the package folder; only a file that carries
-        THIS install's id counts, never one in the copy that is running (-SIRoot) and never -ConfigPath itself. The most
-        recently written one is returned (a file object), or nothing. Never throws.
-    #>
-    param([Parameter(Mandatory)][string]$StateDirectory, [Parameter(Mandatory)][string]$InstallId, [string]$SIRoot, [string]$ConfigPath)
-    $best = $null
-    try {
-        $norm = { param($p) $t = "$p".TrimEnd('\', '/'); try { [IO.Path]::GetFullPath($t).TrimEnd('\', '/') } catch { $t } }
-        $ic = [StringComparison]::OrdinalIgnoreCase
-        $parent = Split-Path -Parent (& $norm $StateDirectory)
-        if (-not $parent -or -not (Test-Path -LiteralPath $parent)) { return $null }
-        $own = if ("$SIRoot".Trim()) { & $norm $SIRoot } else { '' }
-        $target = if ("$ConfigPath".Trim()) { & $norm $ConfigPath } else { '' }
-        $safe = ($InstallId -replace '[^A-Za-z0-9._-]', '_')
-        $names = @('SecurityInsight.custom.ps1', ('SecurityInsight.custom.{0}.ps1' -f $safe))
-        foreach ($pkg in @(Get-ChildItem -LiteralPath $parent -Directory -Filter 'package-*' -ErrorAction SilentlyContinue)) {
-            $pkgPath = & $norm $pkg.FullName
-            # never this run's own copy
-            if ($own -and ($own.Equals($pkgPath, $ic) -or $own.StartsWith($pkgPath + '\', $ic) -or $own.StartsWith($pkgPath + '/', $ic))) { continue }
-            $queue = New-Object System.Collections.Generic.Queue[object]
-            $queue.Enqueue([pscustomobject]@{ Path = $pkg.FullName; Depth = 0 })
-            while ($queue.Count) {
-                $node = $queue.Dequeue()
-                $cfgDir = [IO.Path]::Combine($node.Path, 'SOLUTIONS', 'SecurityInsight', 'config')
-                if (Test-Path -LiteralPath $cfgDir) {
-                    foreach ($nm in $names) {
-                        $f = [IO.Path]::Combine($cfgDir, $nm)
-                        if (-not (Test-Path -LiteralPath $f)) { continue }
-                        if ($target -and $target.Equals((& $norm $f), $ic)) { continue }
-                        $text = ''
-                        try { $text = [IO.File]::ReadAllText($f) } catch { $text = '' }
-                        if (-not "$text".Trim() -or -not (Test-SIInstallConfigIsOwn -Text $text -InstallId $InstallId)) { continue }
-                        $fi = Get-Item -LiteralPath $f
-                        if (-not $best -or $fi.LastWriteTimeUtc -gt $best.LastWriteTimeUtc) { $best = $fi }
-                    }
-                    continue
-                }
-                if ($node.Depth -ge 6) { continue }
-                foreach ($d in @(Get-ChildItem -LiteralPath $node.Path -Directory -ErrorAction SilentlyContinue)) {
-                    $queue.Enqueue([pscustomobject]@{ Path = $d.FullName; Depth = $node.Depth + 1 })
-                }
-            }
-        }
-    } catch { }
-    $best
-}
-
-function Restore-SIInstallConfigFile {
-    <#
-        At the start of a resume, before any step: puts the install's settings file back into this copy when it is not
-        here (or the copy kept with the state is newer and differs). Taken from, in this order: the copy kept with the
-        state; an earlier package copy next to the state folder (which is then kept with the state too). Returns
-        @{ Present; Source ('' | 'state' | 'package'); From } -- Present = the file is here now. Never throws.
-    #>
-    param([Parameter(Mandatory)]$Ctx)
-    $dst = [string]$Ctx.ConfigPath
-    $out = [ordered]@{ Present = $false; Source = ''; From = '' }
-    try {
-        $hereBytes = $null
-        if (Test-Path -LiteralPath $dst) { $hereBytes = [IO.File]::ReadAllBytes($dst) }
-        $here = ($null -ne $hereBytes -and $hereBytes.Length -gt 0)
-        $out.Present = $here
-        # (a) the copy kept with the state
-        $copy = Get-SIInstallConfigCopyPath -StateDirectory ([string]$Ctx.StateDirectory)
-        if (Test-Path -LiteralPath $copy) {
-            $copyBytes = [IO.File]::ReadAllBytes($copy)
-            $copyText = [IO.File]::ReadAllText($copy)
-            if ($copyBytes.Length -and (Test-SIInstallConfigIsOwn -Text $copyText -InstallId $Ctx.InstallId)) {
-                $take = -not $here
-                # compared as it would be kept: a secret typed in here by hand is never in the kept copy, and never a reason to replace this file
-                if ($here -and -not (Test-SIInstallSameBytes -A (Get-SIInstallConfigCopyBytes -Path $dst) -B $copyBytes)) {
-                    $take = ((Get-Item -LiteralPath $copy).LastWriteTimeUtc -gt (Get-Item -LiteralPath $dst).LastWriteTimeUtc)
-                }
-                if ($take) {
-                    Write-SIInstallFileAtomic -Path $dst -Bytes $copyBytes
-                    $out.Present = $true; $out.Source = 'state'; $out.From = $copy
-                }
-                return [pscustomobject]$out
-            }
-        }
-        if ($here) { return [pscustomobject]$out }
-        # (b) an earlier package copy of this install (a release that kept no copy with the state)
-        $old = Find-SIInstallEarlierConfig -StateDirectory ([string]$Ctx.StateDirectory) -InstallId $Ctx.InstallId -SIRoot ([string]$Ctx.SIRoot) -ConfigPath $dst
-        if ($old) {
-            $oldBytes = [IO.File]::ReadAllBytes($old.FullName)
-            Write-SIInstallFileAtomic -Path $dst -Bytes $oldBytes
-            $out.Present = $true; $out.Source = 'package'; $out.From = $old.FullName
-            $null = Save-SIInstallConfigCopy -Ctx $Ctx
-        }
-    } catch { }
-    [pscustomobject]$out
 }
 
 function Send-SIInstallEvent {
@@ -2165,9 +2225,10 @@ function Get-SIInstallInfra {
         # Azure does not take new resources of this kind in the chosen region for this subscription: said in plain words,
         # with what to change -- the raw answer alone ("RequestDisallowedByAzure") tells an installer nothing
         if (Test-SIInstallRegionRefused -Text ([string]$r.Error)) {
+            $act = Get-SIInstallChangeAnswer -Ctx $Ctx -PageField 'Azure region' -Set ([ordered]@{ Location = '' }) `
+                -Lead ('Choose another region for this install; the resource group {0} can stay where it is.' -f $n.ResourceGroup)
             throw (New-SIInstallFailure -Message ('Azure does not accept new resources of this kind in the region {0} for this subscription (its answer: the region is not accepting new customers). Nothing is wrong with your rights.' -f [string]$v['location']) `
-                -ActionText ('Choose another region for this install -- on your installation page at invardia.com change Location (for example swedencentral or northeurope) -- then run the install command again: it continues from this step. The resource group {0} can stay where it is.' -f $n.ResourceGroup) `
-                -Command $Ctx.ResumeCommand -Detail @{ log = (Get-SIInstallTail $r.Text) })
+                @act -Detail @{ log = (Get-SIInstallTail $r.Text) })
         }
         throw (New-SIInstallFailure -Message ('Creating the workspace, data collection endpoint, storage and Key Vault failed: {0}' -f $r.Error) `
             -ActionText 'Fix the cause, then run the install command again: it continues from this step.' -Command $Ctx.ResumeCommand -Detail @{ log = (Get-SIInstallTail $r.Text) })
@@ -2208,9 +2269,13 @@ function Invoke-SIInstallBootstrap {
     $a = [ordered]@{
         Engines = @($Ctx.Engines); ResourceGroupName = $n.ResourceGroup; Location = [string]$v['location']; AcrName = $n.Acr; EnvName = $n.ContainerEnv
         ImageTag = $Ctx.ImageTag; UseManagedIdentity = $true; ManagedIdentityName = $n.ManagedIdentity; GrantIdentityRoles = $true
-        # the install's OWN answers and config file, explicitly: never a subscription from a global left in the session or
-        # from a config file that is not this install's (live 2026-10-06 on the development machine: ring 1's subscription was used)
-        SubscriptionId = [string]$v['subscriptionId']; ConfigPath = $Ctx.ConfigPath
+        # the install's OWN answers, explicitly: never a subscription from a global left in the session (live 2026-10-06 on the
+        # development machine: ring 1's subscription was used). DATA-SI3-B004: Bootstrap reads NO settings file -- the database
+        # pointer is the names this install is about to create (the database need not exist yet: Bootstrap never opens it),
+        # and the install's settings are the table the guided install keeps (Get-SIInstallSettingTable)
+        SubscriptionId = [string]$v['subscriptionId']
+        SqlServer = (Get-SIInstallSqlFqdn -Ctx $Ctx); SqlDatabase = $script:SIInstallProDatabase; KeyVaultName = $n.KeyVault
+        Settings = [hashtable](ConvertTo-SIInstallPlainTable (Get-SIInstallSettingTable -Ctx $Ctx))
         IdentityReaderScopes = @(Get-SIInstallReaderScopes -Values $v)
         # #830: no RiskAnalysisSendToLogAnalytics -- the copy of the report rows to Log Analytics is an optional output, off by
         # default (the jobs follow the setting; a job env value would hold it on)
@@ -2246,10 +2311,19 @@ function Invoke-SIInstallBootstrap {
     $rep = @((@($r.Text) -join "`n") -split "`r?`n" | Where-Object { $_ -match 'ENVIRONMENT REPLACED:' }) | Select-Object -Last 1
     if ($rep) { $Ctx.Facts['environmentReplaced'] = ([string]$rep).Trim() }
     if ($r.Error) {
+        # Azure's own error code: no free Container Apps capacity in the region. The message says so (SI-SetupArm.ps1): nothing to fix
+        if ([string]$r.Error -match '\bManagedEnvironmentCapacityHeavyUsageError\b') {
+            # the finished steps stay where they are; the next run removes the failed (empty) environment and makes it again in
+            # -Location. A private install's environment has to be in the region of its virtual network: no other region there
+            $later = 'Run the same command with -Resume later: it continues from this step.'
+            $act = if ([bool]$v['privateNetwork']) { @{ ActionText = $later; Command = $Ctx.ResumeCommand } }
+                   else { Get-SIInstallChangeAnswer -Ctx $Ctx -PageField 'Azure region' -Set ([ordered]@{ Location = '' }) -Lead ($later + ' Or continue in another region now.') }
+            throw (New-SIInstallFailure -Message ('The container setup failed: {0}' -f $r.Error) @act -Detail @{ log = (Get-SIInstallTail $r.Text) })
+        }
         if (Test-SIInstallRegionRefused -Text ([string]$r.Error)) {
+            $act = Get-SIInstallChangeAnswer -Ctx $Ctx -PageField 'Azure region' -Set ([ordered]@{ Location = '' }) -Lead 'Choose another region for this install.'
             throw (New-SIInstallFailure -Message ('Azure does not accept new resources of this kind in the region {0} for this subscription: {1}' -f [string]$v['location'], $r.Error) `
-                -ActionText 'Choose another region for this install -- on your installation page at invardia.com change Location -- then run the install command again: it continues from this step.' `
-                -Command $Ctx.ResumeCommand -Detail @{ log = (Get-SIInstallTail $r.Text) })
+                @act -Detail @{ log = (Get-SIInstallTail $r.Text) })
         }
         throw (New-SIInstallFailure -Message ('The container setup failed: {0}' -f $r.Error) `
             -ActionText 'Fix the cause, then run the install command again: it continues from this step.' -Command $Ctx.ResumeCommand -Detail @{ log = (Get-SIInstallTail $r.Text) })
@@ -2262,8 +2336,12 @@ function Get-SIInstallGrantReport {
     param([Parameter(Mandatory)]$Ctx)
     if ($Ctx.Cache.Contains('grants')) { return $Ctx.Cache['grants'] }
     $v = $Ctx.Values; $n = $Ctx.Names
+    $tblG = Get-SIInstallSettingTable -Ctx $Ctx
     $r = Invoke-SIInstallScript -Ctx $Ctx -RelativePath 'setup/Grant-SIIdentity.ps1' -Arguments ([ordered]@{
-        IdentityName = $n.ManagedIdentity; IdentityResourceGroup = $n.ResourceGroup; ConfigPath = $Ctx.ConfigPath; SubscriptionId = [string]$v['subscriptionId']
+        IdentityName = $n.ManagedIdentity; IdentityResourceGroup = $n.ResourceGroup; SubscriptionId = [string]$v['subscriptionId']
+        # DATA-SI3-B004: the install's values as parameters (Grant-SIIdentity reads no settings file)
+        WorkspaceResourceId = [string]$tblG['SI_WorkspaceResourceId']; StorageAccountName = [string]$tblG['SI_StorageAccount']
+        StorageResourceGroup = [string]$tblG['SI_StorageResourceGroup']; DcrResourceGroup = [string]$tblG['SI_DcrResourceGroup']
         ReaderScopes = @(Get-SIInstallReaderScopes -Values $v); KeyVaultName = $n.KeyVault; AllowSchemaCreate = $true; Apply = $true })
     if ($r.Error) {
         throw (New-SIInstallFailure -Message ('Granting SecurityInsight''s identity its access failed: {0}' -f $r.Error) -Detail @{ log = (Get-SIInstallTail $r.Text) })
@@ -2390,59 +2468,90 @@ function Get-SIInstallMailRecipients {
     @(@($Ctx.Values['mailTo']) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
 }
 
-function Update-SIInstallConfigFile {    <#
-        config\SecurityInsight.custom.ps1 -- what the engines, Bootstrap and Grant-SIIdentity read. The body is written by
-        the product's own Write-SICustomConfig (managed identity, no SPN, no secret; -Merge keeps every value an existing
-        file already has); the guided-install block carries the rest (Key Vault, identity, Pro database, web app).
+function Get-SIInstallBaseSettings {
+    <#
+        DATA-SI3-B004. PURE apart from Get-SIInstallInfra (cached). The settings a new install starts with -- what the retired
+        settings file's body once carried for a guided install (managed identity, no SPN, no secret): the infrastructure the
+        install made (workspace, data collection endpoint and rule group, storage), the output sinks, the shipped engine and
+        Risk Analysis defaults, Azure OpenAI's endpoint and deployment (the key is a Key Vault reference, never here) and SMTP's
+        server (its password is a Key Vault reference). A table, never a file.
+    #>
+    param([Parameter(Mandatory)]$Ctx)
+    $v = $Ctx.Values
+    # the infrastructure the install recorded (a resume reads it from the saved state), else made / read now
+    $infra = if ($Ctx.Cache.Contains('infra')) { $Ctx.Cache['infra'] } elseif ($Ctx.Facts -and $Ctx.Facts['infra']) { $Ctx.Facts['infra'] } else { Get-SIInstallInfra -Ctx $Ctx }
+    $iv = { param($n) if ($null -eq $infra) { '' } elseif ($infra -is [System.Collections.IDictionary]) { [string]$infra[$n] } elseif ($infra.PSObject.Properties[$n]) { [string]$infra.$n } else { '' } }
+    $t = [ordered]@{
+        SI_ManagedIdentityClientId = [string]$Ctx.Facts['identityClientId']
+        SI_Location = (& $iv 'Location'); SI_AzSubscriptionId = (& $iv 'SubscriptionId')
+        SI_WorkspaceName = (& $iv 'WorkspaceName'); SI_WorkspaceResourceGroup = (& $iv 'ResourceGroupName'); SI_WorkspaceResourceId = (& $iv 'WorkspaceResourceId')
+        SI_DceName = (& $iv 'DceName'); SI_DceIngestionUri = (& $iv 'DceIngestionUri'); SI_DceResourceGroup = (& $iv 'ResourceGroupName'); SI_DcrResourceGroup = (& $iv 'DcrResourceGroupName')
+        SI_TableNamePattern = 'SI_{0}_Profile'
+        SI_RiskAnalysis_DcrName_Detailed = 'dcr-si-risk-analysis-detailed'; SI_RiskAnalysis_DcrName_Summary = 'dcr-si-risk-analysis-summary'
+        SI_RunHealth_DcrName = 'dcr-si-run-health'; SI_SchemaCatalogDcr = 'dcr-si-schema-catalog'; SI_AssetTagActivityDcr = 'dcr-si-assettag-activity'
+        SI_Endpoint_DcrName = 'dcr-si-endpoint-profile'; SI_Azure_DcrName = 'dcr-si-azure-profile'; SI_Identity_DcrName = 'dcr-si-identity-profile'; SI_PublicIp_DcrName = 'dcr-si-publicip-profile'
+        SI_StorageAccount = (& $iv 'StorageAccountName'); SI_StorageResourceGroup = (& $iv 'StorageResourceGroupName')
+        SI_Sinks_Endpoint = @('LA', 'Excel'); SI_Sinks_Identity = @('LA', 'Excel'); SI_Sinks_Azure = @('LA', 'Excel'); SI_Sinks_PublicIp = @('LA', 'Excel')
+        SendToLogAnalytics = $false
+        SI_ActiveStaleDays = 30; SI_ForceFullRun = $true
+        RiskAnalysis_Summary_Override = $true; RiskAnalysis_Detailed_Override = $false
+        AutoBucketCount = $true; AutoBucketMax = 1024; AutoBucketCache = $true; OverwriteXlsx = $true
+    }
+    foreach ($e in 'Endpoint', 'Identity', 'Azure', 'PublicIp') { $t["SI_AssetLimit_$e"] = 0; $t["SI_ForceFullRun_$e"] = $true }
+    if ($v['securityWorkspaceId']) { $t['SI_DefenderWorkspaceResourceId'] = [string]$v['securityWorkspaceId'] }
+    if ([bool]$v['aiClassification']) {
+        $t['OpenAI_endpoint'] = [string]$v['openAiEndpoint']; $t['OpenAI_deployment'] = [string]$v['openAiDeployment']
+        $t['OpenAI_apiVersion'] = '2025-01-01-preview'; $t['OpenAI_MaxTokensPerRequest'] = 16384; $t['MaxAiSpendPerRun'] = 4; $t['BuildSummaryByAI'] = $true
+    }
+    if ([string]$v['mailMode'] -eq 'smtp') {
+        $to = @(Get-SIInstallMailRecipients -Ctx $Ctx)
+        $port = [int]$v['smtpPort']
+        $t['SendMail'] = $true; $t['SmtpServer'] = [string]$v['smtpServer']; if ($port) { $t['SmtpPort'] = $port }
+        if ([string]$v['smtpUser']) { $t['SMTPUser'] = [string]$v['smtpUser'] }; if ([string]$v['smtpFrom']) { $t['SMTPFrom'] = [string]$v['smtpFrom'] }
+        $t['SMTP_UseSSL'] = -not ($port -eq 25)
+        if ($to.Count) { $t['MailTo'] = $to; foreach ($k in 'RiskAnalysis_Detailed', 'Mail_SecurityInsight_Detailed', 'RiskAnalysis_Summary', 'Mail_SecurityInsight_Summary') { $t["${k}_SendMail"] = $true; $t["${k}_To"] = $to } }
+    }
+    # an empty value says nothing: left out (the catalog default applies)
+    $out = [ordered]@{}
+    foreach ($k in $t.Keys) { $x = $t[$k]; if ($null -eq $x -or ($x -is [string] -and -not $x.Trim())) { continue }; $out[$k] = $x }
+    $out
+}
+
+function Update-SIInstallConfigFile {
+    <#
+        DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's settings as a TABLE (Ctx.Cache['installSettings']) -- NEVER a
+        file. The base (Get-SIInstallBaseSettings) with the guided install's own answers laid over it (they win). The table
+        goes to Bootstrap (-Settings) and, once the database step made the database (the 'pro-settings' step), into cfg.Setting
+        through the import's guard (Write-SIInstallSettingsToDatabase: a value someone changed in the web app since is KEPT).
+        Every later call (the web app's and the updater's names) writes again. -BlockOnly: accepted (the old file's two parts).
     #>
     param([Parameter(Mandatory)]$Ctx, [switch]$BlockOnly)
     $v = $Ctx.Values
-    if (-not $BlockOnly) {
-        $infra = Get-SIInstallInfra -Ctx $Ctx
-        $a = [ordered]@{
-            OutputPath = $Ctx.ConfigPath
-            Spn   = [pscustomobject]@{ AppId = ''; TenantId = [string]$v['tenantId']; ObjectId = ''; CredKind = 'ManagedIdentity'; ManagedIdentityId = [string]$Ctx.Facts['identityClientId'] }
-            Infra = [pscustomobject]$infra
-        }
-        if ($v['securityWorkspaceId']) { $a.DefenderWorkspaceResourceId = [string]$v['securityWorkspaceId'] }
-        if ([bool]$v['aiClassification']) { $a.OpenAi = @{ Endpoint = [string]$v['openAiEndpoint']; Deployment = [string]$v['openAiDeployment'] } }
-        if ([string]$v['mailMode'] -eq 'smtp') {
-            $to = @(Get-SIInstallMailRecipients -Ctx $Ctx)
-            $a.Smtp = @{ Server = [string]$v['smtpServer']; Port = [int]$v['smtpPort']; User = [string]$v['smtpUser']; From = [string]$v['smtpFrom']; MailTo = $to; SummaryTo = $to; DetailedTo = $to }
-        }
-        if (Test-Path -LiteralPath $Ctx.ConfigPath) { $a.Merge = $true }
-        $r = Invoke-SIInstallScript -Ctx $Ctx -RelativePath 'setup/ConfigWizard/backend/Write-SICustomConfig.ps1' -Arguments $a
-        if ($r.Error) { throw (New-SIInstallFailure -Message ('Writing the SecurityInsight configuration failed: {0}' -f $r.Error)) }
-    }
-    $s = [ordered]@{
-        SI_InstallId                     = $Ctx.InstallId
-        # The install's own answers, in the block at the END of the file, so they win over anything earlier in it: a
-        # kept (merged) value from an older file never moves the subscription, the region or the sign-in.
-        SI_AzSubscriptionId              = [string]$v['subscriptionId']
-        SI_Bootstrap_SubscriptionId      = [string]$v['subscriptionId']
-        SI_Location                      = [string]$v['location']
-        AutomationFramework              = $false
-        SI_KeyVaultName                  = $Ctx.Names.KeyVault
-        SI_AuthMethod                    = 'ManagedIdentity'
-        SI_Bootstrap_UseManagedIdentity  = $true
-        SI_Bootstrap_ManagedIdentityName = $Ctx.Names.ManagedIdentity
-        SI_Bootstrap_IdentityReaderScopes = @(Get-SIInstallReaderScopes -Values $v)
-    }
-    # CR5 step 2 (#655) / #1755: the tagging identity is ALWAYS written down, so Bootstrap, the web app's permission fix (Get
+    $s = [ordered]@{}
+    foreach ($k in (Get-SIInstallBaseSettings -Ctx $Ctx).GetEnumerator()) { $s[$k.Key] = $k.Value }
+    $s['SI_InstallId'] = $Ctx.InstallId
+    # the install's own answers win over anything above: a value never moves the subscription, the region or the sign-in
+    $s['SI_AzSubscriptionId'] = [string]$v['subscriptionId']; $s['SI_Bootstrap_SubscriptionId'] = [string]$v['subscriptionId']
+    $s['SI_Location'] = [string]$v['location']; $s['AutomationFramework'] = $false
+    $s['SI_KeyVaultName'] = $Ctx.Names.KeyVault
+    $s['SI_AuthMethod'] = 'ManagedIdentity'; $s['SI_Bootstrap_UseManagedIdentity'] = $true
+    $s['SI_Bootstrap_ManagedIdentityName'] = $Ctx.Names.ManagedIdentity
+    $s['SI_Bootstrap_IdentityReaderScopes'] = @(Get-SIInstallReaderScopes -Values $v)
+    # the container hosting (DATA-SI3-B004: recorded in the database, never a file -- Invoke-SIContainerUpdate and Upgrade-SIToPro read it there)
+    $s['SI_Bootstrap_ResourceGroupName'] = $Ctx.Names.ResourceGroup; $s['SI_Bootstrap_Location'] = [string]$v['location']
+    if ($Ctx.Names.Acr) { $s['SI_Bootstrap_AcrName'] = $Ctx.Names.Acr }
+    if ($Ctx.Names.ContainerEnv) { $s['SI_Bootstrap_EnvName'] = $Ctx.Names.ContainerEnv }
+    # CR5 step 2 (#655) / #1755: the tagging identity is ALWAYS named, so Bootstrap, the web app's permission fix (Get
     # Started) and every later setup run find the install's own identity by its setting -- never a shipped default
     $tagName = Get-SISetupComponentName -Names $Ctx.Names -Key TaggingIdentity
     if ("$tagName".Trim()) { $s['SI_Bootstrap_TaggingIdentityName'] = $tagName }
     # #306: the daily pipeline's start time and time zone -- the default 23:30 in the local time of the install's Azure region
     # (owner 2026-10-15; a region not known: Danish time, said once); a time the customer chose, in the zone they gave
-    # (pre-filled from this machine). The folder's marker says the nightly schedule is set, so the update moves nothing.
+    # (pre-filled from this machine)
     $ps = Get-SIInstallPipelineSchedule -StartAnswer ([string]$v['pipelineStartTime']) -ZoneAnswer ([string]$v['pipelineTimeZone']) -Region ([string]$v['location'])
     $s['SI_Pipeline_StartTime'] = $ps.StartTime
     $s['SI_Pipeline_TimeZone'] = $ps.TimeZone
     if ($ps.Line -and -not $Ctx.Facts['nightlyRegionSaid']) { Write-SIInstallConsole -Ctx $Ctx -Text $ps.Line -Color Yellow; $Ctx.Facts['nightlyRegionSaid'] = $true }
-    try {
-        $cfgDir = Split-Path -Parent ([string]$Ctx.ConfigPath)
-        if ($cfgDir -and (Split-Path -Leaf $cfgDir) -eq 'config') { $null = Set-SINightlyInstallMarkerFile -Root (Split-Path -Parent $cfgDir) -Marker (Get-SINightlyNewInstallSchedule -Region ([string]$v['location'])).Marker }
-    } catch { }
     # MAIL-1: how every mail is sent (install parameter mailMode; the older 'mail' bool maps to smtp / none)
     $mm = if ([string]$v['mailMode']) { [string]$v['mailMode'] } else { 'none' }
     $s['SI_Mail_Mode'] = $mm
@@ -2458,14 +2567,97 @@ function Update-SIInstallConfigFile {    <#
         $pro = Get-SIInstallProConfigSettings -Ctx $Ctx
         foreach ($k in $pro.Keys) { $s[$k] = $pro[$k] }
     }
-    Set-SIInstallConfigBlock -Path $Ctx.ConfigPath -Settings $s
-    # every write of the settings file is also kept with the install's state (a resume in another package copy reads it there)
-    $null = Save-SIInstallConfigCopy -Ctx $Ctx
+    $Ctx.Cache['installSettings'] = $s
+    # once the database holds its tables, every update of the table goes there too (the import's guard keeps a web app change)
+    if ($Ctx.Cache['settingsInDatabase']) { $null = Write-SIInstallSettingsToDatabase -Ctx $Ctx }
 }
 
-# ---------------------------------------------------------------------------------------------------------------
-# The steps of every install (the database and web app ones are in SI-GuidedInstallData.ps1, the paid ones in SI-GuidedInstallPro.ps1)
-# ---------------------------------------------------------------------------------------------------------------
+function ConvertTo-SIInstallPlainTable {
+    <# PURE. An ordered table as a plain hashtable (a script parameter typed [hashtable]). #>
+    param([System.Collections.IDictionary]$Table)
+    $h = @{}; if ($Table) { foreach ($k in @($Table.Keys)) { $h[[string]$k] = $Table[$k] } }; $h
+}
+
+function Get-SIInstallSettingTable {
+    <# DATA-SI3-B004. The install's settings table (Update-SIInstallConfigFile), built once per run when not yet built. #>
+    param([Parameter(Mandatory)]$Ctx)
+    if (-not $Ctx.Cache.Contains('installSettings')) { Update-SIInstallConfigFile -Ctx $Ctx }
+    $Ctx.Cache['installSettings']
+}
+
+function Get-SIInstallSettingRows {
+    <#
+        DATA-SI3-B004. PURE. The rows of -Table the settings import writes (cfg.Setting, scope solution): only catalog settings,
+        never a secret (a secret is a Key Vault reference, set where it belongs), never a value the catalog's own check refuses
+        (listed in Skipped with why -- the step says it). @{ Rows (Name; Scope; Value; Source); Skipped (Name; Reason) }.
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Table, [Parameter(Mandatory)][object[]]$Catalog)
+    $byName = @{}; foreach ($c in $Catalog) { if ($c -and $c.name) { $byName[[string]$c.name] = $c } }
+    $rows = New-Object System.Collections.Generic.List[object]; $skip = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $Table.Keys) {
+        $name = [string]$k
+        if (-not $byName.ContainsKey($name)) { continue }   # not a setting: a name of the install (the record, the pointer) or retired
+        $c = $byName[$name]
+        if ($c.PSObject.Properties['secret'] -and [bool]$c.secret) { $skip.Add([pscustomobject]@{ Name = $name; Reason = 'a secret -- set as a Key Vault reference' }); continue }
+        $why = ''
+        if (Get-Command -Name Test-SISettingValue -ErrorAction SilentlyContinue) { $why = [string](Test-SISettingValue -Setting $c -Value $Table[$k]) }
+        if ($why) { $skip.Add([pscustomobject]@{ Name = $name; Reason = $why }); continue }
+        $rows.Add([pscustomobject]@{ Name = $name; Scope = 'solution'; Value = $Table[$k]; Source = 'the guided install'; Line = $null })
+    }
+    [pscustomobject]@{ Rows = $rows.ToArray(); Skipped = $skip.ToArray() }
+}
+
+function Write-SIInstallSettingsToDatabase {
+    <#
+        DATA-SI3-B004 / DATA-SI3-019: the install's settings table into cfg.Setting through the ONE import writer with its guard
+        (Invoke-SIProImportWrites): no row = written; the same = nothing; last written by an import = rewritten; changed by
+        anyone else since (a person in the web app, the updater) = KEPT, said in one line each. The writer is '<who> (import)'.
+        Also the install record (cfg.InstallState 'InstallNames': the identity, the updater job, the identity ledger, the web
+        app's sign-in app) and -- DATA-SI3-030 -- the recorded edition (cfg.InstallEditionSet, one way). As the person installing
+        (Use-SIInstallUserSqlToken). -CreateSchema: the cfg schema first (the ONE apply every path uses; idempotent) -- the
+        settings step. Returns the import's result. A database that cannot be read throws: nothing written blind.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [switch]$CreateSchema)
+    $tbl = Get-SIInstallSettingTable -Ctx $Ctx
+    $root = [string]$Ctx.SIRoot
+    foreach ($f in @('engine/pro-settings/SI-ProSettings.ps1', 'engine/pro-settings/SI-ProSettingWrite.ps1', 'engine/_shared/SI-InstallEdition.ps1', 'setup/_shared/SI-SetupInstallTarget.ps1')) { . ([IO.Path]::Combine($root, $f)) }
+    $cat = @(([IO.File]::ReadAllText([IO.Path]::Combine($root, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings)
+    $plan = Get-SIInstallSettingRows -Table $tbl -Catalog $cat
+    foreach ($x in @($plan.Skipped)) { Write-SIInstallConsole -Ctx $Ctx -Text ('      setting {0} not written: {1}' -f $x.Name, $x.Reason) -Color Yellow }
+    $who = if ([string]$Ctx.Facts['userPrincipalName']) { [string]$Ctx.Facts['userPrincipalName'] } else { 'setup' }
+    $srv = Get-SIInstallSqlFqdn -Ctx $Ctx; $db = $script:SIInstallProDatabase
+    $res = $null
+    # (tests: Seams.SettingsDb stands for the database writes -- the same rows, names and edition, recorded instead of sent)
+    $sdb = $null; try { if ($Ctx.Seams -is [System.Collections.IDictionary] -and $Ctx.Seams.Contains('SettingsDb')) { $sdb = $Ctx.Seams['SettingsDb'] } } catch { $sdb = $null }
+    if ($sdb) {
+        return (& $sdb ([pscustomobject]@{ Server = $srv; Database = $db; Rows = @($plan.Rows); CreateSchema = [bool]$CreateSchema; By = ('{0} (import)' -f $who)
+                    Edition = $(if ([string]$Ctx.Edition -eq 'pro') { 'pro' } else { 'community' }); ManagedIdentityName = [string]$tbl['SI_Bootstrap_ManagedIdentityName']
+                    UpdaterJob = [string]$tbl['SI_Bootstrap_UpdaterJob']; Table = $tbl }))
+    }
+    Use-SIInstallUserSqlToken -Ctx $Ctx -Action {
+        $store = New-SISetupSqlStore -Server $srv -Database $db -Token { [string](& $global:SI_InstallTokenProvider 'https://database.windows.net/') }   # the provider Use-SIInstallUserSqlToken sets for this -Action (the person installing); no closure (#564)
+        if ($CreateSchema) {
+            . ([IO.Path]::Combine($root, 'engine', 'pro-settings', 'SI-ProSchema.ps1'))
+            $applied = Invoke-SIProSchemaApply -SIRoot $root -Invoke $store.Invoke -Names settings -Log { param($m) Write-SIInstallConsole -Ctx $Ctx -Text ('      ' + $m) -Color Gray }
+            if ($applied.Action -ne 'applied') { throw ("the cfg schema was not applied: {0}" -f $applied.Reason) }
+        }
+        $script:SIInstallImportResult = Invoke-SIProImportWrites -Store $store -Entity setting -Rows @($plan.Rows) -Catalog $cat -By ('{0} (import)' -f $who)
+        foreach ($k in @($script:SIInstallImportResult.Kept)) { if ($k.PSObject.Properties['Text'] -and $k.Text) { Write-SIInstallConsole -Ctx $Ctx -Text ('      kept: {0}' -f $k.Text) -Color Gray } }
+        $null = Save-SIContainerHostingSql -Store $store -By ('setup: guided install ({0})' -f $who) -Catalog $cat -ManagedIdentityName ([string]$tbl['SI_Bootstrap_ManagedIdentityName']) -UpdaterJob ([string]$tbl['SI_Bootstrap_UpdaterJob']) `
+                    -Names (Get-SIInstallWiringNamesFrom -Table $tbl)
+        # DATA-SI3-030: the edition this install IS -- recorded once, one way (community -> pro); never back
+        $ed = if ([string]$Ctx.Edition -eq 'pro') { 'pro' } else { 'community' }
+        try {
+            $er = Set-SIRecordedEdition -Store $store -Edition $ed -SetBy ('setup: guided install ({0})' -f $who) -Reason 'the edition chosen at install' -Evidence @{ answer = $ed; licence = [bool]$Ctx.LicencePath }
+            if ($er.Outcome -eq 'Upgraded') { Write-SIInstallConsole -Ctx $Ctx -Text '      edition: this install is now recorded as SecurityInsight Pro.' -Color Yellow }
+        } catch {
+            # a Pro install is never recorded back as Community: the procedure refuses it, and the install says so
+            Write-SIInstallConsole -Ctx $Ctx -Text ('      edition: kept as recorded ({0})' -f $_.Exception.Message) -Color Yellow
+        }
+    }
+    $res = $script:SIInstallImportResult; $script:SIInstallImportResult = $null
+    $res
+}
 function Get-SIInstallFlowStartBody {
     <#
         PURE. The body of ARM's Container Apps job /start for ONE execution: the job's own container (name, image, command,
@@ -2489,6 +2681,24 @@ function Get-SIInstallFlowStartBody {
     $res = Get-SIInstallProp $Container 'resources'
     if ($res) { $c.resources = [ordered]@{ cpu = Get-SIInstallProp $res 'cpu'; memory = [string](Get-SIInstallProp $res 'memory') } }
     [ordered]@{ containers = @($c) }
+}
+
+function Get-SIInstallDirectoryHandoff {
+    <#
+        What the install needs from Microsoft Entra ID that the signed-in person's -DirectoryRoles (role template ids; neither
+        Privileged Role Administrator nor Global Administrator) do not allow, each with what is so until it is done:
+          the database's administrator group -- only when the install would make it (none given, none there of its name);
+          the web app's sign-in consent for the organisation -- only with the web app, and without a role that can consent.
+        Reads only. A group that could not be looked for is not named. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [AllowEmptyCollection()][string[]]$DirectoryRoles = @())
+    if (($Ctx.Data -or $Ctx.Pro) -and (Get-Command -Name Get-SIInstallSupportAppAdminGroupId -ErrorAction SilentlyContinue)) {
+        $there = $true; try { $there = [bool][string](Get-SIInstallSupportAppAdminGroupId -Ctx $Ctx) } catch { }
+        if (-not $there) { 'the group that administers the database (a Privileged Role Administrator or Global Administrator creates it; until then you are the database''s administrator)' }
+    }
+    if ([bool]$Ctx.Values['webApp'] -and -not @($DirectoryRoles | Where-Object { $script:SIInstallConsentAdminRoles -contains $_ }).Count) {
+        'the web app''s sign-in consent for the whole organisation (a Cloud Application Administrator, Application Administrator, Privileged Role Administrator or Global Administrator gives it; until then the first sign-in can say "Approval required")'
+    }
 }
 
 function Get-SIInstallStepTable {
@@ -2716,14 +2926,15 @@ function Get-SIInstallStepTable {
             if (-not @($roles | Where-Object { $script:SIInstallRoleRbac -contains $_ }).Count) { $canOutside = $false }
         }
         if (-not $canOutside) { $handoff += 'read access outside the resource group (an Owner or User Access Administrator there)' }
-        $isAdmin = $false
+        $isAdmin = $false; $dirRoles = $null   # $null = the directory roles could not be read
         $isApp = Test-SIInstallSignedInAsApp -Ctx $ctx
         try {
             # A person: their directory roles. An app (#413, e.g. the Invardia Support app -- live 2026-10-06, Community
             # rehearsal: /me does not exist for an app, so the check always said "hand it to someone"): ITS directory roles.
             $drUri = if ($isApp) { 'https://graph.microsoft.com/v1.0/servicePrincipals/{0}/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' -f $oid } else { 'https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' }
             $dr = Invoke-SIInstallGraph -Ctx $ctx -Uri $drUri
-            $isAdmin = @(@(Get-SIInstallProp $dr 'value') | Where-Object { $script:SIInstallDirectoryAdminRoles.ContainsKey([string](Get-SIInstallProp $_ 'roleTemplateId')) }).Count -gt 0
+            $dirRoles = @(@(Get-SIInstallProp $dr 'value') | Where-Object { $_ } | ForEach-Object { [string](Get-SIInstallProp $_ 'roleTemplateId') })
+            $isAdmin = @($dirRoles | Where-Object { $script:SIInstallDirectoryAdminRoles.ContainsKey($_) }).Count -gt 0
         } catch { }
         if (-not $isAdmin -and $isApp) {
             # ...or the Microsoft Graph application permission that grants app roles (AppRoleAssignment.ReadWrite.All,
@@ -2735,6 +2946,9 @@ function Get-SIInstallStepTable {
             } catch { }
         }
         if (-not $isAdmin) { $handoff += 'read-only Microsoft Graph and Defender permissions (a Privileged Role Administrator)' }
+        # what a person without a directory role cannot do either -- said NOW, not first at the step an hour later. Only when the
+        # roles were READ and lack it; an install signed in as an app is told by its sign-in check
+        if (-not $isApp -and $null -ne $dirRoles -and -not $isAdmin) { $handoff += @(Get-SIInstallDirectoryHandoff -Ctx $ctx -DirectoryRoles $dirRoles) }
         $ctx.Facts['canGrantOutside'] = $canOutside; $ctx.Facts['isDirectoryAdmin'] = $isAdmin
         # #876: an install that runs as an APPLICATION has no person to make the web app's first administrator: the people
         # named for it must exist in the directory -- checked NOW, before anything is created (it used to stop at the web
@@ -2753,7 +2967,7 @@ function Get-SIInstallStepTable {
         $msg += $exoNote
         if ($handoff.Count) {
             return (New-SIInstallResult -State 'warning' -Message ($msg + ' The install will hand these to someone else, with the exact command: ' + ($handoff -join '; ') + '.') `
-                -Action ([ordered]@{ text = 'Nothing to do now: the install continues and shows the commands at the end.'; command = $null }))
+                -Action ([ordered]@{ text = 'Nothing to do now: the install continues without them and lists the steps, with the commands, at the end.'; command = $null }))
         }
         New-SIInstallResult -Message $msg
     }
@@ -2762,17 +2976,36 @@ function Get-SIInstallStepTable {
         param($ctx)
         # #564: every resource provider the install WRITES to (one list, Get-SISetupResourceProviderList)
         # Azure SQL in every install with the database (both versions, owner 2026-10-18)
-        $need = @(Get-SISetupResourceProviderList -Pro:([bool]$ctx.Data -or [bool]$ctx.Pro -or $ctx.Edition -eq 'pro'))
-        $missing = @()
-        foreach ($ns in $need) {
-            $p = @(Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIResourceProvider' -Arguments ([ordered]@{ ProviderNamespace = $ns; ErrorAction = 'SilentlyContinue' }))
-            if (-not @($p | Where-Object { [string](Get-SIInstallProp $_ 'RegistrationState') -eq 'Registered' }).Count) { $missing += $ns }
+        $private = [bool]$ctx.Values['privateNetwork']
+        $need = @(Get-SISetupResourceProviderList -Pro:([bool]$ctx.Data -or [bool]$ctx.Pro -or $ctx.Edition -eq 'pro') -Private:$private)
+        # INSTALL-PROVIDERS-1: a private install also writes where its network, its central DNS zones and its hub are
+        $elsewhere = @()
+        if ($private) {
+            $hostSub = [string]$ctx.Values['subscriptionId']
+            $target = Get-SIInstallPrivateNetworkTarget -Values $ctx.Values -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $hostSub, $ctx.Names.ResourceGroup)
+            $elsewhere = @(Get-SIPrivateNetworkSubscriptions -Target $target -SubscriptionId $hostSub | ForEach-Object { 'Microsoft.Network@' + $_ })
         }
-        $ctx.Facts['providersToRegister'] = $missing
-        if (-not $missing.Count) { return (New-SIInstallResult -Message 'Every resource provider SecurityInsight needs is registered.') }
-        if ([bool]$ctx.Facts['canRegisterProviders']) { return (New-SIInstallResult -Message ('Not registered yet, the install registers them: {0}.' -f ($missing -join ', '))) }
-        throw (New-SIInstallFailure -Message ('These resource providers are not registered, and your account cannot register them: {0}.' -f ($missing -join ', ')) `
-            -ActionText (Get-SIInstallPortalText -Kind 'RegisterProviders' -Ctx $ctx -Names $missing) -Command $ctx.ResumeCommand)
+        $missing = @(); $registering = @(); $unread = @()
+        foreach ($item in @($need) + $elsewhere) {
+            $st = Get-SIInstallProviderState -Ctx $ctx -Item $item
+            if ($st -eq 'Registered') { continue }
+            if ($st -eq 'Registering') { $registering += $item }
+            elseif (-not $st -and $elsewhere -contains $item) { $unread += $item }   # no right to read there: said, its create names it if it matters
+            else { $missing += $item }
+        }
+        # Azure has these accepted already: waited for, never registered again
+        $ctx.Facts['providersRegistering'] = $registering
+        $ctx.Facts['providersToRegister'] = @($missing) + @($registering)
+        $note = if ($unread.Count) { ' Could not be read: {0}.' -f (Format-SIInstallProviders $unread) } else { '' }
+        if (-not $missing.Count) {
+            if ($registering.Count) { return (New-SIInstallResult -Message ('Azure is registering {0}; the install waits for it.{1}' -f (Format-SIInstallProviders $registering), $note)) }
+            return (New-SIInstallResult -Message ('Every resource provider SecurityInsight needs is registered.{0}' -f $note))
+        }
+        # what the account may do in ANOTHER subscription is only known when it registers there: before anything is created
+        $here = @($missing | Where-Object { $_ -notmatch '@' })
+        if ([bool]$ctx.Facts['canRegisterProviders'] -or -not $here.Count) { return (New-SIInstallResult -Message ('Not registered yet, the install registers them: {0}.{1}' -f (Format-SIInstallProviders $missing), $note)) }
+        throw (New-SIInstallFailure -Message ('These resource providers are not registered, and your account cannot register them: {0}.' -f (Format-SIInstallProviders $here)) `
+            -ActionText (Get-SIInstallPortalText -Kind 'RegisterProviders' -Ctx $ctx -Names $here) -Command $ctx.ResumeCommand)
     }
 
     $t['preflight-names'] = {
@@ -2849,8 +3082,14 @@ function Get-SIInstallStepTable {
         if ($r.Refused.Count) {
             $what = @($r.Refused | ForEach-Object { '{0} in {1}' -f $_.Label, $_.Location })
             $alt = if ($r.Alternatives.Count) { ' Regions that accept every SecurityInsight resource for this subscription: {0}.' -f ($r.Alternatives -join ', ') } else { '' }
-            throw (New-SIInstallFailure -Message ('Azure does not accept {0} for this subscription.{1} Nothing was changed.' -f ($what -join '; '), $alt) `
-                -ActionText 'Choose one of those regions on the installation page (Azure region), then run the install command again:' -Command $ctx.ResumeCommand)
+            # the ready line names only a region Azure's deployment check does not refuse either (it creates nothing)
+            $no = @($r.Refused | ForEach-Object { $_.Location } | Select-Object -Unique); $to = ''
+            foreach ($cand in @($r.Alternatives)) {
+                $moved = @($needs | Where-Object { $no -contains $_.Location } | ForEach-Object { $o = $_.PSObject.Copy(); $o.Location = $cand; $o })
+                if ((Invoke-SIInstallRegionValidate -Ctx $ctx -Needs $moved -Region $cand -ResourceGroupExists $false).State -eq 'ok') { $to = $cand; break }
+            }
+            $act = Get-SIInstallChangeAnswer -Ctx $ctx -PageField 'Azure region' -Set (Get-SIInstallRegionAnswer -Ctx $ctx -Region $no -To $to)
+            throw (New-SIInstallFailure -Message ('Azure does not accept {0} for this subscription.{1} Nothing was changed.' -f ($what -join '; '), $alt) @act)
         }
         # installer rule 9: the region's offer above is not enough -- Azure can still refuse NEW resources there for THIS
         # subscription ("the region is not accepting new customers", RequestDisallowedByAzure). An ARM deployment VALIDATE of
@@ -2858,8 +3097,9 @@ function Get-SIInstallStepTable {
         # nearby regions that validate. Any other answer of the check is a note: the create-time catch stays.
         $nw = Test-SIInstallRegionAcceptsNew -Ctx $ctx -Needs $needs -SubscriptionRegions $regs
         if ($nw.Refused) {
-            throw (New-SIInstallFailure -Message (Get-SIInstallRegionRefusedText -Region $nw.Refused.Region -Alternatives @($nw.Refused.Alternatives)) `
-                -ActionText 'Choose another region on the installation page (Azure region), then run the install command again:' -Command $ctx.ResumeCommand)
+            $nice = @($regs | Where-Object { (ConvertTo-SIInstallRegionKey ([string](Get-SIInstallProp $_ 'name'))) -eq $nw.Refused.Region } | ForEach-Object { [string](Get-SIInstallProp $_ 'displayName') } | Where-Object { $_ }) | Select-Object -First 1
+            $act = Get-SIInstallChangeAnswer -Ctx $ctx -PageField 'Azure region' -Set (Get-SIInstallRegionAnswer -Ctx $ctx -Region $nw.Refused.Region -To ([string](@($nw.Refused.Alternatives) | Select-Object -First 1)))
+            throw (New-SIInstallFailure -Message (Get-SIInstallRegionRefusedText -Region $(if ($nice) { $nice } else { $nw.Refused.Region }) -Alternatives @($nw.Refused.Alternatives)) @act)
         }
         $note = ''
         if (@($nw.Accepted).Count) { $note += (' Azure''s deployment check accepts new resources in {0} for this subscription.' -f (@($nw.Accepted) -join ' and ')) }
@@ -2896,7 +3136,7 @@ function Get-SIInstallStepTable {
                 }
                 elseif ($cur + 1 -gt $lim) {
                     throw (New-SIInstallFailure -Message ('The subscription has no room for another Container Apps environment in {0}: it uses {1} of its {2}, and SecurityInsight needs one more. Nothing was changed.' -f $loc, $cur, $lim) `
-                        -ActionText ('Ask for a higher quota (Azure portal: Quotas > Container Apps > {0} > Managed environment count), or choose another region on the installation page, then run the install command again:' -f $loc) -Command $ctx.ResumeCommand)
+                        -ActionText ('Ask for a higher quota (Azure portal: Quotas > Container Apps > {0} > Managed environment count) and run the install command again, or choose another region ({1}):' -f $loc, $(if ("$($ctx.ResumeCommand)" -like 'Install-Invardia *') { 'on your installation page' } else { 'add -Location ''<another region>'' to it' })) -Command $ctx.ResumeCommand)
                 }
                 $lines += ('Container Apps environments: {0} of {1} in use, one more fits' -f $cur, $lim)
             }
@@ -2962,11 +3202,26 @@ function Get-SIInstallStepTable {
         param($ctx)
         $v = $ctx.Values; $n = $ctx.Names
         $reg = @($ctx.Facts['providersToRegister'] | Where-Object { $_ })
-        foreach ($ns in $reg) { $null = Invoke-SIInstallAz -Ctx $ctx -Command 'Register-SIResourceProvider' -Arguments ([ordered]@{ ProviderNamespace = $ns; ErrorAction = 'Stop' }) }
-        # #564 (PIM's install at customer I): registering is not done until Azure says Registered -- wait for it (about 4 minutes at
-        # most) before the first resource of those providers. A provider still registering then is a WARNING, never a stop:
-        # the step that creates its first resource reports the real error if it is still not ready.
-        $pending = @(Wait-SIInstallProviderRegistration -Ctx $ctx -ProviderNamespace $reg)
+        $accepted = @($ctx.Facts['providersRegistering'] | Where-Object { $_ })
+        # another subscription first: an account that may not register there is stopped before anything is changed
+        foreach ($item in @($reg | Where-Object { $accepted -notcontains $_ } | Sort-Object { $_ -notmatch '@' })) {
+            $a = Get-SIInstallProviderArguments -Item $item; $a['ErrorAction'] = 'Stop'
+            try { $null = Invoke-SIInstallAz -Ctx $ctx -Command 'Register-SIResourceProvider' -Arguments $a }
+            catch {
+                throw (New-SIInstallFailure -Message ('The resource provider {0} is not registered, and your account could not register it ({1}). No Azure resource was created.' -f (Format-SIInstallProviders @($item)), (Get-SIInstallRefusalWords -ErrorText ([string]$_.Exception.Message))) `
+                    -ActionText (Get-SIInstallPortalText -Kind 'RegisterProviders' -Ctx $ctx -Names @($item)) -Command $ctx.ResumeCommand)
+            }
+        }
+        # INSTALL-PROVIDERS-1 v2: a provider Azure ACCEPTED and still reports as Registering after 2 minutes no longer holds the
+        # install (said, a warning): a create that comes too early waits for it by itself (Invoke-SIAzRestRequest). Any other state
+        # stops here, before the first resource.
+        $open = @(Wait-SIInstallProviderRegistration -Ctx $ctx -ProviderNamespace $reg)
+        $stuck = @($open | Where-Object { $_.State -and $_.State -ne 'Registering' } | ForEach-Object Item)
+        if ($stuck.Count) {
+            throw (New-SIInstallFailure -Message ('These resource providers are still not registered: {0}. No Azure resource was created.' -f (Format-SIInstallProviders $stuck)) `
+                -ActionText (Get-SIInstallPortalText -Kind 'RegisterProviders' -Ctx $ctx -Names $stuck) -Command $ctx.ResumeCommand)
+        }
+        $pending = @($open | ForEach-Object Item)
         # framework 12.11d item 3: preflight could not check these names (their provider was not registered yet) -- now that it
         # is, they are checked BEFORE anything is created: a taken name stops here in plain words with the way out. A provider
         # still registering: its create is caught instead (Get-SIInstallNameConflictFailure), never a raw 409.
@@ -2998,8 +3253,9 @@ function Get-SIInstallStepTable {
                     -Command $ctx.ResumeCommand)
             }
         }
-        $note = if ($reg.Count) { (' Registered: {0}.' -f (@($reg | Where-Object { $pending -notcontains $_ }) -join ', ')) } else { '' }
-        if ($pending.Count) { $note += (' Still registering (Azure finishes it in the background; the install goes on): {0}.' -f ($pending -join ', ')) }
+        $done = @($reg | Where-Object { $pending -notcontains $_ })
+        $note = if ($done.Count) { (' Registered: {0}.' -f (Format-SIInstallProviders $done)) } else { '' }
+        if ($pending.Count) { $note += (' Still registering (Azure finishes it in the background; the install goes on): {0}.' -f (Format-SIInstallProviders $pending)) }
         $state = if ($pending.Count) { 'warning' } else { 'ok' }
         $existing = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzResourceGroup' -Arguments ([ordered]@{ Name = $n.ResourceGroup; ErrorAction = 'SilentlyContinue' })
         if ($existing) { return (New-SIInstallResult -State $state -Message ('Using the existing resource group {0}.{1}' -f $n.ResourceGroup, $note)) }
@@ -3268,7 +3524,7 @@ function Get-SIInstallStepTable {
         $app = [string]$ctx.Values['supportAppId']
         if (-not $app) { return (New-SIInstallResult -State 'skipped' -Message 'No Invardia Support app was given: no support access is granted.') }
         $level = if ($ctx.Values['supportAccess']) { [string]$ctx.Values['supportAccess'] } else { 'troubleshoot' }
-        $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Grant-SISupportAccess.ps1' -Arguments ([ordered]@{ AppId = $app; Level = $level; ConfigPath = $ctx.ConfigPath })
+        $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Grant-SISupportAccess.ps1' -Arguments ([ordered]@{ AppId = $app; Level = $level; SqlServer = (Get-SIInstallSqlFqdn -Ctx $ctx); SqlDatabase = $script:SIInstallProDatabase; SubscriptionId = [string]$ctx.Values['subscriptionId']; ResourceGroupName = $ctx.Names.ResourceGroup })
         $self = './setup/Grant-SISupportAccess.ps1 -AppId {0} -Level {1}' -f $app, $level
         # THE SUPPORT APP AFTER THE INSTALL: A STANDING READ-ONLY USER, ADMIN ONLY JUST IN TIME (both editions -- support is
         # never Pro-only, framework PRO-COMMUNITY-SAME; framework SECAUDIT-1a, #1374) -- whoever runs the install, and
@@ -3393,10 +3649,10 @@ function Get-SIInstallStepTable {
                 -Command $ctx.ResumeCommand -Detail @{ lines = $lines; records = $recs })
         }
         $ctx.Facts['acrAgentPool'] = [string]$r.Value.AgentPool
-        $msg = 'Private network: container registry {0} is private (Premium, public access disabled, admin user off), reached through its private endpoint; this machine resolves {1} to the private addresses; image builds run on its agent pool {2} inside your network.' -f $n.Acr, (@($r.Value.Gate.Names) -join ', '), $r.Value.AgentPool
+        $msg = 'Private network: container registry {0} is private (Premium, public access disabled{3}), reached through its private endpoint; this machine resolves {1} to the private addresses; image builds run on its agent pool {2} inside your network.' -f $n.Acr, (@($r.Value.Gate.Names) -join ', '), $r.Value.AgentPool, $(if ($r.Value.RegistryOk) { ', ' + $r.Value.AdminText })
         if (-not $r.Value.RegistryOk) {
             # the network shape is there; only the admin user waits for a job or app that still pulls with its password
-            return (New-SIInstallResult -State 'warning' -Message (($msg -replace ', admin user off', '') + ' ' + [string]@($lines)[0]) -Detail ([ordered]@{ lines = $lines }))
+            return (New-SIInstallResult -State 'warning' -Message ($msg + ' ' + [string]@($lines)[0]) -Detail ([ordered]@{ lines = $lines }))
         }
         New-SIInstallResult -Message $msg -Detail ([ordered]@{ lines = $lines })
     }
@@ -3533,7 +3789,8 @@ function Get-SIInstallStepTable {
         $infra = Get-SIInstallInfra -Ctx $ctx
         $vaultId = if ("$($v['cmkKeyVaultId'])".Trim()) { "$($v['cmkKeyVaultId'])".Trim() } else { [string]$ctx.Facts['keyVaultId'] }
         $la = if ("$($v['cmkLogAnalytics'])".Trim()) { "$($v['cmkLogAnalytics'])".Trim() } else { 'off' }
-        $a = [ordered]@{ ResourceGroupId = $rgId; Location = [string]$v['location']; KeyVaultId = $vaultId; KeyName = [string]$v['cmkKeyName']
+        # a new Log Analytics cluster has to be in the workspace's region: the one the infrastructure was made in
+        $a = [ordered]@{ ResourceGroupId = $rgId; Location = $(if ([string]$infra['Location']) { [string]$infra['Location'] } else { [string]$v['location'] }); KeyVaultId = $vaultId; KeyName = [string]$v['cmkKeyName']
                          StorageAccountId = [string]$infra['StorageAccountResourceId']; WorkspaceId = [string]$infra['WorkspaceResourceId']; LogAnalytics = $la; ClusterId = [string]$v['logAnalyticsClusterId'] }
         if (($ctx.Data -or $ctx.Pro) -and [string]$ctx.Facts['sqlServerId']) { $a.SqlServerId = [string]$ctx.Facts['sqlServerId'] }
         $r = Invoke-SIInstallArmTry -Ctx $ctx -Command 'Invoke-SICustomerKeySetup' -Arguments $a
@@ -3682,34 +3939,6 @@ function Get-SIInstallOutputs {
 # ---------------------------------------------------------------------------------------------------------------
 # The whole install
 # ---------------------------------------------------------------------------------------------------------------
-function Test-SIInstallConfigIsOwn {
-    <# PURE. Is this config file text the guided install's OWN for -InstallId? Empty text (a new file) is; otherwise only a
-       file carrying the guided-install block with this install's SI_InstallId. #>
-    param([AllowEmptyString()][AllowNull()][string]$Text, [Parameter(Mandatory)][string]$InstallId)
-    if (-not "$Text".Trim()) { return $true }
-    $m = [regex]::Match($Text, '(?ms)^# >>> SecurityInsight guided install >>>.*?^# <<< SecurityInsight guided install <<<')
-    if (-not $m.Success) { return $false }
-    $id = [regex]::Match($m.Value, "(?m)^\`$global:SI_InstallId\s*=\s*'([^']*)'")
-    $id.Success -and $id.Groups[1].Value -eq $InstallId
-}
-
-function Get-SIInstallOwnConfigPath {
-    <#
-        The config file THIS install writes and every script it runs reads: config\SecurityInsight.custom.ps1 when that is
-        absent or already this install's own; otherwise (a file another install or the internal AutomateIT platform wrote --
-        live 2026-10-06 on the development machine it carried ring 1's subscription) config\SecurityInsight.custom.<installId>.ps1, and the
-        other file is left exactly as it is.
-    #>
-    param([Parameter(Mandatory)][string]$SIRoot, [Parameter(Mandatory)][string]$InstallId)
-    $default = [IO.Path]::Combine($SIRoot, 'config', 'SecurityInsight.custom.ps1')
-    if (-not (Test-Path -LiteralPath $default)) { return $default }
-    $text = ''
-    try { $text = [IO.File]::ReadAllText($default) } catch { $text = $null }
-    if ($null -ne $text -and (Test-SIInstallConfigIsOwn -Text $text -InstallId $InstallId)) { return $default }
-    $safe = ($InstallId -replace '[^A-Za-z0-9._-]', '_')
-    [IO.Path]::Combine($SIRoot, 'config', ('SecurityInsight.custom.{0}.ps1' -f $safe))
-}
-
 # The machine- and session-level state a guided install must never take a value from: the internal AutomateIT platform's
 # public globals, and SecurityInsight settings left in the session by an earlier run (live 2026-10-06 on the development machine). The
 # setup sign-in's own state (SI_AzRestState, SI_TokenProvider, ...) is kept: the install reuses its own sign-in.
@@ -3729,6 +3958,11 @@ function Test-SIInstallHandoffSignIn {
     $sst = Get-Variable -Scope Global -Name SI_SetupSignInState -ValueOnly -ErrorAction Ignore
     [bool]($sst -is [hashtable] -and $sst['Session'] -is [hashtable] -and [string]$sst['Session']['Method'] -eq 'Handoff')
 }
+
+# The launcher (the two install lines) starts this installer in the same process and says so in memory just before it
+# ($global:SI_SetupLauncherRun = @{ TenantId; StatePathGiven }): the ready lines then name the launcher, the file the person
+# has, not this one (Get-SIInstallResumeCommand). Good for one run.
+$script:SIInstallLauncherRun = $null
 
 function Get-SIInstallIsolatedGlobalNames {
     <# The names of the session's globals the guided install sets aside for its run (the hand-over's kept while it is one). #>
@@ -3765,6 +3999,9 @@ function Invoke-SIGuidedInstall {
     )
     $prevEnv = [Environment]::GetEnvironmentVariable('SI_PLATFORM_CONFIG')
     $saved = @{}
+    $lm = Get-Variable -Scope Global -Name SI_SetupLauncherRun -ValueOnly -ErrorAction Ignore
+    $script:SIInstallLauncherRun = if ($lm -is [hashtable]) { @{ StatePathGiven = [bool]$lm['StatePathGiven'] } } else { $null }   # started by the launcher: its own file is the one to run again
+    Remove-Variable -Scope Global -Name SI_SetupLauncherRun -ErrorAction SilentlyContinue
     foreach ($n in @(Get-SIInstallIsolatedGlobalNames)) {
         $saved[$n] = Get-Variable -Name $n -Scope Global -ValueOnly
         Remove-Variable -Name $n -Scope Global -Force -ErrorAction SilentlyContinue
@@ -3806,6 +4043,7 @@ function Invoke-SIGuidedInstall {
             }
         } catch { }
         if (Get-Command -Name Clear-SISetupHandoff -ErrorAction SilentlyContinue) { Clear-SISetupHandoff }
+        $script:SIInstallLauncherRun = $null
         [Environment]::SetEnvironmentVariable('SI_PLATFORM_CONFIG', $prevEnv)
         foreach ($n in @(Get-SIInstallIsolatedGlobalNames)) { Remove-Variable -Name $n -Scope Global -Force -ErrorAction SilentlyContinue }
         foreach ($n in $saved.Keys) { Set-Variable -Name $n -Scope Global -Value $saved[$n] -Force }
@@ -3836,7 +4074,10 @@ function Get-SIInstallPortalText {
             "Ask an Owner of subscription $sub (or of resource group $rg) to give $who $r on resource group $rg (Azure portal: the resource group > Access control (IAM) > Add > Add role assignment), then run the install command again:"
         }
         'RegisterProviders' {
-            "Ask a Contributor or Owner of subscription $sub to register $(($Names | Where-Object { $_ }) -join ', ') (Azure portal: Subscriptions > the subscription > Settings > Resource providers > select each > Register), then run the install command again:"
+            # every one in ONE other subscription: that subscription is the one to ask; else each names its own
+            $subs = @($Names | Where-Object { $_ } | ForEach-Object { if ($_ -match '@(.+)$') { $Matches[1] } else { $sub } } | Select-Object -Unique)
+            $what = if ($subs.Count -eq 1) { $sub = $subs[0]; @($Names | Where-Object { $_ } | ForEach-Object { $_ -replace '@.*$', '' }) -join ', ' } else { Format-SIInstallProviders $Names }
+            "Ask a Contributor or Owner of subscription $sub to register $what (Azure portal: Subscriptions > the subscription > Settings > Resource providers > select each > Register), then run the install command again:"
         }
         'PurgeKeyVault' {
             $kv = @($Names | Where-Object { $_ }) | Select-Object -First 1
@@ -3845,26 +4086,45 @@ function Get-SIInstallPortalText {
     }
 }
 
+# INSTALL-PROVIDERS-1: a provider the install needs is an item: 'Microsoft.App' in the install's own subscription, or
+# 'Microsoft.Network@<subscription id>' in another one (its network, its central DNS zones, its hub)
+function Get-SIInstallProviderArguments {
+    <# PURE. The item as the arguments of Get- / Register-SIResourceProvider. #>
+    param([Parameter(Mandatory)][string]$Item)
+    $p = $Item -split '@', 2
+    $a = [ordered]@{ ProviderNamespace = $p[0] }
+    if ($p.Count -gt 1) { $a['SubscriptionId'] = $p[1] }
+    $a
+}
+function Format-SIInstallProviders {
+    <# PURE. The items for a person: 'Microsoft.App, Microsoft.Network in subscription <id>'. #>
+    param([string[]]$Items = @())
+    @($Items | Where-Object { $_ } | ForEach-Object { $_ -replace '@', ' in subscription ' }) -join ', '
+}
+function Get-SIInstallProviderState {
+    <# The item's registrationState as Azure reports it; '' = not readable. Never throws. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Item)
+    $a = Get-SIInstallProviderArguments -Item $Item; $a['ErrorAction'] = 'SilentlyContinue'
+    try { [string]@(@(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIResourceProvider' -Arguments $a) | Where-Object { $_ } | ForEach-Object { [string](Get-SIInstallProp $_ 'RegistrationState') })[0] } catch { '' }
+}
+
 function Wait-SIInstallProviderRegistration {
     <#
-        #564: waits until every one of -ProviderNamespace reads Registered (through the Az seam; -Ctx.Seams.Sleep between
-        polls), at most -TimeoutSec. Returns the namespaces still not Registered (never throws: a slow registration is a
-        warning of the step, not a stop).
+        #564: waits until every one of -ProviderNamespace (items, above) reads Registered (through the Az seam; -Ctx.Seams.Sleep
+        between polls), at most -TimeoutSec: 2 minutes (INSTALL-PROVIDERS-1 v2). Returns the ones still not Registered,
+        @{ Item; State } with the state last read -- the caller decides; never throws.
     #>
-    param([Parameter(Mandatory)]$Ctx, [string[]]$ProviderNamespace = @(), [int]$TimeoutSec = 240, [int]$PollSec = 10)
-    $open = @($ProviderNamespace | Where-Object { $_ })
-    $polls = [Math]::Max(1, [int][Math]::Ceiling($TimeoutSec / [Math]::Max(1, $PollSec)))
+    param([Parameter(Mandatory)]$Ctx, [string[]]$ProviderNamespace = @(), [int]$TimeoutSec = 120, [int]$PollSec = 10)
+    $open = @($ProviderNamespace | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Item = $_; State = '' } })
+    $polls = [Math]::Max(1, [int][Math]::Ceiling($TimeoutSec / [Math]::Max(1, $PollSec)) + 1)
     for ($i = 0; $i -lt $polls -and $open.Count; $i++) {
-        $still = @()
-        foreach ($ns in $open) {
-            $p = $null; try { $p = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIResourceProvider' -Arguments ([ordered]@{ ProviderNamespace = $ns; ErrorAction = 'SilentlyContinue' })) } catch { }
-            if (-not @($p | Where-Object { [string](Get-SIInstallProp $_ 'RegistrationState') -eq 'Registered' }).Count) { $still += $ns }
-        }
-        $open = $still
+        foreach ($o in $open) { $o.State = Get-SIInstallProviderState -Ctx $Ctx -Item $o.Item }
+        $open = @($open | Where-Object { $_.State -ne 'Registered' })
         if ($open.Count -and $i -lt $polls - 1) {
-            if ($i -eq 0) { Send-SIInstallProgress -Ctx $Ctx -Message ('waiting for Azure to finish registering {0} (this usually takes a few minutes)' -f ($open -join ', ')) }
+            $names = Format-SIInstallProviders @($open | ForEach-Object Item)
+            if ($i -eq 0) { Send-SIInstallProgress -Ctx $Ctx -Message ('waiting for Azure to finish registering {0} (this usually takes a few minutes)' -f $names) }
             # #876: and again about once a minute, with what is still being registered and for how long
-            elseif ((($i * $PollSec) % 60) -lt $PollSec) { Send-SIInstallProgress -Ctx $Ctx -Message ('still waiting for Azure to finish registering {0} -- {1} min so far' -f ($open -join ', '), [int][Math]::Floor($i * $PollSec / 60)) }
+            elseif ((($i * $PollSec) % 60) -lt $PollSec) { Send-SIInstallProgress -Ctx $Ctx -Message ('still waiting for Azure to finish registering {0} -- {1} min so far' -f $names, [int][Math]::Floor($i * $PollSec / 60)) }
             try { & $Ctx.Seams.Sleep $PollSec } catch { }
         }
     }
@@ -4200,7 +4460,7 @@ function Get-SIInstallRegionRefusedText {
     <# PURE. The one plain sentence when a region takes no new resources for this subscription (installer rule 9). #>
     param([Parameter(Mandatory)][string]$Region, [string[]]$Alternatives = @())
     $alt = @($Alternatives | Where-Object { $_ })
-    'Azure does not accept new resources in {0} for this subscription (the region is not taking new customers). Choose another region{1}.' -f $Region, $(if ($alt.Count) { ', for example ' + ($alt -join ', ') } else { '' })
+    '{0} does not accept new resources for this subscription. Choose another region{1}.' -f $Region, $(if ($alt.Count) { ', for example ' + ($alt -join ', ') } else { '' })
 }
 
 function Invoke-SIInstallArmGetJson {
@@ -4407,6 +4667,38 @@ function Resolve-SIInstallResumeFacts {
     } catch { }
 }
 
+function Get-SIInstallChangeAnswer {
+    <#
+        PURE. What a failure tells the person when an ANSWER has to change (another region): @{ ActionText;
+        Command } for New-SIInstallFailure. -Set: parameter -> the new value, '' = the person's choice (a placeholder is
+        printed). The line is the install's one ready line (Get-SIInstallResumeCommand) with the changed parameter added, so it
+        never repeats the refused answer. An install the installation page started changes the answer there (-PageField).
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][System.Collections.IDictionary]$Set, [Parameter(Mandatory)][string]$PageField, [string]$Lead = '')
+    $cmd = [string]$Ctx.ResumeCommand; $lead_ = if ($Lead) { $Lead.TrimEnd() + ' ' } else { '' }
+    if ($cmd -like 'Install-Invardia *') { return @{ ActionText = ('{0}Change "{1}" on your installation page, then run:' -f $lead_, $PageField); Command = $cmd } }
+    $open = $false
+    foreach ($k in $Set.Keys) {
+        $val = [string]$Set[$k]
+        if (-not $val) { $open = $true; $val = '<another region>' }
+        $cmd += " -{0} '{1}'" -f $k, $val.Replace("'", "''")
+    }
+    @{ ActionText = ($lead_ + $(if ($open) { 'Fill in this line, then run it (your other answers are kept):' } else { 'Run this line (your other answers are kept):' })); Command = $cmd }
+}
+
+function Get-SIInstallRegionAnswer {
+    <# PURE. The parameters that name -Region in this install, set to -To ('' = the person chooses): -Location, and
+       -SqlLocation when the database's own region is the refused one. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string[]]$Region, [string]$To = '')
+    $set = [ordered]@{}
+    foreach ($p in @(@('location', 'Location'), @('sqlLocation', 'SqlLocation'))) {
+        $have = [string]$Ctx.Values[$p[0]]
+        if ($have -and $Region -contains (ConvertTo-SIInstallRegionKey $have)) { $set[$p[1]] = $To }
+    }
+    if (-not $set.Count) { $set['Location'] = $To }
+    $set
+}
+
 function Test-SIInstallStartedByInvardia {
     <#
         Was this install started by Invardia's bootstrap (Install-Invardia)? It runs the product with its state in
@@ -4420,15 +4712,45 @@ function Test-SIInstallStartedByInvardia {
     [bool]($parent -and (Test-Path -LiteralPath ([IO.Path]::Combine($parent, 'state.json'))))
 }
 
+function Get-SIInstallImageTag {
+    <#
+        PURE. The tag of the engine image this install builds: v<version>-<12 hex characters>, ALWAYS with the 12 characters. The
+        updater reads the version an install runs from exactly that form (SI-UpdaterCore.ps1 Get-SIDeployedVersionFromJobs),
+        and so do the other steps that read a job's image. The 12 characters are the first of the commit the package was built
+        from; a package that names no commit (the public copy carries no BUILD.json) gets the first 12 of the SHA-256 of its
+        version: the same release always gives the same tag, so -Resume finds the image the first run built.
+    #>
+    param([Parameter(Mandatory)][string]$Version, [AllowNull()][AllowEmptyString()][string]$Commit = '')
+    $v = $Version.Trim(); $c = "$Commit".Trim().ToLowerInvariant()
+    if ($c -notmatch '^[0-9a-f]{12,64}$') {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $c = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("SecurityInsight $v")) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+    }
+    'v{0}-{1}' -f $v, $c.Substring(0, 12)
+}
+
 function Get-SIInstallResumeCommand {
     <#
         #564 (Invardia, customer I 2026-10-10): the command every failure tells the person to run. An install Invardia's bootstrap
         started resumes THROUGH the bootstrap -- Install-Invardia -Resume -InstallId <id> downloads the NEWEST release of the
         install's ring, so a re-run after a hotfix picks the fix up and continues (the steps of another release are redone,
-        Get-SIInstallResumeRedoSteps). A local run resumes this package.
+        Get-SIInstallResumeRedoSteps). An install the LAUNCHER started (-Launcher: the two install lines) resumes through the
+        launcher -- the file the person has: the same tenant and subscription, -StatePath when it was given, -ConfigPath only
+        when the answers are not the ones kept in the state folder. A local run resumes this package.
     #>
-    param([Parameter(Mandatory)][string]$ConfigPath, [string]$LicencePath, [Parameter(Mandatory)][string]$StateDirectory, [Parameter(Mandatory)][string]$InstallId)
+    param([Parameter(Mandatory)][string]$ConfigPath, [string]$LicencePath, [Parameter(Mandatory)][string]$StateDirectory, [Parameter(Mandatory)][string]$InstallId,
+          [hashtable]$Launcher, [string]$TenantId, [string]$SubscriptionId, [bool]$PreflightOnly)
     if (Test-SIInstallStartedByInvardia -StateDirectory $StateDirectory) { return ('Install-Invardia -Resume -InstallId {0}' -f $InstallId) }
+    if ($Launcher) {
+        $q = { param($x) "'" + "$x".Replace("'", "''") + "'" }
+        $c = './Install-SecurityInsight.ps1 -TenantId {0} -SubscriptionId {1}' -f (& $q $TenantId), (& $q $SubscriptionId)
+        if ($InstallId -ne 'securityinsight') { $c += ' -InstallId ' + (& $q $InstallId) }
+        if ($ConfigPath -ne [IO.Path]::Combine($StateDirectory, 'config.json')) { $c += ' -ConfigPath ' + (& $q $ConfigPath) }
+        if ($LicencePath) { $c += ' -LicencePath ' + (& $q $LicencePath) }
+        if ($Launcher['StatePathGiven']) { $c += ' -StatePath ' + (& $q $StateDirectory) }
+        # a check-only run kept nothing to resume: the same check again
+        return ($c + $(if ($PreflightOnly) { ' -PreflightOnly' } else { ' -Resume' }))
+    }
     './setup/Install-SecurityInsight.ps1 -ConfigPath {0}{1} -Resume -StatePath {2}' -f $ConfigPath, $(if ($LicencePath) { ' -LicencePath ' + $LicencePath } else { '' }), $StateDirectory
 }
 
@@ -4496,12 +4818,19 @@ function Invoke-SIGuidedInstallRun {
     } catch { $buildInfo = $null }
     if (-not $commit -and $buildInfo -and $buildInfo.commit) { $commit = [string]$buildInfo.commit }
     $buildLine = if ($buildInfo) { Format-SIBuildLine $buildInfo } else { '{0} (build unknown)' -f $version }
-    $stateDir = Get-SIInstallStateDirectory -StatePath $StatePath -InstallId $check.InstallId
-    $resumeCmd = Get-SIInstallResumeCommand -ConfigPath $ConfigPath -LicencePath $LicencePath -StateDirectory $stateDir -InstallId $check.InstallId
+    # the state folder of THIS tenant and subscription (another one's is never read or written)
+    $namedGroup = if (@($check.Explicit) -contains 'resourceGroup') { [string]$check.Values['resourceGroup'] } else { '' }
+    $folder = Resolve-SIInstallStateFolder -InstallId $check.InstallId -StatePath $StatePath -TenantId ([string]$check.Values['tenantId']) -SubscriptionId ([string]$check.Values['subscriptionId']) `
+        -ResourceGroup $namedGroup -Resume:$Resume
+    if (-not $folder.Ok) { & $say $folder.Message 'Red'; return 3 }
+    if ($folder.Message) { & $say $folder.Message 'Yellow' }
+    $stateDir = $folder.Directory
+    $resumeCmd = Get-SIInstallResumeCommand -ConfigPath $ConfigPath -LicencePath $LicencePath -StateDirectory $stateDir -InstallId $check.InstallId `
+        -Launcher $script:SIInstallLauncherRun -TenantId ([string]$check.Values['tenantId']) -SubscriptionId ([string]$check.Values['subscriptionId']) -PreflightOnly ([bool]$PreflightOnly)
     $ctx = @{
         InstallId = $check.InstallId; Edition = $edition; Values = $check.Values; Explicit = $check.Explicit; Spec = $spec
-        SIRoot = $SIRoot; ConfigPath = $(if ($SIConfigPath) { $SIConfigPath } else { Get-SIInstallOwnConfigPath -SIRoot $SIRoot -InstallId $check.InstallId })
-        LicencePath = $LicencePath; Version = $version; ImageTag = ('v{0}{1}' -f $version, $(if ($commit) { '-' + $commit.Substring(0, [Math]::Min(12, $commit.Length)) } else { '' }))
+        SIRoot = $SIRoot
+        LicencePath = $LicencePath; Version = $version; ImageTag = (Get-SIInstallImageTag -Version $version -Commit $commit)
         Seams = $seamSet; Reporter = $Reporter; PreflightOnly = [bool]$PreflightOnly; Pro = ($pro -and $edition -eq 'pro'); Data = $data; ProSteps = $proSteps
         StateDirectory = $stateDir; ResumeCommand = $resumeCmd; AwaitLicence = [bool]$awaitLicence
         Cache = [ordered]@{}; Events = New-Object System.Collections.Generic.List[object]; ScriptLog = New-Object System.Collections.Generic.List[object]
@@ -4556,8 +4885,11 @@ function Invoke-SIGuidedInstallRun {
     # ---- state (resume) ----
     $prior = Read-SIInstallState -Directory $stateDir
     if ($prior -and [string]$prior['installId'] -ne $ctx.InstallId) { $prior = $null }
+    $savedGroup = Get-SIInstallFolderGroup -Directory $stateDir
     $ctx.State = [ordered]@{
-        installId = $ctx.InstallId; edition = $edition; version = $version
+        # the group this install made: kept by every run, also one that starts over and stops in its first checks
+        resourceGroup = $(if ($savedGroup.Made -and @($savedGroup.Names).Count -eq 1) { [string]$savedGroup.Names[0] } else { '' })
+        installId = $ctx.InstallId; tenantId = [string]$ctx.Values['tenantId']; subscriptionId = [string]$ctx.Values['subscriptionId']; edition = $edition; version = $version
         build = [ordered]@{
             display = $(if ($buildInfo) { [string]$buildInfo.display } else { $version })
             commit = $(if ($buildInfo) { [string]$buildInfo.commit } else { '' })
@@ -4588,33 +4920,8 @@ function Invoke-SIGuidedInstallRun {
     }
 
     & $say ('SecurityInsight {0} -- guided install {1} ({2} edition{3})' -f $buildLine, $ctx.InstallId, $edition, $(if ($PreflightOnly) { ', checks only' } else { '' })) 'Cyan'
-    if (-not $SIConfigPath -and $ctx.ConfigPath -ne [IO.Path]::Combine($SIRoot, 'config', 'SecurityInsight.custom.ps1')) {
-        & $say ('config\SecurityInsight.custom.ps1 here belongs to another install; this install keeps its own settings in {0} (the other file is not read or changed).' -f $ctx.ConfigPath) 'Yellow'
-    }
-
-    # ---- a resume in a package copy that does not hold the install's settings file: put it back BEFORE any step ----
-    # (a first run, and a checks-only run, are untouched: nothing is restored, nothing is said)
-    $priorDone = @()
-    if ($Resume -and $prior) { $priorDone = @($prior['completed'] | Where-Object { $_ }) }
-    if ($priorDone.Count -and -not $PreflightOnly) {
-        $back = Restore-SIInstallConfigFile -Ctx $ctx
-        if ($back.Source -eq 'state') {
-            & $say ('The install''s settings file was not in this copy of SecurityInsight (or was older): it was taken from the install''s saved state, {0}.' -f $back.From) 'Yellow'
-        } elseif ($back.Source -eq 'package') {
-            & $say ('The install''s settings file was not in this copy of SecurityInsight: it was taken from the earlier copy an earlier run used, {0}, and is now kept with the install''s saved state too.' -f $back.From) 'Yellow'
-        } elseif (-not $back.Present -and $priorDone -contains 'key-vault') {
-            # The steps from the Key Vault on wrote that file and the later ones read it. Without it the only way on is to
-            # write it again from what the state recorded (below, after the checks) -- and without that, NOT AT ALL.
-            if ($ctx.Facts['infra']) {
-                & $say 'The install''s settings file was not found in this copy of SecurityInsight, with the install''s saved state or in an earlier copy: it is written again from what the saved state recorded.' 'Yellow'
-            } else {
-                $null = Send-SIInstallEvent -Ctx $ctx -StepId 'installer' -State 'failed' `
-                    -Message ('This install cannot continue here: {0} steps are done, but the settings file the earlier run wrote (config\SecurityInsight.custom.ps1) is not in this copy of SecurityInsight, not with the install''s saved state ({1}) and not in an earlier copy next to it. Nothing was changed.' -f $priorDone.Count, $stateDir) `
-                    -Action ([ordered]@{ text = 'Run the install command on the same machine or cloud drive that ran the first part of the install, or contact Invardia support:'; command = $resumeCmd })
-                return 2
-            }
-        }
-    }
+    # DATA-SI3-B004: no settings file is written or restored -- a resume in another package copy needs none (the answers are in the
+    # state folder's config.json, the settings in the install's database)
 
     # ---- #479: an enrollment install is always Pro -- without its licence it never falls back to Community (exit 2) ----
     if ($check.Enrollment -and -not $LicencePath) {
@@ -4654,13 +4961,6 @@ function Invoke-SIGuidedInstallRun {
             }
             if ($vs.Message) { & $say $vs.Message 'Gray' }
         }
-        # THE SETTINGS FILE IS WRITTEN AGAIN FROM THE SAVED STATE at the start of every resume: a resume that runs from a
-        # newer package folder has none (the steps that write it are done and skipped), and the container setup and the
-        # grants read it. Only once the infrastructure step recorded its values; a failure is said, the steps go on.
-        if ($ctx.Facts['infra'] -and @($ctx.State['completed']) -contains 'key-vault') {
-            try { Update-SIInstallConfigFile -Ctx $ctx }
-            catch { & $say ('The install''s settings file could not be written again from the saved state ({0}); the steps that need it say so.' -f $_.Exception.Message) 'Yellow' }
-        }
     }
     foreach ($s in @($plan | Where-Object { -not $_.Preflight -and $_.Id -ne 'completed' })) {
         # The first run is done only when it STARTED: a first run that waited for grants runs on the next resume, once they are
@@ -4679,6 +4979,7 @@ function Invoke-SIGuidedInstallRun {
         if ($state -eq 'failed') { $null = Close-SIInstallDatabaseAccess -Ctx $ctx; $ctx.State['failedStep'] = $s.Id; Save-SIInstallState -Ctx $ctx; return 1 }
         if ($state -in 'ok', 'skipped' -and @($ctx.State['completed']) -notcontains $s.Id) { $ctx.State['completed'] = @($ctx.State['completed']) + $s.Id }
         $ctx.State['failedStep'] = $null
+        if ($s.Id -eq 'resource-group') { $ctx.State['resourceGroup'] = [string]$ctx.Names.ResourceGroup }
         Save-SIInstallState -Ctx $ctx
     }
     # #564: the install's own SQL firewall rule (AllowSetupHost) is closed at the end -- a close that fails is a warning;
@@ -4691,6 +4992,25 @@ function Invoke-SIGuidedInstallRun {
     # finished install (Complete-SIInstallKvOfficer; read back; a failure is a warning, never a failed install)
     $null = Complete-SIInstallKvOfficer -Ctx $ctx
     $outputs = Get-SIInstallOutputs -Ctx $ctx
+    # 3.1.115: an install never ends well with an updater that cannot run (Test-SIInstallUpdaterStarts). A run that failed while a
+    # right still waits for the right person is said as a warning (the grant is what it waits for); a wrong sign-in never is.
+    $us = $null
+    if (($ctx.Data -or $ctx.Pro) -and (Get-Command -Name Test-SIInstallUpdaterStarts -ErrorAction SilentlyContinue)) { $us = Test-SIInstallUpdaterStarts -Ctx $ctx }
+    if ($us -and @($us.Bad).Count) {
+        $waitsForGrant = -not $us.Hard -and @($ctx.State['pending'].Keys | Where-Object { $_ -in 'grants-outside-rg', 'pro-sql', 'updater-job' }).Count -gt 0
+        $ctx.State['completed'] = @(@($ctx.State['completed']) | Where-Object { $_ -notin 'updater-job', 'health-check' }); $ctx.Facts['updaterStarted'] = ''
+        $null = Send-SIInstallEvent -Ctx $ctx -StepId 'health-check' -State $(if ($waitsForGrant) { 'warning' } else { 'failed' }) `
+            -Message ('The automatic updates do not run: {0}.' -f (@($us.Bad) -join '; ')) `
+            -Action ([ordered]@{ text = $(if ($waitsForGrant) { 'Make the grants that are waiting (see above), then run the install command again.' } else { 'Run the install command again: it sets the updater up again and checks it again. If the same message comes back, write to support.' }); command = $resumeCmd })
+        if (-not $waitsForGrant) { $ctx.State['failedStep'] = 'health-check'; Save-SIInstallState -Ctx $ctx; return 1 }
+    }
+    # the labels the shared image update reads, on everything this run and the updater's run made (a missing one = a warning)
+    $marks = Set-SIInstallImageMarks -Ctx $ctx -WhatIf:([bool]$WhatIfPreference)
+    if (@($marks.Missing).Count) {
+        $null = Send-SIInstallEvent -Ctx $ctx -StepId 'health-check' -State 'warning' `
+            -Message ('The version label could not be written or read back on: {0}{1}. Updates of Microsoft''s images leave these out until they have it.' -f (@($marks.Missing) -join ', '), $(if ($marks.Why) { ' (' + (Get-SIInstallRefusalWords -ErrorText ([string]$marks.Why)) + ')' } else { '' })) `
+            -Action ([ordered]@{ text = 'Run the install command again: it writes the labels. The next SecurityInsight update writes them too.'; command = $resumeCmd })
+    }
     $pendingCount = @($ctx.State['pending'].Keys).Count
     $null = Send-SIInstallEvent -Ctx $ctx -StepId 'completed' -State 'completed' -Outputs $outputs `
         -Message $(if ($pendingCount) { 'SecurityInsight is installed. Some grants are still waiting for the right person (see above).' } else { 'SecurityInsight is installed.' })

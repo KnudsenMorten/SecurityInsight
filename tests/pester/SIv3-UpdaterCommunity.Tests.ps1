@@ -26,7 +26,8 @@ BeforeAll {
     Mock Invoke-RestMethod { $script:RealHttp.Add([string]$Uri); throw 'no network in tests' }
     # the run's stages to Invardia are their own suite (SIv3-UpdateTrack); here they are recorded only
     $script:Tracked = New-Object System.Collections.Generic.List[string]
-    Mock Invoke-SIUpdaterTrackHook { $script:Tracked.Add([string]$What) }
+    $script:TrackedKey = New-Object System.Collections.Generic.List[string]   # ... with leave to use the stored install key
+    Mock Invoke-SIUpdaterTrackHook { $script:Tracked.Add([string]$What); if (-not $NoKey) { $script:TrackedKey.Add([string]$What) } }
 
     function script:B64Url([byte[]]$b) { [Convert]::ToBase64String($b).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
     $script:Rsa = [System.Security.Cryptography.RSA]::Create(2048)
@@ -114,6 +115,7 @@ BeforeAll {
         $w
     }
     function script:Invoke-Run($World, [string]$Deployed = '3.0.0', [hashtable]$Env = @{}, [string[]]$Blocked = @(), [switch]$SecurityOnly) {
+        $ringRec = "$($Env['SI_UPDATER_RING'])"; $World.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
         $log = @(Invoke-SIUpdaterFromInvardia -SecurityOnly:$SecurityOnly -Env $Env -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Blocked $Blocked -Store $null -Deployed $Deployed `
                     -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
         $rc = @($log | Where-Object { $_ -is [int] }) | Select-Object -Last 1
@@ -146,7 +148,8 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
     It 'the manifest address follows the licence, then the recorded edition -- never the files the image carries' {
         (Resolve-SIUpdaterUpdateRoute -HasLicence $true -Edition 'community').Route | Should -Be 'invardia' -Because 'a licence decides'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'community').Route | Should -Be 'community'
-        (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition '' -Source 'community').Route | Should -Be 'community' -Because 'an install made before the tag: the job''s recorded source'
+        # DATA-SI3-B011: -Source is the setting SI_Updater_Source (the install's database), never the job's SI_UPDATER_SOURCE
+        (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition '' -Source 'community').Route | Should -Be 'community' -Because 'no record yet: the update source set for this install'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro' -Source 'community').Route | Should -Be 'invardia' -Because 'a Pro install waiting for its licence never takes the Community package'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition '' -Source 'invardia').Route | Should -Be 'invardia'
     }
@@ -180,16 +183,19 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         { Get-SIUpdaterCommunityManifestUri -BaseUrl 'https://x' -Ring 4 } | Should -Throw
     }
     It 'no ring recorded: the Community route takes ring 3 (broad); the install route keeps "no ring, no pull"' {
-        (Resolve-SIUpdaterInvardiaRing -EnvRing '' -DefaultRing 3 -Channel community).Ring | Should -Be 3
-        (Resolve-SIUpdaterInvardiaRing -EnvRing '').Ring | Should -BeNullOrEmpty
-        (Resolve-SIUpdaterInvardiaRing -EnvRing '1' -DefaultRing 3 -Channel community).Ring | Should -Be 1 -Because 'ring 1 is a ring for a Community install too'
+        (Resolve-SIUpdaterInvardiaRing -DefaultRing 3 -Channel community).Ring | Should -Be 3
+        (Resolve-SIUpdaterInvardiaRing).Ring | Should -BeNullOrEmpty
+        (Resolve-SIUpdaterInvardiaRing -RecordedRing '1' -DefaultRing 3 -Channel community).Ring | Should -Be 1 -Because 'ring 1 is a ring for a Community install too (the recorded ring)'
     }
-    It 'SI_UPDATER_COMMUNITY_BASE_URL overrides Invardia''s base (https only); http is refused and Invardia read' {
-        $w = New-World (New-Channel @{}) @{}
-        $null = Invoke-Run $w -Env @{ SI_UPDATER_COMMUNITY_BASE_URL = 'https://test.example' }
+    It 'the community base is Invardia''s; a test seam may name another (https only); http is refused and Invardia read; the job''s SI_UPDATER_COMMUNITY_BASE_URL is never read (DATA-SI3-B011)' {
+        $w0 = New-World (New-Channel @{}) @{}
+        $null = Invoke-Run $w0 -Env @{ SI_UPDATER_COMMUNITY_BASE_URL = 'https://test.example' }
+        $w0.ChannelReads | Should -Be @('https://invardia.com/api/updates/securityinsight/community/3')
+        $w = New-World (New-Channel @{}) @{}; $w.Seams['CommunityBaseUrl'] = 'https://test.example'
+        $null = Invoke-Run $w
         $w.ChannelReads | Should -Be @('https://test.example/api/updates/securityinsight/community/3')
-        $w2 = New-World (New-Channel @{}) @{}
-        $r2 = Invoke-Run $w2 -Env @{ SI_UPDATER_COMMUNITY_BASE_URL = 'http://test.example' }
+        $w2 = New-World (New-Channel @{}) @{}; $w2.Seams['CommunityBaseUrl'] = 'http://test.example'
+        $r2 = Invoke-Run $w2
         $w2.ChannelReads | Should -Be @('https://invardia.com/api/updates/securityinsight/community/3')
         $r2.Log | Should -Match 'not https'
     }
@@ -237,16 +243,17 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $r.State.code.appliedSequence | Should -Be 7
         $w.Sizings.Count | Should -Be 1
     }
-    It 'a manualStep HOLDS the release (nothing downloaded); SI_UPDATER_ACCEPT_MANUAL_STEP=community:<n> (or code:<n>) releases exactly it' {
+    It 'a manualStep HOLDS the release (nothing downloaded); an Admin''s acceptance (kind community or code, <n>) releases exactly it (DATA-SI3-B011: a Settings page row, never the job''s variable)' {
         $e = New-Entry $script:Z301 '3.0.1' 3 8 -Extra @{ manualStep = 'make a database backup first' }
         $w = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.0.1') = $script:Z301 }
         $r = Invoke-Run $w
         $r.Code | Should -Be 0; $r.State.code.lastAction | Should -Be 'hold'; $r.State.code.hold | Should -Not -BeNullOrEmpty
         $w.Downloads.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0
-        foreach ($acc in 'community:8', 'code:8') {
+        foreach ($acc in '{"kind":"community","sequence":8}', '{"kind":"code","sequence":8}') {
             $script:Rolls.Clear()
             $w2 = New-World (New-Channel @{ 3 = $e }) @{ (Url '3.0.1') = $script:Z301 }
-            $null = Invoke-Run $w2 -Env @{ SI_UPDATER_ACCEPT_MANUAL_STEP = $acc }
+            $accRow = $acc; $w2.Seams['ManualStepAccept'] = { @($accRow) }.GetNewClosure()
+            $null = Invoke-Run $w2
             $script:Rolls.Count | Should -Be 1 -Because $acc
         }
     }
@@ -393,7 +400,8 @@ Describe 'COMPAT: an existing Community install keeps what its earlier updater a
         Merge-SIUpdaterCommunityState -State (ConvertFrom-SIInvardiaUpdateState -Json '') -Json '' | Should -BeFalse
     }
     It 'the manifest address moved (a Community install got a licence): the applied sequence starts again from the version rule' {
-        $w = New-World (New-Channel @{}) @{} -Edition 'community'
+        # (3.1.122: a valid Pro licence for this tenant makes the install Pro before the update step reads the edition)
+        $w = New-World (New-Channel @{}) @{} -Edition 'pro'
         $w.Vault['SI-Update-State'] = '{"source":"community","channel":"community","code":{"appliedSequence":40,"appliedVersion":"3.0.2"}}'
         $w.Vault['SI-License'] = 'a licence file'
         $r = Invoke-Run $w -Deployed '3.0.2' -Env @{ SI_UPDATER_RING = '3' }
@@ -468,34 +476,209 @@ Describe 'NEGATIVE: what the Community route refuses -- nothing is rolled' {
     }
 }
 
+Describe 'an installed licence counts for the update''s route only where it counts (3.1.122)' {
+    # recorded edition x yes to "Connect this install to Invardia" x licence -> route, key claim, what leaves the install.
+    # A changed cell (it was: the install route, and a claim with that licence) is marked Changed; no other cell may move.
+    BeforeDiscovery {
+        $table = @(foreach ($rec in 'pro', 'community', 'none') { foreach ($yes in 'yes', 'no', 'not set') { foreach ($lic in 'valid', 'expired', 'grace', 'other tenant', 'unreadable', 'none') {
+            $changed = ($rec -eq 'community' -and $yes -ne 'yes' -and $lic -in 'expired', 'other tenant', 'unreadable')
+            $commRoute = $changed -or ($rec -eq 'community' -and $lic -eq 'none')
+            @{ Rec = $rec; Yes = $yes; Lic = $lic; Changed = $changed; Route = $(if ($commRoute) { 'community' } else { 'invardia' })
+               Claim = $(if ($changed) { 'none' } elseif ($lic -ne 'none') { 'licence' } elseif ($rec -eq 'community' -and $yes -eq 'yes') { 'community' } else { 'none' }) }
+        } } })
+    }
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'engine\SI-FeatureCatalog.ps1')
+        $script:Tid = '11111111-2222-3333-4444-555555555555'   # the tenant of the identity's own token (New-World)
+        $script:Clock = [datetime]::new(2026, 10, 27, 18, 30, 0, [DateTimeKind]::Utc)
+        $rq = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest('CN=SI-Test-Licensing', $script:Rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $script:LicCert = [Convert]::ToBase64String($rq.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddYears(1)).Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+        function script:New-LicText([int]$FromDays, [int]$ToDays, [string]$Tenant = $script:Tid) {
+            $day = { param($n) $script:Clock.Date.AddDays($n).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+            $raw = [Text.Encoding]::UTF8.GetBytes(([ordered]@{ licenseId = 'lic-1'; customer = 'Test Customer'; sku = 'Pro'; features = @('correlation'); tenantIds = @($Tenant); validFrom = (& $day $FromDays); validTo = (& $day $ToDays); graceDays = 30 } | ConvertTo-Json -Compress))
+            $sig = $script:Rsa.SignData($raw, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            [ordered]@{ product = 'SecurityInsight'; payloadB64 = [Convert]::ToBase64String($raw); signature = [Convert]::ToBase64String($sig) } | ConvertTo-Json -Compress
+        }
+        $script:LicTexts = @{ 'valid' = (New-LicText -30 300); 'expired' = (New-LicText -400 -100); 'grace' = (New-LicText -400 -10); 'unreadable' = 'this is no licence file'; 'none' = ''
+                              'other tenant' = (New-LicText -30 300 '99999999-8888-7777-6666-555555555555') }
+        $script:Verify = { Get-SILicense -SecretText $script:CellText -TrustedCertsB64 @($script:LicCert) -Now $script:Clock }
+        function script:Set-Cell([string]$Yes, [string]$Lic) {
+            $v = @{}; if ($Yes -ne 'not set') { $v['SI_Invardia_Connect'] = $(if ($Yes -eq 'yes') { 'on' } else { 'off' }) }
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = $v; Secrets = @{}; Error = '' }
+            $script:CellText = $script:LicTexts[$Lic]; $script:Claims = New-Object System.Collections.Generic.List[string]
+        }
+        function script:New-CellWorld([string]$Channel, [hashtable]$Files, [string]$Rec) {
+            $w = New-World $Channel $Files -Edition $(if ($Rec -eq 'none') { '' } else { $Rec })
+            if ($script:CellText) { $w.Vault['SI-License'] = $script:CellText }
+            $w.Seams.CurrentLicence = $script:Verify
+            $w.Seams.ClaimHttp = { param($u, $b) $script:Claims.Add([string]$b); [pscustomobject]@{ Status = 0; Body = ''; RetryAfter = 0; Error = 'offline in tests' } }
+            $w
+        }
+        $script:NoCount = 'licence: the installed licence does not count here'
+        $script:SavedSet = $global:SI_UpdaterSettings
+    }
+    BeforeEach {
+        $script:Rolls = New-Object System.Collections.Generic.List[object]
+        Mock Invoke-SIUpdaterRoll { $script:Rolls.Add($Version); [pscustomobject]@{ Code = 0; Held = $false; Reason = '' } }
+        $script:Tracked.Clear(); $script:TrackedKey.Clear()
+    }
+    AfterEach { $global:SI_UpdaterSettings = $script:SavedSet; $global:SI_UpdaterConnected = $null }
+    It 'the licences of the table are what their names say' {
+        foreach ($p in @(@('valid', 'Valid'), @('expired', 'Expired'), @('grace', 'Grace'), @('other tenant', 'Valid'), @('unreadable', 'Invalid'))) { $script:CellText = $script:LicTexts[$p[0]]; (& $script:Verify).Status | Should -Be $p[1] -Because $p[0] }
+    }
+    It 'recorded <Rec>, said yes: <Yes>, licence: <Lic> -> route <Route>, claim: <Claim> (changed: <Changed>)' -ForEach $table {
+        Set-Cell $Yes $Lic
+        $w = New-CellWorld (New-Channel @{}) @{} $Rec
+        $r = Invoke-Run $w -Env @{ SI_UPDATER_RING = '3' }
+        $r.State.channel | Should -Be $Route
+        # the key claim: with the licence, as a Community install, or none
+        $script:Claims.Count | Should -Be $(if ($Claim -eq 'none') { 0 } else { 1 })
+        if ($Claim -eq 'licence') { ($script:Claims[0] | ConvertFrom-Json).licence | Should -Be $script:CellText }
+        if ($Claim -eq 'community') { $b = $script:Claims[0] | ConvertFrom-Json; $b.edition | Should -Be 'community'; $b.PSObject.Properties['licence'] | Should -BeNullOrEmpty }
+        # what else is sent: the anonymous read of the ring's manifest on the Community route, nothing without a key on the install route
+        $w.ChannelReads.Count | Should -Be $(if ($Route -eq 'community') { 1 } else { 0 })
+        $w.ProPulls.Count | Should -Be 0
+        $global:SI_UpdaterConnected | Should -Be ($Route -eq 'invardia' -or $Yes -eq 'yes')
+        # one plain line why, only where a licence was left out
+        ([regex]::Matches($r.Log, [regex]::Escape($script:NoCount))).Count | Should -Be $(if ($Changed) { 1 } else { 0 })
+        # a changed cell went the install route before (a licence text was there), every other cell goes where it went
+        $was = (Resolve-SIUpdaterUpdateRoute -HasLicence ([bool]$script:CellText) -Edition $(if ($Rec -eq 'none') { '' } else { $Rec })).Route
+        ($was -ne $Route) | Should -Be $Changed
+    }
+    It 'the line says why: <Lic>' -ForEach @(@{ Lic = 'expired'; Why = 'it has expired' }, @{ Lic = 'other tenant'; Why = 'it does not name this tenant' }, @{ Lic = 'unreadable'; Why = 'it could not be read or verified' }) {
+        Set-Cell 'not set' $Lic
+        (Invoke-Run (New-CellWorld (New-Channel @{}) @{} 'community') -Env @{ SI_UPDATER_RING = '3' }).Log | Should -Match ([regex]::Escape("$($script:NoCount) -- $Why"))
+    }
+    It 'a stored install key is not used and not changed: a release is installed from the Community route, the run''s tracking has no leave to use the key (<Lic>, said yes: <Yes>)' -ForEach @(@{ Lic = 'expired'; Yes = 'no' }, @{ Lic = 'other tenant'; Yes = 'no' }, @{ Lic = 'unreadable'; Yes = 'no' }, @{ Lic = 'none'; Yes = 'no' }, @{ Lic = 'none'; Yes = 'not set' }) {
+        Set-Cell $Yes $Lic
+        $w = New-CellWorld (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 } 'community'
+        $w.Vault['SI-Invardia-InstallKey'] = 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+        $r = Invoke-Run $w -Env @{ SI_UPDATER_RING = '3' }
+        $r.Code | Should -Be 0; $script:Rolls.Count | Should -Be 1
+        $w.ProPulls.Count | Should -Be 0; $script:Claims.Count | Should -Be 0
+        $script:Tracked | Should -Contain 'open'; $script:TrackedKey.Count | Should -Be 0
+        $w.Vault['SI-Invardia-InstallKey'] | Should -Be 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+        "$($w.Vault['SI-License'])" | Should -Be $script:CellText
+    }
+    It 'a Community install that said yes, without a licence: its run is tracked with its own key, as before' {
+        Set-Cell 'yes' 'none'
+        $w = New-CellWorld (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 } 'community'
+        $w.Vault['SI-Invardia-InstallKey'] = 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+        (Invoke-Run $w -Env @{ SI_UPDATER_RING = '3' }).Code | Should -Be 0
+        $script:TrackedKey | Should -Contain 'open'
+    }
+    It 'a vault that does not give the licence, or a tenant that cannot be proven: not counted at a Community install without its yes; a Pro install is not asked' {
+        Set-Cell 'not set' 'valid'
+        $bad = @{ ReadSecret = { param($n) throw 'the vault does not answer' } }
+        foreach ($yes in $false, $true) { $r = Get-SIUpdaterInstalledLicence -Edition 'community' -SaidYes $yes -Seams $bad; $r.Installed | Should -BeFalse; $r.NotKnown | Should -BeTrue; $r.Refused | Should -BeFalse; $r.UseKey | Should -BeFalse; $r.Why | Should -Not -BeNullOrEmpty }
+        $r = Get-SIUpdaterInstalledLicence -Edition 'pro' -Seams $bad; $r.Installed | Should -BeFalse; $r.NotKnown | Should -BeTrue; $r.Refused | Should -BeFalse; $r.UseKey | Should -BeTrue
+        $s = @{ ReadSecret = { param($n) $script:CellText }; TenantId = { throw 'no token' }; CurrentLicence = $script:Verify }
+        $r = Get-SIUpdaterInstalledLicence -Edition 'community' -Seams $s; $r.Installed | Should -BeFalse; $r.NotKnown | Should -BeTrue; $r.UseKey | Should -BeFalse; $r.Why | Should -Match 'could not be proven'
+        $s.CurrentLicence = { throw 'never looked at' }
+        foreach ($a in @(@{ Edition = 'pro' }, @{ Edition = '' }, @{ Edition = 'community'; SaidYes = $true })) { (Get-SIUpdaterInstalledLicence @a -Seams $s).Installed | Should -BeTrue }
+        # 3.1.122: a licence secret that does not exist (the vault answers "not there": nothing) is NO LICENCE, never "not known": an
+        # ordinary connected Community install goes on using its install key
+        $none = @{ ReadSecret = { param($n) $null }; TenantId = { throw 'never asked' }; CurrentLicence = { throw 'never looked at' } }
+        $r = Get-SIUpdaterInstalledLicence -Edition 'community' -SaidYes $true -Seams $none; $r.Installed | Should -BeFalse; $r.NotKnown | Should -BeFalse; $r.Refused | Should -BeFalse; $r.UseKey | Should -BeTrue
+        $r = Get-SIUpdaterInstalledLicence -Edition 'community' -Seams $none; $r.NotKnown | Should -BeFalse; $r.UseKey | Should -BeFalse -Because 'it did not say yes'
+        # a cleared secret is no licence, and nothing is said
+        $script:CellText = '-'; $r = Get-SIUpdaterInstalledLicence -Edition 'community' -Seams $s; $r.Installed | Should -BeFalse; $r.Refused | Should -BeFalse
+    }
+    It '3.1.122 NOT KNOWN is not "no licence": recorded <Rec>, said yes: <Yes>, the vault does not give the licence -> route <Route>, no key, no other edition, and the line says so' -ForEach @(
+        @{ Rec = 'community'; Yes = 'not set'; Route = 'community' }, @{ Rec = 'community'; Yes = 'yes'; Route = 'community' }, @{ Rec = 'pro'; Yes = 'not set'; Route = 'invardia' }) {
+        Set-Cell $Yes 'valid'
+        $w = New-CellWorld (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 } $Rec
+        $w.Vault['SI-Invardia-InstallKey'] = 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+        $w.Seams.ReadSecret = { param($n) if ($n -eq 'SI-License') { throw 'the vault does not answer' }; if ($w.Vault.ContainsKey($n)) { $w.Vault[$n] } else { $null } }.GetNewClosure()
+        $r = Invoke-Run $w -Env @{ SI_UPDATER_RING = '3' }
+        $r.State.channel | Should -Be $Route
+        if ($Rec -eq 'community') {
+            $r.Code | Should -Be 0; $script:Rolls.Count | Should -Be 1 -Because 'an install whose vault cannot be read never loses its updates'
+            $w.ProPulls.Count | Should -Be 0; $script:Claims.Count | Should -Be 0; $script:TrackedKey.Count | Should -Be 0 -Because 'no key is sent'
+            $r.Log | Should -Match 'the licence could not be read, this run stays Community, the next run asks again'
+        }
+        $r.Log | Should -Not -Match 'no licence:|no licence \(|has no licence|does not count here'
+        $w.Vault['SI-Invardia-InstallKey'] | Should -Be 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+        # nothing in this answer can write an edition: the change to Pro needs a licence that counts (Invoke-SIUpdaterEditionFromLicence)
+        $r.Log | Should -Not -Match 'edition is now|recorded edition changed'
+    }
+    It 'the route says "not known" in its reason, never "no licence"; the route is the one of a run without a licence' {
+        foreach ($a in @(@{ Edition = 'community' }, @{ Edition = ''; Source = 'community' })) {
+            $k = Resolve-SIUpdaterUpdateRoute -HasLicence $false @a -LicenceNotKnown; $k.Route | Should -Be 'community'
+            $k.Reason | Should -Match 'the licence could not be read'; $k.Reason | Should -Not -Match 'no licence'
+            (Resolve-SIUpdaterUpdateRoute -HasLicence $false @a).Reason | Should -Match 'no licence'
+        }
+        $p = Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro' -LicenceNotKnown; $p.Route | Should -Be 'invardia'; $p.Reason | Should -Be (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro').Reason
+    }
+    It 'the forced update''s check: not known at a recorded Community install (said yes: <Yes>) sends no key and says why' -ForEach @(@{ Yes = 'not set' }, @{ Yes = 'yes' }) {
+        Set-Cell $Yes 'valid'
+        $script:Keys2 = New-Object System.Collections.Generic.List[string]
+        Mock Read-SIUpdaterForceSignal { $script:Keys2.Add([string]$InstallKey); [pscustomobject]@{ Signal = $null; Why = $(if ($InstallKey) { '' } else { 'no install key' }) } }
+        $r = Invoke-SIUpdaterForceCheck -Env @{} -Store $null -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Clock -Seams @{
+            InstallKey = { 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' }; InstallRing = { '3' }; Edition = { 'community' }
+            Licence = @{ ReadSecret = { param($n) throw 'the vault does not answer' }; TenantId = { $script:Tid }; CurrentLicence = $script:Verify } }
+        $r.Action | Should -Be 'none'; $r.Line | Should -Match 'the licence could not be read'; @($script:Keys2) | Should -Be @('')
+    }
+    It 'the forced update''s check asks the same: recorded <Rec>, said yes: <Yes>, licence: <Lic> -> the stored key is used: <Used>' -ForEach @(
+        @{ Rec = 'community'; Yes = 'not set'; Lic = 'expired'; Used = $false }, @{ Rec = 'community'; Yes = 'no'; Lic = 'other tenant'; Used = $false }, @{ Rec = 'community'; Yes = 'no'; Lic = 'unreadable'; Used = $false }
+        @{ Rec = 'community'; Yes = 'no'; Lic = 'none'; Used = $false }, @{ Rec = 'community'; Yes = 'not set'; Lic = 'none'; Used = $false }, @{ Rec = 'community'; Yes = 'yes'; Lic = 'none'; Used = $true }
+        @{ Rec = 'community'; Yes = 'no'; Lic = 'valid'; Used = $true }, @{ Rec = 'community'; Yes = 'not set'; Lic = 'grace'; Used = $true }, @{ Rec = 'community'; Yes = 'yes'; Lic = 'expired'; Used = $true }
+        @{ Rec = 'pro'; Yes = 'not set'; Lic = 'expired'; Used = $true }, @{ Rec = 'pro'; Yes = 'no'; Lic = 'unreadable'; Used = $true }, @{ Rec = 'pro'; Yes = 'not set'; Lic = 'none'; Used = $true }) {
+        Set-Cell $Yes $Lic
+        $script:CellRec = $Rec; $script:Keys2 = New-Object System.Collections.Generic.List[string]; $script:Said2 = New-Object System.Collections.Generic.List[string]
+        Mock Write-UpdLog { $script:Said2.Add([string]$m) }
+        Mock Read-SIUpdaterForceSignal { $script:Keys2.Add([string]$InstallKey); [pscustomobject]@{ Signal = $null; Why = $(if ($InstallKey) { '' } else { 'no install key' }) } }
+        $r = Invoke-SIUpdaterForceCheck -Env @{} -Store $null -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Clock -Seams @{
+            InstallKey = { 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' }; InstallRing = { '3' }; Edition = { $script:CellRec }
+            Licence = @{ ReadSecret = { param($n) $script:CellText }; TenantId = { $script:Tid }; CurrentLicence = $script:Verify } }
+        $r.Action | Should -Be 'none'
+        @($script:Keys2) | Should -Be @($(if ($Used) { 'inv-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345' } else { '' }))
+        @($script:Said2 | Where-Object { $_ -like 'WARNING: forced update*' }).Count | Should -Be 0 -Because 'a Community install without a key by design is no fault'
+    }
+    It 'ONE rule: the route, the change to Pro and the reports ask Get-SILicenceHere' {
+        foreach ($f in 'container\updater\_shared\SI-UpdaterInvardia.ps1', 'container\updater\_shared\SI-UpdaterLicence.ps1', 'engine\_shared\SI-TelemetrySend.ps1') { [IO.File]::ReadAllText((Join-Path $script:SIRoot $f)) | Should -Match '\(?Get-SILicenceHere -License' -Because $f }
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1')) | Should -Match 'Get-SIUpdaterInstalledLicence -Edition'
+    }
+}
+
 Describe 'the updater runs the same steps for every install' {
     It 'a Community install runs the endpoints and the one client exactly as Pro; the licence ask (it carries the tenant) only after its yes to "Connect this install to Invardia"' {
         Mock Connect-SIUpdaterRest { 'the test identity' }
         Mock Test-SIUpdaterRunNow { $true }
         Mock Invoke-SIUpdaterSecretHandover { [pscustomobject]@{ Report = @() } }
         Mock Invoke-SIUpdaterLicenceRequest { }
+        $script:Order = New-Object System.Collections.Generic.List[string]
+        Mock Invoke-SIUpdaterInstalledLicence { $script:Order.Add('installed licence') }
         Mock Invoke-SIUpdaterRecordEndpoints { @() }
         Mock Get-SIUpdaterDeployed { '3.0.0' }
         Mock Get-SIUpdaterAutoSwitches { $null }
         Mock Get-SIUpdaterInstallEdition { 'community' }
-        Mock Invoke-SIUpdaterFromInvardia { 0 }
+        Mock Invoke-SIUpdaterFromInvardia { $script:Order.Add('update'); 0 }
         $savedConn = $global:SI_Invardia_Connect; $global:SI_Invardia_Connect = $null
+        $savedSet = $global:SI_UpdaterSettings
         try {
+            # DATA-SI3-030: the consent is the setting SI_Invardia_Connect (the tests' settings seam), never the job's SI_INVARDIA_CONNECT
+            $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Invardia_Connect = 'off' }; Secrets = @{}; Error = '' }
             $e = @{ SI_UPDATER_TENANT_ID = '11111111-2222-3333-4444-555555555555'; SI_UPDATER_CLIENT_ID = 'cid'; SI_UPDATER_SUBSCRIPTION_ID = 'sub'; SI_UPDATER_RESOURCE_GROUP = 'rg'
                     SI_UPDATER_ACR = 'acr'; SI_UPDATER_KEY_VAULT = 'kv'; SI_UPDATER_AUTH = 'ManagedIdentity'; SI_UPDATER_SOURCE = 'community'; SI_INVARDIA_CONNECT = 'off' }
             (Invoke-SIUpdater -Env $e 6>$null) | Should -Be 0
             Should -Invoke Invoke-SIUpdaterFromInvardia -Times 1 -Exactly -ParameterFilter { $Deployed -eq '3.0.0' -and $ResourceGroup -eq 'rg' }
             Should -Invoke Invoke-SIUpdaterLicenceRequest -Times 0 -Exactly -Because 'a Community install that did not say yes sends nothing that identifies it'
             $global:SI_UpdaterConnected | Should -BeFalse
-            $e.SI_INVARDIA_CONNECT = 'on'
+            # 3.1.122: the installed licence is verified all the same (offline), quietly when there is none, and before the update reads the edition
+            Should -Invoke Invoke-SIUpdaterInstalledLicence -Times 1 -Exactly -ParameterFilter { $QuietWithoutLicence -and $Env.SI_UPDATER_KEY_VAULT -eq 'kv' }
+            ($script:Order -join ' > ') | Should -Be 'installed licence > update'
+            $e.SI_INVARDIA_CONNECT = 'off'; $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_Invardia_Connect = 'on' }; Secrets = @{}; Error = '' }
             (Invoke-SIUpdater -Env $e 6>$null) | Should -Be 0
             Should -Invoke Invoke-SIUpdaterLicenceRequest -Times 1 -Exactly -Because 'connected: it asks Invardia like Pro; the answer decides the features'
-        } finally { $global:SI_Invardia_Connect = $savedConn; $global:SI_UpdaterConnected = $null }
+            Should -Invoke Invoke-SIUpdaterInstalledLicence -Times 1 -Exactly -Because 'connected: the licence request verifies the installed licence itself'
+        } finally { $global:SI_Invardia_Connect = $savedConn; $global:SI_UpdaterConnected = $null; $global:SI_UpdaterSettings = $savedSet }
     }
     It 'a Pro install (the install route) is connected and asks for its licence, as before; the Community route only after the yes' {
-        Test-SIUpdaterInvardiaConnected -Route 'invardia' -Get { param($k) '' } | Should -BeTrue
-        Test-SIUpdaterInvardiaConnected -Route 'community' -Get { param($k) '' } | Should -BeFalse
-        Test-SIUpdaterInvardiaConnected -Route 'community' -Get { param($k) if ($k -eq 'SI_INVARDIA_CONNECT') { 'on' } else { '' } } | Should -BeTrue
+        Test-SIUpdaterInvardiaConnected -Route 'invardia' -Value '' | Should -BeTrue
+        Test-SIUpdaterInvardiaConnected -Route 'community' -Value '' | Should -BeFalse
+        Test-SIUpdaterInvardiaConnected -Route 'community' -Value 'on' | Should -BeTrue
+        Test-SIUpdaterInvardiaConnected -Route 'community' -Value '' -Get { param($k) if ($k -eq 'SI_INVARDIA_CONNECT') { 'on' } else { '' } } | Should -BeFalse -Because 'DATA-SI3-030: the job''s variable is never read'
     }
     It 'the updater job''s setup: one client for both editions, rings 0-3 for a Community install, the edition never read from the files the copy carries' {
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Install-SIUpdaterJob.ps1'))
@@ -519,10 +702,12 @@ Describe 'the updater runs the same steps for every install' {
         } finally { if ($global:SI_UpdaterFailures) { $global:SI_UpdaterFailures.Clear() } }
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         [regex]::Match($src, '(?s)function Invoke-SIUpdaterFailureReport \{.*?\r?\n\}').Value | Should -Not -Match '(?i)community'
-        # the report's context follows the run's connection (framework PRO-COMMUNITY-SAME, opt-in): not connected = edition
-        # community = the telemetry client's Connected gate sends nothing (SIv3-ProCommunitySame proves the gate)
+        # DATA-SI3-034: the report's edition is the install's RECORDED edition (no record: pro only with an install key) --
+        # a Community install is never reported as Pro for being connected; the telemetry client's Connected gate still
+        # decides whether anything is sent (SIv3-ProCommunitySame proves the gate)
         $ut = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterTelemetry.ps1'))
-        $ut | Should -Match ([regex]::Escape('elseif ($global:SI_UpdaterConnected -eq $false) { ''community'' }'))
+        $ut | Should -Match ([regex]::Escape('$edition = Resolve-SIUpdaterTelemetryEdition -InstallKey "$InstallKey"'))
+        $ut | Should -Not -Match ([regex]::Escape('elseif ($global:SI_UpdaterConnected -eq $true) { ''pro'' }'))
     }
     It 'the roll steps ship in their own file and the one client loads them' {
         $steps = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterRollSteps.ps1'))

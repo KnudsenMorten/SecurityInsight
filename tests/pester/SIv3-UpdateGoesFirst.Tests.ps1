@@ -13,6 +13,8 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
+    # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-CollectionRunGate.ps1'))
     . ([IO.Path]::Combine($script:SIRoot, 'container', 'updater', '_shared', 'SI-UpdaterRunGate.ps1'))
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-10-29T12:00:00', 'Utc')

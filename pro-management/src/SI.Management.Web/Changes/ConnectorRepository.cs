@@ -535,7 +535,7 @@ SELECT N'Saved' AS Outcome;
         };
         SI.Management.Web.Settings.V1Parity.AddGuardParams(prm, paritySeen, parityConfirm, by.Length > 256 ? by[..256] : by, parityWasOn);
         IReadOnlyList<SqlRow> rows;
-        try { rows = await _sql.QueryAsync(WriteSql, prm, ct); }
+        try { rows = await _sql.WriteUnitAsync(WriteSql, prm, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException && ex.Message.Contains(SI.Management.Web.Settings.V1Parity.ChangedWhileWritten, StringComparison.Ordinal))
         {
             return new WriteResult(WriteStatus.Refused, $"connector {w.Name}: not armed -- {SI.Management.Web.Settings.V1Parity.ChangedWhileWritten}; nothing was written -- stage it again");

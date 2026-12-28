@@ -719,7 +719,7 @@ function Invoke-SIAzRestRequest {
         # caller can SAY it (the retries were Write-Verbose only: a run that retried a hung read for half an hour printed nothing)
         [scriptblock]$OnRetry
     )
-    $refreshed = $false; $force = $false; $regTried = $false
+    $refreshed = $false; $force = $false; $regTried = $false; $regNote = ''
     # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call (no retry, no token)
     if ($Audience -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
     # #548: inside an Invardia support session every call SecurityInsight makes as the support app goes through Invardia's
@@ -756,8 +756,26 @@ function Invoke-SIAzRestRequest {
                 $subId = if ($Uri -match '(?i)/subscriptions/([0-9a-f-]{36})') { $Matches[1] } else { '' }
                 if ($ns -and $subId) {
                     $reg = Invoke-SIArmProviderRegisterWait -SubscriptionId $subId -Namespace $ns -Auth $Auth
-                    if ($reg.Registered) { $attempt = 0; continue }
+                    # INSTALL-PROVIDERS-1 v2: Azure accepted the registration = the write is sent once more, also when it still
+                    # reads Registering after the wait (one region is ready before all of them are)
+                    if ($reg.Accepted) {
+                        if (-not $reg.Registered) { $regNote = $reg.Note }
+                        $attempt = 0; continue
+                    }
+                    $regNote = $reg.Note
                 }
+            }
+        }
+        # (INSTALL-PROVIDERS-1 point 3) a create that stays refused says what to do, never only Azure's own 409 text -- also to a
+        # caller that takes the 409 back itself
+        $regText = ''
+        if ($regNote -and $code -eq 409) {
+            $c409 = [string]$r.Content
+            if ($AsBytes -and $r.Bytes) { try { $c409 = [System.Text.Encoding]::UTF8.GetString($r.Bytes) } catch { } }
+            $e409 = ''; try { if ($r.Headers -and $r.Headers['x-ms-error-code']) { $e409 = [string]$r.Headers['x-ms-error-code'] } } catch { }
+            if (Test-SIArmMissingRegistration -Message ('{0} {1}' -f $e409, $c409)) {
+                $regText = 'MissingSubscriptionRegistration -- ' + $regNote
+                if (-not $AsBytes) { $r.Content = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'MissingSubscriptionRegistration'; message = $regNote } }) }
             }
         }
         if ($AllowStatus -contains $code) { return $r }
@@ -777,6 +795,7 @@ function Invoke-SIAzRestRequest {
         $errCode = ''
         if ($r.Headers -and $r.Headers['x-ms-error-code']) { $errCode = ' ' + [string]$r.Headers['x-ms-error-code'] }
         $resp = [pscustomobject]@{ StatusCode = $code; Content = $body; Headers = $r.Headers }
+        if ($regText) { $body = $regText }
         throw (New-SIAzRestError -Message ("{0} failed. HTTP Status: {1} ({2}){3} Response: {4}" -f $What, $code, (Get-SIAzRestStatusName $code), $errCode, $body) -Response $resp)
     }
     throw ("{0} failed after {1} attempts." -f $What, $MaxAttempts)
@@ -792,11 +811,13 @@ function Get-SIResourceProviderList {
         (setup Get-SISetupResourceProviderList) and the update (setup\Invoke-SIContainerUpdate.ps1) check and register these
         before their first resource. Container Apps (Microsoft.App), the registry, the workspace, diagnostic settings and data
         collection (Microsoft.Insights), the managed identities, the Key Vault, the storage account; Pro adds Azure SQL.
-        Microsoft.Network is NOT listed: SecurityInsight creates no network resource.
+        -Private: the install makes private endpoints, DNS zones and links (Microsoft.Network) too -- in its own subscription, and in
+        the ones its network, central DNS zones or hub are in (Get-SIPrivateNetworkSubscriptions). A public install makes none.
     #>
-    param([switch]$Pro)
+    param([switch]$Pro, [switch]$Private)
     $l = @('Microsoft.App', 'Microsoft.OperationalInsights', 'Microsoft.Insights', 'Microsoft.ContainerRegistry', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault', 'Microsoft.Storage')
     if ($Pro) { $l += 'Microsoft.Sql' }
+    if ($Private) { $l += 'Microsoft.Network' }
     $l
 }
 
@@ -817,12 +838,15 @@ function Get-SIArmMissingRegistrationNamespace {
 
 function Invoke-SIArmProviderRegisterWait {
     <#
-        #1516: registers -Namespace in -SubscriptionId (POST .../register) and waits until it reads Registered, polling every
-        10 s, at most $global:SI_ArmProviderWaitSeconds (default 300). $global:SI_ArmBusySleep { param($Seconds) } is the test
-        seam for the waits (as the busy retry's). NEVER THROWS. @{ Registered; State; Waited }.
+        #1516, INSTALL-PROVIDERS-1 v2: registers -Namespace in -SubscriptionId (POST .../register) and waits until it reads
+        Registered, polling every 10 s with a line every minute, at most $global:SI_ArmProviderWaitSeconds (default 900: 15 minutes).
+        $global:SI_ArmBusySleep { param($Seconds) } is the test seam for the waits (as the busy retry's). NEVER THROWS.
+        A register call that is refused (an account with rights on the resource group only): the state is read once -- Registering or
+        Registered (somebody else registered it, as setup asked) counts as accepted and is waited for; anything else is not.
+        @{ Accepted (Azure took the registration); Registered; State; Waited; Note (not Registered: what to do) }.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Namespace, [hashtable]$Auth)
-    $max = 300
+    $max = 900
     $gw = Get-Variable -Scope Global -Name SI_ArmProviderWaitSeconds -ValueOnly -ErrorAction Ignore
     if ($null -ne $gw) { $max = [int]$gw }
     $sleep = Get-Variable -Scope Global -Name SI_ArmBusySleep -ValueOnly -ErrorAction Ignore
@@ -831,9 +855,16 @@ function Invoke-SIArmProviderRegisterWait {
     $script:SIArmRegistering = $true
     try {
         Write-Host ('       Azure has not registered {0} in this subscription yet -- registering it and waiting until it is Registered, then trying again once ...' -f $Namespace) -ForegroundColor DarkYellow
-        # an identity that may not register (no right on the subscription) is not waited for: the create's own error stands
         try { $null = Invoke-SIAzRestRequest -Method POST -Uri ($base + '/register?api-version=2021-04-01') -Body '{}' -Auth $Auth -What ('Registering the resource provider ' + $Namespace) }
-        catch { return [pscustomobject]@{ Registered = $false; State = ('not registered: {0}' -f $_.Exception.Message); Waited = 0 } }
+        catch {
+            $why = $_.Exception.Message; $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
+            $now = ''
+            try { $now = [string]((Invoke-SIAzRestRequest -Method GET -Uri ($base + '?api-version=2021-04-01') -Auth $Auth -What ('Reading the resource provider ' + $Namespace)).Content | ConvertFrom-Json).registrationState } catch { $now = '' }
+            if ($now -notin 'Registering', 'Registered') {
+                return [pscustomobject]@{ Accepted = $false; Registered = $false; State = ('not registered: {0}' -f $why); Waited = 0
+                    Note = ('the resource provider {0} is not registered in subscription {1} (it reads {2}), and this account could not register it{3}. An Owner or Contributor of the subscription registers it (Azure portal: Subscriptions > the subscription > Settings > Resource providers > {0} > Register). Then run the same command again: it goes on from here.' -f $Namespace, $SubscriptionId, $(if ($now) { $now } else { 'no answer' }), $(if ($code) { ' (HTTP {0})' -f $code } else { '' })) }
+            }
+        }
         while ($true) {
             try {
                 $g = Invoke-SIAzRestRequest -Method GET -Uri ($base + '?api-version=2021-04-01') -Auth $Auth -What ('Reading the resource provider ' + $Namespace)
@@ -842,9 +873,15 @@ function Invoke-SIArmProviderRegisterWait {
             if ($state -eq 'Registered' -or $waited -ge $max) { break }
             if ($sleep -is [scriptblock]) { & $sleep 10 } else { Start-Sleep -Seconds 10 }
             $waited += 10
+            if ($waited % 60 -eq 0) { Write-Host ('       still waiting for Azure to finish registering {0} -- {1} min so far (at most {2} min)' -f $Namespace, ($waited / 60), [Math]::Ceiling($max / 60)) -ForegroundColor DarkYellow }
         }
     } finally { $script:SIArmRegistering = $false }
-    [pscustomobject]@{ Registered = ($state -eq 'Registered'); State = $state; Waited = $waited }
+    $note = ''
+    if ($state -ne 'Registered') {
+        $note = 'Azure had not finished registering the resource provider {0} in subscription {1} after {2} minutes (it reads {3}). Run the same command again: it goes on from here. Azure portal: Subscriptions > the subscription > Settings > Resource providers shows when it is Registered.' -f $Namespace, $SubscriptionId, [Math]::Ceiling($waited / 60), $(if ($state) { $state } else { 'no answer' })
+        Write-Host ('       {0} The create is tried once more now.' -f $note) -ForegroundColor Yellow
+    }
+    [pscustomobject]@{ Accepted = $true; Registered = ($state -eq 'Registered'); State = $state; Waited = $waited; Note = $note }
 }
 
 function Invoke-SIResourceProviderEnsure {
@@ -867,6 +904,7 @@ function Invoke-SIResourceProviderEnsure {
     $waited = 0
     while ($open.Count -and $waited -lt $WaitSeconds) {
         & $Sleep $PollSeconds; $waited += $PollSeconds
+        if ($waited % 60 -eq 0) { Write-Host ('       still waiting for Azure to finish registering {0} -- {1} min so far' -f ($open -join ', '), ($waited / 60)) -ForegroundColor DarkYellow }
         $open = @($open | Where-Object { $s = ''; try { $s = [string](& $Get $_) } catch { $s = '' }; $s -ne 'Registered' })
     }
     $done = @($todo | Where-Object { $open -notcontains $_ })

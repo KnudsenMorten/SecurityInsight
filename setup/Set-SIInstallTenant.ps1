@@ -20,11 +20,11 @@
     -Name / -InitialDomain record those words without asking Graph (an install that cannot reach Graph from here). The
     web app's setting "Tenant name (override)" (Settings > Environment) still wins over what is recorded.
 
-    The database comes from SI_ProSqlServer / SI_ProSqlDatabase (load config\SecurityInsight.custom.ps1 first, or give
+    The database comes from SI_ProSqlServer / SI_ProSqlDatabase (give
     -Server / -Database) and is reached as the engine identity, like the other setup\*.ps1 Pro tools.
 
 .EXAMPLE
-    . .\config\SecurityInsight.custom.ps1; .\setup\Set-SIInstallTenant.ps1
+    .\setup\Set-SIInstallTenant.ps1 -Server <sql-server> -Database <database>
 .EXAMPLE
     .\setup\Set-SIInstallTenant.ps1 -Name 'Contoso Ltd' -InitialDomain contoso.onmicrosoft.com    # without Graph
 
@@ -69,7 +69,7 @@ if ($WhatIfPreference) {
     return
 }
 if (-not $Store) {
-    if (-not $Server -or -not $Database) { throw 'the Pro database is not configured: load config\SecurityInsight.custom.ps1 first (SI_ProSqlServer / SI_ProSqlDatabase), or give -Server and -Database' }
+    if (-not $Server -or -not $Database) { throw 'the Pro database is not configured: give -Server and -Database (the install''s database -- settings are never read from a file)' }
     . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
     $Store = New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
 }

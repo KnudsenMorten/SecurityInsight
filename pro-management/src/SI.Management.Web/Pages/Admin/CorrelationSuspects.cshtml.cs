@@ -87,7 +87,7 @@ public sealed class CorrelationSuspectsModel : PageModel
         if (!g.TierConflict || g.Rule == CorrelationSuspectStore.RulePlaceholder) return "";
         static string Name(CorrelationSuspectRow m) => string.IsNullOrWhiteSpace(m.Name) ? m.CiId : m.Name!;
         static string TierWords(CorrelationSuspectRow m) => m.Tier is { } t ? "Tier " + t : "no tier";
-        static string Findings(CorrelationSuspectRow m) => m.OpenFindings is { } f ? Fmt.Int(f) + " finding" + (f == 1 ? "" : "s") : "findings not counted yet";
+        static string Findings(CorrelationSuspectRow m) => m.OpenFindings is { } f ? Found.Counted(f, "finding", "findings") : "findings not counted yet";
         var top = g.Members.Where(m => m.Tier is not null).OrderBy(m => m.Tier).ThenBy(m => m.OpenFindings ?? 0).FirstOrDefault();
         var most = g.Members.OrderByDescending(m => m.OpenFindings ?? -1).ThenBy(m => m.Tier ?? 9).First();
         if (top is null || top.CiId == most.CiId) return "The CIs carry different tiers: " + string.Join("; ", g.Members.Select(m => $"{Name(m)} is {TierWords(m)} ({Findings(m)})")) + ".";

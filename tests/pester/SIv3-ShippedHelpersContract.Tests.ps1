@@ -3,7 +3,7 @@
     SHIPPED HELPERS MUST NOT CONTRADICT THE CONTRACTS THEY SHIP WITH (#143).
 
       * the config sample pulled a storage KEY (storage is OAuth-only);
-      * tools\Run-AllEngines.ps1 killed EVERY launcher process on the host -- scheduled production runs too;
+      * (tools\Run-AllEngines.ps1, which killed every launcher process on the host, is gone with the server route);
       * the GitHub-update preserve list said launchers\ (the folder is launcher\) and never covered the
         *.custom.* overlays, so riskscore.index.custom.csv was overwritten on update;
       * an internal AD domain and an internal company name sat in published files;
@@ -19,30 +19,6 @@ BeforeAll {
     }
 }
 
-Describe 'the config sample does not fetch a storage key' {
-    It 'no SI-StorageKey pull' {
-        (Get-Content -LiteralPath (Join-Path $script:SIRoot 'config\SecurityInsight.custom.sample.ps1') -Raw) |
-            Should -Not -Match "Get-PlatformSecret[^\r\n]*'SI-StorageKey'"
-    }
-}
-
-Describe 'Run-AllEngines closes only its own windows' {
-    BeforeAll {
-        $ast = ParseFile 'tools\Run-AllEngines.ps1'
-        $assign = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$stale' }, $true) | Select-Object -First 1
-        $where  = $assign.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true) | Select-Object -First 1
-        $script:StaleFilter = [scriptblock]::Create($where.ScriptBlock.EndBlock.Extent.Text)
-    }
-    It 'a scheduled production launcher is left alone; this tool''s own -NoExit window is closed' {
-        $mePid = 1; $launcherPattern = 'launcher\.internal-vm\.ps1'
-        $procs = @(
-            [pscustomobject]@{ ProcessId = 10; CommandLine = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\SI\launcher\endpoint\launcher.internal-vm.ps1"' },
-            [pscustomobject]@{ ProcessId = 11; CommandLine = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File "C:\SI\launcher\endpoint\launcher.internal-vm.ps1"' }
-        )
-        $hit = @($procs | Where-Object $script:StaleFilter)
-        @($hit.ProcessId) | Should -Be @(11)
-    }
-}
 
 
 Describe 'no internal names in published files' {
@@ -54,7 +30,9 @@ Describe 'no internal names in published files' {
         $co | Should -Not -BeNullOrEmpty -Because 'LICENSE-PRO names the licensor'
         $rx = '(?i)' + [regex]::Escape($co)
         if (Test-Path -LiteralPath $cmdbDiag) { (Get-Content -LiteralPath $cmdbDiag -Raw) | Should -Not -Match $rx }
-        (Get-Content -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\Setup-SecurityInsight.html') -Raw) | Should -Not -Match $rx
+        # (the setup wizard's page went with the wizard in 3.1.112, DATA-SI3-B007: checked where it still exists)
+        $wiz = Join-Path $script:SIRoot 'setup\ConfigWizard\Setup-SecurityInsight.html'
+        if (Test-Path -LiteralPath $wiz) { (Get-Content -LiteralPath $wiz -Raw) | Should -Not -Match $rx }
     }
 }
 

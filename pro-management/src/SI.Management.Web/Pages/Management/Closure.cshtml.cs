@@ -35,6 +35,11 @@ public sealed class ClosureModel : PageModel
     public long? ClosedFixed => ReasonsKnown ? Buckets.Sum(b => b.ClosedFixed ?? 0) : null;
     public long? ClosedRetired => ReasonsKnown ? Buckets.Sum(b => b.ClosedRetired ?? 0) : null;
     public long? ClosedOther => ReasonsKnown ? Buckets.Sum(b => b.ClosedOther ?? 0) : null;
+    /// 3.1.122: is a period's figure complete -- every run of its days, the reports about vulnerabilities only.
+    public FigureCompleteness Of(LifecycleBucket b) => Found.During(b.Start, Grain switch { Grains.Week => b.Start.AddDays(6), Grains.Month => b.Start.AddMonths(1).AddDays(-1), _ => b.Start }).On("vulnerability");
+    public FigureCompleteness OfPeriod => FigureCompleteness.All(Buckets.Select(Of));
+    public FigureCompleteness OfNow => Found.Now.On("vulnerability");
+
     public long? OpenNow => Buckets.LastOrDefault(b => b.OpenAtEnd is not null)?.OpenAtEnd;
 
     /// False when the open vulnerabilities by severity and tier could not be counted in time (the page says so, no numbers).
@@ -114,7 +119,7 @@ public sealed class ClosureModel : PageModel
             info.Add("Period (days)", Days).Add("Grouping", "per " + Grain);
             info.Notes.AddRange(Errors);
             x.Sheet(info, "Per " + Grain, new[] { "Period", "Period start", "New", "Closed (any reason)", "Closed: fixed", "Closed: asset retired", "Closed: other reason", "Reopened", "Open at end" },
-                Buckets.Select(b => new object?[] { b.Label, b.Start, b.Opened, b.Closed, b.ClosedFixed, b.ClosedRetired, b.ClosedOther, b.Reopened, b.OpenAtEnd }));
+                Buckets.Select(b => new object?[] { b.Label, b.Start, Of(b).Value(b.Opened), Of(b).Value(b.Closed), Of(b).Value(b.ClosedFixed), Of(b).Value(b.ClosedRetired), Of(b).Value(b.ClosedOther), Of(b).Value(b.Reopened), Of(b).Value(b.OpenAtEnd) }));
             x.Sheet(info, "Open by severity and tier", new[] { "Asset tier", "Severity", "Open" },
                 Open.OrderBy(o => o.Tier, StringComparer.Ordinal).ThenBy(o => o.Severity, SeverityOrder.Comparer)
                     .Select(o => new object?[] { ExcelExport.Tier(o.Tier), o.Severity, o.Items }));

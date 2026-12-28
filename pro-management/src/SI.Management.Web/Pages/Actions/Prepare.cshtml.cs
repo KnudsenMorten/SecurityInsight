@@ -39,7 +39,7 @@ public sealed class PrepareModel : PageModel
         var action = _registry.Find(all && Request.Form["allAction"].ToString() is { Length: > 0 } a ? a : Request.Form["action"].ToString());
         if (action is null) { Error = "Choose an action."; return Page(); }
         // the licence first (a paid action without a Pro licence: refused, server side), then the role
-        if (!await _registry.LicensedAsync(action, ct)) return SI.Management.Web.Licensing.ProFeaturePageFilter.Refuse(Request, SI.Management.Web.Licensing.ProFeatures.ForAction(action.Key)!);
+        if (!await _registry.LicensedAsync(action, ct)) return SI.Management.Web.Licensing.ProFeaturePageFilter.Refuse(Request, SI.Management.Web.Licensing.ProFeatures.ForAction(action.Key)!, await _registry.WhyNotAsync(ct));
         if (!await action.OfferedAsync(User, ct)) return AccessResults.Refused(Request, AccessDecision.No($"\"{action.Label}\" is not open to your role"));
         Action = action;
         Selection = FindingSelection.From(Request.Form);

@@ -39,9 +39,9 @@ function Resolve-SIContainerUpdateTarget {
     }
     if (-not $rg -and -not $acr) { return $null }
     if (-not $rg -or -not $acr) {
-        throw ("Container hosting is only half configured (resource group: '{0}', registry: '{1}'). Set both SI_Bootstrap_ResourceGroupName and SI_Bootstrap_AcrName in config\SecurityInsight.custom.ps1, or neither on a VM install." -f $rg, $acr)
+        throw ("Container hosting is only half configured (resource group: '{0}', registry: '{1}'). Give both -ResourceGroupName and -AcrName." -f $rg, $acr)
     }
-    if (-not $sub) { throw 'Container hosting is configured but no subscription could be resolved. Set SI_Bootstrap_SubscriptionId in config\SecurityInsight.custom.ps1.' }
+    if (-not $sub) { throw 'Container hosting is configured but no subscription could be resolved. Give -SubscriptionId.' }
     return [pscustomobject]@{ ResourceGroupName = $rg; AcrName = $acr; SubscriptionId = $sub }
 }
 
@@ -93,7 +93,7 @@ function Get-SIRegistryPullArgs {
     $user = if ($AdminCredential) { [string]$AdminCredential.username }
     $pass = if ($AdminCredential -and $AdminCredential.passwords) { [string]@($AdminCredential.passwords)[0].value }
     if ([string]::IsNullOrWhiteSpace($user) -or [string]::IsNullOrWhiteSpace($pass)) {
-        throw ("Registry '{0}' gives no admin credentials (admin access is disabled -- the secure setting). Run with -UseManagedIdentity so the jobs pull as their identity, or enable admin access on the registry." -f $AcrName)
+        throw ("Registry '{0}' gives no admin credentials (admin access is disabled -- the secure setting). Run with -UseManagedIdentity so the jobs pull as their identity." -f $AcrName)
     }
     @('--registry-username', $user, '--registry-password', $pass)
 }
@@ -207,7 +207,7 @@ function Get-SIContainerRollbackPlan {
 }
 
 # ---- where the containers live, SAVED so every later update can find them (#166) ----------------------
-# Resolve-SIContainerUpdateTarget reads SI_Bootstrap_* from config\SecurityInsight.custom.ps1. Until
+# Resolve-SIContainerUpdateTarget reads SI_Bootstrap_* from the install's settings (its database). Until
 # 2026-09-30 nothing ever WROTE them: the container setup set them in memory for its own run and the
 # config had been written before that step anyway -- so the update hook found "no container hosting",
 # exited 0, and the jobs stayed on the old image with no error. The container setup now saves them here,
@@ -383,13 +383,10 @@ function Save-SIContainerHostingConfig {
     $backup = $null
     if (Test-Path -LiteralPath $ConfigPath) {
         $backup = '{0}.bak.{1:yyyyMMdd-HHmmss}' -f $ConfigPath, (Get-Date)
-        # DATA-SI3-B008: the backup never keeps a secret value -- the ONE backup writer (Save-SIConfigBackup, SI-ConfigMerge.ps1)
-        if (-not (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue)) {
-            $cm = [IO.Path]::Combine($PSScriptRoot, 'SI-ConfigMerge.ps1')
-            if (Test-Path -LiteralPath $cm) { . $cm }
-        }
-        if (Get-Command -Name Save-SIConfigBackup -ErrorAction SilentlyContinue) { Save-SIConfigBackup -Backup $backup -Text $old }
-        else { [IO.File]::WriteAllText($backup, "# SecurityInsight: the previous file is not kept in this backup (it may hold secret values).`n", [Text.UTF8Encoding]::new($true)) }   # fail closed
+        # DATA-SI3-B008: the backup never keeps a secret value. 3.1.112 (DATA-SI3-B004 / B007): the settings file is retired and
+        # its redacting backup writer (setup\_shared\SI-ConfigMerge.ps1) went with the setup wizard -- no setup step calls this
+        # save any more, and a backup it still makes keeps NO content of the previous file (never a plain copy).
+        [IO.File]::WriteAllText($backup, "# SecurityInsight: the previous file is not kept in this backup (it may hold secret values).`n", [Text.UTF8Encoding]::new($true))
     } else {
         $dir = Split-Path -Parent $ConfigPath
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }

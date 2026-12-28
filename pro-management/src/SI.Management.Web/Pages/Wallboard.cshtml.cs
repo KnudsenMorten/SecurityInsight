@@ -55,7 +55,7 @@ public sealed class WallboardModel : PageModel
         if (errors.Count == 0)
         {
             // the banner is gone now, so the words go in the toast
-            TempData["toast"] = "Your SMTP relay is kept by choice -- the hint to move to a shared mailbox is no longer shown. Undo on Settings > E-mail.";
+            TempData["toast"] = "Your SMTP relay is kept by choice. The hint to move to a shared mailbox is no longer shown. Undo on Settings > E-mail.";
             return RedirectToPage();
         }
         _verifyMessage = "Not saved: " + string.Join(" ", errors);

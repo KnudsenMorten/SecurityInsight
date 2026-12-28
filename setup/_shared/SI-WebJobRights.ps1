@@ -19,6 +19,12 @@
 #>
 
 $script:SIWebJobRightsApi = @{ Apps = '2024-03-01'; Roles = '2022-04-01' }
+# framework UPDATER-LEAST-PRIV-1: a role-assignment DELETE the updater's conditioned right refuses (it allows no delete) -- the
+# same one line at every such site ({0} role, {1} identity, {2} scope); the removal moves to the installer in 3.2.5
+$script:SIWebJobRightsRefusedRx = '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden'
+$script:SIWebJobRightsRefusedLine = 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.'
+# (401 = the updater could not sign in -- not its condition; review 3.1.113 S2)
+$script:SIWebJobRightsRefusedLine401 = 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.'
 
 # The built-in role definitions (GUIDs are the same in every tenant; read back against Azure's names 2026-11-14).
 $script:SIWebForbiddenRoleGuids = [ordered]@{
@@ -129,7 +135,7 @@ function Invoke-SIWebJobRightsConverge {
     $who = ($principals | ForEach-Object { '{0} ({1})' -f $_.Identity, $_.App }) -join ', '
     $removed = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[object]
     foreach ($r in @($plan.Remove)) {
-        $gone = $false; $why = ''
+        $gone = $false; $why = ''; $refused = $false
         try {
             $null = & $Arm 'DELETE' $r.Id $script:SIWebJobRightsApi.Roles
             for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
@@ -137,8 +143,12 @@ function Invoke-SIWebJobRightsConverge {
                 if ($Sleep) { & $Sleep 5 } else { Start-Sleep -Seconds 5 }
             }
             if (-not $gone) { $why = 'still there after the removal' }
-        } catch { $why = ($_.Exception.Message -replace '\s+', ' ') }
+        } catch { $why = ($_.Exception.Message -replace '\s+', ' '); $refused = ("$why" -match $script:SIWebJobRightsRefusedRx) }
         if ($gone) { $removed.Add($r); $lines.Add(('internet-facing identity {0} ({1}): "{2}" on {3} REMOVED (read back)' -f $r.Identity, $r.App, $r.Role, $r.Scope)) }
+        elseif ($refused) {
+            # UPDATER-LEAST-PRIV-1: the updater's role-assignment right allows no delete -- ONE warning naming it (cleanup pending)
+            $failed.Add($r); $lines.Add(($(if ("$why" -match '\b401\b') { $script:SIWebJobRightsRefusedLine401 } else { $script:SIWebJobRightsRefusedLine }) -f $r.Role, $r.Identity, $r.Scope))
+        }
         else { $failed.Add($r); $lines.Add(('internet-facing identity {0} ({1}): "{2}" on {3} NOT removed: {4} -- the next update tries again' -f $r.Identity, $r.App, $r.Role, $r.Scope, $why)) }
     }
     foreach ($r in @($plan.Above)) {

@@ -193,3 +193,31 @@ Describe 'the rules every factor keeps (#527 (5)-(7))' {
         ((F 'high_cvss_public_ip').when | ConvertTo-Json -Depth 10 -Compress) | Should -Match '"field":"si_cvss"'
     }
 }
+Describe '3.1.114: the catalog''s constants are read the same from ANOTHER script (a settings import that publishes the templates)' {
+    It 'loaded in one script and validated from another (as Import-SIProSettings.ps1 loads it and Publish-SITemplates.ps1 calls it), every shipped factor validates' {
+        # PowerShell resolves $script: at run time, in the CALLING script: setup\Import-SIProSettings.ps1 -Apply -CreateSchema loads
+        # this file through the settings layer; setup\Publish-SITemplates.ps1 (another script) found the functions loaded, skipped its
+        # own load, and read empty constants -- all 39 shipped factors were refused ("group 'Exposure' ()")
+        $checker = Join-Path $TestDrive 'check-factors.ps1'
+        Set-Content -LiteralPath $checker -Encoding utf8 -Value @'
+param([string]$Catalog)
+$bad = New-Object System.Collections.Generic.List[string]
+foreach ($f in @((Get-Content -Raw -LiteralPath $Catalog | ConvertFrom-Json).factors)) { foreach ($p in (Test-SIRiskFactorItem -Factor $f)) { $bad.Add($(if ($null -eq $p) { "null" } else { "{0}: {1}" -f $p.GetType().Name, $p })) } }   # (as SI-DataModelTemplateRows.ps1 reads it)
+[pscustomobject]@{ Bad = @($bad); Factors = @((Get-Content -Raw -LiteralPath $Catalog | ConvertFrom-Json).factors).Count }
+'@
+        $cat = Join-Path $script:SIRoot 'data-model\risk-factors.locked.json'
+        $cmd = ". '{0}'; . '{1}'; & '{2}' -Catalog '{3}' | ConvertTo-Json -Compress -Depth 4" -f (Join-Path $script:SIRoot 'engine\data-model\SI-DataModelTemplates.ps1').Replace("'", "''"), (Join-Path $script:SIRoot 'engine\data-model\SI-RiskFactorCatalog.ps1').Replace("'", "''"), $checker.Replace("'", "''"), $cat.Replace("'", "''")
+        $o = & pwsh -NoProfile -NonInteractive -Command $cmd 2>&1
+        $line = @($o | ForEach-Object { [string]$_ } | Where-Object { $_.TrimStart().StartsWith('{') }) | Select-Object -Last 1
+        $line | Should -Not -BeNullOrEmpty -Because (@($o | ForEach-Object { [string]$_ }) -join ' | ')
+        $r = $line | ConvertFrom-Json
+        $r.Factors | Should -BeGreaterThan 30
+        @($r.Bad) | Should -BeNullOrEmpty -Because 'the groups / scoping fields are read through functions, never $script: (empty in the calling script)'
+        foreach ($rel in 'engine\data-model\SI-RiskFactorCatalog.ps1', 'engine\data-model\SI-CiRules.ps1') {
+            $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot $rel))
+            foreach ($n in 'SIRiskFactorGroups', 'SIRiskFactorScopingFields', 'SICiSignInWindowDays', 'SICiDefaultTierTagPattern') {
+                @([regex]::Matches($t, ('(?m)^[ \t]+[^#\r\n]*\$script:' + $n))).Count | Should -Be 0 -Because "$rel reads $n through its function inside functions"
+            }
+        }
+    }
+}

@@ -33,6 +33,25 @@ Describe 'the list (data-model/hold-kinds.locked.json)' {
         Test-SIHoldKindAcceptEmpty 'silent-source' | Should -BeTrue
         Test-SIHoldKindAcceptEmpty 'role-read' | Should -BeFalse -Because 'a role list that was not read is a read failure, never an empty source'
     }
+    It '#1786 a report that can''t be verified is a kind of the list, and its codes are sent; a kind the list says "uplink": false of is not' {
+        (Get-SIHoldKind 'cut-unverified').Code | Should -Be 'si-ra-0919'
+        (Get-SIHoldKind 'cut-unverified').EscalationCode | Should -Be 'si-ra-0920'
+        Test-SIHoldKindAcceptEmpty 'cut-unverified' | Should -BeFalse
+        foreach ($k in 'cut-unverified', 'silent-source', 'role-read', 'unreadable-slices') { Test-SIHoldKindUplink $k | Should -BeTrue -Because $k }
+        Test-SIHoldKindUplink 'nope' | Should -BeFalse
+        $f = Join-Path $TestDrive 'kinds.json'
+        [IO.File]::WriteAllText($f, '{ "version": 1, "kinds": [ { "kind": "new-one", "code": "si-ra-0001", "escalationCode": "si-ra-0002", "uplink": false }, { "kind": "old-one", "code": "si-ra-0003", "escalationCode": "si-ra-0004" } ] }')
+        @((Get-SIHoldKinds -Path $f).Kinds | ForEach-Object { $_.Uplink }) | Should -Be @($false, $true)
+    }
+    It '#1786 what the two codes hand over: plain words, where to find the report, what to do -- and nothing about how it was read' {
+        foreach ($c in 'si-ra-0919', 'si-ra-0920') {
+            $e = @($script:Catalogue | Where-Object { $_.code -eq $c })[0]
+            $e.title | Should -Not -BeNullOrEmpty; $e.steps[0].text | Should -Not -BeNullOrEmpty
+            $e.customerText | Should -Match ([regex]::Escape('Run health > Reports names the report'))
+            "$($e.title) $($e.customerText) $($e.internalNote) $($e.steps[0].text)" | Should -Not -Match '(?i)\bparts?\b|\bcut at|\bslices?\b|\bhash|\bkey sum|PartedRead|too large'
+        }
+        ([IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'release', 'error-catalogue-changes.json')) | ConvertFrom-Json).'3.1.122'.'si-ra-0920' | Should -Not -BeNullOrEmpty -Because 'a new code that opens a ticket stops the release until it is named'
+    }
     It 'every code is in the catalogue with its class, action and ticket -- and no code is used twice' {
         $codes = New-Object System.Collections.Generic.List[string]
         foreach ($k in @($script:List.Kinds)) {
@@ -140,10 +159,12 @@ Describe 'the streak and the escalation' {
         $s['R1'].KeptResultAt | Should -Be ([datetime]::SpecifyKind([datetime]'2026-10-23T01:00:00', 'Utc'))
         $s['R2'].HeldRuns | Should -Be 1
         $s['R2'].KeptResultAt | Should -BeNullOrEmpty
+        $s['R2'].KeptRead | Should -BeTrue -Because 'the database said that it has none'
         $bad = @{ Invoke = { param($Sql, $Params, $Mode) throw 'the database did not answer' }; Grain = 'Detailed'; TimeText = '2026-10-26T01:00:00.000' }
         $s2 = Read-RAStreamHoldStreak -Stream $bad -Holds @{ R1 = 'silent-source' }
         $s2['R1'].HeldRuns | Should -Be 1
         $s2['R1'].KeptResultAt | Should -BeNullOrEmpty
+        $s2['R1'].KeptRead | Should -BeFalse -Because 'not read is not the same as none'
     }
     It 'the split names each held report with its runs, its kept result and whether it is escalated -- whether it is held does not change' {
         $h = @{}

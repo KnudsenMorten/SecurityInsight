@@ -19,7 +19,7 @@
     <section class="card" aria-labelledby="h-ta" data-exec-top data-from-database="@(Model.FromDatabase ? "1" : "0")">
         <h2 id="h-ta">@(Model.Assets.Count > 0 ? $"Top {Fmt.Int(Model.Assets.Count)} risky assets" : "Top 50 risky assets")</h2>
         @if (Model.ListNote is { } ln) { <p class="hint" data-top-list-note>@ln <a href="/Cis">The CI list (by Weighted Risk Score)</a></p> }
-        @if (Model.Assets.Count == 0) { if (Model.ListNote is null) { <p class="hint" data-top-list-empty>This run listed no assets.</p> } }
+        @if (Model.Assets.Count == 0) { if (Model.ListNote is null) { <p class="hint" data-top-list-empty>@Found.Nothing("This run listed no assets.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> } }
         else if (Model.TableView("topassets") is { } tv)
         {
             @* #589: each asset's CI with its identifiers and context -- the chooser and the all-rows exports *@

@@ -31,7 +31,8 @@ public sealed record UpdateKindState(string Kind, string? Version, long? Sequenc
 /// cfg.InstallState 'UpdateState' (the install key is never in it); this page only reads it.
 /// </summary>
 public sealed record UpdateState(string Source, DateTime? LastCheckUtc, UpdateKindState? Code, UpdateKindState? Templates,
-                                 string? Claim, string? Error, DateTime? UpdatedAt, string? ClaimAgain = null, DateTime? ClaimAgainUtc = null)
+                                 string? Claim, string? Error, DateTime? UpdatedAt, string? ClaimAgain = null, DateTime? ClaimAgainUtc = null,
+                                 DateTime? WaitsSinceUtc = null, string? WaitsWhy = null)
 {
     public IEnumerable<string> Holds => new[] { Code, Templates }.Where(k => k is not null && !string.IsNullOrEmpty(k.Hold)).Select(k => $"{k!.Kind}: {HoldText(k.Hold!)}");
     /// <summary>#1722: the customer's block (SI_UPDATER_BLOCK = engine-image), recorded by the updater in short, as the sentence a person reads.</summary>
@@ -103,7 +104,12 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value, UpdatedAt FROM cfg.I
             if (!Sources.Contains(source)) source = "";
             DateTime? last = DateTime.TryParse(S(o, "lastCheckUtc"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : null;
             DateTime? again = DateTime.TryParse(S(o, "claimAgainUtc"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var a) ? a : null;
-            return new UpdateState(source, last, K("code"), K("templates"), S(o, "claim"), S(o, "error"), updatedAt, S(o, "claimAgain"), again);
+            // 3.1.122: an update that waits for a pipeline run -- { since, kind, why }, written by the updater only while it waits
+            DateTime? waits = null; string? why = null;
+            if (o.TryGetProperty("waits", out var wt) && wt.ValueKind == JsonValueKind.Object
+                && DateTime.TryParse(S(wt, "since"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var ws))
+            { waits = ws; why = S(wt, "why") is { } y && !string.IsNullOrWhiteSpace(y) ? y.Trim() : null; }
+            return new UpdateState(source, last, K("code"), K("templates"), S(o, "claim"), S(o, "error"), updatedAt, S(o, "claimAgain"), again, waits, why);
         }
         catch (JsonException) { return null; }
     }

@@ -408,7 +408,14 @@ function Invoke-SIEngineJobRgRightRemove {
             $id = "$(Get-SIEngineJobField $a 'id')".Trim()
             if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Authorization/roleAssignments/[0-9a-fA-F-]{36}$') { return (& $out 'failed' ('the resource-group assignment has an id that is not one ({0}) -- nothing removed' -f $id) $c.RgRightCode) }
             try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $id, $c.AuthApi) $null }
-            catch { if ("$($_.Exception.Message)" -notmatch '(?i)\b404\b|NotFound') { return (& $out 'failed' ('the "{0}" of the engine identity on the resource group could not be removed ({1}) -- the per-job rights stay; the next update tries again' -f $c.RoleName, (("$($_.Exception.Message)") -split "`n")[0]) $c.RgRightCode) } }
+            catch {
+                $em = "$($_.Exception.Message)"
+                # framework UPDATER-LEAST-PRIV-1: refused = the updater's role-assignment right allows no delete -- ONE line naming
+                # the assignment (the caller logs a 'warn' line as WARNING); the outcome and its code are unchanged
+                if ($em -notmatch '(?i)\b404\b|NotFound' -and $em -match '(?i)\b401\b') { return (& $out 'failed' ('cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.' -f $c.RoleName, $principal, $rg) $c.RgRightCode) }
+                if ($em -notmatch '(?i)\b404\b|NotFound' -and $em -match '(?i)\b403\b|AuthorizationFailed|Forbidden') { return (& $out 'failed' ('cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' -f $c.RoleName, $principal, $rg) $c.RgRightCode) }
+                if ($em -notmatch '(?i)\b404\b|NotFound') { return (& $out 'failed' ('the "{0}" of the engine identity on the resource group could not be removed ({1}) -- the per-job rights stay; the next update tries again' -f $c.RoleName, ($em -split "`n")[0]) $c.RgRightCode) }
+            }
             # READ BACK: gone
             $gone = $false
             for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {

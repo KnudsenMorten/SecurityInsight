@@ -1,0 +1,75 @@
+@* THE line that says how old the data of a page is, on every layout (3.1.121). ONE TRUSTED RUN (owner 2026-10-19): which run
+   the pages show, and whether a newer one is going or did not complete, in one plain line. A report that is not from that run
+   is named in the same line with its date, the oldest first -- so "Data from the run of [today]" stands alone only when it is
+   true for every report on the page. The words are ReportAge's (SI.Management.Core), the same as in every export, mail and
+   answer. Owner 2026-11-19 ("get rid of it"): no warning box and no badge for it. #1386 ("One line"): a collection view's
+   header already shows the date -- there the line is left out while it says nothing more (ViewHead.cs).
+   ViewData["RunLineWall"] = true: a wall screen (no link, no details). *@
+@using SI.Management.Core.ProData
+@using SI.Management.Web.Collection
+@using SI.Management.Web.Pages.Collection
+@inject IPublishedRunNotices PublishedRunNotices
+@{
+    var http = ViewContext.HttpContext;
+    if (User.Identity?.IsAuthenticated != true) { return; }
+    var wall = ViewData["RunLineWall"] is true;
+    var magic = User.IsMagic() && !DepartmentSessions.IsSession(User);
+    var isAdmin = User.IsAdmin() && !wall;
+    var run = await PublishedRunNotices.CurrentAsync(default);
+    var age = await ReportAgeView.OfAsync(http, null, http.RequestAborted);
+    var says = age is { Quiet: false };
+    // the page shows another collection than the published run: its age is a line of its own
+    var ofRun = age is null || age.CollectionId is null || age.CollectionId == run.ShownId;
+    // a report without any result: ONE box says which run, which report and what that means for the figures (3.1.122)
+    var gap = says && age!.Gap;
+    var figures = Found.Said(http);
+    var inBox = gap && Found.SaidOfRun(http)?.NamedBy(age) == true;
+    // a one-page link says nothing about runs, except when a report on it is not from the run
+    var showRun = run.ShownTime is not null && (wall || !magic || (says && ofRun))
+        && !(ViewHead.LayoutRunLineRedundant(run, http.Items[ViewHead.RunShownKey] is true) && !(says && ofRun));
+}
+@if (run.Unread)
+{
+    <div class="notice" role="status" data-published-run-unread>@PublishedRunNoticeText.NotRead@(says && !age!.Known ? "; " + ReportAge.NotRead : "").</div>
+}
+else if (showRun)
+{
+    <div class="notice@(PublishedRunNoticeText.Warn(run) ? " warn" : "")" role="status" data-utc data-published-run>@(PublishedRunNoticeText.Lead)@Fmt.When(run.ShownTime)@if (says && ofRun && !gap) {<text> · </text>@await Html.PartialAsync("_ReportAge", age)}@(PublishedRunNoticeText.Tail(run))@if (run.CiFindingsTime is { } ciFindingsUtc)
+        {
+            <span data-ci-findings-asof>@(PublishedRunNoticeText.CiFindingsAsOf)@Fmt.When(ciFindingsUtc)</span>
+        }@if (gap && ofRun) {<text>. </text>@await Html.PartialAsync("_ReportAge", age) if (inBox) {<text> </text><span data-figures-incomplete>@FigureCompleteness.Therefore</span>}}@if (PublishedRunNoticeText.LinkToPipeline(run, isAdmin))
+        {
+            <text> </text><a href="@NavModel.HrefOf("/Admin/Jobs")" data-published-run-link>Open @NavModel.PathOf("/Admin/Jobs")</a>
+        }</div>
+}
+@if (says && !(showRun && ofRun) && !(run.Unread && !age!.Known))
+{
+    <div class="notice" role="status">The collection shown: @await Html.PartialAsync("_ReportAge", age)@if (inBox) {<text> </text><span data-figures-incomplete>@FigureCompleteness.Therefore</span>}</div>
+}
+@if (figures.Length > 0 && !inBox)
+{
+    @* 3.1.122: a figure on this page is made without a report: said once, in the words of FigureCompleteness *@
+    <div class="notice" role="status" data-figures-incomplete>@figures</div>
+}
+@if (isAdmin && says && age!.Reports.Count > 0)
+{
+    @* the technical cause, for Admins and support only *@
+    var without = age.Reports.Count(r => r.NoResult);
+    var why = without == 0 ? "Why " + (age.Reports.Count == 1 ? "this report is" : "these reports are") + " not from the last run"
+        : without < age.Reports.Count ? "Why reports are missing or not from the last run" : without == 1 ? "Why a report is missing" : "Why reports are missing";
+    <details class="help" data-partial-details>
+        <summary>@why</summary>
+        <p>@if (without > 0) {<text>A report without a result shows no findings until a run finishes it. </text>}@if (without < age.Reports.Count) {<text>What is shown is kept as it was: </text>}@(without < age.Reports.Count ? "nothing" : "Nothing") in these reports is closed or marked fixed until a run finishes them. Every other report is current. <a href="/Admin/RunHealth/Reports">Run health &gt; Reports</a> lists every report of the run.</p>
+        <ul>
+            @foreach (var r in age.Reports)
+            {
+                <li class="wrap" data-partial-report="@r.ReportName"><strong>@r.DisplayName</strong> (<code>@r.ReportName</code>):
+                    @if (r.FromUtc is { } f2) {<text> @Fmt.Int(r.CarriedRows) finding(s) from the run of @Fmt.Time(f2), @Fmt.Int(r.ThisRunRows) found by this run.</text>}
+                    else if (r.NoResult) {<text> not complete in this run, and it has no earlier result. None of its findings are shown until a run completes it.</text>}
+                    else {<text> no complete earlier result. The @Fmt.Int(r.ThisRunRows) finding(s) this run found are shown.</text>}
+                    @if (!string.IsNullOrWhiteSpace(r.Reason)) {<br /><span class="muted">Why this run could not finish it: @r.Reason</span>}
+                </li>
+            }
+        </ul>
+    </details>
+}

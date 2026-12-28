@@ -88,7 +88,9 @@ function Get-SISetupStepsContract {
             'live-rights-support-read' = @{ Title = 'Support read identity (id-si-support-read): live rights match the approved list'; How = 'support-app' }
         }
         # the cfg.InstallState rows the checks read
-        StateNames = @('SecretHandover', 'UpdateState', 'MailRestriction', 'MailRestrictionAttestation', 'IdentityNames', 'DbJob', 'DbJobMembership', 'SignInAppOwner', 'WebAppName', 'SupportStanding', 'DbJobSqlLeastPrivilege', 'LiveRights')
+        StateNames = @('SecretHandover', 'UpdateState', 'MailRestriction', 'MailRestrictionAttestation', 'IdentityNames', 'DbJob', 'DbJobMembership', 'SignInAppOwner', 'WebAppName', 'SupportStanding', 'DbJobSqlLeastPrivilege', 'LiveRights',
+            # #1775: the portal's support level (the updater's marker) and the database setup job's support level row
+            'SupportConsentPortal', 'DbJobSupportLevel')
         # an update error that names the updater's database rights (the same words Get-SIHeartbeatWarnings reads as si-upd-0802)
         DbRightsRx = '(?i)db_ddladmin|db_securityadmin|permission was denied|permission denied in database|CREATE TABLE permission|ALTER permission|not have permission'
         # a detail that looks like something to run is never sent (Invardia drops it too)
@@ -160,8 +162,10 @@ function Get-SISetupSteps {
         catalog's order -- an empty array when no step could be checked (the caller then leaves the field out).
           -StateRows     cfg.InstallState rows (Name, Value[, UpdatedAt]) -- Read-SISetupStepRows
           -SupportGrant  this heartbeat's Get-SISupportGrantStatus answer (@{ Wire; Text }); $null = not read (left out)
+          -InstallRgId   the install's own resource group id (its job settings, Get-SIHeartbeatArmScope): the wider / wrong rows'
+                         approvedScope -- not known = those rows are not sent (review 3.1.113 C-1). -RightsList: tests only.
     #>
-    param([AllowNull()][object[]]$StateRows, [AllowNull()]$SupportGrant, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([AllowNull()][object[]]$StateRows, [AllowNull()]$SupportGrant, [datetime]$NowUtc = [datetime]::UtcNow, [AllowEmptyString()][string]$InstallRgId = '', $RightsList)
     $c = Get-SISetupStepsContract
     $out = New-Object System.Collections.Generic.List[object]
     $add = { param($e) if ($e -and $out.Count -lt $c.Max) { $out.Add($e) } }
@@ -186,9 +190,30 @@ function Get-SISetupSteps {
             elseif ($at) { & $add (New-SISetupStep -Key 'updater-database' -State 'ok' -CheckedAt $at -Detail 'The updater''s last run named no database-rights problem.') }
         }
     } catch { }
+    # #1775 (framework SUPPORT-ACCESS-1, Invardia 2026-12-23): the support level set in the Invardia portal is None -- the
+    # step then proves None is honoured: ok ONLY when the database setup job's row says the Support app's and the support
+    # read's users are removed / absent everywhere AND this heartbeat's own read finds the Support app's user in no database
+    $spl = ConvertFrom-SISetupStepJson ([string](Get-SISetupStepRowValue $StateRows 'SupportConsentPortal'))
+    $supportNone = [bool]($spl -and $spl.PSObject.Properties['level'] -and "$($spl.level)".Trim().ToLowerInvariant() -eq 'none')
+    try {
+        if ($supportNone) {
+            $slr = ConvertFrom-SISetupStepJson ([string](Get-SISetupStepRowValue $StateRows 'DbJobSupportLevel'))
+            $slDone = [bool]($slr -and "$($slr.level)" -eq 'none' -and "$($slr.state)" -in 'removed', 'absent')
+            $seen = $false
+            if ($null -ne $SupportGrant -and $SupportGrant.PSObject.Properties['Rows']) {
+                foreach ($r in @($SupportGrant.Rows | Where-Object { $null -ne $_ })) {
+                    $up = if ($r -is [System.Collections.IDictionary]) { [string]$r['UserPresent'] } elseif ($r.PSObject.Properties['UserPresent']) { [string]$r.UserPresent } else { '' }
+                    if ($up -eq '1') { $seen = $true }
+                }
+            }
+            $at = ConvertTo-SISetupStepUtc $(if ($slr -and $slr.PSObject.Properties['at']) { $slr.at } else { $NowUtc })
+            if ($slDone -and -not $seen) { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'ok' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal: no Invardia access. The Support app''s and the support read''s database users are absent everywhere; the support read is not used.') }
+            else { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'missing' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal, but the Support app''s or the support read''s database user is still there; the updater''s database setup job removes it.') }
+        }
+    } catch { }
     try {
         # support-grant-jit: this heartbeat's own read of the support grant's status (every product database)
-        if ($null -ne $SupportGrant) {
+        if ($null -ne $SupportGrant -and -not $supportNone) {
             $wire = if ($SupportGrant.PSObject.Properties['Wire']) { $SupportGrant.Wire } else { $null }
             $text = if ($SupportGrant.PSObject.Properties['Text']) { [string]$SupportGrant.Text } else { '' }
             $at = ConvertTo-SISetupStepUtc $NowUtc
@@ -341,18 +366,152 @@ function Get-SISetupSteps {
     try {
         # live-rights / live-rights-<role> (framework RIGHTS-1.8): the updater's live read of every identity against the list
         # (cfg.InstallState 'LiveRights', setup\_shared\SI-LiveRights.ps1); no row = no read yet = left out
-        foreach ($e in @(Get-SISetupLiveRightsSteps -Row ([string](Get-SISetupStepRowValue $StateRows 'LiveRights')))) { & $add $e }
+        foreach ($e in @(Get-SISetupLiveRightsSteps -Row ([string](Get-SISetupStepRowValue $StateRows 'LiveRights')) -SupportNone $supportNone -InstallRgId $InstallRgId -RightsList $RightsList -NowUtc $NowUtc)) { & $add $e }
     } catch { }
     $out.ToArray()
+}
+
+function New-SISetupWiderRow {
+    <#
+        PURE. framework RIGHTS-NO-GAPS-1 / UPDATER-LEAST-PRIV-1 point 4 (Invardia's exact shape 2026-12-23): ONE row per right
+        held wider than declared, under a key of its own live-rights-wider-<role>-<n> (n = 1, 2, ... per assignment of that role,
+        in a stable order: heldScope, then the role id -- so a 'missing' row and a 'wider' row never share a key; the same pattern
+        as PIM and ScheduleIT): { key, title, state 'wider', how, checkedAt?, identity, role, heldScope, approvedScope, detail }
+        -- every value a string:
+          identity       the standard name id-si-<role> (never a GUID alone); principalId? = the principal's object GUID
+          role           the role definition GUID (never a role name -- Invardia refuses a custom role name)
+          heldScope      the full ARM scope id where it sits (/subscriptions/<id>, /providers/Microsoft.Management/
+                         managementGroups/<id>, or '/' for the tenant root)
+          approvedScope  the full ARM id of the install's resource group (/subscriptions/<id>/resourceGroups/<rg>)
+        A value not in that form = NO row ($null; never a guess on the wire). Sent with every heartbeat's setupSteps (Invardia
+        2026-12-23: its heartbeat never refuses a setupSteps row it does not know yet; no switch). -Wider: a LiveRights wider[]
+        entry (identity, roleId, heldScope, approvedScope, text); -Identity: the role's identity when the entry names none;
+        -StepKey: the role's live-rights step (its title).
+        SECURITY (review 3.1.113 C-1: the row steers a privileged grant by Invardia's fix tool -- never a stored, possibly
+        changed value): approvedScope is ALWAYS -InstallRgId, the install's own resource group from its own job settings, never
+        the stored record's (not known = no row); a 'wrong' row is sent only for the install's own resource group (heldScope =
+        -InstallRgId), and its approvedCondition is -ApprovedCondition, rebuilt by the caller from the SHIPPED role block.
+    #>
+    param([Parameter(Mandatory)][string]$Key, [AllowEmptyString()][string]$StepKey = '', [AllowEmptyString()][string]$Identity, [Parameter(Mandatory)]$Wider, [AllowEmptyString()][string]$CheckedAt = '',
+          [ValidateSet('wider', 'wrong')][string]$State = 'wider', [AllowEmptyString()][string]$InstallRgId = '', [AllowEmptyString()][string]$ApprovedCondition = '',
+          [AllowEmptyCollection()][string[]]$IdentityNames = @(),
+          # framework RIGHTS-NO-GAPS-1 v2 pt 6 (review 3.1.113 S3): a wider right with NO approved row of the role at the install's
+          # resource group, or held in another resource group (lateral) -- approvedScope is null: Invardia removes it, nothing to keep
+          [switch]$RemoveOnly)
+    $c = Get-SISetupStepsContract
+    # (case-sensitive: a key is lower case on the wire)
+    if ($Key -cnotmatch $c.KeyRx -or $Key -cnotmatch ('^live-rights-{0}-[a-z0-9-]+-\d+$' -f $State)) { return $null }
+    $def = if ($StepKey -and $c.Steps.Contains($StepKey)) { $c.Steps[$StepKey] } else { $null }
+    $what = if ($State -eq 'wrong') { 'a right held without SecurityInsight''s condition' } else { 'a right held wider than declared' }
+    $t0 = if ($def) { '{0}: {1}' -f [string]$def.Title, $what } else { $what.Substring(0, 1).ToUpperInvariant() + $what.Substring(1) }
+    $title = $t0.Substring(0, [Math]::Min($t0.Length, $c.TitleMax))
+    $plain = { param($s) [regex]::Replace("$s", '[\x00-\x1F\x7F<>]', ' ').Trim() }
+    $guid = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    $id = if ($Wider.PSObject.Properties['identity'] -and "$($Wider.identity)".Trim()) { "$($Wider.identity)".Trim() } else { "$Identity".Trim() }
+    $rid = if ($Wider.PSObject.Properties['roleId']) { "$($Wider.roleId)".Trim().ToLowerInvariant() } else { '' }
+    $held = "$($Wider.heldScope)".Trim(); $appr = "$InstallRgId".Trim().TrimEnd('/')   # (never the stored approvedScope)
+    # (Invardia 2026-12-23) identity is ALWAYS the identity's actual NAME -- its standard name id-si-<role> or a name on SI's ONE
+    # declared old-name list (engine\_shared\SI-InstallNames.ps1 Get-SIInstallOldIdentityNames: installs keep their old names,
+    # #1755); a GUID alone or a name on neither list = no row (its fix tool refuses a GUID-only row). -IdentityNames: the names
+    # this role's identity may have (the caller's); none given = the standard form or any declared old name. The object id may
+    # ride along as principalId (compared, never used).
+    $names = @($IdentityNames | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if (-not $names.Count) {
+        if (-not (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue)) { $inl = Join-Path $PSScriptRoot 'SI-InstallNames.ps1'; if (Test-Path -LiteralPath $inl) { . $inl } }
+        $oldAll = if (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue) { $tb = Get-SIInstallOldIdentityNames; @($tb.Keys | ForEach-Object { @($tb[$_]) }) } else { @() }
+        if ($id -cnotmatch '^id-si-[a-z0-9-]{1,40}$' -and $oldAll -notcontains $id) { return $null }
+    } elseif ($names -notcontains $id) { return $null }
+    if ($id -match $guid) { return $null }
+    $prin = if ($Wider.PSObject.Properties['principalId']) { "$($Wider.principalId)".Trim().ToLowerInvariant() } else { '' }
+    if ($prin -and $prin -notmatch $guid) { $prin = '' }
+    if ($rid -notmatch $guid) { return $null }
+    if ($held -ne '/' -and $held -notmatch '(?i)^/subscriptions/[0-9a-f-]{36}$' -and $held -notmatch '(?i)^/providers/Microsoft\.Management/managementGroups/[A-Za-z0-9._()-]{1,90}$' -and
+        $held -notmatch '(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[-\w._()]{1,90}(/providers/[A-Za-z0-9._()-]+(/[A-Za-z0-9._()-]+)+)?$') { return $null }
+    if ($appr -notmatch '(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[-\w._()]{1,90}$') { return $null }
+    $d = & $plain $(if ($State -eq 'wrong') { "wrong; Invardia support replaces it with SecurityInsight's condition: $($Wider.text)" } else { "wider than declared; Invardia support removes it: $($Wider.text)" })
+    if ($d.Length -gt $c.DetailMax) { $d = $d.Substring(0, $c.DetailMax - 3).TrimEnd() + '...' }
+    $e = [ordered]@{ key = $Key; title = $title; state = $State; how = 'support-app' }
+    if ("$CheckedAt".Trim()) { $e.checkedAt = "$CheckedAt".Trim() }
+    $e.identity = [string]$id
+    if ($prin) { $e.principalId = [string]$prin }
+    $e.role = [string]$rid; $e.heldScope = [string]$held; $e.approvedScope = $(if ($RemoveOnly -and $State -eq 'wider') { $null } else { [string]$appr })
+    # the WRONG row only (Invardia 2026-12-23): approvedCondition = the EXACT condition text the rights list requires, byte for
+    # byte (its line breaks kept -- Invardia's fix tool grants with it); a wrong row without one is no row at all
+    if ($State -eq 'wrong') {
+        if ($held.TrimEnd('/') -ine $appr) { return $null }   # the install's own resource group, or no row
+        $ac = "$ApprovedCondition"
+        if (-not $ac.Trim() -or $ac -notmatch 'GuidEquals') { return $null }
+        $e.approvedCondition = $ac
+    }
+    $e.detail = $d
+    [pscustomobject]$e
+}
+
+function Get-SISetupShippedRoleInfo {
+    <#
+        What the SHIPPED role block of this copy says about -Role (setup\_shared\si-identity-rights.json through
+        setup\_shared\SI-RightRemoval.ps1 Read-SIRightsList -- or -RightsList, tests): @{ Loaded; StandardName (the role's
+        standard identity name, id-si-<role>); RbacRoleId (the role definition id of its conditioned RBAC Administrator row);
+        Condition (setup\_shared\SI-LiveRights.ps1 Get-SILiveRightsApprovedRbacCondition over that row) } -- reviews 3.1.113
+        C-1 / C-2: what steers a grant or a removal by Invardia's fix tool comes from here, never from the stored record.
+        Loaded = $false when the list or the builder is not there (a copy without the list). Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Role, $RightsList)
+    $none = [pscustomobject]@{ Loaded = $false; StandardName = ''; OldNames = @(); RbacRoleId = ''; Condition = ''; InstallRgRoleIds = @() }
+    try {
+        $sh = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'setup', '_shared')
+        if (-not (Get-Command -Name Get-SILiveRightsApprovedRbacCondition -ErrorAction SilentlyContinue)) { $f = Join-Path $sh 'SI-LiveRights.ps1'; if (Test-Path -LiteralPath $f) { . $f } }
+        $l = $RightsList
+        if ($null -eq $l) {
+            if (-not (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue)) { $f = Join-Path $sh 'SI-RightRemoval.ps1'; if (Test-Path -LiteralPath $f) { . $f } }
+            if (Get-Command -Name Read-SIRightsList -ErrorAction SilentlyContinue) { $l = Read-SIRightsList }
+        }
+        if (-not $l -or -not (Get-Command -Name Get-SILiveRightsApprovedRbacCondition -ErrorAction SilentlyContinue)) { return $none }
+        $id = @(@($l.identities) | Where-Object { $_ -and "$($_.role)" -eq $Role })[0]
+        if (-not $id) { return $none }
+        $row = @(@($id.rights) | Where-Object { $_ -and $_.PSObject.Properties['conditionAssignAdds'] })[0]
+        [pscustomobject]@{ Loaded = $true; StandardName = "$($id.standardName)".Trim()
+            # the role's declared OLD names, literal ones only (a pattern entry -- '<', '^', '(' -- is never a name)
+            OldNames = @(@($id.oldNames) | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '[<^(]' })
+            RbacRoleId = $(if ($row) { "$($row.roleDefinitionId)".Trim().ToLowerInvariant() } else { '' })
+            Condition = $(if ($row) { [string](Get-SILiveRightsApprovedRbacCondition -Row $row) } else { '' })
+            # review 3.1.113 S3: the role definition ids this role holds by an approved row AT the install's resource group
+            InstallRgRoleIds = @(@($id.rights) | Where-Object { $_ -and "$($_.roleDefinitionId)".Trim() -and "$($_.scope)".Trim() -match '^install-rg\b' } | ForEach-Object { "$($_.roleDefinitionId)".Trim().ToLowerInvariant() } | Select-Object -Unique) }
+    } catch { $none }
+}
+
+function Get-SISetupShippedRbacCondition {
+    <# The condition the SHIPPED role block requires on -Role's conditioned RBAC Administrator ('' when none) -- Get-SISetupShippedRoleInfo. #>
+    param([Parameter(Mandatory)][string]$Role, $RightsList)
+    [string](Get-SISetupShippedRoleInfo -Role $Role -RightsList $RightsList).Condition
+}
+
+function Write-SISetupStepsWarningDaily {
+    <# A warning of the live-rights rows at most ONCE A DAY per install (review 3.1.113 W1): on the heartbeat of the 00:00-00:29 UTC
+       half hour, once per process within it (the pattern of Test-SIHeartbeatLastRunSayCap) -- never on every half-hourly beat. #>
+    param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Text, [datetime]$NowUtc = [datetime]::UtcNow)
+    $u = if ($NowUtc.Kind -eq [DateTimeKind]::Unspecified) { $NowUtc } else { $NowUtc.ToUniversalTime() }
+    if (-not ($u.Hour -eq 0 -and $u.Minute -lt 30)) { return }
+    if ($null -eq $global:SI_SetupStepsSaid) { $global:SI_SetupStepsSaid = @{} }
+    $day = $u.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if ("$($global:SI_SetupStepsSaid[$Key])" -eq $day) { return }
+    $global:SI_SetupStepsSaid[$Key] = $day
+    Write-Warning $Text
 }
 
 function Get-SISetupLiveRightsSteps {
     <#
         PURE. The live-rights steps from the 'LiveRights' row: one per identity role the read reached (a role the catalog does
         not know is left out) and the summary 'live-rights' -- the worst of them, 'unknown' when the read reached no identity.
-        Details in the framework's words: "missing (Invardia support grants it): ..." / "also holds (reported only): ...".
+        Details in the framework's words: "missing (Invardia support grants it): ..." / "wider than declared (Invardia support
+        removes it): ..." / "also holds (reported only): ...". Each wider-than-declared right is ALSO one row of its own,
+        key live-rights-wider-<role>-<n> (New-SISetupWiderRow), right after its role's row.
     #>
-    param([AllowEmptyString()][string]$Row)
+    param([AllowEmptyString()][string]$Row,
+          # #1775: the support level is None -- the support read has no database user by the customer's choice: its step is
+          # n/a (said) and it counts for nothing in the summary
+          [bool]$SupportNone = $false,
+          [AllowEmptyString()][string]$InstallRgId = '', $RightsList, [datetime]$NowUtc = [datetime]::UtcNow)
     $lr = ConvertFrom-SISetupStepJson $Row
     if (-not $lr) { return }
     $c = Get-SISetupStepsContract
@@ -363,14 +522,72 @@ function Get-SISetupLiveRightsSteps {
     foreach ($p in $roles) {
         $key = 'live-rights-' + $p.Name
         if (-not $c.Steps.Contains($key)) { continue }
+        if ($SupportNone -and $p.Name -eq 'support-read') { $list.Add((New-SISetupStep -Key $key -State 'n/a' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal: the support read has no database user, by the customer''s choice.')); continue }
         $v = $p.Value
         $st = "$($v.state)".Trim().ToLowerInvariant(); if ($st -notin 'ok', 'missing', 'unknown') { $st = 'unknown' }
         $states.Add($st)
         $parts = New-Object System.Collections.Generic.List[string]
         if (@($v.missing).Count) { $parts.Add('missing (Invardia support grants it): ' + (@($v.missing) -join ', ')) }
-        if (@($v.extra).Count) { $parts.Add('also holds (reported only): ' + (@($v.extra) -join ', ')) }
+        # a right held wider than declared (UPDATER-LEAST-PRIV-1 point 4): said here in plain words, and one structured row each
+        # (state 'wider', its own key) -- in a stable order: heldScope, then the role id
+        $wd = @(@($(if ($v.PSObject.Properties['wider']) { @($v.wider) | Where-Object { $_ } })) | Sort-Object -Property @{ Expression = { "$($_.heldScope)".ToLowerInvariant() } }, @{ Expression = { "$($_.roleId)".ToLowerInvariant() } })
+        $wTexts = @($wd | ForEach-Object { "$($_.text)" } | Where-Object { $_ })
+        if ($wTexts.Count) { $parts.Add('wider than declared; Invardia support removes it: ' + ($wTexts -join ', ')) }
+        # the updater's RBAC Administrator without SecurityInsight's condition (review 3.1.113 S-5): one row each, state 'wrong'
+        $wg = @(@($(if ($v.PSObject.Properties['wrong']) { @($v.wrong) | Where-Object { $_ } })) | Sort-Object -Property @{ Expression = { "$($_.heldScope)".ToLowerInvariant() } }, @{ Expression = { "$($_.roleId)".ToLowerInvariant() } })
+        $gTexts = @($wg | ForEach-Object { "$($_.text)" } | Where-Object { $_ })
+        if ($gTexts.Count) { $parts.Add('wrong; Invardia support replaces it with SecurityInsight''s condition: ' + ($gTexts -join ', ')) }
+        $ex = @(@($v.extra) | Where-Object { $_ -and $wTexts -notcontains "$_" })
+        if ($ex.Count) { $parts.Add('also holds (reported only): ' + ($ex -join ', ')) }
         if (-not $parts.Count) { $parts.Add($(if ($st -eq 'ok') { 'Holds every right of the approved list that the updater can read.' } else { 'Not every kind of right could be read; the next update reads again.' })) }
         $list.Add((New-SISetupStep -Key $key -State $st -CheckedAt $at -Detail ($parts -join '; ')))
+        # reviews 3.1.113 C-1 / C-2: what these rows steer (a grant, a removal by Invardia's fix tool) comes from the SHIPPED role
+        # block and the install's own resource group, never from the stored record; a stored entry that disagrees = no row, said
+        # at most once a day (W1)
+        $info = if ($wd.Count -or $wg.Count) { Get-SISetupShippedRoleInfo -Role $p.Name -RightsList $RightsList } else { $null }
+        if (($wd.Count -or $wg.Count) -and -not $info.Loaded) {
+            Write-SISetupStepsWarningDaily -NowUtc $NowUtc -Key ('list:' + $p.Name) -Text ('live rights {0}: the approved rights list of this copy could not be loaded -- no wider / wrong row is sent' -f $p.Name)
+            $wd = @(); $wg = @()
+        }
+        $rgL = "$InstallRgId".Trim().TrimEnd('/').ToLowerInvariant()
+        $tampered = $false
+        # the names this role's identity may have: EXACTLY what the hand-over role block declares for THIS role -- its standard
+        # name and its literal old names (Invardia checks the row against its own copy; an old name of another role = no row).
+        # SIv3-SetupSteps holds the block's old names and SI's one old-name list (Get-SIInstallOldIdentityNames) to the same set.
+        $idNames = if ($info -and $info.Loaded) { @(@($info.StandardName) + @($info.OldNames) | Where-Object { "$_".Trim() }) } else { @() }
+        $n = 0
+        foreach ($x in $wd) {
+            # a wider row steers a removal: only the role's OWN identity, and only a right held OUTSIDE the install's resource group
+            $hs = "$($x.heldScope)".Trim().TrimEnd('/').ToLowerInvariant()
+            $nm = @($idNames | Where-Object { $_ -ieq "$($x.identity)".Trim() })[0]
+            if (-not $nm) { $tampered = $true; continue }
+            if ($rgL -and ($hs -eq $rgL -or $hs.StartsWith($rgL + '/'))) { $tampered = $true; continue }
+            $x2 = $x.PSObject.Copy(); $x2 | Add-Member -NotePropertyName identity -NotePropertyValue $nm -Force
+            # review 3.1.113 S3 (RIGHTS-NO-GAPS-1 v2 pt 6): approvedScope = the install's resource group ONLY where the role has an
+            # approved row there AND the held scope contains it (its subscription, a management group, the tenant root); a lateral
+            # scope (another resource group) or a role with no such row = remove only (approvedScope null)
+            # (above it = its subscription, a management group or the tenant root -- the rule of SI-LiveRights.ps1 Get-SILiveRightsWiderScope,
+            # written out here: that library is loaded inside Get-SISetupShippedRoleInfo, so its functions are not seen here)
+            $hsx = "$($x.heldScope)".Trim().TrimEnd('/').ToLowerInvariant(); $subx = ($rgL -split '/resourcegroups/', 2)[0]
+            $above = [bool]($rgL -and (($hsx -eq '') -or ($hsx -eq $subx) -or $hsx.StartsWith('/providers/microsoft.management/managementgroups/')))
+            $keep = [bool]($info -and $info.Loaded -and @($info.InstallRgRoleIds) -contains "$($x.roleId)".Trim().ToLowerInvariant() -and $above)
+            $n++; $list.Add((New-SISetupWiderRow -Key ('live-rights-wider-{0}-{1}' -f $p.Name, $n) -StepKey $key -Identity $nm -Wider $x2 -CheckedAt $at -InstallRgId $InstallRgId -IdentityNames $idNames -RemoveOnly:(-not $keep)))
+        }
+        # (review C-1) the condition sent is rebuilt from the SHIPPED role block; a stored one that differs was changed
+        $shipped = if ($wg.Count) { [string]$info.Condition } else { '' }
+        if ($wg.Count -and @($wg | Where-Object { $_.PSObject.Properties['approvedCondition'] -and "$($_.approvedCondition)" -cne $shipped }).Count) {
+            Write-SISetupStepsWarningDaily -NowUtc $NowUtc -Key ('condition:' + $p.Name) -Text ('live rights {0}: the stored record''s approved condition differs from the shipped one (the record was changed) -- the shipped condition is sent' -f $p.Name)
+        }
+        $n = 0
+        foreach ($x in $wg) {
+            # (review C-2) a wrong row names the shipped RBAC Administrator role id and the role's standard identity -- a stored entry
+            # naming another role or identity is no row
+            $nm = @($idNames | Where-Object { $_ -ieq "$($x.identity)".Trim() })[0]
+            if (-not $nm -or -not $info.RbacRoleId -or "$($x.roleId)".Trim() -ine $info.RbacRoleId) { $tampered = $true; continue }
+            $x2 = $x.PSObject.Copy(); $x2 | Add-Member -NotePropertyName identity -NotePropertyValue $nm -Force; $x2 | Add-Member -NotePropertyName roleId -NotePropertyValue $info.RbacRoleId -Force
+            $n++; $list.Add((New-SISetupWiderRow -Key ('live-rights-wrong-{0}-{1}' -f $p.Name, $n) -StepKey $key -Identity $nm -Wider $x2 -CheckedAt $at -State wrong -InstallRgId $InstallRgId -ApprovedCondition $shipped -IdentityNames $idNames))
+        }
+        if ($tampered) { Write-SISetupStepsWarningDaily -NowUtc $NowUtc -Key ('entry:' + $p.Name) -Text ('live rights {0}: a stored wider / wrong entry names another identity, role or scope than this install''s (the record was changed) -- that row is not sent' -f $p.Name) }
     }
     $sum = if (-not $states.Count) { 'unknown' } elseif ($states -contains 'missing') { 'missing' } elseif ($states -contains 'unknown') { 'unknown' } else { 'ok' }
     $why = switch ($sum) {

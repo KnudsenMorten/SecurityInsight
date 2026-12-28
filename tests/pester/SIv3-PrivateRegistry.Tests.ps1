@@ -116,6 +116,25 @@ Describe 'the private-network-registry step: ABSENT, FOUND as the stopped instal
         ($r.Lines -join ' ') | Should -Match 'made private: Premium, public access Disabled, admin user off'
         @(Writes | Where-Object { $_ -like "PUT $script:RegId" }) | Should -BeNullOrEmpty -Because 'a found registry is never replaced'
     }
+    It '3.1.121: a found registry gets the record on it BEFORE its admin user is turned off, the same words an update writes; no record = the user stays on, said (<Way>)' -ForEach @(@{ Way = 'the installer' }, @{ Way = 'the private step' }) {
+        $go = { if ($Way -eq 'the installer') { $r = Invoke-Reg; [pscustomobject]@{ Ok = $r.RegistryOk; Lines = $r.Lines } } else { Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -Sleep $script:NoSleep } }
+        New-RegWorld -Registry stopped -PrivateEnv -VaultEndpoint
+        $item = Get-SIArmStoreItem $script:RegId; $item['tags'] = [ordered]@{ costCenter = '4711' }
+        $null = & $go
+        $item = Get-SIArmStoreItem $script:RegId
+        $item.properties.adminUserEnabled | Should -BeFalse
+        $item.tags['costCenter'] | Should -Be '4711'
+        $mark = & { . (Join-Path $script:SIRoot 'setup\_shared\SI-SecurityBaseline.ps1'); Get-SIRegistryAdminMark ([pscustomobject]@{ tags = [pscustomobject]@{ 'SI-RegistryAdminUser' = $item.tags['SI-RegistryAdminUser'] } }) }
+        $mark.State | Should -Be 'off'; $mark.By | Should -Be 'update'
+        $order = @(Writes | Where-Object { $_ -like "PATCH $script:RegId*" }); @($order | Where-Object { $_ -like '*/tags/default' }).Count | Should -Be 1
+        [array]::IndexOf($order, ($order | Where-Object { $_ -like '*/tags/default' })) | Should -BeLessThan ($order.Count - 1) -Because 'the record goes before the change'
+        # refused: nothing is turned off
+        New-RegWorld -Registry stopped -PrivateEnv -VaultEndpoint; $global:SIArmStore['RefuseTags'] = $true
+        $r = & $go
+        (Get-SIArmStoreItem $script:RegId).properties.adminUserEnabled | Should -BeTrue
+        $r.Ok | Should -BeFalse
+        ($r.Lines -join ' ') | Should -Match 'admin user STAYS ON.*its record, the tag SI-RegistryAdminUser, could not be written first \(Azure answered 403: RequestDisallowedByPolicy\)'
+    }
     It 'FOUND with a job that still pulls with the password: the network shape is set, the admin user STAYS on, named' {
         New-RegWorld -Registry stopped -PasswordJob
         $r = Invoke-Reg
@@ -151,6 +170,9 @@ Describe 'the private-network-registry step: ABSENT, FOUND as the stopped instal
 Describe 'the guided install: the registry step before the first image build' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1')
+        # the database and web app steps every install carries, loaded beside it exactly as setup\Install-SecurityInsight.ps1 does (the
+        # bootstrap step names the database it is about to create: Get-SIInstallSqlFqdn, DATA-SI3-B004)
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1')
         $script:Gi = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1'))
     }
     It 'ORDER: private-network-registry right before container-registry-image; not in a public install' {
@@ -175,8 +197,15 @@ Describe 'the guided install: the registry step before the first image build' {
         $ctx.Seams.Resolve = $script:Private
         $ok = & (Get-SIInstallStepTable)['private-network-registry'] $ctx
         $ok.State | Should -Be 'ok'
+        $ok.Message | Should -Match 'is private \(Premium, public access disabled, admin user off\), reached through'
         $ctx.Facts['acrAgentPool'] | Should -Be 'si-vnet-pool'
         @(Writes | Where-Object { $_ -like 'PUT *' }) | Should -BeNullOrEmpty -Because 'the resume makes nothing twice'
+        # run again while support keeps the admin user on: the step's own message says that, never "off"
+        $reg = Get-SIArmStoreItem $script:RegId; $reg.properties.adminUserEnabled = $true; $reg['tags'] = [ordered]@{ 'SI-RegistryAdminUser' = 'kept on by support 2026-11-02' }
+        $held = & (Get-SIInstallStepTable)['private-network-registry'] $ctx
+        $held.State | Should -Be 'ok'
+        $held.Message | Should -Match 'public access disabled, admin user on, recorded as kept on by Invardia support since 2026-11-02\), reached through'
+        $held.Message | Should -Not -Match 'admin user off'
     }
     It 'ONE setting decides internal vs. external: privateNetwork (the vault''s / storage''s / SQL''s / environment''s) -- private -> private registry, public -> public; a resume reads the first run''s saved answer' {
         $dir = Join-Path $TestDrive 'state'
@@ -187,7 +216,7 @@ Describe 'the guided install: the registry step before the first image build' {
             $r.Ok | Should -BeTrue
             $v = ConvertTo-SIInstallHashtable ([IO.File]::ReadAllText($r.ConfigPath) | ConvertFrom-Json)
             $script:Seen = $null
-            $ctx = @{ Values = $v; Names = (Get-SIInstallNames -Values $v -Edition 'pro'); Engines = @(); Facts = [ordered]@{ appsSubnetId = $script:AppsSubnet }; Cache = [ordered]@{}
+            $ctx = @{ Values = $v; Names = (Get-SIInstallNames -Values $v -Edition 'pro'); Engines = @(); Facts = [ordered]@{ appsSubnetId = $script:AppsSubnet; infra = @{ SubscriptionId = $script:Sub; Location = 'westeurope'; ResourceGroupName = 'rg-si'; WorkspaceName = 'log-si'; WorkspaceResourceId = '/subscriptions/x/resourceGroups/rg-si/providers/Microsoft.OperationalInsights/workspaces/log-si' } }; Cache = [ordered]@{}   # (DATA-SI3-B004: Bootstrap gets the settings table, built from the infrastructure step's recorded result)
                       ImageTag = 't'; ConfigPath = $r.ConfigPath; SIRoot = $script:SIRoot; ResumeCommand = 'resume'; ScriptLog = (New-Object System.Collections.Generic.List[object])
                       Seams = @{ Script = { param($Path, $Arguments) $script:Seen = $Arguments; [pscustomobject]@{ ExitCode = 0; Error = ''; Text = @() } } } }
             $null = Invoke-SIInstallBootstrap -Ctx $ctx
@@ -277,6 +306,61 @@ Describe 'the existing private install: the updater converges the registry (step
         $r = Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -Sleep $script:NoSleep
         (Get-SIArmStoreItem $script:RegId).properties.adminUserEnabled | Should -BeTrue
         ($r.Lines -join ' ') | Should -Match 'admin user STAYS ON'
+    }
+    It 'the admin user''s read-back <Name>: never said as off, not counted as changed' -ForEach @(
+        @{ Name = 'without a value'; Reply = 'absent'; Said = 'the admin user could not be read back after the change' }
+        @{ Name = 'without an answer'; Reply = 'null'; Said = 'the admin user could not be read back after the change' }
+        @{ Name = 'still on'; Reply = 'on'; Said = 'the admin user still reads on after the change' }
+    ) {
+        New-RegWorld -Registry stopped -PrivateEnv -VaultEndpoint
+        $global:SIRegBack = @{ Asked = $false; Reply = $Reply; RegId = $script:RegId }
+        try {
+            $arm = {
+                param($m, $p, $b)
+                $isReg = ($p -replace '\?.*$', '') -eq $global:SIRegBack.RegId
+                if ($isReg -and $m -eq 'PATCH' -and $b.Contains('properties') -and $b.properties.Contains('adminUserEnabled')) { $global:SIRegBack.Asked = $true; return $null }
+                if ($isReg -and $m -eq 'GET' -and $global:SIRegBack.Asked) {
+                    if ($global:SIRegBack.Reply -eq 'null') { return $null }
+                    if ($global:SIRegBack.Reply -eq 'absent') { return [pscustomobject]@{ id = $global:SIRegBack.RegId; properties = [pscustomobject]@{ loginServer = 'acrsix.azurecr.io' } } }
+                }
+                & $global:SIArmStoreFake $m $p $b
+            }
+            $r = Invoke-SIUpdatePrivateRegistry -Arm $arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -Sleep $script:NoSleep
+            $global:SIRegBack.Asked | Should -BeTrue
+            $r.Ok | Should -BeFalse
+            ($r.Lines -join ' | ') | Should -Match ([regex]::Escape($Said))
+            ($r.Lines -join ' | ') | Should -Not -Match 'admin user off'
+            $r.Changed | Should -Not -Contain 'admin user off'
+        } finally { $global:SIRegBack = $null }
+    }
+    It 'kept on by Invardia support (its record on the registry): no private step turns it off, and the lines say so' {
+        New-RegWorld -Registry stopped -PrivateEnv -VaultEndpoint
+        $item = Get-SIArmStoreItem $script:RegId; $item['tags'] = [ordered]@{ 'SI-RegistryAdminUser' = 'kept on by support 2026-11-02'; costCenter = '4711' }
+        $r = Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -Sleep $script:NoSleep
+        $r.Ok | Should -BeTrue
+        $r2 = Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -Sleep $script:NoSleep
+        ($r2.Lines -join ' ') | Should -Match 'admin user on, recorded as kept on by Invardia support since 2026-11-02'
+        # the installer's run over a found registry
+        $s = Set-SIPrivateRegistry -Arm $script:Arm -RegistryId $script:RegId -Location 'westeurope' -Sleep $script:NoSleep
+        $s.Ok | Should -BeTrue; $s.Line | Should -Match 'admin user on, recorded as kept on by Invardia support since 2026-11-02'; $s.Line | Should -Not -Match 'admin user off'
+        $reg = Get-SIArmStoreItem $script:RegId
+        $reg.properties.adminUserEnabled | Should -BeTrue
+        $reg.sku.name | Should -Be 'Premium'
+        $reg.tags['SI-RegistryAdminUser'] | Should -Be 'kept on by support 2026-11-02' -Because 'no private step touches a tag'
+        $reg.tags['costCenter'] | Should -Be '4711'
+    }
+    It '-AdminHandled (the updater''s own step answered for it): the admin user is neither changed nor said, the rest converges' {
+        New-RegWorld -Registry stopped -PrivateEnv -VaultEndpoint -PasswordJob
+        $r = Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -AdminHandled -Sleep $script:NoSleep
+        $r.Ok | Should -BeTrue
+        $r.Closed | Should -BeTrue
+        (Get-SIArmStoreItem $script:RegId).properties.adminUserEnabled | Should -BeTrue
+        ($r.Lines -join ' ') | Should -Not -Match 'admin user'
+        # everything else private already: the closing line claims nothing about the admin user
+        $r2 = Invoke-SIUpdatePrivateRegistry -Arm $script:Arm -ResourceGroupId $script:Rg -RegistryId $script:RegId -Resolve $script:Private -AdminHandled -Sleep $script:NoSleep
+        $r2.Ok | Should -BeTrue
+        ($r2.Lines -join ' ') | Should -Match 'is private'
+        ($r2.Lines -join ' ') | Should -Not -Match 'admin user'
     }
     It 'the update runs step 1b before the build, and re-reads the registry so the build picks the agent pool' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))

@@ -36,6 +36,8 @@ if (-not (Get-Command -Name New-SIMailPdf -ErrorAction SilentlyContinue)) { . ([
 if (-not (Get-Command -Name Add-SIInvardiaPortalLink -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-InvardiaPortalLink.ps1')) }
 # #1211 MAIL-ENV: the environment's handle + kind (Invardia's, kept by the heartbeat) and the tenant line of every mail
 if (-not (Get-Command -Name Get-SIMailEnvIdentity -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-MailEnvironment.ps1')) }
+# DATA-SI3-034: the install's recorded edition (the header's PRO / COMMUNITY), one seam
+if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-InstallEdition.ps1')) }
 $script:SIMailGraphInlineMaxMb = 3
 $script:SIMailRestrictionCache = @{}
 $script:SIMailAllowedStates = @('verified', 'legacy-policy')
@@ -119,7 +121,9 @@ function Get-SIMailEnvironment {
         $v = & $g $n; if ($v -and -not (& $isId $v)) { $name = $v; break }
     }
     $ring = & $g 'SI_UpdateRing'
-    $edition = if ((& $g 'SI_ProSqlServer') -or (& $g 'SI_Edition') -match '^(?i)pro$') { 'PRO' } else { 'COMMUNITY' }
+    # DATA-SI3-034: the RECORDED edition (never "a database is configured": every install has one); no record yet -> the
+    # licence -- for the live settings only: given -Globals (a settings table) this stays pure and reads no licence (Community)
+    $edition = (Resolve-SIEditionOrDefault -Recorded (Get-SIRecordedEdition -Globals $Globals) -Default { if ($Globals) { 'community' } else { Get-SILicenceEditionName } }).ToUpperInvariant()
     $inside = @(@($(if ("$ring" -match '^\d$') { 'ring ' + $ring }), $edition) | Where-Object { $_ }) -join ', '
     # #449: a name that already says it -- "Internal (ring 1, PRO)" on ring 1 -- is shown as it is: never "... (PRO)" twice
     $display = if ($name -match '\([^()]*\)\s*$') { $name.Trim() } else { '{0} ({1})' -f $(if ($name) { $name } else { 'your SecurityInsight' }), $inside }

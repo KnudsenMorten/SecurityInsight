@@ -3,13 +3,12 @@
     What have we switched off, changed or exempted -- and why? One row per deviation from the shipped defaults.
 
 .DESCRIPTION
-    For a Community or VM install: reads the custom files (*.custom.*) and compares them with the shipped files they
-    deviate from. Nothing is written to the installation -- the only file this script ever writes is the CSV you ask for.
+    Reads an install folder's customisation files (*.custom.json / *.custom.yaml) and compares them with the shipped files
+    they deviate from. Nothing is written to the installation -- the only file this script ever writes is the CSV you ask for.
+    Settings are not read from any file (DATA-SI3-B004): they live in the settings database, and the web app's
+    Deviations page reports them.
 
     Covered:
-      Setting            a value in config\SecurityInsight.custom.ps1 or launcher\<engine>\LauncherConfig.custom.ps1 that
-                         differs from its shipped default (a value set by code is listed as "(set by code)"; a secret's
-                         value is never read into the report)
       Exclusion          one row per excluded CVE / configuration id / asset tag, and CveMinAgeDays
                          (RiskAnalysisGlobalExclusions.custom.json, <Report>.exclude.custom.json)
       DisabledDetection  a tier rule turned off (mode: disable)

@@ -136,7 +136,7 @@ UNION ALL
 SELECT N'hist', FlowRunId, Job, State, Execution, StartedUtc, EndedUtc FROM (
   SELECT s.FlowRunId, s.Job, s.State, s.Execution, s.StartedUtc, s.EndedUtc, ROW_NUMBER() OVER (PARTITION BY s.Job ORDER BY s.StartedUtc DESC) AS rn
     FROM cfg.FlowStepRun s WITH (NOLOCK)
-   WHERE s.State = N'Success' AND s.FlowRunId <> @RunId AND s.StartedUtc IS NOT NULL AND s.EndedUtc IS NOT NULL
+   WHERE s.State = N'Success' AND ISNULL(s.ErrorClass, N'') <> N'licence-not-run' AND s.FlowRunId <> @RunId AND s.StartedUtc IS NOT NULL AND s.EndedUtc IS NOT NULL
      AND s.Job IN (SELECT Job FROM cfg.FlowStepRun WITH (NOLOCK) WHERE FlowRunId = @RunId AND State IN (N'Starting', N'Running'))) h
  WHERE rn <= @History;
 '@

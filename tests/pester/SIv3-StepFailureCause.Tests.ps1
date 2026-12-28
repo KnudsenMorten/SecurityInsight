@@ -6,8 +6,8 @@
     "PS>TerminatingError(ConvertFrom-Json): Unexpected character encountered while parsing value: L" -- an error the
     container's settings decode CAUGHT at start -- and one identity failure as the IdentityInfo SEM0100 warning, also
     caught. What these tests keep true:
-      * a list of plain words ([LA,Excel], [mde,entra] -- az.cmd drops the quotes) is read WITHOUT ConvertFrom-Json, so no
-        transcript TerminatingError line is written at container start; a JSON list (quoted, numbers) still decodes;
+      * (the container's settings decode is gone with the copied SI_CFG_ settings, DATA-SI3-B004 -- a job reads every
+        setting from the settings database, so that start-up error line can no longer be written);
       * Get-SIErrorLines takes the LAST error block of the log (the one that ended the run), and a transcript
         "PS>TerminatingError(...)" marker or a WARNING: line only when the log has nothing else -- with the five samples'
         shapes, and the class each now gets.
@@ -24,31 +24,6 @@ BeforeAll {
     $script:JsonNoise = @(
         'PS>TerminatingError(ConvertFrom-Json): "Conversion from JSON failed with error: Unexpected character encountered while parsing value: L. Path '''', line 0, position 0."',
         '>> TerminatingError(ConvertFrom-Json): "Conversion from JSON failed with error: Unexpected character encountered while parsing value: m. Path '''', line 0, position 0."')
-}
-
-Describe 'the container settings decode writes no error record' {
-    It 'a list of plain words is read as the list without ConvertFrom-Json: <Text>' -ForEach @(
-        @{ Text = '[LA,Excel]'; Out = @('LA', 'Excel') }
-        @{ Text = '[mde,entra,azure]'; Out = @('mde', 'entra', 'azure') }
-        @{ Text = '[ *Visual Studio* , *Students* ]'; Out = @('*Visual Studio*', '*Students*') }
-    ) {
-        Mock ConvertFrom-Json { throw 'ConvertFrom-Json must not be called for a list of plain words' }
-        $v = ConvertFrom-SIConfigEnvValue -Text $Text
-        @($v) | Should -Be $Out
-        Should -Invoke ConvertFrom-Json -Times 0 -Exactly
-    }
-    It 'an empty list is an empty list, without ConvertFrom-Json' {
-        Mock ConvertFrom-Json { throw 'not expected' }
-        $v = ConvertFrom-SIConfigEnvValue -Text '[]'
-        @($v).Count | Should -Be 0
-        Should -Invoke ConvertFrom-Json -Times 0 -Exactly
-    }
-    It 'a JSON list still decodes with its types (quoted strings, numbers)' {
-        $j = ConvertFrom-SIConfigEnvValue -Text '["LA","Excel"]'; (@($j | ForEach-Object { $_ } | ForEach-Object { $_ }) -join ',') | Should -Be 'LA,Excel'
-        $n = @(ConvertFrom-SIConfigEnvValue -Text '[1,2,3]' | ForEach-Object { $_ } | ForEach-Object { $_ })
-        $n.Count | Should -Be 3; $n[0] | Should -BeOfType [long]
-        $b = ConvertFrom-SIConfigEnvValue -Text '[true,false]'; (@($b | ForEach-Object { $_ } | ForEach-Object { $_ }) -join ',') | Should -Be 'True,False'
-    }
 }
 
 Describe 'Get-SIErrorLines: the error that ended the run' {

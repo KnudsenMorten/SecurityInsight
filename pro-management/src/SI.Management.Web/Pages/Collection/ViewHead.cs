@@ -41,5 +41,5 @@ public static class ViewHead
         runShownByHeader && PublishedRunNoticeText.Tail(state).Length == 0 && state.CiFindingsTime is null;
 
     /// "4,946 tasks" / "1 task" -- the grid's row count in the words of its noun.
-    public static string Count(long total, string noun) => Fmt.Int(total) + " " + (total == 1 ? GridToolbar.Singular(noun) : GridToolbar.Plural(noun));
+    public static string Count(long total, string noun) => Found.Counted(total, GridToolbar.Singular(noun), GridToolbar.Plural(noun));
 }

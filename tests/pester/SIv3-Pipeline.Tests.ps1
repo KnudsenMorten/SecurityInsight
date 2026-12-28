@@ -11,6 +11,8 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
+    # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     # #636: a new pipeline has the Risk Analysis Summary step switched OFF (SIv3-SummaryGroupings.Tests.ps1). The runner's
     # mechanics here use it as an ordinary step -- an install that switched it on -- so the default flow has every step on.
     $script:SINewDefaultFlowShipped = ${function:New-SIDefaultJobFlow}
@@ -99,8 +101,6 @@ Describe 'the Daily pipeline (the default)' {
         . ([IO.Path]::Combine($script:SIRoot, 'container', '_shared', 'SI-ContainerConfig.ps1'))
         (Get-SIBootstrapTriggerPlan -Engine 'asset-trend' -Mode flow -Cron '0 9 * * *' -Map $script:Map).Trigger | Should -Be 'Manual'
         (Get-SIBootstrapTriggerPlan -Engine 'asset-trend' -Mode schedules -Cron '0 9 * * *' -Map $script:Map).Trigger | Should -Be 'Schedule'
-        $vmPlan = Get-SIFlowTaskReplacePlan -Tasks @([pscustomobject]@{ TaskPath = '\SI\'; TaskName = 'trend'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SI\launcher\asset-trend\launcher.community-vm.ps1' }) -Definition (New-SIDefaultJobFlow -Installed @('ptc') -Map $script:Map) -Map $script:Map
-        @($vmPlan).Count | Should -Be 1 -Because 'the VM flow task replaces the risk trend''s own task too'
     }
 }
 

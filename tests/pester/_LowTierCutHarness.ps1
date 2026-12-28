@@ -116,6 +116,9 @@ function script:New-FixtureBuild { param([int]$Devices)
     [pscustomobject]@{ Devices = $dev.ToArray(); Pairs = $pairs.ToArray(); PeerRows = $peer.ToArray(); OwnNew = $own.ToArray(); OwnOld = $old.ToArray() }
 }
 
+# what the engine throws for the service's own size refusal: the status line it composes (Invoke-SIHuntingQueryRest) and the
+# answer's body as measured live 2026-12-25 (1,039,957 bytes on the wire accepted, 1,059,885 refused)
+$script:TooLargeBody = '{"error":{"code":"UnknownError","message":"<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n","innerError":{"date":"2026-12-25T12:00:00","request-id":"00000000-0000-0000-0000-000000000001","client-request-id":"00000000-0000-0000-0000-000000000001"}}}'
 $script:SliceCache = @{}
 function script:Get-SlicePairs {
     $n = [int]$script:_CurrentBucketCount; if ($n -lt 1) { $n = 1 }
@@ -136,8 +139,16 @@ function script:Invoke-FakeHunting {
     # over the limit is refused as the service does (413).
     param([string]$Query)
     $bytes = [long](Get-RARequestWireBytes -Text $Query)
-    if ($bytes -ge $script:Cap) { throw ('Response status code does not indicate success: 413 (Request Entity Too Large) -- {0} bytes' -f $bytes) }
+    if ($bytes -ge $script:Cap) { throw ('413 Request Entity Too Large -- ' + $script:TooLargeBody) }
     $mine = @(Get-SlicePairs)
+    # 3.1.122: the part filter by the lookup keys a row needs (Add-RALookupPartFilter): the rows whose key array hashes to it
+    $lpf = @([regex]::Matches($Query, '(?m)^\| where \(tolong\(strcat\("0x", substring\(hash_sha256\(tostring\(pack_array\(DeviceCiKey\)\)\), 0, 8\)\)\) % (\d+)\) == (\d+)   // lookup part$'))
+    if ($lpf.Count -eq 1) {
+        $lpN = [int]$lpf[0].Groups[1].Value; $lpI = [int]$lpf[0].Groups[2].Value
+        if (-not $script:LookupParts) { $script:LookupParts = @{} }
+        $script:LookupParts[('{0}/{1}' -f $lpI, $lpN)] = $bytes
+        $mine = @($mine | Where-Object { [int](Get-SISha256Bucket -Key ('["' + $(if ($_.Mde) { $_.Mde } else { $_.Node.ToLowerInvariant() }) + '"]') -BucketCount $lpN) -eq $lpI })
+    } elseif ($Query -match '// lookup part') { throw 'TEST HARNESS: a lookup part filter the stand-in does not know' }
     if ($Query -match 'summarize by __siNeeded') {
         [void]$script:KeyQueries.Add($bytes)
         $keys = @($mine | ForEach-Object { if ($_.Mde) { $_.Mde } else { $_.Node.ToLowerInvariant() } } | Sort-Object -Unique)
@@ -174,7 +185,7 @@ function script:Reset-State {
     $script:_RALookupNeededKeys = $script:Decl
     $script:_SentinelLakeUnavailable = $true; $script:_RAHuntingNotProvisioned = $false; $script:_LakeTipShown = $true
     $script:_CurrentBucketCount = 0; $script:_CurrentBucketIndex = 0
-    $script:Warned = @(); $script:Info = @()
+    $script:Warned = @(); $script:Info = @(); $script:LookupParts = @{}; $script:_RAUnnamedRest = $null
     $script:Requests = New-Object System.Collections.Generic.List[object]; $script:KeyQueries = New-Object System.Collections.Generic.List[long]
     $global:SI_WorkspaceResourceId = $script:Ws
     $global:SI_RA_DumpAugmentInput = $false

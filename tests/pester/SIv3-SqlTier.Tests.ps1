@@ -168,16 +168,18 @@ Describe 'one database: raise, never lower, never the customer''s own size' {
         @($u.Lines)[1] | Should -Match 'sqldb-si-identity stays Basic -- it stays Basic'
         @($u.Lines | Where-Object { $_ -match 'NOT raised|NOT lowered|may not change' }).Count | Should -Be 0 -Because 'an INFO line, never a warning'
     }
-    It 'the edition: the recorded SI_Edition wins, else the resource group''s edition tag on an SI group, else not known; the update passes it' {
+    It 'the edition: the RECORDED edition (cfg.InstallState ''Edition'', DATA-SI3-030), else not known; never a resource group tag; the update passes it' {
         Resolve-SISqlTierEdition -Recorded 'Pro' | Should -Be 'pro'
         Resolve-SISqlTierEdition -Recorded 'community' | Should -Be 'community'
-        $rg = { param($tags) { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 200; Body = ([pscustomobject]@{ tags = $tags } | ConvertTo-Json -Compress) } }.GetNewClosure() }
-        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ product = 'si'; edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be 'pro'
-        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ purpose = 'securityinsight'; edition = 'community' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be 'community'
-        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be '' -Because 'not an SI group'
-        Resolve-SISqlTierEdition -Rest { throw 'down' } -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be ''
+        Resolve-SISqlTierEdition -Recorded '' | Should -Be ''
+        # a tag is a label, never read for this (the -Rest seam is accepted and never called)
+        $rg = { param($tags) { param($Method, $Uri, $Body, $Resource, $Headers) throw 'the tag must not be read' }.GetNewClosure() }
+        Resolve-SISqlTierEdition -Rest (& $rg ([pscustomobject]@{ product = 'si'; edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be '' -Because 'the tag is never read'
+        Resolve-SISqlTierEdition -Recorded 'community' -Rest (& $rg ([pscustomobject]@{ product = 'si'; edition = 'pro' })) -SubscriptionId 's1' -ResourceGroup 'rg' | Should -Be 'community'
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
-        $u | Should -Match ([regex]::Escape("`$sqlEdition = Resolve-SISqlTierEdition -Recorded (& `$gv 'SI_Edition') -Rest `$rest"))
+        $u | Should -Match ([regex]::Escape("`$sqlEdition = Resolve-SISqlTierEdition -Recorded (Get-SIUpdateRecordedEdition)"))
+        ([regex]::Match($u, '(?s)function Get-SIUpdateRecordedEdition \{.*?\n\}').Value) | Should -Match ([regex]::Escape("`$script:SIUpdateRecordedEdition"))
+        $u | Should -Match ([regex]::Escape("SELECT Value FROM cfg.InstallState WHERE Name = N'Edition'"))
         $u | Should -Match ([regex]::Escape('-Edition $sqlEdition -WhatIf:'))
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1')) | Should -Match ([regex]::Escape("-Edition `$(if ([string]`$ctx.Edition -eq 'pro') { 'pro' } else { 'community' })"))
     }
@@ -423,14 +425,16 @@ Describe 'a size the customer set lowers too (owner 2026-10-18); the rule alone 
     It 'WIRING: the update reads the size from the Pro database first (cfg.Setting, solution scope), then the config, then the job''s variable' {
         $h = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
         $fn = [regex]::Match($h, '(?s)function Invoke-SIUpdateSqlTier \{.*?\n\}').Value
-        $fn | Should -Match "\`$override = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective' -EnvName 'SI_UPDATER_SQL_SERVICE_OBJECTIVE'"
+        $fn | Should -Match "\`$override = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective'"
+        $fn | Should -Not -Match 'SI_UPDATER_SQL_SERVICE_OBJECTIVE' -Because 'DATA-SI3-B011: the size is the database setting only, never the job''s variable'
         $g = [regex]::Match($h, '(?s)function Get-SIUpdateSetting \{.*?\n\}').Value
-        $g | Should -Match "FROM cfg\.Setting WHERE Scope = N'solution' AND Name IN"
+        $g | Should -Match "FROM cfg\.Setting WHERE Scope = N'solution' AND \(Name IN"
         $g | Should -Match 'AddWithValue\(\$p, \$n\)' -Because 'the names are parameters, never pasted into the statement'
-        # the order: the Pro database, then the config ($globals), then the variable
-        $iDb = $g.IndexOf('$script:SIUpdateProSettings.ContainsKey($Name)'); $iCfg = $g.IndexOf('$globals.ContainsKey($Name)'); $iEnv = $g.IndexOf('GetEnvironmentVariable($EnvName)')
-        $iDb | Should -BeGreaterThan -1; $iCfg | Should -BeGreaterThan $iDb; $iEnv | Should -BeGreaterThan $iCfg
-        $h | Should -Match "\`$script:SIUpdateProSettingNames = @\('SI_Bootstrap_SqlServiceObjective', 'SI_Bootstrap_WebAppCpu', 'SI_Bootstrap_WebAppMemory'\)"
+        # the database only: neither the config ($globals) nor a job variable is read for the value
+        $g.IndexOf('$script:SIUpdateProSettings.ContainsKey($Name)') | Should -BeGreaterThan -1
+        $g | Should -Not -Match ([regex]::Escape('$globals.ContainsKey($Name)'))
+        $g | Should -Not -Match ([regex]::Escape('GetEnvironmentVariable($EnvName)'))
+        $h | Should -Match "\`$script:SIUpdateProSettingNames = @\('SI_Bootstrap_SqlServiceObjective', 'SI_Bootstrap_WebAppCpu', 'SI_Bootstrap_WebAppMemory'[,)]"
     }
     It 'the setting is in the settings catalog (support sets it per install), both editions, empty by default, S1 and up only' {
         $catPath = Join-Path $script:SIRoot 'config\settings.catalog.locked.json'   # a Pro file: not in the Community copy
@@ -463,7 +467,7 @@ Describe 'wiring: the installer, every update and the updater record' {
         $fn | Should -Match 'Get-SISqlTierTenantCounts -Rest \$rest'
         $fn | Should -Not -Match '& az|AzArgs'
         $fn | Should -Match '-WhatIf:\(-not \$Apply -or \$DetectOnly\)'
-        $fn | Should -Match 'SI_UPDATER_SQL_SERVICE_OBJECTIVE'
+        $fn | Should -Match "Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective'"
         $fn | Should -Match '\$global:SI_UpdateSqlTier = Get-SISqlTierSummaryLine'
         $fn | Should -Match 'catch \{ Warn'
         $fn | Should -Not -Match 'exit 1|return 1|throw'

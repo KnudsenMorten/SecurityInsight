@@ -1060,7 +1060,7 @@ function Invoke-SISupportGrantCloseNow {
             if ((Get-SISupportGrantRowValue $row 'RolesStillHeld') -notin '', '0') { $failed.Add(('{0}: a role is still held after the close' -f $db)) }
         } catch { $failed.Add(('{0}: {1}' -f $db, (($_.Exception.Message -split "`n")[0]))) }
     }
-    $line = 'support access: closed at once -- {0}: {1} open grant marker(s) closed, {2} role membership(s) removed, {3} session(s) of the Support app ended{4}; the read-only access stays' -f `
+    $line = 'support access: closed at once -- {0}: {1} open grant marker(s) closed, {2} role membership(s) removed, {3} session(s) of the Support app ended{4}; the read-only access stays (at support level None the database setup job removes it)' -f `
         $Reason, $closed, $removed, $ended, $(if ($notEnded) { (' ({0} could not be ended)' -f $notEnded) } else { '' })
     if ($failed.Count) { $line = $line + ' -- NOT everywhere: ' + ($failed.ToArray() -join '; ') + ' (the next tick tries again)' }
     [pscustomobject]@{ Closed = $closed; RolesRemoved = $removed; SessionsEnded = $ended; SessionsNotEnded = $notEnded; Failed = $failed.ToArray(); Line = $line }

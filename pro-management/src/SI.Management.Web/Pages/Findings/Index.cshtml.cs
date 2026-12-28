@@ -103,11 +103,11 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
             };
             // #812: a dropdown the stored cells answer (tier / severity / domain / report under those filters) never reads rows
             if (await _q.CellCountsAsync(f, col, ct) is { } stored)
-                return new JsonResult(new { ok = true, column = col, total = stored.Sum(x => x.N), values = stored.Select(x => new { value = x.Value, n = x.N, text = Fmt.Int(x.N) }).ToList() });
+                return new JsonResult(new { ok = true, column = col, none = Found.Cell(0), total = stored.Sum(x => x.N), values = stored.Select(x => new { value = x.Value, n = x.N, text = Fmt.Int(x.N) }).ToList() });
             var rows = (await _q.ExportAsync(f, ProDataFilters.MaxExport, ct)).Data;
             if (rows.Count >= ProDataFilters.MaxExport) return new JsonResult(new { ok = false, message = "too many findings to count" });
             var counts = CountValues(rows, of).Select(x => new { value = x.Value, n = x.N, text = Fmt.Int(x.N) }).ToList();
-            return new JsonResult(new { ok = true, column = col, total = rows.Count, values = counts });
+            return new JsonResult(new { ok = true, column = col, none = Found.Cell(0), total = rows.Count, values = counts });
         }
         catch (ArgumentException ex) { return new JsonResult(new { ok = false, message = ViewerError.Text(ex) }); }
     }
@@ -139,6 +139,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         Size = GridSql.PageSize(Size);
         P = Math.Clamp(P, 1, int.MaxValue / Math.Max(1, Size));   // #881 no page ceiling of our own (it repeated page 100,000 silently)
         Sort = ProDataFilters.Pick(Sort, FindingSorts.All, FindingSorts.Importance);
+        SI.Management.Web.Collection.ReportAgeView.Shows(HttpContext, C, Rep);   // the page and its exports say how old these reports are
     }
 
     public async Task OnGetAsync(CancellationToken ct)
@@ -378,6 +379,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
     [SI.Management.Web.Audit.Audited("data.export.download")]
     public async Task<IActionResult> OnGetCsvAsync(CancellationToken ct)
     {
+        SI.Management.Web.Collection.ReportAgeView.Shows(HttpContext, C, Rep);
         SI.Management.Web.Columns.DataTable? t;
         try { t = await ExportTableAsync("findings", false, ct); }
         catch (ArgumentException ex) { return BadRequest(ViewerError.Text(ex)); }

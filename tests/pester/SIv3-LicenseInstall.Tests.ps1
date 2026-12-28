@@ -95,10 +95,21 @@ Describe 'WIRING' {
         $c | Should -Match 'SupportsShouldProcess'
         $c | Should -Not -Match 'Write-Host[^\n]*\$text' -Because 'the licence content is never printed'
     }
-    It 'unattended setup installs a named licence through the setter, and says so when it cannot' {
-        $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1')
-        $c | Should -Match "Join-SIProPartPath -Root \`$PSScriptRoot -Name 'licence\.set'"   # PUB-6: the licence tool through the ONE seam
-        $c | Should -Match 'Licence\.Path is set, but this copy has no licence tool'
-        (Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | ConvertFrom-Json).PSObject.Properties.Name | Should -Contain 'Licence'
+    It 'the guided install installs a named licence through the setter (verified first), and says so when it cannot' {
+        # 3.1.112 (DATA-IN-SQL-1): the unattended setup and its sample are retired -- the guided install is the setup that installs a licence
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | Should -BeFalse
+        # (both are Pro parts -- named through the ONE seam, PUB-6; the Community copy carries neither)
+        if (-not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1') }
+        $proSteps = Get-SIProPartPath -Root $script:SIRoot -Name 'install.pro'
+        if (-not $proSteps) { Set-ItResult -Skipped -Because 'the Pro install steps are not in this copy'; return }
+        $c = Get-Content -Raw -LiteralPath $proSteps
+        $setter = [regex]::Escape((Get-SIProPartRelative -Name 'licence.set'))
+        # the setter, verified BEFORE anything is written (-WhatIf in the preflight), then installed
+        $c | Should -Match ("(?s)\`$t\['preflight-licence'\] = \{.{0,400}RelativePath '" + $setter + "'.{0,200}WhatIf = \`$true")
+        $c | Should -Match ("(?s)\`$t\['licence'\] = \{.{0,1200}RelativePath '" + $setter + "'")
+        # and it says so when it cannot: the preflight stops before any write, the install step names why
+        $c | Should -Match 'The licence does not verify for this tenant: '
+        $c | Should -Match 'The licence was not installed: '
     }
 }

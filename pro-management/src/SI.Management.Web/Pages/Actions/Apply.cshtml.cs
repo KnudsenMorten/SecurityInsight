@@ -67,7 +67,7 @@ public sealed class ApplyModel : PageModel
 
         // ONE WEB APP, BOTH VERSIONS (owner 2026-10-18): a paid action without a Pro licence is refused here, server side
         if (!await _registry.LicensedAsync(action, ct))
-            return Refuse(action, form, AccessDecision.No(SI.Management.Web.Licensing.ProFeatures.RefusalText(SI.Management.Web.Licensing.ProFeatures.ForAction(action.Key)!)), Array.Empty<FindingActionResult>());
+            return Refuse(action, form, AccessDecision.No(SI.Management.Web.Licensing.ProFeatures.RefusalText(SI.Management.Web.Licensing.ProFeatures.ForAction(action.Key)!, await _registry.WhyNotAsync(ct))), Array.Empty<FindingActionResult>());
         if (!await action.OfferedAsync(User, ct))
             return Refuse(action, form, AccessDecision.No($"your role cannot use \"{action.Label}\""), Array.Empty<FindingActionResult>());
 

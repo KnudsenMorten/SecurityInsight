@@ -256,12 +256,13 @@
                     @foreach (var row in g.Rows)
                     {
                         var key = Model.Key(row);
-                        // the row's start tag is written out: the row-click hook (data-row-drawer) is on a row ONLY when the
-                        // page gives it an address -- an empty one would mark every row as clickable
+                        // the row-click hook (data-row-drawer) is on a row ONLY when the page gives it an address -- an empty
+                        // one would mark every row as clickable: Columns/RowDrawerTagHelper leaves an empty one out. Razor
+                        // writes and encodes every value (no markup is built from data by hand).
                         var drawer = Model.RowDrawer(row);
-                        <text>@Html.Raw("<tr data-key=\"" + HtmlEncoder.Encode(key ?? "") + "\"" + (string.IsNullOrEmpty(drawer) ? "" : " data-row-drawer=\"" + HtmlEncoder.Encode(drawer) + "\"") + ">")</text>
+                        <tr data-key="@(key ?? "")" data-row-drawer="@drawer">
                             <td class="sel"><input form="@(id)-s" type="checkbox" name="sel" value="@key" data-select-row checked="@(st.Selected.Contains(key ?? ""))" aria-label="Select this CI" /></td>
-                            foreach (var c in cols)
+                            @foreach (var c in cols)
                             {
                                 var text = Model.CellText(c, row);
                                 if (SI.Management.Web.Columns.GridLayout.IsExtra(c))
@@ -280,7 +281,7 @@
                                     else { @SI.Management.Web.Pages.Cis.IndexModel.CellShown(c, text) }
                                 </td>
                             }
-                            if (hasPanel)
+                            @if (hasPanel)
                             {
                                 var panel = Model.RowPanelLink(row);
                                 var mark = Model.RowMark(row);
@@ -290,7 +291,7 @@
                                     @if (mark is not null) { <span class="badge warn" data-staged>@mark</span> }
                                 </td>
                             }
-                        <text>@Html.Raw("</tr>")</text>
+                        </tr>
                     }
                 </tbody>
             </table>

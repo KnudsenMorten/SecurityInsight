@@ -420,7 +420,7 @@
       "licences": []
     },
     "customerText": "One report could not be completed this run for a reason SecurityInsight does not recognise yet. SecurityInsight support has been told and looks into it; nothing has to be done in your environment.",
-    "internalNote": "No rule recognised the engine's error text (Get-SIReportCause Known = false). Read the item's Detail; give the cause its own code when it is understood.",
+    "internalNote": "Marked generic (3.1.121): its fix requests split by report and text. No rule recognised the engine's error text (Get-SIReportCause Known = false). Read the item's Detail; give the cause its own code when it is understood.",
     "whoActs": "support",
     "priority": "P2",
     "opensTicket": true,
@@ -434,7 +434,8 @@
       }
     ],
     "lesson": null,
-    "since": null
+    "since": null,
+    "generic": true
   },
   {
     "code": "si-ra-0901",
@@ -520,7 +521,7 @@
       "licences": []
     },
     "customerText": "Microsoft's service did not answer one report in time this run (or answered with a temporary error). The report is read again on the next run; nothing has to be done in your environment.",
-    "internalNote": "Generic code of platform-timeout: a timeout, a 5xx, throttling or a cancelled query after the run's retries. Retries holds the answers.",
+    "internalNote": "Marked generic (3.1.121): its fix requests split by report and text. Generic code of platform-timeout: a timeout, a 5xx, throttling or a cancelled query after the run's retries. Retries holds the answers.",
     "whoActs": "support",
     "priority": "P3",
     "opensTicket": false,
@@ -534,7 +535,8 @@
       }
     ],
     "lesson": null,
-    "since": null
+    "since": null,
+    "generic": true
   },
   {
     "code": "si-ra-0905",
@@ -889,6 +891,81 @@
       {
         "who": "support",
         "text": "Read the Detail on the environment's page and the Risk Analysis log of the report: the line 'a lookup this report needs could not be read -- <reason>' names the lookup and why it could not be read."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-ra-0919",
+    "title": "A report could not be checked in this run, so nothing of it is closed",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight could not confirm in this run that one report is whole. The report shows what was found, and a finding that is missing from it is not closed. Every other report is current. Run health > Reports names the report; the next run checks it again.",
+    "internalNote": "#1786, docs/DESIGN.md: kind cut-unverified in data-model/hold-kinds.locked.json, State Unverified in sidata.RaReportStatus. The rows are used as they are; a finding that is absent from the report is frozen in the finding lifecycle and the ticket loop, also on a run that ends well. One warning for all such reports of an install, since the oldest of them. 3 Detailed runs in a row = si-ra-0920.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "nobody",
+        "text": "Nothing to do. The next run checks the report again."
+      }
+    ],
+    "lesson": "A result that could not be checked closes nothing.",
+    "since": null
+  },
+  {
+    "code": "si-ra-0920",
+    "title": "A report could not be checked for 3 Detailed runs in a row",
+    "causeClass": "held-too-long",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "For three Detailed runs in a row SecurityInsight could not confirm that one report is whole. The report still shows what was found, but nothing that was fixed is closed in it until it can be checked again. Run health > Reports names the report. SecurityInsight support is looking into it.",
+    "internalNote": "#1786, docs/DESIGN.md: si-ra-0919 for the same report escalateAfterDetailedRuns (3) Detailed runs in a row (sidata.RaReportStatus.HeldRuns). Its fixed findings stay open until it can be checked. The Risk Analysis log of the run says why, on the line that names the report.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Open Run health > Reports for the name of the report and since when, then read the reason on its line in the Risk Analysis log of the last run, and remove that reason. The warning ends with the first run that can check the report."
+      }
+    ],
+    "lesson": null,
+    "since": null
+  },
+  {
+    "code": "si-ra-0921",
+    "title": "A report has as many rows as the source, but not the same ones",
+    "causeClass": "count-less",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "One report has as many rows as the source, but not the same ones, so it is not used this run. The report keeps its last complete result, nothing in it is closed, and it is read again at the next run. SecurityInsight support has been told.",
+    "internalNote": "count-less with MissingName same-count: the report was checked against the source, and its rows, its tiers or its issues differ although the number of rows is equal. It was read and checked twice, so a change of the data during one read is already ruled out. No row is missing: that is si-ra-0907.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the report's line in the Risk Analysis log of the run: it says what differs (the rows, the tiers or the issues). No row is missing, so do not look for one. Look in the report's query for a value taken from any one of several equal rows (arg_max or arg_min with a tie, any, take_any): it can differ at every question and needs a fixed order. If the next run is complete, the data changed during both reads and nothing has to be done."
       }
     ],
     "lesson": null,
@@ -2878,6 +2955,163 @@
     ],
     "lesson": "A waiting update must say for which run it waits and when that run ended.",
     "since": "3.1.106"
+  },
+  {
+    "code": "si-upd-0828",
+    "title": "An update is held: settings would take another value when they move into the database",
+    "causeClass": "held-last-good",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "This SecurityInsight version keeps every setting in its database only; settings that until now were also carried on the jobs move into the database first. For one or more settings the update could not tell which value your install should keep, so the update is held: nothing was built or changed, and your install keeps running the version it has. Nothing is needed from you: Invardia support receives the names of the settings with this report and puts them right; the next nightly update checks again and goes on by itself. If your install is not connected to Invardia, no report goes out: the update waits until the settings are put right -- for help, send the update log to SecurityInsight support.",
+    "internalNote": "DATA-SI3-B004 (3.1.112, framework DATA-IN-SQL-1 point 3; rules of 3.1.113). The release's own setup/Invoke-SIContainerUpdate.ps1 step 1d (container/updater/_shared/SI-UpdaterDataMove.ps1): every job's env is snapshotted (cfg.DataMoveSnapshot, names only for Key Vault references), every SI_CFG_* / job-own setting name with no cfg.Setting row is imported (Set-SIProSetting -IfAbsent, ChangedBy 'data-move (import)'), then each (name, scope) is compared, effective today (3.1.110's order: a stored row beats SI_CFG_ and the Risk Analysis job values; SI_ASSET_LIMIT / SI_SINKS / SI_FORCE_FULL_RUN and the updater's own values beat the row) against effective after (SQL row, else the engine's shipped default, else the catalog default), into cfg.DataMoveResult. 3.1.113: never a hold for a job value that beat a stored SOLUTION row of an engine (an engine row keeps the job value, recorded Same = 1 with the AfterSource 'ruled: engine row keeps the job value'), nor for a Risk Analysis scale-out worker (its values never decide; a difference from its producer is recorded ruled). A hold is left only for a real conflict, ANY such difference = exit 1 before the build, failure step roll with this code; the text carries the count and up to five 'name (scope)', never a value. Causes left: a job value that beat a stored row at its own scope, or the updater's solution row (a deliberate override, e.g. a support off-switch -- never switched on silently); two producer jobs of one engine with different values and no stored row; a setting the code still reads that has no catalog key; a value the catalog type refuses; a secret as a job value; consent values that differ between jobs; an install record / connector / ring that disagrees. Values: cfg.DataMoveResult (BeforeJson / AfterJson) and the update log only. cfg.InstallState 'DataMove' state = held. An updater older than 3.1.112 has no si-upd-0828 in its own catalogue, so its report carries the code as the record's Code and in front of the text, without a Reports item.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the update log lines that start with 'settings move: differs' (or cfg.DataMoveResult, Same = 0, for the newest MoveId): each names a setting, where it applies (the whole install or one engine), both values and why."
+      },
+      {
+        "who": "support",
+        "text": "Two producer jobs of one engine with different values: set the value the install should keep as that engine's setting; for a job-own value (SI_ASSET_LIMIT, SI_SINKS, SI_FORCE_FULL_RUN) put the same value on both jobs. A setting named as 'not in the settings catalog' cannot be stored: when the install does not need it, remove the value from the named jobs; when it does, it is a SecurityInsight fix."
+      },
+      {
+        "who": "support",
+        "text": "Nothing else is needed: the next nightly update compares again and installs the version when no setting differs. The customer does nothing."
+      }
+    ],
+    "lesson": "A setting that moves must keep its value: compare before, hold on any difference, and never roll new code that would read another value.",
+    "since": "3.1.112"
+  },
+  {
+    "code": "si-upd-0829",
+    "title": "An update is held: the settings move could not read the jobs or the database",
+    "causeClass": "settings-unreachable",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Before this SecurityInsight version is installed, the update reads the settings every job runs with and moves them into the database. This time it could not read the jobs, or could not reach the database, or could not put the database pointer on every job. Nothing was built or changed, and your install keeps running the version it has. The next nightly update tries again by itself; nothing is needed from you unless this message stays for several nights.",
+    "internalNote": "DATA-SI3-B004 (3.1.112). setup/Invoke-SIContainerUpdate.ps1 step 1d: the job list (ARM GET Microsoft.App/jobs, api 2025-07-01), the Pro database (SI_UPDATER_PRO_SQL_SERVER / _DATABASE as the updater's identity), the snapshot insert (cfg.DataMoveSnapshot), the import writes, or the pointer PATCH / read-back (SI_SQL_SERVER / SI_SQL_DATABASE / SI_KEY_VAULT on every engine job) failed. Exit 1 before the build, failure step roll with this code and the failing part in the text. Transient by nature; the next nightly run repeats the whole step (idempotent: the import writes only where no row is). Never an env-only fallback.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Nothing to do for a single night: the next nightly update tries again."
+      },
+      {
+        "who": "support",
+        "text": "When it stays: read the update log line that starts with 'settings move: could not'. It names what could not be read -- the jobs (the updater's right on the resource group), the database (its network or the updater's database user) or the pointer on a named job -- and fix that part."
+      }
+    ],
+    "lesson": "A move that cannot read what it moves holds; it never guesses.",
+    "since": "3.1.112"
+  },
+  {
+    "code": "si-upd-0830",
+    "title": "The install's edition was recorded from conflicting evidence, or could not be decided",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight now records once whether this install is the Community edition or Pro. The signs it found did not agree (for example a Pro licence while the install was marked Community), or there was no sign at all. Where they disagreed, the strongest sign decided and the install keeps working; where there was none, nothing was recorded and the install works as before. Check that the edition shown in the web app is the one you have.",
+    "internalNote": "DATA-SI3-030 (3.1.112, design s2 edition backfill, coordinator Q3: only a valid Pro licence naming this tenant is Pro evidence). Order: (1) the licence (SI-License in the install vault verified offline, else cfg.InstallState 'Licence' Valid/Grace + tenantOk + a Pro sku) -> pro; (2) SI_CFG_SI_Edition on the jobs; (3) the resource group tag 'edition'; (4) SI_UPDATER_SOURCE = community; (5) none -> no row. The first source that answers decides; a disagreeing source = conflict (cfg.InstallState 'Edition' written through cfg.InstallEditionSet with @Reason naming both, @Evidence the full JSON, audit install.edition.set). Also raised when a recorded community edition is raised to pro by a valid Pro licence (Outcome Upgraded). Sent ONCE, by the post-roll run (step post-roll, a warning); a Community install that is not connected sends nothing. Never pro -> community.",
+    "whoActs": "customer",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Look at the edition on the web app's licence page. When it is right, nothing is needed."
+      },
+      {
+        "who": "customer",
+        "text": "When the install is Pro but shows Community: install your Pro licence (setup\\Set-SILicense.ps1) or run setup\\Upgrade-SIToPro.ps1; the next update records Pro."
+      },
+      {
+        "who": "support",
+        "text": "When the install is Community but shows Pro: the edition never goes back by itself. Read the audit event install.edition.set (its evidence names every sign) and agree the next step with the customer."
+      }
+    ],
+    "lesson": "An edition decided from several signs must say which sign won and which disagreed.",
+    "since": "3.1.112"
+  },
+  {
+    "code": "si-upd-0832",
+    "title": "A check of the installation's Azure setup could not finish",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Each update checks parts of the installation's own Azure setup and corrects them where needed. This time one check could not finish, or it left a setting as it is because something in the installation still needs it or because support keeps it that way. The update itself went on and SecurityInsight works as before. Nothing is needed from you: the next update checks again by itself.",
+    "internalNote": "A warning on the settings step of an update (since 3.1.119), never the reason that an update failed. The report's own text names the exact case: something still in use (named), a setting support keeps as it is (since when), a read that was not complete (nothing changed), a change Azure refused, or a change that does not read back.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the text of the report, or the line with this code in the updater's log: it names what was checked and why the check did not finish. When it names jobs or apps, run setup again for them; the next update then finishes."
+      },
+      {
+        "who": "support",
+        "text": "When the same text comes at several updates in a row: check that the updater's identity still holds its rights on the resource group and that no Azure policy or lock refuses the change."
+      },
+      {
+        "who": "support",
+        "text": "When the report says that support keeps a setting: it stays that way until support ends it. To end it, apply the same step of the security baseline script again (setup/Set-SISecurityBaseline.ps1 with -Apply, without -Rollback; its help names the steps). The next update then reports nothing any more."
+      }
+    ],
+    "lesson": "A check that could not finish says so; it never says that all is well.",
+    "since": "3.1.119"
+  },
+  {
+    "code": "si-upd-0833",
+    "title": "The key that protects secrets pasted in the web app is not renewed in time",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Secrets you paste in the SecurityInsight web app are encrypted with a key in your Key Vault. The updater renews that key once a year. The present one ends within 90 days, or has ended, and is not renewed yet. Until its date everything works. After it the web app takes no new secret until the key is renewed; secrets already stored, and secrets that wait to be stored, are not affected. Check that the updater job runs.",
+    "internalNote": "Since 3.1.121. The updater makes a new version of the Key Vault key SI-Settings-Handover when the present one is a year old; each lives two years. Raised by the heartbeat from cfg.InstallState 'SecretHandover' expiresUtc, 90 days before the date, however old that record is, and by the updater on its own run report (step secret-handover, a warning). Causes: updates that stand still, or a vault that refuses a new version. An expired version still decrypts (Microsoft Learn, About keys), so waiting secrets are stored.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Check when the updater job last ran. When it stands still, get it running: its next run makes the new version of the key by itself."
+      },
+      {
+        "who": "support",
+        "text": "When the updater runs, read its log lines 'secret hand-over': they say why the vault gave no new version. A missing right: run the updater setup again with its role grants (setup/Install-SIUpdaterJob.ps1 with -GrantSpnRoles). A policy on the vault that refuses a key valid for two years: ask the customer for an exemption for this key."
+      }
+    ],
+    "lesson": "A date on a key needs a renewal long before it, and a warning when the renewal does not come.",
+    "since": "3.1.121"
   },
   {
     "code": "si-data-1408",

@@ -8,10 +8,11 @@
       * the decision: no force / expired / done once per raisedAt / an off-switch (each of the three) / already current / gave up (a force reaches every install: no large-install rule since 3.1.96);
       * the 15-minute image check reads the force BEFORE its updates-off return, starts caj-si-updater in force-update mode
         once (claimed), reports a refusal once;
-      * THE FORCED RUN, in order: hold -> queue clear -> the product's cancel (marked forced) -> leftovers -> queue clear ->
-        the update (only the signal's version, the fold on) -> read back -> queue clear -> ONE full run queued -> hold off ->
-        the runner started -> the report; every way out releases the hold and reports "NOT updated: <why>"; never an update
-        under a live worker; the leftovers stopped steps first, then the runner;
+      * THE FORCED RUN, in order: hold -> queue clear -> WAIT for the running run (UPDATE-NOW v4: never cancelled, never an
+        execution stopped) -> queue clear -> the update (only the signal's version, the fold on) -> read back -> queue clear
+        -> ONE full run queued -> hold off -> the runner started -> the report; every way out releases the hold and reports
+        "NOT updated: <why>" -- except "still running": reported once per raisedAt, the hold kept (phase waiting), tried
+        again at the next 15-minute check until the version reads back; a withdrawn / expired force releases that hold;
       * the runner honours the hold (live = held, past = a warning, unreadable = nothing held) and the cancel's run record
         (Outcome warning, ErrorClass force-cancelled, Reports si-flow-1207 / force-cancelled) is only sent for a forced cancel;
       * the closed lists carry force-cancelled (ErrorClass, CauseClass, its generic code, the catalogue);
@@ -62,18 +63,30 @@ BeforeAll {
         $env = @{ SI_UPDATER_FORCE_RAISEDAT = $script:Raised; SI_UPDATER_FORCE_VERSION = $Version; SI_UPDATER_FORCE_REASON = $Reason; SI_UPDATER_RING = '1'; CONTAINER_APP_JOB_EXECUTION_NAME = 'caj-si-updater-f1' }
         foreach ($k in $EnvExtra.Keys) { $env[$k] = $EnvExtra[$k] }
         $installed = @{ V = $From }
+        # a fake clock: the wait for the running run sleeps on it (never a real sleep)
+        $clock = @{ T = $script:Now }
         $base = @{
             InstallKey = { 'inv-TESTKEY0123456789abcdefghij' }
+            InstallRing = { '1' }   # DATA-SI3-B011: the recorded ring (the job's SI_UPDATER_RING is never read)
             Deployed   = { $installed.V }.GetNewClosure()
-            StopRun    = { param($A) $log.Add('stop:' + [string]$A.CancelEnv['SI_FLOW_CANCEL_FORCED'] + ':' + [string]$A.SkipUpdate + ':' + [string]$A.Apply); [pscustomobject]@{ Outcome = 'stopped'; Summary = 'stopped run run-8' } }.GetNewClosure()
-            Leftovers  = { $log.Add('leftovers'); [pscustomobject]@{ Ok = $true; Stopped = @(); Still = @(); Lines = @() } }.GetNewClosure()
-            Update     = { $log.Add(('update:{0}:{1}' -f [Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS'), $global:SI_UpdaterForce.Version)); $installed.V = $Version; 0 }.GetNewClosure()
+            # v4: the run gate's read-only peek -- no run going by default
+            RunPeek    = { $log.Add('peek'); [pscustomobject]@{ Verdict = 'Go'; Reason = 'no pipeline run is going'; RunId = '' } }.GetNewClosure()
+            Sleep      = { param($s) $clock.T = $clock.T.AddSeconds($s) }.GetNewClosure()
+            WaitMinutes = { 60 }
+            Update     = { $log.Add(('update:{0}:{1}' -f $(if ($global:SI_UpdateFullRunFollows) { '1' } else { '' }), $global:SI_UpdaterForce.Version)); $installed.V = $Version; 0 }.GetNewClosure()
             StartFlow  = { $log.Add('startflow'); 'caj-si-flow-full1' }.GetNewClosure()
             Report     = { param($Line, $FromV, $To) $log.Add('report:' + $Line) }.GetNewClosure()
         }
         foreach ($k in $Seams.Keys) { $base[$k] = $Seams[$k] }
-        $rc = Invoke-SIUpdaterForceRun -Env $env -Store $Store -SubscriptionId 'sub-1' -ResourceGroup 'rg-si-cust' -AcrName 'acr' -Blocked $Blocked -Switches $Switches -Seams $base
-        [pscustomobject]@{ Rc = @($rc)[-1]; Log = @($log); Row = $(if ($Store.Row) { $Store.Row | ConvertFrom-Json } else { $null }); Installed = $installed.V }
+        $rc = Invoke-SIUpdaterForceRun -Env $env -Store $Store -SubscriptionId 'sub-1' -ResourceGroup 'rg-si-cust' -AcrName 'acr' -Blocked $Blocked -Switches $Switches -Seams $base -Now { $clock.T }.GetNewClosure()
+        [pscustomobject]@{ Rc = @($rc)[-1]; Log = @($log); Row = $(if ($Store.Row) { $Store.Row | ConvertFrom-Json } else { $null }); Installed = $installed.V; Clock = $clock.T }
+    }
+    # v4: a peek that answers "run run-8 is going" -- $Until calls, then no run (0 = always going)
+    function script:New-RunningPeek($Log, [int]$Until = 0) {
+        $n = @{ C = 0 }
+        { $Log.Add('peek'); $n.C++
+          if ($Until -gt 0 -and $n.C -gt $Until) { return [pscustomobject]@{ Verdict = 'Go'; Reason = 'no pipeline run is going'; RunId = '' } }
+          [pscustomobject]@{ Verdict = 'Wait'; RunId = 'run-8'; Reason = 'update waits: run run-8 is running since 2026-11-30 01:00Z, step caj-si-identity -- the update is installed when it has ended, before the next run starts' } }.GetNewClosure()
     }
     function script:Pos([string[]]$Log, [string]$Like, [int]$From = 0) { for ($i = $From; $i -lt $Log.Count; $i++) { if ($Log[$i] -like $Like) { return $i } }; -1 }
 }
@@ -122,11 +135,20 @@ Describe 'who a force is for (pure)' {
         $tried = New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'started' -Attempts 3 | ConvertFrom-Json
         (Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -State $tried -NowUtc $script:Now).Action | Should -Be 'gave-up'
         (Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -UpdaterRunning 'caj-si-updater-x' -NowUtc $script:Now).Action | Should -Be 'wait'
+        # v4: a force that WAITS for a running run (its "still running" already reported) is tried again -- never done, never given up
+        $waiting = New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'waiting' -Attempts 0 -WaitReportedUtc $script:Now.AddHours(-3) -HoldUntilUtc $script:Now.AddMinutes(30) | ConvertFrom-Json
+        (Get-SIForceDecision -Signal (Sig) -Installed '3.1.59' -State $waiting -NowUtc $script:Now).Action | Should -Be 'start'
     }
     It 'the hold: live while holding / installing and ahead; past its time = nothing held and a warning; a final phase = nothing' {
         $h = Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'holding' -HoldUntilUtc $script:Now.AddHours(1) | ConvertFrom-Json) -NowUtc $script:Now
-        $h.Held | Should -BeTrue; $h.Text | Should -Match '^a forced update to 3\.1\.60 is being installed: no new pipeline run starts'
-        (Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddMinutes(5) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue
+        $h.Held | Should -BeTrue; $h.Text | Should -Match '^a forced update to 3\.1\.60 waits for the running run to end: no new pipeline run starts .*the running run goes on'
+        $hi = Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddMinutes(5) | ConvertFrom-Json) -NowUtc $script:Now
+        $hi.Held | Should -BeTrue; $hi.Text | Should -Match '^a forced update to 3\.1\.60 is being installed: no new pipeline run starts'
+        # v4: a force that waits between two checks holds new runs; a try again keeps it (started WITH a hold time); a first start holds nothing
+        (Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(45) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue
+        (Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'started' -HoldUntilUtc $script:Now.AddMinutes(45) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue
+        $fs = Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'started' | ConvertFrom-Json) -NowUtc $script:Now
+        $fs.Held | Should -BeFalse; $fs.Expired | Should -BeFalse -Because 'a first start says nothing'
         $x = Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'holding' -HoldUntilUtc $script:Now.AddMinutes(-1) | ConvertFrom-Json) -NowUtc $script:Now
         $x.Held | Should -BeFalse; $x.Expired | Should -BeTrue; $x.Text | Should -Match '^WARNING:'
         (Get-SIForceHoldState -State (New-SIForceStateValue -Version '3.1.60' -Phase 'done' -HoldUntilUtc $script:Now.AddHours(1) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeFalse
@@ -185,7 +207,7 @@ Describe 'the 15-minute image check reads the force' {
             Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
             $st = New-ForceStore; $script:SIFTStarted = New-Object System.Collections.Generic.List[object]
             $r = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_KEY_VAULT = 'kv-si-test'; SI_UPDATER_RING = '1' } -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now `
-                     -Seams @{ Deployed = { '3.1.59' }; Start = { param($Ev) $script:SIFTStarted.Add($Ev); 'caj-si-updater-f9' } }
+                     -Seams @{ InstallRing = { '1' }; Deployed = { '3.1.59' }; Start = { param($Ev) $script:SIFTStarted.Add($Ev); 'caj-si-updater-f9' } }
             @($script:SIFTKeyReads) | Should -Contain 'kv-si-test|SI-Invardia-InstallKey'
             Should -Invoke Read-SIUpdaterForceSignal -Times 1 -ParameterFilter { $InstallKey -eq 'inv-TESTKEY0123456789abcdefghij' -and $Ring -eq 1 }
             $r.Action | Should -Be 'started' -Because 'a force is never missed because the key was not read'
@@ -199,11 +221,11 @@ Describe 'the 15-minute image check reads the force' {
         $script:SIFTSaid = New-Object System.Collections.Generic.List[string]; $said = $script:SIFTSaid
         Mock Write-UpdLog { $script:SIFTSaid.Add([string]$m) }
         Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
-        $r = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' } }
+        $r = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' } }
         $r.Action | Should -Be 'none'
         @($said | Where-Object { $_ -like 'WARNING: forced update: not checked -- *' }) | Should -Be @('WARNING: forced update: not checked -- HTTP 503')
         Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = '' } }
-        $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' } }
+        $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env @{ SI_UPDATER_RING = '1' } -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' } }
         @($said | Where-Object { $_ -like 'WARNING: forced update*' }).Count | Should -Be 0 -Because 'no signal (and nothing failed) says nothing'
     }
     It '3.1.96: no install key BY DESIGN (Community, no licence) says nothing; a Pro install without its key warns' {
@@ -215,12 +237,28 @@ Describe 'the 15-minute image check reads the force' {
         $script:SIFTSaid = New-Object System.Collections.Generic.List[string]; $said = $script:SIFTSaid
         Mock Write-UpdLog { $script:SIFTSaid.Add([string]$m) }
         Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'no install key' } }
-        $run = { param($Seams, $Env = @{ SI_UPDATER_RING = '1' }) $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env $Env -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams $Seams; @($said | Where-Object { $_ -like 'WARNING: forced update: not checked*' }).Count }
+        $run = { param($Seams, $Env = @{ SI_UPDATER_RING = '1' }) $Seams['InstallRing'] = { '1' }; $said.Clear(); $null = Invoke-SIUpdaterForceCheck -Env $Env -Store (New-ForceStore) -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams $Seams; @($said | Where-Object { $_ -like 'WARNING: forced update: not checked*' }).Count }
         (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { 'community' } }) | Should -Be 0 -Because 'the Community edition has no key by design'
-        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } } @{ SI_UPDATER_RING = '1'; SI_UPDATER_SOURCE = 'community' }) | Should -Be 0 -Because 'an install made before the edition tag says so in its job'
+        (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } } @{ SI_UPDATER_RING = '1'; SI_UPDATER_SOURCE = 'community' }) | Should -Be 1 -Because 'DATA-SI3-030: the job''s SI_UPDATER_SOURCE decides nothing -- only the recorded edition'
         (& $run @{ InstallKey = { '' }; HasLicence = { $true }; Edition = { 'community' } }) | Should -Be 1 -Because 'a licence is installed: its key must be there'
         (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { 'pro' } }) | Should -Be 1 -Because 'a Pro install without its key warns'
         (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } }) | Should -Be 1 -Because 'an edition that is not known is not Community'
+    }
+    It '3.1.122: the check''s licence rule for the stored key -- recorded Community without a yes and without a licence that counts does not use it; Pro always does' {
+        # (the update client is not loaded here: its two answers, as functions of this test)
+        function Get-SIUpdaterInstalledLicence { param($Edition, $SaidYes, $Seams, $NowUtc) [pscustomobject]@{ Installed = $false; Refused = $false; UseKey = $script:SIFTUseKey } }
+        function Test-SIUpdaterInvardiaConnected { param($Route) $false }
+        $ask = { param($Ed, $Use) $script:SIFTUseKey = $Use
+                 (Get-SIUpdaterForceLicence -Env @{} -Store $null -SubscriptionId 's' -ResourceGroup 'rg' -CommunityOnly -Seams @{ Edition = { $Ed }.GetNewClosure(); Licence = @{ x = 1 } }).UseKey }
+        (& $ask 'community' $false) | Should -BeFalse
+        (& $ask 'community' $true) | Should -BeTrue -Because 'its yes, or a licence that counts here'
+        (& $ask 'pro' $false) | Should -BeTrue -Because 'an installation recorded as Pro stays as it is'
+        # ... and the forced RUN applies it to the key it reports with, after both ways of reading that key
+        $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
+        $run = $f.Substring($f.IndexOf('function Invoke-SIUpdaterForceRun'))
+        $rule = $run.IndexOf('if (-not $rl.UseKey) { $state.Key = '''' }')
+        $rule | Should -BeGreaterThan $run.IndexOf('$ks = New-SIInvardiaUpdateSeams')
+        $run.Substring(0, $rule) | Should -Match 'Get-SIUpdaterForceLicence .*-CommunityOnly'
     }
     It '3.1.96: at an install the check finds the route rule -- the update client is dot-sourced in the scope that runs the image check, before it' {
         $P = [System.Management.Automation.Language.Parser]
@@ -278,22 +316,22 @@ Describe 'the 15-minute image check reads the force' {
     }
 }
 
-Describe 'THE FORCED RUN: hold, clear, cancel, leftovers, clear, update, read back, clear, ONE full run, release, report' {
-    It 'in this order; the cancel is the product''s, marked forced, -SkipUpdate; the fold is on; ONE full run; the hold off BEFORE the runner starts' {
+Describe 'THE FORCED RUN: hold, clear, wait for the running run (never cancel it), clear, update, read back, clear, ONE full run, release, report' {
+    It 'in this order; the running run is waited for (the run gate''s peek), never cancelled; the fold is on; ONE full run; the hold off BEFORE the runner starts' {
         $st = New-ForceStore
         $r = Invoke-Force -Store $st
         $r.Rc | Should -Be 0
         $l = $r.Log
         # each step found AFTER the one before it (the queue is cleared three times)
         $o = New-Object System.Collections.Generic.List[int]; $at = 0
-        foreach ($want in 'phase:holding', 'clear', 'stop:1:True:True', 'leftovers', 'clear', 'phase:installing', 'update:1:3.1.60', 'clear', 'enqueue:pipeline:SecurityInsight update (forced)', 'phase:done', 'startflow', 'report:*') { $x = Pos $l $want $at; $o.Add($x); if ($x -ge 0) { $at = $x + 1 } }
+        foreach ($want in 'phase:holding', 'clear', 'peek', 'clear', 'phase:installing', 'update:1:3.1.60', 'clear', 'enqueue:pipeline:SecurityInsight update (forced)', 'phase:done', 'startflow', 'report:*') { $x = Pos $l $want $at; $o.Add($x); if ($x -ge 0) { $at = $x + 1 } }
         $o | Should -Not -Contain -1 -Because ($l -join ' | ')
         for ($i = 1; $i -lt $o.Count; $i++) { $o[$i] | Should -BeGreaterThan $o[$i - 1] -Because ($l -join ' | ') }
         @($l | Where-Object { $_ -like 'enqueue:*' }).Count | Should -Be 1
         @($l | Where-Object { $_ -like 'startflow' }).Count | Should -Be 1
         @($l | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:3\.1\.60 installed \(from 3\.1\.59\) -- updated \+ full run started: one full pipeline run is queued \(queued\) and the pipeline runner started \(caj-si-flow-full1\)$'
         $r.Row.phase | Should -Be 'done'; [string]$r.Row.reportedUtc | Should -Not -BeNullOrEmpty
-        [Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS') | Should -BeNullOrEmpty -Because 'the fold is for this update only'
+        $global:SI_UpdateFullRunFollows | Should -BeFalse -Because 'the fold is for this update only'
         $global:SI_UpdaterForce | Should -BeNullOrEmpty
     }
     It 'NEVER past the customer''s off-switch: nothing held, nothing cancelled, nothing installed -- "NOT updated: ... (<setting>)"' {
@@ -310,64 +348,121 @@ Describe 'THE FORCED RUN: hold, clear, cancel, leftovers, clear, update, read ba
             $r.Row.phase | Should -Be 'not-updated'
         }
     }
-    It 'after the cancel''s grace (timeout): the leftovers are stopped here, then the product''s cancel once more closes the record -- then the update' {
+    It 'v4: a forced update with a RUNNING run never cancels it -- waits within the budget, reports "NOT updated: ... still running" ONCE, keeps the hold (waiting), installs nothing' {
         $st = New-ForceStore
-        $log = $st.Log; $n = @{ Stop = 0 }
-        $stop = { param($A) $n.Stop++; $log.Add('stop' + $n.Stop + ':' + $A.TimeoutMinutes); if ($n.Stop -eq 1) { [pscustomobject]@{ Outcome = 'timeout'; Summary = 'not confirmed' } } else { [pscustomobject]@{ Outcome = 'nothing-to-stop'; Summary = 'run-8 reads Cancelled' } } }.GetNewClosure()
-        $left = { $log.Add('leftovers'); [pscustomobject]@{ Ok = $true; Stopped = @('caj-si-identity/caj-si-identity-s1', 'caj-si-flow/caj-si-flow-runner'); Still = @(); Lines = @('stopped') } }.GetNewClosure()
-        $r = Invoke-Force -Store $st -Seams @{ StopRun = $stop; Leftovers = $left }
+        $r = Invoke-Force -Store $st -Seams @{ RunPeek = (New-RunningPeek $st.Log) }
+        $r.Rc | Should -Be 0 -Because 'still running is no failure: the next check tries again'
+        @($r.Log | Where-Object { $_ -like 'update:*' -or $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0 -Because ($r.Log -join ' | ')
+        # held, the not-started queue emptied, then the wait -- over the whole budget (60 min, a read every 30 s)
+        (Pos $r.Log 'phase:holding') | Should -BeLessThan (Pos $r.Log 'clear')
+        (Pos $r.Log 'clear') | Should -BeLessThan (Pos $r.Log 'peek')
+        @($r.Log | Where-Object { $_ -eq 'peek' }).Count | Should -Be 121
+        ($r.Clock - $script:Now).TotalMinutes | Should -Be 60
+        $rep = @($r.Log | Where-Object { $_ -like 'report:*' })
+        $rep.Count | Should -Be 1
+        $rep[0] | Should -Match '^report:NOT updated: pipeline run run-8 still running \(run run-8 is running since 2026-11-30 01:00Z, step caj-si-identity\) -- waited 60 min within the update''s wait budget; nothing was cancelled, new pipeline runs stay held, and the forced update to 3\.1\.60 is tried again at the next 15-minute check$'
+        $r.Row.phase | Should -Be 'waiting'
+        $r.Row.attempts | Should -Be 0 -Because 'a try that found the run going never counts toward the 3 starts'
+        [string]$r.Row.waitReportedUtc | Should -Not -BeNullOrEmpty
+        [string]$r.Row.reportedUtc | Should -BeNullOrEmpty -Because 'the force is not finished'
+        $h = Get-SIForceHoldState -State $r.Row -NowUtc $r.Clock
+        $h.Held | Should -BeTrue -Because 'new runs stay held between two checks'
+        ([datetime]$r.Row.holdUntilUtc).ToUniversalTime() | Should -Be $r.Clock.AddMinutes(45)
+        $global:SI_UpdaterForce | Should -BeNullOrEmpty
+    }
+    It 'v4: the next 15-minute check tries again (claims the waiting force, starts the forced updater, keeps the hold) -- a try that still finds it running reports nothing new' {
+        $st = New-ForceStore
+        $r1 = Invoke-Force -Store $st -Seams @{ RunPeek = (New-RunningPeek $st.Log) }
+        $r1.Row.phase | Should -Be 'waiting'
+        $started = New-Object System.Collections.Generic.List[object]
+        $c = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 'sub-1' -ResourceGroup 'rg-si-cust' -NowUtc $script:Now.AddMinutes(75) `
+                 -Seams @{ Signal = { Sig }; InstallKey = { 'inv-x' }; InstallRing = { '1' }; Deployed = { '3.1.59' }; UpdaterExecutions = { @() }; Start = { param($Ev) $started.Add($Ev); 'caj-si-updater-f2' }.GetNewClosure() }
+        $c.Action | Should -Be 'started'
+        $started.Count | Should -Be 1; $started[0]['SI_UPDATER_MODE'] | Should -Be 'force-update'
+        $row = $st.Row | ConvertFrom-Json
+        $row.phase | Should -Be 'started'; $row.attempts | Should -Be 1
+        (Get-SIForceHoldState -State $row -NowUtc $script:Now.AddMinutes(75)).Held | Should -BeTrue -Because 'the hold is kept while the forced updater starts'
+        [string]$row.waitReportedUtc | Should -Be ([string]$r1.Row.waitReportedUtc)
+        # the second try: still running -- nothing reported again, still waiting
+        $before = @($st.Log | Where-Object { $_ -like 'report:*' }).Count
+        $r2 = Invoke-Force -Store $st -Seams @{ RunPeek = (New-RunningPeek $st.Log) }
+        $r2.Rc | Should -Be 0
+        @($st.Log | Where-Object { $_ -like 'report:*' }).Count | Should -Be $before -Because '"still running" is reported once per raisedAt'
+        $r2.Row.phase | Should -Be 'waiting'
+        @($st.Log | Where-Object { $_ -like 'update:*' }).Count | Should -Be 0
+    }
+    It 'v4: it updates once the running run ends -- updated + ONE full run, the hold released' {
+        $st = New-ForceStore
+        $r = Invoke-Force -Store $st -Seams @{ RunPeek = (New-RunningPeek $st.Log -Until 4) }
         $r.Rc | Should -Be 0
-        (Pos $r.Log 'stop1:30') | Should -BeLessThan (Pos $r.Log 'leftovers')
-        (Pos $r.Log 'leftovers') | Should -BeLessThan (Pos $r.Log 'stop2:10')
-        (Pos $r.Log 'stop2:10') | Should -BeLessThan (Pos $r.Log 'update:*')
+        ($r.Clock - $script:Now).TotalMinutes | Should -Be 2 -Because 'four reads that found the run going, 30 s apart'
+        (Pos $r.Log 'peek') | Should -BeLessThan (Pos $r.Log 'update:*')
+        @($r.Log | Where-Object { $_ -like 'enqueue:*' }).Count | Should -Be 1
+        @($r.Log | Where-Object { $_ -eq 'startflow' }).Count | Should -Be 1
+        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:3\.1\.60 installed \(from 3\.1\.59\) -- updated \+ full run started'
+        $r.Row.phase | Should -Be 'done'
+        (Get-SIForceHoldState -State $r.Row -NowUtc $r.Clock).Held | Should -BeFalse
     }
-    It 'NEVER an update under a live worker: a leftover that cannot be stopped = NOT updated, the hold released, the update never run' {
+    It 'v4: after a waiting try, the run ends -- the next try updates and reports the outcome (the "still running" report stays the only other one)' {
         $st = New-ForceStore
-        $left = { [pscustomobject]@{ Ok = $false; Stopped = @(); Still = @('caj-si-identity-worker caj-si-identity-worker-w9'); Lines = @() } }
-        $r = Invoke-Force -Store $st -Seams @{ Leftovers = $left }
-        $r.Rc | Should -Be 1
-        @($r.Log | Where-Object { $_ -like 'update:*' }).Count | Should -Be 0
-        @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0 -Because 'no run is started beside a live worker'
-        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:NOT updated: a live worker could not be stopped \(caj-si-identity-worker caj-si-identity-worker-w9\)'
-        $r.Row.phase | Should -Be 'not-updated' -Because 'the hold is released on every way out'
-        (Get-SIForceHoldState -State $r.Row).Held | Should -BeFalse
+        $null = Invoke-Force -Store $st -Seams @{ RunPeek = (New-RunningPeek $st.Log) }
+        $r = Invoke-Force -Store $st
+        $r.Rc | Should -Be 0
+        $rep = @($r.Log | Where-Object { $_ -like 'report:*' })
+        $rep.Count | Should -Be 2
+        $rep[0] | Should -Match 'still running'; $rep[1] | Should -Match '^report:3\.1\.60 installed'
+        $r.Row.phase | Should -Be 'done'
     }
-    It 'the run record could not be read (refused-run-unread): NOT updated, nothing installed, hold released' {
+    It 'v4: the update client deferred for a run that started meanwhile = still running (waiting), never a failure' {
         $st = New-ForceStore
-        $r = Invoke-Force -Store $st -Seams @{ StopRun = { param($A) [pscustomobject]@{ Outcome = 'refused-run-unread'; Summary = 'the run record could not be read' } } }
-        $r.Rc | Should -Be 1
-        @($r.Log | Where-Object { $_ -like 'update:*' }).Count | Should -Be 0
-        $r.Row.phase | Should -Be 'not-updated'
+        $n = @{ C = 0 }
+        $peek = { $st.Log.Add('peek'); $n.C++; if ($n.C -eq 1) { return [pscustomobject]@{ Verdict = 'Go'; Reason = ''; RunId = '' } }; [pscustomobject]@{ Verdict = 'Wait'; RunId = 'run-9'; Reason = 'update waits: run run-9 is running -- x' } }.GetNewClosure()
+        $r = Invoke-Force -Store $st -Seams @{ RunPeek = $peek; Update = { $st.Log.Add('update:deferred'); 0 }.GetNewClosure() }
+        $r.Rc | Should -Be 0
+        $r.Row.phase | Should -Be 'waiting'
+        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:NOT updated: pipeline run run-9 still running'
+        @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0
     }
-    It 'ONLY the signal''s version from the ring''s signed manifest: a manifest that serves another one installs nothing -- NOT updated with why' {
+    It 'v4: a store that cannot be read counts as still running (never an update on a guess)' {
+        $st = New-ForceStore
+        $r = Invoke-Force -Store $st -Seams @{ RunPeek = { throw 'the database does not answer' }; WaitMinutes = { 1 } }
+        $r.Rc | Should -Be 0
+        @($r.Log | Where-Object { $_ -like 'update:*' }).Count | Should -Be 0
+        $r.Row.phase | Should -Be 'waiting'
+        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match 'still running \(whether a run is going could not be read \(the database does not answer\)\)'
+    }
+    It 'ONLY the signal''s version from the ring''s signed manifest: a manifest that serves another one installs nothing -- NOT updated with why, no run started (nothing was cancelled)' {
         $st = New-ForceStore
         $upd = { $global:SI_UpdaterForce.Refused = 'the ring''s signed manifest serves 3.1.61, not the 3.1.60 the force names -- nothing was installed'; 0 }
         $r = Invoke-Force -Store $st -Seams @{ Update = $upd }
         $r.Rc | Should -Be 1
-        # the run it cancelled is replaced: ONE full run on the version it runs (never an install left without its run)
-        @($r.Log | Where-Object { $_ -like 'enqueue:*' }).Count | Should -Be 1
-        @($r.Log | Where-Object { $_ -eq 'startflow' }).Count | Should -Be 1
-        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match "^report:NOT updated: the ring's signed manifest serves 3\.1\.61, not the 3\.1\.60.* -- the run it cancelled is replaced: one full pipeline run is queued"
+        @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0 -Because 'v4: no run was cancelled, so there is none to replace'
+        @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match "^report:NOT updated: the ring's signed manifest serves 3\.1\.61, not the 3\.1\.60"
         $r.Row.phase | Should -Be 'not-updated'
+        (Get-SIForceHoldState -State $r.Row).Held | Should -BeFalse
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1'))
         $u | Should -Match ([regex]::Escape('(Compare-SIInvardiaVersion "$($code.Version)" $fv) -ne 0'))
         $u.IndexOf('$global:SI_UpdaterForce.Refused = $fWhy') | Should -BeLessThan $u.IndexOf('$pkg = & $fetchCode $code $Work') -Because 'refused before anything is downloaded'
     }
-    It 'nothing was cancelled (no run was going) and the update did not install: NOT updated, NO run started (nothing to replace)' {
-        $st = New-ForceStore
-        $r = Invoke-Force -Store $st -Seams @{ StopRun = { param($A) [pscustomobject]@{ Outcome = 'nothing-to-stop'; Summary = 'no pipeline run is running' } }; Update = { 1 } }
-        $r.Rc | Should -Be 1
-        @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0
-        $r.Row.phase | Should -Be 'not-updated'
-    }
-    It 'an update that did not install (read back) after a cancel: NOT updated, the cancelled run replaced by ONE full run, hold released' {
+    It 'the run ended and the update did not install: NOT updated, NO run started, the hold released' {
         $st = New-ForceStore
         $r = Invoke-Force -Store $st -Seams @{ Update = { 1 } }
         $r.Rc | Should -Be 1
         @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:NOT updated: the update ended with exit code 1 and this install still runs 3\.1\.59'
-        @($r.Log | Where-Object { $_ -like 'enqueue:*' }).Count | Should -Be 1
-        (Pos $r.Log 'enqueue:*') | Should -BeLessThan (Pos $r.Log 'startflow')
+        @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0
         $r.Row.phase | Should -Be 'not-updated'
+    }
+    It 'v4: the forced path stops nothing -- no cancel, no execution stop, no forced cancel mark, no leftover stop left in the code' {
+        $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
+        $code = [System.Management.Automation.Language.Parser]::ParseInput($u, [ref]$null, [ref]$null)
+        $cmds = @($code.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+        foreach ($no in 'Invoke-SIStopRunAndUpdate', 'Stop-SIUpdaterForceLeftovers', 'Invoke-SIPipelineCancelRun', 'Invoke-SIExecutionDeadStop') { $cmds | Should -Not -Contain $no -Because $no }
+        $strings = @($code.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true) | ForEach-Object { $_.Value })
+        @($strings | Where-Object { $_ -match '/stop\b' -or $_ -match 'SI_FLOW_CANCEL' }).Count | Should -Be 0
+        Get-Command -Name Stop-SIUpdaterForceLeftovers -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        Get-Command -Name Test-SIUpdaterForcePipelineJob -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        (Get-SIForceUpdateContract).Contains('CancelGraceMinutes') | Should -BeFalse
+        (Get-SIForceUpdateContract).Contains('LeftoverMinutes') | Should -BeFalse
     }
     It 'a throw anywhere after the hold: NOT updated, the hold released, the process variable of the fold gone' {
         $st = New-ForceStore
@@ -375,7 +470,7 @@ Describe 'THE FORCED RUN: hold, clear, cancel, leftovers, clear, update, read ba
         $r.Rc | Should -Be 1
         $r.Row.phase | Should -Be 'not-updated'
         @($r.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match 'the roll broke'
-        [Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS') | Should -BeNullOrEmpty
+        $global:SI_UpdateFullRunFollows | Should -BeFalse
     }
     It 'already current, or this raisedAt already finished: nothing is cancelled' {
         $st = New-ForceStore
@@ -399,52 +494,6 @@ Describe 'THE FORCED RUN: hold, clear, cancel, leftovers, clear, update, read ba
         $d = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Dockerfile'))
         $d | Should -Match 'COPY engine/pro-settings/SI-Audit\.ps1 /si/engine/pro-settings/'
         $d | Should -Match 'COPY config/audit-actions\.locked\.json /si/config/'
-    }
-}
-
-Describe 'the leftovers: steps / workers first, then the runner, read back' {
-    BeforeAll {
-        function script:New-LeftWorld([switch]$NeverStop) {
-            $w = [pscustomobject]@{ Calls = (New-Object System.Collections.Generic.List[string]); Never = [bool]$NeverStop; Clock = $script:Now
-                Ex = @{ 'caj-si-flow' = @([pscustomobject]@{ name = 'caj-si-flow-runner'; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.AddHours(-3).ToString('o'); endTime = $null } })
-                        'caj-si-identity-worker' = @([pscustomobject]@{ name = 'caj-si-identity-worker-w1'; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.AddHours(-1).ToString('o'); endTime = $null } })
-                        'caj-si-heartbeat' = @([pscustomobject]@{ name = 'caj-si-heartbeat-h1'; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.ToString('o'); endTime = $null } })
-                        'caj-si-updater' = @() } }
-            $arm = {
-                param([string]$Method, [string]$Path, $Body)
-                $w.Calls.Add("$Method $Path")
-                $p = $Path -replace '\?.*$', ''
-                if ($Method -eq 'GET' -and $p -match '/jobs$') { return [pscustomobject]@{ value = @(foreach ($k in $w.Ex.Keys) { [pscustomobject]@{ name = $k } }) } }
-                if ($Method -eq 'GET' -and $p -match '/jobs/([^/]+)/executions$') { return [pscustomobject]@{ value = @($w.Ex[$Matches[1]]) } }
-                if ($Method -eq 'POST' -and $p -match '/jobs/([^/]+)/executions/([^/]+)/stop$') {
-                    $j = $Matches[1]; $x = $Matches[2]
-                    if (-not $w.Never) { foreach ($e in @($w.Ex[$j] | Where-Object { $_.name -eq $x })) { $e.properties.status = 'Stopped'; $e.properties.endTime = $w.Clock.ToString('o') } }
-                    return $null
-                }
-                throw "unexpected ARM call: $Method $Path"
-            }.GetNewClosure()
-            $w | Add-Member -NotePropertyName Arm -NotePropertyValue $arm
-            $w
-        }
-    }
-    It 'stops the worker before the runner, never a job that is not a step of a run (the heartbeat), and reads back none executing' {
-        $w = New-LeftWorld
-        $r = Stop-SIUpdaterForceLeftovers -Arm $w.Arm -SubscriptionId 'sub-1' -ResourceGroup 'rg-si' -Sleep { param($s) } -Now { $script:Now }
-        $r.Ok | Should -BeTrue
-        $stops = @($w.Calls | Where-Object { $_ -like 'POST*' })
-        $stops.Count | Should -Be 2
-        $stops[0] | Should -Match '/caj-si-identity-worker/executions/caj-si-identity-worker-w1/stop\?api-version='
-        $stops[1] | Should -Match '/caj-si-flow/executions/caj-si-flow-runner/stop\?api-version='
-        @($w.Calls | Where-Object { $_ -match 'heartbeat.*stop' }).Count | Should -Be 0
-    }
-    It 'executions that never stop: NOT ok after the limit, each named (the caller never updates)' {
-        $w = New-LeftWorld -NeverStop
-        $clock = @{ T = $script:Now }
-        $r = Stop-SIUpdaterForceLeftovers -Arm $w.Arm -SubscriptionId 'sub-1' -ResourceGroup 'rg-si' -Minutes 2 -PollSeconds 60 -Sleep { param($s) $clock.T = $clock.T.AddSeconds($s) }.GetNewClosure() -Now { $clock.T }.GetNewClosure()
-        $r.Ok | Should -BeFalse
-        ($r.Still -join ', ') | Should -Match 'caj-si-identity-worker caj-si-identity-worker-w1'
-        ($r.Still -join ', ') | Should -Match 'caj-si-flow caj-si-flow-runner'
-        @($w.Calls | Where-Object { $_ -like 'POST*' }).Count | Should -Be 2 -Because 'each execution is asked to stop once'
     }
 }
 
@@ -482,11 +531,11 @@ Describe 'the runner honours the hold, and the forced cancel''s run record' {
         $w.Reports[0].Code | Should -Be 'si-flow-1207'
         $w.Reports[0].CauseClass | Should -Be 'force-cancelled'
     }
-    It 'sent ONLY by a cancel marked forced (SI_FLOW_CANCEL_FORCED=1) that cancelled -- the forced path marks its cancel' {
+    It 'sent ONLY by a cancel marked forced (SI_FLOW_CANCEL_FORCED=1) that cancelled -- v4: the forced update never marks (never makes) a cancel; the mark stays for an operator''s stop' {
         $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
         $f | Should -Match ([regex]::Escape("if (`$cx.Outcome -eq 'Cancelled' -and `"`$env:SI_FLOW_CANCEL_FORCED`" -in @('1', 'true', 'yes')) {"))
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
-        $u | Should -Match ([regex]::Escape("CancelEnv = @{ SI_FLOW_CANCEL_FORCED = '1' }"))
+        $u | Should -Not -Match ([regex]::Escape("CancelEnv = @{ SI_FLOW_CANCEL_FORCED = '1' }"))
     }
     It 'the closed lists carry force-cancelled: ErrorClass, CauseClass, its generic code, the catalogue (both copies)' {
         @(Get-SIErrorClasses) | Should -Contain 'force-cancelled'
@@ -527,12 +576,13 @@ Describe '#1520 (b) the fold: a full run that follows the update writes the Summ
         $r.Action | Should -Be 'folded'
         @($calls | Where-Object { $_ -match 'INSERT cfg\.PipelineQueue' }).Count | Should -Be 0
     }
-    It 'the update script passes it from SI_UPDATE_FULL_RUN_FOLLOWS (set only by the forced path, for its own update)' {
+    It 'the update script passes it from $global:SI_UpdateFullRunFollows (set only by the forced path, for its own update; DATA-SI3-B011: never the environment)' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
-        $u | Should -Match ([regex]::Escape("-FullRunFollows:(`"`$([Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS'))`".Trim() -eq '1')"))
+        $u | Should -Match ([regex]::Escape('-FullRunFollows:([bool]$global:SI_UpdateFullRunFollows)'))
+        $u | Should -Not -Match 'SI_UPDATE_FULL_RUN_FOLLOWS'
         $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
-        $f | Should -Match ([regex]::Escape("[Environment]::SetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS', '1')"))
-        $f | Should -Match ([regex]::Escape("finally { [Environment]::SetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS', `$null) }"))
+        $f | Should -Match ([regex]::Escape('$global:SI_UpdateFullRunFollows = $true'))
+        $f | Should -Match ([regex]::Escape('} finally { $global:SI_UpdateFullRunFollows = $false }'))
     }
 }
 
@@ -607,12 +657,20 @@ Describe 'on a real SQL Server: the claim, the queue clear, the hold, the full r
             Invoke-SIForceClaim -Invoke $seam -RaisedAt $script:Raised -Value (& $v 'started' 4) | Should -BeFalse -Because 'at most 3 starts'
             $null = Save-SIForceState -Invoke $seam -Value (& $v 'done' 1 30)
             Invoke-SIForceClaim -Invoke $seam -RaisedAt $script:Raised -Value (& $v 'started' 2) | Should -BeFalse -Because 'a finished force is never started again'
-            Invoke-SIForceClaim -Invoke $seam -RaisedAt '2026-11-30T09:00:00Z' -Value (New-SIForceStateValue -RaisedAt '2026-11-30T09:00:00Z' -Version '3.1.61' -Phase 'started' -StartedUtc ([datetime]::UtcNow) -Attempts 1) | Should -BeTrue
+            # review 3.1.113 S1: no hold outlives its raisedAt by 24 h -- this force is raised now (real time, as its holds)
+            $raNow = ConvertTo-SIForceUtc ([datetime]::UtcNow.AddMinutes(-30))
+            Invoke-SIForceClaim -Invoke $seam -RaisedAt $raNow -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'started' -StartedUtc ([datetime]::UtcNow) -Attempts 1) | Should -BeTrue
             (Read-SIForceState -Invoke $seam).version | Should -Be '3.1.61'
+            # v4: a force that WAITS for a running run is claimed again at the very next check (however many tries before), once per check
+            $null = Save-SIForceState -Invoke $seam -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'waiting' -StartedUtc ([datetime]::UtcNow) -Attempts 0 -HoldUntilUtc ([datetime]::UtcNow.AddMinutes(45)) -WaitReportedUtc ([datetime]::UtcNow))
+            (Read-SIForceUpdateHold -Invoke $seam).Held | Should -BeTrue -Because 'a waiting force holds new runs between two checks'
+            Invoke-SIForceClaim -Invoke $seam -RaisedAt $raNow -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'started' -StartedUtc ([datetime]::UtcNow) -Attempts 1 -HoldUntilUtc ([datetime]::UtcNow.AddMinutes(45))) | Should -BeTrue
+            (Read-SIForceUpdateHold -Invoke $seam).Held | Should -BeTrue -Because 'the try again keeps the hold'
+            Invoke-SIForceClaim -Invoke $seam -RaisedAt $raNow -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'started' -StartedUtc ([datetime]::UtcNow) -Attempts 2) | Should -BeFalse -Because 'a second check while the try just started takes nothing'
             # the hold, read back as the runner reads it
-            $null = Save-SIForceState -Invoke $seam -Value (New-SIForceStateValue -RaisedAt '2026-11-30T09:00:00Z' -Version '3.1.61' -Phase 'holding' -HoldUntilUtc ([datetime]::UtcNow.AddHours(1)))
+            $null = Save-SIForceState -Invoke $seam -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'holding' -HoldUntilUtc ([datetime]::UtcNow.AddHours(1)))
             (Read-SIForceUpdateHold -Invoke $seam).Held | Should -BeTrue
-            $null = Save-SIForceState -Invoke $seam -Value (New-SIForceStateValue -RaisedAt '2026-11-30T09:00:00Z' -Version '3.1.61' -Phase 'done')
+            $null = Save-SIForceState -Invoke $seam -Value (New-SIForceStateValue -RaisedAt $raNow -Version '3.1.61' -Phase 'done')
             (Read-SIForceUpdateHold -Invoke $seam).Held | Should -BeFalse
         } finally { try { [void](& $script:Inv 'master' "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { } }
     }
@@ -667,7 +725,6 @@ Describe 'framework UPDATE-NOW point 8: the heartbeat says what RUNS, however th
     BeforeAll {
         # the heartbeat job's own load chain (its fields and their time helpers)
         . (Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatJob.ps1')
-        . (Join-Path $script:SIRoot 'engine\_shared\SI-RunnerSettings.ps1')
         function script:Ex([string]$Name, [int]$AgoMin, [string]$Status = 'Running') {
             [pscustomobject]@{ name = $Name; properties = [pscustomobject]@{ status = $Status; startTime = $script:Now.AddMinutes(-$AgoMin).ToString('o'); endTime = $(if ($Status -eq 'Running') { $null } else { $script:Now.ToString('o') }) } }
         }
@@ -697,37 +754,81 @@ Describe 'framework UPDATE-NOW point 8: the heartbeat says what RUNS, however th
         $h | Should -Match ([regex]::Escape('$px = Resolve-SIHeartbeatPipelineByExecutions -Pipeline $pv -RunnerExecutions $rx -StepExecutions $sx -NowUtc $NowUtc'))
         $h.IndexOf('Resolve-SIHeartbeatPipelineByExecutions -Pipeline $pv') | Should -BeLessThan $h.IndexOf('Get-SIHeartbeatStalledSteps -Rows $CfgRows')
     }
-    It 'the runner started WITHOUT the job''s own database settings (an execution template replaced them): named, and nothing is run' {
-        $job = [pscustomobject]@{ properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'flow'; env = @(
-            [pscustomobject]@{ name = 'SI_ProSqlServer'; value = 'srv' }, [pscustomobject]@{ name = 'SI_CFG_SI_ProSqlDatabase'; value = 'db' }, [pscustomobject]@{ name = 'SI_FLOW_TRIGGER'; value = 'schedule' }) }) } } }
+    It 'the runner started WITHOUT the job''s own environment (an execution template replaced it): no pointer, nothing is run (DATA-SI3-B004)' {
+        . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
         $only = @{ SI_FLOW_FORCE = '1'; SI_FLOW_TRIGGER = 'manual' }
-        $m = @(Get-SIRunnerMissingSettings -Job $job -Present { param($n) $only[$n] }.GetNewClosure())
-        $m | Should -Be @('SI_ProSqlServer', 'SI_CFG_SI_ProSqlDatabase')
-        (Get-SIRunnerMissingSettingsLine -Missing $m) | Should -Match 'NOTHING is run'
-        $all = @{ SI_ProSqlServer = 'srv'; SI_CFG_SI_ProSqlDatabase = 'db' }
-        @(Get-SIRunnerMissingSettings -Job $job -Present { param($n) $all[$n] }.GetNewClosure()).Count | Should -Be 0
-        @(Get-SIRunnerMissingSettings -Job $null).Count | Should -Be 0 -Because 'a job that cannot be read changes nothing'
+        $p = Resolve-SIContainerPointer -Environment $only
+        $p.Ok | Should -BeFalse
+        $p.Line | Should -Match 'does nothing'
+        $p.Line | Should -Match 'start the job plainly'
+        (Resolve-SIContainerPointer -Environment @{ SI_SQL_SERVER = 'srv'; SI_SQL_DATABASE = 'db' }).Ok | Should -BeTrue
         $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
-        $f.IndexOf('$rsMiss = @(Get-SIRunnerMissingSettings -Job $ownJob)') | Should -BeGreaterThan 0
-        $f.IndexOf('$rsMiss = @(Get-SIRunnerMissingSettings -Job $ownJob)') | Should -BeLessThan $f.IndexOf('$runStore = New-SIJobFlowBlobStore') -Because 'it refuses before a run record is kept anywhere else'
+        $f.IndexOf('this runner has no database pointer') | Should -BeGreaterThan 0
+        $f.IndexOf('this runner has no database pointer') | Should -BeLessThan $f.IndexOf('$runStore = $sqlFlow') -Because 'it refuses before a run record is kept anywhere'
+    }
+}
+Describe 'v4: a waiting force is released when its signal no longer forces it, and is never taken for a dead updater' {
+    BeforeAll {
+        function script:New-WaitingStore([string]$RaisedAt = $script:Raised) {
+            New-ForceStore -Row (New-SIForceStateValue -RaisedAt $RaisedAt -Version '3.1.60' -Phase 'waiting' -Attempts 0 -HoldUntilUtc $script:Now.AddMinutes(45) -WaitReportedUtc $script:Now.AddMinutes(-30) -Line 'NOT updated: pipeline run run-8 still running')
+        }
+    }
+    It 'withdrawn (no force), replaced (another raisedAt) or older than 24 hours: the hold released, reported once, nothing started' {
+        foreach ($case in @(
+            @{ Sig = { Sig -Force $false }; Now = $script:Now; Want = 'was withdrawn while it waited for the running run' }
+            @{ Sig = { Sig -RaisedAt '2026-11-30T05:05:00Z' }; Now = $script:Now; Want = 'was withdrawn while it waited for the running run' }
+            @{ Sig = { Sig }; Now = $script:Now.AddHours(25); Want = 'ended after 24 hours -- the run it waited for was still running' })) {
+            $st = New-WaitingStore
+            $rep = New-Object System.Collections.Generic.List[string]
+            $r = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $case.Now `
+                     -Seams @{ Signal = $case.Sig; InstallKey = { 'inv-x' }; InstallRing = { '1' }; Deployed = { '3.1.59' }; UpdaterExecutions = { @() }; Start = { throw 'never started' }; Report = { param($l, $f, $t) $rep.Add($l) }.GetNewClosure() }
+            $r.Action | Should -Be 'released' -Because $case.Want
+            $row = $st.Row | ConvertFrom-Json
+            $row.phase | Should -Be 'not-updated'
+            (Get-SIForceHoldState -State $row -NowUtc $case.Now).Held | Should -BeFalse
+            $rep.Count | Should -Be 1
+            $rep[0] | Should -Match ([regex]::Escape($case.Want))
+            $rep[0] | Should -Match 'nothing was cancelled|no longer held'
+        }
+    }
+    It 'a signal that could not be read releases nothing (the hold ends at its own time); the same force asked keeps waiting' {
+        $st = New-WaitingStore
+        Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
+        $r = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' }; UpdaterExecutions = { @() } }
+        $r.Action | Should -Be 'none'
+        ($st.Row | ConvertFrom-Json).phase | Should -Be 'waiting'
+        (Get-SIForceWaitRelease -State ($st.Row | ConvertFrom-Json) -Signal (Sig) -NowUtc $script:Now) | Should -Be ''
+    }
+    It 'a waiting force with no updater running is NOT a dead updater: tried again, never "recovered"' {
+        $st = New-WaitingStore
+        $r = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now `
+                 -Seams @{ Signal = { Sig }; InstallKey = { 'inv-x' }; InstallRing = { '1' }; Deployed = { '3.1.59' }; UpdaterExecutions = { @() }; StartFlow = { throw 'no run is started for a waiting force' }; Start = { 'caj-si-updater-f3' } }
+        $r.Action | Should -Be 'started'
+        @($st.Log | Where-Object { $_ -match '^(clear|enqueue)' }).Count | Should -Be 0
+        # the version arrived by the normal update meanwhile: reported and the hold released
+        $st2 = New-WaitingStore
+        $r2 = Invoke-SIUpdaterForceCheck -Store $st2 -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ Signal = { Sig }; InstallKey = { 'inv-x' }; InstallRing = { '1' }; Deployed = { '3.1.60' }; UpdaterExecutions = { @() }; Start = { throw 'never' }; Report = { param($l, $f, $t) } }
+        $r2.Action | Should -Be 'report'
+        (Get-SIForceHoldState -State ($st2.Row | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeFalse
     }
 }
 
-Describe 'review 3.1.60: a dead forced updater, only the pipeline''s executions, the fold, the runner''s settings' {
-    BeforeAll {
-        . (Join-Path $script:SIRoot 'engine\_shared\SI-RunnerSettings.ps1')
-        $script:Map = [pscustomobject]@{ Jobs = [ordered]@{ 'identity' = [pscustomobject]@{ NeverInFlow = $false }; 'ptc' = [pscustomobject]@{ NeverInFlow = $false }; 'config-backup' = [pscustomobject]@{ NeverInFlow = $true }; 'job-requests' = [pscustomobject]@{ NeverInFlow = $true } } }
-    }
-    It 'a hold left by a forced updater that DIED (holding / installing, no updater runs): released, reported once, ONE full run on the running version' {
+Describe 'review 3.1.60: a dead forced updater, the fold, the runner''s settings' {
+    It 'a hold left by a forced updater that DIED (holding / installing, no updater runs): released, reported once; ONE full run only when it died while installing (v4: nothing was cancelled)' {
         foreach ($ph in 'holding', 'installing') {
             $st = New-ForceStore -Row (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase $ph -HoldUntilUtc $script:Now.AddHours(5) -Attempts 1)
             $log = $st.Log; $rep = New-Object System.Collections.Generic.List[string]
             $seams = @{ UpdaterExecutions = { @() }; Signal = { Sig }; InstallKey = { 'inv-x' }; Deployed = { '3.1.59' }; StartFlow = { $log.Add('startflow'); 'caj-si-flow-r1' }.GetNewClosure(); Start = { throw 'never a forced start here' }; Report = { param($l, $f, $t) $rep.Add($l) }.GetNewClosure() }
             $r = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -Seams $seams -NowUtc $script:Now
             $r.Action | Should -Be 'recovered'
-            $o = New-Object System.Collections.Generic.List[int]; $at = 0
-            foreach ($want in 'phase:not-updated', 'clear', 'enqueue:pipeline:SecurityInsight update (forced)', 'startflow') { $x = Pos @($log) $want $at; $o.Add($x); if ($x -ge 0) { $at = $x + 1 } }
-            $o | Should -Not -Contain -1 -Because (@($log) -join ' | ')
+            if ($ph -eq 'installing') {
+                $o = New-Object System.Collections.Generic.List[int]; $at = 0
+                foreach ($want in 'phase:not-updated', 'clear', 'enqueue:pipeline:SecurityInsight update (forced)', 'startflow') { $x = Pos @($log) $want $at; $o.Add($x); if ($x -ge 0) { $at = $x + 1 } }
+                $o | Should -Not -Contain -1 -Because (@($log) -join ' | ')
+            } else {
+                @($log | Where-Object { $_ -match '^(clear|enqueue)' -or $_ -eq 'startflow' }).Count | Should -Be 0 -Because 'it died while it waited: the running run goes on, no run is added'
+                $rep[0] | Should -Match 'nothing was cancelled; the run that was going goes on'
+            }
             ($st.Row | ConvertFrom-Json).phase | Should -Be 'not-updated'
             [string]($st.Row | ConvertFrom-Json).reportedUtc | Should -Not -BeNullOrEmpty
             (Get-SIForceHoldState -State ($st.Row | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeFalse
@@ -758,29 +859,6 @@ Describe 'review 3.1.60: a dead forced updater, only the pipeline''s executions,
         $f | Should -Match ([regex]::Escape("Write-UpdLog ('WARNING: forced update: {0} could not be written to the database (tried twice)"))
         $f | Should -Match ([regex]::Escape('$null = Save-SIUpdaterForceStateSure -Invoke $inv -By ''caj-si-updater'''))
     }
-    It 'only the pipeline''s jobs are stopped as leftovers: never the image check, the config backup, the job requests, the updater, the heartbeat; no map = none' {
-        foreach ($yes in 'caj-si-identity', 'caj-si-identity-worker', 'caj-si-ptc-producer', 'caj-si-raworker-detailed', 'caj-si-raworker-summary') { Test-SIUpdaterForcePipelineJob -Name $yes -Map $script:Map | Should -BeTrue -Because $yes }
-        foreach ($no in 'caj-si-image-check', 'caj-si-config-backup', 'caj-si-job-requests', 'caj-si-updater', 'caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-support-grant', 'caj-si-mail', 'other') { Test-SIUpdaterForcePipelineJob -Name $no -Map $script:Map | Should -BeFalse -Because $no }
-        Test-SIUpdaterForcePipelineJob -Name 'caj-si-identity' -Map $null | Should -BeFalse
-        $w = New-LeftWorld
-        foreach ($k in 'caj-si-image-check', 'caj-si-config-backup') { $w.Ex[$k] = @([pscustomobject]@{ name = "$k-x1"; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.AddMinutes(-2).ToString('o'); endTime = $null } }) }
-        # a worker that started long before the cancelled run is not the run's
-        $w.Ex['caj-si-ptc-worker'] = @([pscustomobject]@{ name = 'caj-si-ptc-worker-old'; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.AddHours(-9).ToString('o'); endTime = $null } })
-        $r = Stop-SIUpdaterForceLeftovers -Arm $w.Arm -SubscriptionId 'sub-1' -ResourceGroup 'rg-si' -Map $script:Map -RunStartedUtc $script:Now.AddHours(-4) -Sleep { param($s) } -Now { $script:Now }
-        $r.Ok | Should -BeTrue
-        $stops = @($w.Calls | Where-Object { $_ -like 'POST*' })
-        @($stops | Where-Object { $_ -match 'image-check|config-backup|heartbeat|updater|ptc-worker-old' }).Count | Should -Be 0 -Because ($stops -join ' | ')
-        @($stops | Where-Object { $_ -match 'caj-si-identity-worker-w1/stop' }).Count | Should -Be 1
-        @($stops | Where-Object { $_ -match 'caj-si-flow-runner/stop' }).Count | Should -Be 1
-    }
-    It 'the record reads ended (nothing-to-stop): the pipeline set''s executions are STILL read and a leftover stopped before the install (review B#3)' {
-        $st = New-ForceStore
-        $r = Invoke-Force -Store $st -Seams @{ StopRun = { param($A) [pscustomobject]@{ Outcome = 'nothing-to-stop'; Summary = 'no pipeline run is running' } } }
-        $r.Rc | Should -Be 0
-        (Pos $r.Log 'leftovers') | Should -BeGreaterThan -1
-        (Pos $r.Log 'leftovers') | Should -BeLessThan (Pos $r.Log 'update:*')
-        $r.Log | Should -Contain 'startflow'
-    }
     It 'the fold holds only when the full run is queued: a full run that is NOT queued gets the one-step data sync queued as before' {
         $log = New-Object System.Collections.Generic.List[string]
         $inv = { param($sql, $p, $m)
@@ -798,11 +876,6 @@ Describe 'review 3.1.60: a dead forced updater, only the pipeline''s executions,
             $null = Start-SIUpdaterForceFullRun -Invoke $inv -Version '3.1.60' -StartFlow { 'x' } -ReleaseHold { }
             ($log -join ',') | Should -Be 'enqueue:pipeline:'
         } finally { $global:SI_UpdateSummaryRebuild = $null }
-    }
-    It 'the runner''s settings check: a setting the job carries EMPTY is not missing; one with a value or a secret reference is' {
-        $job = [pscustomobject]@{ properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'flow'; env = @(
-            [pscustomobject]@{ name = 'SI_ProSqlServer'; value = '' }, [pscustomobject]@{ name = 'SI_ProSqlDatabase'; secretRef = 'pro-db' }, [pscustomobject]@{ name = 'SI_CFG_SI_ProSqlServer'; value = 'srv' }) }) } } }
-        @(Get-SIRunnerMissingSettings -Job $job -Present { param($n) '' }) | Should -Be @('SI_ProSqlDatabase', 'SI_CFG_SI_ProSqlServer')
     }
 }
 
@@ -854,26 +927,101 @@ Describe 'review 3.1.60 (b74217bb6): the hold end never beside a live updater, o
         @($st.Log | Where-Object { $_ -match '^(clear|enqueue)' }).Count | Should -Be 0 -Because 'a later check never clears the queue or queues a run again'
         $warned.Count | Should -Be 2; $warned[0] | Should -Be $warned[1]
     }
-    It 'B#2: the forced cancel is confirmed by the SAME pipeline set the leftovers use, the run''s own executions' {
-        $st = New-ForceStore
-        $seen = @{}
-        $r = Invoke-Force -Store $st -Seams @{ StopRun = { param($A) $seen.A = $A; [pscustomobject]@{ Outcome = 'stopped'; Summary = 'stopped run run-8' } }.GetNewClosure() }
-        $r.Rc | Should -Be 0
-        $seen.A.OnlyRunExecutions | Should -BeTrue
-        $seen.A.StepFilter | Should -BeOfType [scriptblock]
-        foreach ($no in 'caj-si-config-backup', 'caj-si-job-requests', 'caj-si-image-check', 'caj-si-updater') { [bool](& $seen.A.StepFilter $no) | Should -BeFalse -Because $no }
-        [bool](& $seen.A.StepFilter 'caj-si-identity') | Should -BeTrue
-        [bool](& $seen.A.StepFilter 'caj-si-raworker-0') | Should -BeTrue
+}
+
+Describe 'security review 3.1.113 S1: a forced update''s hold is bounded whoever wrote the row, and a started / waiting hold is released' {
+    It 'a hold further ahead than its phase may hold, or with a raisedAt in the future, holds nothing (a WARNING); no hold outlives raisedAt + 24 h' {
+        $far = Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'started' -HoldUntilUtc ([datetime]'2099-01-01T00:00:00Z') | ConvertFrom-Json) -NowUtc $script:Now
+        $far.Held | Should -BeFalse; $far.Expired | Should -BeTrue; $far.Text | Should -Match '^WARNING: .*further ahead than a forced update may hold \(45 minutes\)'
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(46) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeFalse
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(45) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddMinutes(361) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeFalse
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddMinutes(360) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue
+        $fut = Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt '2099-01-01T00:00:00Z' -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(30) | ConvertFrom-Json) -NowUtc $script:Now
+        $fut.Held | Should -BeFalse; $fut.Text | Should -Match 'names a time in the future'
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt '2026-11-30T05:14:00Z' -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(30) | ConvertFrom-Json) -NowUtc $script:Now).Held | Should -BeTrue -Because 'a few minutes of clock skew are allowed'
+        # raisedAt 23 h 50 min ago, holding 6 h ahead: held only until raisedAt + 24 h
+        $old = Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Now.AddHours(-23).AddMinutes(-50) -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddHours(5) | ConvertFrom-Json) -NowUtc $script:Now
+        $old.Held | Should -BeTrue; $old.Text | Should -Match ([regex]::Escape((ConvertTo-SIForceUtc $script:Now.AddMinutes(10))))
+        (Get-SIForceHoldState -State (New-SIForceStateValue -RaisedAt $script:Now.AddHours(-23).AddMinutes(-50) -Version '3.1.60' -Phase 'installing' -HoldUntilUtc $script:Now.AddHours(5) | ConvertFrom-Json) -NowUtc $script:Now.AddMinutes(11)).Held | Should -BeFalse
     }
-    It 'B#3: a young wake-up of the runner while no step executes is not a leftover; the runner of a run is' {
-        $w = New-LeftWorld
-        $w.Ex['caj-si-identity-worker'] = @()
-        $w.Ex['caj-si-flow'] = @([pscustomobject]@{ name = 'caj-si-flow-wake'; properties = [pscustomobject]@{ status = 'Running'; startTime = $script:Now.AddMinutes(-2).ToString('o'); endTime = $null } })
-        $r = Stop-SIUpdaterForceLeftovers -Arm $w.Arm -SubscriptionId 'sub-1' -ResourceGroup 'rg-si' -Sleep { param($s) } -Now { $script:Now }
-        $r.Ok | Should -BeTrue
-        @($w.Calls | Where-Object { $_ -like 'POST*' }).Count | Should -Be 0
-        $w2 = New-LeftWorld
-        $r2 = Stop-SIUpdaterForceLeftovers -Arm $w2.Arm -SubscriptionId 'sub-1' -ResourceGroup 'rg-si' -Sleep { param($s) } -Now { $script:Now }
-        @($w2.Calls | Where-Object { $_ -match 'caj-si-flow-runner/stop' }).Count | Should -Be 1
+    It 'a signal raised in the future is ignored (never a force that cannot age out); a waiting force with a future raisedAt is released' {
+        $d = Get-SIForceDecision -Signal (Sig -RaisedAt '2099-01-01T00:00:00Z') -Installed '3.1.59' -State $null -OffSwitch $null -NowUtc $script:Now
+        $d.Action | Should -Be 'none'; $d.Line | Should -Match 'time in the future'
+        $w = New-SIForceStateValue -RaisedAt '2099-01-01T00:00:00Z' -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(45) | ConvertFrom-Json
+        Get-SIForceWaitRelease -State $w -Signal (Sig -RaisedAt '2099-01-01T00:00:00Z') -NowUtc $script:Now | Should -Match 'names a time in the future'
+    }
+    It 'the try again of a waiting force (started WITH a hold time) is released like a waiting one when the force is withdrawn' {
+        $s = New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'started' -HoldUntilUtc $script:Now.AddMinutes(45) | ConvertFrom-Json
+        Get-SIForceWaitRelease -State $s -Signal (Sig -Force $false) -NowUtc $script:Now | Should -Match 'was withdrawn'
+        Get-SIForceWaitRelease -State $s -Signal (Sig) -NowUtc $script:Now | Should -Be '' -Because 'the same force still asked: it goes on'
+        $first = New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'started' | ConvertFrom-Json
+        Get-SIForceWaitRelease -State $first -Signal (Sig -Force $false) -NowUtc $script:Now | Should -Be '' -Because 'a first start holds nothing to release'
+    }
+    It 'the image check ends a started / waiting row whose hold is no longer valid, with no updater running -- also when the signal cannot be read' {
+        foreach ($ph in 'started', 'waiting') {
+            $st = New-ForceStore -Row (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase $ph -HoldUntilUtc ([datetime]'2099-01-01T00:00:00Z') -Attempts 1)
+            Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
+            $rep = New-Object System.Collections.Generic.List[string]
+            $r = Invoke-SIUpdaterForceCheck -Store $st -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now `
+                     -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' }; Deployed = { '3.1.59' }; UpdaterExecutions = { @() }; Start = { throw 'never started' }; StartFlow = { throw 'no run for a released hold' }; Report = { param($l, $f, $t) $rep.Add($l) }.GetNewClosure() }
+            $r.Action | Should -Be 'recovered' -Because $ph
+            $row = $st.Row | ConvertFrom-Json
+            $row.phase | Should -Be 'not-updated'
+            (Get-SIForceHoldState -State $row -NowUtc $script:Now).Held | Should -BeFalse
+            $rep.Count | Should -Be 1
+        }
+        # a valid waiting hold is left alone (the next check tries again)
+        $ok = New-ForceStore -Row (New-SIForceStateValue -RaisedAt $script:Raised -Version '3.1.60' -Phase 'waiting' -HoldUntilUtc $script:Now.AddMinutes(30) -Attempts 0)
+        Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
+        (Invoke-SIUpdaterForceCheck -Store $ok -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' }; UpdaterExecutions = { @() } }).Action | Should -Be 'none'
+        ($ok.Row | ConvertFrom-Json).phase | Should -Be 'waiting'
+    }
+}
+
+Describe 'review 3.1.113 A3: the forced wait does not wait for a run that DIED or STALLED (UPDATE-NOW v4) -- the normal path''s rules' {
+    BeforeAll {
+        if (-not (Get-Command -Name Read-SIExecutionLocks -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-ExecutionLiveness.ps1') }
+        $script:A3Now = [datetime]::SpecifyKind([datetime]'2026-12-23T10:00:00', 'Utc')
+        function script:A3Clock { $s = @{ t = $script:A3Now }; [pscustomobject]@{ Now = { $s.t }.GetNewClosure(); Sleep = { param($x) $s.t = $s.t.AddSeconds($x) }.GetNewClosure() } }
+        $script:A3Wait = { [pscustomobject]@{ Verdict = 'Wait'; Reason = 'update waits: pipeline run run-8 is going'; RunId = 'run-8' } }
+    }
+    It 'a HUNG step is stopped (ROLL-HUNG-1) and the run gate is asked again at once: the wait ends when the run ends' {
+        $ck = A3Clock; $peeks = @{ n = 0 }; $hung = @{ n = 0 }
+        $waitPeek = $script:A3Wait   # (a closure does not see $script: of this file)
+        $peek = { $peeks.n++; if ($hung.n -gt 0) { [pscustomobject]@{ Verdict = 'Go'; Reason = ''; RunId = '' } } else { & $waitPeek } }.GetNewClosure()
+        $r = Wait-SIUpdaterForceRunEnded -Store $null -Minutes 60 -PollSeconds 30 -Peek $peek -Sleep $ck.Sleep -Now $ck.Now -HungCheck { param($rid) $hung.n++; [pscustomobject]@{ Stopped = @('caj-si-asset-datasync-x') } }.GetNewClosure() -RunnerDead { param($rid) '' }
+        $r.Ended | Should -BeTrue; $r.Verdict | Should -Be 'Go'
+        $hung.n | Should -Be 1; $peeks.n | Should -Be 2 -Because 'asked again right after the stop, no sleep in between'
+    }
+    It 'a DEAD runner (no beat on the install lock for more than 15 minutes): not a running run -- the wait ends at once, nothing cancelled' {
+        $ck = A3Clock; $slept = @{ n = 0 }
+        $r = Wait-SIUpdaterForceRunEnded -Store $null -Minutes 60 -PollSeconds 30 -Peek $script:A3Wait -Sleep { param($x) $slept.n++ }.GetNewClosure() -Now $ck.Now -HungCheck { param($rid) $null } -RunnerDead { param($rid) 'its runner has not beaten for 40 minutes (more than 15)' }
+        $r.Ended | Should -BeTrue; $r.Verdict | Should -Be 'Died'; $r.RunId | Should -Be 'run-8'
+        $slept.n | Should -Be 0
+        # the same with no wait budget left (the read-back's second look)
+        (Wait-SIUpdaterForceRunEnded -Store $null -Minutes 0 -Peek $script:A3Wait -Sleep { param($x) } -Now $ck.Now -RunnerDead { param($rid) 'dead' }).Ended | Should -BeTrue
+    }
+    It 'a live run (it beats, no hung step) is waited for to the end of the budget, the rules asked at most every 5 minutes' {
+        $ck = A3Clock; $asked = @{ h = 0; d = 0 }
+        $r = Wait-SIUpdaterForceRunEnded -Store $null -Minutes 20 -PollSeconds 30 -Peek $script:A3Wait -Sleep $ck.Sleep -Now $ck.Now -HungCheck { param($rid) $asked.h++; $null }.GetNewClosure() -RunnerDead { param($rid) $asked.d++; '' }.GetNewClosure()
+        $r.Ended | Should -BeFalse
+        $asked.d | Should -BeLessOrEqual 5; $asked.d | Should -BeGreaterOrEqual 4
+        $asked.h | Should -Be $asked.d
+    }
+    It 'the dead-runner rule reads the install lock: a beat older than 15 minutes = dead; a fresh beat, no row or unreadable rows = not dead' {
+        $mk = { param($rows) [pscustomobject]@{ Invoke = { param($q, $p, $m) , @($rows) }.GetNewClosure() } }
+        $old = & $mk @(@{ LockId = 'install'; Holder = 'caj-si-flow-abc:run-8'; HeartbeatUtc = $script:A3Now.AddMinutes(-40) })
+        Get-SIUpdaterForceRunnerDead -Store $old -NowUtc $script:A3Now | Should -Match 'has not beaten for 40 minutes \(more than 15\)'
+        $fresh = & $mk @(@{ LockId = 'install'; Holder = 'caj-si-flow-abc:run-8'; HeartbeatUtc = $script:A3Now.AddMinutes(-2) })
+        Get-SIUpdaterForceRunnerDead -Store $fresh -NowUtc $script:A3Now | Should -Be ''
+        Get-SIUpdaterForceRunnerDead -Store (& $mk @()) -NowUtc $script:A3Now | Should -Be ''
+        Get-SIUpdaterForceRunnerDead -Store ([pscustomobject]@{ Invoke = { param($q, $p, $m) throw 'SQL down' } }) -NowUtc $script:A3Now | Should -Be ''
+        Get-SIUpdaterForceRunnerDead -Store $null -NowUtc $script:A3Now | Should -Be ''
+    }
+    It 'the forced run hands its seams and its resource group to the wait (wiring)' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
+        ([regex]::Matches($src, "Wait-SIUpdaterForceRunEnded -Store \`$Store [^\r\n]*-HungCheck \`$Seams\['HungCheck'\] -RunnerDead \`$Seams\['RunnerDead'\] -ResourceGroup \`$ResourceGroup -SubscriptionId \`$SubscriptionId")).Count | Should -Be 2
+        $src | Should -Match 'Invoke-SIUpdaterHungStepGate -Store \$Store -RunId \$r'
     }
 }

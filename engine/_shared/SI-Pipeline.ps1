@@ -1445,37 +1445,6 @@ function New-SIPipelineDocControl {
     }
 }
 
-function New-SIPipelineFileDocs {
-    <# The document seam over a folder (a VM: <install>\data\flow). CreateNew is atomic (FileMode.CreateNew). #>
-    param([Parameter(Mandatory)][string]$Folder)
-    New-SIJobFlowSeams -Fields @{ Folder = $Folder } -Methods @{
-        Path = { param($Name) if (-not (Test-Path -LiteralPath $this.Folder)) { New-Item -ItemType Directory -Path $this.Folder -Force | Out-Null }; Join-Path $this.Folder $Name }
-        Read = { param($Name) $p = $this.Path($Name); if (Test-Path -LiteralPath $p) { try { [IO.File]::ReadAllText($p) } catch { $null } } else { $null } }
-        Write = { param($Name, $Text) $p = $this.Path($Name); $tmp = $p + '.' + [guid]::NewGuid().ToString('n') + '.tmp'; [IO.File]::WriteAllText($tmp, [string]$Text, (New-Object System.Text.UTF8Encoding($false))); Move-Item -LiteralPath $tmp -Destination $p -Force }
-        CreateNew = {
-            param($Name, $Text)
-            $p = $this.Path($Name)
-            try {
-                $fs = [IO.File]::Open($p, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-                try { $b = (New-Object System.Text.UTF8Encoding($false)).GetBytes([string]$Text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
-                $true
-            } catch { $false }
-        }
-        Delete = { param($Name) $p = $this.Path($Name); if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
-    }
-}
-
-function New-SIPipelineBlobDocs {
-    <# The document seam over the install's storage (a Community container: <account>/sistate/flow/<name>), OAuth as the job. #>
-    param([Parameter(Mandatory)][string]$Account, [string]$Container = 'sistate', [string]$Prefix = 'flow/')
-    New-SIJobFlowSeams -Fields @{ Account = $Account; Container = $Container; Prefix = $Prefix } -Methods @{
-        Read = { param($Name) try { $b = Get-SIBlobContent -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name); if (-not $b -or $b.Length -eq 0) { $null } else { [Text.Encoding]::UTF8.GetString($b) } } catch { if ("$($_.Exception.Message)" -match '404|BlobNotFound|ContainerNotFound|not found') { $null } else { throw } } }
-        Write = { param($Name, $Text) $null = Set-SIBlobContent -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name) -Bytes ([Text.Encoding]::UTF8.GetBytes([string]$Text)) -ContentType 'application/json' }
-        CreateNew = { param($Name, $Text) if ($this.Read($Name)) { return $false }; $this.Write($Name, $Text); $true }
-        Delete = { param($Name) try { if (Get-Command -Name Remove-SIBlob -ErrorAction SilentlyContinue) { Remove-SIBlob -Account $this.Account -Container $this.Container -Blob ($this.Prefix + $Name) } else { $this.Write($Name, '') } } catch { } }
-    }
-}
-
 function Get-SIPipelineUpdateLiveness {
     <#
         PURE. Is the updater updating SecurityInsight now, and which of its executions are DEAD (no fresh beat)?
@@ -1485,11 +1454,10 @@ function Get-SIPipelineUpdateLiveness {
         or its own 'updater' row (from its first moment after the sign-in); one that never beat counts for 30 minutes after
         its start, one that beat until 15 minutes after its last beat. Without readable lock rows (-LocksKnown $false) the old
         rule holds: every Running one counts. The fixed outer fallback stays: an execution older than -MaxHours never counts
-        (a dead one is stopped too). -Stopped: names this process stopped already (left out). -Processes (VM): command lines
-        of the running PowerShell processes; one that runs Update-SecurityInsight.ps1 counts.
+        (a dead one is stopped too). -Stopped: names this process stopped already (left out).
         Returns @{ Running = why ('' = no update runs); Dead = @(liveness of the dead ones) }.
     #>
-    param([AllowEmptyCollection()][object[]]$Executions = @(), [AllowEmptyCollection()][string[]]$Processes = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxHours = 6,
+    param([AllowEmptyCollection()][object[]]$Executions = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxHours = 6,
           [AllowEmptyCollection()][object[]]$Locks = @(), [bool]$LocksKnown = $false, [System.Collections.IDictionary]$Stopped)
     $why = ''
     $sel = Select-SIExecutionLiveness -Executions $Executions -Kind updater -Locks $Locks -LocksKnown $LocksKnown -NowUtc $NowUtc -Stopped $Stopped
@@ -1498,11 +1466,7 @@ function Get-SIPipelineUpdateLiveness {
         $why = ('caj-si-updater execution {0}{1}' -f $lv.Name, $(if ($lv.StartedUtc) { (', started {0:u}' -f $lv.StartedUtc) } else { '' }))
         break
     }
-    if (-not $why) {
-        foreach ($c in @($Processes | Where-Object { $_ })) {
-            if ([string]$c -match '(?i)Update-SecurityInsight\.ps1') { $why = 'Update-SecurityInsight.ps1 is running on this machine'; break }
-        }
-    }
+
     # #1406: Quiet = the live updates whose beat is stale while Azure runs them (waited for, never stopped; said once)
     [pscustomobject]@{ Running = $why; Dead = @($sel.Dead); Quiet = @($sel.Live | Where-Object { $_.PSObject.Properties['Quiet'] -and $_.Quiet }) }
 }
@@ -1513,9 +1477,9 @@ function Get-SIPipelineUpdateRunning {
         (Get-SIPipelineUpdateLiveness .Running, the same parameters; without lock rows: every Running execution younger
         than -MaxHours counts, as before).
     #>
-    param([AllowEmptyCollection()][object[]]$Executions = @(), [AllowEmptyCollection()][string[]]$Processes = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxHours = 6,
+    param([AllowEmptyCollection()][object[]]$Executions = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxHours = 6,
           [AllowEmptyCollection()][object[]]$Locks = @(), [bool]$LocksKnown = $false)
-    [string](Get-SIPipelineUpdateLiveness -Executions $Executions -Processes $Processes -NowUtc $NowUtc -MaxHours $MaxHours -Locks $Locks -LocksKnown $LocksKnown).Running
+    [string](Get-SIPipelineUpdateLiveness -Executions $Executions -NowUtc $NowUtc -MaxHours $MaxHours -Locks $Locks -LocksKnown $LocksKnown).Running
 }
 
 function ConvertFrom-SIPipelineUpdateWaitsTag {

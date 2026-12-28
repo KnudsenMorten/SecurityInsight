@@ -140,12 +140,16 @@ function ConvertTo-SIPatchCycleMailHtml {
         PURE. "Missing patches" in a mail (the one SI mail layout): the three groups side by side with their share and devices,
         the total only after them, catch-up first in what to do, what catch-up means. '' when the run has no missing patch.
     #>
-    param($Summary)
+    param($Summary,
+          # 3.1.122: what the run was made without (SI-FigureCompleteness.ps1); $null = complete
+          $Completeness)
     if ($null -eq $Summary -or [long]$Summary.Findings -le 0) { return '' }
+    if (-not (Get-Command -Name Get-SIFigureLine -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-FigureCompleteness.ps1')) }
     if (-not (Get-Command -Name ConvertTo-SIMailHeadingHtml -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-MailLayout.ps1')) }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $g = @{}; foreach ($x in @($Summary.Groups)) { $g[[string]$x.Code] = $x }
-    $line = { param($code) $x = $g[$code]; [string]::Format($inv, '<strong>{0:N0}</strong> findings on {1:N0} devices ({2:0.0} %)', $x.Findings, $x.Devices, $x.Share) }
+    $cnt = { param($n) Format-SIFigureCell -Of $Completeness -Value $n -Shown ([string]::Format($inv, '{0:N0}', $n)) }
+    $line = { param($code) $x = $g[$code]; $sh = [string]::Format($inv, '{0:0.0} %', $x.Share); '<strong>{0}</strong> findings on {1} devices ({2})' -f (& $cnt $x.Findings), (& $cnt $x.Devices), $(if (Test-SIFigureComplete $Completeness) { $sh } else { 'share: ' + (Format-SIFigureOther -Of $Completeness -Shown $sh) }) }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append((ConvertTo-SIMailHeadingHtml 'Missing patches'))
     [void]$sb.Append((ConvertTo-SIMailLineHtml -Topic '1. In monthly cycle' -Html ((& $line 'cycle') + ' &mdash; the normal rollout, no action')))

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using SI.Management.Core;
@@ -41,6 +42,34 @@ public sealed class RunHealthModel : PageModel
     /// next scheduled time -- amber, neither OK nor Failed, and never counted as a failure.
     public static bool IsThrottled(string? exitReason) =>
         exitReason is not null && exitReason.Equals("throttled", StringComparison.OrdinalIgnoreCase);
+
+    /// What the page says of a run that was skipped: the words, and whether it is a warning (else neutral). Never a failure.
+    public sealed record SkipView(string Text, bool Warn);
+
+    /// The words a record of a scheduled collection carries when its run limit ended the wait (SI-CollectionRunGate.ps1), and of the tier
+    /// catalog's first run (Invoke-PrivilegeTierClassifier.ps1): nothing went wrong, but something was not done -- a warning.
+    private static readonly Regex SkipWarn = new(@"run limit ended the wait|privilege tier catalog could not be built", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    /// The pipeline's record of one step: "execution=...; class=...; its own words[; attempts=...]" (Invoke-SIJobFlowRun.ps1).
+    private static readonly Regex SkipStep = new(@"^execution=[^;]*;\s*class=(?<c>[^;]*);\s*(?<w>.*?)(?:;\s*attempts=\d+;.*)?$", RegexOptions.CultureInvariant | RegexOptions.Singleline);
+    /// Steps the run could not do because of something else in it: said as a warning.
+    private static readonly HashSet<string> SkipHeldClasses = new(StringComparer.OrdinalIgnoreCase)
+        { "stage-blocked", "needs-failed", "source-too-old", "flow-stopped", "not-reached", "classifier-skipped" };
+
+    /// 3.1.122: a record with exit reason 'skipped', in the words it carries itself: "Waiting in the queue" (a Run now behind another run),
+    /// "Cancelled" (ended on purpose), else "Skipped: its own reason". Null = another exit reason, one that did not run because of the
+    /// licence (its own state), or a record without a reason: shown as before.
+    public static SkipView? Skip(RunHealthRow r)
+    {
+        if (!string.Equals(r.ExitReason, "skipped", StringComparison.OrdinalIgnoreCase) || r.NotRun is not null || r.SkipWhy is not { } why) return null;
+        if (why.StartsWith("queued:", StringComparison.OrdinalIgnoreCase)) return new("Waiting in the queue", false);
+        var step = SkipStep.Match(why);
+        var cls = step.Success ? step.Groups["c"].Value.Trim() : "";
+        if (step.Success) why = step.Groups["w"].Value;
+        if (cls.Equals("cancelled", StringComparison.OrdinalIgnoreCase)
+            || !step.Success && Regex.IsMatch(why, @"(?:^|;\s*)cancelled(?: by |:|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return new("Cancelled", false);
+        why = Regex.Replace(why.Trim(), @"^skipped:\s*", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Trim();
+        return why.Length == 0 ? null : new("Skipped: " + why, SkipHeldClasses.Contains(cls) || SkipWarn.IsMatch(why));
+    }
 
     /// A guard row (#277, Phase Guard) is an event inside a run, never the run's verdict.
     public static bool IsGuardEvent(string? phase) =>

@@ -259,18 +259,37 @@ function Get-SIStopRunCancelDecision {
     & $o 'none' '' $(if ($want) { 'run {0} is not running' -f $want } else { 'no pipeline run is running (read from the run record)' })
 }
 
+function Read-SIStopRunRecordedRing {
+    <#
+        DATA-SI3-B011 (framework DATA-IN-SQL-1): the install's ring from its database -- the ring recorded for the install
+        (cfg.InstallState 'Ring'), else the 'Update ring' setting (SI_UpdateRing) -- the same sources the updater uses. Never
+        the updater job's environment. '' when neither is there, or the database cannot be read here (-Sql $null). Never throws.
+    #>
+    param([scriptblock]$Sql)
+    if (-not $Sql) { return '' }
+    $q = "SET NOCOUNT ON; IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT N'state' AS K, Value AS V FROM cfg.InstallState WHERE Name = N'Ring'; IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT N'setting' AS K, ValueJson AS V FROM cfg.Setting WHERE Name = N'SI_UpdateRing' AND Scope = N'solution';"
+    $rows = @(); try { $rows = @(& $Sql $q @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) } catch { return '' }
+    $val = { param($k) $r = @($rows | Where-Object { [string](Get-SIStopRunProp $_ @('K')) -eq $k })[0]; if ($r) { [string](Get-SIStopRunProp $r @('V')) } else { '' } }
+    $isRing = { param($v) $t = "$v".Trim().Trim('"').Trim(); if ($t -match '^[0-3]$') { $t } else { '' } }
+    $st = & $val 'state'
+    if ($st) { try { $o = $st | ConvertFrom-Json -ErrorAction Stop; if ($o -and $o.PSObject.Properties['ring']) { $r = & $isRing $o.ring; if ($r) { return $r } } } catch { } }
+    $set = & $val 'setting'
+    if ($set) { $v = $set; try { $v = $set | ConvertFrom-Json -ErrorAction Stop } catch { $v = $set }; $r = & $isRing $v; if ($r) { return $r } }
+    ''
+}
+
 function Get-SIStopRunVersions {
     <#
         PURE apart from -UpdateState. The installed version (the updater job's tag si-installed, written after every roll)
         against the version the install's ring serves as the updater last read it (its update state SI-Update-State: the
         code manifest's version, sequence and ring, and when). @{ Installed; InstalledUtc; Ring; Served; ServedLine; Action;
-        CheckedUtc; Hold; LastError; Why }.
+        CheckedUtc; Hold; LastError; Why }. -RecordedRing: Read-SIStopRunRecordedRing (the database; DATA-SI3-B011 -- the
+        updater job's environment is never read for the ring); '' = the ring of the updater's last check.
     #>
-    param($Updater, [AllowNull()][AllowEmptyString()][string]$UpdateStateJson, [string]$UpdateStateWhy = '')
+    param($Updater, [AllowNull()][AllowEmptyString()][string]$UpdateStateJson, [string]$UpdateStateWhy = '', [AllowNull()][AllowEmptyString()][string]$RecordedRing = '')
     $tags = Get-SIStopRunProp $Updater @('tags')
     $installed = [string](Get-SIStopRunProp $tags @('si-installed')); $installedUtc = [string](Get-SIStopRunProp $tags @('si-installed-utc'))
-    $ring = ''
-    foreach ($e in @(Get-SIStopRunProp (@(Get-SIStopRunProp $Updater @('properties', 'template', 'containers'))[0]) @('env'))) { if ($e -and [string]$e.name -eq 'SI_UPDATER_RING') { $ring = [string]$e.value } }
+    $ring = "$RecordedRing"
     $out = [ordered]@{ Installed = $installed.Trim(); InstalledUtc = $installedUtc.Trim(); Ring = $ring.Trim(); Served = ''; ServedLine = ''; Action = ''; CheckedUtc = $null; Hold = ''; LastError = ''; Why = '' }
     if (-not "$UpdateStateJson".Trim()) {
         $out.Why = $(if ($UpdateStateWhy) { $UpdateStateWhy } else { 'the updater has recorded no manifest check' })
@@ -400,8 +419,9 @@ function New-SIStopRunTokenSql {
 }
 
 function Get-SIStopRunDatabase {
-    <# PURE. The install's Pro database as its runner names it (SI_ProSqlServer / SI_ProSqlDatabase on caj-si-flow, else
-       any job): @{ Server (an FQDN); Database } -- empty when the install keeps its runs in storage. #>
+    <# PURE. The install's settings database: the jobs' POINTER (SI_SQL_SERVER / SI_SQL_DATABASE on caj-si-flow, else any
+       job; DATA-SI3-B004), else the updater job's own (SI_UPDATER_PRO_SQL_SERVER / _DATABASE -- the move leaves it as it is,
+       so a stop before the move still finds the database): @{ Server (an FQDN); Database } -- empty = not found. #>
     param([object[]]$Jobs = @(), $Flow)
     $read = {
         param($job, $name)
@@ -409,12 +429,10 @@ function Get-SIStopRunDatabase {
         ''
     }
     $srv = ''; $db = ''
-    # the jobs carry the settings as SI_CFG_<name> (the container's config hand-over; found live 2026-11-04), older ones
-    # by the plain name -- both are read
-    foreach ($j in @(@($Flow) + @($Jobs) | Where-Object { $_ })) {
-        foreach ($pre in 'SI_CFG_', '') {
-            if (-not $srv) { $srv = & $read $j ($pre + 'SI_ProSqlServer') }
-            if (-not $db) { $db = & $read $j ($pre + 'SI_ProSqlDatabase') }
+    foreach ($pair in @(@('SI_SQL_SERVER', 'SI_SQL_DATABASE'), @('SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE'))) {
+        foreach ($j in @(@($Flow) + @($Jobs) | Where-Object { $_ })) {
+            $s = & $read $j $pair[0]; $d = & $read $j $pair[1]
+            if ($s -and $d) { $srv = $s; $db = $d; break }
         }
         if ($srv -and $db) { break }
     }
@@ -586,7 +604,8 @@ function Invoke-SIStopRunAndUpdate {
         $updRunning = @(@($ue.Map[$updName]) | Where-Object { $_ -and $_.Running } | ForEach-Object { '{0} {1} ({2})' -f $updName, $_.Name, (Format-SIStopRunAge -Since $_.StartUtc -NowUtc $t0) })
     }
     $st0 = & $readState
-    $ver0 = Get-SIStopRunVersions -Updater $inst.Updater -UpdateStateJson $st0.Json -UpdateStateWhy $st0.Why
+    $recRing = Read-SIStopRunRecordedRing -Sql $Sql
+    $ver0 = Get-SIStopRunVersions -Updater $inst.Updater -UpdateStateJson $st0.Json -UpdateStateWhy $st0.Why -RecordedRing $recRing
     # #1150: the next scheduled run, when it is near (the plan warns; -Apply reads the run state again before the start)
     $slotWarn = Get-SIStopRunSlotWarning -Due (Read-SIStopRunDue -Sql $Sql -NowUtc $t0) -NowUtc $t0 -WithinMinutes $SlotWarnMinutes
     # #1158: is a run going? ONLY the run record that was READ decides (Get-SIStopRunCancelDecision) -- never what executes in
@@ -782,7 +801,7 @@ function Invoke-SIStopRunAndUpdate {
     }
     $updAfter = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $inst.Base, $updName, $c.ArmApi) $null
     $st1 = & $readState
-    $ver1 = Get-SIStopRunVersions -Updater $updAfter -UpdateStateJson $st1.Json -UpdateStateWhy $st1.Why
+    $ver1 = Get-SIStopRunVersions -Updater $updAfter -UpdateStateJson $st1.Json -UpdateStateWhy $st1.Why -RecordedRing $recRing
     $oc = Get-SIStopRunUpdateOutcome -Before $ver0 -After $ver1 -Status $endStatus -WaitsTag ([string](Get-SIStopRunProp (Get-SIStopRunProp $updAfter @('tags')) @('si-update-waits'))) -StartedUtc $tStart -Execution $updExec
     & $emit ('4. WAIT: {0} {1} ended {2}; {3}' -f $updName, $updExec, $endStatus, $oc.Line) $(if ($oc.Updated) { 'Green' } else { 'Yellow' })
     # live 2026-11-14 (an install: a scheduled updater execution started 28 s before this one, held the update lock, and this
@@ -802,7 +821,7 @@ function Invoke-SIStopRunAndUpdate {
             if ($oStatus) {
                 $updAfter = & $Arm 'GET' ('{0}/{1}?api-version={2}' -f $inst.Base, $updName, $c.ArmApi) $null
                 $st1 = & $readState
-                $ver1 = Get-SIStopRunVersions -Updater $updAfter -UpdateStateJson $st1.Json -UpdateStateWhy $st1.Why
+                $ver1 = Get-SIStopRunVersions -Updater $updAfter -UpdateStateJson $st1.Json -UpdateStateWhy $st1.Why -RecordedRing $recRing
                 $oc = Get-SIStopRunUpdateOutcome -Before $ver0 -After $ver1 -Status $oStatus -WaitsTag ([string](Get-SIStopRunProp (Get-SIStopRunProp $updAfter @('tags')) @('si-update-waits'))) -StartedUtc $tStart -Execution $other.Name
                 & $emit ('4. WAIT: {0} {1} ended {2}; {3}' -f $updName, $other.Name, $oStatus, $oc.Line) $(if ($oc.Updated) { 'Green' } else { 'Yellow' })
             }

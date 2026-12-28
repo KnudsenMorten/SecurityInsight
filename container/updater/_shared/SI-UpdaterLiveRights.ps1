@@ -37,6 +37,14 @@ function Get-SIUpdaterLiveRightsFacts {
             foreach ($r in @(& $Sql ("IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT Name, ValueJson FROM cfg.Setting WHERE Name IN ($names)") @{} 'reader')) {
                 if ($r) { $s["$(Get-SILiveRightsProp $r 'Name')"] = "$(Get-SILiveRightsProp $r 'ValueJson')" }
             }
+            # DATA-SI3-B004 (review 3.1.112 B2): the close-loop's database is its connector row (cfg.Connector), not a setting
+            if (-not $s.ContainsKey('SI_VulnSync_SqlDatabase')) {
+                try {
+                    foreach ($r in @(& $Sql "IF OBJECT_ID('cfg.Connector') IS NOT NULL SELECT TOP (1) JSON_VALUE(SettingsJson, N'`$.database') AS Db FROM cfg.Connector WHERE LOWER(Kind) = N'sql' AND (Direction IS NULL OR LOWER(Direction) IN (N'', N'vulnerability')) AND Enabled = 1 AND ISJSON(SettingsJson) = 1 ORDER BY Name;" @{} 'reader')) {
+                        if ($r -and "$(Get-SILiveRightsProp $r 'Db')".Trim()) { $s['SI_VulnSync_SqlDatabase'] = "$(Get-SILiveRightsProp $r 'Db')".Trim() }
+                    }
+                } catch { }
+            }
             $f.Settings = $s
         } catch { }
     }
@@ -98,7 +106,9 @@ function Invoke-SIUpdaterLiveRightsStep {
         $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
         $facts = Get-SIUpdaterLiveRightsFacts -Arm $Arm -Sql $Sql -RgId $rgId -WebApp $web
         $fs = Get-SILiveRightsFeatureState @facts
-        $r = Invoke-SILiveRightsRead -List $list -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId "$TenantId".Trim() -FeatureState $fs -RemovalProof $proof
+        # the install's registry (in scope wherever it lives -- the updater setup grants Contributor on it): its name, SI_UPDATER_ACR
+        $acrN = if ($Env.ContainsKey('SI_UPDATER_ACR')) { "$($Env['SI_UPDATER_ACR'])".Trim() } else { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_ACR'))".Trim() }
+        $r = Invoke-SILiveRightsRead -List $list -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId "$TenantId".Trim() -FeatureState $fs -RemovalProof $proof -RegistryName $acrN
         foreach ($l in @($r.Lines)) { & $Log $l }
         # a read that did not come is written too (no roles, why): the heartbeat's live-rights step then says 'unknown'
         if ($Sql) {

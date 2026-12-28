@@ -67,6 +67,15 @@ public static class MgmtDeck
         public IReadOnlyList<LifecycleBucket>? Closure { get; init; }
         public string? AiSummary { get; init; }
         public int? SeenDays { get; init; }
+        /// 3.1.121: the reports that are not from the run, with their dates ("" = every report is from it).
+        public string ReportAge { get; init; } = "";
+        public string OfTheRun { get; init; } = "";
+        /// 3.1.122: what every run's figures are made without (null = no source: every figure as it is).
+        public ReportAgeFacts? Facts { get; init; }
+        public FigureCompleteness Now => Figures.Completeness;
+        public FigureCompleteness Of(string? collectionId) => Facts is null ? FigureCompleteness.Whole : FigureCompleteness.Of(Facts, collectionId);
+        public FigureCompleteness During(DateOnly from, DateOnly to) => Facts is null ? FigureCompleteness.Whole
+            : FigureCompleteness.During(Facts, from.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), to.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc));
         public int CatchUpDays { get; init; } = ExecutiveFigures.DefaultCatchUpDays;
         /// A section whose figures could not be read: its slide says so (never the whole deck).
         public Dictionary<string, string> Errors { get; } = new(StringComparer.Ordinal);
@@ -153,10 +162,13 @@ public static class MgmtDeck
             }
         }
         var (seen, catchUp) = await ExecutiveFigures.ScopeDaysAsync(services, ct);
+        var age = await SI.Management.Web.Collection.ReportAgeView.OfAsync(services, f.Current?.CollectionId ?? collectionId, ct);
         var inputs = new Inputs
         {
             Figures = f, TopAssets = top, TopAssetsNote = topNote, Ranked = ranked, RiskTrend = riskTrend, Domains = domains, Closure = closure,
             AiSummary = ai, SeenDays = seen, CatchUpDays = catchUp,
+            Facts = services.GetService(typeof(IReportAgeSource)) is IReportAgeSource ages ? await ages.ReadAsync(ct) : null,
+            ReportAge = age?.Text() ?? "", OfTheRun = age?.OfTheRun() ?? "",
         };
         foreach (var (k, v) in errors) inputs.Errors[k] = v;
         return inputs;
@@ -240,10 +252,10 @@ public static class MgmtDeck
     public static PptxTone Tone(ChangeSince? c) => c?.Tone switch { "good" => PptxTone.Good, "bad" => PptxTone.Bad, "neutral" => PptxTone.Neutral, _ => PptxTone.None };
 
     /// A figure line as a card: its value, label and change.
-    public static PptxCard Card(FigureLine l) => new(l.Value, l.Label, l.Change?.Text is { Length: > 0 } t ? t : null, Tone(l.Change));
+    public static PptxCard Card(FigureLine l) => new(l.Value, l.Label, l.Change?.Text is { Length: > 0 } t ? t : l.Value.StartsWith("at ", StringComparison.Ordinal) || l.Value == FigureCompleteness.NotKnown ? l.Note : null, Tone(l.Change));
 
     /// Is a line a number (a card)? A line with a raw value or a change; the others are words (an action, an explanation).
-    public static bool IsFigure(FigureLine l) => l.Raw is not null || l.Change is not null;
+    public static bool IsFigure(FigureLine l) => l.Raw is not null || l.Change is not null || l.Value == FigureCompleteness.NotKnown;
 
     /// Is a line an action the slide itself must show ("Suggested action", "First: catch-up")?
     public static bool IsAction(FigureLine l) => l.Key.EndsWith(".action", StringComparison.Ordinal) || l.Key == "todo.catchup";
@@ -308,7 +320,7 @@ public static class MgmtDeck
         private ExecutiveFigures F => d.Figures;
         private bool Tables => o.Audience != Board;
         private int MaxTables => o.Audience == It ? 6 : 2;
-        private string Scope => F.ScopeLine(d.SeenDays, d.CatchUpDays);
+        private string Scope => F.ScopeLine(d.SeenDays, d.CatchUpDays) + (d.OfTheRun.Length > 0 ? "\n" + d.OfTheRun : "");
         private string RunDay => F.Current is { } c ? Fmt.Day(DateOnly.FromDateTime(c.CollectionTime)) : "–";
 
         public void Run()
@@ -316,6 +328,7 @@ public static class MgmtDeck
             var audience = AudienceLabel(o.Audience);
             var lines = new List<string> { "Prepared for: " + audience };
             if (F.Current is not null) lines.Add("Data: the run of " + RunDay + (F.Since is { } since ? ", compared with the run of " + since : ""));
+            if (d.OfTheRun.Length > 0) lines.Add(d.OfTheRun);
             lines.Add("Made on " + Fmt.Day(DateOnly.FromDateTime(d.NowUtc)) + " with " + SI.Management.Web.Licensing.EditionBrand.ProProduct);
             w.AddTitleSlide(o.Title, "Security status" + (F.Current is null ? "" : " · " + RunDay), lines,
                 "This presentation was made from the stored figures of SecurityInsight. Each slide's explanation is in its speaker notes.\n" + Scope);
@@ -352,7 +365,7 @@ public static class MgmtDeck
             notes.Append(Scope);
             if (F.CompareNote is { } cn) notes.Append('\n').Append(cn);
             if (d.AiSummary is { Length: > 0 } ai) notes.Append("\n\nThe analysis of the Risk Analysis run (written by AI):\n").Append(PlainText(ai));
-            w.AddContentSlide("Key figures", "The run of " + RunDay + (F.Since is { } s ? ", compared with " + s : ""), heads.Select(Card).ToList(), ProtectionTrend(), null, null, notes.ToString());
+            w.AddContentSlide("Key figures", "The run of " + RunDay + (F.Since is { } s ? ", compared with " + s : "") + (d.ReportAge.Length > 0 ? "; " + d.ReportAge : ""), heads.Select(Card).ToList(), ProtectionTrend(), null, null, notes.ToString());
         }
 
         /// The two Protection Scores over the kept runs (oldest first), when there are at least two.
@@ -427,16 +440,17 @@ public static class MgmtDeck
             if (d.Errors.TryGetValue("topassets", out var err)) { NotAvailable(title, err); return; }
             var list = (d.TopAssets ?? Array.Empty<ExecTopAsset>()).Take(10).ToList();
             if (list.Count == 0) { NotAvailable(title, d.TopAssetsNote ?? "the run kept no list of risky assets."); return; }
+            var of = d.Now;
             var tier0 = list.Count(a => SI.Management.Web.Pages.Management.Tier0Model.IsTier0(a.Tier));
             var cards = new List<PptxCard> { new(Fmt.Int(list.Count), "Assets in this list"), new(Fmt.Int(tier0), "Of them Tier 0") };
             var chart = new PptxChart(PptxChartKind.Bar, "Weighted risk score, the 10 riskiest assets", list.Select(a => a.Asset).ToList(),
                 [new PptxSeries("Weighted risk score", list.Select(a => (double?)Math.Round(a.WeightedRiskScore)).ToList())]);
             var notes = "The riskiest assets of the last Risk Analysis run, in its order -- the same list as Top risky assets in SecurityInsight."
-                + (d.TopAssetsNote is { } n ? "\n" + n : "") + "\n" + string.Join("\n", list.Select(a => a.Rank.ToString(CultureInfo.InvariantCulture) + ". " + a.Asset + " (" + TierWords(a.Tier) + "): weighted risk " + Fmt.Score(a.WeightedRiskScore) + ", " + Fmt.Int(a.Findings) + " findings"));
+                + (d.TopAssetsNote is { } n ? "\n" + n : "") + "\n" + string.Join("\n", list.Select(a => a.Rank.ToString(CultureInfo.InvariantCulture) + ". " + a.Asset + " (" + TierWords(a.Tier) + "): weighted risk " + of.Least(a.WeightedRiskScore, v => Fmt.Score(v)) + ", " + of.Count(a.Findings, v => Fmt.Int(v)) + " findings"));
             w.AddContentSlide(title, null, cards, chart, null, null, notes);
             if (Tables)
                 w.AddContentSlide(title + ": the list", null, [], null, new PptxTable("The 10 riskiest assets", ["#", "Asset", "Tier", "Weighted risk", "Findings", "Domains"],
-                    list.Select(a => (IReadOnlyList<string>)[a.Rank.ToString(CultureInfo.InvariantCulture), a.Asset, TierWords(a.Tier), Fmt.Score(a.WeightedRiskScore), Fmt.Int(a.Findings), string.Join(", ", a.Domains)]).ToList()), null, notes);
+                    list.Select(a => (IReadOnlyList<string>)[a.Rank.ToString(CultureInfo.InvariantCulture), a.Asset, TierWords(a.Tier), of.Least(a.WeightedRiskScore, v => Fmt.Score(v)), of.Count(a.Findings, v => Fmt.Int(v)), string.Join(", ", a.Domains)]).ToList()), Note(of), notes);
         }
 
         private static string TierWords(string? tier) => string.IsNullOrWhiteSpace(tier) ? "Unclassified" : tier.Trim().StartsWith("Tier", StringComparison.OrdinalIgnoreCase) ? tier.Trim() : "Tier " + tier.Trim();
@@ -447,22 +461,26 @@ public static class MgmtDeck
             if (d.Errors.TryGetValue("tier0", out var err)) { NotAvailable(title, err); return; }
             var t0 = (d.Ranked ?? Array.Empty<TopRisk>()).Where(r => SI.Management.Web.Pages.Management.Tier0Model.IsTier0(r.Tier)).OrderBy(r => r.Rank).ToList();
             var inTop = t0.Count(SI.Management.Web.Pages.Management.Tier0Model.InTop);
+            var of = d.Now;
             var cards = new List<PptxCard>
             {
-                new(Fmt.Int(t0.Count), "Tier-0 assets with findings"),
-                new(Fmt.Int(inTop), "Of them among the " + SI.Management.Web.Pages.Management.Tier0Model.TopN.ToString(CultureInfo.InvariantCulture) + " riskiest assets"),
+                new(of.Count(t0.Count, v => Fmt.Int(v)), "Tier-0 assets with findings"),
+                new(of.Other(Fmt.Int(inTop)), "Of them among the " + SI.Management.Web.Pages.Management.Tier0Model.TopN.ToString(CultureInfo.InvariantCulture) + " riskiest assets"),
             };
             var pts = (d.RiskTrend ?? Array.Empty<TrendPoint>()).OrderBy(p => p.Day).ToList();
             PptxChart? chart = pts.Count >= 2
                 ? new PptxChart(PptxChartKind.Line, "Tier-0 assets with findings per day, last 90 days", pts.Select(p => Fmt.Day(p.Day)).ToList(), [new PptxSeries("Tier-0 assets with findings", pts.Select(p => (double?)p.Tier0Exposed).ToList())])
                 : t0.Count > 0 ? new PptxChart(PptxChartKind.Bar, "Weighted risk score of the riskiest tier-0 assets", t0.Take(10).Select(r => r.AssetName).ToList(), [new PptxSeries("Weighted risk score", t0.Take(10).Select(r => (double?)Math.Round(r.WeightedRiskScore)).ToList())]) : null;
             var notes = "Tier 0 = the assets that control the estate (identity, management). The ranking is the estate's ranking by weighted risk score -- the same as the Tier-0 exposure page.\n"
-                + string.Join("\n", t0.Take(10).Select(r => "#" + r.Rank.ToString(CultureInfo.InvariantCulture) + " " + r.AssetName + ": weighted risk " + Fmt.Score(r.WeightedRiskScore) + ", " + Fmt.Int(r.Findings) + " findings"));
-            w.AddContentSlide(title, null, cards, chart, null, t0.Count == 0 ? new[] { "No tier-0 asset has findings in the newest collection." } : null, notes);
+                + string.Join("\n", t0.Take(10).Select(r => "#" + r.Rank.ToString(CultureInfo.InvariantCulture) + " " + r.AssetName + ": weighted risk " + of.Least(r.WeightedRiskScore, v => Fmt.Score(v)) + ", " + of.Count(r.Findings, v => Fmt.Int(v)) + " findings"));
+            w.AddContentSlide(title, null, cards, chart, null, t0.Count == 0 ? new[] { of.Nothing("No tier-0 asset has findings in the newest collection.") } : Note(of), notes);
             if (Tables && t0.Count > 0)
                 w.AddContentSlide(title + ": the riskiest tier-0 assets", null, [], null, new PptxTable("The riskiest tier-0 assets", ["Estate rank", "Asset", "Weighted risk", "Findings", "Domains"],
-                    t0.Take(10).Select(r => (IReadOnlyList<string>)[r.Rank.ToString(CultureInfo.InvariantCulture), r.AssetName, Fmt.Score(r.WeightedRiskScore), Fmt.Int(r.Findings), string.Join(", ", r.Domains)]).ToList()), null, notes);
+                    t0.Take(10).Select(r => (IReadOnlyList<string>)[r.Rank.ToString(CultureInfo.InvariantCulture), r.AssetName, of.Least(r.WeightedRiskScore, v => Fmt.Score(v)), of.Count(r.Findings, v => Fmt.Int(v)), string.Join(", ", r.Domains)]).ToList()), Note(of), notes);
         }
+
+        /// 3.1.122: the one line a slide shows when its figures are made without a report (null = complete).
+        private static string[]? Note(FigureCompleteness of) => of.Complete ? null : [of.Line];
 
         private void Domains()
         {
@@ -472,17 +490,20 @@ public static class MgmtDeck
             var rows = pts.Select(p => p.Domain).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).Select(dom =>
             {
                 var mine = pts.Where(p => p.Domain.Equals(dom, StringComparison.OrdinalIgnoreCase)).OrderBy(p => p.Day).ToList();
-                return (Domain: dom, Now: mine.Last().AverageRiskScore, Then: mine.Count > 1 ? mine.First().AverageRiskScore : null, mine.Last().Findings);
+                var (nowOf, thenOf) = (d.Of(mine.Last().CollectionId).InDomain(dom), d.Of(mine.First().CollectionId).InDomain(dom));
+                return (Domain: dom, Now: nowOf.Complete ? mine.Last().AverageRiskScore : null, Then: mine.Count > 1 && thenOf.Complete ? mine.First().AverageRiskScore : null, mine.Last().Findings,
+                    NowText: nowOf.Other(Fmt.Score(mine.Last().AverageRiskScore)), ThenText: mine.Count > 1 ? thenOf.Other(Fmt.Score(mine.First().AverageRiskScore)) : null, Of: nowOf);
             }).OrderByDescending(r => r.Now ?? 0).ToList();
             if (rows.Count == 0) { NotAvailable(title, "no domain scores in the last 90 days."); return; }
+            var all = FigureCompleteness.All(rows.Select(r => r.Of));
             var chart = new PptxChart(PptxChartKind.Bar, "Average risk score per finding, per domain (newest day)", rows.Take(10).Select(r => r.Domain).ToList(),
                 [new PptxSeries("Average risk score per finding", rows.Take(10).Select(r => r.Now is { } v ? (double?)ScoreFormat.Round(v) : null).ToList())]);
             var notes = "The average risk score per finding in each security domain -- the same daily aggregate as the Domains page. Lower is better.\n"
-                + string.Join("\n", rows.Select(r => r.Domain + ": " + Fmt.Score(r.Now) + " now" + (r.Then is { } t ? ", " + Fmt.Score(t) + " 90 days ago" : "") + ", " + Fmt.Int(r.Findings) + " findings"));
-            w.AddContentSlide(title, null, [], chart, null, null, notes);
+                + string.Join("\n", rows.Select(r => r.Domain + ": " + r.NowText + " now" + (r.ThenText is { } t ? ", " + t + " 90 days ago" : "") + ", " + r.Of.Count(r.Findings, v => Fmt.Int(v)) + " findings"));
+            w.AddContentSlide(title, null, [], chart, null, Note(all), notes);
             if (Tables)
                 w.AddContentSlide(title + ": the figures", null, [], null, new PptxTable("Per domain", ["Domain", "Average risk now", "90 days ago", "Findings"],
-                    rows.Take(10).Select(r => (IReadOnlyList<string>)[r.Domain, Fmt.Score(r.Now), r.Then is { } t ? Fmt.Score(t) : "–", Fmt.Int(r.Findings)]).ToList()), null, notes);
+                    rows.Take(10).Select(r => (IReadOnlyList<string>)[r.Domain, r.NowText, r.ThenText ?? "–", r.Of.Count(r.Findings, v => Fmt.Int(v))]).ToList()), Note(all), notes);
         }
 
         private void Closure()
@@ -492,18 +513,21 @@ public static class MgmtDeck
             var b = (d.Closure ?? Array.Empty<LifecycleBucket>()).ToList();
             if (b.Count == 0) { NotAvailable(title, "no vulnerability was opened or closed in the last 90 days."); return; }
             var openNow = b.LastOrDefault(x => x.OpenAtEnd is not null)?.OpenAtEnd;
+            FigureCompleteness Week(LifecycleBucket x) => d.During(x.Start, x.Start.AddDays(6)).On("vulnerability");
+            var of = FigureCompleteness.All(b.Select(Week));
+            string N(long? v, FigureCompleteness c) => c.Count(v, x => Fmt.Int(x));
             var cards = new List<PptxCard>
             {
-                new(Fmt.Int(b.Sum(x => x.Opened)), "New vulnerabilities, last 90 days"),
-                new(Fmt.Int(b.Sum(x => x.Closed)), "Closed, last 90 days"),
-                new(Fmt.Int(b.Sum(x => x.Reopened)), "Reopened, last 90 days"),
-                new(Fmt.Int(openNow), "Open now"),
+                new(N(b.Sum(x => x.Opened), of), "New vulnerabilities, last 90 days"),
+                new(N(b.Sum(x => x.Closed), of), "Closed, last 90 days"),
+                new(N(b.Sum(x => x.Reopened), of), "Reopened, last 90 days"),
+                new(N(openNow, d.Now.On("vulnerability")), "Open now"),
             };
             var chart = new PptxChart(PptxChartKind.Column, "New and closed vulnerabilities per week", b.Select(x => x.Label).ToList(),
                 [new PptxSeries("New", b.Select(x => (double?)x.Opened).ToList(), PptxWriter.BadColor), new PptxSeries("Closed", b.Select(x => (double?)x.Closed).ToList(), PptxWriter.GoodColor)]);
             var notes = "New, closed and reopened vulnerabilities per week over the last 90 days -- the same daily counts as Opened and closed in SecurityInsight. Closed counts every close (fixed, asset retired, other reason).\n"
-                + string.Join("\n", b.Select(x => x.Label + ": " + Fmt.Int(x.Opened) + " new, " + Fmt.Int(x.Closed) + " closed, " + Fmt.Int(x.Reopened) + " reopened"));
-            w.AddContentSlide(title, null, cards, chart, null, null, notes);
+                + string.Join("\n", b.Select(x => x.Label + ": " + N(x.Opened, Week(x)) + " new, " + N(x.Closed, Week(x)) + " closed, " + N(x.Reopened, Week(x)) + " reopened"));
+            w.AddContentSlide(title, null, cards, chart, null, Note(of), notes);
         }
 
         private void About()

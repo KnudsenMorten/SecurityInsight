@@ -86,7 +86,8 @@ function Get-SILicenceRequestBaseUrl {
         $hw = Test-SITelemetryEndpointHost -Endpoint $fromSetting
         if ($hw) { Write-Warning ("[licence-request] SI_LicenseRequest_BaseUrl is not used: {0} -- the licence request goes to Invardia's own address" -f $hw); $fromSetting = '' }
     }
-    $u = @($BaseUrl, $fromSetting, [string]$env:SI_LICENSE_REQUEST_BASE_URL) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    # DATA-SI3-B011: the setting or the caller's value, never the job's environment
+    $u = @($BaseUrl, $fromSetting) | Where-Object { "$_".Trim() } | Select-Object -First 1
     if (-not $u) { $u = $script:SILicenceRequestDefaultBase }
     $u = "$u".Trim().TrimEnd('/')
     if ($u -notmatch '^https://[^/\s]+') { throw ("the licence request address must be an https:// URL, not '{0}'" -f $u) }

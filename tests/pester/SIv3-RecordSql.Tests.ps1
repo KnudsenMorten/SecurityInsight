@@ -179,6 +179,20 @@ Describe 'The database seam: a temporary Azure SQL answer runs the statement aga
         @($db.State.Sent) | Should -Be @('MERGE x', 'MERGE x', 'MERGE x')
         @($slept) | Should -Be @(5, 15)
     }
+    It '3.1.121 a script started from the one that loaded the seam sends its statements too -- on one connection of its own' {
+        $child = Join-Path $TestDrive 'child-seam.ps1'
+        [IO.File]::WriteAllText($child, @'
+param($Open)
+foreach ($n in 1..2) { Invoke-SIRecordSqlDb -Server 's' -Database 'd' -Sql "SELECT $n" -Mode scalar -Open $Open -StatementWaits @() }
+'@)
+        $db = New-FakeRecordDb -Plan @(7)
+        @(& $child -Open $db.Open) | Should -Be @(7, 7)
+        $db.State.Opens | Should -Be 1 -Because 'the connection is kept for the script''s next statement'
+        @($db.State.Sent) | Should -Be @('SELECT 1', 'SELECT 2')
+        # an error text of a statement in such a script keeps the server's words
+        $bad = New-FakeRecordDb -Plan @((New-SqlNumberError "Incorrect syntax near 'x'." @(102)))
+        { & $child -Open $bad.Open } | Should -Throw "*Incorrect syntax near 'x'*"
+    }
     It 'past the last pause the error is thrown tagged transient-sql' {
         $db = New-FakeRecordDb -Plan @((New-SqlNumberError 'A severe error occurred on the current command.' @(0)))
         $caught = $null

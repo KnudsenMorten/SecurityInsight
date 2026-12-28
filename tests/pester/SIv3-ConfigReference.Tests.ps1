@@ -30,7 +30,7 @@ Describe 'the reference documents the 3.0 settings (#177)' {
     It '<_> is documented' -ForEach @(
         'SI_KeyVaultName', 'SI_KvMiClientId', 'SI_CollectDefenderRecommendations', 'SI_AzureRecommendation_TableName',
         'SI_AzureRecommendation_DcrName', 'SI_AzureEgNonAssetTypes', 'SI_RequireRecentSignIn_Identity', 'SI_PayloadProfile',
-        'SI_AssetDecisionsPath', 'SI_PublicIp_TableName', 'SI_PublicIp_DcrName', 'SI_Trend_Grain', 'SI_Trend_Weeks',
+        'SI_AssetDecisionsPath', 'SI_PublicIp_TableName', 'SI_PublicIp_DcrName', 'SI_Trend_Grain',
         'SI_BucketLateRetries', 'SI_AutoBucketDefaultDetailed', 'AI_MaxAttempts', 'RA_MailEvenIfEmpty', 'SI_TenantDomain',
         'SI_Bootstrap_SubscriptionId', 'SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_ScheduleTrend'
     ) {
@@ -65,13 +65,6 @@ Describe 'no config file documents a setting nothing reads (#187)' {
     }
 }
 
-Describe 'the RA launchers read the template names the reference documents (#187)' {
-    It '<_> honours RiskAnalysis_ReportTemplate_Default_Summary/Detailed' -ForEach @('launcher.internal-vm.ps1', 'launcher.community-vm.ps1') {
-        $c = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot "launcher\risk-analysis\$_")
-        $c | Should -Match '\$ReportTemplate_Default_Summary\s+= \[string\]\$global:RiskAnalysis_ReportTemplate_Default_Summary'
-        $c | Should -Match '\$ReportTemplate_Default_Detailed = \[string\]\$global:RiskAnalysis_ReportTemplate_Default_Detailed'
-    }
-}
 
 Describe 'the DCE resource group backfill prefers the DCR resource group (#187)' {
     BeforeAll { . (Join-Path $script:SIRoot 'engine\_shared\SI-LogIngest.ps1') }

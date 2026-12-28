@@ -18,18 +18,19 @@
 <div class="tiles">
     <div class="tile" data-tile="tier0-with-findings">
         <div class="label">Tier-0 assets with findings</div>
-        <div class="value">@Fmt.Int(all)</div>
+        <div class="value">@Found.AtLeast(all)</div>
         @if (now is not null && first is not null && now.Day != first.Day)
         {
             var d = now.Tier0Exposed - first.Tier0Exposed;
-            <div class="delta"><span class="@(d > 0 ? "up" : d < 0 ? "down" : "")">@Fmt.Signed(d, 0)</span> per day since @Fmt.Day(first.Day)</div>
+            if (Found.During(now.Day, now.Day).InsteadOfChange(Found.During(first.Day, first.Day)) is { } instead) { <div class="delta">@instead</div> }
+            else { <div class="delta"><span class="@(d > 0 ? "up" : d < 0 ? "down" : "")">@Fmt.Signed(d, 0)</span> per day since @Fmt.Day(first.Day)</div> }
         }
     </div>
     <div class="tile" data-tile="tier0-in-top">
         <div class="label">...of which among the estate's @Tier0Model.TopN riskiest assets</div>
-        <div class="value">@Fmt.Int(Model.Tier0InTop) <span class="muted">of @Fmt.Int(all)</span></div>
+        <div class="value">@if (Found.Now.Complete) {<text>@Fmt.Int(Model.Tier0InTop) <span class="muted">of @Fmt.Int(all)</span></text>} else {<text>@Found.Share("")</text>}</div>
     </div>
-    <div class="tile"><div class="label">Peak in period (per day)</div><div class="value">@(pts.Count == 0 ? "–" : Fmt.Int(pts.Max(p => p.Tier0Exposed)))</div></div>
+    <div class="tile"><div class="label">Peak in period (per day)</div><div class="value">@(pts.Count == 0 ? "–" : Found.AtLeast(pts.Max(p => p.Tier0Exposed), Found.During(pts[0].Day, pts[^1].Day)))</div></div>
 </div>
 <p class="hint" data-tile-hint>"Tier-0 assets with findings" counts every Tier-0 asset with at least one finding in the newest collection -- all of them are listed below. "Among the estate's @Tier0Model.TopN riskiest assets" counts how many of those are among the @Tier0Model.TopN highest-ranked assets of the estate by weighted risk; the rest still have findings, they rank lower. The chart counts Tier-0 assets with findings per day from the daily summary.</p>
 
@@ -40,10 +41,10 @@
 </section>
 
 <section class="card" aria-labelledby="h-t0list">
-    <h2 id="h-t0list">Every Tier-0 asset with findings (@Fmt.Int(all)), by estate rank</h2>
+    <h2 id="h-t0list">Every Tier-0 asset with findings (@Found.AtLeast(all)), by estate rank</h2>
     @if (all == 0)
     {
-        <p class="hint">No Tier-0 asset has a finding in the newest collection.</p>
+        <p class="hint">@Found.Nothing("No Tier-0 asset has a finding in the newest collection.")</p>
     }
     else if (Model.TableView("tier0") is { } tv)
     {

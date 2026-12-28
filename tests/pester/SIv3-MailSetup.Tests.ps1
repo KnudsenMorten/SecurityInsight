@@ -195,3 +195,59 @@ Describe 'Set-SIMail -ActivateExchangeAdmin: the Support app''s Exchange Adminis
         $script:MailSrc | Should -Match 'is not active on read-back'
     }
 }
+
+Describe 'an identity made minutes ago is not in Microsoft Entra ID yet' {
+    # A live new install: the mail step read an identity created minutes before, got "not found" and stopped.
+    BeforeAll {
+        . (Join-Path $script:Root 'setup\_shared\SI-SetupArm.ps1')
+        $script:NotYet = 'Response status code does not indicate success: 404 (Not Found). {"error":{"code":"Request_ResourceNotFound","message":"Resource ''o-9'' does not exist"}}'
+    }
+    It 'it is waited for and read again, and used when it is there' {
+        $w = @{ Reads = 0; Waited = [System.Collections.Generic.List[int]]::new() }
+        $sp = Get-SIMailServicePrincipal -ObjectId 'o-9' -Sleep { param($s) $w.Waited.Add($s) } -Read { param($Uri) $w.Reads++; if ($w.Reads -lt 4) { throw $script:NotYet }; [pscustomobject]@{ id = 'o-9'; appId = 'a-9'; uri = $Uri } } 6>$null
+        $sp.appId | Should -Be 'a-9'
+        $sp.uri | Should -BeLike 'https://graph.microsoft.com/v1.0/servicePrincipals/o-9?$select=*'
+        $w.Reads | Should -Be 4; $w.Waited.Count | Should -Be 3
+    }
+    It 'the wait has a limit (about two minutes), then the reason is the answer' {
+        $w = @{ Seconds = 0 }
+        { Get-SIMailServicePrincipal -ObjectId 'o-9' -Sleep { param($s) $w.Seconds += $s } -Read { throw $script:NotYet } 6>$null } | Should -Throw '*Request_ResourceNotFound*'
+        $w.Seconds | Should -BeGreaterThan 60; $w.Seconds | Should -BeLessOrEqual 180
+    }
+    It 'a refusal is never waited for' {
+        $w = @{ Reads = 0 }
+        { Get-SIMailServicePrincipal -ObjectId 'o-9' -Sleep { throw 'waited' } -Read { $w.Reads++; throw '403 (Forbidden) Authorization_RequestDenied' } } | Should -Throw '*Authorization_RequestDenied*'
+        $w.Reads | Should -Be 1
+    }
+    It 'the script run the way the installer runs it (nested, the installer''s functions loaded): the identity is waited for, the step goes on' {
+        $env:SI_Setup_NewInstallNames = 'false'
+        try {
+            . (Join-Path $script:Root 'setup\_shared\SI-GuidedInstall.ps1')
+            $w = @{ Reads = 0; Waited = 0 }; $notYet = $script:NotYet   # read here: in the started script $script: is that script's own
+            $b = { param($o) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $o -Compress))).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+            $jwt = 'h.{0}.s' -f (& $b @{ tid = '11111111-1111-1111-1111-111111111111'; upn = 'admin@contoso.example' })
+            # Azure and Microsoft Graph only; every product function is the real one
+            function Connect-SISetupAzure { param($TenantId, $SubscriptionId) }
+            function Get-SISetupAccessToken { param([string]$Resource, [switch]$ForceRefresh) if ($Resource -like '*office365*') { throw 'the test ends here' }; $jwt }
+            function Start-Sleep { param($Seconds) $w.Waited += $Seconds }
+            function Invoke-SIRestMethod {
+                param($Method, $Uri, $Headers, $TimeoutSec, $Body, $ContentType)
+                if ($Uri -like '*/servicePrincipals/o-9[?]*') { $w.Reads++; if ($w.Reads -lt 3) { throw $notYet }; return [pscustomobject]@{ id = 'o-9'; appId = 'a-9'; displayName = 'id-si-engine'; servicePrincipalType = 'ManagedIdentity' } }
+                if ($Uri -like '*/subscribedSkus') { throw 'not readable here' }
+                if ($Uri -like '*/organization') { return [pscustomobject]@{ value = @([pscustomobject]@{ verifiedDomains = @([pscustomobject]@{ name = 'contoso.example'; isInitial = $true }) }) } }
+                if ($Uri -like '*/appRoleAssignments*') { return [pscustomobject]@{ value = @() } }
+                [pscustomobject]@{ value = @([pscustomobject]@{ id = 'graph'; appRoles = @([pscustomobject]@{ id = 'r-1'; value = 'Mail.Send'; allowedMemberTypes = @('Application') }) }) }
+            }
+            $out = Join-Path $TestDrive 'mail.json'
+            & (Join-Path $script:Root 'setup\Set-SIMail.ps1') -Mode sharedMailbox -SharedMailbox 'si@contoso.example' -IdentityObjectId 'o-9' -UseSignedInAccount -OutFile $out *>$null
+            $r = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+            $r.reason | Should -BeLike '*the test ends here*' -Because 'every step before the Exchange sign-in ran'
+            @($r.identities.objectId) | Should -Be @('o-9')
+            $w.Reads | Should -Be 3; $w.Waited | Should -Be 15
+        } finally { Remove-Item Env:SI_Setup_NewInstallNames -ErrorAction SilentlyContinue }
+    }
+    It 'the step reads every identity that way (who sends mail: SIv3-MailSenders.Tests.ps1)' {
+        $s = [IO.File]::ReadAllText((Join-Path $script:Root 'setup\Set-SIMail.ps1'))
+        $s | Should -Match ([regex]::Escape('try { $sp = Get-SIMailServicePrincipal -ObjectId $o }'))
+    }
+}

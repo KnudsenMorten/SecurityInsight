@@ -73,11 +73,16 @@ BeforeAll {
                 if ($W.Settings.ContainsKey($k)) { return , @(@{ ValueJson = $W.Settings[$k] }) }
                 return , @()
             }
-            if ($sql -match 'INSERT cfg\.Setting') {
+            if ($sql -match 'EXEC cfg\.SettingSet @Name = @Name, @Scope = @Scope, @Action = @Action, @ValueJson = @ValueJson') {
+                # Set-SIProSetting (3.1.112, DATA-SI3-B004): one batch that calls cfg.SettingSet, the one writer -- the row and its
+                # change-log entry in one transaction; an equal value (or a Reset of no row) is Same: nothing written
+                $mode | Should -Be 'reader' -Because 'cfg.SettingSet answers the row it stored'
                 $k = '{0}|{1}' -f $p.Name, $p.Scope
                 $old = if ($W.Settings.ContainsKey($k)) { $W.Settings[$k] } else { $null }
+                if (($p.Action -eq 'Set' -and $null -ne $old -and [string]$old -ceq [string]$p.ValueJson) -or ($p.Action -eq 'Reset' -and $null -eq $old)) { return , @(@{ Outcome = 'Same'; StoredRow = [int]($null -ne $old); StoredValueJson = $old; OldValue = $old }) }
                 if ($p.Action -eq 'Reset') { $null = $W.Settings.Remove($k) } else { $W.Settings[$k] = $p.ValueJson }
-                $W.ChangeLog.Add([pscustomobject]@{ Name = $p.Name; Scope = $p.Scope; Kind = $null; Action = $p.Action; Old = $old; New = $p.ValueJson; By = $p.By; Reason = $p.Reason }); $W.Writes++; return
+                $W.ChangeLog.Add([pscustomobject]@{ Name = $p.Name; Scope = $p.Scope; Kind = $null; Action = $p.Action; Old = $old; New = $p.ValueJson; By = $p.By; Reason = $p.Reason }); $W.Writes++
+                return , @(@{ Outcome = 'Saved'; StoredRow = [int]($p.Action -ne 'Reset'); StoredValueJson = $p.ValueJson; OldValue = $old })
             }
             # cfg.InstallState: the applied value's hash (once per value) -- not counted as a write of the outputs
             if ($sql -match 'SELECT Value FROM cfg\.InstallState') {
@@ -170,7 +175,7 @@ Describe 'the row is the one an Admin''s change writes (the web app''s own state
         Norm (Get-SIProOutputColumnReadSql) | Should -BeExactly (CsConst 'ReadSql')
     }
     It 'the parameters are WriteAsync''s, Format json, Kind datamodel' {
-        $m = [regex]::Match($script:CsRepo, 'public async Task<WriteResult> WriteAsync\(ItemOverrideWrite w.*?QueryAsync\(WriteSql, new Dictionary<string, object\?>\s*\{(.*?)\}, ct\)', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+        $m = [regex]::Match($script:CsRepo, 'public async Task<WriteResult> WriteAsync\(ItemOverrideWrite w.*?WriteUnitAsync\(WriteSql, new Dictionary<string, object\?>\s*\{(.*?)\}, ct\)', [System.Text.RegularExpressions.RegexOptions]::Singleline)
         $m.Success | Should -BeTrue
         $csNames = @([regex]::Matches($m.Groups[1].Value, '\["(\w+)"\]') | ForEach-Object { $_.Groups[1].Value })
         $seen = $null

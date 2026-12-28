@@ -109,7 +109,27 @@ Describe '#1557 (1) the REAL sub-slice pass: a slice whose key-cut lookups never
     }
     AfterEach { $global:SI_HuntingRequestCapBytes = $null; $script:Cap = [long]1MB }
 
-    It 'ends: the admin''s slice is lost with the plain reason (si-ra-0302), its siblings'' rows are in, the report is NOT COMPLETE' {
+    It '3.1.122: the admin''s slice is asked in parts by the device keys its rows need -- every row back once, nothing lost, COMPLETE' {
+        $root = [int](Get-SISha256Bucket -Key 'admin-one' -BucketCount 2)
+        $r = Invoke-RealPass -Count 2 -Failed @($root)
+        $script:Calls | Should -BeLessThan $script:CallCap
+        @($r.Lost).Count | Should -Be 0
+        # (as it is, not in @(): the function hands back ONE array)
+        $want = Invoke-DeviceSide -Pairs @($script:F.Pairs | Where-Object { [int](Get-SISha256Bucket -Key $_.User -BucketCount 2) -eq $root }) -Peer $script:F.PeerRows -Own $script:F.OwnOld
+        @($want | Where-Object { $_ -like 'admin-one|*' }).Count | Should -BeGreaterThan 1000 -Because 'the fixture''s admin has the devices'
+        @($r.Rows | Sort-Object) | Should -Be $want
+        $script:LookupParts.Count | Should -BeGreaterThan 0
+        Get-RALostSliceVerdict -Lost $r.Lost | Should -BeNullOrEmpty -Because 'the report is COMPLETE'
+        # the run log names the lookups, their rows and sizes, and the rest
+        $w = @($script:Warned | Where-Object { $_ -match 'is too large \(si-ra-0302\) and splitting it did not make it smaller' })
+        $w.Count | Should -BeGreaterThan 0
+        $w[0] | Should -Match '_ciPeer \d+ KB \([\d,]+ of [\d,]+ rows, cut to the slice''s keys\)'
+        $w[0] | Should -Match '_deviceTierOwn \d+ KB \('
+        $w[0] | Should -Match 'query text \d+ KB; together \d+ KB, one request can carry 256 KB'
+    }
+    It 'a report whose keys cannot be divided (another key form): it ends -- the slice is lost with the plain reason (si-ra-0302), its siblings'' rows are in, NOT COMPLETE' {
+        $other = $script:DeviceKeys.Replace('pack_array(DeviceCiKey)', 'todynamic(strcat("[\"", DeviceCiKey, "\"]"))')
+        $script:_RALookupNeededKeys = @(@{ Lookup = '_ciPeer'; Column = '_peerKey'; Keys = $other }, @{ Lookup = '_deviceTierOwn'; Column = '_dtKey'; Keys = $other })
         $root = [int](Get-SISha256Bucket -Key 'admin-one' -BucketCount 2)
         $r = Invoke-RealPass -Count 2 -Failed @($root)
         $script:Calls | Should -BeLessThan $script:CallCap -Because '3.1.81 split this slice without end (33.5 M slices live)'
@@ -120,6 +140,7 @@ Describe '#1557 (1) the REAL sub-slice pass: a slice whose key-cut lookups never
         $r.Lost[0] | Should -Not -Match '_ciPeer|_deviceTierOwn' -Because 'no internal lookup names in a customer''s reason'
         @($r.Rows).Count | Should -BeGreaterThan 0 -Because 'the slices that fit are kept'
         @($r.Rows | Where-Object { $_ -like 'admin-one|*' }).Count | Should -Be 0
+        @($script:Warned | Where-Object { $_ -match 'is too large \(si-ra-0302\) and splitting it did not make it smaller: .*_ciPeer \d+ KB' }).Count | Should -BeGreaterThan 0 -Because 'the run log names the lookup and its size, also for a lost slice'
         [bool]$r.Slices[$root].Lost | Should -BeTrue
         # the report's verdict: NOT COMPLETE with that reason, and its cause code is si-ra-0302
         $v = Get-RALostSliceVerdict -Lost $r.Lost
@@ -200,7 +221,98 @@ Describe '#1557 (2b) the REAL sub-slice pass: lookups that stay the same for ONE
     }
 }
 
-Describe '#1557 (2c) the REAL sub-slice pass: lookups that lose only a few rows a split end as ONE named loss, early (review round 2)' {
+Describe '3.1.122 the REAL sub-slice pass: one account''s slice of 1.0 to 1.1 MB -- above, at and just below what a request can carry -- always ends COMPLETE' {
+    BeforeAll {
+        # one admin account on 5,300 devices and nobody else: the same request at any slice count, about 1.05 MB on the wire
+        # (4,700 devices were 932,843 bytes: 198 bytes a device)
+        $base = New-Fixture -Devices 5300
+        $script:One = [pscustomobject]@{ Devices = $base.Devices; PeerRows = $base.PeerRows; OwnNew = $base.OwnNew; OwnOld = $base.OwnOld
+                                         Pairs = @($base.Devices | ForEach-Object { [pscustomobject]@{ User = 'admin-one'; Mde = $_.Mde; Node = $_.Node } }) }
+        $script:F = $script:One; $script:SliceCache = @{}
+        $script:OneWant = Invoke-DeviceSide -Pairs $script:One.Pairs -Peer $script:One.PeerRows -Own $script:One.OwnOld
+        $script:OneRoot = [int](Get-SISha256Bucket -Key 'admin-one' -BucketCount 2)
+    }
+    AfterEach { $global:SI_HuntingRequestCapBytes = $null; $script:Cap = [long]1MB }
+
+    # Engine: what the engine counts a request can carry; Service: from how many bytes the service refuses -- both as the
+    # request's own size plus this many bytes
+    It '<Name>' -TestCases @(
+        @{ Name = '10% above the limit';                                              Share = 1.1; Engine = 0;    Service = 0;     Refused = $true }
+        @{ Name = '1 byte above the limit';                                           Share = 1.0; Engine = -1;   Service = -1;    Refused = $true }
+        @{ Name = 'exactly at the limit';                                             Share = 1.0; Engine = 0;    Service = 0;     Refused = $true }
+        @{ Name = '1 byte below the limit: sent as it is';                            Share = 1.0; Engine = 1;    Service = 1;     Refused = $false }
+        @{ Name = 'just below by the engine''s count, refused by the service anyway'; Share = 1.0; Engine = 2000; Service = -2000; Refused = $true }
+    ) {
+        param($Name, $Share, $Engine, $Service, $Refused)
+        # the size of the account's own request as the PASS asks it (nothing refused here): the pass writes the engine's real
+        # slice filter, a longer text than Invoke-Part's stand-in, so only its own request says where the limit is
+        Reset-State; $script:F = $script:One; $script:SliceCache = @{}; $script:CallCap = 400
+        $global:SI_HuntingRequestCapBytes = 1200000; $script:Cap = [long]1200000
+        Use-Hunting
+        foreach ($d in $script:Decl) { $script:_RALookupReductionOn[(Get-RALookupReductionId -Declaration @{ Lookup = $d.Lookup; Column = $d.Column; KeysKql = $script:DeviceKeys })] = $true }
+        $null = Invoke-RealPass -Count 2 -Failed @($script:OneRoot)
+        $script:LookupParts.Count | Should -Be 0 -Because 'nothing is refused at this limit'
+        $size = [long](@($script:Requests | ForEach-Object { [long]$_.Bytes }) | Measure-Object -Maximum).Maximum
+        $size | Should -BeGreaterThan 1000000 -Because 'the fixture is the live size'
+        $size | Should -BeLessThan 1160000
+
+        Reset-State; $script:F = $script:One; $script:SliceCache = @{}
+        foreach ($d in $script:Decl) { $script:_RALookupReductionOn[(Get-RALookupReductionId -Declaration @{ Lookup = $d.Lookup; Column = $d.Column; KeysKql = $script:DeviceKeys })] = $true }
+        $global:SI_HuntingRequestCapBytes = [long]([Math]::Floor($size / $Share)) + $Engine
+        $script:Cap = [long]([Math]::Floor($size / $Share)) + $Service
+        $script:Calls = 0
+        $r = Invoke-RealPass -Count 2 -Failed @($script:OneRoot)
+        @($r.Lost).Count | Should -Be 0
+        @($r.Rows | Sort-Object) | Should -Be $script:OneWant
+        ($script:LookupParts.Count -gt 0) | Should -Be $Refused -Because 'only a slice that does not fit is asked in parts'
+        $script:Calls | Should -BeLessThan 60 -Because 'it is not split without end'
+        Get-RALostSliceVerdict -Lost $r.Lost | Should -BeNullOrEmpty -Because 'the report is COMPLETE'
+    }
+}
+
+Describe '3.1.122 the service''s own size refusal (status 413, code "UnknownError", an html text) is "too large" -- never an unknown fault, a retry or a defect' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-GraphRest.ps1')
+        . (Join-Path $script:SIRoot 'engine\_shared\SI-ErrorClass.ps1')
+        . (Join-Path $ra 'RA-SqlStream.ps1')
+        Mock Invoke-SIGraphHttp { [pscustomobject]@{ Ok = $false; StatusCode = 413; Body = $script:TooLargeBody; RetryAfterSec = 0 } }
+        # through the engine's own transport, as a run gets it
+        $script:Live413 = $null; try { $null = Invoke-SIHuntingQueryRest -Query 'T | take 1' -Token 'x' } catch { $script:Live413 = $_ }
+    }
+    BeforeEach { Reset-State }
+    It 'the transport hands it on with its status line and its text' {
+        [string]$script:Live413 | Should -Match '^413 Request Entity Too Large -- \{"error":\{"code":"UnknownError","message":"<html>'
+    }
+    It 'every place that judges a failed slice says: split, too large' {
+        Get-RABucketFailureAction -Err $script:Live413 | Should -BeExactly 'Split'
+        Test-IsBucketOverflowError $script:Live413 | Should -BeTrue
+        Test-RABucketExplicitTooLarge -Err $script:Live413 | Should -BeTrue
+        Test-RABucketBusyAnswer -Err $script:Live413 | Should -BeFalse
+        Test-RABucketOutOfMemory -Err $script:Live413 | Should -BeFalse
+        Test-RASplitCanStillFit -Err $script:Live413 -InlineBytes 900000 -OverheadBytes 100000 | Should -BeTrue
+        Test-RALookupPartRefused -Action (Get-RABucketFailureAction -Err $script:Live413) -Err $script:Live413 | Should -BeFalse -Because 'a part that is too large is split, it is no refusal of the way it is asked'
+        Test-RACountRefusedForSize -Message ([string]$script:Live413) | Should -BeTrue
+    }
+    It 'the measure of the refused request names the lookups with si-ra-0302' {
+        $shape = @{ BodyBytes = 1060000L; FixedBytes = 1050000L; CutBytes = 0L; HashBytes = 10000L; BucketCount = 8; Lookups = @(@{ Name = '_ciPeer'; Rows = 7000; WireBytes = 1000000L; Whole = $true; Cut = $false; TotalRows = 7000; Placeholder = $false }) }
+        $script:_RAHybridLastRequest = $shape
+        Get-RARefusedRequestVerdict -Err $script:Live413 | Should -Match '_ciPeer'
+        ($script:Warned -join "`n") | Should -Match 'si-ra-0302'
+        $f = Get-RAFixedLookupMeasure -Err $script:Live413 -Shape @{ BodyBytes = 1060000L; FixedBytes = 60000L; CutBytes = 1000000L; HashBytes = 0L; BucketCount = 32; Lookups = @(@{ Name = '_ciPeer'; Rows = 7000; WireBytes = 1000000L; Whole = $false; Cut = $true; TotalRows = 9000; Placeholder = $false }) } -ParentCutBytes 1000000
+        $f.OverLimit | Should -BeTrue; $f.AtLimit | Should -BeTrue; $f.Reason | Should -Match 'si-ra-0302'
+    }
+    It 'the hunting layer asks it once: no retry, no pause' {
+        $script:Calls = 0
+        # the real transport is loaded here: it takes no empty token
+        $script:GraphAccessToken = 'x'
+        Mock Resolve-ProfileAugmentPlan { @{ Query = $Query; Plans = @() } }
+        Mock Invoke-SIHuntingQueryRest { $script:Calls++; throw $script:Live413 }
+        { Invoke-GraphHuntingQuery -Query 'DeviceInfo | take 1' -MaxRetries 4 } | Should -Throw '*413 Request Entity Too Large*'
+        $script:Calls | Should -Be 1
+    }
+}
+
+Describe '#1557 (2c) the REAL sub-slice pass: lookups that lose only a few rows a split are asked in parts by key, early (review round 2; 3.1.122)' {
     BeforeAll {
         $base = New-Fixture -Devices 2000
         # one admin account on 1,800 devices; 200 other accounts each on one of the other 200 devices: the admin's slice loses a
@@ -217,13 +329,12 @@ Describe '#1557 (2c) the REAL sub-slice pass: lookups that lose only a few rows 
     }
     AfterEach { $global:SI_HuntingRequestCapBytes = $null; $script:Cap = [long]1MB }
 
-    It 'lost at 128 slices with the plain reason -- not split on while a few rows a level are shed (1bd51bb8f split on)' {
+    It 'stops splitting by the account at 128 slices and asks that slice in parts -- every row back, nothing lost (1bd51bb8f split on; until 3.1.122 the slice was lost)' {
         $root = [int](Get-SISha256Bucket -Key 'admin-slow' -BucketCount 2)
         $r = Invoke-RealPass -Count 2 -Failed @($root)
-        @($r.Lost).Count | Should -Be 1
-        $r.Lost[0] | Should -Match '^query slice \d+/128: refused as too large \(si-ra-0302\) -- '
-        @($r.Rows | Where-Object { $_ -like 'admin-slow|*' }).Count | Should -Be 0
-        @($r.Rows).Count | Should -BeGreaterThan 0 -Because 'the other accounts'' slices are kept'
+        @($script:Warned | Where-Object { $_ -match '^query slice \d+/128 of bucket \d+ is too large \(si-ra-0302\)' }).Count | Should -Be 1
+        @($r.Lost).Count | Should -Be 0
+        @($r.Rows | Sort-Object) | Should -Be (Invoke-DeviceSide -Pairs @($script:F.Pairs | Where-Object { [int](Get-SISha256Bucket -Key $_.User -BucketCount 2) -eq $root }) -Peer $script:F.PeerRows -Own $script:F.OwnOld)
     }
 }
 

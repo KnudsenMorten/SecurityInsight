@@ -79,6 +79,12 @@ Describe 'an empty value must never be used as a join key' {
             $m.Groups[1].Value | Should -Match 'extend LinkedAzureResourceId = tolower\(si_link_azure\)'
             $m.Groups[1].Value | Should -Match 'where isnotempty\(LinkedAzureResourceId\)'
         }
+        # 3.1.122: the Detailed report names the resource in the finding, so two CIs with one Azure id must not take turns:
+        # one row per Azure id, the last thing the binding does (after the filters, so no Azure id can disappear by it)
+        @($lets | Where-Object { $_.Groups[1].Value -match 'ResourceName = si_asset_name' }).Count | Should -Be 1
+        foreach ($m in @($lets | Where-Object { $_.Groups[1].Value -match 'ResourceName = ' })) {
+            $m.Groups[1].Value | Should -Match '(?s)where isnotempty\(LinkedAzureResourceId\).*\| summarize arg_min\(ResourceCiId, ResourceType, ResourceName\) by LinkedAzureResourceId\s*$'
+        }
         # #690 (3): the join is on every scope a role on the resource can sit at (resource, parent, resource group,
         # subscription) -- built from the guarded resource id, and guarded again before the join
         $scopes = [regex]::Matches($script:LockedYaml, '(?s)let _publicResourceScopes =(.*?);')

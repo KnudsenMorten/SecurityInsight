@@ -75,7 +75,7 @@
                     <p class="hint" data-unclassified-note>No tier rule, pin or default tier rule gave these assets a tier.@if (mayStage) { <text> Open one and use <em>Pin to a tier</em>; the next run uses it.</text> }</p>
                     @if (uf is not null && uf.Findings > 0)
                     {
-                        <p class="hint" data-unclassified-findings="@uf.Findings">Newest run: @Fmt.Int(uf.Findings) Unclassified finding(s) -- @Fmt.Int(uf.Findings - uf.WithoutAsset) on @Fmt.Int(uf.Assets) asset(s)@if (uf.WithoutAsset > 0) { <text>, @Fmt.Int(uf.WithoutAsset) naming no asset (they cannot be listed here)</text> }.</p>
+                        <p class="hint" data-unclassified-findings="@uf.Findings">Newest run: @Found.AtLeast(uf.Findings) Unclassified finding(s) -- @Found.AtLeast(uf.Findings - uf.WithoutAsset) on @Found.AtLeast(uf.Assets) asset(s)@if (uf.WithoutAsset > 0) { <text>, @Found.AtLeast(uf.WithoutAsset) naming no asset (they cannot be listed here)</text> }.</p>
                     }
                 }
             </article>

@@ -703,12 +703,11 @@ function Get-SISetupResourceProviderList {
         PURE. #564: EVERY resource provider a SecurityInsight install WRITES to -- the guided install checks and registers
         these before the first resource. Container Apps (Microsoft.App), the registry, the workspace, diagnostic settings and
         data collection (Microsoft.Insights), the managed identities, the Key Vault, the storage account; Pro adds Azure SQL.
-        Microsoft.Network is NOT listed: SecurityInsight creates no network resource (no virtual network, private endpoint
-        or public IP; the Container Apps environment is a consumption one without a virtual network).
+        -Private (a private install): Microsoft.Network too. A public install makes no network resource.
     #>
-    param([switch]$Pro)
+    param([switch]$Pro, [switch]$Private)
     # #1516: the ONE list, engine\_shared\SI-AzRest.ps1 (the update registers the same providers)
-    Get-SIResourceProviderList -Pro:$Pro
+    Get-SIResourceProviderList -Pro:$Pro -Private:$Private
 }
 
 function Register-SIResourceProvider {

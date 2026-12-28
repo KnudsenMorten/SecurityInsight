@@ -18,8 +18,6 @@
 # per-asset rows -- larger, and only worth it when you chart individual assets over time.
 if ([string]::IsNullOrWhiteSpace([string]$global:SI_Trend_Grain)) { $global:SI_Trend_Grain = 'Summary' }
 
-# How many weeks -ShowWeeklyRate looks back over.
-if (-not $global:SI_Trend_Weeks) { $global:SI_Trend_Weeks = 12 }
 
 # $true computes and prints the rollup without publishing it.
 if ($null -eq $global:SI_Trend_DryRun) { $global:SI_Trend_DryRun = $false }

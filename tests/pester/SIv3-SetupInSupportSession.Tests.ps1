@@ -465,7 +465,11 @@ Describe 'setup\Grant-SIIdentity.ps1 inside a Support session, for a user-assign
     }
     It 'the whole plan with -Apply (install values given): the Azure roles are read, then assigned as changes, in the session''s subscription' {
         $ws = "/subscriptions/$($script:Sub)/resourceGroups/rg-si/providers/Microsoft.OperationalInsights/workspaces/law-si"
-        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.ConfigPath = (Join-Path $TestDrive 'no-such-config.ps1'); $p.Apply = $true
+        # DATA-SI3-B004: a settings file is never read -- -ConfigPath is refused before anything is read or changed
+        $q = $script:Uami.Clone(); $q.WorkspaceResourceId = $ws; $q.ConfigPath = (Join-Path $TestDrive 'any-config.ps1'); $q.Apply = $true
+        { Invoke-Grant $q } | Should -Throw '*-ConfigPath is no longer read*'
+        @(Get-Changes).Count | Should -Be 0
+        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.Apply = $true
         $r = Invoke-Grant $p
         $r.Text | Should -Match ('\[granted\]\s+Reader\s+on /subscriptions/{0}' -f $script:Sub)
         $r.Text | Should -Match '\[granted\]\s+Monitoring Metrics Publisher\s+on /subscriptions/[0-9a-f-]+/resourceGroups/rg-si'
@@ -492,7 +496,7 @@ Describe 'setup\Grant-SIIdentity.ps1 inside a Support session, for a user-assign
             $null
         }
         $ws = "/subscriptions/$($script:Sub)/resourceGroups/rg-si/providers/Microsoft.OperationalInsights/workspaces/law-si"
-        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.ConfigPath = (Join-Path $TestDrive 'no-such-config.ps1'); $p.ReaderScopes = @($mg); $p.Apply = $true
+        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.ReaderScopes = @($mg); $p.Apply = $true
         $r = Invoke-Grant $p
         $r.Text | Should -Match ('\[UNKNOWN\]\s+Reader\s+on {0}' -f [regex]::Escape($mg))
         $r.Text | Should -BeLike ('*# Azure role "Reader" on "{0}" for the managed identity {1} -- Azure portal: *' -f $mg, $script:Principal)
@@ -513,7 +517,7 @@ Describe 'setup\Grant-SIIdentity.ps1 inside a Support session, for a user-assign
             $null
         }
         $ws = "/subscriptions/$($script:Sub)/resourceGroups/rg-si/providers/Microsoft.OperationalInsights/workspaces/law-si"
-        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.ConfigPath = (Join-Path $TestDrive 'no-such-config.ps1'); $p.Apply = $true
+        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = $ws; $p.Apply = $true
         { Invoke-Grant $p } | Should -Throw '*HTTP Status: 403*'
         @(Get-Changes | Where-Object { $_.Path -like '*/resourceGroups/rg-si/providers/Microsoft.Authorization/*' }).Count | Should -Be 0 -Because 'nothing inside is written after the refused read'
     }

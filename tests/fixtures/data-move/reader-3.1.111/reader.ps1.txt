@@ -1,0 +1,215 @@
+# FROZEN from SecurityInsight-v3.1.111 by New-OldReaderFixture.ps1 -- never edit by hand
+# engine/pro-settings/SI-Settings.ps1
+function ConvertTo-SISettingNumber {
+    <#
+        PURE. A 'number' setting's value as a finite [double], or $null when it is not one. A real number (any integer or
+        decimal type) is taken as is; text is parsed with the INVARIANT culture only -- '0.01' is a number, '0,01' is not,
+        whatever the machine's culture -- so the same text means the same value on every host. NaN and infinity are not
+        numbers here. Booleans, lists and everything else are refused.
+    #>
+    param([AllowNull()]$Value)
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    $d = [double]::NaN
+    if ($Value -is [string]) {
+        if (-not [double]::TryParse($Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $null }
+    } elseif ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or
+              $Value -is [int16] -or $Value -is [byte] -or $Value -is [sbyte] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64]) {
+        $d = [double]$Value
+    } else { return $null }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $null }
+    $d
+}
+# engine/pro-settings/SI-Settings.ps1
+function Test-SISettingValue {
+    <# PURE. $null when the value fits the setting's type, else the reason. #>
+    param([Parameter(Mandatory)]$Setting, [AllowNull()]$Value)
+    switch ([string]$Setting.type) {
+        'number' {
+            $d = ConvertTo-SISettingNumber $Value
+            if ($null -eq $d) { return 'must be a number' }
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            if ($null -ne $Setting.min -and $d -lt [double]$Setting.min) { return [string]::Format($inv, 'must be at least {0}', [double]$Setting.min) }
+            if ($null -ne $Setting.max -and $d -gt [double]$Setting.max) { return [string]::Format($inv, 'must be at most {0}', [double]$Setting.max) }
+        }
+        'bool'   { if ($Value -isnot [bool]) { return 'must be true or false' } }
+        'int'    {
+            $n = 0L
+            if (-not [long]::TryParse([string]$Value, [ref]$n)) { return 'must be a whole number' }
+            if ($null -ne $Setting.min -and $n -lt [long]$Setting.min) { return ('must be at least {0}' -f $Setting.min) }
+            if ($null -ne $Setting.max -and $n -gt [long]$Setting.max) { return ('must be at most {0}' -f $Setting.max) }
+        }
+        'list'   { if ($null -ne $Value -and -not ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string])) { return 'must be a list' } }
+        'enum'   { if (@($Setting.values) -notcontains [string]$Value) { return ('must be one of: {0}' -f (@($Setting.values) -join ', ')) } }
+        default  { if ($null -ne $Value -and $Value -isnot [string]) { return 'must be text' } }
+    }
+    if ($Setting.pattern -and $null -ne $Value -and [string]$Value -ne '' -and [string]$Value -notmatch [string]$Setting.pattern) { return ('does not match the expected format ({0})' -f $Setting.patternHint) }
+    $null
+}
+$script:SISecretSettingFamilies = @(
+    [pscustomobject]@{ Key = 'openai'; Settings = @('OpenAI_apiKey'); Names = @('SI-OpenAI-Key'); Prefix = 'SI-OpenAI-' }
+    [pscustomobject]@{ Key = 'smtp'; Settings = @('SMTPPassword'); Names = @('SI-Smtp-Password'); Prefix = 'SI-Smtp-' }
+    [pscustomobject]@{ Key = 'shodan'; Settings = @('SI_Shodan_ApiKey', 'SHODAN_ApiKey'); Names = @('SI-Shodan-ApiKey'); Prefix = 'SI-Shodan-' }
+    [pscustomobject]@{ Key = 'spn'; Settings = @('SI_SPN_Secret', 'SpnClientSecret', 'SpnSecretName', 'SI_Graph_Secret', 'SI_LogIngest_Secret'); Names = @('SI-SPN-Secret', 'SecurityInsight-Secret'); Prefix = 'SI-SPN-Secret' }
+)
+$script:SISecretSettingReserved = @('SI-Invardia-InstallKey', 'SI-InstallId', 'SI-License', 'SI-Update-State', 'SI-Settings-Handover',
+    'SI-LicenceRequest-State', 'SI-LicenceRequest-Notice', 'SI-LicenceRequest-PullToken', 'SI-SPN-Cert')
+$script:SISecretSettingReservedPrefixes = @('SI-Invardia-', 'SI-LicenceRequest-', 'SI-SPN-Cert', 'SI-Connector-', 'SI-ServiceNow-', 'SI-Web-')
+# engine/pro-settings/SI-ProSettings.ps1
+function Test-SISecretSettingReference {
+    <#
+        PURE. '' = -SecretName may be used for -Setting; else why not, in plain words.
+        Default: a reference ALREADY STORED (the engine's read, setup's import) -- its own names, or a name the customer chose
+        before the rule (not under the product's SI- names, not another setting's). -New: a new or changed reference -- its
+        own names only (the web app's save).
+    #>
+    param([Parameter(Mandatory)][string]$Setting, [AllowEmptyString()][string]$SecretName = '', [switch]$New,
+          # the other secret settings whose stored rows name the SAME Key Vault secret: a customer's own name belongs to one
+          # setting (family) only -- named by two, it is used by neither (ConvertFrom-SIProSettingRows passes them)
+          [AllowNull()][AllowEmptyCollection()][string[]]$AlsoNamedBy = @())
+    $n = "$SecretName".Trim()
+    if ($n -cnotmatch '^[0-9A-Za-z-]{1,127}$') { return ("'{0}' is not a Key Vault secret name" -f $n) }
+    $f = Get-SISecretSettingFamily -Setting $Setting
+    $allowed = '{0}a name that starts with {1}' -f $(if (@($f.Names).Count) { (@($f.Names) -join ' or ') + ', or ' } else { '' }), $f.Prefix
+    $reserved = @($script:SISecretSettingReserved | Where-Object { $_ -ieq $n }).Count -or @($script:SISecretSettingReservedPrefixes | Where-Object { $n.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count
+    if ($reserved) { return ('{0} is a secret SecurityInsight keeps for another purpose -- {1} names its own secret: {2}' -f $n, $Setting, $allowed) }
+    $isOwn = { param($fam) @($fam.Names | Where-Object { $_ -ieq $n }).Count -or $n.StartsWith([string]$fam.Prefix, [StringComparison]::OrdinalIgnoreCase) }
+    if (& $isOwn $f) { return '' }
+    if ($New) { return ('{0} names its own Key Vault secret: {1}' -f $Setting, $allowed) }
+    foreach ($o in $script:SISecretSettingFamilies) { if ($o.Key -ne $f.Key -and (& $isOwn $o)) { return ('{0} is another setting''s secret -- {1} names its own: {2}' -f $n, $Setting, $allowed) } }
+    if ($n.StartsWith('SI-', [StringComparison]::OrdinalIgnoreCase)) { return ('{0} is not {1}''s own secret -- {1} names {2}' -f $n, $Setting, $allowed) }
+    foreach ($o in @($AlsoNamedBy | Where-Object { $_ })) {
+        if ((Get-SISecretSettingFamily -Setting $o).Key -ne $f.Key) { return ('{0} is also named by {1} -- a secret belongs to one setting; {2} names {3}' -f $n, $o, $Setting, $allowed) }
+    }
+    ''
+}
+# engine/pro-settings/SI-ProSettings.ps1
+function ConvertFrom-SIProSettingRows {
+    <#
+        PURE. cfg.Setting rows -> the values this engine runs with, validated against the catalog.
+        Scope: 'solution' rows apply to every engine, 'engine:<folder>' rows to that engine only and win over 'solution'.
+        Refused (the caller stops the run): an unknown setting, a Pro setting row that does not parse, a value of the
+        wrong type, a secret stored as a value, or a non-secret stored as a Key Vault reference.
+        -Retired: settings that no longer exist (Get-SISettingsRetiredNames) -- a row for one is skipped without a word.
+        Returns @{ Values = name -> value; Secrets = name -> Key Vault secret name; Refused = [@{ Name; Scope; Reason }] }.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)][object[]]$Catalog, [Parameter(Mandatory)][string]$Engine,
+          [AllowEmptyCollection()][string[]]$Retired = @())
+    $byName = @{}; foreach ($s in $Catalog) { $byName[[string]$s.name] = $s }
+    $values = [ordered]@{}; $secrets = [ordered]@{}; $refused = New-Object System.Collections.Generic.List[object]
+    $skippedSecret = New-Object System.Collections.Generic.List[object]
+    $ordered = @($Rows | Where-Object { $_ } | Sort-Object { if ([string]$_.Scope -eq 'solution') { 0 } else { 1 } })
+    # which secret settings name each Key Vault secret (every scope): a customer's own name belongs to ONE setting
+    $namedBy = @{}
+    foreach ($r in $ordered) {
+        $kvn = "$([string]$r.KeyVaultSecretName)".Trim(); $sdef = $byName[[string]$r.Name]
+        if (-not $kvn -or -not $sdef -or -not $sdef.secret) { continue }
+        $kk = $kvn.ToLowerInvariant()
+        if (-not $namedBy.ContainsKey($kk)) { $namedBy[$kk] = New-Object System.Collections.Generic.List[string] }
+        if (-not $namedBy[$kk].Contains([string]$r.Name)) { $namedBy[$kk].Add([string]$r.Name) }
+    }
+    foreach ($r in $ordered) {
+        $name = [string]$r.Name; $scope = [string]$r.Scope
+        if ($scope -ne 'solution' -and $scope -ne ('engine:' + $Engine)) { continue }    # another engine's setting
+        if (@($Retired) -contains $name) { continue }                                     # a setting that no longer exists
+        $s = $byName[$name]
+        if (-not $s) { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = 'not a known setting' }); continue }
+        $kv = [string]$r.KeyVaultSecretName
+        if ($s.secret) {
+            if ($null -ne $r.ValueJson -and [string]$r.ValueJson -ne '') { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = 'a secret must be a Key Vault reference, never a stored value' }); continue }
+            if (-not $kv) { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = 'a secret setting without a Key Vault secret name' }); continue }
+            # a secret setting names its OWN Key Vault secret only: another name is left out of the run and said (never a stop)
+            $also = @($namedBy[$kv.Trim().ToLowerInvariant()] | Where-Object { $_ -and $_ -ne $name })
+            $own = Test-SISecretSettingReference -Setting $name -SecretName $kv -AlsoNamedBy $also
+            if ($own) { $skippedSecret.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = $own }); continue }
+            $secrets[$name] = $kv; continue
+        }
+        if ($kv) { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = 'only a secret setting may point at Key Vault' }); continue }
+        $v = $null
+        try { $v = ([string]$r.ValueJson) | ConvertFrom-Json -ErrorAction Stop } catch { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = 'the stored value is not valid JSON' }); continue }
+        if ($s.type -eq 'list' -and $null -ne $v) { $v = @($v | ForEach-Object { [string]$_ }) }
+        if ($s.type -eq 'int' -and $null -ne $v) { $n = 0L; if ([long]::TryParse([string]$v, [ref]$n)) { $v = [int]$n } }
+        $why = Test-SISettingValue -Setting $s -Value $v
+        if ($why) { $refused.Add([pscustomobject]@{ Name = $name; Scope = $scope; Reason = $why }); continue }
+        # a number reaches the engine as a [double] whether it was stored as 0.01 or as the text "0.01"
+        if ($s.type -eq 'number') { $v = ConvertTo-SISettingNumber $v }
+        $values[$name] = $v
+    }
+    [pscustomobject]@{ Values = $values; Secrets = $secrets; Refused = $refused.ToArray(); SkippedSecrets = $skippedSecret.ToArray() }
+}
+$script:SISecretSettingFamilies = @(
+    [pscustomobject]@{ Key = 'openai'; Settings = @('OpenAI_apiKey'); Names = @('SI-OpenAI-Key'); Prefix = 'SI-OpenAI-' }
+    [pscustomobject]@{ Key = 'smtp'; Settings = @('SMTPPassword'); Names = @('SI-Smtp-Password'); Prefix = 'SI-Smtp-' }
+    [pscustomobject]@{ Key = 'shodan'; Settings = @('SI_Shodan_ApiKey', 'SHODAN_ApiKey'); Names = @('SI-Shodan-ApiKey'); Prefix = 'SI-Shodan-' }
+    [pscustomobject]@{ Key = 'spn'; Settings = @('SI_SPN_Secret', 'SpnClientSecret', 'SpnSecretName', 'SI_Graph_Secret', 'SI_LogIngest_Secret'); Names = @('SI-SPN-Secret', 'SecurityInsight-Secret'); Prefix = 'SI-SPN-Secret' }
+)
+# engine/pro-settings/SI-ProSettings.ps1
+function Get-SISecretSettingFamily {
+    <# PURE. The family of a secret setting; one the list does not name gets its own: prefix SI-<name with dashes>. #>
+    param([Parameter(Mandatory)][string]$Setting)
+    foreach ($f in $script:SISecretSettingFamilies) { if (@($f.Settings | Where-Object { $_ -ieq $Setting }).Count) { return $f } }
+    [pscustomobject]@{ Key = $Setting; Settings = @(); Names = @(); Prefix = ('SI-' + $Setting.Replace('_', '-')) }
+}
+# engine/_shared/SI-InstallNames.ps1
+function Get-SIInstallNameRoles { @((Get-SIInstallNameDefaults).Keys) }
+# engine/_shared/SI-InstallNames.ps1
+function Test-SIInstallNameValue {
+    <# PURE. A name accepted from a record or a variable: an Azure resource name, 2-90 letters, digits, '-', '_', '.'. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    [bool]("$Value".Trim() -match '^[A-Za-z0-9][A-Za-z0-9._-]{1,89}$')
+}
+# engine/_shared/SI-InstallNames.ps1
+function ConvertFrom-SIInstallNamesValue {
+    <# PURE. The cfg.InstallState 'InstallNames' value (compact JSON) as an object; $null when empty or not JSON. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if (-not "$Value".Trim()) { return $null }
+    try { $o = "$Value" | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($o -is [System.Management.Automation.PSCustomObject]) { return $o }
+    $null
+}
+# engine/_shared/SI-InstallNames.ps1
+function Get-SIInstallNameProp {
+    <# PURE. One role's value from a record (a hashtable, a parsed JSON object or a JSON string); '' when it has none. #>
+    param([AllowNull()]$Record, [Parameter(Mandatory)][string]$Role)
+    if ($null -eq $Record) { return '' }
+    if ($Record -is [string]) { $Record = ConvertFrom-SIInstallNamesValue -Value $Record; if ($null -eq $Record) { return '' } }
+    if ($Record -is [System.Collections.IDictionary]) { if ($Record.Contains($Role)) { return "$($Record[$Role])".Trim() } else { return '' } }
+    if ($Record.PSObject.Properties[$Role]) { return "$($Record.$Role)".Trim() }
+    ''
+}
+# engine/_shared/SI-InstallNames.ps1
+function New-SIInstallNamesRecord {
+    <#
+        PURE. The record the updater stores: -Names (role -> name; an empty or invalid name is left out) over -Current (what
+        is stored; a hashtable, object or JSON). A role -Names does not give keeps its stored value; a role neither gives is
+        left out (its readers fall back to the variable, then today's name). Returns @{ Record (ordered, + recordedUtc);
+        Value (compact JSON); Changed }.
+    #>
+    param([hashtable]$Names = @{}, [AllowNull()]$Current = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = [ordered]@{}; $changed = $false
+    foreach ($r in (Get-SIInstallNameRoles)) {
+        $cur = Get-SIInstallNameProp -Record $Current -Role $r
+        $new = if ($Names.ContainsKey($r)) { "$($Names[$r])".Trim() } else { '' }
+        if (Test-SIInstallNameValue $new) { $out[$r] = $new } elseif (Test-SIInstallNameValue $cur) { $out[$r] = $cur }
+        if ($out.Contains($r) -and $out[$r] -cne $cur) { $changed = $true }
+    }
+    $out['recordedUtc'] = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    @{ Record = $out; Value = ($out | ConvertTo-Json -Compress); Changed = $changed }
+}
+# engine/_shared/SI-InstallNames.ps1
+function Get-SIInstallNameDefaults {
+    <# PURE. The default name of each part: the app / job names every install runs with, and the STANDARD identity names
+       (framework NAMING-PROGRAMME-1, owner 2026-11-09; id-si-<role>) -- what a NEW install gets. An EXISTING install's
+       identity is never assumed from this table: a finder tries Get-SIInstallNameCandidates (the recorded name, the declared
+       old names, then the standard one), and the install record names it by role (#1755). A table in a function, not a
+       $script: variable, so a caller that dot-sources this file from another scope still sees it. #>
+    [ordered]@{
+        web             = 'ca-si-management'                 # the Pro web app
+        mcp             = 'ca-si-mcp'                        # its MCP server
+        updater         = 'caj-si-updater'                   # the product updater job
+        templates       = 'caj-si-templates'                 # the template release job
+        webIdentity     = 'id-si-web'                        # the web app's own identity
+        mcpIdentity     = 'id-si-mcp'                        # the MCP server's own identity
+        updaterIdentity = 'id-si-updater'                    # the updater job's own identity
+        taggingIdentity = 'id-si-tagging'                    # asset tagging's own identity
+    }
+}

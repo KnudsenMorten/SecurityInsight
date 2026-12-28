@@ -29,8 +29,33 @@ SELECT N'Saved' AS Outcome;
 
     private readonly IConfiguration? _config;
 
-    public JobsModel(IJobsClient jobs, IConsoleLogReader logs, ISqlExecutor sql, IFlowStore flow, ILogger<JobsModel> log, IConfiguration? config = null)
-    { _jobs = jobs; _logs = logs; _sql = sql; _flow = flow; _log = log; _config = config; }
+    private readonly IEstateQueries? _estate;
+
+    public JobsModel(IJobsClient jobs, IConsoleLogReader logs, ISqlExecutor sql, IFlowStore flow, ILogger<JobsModel> log, IConfiguration? config = null, IEstateQueries? estate = null)
+    { _jobs = jobs; _logs = logs; _sql = sql; _flow = flow; _log = log; _config = config; _estate = estate; }
+
+    // ---- 3.1.122: executions of a paid job that did nothing because of the licence, by what the run itself recorded ----
+    private readonly Dictionary<string, string> _notRun = new(StringComparer.OrdinalIgnoreCase);
+    public const int NotRunDays = 30;
+
+    /// "Did not run: ..." for an execution that ended well and did nothing because of the licence; null for any other.
+    public string? NotRunOf(JobExecution? e) =>
+        e is not null && e.Status.Equals("Succeeded", StringComparison.OrdinalIgnoreCase) && _notRun.TryGetValue(e.Name, out var t) ? t : null;
+
+    /// The pipeline's step records first; the run-health records only when an execution of such a job is shown that they do not name
+    /// (all: the workbook). Best effort: not read = the execution shows as Azure ended it.
+    private async Task LoadNotRunAsync(bool all, CancellationToken ct)
+    {
+        var records = LastSteps.Values.Concat(LastFlowRun?.Steps ?? Array.Empty<FlowStepRun>()).ToList();
+        foreach (var r in records)
+            if (JobFlow.IsLicenceNotRun(r) && !string.IsNullOrEmpty(r.Execution) && !string.IsNullOrEmpty(r.Error)) _notRun[r.Execution!] = r.Error!;
+        var known = records.Select(r => r.Execution).Where(x => !string.IsNullOrEmpty(x)).Select(x => x!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var shown = StepExecutions.Where(s => JobFlow.CanEndNotRun(s.Key)).Select(s => s.Value.Executions.OrderByDescending(e => e.StartTime).FirstOrDefault())
+            .Concat(JobFlow.CanEndNotRun(Job) ? Executions : Array.Empty<JobExecution>());
+        if (_estate is null || !(all || shown.Any(e => e is not null && !known.Contains(e.Name)))) return;
+        try { foreach (var r in (await _estate.RunsNotRunAsync(NotRunDays, ct)).Data) if (r.NotRun is { } t && !string.IsNullOrEmpty(r.RunId)) _notRun[r.RunId] = t; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogDebug(ex, "the runs that did not run were not read"); }
+    }
 
     /// CR5 step 1: the install's own job names (section "Jobs": the updater, the template release job), today's names by default.
     private JobsOptions JobOpts => _config?.GetSection(JobsOptions.Section).Get<JobsOptions>() ?? new JobsOptions();
@@ -195,6 +220,7 @@ SELECT N'Saved' AS Outcome;
                 if (Execution is not null || Executions.Count > 0)
                     Log = await _logs.ReadAsync(Job, Execution ?? Executions[0].Name, 24 * 7, 500, Contains, ct);
             }
+            await LoadNotRunAsync(false, ct);
         }
         catch (ArgumentException ex) { Error = ViewerError.Text(ex); }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -215,7 +241,11 @@ SELECT N'Saved' AS Outcome;
             try
             {
                 if (Job is not null && List.Any(j => j.Name == Job)) executions.AddRange(Executions.Select(e => (Job, e)));
-                else foreach (var j in List) executions.AddRange((await _jobs.ExecutionsAsync(j.Name, 15, ct)).Select(e => (j.Name, e)));
+                else
+                {
+                    foreach (var j in List) executions.AddRange((await _jobs.ExecutionsAsync(j.Name, 15, ct)).Select(e => (j.Name, e)));
+                    await LoadNotRunAsync(true, ct);
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -245,7 +275,7 @@ SELECT N'Saved' AS Outcome;
             x.Sheet(info, "Executions", new[] { "Job", "Execution", "Status", "Started", "Ended", "Duration (min)" },
                 executions.Select(p => new object?[]
                 {
-                    p.Job, p.E.Name, p.E.Status, p.E.StartTime, p.E.EndTime,
+                    p.Job, p.E.Name, NotRunOf(p.E) ?? p.E.Status, p.E.StartTime, p.E.EndTime,
                     p.E.StartTime is { } a && p.E.EndTime is { } b ? Math.Round((b - a).TotalMinutes, 2) : null,
                 }));
             return Task.CompletedTask;

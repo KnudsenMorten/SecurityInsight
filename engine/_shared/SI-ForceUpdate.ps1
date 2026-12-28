@@ -6,18 +6,22 @@
     sends the run record of a run a forced update cancelled.
 
       * THE STATE ROW cfg.InstallState 'UpdateForce' = { raisedAt, version, reason, phase, startedUtc, execution, attempts,
-        holdUntilUtc, result, line, reportedUtc } -- one force per raisedAt. phase: started (the image check started the
-        updater) | holding (new runs held, the running run being cancelled) | installing | done | not-updated.
-      * THE HOLD: while phase is holding / installing and holdUntilUtc is ahead, the pipeline runner starts NO new run
-        (schedule, catch-up, Run now) and makes no job trigger / start request -- a hold past its time holds nothing and is
-        said as a warning (never for ever). The caj-si-flow timer is never paused.
+        holdUntilUtc, result, line, reportedUtc, waitReportedUtc } -- one force per raisedAt. phase: started (the image check
+        started the updater) | holding (new runs held, the forced updater waits for the running run) | installing |
+        waiting (UPDATE-NOW v4: the run was still running when the updater's wait budget ended -- reported "NOT updated: ...
+        still running", new runs stay held, the next 15-minute check tries again) | done | not-updated.
+      * THE HOLD: while phase is holding / installing / waiting and holdUntilUtc is ahead, the pipeline runner starts NO new
+        run (schedule, catch-up, Run now) and makes no job trigger / start request -- a hold past its time holds nothing and
+        is said as a warning (never for ever). The caj-si-flow timer is never paused, and the run that is going is never
+        touched: framework UPDATE-NOW v4 (2026-12-23) -- an update, forced or not, NEVER stops a running run.
       * THE QUEUE CLEAR: the product's own statements, one batch -- cfg.PipelineQueue Queued -> Cancelled (CancelledBy,
         EndedUtc), and the waiting caj-si-flow start requests of cfg.JobTriggerRequest closed (AppliedUtc, Outcome
         'cancelled', Detail). Nothing running is touched, nothing is deleted.
       * WHO A FORCE IS FOR: every install (owner 2026-12-16: the large installs are no longer left out), never past the
         customer's own off-switches.
-      * THE RUN RECORD of a run a forced update cancelled (Invardia UPDATE-NOW point 7 + 8.16): Outcome warning, ErrorClass
-        force-cancelled, one Reports item si-flow-1207 / force-cancelled.
+      * THE RUN RECORD of a run cancelled under a force (Invardia UPDATE-NOW point 7 + 8.16): Outcome warning, ErrorClass
+        force-cancelled, one Reports item si-flow-1207 / force-cancelled. Since v4 a forced update never cancels a run; the
+        record stays for a run the owner / operator stops as a separate act (SI_FLOW_CANCEL_FORCED on that cancel).
     PURE apart from the functions that take an -Invoke seam. Never throws where a job calls it. PS 5.1 and 7. No module.
 #>
 
@@ -25,17 +29,27 @@ $script:SIForceUpdate = @{
     Row            = 'UpdateForce'
     # a hold never outlives this (renewed at every phase of the forced update)
     HoldMinutes    = 360
-    # the cancel's own grace, then the leftovers are stopped by the forced path itself
-    CancelGraceMinutes = 30
-    LeftoverMinutes    = 10
+    # v4: the hold of a force that waits for a running run between two 15-minute checks (renewed by every retry; a check that
+    # no longer runs lets it end by itself)
+    WaitHoldMinutes = 45
+    # v4: the forced updater's wait for the running run -- the updater's own budget (SI_Updater_WaitMinutes, the value the
+    # normal roll waits), this default when it is not set; read every PollSeconds
+    WaitMinutes    = 60
+    WaitPollSeconds = 30
     MaxAttempts    = 3
     # a start that has not finished is taken again only this long after it (the forced updater may not be listed yet)
     AgainMinutes   = 10
     MaxAgeHours    = 24
+    # security review 3.1.113 S1: a raisedAt more than this far in the future is not valid (clock skew allowed)
+    FutureSkewMinutes = 5
     By             = 'SecurityInsight update (forced)'
     Mode           = 'force-update'
     FlowJob        = 'caj-si-flow'
+    # the phases in which the forced UPDATER is alive (a row in one of them with no updater running = it died)
     LiveHoldPhases = @('holding', 'installing')
+    # the phases that hold new runs (the runner's read): the live ones + waiting (v4: between two 15-minute checks)
+    HoldPhases     = @('holding', 'installing', 'waiting')
+    WaitPhase      = 'waiting'
     FinalPhases    = @('done', 'not-updated')
     ErrorClass     = 'force-cancelled'
     CauseClass     = 'force-cancelled'
@@ -115,7 +129,9 @@ function Get-SIForceDecision {
           wait        the updater runs now (its own run, or the forced one this check started) -- the next check looks again
           report      a force this install does not follow -- reported ONCE (Line = 'NOT updated: ...'), nothing started
           gave-up     the forced updater was started MaxAttempts times and never finished -- reported once
-          start       start caj-si-updater in force-update mode (claimed first)
+          start       start caj-si-updater in force-update mode (claimed first) -- also for a row of this raisedAt in phase
+                      waiting (v4: the run was still running at the last try; tried again at every check until the version
+                      reads back -- a waiting try never counts toward MaxAttempts)
     #>
     param($Signal, [AllowNull()][AllowEmptyString()][string]$Installed, $State, $OffSwitch,
           [AllowNull()][AllowEmptyString()][string]$UpdaterRunning = '', [datetime]$NowUtc = [datetime]::UtcNow)
@@ -124,6 +140,8 @@ function Get-SIForceDecision {
     if (-not $Signal -or -not ($Signal.PSObject.Properties['Force'] -and [bool]$Signal.Force)) { return (& $o 'none' '') }
     if (-not "$($Signal.Version)".Trim() -or -not "$($Signal.RaisedAt)".Trim()) { return (& $o 'none' 'forced update: the signal names no version or no time -- ignored') }
     $raised = [datetime]::Parse([string]$Signal.RaisedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+    # security review 3.1.113 S1: a raisedAt in the future is not valid -- ignored (never a hold that cannot age out)
+    if ($raised -gt $NowUtc.ToUniversalTime().AddMinutes($c.FutureSkewMinutes)) { return (& $o 'none' ('forced update: the force names a time in the future ({0}) -- not valid, ignored' -f $Signal.RaisedAt)) }
     if (($NowUtc.ToUniversalTime() - $raised).TotalHours -gt $c.MaxAgeHours) { return (& $o 'expired' ('forced update: the force raised {0} is older than {1} hours -- ignored' -f $Signal.RaisedAt, $c.MaxAgeHours)) }
     $same = [bool]($State -and (ConvertTo-SIForceUtc $State.raisedAt) -eq (ConvertTo-SIForceUtc $Signal.RaisedAt))
     $att = if ($same -and $State.PSObject.Properties['attempts']) { [int]$State.attempts } else { 0 }
@@ -139,16 +157,48 @@ function Get-SIForceDecision {
 }
 
 function New-SIForceStateValue {
-    <# PURE. The UpdateForce row's JSON. Text values are kept on one line and bounded (the column has no short limit). #>
+    <# PURE. The UpdateForce row's JSON. Text values are kept on one line and bounded (the column has no short limit).
+       -WaitReportedUtc (v4): when "NOT updated: ... still running" was reported for this raisedAt (once per raisedAt). #>
     param([AllowEmptyString()][string]$RaisedAt = '', [AllowEmptyString()][string]$Version = '', [AllowEmptyString()][string]$Reason = '',
           [Parameter(Mandatory)][string]$Phase, $StartedUtc, [AllowEmptyString()][string]$Execution = '', [int]$Attempts = 0,
-          $HoldUntilUtc, [AllowEmptyString()][string]$Result = '', [AllowEmptyString()][string]$Line = '', $ReportedUtc)
+          $HoldUntilUtc, [AllowEmptyString()][string]$Result = '', [AllowEmptyString()][string]$Line = '', $ReportedUtc, $WaitReportedUtc)
     $one = { param($s, [int]$max) $t = ("$s" -replace '[\r\n\t]+', ' ').Trim(); if ($t.Length -gt $max) { $t.Substring(0, $max) } else { $t } }
     $nz = { param($s) if ("$s".Trim()) { "$s" } else { $null } }
     ([ordered]@{ raisedAt = (& $nz (ConvertTo-SIForceUtc $RaisedAt)); version = (& $nz (& $one $Version 64)); reason = (& $nz (& $one $Reason 400)); phase = $Phase
                  startedUtc = (& $nz (ConvertTo-SIForceUtc $StartedUtc)); execution = (& $nz (& $one $Execution 128)); attempts = $Attempts
                  holdUntilUtc = (& $nz (ConvertTo-SIForceUtc $HoldUntilUtc)); result = (& $nz (& $one $Result 32)); line = (& $nz (& $one $Line 600))
-                 reportedUtc = (& $nz (ConvertTo-SIForceUtc $ReportedUtc)) }) | ConvertTo-Json -Compress
+                 reportedUtc = (& $nz (ConvertTo-SIForceUtc $ReportedUtc)); waitReportedUtc = (& $nz (ConvertTo-SIForceUtc $WaitReportedUtc)) }) | ConvertTo-Json -Compress
+}
+
+function Get-SIForceWaitRelease {
+    <#
+        PURE. v4: a force that WAITS for a running run (-State phase waiting) holds new runs between two checks. Its hold is
+        released when the force it waits for is no longer asked: the signal (-Signal, parsed; $null = no signal answered,
+        -SignalRead $true) carries no force, or another raisedAt, or the force is older than MaxAgeHours. Returns the line
+        ("NOT updated: ...") to release with, or '' (keep it). A signal that could NOT be read (-SignalRead $false) releases
+        nothing (the hold's own time ends it). Any other phase: ''.
+    #>
+    param($State, $Signal, [bool]$SignalRead = $true, [datetime]$NowUtc = [datetime]::UtcNow)
+    $c = $script:SIForceUpdate
+    # security review 3.1.113 S1: a try again of a waiting force (phase started WITH a hold time) is released the same way
+    $waits = [bool]($State -and ("$($State.phase)" -eq $c.WaitPhase -or ("$($State.phase)" -eq 'started' -and (ConvertTo-SIForceUtc $State.holdUntilUtc))))
+    if (-not $waits -or -not $SignalRead) { return '' }
+    $ver = if ("$($State.version)".Trim()) { [string]$State.version } else { 'a new version' }
+    $ra = ConvertTo-SIForceUtc $State.raisedAt
+    $forced = [bool]($Signal -and $Signal.PSObject.Properties['Force'] -and [bool]$Signal.Force)
+    if (-not $forced -or (ConvertTo-SIForceUtc $Signal.RaisedAt) -ne $ra) {
+        return ('NOT updated: the forced update to {0} was withdrawn while it waited for the running run -- nothing was cancelled; new pipeline runs are no longer held' -f $ver)
+    }
+    if ($ra) {
+        $r = [datetime]::Parse($ra, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+        if ($r -gt $NowUtc.ToUniversalTime().AddMinutes($c.FutureSkewMinutes)) {
+            return ('NOT updated: the forced update to {0} names a time in the future ({1}) -- not valid; nothing was cancelled, new pipeline runs are no longer held' -f $ver, $ra)
+        }
+        if (($NowUtc.ToUniversalTime() - $r).TotalHours -gt $c.MaxAgeHours) {
+            return ('NOT updated: the forced update to {0} ended after {1} hours -- the run it waited for was still running; nothing was cancelled, new pipeline runs are no longer held and the update follows in the normal update window' -f $ver, $c.MaxAgeHours)
+        }
+    }
+    ''
 }
 
 function ConvertFrom-SIForceStateAnswer {
@@ -167,18 +217,39 @@ function ConvertFrom-SIForceStateAnswer {
 function Get-SIForceHoldState {
     <#
         PURE. The hold the row (-State, parsed) puts on NEW pipeline runs at -NowUtc: @{ Held; Expired; Text }.
-          Held     phase holding / installing and holdUntilUtc ahead
-          Expired  phase holding / installing but past holdUntilUtc (or none) -- holds nothing, said as a WARNING
+          Held     phase holding / installing / waiting and holdUntilUtc ahead
+          Expired  such a phase but past holdUntilUtc (or none) -- holds nothing, said as a WARNING
+        The running run itself is never held or touched (UPDATE-NOW v4): only NEW starts wait.
     #>
     param($State, [datetime]$NowUtc = [datetime]::UtcNow)
     $no = [pscustomobject]@{ Held = $false; Expired = $false; Text = '' }
-    if (-not $State -or "$($State.phase)" -notin $script:SIForceUpdate.LiveHoldPhases) { return $no }
+    if (-not $State) { return $no }
     $until = ConvertTo-SIForceUtc $State.holdUntilUtc
+    # v4: a try again of a WAITING force keeps its hold while the forced updater starts (phase started WITH a hold time);
+    # a first start carries none and holds nothing
+    if ("$($State.phase)" -notin $script:SIForceUpdate.HoldPhases -and -not ("$($State.phase)" -eq 'started' -and $until)) { return $no }
     $ver = if ("$($State.version)".Trim()) { [string]$State.version } else { 'a new version' }
+    $c = $script:SIForceUpdate
+    $nowU = $NowUtc.ToUniversalTime()
+    $pu = { param($s) [datetime]::Parse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
+    # security review 3.1.113 S1: a hold is BOUNDED whoever wrote the row -- a raisedAt in the future is invalid (ignored); a hold
+    # time further ahead than the phase may hold (HoldMinutes while the forced updater installs, WaitHoldMinutes while it waits
+    # or is being started) is invalid; and no hold outlives its raisedAt by more than MaxAgeHours
+    $ra = ConvertTo-SIForceUtc $State.raisedAt
+    if ($ra -and (& $pu $ra) -gt $nowU.AddMinutes($c.FutureSkewMinutes)) {
+        return [pscustomobject]@{ Held = $false; Expired = $true; Text = ('WARNING: a forced update to {0} names a time in the future ({1}) -- it is not valid, so nothing is held' -f $ver, $ra) }
+    }
     if ($until) {
-        $u = [datetime]::Parse($until, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
-        if ($u -gt $NowUtc.ToUniversalTime()) {
-            return [pscustomobject]@{ Held = $true; Expired = $false; Text = ('a forced update to {0} is being installed: no new pipeline run starts until it is installed (held until {1} at the latest)' -f $ver, $until) }
+        $u = & $pu $until
+        $cap = if ("$($State.phase)" -in $c.LiveHoldPhases) { $c.HoldMinutes } else { $c.WaitHoldMinutes }
+        if ($u -gt $nowU.AddMinutes($cap)) {
+            return [pscustomobject]@{ Held = $false; Expired = $true; Text = ('WARNING: a forced update to {0} asks to hold new pipeline runs until {1} -- further ahead than a forced update may hold ({2} minutes), so nothing is held' -f $ver, $until, $cap) }
+        }
+        if ($ra -and $u -gt (& $pu $ra).AddHours($c.MaxAgeHours)) { $u = (& $pu $ra).AddHours($c.MaxAgeHours); $until = ConvertTo-SIForceUtc $u }
+        if ($u -gt $nowU) {
+            $txt = if ("$($State.phase)" -eq 'installing') { 'a forced update to {0} is being installed: no new pipeline run starts until it is installed (held until {1} at the latest)' }
+                   else { 'a forced update to {0} waits for the running run to end: no new pipeline run starts until it is installed -- the running run goes on (held until {1} at the latest)' }
+            return [pscustomobject]@{ Held = $true; Expired = $false; Text = ($txt -f $ver, $until) }
         }
     }
     [pscustomobject]@{ Held = $false; Expired = $true; Text = ('WARNING: a forced update to {0} held new pipeline runs until {1} -- that time has passed, so nothing is held any more; the updater''s log says where it stopped' -f $ver, $(if ($until) { $until } else { 'an unknown time' })) }
@@ -193,7 +264,9 @@ function Get-SIForceStateSql {
 
 function Get-SIForceClaimSql {
     <# Claim the start for @RaisedAt: taken when no row names this raisedAt, or its start ended without finishing (phase
-       started) and fewer than @MaxAttempts starts were made -- never a final phase, never a live hold. ONE row: Claimed. #>
+       started) and fewer than @MaxAttempts starts were made, or (v4) the force WAITS for a running run (phase waiting: the
+       updater that wrote it has ended its try -- the image check steps aside while it still runs) -- at the very next check;
+       never a final phase, never a live hold. ONE row: Claimed. #>
     @'
 SET NOCOUNT ON;
 IF OBJECT_ID(N'cfg.InstallState') IS NULL BEGIN SELECT CAST(0 AS int) AS Claimed; RETURN; END
@@ -214,6 +287,7 @@ END
 ELSE IF ISNULL(@ra, N'') <> @RaisedAt
      OR (ISNULL(@ph, N'') = N'started' AND @rp IS NULL AND ISNULL(@at, 0) < @MaxAttempts
          AND (@su IS NULL OR DATEDIFF(minute, @su, SYSDATETIMEOFFSET()) >= @AgainMinutes))
+     OR (ISNULL(@ph, N'') = N'waiting' AND @rp IS NULL)
 BEGIN
     UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-image-check' WHERE Name = N'UpdateForce';
     SET @ok = 1;

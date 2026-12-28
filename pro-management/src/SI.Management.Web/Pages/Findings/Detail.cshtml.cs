@@ -83,6 +83,8 @@ public sealed class DetailModel : PageModel
             // #990: a person whose view is limited to some departments opens only a finding of one of them -- any other
             // finding is "not found" (404: the page never says it exists), on the page, its export and its exempt post
             if (!await SeesAsync(Detail.Finding, ct)) { Detail = null; Query = null; return false; }
+            // the run line says when THIS finding's report is from an earlier run
+            SI.Management.Web.Collection.ReportAgeView.Shows(HttpContext, Detail.Finding.CollectionId, Detail.Finding.ReportName);
             Fields = Flatten(Detail.DetailJson);
             try
             {

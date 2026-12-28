@@ -13,6 +13,15 @@ namespace SI.Management.Web.Pages;
 public sealed record TrendCardSet(string Id, string AriaLabel, IReadOnlyList<DateOnly> Days, IReadOnlyList<TrendCard> Cards,
     TrendValueKind Kind = TrendValueKind.Count, bool LowerIsBetter = true)
 {
+    /// 3.1.122: is each day's figure complete (lines up with Days; null = every day is). A day without a report's result is not
+    /// compared with another day, its count is "at least", its average "not known" (<see cref="Average"/>: the value is an average).
+    public IReadOnlyList<SI.Management.Core.ProData.FigureCompleteness>? Completeness { get; init; }
+    public bool Average { get; init; }
+    public SI.Management.Core.ProData.FigureCompleteness Of(int day) =>
+        Completeness is { } c && day >= 0 && day < c.Count ? c[day] : SI.Management.Core.ProData.FigureCompleteness.Whole;
+    /// The newest day's average is not known.
+    public bool TodayNotKnown => Average && Days.Count > 0 && !Of(Days.Count - 1).Complete;
+
     /// No day at all in the period: the partial says "No data yet" instead of empty cards.
     public bool Empty => Days.Count == 0;
 }
@@ -30,10 +39,12 @@ public enum TrendTone { Good, Bad, Neutral }
 /// and whether it is good, bad or neither for this measure.</summary>
 public sealed record TrendChange(double Delta, double? Percent, TrendTone Tone, DateOnly Against)
 {
+    /// Said in the place of the change when one of the two days has no result of a report (no better, no worse, no colour).
+    public string? Instead { get; init; }
     public string Arrow => Delta > 0 ? "▲" : Delta < 0 ? "▼" : "=";
     public string ToneClass => Tone switch { TrendTone.Good => "good", TrendTone.Bad => "bad", _ => "neutral" };
     /// The word a screen reader hears after the numbers ("better" / "worse" / "unchanged").
-    public string Meaning => Tone switch { TrendTone.Good => "better", TrendTone.Bad => "worse", _ => "unchanged" };
+    public string Meaning => Instead is not null ? "" : Tone switch { TrendTone.Good => "better", TrendTone.Bad => "worse", _ => "unchanged" };
 }
 
 /// <summary>A sparkline: the SVG path on the card's own scale + the raw points the script reads for hover / focus.</summary>
@@ -60,7 +71,9 @@ public static class TrendCardMath
     public static TrendChange? VsPreviousDay(TrendCardSet s, TrendCard c)
     {
         var i = LastIndex(c);
-        if (i < 1 || c.Values[i - 1] is not { } then) return null;
+        if (i < 1) return null;
+        if (s.Of(i).InsteadOfChange(s.Of(i - 1)) is { } instead) return new TrendChange(0, null, TrendTone.Neutral, s.Days[i - 1]) { Instead = instead };
+        if (c.Values[i - 1] is not { } then) return null;
         return Change(c.Values[i]!.Value, then, s.LowerIsBetter, s.Days[i - 1]);
     }
 
@@ -72,7 +85,8 @@ public static class TrendCardMath
         if (i < 1) return null;
         var target = s.Days[i].AddDays(-7);
         for (var j = i - 1; j >= 0; j--)
-            if (s.Days[j] <= target && c.Values[j] is { } then) return Change(c.Values[i]!.Value, then, s.LowerIsBetter, s.Days[j]);
+            if (s.Days[j] <= target && s.Of(i).InsteadOfChange(s.Of(j)) is { } instead) return new TrendChange(0, null, TrendTone.Neutral, s.Days[j]) { Instead = instead };
+            else if (s.Days[j] <= target && c.Values[j] is { } then) return Change(c.Values[i]!.Value, then, s.LowerIsBetter, s.Days[j]);
         return null;
     }
 
@@ -112,9 +126,14 @@ public static class TrendCardMath
     public static string Show(TrendCardSet s, double? v) =>
         v is not { } x ? "–" : s.Kind == TrendValueKind.Score ? Fmt.Score(x) : Fmt.Int((long)Math.Round(x));
 
+    /// The value of one day of the set: a count or a highest score of a day without a report's result is "at least".
+    public static string ShowOn(TrendCardSet s, int day, double? v) =>
+        s.Of(day) is { Complete: false } of ? (s.Average ? of.Other(Show(s, v)) : of.Least(v, x => Show(s, x))) : Show(s, v);
+
     /// The change as text: "▲ 120 (+1.5%)", "▼ 3 (-25%)", "= 0". The arrow carries the sign; the number is the size.
     public static string ShowChange(TrendCardSet s, TrendChange ch)
     {
+        if (ch.Instead is { } instead) return instead;
         if (ch.Delta == 0) return "= 0";
         var size = Show(s, Math.Abs(ch.Delta));
         if (ch.Percent is not { } p) return $"{ch.Arrow} {size}";

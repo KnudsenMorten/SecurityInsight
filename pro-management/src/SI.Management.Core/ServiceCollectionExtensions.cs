@@ -30,6 +30,8 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ProData.IProSql>(sp => new ProData.SqlReaderProSql(sp.GetRequiredService<ISqlReader>()));
         services.AddSingleton<ProData.IProDataQueries>(sp => new ProData.ProDataQueries(sp.GetRequiredService<ProData.IProSql>(),
             sp.GetRequiredService<IOptions<EstateOptions>>().Value.VulnerabilitySource, sp.GetRequiredService<TimeProvider>()));
+        // 3.1.121 how old each report is (the assistant's and the MCP server's answers say it); the web app registers its own after this
+        services.AddSingleton<ProData.IReportAgeSource>(sp => new ProData.ProSqlReportAges(sp.GetRequiredService<ProData.IProSql>(), sp.GetRequiredService<TimeProvider>()));
         services.AddSingleton<EstateToolbox>();
         services.AddSingleton<IChatModel, AzureOpenAIChatModel>();
         services.AddSingleton<IChatService, ChatService>();

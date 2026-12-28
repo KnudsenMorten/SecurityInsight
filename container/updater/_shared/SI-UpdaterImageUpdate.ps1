@@ -210,11 +210,12 @@ function Get-SIUpdaterSignedBase {
             if (-not $Tool) { foreach ($p in @('/si/engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'vendor', 'image-update', 'Invoke-SharedImageUpdate.ps1'))) { if (Test-Path -LiteralPath $p) { $Tool = $p; break } } }
             if (-not $Tool) { return (& $no 'the shared image update is not in this image') }
             $stage = ConvertTo-SIUpdaterImageUpdateStage $global:SI_UpdaterResolvedRing
-            if (-not $stage) { $stage = ConvertTo-SIUpdaterImageUpdateStage (& $g 'SI_UPDATER_RING') }
+            # DATA-SI3-B011: the ring this run resolved, else the install's recorded ring -- never the job's environment
+            if (-not $stage -and (Get-Command -Name Get-SIUpdaterRecordedRing -ErrorAction SilentlyContinue)) { $stage = ConvertTo-SIUpdaterImageUpdateStage (Get-SIUpdaterRecordedRing -Store $script:SIUpdaterProStore) }
             if (-not $stage) { return (& $no 'the install''s update ring is not known in this step') }
         } else { $stage = 'ring0' }
         $n = Get-SIImageUpdateJobNames
-        $iu = @{ IU_IMAGE_MAP = (ConvertTo-SIImageMapEnvValue -Json (Get-SIImageMapText)); IU_CHANNEL = $(if ((& $g 'SI_UPDATER_SOURCE') -eq 'community') { 'community' } else { 'pro' }); IU_STAGE = $stage
+        $iu = @{ IU_IMAGE_MAP = (ConvertTo-SIImageMapEnvValue -Json (Get-SIImageMapText)); IU_CHANNEL = $(if ((Get-Command -Name Get-SIUpdaterInstallEdition -ErrorAction SilentlyContinue) -and (Get-SIUpdaterInstallEdition) -eq 'community') { 'community' } else { 'pro' }); IU_STAGE = $stage
                  IU_SUBSCRIPTION = (& $g 'SI_UPDATER_SUBSCRIPTION_ID'); IU_RESOURCE_GROUP = (& $g 'SI_UPDATER_RESOURCE_GROUP'); IU_REGISTRY = (& $g 'SI_UPDATER_ACR'); IU_SELF_JOB = $n.Job
                  IU_CLIENT_ID = (& $g 'SI_UPDATER_CLIENT_ID'); IU_INSTALL_KEY_SECRET = ('https://{0}.vault.azure.net/secrets/{1}' -f (& $g 'SI_UPDATER_KEY_VAULT').ToLowerInvariant(), $n.KeySecret) }
         if ($Reader) { $ans = & $Reader $Tool $iu $Image }

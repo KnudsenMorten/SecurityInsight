@@ -501,7 +501,7 @@ function Get-SIReleaseGrantRows {
           0. the members: -WebUser into si_web + si_audit_writer, -McpUser into si_mcp (existing users only; never a CREATE)
           1. the schema files' own GRANT / DENY (public, si_audit_writer)          Get-SISchemaSecurityRows
           2. the engine role si_engine (schema / object grants, its DENYs)        engine\pro-settings\SI-EngineGrants.ps1
-          3. the web app's role si_web (cfg.Setting / cfg.ChangeLog + WebWriteGrants) and the revokes of what an earlier
+          3. the web app's role si_web (EXECUTE on cfg.SettingSet, cfg.ChangeLog + WebWriteGrants) and the revokes of what an earlier
              release granted the web app (from si_web and from the web app's user)  pro-management\deploy\SI-ManagementGrants.ps1
           4. the MCP server's role si_mcp (DENY SELECT on the sign-in key ring)
 
@@ -528,7 +528,9 @@ function Get-SIReleaseGrantRows {
     $web = [IO.Path]::Combine($SIRoot, 'pro-management', 'deploy', 'SI-ManagementGrants.ps1')
     if (Test-Path -LiteralPath $web) {
         . $web
-        foreach ($v in 'INSERT', 'UPDATE', 'DELETE') { & $add 'GRANT' $v 'cfg.Setting' 'si_web' }
+        # DATA-SI3-B004: the web app writes a setting ONLY through cfg.SettingSet -- no direct write on the table is granted any more
+        # (an install that has the old grant keeps it until the post-roll run denies it, container\updater\_shared\SI-UpdaterSettingDeny.ps1)
+        & $add 'GRANT' 'EXECUTE' 'cfg.SettingSet' 'si_web'
         & $add 'GRANT' 'INSERT' 'cfg.ChangeLog' 'si_web'
         foreach ($g in $script:WebWriteGrants) { foreach ($v in ($g.Verbs -split ',\s*')) { & $add 'GRANT' $v $g.Object 'si_web' } }
         foreach ($r in $script:WebRevokedWrites) {

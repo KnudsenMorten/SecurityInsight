@@ -51,6 +51,7 @@ public sealed class ResilientEstateQueries : IEstateQueries
     public Task<QueryResult<IReadOnlyList<TrendPoint>>> RiskTrendAsync(int days, CancellationToken ct) => Guard("risk trend", () => _inner.RiskTrendAsync(days, ct), (IReadOnlyList<TrendPoint>)Array.Empty<TrendPoint>());
     public Task<QueryResult<IReadOnlyList<DomainTrendPoint>>> DomainTrendAsync(int days, CancellationToken ct) => Guard("domain trend", () => _inner.DomainTrendAsync(days, ct), (IReadOnlyList<DomainTrendPoint>)Array.Empty<DomainTrendPoint>());
     public Task<QueryResult<VulnerabilityState>> VulnerabilityStateAsync(int weeks, CancellationToken ct) => Guard("vulnerability state", () => _inner.VulnerabilityStateAsync(weeks, ct), new VulnerabilityState(Array.Empty<VulnerabilityWeek>(), null));
+    public Task<QueryResult<IReadOnlyList<RunHealthRow>>> RunsNotRunAsync(int days, CancellationToken ct) => Guard("runs that did not run", () => _inner.RunsNotRunAsync(days, ct), (IReadOnlyList<RunHealthRow>)Array.Empty<RunHealthRow>());
     public Task<QueryResult<IReadOnlyList<RunHealthRow>>> RunHealthAsync(int days, CancellationToken ct) => Guard("run health", () => _inner.RunHealthAsync(days, ct), (IReadOnlyList<RunHealthRow>)Array.Empty<RunHealthRow>());
 }
 

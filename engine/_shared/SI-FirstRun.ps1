@@ -4,7 +4,7 @@
 
     Many 2.2 installs receive 3.0 with nobody reading the upgrade notes: 2.2's Update-SecurityInsight.ps1 pulls at once,
     the 2.2 README scheduled a daily `git pull`, and internal installs are synced from main. So 3.0 must arrive safely by
-    itself. This file is that safety layer, shared by the VM loader (launcher\_lib\Initialize-LauncherConfig.ps1) and the
+    itself. This file is that safety layer, run by the
     container entry points (container\Start-SIInContainer.ps1, container\Start-RiskAnalysisInContainer.ps1):
 
       1. DETECTION, once per install: "this install ran an earlier version, and this is its first 3.0 run". A small
@@ -41,6 +41,8 @@ if (-not (Get-Command -Name Get-SIProAutoNoticeLines -ErrorAction SilentlyContin
     $siFrProAuto = Join-Path $PSScriptRoot 'SI-ProAutomation.ps1'
     if (Test-Path -LiteralPath $siFrProAuto) { . $siFrProAuto }
 }
+# DATA-SI3-034: the install's recorded edition, one seam
+if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-InstallEdition.ps1') }
 
 $script:SIFirstRun = @{
     SolutionRoot   = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
@@ -226,8 +228,8 @@ function Get-SIUpgradeNoticeLines {
 function Get-SITelemetryNoticeLines {
     <# PURE. The one-time notice about the status reports to Invardia (shown while they are on). #>
     param([ValidateSet('vm', 'container')][string]$Hosting = 'vm')
-    $off = if ($Hosting -eq 'container') { 'set SI_Telemetry_Enabled = $false in config\SecurityInsight.custom.ps1 and run setup again, or set SI_TELEMETRY_ENABLED=false on the jobs' }
-           else { 'set $global:SI_Telemetry_Enabled = $false in config\SecurityInsight.custom.ps1' }
+    # DATA-SI3-B004: the switch is a setting in the settings database (a control switch) -- never a settings file or a job variable
+    $off = 'switch off the setting "Invardia support link" on the Settings page of the SecurityInsight web app'
     @(
         'SecurityInsight''s Invardia support link sends its health and run results to Invardia support, so support can see problems and updates can roll out. Invardia is the maker of SecurityInsight. It sends one a day (version, edition, how it is hosted, licence state) and one per engine run (whether it succeeded, how long it took, the kind of error, and counts).',
         ' - A Community installation reports anonymously, with a random installation id: no tenant, no host name, no error text, and counts only as ranges.',
@@ -307,9 +309,9 @@ function Get-SIFirstRunVersion {
 
 function Test-SIFirstRunTelemetryOn {
     <# Are the status reports on? The telemetry sender's own decision when it is loaded, else the same rule: the setting,
-       then SI_TELEMETRY_ENABLED, else on. #>
+       else on (DATA-SI3-030: never the job's environment). #>
     if (Get-Command -Name Test-SITelemetryEnabled -ErrorAction SilentlyContinue) { try { return [bool](Test-SITelemetryEnabled) } catch { } }
-    foreach ($v in @($global:SI_Telemetry_Enabled, $env:SI_TELEMETRY_ENABLED)) {
+    foreach ($v in @($global:SI_Telemetry_Enabled)) {
         if ($null -eq $v) { continue }
         if ($v -is [bool]) { return $v }
         $s = "$v".Trim().Trim('$').ToLowerInvariant()
@@ -321,15 +323,16 @@ function Test-SIFirstRunTelemetryOn {
 
 function Get-SIFirstRunProAuto {
     <#
-        Pro only: is this a SecurityInsight Pro run (its settings database is configured), and are the automatic licence
-        request and the Pro updates from Invardia on? The run's settings ($global:, the Pro settings layer sets them), then
-        the job's environment, else on. Returns @{ Pro; LicenceOn; UpdatesOn }.
+        Pro only: is this a SecurityInsight Pro install, and are the automatic licence request and the Pro updates from
+        Invardia on? Pro = the install's RECORDED edition (DATA-SI3-034, engine\_shared\SI-InstallEdition.ps1; no record yet
+        -> the licence) -- never "its database is configured" (every install has one). The switches: the run's settings
+        ($global:, the Pro settings layer sets them), then the job's environment, else on. Returns @{ Pro; LicenceOn; UpdatesOn }.
     #>
-    $pro = [bool]("$($global:SI_ProSqlServer)".Trim() -and "$($global:SI_ProSqlDatabase)".Trim())
+    $pro = (Resolve-SIEditionOrDefault -Recorded (Get-SIRecordedEdition) -Default { Get-SILicenceEditionName }) -eq 'pro'
     $lic = $true; $upd = $true
     if (Get-Command -Name Resolve-SIProAutoSwitch -ErrorAction SilentlyContinue) {
-        try { $lic = (Resolve-SIProAutoSwitch -Name SI_LicenseRequest_Auto -SettingValue $global:SI_LicenseRequest_Auto -EnvValue $env:SI_LICENSE_REQUEST_AUTO).On } catch { }
-        try { $upd = (Resolve-SIProAutoSwitch -Name SI_InvardiaUpdate_Enabled -SettingValue $global:SI_InvardiaUpdate_Enabled -EnvValue $env:SI_INVARDIA_UPDATE_ENABLED).On } catch { }
+        try { $lic = (Resolve-SIProAutoSwitch -Name SI_LicenseRequest_Auto -SettingValue $global:SI_LicenseRequest_Auto).On } catch { }
+        try { $upd = (Resolve-SIProAutoSwitch -Name SI_InvardiaUpdate_Enabled -SettingValue $global:SI_InvardiaUpdate_Enabled).On } catch { }
     }
     [pscustomobject]@{ Pro = $pro; LicenceOn = [bool]$lic; UpdatesOn = [bool]$upd }
 }
@@ -421,32 +424,6 @@ function Get-SILegacySettingsEvidence {
         foreach ($p in $script:SIFirstRun.Legacy22Prefixes) { if ($n -like "$p*") { return 'v2.2-settings' } }
     }
     ''
-}
-
-function Get-SIUpgradeEvidenceVm {
-    <#
-        The signs, on a VM, that this install ran before its first 3.0 run. -LogDir: the install's logs folder.
-        -Before: when this run started (its own transcript is newer). -SettingNames: the names the customer files assign.
-        Returns a list of: earlier-run-logs | v2.2-config-snapshot | v2.2-settings. Never throws.
-    #>
-    param([string]$LogDir, [datetime]$Before = [datetime]::Now, [AllowNull()][AllowEmptyCollection()][string[]]$SettingNames)
-    $ev = New-Object System.Collections.Generic.List[string]
-    try {
-        if ($LogDir -and (Test-Path -LiteralPath $LogDir)) {
-            $old = @(Get-ChildItem -LiteralPath $LogDir -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $Before })
-            if ($old.Count) { $ev.Add('earlier-run-logs') }
-            # 2.2 loaded the engine defaults AFTER the customer file, and its config snapshot says so in its layer trail.
-            foreach ($f in @($old | Where-Object { $_.Name -like 'config-*.log' } | Sort-Object LastWriteTime -Descending | Select-Object -First 5)) {
-                try {
-                    $head = [System.IO.File]::ReadAllText($f.FullName)
-                    if ($head -match 'Layer 4 - LauncherConfig\.defaults') { $ev.Add('v2.2-config-snapshot'); break }
-                } catch { }
-            }
-        }
-    } catch { }
-    $s = Get-SILegacySettingsEvidence -Names $SettingNames
-    if ($s) { $ev.Add($s) }
-    @($ev.ToArray())
 }
 
 function Get-SIUpgradeEvidenceContainer {

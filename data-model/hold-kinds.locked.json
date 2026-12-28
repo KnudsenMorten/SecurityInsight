@@ -1,10 +1,11 @@
 {
-  "_comment": "THE ONE LIST of the reasons SecurityInsight holds a report back ON PURPOSE at its last complete result (#902). Every reader goes through it: the engine (engine/_shared/SI-HoldKinds.ps1 -- the stored sidata.RaReportStatus.HoldKind, the uplink item, the mail, the heartbeat Warnings) and the web app (SI.Management.Core/Holds/HoldKinds.cs, embedded). A new kind = one entry here + its two codes in errors.locked.json (code: information, cause class held-last-good; escalationCode: the same report held escalateAfterDetailedRuns Detailed runs in a row, cause class held-too-long). acceptEmpty: an Admin may accept the source as empty for good, per report (only a kind that means a SUCCESSFUL read of zero rows). A test fails when code emits a kind that is not here.",
+  "_comment": "THE ONE LIST of the reasons SecurityInsight holds a report back ON PURPOSE at its last complete result (#902). Every reader goes through it: the engine (engine/_shared/SI-HoldKinds.ps1 -- the stored sidata.RaReportStatus.HoldKind, the uplink item, the mail, the heartbeat Warnings) and the web app (SI.Management.Core/Holds/HoldKinds.cs, embedded). A new kind = one entry here + its two codes in errors.locked.json (code: information, cause class held-last-good; escalationCode: the same report held escalateAfterDetailedRuns Detailed runs in a row, cause class held-too-long). acceptEmpty: an Admin may accept the source as empty for good, per report (only a kind that means a SUCCESSFUL read of zero rows). cut-unverified (#1786) is the one kind that is NOT held back: the report was read in parts that could not be compared with the whole answer -- its rows are used, its state is Unverified, and nothing that is missing from it is closed. uplink false: the kind's codes are not sent to Invardia until Invardia has taken them in; absent = sent. A test fails when code emits a kind that is not here.",
   "version": 1,
   "escalateAfterDetailedRuns": 3,
   "kinds": [
     { "kind": "silent-source", "code": "si-ra-0911", "escalationCode": "si-ra-0913", "acceptEmpty": true },
     { "kind": "role-read", "code": "si-ra-0912", "escalationCode": "si-ra-0914", "acceptEmpty": false },
-    { "kind": "unreadable-slices", "code": "si-ra-0916", "escalationCode": "si-ra-0917", "acceptEmpty": false }
+    { "kind": "unreadable-slices", "code": "si-ra-0916", "escalationCode": "si-ra-0917", "acceptEmpty": false },
+    { "kind": "cut-unverified", "code": "si-ra-0919", "escalationCode": "si-ra-0920", "acceptEmpty": false, "uplink": true }
   ]
 }

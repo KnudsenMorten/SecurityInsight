@@ -774,7 +774,7 @@ Write-Host ("  Model                 : {0} ({1})" -f $ModelName, $ModelVersion) 
 Write-Host ("  Location              : {0}" -f $Location)           -ForegroundColor White
 Write-Host ("  Endpoint              : {0}" -f $AI_endpoint)        -ForegroundColor White
 Write-Host ""
-Write-Host "  Copy into LauncherConfig.custom.ps1 (SecurityInsight_RiskAnalysis):" -ForegroundColor Yellow
+Write-Host "  Set on the Settings page (or setup\Set-SIProSetting.ps1), Risk Analysis:" -ForegroundColor Yellow
 Write-Host "  (the BuildSummaryByAI master toggle is REQUIRED -- without it, the engine ignores the OpenAI_* values and skips the AI summary entirely)" -ForegroundColor Yellow
 Write-Host ""
 Write-Host  "    `$Global:BuildSummaryByAI           = `$true"                     -ForegroundColor Green

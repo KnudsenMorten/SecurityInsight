@@ -184,7 +184,7 @@ function Get-SIVendorPart {
         $base = ''; try { $base = Get-SIInvardiaUpdateBaseUrl -BaseUrl $BaseUrl } catch { $base = "$BaseUrl".Trim() }
         $allowed = if ($script:SISecurityImageReleases) { @($script:SISecurityImageReleases.AllowedBases) } else { @() }
         if (-not ($allowed -ccontains $base)) {
-            return (& $res 'refused' ("the update address '{0}' is not Invardia's ({1}) -- no vendor part is asked for and the install key is not sent; set SI_UPDATER_INVARDIA_BASE_URL to {1} or leave it empty" -f $base, $(if ($allowed.Count) { $allowed -join ', ' } else { 'no allowed address in this copy' })))
+            return (& $res 'refused' ("the update address '{0}' is not Invardia's ({1}) -- no vendor part is asked for and the install key is not sent; set the setting SI_InvardiaUpdate_BaseUrl to {1} or leave it empty" -f $base, $(if ($allowed.Count) { $allowed -join ', ' } else { 'no allowed address in this copy' })))
         }
         $uri = '{0}/api/updates/{1}/vendor' -f $base, $script:SIInvardiaUpdateProduct
         $body = [ordered]@{ version = "$Version".Trim() } | ConvertTo-Json -Compress

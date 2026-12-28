@@ -73,7 +73,7 @@
             <div class="table-wrap">
                 <table data-sortable>
                     <thead><tr><th>Engine</th><th>When</th><th>Phase</th><th>Outcome</th></tr></thead>
-                    <tbody>@foreach (var h in Model.Health.Take(30)) { <tr><td>@h.Engine</td><td>@Fmt.Time(h.CollectionTime)</td><td>@h.Phase</td><td>@if (SI.Management.Web.Pages.Admin.RunHealthModel.IsOk(h.ExitReason)) { <span class="state ok">@(h.ExitReason.Length == 0 ? "ok" : h.ExitReason)</span> } else if (SI.Management.Web.Pages.Admin.RunHealthModel.IsThrottled(h.ExitReason)) { <span class="state warn" title="@SI.Management.Web.Jobs.JobFlow.ThrottledText">throttled</span> } else { <span class="state bad">@h.ExitReason</span> }</td></tr> }</tbody>
+                    <tbody>@foreach (var h in Model.Health.Take(30)) { <tr><td>@h.Engine</td><td>@Fmt.Time(h.CollectionTime)</td><td>@h.Phase</td><td>@if (h.NotRun is { } notRun) { <span class="state warn" data-verdict="not-run">@notRun</span> } else if (SI.Management.Web.Pages.Admin.RunHealthModel.Skip(h) is { } skip) { <span class="@(skip.Warn ? "state warn" : "state")" data-verdict="skipped">@skip.Text</span> } else if (SI.Management.Web.Pages.Admin.RunHealthModel.IsOk(h.ExitReason)) { <span class="state ok">@(h.ExitReason.Length == 0 ? "ok" : h.ExitReason)</span> } else if (SI.Management.Web.Pages.Admin.RunHealthModel.IsThrottled(h.ExitReason)) { <span class="state warn" title="@SI.Management.Web.Jobs.JobFlow.ThrottledText">throttled</span> } else { <span class="state bad">@h.ExitReason</span> }</td></tr> }</tbody>
                 </table>
             </div>
         }

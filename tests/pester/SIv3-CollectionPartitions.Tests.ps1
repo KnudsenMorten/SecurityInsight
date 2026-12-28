@@ -316,7 +316,15 @@ Describe 'the update''s bounded step: a busy install (a run always going) still 
         try {
             Remove-Variable -Name SI_Data_RetireByPartition -Scope Global -ErrorAction SilentlyContinue
             Get-SIUpdaterPartitionSwitch -Get { param($n) '' } | Should -BeTrue
-            Get-SIUpdaterPartitionSwitch -Get { param($n) 'false' } | Should -BeFalse
+            # DATA-SI3-B011: the setting decides (the settings layer's global, else the database setting) -- never the job's environment
+            Get-SIUpdaterPartitionSwitch -Get { param($n) 'false' } | Should -BeTrue -Because 'the job environment (-Get) is never read'
+            $global:SI_Data_RetireByPartition = 'false'
+            Get-SIUpdaterPartitionSwitch | Should -BeFalse
+            Remove-Variable -Name SI_Data_RetireByPartition -Scope Global -ErrorAction SilentlyContinue
+            if (Get-Command -Name Get-SIUpdaterSetting -ErrorAction SilentlyContinue) {
+                Mock Get-SIUpdaterSetting { 'off' } -ParameterFilter { $Name -eq 'SI_Data_RetireByPartition' }
+                Get-SIUpdaterPartitionSwitch | Should -BeFalse -Because 'the database setting decides when the layer set nothing'
+            }
             $global:SI_Data_RetireByPartition = $false
             $lines = New-Object System.Collections.Generic.List[string]
             Invoke-SIUpdaterPartitionStep -SIRoot $script:Root -Store ([pscustomobject]@{ Invoke = { throw 'never called' } }) -Log { param($m) $lines.Add($m) } | Should -BeNullOrEmpty

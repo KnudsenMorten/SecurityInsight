@@ -69,6 +69,7 @@ public sealed class EstateQueries : IEstateQueries
     }
 
     internal static string BuildRunHealth(int days) => DaysOnly(QueryTemplates.RunHealth, days);
+    internal static string BuildRunsNotRun(int days) => DaysOnly(QueryTemplates.RunsNotRun, days);
 
     private static string DaysOnly(string template, int days) =>
         QueryTemplates.Fill(template, new Dictionary<string, string> { ["DAYS"] = Int(QueryParameters.Days(days)) });
@@ -230,7 +231,16 @@ public sealed class EstateQueries : IEstateQueries
         var q = BuildRunHealth(days);
         var rows = await _la.QueryAsync(q, ct).ConfigureAwait(false);
         var data = rows.Select(r => new RunHealthRow(Cell.Time(r, "CollectionTime") ?? default, Cell.Str(r, "Engine"), Cell.Str(r, "Phase"),
-            Cell.DblOrNull(r, "DurationSec"), Cell.Str(r, "ExitReason"), Cell.Str(r, "RunId"), Cell.Time(r, "TimeGenerated"), Cell.Str(r, "PermissionGaps"))).ToList();
+            Cell.DblOrNull(r, "DurationSec"), Cell.Str(r, "ExitReason"), Cell.Str(r, "RunId"), Cell.Time(r, "TimeGenerated"), Cell.Str(r, "PermissionGaps"), Cell.Str(r, "NotRun"), Cell.Str(r, "SkipWhy"))).ToList();
+        return new(data, q, _la.SourceName, _clock.GetUtcNow());
+    }
+
+    public async Task<QueryResult<IReadOnlyList<RunHealthRow>>> RunsNotRunAsync(int days, CancellationToken ct)
+    {
+        var q = BuildRunsNotRun(days);
+        var rows = await _la.QueryAsync(q, ct).ConfigureAwait(false);
+        var data = rows.Select(r => new RunHealthRow(Cell.Time(r, "CollectionTime") ?? default, Cell.Str(r, "Engine"), Cell.Str(r, "Phase"),
+            null, Cell.Str(r, "ExitReason"), Cell.Str(r, "RunId"), Cell.Time(r, "TimeGenerated"), null, Cell.Str(r, "NotRun"))).ToList();
         return new(data, q, _la.SourceName, _clock.GetUtcNow());
     }
 }

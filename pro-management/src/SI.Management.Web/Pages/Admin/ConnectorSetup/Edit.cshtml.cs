@@ -180,9 +180,9 @@ public sealed class EditModel : PageModel
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the ServiceNow checks could not be read"); }
         var states = new Dictionary<string, SI.Management.Web.Settings.SecretStateView?>(StringComparer.Ordinal);
         if (Current is not null && Svc<SI.Management.Web.Settings.SecretHandoverService>() is { } handover)
-            foreach (var (r, _) in SnowSecrets)
+            foreach (var (r, kvSecret) in SnowSecrets)
             {
-                try { states[r] = await handover.StateOfAsync(SI.Management.Web.Settings.SecretAllowList.ConnectorTarget(Current.Name, r), null, DateTime.UtcNow, ct); }
+                try { states[r] = await handover.StateOfAsync(SI.Management.Web.Settings.SecretAllowList.ConnectorTarget(Current.Name, r), null, DateTime.UtcNow, ct, kvSecret); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "a secret's state could not be read"); }
             }
         // a table key in the connector's settings is never read (the table is the setting) -- said
@@ -415,7 +415,7 @@ public sealed class EditModel : PageModel
         }
         if (scope is null || Svc<SI.Management.Web.Reports.IReportStore>() is not { } store) return null;
         var c = await store.ScopeCountAsync(scope, resolved, ct);
-        return (c is null ? "Not counted yet (no published run)" : Fmt.Int(c.Findings) + " row(s) would be sent (of " + Fmt.Int(c.TotalFindings) + " findings)") + " -- the scope in force: " + scope.Describe() + ".";
+        return (c is null ? "Not counted yet (no published run)" : Found.AtLeast(c.Findings) + " row(s) would be sent (of " + Found.AtLeast(c.TotalFindings) + " findings)") + " -- the scope in force: " + scope.Describe() + ".";
     }
 
     private static System.Text.Json.Nodes.JsonObject Obj(string? json)

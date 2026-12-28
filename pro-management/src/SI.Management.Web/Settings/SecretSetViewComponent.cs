@@ -27,7 +27,7 @@ public sealed class SecretSetViewComponent(SecretHandoverService handover, ISett
             try { row = (await settings.ReadSettingsAsync(ct)).Rows.FirstOrDefault(r => r.Name == target && r.Scope == "solution"); }
             catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the setting {Setting} could not be read for its secret state", target); }
         }
-        var state = await handover.StateOfAsync(target, row, DateTime.UtcNow, ct);
+        var state = await handover.StateOfAsync(target, row, DateTime.UtcNow, ct, secretName);
         var back = HttpContext.Request.Path + HttpContext.Request.QueryString;
         return View(new SecretSetView(target, secretName, string.IsNullOrWhiteSpace(label) ? secretName : label, back,
             HttpContext.User.IsSuperAdmin() && why is null, why, state, ownForm));

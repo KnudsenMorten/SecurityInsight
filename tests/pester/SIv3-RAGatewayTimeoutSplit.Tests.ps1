@@ -144,7 +144,7 @@ Describe '#1155 the engine wiring' {
     It 'the end of the run says the runs-in-a-row line, and from 3 runs the uplink''s cause carries it' {
         $script:Engine | Should -Match 'Get-RAIncompleteStreak -History'
         $script:Engine | Should -Match 'has NOT been complete on \{1\} runs in a row'
-        $script:Engine | Should -Match 'if \(\$__st\.Runs -ge 3\)'
+        $script:Engine | Should -Match 'if \(\$__st\.Runs -ge 3 -and @\(\$__incNames\) -contains \[string\]\$__in\)' -Because 'only a report that is not complete in THIS run gets the line'
         $script:Engine | Should -Match 'not complete on \{1\} runs in a row \(since'
     }
 }

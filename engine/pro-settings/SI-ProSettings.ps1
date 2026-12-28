@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     SECURITYINSIGHT PRO -- THE SETTINGS STORE (REQUIREMENTS §9.2, Pro-1).
 
@@ -17,15 +17,20 @@
 #>
 
 $script:SIProRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# DATA-SI3-B004: a catalog key that gave a setting read under another name a proper one -- the settings layer sets the name
+# the code reads today too (key -> the old names). SI_HB_STATS_COUNT_REFRESHABLE (SI-HeartbeatFields.ps1) is read as it is.
+$script:SIProSettingAliases = @{ SI_Heartbeat_StatsCountRefreshable = @('SI_HB_STATS_COUNT_REFRESHABLE') }
 # Azure access (Log Analytics: has any run ever ended well -- Get-SIProSettingsGoodRunCount): plain REST, no modules
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../_shared/SI-AzRest.ps1') }
-if (-not (Get-Command Test-SISettingValue -ErrorAction SilentlyContinue)) {
+if (-not (Get-Command Test-SISettingValue -ErrorAction SilentlyContinue) -or $null -eq $script:SIJsonPatterns) {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Settings.ps1'))
 }
 # Phase C: templates, item overrides, exemptions and the materialisation of every configuration family.
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ProConfig.ps1'))
 # #260: the audit trail's PowerShell writer (Write-SIAuditEvent) -- every Pro tool that opens the store can record its steps.
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Audit.ps1'))
+# (3.1.115) the settings that wait in the settings move's record: which names, and the check of such a row (Read-SIProHeldSettings)
+. ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-WaitingSettings.ps1'))
 # the install's update ring (Read-SIInstallRingFacts): read at run start for the ring every status report carries
 if (-not (Get-Command -Name Read-SIInstallRingFacts -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallRing.ps1')) }
 
@@ -83,13 +88,18 @@ function New-SIProSettingsStore {
     #>
     # -Connect (tests): { } answering a NEW, unopened SqlConnection -- the store's own seam then runs over it, every rule the same
     # (no token: the connection signs in as it was made)
-    param([string]$Server, [string]$Database, [string]$AppId, [string]$TenantId, [string]$CertThumbprint, [scriptblock]$Invoke, [scriptblock]$Connect)
+    # -AccessToken: { } answering a database access token (the setup sign-in's, the update's) -- the store makes its own connections
+    # with it (its one connection factory, the retried open, the fresh-token open); never a connection of the caller's
+    param([string]$Server, [string]$Database, [string]$AppId, [string]$TenantId, [string]$CertThumbprint, [scriptblock]$Invoke, [scriptblock]$Connect, [scriptblock]$AccessToken)
     if (-not $Invoke) {
         if ([string]::IsNullOrWhiteSpace($Server) -or [string]::IsNullOrWhiteSpace($Database)) { throw 'the Pro database is not configured (SI_ProSqlServer / SI_ProSqlDatabase)' }
         $srv = $Server; $db = $Database; $app = $AppId; $ten = $TenantId
         $tokenCache = @{ Token = $null; Until = [datetime]::MinValue }
         if ($Connect) {
             $getToken = { param([switch]$Fresh) '' }
+        } elseif ($AccessToken) {
+            $atFn = $AccessToken
+            $getToken = { param([switch]$Fresh) [string](& $atFn) }.GetNewClosure()
         } elseif ($global:SI_UseManagedIdentity) {
             # #211 (2): a container signed in as the job's managed identity (#209) -- Pro is container-only. The SQL
             # token comes from the identity endpoint; no certificate exists there.
@@ -225,6 +235,31 @@ function Read-SIProSettings {
        @(Read-SIProSettings) counts rows, not result sets). #>
     param([Parameter(Mandatory)]$Store)
     & $Store.Invoke 'SELECT Name, Scope, ValueJson, KeyVaultSecretName, CONVERT(varchar(30), CONVERT(bigint, RowVersion)) AS Version FROM cfg.Setting' @{} 'reader' | ForEach-Object { $_ }
+}
+
+function Read-SIProHeldSettings {
+    <#
+        DATA-SI3-B004 (3.1.115): the settings an update keeps in its own record (cfg.InstallState 'DataMove', heldRows) from its step 1d until
+        every job runs a release that knows them (container\updater\_shared\SI-UpdaterDataMove.ps1). They are settings of this install: a
+        job of this release that starts before they are written reads them HERE, as cfg.Setting rows. Read BEFORE cfg.Setting: a row
+        written in between is then found there. A record that cannot be read throws, as the settings do. A row that does not pass the
+        check (SI-WaitingSettings.ps1: a name this release does not know, a scope or a value that does not fit) is named and passed over,
+        never a stop: a later release may keep its own names there. -Catalog: this release's settings catalog.
+    #>
+    param([Parameter(Mandatory)]$Store, [AllowEmptyCollection()][object[]]$Catalog)
+    $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'DataMove' AND Value LIKE N'%heldRows%';" @{} 'reader' | ForEach-Object { $_ }) | Select-Object -First 1
+    $text = "$(if ($row -is [System.Collections.IDictionary]) { $row['Value'] } elseif ($row -and $row.PSObject.Properties['Value']) { $row.Value })"   # (no record = an empty text, never $null)
+    if (-not $text.Contains('"heldRows"')) { return }
+    if (-not $Catalog) { $Catalog = @(Get-SISettingsCatalog -SIRoot $script:SIProRoot) }
+    $byName = Get-SIWaitingSettingMap -Catalog $Catalog
+    foreach ($h in @((ConvertFrom-Json -InputObject $text).heldRows)) {
+        if (-not $h -or -not $h.n) { continue }
+        $bad = Get-SIWaitingSettingProblem -Row $h -ByName $byName
+        if ($bad) { Write-Host ('[pro-settings] {0} ({1}) waits in the update''s record and is passed over: {2}' -f $h.n, $h.s, $bad); continue }
+        # (j: a value that was not copied into the record -- it arrives with the update's own write)
+        if ($h.j) { Write-Host ('[pro-settings] {0} ({1}) arrives with the update''s own write; this run uses its default' -f $h.n, $h.s); continue }
+        if ($h.n) { [pscustomobject]@{ Name = [string]$h.n; Scope = [string]$h.s; ValueJson = $h.v; KeyVaultSecretName = $h.k; Version = '' } }
+    }
 }
 
 # WHICH KEY VAULT SECRET A SECRET SETTING MAY NAME -- the SAME lists as the web app's SecretSettingPolicy.cs
@@ -585,7 +620,7 @@ function Send-SIProSettingsFailureRow {
     try {
         $msg = ConvertTo-SIProSafeText $Message
         if ($Version) { $msg = '{0} [settings version {1}]' -f $msg, $Version }
-        $ctx = [pscustomobject]@{ RunId = $runId; Engine = $Engine; ShardIndex = 0; ShardCount = 1; StartedAt = $StartedAt.ToUniversalTime(); CollectionTime = [datetime]::SpecifyKind($StartedAt.ToUniversalTime(), [DateTimeKind]::Utc); FailedStep = 'settings' }
+        $ctx = [pscustomobject]@{ RunId = $runId; Engine = $Engine; ShardIndex = 0; ShardCount = 1; StartedAt = $StartedAt.ToUniversalTime(); CollectionTime = [datetime]::SpecifyKind($StartedAt.ToUniversalTime(), [DateTimeKind]::Utc); FailedStep = 'settings'; NotStarted = $true }
         if ($Send) {
             & $Send $ctx $ExitReason $msg
             $status = 'handed to the run-health sender'
@@ -678,7 +713,10 @@ function Invoke-SIProSettingsLayer {
         $readTry = 0
         while ($true) {
             try {
-                $rows = @(Read-SIProSettings -Store $Store); $docRows = @(Read-SIProDocuments -Store $Store)
+                $waitRows = @(Read-SIProHeldSettings -Store $Store -Catalog $Catalog); $rows = @(Read-SIProSettings -Store $Store)
+                # (a row of cfg.Setting is the newer one)
+                foreach ($w in $waitRows) { if (-not @($rows | Where-Object { [string]$_.Name -eq $w.Name -and [string]$_.Scope -eq $w.Scope }).Count) { $rows += $w } }
+                $docRows = @(Read-SIProDocuments -Store $Store)
                 $tplRows = @(Read-SIProTemplates -Store $Store); $ovrRows = @(Read-SIProItemOverrides -Store $Store); $exRows = @(Read-SIProExemptions -Store $Store)
                 # the shipped bodies the stale overrides were made on -- for the additive upgrade (only those rows are read)
                 # (never fails the run: without them an override behind the shipped content stays as stored, upgrade available)
@@ -706,6 +744,17 @@ function Invoke-SIProSettingsLayer {
         # the connection already open -- never a second sign-in at run end. Never fails the run.
         $global:SI_InstallRingFacts = $null
         if (Get-Command -Name Read-SIInstallRingFacts -ErrorAction SilentlyContinue) { $global:SI_InstallRingFacts = Read-SIInstallRingFacts -Store $Store }
+        # DATA-SI3-B004 (review 3.1.112 B2): the install's WIRING that is no customer setting -- the identity ledger's server and
+        # database, the web app's sign-in app (cfg.InstallState 'InstallNames') and the vulnerability close-loop's database (its
+        # connector row) -- as the globals the engines read (SI_LedgerSqlServer, SI_LedgerDatabase, SI_Management_AppId,
+        # SI_VulnSync_SqlServer / _SqlDatabase). Read on the connection already open; never fails the run.
+        try {
+            if (-not (Get-Command -Name Set-SIInstallWiringGlobals -ErrorAction SilentlyContinue)) {
+                $inl = [System.IO.Path]::Combine($script:SIProRoot, 'engine', '_shared', 'SI-InstallNames.ps1')
+                if (Test-Path -LiteralPath $inl) { . $inl }
+            }
+            if (Get-Command -Name Set-SIInstallWiringGlobals -ErrorAction SilentlyContinue) { $null = Set-SIInstallWiringGlobals -Store $Store }
+        } catch { }
         # #517: the same store records Invardia's "your licence was re-issued" answer for the updater (SI-TelemetrySend) --
         # never a second sign-in at run end
         $global:SI_ProSettingsStore = $Store
@@ -783,6 +832,8 @@ function Invoke-SIProSettingsLayer {
             $hostWhy = Test-SIProSettingHost -Name $k -Value $c.Values[$k]
             if ($hostWhy) { Write-Warning ('[pro-settings] {0} is not used in this run: {1}. The value from the job''s own settings applies.' -f $k, $hostWhy); continue }
             Set-Variable -Name $k -Value $c.Values[$k] -Scope Global
+            # DATA-SI3-B004: a catalog key that gave a setting a proper name -- the name the code reads today gets the same value
+            foreach ($al in @($(if ($script:SIProSettingAliases.Contains($k)) { $script:SIProSettingAliases[$k] }))) { Set-Variable -Name $al -Value $c.Values[$k] -Scope Global }
         }
         # MAIL-1: every mail's footer and subject name the environment as the web app's header does -- its name, tenant name and
         # address are web-app settings (scope engine:management-web); read here (read only, plain text) for the mail transport.
@@ -832,6 +883,7 @@ function Invoke-SIProSettingsLayer {
         }
         if ($m.TemplateVersion) {
             $global:SI_ProTemplateVersion = $m.TemplateVersion
+            $global:SI_ProDisabledItems = @($m.Disabled | ForEach-Object { [string]$_ })   # 3.1.121: a run names the reports that are switched off
             # #250: template versions are their own series (pack 1.0, 1.1, ...); the code ships one of them
             $shippedPack = Get-SIProShippedPackInfo -SIRoot $script:SIProRoot
             $fam = [string[]]@($m.Families.Keys); [Array]::Sort($fam, [System.StringComparer]::Ordinal)
@@ -850,6 +902,16 @@ function Invoke-SIProSettingsLayer {
         if ($Store.Invoke -and (Get-Command -Name Invoke-SIChangeAttributionApply -ErrorAction SilentlyContinue)) {
             try { $applied = Invoke-SIChangeAttributionApply -Invoke $Store.Invoke -Job $Engine -Log { param($l, $msg) Write-Host ('[pro-settings] {0}' -f $msg) -ForegroundColor Yellow } } catch { $applied = 0 }
             if ($applied -gt 0) { Write-Host ('[pro-settings] {0} change(s) committed in the web app are in force from this run (recorded on the audit trail with who asked for them)' -f $applied) }
+        }
+        # DATA-SI3-030: the install's RECORDED edition (cfg.InstallState 'Edition', written only by cfg.InstallEditionSet) for the
+        # one seam Get-SIRecordedEdition (engine\_shared\SI-InstallEdition.ps1). No row = not set (the readers' own default applies).
+        $global:SI_InstallEdition = $null
+        if ($Store.Invoke) {
+            try {
+                $edRow = @(& $Store.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'Edition';" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $edVal = if ($edRow -is [System.Collections.IDictionary]) { [string]$edRow['Value'] } elseif ($edRow) { [string]$edRow.Value } else { '' }
+                if ($edVal.Trim().ToLowerInvariant() -in 'pro', 'community') { $global:SI_InstallEdition = $edVal.Trim().ToLowerInvariant() }
+            } catch { Write-Host ('[pro-settings] the recorded edition could not be read ({0}) -- not set for this run' -f $_.Exception.Message) -ForegroundColor Yellow }
         }
         [pscustomobject]@{ Store = $Store.Name; Values = $c.Values.Count; Secrets = $c.Secrets.Count; Documents = @($d.Documents).Count
             Items = @($m.Items).Count; Disabled = @($m.Disabled).Count; Exemptions = @($x.Active).Count; TemplateVersion = $m.TemplateVersion
@@ -996,7 +1058,8 @@ INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, 
 VALUES (@Key, 'document', @Kind, @Action, @old, @Body, @By, @Reason);
 COMMIT;
 '@
-    & $Store.Invoke $sql ([ordered]@{ Kind = $Kind; Key = $Key; Action = $Action; Body = $text; By = $ChangedBy; Reason = $Reason }) 'nonquery'
+    if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-SqlRetry.ps1')) }
+    Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Mode nonquery -Sql $sql -Params ([ordered]@{ Kind = $Kind; Key = $Key; Action = $Action; Body = $text; By = $ChangedBy; Reason = $Reason })
 }
 
 function Get-SIProDocumentImportPlan {
@@ -1228,83 +1291,245 @@ function Get-SIProImportPlan {
     [pscustomobject]@{ Rows = $rows.ToArray(); Skipped = $skipped.ToArray(); Overrides = $overrides.ToArray() }
 }
 
-function Get-SIProImportSettingGuard {
+function Get-SIProImportGuardKey {
     <#
-        DATA-SI3-019. PURE. Which planned setting rows the import may write, compared with what cfg.Setting holds NOW -- the
-        import never overwrites a value someone changed since it was imported. Per row (Name + Scope, case-insensitive):
+        DATA-SI3-019. PURE. The key the import guard pairs a planned row with its database row by (lower case):
+          setting    Name|Scope         (plan row and cfg.Setting row)
+          document   Kind|Key           (plan row and cfg.Document row)
+          override   Kind|ItemKey       (plan row: Key -- cfg.ItemOverride row: ItemKey)
+          connector  Name               (plan row: Definition.Name -- cfg.Connector row: Name; a forced entry may be the name itself)
+    #>
+    param([Parameter(Mandatory)][ValidateSet('setting', 'document', 'override', 'connector')][string]$Entity, $Item)
+    if ($null -eq $Item) { return '' }
+    if ($Item -is [string]) { return $Item.Trim().ToLowerInvariant() }
+    $val = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $k = switch ($Entity) {
+        'setting'   { '{0}|{1}' -f ([string](& $val $Item 'Name')).Trim(), ([string](& $val $Item 'Scope')).Trim() }
+        'document'  { '{0}|{1}' -f ([string](& $val $Item 'Kind')).Trim(), ([string](& $val $Item 'Key')).Trim() }
+        'override'  {
+            $ik = & $val $Item 'ItemKey'; if ($null -eq $ik) { $ik = & $val $Item 'Key' }
+            '{0}|{1}' -f ([string](& $val $Item 'Kind')).Trim(), ([string]$ik).Trim()
+        }
+        'connector' {
+            $d = & $val $Item 'Definition'
+            $n = if ($null -ne $d) { & $val $d 'Name' } else { & $val $Item 'Name' }
+            ([string]$n).Trim()
+        }
+    }
+    ([string]$k).ToLowerInvariant()
+}
+
+function Get-SIProImportGuard {
+    <#
+        DATA-SI3-019. PURE. Which planned rows the import may write, compared with what the database holds NOW -- the import
+        never overwrites a value someone changed since it was imported. One rule for the four imported tables:
+          -Entity setting    cfg.Setting       key Name + Scope    same = the value (canonical JSON) or the Key Vault name
+          -Entity document   cfg.Document      key Kind + Key      same = the body (canonical JSON; a tier rule's YAML as text)
+          -Entity override   cfg.ItemOverride  key Kind + ItemKey  same = State + Format + body (canonical JSON; YAML as text)
+          -Entity connector  cfg.Connector     key Name            same = the connector plan's own 'same' (it compared already)
+        Per row:
           no row in the database                         -> Write
-          the database already holds the same value      -> Same (nothing written, no change-log row: a re-run is idempotent)
+          the database already holds the same            -> Same (nothing written, no change-log row: a re-run is idempotent)
           the row was last written by an import          -> Write ('<who> (import)': the file is still its source)
           the row was last written by anyone else        -> Kept (a person in the web app, the updater, a setup step): the
                                                             database value stays; reported with both values, never silent
         The WRITER decides, not the time: the guided install rewrites the file's configuration block right before every
-        import, so the file always looks newer. -Forced (Name, Scope): the tagging write switches the v2.2 import check forces
-        OFF (V1-PARITY-1) -- always written, a deliberate safety step.
-        A RESET counts as a change too: the web app's "Reset to default" DELETES the row (with a cfg.ChangeLog 'Reset'), so
-        "no row" is not always "never set". -Resets: for a Name + Scope with no row, its LATEST cfg.ChangeLog entry when that is
-        a Reset (Name, Scope, Action, ChangedBy, ChangedAt; Read-SIProImportSettingResets). Reset by anyone but an import ->
-        Kept (no row = the default stays); reset by an import, or no reset -> Write.
-        -Rows: the plan's rows (Name, Scope, Value | KeyVaultSecretName, Line, Source); -Existing: cfg.Setting rows (Name, Scope,
-        ValueJson, KeyVaultSecretName, UpdatedAt, UpdatedBy). Returns @{ Write; Same; Kept } -- Kept: Name, Scope, FileValue,
-        FileSource, SqlValue, UpdatedBy, UpdatedAt, Text (the one line).
+        import, so the file always looks newer. -Forced: always written, a deliberate safety step -- the tagging write
+        switches the v2.2 import check forces OFF (settings, Name + Scope) and the ServiceNow connectors it imports DISARMED
+        (connectors, by name) (V1-PARITY-1).
+        A RESET counts as a change too (settings): the web app's "Reset to default" DELETES the row (with a cfg.ChangeLog
+        'Reset'), so "no row" is not always "never set". -Resets: for a Name + Scope with no row, its LATEST cfg.ChangeLog entry
+        when that is a Reset (Name, Scope, Action, ChangedBy, ChangedAt; Read-SIProImportSettingResets). Reset by anyone but an
+        import -> Kept (no row = the default stays); reset by an import, or no reset -> Write.
+        -Rows: the plan's rows (setting: Name, Scope, Value | KeyVaultSecretName, Line, Source; document: Kind, Key, Body,
+        Source; override: Kind, Key, State, Body, Format, Source; connector: Action, Definition); -Existing: the table's rows
+        (Read-SIProImportRows). Returns @{ Write; Same; Kept } -- Kept: Entity, Key, Name, Scope, FileValue, FileSource,
+        SqlValue, UpdatedBy, UpdatedAt, Text (the one line).
     #>
-    param([AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyCollection()][object[]]$Existing = @(), [AllowEmptyCollection()][object[]]$Forced = @(),
+    param([Parameter(Mandatory)][ValidateSet('setting', 'document', 'override', 'connector')][string]$Entity,
+          [AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyCollection()][object[]]$Existing = @(), [AllowEmptyCollection()][object[]]$Forced = @(),
           [AllowEmptyCollection()][object[]]$Resets = @())
     $val = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-    $key = { param($n, $s) ('{0}|{1}' -f ([string]$n).Trim(), ([string]$s).Trim()).ToLowerInvariant() }
     # one JSON text per value whatever its spacing; a one-item list stays a list (-NoEnumerate where the runtime has it)
     $noEnum = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')
     $canon = { param([string]$t) if ([string]::IsNullOrWhiteSpace($t)) { return '' }
         try { $o = if ($noEnum) { ConvertFrom-Json -InputObject $t -NoEnumerate -ErrorAction Stop } else { ConvertFrom-Json -InputObject $t -ErrorAction Stop }; ConvertTo-Json -InputObject $o -Compress -Depth 20 } catch { $t.Trim() } }
-    $have = @{}; foreach ($e in @($Existing | Where-Object { $null -ne $_ })) { $have[(& $key (& $val $e 'Name') (& $val $e 'Scope'))] = $e }
-    $force = @{}; foreach ($f in @($Forced | Where-Object { $null -ne $_ })) { $force[(& $key (& $val $f 'Name') (& $val $f 'Scope'))] = $true }
-    $reset = @{}; foreach ($x in @($Resets | Where-Object { $null -ne $_ -and [string](& $val $_ 'Action') -eq 'Reset' })) { $reset[(& $key (& $val $x 'Name') (& $val $x 'Scope'))] = $x }
+    # text (a tier rule's YAML): the comments matter, line endings and a leading BOM do not
+    $plain = { param($t) if ($null -eq $t) { '' } else { ([string]$t).TrimStart([char]0xFEFF).Replace("`r`n", "`n").Trim() } }
+    $short = { param($t) $s = & $plain $t; if (-not $s) { 'empty' } else {
+        $h = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+        '{0} characters, SHA-256 {1}...' -f $s.Length, $h } }
+    $have = @{}; foreach ($e in @($Existing | Where-Object { $null -ne $_ })) { $have[(Get-SIProImportGuardKey -Entity $Entity -Item $e)] = $e }
+    $force = @{}; foreach ($f in @($Forced | Where-Object { $null -ne $_ })) { $force[(Get-SIProImportGuardKey -Entity $Entity -Item $f)] = $true }
+    # settings only: a web-app "Reset to default" with no row left (DATA-SI3-019 review)
+    $reset = @{}
+    if ($Entity -eq 'setting') { foreach ($x in @($Resets | Where-Object { $null -ne $_ -and [string](& $val $_ 'Action') -eq 'Reset' })) { $reset[(Get-SIProImportGuardKey -Entity setting -Item $x)] = $x } }
     $write = New-Object System.Collections.Generic.List[object]; $same = New-Object System.Collections.Generic.List[object]; $kept = New-Object System.Collections.Generic.List[object]
     $when = { param($at) if ($at -is [datetime]) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } elseif ($at) { [string]$at } else { 'an unknown time' } }
     $fileOf = { param($r) $kv = [string](& $val $r 'KeyVaultSecretName'); if ($kv) { "Key Vault secret '$kv'" } else { ConvertTo-Json -InputObject (& $val $r 'Value') -Compress -Depth 20 } }
     $srcOf = { param($r) $s = [string](& $val $r 'Source'); if (-not $s) { $s = 'the custom file' }; $l = & $val $r 'Line'; if ($null -ne $l -and "$l" -ne '' -and "$l" -ne '0') { $s = '{0}, line {1}' -f $s, $l }; $s }
     foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
-        $k = & $key $r.Name $r.Scope
+        $k = Get-SIProImportGuardKey -Entity $Entity -Item $r
         $cur = $have[$k]
+        if ($Entity -eq 'connector' -and [string](& $val $r 'Action') -eq 'same') { $same.Add($r); continue }
         if ($null -eq $cur) {
-            # no row: written -- unless someone other than an import RESET it (the web app's "Reset to default"); then the
-            # default stays, reported like every other kept setting (a forced V1-parity row is still written)
+            # an item going back to its template that has no row: nothing to remove
+            if ($Entity -eq 'override' -and [string](& $val $r 'State') -eq 'inherit') { $same.Add($r); continue }
+            # a setting with no row: written -- unless someone other than an import RESET it (the web app's "Reset to
+            # default"); then the default stays, reported like every other kept setting (a forced V1-parity row is still written)
             $rs = $reset[$k]
             $rsBy = if ($rs) { ([string](& $val $rs 'ChangedBy')).Trim() } else { '' }
             if ($rs -and -not $force.ContainsKey($k) -and $rsBy -notmatch '\(import\)$') {
                 $who = if ($rsBy) { $rsBy } else { 'an unknown writer' }; $atText = & $when (& $val $rs 'ChangedAt')
                 $fileVal = & $fileOf $r; $src = & $srcOf $r
-                $kept.Add([pscustomobject]@{ Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = 'the default (reset)'; UpdatedBy = $who; UpdatedAt = $atText
+                $kept.Add([pscustomobject]@{ Entity = $Entity; Key = $k; Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = 'the default (reset)'; UpdatedBy = $who; UpdatedAt = $atText
                     Text = ('{0} ({1}) = the default -- reset to the default by {2} at {3} after it was imported; the file ({4}) says {5} -- the default stays (change it on the Settings page)' -f $r.Name, $r.Scope, $who, $atText, $src, $fileVal) })
                 continue
             }
             $write.Add($r); continue
         }
-        $kvNew = [string](& $val $r 'KeyVaultSecretName'); $kvCur = [string](& $val $cur 'KeyVaultSecretName')
-        $isSame = if ($kvNew) { $kvCur -and $kvNew.Trim() -ieq $kvCur.Trim() }
-                  else { -not $kvCur -and (& $canon (ConvertTo-SIJsonText (& $val $r 'Value'))) -ceq (& $canon ([string](& $val $cur 'ValueJson'))) }
+        $isSame = $false
+        switch ($Entity) {
+            'setting' {
+                $kvNew = [string](& $val $r 'KeyVaultSecretName'); $kvCur = [string](& $val $cur 'KeyVaultSecretName')
+                $isSame = if ($kvNew) { $kvCur -and $kvNew.Trim() -ieq $kvCur.Trim() }
+                          else { -not $kvCur -and (& $canon (ConvertTo-SIJsonText (& $val $r 'Value'))) -ceq (& $canon ([string](& $val $cur 'ValueJson'))) }
+            }
+            'document' {
+                $isSame = if ([string](& $val $r 'Kind') -eq 'rule') { (& $plain (& $val $r 'Body')) -ceq (& $plain (& $val $cur 'Body')) }
+                          else { (& $canon (& $plain (& $val $r 'Body'))) -ceq (& $canon (& $plain (& $val $cur 'Body'))) }
+            }
+            'override' {
+                $stNew = [string](& $val $r 'State'); $stCur = [string](& $val $cur 'State')
+                $fmNew = [string](& $val $r 'Format'); $fmCur = [string](& $val $cur 'Format')
+                $isSame = $stNew -ieq $stCur -and (-not $fmNew -or -not $fmCur -or $fmNew -ieq $fmCur)
+                if ($isSame -and $stNew -eq 'override') {
+                    $fm = if ($fmNew) { $fmNew } else { $fmCur }
+                    $isSame = if ($fm -eq 'yaml') { (& $plain (& $val $r 'Body')) -ceq (& $plain (& $val $cur 'BodyJson')) }
+                              else { (& $canon (& $plain (& $val $r 'Body'))) -ceq (& $canon (& $plain (& $val $cur 'BodyJson'))) }
+                }
+            }
+            'connector' { $isSame = $false }   # the plan's 'same' was taken above: a row here differs
+        }
         if ($isSame) { $same.Add($r); continue }
         if ($force.ContainsKey($k)) { $write.Add($r); continue }
         $by = ([string](& $val $cur 'UpdatedBy')).Trim()
         if ($by -match '\(import\)$') { $write.Add($r); continue }
         $at = & $val $cur 'UpdatedAt'
         $atText = if ($at -is [datetime]) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } elseif ($at) { [string]$at } else { 'an unknown time' }
-        $fileVal = if ($kvNew) { "Key Vault secret '$kvNew'" } else { ConvertTo-Json -InputObject (& $val $r 'Value') -Compress -Depth 20 }
-        $sqlVal = if ($kvCur) { "Key Vault secret '$kvCur'" } else { [string](& $canon ([string](& $val $cur 'ValueJson'))) }
-        $src = [string](& $val $r 'Source'); if (-not $src) { $src = 'the custom file' }
-        $line = & $val $r 'Line'
-        if ($null -ne $line -and "$line" -ne '' -and "$line" -ne '0') { $src = '{0}, line {1}' -f $src, $line }
         $who = if ($by) { $by } else { 'an unknown writer' }
-        $kept.Add([pscustomobject]@{ Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = $sqlVal; UpdatedBy = $who; UpdatedAt = $atText
-            Text = ('{0} ({1}) = {2} -- changed in the database by {3} at {4} after it was imported; the file ({5}) says {6} -- the database value stays (change it on the Settings page)' -f $r.Name, $r.Scope, $sqlVal, $who, $atText, $src, $fileVal) })
+        $src = [string](& $val $r 'Source')
+        if ($Entity -eq 'setting') {
+            # DATA-SI3-019 as first built: the words and values of a kept setting are unchanged
+            $kvNew = [string](& $val $r 'KeyVaultSecretName'); $kvCur = [string](& $val $cur 'KeyVaultSecretName')
+            $fileVal = if ($kvNew) { "Key Vault secret '$kvNew'" } else { ConvertTo-Json -InputObject (& $val $r 'Value') -Compress -Depth 20 }
+            $sqlVal = if ($kvCur) { "Key Vault secret '$kvCur'" } else { [string](& $canon ([string](& $val $cur 'ValueJson'))) }
+            if (-not $src) { $src = 'the custom file' }
+            $line = & $val $r 'Line'
+            if ($null -ne $line -and "$line" -ne '' -and "$line" -ne '0') { $src = '{0}, line {1}' -f $src, $line }
+            $kept.Add([pscustomobject]@{ Entity = $Entity; Key = $k; Name = [string]$r.Name; Scope = [string]$r.Scope; FileValue = $fileVal; FileSource = $src; SqlValue = $sqlVal; UpdatedBy = $who; UpdatedAt = $atText
+                Text = ('{0} ({1}) = {2} -- changed in the database by {3} at {4} after it was imported; the file ({5}) says {6} -- the database value stays (change it on the Settings page)' -f $r.Name, $r.Scope, $sqlVal, $who, $atText, $src, $fileVal) })
+            continue
+        }
+        switch ($Entity) {
+            'document' {
+                $name = '{0}/{1}' -f (& $val $r 'Kind'), (& $val $r 'Key'); $scope = 'document'
+                $fileVal = & $short (& $val $r 'Body'); $sqlVal = & $short (& $val $cur 'Body')
+                $where = 'change it on its page in the web app'
+            }
+            'override' {
+                $name = '{0}/{1}' -f (& $val $r 'Kind'), (& $val $r 'Key'); $scope = 'item'
+                $fileVal = '{0}, {1}' -f (& $val $r 'State'), (& $short (& $val $r 'Body')); $sqlVal = '{0}, {1}' -f (& $val $cur 'State'), (& $short (& $val $cur 'BodyJson'))
+                $where = 'change it on its page in the web app'
+            }
+            'connector' {
+                $d = & $val $r 'Definition'
+                $name = 'connector/{0}' -f (& $val $d 'Name'); $scope = 'connector'
+                $desc = { param($o) 'enabled {0}, mode {1}, create {2}, close {3}' -f ([bool](& $val $o 'Enabled') -and "$(& $val $o 'Enabled')" -ne '0'), (& $val $o 'Mode'), ([bool](& $val $o 'AllowCreate') -and "$(& $val $o 'AllowCreate')" -ne '0'), ([bool](& $val $o 'AllowClose') -and "$(& $val $o 'AllowClose')" -ne '0') }
+                $fileVal = & $desc $d; $sqlVal = & $desc $cur
+                if (-not $src) { $src = 'the close-loop settings (SI_VulnSync_*)' }
+                $where = 'change it on the Connectors page'
+            }
+        }
+        if (-not $src) { $src = 'the custom files' }
+        $kept.Add([pscustomobject]@{ Entity = $Entity; Key = $k; Name = $name; Scope = $scope; FileValue = $fileVal; FileSource = $src; SqlValue = $sqlVal; UpdatedBy = $who; UpdatedAt = $atText
+            Text = ('{0} ({1}) = {2} -- changed in the database by {3} at {4} after it was imported; the file ({5}) says {6} -- the database value stays ({7})' -f $name, $scope, $sqlVal, $who, $atText, $src, $fileVal, $where) })
     }
     [pscustomobject]@{ Write = $write.ToArray(); Same = $same.ToArray(); Kept = $kept.ToArray() }
+}
+
+function Get-SIProImportSettingGuard {
+    <# DATA-SI3-019. PURE. The import guard for settings (Get-SIProImportGuard -Entity setting): -Rows the plan's rows,
+       -Existing the cfg.Setting rows, -Forced the V1-parity forced rows (Name, Scope), -Resets the web app's resets with no row
+       left (Read-SIProImportSettingResets). Returns @{ Write; Same; Kept }. #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyCollection()][object[]]$Existing = @(), [AllowEmptyCollection()][object[]]$Forced = @(),
+          [AllowEmptyCollection()][object[]]$Resets = @())
+    Get-SIProImportGuard -Entity setting -Rows $Rows -Existing $Existing -Forced $Forced -Resets $Resets
+}
+
+function Read-SIProImportRows {
+    <# DATA-SI3-019. The rows the import guard compares with (their key, value, writer and time), one per pipeline item. A
+       database without the table reads as no rows; any other failure throws -- nothing is written blind. #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('setting', 'document', 'override', 'connector')][string]$Entity)
+    $sql = switch ($Entity) {
+        'setting'   { "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT Name, Scope, ValueJson, KeyVaultSecretName, UpdatedAt, UpdatedBy FROM cfg.Setting;" }
+        'document'  { "IF OBJECT_ID(N'cfg.Document') IS NOT NULL SELECT Kind, [Key], Body, UpdatedAt, UpdatedBy FROM cfg.Document;" }
+        'override'  { "IF OBJECT_ID(N'cfg.ItemOverride') IS NOT NULL SELECT Kind, ItemKey, State, BodyJson, Format, UpdatedAt, UpdatedBy FROM cfg.ItemOverride;" }
+        'connector' { "IF OBJECT_ID(N'cfg.Connector') IS NOT NULL SELECT Name, Kind, CONVERT(int, Enabled) AS Enabled, Mode, CONVERT(int, AllowCreate) AS AllowCreate, CONVERT(int, AllowClose) AS AllowClose, UpdatedAt, UpdatedBy FROM cfg.Connector;" }
+    }
+    & $Store.Invoke $sql @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }
 }
 
 function Read-SIProImportSettingRows {
     <# DATA-SI3-019. The cfg.Setting rows the import guard compares with (with their writer and time), one per pipeline item. #>
     param([Parameter(Mandatory)]$Store)
-    & $Store.Invoke "IF OBJECT_ID(N'cfg.Setting') IS NOT NULL SELECT Name, Scope, ValueJson, KeyVaultSecretName, UpdatedAt, UpdatedBy FROM cfg.Setting;" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }
+    Read-SIProImportRows -Store $Store -Entity setting
+}
+
+function Invoke-SIProImportWrites {
+    <#
+        DATA-SI3-019. The import's writes for one table: the table is read, Get-SIProImportGuard decides, and ONLY the rows it
+        allows are written -- each through the table's own writer, unchanged (Set-SIProSetting, Set-SIProDocument,
+        Set-SIProItem, Set-SIConnector: validated, with its cfg.ChangeLog row). -By: the import's actor ('<who> (import)').
+        -Catalog: the settings catalog (setting); -Context: Get-SIProConfigContext's result (override). A database that cannot
+        be read throws: nothing is written blind over a value that may have been changed in the web app. A control switch is
+        written like any other setting (no second approval -- owner 2026-12-22); its write is audited and alerted by the
+        writer. A failed write throws. Returns @{ Write (written); Same; Kept }.
+    #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('setting', 'document', 'override', 'connector')][string]$Entity,
+          [AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyCollection()][object[]]$Forced = @(), [Parameter(Mandatory)][string]$By,
+          [object[]]$Catalog, $Context)
+    if ($Entity -eq 'setting' -and -not $Catalog) { throw 'the settings import needs the settings catalog (-Catalog)' }
+    $existing = @(Read-SIProImportRows -Store $Store -Entity $Entity)
+    # settings: a web-app "Reset to default" (no row left) is a change too (DATA-SI3-019 review)
+    $resets = if ($Entity -eq 'setting') { @(Read-SIProImportSettingResets -Store $Store) } else { @() }
+    $g = Get-SIProImportGuard -Entity $Entity -Rows $Rows -Existing $existing -Forced $Forced -Resets $resets
+    $written = New-Object System.Collections.Generic.List[object]
+    foreach ($r in @($g.Write)) {
+        switch ($Entity) {
+            'setting' {
+                $srcText = if ($r.PSObject.Properties['Source'] -and $r.Source) { [string]$r.Source } else { 'the custom file' }
+                # a row the import made itself (the v2.2 import check) has no line: the reason names no line
+                if ($r.PSObject.Properties['Line'] -and $null -ne $r.Line -and "$($r.Line)" -ne '' -and "$($r.Line)" -ne '0') { $srcText = '{0}, line {1}' -f $srcText, $r.Line }
+                if ($r.PSObject.Properties['KeyVaultSecretName'] -and $r.KeyVaultSecretName) { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $By -Reason ('imported from {0} (Key Vault reference)' -f $srcText) }
+                else { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $By -Reason ('imported from {0}' -f $srcText) }
+                $written.Add($r)
+            }
+            'document' {
+                Set-SIProDocument -Store $Store -Kind $r.Kind -Key $r.Key -Action Set -Body $r.Body -ChangedBy $By -Reason ('imported from {0}' -f $r.Source)
+                $written.Add($r)
+            }
+            'override' {
+                Set-SIProItem -Store $Store -Kind $r.Kind -Key $r.Key -State $r.State -Body ([string]$r.Body) -Format $r.Format -BaseVersion $r.BaseVersion -BaseHash $r.BaseHash -ChangedBy $By -Reason ('imported from {0}' -f $r.Source) -Context $Context
+                $written.Add($r)
+            }
+            'connector' {
+                Set-SIConnector -Store $Store -Definition $r.Definition -Action Set -ChangedBy $By -Reason 'imported from the close-loop settings (SI_VulnSync_*)'
+                $written.Add($r)
+            }
+        }
+    }
+    [pscustomobject]@{ Write = $written.ToArray(); Same = @($g.Same); Kept = @($g.Kept) }
 }
 
 function Read-SIProImportSettingResets {
@@ -1325,36 +1550,21 @@ SELECT c.Name, c.Scope, c.Action, c.ChangedBy, c.ChangedAt
 }
 
 function Invoke-SIProImportSettingWrites {
-    <#
-        DATA-SI3-019. The import's setting writes: cfg.Setting is read, Get-SIProImportSettingGuard decides, and ONLY the rows
-        it allows are written -- each through Set-SIProSetting (validated, with its cfg.ChangeLog row), unchanged. -By: the
-        import's actor ('<who> (import)'). Returns the guard result. A database that cannot be read throws: nothing is written
-        blind over a value that may have been changed in the web app.
-    #>
+    <# DATA-SI3-019. The import's setting writes (Invoke-SIProImportWrites -Entity setting). Returns @{ Write; Same; Kept }. #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][object[]]$Catalog, [AllowEmptyCollection()][object[]]$Rows = @(),
           [AllowEmptyCollection()][object[]]$Forced = @(), [Parameter(Mandatory)][string]$By)
-    $existing = @(Read-SIProImportSettingRows -Store $Store)
-    $resets = @(Read-SIProImportSettingResets -Store $Store)
-    $g = Get-SIProImportSettingGuard -Rows $Rows -Existing $existing -Forced $Forced -Resets $resets
-    foreach ($r in @($g.Write)) {
-        $srcText = if ($r.PSObject.Properties['Source'] -and $r.Source) { [string]$r.Source } else { 'the custom file' }
-        # a row the import made itself (the v2.2 import check) has no line: the reason names no line
-        if ($r.PSObject.Properties['Line'] -and $null -ne $r.Line -and "$($r.Line)" -ne '' -and "$($r.Line)" -ne '0') { $srcText = '{0}, line {1}' -f $srcText, $r.Line }
-        if ($r.PSObject.Properties['KeyVaultSecretName'] -and $r.KeyVaultSecretName) { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -KeyVaultSecretName $r.KeyVaultSecretName -ChangedBy $By -Reason ('imported from {0} (Key Vault reference)' -f $srcText) }
-        else { Set-SIProSetting -Store $Store -Catalog $Catalog -Name $r.Name -Scope $r.Scope -Action Set -Value $r.Value -ChangedBy $By -Reason ('imported from {0}' -f $srcText) }
-    }
-    $g
+    Invoke-SIProImportWrites -Store $Store -Entity setting -Catalog $Catalog -Rows $Rows -Forced $Forced -By $By
 }
 
 function Add-SIProImportKeptInfo {
-    <# DATA-SI3-019. PURE (changes -Plan). The kept rows become the settings plan's Info entries (the report's "notes --
-       nothing lost": listed, exit code unchanged) and leave its Rows (they were not imported). #>
-    param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$Kept = @())
-    $ks = @{}; foreach ($k in @($Kept | Where-Object { $_ })) { $ks[('{0}|{1}' -f $k.Name, $k.Scope).ToLowerInvariant()] = $true }
+    <# DATA-SI3-019. PURE (changes -Plan). The kept rows become the plan's Info entries (the report's "notes -- nothing
+       lost": listed, exit code unchanged) and leave its Rows (they were not imported). -Entity: which plan (default setting). #>
+    param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$Kept = @(), [ValidateSet('setting', 'document', 'override', 'connector')][string]$Entity = 'setting')
+    $ks = @{}; foreach ($k in @($Kept | Where-Object { $_ })) { $ks[$(if ($k.PSObject.Properties['Key'] -and $k.Key) { [string]$k.Key } else { ('{0}|{1}' -f $k.Name, $k.Scope).ToLowerInvariant() })] = $true }
     $info = @(@($(if ($Plan.PSObject.Properties['Info']) { $Plan.Info })) | Where-Object { $_ }) + @($Kept | Where-Object { $_ } | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Path = $_.FileSource; Reason = ('kept the database value -- {0}' -f $_.Text) } })
     if ($Plan.PSObject.Properties['Info']) { $Plan.Info = $info } else { Add-Member -InputObject $Plan -NotePropertyName Info -NotePropertyValue $info }
-    $Plan.Rows = @(@($Plan.Rows) | Where-Object { $_ -and -not $ks.ContainsKey(('{0}|{1}' -f $_.Name, $_.Scope).ToLowerInvariant()) })
+    $Plan.Rows = @(@($Plan.Rows) | Where-Object { $_ -and -not $ks.ContainsKey((Get-SIProImportGuardKey -Entity $Entity -Item $_)) })
     $Plan
 }
 

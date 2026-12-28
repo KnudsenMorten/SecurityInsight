@@ -163,6 +163,9 @@ public sealed class FindingActionRegistry
     public async Task<bool> LicensedAsync(IFindingAction action, CancellationToken ct) =>
         _licence is null || SI.Management.Web.Licensing.ProFeatures.ForAction(action.Key) is null || await _licence.IsProAsync(ct);
 
+    /// Why a paid action is refused, when a licence is installed that does not count; null = none installed.
+    public async Task<string?> WhyNotAsync(CancellationToken ct) => _licence is null ? null : await _licence.WhyNotAsync(ct);
+
     /// The licence first (<see cref="LicensedAsync"/>), then the action's own role check.
     public async Task<bool> MayUseAsync(IFindingAction action, ClaimsPrincipal user, CancellationToken ct) =>
         await LicensedAsync(action, ct) && await action.OfferedAsync(user, ct);

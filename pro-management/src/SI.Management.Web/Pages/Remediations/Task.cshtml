@@ -25,8 +25,8 @@
                 @if (why.Length > 0) { <dt>Closed because</dt><dd data-task-closed-why>@why</dd> }
                 @if (S("HighestSeverity").Length > 0) { <dt>Highest severity</dt><dd>@S("HighestSeverity")</dd> }
                 @if (S("HighestRiskRating").Length > 0) { <dt>Highest risk rating</dt><dd>@S("HighestRiskRating")</dd> }
-                @if (Model.Number("MaxRiskScore") is { } risk) { <dt>Highest risk score</dt><dd>@Fmt.Score(risk)</dd> }
-                @if (Model.Number("MaxWeightedRisk") is { } wr) { <dt>Highest weighted risk</dt><dd>@Fmt.Score(wr)</dd> }
+                @if (Model.Number("MaxRiskScore") is { } risk) { <dt>Highest risk score</dt><dd>@Found.Highest(risk)</dd> }
+                @if (Model.Number("MaxWeightedRisk") is { } wr) { <dt>Highest weighted risk</dt><dd>@Found.Highest(wr)</dd> }
                 <dt>Findings</dt><dd data-task-findings>@S("Findings")</dd>
                 <dt>CVEs</dt><dd data-task-cves>@S("Cves")</dd>
                 @if (S("Seen").Length > 0) { <dt>Worked out from</dt><dd>@S("Seen")</dd> }

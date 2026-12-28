@@ -431,16 +431,16 @@ Describe 'step 2: the web app moves to ca-si-web' {
         $st = @{ Setting = '"https://old.env.example.io"'; Sqls = (New-Object System.Collections.Generic.List[object]) }
         $store = [pscustomobject]@{ Invoke = { param($sql, $p, $mode)
             $st.Sqls.Add([pscustomobject]@{ Sql = $sql; Mode = $mode })
-            if ($mode -eq 'nonquery') { if ([string]$p['OldJson'] -eq $st.Setting) { $st.Setting = [string]$p['ValueJson'] }; return }
+            if ($sql -match 'EXEC cfg\.SettingSet') { if ([string]$p['OldJson'] -eq $st.Setting) { $st.Setting = [string]$p['ValueJson'] }; return }
             , @([pscustomobject]@{ Value = $st.Setting }) }.GetNewClosure() }
         $r1 = Set-SIUpdaterPublicAddress -Store $store -From 'https://old.env.example.io' -To 'https://new.env.example.io'
         $r1.Why | Should -BeNullOrEmpty
         $r1.Ok | Should -BeTrue
         $st.Setting | Should -Be '"https://new.env.example.io"'
-        $w = @($st.Sqls | Where-Object Mode -eq 'nonquery')
+        # DATA-SI3-B004: one cfg.SettingSet call that writes only while the row still holds the old address (its ChangeLog row there)
+        $w = @($st.Sqls | Where-Object { $_.Sql -match 'EXEC cfg\.SettingSet' })
         $w.Count | Should -Be 1
-        $w[0].Sql | Should -Match 'AND ValueJson = @OldJson'
-        $w[0].Sql | Should -Match 'INSERT cfg\.ChangeLog'
+        $w[0].Sql | Should -Match '@ExpectedValueJson = @OldJson'
         $st.Setting = '"https://si.install-a.example"'
         $r = Set-SIUpdaterPublicAddress -Store $store -From 'https://old.env.example.io' -To 'https://new.env.example.io'
         $r.Ok | Should -BeFalse; $r.Why | Should -Match 'changed in the meantime'
@@ -603,7 +603,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
                 ReadPublicAddress = { '' } }
         }
     }
-    AfterEach { $global:SI_InstallNames = $script:KeepNames }
+    AfterEach { $global:SI_InstallNames = $script:KeepNames; Remove-Item -LiteralPath 'Function:\Get-SIUpdaterSettingText' -ErrorAction SilentlyContinue }
     It 'BACK TO ca-si-management (framework 5.5, 2026-11-09): made again from ca-si-web''s spec, switched; ca-si-web forwards and is NOT removed yet; the clock recorded' {
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'owned'
@@ -673,7 +673,8 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         (Get-SISetupComponentNames -New).WebIdentity | Should -Be 'id-si-web'
     }
     It 'SI_UPDATER_WEB_APP_MOVE=off: the owner step STILL runs (its rules as always); no name move; a fresh kept row' {
-        $script:StepArgs.Env['SI_UPDATER_WEB_APP_MOVE'] = 'off'
+        # DATA-SI3-B011: the switch is the setting SI_Updater_WebAppMove in the database (Get-SIUpdaterSettingText), never the job's env
+        function global:Get-SIUpdaterSettingText { param([string]$Name) if ($Name -eq 'SI_Updater_WebAppMove') { 'off' } else { '' } }
         $script:Saved['WebAppName'] = '{"state":"waiting-owner","from":"ca-si-management","to":"ca-si-web","checkedUtc":"2026-11-01T10:00:00Z"}'
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'owned' -Because 'the owner of an app registration is not a URL: the switch does not govern it'
@@ -691,7 +692,8 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         Test-SIUpdaterWebAppMoveOn -Value 'OFF' | Should -BeFalse
     }
     It 'SI_UPDATER_WEB_APP_MOVE=off, the owner step needs a Support-app step: said and recorded as always; the name kept' {
-        $script:StepArgs.Env['SI_UPDATER_WEB_APP_MOVE'] = 'off'
+        # DATA-SI3-B011: the switch is the setting SI_Updater_WebAppMove in the database (Get-SIUpdaterSettingText), never the job's env
+        function global:Get-SIUpdaterSettingText { param([string]$Name) if ($Name -eq 'SI_Updater_WebAppMove') { 'off' } else { '' } }
         $script:GS.DenyAdd = $true
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'needs-support-step'
@@ -701,7 +703,8 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     It 'SI_UPDATER_WEB_APP_MOVE=off on ca-si-management: owner checked, kept; the setup step reads n/a, never missing' {
         $script:Apps = @{ 'ca-si-management' = (New-WebApp 'ca-si-management') }
         $script:Cur = 'ca-si-management'; $script:StepArgs.Env['SI_UPDATER_WEB_APP'] = 'ca-si-management'
-        $script:StepArgs.Env['SI_UPDATER_WEB_APP_MOVE'] = 'off'
+        # DATA-SI3-B011: the switch is the setting SI_Updater_WebAppMove in the database (Get-SIUpdaterSettingText), never the job's env
+        function global:Get-SIUpdaterSettingText { param([string]$Name) if ($Name -eq 'SI_Updater_WebAppMove') { 'off' } else { '' } }
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'owned'
         @($script:Calls | Where-Object { $_ -like 'ARM *' }).Count | Should -Be 0

@@ -18,7 +18,7 @@
     @* #863: the AI summary off is said first, with what turns it on -- never an empty list as if there were no risk *@
     @if (!f.AISummaryEnabled) { <partial name="_AiSummaryOff" model="@(Model.FromDatabase ? SI.Management.Web.RiskExec.AiSummaryNote.ListFromDatabase : SI.Management.Web.RiskExec.AiSummaryNote.ListFromRun)" /> }
     @if (Model.ListNote is { } ln) { <p class="hint" data-top-list-note>@ln</p> }
-    @if (Model.Assets.Count == 0) { if (Model.ListNote is null) { <p class="hint" data-top-list-empty>This run listed no assets.</p> } }
+    @if (Model.Assets.Count == 0) { if (Model.ListNote is null) { <p class="hint" data-top-list-empty>@Found.Nothing("This run listed no assets.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> } }
     else if (Model.TableView("drilldown") is { } tv)
     {
         @* #589: the ten assets in one table -- each one's CI with its identifiers and context, the chooser, the exports *@
@@ -31,7 +31,7 @@
         var top = key is null ? new List<SI.Management.Core.ProData.ExecAssetFinding>() : Model.Findings.Top.Where(t => t.AssetKey == key).ToList();
         <section class="card exec-drill" aria-labelledby="h-d@(a.Rank)" data-drill="@a.Asset">
             <h2 id="h-d@(a.Rank)">@Fmt.Int(a.Rank). <a href="@Model.Link(a)">@a.Asset</a></h2>
-            <p><strong>Tier:</strong> @a.Tier · <strong>Weighted Risk Score:</strong> @Fmt.Int((long)Math.Round(a.WeightedRiskScore)) · <strong>Total Risk Score:</strong> @Fmt.Int((long)Math.Round(a.TotalRiskScore)) · <strong>Findings:</strong> @Fmt.Int(a.Findings) · <strong>Domains:</strong> @string.Join(", ", a.Domains)</p>
+            <p><strong>Tier:</strong> @a.Tier · <strong>Weighted Risk Score:</strong> @Found.Highest(a.WeightedRiskScore) · <strong>Total Risk Score:</strong> @Found.Highest(a.TotalRiskScore) · <strong>Findings:</strong> @Found.AtLeast(a.Findings) · <strong>Domains:</strong> @string.Join(", ", a.Domains)</p>
             @if (groups.Count > 0)
             {
                 <h3>Findings by domain and category</h3>
@@ -44,10 +44,10 @@
                                 <tr>
                                     <td>@(g.Key.Domain.Length > 0 ? g.Key.Domain : "—")</td>
                                     <td class="wrap">@(g.Key.Category.Length > 0 ? g.Key.Category : "—")</td>
-                                    <td class="num">@Fmt.Int(g.Sum(x => x.Findings))</td>
+                                    <td class="num">@Found.Cell(g.Sum(x => x.Findings))</td>
                                     @foreach (var s in SI.Management.Web.Pages.Management.DrilldownModel.Severities)
                                     {
-                                        <td class="num">@Fmt.Int(g.Where(x => SI.Management.Web.Pages.Management.DrilldownModel.Bucket(x.Severity) == s).Sum(x => x.Findings))</td>
+                                        <td class="num">@Found.Cell(g.Where(x => SI.Management.Web.Pages.Management.DrilldownModel.Bucket(x.Severity) == s).Sum(x => x.Findings))</td>
                                     }
                                 </tr>
                             }

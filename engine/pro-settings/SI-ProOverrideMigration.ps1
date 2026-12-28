@@ -249,9 +249,21 @@ function Invoke-SIProOverrideMigration {
             if ($a.Action -eq 'remove') {
                 Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.OldKey -State inherit -ChangedBy $ChangedBy -Reason $a.Reason -Context $ctx
             } else {
+                # a row that named a finding never becomes one that names nothing, whatever the reason: the customer's row stays
+                if ($a.Kind -eq 'riskindex' -and $a.NewKey -match '^row/\|*(#\d+)?$' -and $a.OldKey -notmatch '^row/\|*(#\d+)?$') { throw 'its new key would name nothing' }
                 # the new row first (validated -- a refusal leaves the old row as it was), then the old key goes
                 Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.NewKey -State $a.State -Body $a.Body -Format $a.Format -BaseVersion $a.BaseVersion -BaseHash $a.BaseHash -ChangedBy $ChangedBy -Reason $a.Reason -Context $ctx
-                if ($a.NewKey -ne $a.OldKey) { Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.OldKey -State inherit -ChangedBy $ChangedBy -Reason ('moved to ' + $a.NewKey) -Context $ctx }
+                if ($a.NewKey -ne $a.OldKey) {
+                    # the old row goes only when the new one is read back as it was written; otherwise the new one is taken away again
+                    # (left there, the next update would see two rows and remove the old one)
+                    $now = @(Read-SIProItemOverrides -Store $Store | Where-Object { [string](Get-SIProRowValue $_ 'Kind') -ceq $a.Kind -and [string](Get-SIProRowValue $_ 'ItemKey') -ceq $a.NewKey })
+                    if ($now.Count -ne 1 -or [string](Get-SIProRowValue $now[0] 'State') -cne $a.State -or
+                        ([string](Get-SIProRowValue $now[0] 'BodyJson')).TrimStart([char]0xFEFF) -cne ([string]$a.Body).TrimStart([char]0xFEFF)) {
+                        Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.NewKey -State inherit -ChangedBy $ChangedBy -Reason 'not read back as written' -Context $ctx
+                        throw 'the new row was not read back as written'
+                    }
+                    Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.OldKey -State inherit -ChangedBy $ChangedBy -Reason ('moved to ' + $a.NewKey) -Context $ctx
+                }
             }
             $applied.Add($a)
         } catch { $refused.Add([pscustomobject]@{ Action = $a; Reason = $_.Exception.Message }) }

@@ -524,7 +524,7 @@ Describe 'the heartbeat: Update.revisions (Invardia''s shape { single, activeRev
         $v = [pscustomobject][ordered]@{ single = $true; activeRevisions = 1; apps = 2; readUtc = '2026-11-26T10:00:00Z' }
         $f = New-SIHeartbeatFields -Ring 0 -NowUtc $script:Now -Switch @{ Update = $true } -CfgRows $rows -Installed '3.1.52' -Revisions $v
         $f['Update'].revisions.single | Should -BeTrue
-        @($f['Update'].PSObject.Properties | ForEach-Object { $_.Name })[-1] | Should -Be 'revisions'
+        @(@($f['Update'].PSObject.Properties | ForEach-Object { $_.Name }) | Where-Object { $_ -notin 'hold', 'lastResultReason' })[-1] | Should -Be 'revisions' -Because 'only the hold keys (#1722, from the settings rows) follow it'
         $g = New-SIHeartbeatFields -Ring 0 -NowUtc $script:Now -Switch @{ Update = $true } -CfgRows $rows -Installed '3.1.52' -Revisions ([pscustomobject]@{ single = 1 })
         $g['Update'].installed | Should -Be '3.1.52'
         @($g['Update'].PSObject.Properties | ForEach-Object { $_.Name }) | Should -Not -Contain 'revisions'

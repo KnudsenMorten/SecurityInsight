@@ -7,7 +7,7 @@
 
     🔴 THE PROBLEM THIS FIXES IS THAT SI ALREADY NAMED ITS VAULT THREE WAYS, and each caller picked
     one:
-      $global:SI_KeyVaultName        written by the Config Wizard (Write-SICustomConfig.ps1)
+      $global:SI_KeyVaultName        the install's setting (the settings layer, from its database)
       $global:SpnKeyVaultName        the name the config reference shows (Connect-SIAzCli read it; deleted)
       $env:SI_DIAGNOSTICS_VAULT      the diagnostics scripts' own resolution
     A customer who set one and not the others got a component that could not find the vault -- and the
@@ -52,9 +52,8 @@ function Get-SIVaultName {
     if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_DiagnosticsVaultName)) { return ([string]$global:SI_DiagnosticsVaultName).Trim() }
 
     if ($AllowMissing) { return $null }
-    throw ('SI: no Key Vault is configured. Set $global:SI_KeyVaultName in config\SecurityInsight.custom.ps1 ' +
-           '(the Config Wizard writes it for you). $global:SpnKeyVaultName is also accepted for installs ' +
-           'that predate that name. The vault holds the SPN secret and any integration credentials, and ' +
+    throw ('SI: no Key Vault is given. Pass -VaultName (the install''s vault: SI_KeyVaultName on the Settings page; ' +
+           'the guided install sets it). The vault holds the SPN secret and any integration credentials, and ' +
            'there is deliberately no default -- guessing a vault name would send a secret read somewhere ' +
            'it does not belong.')
 }

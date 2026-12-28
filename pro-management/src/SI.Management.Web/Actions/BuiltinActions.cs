@@ -425,7 +425,7 @@ public sealed class ExportSelectedAction(IAccessScope access) : IFindingAction
                         t.DepartmentName ?? (t.DepartmentId is null ? "Unassigned" : ""),
                     });
                 }
-            }, ct);
+            }, ct, collection);
         }
         return new ActionOutcome(findings.Select(t => FindingActionResult.Ok(t)).ToList(), $"{Fmt.Int(rows.Count)} finding(s) exported.", file);
     }

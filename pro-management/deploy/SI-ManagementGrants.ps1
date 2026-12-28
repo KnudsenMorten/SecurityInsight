@@ -107,7 +107,7 @@ function Get-SIManagementSid {
 function Get-SIManagementGrantSql {
     <#
         PURE. The GRANTS only -- what the install AND the updater apply for an existing database user (-UserName):
-          -Writer (the web app): cfg.Setting / cfg.ChangeLog, the audit writer role (#260) and every table of WebWriteGrants;
+          -Writer (the web app): EXECUTE on cfg.SettingSet (the one settings writer), cfg.ChangeLog, the audit writer role (#260) and every table of WebWriteGrants;
           else    (the MCP server, read-only): DENY SELECT on cfg.WebKeyRing (#345: a key could forge a sign-in cookie).
         No CREATE USER and no fixed-role membership: those are the install's (they need the server's Entra admin).
     #>
@@ -116,10 +116,15 @@ function Get-SIManagementGrantSql {
     $sql = ''
     if ($Writer) {
         $sql += @"
-IF OBJECT_ID(N'cfg.Setting') IS NOT NULL GRANT INSERT, UPDATE, DELETE ON OBJECT::cfg.Setting TO [$n];
+-- DATA-SI3-B004: a setting is written ONLY through cfg.SettingSet (no direct write on cfg.Setting is granted any more; a later
+-- GRANT by name would lift a DENY the post-roll run put on this user)
+IF OBJECT_ID(N'cfg.SettingSet') IS NOT NULL GRANT EXECUTE ON OBJECT::cfg.SettingSet TO [$n];
 IF OBJECT_ID(N'cfg.ChangeLog') IS NOT NULL GRANT INSERT ON OBJECT::cfg.ChangeLog TO [$n];
 -- #260: the audit trail -- the writer's role is INSERT + SELECT only (no UPDATE / DELETE on the trail; sql\si-pro-settings.sql creates it)
 IF DATABASE_PRINCIPAL_ID(N'si_audit_writer') IS NOT NULL EXEC (N'ALTER ROLE si_audit_writer ADD MEMBER [$n]');
+-- security review 3.1.112 findings 1 + 2: the settings writer's marker role (no right of its own): cfg.SettingSet admits it, the
+-- post-roll DENY on cfg.Setting binds it
+IF DATABASE_PRINCIPAL_ID(N'si_setting_writer') IS NOT NULL EXEC (N'ALTER ROLE si_setting_writer ADD MEMBER [$n]');
 "@
         foreach ($g in $script:WebWriteGrants) {
             $sql += "`nIF OBJECT_ID(N'$($g.Object)') IS NOT NULL EXEC (N'GRANT $($g.Verbs) ON OBJECT::$($g.Object) TO [$n]');"

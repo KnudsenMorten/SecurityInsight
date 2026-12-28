@@ -1,0 +1,18 @@
+@* IN THE PLACE OF AN EMPTY LIST (3.1.121): an empty list of a report its run could not finish reads as "nothing found" -- it says
+   since when the report has not been completed and what the empty list does not show. Nothing when every report is current. *@
+@{ var age = await SI.Management.Web.Collection.ReportAgeView.OfAsync(ViewContext.HttpContext, null, ViewContext.HttpContext.RequestAborted); }
+@if (age is { Known: false }) { <p data-report-age-empty="not-read">An empty list is no proof that there is nothing: @SI.Management.Core.ProData.ReportAge.NotRead.</p> }
+else if (age is not null)
+{
+    foreach (var o in age.Off)
+    {
+        var (before, date, after) = o.Words();
+        <p data-switched-off-empty="@o.ReportName">@before@if (date is { } d) {@Fmt.Time(d, "date")}@after.</p>
+    }
+    if (!age.OffKnown) { <p data-switched-off-empty="not-read">Whether this report is switched off in Settings could not be read.</p> }
+    foreach (var r in age.Reports)
+    {
+        var (before, date, after) = SI.Management.Core.ProData.ReportAge.EmptyWords(r);
+        <p data-report-age-empty="@r.ReportName">@before@if (date is { } d) {@Fmt.Time(d, "date")}@after</p>
+    }
+}

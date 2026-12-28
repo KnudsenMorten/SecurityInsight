@@ -1,0 +1,17 @@
+{
+  "version": "3.1.125",
+  "date": "2026-12-28",
+  "type": "fix-only",
+  "summary": "At large installations, the check for unchanged remediation tasks no longer takes many hours.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Faster check for unchanged remediation tasks",
+      "text": "At installations with millions of findings, the step that checks which remediation tasks are unchanged could take minutes some days and many hours on others. It now reads the data a fixed number of times and keeps the same tasks."
+    },
+    {
+      "title": "Progress is shown in very long runs",
+      "text": "After about a day, a run that was still working could look as if it had stopped. Its sign of progress now goes on until the run ends."
+    }
+  ]
+}

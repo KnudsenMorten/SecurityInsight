@@ -143,7 +143,7 @@ public sealed class ServiceModel : SI.Management.Web.Columns.DataViewPageModel
                 new("OverdueFindings", "Overdue", o => C(o).OverdueFindings, Number: true),
                 new("OpenCritical", "Very High", o => C(o).OpenCritical, Number: true),
                 new("OpenHigh", "High", o => C(o).OpenHigh, Number: true),
-                new("WeightedRiskScore", "Weighted risk", o => C(o).WeightedRiskScore, Number: true, Text: o => Fmt.Score(C(o).WeightedRiskScore)),
+                new("WeightedRiskScore", "Weighted risk", o => C(o).WeightedRiskScore, Number: true, Text: o => Found.HighestCell(C(o).WeightedRiskScore)),
             ],
         };
         cis.Html["Name"] = o => new Microsoft.AspNetCore.Html.HtmlString("<a href=\"/Cis/Detail?id=" + System.Net.WebUtility.HtmlEncode(Uri.EscapeDataString(C(o).CiId)) + "\">"
@@ -151,7 +151,7 @@ public sealed class ServiceModel : SI.Management.Web.Columns.DataViewPageModel
         // overdue findings stand out (a warning badge), as before the table became the shared one
         cis.Html["OverdueFindings"] = o => C(o).OverdueFindings > 0
             ? SI.Management.Web.Columns.DataCellHtml.Badges(("warn", Fmt.Int(C(o).OverdueFindings)))
-            : new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(Fmt.Int(C(o).OverdueFindings)));
+            : new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(Found.Cell(C(o).OverdueFindings)));
         return [assets, cis];
     }
 

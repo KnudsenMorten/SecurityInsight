@@ -1,7 +1,6 @@
 @inject SI.Management.Web.Changes.IStagingStore Staging
 @inject SI.Management.Web.Collection.ISourceNotes SourceNotes
 @inject SI.Management.Web.Collection.ISyncNotices SyncNotices
-@inject SI.Management.Web.Collection.IPublishedRunNotices PublishedRunNotices
 @{
     var current = ViewContext.RouteData.Values["page"] as string ?? "";
     // the edition's logo, favicon and name (owner 2026-10-28): Pro only while the licence says Pro, else the Community edition
@@ -383,7 +382,7 @@
                             @foreach (var t in shownTabs)
                             {
                                 var tabBlocking = blocking.CountFor(t);
-                                <a href="@SI.Management.Web.Columns.ViewState.MenuHref(t.Href, t.Page)" aria-current="@(NavModel.IsTab(t, current, k => Context.Request.Query[k].FirstOrDefault()) ? "page" : "false")">@t.Label@if (tabCounts is not null && SI.Management.Web.Navigation.TabCounts.Of(tabCounts, t.Page) is { } tabN) { <span class="tab-count" data-tab-count="@t.Page"> · @Fmt.Int(tabN)</span> }@if (tabBlocking > 0) { <span class="badge attn" data-blocking-count="@t.Label">@Fmt.Int(tabBlocking)</span> }</a>
+                                <a href="@SI.Management.Web.Columns.ViewState.MenuHref(t.Href, t.Page)" aria-current="@(NavModel.IsTab(t, current, k => Context.Request.Query[k].FirstOrDefault()) ? "page" : "false")">@t.Label@if (tabCounts is not null && SI.Management.Web.Navigation.TabCounts.Of(tabCounts, t.Page) is { } tabN) { <span class="tab-count" data-tab-count="@t.Page"> · @(SI.Management.Web.Navigation.TabCounts.OfFindings(t.Page) ? Found.AtLeast(tabN) : Fmt.Int(tabN))</span> }@if (tabBlocking > 0) { <span class="badge attn" data-blocking-count="@t.Label">@Fmt.Int(tabBlocking)</span> }</a>
                             }
                         </nav>
                     }
@@ -430,21 +429,8 @@
                 {
                     <div class="notice" role="status" data-sync-notice>@(SI.Management.Web.Collection.SyncNotice.Before)@Fmt.Time(syncNotice.StartedUtc, "time")@(SI.Management.Web.Collection.SyncNotice.After)</div>
                 }
-                @* ONE TRUSTED RUN (owner 2026-10-19): every page shows the same, last trusted run -- which one, and whether a newer run
-                   is going or did not complete, in one plain line (an admin gets the way to the pipeline).
-                   #1386 (owner 2026-11-25, "One line"): a collection view's header already shows the date -- there the line is
-                   shown only when it says more than the date (Pages/Collection/ViewHead.cs) *@
-                @if (User.Identity?.IsAuthenticated == true && !magic && await PublishedRunNotices.CurrentAsync(default) is { ShownTime: { } shownUtc } shownRun
-                     && !SI.Management.Web.Pages.Collection.ViewHead.LayoutRunLineRedundant(shownRun, ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.RunShownKey] is true))
-                {
-                    <div class="notice@(SI.Management.Web.Collection.PublishedRunNoticeText.Warn(shownRun) ? " warn" : "")" role="status" data-utc data-published-run>@(SI.Management.Web.Collection.PublishedRunNoticeText.Lead)@Fmt.When(shownUtc)@(SI.Management.Web.Collection.PublishedRunNoticeText.Tail(shownRun))@if (shownRun.CiFindingsTime is { } ciFindingsUtc)
-                        {
-                            <span data-ci-findings-asof>@(SI.Management.Web.Collection.PublishedRunNoticeText.CiFindingsAsOf)@Fmt.When(ciFindingsUtc)</span>
-                        }@if (SI.Management.Web.Collection.PublishedRunNoticeText.LinkToPipeline(shownRun, isAdmin))
-                        {
-                            <text> </text><a href="@NavModel.HrefOf("/Admin/Jobs")" data-published-run-link>Open @NavModel.PathOf("/Admin/Jobs")</a>
-                        }</div>
-                }
+                @* ONE TRUSTED RUN + how old each report is: one line, one place *@
+                <partial name="_RunLine" />
                 <partial name="_Exempted" />
                 @RenderBody()
                 @* every query the page ran, ONCE, at the bottom (the _Query partials recorded them while the body rendered) *@

@@ -48,7 +48,9 @@ public abstract class DepartmentPageModel : CollectionPageModel
             Notice ??= "This collection has not been resolved to departments yet. The data sync stamps every finding with its department after each load (and again after a department, rule or override changes); the numbers appear after its next run.";
     }
 
-    public string Weighted(DepartmentSummary s) => s.WeightedTotal is { } w ? Num(w) : Num(s.ScoreTotal);
+    public string Weighted(DepartmentSummary s) => Found.Now.Least(s.WeightedTotal ?? s.ScoreTotal, v => Num(v));
+    /// The same in a table.
+    public string WeightedCell(DepartmentSummary s) => Found.Now.Column("WeightedTotal", s.WeightedTotal ?? s.ScoreTotal) ?? Num(s.WeightedTotal ?? s.ScoreTotal);
 }
 
 // ---- the overview: every department side by side -------------------------------------------------------------------

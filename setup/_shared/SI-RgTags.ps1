@@ -15,7 +15,7 @@
       ring, edition                         the resource group's own name when it follows the installer's pattern
                                             rg-si-<ring>-<edition>-<hosting>[-suffix] (Get-SISetupNamesFromResourceGroup's
                                             rule) -- else the edition the caller KNOWS (-Edition: Pro from the install's
-                                            Pro database and licence, Community from SI_UPDATER_SOURCE); else missing
+                                            recorded edition, cfg.InstallState 'Edition'); else missing
       tenant                                the tenant's default domain (ARM /tenants, the identity's own list -- no new
                                             right), else the tenant id (as the installer falls back)
       owner                                 ONLY the owner tag of the install's OWN other resources (tagged product si /

@@ -291,6 +291,8 @@ Describe '4 #1741 a run that is still beaten is never "failed"; a run whose runn
     It 'the runner''s beat (#1741, New-SIPipelineLockBeat with the run store) keeps the heartbeat''s judgement at running, and stops on an ended run' {
         . (Join-Path $script:SIRoot 'engine\_shared\SI-JobFlow.ps1')
         if (-not (Get-Command -Name New-SIPipelineDocControl -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-Pipeline.ps1') }
+        # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+        . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
         $dir = Join-Path ([IO.Path]::GetTempPath()) ('sihbbeat-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 10))); New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $ctl = New-SIPipelineDocControl -Docs (New-SIPipelineFileDocs -Folder $dir); $null = $ctl.AcquireLock('runner-1', 'the pipeline', 15)
         $saved = New-Object System.Collections.Generic.List[object]

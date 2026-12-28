@@ -245,7 +245,7 @@ Describe 'no Microsoft Defender XDR in the tenant: advanced hunting "Account is 
         $script:CodeNC | Should -Match "elseif \(\`$subAction -eq 'Absent'\) \{\s*\n\s*Write-Info"
     }
     It 'an unbucketed report whose query has no source here records zero rows, not a failed report' {
-        $script:CodeNC | Should -Match 'Test-RANoDataSource -Message \$_\.Exception\.Message\)\) \{\s*\n\s*Write-Info \("not applicable in this tenant'
+        $script:CodeNC | Should -Match 'Test-RANoDataSource -Message \$_\.Exception\.Message\)\) \{\s*\n\s*\$__naMsg = [^\n]+\n\s*Write-Info \("not applicable in this tenant'
     }
 }
 Describe '#882 THE LATE RETRY GOES ON WHILE THE RUN MAKES PROGRESS -- no clock, no count of passes' {

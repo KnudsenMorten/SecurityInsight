@@ -265,7 +265,16 @@ if ($v1Applies -and $store -and $store.Invoke) {
 $v1Parity = if ($v1Applies) { Get-SIV1ParitySettingRows -Rows @($plan.Rows) -Existing $v1Existing } else { @{ Rows = @($plan.Rows); Forced = @() } }
 $plan.Rows = $v1Parity.Rows
 if (-not $Apply -and $v1Applies) { foreach ($l in (Get-SIV1ParityLines -Forced @($v1Parity.Forced) -Connectors $v1ConnsSeen -Applied $false)) { Write-Host ('[INFO] ' + $l) -ForegroundColor Yellow } }
-# DATA-SI3-019: the plan says what -Apply will do -- a setting changed in the database since it was imported is KEPT
+# DATA-SI3-019: the three tables beside the settings the import guard covers, each with the rows it always writes (a
+# ServiceNow connector the v2.2 import check imports DISARMED -- a deliberate safety write, V1-PARITY-1)
+$guardParts = {
+    @(
+        [pscustomobject]@{ Entity = 'document';  Label = 'documents';           Plan = $docPlan;  Forced = @() }
+        [pscustomobject]@{ Entity = 'override';  Label = 'configuration items'; Plan = $cfgPlan;  Forced = @() }
+        [pscustomobject]@{ Entity = 'connector'; Label = 'connectors';          Plan = $connPlan; Forced = @($v1ConnsSeen | Where-Object { $_.Disarmed } | ForEach-Object { [string]$_.Definition.Name }) }
+    )
+}
+# DATA-SI3-019: the plan says what -Apply will do -- a value changed in the database since it was imported is KEPT
 if (-not $Apply -and $store) {
     try {
         $guardPlan = Get-SIProImportSettingGuard -Rows @($plan.Rows) -Existing @(Read-SIProImportSettingRows -Store $store) -Forced @($v1Parity.Forced) -Resets @(Read-SIProImportSettingResets -Store $store)
@@ -273,6 +282,15 @@ if (-not $Apply -and $store) {
         Write-Host ("[INFO] settings: {0} to write, {1} already the same, {2} kept (changed in the database since the import)" -f @($guardPlan.Write).Count, @($guardPlan.Same).Count, @($guardPlan.Kept).Count)
         $null = Add-SIProImportKeptInfo -Plan $plan -Kept @($guardPlan.Kept)
     } catch { Write-Host ("[WARN] the settings in the database could not be read ({0}) -- the plan cannot say which would be kept" -f $_.Exception.Message) -ForegroundColor Yellow }
+    # DATA-SI3-019: the same for the documents, the configuration items and the connectors
+    foreach ($ge in (& $guardParts)) {
+        try {
+            $gp = Get-SIProImportGuard -Entity $ge.Entity -Rows @($ge.Plan.Rows) -Existing @(Read-SIProImportRows -Store $store -Entity $ge.Entity) -Forced @($ge.Forced)
+            foreach ($k in @($gp.Kept)) { Write-Host ('  keep    {0}' -f $k.Text) -ForegroundColor Yellow }
+            Write-Host ("[INFO] {0}: {1} to write, {2} already the same, {3} kept (changed in the database since the import)" -f $ge.Label, @($gp.Write).Count, @($gp.Same).Count, @($gp.Kept).Count)
+            $null = Add-SIProImportKeptInfo -Plan $ge.Plan -Kept @($gp.Kept) -Entity $ge.Entity
+        } catch { Write-Host ("[WARN] the {0} in the database could not be read ({1}) -- the plan cannot say which would be kept" -f $ge.Label, $_.Exception.Message) -ForegroundColor Yellow }
+    }
 }
 if (-not $Apply) { Write-Host '[INFO] nothing written -- run with -Apply to write the import.'; $code = & $finish $false; exit $code }
 
@@ -296,22 +314,18 @@ $settingGuard = Invoke-SIProImportSettingWrites -Store $store -Catalog $catalog 
 foreach ($k in @($settingGuard.Kept)) { Write-Host ('  keep    {0}' -f $k.Text) -ForegroundColor Yellow }
 $null = Add-SIProImportKeptInfo -Plan $plan -Kept @($settingGuard.Kept)
 Write-Host ("[OK]   settings in {0}: {1} written, {2} already the same, {3} kept (changed in the database since the import)" -f $store.Name, @($settingGuard.Write).Count, @($settingGuard.Same).Count, @($settingGuard.Kept).Count)
-foreach ($r in $docPlan.Rows) {
-    Set-SIProDocument -Store $store -Kind $r.Kind -Key $r.Key -Action Set -Body $r.Body -ChangedBy $by -Reason ('imported from {0}' -f $r.Source)
-}
-Write-Host ("[OK]   {0} document(s) imported into {1}" -f @($docPlan.Rows).Count, $store.Name)
+# DATA-SI3-019: the documents, the configuration items and the connectors under the same guard -- each written through its
+# own writer only when it has no row, the same row was last written by an import, or it is forced (a disarmed connector)
 $ctx = Get-SIProConfigContext -SIRoot $siRoot -Catalog $catalog
 $ctx.Reports = @(@($ctx.Reports) + @($cfgPlan.Rows | Where-Object { $_.Kind -eq 'rareport' -and $_.Key -like 'report/*' } | ForEach-Object { $_.Key.Substring(7) }))
-foreach ($r in $cfgPlan.Rows) {
-    Set-SIProItem -Store $store -Kind $r.Kind -Key $r.Key -State $r.State -Body ([string]$r.Body) -Format $r.Format -BaseVersion $r.BaseVersion -BaseHash $r.BaseHash -ChangedBy $by -Reason ('imported from {0}' -f $r.Source) -Context $ctx
-}
-Write-Host ("[OK]   {0} configuration item(s) imported into {1}" -f @($cfgPlan.Rows).Count, $store.Name)
 $connDone = 0
-foreach ($r in @($connPlan.Rows | Where-Object { $_.Action -ne 'same' })) {
-    Set-SIConnector -Store $store -Definition $r.Definition -Action Set -ChangedBy $by -Reason 'imported from the close-loop settings (SI_VulnSync_*)'
-    $connDone++
+foreach ($ge in (& $guardParts)) {
+    $gw = Invoke-SIProImportWrites -Store $store -Entity $ge.Entity -Rows @($ge.Plan.Rows) -Forced @($ge.Forced) -By $by -Context $ctx
+    foreach ($k in @($gw.Kept)) { Write-Host ('  keep    {0}' -f $k.Text) -ForegroundColor Yellow }
+    $null = Add-SIProImportKeptInfo -Plan $ge.Plan -Kept @($gw.Kept) -Entity $ge.Entity
+    if ($ge.Entity -eq 'connector') { $connDone = @($gw.Write).Count }
+    Write-Host ("[OK]   {0} in {1}: {2} written, {3} already the same, {4} kept (changed in the database since the import)" -f $ge.Label, $store.Name, @($gw.Write).Count, @($gw.Same).Count, @($gw.Kept).Count)
 }
-Write-Host ("[OK]   {0} connector(s) imported into {1}" -f $connDone, $store.Name)
 # #1560 V1-PARITY-1: the parity record -- NOT CHECKED YET (open, never 0) -- written and read back; the web app gates every
 # write switch on it. Without it the gate cannot hold, so a record that does not read back fails the import.
 if ($v1Applies) {
@@ -333,10 +347,25 @@ try {
 } catch {
     Write-Host ("[WARN] the v2.2 CMDB.csv could not be migrated into the Pro CMDB: {0} -- run {1} -Apply" -f $_.Exception.Message, (Get-SIProPartRelative -Name 'cmdb.importcsv' -Windows)) -ForegroundColor Yellow
 }
+# DATA-SI3-B004 (3.1.112): THE SETTINGS FILES RETIRE TOO -- this release reads settings from the database only. A value a file
+# sets BY CODE is compared with what the database gives now (setup\_shared\SI-LocalSettingsMove.ps1): the same = a note (nothing
+# is lost); different = it stays under review (exit code 2) and its file is kept. A settings file named by no open entry is
+# retired like the others, read-only.
+if ($RetireFiles) {
+    $lsmLib = Join-Path $siRoot 'setup\_shared\SI-LocalSettingsMove.ps1'
+    $dmLib = Join-Path $siRoot 'container\updater\_shared\SI-UpdaterDataMove.ps1'
+    if ((Test-Path -LiteralPath $lsmLib) -and (Test-Path -LiteralPath $dmLib)) {
+        . $dmLib; . $lsmLib
+        foreach ($l in @(Set-SILocalCodeSettingInfo -Plan $plan -Store $auditStore -Catalog $catalog -SIRoot $siRoot)) { Write-Host $l }
+        foreach ($c in @(Get-SILocalRetireFiles -Plan $plan -SIRoot $siRoot)) { if ($retire.Path -notcontains $c.Path) { $retire += $c } }
+    }
+}
 foreach ($c in $retire) {
     $to = $c.Path + '.imported'
     if (Test-Path -LiteralPath $to) { $to = '{0}.{1}.imported' -f $c.Path, (Get-Date).ToString('yyyyMMdd-HHmmss') }
     Move-Item -LiteralPath $c.Path -Destination $to
+    # kept for one release, read by nothing; read-only so it is not edited by mistake (the next release's setup deletes it)
+    try { (Get-Item -LiteralPath $to).IsReadOnly = $true } catch { }
     Write-Host ("[OK]   retired {0} -> {1}" -f $c.Rel, (Split-Path -Leaf $to))
 }
 [void](Write-SIAuditEvent -Store $auditStore -Action 'settings.import.apply' -Actor $by -ActorSource 'setup' -Target $auditStore.Name -Reason 'Import-SIProSettings -Apply' `

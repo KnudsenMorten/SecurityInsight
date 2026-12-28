@@ -382,13 +382,23 @@ public static partial class AuditRedaction
         }
     }
 
-    /// The hidden text for one key's value; a value already hidden on the way in (the request echo) stays as it was.
+    /// DATA-SI3-040: a value already hidden on the way in passes through ONLY when it is exactly a marker the writers
+    /// themselves produce -- "(hidden)", "(hidden, N chars)" or "(hidden, N values)" with N digits (<see cref="Hidden"/>,
+    /// <see cref="HiddenText"/>, the jobs' Get-SIRedactedText -Style Trail). Anything else that merely starts with
+    /// "(hidden" -- "(hidden) my-secret" -- is a value and is hidden again.
+    public static bool IsHiddenMarker(string? s) => s is not null && HiddenMarker().IsMatch(s);
+
+    [GeneratedRegex(@"^\(hidden(, [0-9]{1,10} (chars|values))?\)\z", RegexOptions.CultureInvariant)]
+    private static partial Regex HiddenMarker();
+
+    /// The hidden text for one key's value; a value already hidden on the way in (the request echo) stays as it was --
+    /// only when it is exactly a writer's marker (<see cref="IsHiddenMarker"/>).
     private static string HiddenOf(string key, JsonNode? v)
     {
         if (IsSecretField(key)) return Hidden;
         return v switch
         {
-            JsonValue jv when jv.TryGetValue<string>(out var s) => s.StartsWith(Hidden[..^1], StringComparison.Ordinal) ? s : HiddenText([s]),
+            JsonValue jv when jv.TryGetValue<string>(out var s) => IsHiddenMarker(s) ? s : HiddenText([s]),
             JsonArray ja => HiddenText(ja.Select(x => x?.ToJsonString()).ToList()),
             JsonObject jo => $"(hidden, {jo.Count} values)",
             null => HiddenText([]),

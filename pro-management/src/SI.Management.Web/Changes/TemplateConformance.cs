@@ -282,7 +282,7 @@ SELECT N'Saved' AS Outcome;
         if (why.Count > 0) return new WriteResult(WriteStatus.Refused, string.Join("; ", why));
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         if (!Regex.IsMatch(expectedContentHash ?? "", "^[0-9a-f]{64}$")) return new WriteResult(WriteStatus.Refused, "the reviewed template content is not known -- stage it again");
-        var rows = await _sql.QueryAsync(KeepSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(KeepSql, new Dictionary<string, object?>
         {
             ["Kind"] = kind, ["Key"] = key, ["Expected"] = expectedContentHash, ["By"] = By(by), ["Reason"] = Reason(reason, "kept my version; acknowledged the new template"),
         }, ct);
@@ -294,7 +294,7 @@ SELECT N'Saved' AS Outcome;
         var why = Validate(kind, key);
         if (why.Count > 0) return new WriteResult(WriteStatus.Refused, string.Join("; ", why));
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
-        var rows = await _sql.QueryAsync(TakeSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(TakeSql, new Dictionary<string, object?>
         {
             ["Kind"] = kind, ["Key"] = key, ["ExpectedBase"] = string.IsNullOrWhiteSpace(expectedBaseHash) ? null : expectedBaseHash.Trim(),
             ["By"] = By(by), ["Reason"] = Reason(reason, "took the new template"),

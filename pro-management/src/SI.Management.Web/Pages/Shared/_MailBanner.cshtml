@@ -10,8 +10,7 @@
 {
     <div class="mail-banner notice @(h.IsRed ? "error" : "warn")" role="@(h.IsRed ? "alert" : "status")" data-mail-banner="@h.Level">
         <div class="mail-banner-text">
-            <strong data-mail-banner-title>@h.Title</strong>
-            @if (h.IsAmber && h.Reason is not null) { <span> -- @h.Reason.</span> }
+            <strong data-mail-banner-title>@h.Title</strong>@if (h.IsAmber && h.Reason is not null) { <span>. @h.Reason.</span> }
             <div class="mail-banner-detail" data-utc data-mail-banner-detail>@h.Detail</div>
             @if (Model.Message is not null) { <div data-mail-verify-message>@Model.Message</div> }
         </div>

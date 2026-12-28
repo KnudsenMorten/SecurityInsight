@@ -278,7 +278,7 @@ Describe '(c) a report that failed is taken back in batches -- one unfinished re
         Get-RAPartialScope -Reports @('Device_Missing_CVEs_Detailed') -RunCauses @() | Should -Be 'reports' -Because 'every cause is a named report: the others load, that one keeps its last complete result and closes nothing'
         Get-RAPartialScope -Reports @('Device_Missing_CVEs_Detailed') -RunCauses @('a Log Analytics post failed') | Should -Be 'run'
         # a report failure makes the run partial, never failed: the engine fails the run only on a broken stream or an undelivered result
-        $script:EngineText | Should -Match ([regex]::Escape("Add-RAReportFailure -ReportName ([string]`$ReportName) -Reason (""it failed: {0}"" -f `$_.Exception.Message)"))
+        $script:EngineText | Should -Match ([regex]::Escape("Add-RAReportFailure -ReportName ([string]`$ReportName) -Reason (""it failed{1}: {0}"" -f `$_.Exception.Message, (Get-RAFaultPlace -ErrorRecord `$_))"))
         $script:EngineText | Should -Match ([regex]::Escape('if ($script:RAStream.Broken) {'))
     }
 }

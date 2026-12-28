@@ -342,7 +342,7 @@ Describe 'mail off, and SMTP through the same function' {
 Describe 'every mail names its environment (subject prefix + footer, built once in the transport)' {
     BeforeAll {
         $script:EnvG = @{ SI_Mail_Mode = 'sharedMailbox'; SI_Mail_From = 'securityinsight@contoso.example'; SI_Mail_ProbeMailbox = 'someone@contoso.example'
-                          SIWeb_EnvironmentName = 'Internal'; SI_UpdateRing = 1; SI_ProSqlServer = 'sql.example'; SIWeb_TenantName = 'Contoso'
+                          SIWeb_EnvironmentName = 'Internal'; SI_UpdateRing = 1; SI_ProSqlServer = 'sql.example'; SI_InstallEdition = 'pro'; SIWeb_TenantName = 'Contoso'
                           SI_SPN_TenantId = '11111111-1111-1111-1111-111111111111'; SI_Version = '3.0.0.1'; SIWeb_PublicBaseUrl = 'https://si.contoso.example/' }
     }
     It 'the environment reads as the web app header shows it' {
@@ -351,7 +351,7 @@ Describe 'every mail names its environment (subject prefix + footer, built once 
         $e.WebUrl | Should -Be 'https://si.contoso.example'
         (Get-SIMailEnvironment -Globals @{ SI_InstallId = 'inv-1' }).Display | Should -Be 'your SecurityInsight (COMMUNITY)'
         # #449 (ring 1, live): a name that already carries its brackets is shown once -- never "(ring 1, PRO) (PRO)"
-        (Get-SIMailEnvironment -Globals @{ SIWeb_EnvironmentName = 'Internal (ring 1, PRO)'; SI_ProSqlServer = 'sql.example' }).Display | Should -Be 'Internal (ring 1, PRO)'
+        (Get-SIMailEnvironment -Globals @{ SIWeb_EnvironmentName = 'Internal (ring 1, PRO)'; SI_ProSqlServer = 'sql.example'; SI_InstallEdition = 'pro' }).Display | Should -Be 'Internal (ring 1, PRO)'
     }
     It 'subject prefix once; footer with environment, tenant name + id, solution + version and the link; inside the body element' {
         $e = Get-SIMailEnvironment -Globals $script:EnvG

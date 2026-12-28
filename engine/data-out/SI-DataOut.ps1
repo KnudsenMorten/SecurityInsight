@@ -296,6 +296,55 @@ ORDER BY r.k;
 '@
 }
 
+function Get-SIDataOutUnverifiedSourceSql {
+    <#
+        #1786 A REPORT THAT CAN'T BE VERIFIED (@frozenReports, a JSON array): it has rows of its own in the newest collection, so
+        the data sync carried nothing for it -- and what is missing from it is not known to be gone. Per such report -- not
+        verified in the newest Detailed collection, or in the collection its carried result was taken from -- Since: the
+        collection time of its last VERIFIED result before that one (none: its first unverified one). What was seen in that
+        result or later is kept as last sent (Get-SIDataOutUnverifiedKeysSql). Rows: ReportName, Since (ISO). No row = not such
+        a report; a database without the columns answers none.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.RaReportStatus') IS NULL OR OBJECT_ID('sidata.Collection') IS NULL OR OBJECT_ID('sidata.CollectionReportCarry') IS NULL OR COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NULL
+BEGIN SELECT CAST(NULL AS NVARCHAR(256)) AS ReportName, CAST(NULL AS NVARCHAR(30)) AS Since WHERE 1 = 0; RETURN; END
+DECLARE @newest INT, @nt DATETIME2(3);
+SELECT TOP (1) @newest = CollectionId, @nt = CollectionTime FROM sidata.Collection WHERE Kind = N'Detailed' AND Status = N'Complete' ORDER BY CollectionTime DESC;
+EXEC sp_executesql N'
+SELECT r.k AS ReportName, CONVERT(nvarchar(30), COALESCE(g.T, u.T), 126) AS Since
+FROM (SELECT DISTINCT LTRIM(RTRIM(k)) AS k FROM OPENJSON(ISNULL(@f, N''[]'')) WITH (k NVARCHAR(256) ''$'') WHERE NULLIF(LTRIM(RTRIM(k)), N'''') IS NOT NULL) r
+OUTER APPLY (SELECT MAX(c.FromCollectionId) AS F, COUNT(*) AS N FROM sidata.CollectionReportCarry c WHERE c.CollectionId = @newest AND c.ReportName = r.k) c
+CROSS APPLY (SELECT CASE WHEN c.N = 0 THEN @nt ELSE (SELECT x.CollectionTime FROM sidata.Collection x WHERE x.CollectionId = c.F) END AS T) a
+JOIN sidata.RaReportStatus v ON v.CollectionTime = a.T AND v.Grain = N''Detailed'' AND v.ReportName = r.k AND v.State = N''Unverified'' AND v.HoldKind = N''cut-unverified''
+OUTER APPLY (SELECT MAX(s.CollectionTime) AS T FROM sidata.RaReportStatus s JOIN sidata.Collection p ON p.CollectionTime = s.CollectionTime AND p.Kind = N''Detailed'' AND p.Status = N''Complete''
+             WHERE s.Grain = N''Detailed'' AND s.ReportName = r.k AND s.State = N''Complete'' AND s.CollectionTime < a.T) g
+OUTER APPLY (SELECT MIN(s.CollectionTime) AS T FROM sidata.RaReportStatus s WHERE s.Grain = N''Detailed'' AND s.ReportName = r.k AND s.State = N''Unverified'' AND s.HoldKind = N''cut-unverified'') u
+ORDER BY r.k;', N'@f nvarchar(max), @newest int, @nt datetime2(3)', @f = @frozenReports, @newest = @newest, @nt = @nt;
+'@
+}
+
+function Get-SIDataOutUnverifiedKeysSql {
+    <#
+        #1786 The OPEN findings (sidata.CiFindingState) a report of @src ([{ ReportName, Since }], Get-SIDataOutUnverifiedSourceSql)
+        found, that the newest collection does not have and that were LAST SEEN in the report's last verified result or later --
+        never an open state alone (#899): one last seen before that result was already missing from a verified one. A page at a
+        time by the lifecycle row's key (@Take after @AfterOwner / @AfterKey), each row once.
+    #>
+    @'
+SET NOCOUNT ON;
+DECLARE @s TABLE (ReportName NVARCHAR(256) NOT NULL PRIMARY KEY, Since DATETIME2(3) NOT NULL);
+INSERT @s SELECT ReportName, MIN(TRY_CONVERT(datetime2(3), Since, 126)) FROM OPENJSON(ISNULL(@src, N'[]')) WITH (ReportName NVARCHAR(256), Since NVARCHAR(30)) WHERE ReportName IS NOT NULL AND TRY_CONVERT(datetime2(3), Since, 126) IS NOT NULL GROUP BY ReportName;
+SELECT TOP (CONVERT(int, @Take)) st.CiId, CASE WHEN st.OwnerKey LIKE N'asset:%' THEN SUBSTRING(st.OwnerKey, 7, 400) END AS AssetId, st.FindingKey, m.ReportName, st.OwnerKey AS PageOwner
+FROM sidata.CiFindingState AS st
+CROSS APPLY (SELECT TOP (1) x.ReportName FROM @s AS x
+             WHERE st.LastSeen >= DATEADD(second, -5, x.Since) AND CHARINDEX(N';' + REPLACE(x.ReportName, N' ', N'') + N';', N';' + REPLACE(st.DetectedBy, N' ', N'') + N';') > 0 ORDER BY x.ReportName) AS m
+WHERE (st.OwnerKey > @AfterOwner OR (st.OwnerKey = @AfterOwner AND st.FindingKey > @AfterKey)) AND st.State <> N'closed'
+  AND NOT EXISTS (SELECT 1 FROM sidata.CiFinding AS cf WHERE cf.FindingKey = st.FindingKey AND COALESCE(cf.CiId, N'asset:' + cf.AssetId) = st.OwnerKey)
+ORDER BY st.OwnerKey, st.FindingKey;
+'@
+}
+
 function Get-SIDataOutCarryKeysSql {
     <#
         Per report the newest run could not complete: the OPEN findings (sidata.CiFindingState) the newest collection does not
@@ -3908,12 +3957,38 @@ function Invoke-SIDataOut {
                     if ($rows.Count -lt 5000) { break }
                     $rows = $null
                 }
+                # #1786: the reports that can't be verified in this run -- what was seen in their last verified result or since,
+                # and is missing now, is kept as last sent too
+                $unvRep = [ordered]@{}
+                foreach ($sr in @(@(& $Invoke (Get-SIDataOutUnverifiedSourceSql) @{ frozenReports = (ConvertTo-Json -InputObject @($frz) -Compress) } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+                    if ([string]$sr['ReportName'] -and $null -ne $sr['Since'] -and -not ($sr['Since'] -is [System.DBNull])) { $unvRep[[string]$sr['ReportName']] = @{ Since = [string]$sr['Since']; N = 0L } }
+                }
+                if ($unvRep.Count) {
+                    $uJson = ConvertTo-Json -Compress -InputObject @(foreach ($k in $unvRep.Keys) { [ordered]@{ ReportName = [string]$k; Since = [string]$unvRep[$k].Since } })
+                    $ao = ''; $ak = ''
+                    while ($true) {
+                        $a = & $Invoke (Get-SIDataOutUnverifiedKeysSql) @{ src = $uJson; Take = 5000; AfterOwner = $ao; AfterKey = $ak } 'reader'
+                        $rows = @(@($a) | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }); $a = $null
+                        if ($rows.Count -eq 0) { break }
+                        $repOf = @{}
+                        $pageKeys = [string[]]@(foreach ($cr in $rows) {
+                            $ik = Get-SIDataOutItemKey -Grain 'ci_finding' -Item ([pscustomobject]@{ si_ci_id = $(if ($cr['CiId'] -is [System.DBNull]) { '' } else { [string]$cr['CiId'] }); si_asset_id = $(if ($cr['AssetId'] -is [System.DBNull]) { '' } else { [string]$cr['AssetId'] }); si_finding_key = [string]$cr['FindingKey'] })
+                            if (-not $repOf.ContainsKey($ik)) { $repOf[$ik] = [string]$cr['ReportName'] }
+                            $ik })
+                        $new = Add-SIDataOutKeys -Set $carryKeys -Keys $pageKeys
+                        foreach ($nk in $new) { $rn = $repOf[[string]$nk]; if ($rn -and $unvRep.Contains($rn)) { $unvRep[$rn].N++ } }
+                        $ao = [string]$rows[$rows.Count - 1]['PageOwner']; $ak = [string]$rows[$rows.Count - 1]['FindingKey']
+                        if ($rows.Count -lt 5000) { break }
+                    }
+                    foreach ($k in $unvRep.Keys) { & $Log 'INFO' ("data out  : report {0} can't be verified in this run: {1} finding(s) that are missing from it are kept as last sent (seen since {2})" -f $k, $unvRep[$k].N, $unvRep[$k].Since) }
+                }
                 foreach ($k in $perRep.Keys) {
+                    if ($null -eq $perRep[$k].From -and $unvRep.Contains([string]$k)) { continue }
                     if ($null -eq $perRep[$k].From) { & $Log 'INFO' ("data out  : report {0} not complete: it has no complete earlier result -- nothing of it is re-sent" -f $k) }
                     else { & $Log 'INFO' ("data out  : report {0} not complete: {1} rows of its last complete result re-sent (collection {2})" -f $k, $perRep[$k].N, $perRep[$k].From) }
                 }
             } catch { & $Log 'WARN' ("data out  : the findings of the report(s) the newest run could not complete could not be read ({0}) -- they may show as no longer sent this run; nothing is closed on it" -f $_.Exception.Message) }
-            & $Log 'INFO' ("data out  : {0} could not be completed in the newest run -- {1} finding(s) of their last complete result that this run does not have are kept as last sent" -f ($frz -join ', '), $carryKeys.Count)
+            & $Log 'INFO' ("data out  : {0} could not be completed or verified in the newest run -- {1} finding(s) of their earlier result that this run does not have are kept as last sent" -f ($frz -join ', '), $carryKeys.Count)
         }
         $srcEmpty = $null
         # #639: every output reads ITS grain from the database a page at a time (Read-SIDataOutItemPages) -- no grain is

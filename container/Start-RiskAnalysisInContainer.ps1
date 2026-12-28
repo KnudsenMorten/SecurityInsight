@@ -18,21 +18,21 @@
       SI_RA_EXPORT_DESTINATION                 -- https://<acct>.blob.core.windows.net/<container>/[<prefix>/]
                                                   (engine appends backup-then-overwrite logic)
 
-    Optional env vars. Each one wins ONLY when present; absent, the customer's setting (SI_CFG_*) applies, and
-    absent both, the VM launcher's default (launcher/risk-analysis/LauncherConfig.defaults.ps1, loaded first):
+      SI_SQL_SERVER, SI_SQL_DATABASE (+ SI_KEY_VAULT) -- the job's pointer (DATA-SI3-B004): its settings database. Missing =
+                                                  the job does nothing (one line, exit 1). EVERY setting (tables, Log
+                                                  Analytics copy, mail, AI summary, bucketing) comes from that database
+                                                  over the shipped defaults -- never from a job variable.
+
+    The job's role and one execution's request (accepted: per-execution values, framework DATA-IN-SQL-1):
       SI_RA_REPORT_TEMPLATE                    -- default 'RiskAnalysis_<mode>'
                                                   ('RiskAnalysis_Summary' or 'RiskAnalysis_Detailed')
       SI_RA_MODE                               -- 'Summary' | 'Detailed'; must agree with the template
                                                   (a Summary/Detailed template decides the mode)
-      SI_RA_BUILD_SUMMARY_BY_AI                -- '0'/'1' (VM default off)
-      SI_RA_SEND_TO_LOG_ANALYTICS              -- '0'/'1' (VM default ON; routes Summary -> SI_RiskAnalysis_Summary_CL,
-                                                  Detailed -> SI_RiskAnalysis_Detailed_CL via DCR)
-      SI_RA_SEND_MAIL / SI_RA_TABLE_SUMMARY / SI_RA_TABLE_DETAILED / SI_RA_AUTO_BUCKET / SI_RA_AUTO_BUCKET_MAX /
-      SI_RA_AUTO_BUCKET_CACHE                  -- the same rule (VM defaults: mail off, SI_RiskAnalysis_Summary /
-                                                  _Detailed, bucketing on, cap 131072, cache on)
+      SI_RA_SEND_TO_LOG_ANALYTICS / SI_RA_SEND_MAIL -- ONLY from a start request bound to this execution (a one-off
+                                                  certification run: no Log Analytics / mail); a job variable of the
+                                                  same name is ignored
       SI_RA_SETTINGS_PATH                      -- default '/app/engine/risk-analysis' (the v2.2 catalog)
-      OPENAI_APIKEY / ENDPOINT / DEPLOYMENT / APIVERSION
-                                               -- only required when SI_RA_BUILD_SUMMARY_BY_AI=1
+      OPENAI_ENDPOINT / DEPLOYMENT / APIVERSION (+ OPENAI_APIKEY) -- Azure OpenAI, used when the AI summary setting is on
 
     NOT required (RA reads these from env if present, else falls back):
       SMTP_PASSWORD                            -- the SMTP password, as a Key Vault-referenced secret, set by
@@ -69,25 +69,24 @@ function Get-OptionalEnv {
 . /app/container/_shared/SI-ContainerRunState.ps1
 . /app/auth/SI-ManagedIdentity.ps1
 
-# The SHIPPED DEFAULT of every catalog setting whose global is unset (config\settings.catalog.locked.json; never the
-# VM's shared-defaults file) FIRST -- the engine's defaults, the customer's SI_CFG_* values and the stored cfg.Setting rows
-# below all still win. Without it an unstored setting was $null here and a switch shipped ON ran off.
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): THE JOB'S POINTER, before anything else is read -- exactly as
+# Start-SIInContainer.ps1. No pointer = the job does nothing; it never falls back to a file, a copied setting or storage.
+$siPointer = Resolve-SIContainerPointer
+if (-not $siPointer.Ok) { Write-Host $siPointer.Line -ForegroundColor Red; exit 1 }
+$global:SI_ProSqlServer = $siPointer.Server
+$global:SI_ProSqlDatabase = $siPointer.Database
+if ($siPointer.KeyVault) { $global:SI_KeyVaultName = $siPointer.KeyVault }
+
+# The SHIPPED DEFAULT of every catalog setting whose global is unset (config\settings.catalog.locked.json) FIRST -- the
+# engine's defaults and the stored cfg.Setting rows below both still win. Without it an unstored setting was $null here and
+# a switch shipped ON ran off.
 $catDefaults = Set-SIContainerCatalogDefaults -CatalogPath ([IO.Path]::Combine('/app', 'config', 'settings.catalog.locked.json'))
 Write-Host ('[config] {0} shipped default(s) applied to settings with no value' -f @($catDefaults.Applied).Count)
-# The VM launcher's own defaults for Risk Analysis (launcher/risk-analysis/LauncherConfig.defaults.ps1) FIRST -- the
-# customer's settings below override them, exactly as on a VM. Without them a container ran on the entry point's own
-# fallbacks (no Log Analytics, a 1024 bucket cap) instead of the defaults every VM run has.
+# Risk Analysis's own shipped defaults (launcher/risk-analysis/LauncherConfig.defaults.ps1) FIRST -- the stored settings
+# below override them. Without them a container ran on the entry point's own fallbacks (no Log Analytics, a 1024 bucket
+# cap) instead of the shipped defaults.
 $raDefaults = Get-SIContainerEngineDefaultsPath -Engine 'risk-analysis' -Root '/app'
 if ($raDefaults) { . $raDefaults }
-
-# #170/#187: the customer's NON-SECRET settings that Bootstrap passed as SI_CFG_<name> -- applied FIRST, exactly as
-# Start-SIInContainer.ps1 does, so every credential and target this script hydrates from its own env vars below
-# still wins. Live 2026-10-02: this entry point never imported them, so Risk Analysis in a container ignored the
-# customer's config (it posted run health to the default rule instead of the configured one, and could never see
-# the Pro database settings).
-$cfgImport = Import-SIConfigFromEnv
-if (@($cfgImport.Applied).Count) { Write-Host ('[config] {0} setting(s) from the customer config: {1}' -f @($cfgImport.Applied).Count, (@($cfgImport.Applied) -join ', ')) }
-if (@($cfgImport.Refused).Count) { Write-Warning ('[config] refused (secret-looking or container-owned, never passed this way): {0}' -f (@($cfgImport.Refused) -join ', ')) }
 
 $siAuth = Resolve-SIContainerAuthMode
 $siCertPfxPath = $null
@@ -124,7 +123,8 @@ Write-Host ('[auth] signing in as {0}' -f $siAuth.Reason)
 # request in the Pro database, never as a start override (Azure Container Apps: an override needs jobs/write). Claimed
 # before the SI_RA_* values below are read. Not for a queue worker (it runs its producer's run).
 $raJob = [Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_NAME'); $raExec = [Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME')
-if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase -and $raJob -and $raExec -and (Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -ne '1' -and
+$raStartRequest = @{ Claimed = $false; Names = @() }
+if ($raJob -and $raExec -and (Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -ne '1' -and
     (Get-OptionalEnv 'SI_RA_SCALEOUT_ROLE' '').Trim().ToLowerInvariant() -ne 'worker') {
     $raStartRequest = @{ Stop = $false }
     try {
@@ -146,7 +146,7 @@ $global:AzureTenantId = $global:SpnTenantId
 $global:SI_WorkspaceResourceId = Get-RequiredEnv 'SI_WORKSPACE_RESOURCEID'
 $global:WorkspaceName          = ($global:SI_WorkspaceResourceId -split '/')[-1]
 $global:WorkspaceResourceGroup = ($global:SI_WorkspaceResourceId -split '/')[4]
-# The install's storage account: the customisation files and the bucket cache are kept there between runs.
+# The install's storage account: the run state (the bucket cache, the guard history) is kept there between runs.
 $raStorageAccount = Get-OptionalEnv 'SI_STORAGE_ACCOUNT' $null
 # ...and the engine reads it as $global:SI_StorageAccount: the executive view the web app shows, the shared Risk Score KPI
 # and the AI summary cache the other report reuses are all mirrored to that account. Without it every one of them stayed
@@ -156,12 +156,13 @@ if ($raStorageAccount -and -not $global:SI_StorageAccount) { $global:SI_StorageA
 # DCE/DCR for the Phase 2 LA ingest (only used when SI_RA_SEND_TO_LOG_ANALYTICS=1).
 $global:DceName                                = Get-OptionalEnv 'SI_DCE_NAME'             $null
 $global:DcrResourceGroup                       = Get-OptionalEnv 'SI_DCR_RESOURCEGROUP'    $null
-# The job's own Risk Analysis env vars (table names, Log Analytics, mail, AI summary, bucketing) win ONLY when present:
-# an absent one leaves the customer's setting -- or the VM default loaded above -- in force. They used to be applied
-# with fallbacks of their own, which overwrote the customer's config on every run (Log Analytics off, bucket cap 1024).
-$raEnv = Get-SIContainerRaEnvOverrides
-foreach ($k in $raEnv.Keys) { Set-Variable -Name $k -Scope Global -Value $raEnv[$k] }
-# Backstops for a missing defaults file: the same values the VM launcher ships.
+# DATA-SI3-B004: the tables, the Log Analytics copy, mail, the AI summary and bucketing are SETTINGS (the settings database
+# below, over the shipped defaults) -- a job variable never sets them. Only ONE execution's request may switch the Log
+# Analytics copy or the mail off/on for that run (a certification run; per-execution values, accepted): applied here and
+# again after the settings layer, so the request holds for its run.
+$raRequestValues = Get-SIRaStartRequestValues -Names @($raStartRequest['Names'])
+foreach ($k in $raRequestValues.Keys) { Set-Variable -Name $k -Scope Global -Value $raRequestValues[$k] }
+# Backstops for a missing defaults file: the shipped values.
 if ([string]::IsNullOrWhiteSpace([string]$global:SI_RiskAnalysis_TableName_Summary))  { $global:SI_RiskAnalysis_TableName_Summary  = 'SI_RiskAnalysis_Summary' }
 if ([string]::IsNullOrWhiteSpace([string]$global:SI_RiskAnalysis_TableName_Detailed)) { $global:SI_RiskAnalysis_TableName_Detailed = 'SI_RiskAnalysis_Detailed' }
 # #830: the copy of the report rows to Log Analytics is an optional output, OFF by default (the defaults file says so too)
@@ -212,7 +213,7 @@ $mode                  = $__ra.Mode
 $global:Summary        = $__ra.Summary
 $global:Detailed       = $__ra.Detailed
 
-# Mail: SI_RA_SEND_MAIL when the job sets it (applied above), else the customer's own setting; off when neither says.
+# Mail: the setting (or this execution's request, above); off when neither says.
 $global:SendMail = Test-SITruthy $global:SendMail
 # #218: when the customer's config switches the mail ON (RiskAnalysis_*_SendMail, passed with the other settings),
 # the SMTP password arrives as a Key Vault-referenced secret -- it never travels as a plain setting. Without it the
@@ -220,31 +221,44 @@ $global:SendMail = Test-SITruthy $global:SendMail
 $smtpPassword = Get-OptionalEnv 'SMTP_PASSWORD' $null
 if ($smtpPassword) { $global:SMTPPassword = $smtpPassword }
 
-# AI summary: SI_RA_BUILD_SUMMARY_BY_AI when the job sets it, else the customer's own setting; off when neither says.
-$global:BuildSummaryByAI = Test-SITruthy $global:BuildSummaryByAI
-if ($global:BuildSummaryByAI) {
-    if ($raEnv.Contains('BuildSummaryByAI')) {
-        # Asked for by setup itself: Azure OpenAI must reach the job, or the run stops and says which part is missing.
-        # #1257: the key is OPTIONAL -- the engine signs in as its own identity; a key is only the fallback (REMOVE-ME #1257)
-        $global:OpenAI_apiKey     = Get-OptionalEnv 'OPENAI_APIKEY' ''
-        $global:OpenAI_endpoint   = Get-RequiredEnv 'OPENAI_ENDPOINT'
-        $global:OpenAI_deployment = Get-RequiredEnv 'OPENAI_DEPLOYMENT'
-        # #1257: endpoint + deployment are enough; an unset API version takes the engines' default
-        $global:OpenAI_apiVersion = Get-OptionalEnv 'OPENAI_APIVERSION' ''
-    } else {
-        $aiParts = @{ apiKey = (Get-OptionalEnv 'OPENAI_APIKEY'); endpoint = (Get-OptionalEnv 'OPENAI_ENDPOINT')
-                      deployment = (Get-OptionalEnv 'OPENAI_DEPLOYMENT'); apiVersion = (Get-OptionalEnv 'OPENAI_APIVERSION') }
-        $aiState = Resolve-SIContainerAi -OpenAi $aiParts -Requested $true
+# AI summary (owner decision for 3.1.114, review rounds A R2-S2 / B B2): decided EXACTLY as in 3.1.111 -- from the value BEFORE
+# the settings layer (the job's own SI_RA_BUILD_SUMMARY_BY_AI, else the shipped defaults; the copied setting was never
+# applied), and then only when the setting after the layer is on too. A stored row never switches it on in this version (no new
+# AI cost). BACKLOG (the later release that strips the moved job values): the stored setting alone decides there, with its own
+# notice to the customer.
+function Resolve-SIContainerRaAiSummary {
+    <# -PreLayer: BuildSummaryByAI before the settings layer (the shipped defaults); -JobValue: the job's SI_RA_BUILD_SUMMARY_BY_AI
+       (beats -PreLayer, as the 3.1.111 job-value reader did); -Stored: the setting after the layer and this execution's request.
+       3.1.111: the Azure OpenAI values were fetched only when the pre-layer value was on; the layer then set the switch; the
+       report's AI gate (Invoke-RiskAnalysis.ps1 Get-RAAISummaryGate) built the summary only with both -- so built = pre AND
+       stored. A stored on with a pre-layer off is said in one line (on / off and the setting's name only). On = Azure OpenAI
+       must reach the job (#1257: no key needed), else built without it. -GetEnv / -ResolveAi: seams (tests). Returns the
+       switch; sets the OpenAI_* globals when on. #>
+    param([AllowNull()]$PreLayer, [AllowNull()][AllowEmptyString()][string]$JobValue, [AllowNull()]$Stored = $global:BuildSummaryByAI,
+          [scriptblock]$GetEnv, [scriptblock]$ResolveAi)
+    $preOn = if (-not [string]::IsNullOrWhiteSpace($JobValue)) { [bool](Test-SITruthy $JobValue.Trim()) } else { [bool](Test-SITruthy $PreLayer) }
+    $storedOn = [bool](Test-SITruthy $Stored)
+    if ($storedOn -and -not $preOn) {
+        Write-Host '[settings] the AI summary: the stored setting BuildSummaryByAI says on, the job''s own value says off -- in this version the AI summary is not built (as before)'
+    }
+    $global:BuildSummaryByAI = $preOn -and $storedOn
+    if ($global:BuildSummaryByAI) {
+        if (-not $GetEnv) { $GetEnv = { param($n) Get-OptionalEnv $n $null } }
+        $aiParts = @{ apiKey = (& $GetEnv 'OPENAI_APIKEY'); endpoint = (& $GetEnv 'OPENAI_ENDPOINT')
+                      deployment = (& $GetEnv 'OPENAI_DEPLOYMENT'); apiVersion = (& $GetEnv 'OPENAI_APIVERSION') }
+        $aiState = if ($ResolveAi) { & $ResolveAi $aiParts } else { Resolve-SIContainerAi -OpenAi $aiParts -Requested $true }
         if ($aiState.Enabled) {
             $global:OpenAI_apiKey = $aiParts.apiKey; $global:OpenAI_endpoint = $aiParts.endpoint
             $global:OpenAI_deployment = $aiParts.deployment; $global:OpenAI_apiVersion = $aiParts.apiVersion
         } else {
-            Write-Warning ('[ai] the AI summary is on in the configuration, but Azure OpenAI does not reach this job -- the report is built without it. {0}' -f $aiState.Reason)
+            Write-Warning ('[ai] the AI summary is on in the settings, but Azure OpenAI does not reach this job -- the report is built without it. {0}' -f $aiState.Reason)
             $global:BuildSummaryByAI = $false
         }
     }
+    [bool]$global:BuildSummaryByAI
 }
-
+# the AI summary's value BEFORE the settings layer (the shipped defaults loaded above)
+$raAiPreLayer = $global:BuildSummaryByAI
 # Cloud-native output: blob URL is the canonical destination. The engine
 # still writes the XLSX/JSON to the container fs first (ephemeral), then
 # Phase 3 uploads + backup-then-overwrites at the destination.
@@ -272,8 +286,7 @@ if ([string]::IsNullOrWhiteSpace($global:ExportDestination)) {
 }
 
 # Bucketing -- UseQueryBucketing / DefaultBucketCount / BucketPlaceholderToken are hardcoded constants inside the
-# engine. The AutoBucket* knobs come from the customer's settings or the VM defaults (131072), and SI_RA_AUTO_BUCKET* on
-# the job wins only when present (applied above). Backstops for a missing defaults file:
+# engine. The AutoBucket* knobs come from the settings or the shipped defaults (131072). Backstops for a missing defaults file:
 if ($null -eq $global:AutoBucketCount) { $global:AutoBucketCount = $true }
 if ($null -eq $global:AutoBucketCache) { $global:AutoBucketCache = $true }
 if ($null -eq $global:AutoBucketMax -or "$($global:AutoBucketMax)" -notmatch '^\d+$') { $global:AutoBucketMax = 131072 }
@@ -370,14 +383,19 @@ $global:AutomationFramework = $false
 try { . (Join-Path $PSScriptRoot '../engine/_shared/SI-PermissionCheck.ps1'); $null = Invoke-SIPermissionSelfCheck -Engine 'risk-analysis' }
 catch { Write-Warning ('[permissions] the permission check could not run: {0}' -f $_.Exception.Message) }
 
-# #211 (2): the Pro settings database, as launcher Layer 5b does on a VM (exclusions / weights reach Risk Analysis through
-# SI_ProRaSettingsPath, #211 (1)). Only with the Pro module present AND a Pro database configured; a failure stops the run.
+# #211 (2) / DATA-SI3-B004: EVERY setting comes from the settings database (exclusions / weights reach Risk Analysis through
+# SI_ProRaSettingsPath, #211 (1)) -- REQUIRED in both editions (#750 (a)): no module, or a failure, stops the run. There is
+# no other source: no settings file, no copied setting, no customisation file from the storage account.
 $proSettingsModule = '/app/engine/pro-settings/SI-ProSettings.ps1'
-if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) {
+if (-not (Test-Path -LiteralPath $proSettingsModule)) {
+    Write-Host '[pro-settings] this image does not carry the settings layer (engine/pro-settings/SI-ProSettings.ps1) -- the job does nothing; re-run the update.' -ForegroundColor Red
+    exit 1
+}
+. {
     try {
         . $proSettingsModule
-        # The container owns its sign-in, targets and platform switches: the database never overrides them.
-        $proLayer = Invoke-SIProSettingsLayer -Engine 'risk-analysis' -ExcludeNames $script:SIConfigProtected
+        # The container owns its sign-in, targets, pointer and platform switches: the database never overrides them.
+        $proLayer = Invoke-SIProSettingsLayer -Engine 'risk-analysis' -ExcludeNames (Get-SIContainerSettingsExclusions -PointerKeyVault $siPointer.KeyVault)
         Write-Host ('[pro-settings] loaded from {0} (settings version {1})' -f $proLayer.Store, $global:SI_ProSettingsVersion)
         if (@($global:SI_ProSettingsSkipped).Count) { Write-Host ('[pro-settings] not applied here (container-owned): {0}' -f (@($global:SI_ProSettingsSkipped) -join ', ')) }
     } catch {
@@ -387,13 +405,13 @@ if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -an
         if ($global:SI_ProSettingsInstallPending) { Write-Host '[pro-settings] the install is not finished yet -- this run did nothing; the next one after the install runs normally.'; exit 0 }
         exit 1
     }
-} else {
-    # No settings database: the install's customisation files (custom queries, exclusions, weights...) that setup shared
-    # to its storage account go where a VM has them. No licence needed.
-    $overlay = Restore-SIContainerOverlay -AccountName $raStorageAccount -TargetRoot '/app'
-    if (@($overlay.Applied).Count) { Write-Host ('[customisation] {0} file(s) from the install: {1}' -f @($overlay.Applied).Count, (@($overlay.Applied) -join ', ')) }
-    if (@($overlay.Skipped).Count) { Write-Warning ('[customisation] not used (not a customisation file): {0}' -f (@($overlay.Skipped) -join ', ')) }
 }
+# this execution's request (a certification run) holds for its run, over the stored setting
+foreach ($k in $raRequestValues.Keys) { Set-Variable -Name $k -Scope Global -Value $raRequestValues[$k] }
+# the AI summary, exactly as in 3.1.111 (Resolve-SIContainerRaAiSummary above): the job's own SI_RA_BUILD_SUMMARY_BY_AI (expand
+# first: the settings move leaves it on the job), else the value before the layer, AND the setting after it
+$null = Resolve-SIContainerRaAiSummary -PreLayer $raAiPreLayer -JobValue ([Environment]::GetEnvironmentVariable('SI_RA_BUILD_SUMMARY_BY_AI'))
+Write-Host ('[settings] BuildSummaryByAI = {0} (this run)' -f $global:BuildSummaryByAI)
 
 # #276: no dry run from the job's settings (SI_WHATIF=1 on one execution asks for one), the retired Power BI line, and the
 # one-time notices after an upgrade -- the same safety layer a VM launcher runs (engine/_shared/SI-FirstRun.ps1).

@@ -152,7 +152,16 @@
     "WorkspaceResourceGroup": "Resource group of the Log Analytics workspace used when risk-analysis results are sent to Log Analytics; a risk-analysis-specific override takes precedence when set."
   },
   "retired": {
+    "SI_EnableAI_publicip": "Retired: the public IP collection has no AI step; a value left here is ignored (the run says so once).",
+    "SI_SchemaAuditRowCap": "Retired: the schema audit stream is always written in full; a value left here limits nothing (the run says so once).",
+    "SI_TagActivityRowCap": "Retired: the tag activity stream is always written in full; a value left here limits nothing (the run says so once).",
+    "SI_CustomConfigPath": "Retired: settings are never read from a file -- they live in the installation's database; a value left here is ignored.",
+    "SI_Trend_Weeks": "Retired: it was read only by the server (VM) launcher, which is gone; a value left here is ignored.",
     "SI_DumpAIPayload": "AI requests and the asset data in them are never saved to disk. A value left here is ignored.",
+    "SI_RebuildAuthBlock": "Retired: the server sign-in setup that read it is gone -- the guided install is the only way to install; a value left here is ignored.",
+    "SI_Updater_Hold": "Retired: the updater's hold switch was removed; a value left here is ignored.",
+    "SI_Updater_AllowDowngrade": "Retired: an update never moves an installation to an older version; a value left here is ignored.",
+    "SI_Updater_BuiltInAuth": "Retired: Microsoft's built-in sign-in is applied on every update (no opt-out); a value left here is ignored.",
     "SI_Update_ForceNamedOnly": "A forced update from Invardia reaches every installation; there is no setting that leaves one out.",
     "SI_ServiceNow_DirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow configuration items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
     "SI_VulnSync_ServiceNowDirectWrite": "The older ServiceNow push was removed: SecurityInsight never writes ServiceNow vulnerable items itself. The ServiceNow data-out connector sends them to an Import Set table; a value left here is ignored.",
@@ -166,6 +175,1023 @@
     "SI_ProtectionScore_TierWeights": "Each tier owns a fixed share of the protection score (SI_ProtectionScore_TierShares), whatever its number of assets. A value left here is ignored."
   },
   "help": {
+    "SI_RA_DefenderFilterInEngine": {
+      "label": "Defender filter inside the engine",
+      "purpose": "Whether Risk Analysis applies the Defender vulnerability filter itself instead of in the query.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_DefenderCveApi": {
+      "label": "Defender CVE API",
+      "purpose": "Whether Risk Analysis reads CVE details from the Defender API.",
+      "defaultText": "Off",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Off).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_DefenderCveContext": {
+      "label": "Defender CVE context",
+      "purpose": "Whether Risk Analysis adds the Defender CVE context to its findings.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_DefenderCveRead": {
+      "label": "Defender CVE read",
+      "purpose": "How much of each CVE Risk Analysis reads from Defender: the ids only or the full record.",
+      "defaultText": "ids",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (ids).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "ids",
+        "full"
+      ]
+    },
+    "SI_RA_DefenderCveFilterUrlMax": {
+      "label": "Defender CVE filter length",
+      "purpose": "The longest filter Risk Analysis puts in one Defender request (characters, at least 200).",
+      "defaultText": "6000 characters",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (6000 characters).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_DefenderReadTimeoutSec": {
+      "label": "Defender read timeout",
+      "purpose": "Seconds Risk Analysis waits for one Defender read.",
+      "defaultText": "The engine's own timeout",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own timeout).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_DefenderRecommendationContext": {
+      "label": "Defender recommendation context",
+      "purpose": "Whether Risk Analysis adds the Defender security recommendation context.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_HandoffSourceLookbackDays": {
+      "label": "Hand-off source look-back",
+      "purpose": "Days Risk Analysis looks back for the hand-off source (more than 8).",
+      "defaultText": "90 days",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (90 days).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_LookupReleasePercent": {
+      "label": "Lookup release point",
+      "purpose": "Percent of a lookup's memory at which Risk Analysis releases it (10 to 95).",
+      "defaultText": "60 percent",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (60 percent).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_HuntingRequestCapBytes": {
+      "label": "Hunting request size cap",
+      "purpose": "The largest advanced hunting request Risk Analysis sends, in bytes.",
+      "defaultText": "The engine's own cap",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own cap).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_HuntingRowCap": {
+      "label": "Hunting row cap",
+      "purpose": "The most rows one advanced hunting answer may hold before Risk Analysis splits the read.",
+      "defaultText": "The engine's own cap",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own cap).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_BucketCountCheck": {
+      "label": "Bucket count check",
+      "purpose": "Whether Risk Analysis checks each bucket's row count against the query's own count.",
+      "defaultText": "Automatic (the engine decides)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Automatic (the engine decides)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off",
+        "all"
+      ]
+    },
+    "SI_RA_PartsShareRecheckSeconds": {
+      "label": "Parts share recheck",
+      "purpose": "Seconds between the checks of how the report parts share the run.",
+      "defaultText": "300 seconds",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (300 seconds).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_ChunkRows": {
+      "label": "Chunk rows",
+      "purpose": "Rows per chunk when Risk Analysis slices a large result.",
+      "defaultText": "The engine's own size",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own size).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_ChunkMemoryBudgetMB": {
+      "label": "Chunk memory budget",
+      "purpose": "Megabytes one chunk may use.",
+      "defaultText": "The engine's own budget",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own budget).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_StageContainer": {
+      "label": "Staging container",
+      "purpose": "The blob container Risk Analysis stages large results in.",
+      "defaultText": "sistaging",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (sistaging).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_ParallelMinRows": {
+      "label": "Parallel scoring threshold",
+      "purpose": "The fewest rows for which Risk Analysis scores in parallel.",
+      "defaultText": "The engine's own threshold",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own threshold).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "RA_ParallelCulture": {
+      "label": "Parallel scoring culture",
+      "purpose": "The culture the parallel scoring workers use.",
+      "defaultText": "The invariant culture",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The invariant culture).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_ProgressSeconds": {
+      "label": "Progress interval",
+      "purpose": "Seconds between Risk Analysis progress lines.",
+      "defaultText": "The engine's own interval",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own interval).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_CompletenessCheck": {
+      "label": "Completeness check",
+      "purpose": "Whether Risk Analysis checks that every source answered completely.",
+      "defaultText": "Automatic (the engine decides)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Automatic (the engine decides)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_BuildCis": {
+      "label": "Build CIs",
+      "purpose": "Whether Risk Analysis builds the configuration items itself.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "auto",
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_CiContext": {
+      "label": "CI context",
+      "purpose": "Whether Risk Analysis adds the configuration item context.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_RA_CiIndexKeyChunk": {
+      "label": "CI index key chunk",
+      "purpose": "Keys per read of the configuration item index.",
+      "defaultText": "2000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (2000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_RA_CiIndexPageRows": {
+      "label": "CI index page rows",
+      "purpose": "Rows per page of the configuration item index.",
+      "defaultText": "5000 from SQL, 50000 from Log Analytics",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (5000 from SQL, 50000 from Log Analytics).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_DataModel": {
+      "label": "Data model",
+      "purpose": "Which data model Risk Analysis reads: the CI model or the legacy one.",
+      "defaultText": "legacy",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (legacy).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports",
+      "type": "enum",
+      "values": [
+        "ci",
+        "legacy"
+      ]
+    },
+    "SI_RAGpsFastOff": {
+      "label": "Graph path fast path off",
+      "purpose": "Switches the graph path stage's fast path off.",
+      "defaultText": "Off (the fast path is used)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Off (the fast path is used)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "AutoBucketMaxRampDoublings": {
+      "label": "Bucket ramp doublings",
+      "purpose": "How many times automatic bucketing may double a bucket.",
+      "defaultText": "10",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (10).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "AutoBucketPayloadBoundFloorBytes": {
+      "label": "Bucket payload floor",
+      "purpose": "The smallest payload bound automatic bucketing uses, in bytes.",
+      "defaultText": "65536 bytes",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (65536 bytes).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "DedupeKeyCandidates": {
+      "label": "De-duplication keys",
+      "purpose": "The columns tried as the key when rows are de-duplicated.",
+      "defaultText": "The built-in candidates",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The built-in candidates).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "DedupePriorityRules": {
+      "label": "De-duplication priority",
+      "purpose": "Which row wins when rows are de-duplicated.",
+      "defaultText": "The built-in rules",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The built-in rules).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "DedupeCompletenessColumns": {
+      "label": "De-duplication completeness",
+      "purpose": "The columns that decide which duplicate is most complete.",
+      "defaultText": "The built-in columns",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The built-in columns).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "EnableFilterAudit": {
+      "label": "Filter audit",
+      "purpose": "Logs what each Risk Analysis filter removed.",
+      "defaultText": "Off",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Off).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Risk Analysis reports"
+    },
+    "SI_Finding_DcrName": {
+      "label": "Findings data collection rule",
+      "purpose": "The data collection rule findings are sent through.",
+      "defaultText": "dcr-si-finding",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (dcr-si-finding).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_DiscoverStreaming": {
+      "label": "Streaming discovery",
+      "purpose": "Whether discovery streams its answers.",
+      "defaultText": "The engine's own choice",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own choice).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_EgAdComputerPageRows": {
+      "label": "AD computer page rows",
+      "purpose": "Rows per page when Active Directory computers are read.",
+      "defaultText": "5000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (5000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_EgIdentityPageRows": {
+      "label": "Identity page rows",
+      "purpose": "Rows per page when identity roles are read.",
+      "defaultText": "5000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (5000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_EnrichKeyListChars": {
+      "label": "Enrichment key list length",
+      "purpose": "The longest key list one enrichment query carries (characters).",
+      "defaultText": "200000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (200000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_DataModelRecords": {
+      "label": "Data model records",
+      "purpose": "Whether the collections write the data model's records.",
+      "defaultText": "The engine's own choice",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own choice).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_RawData": {
+      "label": "Raw data providers",
+      "purpose": "The providers whose raw records are kept.",
+      "defaultText": "No provider's raw records are kept",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (None).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_Record_DcrName": {
+      "label": "Records data collection rule",
+      "purpose": "The data collection rule records are sent through.",
+      "defaultText": "dcr-si-record",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (dcr-si-record).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_RecordRaw_DcrName": {
+      "label": "Raw records data collection rule",
+      "purpose": "The data collection rule raw records are sent through.",
+      "defaultText": "dcr-si-recordraw",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (dcr-si-recordraw).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_ObjectMap_DcrName": {
+      "label": "Object map data collection rule",
+      "purpose": "The data collection rule the object map is sent through.",
+      "defaultText": "The standard name",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The standard name).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_CI_DcrName": {
+      "label": "CI data collection rule",
+      "purpose": "The data collection rule configuration items are sent through.",
+      "defaultText": "dcr-si-ci",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (dcr-si-ci).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_CIRelation_DcrName": {
+      "label": "CI relation data collection rule",
+      "purpose": "The data collection rule CI relations are sent through.",
+      "defaultText": "dcr-si-cirelation",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (dcr-si-cirelation).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_RunHealth_DcrName": {
+      "label": "Run health data collection rule",
+      "purpose": "The data collection rule run health rows are sent through.",
+      "defaultText": "The standard name",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The standard name).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_AssetProperties_DcrName": {
+      "label": "Asset properties data collection rule",
+      "purpose": "The data collection rule asset properties are sent through.",
+      "defaultText": "The standard name",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The standard name).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_AssetProperties_AdSearchBase": {
+      "label": "AD search base for asset properties",
+      "purpose": "Where in Active Directory asset properties are read (an LDAP path).",
+      "defaultText": "The domain root",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The domain root).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_DataModelCi": {
+      "label": "CI build",
+      "purpose": "Whether the configuration items are built.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_CiParallel": {
+      "label": "CI build parallelism",
+      "purpose": "How the CI build runs in parallel: auto, off or a number.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_CiBuild_StageChunkKB": {
+      "label": "CI build stage chunk",
+      "purpose": "Kilobytes per chunk the CI build stages.",
+      "defaultText": "2048 KB",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (2048 KB).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_CiWorkbook": {
+      "label": "CI workbook",
+      "purpose": "Whether the CI build writes its workbook.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_Correlation_PartRows": {
+      "label": "Correlation part rows",
+      "purpose": "Rows per part of the correlation.",
+      "defaultText": "100000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (100000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_Correlation_BatchRows": {
+      "label": "Correlation batch rows",
+      "purpose": "Rows per batch of the correlation.",
+      "defaultText": "5000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (5000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_CorrelationFreshnessWaitSec": {
+      "label": "Correlation freshness wait",
+      "purpose": "Seconds the correlation waits for fresh data.",
+      "defaultText": "600 seconds",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (600 seconds).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_CmdbScenario": {
+      "label": "CMDB scenario",
+      "purpose": "Who authors the configuration items in your CMDB.",
+      "defaultText": "servicenow-authored",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (servicenow-authored).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Connectors & CMDB"
+    },
+    "SI_CmdbAssetFeed": {
+      "label": "CMDB asset feed",
+      "purpose": "Whether assets are fed to the CMDB.",
+      "defaultText": "The engine's own choice",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own choice).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Connectors & CMDB"
+    },
+    "SI_VulnSetBased": {
+      "label": "Set-based vulnerability loop",
+      "purpose": "Whether the vulnerability loop compares as sets.",
+      "defaultText": "The engine's own choice",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own choice).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Connectors & CMDB",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ]
+    },
+    "SI_VulnSetBasedBatchRows": {
+      "label": "Set-based batch rows",
+      "purpose": "Rows per batch of the set-based vulnerability loop.",
+      "defaultText": "The engine's own size",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own size).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Connectors & CMDB"
+    },
+    "SI_VulnFastOff": {
+      "label": "Vulnerability fast path off",
+      "purpose": "Switches the close-loop's fast path off.",
+      "defaultText": "Off (the fast path is used)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Off (the fast path is used)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Connectors & CMDB"
+    },
+    "SI_Data_HistoryFullCompare": {
+      "label": "History full compare",
+      "purpose": "Compares the whole finding history instead of what changed.",
+      "defaultText": "Off",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Off).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_Data_NewestOnly": {
+      "label": "Newest collection only",
+      "purpose": "The data sync takes only the newest collection (support sets it).",
+      "defaultText": "Not set (the data sync decides)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (Not set (the data sync decides)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_LedgerContainer": {
+      "label": "Ledger container",
+      "purpose": "The blob container of the identity ledger.",
+      "defaultText": "siledger",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (siledger).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_LedgerBlobName": {
+      "label": "Ledger blob name",
+      "purpose": "The blob name of the identity ledger.",
+      "defaultText": "The engine's own name",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The engine's own name).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_LaServiceRowLimit": {
+      "label": "Log Analytics row limit",
+      "purpose": "The most rows one Log Analytics query may answer.",
+      "defaultText": "500000",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (500000).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_LogIngest_NewColumnProbe": {
+      "label": "New column probe",
+      "purpose": "Whether ingestion probes a new column before it sends rows with it.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_LogIngest_NewColumnProbeSec": {
+      "label": "New column probe time",
+      "purpose": "Seconds the new column probe waits.",
+      "defaultText": "600 seconds",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (600 seconds).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_LogIngest_NewColumnCheckSec": {
+      "label": "New column check time",
+      "purpose": "Seconds between the checks for a new column.",
+      "defaultText": "900 seconds",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (900 seconds).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Web_SignInClientId": {
+      "label": "Web app sign-in client id",
+      "purpose": "The client id of the web app's own sign-in application.",
+      "defaultText": "The updater's record is read first",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The updater's record is read first).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_Flow_StartRetries": {
+      "label": "Pipeline start retries",
+      "purpose": "How often the pipeline retries a job that did not start (0 to 3).",
+      "defaultText": "The pipeline's own number",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The pipeline's own number).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Schedules & what runs"
+    },
+    "SI_Flow_StartRetryBackoffSeconds": {
+      "label": "Pipeline start retry wait",
+      "purpose": "Seconds before a start is retried (0 to 900).",
+      "defaultText": "The pipeline's own wait",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The pipeline's own wait).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Schedules & what runs"
+    },
+    "SI_InvardiaUpdate_BaseUrl": {
+      "label": "Invardia update address",
+      "purpose": "Where SecurityInsight Pro asks for its updates.",
+      "defaultText": "https://invardia.com",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (https://invardia.com).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SizingLiveRead": {
+      "label": "Live sizing read",
+      "purpose": "Whether the status report reads the database sizes live. Off from any route wins (an emergency switch).",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendCollections": {
+      "label": "Report: collections",
+      "purpose": "Whether the status report carries the collections: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendSupportSqlAccessJit": {
+      "label": "Report: support SQL access",
+      "purpose": "Whether the status report carries the support SQL access: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendSignedRequests": {
+      "label": "Report: signed requests",
+      "purpose": "Whether the status report carries the signed requests: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendSupportChanges": {
+      "label": "Report: support changes",
+      "purpose": "Whether the status report carries the support changes: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendLicenceWords": {
+      "label": "Report: licence words",
+      "purpose": "Whether the status report carries the licence words: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendGuardHealOutcomes": {
+      "label": "Report: guard heal outcomes",
+      "purpose": "Whether the status report carries the guards' heal outcomes: auto, on, off or a list of rings.",
+      "defaultText": "auto (on)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto (on)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendPipelineEta": {
+      "label": "Report: pipeline ETA",
+      "purpose": "Whether the status report carries the pipeline's expected end: auto, on, off or a list of rings.",
+      "defaultText": "auto (on for every ring)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto (on for every ring)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendPipelineStopped": {
+      "label": "Report: pipeline stopped",
+      "purpose": "Whether the status report says the pipeline stopped: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Uplink_SendPipelineQueue": {
+      "label": "Report: pipeline queue",
+      "purpose": "Whether the status report carries the pipeline queue: auto, on, off or a list of rings.",
+      "defaultText": "auto",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Heartbeat_StatsCountRefreshable": {
+      "label": "Count only refreshable statistics",
+      "purpose": "Whether the status report counts only the statistics that can be refreshed (also read under its earlier name SI_HB_STATS_COUNT_REFRESHABLE).",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Telemetry_ReleaseControl": {
+      "label": "Report: release control",
+      "purpose": "Whether the status report carries the release control: auto, on, off or a list of rings.",
+      "defaultText": "auto (on only for a confirmed ring)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto (on only for a confirmed ring)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Telemetry_SendHealthCounts": {
+      "label": "Report: data health counts",
+      "purpose": "Whether the status report carries the data health counts.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_UpdateNow_Enabled": {
+      "label": "Update now",
+      "purpose": "Whether Invardia's Update now reaches this installation: auto (the ring rule), on or off.",
+      "defaultText": "auto (the ring rule)",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (auto (the ring rule)).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_SendRunningVersion": {
+      "label": "Report the running version",
+      "purpose": "Whether the updater tells Invardia which version runs.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_WebAppAlwaysOn": {
+      "label": "Web app always on",
+      "purpose": "Whether the updater keeps one web app replica running.",
+      "defaultText": "The updater's own rule",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The updater's own rule).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_KedaConvert": {
+      "label": "Move jobs to KEDA",
+      "purpose": "Whether the updater moves the jobs to KEDA scaling.",
+      "defaultText": "On",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (On).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_AiSettings": {
+      "label": "Updater AI settings",
+      "purpose": "How the updater applies the AI settings.",
+      "defaultText": "The updater's own rule",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The updater's own rule).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Update_FullRunFollows": {
+      "label": "Full run after an update",
+      "purpose": "Whether a full run follows an update.",
+      "defaultText": "The updater's own rule",
+      "effect": "Changes how the code that reads it behaves from the next run; not set, the code's own rule applies (The updater's own rule).",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Invardia_Connect": {
+      "label": "Connect this install to Invardia",
+      "purpose": "Whether this installation sends Invardia its health reports and asks for updates and licences on its own: every call that names your tenant or this installation asks this setting first.",
+      "defaultText": "Not set: a Pro installation is connected (its licence is the agreement); a Community installation is not connected",
+      "effect": "On: health reports, the licence request, the install key claim and Update now reach Invardia. Off: nothing that identifies your tenant or this installation is sent; the signed release list is still read anonymously. Recorded in the change log like every setting.",
+      "whenToChange": "Community: turn it on when you want Invardia to see this installation's health and offer updates on request. Pro installations stay connected.",
+      "advanced": false,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_Updater_Block": {
+      "label": "Parts the updater never updates",
+      "purpose": "The parts of the installation the updater job leaves alone. The one part it can leave alone is engine-image: the job images, for an installation that takes its images through its own pipeline.",
+      "defaultText": "Nothing is blocked: the updater updates every part",
+      "effect": "engine-image listed: the updater installs no release here, and no security release either -- your own pipeline has to install them. The updater says so in its log and on this page. This is a control switch: every change is in the audit trail and raises an alert.",
+      "whenToChange": "Only when your own pipeline builds and installs the job images; empty the list to let the updater install releases again.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_Updater_Source": {
+      "label": "Where the updater takes releases from",
+      "purpose": "The update source of this installation: invardia (Invardia's install route, with the licence), community (Invardia's Community route), or feed (SecurityInsight's own update feed, which is retired).",
+      "defaultText": "Not set: the licence and the edition decide -- an updater that still carries the retired feed link changes nothing",
+      "effect": "invardia or community: the updater takes releases from that route of Invardia's platform. feed: the updater changes nothing and says so (the feed is retired).",
+      "whenToChange": "Only when support moves an installation off SecurityInsight's retired update feed.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_Updater_SelfUpdate": {
+      "label": "Updater updates itself",
+      "purpose": "Whether the updater job moves itself onto a new release's image when it installs that release.",
+      "defaultText": "On",
+      "effect": "Off: the updater keeps running its current image; the release's own updater steps then run only when it is switched on again.",
+      "whenToChange": "Only when support asks for it while a problem with the updater itself is looked into.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_ImagePrune": {
+      "label": "Remove images no longer used",
+      "purpose": "Whether the updater removes, from the installation's own container registry, the images no job runs any more.",
+      "defaultText": "On",
+      "effect": "Off: old images stay in the registry and keep costing storage.",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_IdentityCleanup": {
+      "label": "Remove rights of deleted identities",
+      "purpose": "Whether the updater removes the database users and rights of identities that no longer exist in Entra.",
+      "defaultText": "On",
+      "effect": "Off: users of deleted identities stay in the database; nothing else changes.",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_WaitMinutes": {
+      "label": "Minutes the updater waits for a running job",
+      "purpose": "How long the updater waits for a running SecurityInsight job to end before it rolls a release.",
+      "defaultText": "60 minutes",
+      "effect": "Longer: an update waits longer for a long run; shorter: an update that finds a long run gives up sooner and tries again on its next run. A running job is never stopped by an update.",
+      "whenToChange": "When your daily run regularly takes longer than an hour at the update time.",
+      "unit": "minutes",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_WebAppMove": {
+      "label": "Move the web app to its standard name",
+      "purpose": "Whether the updater moves the management web app to its standard name once a person signed in on the new one.",
+      "defaultText": "On",
+      "effect": "Off: the web app keeps its current name; the sign-in app owner step still runs.",
+      "whenToChange": "Only when support asks for it.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_Updater_SqlLeastPrivilege": {
+      "label": "Least-privilege database rights",
+      "purpose": "Whether the updater gives the jobs only the database rights they need (apply), only plans it (plan), or leaves the rights as they are (off).",
+      "defaultText": "Not set: the rights are left as they are",
+      "effect": "apply: the jobs' broad database roles are replaced by their own narrow role once it reads back. This is a control switch: every change is in the audit trail and raises an alert.",
+      "whenToChange": "Keep apply. plan or off only while support looks into a rights problem.",
+      "type": "enum",
+      "values": [
+        "plan",
+        "apply",
+        "off"
+      ],
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_SecurityBaseline_NewInstall": {
+      "label": "Security baseline on new resources",
+      "purpose": "Whether setup applies the security baseline to the Azure resources it creates for this installation.",
+      "defaultText": "On",
+      "effect": "Off: new resources are created without the baseline settings. This is a control switch: every change is in the audit trail and raises an alert.",
+      "whenToChange": "Keep it on.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_SecurityBaseline_KvPurgeProtection": {
+      "label": "Key Vault purge protection",
+      "purpose": "Whether setup turns on purge protection on the installation's Key Vault, so a deleted secret can be recovered.",
+      "defaultText": "On",
+      "effect": "Off: setup leaves purge protection as it is. Purge protection once on can never be turned off by Azure. This is a control switch: every change is in the audit trail and raises an alert.",
+      "whenToChange": "Keep it on.",
+      "advanced": true,
+      "group": "Sign-in & Azure resources"
+    },
+    "SI_Inside_Exempt": {
+      "label": "Hosts exempt from the private network TLS check",
+      "purpose": "Host names the private network check does not hold against its TLS rule.",
+      "defaultText": "No host is exempt",
+      "effect": "A listed host is reported but never counted against the check. This is a control switch: every change is in the audit trail and raises an alert.",
+      "whenToChange": "Only for a host you have checked yourself and cannot change.",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_LogIngest_ParallelPosts": {
+      "label": "Log Analytics uploads at once",
+      "purpose": "How many uploads to Log Analytics run at the same time.",
+      "defaultText": "4 at once",
+      "effect": "More: a large run uploads faster; fewer: less load at a time. At most 8; 1 = one at a time.",
+      "whenToChange": "Only when support asks for it.",
+      "unit": "uploads",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_ExportUpload_Parallel": {
+      "label": "Export file blocks uploaded at once",
+      "purpose": "How many blocks of a Risk Analysis export file are uploaded at the same time.",
+      "defaultText": "4 at once",
+      "effect": "More: a large export uploads faster; fewer: less load at a time. At most 8; 1 = one at a time.",
+      "whenToChange": "Only when support asks for it.",
+      "unit": "blocks",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
+    "SI_RA_ScoringThreads": {
+      "label": "Cores Risk Analysis scores on",
+      "purpose": "How many cores Risk Analysis uses to score findings.",
+      "defaultText": "Every core the job has",
+      "effect": "Fewer: scoring takes longer and uses less of the job's CPU. Never more than the job has.",
+      "whenToChange": "Only when support asks for it.",
+      "unit": "cores",
+      "advanced": true,
+      "group": "Advanced / diagnostics"
+    },
     "SI_Pro_Responsibility_Sources": {
       "label": "Department sources, in order",
       "purpose": "Where SecurityInsight looks to decide which department is responsible for an asset: the platform tags (tags) and the department rules defined on the web app (rules), in the order listed.",
@@ -1646,15 +2672,6 @@
       "advanced": false,
       "group": "Collection scope & limits"
     },
-    "SI_CustomConfigPath": {
-      "label": "Custom configuration file path",
-      "purpose": "Points the asset-profiling engine at a custom configuration file kept outside the standard config folder.",
-      "defaultText": "The standard custom configuration file in the config folder",
-      "effect": "When set, the profiling engine loads this file at start, even when started by a launcher. A wrong path means your settings are not applied.",
-      "whenToChange": "Very rarely; only if your custom configuration file lives outside the config folder.",
-      "advanced": true,
-      "group": "Advanced / diagnostics"
-    },
     "SI_CVE_MaxPublishedAgeDays": {
       "label": "CVE maximum age",
       "purpose": "Limits the vulnerability (CVE) reports to vulnerabilities published within the last number of days.",
@@ -3065,15 +4082,6 @@
       "defaultText": "risk-analysis/RiskAnalysis_Top50_Shared.json",
       "effect": "The shared summary is stored under this path. Hosts using different paths each build their own summary, which costs extra time and AI calls.",
       "whenToChange": "Practically never; only to keep separate installs from sharing one summary.",
-      "advanced": true,
-      "group": "Sign-in & Azure resources"
-    },
-    "SI_RebuildAuthBlock": {
-      "label": "Re-pull sign-in from Key Vault",
-      "purpose": "Makes the authentication setup script re-read service principal credentials from Key Vault and rewrite them, even when they are already in the configuration file.",
-      "defaultText": "Off: existing credentials are kept and only tested",
-      "effect": "When on, the next setup run replaces the sign-in block in your configuration file with fresh values from Key Vault, for example after rotating a secret.",
-      "whenToChange": "Only after rotating or replacing the service principal credential in Key Vault.",
       "advanced": true,
       "group": "Sign-in & Azure resources"
     },
@@ -5199,6 +6207,46 @@
       "group": "Guards (safety checks)",
       "needs": "SI_Guard_FlowStepInterrupted_Enabled"
     },
+    "SI_Guard_SignedrequestKeysWait_Enabled": {
+      "label": "Changes wait to be checked",
+      "purpose": "The safety check that protects the changes made in the web app: Changes made in the web app wait to be checked, so no new pipeline run starts.",
+      "defaultText": "On",
+      "effect": "Off: no event and no mail when changes wait to be checked. The changes still wait and no new pipeline run starts until they are checked, exactly as with the check on; the Signed requests line on Operations > Guards (safety checks) still says so. On: the check works as described on the Guards page.",
+      "whenToChange": "Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline that waits is seen only in the web app and in the run log.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guards_Enabled"
+    },
+    "SI_Guard_SignedrequestKeysWait_Mail": {
+      "label": "Changes wait to be checked: mail",
+      "purpose": "Whether this safety check sends a mail when it trips.",
+      "defaultText": "On (follows the check: nothing is mailed while the check is off)",
+      "effect": "Off: the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check.",
+      "whenToChange": "Turn it off for a check whose mails you do not need, instead of turning the check off.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guard_SignedrequestKeysWait_Enabled"
+    },
+    "SI_Guard_SignedrequestChangeRefused_Enabled": {
+      "label": "Change made in the web app not accepted",
+      "purpose": "The safety check that protects your SecurityInsight configuration: A change made in the web app could not be verified as made by a signed-in person, so no new pipeline run starts.",
+      "defaultText": "On",
+      "effect": "Off: no event and no mail when a change made in the web app is not accepted. The change is still not accepted and no new pipeline run starts, exactly as with the check on, until it is undone or made again signed in. On: the check works as described on the Guards page.",
+      "whenToChange": "Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline that waits for you is seen only in the web app and in the run log.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guards_Enabled"
+    },
+    "SI_Guard_SignedrequestChangeRefused_Mail": {
+      "label": "Change made in the web app not accepted: mail",
+      "purpose": "Whether this safety check sends a mail when it trips.",
+      "defaultText": "On (follows the check: nothing is mailed while the check is off)",
+      "effect": "Off: the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check.",
+      "whenToChange": "Turn it off for a check whose mails you do not need, instead of turning the check off.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guard_SignedrequestChangeRefused_Enabled"
+    },
     "SI_Guard_JobExecutionPreviousRunning_Enabled": {
       "label": "Job started while still running",
       "purpose": "The safety check that protects a job from running twice at the same time: A job was started while its previous run was still running, so the new run did nothing.",
@@ -5374,16 +6422,6 @@
       "defaultText": "Summary (the Risk Analysis summary results).",
       "effect": "'Detailed' rolls up from the detailed Risk Analysis table instead, which only helps if your reports publish at that level. Any value other than Summary or Detailed falls back to Summary with a warning.",
       "whenToChange": "Only if your Risk Analysis reports are published at the detailed level and you want the trend built from that.",
-      "advanced": true,
-      "group": "Risk Analysis reports"
-    },
-    "SI_Trend_Weeks": {
-      "label": "Weekly rate weeks shown",
-      "purpose": "How many weeks the printed weekly opened/closed view covers when the trend engine is run by hand with the weekly rate view.",
-      "defaultText": "12 weeks.",
-      "effect": "Only changes how many weeks are printed when a person asks for the weekly rate view on a VM run. The weekly history that is stored is unaffected, and scheduled container runs do not print the view.",
-      "whenToChange": "Rarely; when you want a longer or shorter printed history during a manual run.",
-      "unit": "weeks",
       "advanced": true,
       "group": "Risk Analysis reports"
     },
@@ -6023,6 +7061,10 @@
               "SI_Guard_FlowStepStartFailed_Mail",
               "SI_Guard_FlowStepInterrupted_Enabled",
               "SI_Guard_FlowStepInterrupted_Mail",
+              "SI_Guard_SignedrequestKeysWait_Enabled",
+              "SI_Guard_SignedrequestKeysWait_Mail",
+              "SI_Guard_SignedrequestChangeRefused_Enabled",
+              "SI_Guard_SignedrequestChangeRefused_Mail",
               "SI_Guard_JobExecutionPreviousRunning_Enabled",
               "SI_Guard_JobExecutionPreviousRunning_Mail",
               "SI_Guard_JobRunThrottledStuck_Enabled",
@@ -6378,6 +7420,7 @@
       "settings": [
         "SI_LicenseRequest_Auto",
         "SI_LicenseRequest_ContactEmail",
+        "SI_Invardia_Connect",
         "SI_InvardiaUpdate_Enabled",
         "SI_InvardiaUpdate_HoldMicrosoftContent",
         "SI_Update_RenameDisplayNames",

@@ -302,7 +302,11 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
 
     /// A measure's value on screen: scores whole, counts as counts, in the viewer's format.
     public static string Measure(string measure, double? v) =>
-        v is null ? "" : PivotSql.MeasureOf(measure) is { Score: false } ? ScoreFormat.Count((long)Math.Round(v.Value)) : ScoreFormat.Whole(v);
+        v is null ? "" : NotKnown(measure, v) ?? (PivotSql.MeasureOf(measure) is { Score: false } ? ScoreFormat.Count((long)Math.Round(v.Value)) : ScoreFormat.Whole(v));
+
+    /// 3.1.122: a 0, or an average, of a run without a report's result ("" stays: no finding of the combination was read).
+    public static string? NotKnown(string measure, double? v) => Found.Now.Column(measure == "average" ? measure : "Findings", v);
+    private static object? Raw(string measure, double? v) => NotKnown(measure, v) ?? (object?)v;
 
     // the pivot as one flat sheet: the row fields, then per column value each measure, then each measure's total
     private (List<string> Headers, List<List<object?>> Rows) Flat()
@@ -315,13 +319,13 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
         foreach (var l in t.Lines)
         {
             var r = l.Labels.Cast<object?>().ToList();
-            foreach (var c in t.ColumnKeys) for (var i = 0; i < q.Values.Count; i++) r.Add(l.Cells.TryGetValue(c, out var v) ? v[i] : null);
-            for (var i = 0; i < q.Values.Count; i++) r.Add(l.Total.Length > i ? l.Total[i] : null);
+            foreach (var c in t.ColumnKeys) for (var i = 0; i < q.Values.Count; i++) r.Add(l.Cells.TryGetValue(c, out var v) ? Raw(q.Values[i], v[i]) : null);
+            for (var i = 0; i < q.Values.Count; i++) r.Add(l.Total.Length > i ? Raw(q.Values[i], l.Total[i]) : null);
             rows.Add(r);
         }
         var total = q.Rows.Select((_, i) => (object?)(i == 0 ? "Total" : "")).ToList();
-        foreach (var c in t.ColumnKeys) for (var i = 0; i < q.Values.Count; i++) total.Add(t.ColumnTotals.TryGetValue(c, out var v) ? v[i] : null);
-        for (var i = 0; i < q.Values.Count; i++) total.Add(t.Grand.Length > i ? t.Grand[i] : null);
+        foreach (var c in t.ColumnKeys) for (var i = 0; i < q.Values.Count; i++) total.Add(t.ColumnTotals.TryGetValue(c, out var v) ? Raw(q.Values[i], v[i]) : null);
+        for (var i = 0; i < q.Values.Count; i++) total.Add(t.Grand.Length > i ? Raw(q.Values[i], t.Grand[i]) : null);
         rows.Add(total);
         return (headers, rows);
     }
@@ -371,6 +375,8 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
         catch (ArgumentException ex) { return BadRequest(ViewerError.Text(ex)); }
         if (refused is not null) return refused;
         var (headers, rows) = Flat();
+        // a report that is not from this run: said in the header, as every CSV does (CsvExport.AgeHeadingAsync)
+        if (await CsvExport.AgeHeadingAsync(Current?.CollectionId, ct) is { } age) { headers.Add(age); foreach (var r in rows) r.Add(null); }
         var sb = new StringBuilder();
         sb.AppendLine(string.Join(",", headers.Select(Findings.IndexModel.Csv)));
         foreach (var r in rows)

@@ -39,7 +39,12 @@
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
 
-$script:SIMailLayout = @{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIMailLayoutStyle {
+    <# The one mail look: fonts, colours, the marker of a body that has it, the elements that make a text HTML. #>
+    if ($null -eq $script:SIMailLayout) {
+        $script:SIMailLayout = @{
     Font      = 'font-family:Segoe UI,Arial,sans-serif;'
     Ink       = '#0B1633'
     Muted     = '#52607D'
@@ -53,6 +58,10 @@ $script:SIMailLayout = @{
     # the elements that make a body HTML (Format-SIMailBody); anything else tag-like in a text is text
     HtmlElement = '(?i)<!DOCTYPE\b|</?(html|body|head|p|div|span|table|thead|tbody|tr|td|th|br|hr|h[1-6]|ul|ol|li|strong|b|em|i|u|a|img|code|pre|blockquote|font|center|small|meta|style)(\s[^>]*)?/?>'
 }
+    }
+    $script:SIMailLayout
+}
+$null = Get-SIMailLayoutStyle
 
 function ConvertTo-SIMailEncoded {
     <# PURE. HTML-encode one value (never raw text in HTML). #>
@@ -71,7 +80,7 @@ function ConvertTo-SIMailLinkified {
         while ($url.Length -gt 8 -and '.,;:)]'.Contains([string]$url[$url.Length - 1])) { $url = $url.Substring(0, $url.Length - 1) }
         [void]$sb.Append((ConvertTo-SIMailEncoded $Text.Substring($i, $m.Index - $i)))
         $u = ConvertTo-SIMailEncoded $url
-        [void]$sb.Append(('<a href="{0}" style="color:{1};text-decoration:underline;">{0}</a>' -f $u, $script:SIMailLayout.Blue))
+        [void]$sb.Append(('<a href="{0}" style="color:{1};text-decoration:underline;">{0}</a>' -f $u, (Get-SIMailLayoutStyle).Blue))
         $i = $m.Index + $url.Length
     }
     if ($i -lt $Text.Length) { [void]$sb.Append((ConvertTo-SIMailEncoded $Text.Substring($i))) }
@@ -98,7 +107,7 @@ function ConvertTo-SIMailParagraphHtml {
         text. For text SecurityInsight did not write itself (the AI narrative, which reads collected names).
     #>
     param([AllowNull()]$Text, [switch]$Markdown, [switch]$NoLinks, [string]$Style)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $pStyle = if ($Style) { $Style } else { $L.PStyle }
     $t = ([string]$Text) -replace "`r`n", "`n" -replace "`r", "`n"
     if (-not $t.Trim()) { return '' }
@@ -148,7 +157,7 @@ function ConvertTo-SIMailHeadingHtml {
     <# PURE. A section heading (#728: sections with a heading). Encoded. #>
     param([AllowEmptyString()][string]$Text)
     if (-not "$Text".Trim()) { return '' }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     ('<h2 style="{0}font-size:16px;line-height:1.35;font-weight:700;color:{1};margin:24px 0 10px 0;">{2}</h2>' -f $L.Font, $L.Ink, (ConvertTo-SIMailEncoded $Text))
 }
 
@@ -159,7 +168,7 @@ function ConvertTo-SIMailLineHtml {
         encoded values (a link, a bold number). No topic = the text alone.
     #>
     param([AllowEmptyString()][string]$Topic, [AllowNull()]$Text, [string]$Html, [string]$Color)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $body = if ($PSBoundParameters.ContainsKey('Html')) { $Html } else { ConvertTo-SIMailInlineHtml $Text }
     $t = "$Topic".Trim()
     if (-not $t -and -not "$body".Trim()) { return '' }
@@ -174,7 +183,7 @@ function ConvertTo-SIMailFactsHtml {
         left out. -Facts: an ordered dictionary, or pairs @(@(k,v), ...). -Title: a section heading above them.
     #>
     param($Facts, [string]$Title)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $rows = New-Object System.Collections.Generic.List[object]
     if ($Facts -is [System.Collections.IDictionary]) { foreach ($k in $Facts.Keys) { $rows.Add(@([string]$k, $Facts[$k])) } }
     else { foreach ($p in @($Facts)) { if ($null -ne $p) { $rows.Add(@([string]@($p)[0], @($p)[1])) } } }
@@ -195,7 +204,7 @@ function ConvertTo-SIMailSummaryHtml {
         A tinted block with a blue edge, no table, no fixed width (data-mail-summary: the portal link line goes under it).
     #>
     param([AllowEmptyCollection()][string[]]$Lines = @(), [AllowEmptyCollection()][string[]]$Html = @())
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $parts = @(@($Html | Where-Object { "$_".Trim() }) + @($Lines | Where-Object { "$_".Trim() } | ForEach-Object { ConvertTo-SIMailInlineHtml $_ }))
     if (-not $parts.Count) { return '' }
     ('<div data-mail-summary style="{0}background:{1};border-left:4px solid {2};border-radius:4px;padding:12px 16px;margin:0 0 18px 0;font-size:15px;line-height:1.55;color:{3};"><p style="margin:0;">{4}</p></div>' -f `
@@ -206,7 +215,7 @@ function ConvertTo-SIMailButtonHtml {
     <# PURE. The one blue button: a styled link in a paragraph of its own (no table, #728). Not https:// = no button. #>
     param([string]$Url, [string]$Text)
     if ("$Url" -notmatch '^https://') { return '' }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     ('<p data-mail-button style="{2}margin:8px 0 18px 0;line-height:1.2;"><a href="{1}" target="_blank" style="{2}display:inline-block;background:{0};border:2px solid {0};border-radius:8px;padding:12px 24px;font-size:15px;font-weight:700;color:#ffffff;text-decoration:none;">{3}</a></p>' -f `
         $L.Blue, (ConvertTo-SIMailEncoded $Url), $L.Font, (ConvertTo-SIMailEncoded $Text))
 }
@@ -219,7 +228,7 @@ function New-SIMailFrameHtml {
     #>
     param([string]$Title, [Parameter(Mandatory)][AllowEmptyString()][string]$ContentHtml, [string]$Footer, [string]$FooterHtml,
           [string]$Brand = 'SecurityInsight', [string]$Subtitle)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $foot = if ($FooterHtml) { $FooterHtml } elseif ($Footer) { ConvertTo-SIMailInlineHtml $Footer } else { '' }
     '<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light only"></head>' +
         ('<body style="margin:0;padding:0;background:#f3f5f8;" {0}="1"><div style="background:#f3f5f8;padding:16px 8px;">' -f $L.Marker) +
@@ -243,7 +252,7 @@ function New-SIMailLayout {
     param([string]$Title, [string]$Summary, $Facts, [string]$FactsTitle, [AllowEmptyCollection()][string[]]$Paragraphs = @(),
           [string]$BodyHtml, [string]$ButtonUrl, [string]$ButtonText = 'Open SecurityInsight', [string]$DocUrl, [string]$DocText = 'Documentation',
           [string]$Footer)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $parts = New-Object System.Text.StringBuilder
     if ($Summary) { [void]$parts.Append((ConvertTo-SIMailSummaryHtml -Lines @($Summary))) }
     if ($null -ne $Facts) { [void]$parts.Append((ConvertTo-SIMailFactsHtml -Facts $Facts -Title $FactsTitle)) }
@@ -308,7 +317,7 @@ function Format-SIMailBody {
         Idempotent: a body already formatted is returned as it is.
     #>
     param([AllowEmptyString()][string]$BodyHtml, [string]$Title = 'SecurityInsight')
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     if ($BodyHtml -match $L.Marker) { return [pscustomobject]@{ Html = $BodyHtml; Text = (ConvertTo-SIMailText -Html $BodyHtml) } }
     # HTML = it carries a mail markup element. A text that merely holds something tag-like ("<script>" in a reason, an
     # address in angle brackets) is TEXT: it gets the layout, encoded -- never passed through as HTML.

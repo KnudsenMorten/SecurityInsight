@@ -1,0 +1,29 @@
+{
+  "version": "3.1.114",
+  "date": "2026-12-23",
+  "type": "security",
+  "summary": "Tighter rights for Invardia support and the updater, and Defender's SQL assessment no longer flags SecurityInsight's own access.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support level None means no Invardia access",
+      "text": "At support level None in the Invardia portal, the Invardia Support app's and the support read's database users are removed from every SecurityInsight database at the updater's next full run. Setting the level back makes them again."
+    },
+    {
+      "title": "The updater's rights checked at their approved scope",
+      "text": "A right the updater holds above your installation's resource group is reported as wider than approved and is never copied to a new identity. A role assignment it may not remove is named once in its log."
+    },
+    {
+      "title": "Held sets released only on the Guards page",
+      "text": "A set held by a safety check is released only by a SuperAdmin on Operations > Guards. The command-line release options apply only a release given there; a set still held is refused and recorded on the audit trail."
+    },
+    {
+      "title": "Defender's SQL assessment accepts SecurityInsight's own access",
+      "text": "Each installation records the database access it gives itself, and the updater accepts exactly those rows in Defender's baseline when scan, database and record agree. Anything else stays a finding, and every change is on the audit trail."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Updates wait for a running collection, move your settings into the database without stopping on Risk Analysis job values, change nothing in how jobs run, and say why when a not-connected installation waits. Setup reports measure ingestion during long steps."
+    }
+  ]
+}

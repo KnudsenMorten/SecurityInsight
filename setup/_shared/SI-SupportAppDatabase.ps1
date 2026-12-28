@@ -66,6 +66,9 @@ function Get-SISupportAppReadOnlyAccessSql {
     @"
 DECLARE @s nvarchar(400);
 DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
+-- #1775: nothing is made while this database's marker says the support level is None (no Invardia access)
+IF NOT (OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none'))
+BEGIN
 IF @n IS NULL BEGIN EXEC (N'CREATE USER [$un] WITH SID = $sid, TYPE = E'); SET @n = N'$uq'; END
 IF DATABASE_PRINCIPAL_ID(N'si_support_read') IS NULL EXEC (N'CREATE ROLE [si_support_read] AUTHORIZATION [dbo]');
 GRANT VIEW DEFINITION TO [si_support_read];
@@ -73,8 +76,85 @@ GRANT VIEW DATABASE STATE TO [si_support_read];
 GRANT SHOWPLAN TO [si_support_read];
 IF NOT EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'si_support_read') AND m.member_principal_id = DATABASE_PRINCIPAL_ID(@n))
 BEGIN SET @s = N'ALTER ROLE [si_support_read] ADD MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); END
+END
 SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + $(& $has 'db_owner') + N'|' + $(& $has 'si_support_read')
     FROM sys.database_principals u WHERE u.sid = $sid AND u.principal_id > 4), N'') AS Value;
+"@
+}
+
+# ======================================================================================================================
+# #1775 (framework SUPPORT-ACCESS-1 v2 points 1-2; Invardia ruling 2026-12-23 (a)): SUPPORT LEVEL 'NONE' = NO INVARDIA ACCESS
+# AT ALL. At None the Support app's read-only user (and its si_support_read membership) and the support read's user
+# (id-si-support-read) are REMOVED from every SI database by the database setup job (caj-si-dbinit, the SQL admin group) when
+# the updater names it (SI_DBINIT_SUPPORT_LEVEL), and NO path makes them while the level is None (the job, the guided install,
+# the support repair). A change back from None makes them again. "Never lose access" protects the CUSTOMER's own admin /
+# break-glass -- never the Support app.
+# ======================================================================================================================
+
+function Get-SISupportLevelNoneCondition {
+    <# PURE. The T-SQL condition "this database's marker says the support level is None" (cfg.InstallState
+       'SupportConsentPortal', written by the updater from the Invardia portal; the Pro database only -- elsewhere false).
+       Invoke-SISupportAppReadOnlyAccess carries the same text inline (the support SQL job carries it word for word; a test
+       holds the two equal). #>
+    "(OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.level') = N'none'))"
+}
+
+function Get-SISupportLevelNoneCheckSql {
+    <# PURE. READ ONLY, one scalar: 'level-none' = this database's marker says the support level is None, else ''. #>
+    "SELECT CASE WHEN $(Get-SISupportLevelNoneCondition) THEN N'level-none' ELSE N'' END AS Value;"
+}
+
+function Get-SISupportUserRemoveSql {
+    <#
+        PURE. #1775: in ONE database, the support user -- by SID (-ClientId: the Support app; its user under any name) or by
+        NAME (-UserName: id-si-support-read, a contained Entra user) -- REMOVED: its sessions in this database ended (best
+        effort), every role membership taken off (si_support_read for the Support app), then DROP USER, read back. Never
+        anyone else. KEPT (nothing changed) when:
+          level-changed  this database's marker says the level is no longer None (the Pro database: a change back between the
+                         updater's decision and this run never drops)
+          protected      the SID is dbo's or one of -ProtectedClientIds (the install's own identities, the job's own)
+          grant-open     a just-in-time support grant is still open for it (the heartbeat closes it at None; the next run drops)
+          owns           it owns a schema or an object (DROP USER would fail; said, never forced)
+        ONE row: State (removed | absent | kept), Why, User.
+    #>
+    param([string]$ClientId = '', [string]$UserName = '', [string[]]$ProtectedClientIds = @())
+    $hex = { param($c) '0x' + ((([guid]$c).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '') }
+    if ($ClientId) { $sidExpr = & $hex $ClientId }
+    elseif ($UserName -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { $sidExpr = "(SELECT sid FROM sys.database_principals WHERE name = N'$UserName' AND type IN ('E', 'X', 'S'))" }
+    else { throw 'Get-SISupportUserRemoveSql: a client id or a safe user name is needed' }
+    $prot = @($ProtectedClientIds | Where-Object { $_ } | ForEach-Object { $g = [guid]::Empty; if ([guid]::TryParse([string]$_, [ref]$g) -and $g -ne [guid]::Empty) { & $hex $g } } | Select-Object -Unique)
+    $protIn = if ($prot.Count) { ' OR @sid IN (' + ($prot -join ', ') + ')' } else { '' }
+    @"
+SET NOCOUNT ON;
+DECLARE @sid varbinary(85) = $sidExpr;
+DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
+DECLARE @state nvarchar(16) = N'', @why nvarchar(400) = N'', @s nvarchar(600), @x nvarchar(128), @spid int;
+IF @sid IS NULL OR @n IS NULL SET @state = N'absent';
+ELSE IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND NOT $(Get-SISupportLevelNoneCondition)
+    SELECT @state = N'kept', @why = N'level-changed: the support level is no longer None here -- nothing was removed';
+ELSE IF @sid = (SELECT sid FROM sys.database_principals WHERE name = N'dbo')$protIn
+    SELECT @state = N'kept', @why = N'protected: this SID is the database owner or one of the install''s own identities -- never removed';
+ELSE IF OBJECT_ID(N'cfg.SupportJitMarker') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE Sid = @sid AND ClosedUtc IS NULL AND ExpiresUtc > SYSUTCDATETIME())
+    SELECT @state = N'kept', @why = N'grant-open: a support grant is still open for it -- the heartbeat closes it at None, the next run removes the user';
+ELSE IF EXISTS (SELECT 1 FROM sys.schemas WHERE principal_id = DATABASE_PRINCIPAL_ID(@n)) OR EXISTS (SELECT 1 FROM sys.objects WHERE principal_id = DATABASE_PRINCIPAL_ID(@n))
+    SELECT @state = N'kept', @why = N'owns: it owns a schema or an object -- not removed (Invardia support moves the ownership first)';
+ELSE
+BEGIN
+    -- its sessions in this database, ended (best effort, as the signed close does)
+    DECLARE k CURSOR LOCAL FAST_FORWARD FOR SELECT session_id FROM sys.dm_exec_sessions WHERE (original_security_id = @sid OR security_id = @sid) AND session_id <> @@SPID;
+    OPEN k; FETCH NEXT FROM k INTO @spid;
+    WHILE @@FETCH_STATUS = 0 BEGIN BEGIN TRY SET @s = N'KILL ' + CONVERT(nvarchar(12), @spid) + N';'; EXEC (@s); END TRY BEGIN CATCH END CATCH; FETCH NEXT FROM k INTO @spid; END
+    CLOSE k; DEALLOCATE k;
+    -- every role membership taken off (si_support_read for the Support app), then the user
+    DECLARE r CURSOR LOCAL FAST_FORWARD FOR SELECT rp.name FROM sys.database_role_members AS m JOIN sys.database_principals AS rp ON rp.principal_id = m.role_principal_id WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@n);
+    OPEN r; FETCH NEXT FROM r INTO @x;
+    WHILE @@FETCH_STATUS = 0 BEGIN SET @s = N'ALTER ROLE ' + QUOTENAME(@x) + N' DROP MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); FETCH NEXT FROM r INTO @x; END
+    CLOSE r; DEALLOCATE r;
+    SET @s = N'DROP USER ' + QUOTENAME(@n) + N';'; EXEC (@s);
+    IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = @sid) SELECT @state = N'kept', @why = N'the user is still there after the drop';
+    ELSE SET @state = N'removed';
+END
+SELECT @state AS State, @why AS Why, ISNULL(@n, N'') AS [User];
 "@
 }
 
@@ -116,6 +196,15 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
     CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
 "@
     $ownerNote = { param($o) if ($o) { ' -- it STILL holds db_owner from an earlier release (not changed here; the update or Invardia support takes it off)' } else { '' } }
+    # #1775 (SUPPORT-ACCESS-1): while the support level set in the Invardia portal is None, nothing is MADE -- not by the
+    # guided install, the support repair or the private-network move (inline: the support SQL job carries this function
+    # word for word; the same text as Get-SISupportLevelNoneCondition, a test holds them equal)
+    $levelNone = $false
+    if ($Apply) {
+        $noneQ = "SELECT CASE WHEN (OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none')) THEN N'level-none' ELSE N'' END AS Value;"
+        foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) { try { if (([string](& $Sql $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true } } catch { } }
+    }
+    $noneNote = ' -- not made: the support level is None in the Invardia portal (no Invardia access, the customer''s choice)'
     foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
         $row = { param($s, $u, $o, $d) [pscustomobject]@{ Database = $db; State = $s; User = [string]$u; Owner = [bool]$o; Detail = [string]$d } }
         $have = $null; $readWhy = ''
@@ -126,7 +215,8 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
         }
         if ($readWhy) { & $row 'unchecked' '' $false ('could not be checked: {0}' -f $readWhy); continue }
         if ($have.User -and $have.ReadOnly) { & $row 'present' $have.User $have.Owner ('its own database user is there, in the read-only role si_support_read' + (& $ownerNote $have.Owner)); continue }
-        if (-not $Apply) {
+        if (-not $Apply -or $levelNone) {
+            if ($levelNone) { & $row 'missing' $have.User $have.Owner ($(if ($have.User) { 'its own database user is there, but not in the read-only role si_support_read' } else { 'it has no database user of its own' }) + $noneNote); continue }
             if ($have.Hidden) { & $row 'unchecked' '' $false 'could not be checked: this connection cannot see the database''s users (no VIEW DEFINITION)'; continue }
             & $row 'missing' $have.User $have.Owner ($(if ($have.User) { 'its own database user is there, but not in the read-only role si_support_read' } else { 'it has no database user of its own' }) + (& $ownerNote $have.Owner))
             continue

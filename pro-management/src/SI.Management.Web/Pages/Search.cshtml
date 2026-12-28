@@ -19,11 +19,11 @@
         {
             <section class="card" aria-labelledby="sr-@s.Key" data-search-section="@s.Key">
                 <div class="split">
-                    <h2 id="sr-@s.Key">@s.Title <span class="badge" data-search-count>@Fmt.Int(s.Total ?? s.Hits.Count)</span></h2>
+                    <h2 id="sr-@s.Key">@s.Title <span class="badge" data-search-count>@(s.Key is "findings" or "cves" ? Found.AtLeast(s.Total ?? s.Hits.Count) : Fmt.Int(s.Total ?? s.Hits.Count))</span></h2>
                     @if (s.AllLink is not null && (s.Total ?? 0) > s.Hits.Count) { <a class="button secondary small" href="@s.AllLink">See all</a> }
                 </div>
                 @if (s.Note is not null) { <p class="hint">@s.Note</p> }
-                else if (s.Hits.Count == 0) { <p class="hint">Nothing matches.</p> }
+                else if (s.Hits.Count == 0) { <p class="hint">@(s.Key is "reports" or "people" ? "Nothing matches." : Found.Nothing("Nothing matches."))</p> }
                 else
                 {
                     <ul class="search-hits">

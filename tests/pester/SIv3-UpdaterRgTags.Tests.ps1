@@ -185,10 +185,18 @@ Describe '#1296: the UPDATER STEP -- the record for the heartbeat''s Warnings, t
         $null = & $script:Step (New-FakeArm -Rg 'rg-si') $store
         @($script:UpdLog | Where-Object { $_ -match '^resource group tags: left missing on rg-si: ring' }).Count | Should -Be 0 -Because 'said once'
     }
-    It 'the edition the updater knows: Community from SI_UPDATER_SOURCE; Pro only with the Pro database AND an installed licence' {
+    It 'the edition the updater knows: the RECORDED edition (DATA-SI3-030); no record: Pro only with the Pro database AND an installed licence' {
+        if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) { function script:Get-SIRecordedEdition { param($Store) [pscustomobject]@{ Edition = ''; Source = 'none' } } }
+        $script:RecEd = 'community'
+        Mock Get-SIRecordedEdition { [pscustomobject]@{ Edition = $script:RecEd; Source = 'sql' } }
         $f = New-FakeArm -Rg 'rg-si'
-        $null = & $script:Step $f (New-FakeStore) -Env @{ SI_UPDATER_SOURCE = 'community' }
-        $f.Bodies[0].properties.tags.edition | Should -Be 'community'
+        $null = & $script:Step $f (New-FakeStore) -Licensed { $true }
+        $f.Bodies[0].properties.tags.edition | Should -Be 'community' -Because 'the record wins over a licence (the label follows the record)'
+        # the job's SI_UPDATER_SOURCE is never read for the edition
+        $script:RecEd = ''
+        $e = New-FakeArm -Rg 'rg-si'
+        $null = & $script:Step $e (New-FakeStore) -Env @{ SI_UPDATER_SOURCE = 'community' } -Licensed { $false }
+        $e.Bodies[0].properties.tags.Contains('edition') | Should -BeFalse -Because 'the job environment never names the edition'
         $g = New-FakeArm -Rg 'rg-si'
         $null = & $script:Step $g (New-FakeStore) -Env @{ SI_UPDATER_SOURCE = '' } -Licensed { $true }
         $g.Bodies[0].properties.tags.edition | Should -Be 'pro'

@@ -110,7 +110,30 @@ function Start-SIScriptRun {
     Write-Host $run.FirstLine
     if ($noTranscript) { Write-Host ('(no transcript of this run: {0})' -f $noTranscript) -ForegroundColor DarkGray }
     if ($WhatIfOn) { Write-Host '-WhatIf: this run only reads and shows what it would change -- nothing is changed.' -ForegroundColor Yellow }
+    # DATA-SI3-B004: this release reads settings from the database only -- the operator's own settings files on this machine
+    # (config\SecurityInsight.custom.ps1, launcher\*\LauncherConfig.custom.ps1 / launcher.override.ps1) are moved into it at the
+    # FIRST run of any setup script, and retired (setup\_shared\SI-LocalSettingsMove.ps1). A file that cannot move stops the
+    # script with the reason. No such file (every container, every published support script, every install after its first
+    # run): nothing happens.
+    # The path is a RUN-TIME path on purpose (Get-SILocalSettingsMovePath): the published support scripts are built by
+    # release\Build-SISupportScripts.ps1 from what this file dot-sources, and they run from an empty folder where there is no
+    # settings file to move -- a static path here pulled the whole move (the updater's data move, the settings store, the
+    # schema files, about 20 MB) into every one of them. Where the file is not there, nothing happens.
+    $lsm = Get-SILocalSettingsMovePath
+    if ((Test-Path -LiteralPath $lsm) -and $name -notin 'Import-SIProSettings', 'Set-SIProSetting') {
+        try {
+            if (-not (Get-Command -Name Invoke-SILocalSettingsMove -ErrorAction SilentlyContinue)) { . $lsm }
+            $null = Invoke-SILocalSettingsMove -Script $name -SIRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) -WhatIfOn $WhatIfOn
+        } catch { Stop-SIScriptRun -Run $run; throw }
+    }
     $run
+}
+
+function Get-SILocalSettingsMovePath {
+    <# The operator's settings-file move (DATA-SI3-B004), beside this file in a repository or install folder. The leaf is a
+       parameter so the support-script build treats the path as run time (see Start-SIScriptRun). #>
+    param([string]$Leaf = 'SI-LocalSettingsMove.ps1')
+    [IO.Path]::Combine($PSScriptRoot, $Leaf)
 }
 
 function Stop-SIScriptRun {

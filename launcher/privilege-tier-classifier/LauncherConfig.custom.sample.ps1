@@ -32,14 +32,11 @@
 # ---------------------------------------------------------------------------
 
 # Block 1 -- Managed Identity (preferred when running on Azure VM with system MI)
-# $global:UseManagedIdentity = $true
 # $global:SpnTenantId        = '<your-tenant-guid>'
 
 # Block 2 -- SPN + Key Vault secret (preferred for non-MI scenarios)
 # $global:SpnTenantId      = '<your-tenant-guid>'
 # $global:SpnClientId      = '<your-app-registration-client-id>'
-# $global:SpnKeyVaultName  = '<your-keyvault-name>'
-# $global:SpnSecretName    = '<your-secret-name-in-keyvault>'
 
 # Block 3 -- SPN + plaintext secret (TESTING ONLY -- never commit)
 # $global:SpnTenantId     = '<your-tenant-guid>'

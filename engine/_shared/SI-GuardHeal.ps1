@@ -439,6 +439,45 @@ function New-SIGuardClearTelemetryRecord {
     [pscustomobject]$r
 }
 
+function Send-SIGuardClearReport {
+    <#
+        The one report to Invardia that a guard is cleared. NEVER throws. Returns @{ State; Record }: 'sent'; 'failed' (not accepted) and
+        'halted' (an earlier report of this process failed) = it can be sent again; 'off' (telemetry off, the switch off, or a
+        Community installation that has not said yes), 'no-install-id', 'not-a-clear', 'test-session' = nothing to send.
+    #>
+    param([Parameter(Mandatory)][string]$GuardId, [ValidateSet('passed', 'released', 'accepted', 'taken')][string]$How = 'passed', [Parameter(Mandatory)][datetime]$NowUtc, [string]$Job, [string]$Text,
+          [scriptblock]$TelemetryTransport, $TelemetryContext, [System.Collections.IDictionary]$Globals, [switch]$NoTelemetry, [bool]$IsTest = $false, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param($l, $m) } }
+    $telState = 'off'; $rec = $null
+    try {
+        # a level TAKEN is not a clear: Invardia is not told the guard cleared (its ticket stays for a person)
+        if ($How -eq 'taken') { $telState = 'not-a-clear' }
+        elseif ($NoTelemetry -or -not (Get-Command -Name Test-SITelemetryEnabled -ErrorAction SilentlyContinue)) { $telState = 'off' }
+        elseif (-not $Globals -and -not (Test-SITelemetryEnabled)) { $telState = 'off' }
+        elseif ($Globals -and -not (Test-SIGuardFlag -Value (Get-SIGuardSetting -Name 'SI_Telemetry_Enabled' -Globals $Globals) -Default $true)) { $telState = 'off' }
+        elseif ($global:SI_TelemetryHalted -and -not $TelemetryTransport) { $telState = 'halted' }
+        elseif (-not $TelemetryTransport -and $IsTest) { $telState = 'test-session' }
+        else {
+            $ctx = if ($TelemetryContext) { $TelemetryContext } else { Get-SITelemetryContext }
+            # Invardia's receiver does not take 'cleared' yet (2026-10-17): with SI_Uplink_SendGuardHealOutcomes off (the
+            # default) the clear is recorded here and NOT reported -- TelemetryState 'off', never sent later in a burst
+            $healOn = (Get-Command -Name Resolve-SIGuardHealOutcomesSwitch -ErrorAction SilentlyContinue) -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On
+            if (-not $healOn) { $telState = 'off' }
+            else {
+                $rec = New-SIGuardClearTelemetryRecord -GuardId $GuardId -Context $ctx -How $How -NowUtc $NowUtc -Job $Job -Area ([string](Get-SIGuardDefinition -Id $GuardId).area) -Text $Text
+                if ([string]$ctx.Mode -eq 'anonymous' -and [string]$rec.InstallId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $telState = 'no-install-id'; $rec = $null }
+                else {
+                    if (-not $TelemetryTransport) { $TelemetryTransport = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) if (Get-Command -Name Test-SITelemetryCommunitySendAllowed -ErrorAction SilentlyContinue) { $g = Test-SITelemetryCommunitySendAllowed -AccessCode $AccessCode; if (-not $g.Allowed) { return [pscustomobject]@{ Status = 'skipped'; Reason = $g.Reason; Sent = $false } } }; Send-AitUplink -Record $Record -Endpoint $Endpoint -AccessCode $AccessCode -TimeoutSec $TimeoutSec } }
+                    $r = & $TelemetryTransport $rec $ctx.Endpoint $ctx.AccessCode 5
+                    # a clear that was not accepted is said and stops nothing else ('skipped' = this installation sends nothing: no retry)
+                    $telState = if ("$($r.Status)" -eq 'ok') { 'sent' } elseif ("$($r.Status)" -eq 'skipped') { 'off' } else { 'failed' }
+                }
+            }
+        }
+    } catch { $telState = 'failed'; & $Log 'INFO' ('the guard''s clear could not be reported to Invardia: {0}' -f $_.Exception.Message) }
+    [pscustomobject]@{ State = $telState; Record = $rec }
+}
+
 # =====================================================================================================================
 #  THE CLEAR -- one call, never throws
 # =====================================================================================================================
@@ -446,7 +485,7 @@ function Send-SIGuardClear {
     <#
         Clears one guard episode: the state (ClearedUtc ...), one cfg.GuardEvent row Outcome 'cleared' (Pro), one run-health
         row 'guard-cleared', one audit event 'guard.event.clear' (Pro), and the report to Invardia (cleared). Nothing is
-        mailed. NEVER throws. Returns @{ Status ('cleared' | 'error'); Text; Telemetry; Stored; RunHealth }.
+        mailed. NEVER throws. Returns @{ Status ('cleared' | 'error'); Text; Telemetry; Stored; Id (its cfg.GuardEvent row); RunHealth }.
         -Episode: the open episode (read by the caller); -How passed | released | accepted; seams as Send-SIGuardEvent.
     #>
     [CmdletBinding()]
@@ -457,7 +496,7 @@ function Send-SIGuardClear {
         [System.Collections.IDictionary]$Globals, $Now, [switch]$NoTelemetry, [scriptblock]$Log, [string]$By, [string]$Reason
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) if ($level -eq 'WARN') { Write-Warning $msg } else { Write-Host (' [{0}] {1}' -f $level, $msg) } } }
-    $res = [ordered]@{ Status = 'error'; Text = ''; Telemetry = [pscustomobject]@{ State = 'not-tried'; Record = $null }; Stored = $false; RunHealth = 'not-tried'; Reason = '' }
+    $res = [ordered]@{ Status = 'error'; Text = ''; Telemetry = [pscustomobject]@{ State = 'not-tried'; Record = $null }; Stored = $false; Id = 0L; RunHealth = 'not-tried'; Reason = '' }
     try {
         $nowUtc = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
         $def = Get-SIGuardDefinition -Id $GuardId
@@ -485,33 +524,10 @@ function Send-SIGuardClear {
         try { & $store.Set $key $GuardId $st } catch { & $Log 'WARN' ('the guard''s clear could not be saved: {0}' -f $_.Exception.Message) }
 
         # ---- the report to Invardia ----
-        $telState = 'off'; $rec = $null
-        try {
-            # a level TAKEN is not a clear: Invardia is not told the guard cleared (its ticket stays for a person)
-            if ($How -eq 'taken') { $telState = 'not-a-clear' }
-            elseif ($NoTelemetry -or -not (Get-Command -Name Test-SITelemetryEnabled -ErrorAction SilentlyContinue)) { $telState = 'off' }
-            elseif (-not $Globals -and -not (Test-SITelemetryEnabled)) { $telState = 'off' }
-            elseif ($Globals -and -not (Test-SIGuardFlag -Value (Get-SIGuardSetting -Name 'SI_Telemetry_Enabled' -Globals $Globals) -Default $true)) { $telState = 'off' }
-            elseif ($global:SI_TelemetryHalted -and -not $TelemetryTransport) { $telState = 'halted' }
-            elseif (-not $TelemetryTransport -and $rs.IsTest) { $telState = 'test-session' }
-            else {
-                $ctx = if ($TelemetryContext) { $TelemetryContext } else { Get-SITelemetryContext }
-                # Invardia's receiver does not take 'cleared' yet (2026-10-17): with SI_Uplink_SendGuardHealOutcomes off (the
-                # default) the clear is recorded here and NOT reported -- TelemetryState 'off', never sent later in a burst
-                $healOn = (Get-Command -Name Resolve-SIGuardHealOutcomesSwitch -ErrorAction SilentlyContinue) -and (Resolve-SIGuardHealOutcomesSwitch -Ring $ctx.Ring -Globals $Globals -RingUnknownOn:([string]$ctx.Mode -eq 'identified')).On
-                if (-not $healOn) { $telState = 'off' }
-                else {
-                $rec = New-SIGuardClearTelemetryRecord -GuardId $GuardId -Context $ctx -How $How -NowUtc $nowUtc -Job $job -Area ([string]$def.area) -Text $text
-                if ([string]$ctx.Mode -eq 'anonymous' -and [string]$rec.InstallId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $telState = 'no-install-id'; $rec = $null }
-                else {
-                    if (-not $TelemetryTransport) { $TelemetryTransport = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) if (Get-Command -Name Test-SITelemetryCommunitySendAllowed -ErrorAction SilentlyContinue) { $g = Test-SITelemetryCommunitySendAllowed -AccessCode $AccessCode; if (-not $g.Allowed) { return [pscustomobject]@{ Status = 'skipped'; Reason = $g.Reason; Sent = $false } } }; Send-AitUplink -Record $Record -Endpoint $Endpoint -AccessCode $AccessCode -TimeoutSec $TimeoutSec } }
-                    $r = & $TelemetryTransport $rec $ctx.Endpoint $ctx.AccessCode 5
-                    # a clear that was not accepted is said, not retried, and stops nothing else (the next clear or ok run closes it)
-                    $telState = if ("$($r.Status)" -eq 'ok') { 'sent' } else { 'failed' }
-                }
-                }
-            }
-        } catch { $telState = 'failed'; & $Log 'INFO' ('the guard''s clear could not be reported to Invardia: {0}' -f $_.Exception.Message) }
+        $tr = @{ GuardId = $GuardId; How = $How; NowUtc = $nowUtc; Job = $job; Text = $text; NoTelemetry = $NoTelemetry; IsTest = $rs.IsTest; Log = $Log }
+        if ($TelemetryTransport) { $tr.TelemetryTransport = $TelemetryTransport }; if ($TelemetryContext) { $tr.TelemetryContext = $TelemetryContext }; if ($Globals) { $tr.Globals = $Globals }
+        $rep = Send-SIGuardClearReport @tr
+        $telState = $rep.State; $rec = $rep.Record
         $res.Telemetry = [pscustomobject]@{ State = $telState; Record = $rec }
 
         # ---- the Guards view row (Pro) ----
@@ -527,6 +543,7 @@ function Send-SIGuardClear {
                 $res.Stored = $true
                 $nid = 0L
                 if ([long]::TryParse([string]$(if ($id -is [array]) { $id[0] } else { $id }), [ref]$nid) -and $nid -gt 0) {
+                    $res.Id = $nid
                     try { $null = & $Invoke (Get-SIGuardHealSql 'EventInfo') @{ Id = $nid; SiVersion = $(if ($Version) { $Version } else { $null }); PreviousVersion = $null; Attribution = $null } 'nonquery' } catch { }
                 }
             } catch { & $Log 'WARN' ('the guard''s clear could not be saved for the Guards view: {0}' -f $_.Exception.Message) }

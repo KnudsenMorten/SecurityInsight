@@ -22,6 +22,7 @@
     PURE planning (Get-SIReportCopyPlan) over a SQL seam; never throws (Invoke-SIReportCopyDefault).
 #>
 
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
 $script:SIReportCopy = @{ Marker = 'ReportRowCopyDefault'; By = 'SecurityInsight update'; Name = 'SendToLogAnalytics'; Scope = 'solution' }
 
 function Test-SIReportCopyValueOn {
@@ -89,10 +90,8 @@ UNION ALL SELECT N'setting', Scope, ValueJson, UpdatedBy FROM cfg.Setting WHERE 
     foreach ($s in @($Plan.Settings)) {
         $i++
         $p["S$i"] = [string]$s.Scope; $p["V$i"] = [string]$s.New
-        $null = $sb.AppendLine(("DECLARE @old$i nvarchar(max) = (SELECT ValueJson FROM cfg.Setting WHERE Name = @Setting AND Scope = @S$i);"))
-        $null = $sb.AppendLine(("IF EXISTS (SELECT 1 FROM cfg.Setting WHERE Name = @Setting AND Scope = @S$i) UPDATE cfg.Setting SET ValueJson = @V$i, KeyVaultSecretName = NULL, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Setting AND Scope = @S$i;"))
-        $null = $sb.AppendLine(("ELSE INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@Setting, @S$i, @V$i, NULL, @By);"))
-        $null = $sb.AppendLine(("INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason) VALUES (@Setting, @S$i, N'Set', @old$i, @V$i, @By, @Reason);"))
+        # DATA-SI3-B004: through cfg.SettingSet, the one writer of cfg.Setting (the row and its change-log row, in this transaction)
+        $null = $sb.AppendLine(("EXEC cfg.SettingSet @Name = @Setting, @Scope = @S$i, @Action = N'Set', @ValueJson = @V$i, @ChangedBy = @By, @Reason = @Reason;"))
     }
     $p.MarkerValue = ([ordered]@{ off = @(@($Plan.Settings) | ForEach-Object { [string]$_.Scope }); kept = @($Plan.Kept); by = 'update'; at = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress)
     $null = $sb.AppendLine('INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (@Marker, @MarkerValue, NULL, @By);')
@@ -120,7 +119,7 @@ function Invoke-SIReportCopyDefault {
         if ($plan.Done) { return [pscustomobject]@{ Action = 'done'; Lines = @() } }
         if ($WhatIf) { return [pscustomobject]@{ Action = 'plan'; Lines = @($plan.Lines | ForEach-Object { '{0} (re-run with -Apply)' -f $_ }) } }
         $a = Get-SIReportCopySql -Name Apply -Plan $plan
-        $null = & $Sql $a.Sql $a.Params 'nonquery'
+        $null = Invoke-SISqlWriteUnit -Invoke $Sql -Sql $a.Sql -Params $a.Params -Mode nonquery
         [pscustomobject]@{ Action = $(if (@($plan.Settings).Count) { 'changed' } else { 'kept' }); Lines = @($plan.Lines) }
     } catch {
         [pscustomobject]@{ Action = 'failed'; Lines = @(('report rows: the copy of the report rows to Log Analytics was not checked ({0}) -- the update goes on; the next update tries again' -f $_.Exception.Message)) }

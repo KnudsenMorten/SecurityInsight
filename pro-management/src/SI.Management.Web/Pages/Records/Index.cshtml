@@ -132,7 +132,7 @@
                     </tr>
                 </thead>
                 <tbody>
-                    @if (g.Rows.Count == 0) { <tr><td colspan="@(cols.Count + 1)" class="hint">No record matches.</td></tr> }
+                    @if (g.Rows.Count == 0) { <tr><td colspan="@(cols.Count + 1)" class="hint">No record matches.<partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /></td></tr> }
                     @foreach (var row in g.Rows)
                     {
                         var key = Model.Cell(row, "RecordKey");

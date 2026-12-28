@@ -490,7 +490,7 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
             ($g | ForEach-Object { "$_" }) -join "`n" | Should -Match 'this wake-up starts nothing -- it removes old collections'' rows, paced by the database''s load and giving way to the data sync and a data out'
             [Environment]::GetEnvironmentVariable('SI_FLOW_HOUSEKEEPING_ONLY') | Should -Be '1'
             $SIv3WakeHealth.Count | Should -Be 0 -Because 'normal operation: no run-health row, no guard event'
-            # 2. the runner, as the entry dispatches it (-HostKind Container), with the settings the Pro layer loaded
+            # 2. the runner, as the entry dispatches it, with the settings the Pro layer loaded
             [Environment]::SetEnvironmentVariable('SI_FLOW_SUBSCRIPTIONID', 'sub'); [Environment]::SetEnvironmentVariable('SI_FLOW_RESOURCEGROUP', 'rg')
             $global:SI_ProSqlServer = 'sql.example'; $global:SI_ProSqlDatabase = 'sidb'
             # a run is going (started 25 Oct); collections 1 and 2 were marked on 20 Oct, before it; 3 and 4 are the newest two
@@ -502,7 +502,7 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
             # dot-sourced: in a container the runner loads the data layer into ITS OWN script scope, and that layer's tables are
             # $script: variables; here the test loaded it, so the runner runs in the test's scope chain to see the same tables
             $eap = $ErrorActionPreference
-            try { $out = @(. $script:RunnerPath -HostKind Container 6>&1 3>&1) } finally { $ErrorActionPreference = $eap }
+            try { $out = @(. $script:RunnerPath 6>&1 3>&1) } finally { $ErrorActionPreference = $eap }
             $text = ($out | ForEach-Object { "$_" }) -join "`n"
             $LASTEXITCODE | Should -Be 0
             # the clean-up was reached and removed the rows during the run
@@ -532,7 +532,7 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
         $clean | Should -BeGreaterThan 0; $exit | Should -BeGreaterThan $clean
         $exit | Should -BeLessThan $r.IndexOf("Mode -eq 'schedules' -and -not `$pipeRequest")
         # OPEN-04: the trigger requests also wait while a change without a verified signed request holds the pipeline
-        $r | Should -Match ([regex]::Escape("if (`$HostKind -eq 'Container' -and `$proStore -and `$armSeams -and -not `$housekeepingOnly -and -not `$signedHold.Text)"))
+        $r | Should -Match ([regex]::Escape("if (`$proStore -and `$armSeams -and -not `$housekeepingOnly -and -not `$signedHold.Text)"))
         $r | Should -Match ([regex]::Escape("if (`$proStore -and -not `$housekeepingOnly)"))
         $r | Should -Match ([regex]::Escape("[string]`$global:SI_ProSqlDatabase -and -not `$housekeepingOnly)"))
         # a request (Run now, a stage, a step, from a step, a cancel) is never housekeeping-only

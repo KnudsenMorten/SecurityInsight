@@ -484,6 +484,50 @@ function Get-SIZoneSearchSubscriptions {
     @($Ids | Where-Object { $_ } | ForEach-Object { $p = ConvertFrom-SIPnResourceId $_; if ($p) { $p.SubscriptionId.ToLowerInvariant() } } | Select-Object -Unique)
 }
 
+function Get-SIPrivateNetworkSubscriptions {
+    <# PURE. INSTALL-PROVIDERS-1: the OTHER subscriptions a private install writes to -- where its network, its central DNS zones
+       and (only when the customer turned that on) the hub are: Microsoft.Network has to be registered there too. -Target:
+       Get-SIInstallPrivateNetworkTarget's answer; -SubscriptionId: the install's own, never in the answer. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Target, [Parameter(Mandatory)][string]$SubscriptionId)
+    $ids = @([string]$Target['VnetId'], [string]$Target['DnsResourceGroupId'])
+    if ([bool]$Target['LinkZonesToHub'] -or [bool]$Target['PeerToHub']) { $ids += [string]$Target['HubVnetId'] }
+    @(Get-SIZoneSearchSubscriptions $ids | Where-Object { $_ -ne $SubscriptionId.Trim() })
+}
+
+function Get-SIInstalledNetworkSubscriptions {
+    <# READ ONLY. INSTALL-PROVIDERS-1 point 4, for the UPDATE: the subscriptions a running private install writes to, read from what
+       Azure holds (the answers of the guided install are not kept): its network's, those of the zones its private endpoints are
+       registered in (each endpoint's zone group), and the hub's -- a network its own is peered with. A read that fails is a line,
+       never a stop. @{ Network; Zones; Hub (other subscriptions than -SubscriptionId, each named once, in this order); Lines }. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][string]$VnetId, [Parameter(Mandatory)][string]$SubscriptionId)
+    $n = Get-SIPrivateNetworkNames; $zoneIds = @(); $hubIds = @(); $lines = @()
+    try {
+        foreach ($k in @($script:SIPnKinds.Keys)) {
+            $zg = & $Arm 'GET' ('{0}/providers/Microsoft.Network/privateEndpoints/{1}{2}/privateDnsZoneGroups/{3}?api-version={4}' -f $ResourceGroupId.TrimEnd('/'), $n.EndpointPrefix, $k, $n.ZoneGroup, $script:SIPnNetApi) $null
+            foreach ($c in @(Get-SIPnProp $zg @('properties', 'privateDnsZoneConfigs') | Where-Object { $_ })) { $zoneIds += [string](Get-SIPnProp $c @('properties', 'privateDnsZoneId')) }
+        }
+    } catch { $lines += ('the DNS zones of this installation''s private endpoints could not be read ({0}) -- Microsoft.Network is not checked in their subscription' -f $_.Exception.Message) }
+    try {
+        $v = & $Arm 'GET' ('{0}?api-version={1}' -f $VnetId.TrimEnd('/'), $script:SIPnNetApi) $null
+        foreach ($p in @(Get-SIPnProp $v @('properties', 'virtualNetworkPeerings') | Where-Object { $_ })) { $hubIds += [string](Get-SIPnProp $p @('properties', 'remoteVirtualNetwork', 'id')) }
+    } catch { $lines += ('the network of this installation could not be read ({0}) -- Microsoft.Network is not checked in the subscription of a network it is peered with' -f $_.Exception.Message) }
+    $net = @(Get-SIPrivateNetworkSubscriptions -Target @{ VnetId = $VnetId } -SubscriptionId $SubscriptionId)
+    $zones = @(Get-SIZoneSearchSubscriptions $zoneIds | Where-Object { $_ -ne $SubscriptionId.Trim() -and $net -notcontains $_ })
+    $hub = @(Get-SIZoneSearchSubscriptions $hubIds | Where-Object { $_ -ne $SubscriptionId.Trim() -and $net -notcontains $_ -and $zones -notcontains $_ })
+    @{ Network = $net; Zones = $zones; Hub = $hub; Lines = $lines }
+}
+
+function Get-SINetworkProviderLine {
+    <# One subscription the update only READS (-Get { param($SubscriptionId) } -> the registration state of Microsoft.Network there):
+       @{ Warn; Text }. Registered = nothing to do; another state = who registers it; not readable = said. Never throws. #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Place, [Parameter(Mandatory)][scriptblock]$Get)
+    $st = ''; $why = 'no answer'
+    try { $st = [string](& $Get $SubscriptionId) } catch { $why = $_.Exception.Message }
+    if (-not $st) { return @{ Warn = $false; Text = ('Microsoft.Network could not be read in subscription {0}, where {1} is ({2}) -- the update goes on' -f $SubscriptionId, $Place, $why) } }
+    if ($st -eq 'Registered') { return @{ Warn = $false; Text = ('Microsoft.Network is registered in subscription {0}, where {1} is' -f $SubscriptionId, $Place) } }
+    @{ Warn = $true; Text = ('Microsoft.Network reads {0} in subscription {1}, where {2} is -- the update goes on. An Owner or Contributor of that subscription registers it (Azure portal: Subscriptions > the subscription > Settings > Resource providers > Microsoft.Network > Register)' -f $st, $SubscriptionId, $Place) }
+}
+
 function Get-SIPrivateDnsLinkName {
     <# PURE. The name of a zone's link to a virtual network: the network's name (one link per network per zone). #>
     param([Parameter(Mandatory)][string]$VnetId)
@@ -1255,15 +1299,49 @@ function Get-SIPrivateRegistryBody {
         adminUserEnabled = $false; publicNetworkAccess = 'Disabled'; networkRuleBypassOptions = 'AzureServices' } }
 }
 
+function Test-SIPnRegistryAdminHeld {
+    <# PURE. Did Invardia support turn the admin user on and record it on the registry (the tag SI-RegistryAdminUser = "kept on
+       by support <date>", setup\_shared\SI-SecurityBaseline.ps1 Get-SIRegistryAdminMark)? Then nothing here turns it off. #>
+    param($Registry)
+    $t = [string](Get-SIPnProp $Registry @('tags', 'SI-RegistryAdminUser')); $d = [datetime]::MinValue
+    $t -cmatch '\Akept on by support [0-9]{4}-[0-9]{2}-[0-9]{2}\z' -and [datetime]::TryParseExact($t.Substring($t.Length - 10), 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)
+}
+
+function Set-SIPnRegistryAdminRecord {
+    <# (3.1.121) The record that goes BEFORE the admin user of a found registry is turned off: the same tag and words the update
+       writes (SI-SecurityBaseline.ps1 Get-SIRegistryAdminMarkText 'off by update'), a MERGE of that one tag, read back. '' = it is
+       there; else why not -- the admin user is then left as it is. NEVER throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$RegistryId, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [datetime]$Now = [datetime]::UtcNow)
+    $id = $RegistryId.TrimEnd('/')
+    $text = 'off by update {0}' -f $Now.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $why = 'it does not read back'
+    try { $null = & $Arm 'PATCH' ('{0}/providers/Microsoft.Resources/tags/default?api-version=2021-04-01' -f $id) ([ordered]@{ operation = 'Merge'; properties = [ordered]@{ tags = [ordered]@{ 'SI-RegistryAdminUser' = $text } } }) }
+    catch { $why = (("$($_.Exception.Message)") -split "`n")[0].Trim() }
+    try {
+        $o = Read-SIPnBack -Arm $Arm -Path ('{0}?api-version={1}' -f $id, $script:SIPnAcrApi) -Sleep $Sleep -Tries 6 -PauseSeconds 5 -Test { param($r) [string](Get-SIPnProp $r @('tags', 'SI-RegistryAdminUser')) -ceq $text }
+        if ([string](Get-SIPnProp $o @('tags', 'SI-RegistryAdminUser')) -ceq $text) { return '' }
+    } catch { }
+    $why
+}
+
+function Get-SIPnRegistryAdminText {
+    <# PURE. The admin user of a registry without a gap, in words: off, or on as support recorded it. #>
+    param($Registry)
+    if (-not [bool](Get-SIPnProp $Registry @('properties', 'adminUserEnabled'))) { return 'admin user off' }
+    if (-not (Test-SIPnRegistryAdminHeld $Registry)) { return 'admin user on' }
+    $t = [string](Get-SIPnProp $Registry @('tags', 'SI-RegistryAdminUser'))
+    'admin user on, recorded as kept on by Invardia support since {0}' -f $t.Substring($t.Length - 10)
+}
+
 function Get-SIRegistryPrivateGap {
     <# PURE. What keeps -Registry (as ARM returns it) from the private shape: a subset of 'sku', 'public', 'bypass', 'admin'
-       (none = private). A registry that is not there has every gap. #>
+       (none = private). An admin user support keeps on is no gap. A registry that is not there has every gap. #>
     param($Registry)
     $gap = @()
     if ([string](Get-SIPnProp $Registry @('sku', 'name')) -ne 'Premium') { $gap += 'sku' }
     if ([string](Get-SIPnProp $Registry @('properties', 'publicNetworkAccess')) -ne 'Disabled') { $gap += 'public' }
     if ([string](Get-SIPnProp $Registry @('properties', 'networkRuleBypassOptions')) -ne 'AzureServices') { $gap += 'bypass' }
-    if (-not $Registry -or [bool](Get-SIPnProp $Registry @('properties', 'adminUserEnabled'))) { $gap += 'admin' }
+    if (-not $Registry -or ([bool](Get-SIPnProp $Registry @('properties', 'adminUserEnabled')) -and -not (Test-SIPnRegistryAdminHeld $Registry))) { $gap += 'admin' }
     $gap
 }
 
@@ -1285,7 +1363,8 @@ function Set-SIPrivateRegistry {
         The container registry -RegistryId in its PRIVATE shape (Get-SIPrivateRegistryBody), idempotent, READ BACK:
           not there   created private (Premium, public access Disabled, trusted services allowed, admin user off)
           found       converged: the tier to Premium first (Azure takes publicNetworkAccess Disabled on Premium only), then
-                      public access Disabled + trusted services allowed + the admin user off -- nothing in it changes
+                      public access Disabled + trusted services allowed + the admin user off, recorded on the registry first
+                      (Set-SIPnRegistryAdminRecord; no record = it stays on, said, Ok false) -- nothing in it changes
         -PasswordUsers: jobs / apps that still pull with the admin password -- the admin user then STAYS on (said, Ok false):
         it is never pulled out from under a running pull. Returns @{ Ok; Created; Changed; Gap; Line; Registry }.
     #>
@@ -1295,7 +1374,7 @@ function Set-SIPrivateRegistry {
     $name = ($RegistryId.TrimEnd('/') -split '/')[-1]
     $users = @($PasswordUsers | Where-Object { $_ })
     $have = & $Arm 'GET' $path $null
-    $created = $false; $changed = @()
+    $created = $false; $changed = @(); $noRecord = ''
     if (-not $have) {
         $null = & $Arm 'PUT' $path (Get-SIPrivateRegistryBody -Location $Location)
         $created = $true
@@ -1309,19 +1388,23 @@ function Set-SIPrivateRegistry {
         $props = [ordered]@{}
         if ($gap -contains 'public') { $props['publicNetworkAccess'] = 'Disabled'; $changed += 'public access Disabled' }
         if ($gap -contains 'bypass') { $props['networkRuleBypassOptions'] = 'AzureServices'; $changed += 'trusted Azure services allowed' }
-        if ($gap -contains 'admin' -and -not $users.Count) { $props['adminUserEnabled'] = $false; $changed += 'admin user off' }
+        if ($gap -contains 'admin' -and -not $users.Count) {
+            $noRecord = Set-SIPnRegistryAdminRecord -Arm $Arm -RegistryId $RegistryId -Sleep $Sleep
+            if (-not $noRecord) { $props['adminUserEnabled'] = $false; $changed += 'admin user off' }
+        }
         if ($props.Count) { $null = & $Arm 'PATCH' $path ([ordered]@{ properties = $props }) }
     }
-    $want = { param($o) $g = @(Get-SIRegistryPrivateGap $o); if ($users.Count) { $g = @($g | Where-Object { $_ -ne 'admin' }) }; $o -and -not $g.Count -and (Test-SIPnSucceeded $o) }
+    $want = { param($o) $g = @(Get-SIRegistryPrivateGap $o); if ($users.Count -or $noRecord) { $g = @($g | Where-Object { $_ -ne 'admin' }) }; $o -and -not $g.Count -and (Test-SIPnSucceeded $o) }
     $back = Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 30 -Test $want
     $left = @(Get-SIRegistryPrivateGap $back)
     $ok = [bool]($back -and -not $left.Count -and (Test-SIPnSucceeded $back))
-    $what = 'Premium, public access Disabled, trusted Azure services allowed, admin user off'
+    $what = 'Premium, public access Disabled, trusted Azure services allowed, {0}' -f (Get-SIPnRegistryAdminText $back)
     $line = if ($ok -and $created) { 'container registry {0} created private ({1}; read back)' -f $name, $what }
             elseif ($ok -and $changed.Count) { 'container registry {0} made private: {1} (read back: {2})' -f $name, ($changed -join ', '), $what }
             elseif ($ok) { 'container registry {0} is private ({1})' -f $name, $what }
             elseif (-not $back) { 'container registry {0} does not read back after it was created' -f $name }
             elseif ($left.Count -eq 1 -and $left[0] -eq 'admin' -and $users.Count) { 'container registry {0} is private, but its admin user STAYS ON: {1} still pull(s) with its password -- they must pull as their managed identity first' -f $name, ($users -join ', ') }
+            elseif ($left.Count -eq 1 -and $left[0] -eq 'admin' -and $noRecord) { 'container registry {0} is private, but its admin user STAYS ON: its record, the tag SI-RegistryAdminUser, could not be written first ({1}) -- the next update tries again' -f $name, $noRecord }
             else { 'container registry {0} does not read back private yet (still: {1})' -f $name, ($left -join ', ') }
     @{ Ok = $ok; Created = $created; Changed = @($changed); Gap = $left; Line = $line; Registry = $back }
 }
@@ -1357,7 +1440,7 @@ function Invoke-SIPrivateNetworkRegistry {
           3. its agent pool in the network (si-vnet-pool, the endpoints subnet): image builds run inside it from the first;
           4. the DNS check FROM THIS MACHINE for the registry's names (login server + data endpoint) -- -SkipDnsGate for
              the updater, which runs inside the environment.
-        Returns @{ Ok; Lines; HandOff; Gate; RegistryOk; NetworkShapeOk; EndpointsOk; PoolOk; AgentPool; LoginServer; PasswordUsers }.
+        Returns @{ Ok; Lines; HandOff; Gate; RegistryOk; AdminText; NetworkShapeOk; EndpointsOk; PoolOk; AgentPool; LoginServer; PasswordUsers }.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Target, [Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$RegistryId,
           [string]$EndpointsSubnetId = '', [scriptblock]$Resolve, [switch]$SkipDnsGate, [switch]$SkipAgentPool,
@@ -1399,7 +1482,7 @@ function Invoke-SIPrivateNetworkRegistry {
         foreach ($x in @($gate.Lines)) { $lines.Add($x) }
     }
     @{ Ok = [bool]($netOk -and $ep.Ok -and $pool.Ok -and $gate.Ok); Lines = $lines.ToArray(); HandOff = $handOff.ToArray(); Gate = $gate
-       RegistryOk = $regOk; NetworkShapeOk = [bool]$netOk; EndpointsOk = [bool]$ep.Ok; PoolOk = [bool]$pool.Ok
+       RegistryOk = $regOk; AdminText = (Get-SIPnRegistryAdminText $r.Registry); NetworkShapeOk = [bool]$netOk; EndpointsOk = [bool]$ep.Ok; PoolOk = [bool]$pool.Ok
        PoolBlocked = [bool]$pool.Blocked; OutboundStep = [string]$pool.Step; AgentPool = $(if ($pool.Ok -and -not $SkipAgentPool) { $poolName } else { '' })
        LoginServer = [string](Get-SIPnProp $r.Registry @('properties', 'loginServer')); PasswordUsers = $users }
 }
@@ -1433,11 +1516,12 @@ function Invoke-SIUpdatePrivateRegistry {
           4. its agent pool in that subnet, so image builds run inside the network;
           5. public network access CLOSED (Disabled, trusted Azure services allowed) -- ONLY when 3 and 4 read back AND the
              registry's names resolve to private addresses HERE, inside (never a closed registry the jobs cannot reach).
+        -AdminHandled: the caller already answered for the registry's admin user in this run (2 is left out: not changed, not said).
         -WhatIf: the plan only. Never throws for a step it cannot make: said, the next update tries again.
         Returns @{ Private; Ok; Lines; Closed; Changed }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][string]$RegistryId,
-          [scriptblock]$Resolve, [switch]$WhatIf, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+          [scriptblock]$Resolve, [switch]$WhatIf, [switch]$AdminHandled, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     $lines = New-Object System.Collections.Generic.List[string]; $changed = New-Object System.Collections.Generic.List[string]
     $st = Get-SIInstallPrivateState -Arm $Arm -ResourceGroupId $ResourceGroupId
     if (-not $st.Private) { return @{ Private = $false; Ok = $true; Lines = @(); Closed = $false; Changed = @() } }
@@ -1447,10 +1531,11 @@ function Invoke-SIUpdatePrivateRegistry {
     $name = ($RegistryId.TrimEnd('/') -split '/')[-1]
     if (-not $reg) { return @{ Private = $true; Ok = $false; Lines = @(('container registry {0} was not found' -f $name)); Closed = $false; Changed = @() } }
     $gap = @(Get-SIRegistryPrivateGap $reg)
+    if ($AdminHandled) { $gap = @($gap | Where-Object { $_ -ne 'admin' }) }
     # #1087: a private registry whose agent pool does not run (Azure left it Failed -- e.g. a build subnet without an
     # outbound path) is not done: it goes on to the pool step (the outbound check first), so the next build has its pool
     $poolNow = & $Arm 'GET' ('{0}/agentPools/{1}?api-version={2}' -f $RegistryId.TrimEnd('/'), (Get-SIPrivateNetworkNames).AgentPool, $script:SIPnAcrTasksApi) $null
-    if (-not $gap.Count -and (Test-SIPnSucceeded $poolNow)) { return @{ Private = $true; Ok = $true; Lines = @(('container registry {0} is private (Premium, public access Disabled, trusted Azure services allowed, admin user off)' -f $name)); Closed = $true; Changed = @() } }
+    if (-not $gap.Count -and (Test-SIPnSucceeded $poolNow)) { return @{ Private = $true; Ok = $true; Lines = @(('container registry {0} is private (Premium, public access Disabled, trusted Azure services allowed{1})' -f $name, $(if ($AdminHandled) { '' } else { ', ' + (Get-SIPnRegistryAdminText $reg) }))); Closed = $true; Changed = @() } }
     $pulls = @()
     foreach ($t in 'Microsoft.App/jobs', 'Microsoft.App/containerApps') { $pulls += @(Get-SIPnArmList -Arm $Arm -Path ('{0}/providers/{1}?api-version={2}' -f $rgId, $t, $script:SIPnAppApi)) }
     $users = @(Get-SIRegistryPasswordUsers -Apps $pulls -LoginServer ([string](Get-SIPnProp $reg @('properties', 'loginServer'))))
@@ -1488,10 +1573,15 @@ function Invoke-SIUpdatePrivateRegistry {
         if ($gap -contains 'sku') { $x = Set-SIRegistrySku -Arm $Arm -RegistryId $RegistryId -Sku 'Premium' -Sleep $Sleep; $lines.Add($x.Line); if ($x.Ok) { $changed.Add('Premium') } else { $ok = $false } }
         if ($gap -contains 'admin') {
             if ($users.Count) { $lines.Add(('container registry {0}: its admin user STAYS ON -- {1} still pull(s) with its password (they must pull as their managed identity first)' -f $name, ($users -join ', '))); $ok = $false }
+            elseif ($noRecord = Set-SIPnRegistryAdminRecord -Arm $Arm -RegistryId $RegistryId -Sleep $Sleep) { $lines.Add(('container registry {0}: its admin user STAYS ON -- its record, the tag SI-RegistryAdminUser, could not be written first ({1}); the next update tries again' -f $name, $noRecord)); $ok = $false }
             else {
                 $null = & $Arm 'PATCH' $regPath ([ordered]@{ properties = [ordered]@{ adminUserEnabled = $false } })
-                $back = Read-SIPnBack -Arm $Arm -Path $regPath -Sleep $Sleep -Tries 12 -Test { param($o) $o -and -not [bool](Get-SIPnProp $o @('properties', 'adminUserEnabled')) }
-                if (-not [bool](Get-SIPnProp $back @('properties', 'adminUserEnabled'))) { $lines.Add(('container registry {0}: admin user off (read back)' -f $name)); $changed.Add('admin user off') } else { $lines.Add(('container registry {0}: the admin user still reads on after the change' -f $name)); $ok = $false }
+                $back = Read-SIPnBack -Arm $Arm -Path $regPath -Sleep $Sleep -Tries 12 -Test { param($o) $x = Get-SIPnProp $o @('properties', 'adminUserEnabled'); $null -ne $x -and -not [bool]$x }
+                # only a value that was read counts: no answer, or an answer without it, is not "off"
+                $now = Get-SIPnProp $back @('properties', 'adminUserEnabled')
+                if ($null -eq $now) { $lines.Add(('container registry {0}: the admin user could not be read back after the change' -f $name)); $ok = $false }
+                elseif (-not [bool]$now) { $lines.Add(('container registry {0}: admin user off (read back)' -f $name)); $changed.Add('admin user off') }
+                else { $lines.Add(('container registry {0}: the admin user still reads on after the change' -f $name)); $ok = $false }
             }
         }
         if (-not $peSubnet) {

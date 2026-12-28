@@ -87,6 +87,11 @@ trail cannot be changed or deleted, enforced by the database itself. See [SQL ac
 | A secret you paste in the web app | Handed encrypted to the updater, which stores it in the Key Vault. The web app itself never writes a secret. |
 | The container registry | Admin user off; every job pulls with its own identity |
 
+**The mail password and the Azure OpenAI and Shodan keys are kept only in your Key Vault.** The Azure OpenAI key's
+secret is `SI-OpenAI-Key` (the older name `OpenAI-ApiKey` is still read). If you entered any of them in the setup wizard
+of an earlier version: change the value at its source, enter the new value in SecurityInsight again (its Settings page,
+or the guided install), and delete the old backup copies of your configuration file (`SecurityInsight.custom.ps1.bak.*`).
+
 ## Updates and integrity
 
 - Releases are signed by Invardia and verified by the install against public keys that ship inside SecurityInsight,

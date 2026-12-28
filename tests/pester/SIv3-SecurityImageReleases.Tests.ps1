@@ -136,7 +136,14 @@ Describe 'SEC-RELEASE-TIMELINE-1: the updater records the security image release
         $hits.Count | Should -Be 1
         $line = @($u -split "`n" | Where-Object { $_ -match 'Invoke-SISecurityImageReleaseRead ' })[0]
         $line | Should -Match "Join-Path \`$siAutoRoot 'setup/_shared/SI-SecurityImageReleases\.ps1'"
-        $line | Should -Match '-Get \$pcGet -Sql \$proStore\.Invoke -InstallKey \$pcKey'
+        $line | Should -Match '-Get \$pcGet -Sql \$proStore\.Invoke -InstallKey \$sirKey'
+        # 3.1.122: recorded Community without its yes and without a licence that counts here -- the stored key is not sent, the read is left out
+        $at = $u.IndexOf('$sirKey = $pcKey')
+        $at | Should -BeGreaterThan 0
+        $part = $u.Substring($at, $hits[0].Index - $at)
+        $part | Should -Match 'Get-SIUpdaterForceLicence .*-CommunityOnly'
+        $part | Should -Match ([regex]::Escape('if ($sirLic -and -not $sirLic.UseKey) { $sirKey = '''' }'))
+        $line | Should -Match ([regex]::Escape('($sirKey -or -not $pcKey)'))
         $line | Should -Match '\btry \{.*\} catch \{'
         # inside the Pro block (the Pro database is configured), after the shared REST seam is defined
         $u.IndexOf('$pcGet = {') | Should -BeLessThan $hits[0].Index

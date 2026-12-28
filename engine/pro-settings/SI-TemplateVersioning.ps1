@@ -22,6 +22,8 @@
 #>
 
 # Keys that describe an item and never change what it does (compared case-insensitively). `_*` keys are dropped too.
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
+
 $script:SIProDocOnlyKeys = @('description', 'comment', 'comments', 'notes', '$schema')
 # The conformance states (the web app's Conformance.States is the same list in the same order).
 $script:SIProConformanceStates = @('UpToDate', 'Overridden', 'Disabled', 'UpgradeAvailable', 'Own', 'Retired')
@@ -669,8 +671,8 @@ VALUES (@Key, 'item', @Kind, 'Set', CONCAT('base:', COALESCE(@oldHash, '(none)')
 COMMIT;
 SELECT 'Saved' AS Outcome;
 '@
-    $rows = @(& $Store.Invoke $sql ([ordered]@{ Kind = $Kind; Key = $Key; Expected = $(if ($ExpectedContentHash) { $ExpectedContentHash } else { $null }); By = $by
-        Reason = $(if ($Reason) { $Reason } else { 'kept my version; acknowledged the new template' }) }) 'reader' | ForEach-Object { $_ })
+    $rows = @(Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Mode reader -Sql $sql -Params ([ordered]@{ Kind = $Kind; Key = $Key; Expected = $(if ($ExpectedContentHash) { $ExpectedContentHash } else { $null }); By = $by
+        Reason = $(if ($Reason) { $Reason } else { 'kept my version; acknowledged the new template' }) }) | ForEach-Object { $_ })
     $outcome = if ($rows.Count) { [string](Get-SIProRowValue $rows[0] 'Outcome') } else { '' }
     [pscustomobject]@{ Kind = $Kind; Key = $Key; Action = 'Keep'; Outcome = $outcome; By = $by }
 }

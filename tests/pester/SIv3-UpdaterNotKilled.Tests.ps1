@@ -154,7 +154,8 @@ Describe '(a) the run''s beat: from the first step, its own thread and connectio
         (Start-SIUpdateRunBeat -Target (New-Target) -BeatSeconds 0.1 -BeatScript $script:OkBeat) | Should -Be $rb -Because 'one per process'
         Invoke-Blocked 600
         $t.Calls.Count | Should -BeGreaterOrEqual 3
-        @($t.Calls)[0].Statement | Should -Be $script:SIUpdateRunBeatStatement
+        # (the indexer, never @(...): the beat's thread still adds while this reads -- enumerating threw "Collection was modified" in the 3.1.113 gate)
+        $t.Calls[0].Statement | Should -Be $script:SIUpdateRunBeatStatement
         $script:SIUpdateRunBeatStatement | Should -Match 'SET HeartbeatUtc = SYSUTCDATETIME\(\) WHERE LockId = @LockId AND Holder = @Holder;'
         $script:SIUpdateRunBeatStatement | Should -Not -Match 'What ='
         $log.ToString().Trim() | Should -BeNullOrEmpty -Because 'the run''s beat speaks only when a beat fails'

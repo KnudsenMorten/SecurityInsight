@@ -395,7 +395,7 @@ Describe 'the real wiring: the web app found by every name it may have, the read
         $r.Lines[0] | Should -Match 'SI_Uplink_SizingLiveRead'
         (Resolve-SIHeartbeatSizingLiveRead -Value $null -EnvValue $null) | Should -BeTrue -Because 'on unless turned off'
         (Resolve-SIHeartbeatSizingLiveRead -Value $null -EnvValue 'false') | Should -BeFalse
-        # review 3: an 'off' from ANY route wins (the config, SI_CFG_SI_Uplink_SizingLiveRead, SI_UPLINK_SIZINGLIVEREAD)
+        # review 3: an 'off' from ANY route wins (the setting, SI_UPLINK_SIZINGLIVEREAD)
         (Resolve-SIHeartbeatSizingLiveRead -Value 'on' -EnvValue 'off') | Should -BeFalse -Because 'a job variable''s off wins over the config''s on'
         (Resolve-SIHeartbeatSizingLiveRead -Value 'off' -EnvValue @('on', 'on')) | Should -BeFalse -Because 'the config''s off wins'
         (Resolve-SIHeartbeatSizingLiveRead -Value $null -EnvValue @('on', 'off')) | Should -BeFalse -Because 'the second job variable''s off wins'
@@ -424,7 +424,10 @@ Describe 'the real wiring: the web app found by every name it may have, the read
         (Get-SIHeartbeatSizing -Rows @((New-SettingRow '"true"')) -WebApp (New-WebApp -Tag 'false') -ConfigSetting 'false' -NowUtc $script:T0).webAppAlwaysOn | Should -BeTrue -Because 'the database''s setting first'
         # the job reads the updater's variable
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1')) | Should -Match "WebAppAlwaysOnEnv\s+= 'SI_UPDATER_WEBAPP_ALWAYSON'"
-        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1')) | Should -Match "Get-SIUpdateSetting -Name 'WebAppAlwaysOn' -EnvName 'SI_UPDATER_WEBAPP_ALWAYSON'"
+        # DATA-SI3-B011: the UPDATE reads the setting from the database only (WebAppAlwaysOn, then SI_Updater_WebAppAlwaysOn) -- never a job variable
+        $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
+        $u | Should -Match ([regex]::Escape('$webOn = Get-SIUpdateSetting -Name ''WebAppAlwaysOn''; if (-not $webOn) { $webOn = Get-SIUpdateSetting -Name ''SI_Updater_WebAppAlwaysOn'' }'))
+        $u | Should -Not -Match "-EnvName 'SI_UPDATER_WEBAPP_ALWAYSON'"
     }
     It 'the 20-item cut in the UPDATER''S REAL ORDER (25 jobs, 2 databases, then the web app and MCP): web, both databases and MCP kept; only jobs cut, counted in the line' {
         $items = @(1..25 | ForEach-Object { [ordered]@{ name = ('caj-si-job{0:D2}' -f $_); kind = 'job'; reservedCpu = 0.5; reservedMemGi = 1 } })

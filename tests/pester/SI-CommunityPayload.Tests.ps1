@@ -22,6 +22,9 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+    # framework TEST-PROGRESS-1: a progress line every 30 s while the suite works -- its whole-tree scans run silent for over
+    # 5 minutes on a busy runner (gate 2026-12-23: ended as "printed nothing" after 5.4 min, green in 6.1 min one run before)
+    . (Join-Path $PSScriptRoot '_SITestProgress.ps1'); Start-SITestProgress -Suite 'SI-CommunityPayload'
     # CR5 (#655): new installs get the new names by default (SI_Setup_NewInstallNames ON since 2026-10-18). This suite's fake
     # installs pin TODAY's names; the default itself is proven in SIv3-GuidedInstall (CR5 step 2) and SIv3-InstallNames.
     $env:SI_Setup_NewInstallNames = 'false'
@@ -61,7 +64,7 @@ BeforeAll {
 Describe 'every Pro component is excluded from the public payload' {
 
     It '<_> is excluded by excludePaths' -ForEach @(
-        'launcher/asset-cmdb', 'engine/asset-cmdb',
+        'engine/asset-cmdb',
         'engine/asset-cmdb/Invoke-SICmdb.ps1', 'engine/asset-cmdb/Invoke-SIVulnLoop.ps1',
         'engine/asset-cmdb/Invoke-SICmdbSql.ps1', 'engine/asset-cmdb/Invoke-SICmdbImport.ps1', 'engine/asset-cmdb/_shared/SI-ServiceNowClient.ps1',
         'engine/pro-data/Invoke-SIDepartmentReport.ps1', 'engine/pro-data/Invoke-SIGovernanceMail.ps1', 'engine/pro-data/Invoke-SITaskDigest.ps1',
@@ -143,7 +146,7 @@ Describe 'the free version has the database and the web app (owner 2026-10-18, #
         'config/settings.catalog.locked.json', 'config/audit-actions.locked.json', 'config/config-entities.locked.json',
         # the owner's decisions of 2026-10-27 (#750): correlation and the full asset properties, the schema-update scripts,
         # verification and data health, the licence terms of the paid web pages -- all in the Community edition
-        'engine/asset-correlation', 'engine/asset-properties', 'launcher/asset-correlation', 'config/correlation-decisions.custom.sample.yaml',
+        'engine/asset-correlation', 'engine/asset-properties', 'config/correlation-decisions.custom.sample.yaml',
         'container/updater/_shared/SI-UpdaterDatabase.ps1', 'setup/Grant-SIUpdaterDatabase.ps1', 'container/updater/_shared/SI-UpdaterWebApp.ps1',
         'engine/verification', 'config/verification-checks.locked.json', 'engine/data-health/Invoke-SIDataHealth.ps1',
         'engine/asset-tagging', 'LICENSE-PRO'
@@ -373,27 +376,8 @@ Describe 'the stamped Community installer is in the public payload, with Communi
     }
 }
 
-Describe 'every free engine can actually be STARTED in the public copy (#167)' {
-
-    It 'every launcher folder that is not a Pro path has a launcher.community-vm.ps1' {
-        # Publish strips launcher.internal-*, so a free engine whose only launcher is internal-vm ships as
-        # an engine nobody can start. That is how "Trend" came to be advertised for Community with no way
-        # to run it (2026-09-30). Derived from the tree, not a hand-kept list, so the next engine counts.
-        # Internal-only BY DECISION, each with the reason -- an entry here is a choice, not a gap:
-        # (asset-tagging was the one exemption until #188 gave it a Community launcher, 2026-09-30.)
-        # v3 (2026-10-08): the Community edition is container-hosted -- the CI build runs as the container job
-        # caj-si-asset-correlation (Start-SIInContainer); the asset-properties job is retired (#412: the profilers publish
-        # the full asset metadata themselves). Neither has a VM launcher to ship.
-        $internalOnly = @{ 'asset-correlation' = 'container job caj-si-asset-correlation'; 'asset-properties' = 'retired (#412)' }
-        $missing = @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'launcher') -Directory |
-            Where-Object { $_.Name -notlike '_*' } |
-            Where-Object { -not (Test-SIExcluded ('launcher/' + $_.Name)) } |
-            Where-Object { -not $internalOnly.ContainsKey($_.Name) } |
-            Where-Object { -not (Test-Path -LiteralPath (Join-Path $_.FullName 'launcher.community-vm.ps1')) } |
-            ForEach-Object { $_.Name })
-        $missing | Should -BeNullOrEmpty -Because "free engines with no Community launcher: $($missing -join ', ')"
-    }
-}
+# (#167 'every free engine has a Community launcher' is gone with the server launchers, DATA-SI3-B007: every engine runs as
+# its container job -- tests\pester\SIv3-DataReadersEngine.Tests.ps1 T5.)
 
 Describe 'the licence files match the edition split' {
 

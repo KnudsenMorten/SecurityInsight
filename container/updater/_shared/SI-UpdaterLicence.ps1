@@ -6,7 +6,7 @@
 
     Configuration (environment on the updater job, written by setup/Install-SIUpdaterJob.ps1):
       SI_UPDATER_KEY_VAULT              the install's Key Vault (SI-License, the pull token, the request state). Unset = off.
-      THE SWITCH: SI_LicenseRequest_Auto (Pro Settings page), else [SI_LICENSE_REQUEST_AUTO] on the job, else ON
+      THE SWITCH: SI_LicenseRequest_Auto (Pro Settings page), else ON (DATA-SI3-B011: never the job environment)
                   (engine/_shared/SI-ProAutomation.ps1). Off = no call to Invardia at all, and the log says so.
       AFTER A REQUEST: a request sent, a licence installed or a failure is written to the audit trail (licence.request.*,
                   Pro database) and -- installed or failed -- mailed to the guard-mail recipients (SI_GuardMail_To, else
@@ -43,21 +43,7 @@ function Invoke-SIUpdaterLicenceRequest {
         # licence is still verified and shown in the web app (no call to Invardia for that).
         if ($Switch -and -not $Switch.On) {
             & $Log ("licence requests: {0}" -f $Switch.Text)
-            try {
-                $offVault = & $get 'SI_UPDATER_KEY_VAULT'
-                $offRoot = if ($SIRoot) { $SIRoot } else { Find-SIUpdaterLicenceRoot }
-                $offStore = $Store
-                $offSql = & $get 'SI_UPDATER_PRO_SQL_SERVER'; $offDb = & $get 'SI_UPDATER_PRO_SQL_DATABASE'
-                if (-not $offStore -and $offSql -and $offDb -and (Get-Command -Name New-SIUpdaterProStore -ErrorAction SilentlyContinue)) {
-                    $offStore = New-SIUpdaterProStore -Server $offSql -Database $offDb -SubscriptionId $SubscriptionId
-                }
-                if ($offVault -and $offRoot -and $offStore) {
-                    . ([IO.Path]::Combine($offRoot, 'engine', '_shared', 'SI-LicenceRequest.ps1'))
-                    $os = New-SILicenceRequestSeams -VaultName $offVault -Mode Rest -SubscriptionId $SubscriptionId -SIRoot $offRoot
-                    if ($Seams) { foreach ($k in @($Seams.Keys)) { $os[$k] = $Seams[$k] } }
-                    Save-SIUpdaterLicenceSummary -Seams $os -Store $offStore -Log $Log
-                }
-            } catch { & $Log ("installed licence not recorded: {0}" -f $_.Exception.Message) }
+            Invoke-SIUpdaterInstalledLicence -Env $Env -SubscriptionId $SubscriptionId -Log $Log -SIRoot $SIRoot -Seams $Seams -Store $Store
             return $null
         }
         $vault = & $get 'SI_UPDATER_KEY_VAULT'
@@ -83,13 +69,18 @@ function Invoke-SIUpdaterLicenceRequest {
         # Count the calls that leave for Invardia: a failure is news (audit + mail) only when Invardia was asked.
         $siUpdLrCalls = @{ N = 0 }
         $siUpdLrInner = $s['Http']
-        $s.Http = { param($u, $b, $t) $siUpdLrCalls.N++; if ($siUpdLrInner) { & $siUpdLrInner $u $b $t } else { Invoke-SILicenceRequestHttp -Uri $u -Body $b -Token $t } }
+        $s.Http = {
+            param($u, $b, $t)
+            $siUpdLrCalls.N++
+            if ($siUpdLrInner) { & $siUpdLrInner $u $b $t } else { Invoke-SILicenceRequestHttp -Uri $u -Body $b -Token $t }
+        }
 
         $version = ''
         $vf = [IO.Path]::Combine($SIRoot, 'VERSION')
         if (Test-Path -LiteralPath $vf) { $version = ([IO.File]::ReadAllText($vf)).Trim() }
         if (-not $version) { $version = '0.0.0' }
-        $r = Invoke-SILicenceRequest -Seams $s -Version $version -BaseUrl (& $get 'SI_LICENSE_REQUEST_BASE_URL') `
+        # (the address: tests Seams.BaseUrl; a run the setting SI_LicenseRequest_BaseUrl, read by the licence client)
+        $r = Invoke-SILicenceRequest -Seams $s -Version $version -BaseUrl $(if ($s['BaseUrl']) { [string](& $s.BaseUrl) } else { '' }) `
                 -ContactEmail (& $get 'SI_LICENSE_REQUEST_CONTACT_EMAIL') -Edition (& $get 'SI_LICENSE_REQUEST_EDITION')
         & $Log ("licence request: {0} -- {1}" -f $r.Action, $r.Message)
         # the installed licence (as it is after this cycle), verified, for the web app's Licence card
@@ -100,6 +91,48 @@ function Invoke-SIUpdaterLicenceRequest {
         & $Log ("licence request skipped: {0}" -f $_.Exception.Message)
         return $null
     }
+}
+
+function Invoke-SIUpdaterInstalledLicence {
+    <#
+        The INSTALLED licence without a licence request: read from the install's own Key Vault, verified offline, recorded
+        (Save-SIUpdaterLicenceSummary) -- with it the one-way change to Pro when its conditions hold. NO call to Invardia.
+        The one path of a run that asks for no licence: licence requests switched off (Invoke-SIUpdaterLicenceRequest), and an
+        install that is not connected to Invardia (Start-SIUpdater.ps1, 3.1.122: it was left out there, so a Community install
+        with a valid Pro licence never became Pro).
+        -QuietWithoutLicence (not connected): no licence installed = nothing written and nothing said, a plain Community install.
+        Only a licence recorded earlier that is gone now is recorded as gone. Returns nothing. Never throws.
+    #>
+    param([hashtable]$Env = @{}, [string]$SubscriptionId, [scriptblock]$Log, [string]$SIRoot, [hashtable]$Seams, $Store, [switch]$QuietWithoutLicence)
+    if (-not $Log) { $Log = { param($m) Write-Host $m } }
+    try {
+        $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }
+        $vault = & $get 'SI_UPDATER_KEY_VAULT'
+        $root = if ($SIRoot) { $SIRoot } else { Find-SIUpdaterLicenceRoot }
+        if (-not $vault -or -not $root) { return }
+        . ([IO.Path]::Combine($root, 'engine', '_shared', 'SI-LicenceRequest.ps1'))
+        $s = New-SILicenceRequestSeams -VaultName $vault -Mode Rest -SubscriptionId $SubscriptionId -SIRoot $root
+        if ($Seams) { foreach ($k in @($Seams.Keys)) { $s[$k] = $Seams[$k] } }
+        $none = $false
+        if ($QuietWithoutLicence) {
+            $text = "$(& $s.ReadSecret 'SI-License')".TrimStart([char]0xFEFF).Trim()
+            $none = (-not $text -or $text -eq '-')
+            if ($none -and -not $Store) { return }
+        }
+        $sql = & $get 'SI_UPDATER_PRO_SQL_SERVER'; $db = & $get 'SI_UPDATER_PRO_SQL_DATABASE'
+        if (-not $Store -and $sql -and $db -and (Get-Command -Name New-SIUpdaterProStore -ErrorAction SilentlyContinue)) {
+            $Store = New-SIUpdaterProStore -Server $sql -Database $db -SubscriptionId $SubscriptionId
+        }
+        if (-not $Store) { return }
+        if ($none) {
+            $had = ''
+            if (Get-Command -Name Read-SIInstallLicenceSummary -ErrorAction SilentlyContinue) { $had = Read-SIInstallLicenceSummary -Store $Store }
+            if (-not "$had".Trim()) { return }
+            $o = $null; try { $o = "$had" | ConvertFrom-Json } catch { $o = $null }
+            if ($o -and "$($o.status)" -eq 'Missing') { return }
+        }
+        Save-SIUpdaterLicenceSummary -Seams $s -Store $Store -Log $Log
+    } catch { & $Log ("installed licence not recorded: {0}" -f $_.Exception.Message) }
 }
 
 function Save-SILicenceRequestProState {
@@ -148,7 +181,39 @@ function Save-SIUpdaterLicenceSummary {
         Save-SILicenceProSummary -Store $Store -Json $json
         $o = $json | ConvertFrom-Json
         & $Log ("installed licence: {0}{1}" -f $o.status, $(if ($o.validTo) { ", valid until $($o.validTo)" } else { '' }))
+        # DATA-SI3-030 (Invardia's ruling 2026-12-22): a VALID Pro licence naming THIS tenant moves a Community install to Pro --
+        # one way, audited, one line
+        $null = Invoke-SIUpdaterEditionFromLicence -Store $Store -License $lic -TenantId $tenant -Log $Log
     } catch { & $Log ("installed licence not recorded: {0}" -f $_.Exception.Message) }
+}
+
+
+function Invoke-SIUpdaterEditionFromLicence {
+    <#
+        DATA-SI3-030 (Invardia's ruling 2026-12-22, design section 2 'Edition'): the install's RECORDED edition goes from
+        community to pro -- and only that way -- when the installed licence is VALID (Get-SILicense: signature, dates; not in its
+        grace period), is a Pro edition (Get-SIEdition: it entitles a paid edition feature for this tenant) and NAMES this tenant
+        (Get-SILicenceHere, engine\_shared\SI-InstallEdition.ps1: the rule the update's route asks too). Written through
+        cfg.InstallEditionSet with the evidence (audit row install.edition.set); Upgraded = one WARNING line. A missing, invalid,
+        unreadable or foreign licence never writes; an install with no recorded edition is left to the move's backfill; a Pro
+        install is never moved back. Returns the procedure's result, or $null when nothing was asked. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Store, [AllowNull()]$License, [AllowNull()][string]$TenantId, [scriptblock]$Log)
+    if (-not $Log) { $Log = { param($m) Write-Host $m } }
+    try {
+        if (-not $License -or "$($License.Status)" -ne 'Valid') { return $null }
+        if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Get-SILicenceHere -ErrorAction SilentlyContinue)) { return $null }
+        if (-not (Get-SILicenceHere -License $License -TenantId $TenantId).Counts) { return $null }
+        if (-not (Get-Command -Name Get-SIEdition -ErrorAction SilentlyContinue) -or [string](Get-SIEdition -License $License -TenantId $TenantId) -ne 'Pro') { return $null }
+        if ([string](Get-SIRecordedEdition -Store $Store).Edition -ne 'community') { return $null }
+        $ev = [ordered]@{ licenceId = [string]$License.LicenseId; tenant = "$TenantId".Trim().ToLowerInvariant(); sku = [string]$License.Sku
+                          validTo = $(if ($License.ValidTo) { ([datetime]$License.ValidTo).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { '' }) }
+        $r = Set-SIRecordedEdition -Store $Store -Edition pro -SetBy 'caj-si-updater (licence)' -Reason 'a valid SecurityInsight Pro licence for this tenant is installed' -Evidence $ev
+        # which run goes by it: every step after this one reads the row again (the update source, the run's report); what ran before
+        # it in this run, and the engine jobs (the settings layer reads the row at a job's start), at their next run
+        if ($r.Outcome -eq 'Upgraded') { & $Log ('WARNING: edition: this installation is now recorded as SecurityInsight Pro -- a valid Pro licence for this tenant is installed (licence {0}); recorded in the audit trail. A Pro installation is connected to Invardia. The rest of this run already goes by it (the update source, the run''s report); the resource group''s edition tag and the engine jobs do at their next run' -f $ev.licenceId) }
+        $r
+    } catch { & $Log ("edition: not changed ({0})" -f $_.Exception.Message); $null }
 }
 
 function Save-SILicenceProSummary {

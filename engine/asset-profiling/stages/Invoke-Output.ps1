@@ -134,83 +134,6 @@ function Apply-SIDcrScopeFilter {
     }
 }
 
-function Persist-SIDcrAutoRename {
-    # v2.2.249 -- persist auto-renamed DCR name back into the customer's
-    # SecurityInsight.custom.ps1 so the next run reads it from the override
-    # path (Step 1a's "per-engine DCR name override") instead of having to
-    # re-detect the collision + re-derive the suffix every run.
-    #
-    # Why bother since the suffix is deterministic from $global:SI_DcrResourceGroup?
-    # Two reasons: (1) the customer can SEE the binding in their config file --
-    # no surprise "where did this DCR name come from"; (2) if they ever change
-    # SI_DcrResourceGroup, the DCR name won't silently move with it -- it stays
-    # pinned to whatever was first written. The persisted value is the source
-    # of truth from run 2 onward.
-    #
-    # Best-effort: file might not exist (community / no-custom-file mode),
-    # might be read-only, or path resolution from $PSScriptRoot might fail.
-    # Any failure is logged + ignored -- never blocks the engine.
-    param(
-        [Parameter(Mandatory)][string]$Engine,        # 'endpoint' / 'identity' / 'azure' / 'publicip'
-        [Parameter(Mandatory)][string]$DcrName        # the auto-renamed value
-    )
-
-    try {
-        # Walk up from this stage file (engine/asset-profiling/stages/) until
-        # we find the SI repo root (the dir containing VERSION). config/ lives
-        # next to it.
-        $cur = $PSScriptRoot
-        while ($cur -and -not (Test-Path -LiteralPath (Join-Path $cur 'VERSION'))) {
-            $parent = Split-Path -Parent $cur
-            if (-not $parent -or $parent -eq $cur) { $cur = $null; break }
-            $cur = $parent
-        }
-        if (-not $cur) {
-            Write-Warning "DCR auto-rename: could not locate SI repo root from script path -- skipping persist."
-            return
-        }
-        $customPath = Join-Path $cur 'config\SecurityInsight.custom.ps1'
-        if (-not (Test-Path -LiteralPath $customPath)) {
-            Write-Warning ("DCR auto-rename: '{0}' not found -- skipping persist. Next run will re-derive the same name." -f $customPath)
-            return
-        }
-
-        $engineCap = (Get-Culture).TextInfo.ToTitleCase($Engine.ToLowerInvariant())
-        # Normalize 'Publicip' -> 'PublicIp' to match the override naming convention.
-        if ($engineCap -eq 'Publicip') { $engineCap = 'PublicIp' }
-        $varName  = ('SI_{0}_DcrName' -f $engineCap)
-        $varToken = ('\$global:' + $varName)
-
-        $content = Get-Content -LiteralPath $customPath -Raw -ErrorAction Stop
-        $line    = ('$global:{0} = ''{1}''' -f $varName, $DcrName)
-
-        # If the variable already exists in the file, leave it alone -- customer
-        # may have set it intentionally; auto-rename only fires when it's empty,
-        # so the only way this branch hits is a race with a manual edit.
-        if ($content -match $varToken) {
-            Write-Warning ("DCR auto-rename: `$global:{0} already present in {1} -- not overwriting." -f $varName, $customPath)
-            return
-        }
-
-        $block = @"
-
-# ----------------------------------------------------------------------------
-# Added by SecurityInsight engine v2.2.249 -- $((Get-Date).ToUniversalTime().ToString('u'))
-# DCR auto-rename: cross-scope name collision detected for the default DCR
-# name. The engine auto-renamed this install's DCR to a unique target-RG-derived
-# value to avoid the AzLogDcrIngestPS module's name-only-lookup hijack.
-# Edit / remove this line to override; engine will re-detect on next run if absent.
-# ----------------------------------------------------------------------------
-$line
-
-"@
-        Add-Content -LiteralPath $customPath -Value $block -Encoding UTF8 -ErrorAction Stop
-        Write-SIInfo ("DCR auto-rename persisted: appended `$global:{0} = '{1}' to {2}" -f $varName, $DcrName, $customPath)
-    } catch {
-        Write-Warning ("DCR auto-rename persist FAILED ({0}) -- next run will re-derive the same name from the target RG, so this is non-fatal." -f $_.Exception.Message)
-    }
-}
-
 function Test-SIOutputSchemaChangeNeeded {
     <#
         PURE. Did the table / rule step have something to create or extend? It says so itself when it had nothing to
@@ -565,7 +488,7 @@ function Write-SIClassificationToLogAnalytics {
             $oldWhere = if ($oldTable) { "the previous table ($($oldTable -replace '_CL$','')_CL)" } else { 'the table the retired public-IP scanner wrote to' }
             $legacyMsg = ("{0} is no longer used: public IPs are now published to {1}_CL through DCR '{2}'. " -f ($legacy -join ' / '), $tableName, $dcrName) +
                          "Rows collected before 3.0.0 stay in $oldWhere -- query both for older history. " +
-                         'Remove the old setting from config\SecurityInsight.custom.ps1 to silence this line.'
+                         'Remove the old setting (Settings page) to silence this line.'
             Write-Warning $legacyMsg
         }
     }
@@ -777,7 +700,7 @@ function Write-SIClassificationToLogAnalytics {
                     # names at ~60-64. If the full RG name pushes the combined name
                     # over 60 chars, fall back to an 8-char SHA1 hash of the RG
                     # name -- deterministic across runs (same RG -> same hash) so
-                    # subsequent runs read the same persisted name from custom.ps1.
+                    # every run derives the same name (DATA-SI3-B004: nothing is written back to a settings file).
                     $_rgClean = ($global:SI_DcrResourceGroup -replace '[^a-zA-Z0-9-]','-').ToLowerInvariant().Trim('-')
                     $_uniqueName = "$dcrName-$_rgClean"
                     if ($_uniqueName.Length -gt 60) {
@@ -789,9 +712,9 @@ function Write-SIClassificationToLogAnalytics {
                         $_uniqueName = "$dcrName-$_hashSuffix"
                         Write-SIInfo ("DCR auto-rename length guard: full-RG suffix would produce a {0}-char name (>60); replaced with 8-char SHA1 hash of RG '{1}' -> '{2}'" -f ($dcrName.Length + 1 + $_rgClean.Length), $global:SI_DcrResourceGroup, $_uniqueName)
                     }
-                    Write-SIInfo ("DCR auto-rename: '{0}' -> '{1}' to avoid {2} cross-scope same-named DCR(s). Persisting to SecurityInsight.custom.ps1 so next run reads it as a normal override." -f $dcrName, $_uniqueName, $_crossScope.Count)
+                    Write-SIInfo ("DCR auto-rename: '{0}' -> '{1}' to avoid {2} cross-scope same-named DCR(s). Every run derives the same name." -f $dcrName, $_uniqueName, $_crossScope.Count)
                     $dcrName = $_uniqueName
-                    Persist-SIDcrAutoRename -Engine $RunContext.Engine -DcrName $_uniqueName
+
                 }
                 # If $_inScope.Count -gt 0, target scope HAS the DCR -- scope filter
                 # at Step 1b will isolate it, no rename needed.

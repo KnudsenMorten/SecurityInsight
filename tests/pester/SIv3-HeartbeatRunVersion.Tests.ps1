@@ -92,8 +92,8 @@ Describe 'Pipeline.version -- the version the run shown STARTED on' {
 }
 
 Describe 'LastRun.version -- the version the last finished run STARTED on (Invardia FLEET-TELEMETRY-1, live 9f8e838)' {
-    It 'it is part of the agreed keys, the LAST one -- no switch is left' {
-        @($script:C.Fields.LastRun) | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel')  # #1567: firstOfModel after it (RUN-HISTORY-1)
+    It 'it is part of the agreed keys, every later key after it -- no switch is left' {
+        @($script:C.Fields.LastRun) | Should -Be @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel', 'reportsNotComplete', 'reportsNotApplicable')  # #1567: firstOfModel after it (RUN-HISTORY-1); 3.1.122: the two report lists
         $script:C.ContainsKey('LastRunSendVersion') | Should -BeFalse
         Get-Command -Name Get-SIHeartbeatLastRunFieldNames -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\SI-HeartbeatFields.ps1')) | Should -Not -Match 'LastRunSendVersion'

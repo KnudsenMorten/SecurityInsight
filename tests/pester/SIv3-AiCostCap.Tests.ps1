@@ -221,13 +221,14 @@ Describe 'OPENAI-CAP (f): AI is off by default everywhere' {
         }
     }
     It 'the AI switches never travel as a copied SI_CFG_ value (only a person''s Settings switch them on)' {
+        # DATA-SI3-B004: no setting travels on a job any more -- the copied-setting channel is gone, and the job's Risk Analysis
+        # env args never carry the AI summary switch
         . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
-        $r = Get-SIConfigEnvArgs -Names @('SI_EnableAI', 'BuildSummaryByAI', 'SI_PrivilegeTierClassifier_RunAI', 'SI_AI_DailyTokenBudget') -Globals @{ SI_EnableAI = $true; BuildSummaryByAI = $true; SI_PrivilegeTierClassifier_RunAI = $true; SI_AI_DailyTokenBudget = 100000 }
-        @($r.Refused) | Should -Be @('SI_EnableAI', 'BuildSummaryByAI', 'SI_PrivilegeTierClassifier_RunAI')
-        @($r.EnvArgs) | Should -Be @('SI_CFG_SI_AI_DailyTokenBudget=100000')
-        $imp = Import-SIConfigFromEnv -Environment @{ SI_CFG_SI_EnableAI = 'true'; SI_CFG_BuildSummaryByAI = 'true' }
-        @($imp.Refused) | Should -Contain 'SI_EnableAI'
-        @($imp.Refused) | Should -Contain 'BuildSummaryByAI'
+        foreach ($f in 'Get-SIConfigEnvArgs', 'Import-SIConfigFromEnv') { Get-Command -Name $f -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because $f }
+        @(Get-SIRaJobEnvArgs -Template 'RiskAnalysis_Summary' -Mode 'Summary' -BuildSummaryByAI $true | Where-Object { $_ -like 'SI_RA_BUILD_SUMMARY_BY_AI=*' }) | Should -BeNullOrEmpty
+        foreach ($f in 'container\Start-SIInContainer.ps1', 'container\Start-RiskAnalysisInContainer.ps1') {
+            (Get-Content -Raw (Join-Path $script:SIRoot $f)) | Should -Not -Match 'SI_CFG_|Import-SIConfigFromEnv' -Because $f
+        }
     }
 }
 

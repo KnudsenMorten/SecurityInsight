@@ -88,8 +88,9 @@ Describe 'the permission: requested, granted, checked' {
         $plan = @(Get-SIContainerIdentityGrantPlan -Mode ManagedIdentity)
         @($plan | Where-Object { $_.Kind -eq 'AppRole' -and $_.Role -eq 'UserAuthenticationMethod.Read.All' -and $_.ResourceAppId -eq '00000003-0000-0000-c000-000000000000' }).Count | Should -Be 1
     }
-    It 'the wizard requests it' {
-        $s = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\ConfigWizard\backend\New-SISpn.ps1'))
+    It 'setup requests it (the grant plan; the wizard that also listed it is retired in 3.1.112)' {
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\New-SISpn.ps1') | Should -BeFalse
+        $s = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1'))
         $s | Should -Match "'UserAuthenticationMethod\.Read\.All',"
     }
     It 'the engine''s own self-check reports it missing from a token without it' {

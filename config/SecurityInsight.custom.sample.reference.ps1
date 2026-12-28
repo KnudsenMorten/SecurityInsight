@@ -96,9 +96,6 @@ $global:SI_SPN_ObjectId = '<your-spn-object-id-guid>'   # SP ObjectId, NOT AppId
 # already present in this file (rotates a leaked secret from the vault).
 # $global:SI_RebuildAuthBlock = $true
 
-# Path to a non-default custom config file (only when this file lives outside
-# the canonical config/ folder; very rare).
-# $global:SI_CustomConfigPath = '\\fileshare\IT\SecurityInsight.custom.ps1'
 
 
 # ============================================================================
@@ -1235,6 +1232,14 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_FlowStepInterrupted_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_FlowStepInterrupted_Mail = $true
+# Changes wait to be checked (signedrequest.keys.wait). Off: no event and no mail when changes wait to be checked. The changes still wait and no new pipeline run starts until they are checked, exactly as with the check on; the Signed requests line on Operations > Guards (safety checks) still says so.
+# $global:SI_Guard_SignedrequestKeysWait_Enabled = $true
+# Its mail: off = the event is still shown on the Guards page, but not mailed.
+# $global:SI_Guard_SignedrequestKeysWait_Mail = $true
+# Change made in the web app not accepted (signedrequest.change.refused). Off: no event and no mail when a change made in the web app is not accepted. The change is still not accepted and no new pipeline run starts, exactly as with the check on, until it is undone or made again signed in.
+# $global:SI_Guard_SignedrequestChangeRefused_Enabled = $true
+# Its mail: off = the event is still shown on the Guards page, but not mailed.
+# $global:SI_Guard_SignedrequestChangeRefused_Mail = $true
 # Job started while still running (job.execution.previous-running). Off: no event and no mail. The step itself still stops, because two runs of one job never run at the same time.
 # $global:SI_Guard_JobExecutionPreviousRunning_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
@@ -1287,7 +1292,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 
 # --- trend (asset-trend engine) ----------------------------------------------
 # $global:SI_Trend_Grain   = 'Summary'   # 'Detailed' also rolls up per-asset rows
-# $global:SI_Trend_Weeks   = 12          # weeks -ShowWeeklyRate looks back over
 # $global:SI_Trend_DryRun  = $false
 # $global:SI_Trend_DcrName = '<dcr-name>'
 
@@ -1595,6 +1599,226 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # The time of day (UTC, HH:mm) the daily mail job runs. Default 10:45, after the close-loop; a changed time takes effect
 # when setup (Bootstrap-ContainerAppJob.ps1) is run again.
 # $global:Mail_CloseLoop_Daily_SendTimeUtc = '10:45'
+
+# =============================================================================================
+# 19. SETTINGS KEPT IN THE DATABASE  --  values that were only a job's environment until 3.1.111
+# =============================================================================================
+# Connect this install to Invardia: health reports and updates on request. Not set: a Pro install is connected (its
+# licence is the agreement); a Community install is not, until you say yes.
+# $global:SI_Invardia_Connect = $true
+# Where the updater takes releases from: invardia (Invardia's install route, with the licence), community (Invardia's
+# Community route) or feed (SecurityInsight's own update feed, retired: the updater then changes nothing). Not set: the
+# licence and the recorded edition decide -- and an updater job that still carries the retired feed link changes nothing
+# until this is set.
+# $global:SI_Updater_Source = 'invardia'
+# The parts the updater never updates: @('engine-image') when your own pipeline installs the job images (then no release,
+# and no security release, is installed by the updater). Empty by default.
+# $global:SI_Updater_Block = @()
+# The updater moves itself onto a new release's image. On by default.
+# $global:SI_Updater_SelfUpdate = $true
+# The updater removes the images the installation no longer runs from its registry. On by default.
+# $global:SI_Updater_ImagePrune = $true
+# The updater removes the database users and rights of identities that were deleted. On by default.
+# $global:SI_Updater_IdentityCleanup = $true
+# The minutes the updater waits for a running job to end before it rolls a release. Default 60.
+# $global:SI_Updater_WaitMinutes = 60
+# The updater moves the management web app to its standard name. On by default.
+# $global:SI_Updater_WebAppMove = $true
+# The database's least-privilege rights for the jobs: plan, apply or off.
+# $global:SI_Updater_SqlLeastPrivilege = 'apply'
+# Setup applies the security baseline to resources it creates (new installs). On by default.
+# $global:SI_SecurityBaseline_NewInstall = $true
+# Setup turns on purge protection on the install's Key Vault. On by default.
+# $global:SI_SecurityBaseline_KvPurgeProtection = $true
+# Host names the private network check does not hold against the TLS rule. Empty by default.
+# $global:SI_Inside_Exempt = @()
+# Log Analytics uploads in flight at once: 4 by default, at most 8; 1 = one at a time.
+# $global:SI_LogIngest_ParallelPosts = 4
+# Blocks of a Risk Analysis export file uploaded at once: 4 by default, at most 8; 1 = one at a time.
+# $global:SI_ExportUpload_Parallel = 4
+# Cores Risk Analysis scores findings on: 0 = every core the job has (the default); 1 = one core.
+# $global:SI_RA_ScoringThreads = 0
+# -- the settings an engine, the updater or setup read with no key until now (DATA-SI3-B004): no value here = the code's own rule
+# Whether Risk Analysis applies the Defender vulnerability filter itself instead of in the query.
+# $global:SI_RA_DefenderFilterInEngine = 'on'
+# Whether Risk Analysis reads CVE details from the Defender API.
+# $global:SI_RA_DefenderCveApi = $false
+# Whether Risk Analysis adds the Defender CVE context to its findings.
+# $global:SI_RA_DefenderCveContext = 'on'
+# How much of each CVE Risk Analysis reads from Defender: the ids only or the full record.
+# $global:SI_RA_DefenderCveRead = 'ids'
+# The longest filter Risk Analysis puts in one Defender request (characters, at least 200).
+# $global:SI_RA_DefenderCveFilterUrlMax = 6000
+# Seconds Risk Analysis waits for one Defender read.
+# $global:SI_RA_DefenderReadTimeoutSec = 120
+# Whether Risk Analysis adds the Defender security recommendation context.
+# $global:SI_RA_DefenderRecommendationContext = 'on'
+# Days Risk Analysis looks back for the hand-off source (more than 8).
+# $global:SI_RA_HandoffSourceLookbackDays = 90
+# Percent of a lookup's memory at which Risk Analysis releases it (10 to 95).
+# $global:SI_RA_LookupReleasePercent = 60
+# The largest advanced hunting request Risk Analysis sends, in bytes.
+# $global:SI_HuntingRequestCapBytes = 4000000
+# The most rows one advanced hunting answer may hold before Risk Analysis splits the read.
+# $global:SI_RA_HuntingRowCap = 100000
+# Whether Risk Analysis checks each bucket's row count against the query's own count.
+# $global:SI_RA_BucketCountCheck = 'on'
+# Seconds between the checks of how the report parts share the run.
+# $global:SI_RA_PartsShareRecheckSeconds = 300
+# Rows per chunk when Risk Analysis slices a large result.
+# $global:SI_RA_ChunkRows = 50000
+# Megabytes one chunk may use.
+# $global:SI_RA_ChunkMemoryBudgetMB = 1024
+# The blob container Risk Analysis stages large results in.
+# $global:SI_RA_StageContainer = 'sistaging'
+# The fewest rows for which Risk Analysis scores in parallel.
+# $global:SI_RA_ParallelMinRows = 10000
+# The culture the parallel scoring workers use.
+# $global:RA_ParallelCulture = 'en-US'
+# Seconds between Risk Analysis progress lines.
+# $global:SI_RA_ProgressSeconds = 60
+# Whether Risk Analysis checks that every source answered completely.
+# $global:SI_RA_CompletenessCheck = 'on'
+# Whether Risk Analysis builds the configuration items itself.
+# $global:SI_RA_BuildCis = 'auto'
+# Whether Risk Analysis adds the configuration item context.
+# $global:SI_RA_CiContext = 'on'
+# Keys per read of the configuration item index.
+# $global:SI_RA_CiIndexKeyChunk = 2000
+# Rows per page of the configuration item index.
+# $global:SI_RA_CiIndexPageRows = 5000
+# Which data model Risk Analysis reads: the CI model or the legacy one.
+# $global:SI_DataModel = 'legacy'
+# Switches the graph path stage's fast path off.
+# $global:SI_RAGpsFastOff = $false
+# How many times automatic bucketing may double a bucket.
+# $global:AutoBucketMaxRampDoublings = 10
+# The smallest payload bound automatic bucketing uses, in bytes.
+# $global:AutoBucketPayloadBoundFloorBytes = 65536
+# The columns tried as the key when rows are de-duplicated.
+# $global:DedupeKeyCandidates = @('DeviceId')
+# Which row wins when rows are de-duplicated.
+# $global:DedupePriorityRules = @('Severity')
+# The columns that decide which duplicate is most complete.
+# $global:DedupeCompletenessColumns = @('DeviceName')
+# Logs what each Risk Analysis filter removed.
+# $global:EnableFilterAudit = $false
+# The data collection rule findings are sent through.
+# $global:SI_Finding_DcrName = 'dcr-si-finding'
+# Whether discovery streams its answers.
+# $global:SI_DiscoverStreaming = 'on'
+# Rows per page when Active Directory computers are read.
+# $global:SI_EgAdComputerPageRows = 5000
+# Rows per page when identity roles are read.
+# $global:SI_EgIdentityPageRows = 5000
+# The longest key list one enrichment query carries (characters).
+# $global:SI_EnrichKeyListChars = 200000
+# Whether the collections write the data model's records.
+# $global:SI_DataModelRecords = 'on'
+# The providers whose raw records are kept.
+# $global:SI_RawData = @('defender')
+# The data collection rule records are sent through.
+# $global:SI_Record_DcrName = 'dcr-si-record'
+# The data collection rule raw records are sent through.
+# $global:SI_RecordRaw_DcrName = 'dcr-si-recordraw'
+# The data collection rule the object map is sent through.
+# $global:SI_ObjectMap_DcrName = 'dcr-si-objectmap'
+# The data collection rule configuration items are sent through.
+# $global:SI_CI_DcrName = 'dcr-si-ci'
+# The data collection rule CI relations are sent through.
+# $global:SI_CIRelation_DcrName = 'dcr-si-cirelation'
+# The data collection rule run health rows are sent through.
+# $global:SI_RunHealth_DcrName = 'dcr-si-runhealth'
+# The data collection rule asset properties are sent through.
+# $global:SI_AssetProperties_DcrName = 'dcr-si-assetproperties'
+# Where in Active Directory asset properties are read (an LDAP path).
+# $global:SI_AssetProperties_AdSearchBase = 'DC=contoso,DC=com'
+# Whether the configuration items are built.
+# $global:SI_DataModelCi = 'on'
+# How the CI build runs in parallel: auto, off or a number.
+# $global:SI_CiParallel = 'auto'
+# Kilobytes per chunk the CI build stages.
+# $global:SI_CiBuild_StageChunkKB = 2048
+# Whether the CI build writes its workbook.
+# $global:SI_CiWorkbook = 'on'
+# Rows per part of the correlation.
+# $global:SI_Correlation_PartRows = 100000
+# Rows per batch of the correlation.
+# $global:SI_Correlation_BatchRows = 5000
+# Seconds the correlation waits for fresh data.
+# $global:SI_CorrelationFreshnessWaitSec = 600
+# Who authors the configuration items in your CMDB.
+# $global:SI_CmdbScenario = 'servicenow-authored'
+# Whether assets are fed to the CMDB.
+# $global:SI_CmdbAssetFeed = 'on'
+# Whether the vulnerability loop compares as sets.
+# $global:SI_VulnSetBased = 'on'
+# Rows per batch of the set-based vulnerability loop.
+# $global:SI_VulnSetBasedBatchRows = 5000
+# Switches the close-loop's fast path off.
+# $global:SI_VulnFastOff = $false
+# Compares the whole finding history instead of what changed.
+# $global:SI_Data_HistoryFullCompare = $false
+# The data sync takes only the newest collection (support sets it).
+# $global:SI_Data_NewestOnly = $false
+# The blob container of the identity ledger.
+# $global:SI_LedgerContainer = 'siledger'
+# The blob name of the identity ledger.
+# $global:SI_LedgerBlobName = 'ledger.json'
+# The most rows one Log Analytics query may answer.
+# $global:SI_LaServiceRowLimit = 500000
+# Whether ingestion probes a new column before it sends rows with it.
+# $global:SI_LogIngest_NewColumnProbe = $true
+# Seconds the new column probe waits.
+# $global:SI_LogIngest_NewColumnProbeSec = 600
+# Seconds between the checks for a new column.
+# $global:SI_LogIngest_NewColumnCheckSec = 900
+# The client id of the web app's own sign-in application.
+# $global:SI_Web_SignInClientId = '00000000-0000-0000-0000-000000000000'
+# How often the pipeline retries a job that did not start (0 to 3).
+# $global:SI_Flow_StartRetries = 1
+# Seconds before a start is retried (0 to 900).
+# $global:SI_Flow_StartRetryBackoffSeconds = 60
+# Where SecurityInsight Pro asks for its updates.
+# $global:SI_InvardiaUpdate_BaseUrl = 'https://invardia.com'
+# Whether the status report reads the database sizes live. Off from any route wins (an emergency switch).
+# $global:SI_Uplink_SizingLiveRead = $true
+# Whether the status report carries the collections: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendCollections = 'auto'
+# Whether the status report carries the support SQL access: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendSupportSqlAccessJit = 'auto'
+# Whether the status report carries the signed requests: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendSignedRequests = 'auto'
+# Whether the status report carries the support changes: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendSupportChanges = 'auto'
+# Whether the status report carries the licence words: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendLicenceWords = 'auto'
+# Whether the status report carries the guards' heal outcomes: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendGuardHealOutcomes = 'auto'
+# Whether the status report carries the pipeline's expected end: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendPipelineEta = 'auto'
+# Whether the status report says the pipeline stopped: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendPipelineStopped = 'auto'
+# Whether the status report carries the pipeline queue: auto, on, off or a list of rings.
+# $global:SI_Uplink_SendPipelineQueue = 'auto'
+# Whether the status report counts only the statistics that can be refreshed (also read under its earlier name SI_HB_STATS_COUNT_REFRESHABLE).
+# $global:SI_Heartbeat_StatsCountRefreshable = $true
+# Whether the status report carries the release control: auto, on, off or a list of rings.
+# $global:SI_Telemetry_ReleaseControl = 'auto'
+# Whether the status report carries the data health counts.
+# $global:SI_Telemetry_SendHealthCounts = $true
+# Whether Invardia's Update now reaches this installation: auto (the ring rule), on or off.
+# $global:SI_UpdateNow_Enabled = 'auto'
+# Whether the updater tells Invardia which version runs.
+# $global:SI_Updater_SendRunningVersion = $true
+# Whether the updater keeps one web app replica running.
+# $global:SI_Updater_WebAppAlwaysOn = $true
+# Whether the updater moves the jobs to KEDA scaling.
+# $global:SI_Updater_KedaConvert = $true
+# How the updater applies the AI settings.
+# $global:SI_Updater_AiSettings = 'apply'
+# Whether a full run follows an update.
+# $global:SI_Update_FullRunFollows = $true
 
 # >>> SETTINGS GLOSSARY -- generated by engine\pro-settings\Build-SISettingsCatalog.ps1; do not edit by hand >>>
 # Every Community setting in plain words: what it is for, what applies when you do not set it, what changing it
@@ -2023,6 +2247,67 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
 #                     of turning the check off.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_ExemptionBulkRefused_Mail/
+#
+# Change made in the web app not accepted  [SI_Guard_SignedrequestChangeRefused_Enabled]
+#   What it is for:   The safety check that protects your SecurityInsight configuration: A change made in the web app
+#                     could not be verified as made by a signed-in person, so no new pipeline run starts.
+#   Default:          On
+#   If you change it: Off: no event and no mail when a change made in the web app is not accepted. The change is still
+#                     not accepted and no new pipeline run starts, exactly as with the check on, until it is undone or
+#                     made again signed in. On: the check works as described on the Guards page.
+#   When to change:   Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline
+#                     that waits for you is seen only in the web app and in the run log.
+#   Risk:             Turning this check off stops only the message: nobody is told by mail and no event is recorded
+#                     when the pipeline waits. It never makes a run start: the change is still not accepted until it
+#                     is undone or made again signed in. Reversible at once: switch it back on; it applies from the
+#                     next wake-up of the pipeline.
+#   Recommended:      Keep it on. Change it when: Leave it on: it only tells you, and it never decides whether a run
+#                     starts. Without it a pipeline that waits for you is seen only in the web app and in the run log.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_SignedrequestChangeRefused_Enabled/
+#
+# Change made in the web app not accepted: mail  [SI_Guard_SignedrequestChangeRefused_Mail]
+#   What it is for:   Whether this safety check sends a mail when it trips.
+#   Default:          On (follows the check: nothing is mailed while the check is off)
+#   If you change it: Off: the event is still shown on the Guards page and kept in run health and the audit trail, but
+#                     no mail is sent for it. The install-wide switch "Mail when a safety check stops a step" still
+#                     applies to every check.
+#   When to change:   Turn it off for a check whose mails you do not need, instead of turning the check off.
+#   Risk:             Low: no data is changed and the check still works; only its mail stops, so a trip is seen only
+#                     on the Guards page, in run health and in the audit trail. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
+#                     of turning the check off.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_SignedrequestChangeRefused_Mail/
+#
+# Changes wait to be checked  [SI_Guard_SignedrequestKeysWait_Enabled]
+#   What it is for:   The safety check that protects the changes made in the web app: Changes made in the web app wait
+#                     to be checked, so no new pipeline run starts.
+#   Default:          On
+#   If you change it: Off: no event and no mail when changes wait to be checked. The changes still wait and no new
+#                     pipeline run starts until they are checked, exactly as with the check on; the Signed requests
+#                     line on Operations > Guards (safety checks) still says so. On: the check works as described on
+#                     the Guards page.
+#   When to change:   Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline
+#                     that waits is seen only in the web app and in the run log.
+#   Risk:             Turning this check off stops only the message: nobody is told by mail and no event is recorded
+#                     when the pipeline waits. It never makes a run start: the changes still wait until they are
+#                     checked. Reversible at once: switch it back on; it applies from the next wake-up of the
+#                     pipeline.
+#   Recommended:      Keep it on. Change it when: Leave it on: it only tells you, and it never decides whether a run
+#                     starts. Without it a pipeline that waits is seen only in the web app and in the run log.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_SignedrequestKeysWait_Enabled/
+#
+# Changes wait to be checked: mail  [SI_Guard_SignedrequestKeysWait_Mail]
+#   What it is for:   Whether this safety check sends a mail when it trips.
+#   Default:          On (follows the check: nothing is mailed while the check is off)
+#   If you change it: Off: the event is still shown on the Guards page and kept in run health and the audit trail, but
+#                     no mail is sent for it. The install-wide switch "Mail when a safety check stops a step" still
+#                     applies to every check.
+#   When to change:   Turn it off for a check whose mails you do not need, instead of turning the check off.
+#   Risk:             Low: no data is changed and the check still works; only its mail stops, so a trip is seen only
+#                     on the Guards page, in run health and in the audit trail. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
+#                     of turning the check off.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_SignedrequestKeysWait_Mail/
 #
 # CI build started while another was running  [SI_Guard_CiBuildConcurrent_Enabled]
 #   What it is for:   The safety check that protects your configuration items (CIs) from being written by two builds
@@ -3827,6 +4112,28 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     or cap cost.
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_KedaMaxReplicas/
 #
+# Pipeline start retries  [SI_Flow_StartRetries]  (advanced)
+#   What it is for:   How often the pipeline retries a job that did not start (0 to 3).
+#   Default:          The pipeline's own number
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The pipeline's own number).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes when or whether jobs run: a job that does not run leaves its data older until it runs
+#                     again. Reversible at once; nothing already collected is changed.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Flow_StartRetries/
+#
+# Pipeline start retry wait  [SI_Flow_StartRetryBackoffSeconds]  (advanced)
+#   What it is for:   Seconds before a start is retried (0 to 900).
+#   Default:          The pipeline's own wait
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The pipeline's own wait).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes when or whether jobs run: a job that does not run leaves its data older until it runs
+#                     again. Reversible at once; nothing already collected is changed.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Flow_StartRetryBackoffSeconds/
+#
 # Queue-driven scaling  [SI_Bootstrap_UseKEDA]  (advanced)
 #   What it is for:   Runs the collection engines as queue-driven workers that scale from zero with the amount of
 #                     work, instead of one scheduled job each.
@@ -4258,6 +4565,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      All (the default).
 #   More info:        https://invardia.com/docs/si/settings/SI_Identity_SignInMethodsPerUser/
 #
+# AD computer page rows  [SI_EgAdComputerPageRows]  (advanced)
+#   What it is for:   Rows per page when Active Directory computers are read.
+#   Default:          5000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (5000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
+#                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
+#                     Reversible: change it back; the next run collects again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_EgAdComputerPageRows/
+#
+# AD search base for asset properties  [SI_AssetProperties_AdSearchBase]  (advanced)
+#   What it is for:   Where in Active Directory asset properties are read (an LDAP path).
+#   Default:          The domain root
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The domain root).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
+#                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
+#                     Reversible: change it back; the next run collects again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_AssetProperties_AdSearchBase/
+#
 # Asset fingerprint cache  [SI_FingerprintCache_Enabled]  (advanced)
 #   What it is for:   Remembers each asset between runs so incremental runs can skip assets that are not yet due for
 #                     re-processing.
@@ -4511,6 +4842,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     off.
 #   More info:        https://invardia.com/docs/si/settings/SI_ForceFullRun_Endpoint/
 #
+# Enrichment key list length  [SI_EnrichKeyListChars]  (advanced)
+#   What it is for:   The longest key list one enrichment query carries (characters).
+#   Default:          200000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (200000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
+#                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
+#                     Reversible: change it back; the next run collects again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_EnrichKeyListChars/
+#
 # Exposure Graph: no asset for groups Entra ID no longer has  [SI_Identity_SkipDeletedGroups]  (advanced)
 #   What it is for:   A customer's choice for groups the Exposure Graph still lists although Entra ID no longer has
 #                     them (neither active nor in its deleted items). On, only groups that still exist in Entra ID
@@ -4640,6 +4983,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Once after changing rules or the schema; then switch it back
 #                     off.
 #   More info:        https://invardia.com/docs/si/settings/SI_ForceFullRun_Identity/
+#
+# Identity page rows  [SI_EgIdentityPageRows]  (advanced)
+#   What it is for:   Rows per page when identity roles are read.
+#   Default:          5000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (5000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
+#                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
+#                     Reversible: change it back; the next run collects again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_EgIdentityPageRows/
 #
 # Privileged logon excluded groups  [SI_Endpoint_PrivilegedLogon_ExcludeGroups]  (advanced)
 #   What it is for:   Groups (names or ids, comma-separated) whose members' logons never raise a device -- for example
@@ -4997,6 +5352,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if sign-in queries fail on size limits or run too slowly.
 #   More info:        https://invardia.com/docs/si/settings/SI_SignInBatchSize/
 #
+# Streaming discovery  [SI_DiscoverStreaming]  (advanced)
+#   What it is for:   Whether discovery streams its answers.
+#   Default:          The engine's own choice
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own choice).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
+#                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
+#                     Reversible: change it back; the next run collects again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_DiscoverStreaming/
+#
 # Use AI-proposed draft rules  [SI_LoadPendingRules]  (advanced)
 #   What it is for:   Lets the profiling engines also load draft posture rules proposed by schema discovery, before
 #                     anyone has reviewed them.
@@ -5303,6 +5670,130 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     the default balance.
 #   More info:        https://invardia.com/docs/si/settings/SI_RiskReport_GlobalWeight_Azure/
 #
+# Bucket count check  [SI_RA_BucketCountCheck]  (advanced)
+#   What it is for:   Whether Risk Analysis checks each bucket's row count against the query's own count.
+#   Choices:          'on'; 'off'; 'all'
+#   Default:          Automatic (the engine decides)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Automatic (the engine decides)).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_BucketCountCheck/
+#
+# Bucket payload floor  [AutoBucketPayloadBoundFloorBytes]  (advanced)
+#   What it is for:   The smallest payload bound automatic bucketing uses, in bytes.
+#   Default:          65536 bytes
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (65536 bytes).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/AutoBucketPayloadBoundFloorBytes/
+#
+# Bucket ramp doublings  [AutoBucketMaxRampDoublings]  (advanced)
+#   What it is for:   How many times automatic bucketing may double a bucket.
+#   Default:          10
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (10).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/AutoBucketMaxRampDoublings/
+#
+# Build CIs  [SI_RA_BuildCis]  (advanced)
+#   What it is for:   Whether Risk Analysis builds the configuration items itself.
+#   Choices:          'auto'; 'on'; 'off'
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_BuildCis/
+#
+# Chunk memory budget  [SI_RA_ChunkMemoryBudgetMB]  (advanced)
+#   What it is for:   Megabytes one chunk may use.
+#   Default:          The engine's own budget
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own budget).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_ChunkMemoryBudgetMB/
+#
+# Chunk rows  [SI_RA_ChunkRows]  (advanced)
+#   What it is for:   Rows per chunk when Risk Analysis slices a large result.
+#   Default:          The engine's own size
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own size).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_ChunkRows/
+#
+# CI context  [SI_RA_CiContext]  (advanced)
+#   What it is for:   Whether Risk Analysis adds the configuration item context.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_CiContext/
+#
+# CI index key chunk  [SI_RA_CiIndexKeyChunk]  (advanced)
+#   What it is for:   Keys per read of the configuration item index.
+#   Default:          2000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (2000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_CiIndexKeyChunk/
+#
+# CI index page rows  [SI_RA_CiIndexPageRows]  (advanced)
+#   What it is for:   Rows per page of the configuration item index.
+#   Default:          5000 from SQL, 50000 from Log Analytics
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (5000 from SQL, 50000 from Log Analytics).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_CiIndexPageRows/
+#
+# Completeness check  [SI_RA_CompletenessCheck]  (advanced)
+#   What it is for:   Whether Risk Analysis checks that every source answered completely.
+#   Choices:          'on'; 'off'
+#   Default:          Automatic (the engine decides)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Automatic (the engine decides)).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_CompletenessCheck/
+#
 # Container report mode  [SI_RiskAnalysis_Mode]  (advanced)
 #   What it is for:   Summary or Detailed, for the scheduled Summary report job; used only when the report template's
 #                     name does not say which.
@@ -5344,6 +5835,118 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     appetite.
 #   More info:        https://invardia.com/docs/si/settings/SI_RiskReport_SeverityWeight_Critical/
 #
+# Data model  [SI_DataModel]  (advanced)
+#   What it is for:   Which data model Risk Analysis reads: the CI model or the legacy one.
+#   Choices:          'ci'; 'legacy'
+#   Default:          legacy
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (legacy).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_DataModel/
+#
+# De-duplication completeness  [DedupeCompletenessColumns]  (advanced)
+#   What it is for:   The columns that decide which duplicate is most complete.
+#   Default:          The built-in columns
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The built-in columns).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/DedupeCompletenessColumns/
+#
+# De-duplication keys  [DedupeKeyCandidates]  (advanced)
+#   What it is for:   The columns tried as the key when rows are de-duplicated.
+#   Default:          The built-in candidates
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The built-in candidates).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/DedupeKeyCandidates/
+#
+# De-duplication priority  [DedupePriorityRules]  (advanced)
+#   What it is for:   Which row wins when rows are de-duplicated.
+#   Default:          The built-in rules
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The built-in rules).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/DedupePriorityRules/
+#
+# Defender CVE API  [SI_RA_DefenderCveApi]  (advanced)
+#   What it is for:   Whether Risk Analysis reads CVE details from the Defender API.
+#   Default:          Off
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Off).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderCveApi/
+#
+# Defender CVE context  [SI_RA_DefenderCveContext]  (advanced)
+#   What it is for:   Whether Risk Analysis adds the Defender CVE context to its findings.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderCveContext/
+#
+# Defender CVE filter length  [SI_RA_DefenderCveFilterUrlMax]  (advanced)
+#   What it is for:   The longest filter Risk Analysis puts in one Defender request (characters, at least 200).
+#   Default:          6000 characters
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (6000 characters).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderCveFilterUrlMax/
+#
+# Defender CVE read  [SI_RA_DefenderCveRead]  (advanced)
+#   What it is for:   How much of each CVE Risk Analysis reads from Defender: the ids only or the full record.
+#   Choices:          'ids'; 'full'
+#   Default:          ids
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (ids).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderCveRead/
+#
+# Defender filter inside the engine  [SI_RA_DefenderFilterInEngine]  (advanced)
+#   What it is for:   Whether Risk Analysis applies the Defender vulnerability filter itself instead of in the query.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderFilterInEngine/
+#
 # Defender query retries  [GraphQueryMaxRetries]  (engine: risk-analysis, advanced, attempts)
 #   What it is for:   How many attempts risk analysis makes for a Defender advanced hunting query before giving up.
 #   Default:          4 attempts.
@@ -5355,6 +5958,31 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     exposure invisible to readers. Reversible: change it back.
 #   Recommended:      Keep the default. Change it when: Raise it if transient Defender errors often break runs.
 #   More info:        https://invardia.com/docs/si/settings/GraphQueryMaxRetries/
+#
+# Defender read timeout  [SI_RA_DefenderReadTimeoutSec]  (advanced)
+#   What it is for:   Seconds Risk Analysis waits for one Defender read.
+#   Default:          The engine's own timeout
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own timeout).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderReadTimeoutSec/
+#
+# Defender recommendation context  [SI_RA_DefenderRecommendationContext]  (advanced)
+#   What it is for:   Whether Risk Analysis adds the Defender security recommendation context.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_DefenderRecommendationContext/
 #
 # Detailed report starting buckets  [SI_AutoBucketDefaultDetailed]  (advanced, buckets)
 #   What it is for:   How many slices a Detailed Risk Analysis query is split into on the first try, before automatic
@@ -5424,6 +6052,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     large to open or mail.
 #   More info:        https://invardia.com/docs/si/settings/SI_ExcelMaxDataRows/
 #
+# Filter audit  [EnableFilterAudit]  (advanced)
+#   What it is for:   Logs what each Risk Analysis filter removed.
+#   Default:          Off
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Off).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/EnableFilterAudit/
+#
+# Graph path fast path off  [SI_RAGpsFastOff]  (advanced)
+#   What it is for:   Switches the graph path stage's fast path off.
+#   Default:          Off (the fast path is used)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Off (the fast path is used)).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RAGpsFastOff/
+#
 # Graph reconnect interval  [GraphReconnectMaxAgeMinutes]  (engine: risk-analysis, advanced, minutes)
 #   What it is for:   How old the Microsoft Graph sign-in may get before risk analysis signs in again before a query.
 #   Default:          45 minutes.
@@ -5435,6 +6087,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     exposure invisible to readers. Reversible: change it back.
 #   Recommended:      Keep the default. Change it when: Only if long runs fail with expired sign-ins.
 #   More info:        https://invardia.com/docs/si/settings/GraphReconnectMaxAgeMinutes/
+#
+# Hand-off source look-back  [SI_RA_HandoffSourceLookbackDays]  (advanced)
+#   What it is for:   Days Risk Analysis looks back for the hand-off source (more than 8).
+#   Default:          90 days
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (90 days).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_HandoffSourceLookbackDays/
 #
 # High severity weight  [SI_RiskReport_SeverityWeight_High]  (advanced)
 #   What it is for:   Sets how heavily a High (or Medium-High) severity finding counts in the Risk Analysis score
@@ -5450,6 +6114,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     with your own risk model.
 #   More info:        https://invardia.com/docs/si/settings/SI_RiskReport_SeverityWeight_High/
 #
+# Hunting request size cap  [SI_HuntingRequestCapBytes]  (advanced)
+#   What it is for:   The largest advanced hunting request Risk Analysis sends, in bytes.
+#   Default:          The engine's own cap
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own cap).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_HuntingRequestCapBytes/
+#
+# Hunting row cap  [SI_RA_HuntingRowCap]  (advanced)
+#   What it is for:   The most rows one advanced hunting answer may hold before Risk Analysis splits the read.
+#   Default:          The engine's own cap
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own cap).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_HuntingRowCap/
+#
 # Identity share of overall score  [SI_RiskReport_GlobalWeight_Identity]  (advanced)
 #   What it is for:   How much the identity score counts in the overall risk score, relative to the other domains.
 #   Default:          0.30
@@ -5462,6 +6150,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if identities matter more or less to your organisation
 #                     than the default balance.
 #   More info:        https://invardia.com/docs/si/settings/SI_RiskReport_GlobalWeight_Identity/
+#
+# Lookup release point  [SI_RA_LookupReleasePercent]  (advanced)
+#   What it is for:   Percent of a lookup's memory at which Risk Analysis releases it (10 to 95).
+#   Default:          60 percent
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (60 percent).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_LookupReleasePercent/
 #
 # Low severity weight  [SI_RiskReport_SeverityWeight_Low]  (advanced)
 #   What it is for:   Sets how heavily a Low severity finding counts in the Risk Analysis score columns used for
@@ -5491,6 +6191,42 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     with your own risk model.
 #   More info:        https://invardia.com/docs/si/settings/SI_RiskReport_SeverityWeight_Medium/
 #
+# Parallel scoring culture  [RA_ParallelCulture]  (advanced)
+#   What it is for:   The culture the parallel scoring workers use.
+#   Default:          The invariant culture
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The invariant culture).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/RA_ParallelCulture/
+#
+# Parallel scoring threshold  [SI_RA_ParallelMinRows]  (advanced)
+#   What it is for:   The fewest rows for which Risk Analysis scores in parallel.
+#   Default:          The engine's own threshold
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own threshold).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_ParallelMinRows/
+#
+# Parts share recheck  [SI_RA_PartsShareRecheckSeconds]  (advanced)
+#   What it is for:   Seconds between the checks of how the report parts share the run.
+#   Default:          300 seconds
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (300 seconds).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_PartsShareRecheckSeconds/
+#
 # Patch cycle: read Microsoft update release dates  [SI_PatchCycle_MsrcDates]  (advanced)
 #   What it is for:   Reads the release date of each Microsoft update (by its KB number) from Microsoft's public
 #                     Security Update Guide (api.msrc.microsoft.com, no sign-in), once a day, and keeps it in the
@@ -5508,6 +6244,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     api.msrc.microsoft.com (a private network that does not allow it). A failed call is said once
 #                     per run and the name rule is used.
 #   More info:        https://invardia.com/docs/si/settings/SI_PatchCycle_MsrcDates/
+#
+# Progress interval  [SI_RA_ProgressSeconds]  (advanced)
+#   What it is for:   Seconds between Risk Analysis progress lines.
+#   Default:          The engine's own interval
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own interval).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_ProgressSeconds/
 #
 # Public IP share of overall score  [SI_RiskReport_GlobalWeight_PublicIP]  (advanced)
 #   What it is for:   How much the public IP score counts in the overall risk score, relative to the other domains.
@@ -5836,6 +6584,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Rarely; only with support while tuning query splitting.
 #   More info:        https://invardia.com/docs/si/settings/AutoBucketChallenger_MedianMultiplier/
 #
+# Staging container  [SI_RA_StageContainer]  (advanced)
+#   What it is for:   The blob container Risk Analysis stages large results in.
+#   Default:          sistaging
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (sistaging).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
+#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
+#                     exposure invisible to readers. Reversible: change it back.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_StageContainer/
+#
 # Summary report template  [RiskAnalysis_ReportTemplate_Default_Summary]  (engine: risk-analysis, advanced)
 #   What it is for:   The report template used for Summary runs when no template is named explicitly.
 #   Default:          RiskAnalysis_Summary.
@@ -5929,21 +6689,6 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if your Risk Analysis reports are published at the
 #                     detailed level and you want the trend built from that.
 #   More info:        https://invardia.com/docs/si/settings/SI_Trend_Grain/
-#
-# Weekly rate weeks shown  [SI_Trend_Weeks]  (engine: asset-trend, advanced, weeks)
-#   What it is for:   How many weeks the printed weekly opened/closed view covers when the trend engine is run by hand
-#                     with the weekly rate view.
-#   Default:          12 weeks.
-#   If you change it: Only changes how many weeks are printed when a person asks for the weekly rate view on a VM run.
-#                     The weekly history that is stored is unaffected, and scheduled container runs do not print the
-#                     view.
-#   When to change:   Rarely; when you want a longer or shorter printed history during a manual run.
-#   Risk:             Changes what the Risk Analysis reports show, how findings are filtered or scored, or where
-#                     reports go, from the next run; earlier reports are unchanged. Hiding findings can make real
-#                     exposure invisible to readers. Reversible: change it back.
-#   Recommended:      Keep the default. Change it when: Rarely; when you want a longer or shorter printed history
-#                     during a manual run.
-#   More info:        https://invardia.com/docs/si/settings/SI_Trend_Weeks/
 #
 # ----------------------------------------------------------------------------------------------------
 # Risk Analysis -- mails and executive view
@@ -6799,6 +7544,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     installation.
 #   More info:        https://invardia.com/docs/si/settings/SettingsPath/
 #
+# CMDB asset feed  [SI_CmdbAssetFeed]  (advanced)
+#   What it is for:   Whether assets are fed to the CMDB.
+#   Default:          The engine's own choice
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own choice).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future
+#                     runs, but changes already written there stay; the connector's own guards hold large or unsafe
+#                     changes.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CmdbAssetFeed/
+#
 # CMDB cache refresh interval  [SI_CmdbRefreshIntervalHours]  (advanced, hours)
 #   What it is for:   How long the cached CMDB data is reused before it is reloaded from the CSV at the start of a
 #                     profiling run.
@@ -6828,6 +7585,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only when your CMDB export lives on a share or other folder;
 #                     leave empty when you drop CMDB.csv in the provider folder.
 #   More info:        https://invardia.com/docs/si/settings/SI_CmdbCsvPath/
+#
+# CMDB scenario  [SI_CmdbScenario]  (advanced)
+#   What it is for:   Who authors the configuration items in your CMDB.
+#   Default:          servicenow-authored
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (servicenow-authored).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future
+#                     runs, but changes already written there stay; the connector's own guards hold large or unsafe
+#                     changes.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CmdbScenario/
 #
 # Custom security attribute set  [CsaAttributeSet]  (engine: asset-tagging, advanced)
 #   What it is for:   The Entra custom security attribute set that identity tagging rules write their tags into.
@@ -6947,6 +7716,31 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     runs; lower it to be warned of smaller changes.
 #   More info:        https://invardia.com/docs/si/settings/SI_AssetProperties_ChangeGuardPercent/
 #
+# Set-based batch rows  [SI_VulnSetBasedBatchRows]  (advanced)
+#   What it is for:   Rows per batch of the set-based vulnerability loop.
+#   Default:          The engine's own size
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own size).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future
+#                     runs, but changes already written there stay; the connector's own guards hold large or unsafe
+#                     changes.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_VulnSetBasedBatchRows/
+#
+# Set-based vulnerability loop  [SI_VulnSetBased]  (advanced)
+#   What it is for:   Whether the vulnerability loop compares as sets.
+#   Choices:          'on'; 'off'
+#   Default:          The engine's own choice
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own choice).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future
+#                     runs, but changes already written there stay; the connector's own guards hold large or unsafe
+#                     changes.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_VulnSetBased/
+#
 # Shipped asset tagging rules file  [LockedYamlFile]  (engine: asset-tagging, advanced)
 #   What it is for:   File name of the shipped asset tagging rules in the rules folder.
 #   Default:          AssetTagging.locked.yaml
@@ -6979,6 +7773,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     install's connector step take hours longer; shadow doubles its work. Reversible at once.
 #   Recommended:      On (the default).
 #   More info:        https://invardia.com/docs/si/settings/SI_VulnLoop_ChangedSet/
+#
+# Vulnerability fast path off  [SI_VulnFastOff]  (advanced)
+#   What it is for:   Switches the close-loop's fast path off.
+#   Default:          Off (the fast path is used)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Off (the fast path is used)).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects what SecurityInsight writes to your CMDB or ticketing systems. Reversible for future
+#                     runs, but changes already written there stay; the connector's own guards hold large or unsafe
+#                     changes.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_VulnFastOff/
 #
 # Your asset tagging rules file  [CustomYamlFile]  (engine: asset-tagging, advanced)
 #   What it is for:   File name of your own asset tagging rules, loaded from the rules folder on top of the shipped
@@ -7265,6 +8071,43 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Not set (keep the journal).
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_ConfigJournalRetentionDays/
 #
+# CI build  [SI_DataModelCi]  (advanced)
+#   What it is for:   Whether the configuration items are built.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_DataModelCi/
+#
+# CI build parallelism  [SI_CiParallel]  (advanced)
+#   What it is for:   How the CI build runs in parallel: auto, off or a number.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CiParallel/
+#
+# CI build stage chunk  [SI_CiBuild_StageChunkKB]  (advanced)
+#   What it is for:   Kilobytes per chunk the CI build stages.
+#   Default:          2048 KB
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (2048 KB).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CiBuild_StageChunkKB/
+#
 # CI change history kept  [SI_Pro_CiChangeRetentionDays]  (advanced, days)
 #   What it is for:   How many days the change history of each configuration item (CI) is kept in the Pro database.
 #   Default:          730 days
@@ -7306,6 +8149,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if you changed how often low-tier assets are re-profiled;
 #                     keep it above the slowest re-check interval.
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_CmdbSql_SeenWithinDays/
+#
+# CI workbook  [SI_CiWorkbook]  (advanced)
+#   What it is for:   Whether the CI build writes its workbook.
+#   Choices:          'on'; 'off'
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CiWorkbook/
 #
 # Closed finding history kept  [SI_Pro_FindingStateRetentionDays]  (advanced, days)
 #   What it is for:   How many days a closed finding's lifecycle row (first detected, closed, close reason) is kept in
@@ -7379,6 +8235,54 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only when you build your own Azure Monitor alerts or workbooks
 #                     on the raw provider records; leave off otherwise.
 #   More info:        https://invardia.com/docs/si/settings/SI_LaExport/
+#
+# Correlation batch rows  [SI_Correlation_BatchRows]  (advanced)
+#   What it is for:   Rows per batch of the correlation.
+#   Default:          5000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (5000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Correlation_BatchRows/
+#
+# Correlation freshness wait  [SI_CorrelationFreshnessWaitSec]  (advanced)
+#   What it is for:   Seconds the correlation waits for fresh data.
+#   Default:          600 seconds
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (600 seconds).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CorrelationFreshnessWaitSec/
+#
+# Correlation part rows  [SI_Correlation_PartRows]  (advanced)
+#   What it is for:   Rows per part of the correlation.
+#   Default:          100000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (100000).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Correlation_PartRows/
+#
+# Data model records  [SI_DataModelRecords]  (advanced)
+#   What it is for:   Whether the collections write the data model's records.
+#   Default:          The engine's own choice
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own choice).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_DataModelRecords/
 #
 # Database busy above (percent)  [SI_SqlPacing_HighPercent]  (advanced, percent)
 #   What it is for:   The database load (the highest of log write, data reads and CPU, in percent of what its tier
@@ -7589,6 +8493,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     further back.
 #   More info:        https://invardia.com/docs/si/settings/SI_AssetProperties_RetentionDays/
 #
+# History full compare  [SI_Data_HistoryFullCompare]  (advanced)
+#   What it is for:   Compares the whole finding history instead of what changed.
+#   Default:          Off
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Off).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_HistoryFullCompare/
+#
 # Keep the finding history  [SI_Data_HistoryModel]  (advanced)
 #   What it is for:   Whether the nightly data sync also keeps a second copy of the findings, as a history of finding
 #                     states, for support to diagnose.
@@ -7606,6 +8522,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     minutes even at a small install) and storage. Reversible at once (the next run).
 #   Recommended:      Keep off (the default).
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_HistoryModel/
+#
+# Ledger blob name  [SI_LedgerBlobName]  (advanced)
+#   What it is for:   The blob name of the identity ledger.
+#   Default:          The engine's own name
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The engine's own name).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LedgerBlobName/
+#
+# Ledger container  [SI_LedgerContainer]  (advanced)
+#   What it is for:   The blob container of the identity ledger.
+#   Default:          siledger
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (siledger).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LedgerContainer/
 #
 # Load the large writes in bulk  [SI_Data_BulkLoad]  (advanced)
 #   What it is for:   How the largest writes reach the database (the Risk Analysis findings and summary rows, the
@@ -7628,6 +8568,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     next write.
 #   Recommended:      Keep on (the default); shadow or off only when support asks.
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_BulkLoad/
+#
+# Newest collection only  [SI_Data_NewestOnly]  (advanced)
+#   What it is for:   The data sync takes only the newest collection (support sets it).
+#   Default:          Not set (the data sync decides)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (Not set (the data sync decides)).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_NewestOnly/
 #
 # One data model  [SI_Data_OneModel]  (advanced)
 #   What it is for:   Whether the parts of the nightly data sync that have moved to the one data model use it (the
@@ -7754,6 +8706,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only when run data lives on a different SQL server than the
 #                     Pro settings.
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_DataSqlServer/
+#
+# Raw data providers  [SI_RawData]  (advanced)
+#   What it is for:   The providers whose raw records are kept.
+#   Default:          No provider's raw records are kept
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (None).
+#   When to change:   Only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RawData/
 #
 # Remove old collections by partition  [SI_Data_RetireByPartition]  (advanced)
 #   What it is for:   How the findings of old collections leave the Pro database: each old collection at once from its
@@ -7974,6 +8938,23 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     jobs more access than they need. Reversible: correct it and run again.
 #   Recommended:      Keep the default. Change it when: Set once at install to your preferred region.
 #   More info:        https://invardia.com/docs/si/settings/SI_Location/
+#
+# Connect this install to Invardia  [SI_Invardia_Connect]
+#   What it is for:   Whether this installation sends Invardia its health reports and asks for updates and licences on
+#                     its own: every call that names your tenant or this installation asks this setting first.
+#   Default:          Not set: a Pro installation is connected (its licence is the agreement); a Community
+#                     installation is not connected
+#   If you change it: On: health reports, the licence request, the install key claim and Update now reach Invardia.
+#                     Off: nothing that identifies your tenant or this installation is sent; the signed release list
+#                     is still read anonymously. Recorded in the change log like every setting.
+#   When to change:   Community: turn it on when you want Invardia to see this installation's health and offer updates
+#                     on request. Pro installations stay connected.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Community: turn it on when you want Invardia to see this
+#                     installation's health and offer updates on request. Pro installations stay connected.
+#   More info:        https://invardia.com/docs/si/settings/SI_Invardia_Connect/
 #
 # Container hosting region  [SI_Bootstrap_Location]
 #   What it is for:   The Azure region where container setup creates the registry, environment and identities.
@@ -8281,6 +9262,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     the workspace moves.
 #   More info:        https://invardia.com/docs/si/settings/SI_WorkspaceResourceGroup/
 #
+# Asset properties data collection rule  [SI_AssetProperties_DcrName]  (advanced)
+#   What it is for:   The data collection rule asset properties are sent through.
+#   Default:          The standard name
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The standard name).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_AssetProperties_DcrName/
+#
 # Azure profile collection rule  [SI_Azure_DcrName]  (advanced)
 #   What it is for:   Name of the data collection rule the Azure profiling engine sends its results through.
 #   Default:          dcr-si-azure-profile (from the standard naming pattern).
@@ -8360,6 +9353,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Rarely; only if automatic detection picks the wrong store on
 #                     your host.
 #   More info:        https://invardia.com/docs/si/settings/SI_SPN_CertStoreLocation/
+#
+# CI data collection rule  [SI_CI_DcrName]  (advanced)
+#   What it is for:   The data collection rule configuration items are sent through.
+#   Default:          dcr-si-ci
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (dcr-si-ci).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CI_DcrName/
+#
+# CI relation data collection rule  [SI_CIRelation_DcrName]  (advanced)
+#   What it is for:   The data collection rule CI relations are sent through.
+#   Default:          dcr-si-cirelation
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (dcr-si-cirelation).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_CIRelation_DcrName/
 #
 # Container Apps environment name  [SI_Bootstrap_EnvName]  (advanced)
 #   What it is for:   Name of the Azure Container Apps environment the SecurityInsight jobs run in; container setup
@@ -8483,6 +9500,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only if you renamed the destination table.
 #   More info:        https://invardia.com/docs/si/settings/SI_Endpoint_TableName/
 #
+# Findings data collection rule  [SI_Finding_DcrName]  (advanced)
+#   What it is for:   The data collection rule findings are sent through.
+#   Default:          dcr-si-finding
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (dcr-si-finding).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Finding_DcrName/
+#
 # Identity data collection rule name  [SI_Identity_DcrName]  (advanced)
 #   What it is for:   The name of the data collection rule the identity engine sends its rows through to Log
 #                     Analytics.
@@ -8536,6 +9565,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Off (the managed identity).
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_UseClientSecret/
 #
+# Key Vault purge protection  [SI_SecurityBaseline_KvPurgeProtection]  (advanced)
+#   What it is for:   Whether setup turns on purge protection on the installation's Key Vault, so a deleted secret can
+#                     be recovered.
+#   Default:          On
+#   If you change it: Off: setup leaves purge protection as it is. Purge protection once on can never be turned off by
+#                     Azure. This is a control switch: every change is in the audit trail and raises an alert.
+#   When to change:   Keep it on.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Keep it on.
+#   More info:        https://invardia.com/docs/si/settings/SI_SecurityBaseline_KvPurgeProtection/
+#
 # Key Vault secret name  [SpnSecretName]  (advanced, secret)
 #   What it is for:   Name of the Key Vault secret that holds the service principal's client secret.
 #   Default:          Not set: the secret is not read from Key Vault
@@ -8548,6 +9590,35 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: When the service principal secret is kept in Key Vault rather
 #                     than using a certificate or managed identity.
 #   More info:        https://invardia.com/docs/si/settings/SpnSecretName/
+#
+# Object map data collection rule  [SI_ObjectMap_DcrName]  (advanced)
+#   What it is for:   The data collection rule the object map is sent through.
+#   Default:          The standard name
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The standard name).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_ObjectMap_DcrName/
+#
+# Parts the updater never updates  [SI_Updater_Block]  (advanced)
+#   What it is for:   The parts of the installation the updater job leaves alone. The one part it can leave alone is
+#                     engine-image: the job images, for an installation that takes its images through its own
+#                     pipeline.
+#   Default:          Nothing is blocked: the updater updates every part
+#   If you change it: engine-image listed: the updater installs no release here, and no security release either --
+#                     your own pipeline has to install them. The updater says so in its log and on this page. This is
+#                     a control switch: every change is in the audit trail and raises an alert.
+#   When to change:   Only when your own pipeline builds and installs the job images; empty the list to let the
+#                     updater install releases again.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when your own pipeline builds and installs the job
+#                     images; empty the list to let the updater install releases again.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_Block/
 #
 # Pro database size  [SI_Bootstrap_SqlServiceObjective]  (advanced)
 #   What it is for:   The size (Azure SQL service objective) of the Pro database. Allowed values: S1, S2, S3, S4, S6,
@@ -8608,18 +9679,29 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Practically never; keep the standard name.
 #   More info:        https://invardia.com/docs/si/settings/SI_PublicIp_TableName/
 #
-# Re-pull sign-in from Key Vault  [SI_RebuildAuthBlock]  (advanced)
-#   What it is for:   Makes the authentication setup script re-read service principal credentials from Key Vault and
-#                     rewrite them, even when they are already in the configuration file.
-#   Default:          Off: existing credentials are kept and only tested
-#   If you change it: When on, the next setup run replaces the sign-in block in your configuration file with fresh
-#                     values from Key Vault, for example after rotating a secret.
-#   When to change:   Only after rotating or replacing the service principal credential in Key Vault.
-#   Risk:             The next setup run REPLACES the sign-in block in your configuration file with fresh values from
-#                     Key Vault. Wrong Key Vault values stop every run until corrected. Reversible from a
-#                     configuration backup.
-#   Recommended:      Off; on once after rotating a secret.
-#   More info:        https://invardia.com/docs/si/settings/SI_RebuildAuthBlock/
+# Raw records data collection rule  [SI_RecordRaw_DcrName]  (advanced)
+#   What it is for:   The data collection rule raw records are sent through.
+#   Default:          dcr-si-recordraw
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (dcr-si-recordraw).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RecordRaw_DcrName/
+#
+# Records data collection rule  [SI_Record_DcrName]  (advanced)
+#   What it is for:   The data collection rule records are sent through.
+#   Default:          dcr-si-record
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (dcr-si-record).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Record_DcrName/
 #
 # Risk analysis collection endpoint  [SI_RiskAnalysis_DceName]  (engine: risk-analysis, advanced)
 #   What it is for:   Names the data collection endpoint risk analysis uses for its Log Analytics results.
@@ -8721,6 +9803,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     never should.
 #   More info:        https://invardia.com/docs/si/settings/SI_DcrNamePattern/
 #
+# Run health data collection rule  [SI_RunHealth_DcrName]  (advanced)
+#   What it is for:   The data collection rule run health rows are sent through.
+#   Default:          The standard name
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The standard name).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RunHealth_DcrName/
+#
 # Schema catalog collection rule  [SI_SchemaCatalogDcr]  (advanced)
 #   What it is for:   Name of the data collection rule schema discovery uses to send its catalog of found data fields
 #                     to Log Analytics.
@@ -8747,6 +9841,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     jobs more access than they need. Reversible: correct it and run again.
 #   Recommended:      Keep the default. Change it when: Almost never; only to avoid a clash with an existing table.
 #   More info:        https://invardia.com/docs/si/settings/SI_SchemaCatalogTable/
+#
+# Security baseline on new resources  [SI_SecurityBaseline_NewInstall]  (advanced)
+#   What it is for:   Whether setup applies the security baseline to the Azure resources it creates for this
+#                     installation.
+#   Default:          On
+#   If you change it: Off: new resources are created without the baseline settings. This is a control switch: every
+#                     change is in the audit trail and raises an alert.
+#   When to change:   Keep it on.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Keep it on.
+#   More info:        https://invardia.com/docs/si/settings/SI_SecurityBaseline_NewInstall/
 #
 # Service principal object id  [SI_SPN_ObjectId]  (advanced)
 #   What it is for:   Object id (not app id) of the service principal, used to grant it rights on data collection
@@ -8910,6 +10017,35 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     page is acceptable.
 #   More info:        https://invardia.com/docs/si/settings/WebAppAlwaysOn/
 #
+# Web app sign-in client id  [SI_Web_SignInClientId]  (advanced)
+#   What it is for:   The client id of the web app's own sign-in application.
+#   Default:          The updater's record is read first
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The updater's record is read first).
+#   When to change:   Only when support asks for it.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Web_SignInClientId/
+#
+# Where the updater takes releases from  [SI_Updater_Source]  (advanced)
+#   What it is for:   The update source of this installation: invardia (Invardia's install route, with the licence),
+#                     community (Invardia's Community route), or feed (SecurityInsight's own update feed, which is
+#                     retired).
+#   Choices:          'invardia'; 'community'; 'feed'
+#   Default:          Not set: the licence and the edition decide -- an updater that still carries the retired feed
+#                     link changes nothing
+#   If you change it: invardia or community: the updater takes releases from that route of Invardia's platform. feed:
+#                     the updater changes nothing and says so (the feed is retired).
+#   When to change:   Only when support moves an installation off SecurityInsight's retired update feed.
+#   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
+#                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
+#                     jobs more access than they need. Reversible: correct it and run again.
+#   Recommended:      Keep the default. Change it when: Only when support moves an installation off SecurityInsight's
+#                     retired update feed.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_Source/
+#
 # ----------------------------------------------------------------------------------------------------
 # Advanced / diagnostics
 # Diagnostic switches, older names kept for existing configuration files, and internal plumbing.
@@ -9001,18 +10137,27 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     managed identity.
 #   More info:        https://invardia.com/docs/si/settings/SI_Graph_Secret/
 #
-# Custom configuration file path  [SI_CustomConfigPath]  (advanced)
-#   What it is for:   Points the asset-profiling engine at a custom configuration file kept outside the standard
-#                     config folder.
-#   Default:          The standard custom configuration file in the config folder
-#   If you change it: When set, the profiling engine loads this file at start, even when started by a launcher. A
-#                     wrong path means your settings are not applied.
-#   When to change:   Very rarely; only if your custom configuration file lives outside the config folder.
+# Cores Risk Analysis scores on  [SI_RA_ScoringThreads]  (advanced, cores)
+#   What it is for:   How many cores Risk Analysis uses to score findings.
+#   Default:          Every core the job has
+#   If you change it: Fewer: scoring takes longer and uses less of the job's CPU. Never more than the job has.
+#   When to change:   Only when support asks for it.
 #   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
 #                     default unless support asks. Reversible at once.
-#   Recommended:      Keep the default. Change it when: Very rarely; only if your custom configuration file lives
-#                     outside the config folder.
-#   More info:        https://invardia.com/docs/si/settings/SI_CustomConfigPath/
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_RA_ScoringThreads/
+#
+# Count only refreshable statistics  [SI_Heartbeat_StatsCountRefreshable]  (advanced)
+#   What it is for:   Whether the status report counts only the statistics that can be refreshed (also read under its
+#                     earlier name SI_HB_STATS_COUNT_REFRESHABLE).
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Heartbeat_StatsCountRefreshable/
 #
 # Data collection endpoint name (older name)  [DceName]  (engine: risk-analysis, advanced)
 #   What it is for:   Older name for the data collection endpoint that Risk Analysis sends its results through.
@@ -9079,6 +10224,38 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Never on new installs; set SI_DceResourceGroup only if you
 #                     split resource groups.
 #   More info:        https://invardia.com/docs/si/settings/DceResourceGroup/
+#
+# Export file blocks uploaded at once  [SI_ExportUpload_Parallel]  (advanced, blocks)
+#   What it is for:   How many blocks of a Risk Analysis export file are uploaded at the same time.
+#   Default:          4 at once
+#   If you change it: More: a large export uploads faster; fewer: less load at a time. At most 8; 1 = one at a time.
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_ExportUpload_Parallel/
+#
+# Full run after an update  [SI_Update_FullRunFollows]  (advanced)
+#   What it is for:   Whether a full run follows an update.
+#   Default:          The updater's own rule
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The updater's own rule).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Update_FullRunFollows/
+#
+# Hosts exempt from the private network TLS check  [SI_Inside_Exempt]  (advanced)
+#   What it is for:   Host names the private network check does not hold against its TLS rule.
+#   Default:          No host is exempt
+#   If you change it: A listed host is reported but never counted against the check. This is a control switch: every
+#                     change is in the audit trail and raises an alert.
+#   When to change:   Only for a host you have checked yourself and cannot change.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only for a host you have checked yourself and cannot change.
+#   More info:        https://invardia.com/docs/si/settings/SI_Inside_Exempt/
 #
 # Ingestion app id (older name)  [SI_LogIngest_AppId]  (advanced)
 #   What it is for:   Older name for the app id used to send data to Log Analytics; used only when SI_SPN_AppId is not
@@ -9162,6 +10339,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     address.
 #   More info:        https://invardia.com/docs/si/settings/SI_Telemetry_Endpoint/
 #
+# Invardia update address  [SI_InvardiaUpdate_BaseUrl]  (advanced)
+#   What it is for:   Where SecurityInsight Pro asks for its updates.
+#   Default:          https://invardia.com
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (https://invardia.com).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_InvardiaUpdate_BaseUrl/
+#
 # Keep stage data in memory  [SI_SingleProcess]  (advanced)
 #   What it is for:   Makes the profiling engines pass data between stages in memory instead of through the staging
 #                     storage account.
@@ -9201,6 +10389,32 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Rarely; set SI_KeyVaultName instead on new installs.
 #   More info:        https://invardia.com/docs/si/settings/SpnKeyVaultName/
 #
+# Least-privilege database rights  [SI_Updater_SqlLeastPrivilege]  (advanced)
+#   What it is for:   Whether the updater gives the jobs only the database rights they need (apply), only plans it
+#                     (plan), or leaves the rights as they are (off).
+#   Choices:          'plan'; 'apply'; 'off'
+#   Default:          Not set: the rights are left as they are
+#   If you change it: apply: the jobs' broad database roles are replaced by their own narrow role once it reads back.
+#                     This is a control switch: every change is in the audit trail and raises an alert.
+#   When to change:   Keep apply. plan or off only while support looks into a rights problem.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Keep apply. plan or off only while support looks into a rights
+#                     problem.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_SqlLeastPrivilege/
+#
+# Live sizing read  [SI_Uplink_SizingLiveRead]  (advanced)
+#   What it is for:   Whether the status report reads the database sizes live. Off from any route wins (an emergency
+#                     switch).
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SizingLiveRead/
+#
 # Log Analytics query retries  [SI_LAQueryMaxRetries]  (advanced, attempts)
 #   What it is for:   How many attempts the asset engines make for a Log Analytics query that fails with a temporary
 #                     error.
@@ -9213,6 +10427,27 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Most installs never should. Raise it if runs log intermittent
 #                     Log Analytics query failures.
 #   More info:        https://invardia.com/docs/si/settings/SI_LAQueryMaxRetries/
+#
+# Log Analytics row limit  [SI_LaServiceRowLimit]  (advanced)
+#   What it is for:   The most rows one Log Analytics query may answer.
+#   Default:          500000
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (500000).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LaServiceRowLimit/
+#
+# Log Analytics uploads at once  [SI_LogIngest_ParallelPosts]  (advanced, uploads)
+#   What it is for:   How many uploads to Log Analytics run at the same time.
+#   Default:          4 at once
+#   If you change it: More: a large run uploads faster; fewer: less load at a time. At most 8; 1 = one at a time.
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LogIngest_ParallelPosts/
 #
 # Managed identity client id (older name)  [SI_UAMI_ClientId]  (advanced)
 #   What it is for:   Client id of a user-assigned managed identity; the older name for SI_ManagedIdentityClientId,
@@ -9251,6 +10486,73 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Never on new installs; set SI_AuthMethod instead.
 #   More info:        https://invardia.com/docs/si/settings/SI_PreferUami/
 #
+# Minutes the updater waits for a running job  [SI_Updater_WaitMinutes]  (advanced, minutes)
+#   What it is for:   How long the updater waits for a running SecurityInsight job to end before it rolls a release.
+#   Default:          60 minutes
+#   If you change it: Longer: an update waits longer for a long run; shorter: an update that finds a long run gives up
+#                     sooner and tries again on its next run. A running job is never stopped by an update.
+#   When to change:   When your daily run regularly takes longer than an hour at the update time.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: When your daily run regularly takes longer than an hour at the
+#                     update time.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_WaitMinutes/
+#
+# Move jobs to KEDA  [SI_Updater_KedaConvert]  (advanced)
+#   What it is for:   Whether the updater moves the jobs to KEDA scaling.
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_KedaConvert/
+#
+# Move the web app to its standard name  [SI_Updater_WebAppMove]  (advanced)
+#   What it is for:   Whether the updater moves the management web app to its standard name once a person signed in on
+#                     the new one.
+#   Default:          On
+#   If you change it: Off: the web app keeps its current name; the sign-in app owner step still runs.
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_WebAppMove/
+#
+# New column check time  [SI_LogIngest_NewColumnCheckSec]  (advanced)
+#   What it is for:   Seconds between the checks for a new column.
+#   Default:          900 seconds
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (900 seconds).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LogIngest_NewColumnCheckSec/
+#
+# New column probe  [SI_LogIngest_NewColumnProbe]  (advanced)
+#   What it is for:   Whether ingestion probes a new column before it sends rows with it.
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LogIngest_NewColumnProbe/
+#
+# New column probe time  [SI_LogIngest_NewColumnProbeSec]  (advanced)
+#   What it is for:   Seconds the new column probe waits.
+#   Default:          600 seconds
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (600 seconds).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_LogIngest_NewColumnProbeSec/
+#
 # Query fingerprint debug output  [DebugQueryHash]  (engine: risk-analysis, advanced)
 #   What it is for:   Logs each split query's fingerprint and saves the query to a debug folder for troubleshooting.
 #   Default:          Off.
@@ -9261,6 +10563,160 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     default unless support asks. Reversible at once.
 #   Recommended:      Keep the default. Change it when: Only when asked to diagnose query splitting.
 #   More info:        https://invardia.com/docs/si/settings/DebugQueryHash/
+#
+# Remove images no longer used  [SI_Updater_ImagePrune]  (advanced)
+#   What it is for:   Whether the updater removes, from the installation's own container registry, the images no job
+#                     runs any more.
+#   Default:          On
+#   If you change it: Off: old images stay in the registry and keep costing storage.
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_ImagePrune/
+#
+# Remove rights of deleted identities  [SI_Updater_IdentityCleanup]  (advanced)
+#   What it is for:   Whether the updater removes the database users and rights of identities that no longer exist in
+#                     Entra.
+#   Default:          On
+#   If you change it: Off: users of deleted identities stay in the database; nothing else changes.
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_IdentityCleanup/
+#
+# Report the running version  [SI_Updater_SendRunningVersion]  (advanced)
+#   What it is for:   Whether the updater tells Invardia which version runs.
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_SendRunningVersion/
+#
+# Report: collections  [SI_Uplink_SendCollections]  (advanced)
+#   What it is for:   Whether the status report carries the collections: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendCollections/
+#
+# Report: data health counts  [SI_Telemetry_SendHealthCounts]  (advanced)
+#   What it is for:   Whether the status report carries the data health counts.
+#   Default:          On
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (On).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Telemetry_SendHealthCounts/
+#
+# Report: guard heal outcomes  [SI_Uplink_SendGuardHealOutcomes]  (advanced)
+#   What it is for:   Whether the status report carries the guards' heal outcomes: auto, on, off or a list of rings.
+#   Default:          auto (on)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto (on)).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendGuardHealOutcomes/
+#
+# Report: licence words  [SI_Uplink_SendLicenceWords]  (advanced)
+#   What it is for:   Whether the status report carries the licence words: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendLicenceWords/
+#
+# Report: pipeline ETA  [SI_Uplink_SendPipelineEta]  (advanced)
+#   What it is for:   Whether the status report carries the pipeline's expected end: auto, on, off or a list of rings.
+#   Default:          auto (on for every ring)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto (on for every ring)).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendPipelineEta/
+#
+# Report: pipeline queue  [SI_Uplink_SendPipelineQueue]  (advanced)
+#   What it is for:   Whether the status report carries the pipeline queue: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendPipelineQueue/
+#
+# Report: pipeline stopped  [SI_Uplink_SendPipelineStopped]  (advanced)
+#   What it is for:   Whether the status report says the pipeline stopped: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendPipelineStopped/
+#
+# Report: release control  [SI_Telemetry_ReleaseControl]  (advanced)
+#   What it is for:   Whether the status report carries the release control: auto, on, off or a list of rings.
+#   Default:          auto (on only for a confirmed ring)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto (on only for a confirmed ring)).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Telemetry_ReleaseControl/
+#
+# Report: signed requests  [SI_Uplink_SendSignedRequests]  (advanced)
+#   What it is for:   Whether the status report carries the signed requests: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendSignedRequests/
+#
+# Report: support changes  [SI_Uplink_SendSupportChanges]  (advanced)
+#   What it is for:   Whether the status report carries the support changes: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendSupportChanges/
+#
+# Report: support SQL access  [SI_Uplink_SendSupportSqlAccessJit]  (advanced)
+#   What it is for:   Whether the status report carries the support SQL access: auto, on, off or a list of rings.
+#   Default:          auto
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Uplink_SendSupportSqlAccessJit/
 #
 # Risk Analysis local staging folder  [SI_StagingPath]  (advanced)
 #   What it is for:   A local folder where Risk Analysis writes its temporary query files and query error details.
@@ -9404,6 +10860,40 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Off.
 #   More info:        https://invardia.com/docs/si/settings/SI_DisableTranscript/
 #
+# Update now  [SI_UpdateNow_Enabled]  (advanced)
+#   What it is for:   Whether Invardia's Update now reaches this installation: auto (the ring rule), on or off.
+#   Default:          auto (the ring rule)
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (auto (the ring rule)).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_UpdateNow_Enabled/
+#
+# Updater AI settings  [SI_Updater_AiSettings]  (advanced)
+#   What it is for:   How the updater applies the AI settings.
+#   Default:          The updater's own rule
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The updater's own rule).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_AiSettings/
+#
+# Updater updates itself  [SI_Updater_SelfUpdate]  (advanced)
+#   What it is for:   Whether the updater job moves itself onto a new release's image when it installs that release.
+#   Default:          On
+#   If you change it: Off: the updater keeps running its current image; the release's own updater steps then run only
+#                     when it is switched on again.
+#   When to change:   Only when support asks for it while a problem with the updater itself is looked into.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it while a problem with the updater
+#                     itself is looked into.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_SelfUpdate/
+#
 # Verbose diagnostic logging  [SI_Verbose]  (advanced)
 #   What it is for:   Adds detailed diagnostic lines (routing, timing, merge statistics, samples) to the run log.
 #   Default:          Off: normal log detail.
@@ -9415,6 +10905,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: When investigating a problem or when support asks for it; turn
 #                     off again afterwards.
 #   More info:        https://invardia.com/docs/si/settings/SI_Verbose/
+#
+# Web app always on  [SI_Updater_WebAppAlwaysOn]  (advanced)
+#   What it is for:   Whether the updater keeps one web app replica running.
+#   Default:          The updater's own rule
+#   If you change it: Changes how the code that reads it behaves from the next run; not set, the code's own rule
+#                     applies (The updater's own rule).
+#   When to change:   Only when support asks for it.
+#   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
+#                     default unless support asks. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Updater_WebAppAlwaysOn/
 #
 # Workspace name (older name)  [WorkspaceName]  (engine: risk-analysis, advanced)
 #   What it is for:   Older name for the Log Analytics workspace name, read by Risk Analysis and setup checks.

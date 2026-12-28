@@ -10,16 +10,16 @@
 
     Which ring is recorded:
       -Ring                    when given (0 dev, 1 internal, 2 early release, 3 broad; r1 / prod also work)
-      else SI_UpdateRing       the setting (Settings page, or $global:SI_UpdateRing in config\SecurityInsight.custom.ps1)
+      else SI_UpdateRing       the setting (Settings page)
       else the resource group  the ring in its name (rg-si-r1-pro-ca = 1, rg-si-prod-pro-ca = 3) -- this one never
                                replaces a ring that is already recorded
     Once the updater job runs it records the ring it actually updates by, and the header shows that.
 
-    The database comes from SI_ProSqlServer / SI_ProSqlDatabase (load config\SecurityInsight.custom.ps1 first, or give
+    The database comes from SI_ProSqlServer / SI_ProSqlDatabase (give
     -Server / -Database) and is reached as the engine identity, like the other setup\*.ps1 Pro tools.
 
 .EXAMPLE
-    . .\config\SecurityInsight.custom.ps1; .\setup\Set-SIInstallRing.ps1 -Ring 1 -Channel internal
+    .\setup\Set-SIInstallRing.ps1 -Ring 1 -Channel internal -Server <sql-server> -Database <database>
 .EXAMPLE
     .\setup\Set-SIInstallRing.ps1 -ResourceGroupName rg-si-r1-pro-ca      # the ring from the setting, else from the name
 
@@ -61,7 +61,7 @@ if ($WhatIfPreference) {
     return
 }
 if (-not $Store) {
-    if (-not $Server -or -not $Database) { throw 'the Pro database is not configured: load config\SecurityInsight.custom.ps1 first (SI_ProSqlServer / SI_ProSqlDatabase), or give -Server and -Database' }
+    if (-not $Server -or -not $Database) { throw 'the Pro database is not configured: give -Server and -Database (the install''s database -- settings are never read from a file)' }
     . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
     $Store = New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
 }

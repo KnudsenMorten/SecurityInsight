@@ -402,7 +402,8 @@ FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_object
             $beats = New-Object System.Collections.Generic.List[int]
             $secs = Invoke-SIIndexBuildCommand -Connection $cn -Sql "WAITFOR DELAY '00:00:04'; CREATE INDEX IX_Finding_RaFindingKey ON sidata.Finding (CollectionId) WHERE RaFindingKey IS NOT NULL;" -Beat { param($m) $beats.Add($m) }.GetNewClosure() -BeatSeconds 1
             $beats.Count | Should -BeGreaterOrEqual 3 -Because 'a 4-second statement with a 1-second beat'
-            $secs | Should -BeGreaterOrEqual 4
+            # (SQL Server's WAITFOR may end a little early by the client's clock: 3.94 s seen in the 3.1.113 gate)
+            $secs | Should -BeGreaterOrEqual 3.5 -Because 'the seconds of a 4-second statement'
         } finally { $cn.Dispose() }
         [int](& $script:Q "SELECT COUNT(*) FROM sys.indexes WHERE name = N'IX_Finding_RaFindingKey' AND has_filter = 1" @{} 'scalar') | Should -Be 1
     }

@@ -243,93 +243,7 @@ Describe 'the request of every call setup makes' {
     }
 }
 
-Describe 'New-SISpn end to end on a fake Graph: the same objects, the same permissions' {
-    BeforeEach { Reset-Fake }
-    BeforeAll {
-        $Fake.GraphRoles = @(
-            'ThreatHunting.Read.All', 'Device.Read.All', 'User.Read.All', 'Application.Read.All', 'Group.Read.All', 'Policy.Read.All',
-            'AuditLog.Read.All', 'IdentityRiskEvent.Read.All', 'IdentityRiskyUser.Read.All', 'IdentityRiskyServicePrincipal.Read.All',
-            'Directory.Read.All', 'RoleManagement.Read.All', 'RoleManagementPolicy.Read.Directory', 'RoleEligibilitySchedule.Read.Directory',
-            'RoleAssignmentSchedule.Read.Directory', 'PrivilegedAccess.Read.AzureADGroup', 'RoleManagement.Read.Directory',
-            'UserAuthenticationMethod.Read.All'
-        ) | ForEach-Object { @{ id = ('g-' + $_); value = $_; allowedMemberTypes = @('Application') } }
-        $script:Spn = Join-Path $script:SIRoot 'setup\ConfigWizard\backend\New-SISpn.ps1'
-    }
-    It 'creates the app, its service principal and a secret, and grants every Graph, MTP and MDE permission' {
-        $SIGraphRestTokenSource = { New-FakeJwt @{ tid = 'tenant-1'; upn = 'admin@contoso.example'; scp = 'Directory.AccessAsUser.All'; app_displayname = 'Azure PowerShell' } }
-        $Fake.Router = {
-            param($r)
-            $u = [uri]::UnescapeDataString($r.Url)
-            switch -Regex ("$($r.Method) $u") {
-                "^GET .*/applications\?\`$filter=displayName eq 'SecurityInsight \(test\)'" { return (Resp 200 @{ value = @() }) }
-                '^POST .*/v1\.0/applications$'                       { return (Resp 201 @{ id = 'app-obj'; appId = 'app-id'; displayName = 'SecurityInsight (test)' }) }
-                "^GET .*/servicePrincipals\?\`$filter=appId eq 'app-id'" { return (Resp 200 @{ value = @() }) }
-                '^POST .*/v1\.0/servicePrincipals$'                  { return (Resp 201 @{ id = 'sp-obj'; appId = 'app-id' }) }
-                '^POST .*/applications/app-obj/addPassword$'         { return (Resp 200 @{ secretText = 'new-secret'; endDateTime = '2028-10-03T10:00:00Z' }) }
-                "^GET .*appId eq '00000003-0000-0000-c000-000000000000'" { return (Resp 200 @{ value = @(@{ id = 'graph-sp'; appRoles = $Fake.GraphRoles }) }) }
-                "^GET .*appId eq '8ee8fdad-f234-4243-8f3b-15c294843740'" { return (Resp 200 @{ value = @(@{ id = 'mtp-sp'; appRoles = @(@{ id = 'mtp-r'; value = 'AdvancedHunting.Read.All'; allowedMemberTypes = @('Application') }) }) }) }
-                "^GET .*appId eq 'fc780465-2017-40d4-a0c5-307022471b92'" { return (Resp 200 @{ value = @(@{ id = 'mde-sp'; appRoles = @(@{ id = 'mde-r'; value = 'Machine.Read.All'; allowedMemberTypes = @('Application') }, @{ id = 'mde-v'; value = 'Vulnerability.Read.All'; allowedMemberTypes = @('Application') }, @{ id = 'mde-s'; value = 'SecurityRecommendation.Read.All'; allowedMemberTypes = @('Application') }) }) }) }
-                '^GET .*/servicePrincipals/sp-obj/appRoleAssignments$' { return (Resp 200 @{ value = @(@{ appRoleId = 'g-User.Read.All'; resourceId = 'graph-sp' }) }) }
-                '^POST .*/servicePrincipals/sp-obj/appRoleAssignments$' { return (Resp 201 @{ id = 'as' }) }
-                default { throw "unexpected request: $($r.Method) $u" }
-            }
-        }
-        # Azure REST stubs (the setup sign-in and role assignments): the RBAC half is not what this test is about.
-        # Defined here, so New-SISpn finds them and does not load the REST layer itself.
-        function Get-SISetupAzureContext { [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = 'tenant-1' }; Subscription = [pscustomobject]@{ Id = 'sub-1'; Name = 'sub' }; Account = [pscustomobject]@{ Id = 'admin@contoso.example'; Type = 'User' } } }
-        function Get-SIAzRoleAssignment { $null }
-        function New-SIRoleAssignment { $Fake.RbacGranted = $true }
-        function Set-SIAzContext { }
-        # 2026-11-01: a new client secret goes only to Key Vault (the vault is checked before anything is created)
-        $Fake.KvPut = $null
-        function Get-SIKeyVault { param($VaultName, $SubscriptionId) if ($VaultName -eq 'kv-test') { [pscustomobject]@{ VaultName = 'kv-test' } } }
-        function Invoke-SIAzRestRequest { param($Method, $Uri, $Audience, $Body, $What) $Fake.KvPut = @{ Method = $Method; Uri = $Uri; Body = $Body }; $null }
-
-        $out = & $script:Spn -DisplayName 'SecurityInsight (test)' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage KeyVault -KeyVaultName 'kv-test' -SkipTenantRbac 6>$null
-        $out = @($out)[-1]
-
-        $out.AppId | Should -Be 'app-id'
-        $out.ObjectId | Should -Be 'sp-obj'
-        $out.CredValue | Should -BeNullOrEmpty -Because 'the secret is never handed back'
-        $out.KvName | Should -Be 'kv-test'; $out.KvSecretName | Should -Be 'SI-SPN-Secret'
-        $Fake.KvPut.Method | Should -Be 'PUT'; $Fake.KvPut.Uri | Should -Match '^https://kv-test\.vault\.azure\.net/secrets/SI-SPN-Secret'
-        ($Fake.KvPut.Body | ConvertFrom-Json).value | Should -BeExactly 'new-secret'
-        $out.ExpiresUtc | Should -Be ([datetime]::new(2028, 10, 3, 10, 0, 0, [DateTimeKind]::Utc))
-        $out.ConsentStatus | Should -Be 'granted'
-
-        $grants = @($Fake.Requests | Where-Object { $_.Method -eq 'POST' -and $_.Url -like '*/servicePrincipals/sp-obj/appRoleAssignments' } | ForEach-Object { BodyOf $_ })
-        # every Graph role except the one already held, plus MTP + MDE -- each to the SI service principal
-        @($grants | ForEach-Object { $_.appRoleId } | Sort-Object) | Should -Be @(@($Fake.GraphRoles | ForEach-Object { $_.id } | Where-Object { $_ -ne 'g-User.Read.All' }) + 'mde-r' + 'mde-s' + 'mde-v' + 'mtp-r' | Sort-Object)
-        @($grants | Where-Object { $_.principalId -ne 'sp-obj' }).Count | Should -Be 0
-        @($grants | Where-Object { $_.appRoleId -like 'g-*' -and $_.resourceId -ne 'graph-sp' }).Count | Should -Be 0
-        ($grants | Where-Object { $_.appRoleId -eq 'mtp-r' }).resourceId | Should -Be 'mtp-sp'
-        ($grants | Where-Object { $_.appRoleId -eq 'mde-r' }).resourceId | Should -Be 'mde-sp'
-
-        $app = BodyOf ($Fake.Requests | Where-Object { $_.Method -eq 'POST' -and $_.Url -like '*/v1.0/applications' })
-        $app.displayName | Should -Be 'SecurityInsight (test)'; $app.signInAudience | Should -Be 'AzureADMyOrg'
-        (BodyOf ($Fake.Requests | Where-Object { $_.Method -eq 'POST' -and $_.Url -like '*/v1.0/servicePrincipals' })).appId | Should -Be 'app-id'
-        (BodyOf ($Fake.Requests | Where-Object { $_.Url -like '*/addPassword' })).passwordCredential.displayName | Should -BeLike 'SI-Wizard-*'
-        $Fake.RbacGranted | Should -BeFalse -Because 'no role on the subscription any more (2026-10-31); -SkipTenantRbac skips the management-group Reader'
-    }
-    It 'refuses a Graph sign-in to another tenant, and a service principal without the permissions, before writing anything' {
-        $Fake.Router = { param($r) throw "no request expected: $($r.Method) $($r.Url)" }
-        $SIGraphRestTokenSource = { New-FakeJwt @{ tid = 'other-tenant'; upn = 'admin@contoso.example'; scp = 'Directory.AccessAsUser.All' } }
-        { & $script:Spn -DisplayName 'x' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage KeyVault -KeyVaultName 'kv-test' 6>$null } | Should -Throw '*tenant mismatch*Start-SetupWizard.ps1 -TenantId tenant-1*'
-        $SIGraphRestTokenSource = { New-FakeJwt @{ tid = 'tenant-1'; appid = 'invardia'; roles = @('Application.ReadWrite.OwnedBy') } }
-        { & $script:Spn -DisplayName 'x' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage KeyVault -KeyVaultName 'kv-test' 6>$null } | Should -Throw '*missing required permissions: AppRoleAssignment.ReadWrite.All,Directory.Read.All*'
-        $Fake.Requests.Count | Should -Be 0
-    }
-    It 'NEGATIVE (2026-11-01): a client secret handed back to the caller (Inline), or a Key Vault that is not there, is refused BEFORE the app or its secret is created' {
-        $SIGraphRestTokenSource = { New-FakeJwt @{ tid = 'tenant-1'; upn = 'admin@contoso.example'; scp = 'Directory.AccessAsUser.All'; app_displayname = 'Azure PowerShell' } }
-        $Fake.Router = { param($r) throw "no request expected: $($r.Method) $($r.Url)" }
-        function Get-SISetupAzureContext { [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = 'tenant-1' }; Subscription = [pscustomobject]@{ Id = 'sub-1'; Name = 'sub' }; Account = [pscustomobject]@{ Id = 'admin@contoso.example'; Type = 'User' } } }
-        function Get-SIKeyVault { param($VaultName, $SubscriptionId) $null }
-        { & $script:Spn -DisplayName 'x' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage Inline 6>$null } | Should -Throw "*CredStorage 'Inline' is refused for a client secret*Nothing was created*"
-        { & $script:Spn -DisplayName 'x' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage KeyVault 6>$null } | Should -Throw '*-KeyVaultName is required*'
-        { & $script:Spn -DisplayName 'x' -TenantId 'tenant-1' -SubscriptionId 'sub-1' -CredKind Secret -CredStorage KeyVault -KeyVaultName 'kv-gone' 6>$null } | Should -Throw "*Key Vault 'kv-gone' not found*nothing was created*"
-        @($Fake.Requests | Where-Object { $_.Method -ne 'GET' }).Count | Should -Be 0 -Because 'no app, no service principal, no secret'
-    }
-}
+# (DATA-SI3-B007: New-SISpn.ps1, Start-SetupWizard.ps1 and the unattended setup are retired with the server-install route)
 
 Describe 'asset tagging reaches Graph and Defender over REST' {
     BeforeEach { Reset-Fake }
@@ -416,9 +330,6 @@ Describe 'wiring: no Microsoft.Graph SDK left' {
     }
     It 'every rerouted setup script goes through SI-GraphRest' {
         $want = @{
-            'setup\ConfigWizard\backend\New-SISpn.ps1'       = @('Find-SIGraphApplication', 'New-SIGraphApplication', 'Find-SIGraphServicePrincipal', 'New-SIGraphServicePrincipal', 'Add-SIGraphApplicationPassword', 'Set-SIGraphApplicationCertificate', 'Get-SIGraphKeyCredentialThumbprint', 'Get-SIGraphAppRoleAssignments', 'New-SIGraphAppRoleAssignment', 'Get-SIGraphContext', 'Get-SIGraphMissingScopes')
-            'setup\ConfigWizard\Start-SetupWizard.ps1'       = @('Get-SIGraphContext', 'Get-SIGraphMissingScopes', 'Get-SIGraphUserDirectoryRoleNames')
-            'Setup-SecurityInsight-Unattended.ps1'           = @('Get-SIGraphContext', 'Get-SIGraphAccessToken')
             'engine\asset-tagging\AssetTagging.ps1'          = @('Get-ATSpnAccessToken', 'Invoke-ATGraphRequest', 'Get-ATDefenderHeaders')
         }
         foreach ($rel in $want.Keys) {

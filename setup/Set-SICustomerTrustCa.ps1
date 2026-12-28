@@ -12,7 +12,8 @@
     every update. Only trust anchors are ADDED: the public CAs stay trusted and no TLS check is switched off.
     Azure Resource Manager only (the Invardia Support app's session, no Key Vault data-plane right): the secret is written
     and read back through ARM (its metadata -- the value is never read back); -Remove takes the certificate off every app and
-    job, then marks the removal on the vault and disables the secret. No PowerShell module, no az CLI.
+    job, then disables the secret and then marks the removal on the vault. A removal that stops half-way says what stands now
+    and prints the command to run again. No PowerShell module, no az CLI.
 
 .PARAMETER Path
     The PEM file with the CA certificate(s) (BEGIN CERTIFICATE blocks).

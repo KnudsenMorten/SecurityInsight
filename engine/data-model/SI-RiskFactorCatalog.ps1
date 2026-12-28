@@ -27,6 +27,11 @@
 if (-not (Get-Command -Name Get-SIConditionFields -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-Conditions.ps1') }
 
 $script:SIRiskFactorScopingFields = @('si_identity_type', 'si_class')
+# (3.1.114) a function of this file reads its constant through a function, never $script:X: PowerShell resolves $script: at RUN time,
+# in the script that CALLS the function. setup\Import-SIProSettings.ps1 -Apply -CreateSchema loads this file (through the settings
+# layer) and calls setup\Publish-SITemplates.ps1, which finds the functions loaded, skips its own load and read an EMPTY list in its
+# own script scope -- every shipped risk factor was refused. The automatic update never had this: its image has no settings layer.
+function Get-SIRiskFactorScopingFields { @('si_identity_type', 'si_class') }
 
 function Get-SIRiskFactorConditionLeaves {
     <# PURE. Every leaf condition (field / op / value) of a condition group. #>
@@ -59,7 +64,7 @@ function Get-SIRiskFactorProofFields {
             $fields = @()
             foreach ($e in (Get-SIValueList (Get-SIItemValue $Lists[$v] 'entries'))) { foreach ($x in (Get-SIConditionFields (Get-SIItemValue $e 'when'))) { $fields += $x } }
         }
-        foreach ($x in $fields) { if ($x -and $script:SIRiskFactorScopingFields -notcontains $x -and -not $out.Contains($x)) { $out.Add($x) } }
+        foreach ($x in $fields) { if ($x -and @(Get-SIRiskFactorScopingFields) -notcontains $x -and -not $out.Contains($x)) { $out.Add($x) } }
     }
     return , $out
 }
@@ -287,6 +292,7 @@ function Format-SICiUnknownFactorLine {
 #     counted. An old date on it is no proof of staleness (#546: on-premises logons may be newer).
 # ================================================================================================================
 $script:SICiSignInWindowDays = @{ user = 180; guest = 90 }
+function Get-SICiSignInWindowDays { @{ user = 180; guest = 90 } }   # (read through this function: see Get-SIRiskFactorScopingFields)
 
 function Get-SICiSignInEvidence {
     <# PURE. One identity CI -> @{ Seen = the newest sign-in any connected source saw (UTC [datetime] or $null);
@@ -328,7 +334,7 @@ function Add-SICiUnknownSignInCount {
         if ((ConvertTo-SIBoolOrNull (Get-SIItemValue $c 'si_account_enabled')) -eq $false) { continue }
         $ext = ((ConvertTo-SIBoolOrNull (Get-SIItemValue $c 'si_is_external')) -eq $true) -or (@('Accepted', 'PendingAcceptance') -contains [string](Get-SIItemValue $c 'si_external_user_state'))
         $kind = 'user'; if ($ext) { $kind = 'guest' }
-        $win = [int]$script:SICiSignInWindowDays[$kind]
+        $win = [int](Get-SICiSignInWindowDays)[$kind]
         if ($null -ne (Get-SICiSignInDays -Ci $c -WindowDays $win -Now $Now)) { continue }
         $created = ConvertTo-SIUtcOrNull (Get-SIItemValue $c 'si_created')
         if ($null -ne $created -and ($Now.ToUniversalTime().Date - $created.Date).TotalDays -le $win) { continue }
@@ -346,7 +352,7 @@ function Format-SICiUnknownSignInLine {
     if ($Counts.ContainsKey('user')) { $u = [int]$Counts['user'] }
     if ($Counts.ContainsKey('guest')) { $g = [int]$Counts['guest'] }
     if ($u + $g -eq 0) { return '' }
-    return ('CIs: last sign-in unknown for {0} account(s) in this build ({1} user(s) with no sign-in seen in {2} days, {3} guest(s) with none in {4} days) -- no source that sees their on-premises sign-ins (Active Directory) is connected, so they are NOT listed as inactive; a sign-in Entra or Defender for Identity sees shows them as active.' -f ($u + $g), $u, $script:SICiSignInWindowDays['user'], $g, $script:SICiSignInWindowDays['guest'])
+    return ('CIs: last sign-in unknown for {0} account(s) in this build ({1} user(s) with no sign-in seen in {2} days, {3} guest(s) with none in {4} days) -- no source that sees their on-premises sign-ins (Active Directory) is connected, so they are NOT listed as inactive; a sign-in Entra or Defender for Identity sees shows them as active.' -f ($u + $g), $u, (Get-SICiSignInWindowDays)['user'], $g, (Get-SICiSignInWindowDays)['guest'])
 }
 
 function Test-SIRiskFactorRules {
@@ -370,6 +376,7 @@ function Test-SIRiskFactorRules {
 # #559 RISK FACTOR MODEL V2 -- every factor: shortName, name (description), appliesTo, group, class, impact 1-5, state
 # ================================================================================================================
 $script:SIRiskFactorGroups = @('Exposure', 'Device health', 'Identity', 'Privilege', 'Apps', 'Importance', 'Exploitability', 'Impact', 'Severity', 'Lifecycle')
+function Get-SIRiskFactorGroupNames { @('Exposure', 'Device health', 'Identity', 'Privilege', 'Apps', 'Importance', 'Exploitability', 'Impact', 'Severity', 'Lifecycle') }   # (read through this function: see Get-SIRiskFactorScopingFields)
 
 function Get-SIRiskFactorClass {
     <# PURE. 'builtin' or 'optional'. A factor WITHOUT a class is treated as builtin -- the contract the web app is built
@@ -474,7 +481,7 @@ function Get-SIRiskFactorLegend {
                 Id          = [string](Get-SIItemValue $f 'id')
             })
     }
-    $gIdx = @{}; for ($i = 0; $i -lt $script:SIRiskFactorGroups.Count; $i++) { $gIdx[$script:SIRiskFactorGroups[$i]] = $i }
+    $gIdx = @{}; $grpNames = @(Get-SIRiskFactorGroupNames); for ($i = 0; $i -lt $grpNames.Count; $i++) { $gIdx[$grpNames[$i]] = $i }
     $sorted = @($rows | Sort-Object -Property @{ Expression = { if ($_.AppliesTo -eq 'Asset') { 0 } else { 1 } } }, @{ Expression = { if ($gIdx.ContainsKey($_.Group)) { $gIdx[$_.Group] } else { 99 } } }, ShortName)
     return , $sorted
 }
@@ -503,7 +510,7 @@ function Test-SIRiskFactorModelV2 {
     }
     if (-not ([string](Get-SIItemValue $Factor 'name')).Trim()) { $p.Add("risk-factors/${id}: no name (the description the GUI shows)") }
     $g = [string](Get-SIItemValue $Factor 'group')
-    if ($script:SIRiskFactorGroups -cnotcontains $g) { $p.Add("risk-factors/${id}: group '$g' ($($script:SIRiskFactorGroups -join ', '))") }
+    $grpNames = @(Get-SIRiskFactorGroupNames); if ($grpNames -cnotcontains $g) { $p.Add("risk-factors/${id}: group '$g' ($($grpNames -join ', '))") }
     $cl = Get-SIItemValue $Factor 'class'
     if ($null -ne $cl -and @('builtin', 'optional') -cnotcontains [string]$cl) { $p.Add("risk-factors/${id}: class '$cl' (builtin | optional)") }
     $imp = ConvertTo-SINumberOrNull (Get-SIItemValue $Factor 'impact')

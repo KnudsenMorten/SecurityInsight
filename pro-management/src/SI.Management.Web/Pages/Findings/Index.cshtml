@@ -11,8 +11,8 @@
     // 3.1.66 an earlier collection a merge changed that the data sync has not rebuilt yet says so
     var mergeMark = (await RebuildMarkReader.MarksAsync(default)).MergeOf(shownId);
     var shownMark = shownId is not null && marks.TryGetValue(shownId, out var sm) ? sm : null;
-    // per report (owner 2026-10-19): only when the findings shown can come from one of those reports (a report filter narrows it)
-    var partialNotice = SI.Management.Web.Collection.PartialNotice.For(shownMark, "/Findings", User.IsAdmin(), Model.Rep);
+    // a report its run could not finish is said by the run line of the layout -- narrowed by the report filter
+    SI.Management.Web.Collection.ReportAgeView.Shows(ViewContext.HttpContext, shownId, Model.Rep);
     var isAdmin = User.MayChange();   // Delegated stages inside its scopes; the server checks role + scope (#253)
     // #252: every reader may REQUEST an exemption; staging one follows the role framework (#253)
     var canSelect = User.IsReader();
@@ -86,7 +86,7 @@
 <partial name="~/Pages/Shared/_LifecycleChoice.cshtml" model="SI.Management.Web.Pages.LifecycleChoice.For(ViewContext.HttpContext.Request, Model.Lifecycle)" />
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 @if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
-@if (partialNotice is not null) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="partialNotice" /> }
+@if (shownMark is { PerReport: false }) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="shownMark" /> }
 @if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 
 @* the filter form: the collection is picked here (it submits on change); the search, the filters, the sort and the size
@@ -134,19 +134,19 @@
                             @foreach (var c in cols)
                             {
                                 var n = rowCells.Where(p => (Model.PivotCols == "domain" ? p.Domain : p.Severity) == c).Sum(p => p.Findings);
-                                <td class="@Heat(n)">@if (n > 0) { <a href="@(Model.PivotCols == "domain" ? Model.Link(("tier", t), ("dom", c)) : Model.Link(("tier", t), ("sev", c)))">@Fmt.Int(n)</a> }</td>
+                                <td class="@Heat(n)">@if (n > 0) { <a href="@(Model.PivotCols == "domain" ? Model.Link(("tier", t), ("dom", c)) : Model.Link(("tier", t), ("sev", c)))">@Found.Cell(n)</a> } else if (!Found.Now.Complete) { @Found.Cell(n) }</td>
                             }
-                            <td><a href="@Model.Link(("tier", t))">@Fmt.Int(rowCells.Sum(p => p.Findings))</a></td>
+                            <td><a href="@Model.Link(("tier", t))">@Found.Cell(rowCells.Sum(p => p.Findings))</a></td>
                         </tr>
                     }
                 </tbody>
             </table>
         </div>
-        <p class="hint">@Fmt.Int(Model.Pivot.Sum(p => p.Findings)) findings on @Fmt.Int(Model.Pivot.GroupBy(p => p.Tier).Sum(g => g.Max(x => x.Assets))) or more distinct assets.</p>
+        <p class="hint">@Found.Counted(Model.Pivot.Sum(p => p.Findings), "findings", "findings") on @Fmt.Int(Model.Pivot.GroupBy(p => p.Tier).Sum(g => g.Max(x => x.Assets))) or more distinct assets.</p>
     </section>
 
     <section class="card" aria-labelledby="h-list">
-        <h2 id="h-list">@Fmt.Int(r.Total) @(r.Total == 1 ? "finding" : "findings")</h2>
+        <h2 id="h-list">@Found.Counted(r.Total, "finding", "findings")</h2>
         @* THE view toolbar, one row (owner 2026-10-19): Search · Filters · Columns · Layout · Export. #589: the columns -- the
            finding's context, its CI with identifiers and context, every finding field; outside the selection form (the
            chooser is a form of its own) *@
@@ -181,7 +181,7 @@
         </div>
         @if (r.Rows.Count == 0)
         {
-            <p class="hint">No finding matches these filters.</p>
+            <p class="hint">@Found.Nothing("No finding matches these filters.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" />
         }
         else
         {

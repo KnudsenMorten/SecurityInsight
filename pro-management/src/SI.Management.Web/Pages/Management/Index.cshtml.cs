@@ -18,7 +18,7 @@ public sealed class IndexModel : PageModel
     public IndexModel(IProDataQueries q, ILogger<IndexModel> log) { _q = q; _log = log; }
 
     /// One day of the estate: what the tiles, the chart and the table show.
-    public sealed record Point(DateOnly Day, double? AverageRiskScore, long Findings, long TopSeverityFindings, long? Tier0Assets);
+    public sealed record Point(DateOnly Day, double? AverageRiskScore, long Findings, long TopSeverityFindings, long? Tier0Assets, string? CollectionId = null);
 
     [BindProperty(SupportsGet = true)] public int Days { get; set; } = 90;
     public IReadOnlyList<Point> Points { get; private set; } = Array.Empty<Point>();
@@ -43,7 +43,7 @@ public sealed class IndexModel : PageModel
             Error = "The risk score could not be read: " + ViewerError.Text(ex);
         }
         Chart = new ChartSpec("risk-trend", "line", Points.Select(p => Fmt.Day(p.Day)).ToList(),
-            new[] { new ChartSeries("Average risk score per finding", Points.Select(p => ScoreFormat.Round(p.AverageRiskScore)).ToList(), 1) }, "Average risk score per finding",
+            new[] { new ChartSeries("Average risk score per finding", Points.Select(p => Found.Of(p.CollectionId).Complete ? ScoreFormat.Round(p.AverageRiskScore) : null).ToList(), 1) }, "Average risk score per finding",
             $"Average risk score per finding per day, last {Days} days");
     }
 
@@ -54,6 +54,6 @@ public sealed class IndexModel : PageModel
         {
             var findings = g.Sum(c => c.Findings);
             return new Point(g.Key, findings > 0 ? g.Sum(c => c.ScoreTotal) / findings : null, findings, g.Sum(c => c.TopSeverityFindings),
-                g.FirstOrDefault(c => c.Dimension == "0")?.Assets ?? (g.Any(c => c.Assets is not null) ? 0 : null));
+                g.FirstOrDefault(c => c.Dimension == "0")?.Assets ?? (g.Any(c => c.Assets is not null) ? 0 : null), g.Select(c => c.CollectionId).FirstOrDefault(c => c is not null));
         }).ToList();
 }

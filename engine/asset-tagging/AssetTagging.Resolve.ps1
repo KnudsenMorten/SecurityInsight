@@ -2,7 +2,7 @@
 <#
     SECURITYINSIGHT -- WHERE THE ASSET-TAGGING ENGINE FINDS ITS RULES AND ITS CONFIG (one resolution, three readers).
 
-    The launchers (launcher\asset-tagging\launcher.*.ps1), the engine (engine\asset-tagging\AssetTagging.ps1) and the Pro
+    The engine (engine\asset-tagging\AssetTagging.ps1) and the Pro
     importer (setup\Import-SIProSettings.ps1, #275 R3) all call THESE functions, so the importer looks exactly where a run
     looks -- a customisation kept anywhere the engine reads is found, and nothing the engine would not read is imported.
     The rules are the ones 2.2 shipped, moved here unchanged (2.2.460: launcher.internal-vm.ps1 "SettingsPath resolution",
@@ -92,7 +92,7 @@ function Resolve-SIAssetTaggingFiles {
 }
 
 # =====================================================================================================================
-#  THE RUN MODE of the Community server launcher (launcher\asset-tagging\launcher.community-vm.ps1)
+#  THE RUN MODE of an asset-tagging run (the server launchers are gone, DATA-SI3-B007; the job uses the same rule)
 #  Operator decision 2026-10-07: asset tagging is REPORT ONLY by default -- as the Pro container job already is. Writing
 #  is asked for explicitly: -Apply on the run, or $global:SI_AssetTagging_Apply = $true in the configuration.
 # =====================================================================================================================
@@ -145,66 +145,3 @@ function Get-SIAssetTaggingRunModeLine {
     }
 }
 
-function Get-SIAssetTaggingReportOnlyNoticeLines {
-    <# PURE. The one-time notice when the DEFAULT made a run report only. -RanBefore: this install ran asset tagging
-       before (it wrote tags then, unless it was started with -WhatIfMode). #>
-    param([bool]$RanBefore = $false)
-    if ($RanBefore) {
-        return @(
-            'Asset tagging is now REPORT ONLY by default. Earlier versions wrote tags whenever the script ran without -WhatIfMode; from this version a run writes only when you ask for it.',
-            ' - This run changed nothing. It logged every tag the rules would set (console, run log and SI_AssetTagActivity_CL).',
-            ' - To write tags again on every run: set $global:SI_AssetTagging_Apply = $true in config\SecurityInsight.custom.ps1. For one run: add -Apply.',
-            ' - This notice is shown once.'
-        )
-    }
-    @(
-        'Asset tagging is REPORT ONLY by default: it logs every tag the rules would set and changes nothing.',
-        ' - To write tags: set $global:SI_AssetTagging_Apply = $true in config\SecurityInsight.custom.ps1, or add -Apply to one run. Its identity also needs the write grants (setup\Grant-SIIdentity.ps1 -Tagging).',
-        ' - This notice is shown once.'
-    )
-}
-
-function Test-SIAssetTaggingRanBefore {
-    <# Did this install run asset tagging before this run? Its run logs (asset-tagging_*.log in -LogDir) older than
-       -Before, other than -ExcludePath (this run's own log). Never throws. #>
-    param([string]$LogDir, [datetime]$Before = [datetime]::Now, [string]$ExcludePath)
-    try {
-        if (-not $LogDir -or -not (Test-Path -LiteralPath $LogDir)) { return $false }
-        $old = @(Get-ChildItem -LiteralPath $LogDir -Filter 'asset-tagging_*.log' -File -ErrorAction SilentlyContinue |
-                 Where-Object { $_.LastWriteTime -lt $Before -and (-not $ExcludePath -or $_.FullName -ne $ExcludePath) })
-        return ($old.Count -gt 0)
-    } catch { return $false }
-}
-
-function Invoke-SIAssetTaggingReportOnlyNotice {
-    <#
-        Shows the report-only notice ONCE per install (notice id 'asset-tagging-report-only' in the install state the
-        first-run layer keeps, engine\_shared\SI-FirstRun.ps1: logs\state\install-state.json). Only when the DEFAULT made
-        this run report only -- a run that asked for report only, or for writing, is not told. -Store: as
-        Read-SIInstallState (file | memory). -RanBefore: { } -> bool, evaluated only when the notice is due.
-        Returns @{ Shown; RanBefore; Lines }. Never throws; an unreadable state shows nothing (never on every run).
-    #>
-    param([Parameter(Mandatory)]$Mode, [Parameter(Mandatory)][hashtable]$Store, [scriptblock]$RanBefore)
-    $res = [pscustomobject]@{ Shown = $false; RanBefore = $false; Lines = @() }
-    try {
-        if ($Mode.Apply -or $Mode.Source -ne 'default') { return $res }
-        if (-not (Get-Command -Name Read-SIInstallState -ErrorAction SilentlyContinue)) { return $res }
-        $id = 'asset-tagging-report-only'
-        $read = Read-SIInstallState -Store $Store
-        if (-not $read.Ok) { return $res }
-        $state = $read.State
-        if ($state -and -not (Test-SINoticeDue -State $state -Id $id)) { return $res }
-        $before = $false
-        if ($RanBefore) { try { $before = [bool](& $RanBefore) } catch { $before = $false } }
-        if (-not $state) {
-            $ev = if ($before) { @('earlier-asset-tagging-runs') } else { @() }
-            $state = New-SIInstallState -Origin $(if ($before) { 'upgraded' } else { 'fresh' }) -Evidence $ev -Version ''
-        }
-        $lines = @(Get-SIAssetTaggingReportOnlyNoticeLines -RanBefore $before)
-        Write-SINoticeLines -Lines $lines
-        Add-SINoticeShown -State $state -Id $id
-        $null = Save-SIInstallState -Store $Store -State $state
-        $res.Shown = $true; $res.RanBefore = $before; $res.Lines = $lines
-    } catch { Write-Verbose ('asset-tagging notice skipped: {0}' -f $_.Exception.Message) }
-    $res
-}

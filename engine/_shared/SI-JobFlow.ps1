@@ -11,12 +11,12 @@
     the group waits for all of its members. Per step: Enabled, OnFailure (stop | continue | skip-dependents -- the
     default skips only the steps that NEED the failed one, transitively, from config\job-flow.locked.json) and a timeout.
 
-    This file is the ENGINE-SIDE half and is host-neutral:
-      * the definition (JSON, the same shape the web app writes to cfg.JobFlow and a VM keeps in
-        config\job-flow.custom.json) -- read, validated, defaulted;
-      * the RUNNER (Invoke-SIJobFlow) -- pure over its seams: -Start / -Poll / -Stop (ARM in a container job, local
-        processes on a VM, a fake in tests), -Save (the run record), -Now / -Sleep (the clock);
-      * the adapters: ARM (container), local process (VM), and three run-record stores (file, blob, Pro SQL).
+    This file is the ENGINE-SIDE half:
+      * the definition (JSON, the same shape the web app writes to cfg.JobFlow) -- read, validated, defaulted;
+      * the RUNNER (Invoke-SIJobFlow) -- pure over its seams: -Start / -Poll / -Stop (ARM in a container job, a fake in
+        tests), -Save (the run record), -Now / -Sleep (the clock);
+      * the adapters: ARM, and the run-record store in the settings database (DATA-SI3-B004/B007: the server route's local
+        processes and the file / blob stores are gone; tests keep file doubles in tests\pester\_SIFlowFileStores.ps1).
 
     🔒 A STEP NEVER RUNS TWICE. The run record is saved BEFORE a step is started (state Starting) and again with the
     execution name once it has. A runner that crashes and is started again RESUMES the record: a Running step is polled
@@ -34,6 +34,16 @@ $script:SIJobFlow = @{
     TickCron    = '*/5 * * * *'
     Final       = @('Success', 'Failed', 'TimedOut', 'Interrupted', 'Skipped', 'Disabled')
     Failures    = @('Failed', 'TimedOut', 'Interrupted')
+    # 3.1.122: a paid job that did nothing because of the licence ends its execution well and says so in its run log (Set-SILicenceNotRun,
+    # engine\SI-FeatureCatalog.ps1). Its step stays Success for the run (what needs it goes on, nothing is mailed), with this class and the
+    # job's own words -- and is counted as a good run nowhere. LicenceJobs = the steps that can end so.
+    LicenceNotRunClass = 'licence-not-run'
+    LicenceJobs        = @('asset-cmdb', 'asset-cmdb-sql', 'asset-vulnerabilities', 'asset-vulns-servicenow')
+    # What Invardia is told of it (its answer 2026-12-25): LastRun.steps[].result 'skipped' and a step left out of the good-step numbers
+    # (StepsOk, the summary, the estimate) -- on, it takes them today; LastRun.result is not changed by it; no reason text is sent.
+    # THE SWITCH is for Jobs[].lastResult 'skipped' ONLY: on since Invardia takes the word there and counts it as no failure
+    # (2026-12-25). Off = 'succeeded'
+    SendLicenceNotRun  = $true
     # a RUN that has ended (#700: Cancelled = ended on purpose by a person or by the updater; never resumed)
     RunFinished = @('Succeeded', 'Failed', 'Stopped', 'Cancelled')
     ArmApi      = '2025-07-01'
@@ -483,7 +493,7 @@ function Update-SIJobFlowDefaultLayout {
 
 function ConvertFrom-SIJobFlowJson {
     <#
-        PURE. A definition from its JSON (camelCase, as the web app and config\job-flow.custom.json write it). Missing
+        PURE. A definition from its JSON (camelCase, as the web app writes it to cfg.JobFlow). Missing
         fields take their defaults; nothing is validated here (Test-SIJobFlowDefinition does).
         #306: schema 2 (stages[], each with its steps) is read as it is; a schema-1 flow (one steps[] list) is MIGRATED
         in memory (ConvertFrom-SIPipelineSchema1: lossless, .Migrated + .MigrationNotes) -- every reader reads both.
@@ -2242,7 +2252,7 @@ function Invoke-SIJobFlow {
     #>
     param(
         [Parameter(Mandatory)]$Definition,
-        # an adapter object (New-SIJobFlowArmSeams / New-SIJobFlowVmSeams) -- or the three scriptblocks below
+        # an adapter object (New-SIJobFlowArmSeams) -- or the three scriptblocks below
         $Seams,
         [scriptblock]$Start,
         [scriptblock]$Poll,
@@ -2301,7 +2311,7 @@ function Invoke-SIJobFlow {
         $Progress,
         [int]$SilentAfterMinutes = $script:SIJobFlow.SilentAfterMinutes,
         [int]$ProgressCheckMinutes = $script:SIJobFlow.ProgressCheckMinutes,
-        # a run-record store (New-SIJobFlowFileStore / -BlobStore / -SqlStore): its Save() is used when -Save is not given
+        # a run-record store (New-SIJobFlowSqlStore, or a test double): its Save() is used when -Save is not given
         $Store,
         [scriptblock]$Save,
         # 3.1.107 (a customer install 2026-12-19, run 71db26e5): ONE refused database sign-in at a save threw out of the run --
@@ -3195,9 +3205,19 @@ function Invoke-SIJobFlow {
             $clsLine = Set-SIPipelineClassifierSkipped -Step $st -EndReason ([string]$clsEndWhy)
             if ($clsLine) { & $Log 'WARN' ('step {0} {1}: {2}' -f $st.Order, $st.Job, $clsLine) }
         }
+        # 3.1.122: a paid job that did nothing because of the licence -- read from its own run log, never from the licence of today
+        if ($ended -and [string]$st.State -eq 'Success' -and $StepLogs -and @($script:SIJobFlow.LicenceJobs) -contains (Get-SIJobFlowKey ([string]$st.Job))) {
+            $began = if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $tNow }
+            try {
+                $lnl = if ($StepLogs -is [scriptblock]) { & $StepLogs $st.Job $began $tNow } else { $StepLogs.Read([string]$st.Job, $began, $tNow) }
+                $lnText = if ($lnl -and $lnl.PSObject.Properties['Lines']) { Get-SIJobFlowLicenceNotRunText -Lines @($lnl.Lines) } else { '' }
+                if ($lnText) { $st.ErrorClass = [string]$script:SIJobFlow.LicenceNotRunClass; $st.Error = $lnText }
+            } catch { & $Log 'WARN' ('step {0} {1}: its run log could not be read ({2})' -f $st.Order, $st.Job, $_.Exception.Message) }
+        }
         if ($ended) {
             $st.EndedUtc = if ($adoptedEnd -and [string]$st.State -ne 'Starting' -and [string]$st.State -ne 'Running') { $adoptedEnd } else { $tNow }
-            & $Log $(if ($st.State -eq 'Success') { 'INFO' } else { 'WARN' }) ('step {0} {1}: {2}{3}' -f $st.Order, $st.Job, $st.State.ToLowerInvariant(), $(if ($st.Error) { ' -- ' + $st.Error } else { '' }))
+            if (Test-SIJobFlowLicenceNotRun $st) { & $Log 'INFO' ('step {0} {1}: {2}' -f $st.Order, $st.Job, $st.Error) }
+            else { & $Log $(if ($st.State -eq 'Success') { 'INFO' } else { 'WARN' }) ('step {0} {1}: {2}{3}' -f $st.Order, $st.Job, $st.State.ToLowerInvariant(), $(if ($st.Error) { ' -- ' + $st.Error } else { '' })) }
             # #882: a step that ended without success leaves no worker running for it (its producer died or was stopped;
             # its queue workers would go on writing for a run nobody finishes)
             if ($st.State -ne 'Success') { & $stopStepWork $st }
@@ -3321,15 +3341,35 @@ function Invoke-SIJobFlow {
         if ($state.Note.Length -gt 400) { $state.Note = $state.Note.Substring(0, 400) }
     }
     & $saveNow
-    & $Log $(if ($state.State -eq 'Succeeded') { 'INFO' } else { 'WARN' }) ('flow run {0}: {1} ({2})' -f $state.FlowRunId, $state.State.ToLowerInvariant(), (Get-SIJobFlowSummary -State $state))
+    & $Log $(if ($state.State -eq 'Succeeded') { 'INFO' } else { 'WARN' }) ('flow run {0}: {1} ({2})' -f $state.FlowRunId, $state.State.ToLowerInvariant(), (Get-SIJobFlowSummary -State $state -NotRun))
     $state | Add-Member -NotePropertyName Outcome -NotePropertyValue $decision -Force
     $state
 }
 
 function Get-SIJobFlowSummary {
-    <# PURE. "12 success, 1 failed, 2 skipped" -- the run's step outcomes in one line (run health + telemetry). #>
-    param([Parameter(Mandatory)]$State)
-    (@($State.Steps) | Group-Object State | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name.ToLowerInvariant() }) -join ', '
+    <# PURE. "12 success, 1 failed, 2 skipped" -- the run's step outcomes in one line (run health + telemetry). -NotRun: a step that did
+       nothing because of the licence is counted as "did not run", never as success (the runner's own log); -Reported: as "skipped",
+       the word Invardia knows (the line that is reported). #>
+    param([Parameter(Mandatory)]$State, [switch]$NotRun, [switch]$Reported)
+    (@($State.Steps) | Group-Object { if (($NotRun -or $Reported) -and (Test-SIJobFlowLicenceNotRun $_)) { $(if ($Reported) { 'Skipped' } else { 'did not run' }) } else { [string]$_.State } } | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name.ToLowerInvariant() }) -join ', '
+}
+
+function Test-SIJobFlowLicenceNotRun {
+    <# PURE. 3.1.122: a step whose paid job did nothing because of the licence (State Success, class 'licence-not-run'). #>
+    param([AllowNull()]$Step)
+    ($null -ne $Step) -and ([string]$Step.State -eq 'Success') -and ([string]$Step.ErrorClass -eq [string]$script:SIJobFlow.LicenceNotRunClass)
+}
+
+function Get-SIJobFlowLicenceNotRunText {
+    <# PURE. "Did not run: <reason>" from the marker line a paid job writes in its run log (Set-SILicenceNotRun), or ''. #>
+    param([AllowEmptyCollection()][AllowNull()][AllowEmptyString()][string[]]$Lines = @())
+    foreach ($l in @($Lines)) { if ([string]$l -cmatch '\[LICENCE\] (Did not run: .+?)\s*$') { return [string]$Matches[1] } }
+    ''
+}
+
+function Test-SIUplinkLicenceNotRunOn {
+    <# Does Jobs[].lastResult say 'skipped' for a job that did not run because of the licence? OFF until Invardia takes it for SecurityInsight. #>
+    [bool]$script:SIJobFlow.SendLicenceNotRun
 }
 
 function Get-SIJobFlowExitReason {
@@ -3351,9 +3391,11 @@ function Test-SIJobFlowStepThrottled {
 }
 
 function Get-SIJobFlowStepExitReason {
-    <# PURE. #532: a step's run-health ExitReason -- 'throttled' for a throttled step, else Get-SIJobFlowExitReason. #>
+    <# PURE. #532: a step's run-health ExitReason -- 'throttled' for a throttled step, 'skipped' for a paid job that did nothing because of
+       the licence (3.1.122), else Get-SIJobFlowExitReason. #>
     param([Parameter(Mandatory)]$Step)
     if (Test-SIJobFlowStepThrottled $Step) { return 'throttled' }
+    if (Test-SIJobFlowLicenceNotRun $Step) { return 'skipped' }
     Get-SIJobFlowExitReason ([string]$Step.State)
 }
 
@@ -3387,7 +3429,7 @@ function Get-SIJobFlowRunExitReason {
 }
 
 # =====================================================================================================================
-#  Adapters -- ARM (container), local processes (VM), run-record stores
+#  Adapters -- ARM, the run-record store
 # =====================================================================================================================
 function New-SIJobFlowSeams {
     <#
@@ -3630,71 +3672,6 @@ function Add-SIJobFlowCollectParts {
     }
 }
 
-function Get-SIJobFlowVmCommand {
-    <#
-        PURE. The command line a VM flow step runs: the step's launcher (-Flavour community-vm | internal-vm; the
-        internal launcher when only that one exists), Risk Analysis with -Summary / -Detailed, the updater as
-        Update-SecurityInsight.ps1 -Apply. $null for a job that has no VM launcher (a Pro container job).
-        Returns @{ File; Arguments }.
-    #>
-    param([Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][string]$Root, [string]$Flavour = 'community-vm')
-    $k = Get-SIJobFlowKey $Job
-    if ($k -eq 'updater') { return [pscustomobject]@{ File = (Join-Path $Root 'Update-SecurityInsight.ps1'); Arguments = @('-Apply') } }
-    $folder = switch ($k) { 'ptc' { 'privilege-tier-classifier' } 'risk-analysis-detailed' { 'risk-analysis' } default { $k } }
-    $extra = switch ($k) { 'risk-analysis' { @('-Summary') } 'risk-analysis-detailed' { @('-Detailed') } default { @() } }
-    $dir = Join-Path (Join-Path $Root 'launcher') $folder
-    foreach ($f in @($Flavour, 'community-vm', 'internal-vm') | Select-Object -Unique) {
-        $p = Join-Path $dir ('launcher.{0}.ps1' -f $f)
-        if (Test-Path -LiteralPath $p) { return [pscustomobject]@{ File = $p; Arguments = @($extra) } }
-    }
-    $null
-}
-
-function Get-SIJobFlowVmInstalled {
-    <# The flow keys that have a VM launcher under -Root (the VM's "installed jobs"; the updater when its script exists). #>
-    param([Parameter(Mandatory)][string]$Root, [string]$Flavour = 'community-vm', $Map)
-    if (-not $Map) { $Map = Get-SIJobFlowMap }
-    @($Map.DefaultFlow | Where-Object { Get-SIJobFlowVmCommand -Job $_ -Root $Root -Flavour $Flavour } | Where-Object { $_ -ne 'updater' -or (Test-Path -LiteralPath (Join-Path $Root 'Update-SecurityInsight.ps1')) })
-}
-
-function New-SIJobFlowVmSeams {
-    <#
-        Start / Poll / Stop on a VM: each step is its launcher in its own PowerShell process (as the per-engine scheduled
-        tasks ran them). The execution name is "<pid>@<process start time>", so a resumed runner can tell its own process
-        from a recycled process id. -Exe: powershell.exe (5.1, the launchers' runtime) by default.
-    #>
-    param([Parameter(Mandatory)][string]$Root, [string]$Flavour = 'community-vm', [string]$Exe = 'powershell.exe')
-    New-SIJobFlowSeams -Fields @{ Root = $Root; Flavour = $Flavour; Exe = $Exe; Procs = @{} } -Methods @{
-        Start = {
-            param($Job)
-            $c = Get-SIJobFlowVmCommand -Job $Job -Root $this.Root -Flavour $this.Flavour
-            if (-not $c) { throw ("{0} has no VM launcher (it runs as a container job only)" -f $Job) }
-            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $c.File)) + @($c.Arguments)
-            # -WindowStyle exists only on Windows (a VM host is Windows; elsewhere the process starts without it)
-            $spArgs = @{ FilePath = $this.Exe; ArgumentList = $argList; WorkingDirectory = $this.Root; PassThru = $true }
-            if ($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') { $spArgs['WindowStyle'] = 'Hidden' }
-            $p = Start-Process @spArgs
-            $name = '{0}@{1}' -f $p.Id, $p.StartTime.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-            $this.Procs[$name] = $p
-            $name
-        }
-        Poll = {
-            param($Job, $Execution)
-            # the process object this runner started holds its exit code; a resumed runner only has the id
-            $p = $this.Procs[[string]$Execution]
-            if (-not $p) {
-                $id, $started = ([string]$Execution) -split '@', 2
-                $q = Get-Process -Id ([int]$id) -ErrorAction SilentlyContinue
-                if ($q -and $q.StartTime.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) -eq $started) { return 'Running' }
-                throw ("the process of {0} ({1}) is no longer there and this runner did not start it -- its outcome is unknown" -f $Job, $Execution)
-            }
-            if (-not $p.HasExited) { return 'Running' }
-            if ($p.ExitCode -eq 0) { 'Succeeded' } else { 'Failed' }
-        }
-        Stop = { param($Job, $Execution) $id = ([string]$Execution -split '@', 2)[0]; Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue }
-    }
-}
-
 function Copy-SIJobFlowCancelled {
     <#
         PURE. #700: a run record that is CANCELLED in the store stays cancelled -- a runner that is still alive and saves its
@@ -3847,56 +3824,6 @@ function Get-SIJobFlowEndedStepStops {
     })
 }
 
-function New-SIJobFlowFileStore {
-    <# The run record as a JSON file (VM: <install>\data\flow\flow-run.json). Methods Load() / Save($State) / Cancelled($FlowRunId). #>
-    param([Parameter(Mandatory)][string]$Path)
-    New-SIJobFlowSeams -Fields @{ Path = $Path } -Methods @{
-        Load = { if (Test-Path -LiteralPath $this.Path) { ConvertFrom-SIJobFlowRunJson -Json ([IO.File]::ReadAllText($this.Path)) } else { $null } }
-        Cancelled = { param($FlowRunId) $s = $null; try { $s = $this.Load() } catch { $s = $null }; Get-SIJobFlowCancelledOf -Stored $s -FlowRunId $FlowRunId }
-        # #945: the wake-up check's close of one step (only while it is Running with that execution, in a run not ended)
-        CloseOpenStep = { param($FlowRunId, $Close) $s = $this.Load(); if (Set-SIJobFlowStepClosed -State $s -FlowRunId $FlowRunId -Close $Close) { $this.Save($s); 1 } else { 0 } }
-        StepRow = { param($FlowRunId, $Order) Get-SIJobFlowStepRowOf -State $this.Load() -FlowRunId $FlowRunId -Order $Order }
-        Save = {
-            param($State)
-            # #700: a run cancelled in the file stays cancelled (a live runner's later save does not undo it)
-            $old = $null; try { $old = $this.Load() } catch { $old = $null }
-            if ([string]$State.State -ne 'Cancelled') { $null = Copy-SIJobFlowCancelled -Stored $old -State $State }
-            $dir = Split-Path -Parent $this.Path
-            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-            $tmp = $this.Path + '.tmp'
-            # #945: a step the wake-up check closed is never written back to Running with the same execution
-            [IO.File]::WriteAllText($tmp, (Get-SIJobFlowSaveJson -State $State -Stored $old), (New-Object System.Text.UTF8Encoding($false)))
-            Move-Item -LiteralPath $tmp -Destination $this.Path -Force
-        }
-    }
-}
-
-function New-SIJobFlowBlobStore {
-    <# The run record as a blob (a Community container: <account>/sistate/flow/flow-run.json, OAuth as the job). #>
-    param([Parameter(Mandatory)][string]$Account, [string]$Container = 'sistate', [string]$Blob = 'flow/flow-run.json')
-    New-SIJobFlowSeams -Fields @{ Account = $Account; Container = $Container; Blob = $Blob } -Methods @{
-        Load = {
-            try {
-                $bytes = Get-SIBlobContent -Account $this.Account -Container $this.Container -Blob $this.Blob
-                if (-not $bytes -or $bytes.Length -eq 0) { return $null }
-                ConvertFrom-SIJobFlowRunJson -Json ([Text.Encoding]::UTF8.GetString($bytes))
-            } catch { if ("$($_.Exception.Message)" -match '404|BlobNotFound|ContainerNotFound|not found') { $null } else { throw } }
-        }
-        Cancelled = { param($FlowRunId) $s = $null; try { $s = $this.Load() } catch { $s = $null }; Get-SIJobFlowCancelledOf -Stored $s -FlowRunId $FlowRunId }
-        # #945: the wake-up check's close of one step (only while it is Running with that execution, in a run not ended)
-        CloseOpenStep = { param($FlowRunId, $Close) $s = $this.Load(); if (Set-SIJobFlowStepClosed -State $s -FlowRunId $FlowRunId -Close $Close) { $this.Save($s); 1 } else { 0 } }
-        StepRow = { param($FlowRunId, $Order) Get-SIJobFlowStepRowOf -State $this.Load() -FlowRunId $FlowRunId -Order $Order }
-        Save = {
-            param($State)
-            # #700: a run cancelled in the blob stays cancelled (a live runner's later save does not undo it)
-            $old = $null; try { $old = $this.Load() } catch { $old = $null }
-            if ([string]$State.State -ne 'Cancelled') { $null = Copy-SIJobFlowCancelled -Stored $old -State $State }
-            # #945: a step the wake-up check closed is never written back to Running with the same execution
-            $null = Set-SIBlobContent -Account $this.Account -Container $this.Container -Blob $this.Blob -Bytes ([Text.Encoding]::UTF8.GetBytes((Get-SIJobFlowSaveJson -State $State -Stored $old))) -ContentType 'application/json'
-        }
-    }
-}
-
 # ---- Pro: cfg.JobFlow (the definition), cfg.FlowRun + cfg.FlowStepRun (the run records) ------------------------------
 function Get-SIJobFlowSqlText {
     <# The T-SQL of the Pro store (one place; the LocalSql test runs it against sql\si-pro-settings.sql). #>
@@ -3907,7 +3834,7 @@ function Get-SIJobFlowSqlText {
         # per runner process; index reads: IX_FlowRun_Started, the steps by their primary key). SELECT *: Scope exists once
         # the schema is applied again (it only adds); a run without it counts as the pipeline.
         'RecentRuns' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL SELECT TOP ($recent) * FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC;" }
-        'RecentSteps' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL AND OBJECT_ID(N'cfg.FlowStepRun') IS NOT NULL SELECT s.FlowRunId, s.Job, s.State, s.StartedUtc, s.EndedUtc FROM cfg.FlowStepRun s JOIN (SELECT TOP ($recent) FlowRunId FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC) r ON r.FlowRunId = s.FlowRunId;" }
+        'RecentSteps' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL AND OBJECT_ID(N'cfg.FlowStepRun') IS NOT NULL SELECT s.FlowRunId, s.Job, CASE WHEN s.ErrorClass = N'licence-not-run' THEN N'NotRun' ELSE s.State END AS State, s.StartedUtc, s.EndedUtc FROM cfg.FlowStepRun s JOIN (SELECT TOP ($recent) FlowRunId FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC) r ON r.FlowRunId = s.FlowRunId;" }
         'ReadDefinition' { "IF OBJECT_ID(N'cfg.JobFlow') IS NULL SELECT CAST(NULL AS nvarchar(max)) AS DefinitionJson, CAST(NULL AS nvarchar(16)) AS Mode ELSE SELECT TOP (1) DefinitionJson, Mode FROM cfg.JobFlow WHERE FlowId = N'daily';" }
         # SELECT *: Scope / Target / RequestedBy / RequestId (#306) exist once the schema is applied again (it only adds)
         'LastRun' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL SELECT TOP (1) * FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC;" }
@@ -4144,7 +4071,7 @@ function New-SIJobFlowSqlStore {
 }
 
 # =====================================================================================================================
-#  Mode switches (Bootstrap, the VM setup step, the web app's preview uses the same rules in C#)
+#  Mode switches (Bootstrap, the update, the web app's preview uses the same rules in C#)
 # =====================================================================================================================
 function Get-SIJobOrchestrationSwitchPlan {
     <#
@@ -4783,39 +4710,6 @@ function Get-SIAzErrorMessage {
     $r = if ($code -and $msg -notmatch [regex]::Escape($code)) { '{0}: {1}' -f $code, $msg } else { $msg }
     if ($r.Length -gt 800) { $r = $r.Substring(0, 800) + '...' }
     $r
-}
-
-function Get-SIFlowTaskReplacePlan {
-    <#
-        PURE (VM). Which existing scheduled tasks the flow task replaces: a task whose action runs the launcher of a step of
-        the flow (launcher\<folder>\launcher.*.ps1) -- never the updater's task (it runs on its own daily schedule) -- Risk Analysis
-        -Summary / -Detailed told apart by the argument. -Tasks: @(@{ TaskPath; TaskName; State; Execute; Arguments }).
-        Returns @(@{ Task (path + name); Job; State }) -- the setup step disables them (enabled ones only) and records them,
-        and -Remove enables exactly those again.
-    #>
-    param([AllowEmptyCollection()][object[]]$Tasks = @(), [Parameter(Mandatory)]$Definition, $Map)
-    if (-not $Map) { $Map = Get-SIJobFlowMap }
-    $out = New-Object System.Collections.Generic.List[object]
-    $steps = @(@($Definition.Steps) | ForEach-Object { [string]$_.Job })
-    # #306: the risk trend's own task too -- Risk Analysis writes the daily trend row while the jobs run as a pipeline
-    $steps += @(@($Map.Jobs.Keys) | Where-Object { $Map.Jobs[$_].ManualInFlowMode -and $steps -notcontains $_ })
-    foreach ($t in @($Tasks | Where-Object { $_ })) {
-        $cmd = ('{0} {1}' -f $t.Execute, $t.Arguments)
-        if ($cmd -match '(?i)Invoke-SIJobFlowRun\.ps1') { continue }
-        $job = $null
-        if ($cmd -match '(?i)Update-SecurityInsight\.ps1') { $job = 'updater' }
-        elseif ($cmd -match '(?i)[\\/]launcher[\\/]([a-z0-9\-]+)[\\/]launcher\.[a-z\-]+\.ps1') {
-            $folder = $Matches[1].ToLowerInvariant()
-            $job = switch ($folder) {
-                'privilege-tier-classifier' { 'ptc' }
-                'risk-analysis' { if ($cmd -match '(?i)-Detailed\b') { 'risk-analysis-detailed' } else { 'risk-analysis' } }
-                default { $folder }
-            }
-        }
-        if (-not $job -or $steps -notcontains $job -or (Test-SIJobFlowOwnSchedule -Job $job -Map $Map)) { continue }
-        $out.Add([pscustomobject]@{ Task = ('{0}{1}' -f $t.TaskPath, $t.TaskName); TaskPath = [string]$t.TaskPath; TaskName = [string]$t.TaskName; Job = $job; State = [string]$t.State })
-    }
-    , $out.ToArray()
 }
 
 function Get-SIJobOrchestrationMode {

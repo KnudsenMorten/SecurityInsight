@@ -1120,6 +1120,8 @@ function Test-SIDataFindingCollectionComplete {
         an error -- is NOT complete: unknown never closes a finding. Returns @{ Complete; Reason; FrozenReports }.
         -Invoke (the data database, 'reader'): PER REPORT -- a run that is partial only because named reports could not be
         completed is complete for every other report; FrozenReports names those reports (Resolve-SIReportScopedComplete).
+        #1786: the list is asked on EVERY run, also one that ended well -- it names the reports that can't be verified in it,
+        and when it cannot be read nothing closes in that run.
     #>
     param([AllowNull()]$SnapshotTime, [scriptblock]$ReadOrSkip, [datetime]$Now = [datetime]::UtcNow, [scriptblock]$Invoke)
     try {
@@ -1135,7 +1137,7 @@ function Test-SIDataFindingCollectionComplete {
                 $st = $null; try { $st = [datetime]::Parse([string]$_.StartedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { }
                 [pscustomobject]@{ StartedAt = $st; DurationSec = $_.DurationSec; ExitReason = [string]$_.ExitReason } })
         $v = Test-SIVulnSnapshotComplete -SnapshotTime $snap.ToUniversalTime() -Runs $runs -Now $Now
-        if (-not $v.Complete -and $Invoke -and (Get-Command -Name Resolve-SIReportScopedComplete -ErrorAction SilentlyContinue)) {
+        if ($Invoke -and (Get-Command -Name Resolve-SIReportScopedComplete -ErrorAction SilentlyContinue)) {
             $rep = Read-SIReportCompleteness -Invoke $Invoke -SnapshotTime $snap -Mode reader
             return (Resolve-SIReportScopedComplete -Complete $v -SnapshotTime $snap.ToUniversalTime() -Runs $runs -Reports $rep -Now $Now)
         }

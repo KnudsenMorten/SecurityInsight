@@ -471,10 +471,10 @@ Write-Sep
 Write-Sep
 
 Write-Host ""
-Write-Host "  [ADMIN] Paste the block below into LauncherConfig.custom.ps1 of the IdentityAssetsCollect" -ForegroundColor Yellow
+Write-Host "  [ADMIN] Set the values below on the Settings page (or setup\Set-SIProSetting.ps1) for the IdentityAssetsCollect" -ForegroundColor Yellow
 Write-Host "          launcher (gitignored, sits next to LauncherConfig.sample.ps1):"             -ForegroundColor Yellow
 Write-Host ""
-Write-Host "          LAUNCHERS\IdentityAssetsCollectDefineTierIngestLog\LauncherConfig.custom.ps1"      -ForegroundColor Yellow
+Write-Host "          engine (scope engine:identity)"      -ForegroundColor Yellow
 Write-Host ""
 Write-Sep
 Write-Host ""

@@ -1,0 +1,6655 @@
+{
+  "install": "internal",
+  "readAt": "2026-12-23T02:27:59.3887800Z",
+  "note": "names + value shapes only; no value",
+  "jobs": [
+    {
+      "name": "caj-si-publicip",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-publicip",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:publicip"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SHODAN_API_KEY",
+              "shape": "secretRef"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-ptc",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-ptc",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:privilege-tier-classifier"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-risk-analysis",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-risk-analysis",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:risk-analysis"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SMTP_PASSWORD",
+              "shape": "secretRef"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:ra"
+            },
+            {
+              "name": "SI_RA_REPORT_TEMPLATE",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_RA_MODE",
+              "shape": "name:len7"
+            },
+            {
+              "name": "SI_RA_SEND_TO_LOG_ANALYTICS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_RA_BUILD_SUMMARY_BY_AI",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_RA_EXPORT_DESTINATION",
+              "shape": "url"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-risk-analysis-detailed",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-risk-analysis-detailed",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:risk-analysis-detailed"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SMTP_PASSWORD",
+              "shape": "secretRef"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:ra"
+            },
+            {
+              "name": "SI_RA_REPORT_TEMPLATE",
+              "shape": "text:len21"
+            },
+            {
+              "name": "SI_RA_MODE",
+              "shape": "name:len8"
+            },
+            {
+              "name": "SI_RA_SEND_TO_LOG_ANALYTICS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_RA_BUILD_SUMMARY_BY_AI",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_RA_EXPORT_DESTINATION",
+              "shape": "url"
+            },
+            {
+              "name": "SI_RA_SCALE_OUT",
+              "shape": "flag:on"
+            },
+            {
+              "name": "SI_RA_WORKER_JOB",
+              "shape": "name:len24"
+            },
+            {
+              "name": "SI_CFG_SI_RA_Findings",
+              "shape": "flag:off"
+            },
+            {
+              "name": "SI_RA_WORKERS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "DOTNET_GCgen0size",
+              "shape": "int:len8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-asset-trend",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-asset-trend",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:asset-trend"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-asset-correlation",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-asset-correlation",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:asset-correlation"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-asset-vulnerabilities",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-asset-vulnerabilities",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:asset-vulnerabilities"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_VULN_TARGET",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-asset-datasync",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-asset-datasync",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:asset-datasync"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            },
+            {
+              "name": "SMTP_PASSWORD",
+              "shape": "secretRef"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-templates",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-templates",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:templates-publish"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-close-loop-mail",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-close-loop-mail",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:close-loop-mail"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SMTP_PASSWORD",
+              "shape": "secretRef"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-flow",
+      "triggerType": "Schedule",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-flow",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:flow"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_FLOW_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_FLOW_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-asset-cmdb-sql",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-asset-cmdb-sql",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:asset-cmdb-sql"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-updater",
+      "triggerType": "Schedule",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-updater",
+          "imageTag": "v3.1.111-8bdb57968400",
+          "env": [
+            {
+              "name": "SI_UPDATER_TENANT_ID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UPDATER_CLIENT_ID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UPDATER_SUBSCRIPTION_ID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UPDATER_RESOURCE_GROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_UPDATER_ACR",
+              "shape": "name:len14"
+            },
+            {
+              "name": "SI_UPDATER_BLOCK",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_UPDATER_KEY_VAULT",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_UPDATER_SOURCE",
+              "shape": "word:invardia"
+            },
+            {
+              "name": "SI_UPDATER_AUTH",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_UPDATER_RING",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_UPDATER_PRO_SQL_SERVER",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_UPDATER_PRO_SQL_DATABASE",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_UPDATER_WEB_APP",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_Updater_BuiltInAuth",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_UPDATER_SETTINGS",
+              "shape": "json:{"
+            },
+            {
+              "name": "SI_UPDATER_CONTROLPLANE_REASON",
+              "shape": "comma-list"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-identity-worker",
+      "triggerType": "Event",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-identity-worker",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:identity"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_TRIGGER_FROM_QUEUE",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            },
+            {
+              "name": "SI_QUEUE_LEASE_SECONDS",
+              "shape": "int:len6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-identity-producer",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-identity-producer",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:identity"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:producer"
+            },
+            {
+              "name": "SI_PRODUCER_DISCOVERS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-endpoint-worker",
+      "triggerType": "Event",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-endpoint-worker",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:endpoint"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_TRIGGER_FROM_QUEUE",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            },
+            {
+              "name": "SI_QUEUE_LEASE_SECONDS",
+              "shape": "int:len6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-endpoint-producer",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-endpoint-producer",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:endpoint"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:producer"
+            },
+            {
+              "name": "SI_PRODUCER_DISCOVERS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-azure-worker",
+      "triggerType": "Event",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-azure-worker",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:azure"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_TRIGGER_FROM_QUEUE",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            },
+            {
+              "name": "SI_QUEUE_LEASE_SECONDS",
+              "shape": "int:len6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-azure-producer",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-azure-producer",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:azure"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:producer"
+            },
+            {
+              "name": "SI_PRODUCER_DISCOVERS",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caj-si-verification",
+      "triggerType": "Manual",
+      "tags": {
+        "invardia-code-version": "3.1.111"
+      },
+      "containers": [
+        {
+          "name": "caj-si-verification",
+          "imageTag": "v3.1.111-1499315eac1b",
+          "env": [
+            {
+              "name": "SI_ENGINE",
+              "shape": "word:verification"
+            },
+            {
+              "name": "SI_SHARD_COUNT",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_STORAGE_ACCOUNT",
+              "shape": "name:len13"
+            },
+            {
+              "name": "SI_WORKSPACE_RESOURCEID",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_DCE_NAME",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_DCR_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "MAX_AI_SPEND_PER_RUN",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_JOBS_SUBSCRIPTIONID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_JOBS_RESOURCEGROUP",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_PrestageInfra",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Location",
+              "shape": "name:len10"
+            },
+            {
+              "name": "SI_CFG_SI_AzSubscriptionId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceName",
+              "shape": "name:len16"
+            },
+            {
+              "name": "SI_CFG_SI_WorkspaceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_DefenderWorkspaceResourceId",
+              "shape": "armid"
+            },
+            {
+              "name": "SI_CFG_SI_DceIngestionUri",
+              "shape": "empty"
+            },
+            {
+              "name": "SI_CFG_SI_DceResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_TableNamePattern",
+              "shape": "text:len14"
+            },
+            {
+              "name": "SI_CFG_SI_DcrNamePattern",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SI_Endpoint_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_PublicIp_DcrName",
+              "shape": "name:len25"
+            },
+            {
+              "name": "SI_CFG_SI_AzureRecommendation_DcrName",
+              "shape": "name:len37"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Detailed",
+              "shape": "name:len39"
+            },
+            {
+              "name": "SI_CFG_SI_RiskAnalysis_DcrName_Summary",
+              "shape": "name:len38"
+            },
+            {
+              "name": "SI_CFG_SI_RunHealth_DcrName",
+              "shape": "name:len27"
+            },
+            {
+              "name": "SI_CFG_SI_SchemaCatalogDcr",
+              "shape": "name:len31"
+            },
+            {
+              "name": "SI_CFG_SI_AssetTagActivityDcr",
+              "shape": "name:len34"
+            },
+            {
+              "name": "SI_CFG_SI_ObjectMap_DcrName",
+              "shape": "name:len26"
+            },
+            {
+              "name": "SI_CFG_SI_AssetProperties_DcrName",
+              "shape": "name:len32"
+            },
+            {
+              "name": "SI_CFG_SI_Trend_DcrName",
+              "shape": "name:len22"
+            },
+            {
+              "name": "SI_CFG_SI_StorageResourceGroup",
+              "shape": "name:len15"
+            },
+            {
+              "name": "SI_CFG_SI_KeyVaultName",
+              "shape": "name:len18"
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Endpoint",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Identity",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_Azure",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_Sinks_PublicIp",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SendToLogAnalytics",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_SendMail",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_MailTo",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SI_GuardMail_To",
+              "shape": "json:["
+            },
+            {
+              "name": "SI_CFG_SmtpServer",
+              "shape": "text:len20"
+            },
+            {
+              "name": "SI_CFG_SmtpPort",
+              "shape": "int:len3"
+            },
+            {
+              "name": "SI_CFG_SMTPUser",
+              "shape": "text:len24"
+            },
+            {
+              "name": "SI_CFG_SMTPFrom",
+              "shape": "text:len26"
+            },
+            {
+              "name": "SI_CFG_SMTP_UseSSL",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Endpoint",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Identity",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_Azure",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_AssetLimit_PublicIp",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_ActiveStaleDays",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ForceFullRun",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Summary_Override",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_RiskAnalysis_Detailed_Override",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCount",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_AutoBucketMax",
+              "shape": "int:len4"
+            },
+            {
+              "name": "SI_CFG_AutoBucketCache",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_OverwriteXlsx",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_SignInLookbackDays",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_BuildSummaryByAI",
+              "shape": "flag:false"
+            },
+            {
+              "name": "SI_CFG_OpenAI_MaxTokensPerRequest",
+              "shape": "int:len5"
+            },
+            {
+              "name": "SI_CFG_MaxAiSpendPerRun",
+              "shape": "int:len1"
+            },
+            {
+              "name": "SI_CFG_SI_EnableCmdbProvider",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_CmdbRefreshIntervalHours",
+              "shape": "int:len2"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_ProSqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerSqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_LedgerDatabase",
+              "shape": "name:len17"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Target",
+              "shape": "name:len3"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlServer",
+              "shape": "sqlhost"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_SqlDatabase",
+              "shape": "name:len12"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_Run",
+              "shape": "name:len5"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowCreate",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_VulnSync_AllowClose",
+              "shape": "flag:true"
+            },
+            {
+              "name": "SI_CFG_SI_Management_AppId",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_UAMI_CLIENTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_TENANTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_SPN_OBJECTID",
+              "shape": "guid"
+            },
+            {
+              "name": "SI_ROLE",
+              "shape": "word:worker"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

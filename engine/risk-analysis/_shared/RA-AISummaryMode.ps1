@@ -136,20 +136,37 @@ function Get-RAAISummaryDefaultMode {
 function Get-RAAISummaryEdition {
     <#
     .SYNOPSIS
-        PURE. Which edition's default applies to this run: 'Pro' when the run took its
-        settings from the SecurityInsight Pro settings database, else 'Community'.
+        PURE. Which edition's default applies to this run: 'Pro' for the edition 'pro',
+        else 'Community'.
 
     .DESCRIPTION
-        The caller passes $global:SI_ProSettingsVersion. Only the Pro settings layer
-        (Invoke-SIProSettingsLayer) sets it, and only after reading the database
-        successfully -- a Pro run that cannot read it stops before Risk Analysis starts.
-        So a non-empty version means exactly "this is a Pro run", with no licence call
-        and no network; a Community install never carries it.
+        DATA-SI3-034: the caller passes the INSTALL's edition (Resolve-RAInstallEdition:
+        the recorded edition, engine\_shared\SI-InstallEdition.ps1). It used to pass the
+        settings version, i.e. "this run read the settings database" -- but every install
+        has that database since 2026-10-18, Community too, so Community runs took the Pro
+        default. Anything other than 'pro' (including none) is Community.
     #>
     [CmdletBinding()]
-    param([Parameter()][AllowNull()][string]$ProSettingsVersion)
-    if ([string]::IsNullOrWhiteSpace($ProSettingsVersion)) { return 'Community' }
-    return 'Pro'
+    param([Parameter()][AllowNull()][string]$Edition)
+    if ("$Edition".Trim() -ieq 'pro') { return 'Pro' }
+    return 'Community'
+}
+
+function Resolve-RAInstallEdition {
+    <#
+    .SYNOPSIS
+        PURE apart from its two seams. The install's edition for the AI summary default:
+        the RECORDED edition (-Recorded, a Get-SIRecordedEdition result), else -- no record
+        yet -- the licence's edition (-LicenceEdition, a scriptblock answering 'pro' /
+        'community'; the design's "feature defaults follow the licence"). Never the
+        settings database. Returns 'pro' | 'community'; anything it cannot tell is community.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()]$Recorded, [scriptblock]$LicenceEdition)
+    $r = if ($Recorded -and $Recorded.PSObject.Properties['Edition']) { ([string]$Recorded.Edition).Trim().ToLowerInvariant() } else { '' }
+    if ($r -in 'pro', 'community') { return $r }
+    if ($LicenceEdition) { try { $l = ([string](& $LicenceEdition)).Trim().ToLowerInvariant(); if ($l -in 'pro', 'community') { return $l } } catch { } }
+    'community'
 }
 
 function Test-RAAISummaryUseCachedKpi {

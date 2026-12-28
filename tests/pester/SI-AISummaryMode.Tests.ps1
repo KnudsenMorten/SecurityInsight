@@ -105,11 +105,26 @@ Describe 'AI summary mode -- the default depends on the edition' {
         $c.Mode | Should -Be 'Consistent'; $c.Recognised | Should -BeFalse
     }
 
-    It 'the edition is Pro exactly when the run took its settings from the Pro settings database' {
-        Get-RAAISummaryEdition -ProSettingsVersion '20261005.1234-abc' | Should -Be 'Pro'
-        Get-RAAISummaryEdition -ProSettingsVersion $null               | Should -Be 'Community'
-        Get-RAAISummaryEdition -ProSettingsVersion ''                  | Should -Be 'Community'
-        Get-RAAISummaryEdition -ProSettingsVersion '  '                | Should -Be 'Community'
+    It 'DATA-SI3-034: the edition is Pro exactly when the INSTALL''s edition is pro' {
+        Get-RAAISummaryEdition -Edition 'pro'       | Should -Be 'Pro'
+        Get-RAAISummaryEdition -Edition ' PRO '     | Should -Be 'Pro'
+        Get-RAAISummaryEdition -Edition 'community' | Should -Be 'Community'
+        Get-RAAISummaryEdition -Edition $null       | Should -Be 'Community'
+        Get-RAAISummaryEdition -Edition ''          | Should -Be 'Community'
+    }
+
+    It 'DATA-SI3-034: the install''s edition is the RECORDED one; no record -> the licence; never the settings database' {
+        $global:SI_ProSettingsVersion = '20261005.1234-abc'   # this run read the settings database -- decides nothing now
+        try {
+            Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = 'community'; Source = 'recorded' }) -LicenceEdition { 'pro' } | Should -Be 'community'
+            Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = 'pro'; Source = 'recorded' }) -LicenceEdition { 'community' } | Should -Be 'pro'
+            Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = ''; Source = 'none' }) -LicenceEdition { 'pro' } | Should -Be 'pro'
+            Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = ''; Source = 'none' }) -LicenceEdition { 'community' } | Should -Be 'community'
+            Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = ''; Source = 'none' }) -LicenceEdition { throw 'no licence' } | Should -Be 'community'
+            Resolve-RAInstallEdition -Recorded $null | Should -Be 'community'
+            # the finding's exact case: a Community install whose run read its database gets the Community default
+            (Resolve-RAAISummaryMode -Value $null -Edition (Get-RAAISummaryEdition -Edition (Resolve-RAInstallEdition -Recorded ([pscustomobject]@{ Edition = 'community' }) -LicenceEdition { 'community' }))).Mode | Should -Be 'Consistent'
+        } finally { Remove-Variable -Name SI_ProSettingsVersion -Scope Global -ErrorAction SilentlyContinue }
     }
 
     It 'the default mode per edition' {
@@ -118,9 +133,11 @@ Describe 'AI summary mode -- the default depends on the edition' {
         Get-RAAISummaryDefaultMode -Edition $null       | Should -Be 'Consistent'
     }
 
-    It 'the engine resolves the mode WITH the edition from the Pro settings version' {
+    It 'DATA-SI3-034: the engine resolves the mode WITH the install''s recorded edition, never the settings version' {
         $src = Get-Content -LiteralPath $script:EnginePath -Raw
-        $src | Should -Match 'Get-RAAISummaryEdition -ProSettingsVersion \(\[string\]\$global:SI_ProSettingsVersion\)'
+        $src | Should -Match ([regex]::Escape('$script:_AISummaryEdition = Get-RAAISummaryEdition -Edition (Resolve-RAInstallEdition -Recorded (Get-SIRecordedEdition) -LicenceEdition { Get-SILicenceEditionName })'))
+        $src | Should -Not -Match 'Get-RAAISummaryEdition -ProSettingsVersion'
+        $src | Should -Match ([regex]::Escape(". (Join-Path (Split-Path -Parent `$PSScriptRoot) '_shared/SI-InstallEdition.ps1')"))
         # every call to the resolver in the engine passes the edition
         $all  = ([regex]::Matches($src, 'Resolve-RAAISummaryMode -Value')).Count
         $with = ([regex]::Matches($src, 'Resolve-RAAISummaryMode -Value \(\[string\]\$global:SI_AISummary_Mode\) -Edition')).Count
@@ -161,7 +178,7 @@ Describe 'the cached KPI follows the mode' {
     }
 
     It 'a Pro run with the setting unset therefore never takes the leader''s score' {
-        $mode = (Resolve-RAAISummaryMode -Value $null -Edition (Get-RAAISummaryEdition -ProSettingsVersion 'v1')).Mode
+        $mode = (Resolve-RAAISummaryMode -Value $null -Edition (Get-RAAISummaryEdition -Edition 'pro')).Mode
         Test-RAAISummaryUseCachedKpi -Mode $mode -CachedKpi $script:Kpi | Should -BeFalse
         Test-RAAISummaryShouldAdopt -Mode $mode -LeaderGrain 'Summary' -MyGrain 'Detailed' -SnapshotGrain 'Summary' `
             -GeneratedAtUtc $script:NextMorning.AddMinutes(-5) -NowUtc $script:NextMorning -MaxAgeHours 24 -HasSnapshot |

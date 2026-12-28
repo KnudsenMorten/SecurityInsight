@@ -112,7 +112,7 @@ if (-not $InsideNetwork) {
     if ($NetworkAccess) { $pna = [string](& $NetworkAccess) }
     elseif (-not $Store) {
         if (-not $ResourceGroupName) { throw 'give -ResourceGroupName (the install''s resource group: its database server is checked for public network access before anything is read), or -InsideNetwork when this runs inside the install''s network' }
-        if (-not $srvShort) { throw 'the Pro database is not configured: give -SqlServer and -Database (or load config\SecurityInsight.custom.ps1: SI_ProSqlServer / SI_ProSqlDatabase)' }
+        if (-not $srvShort) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
         . ([IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-SetupAzure.ps1'))
         . ([IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-SetupArm.ps1'))
         $inSession = [bool]((Get-Variable -Name InvardiaSupportState -Scope Global -ErrorAction SilentlyContinue) -or (Get-Command -Name Get-SISupportSession -ErrorAction SilentlyContinue))
@@ -140,7 +140,7 @@ if (-not $InsideNetwork) {
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1'))
 if (-not $Store) {
-    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (or load config\SecurityInsight.custom.ps1: SI_ProSqlServer / SI_ProSqlDatabase)' }
+    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
     if ($SupportSql) {
         if (-not (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue)) { throw '-SupportSql needs the Invardia Support session (Connect-InvardiaSupport.ps1) open in this shell: Invoke-InvardiaSupportSql was not found' }
         $sqlArgs = @{ Server = $(if ($SqlServer -match '\.') { $SqlServer } else { $SqlServer + '.database.windows.net' }); Database = $Database; Reason = ('SecurityInsight one-time CI cut-off: ' + $why) }

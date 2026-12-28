@@ -13,6 +13,8 @@ namespace SI.Management.Web.Collection;
 public static class PublishedRunNoticeText
 {
     public const string Lead = "Data from the run of ";
+    /// 3.1.121: which run is shown could not be read (never silence).
+    public const string NotRead = "Which run this page shows could not be read right now";
     public const string Running = " · a newer run is in progress";
     public const string NotComplete = " · the newest run did not complete — showing the last complete one";
     public const string Partial = " · a part of this run is from an earlier result";
@@ -72,8 +74,8 @@ public sealed class SqlPublishedRunNotices : IPublishedRunNotices
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log?.LogWarning(ex, "which run the pages show could not be read -- no line is shown");
-            state = PublishedRunState.None;
+            _log?.LogWarning(ex, "which run the pages show could not be read -- the pages say so");
+            state = PublishedRunState.None with { Unread = true };
         }
         _cache?.Set(CacheKey, state, Ttl);
         return state;

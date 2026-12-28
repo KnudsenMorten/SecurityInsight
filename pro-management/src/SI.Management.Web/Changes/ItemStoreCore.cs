@@ -151,7 +151,7 @@ SELECT N'Saved' AS Outcome;
             if (why.Count > 0) return new WriteResult(WriteStatus.Refused, $"{w.Kind}/{w.Key}: " + string.Join("; ", why));
         }
         var r = reason.Trim();
-        var rows = await _sql.QueryAsync(WriteSql, new Dictionary<string, object?>
+        var rows = await _sql.WriteUnitAsync(WriteSql, new Dictionary<string, object?>
         {
             ["Kind"] = w.Kind, ["Key"] = w.Key, ["State"] = w.State, ["Body"] = w.State == "override" ? w.Body : null, ["Format"] = spec.Format,
             ["Expected"] = w.ExpectedVersion, ["By"] = by.Length > 256 ? by[..256] : by, ["Reason"] = r.Length > 400 ? r[..400] : r,

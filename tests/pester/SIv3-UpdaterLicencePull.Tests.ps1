@@ -153,14 +153,18 @@ Describe 'the request is filed ONCE with the normal knock; then each update only
         $W = New-World -PullStatus 'Pending'
         $null = Run $W
         $k = $W.Knocks[0]
-        $k.Uri | Should -Be "$($script:TestBase)/api/licence-requests"
+        # DATA-SI3-B011: the address is the setting SI_LicenseRequest_BaseUrl (Invardia's own host only), never the job's
+        # SI_LICENSE_REQUEST_BASE_URL (Run passes the test host there: it must NOT be used). The fake Http answers -- nothing leaves.
+        $base = Get-SILicenceRequestBaseUrl -BaseUrl ''
+        $base | Should -Not -Be $script:TestBase
+        $k.Uri | Should -Be "$base/api/licence-requests" -Because 'the job environment never names the address'
         @(($k.Body | ConvertFrom-Json).PSObject.Properties.Name) | Should -Be @('product', 'version', 'tenantId', 'installId', 'edition')
         ($k.Body | ConvertFrom-Json).edition | Should -Be 'pro-business'
         ($k.Body | ConvertFrom-Json).tenantId | Should -Be $script:Tenant
         $k.Body | Should -Not -Match ([regex]::Escape($script:OldId))
         $k.Key | Should -BeNullOrEmpty
         $k.Iid | Should -Be 'bbbbbbbb-0000-0000-0000-000000000002'
-        $W.Pulls[0].Uri | Should -Be "$($script:TestBase)/api/licence-requests/pull"; $W.Pulls[0].Body | Should -Be '{}'
+        $W.Pulls[0].Uri | Should -Be "$base/api/licence-requests/pull"; $W.Pulls[0].Body | Should -Be '{}'
         $W.Secrets['SI-LicencePull-PullToken'] | Should -Be 'lr-PULLTOKEN-1'
     }
     It 'Invardia no longer knows the request (401): one warning, the next update files a new one' {

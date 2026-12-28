@@ -8,18 +8,19 @@
     <div class="tiles" data-department-tiles>
         <div class="tile">
             <div class="label">Weighted risk</div>
-            <div class="value" data-weighted>@(s is null ? "0" : Model.Weighted(s))</div>
+            <div class="value" data-weighted>@(s is null ? Found.AtLeast(0) : Model.Weighted(s))</div>
             @if (Model.Change is { } c)
             {
-                <div class="delta"><span class="@(c > 0 ? "up" : c < 0 ? "down" : "")">@Fmt.Signed(c)</span> since @Fmt.Time(Model.Trend[0].CollectionTime)@(c > 0 ? " (worse)" : c < 0 ? " (better)" : "")</div>
+                @if (Found.Of(Model.Trend[^1].CollectionId).InsteadOfChange(Found.Of(Model.Trend[0].CollectionId)) is { } instead) { <div class="delta">@instead</div> }
+                else { <div class="delta"><span class="@(c > 0 ? "up" : c < 0 ? "down" : "")">@Fmt.Signed(c)</span> since @Fmt.Time(Model.Trend[0].CollectionTime)@(c > 0 ? " (worse)" : c < 0 ? " (better)" : "")</div> }
             }
         </div>
-        <div class="tile"><div class="label">Open findings</div><div class="value">@Fmt.Int(s?.Findings ?? 0)</div></div>
+        <div class="tile"><div class="label">Open findings</div><div class="value">@Found.AtLeast(s?.Findings ?? 0)</div></div>
         <div class="tile"><div class="label">Assets owned</div><div class="value">@Fmt.Int(Model.OwnedAssets.TryGetValue(Model.Department.DepartmentId, out var owned) ? owned : 0)</div>
-            <div class="delta">@Fmt.Int(s?.FindingAssets ?? 0) with findings</div></div>
+            <div class="delta">@Found.AtLeast(s?.FindingAssets ?? 0) with findings</div></div>
         @if (Model.Mine is null)
         {
-            <div class="tile"><div class="label">Unassigned (everyone)</div><div class="value" data-unassigned>@Fmt.Int(Model.Unassigned?.Findings ?? 0)</div>
+            <div class="tile"><div class="label">Unassigned (everyone)</div><div class="value" data-unassigned>@Found.AtLeast(Model.Unassigned?.Findings ?? 0)</div>
                 <div class="delta"><a href="@Model.ViewLink("/Departments/Unassigned")">Triage the Unassigned queue</a></div></div>
         }
     </div>
@@ -37,7 +38,7 @@
                 <tbody>
                     @foreach (var kv in (s?.BySeverity ?? new Dictionary<string, long>()).OrderBy(k => SI.Management.Web.Pages.Departments.DetailModel.SeverityRank(k.Key)))
                     {
-                        <tr><td>@kv.Key</td><td class="num"><a href="@Model.Link(("f.Severity", kv.Key))">@Fmt.Int(kv.Value)</a></td></tr>
+                        <tr><td>@kv.Key</td><td class="num"><a href="@Model.Link(("f.Severity", kv.Key))">@Found.Cell(kv.Value)</a></td></tr>
                     }
                 </tbody>
             </table>
@@ -49,7 +50,7 @@
                 <tbody>
                     @foreach (var kv in (s?.ByTier ?? new Dictionary<string, long>()).OrderBy(k => k.Key == ProDataFilters.Unclassified ? "9" : k.Key))
                     {
-                        <tr><td>@SI.Management.Web.Pages.Tiers.TierLinks.Label(kv.Key)</td><td class="num"><a href="@Model.Link(("f.Tier", kv.Key))">@Fmt.Int(kv.Value)</a></td></tr>
+                        <tr><td>@SI.Management.Web.Pages.Tiers.TierLinks.Label(kv.Key)</td><td class="num"><a href="@Model.Link(("f.Tier", kv.Key))">@Found.Cell(kv.Value)</a></td></tr>
                     }
                 </tbody>
             </table>
@@ -105,7 +106,7 @@
                 <tbody>
                     @foreach (var svc in Model.Services)
                     {
-                        <tr><td>@svc.Service</td><td class="num" data-value="@Fmt.Raw(svc.Assets)">@Fmt.Int(svc.Assets)</td><td class="num" data-value="@Fmt.Raw(svc.Findings)">@Fmt.Int(svc.Findings)</td><td class="num" data-value="@Fmt.Raw(svc.Weighted)">@(svc.Weighted is { } w ? SI.Management.Web.Pages.Collection.CollectionPageModel.Num(w) : "–")</td></tr>
+                        <tr><td>@svc.Service</td><td class="num" data-value="@Fmt.Raw(svc.Assets)">@Fmt.Int(svc.Assets)</td><td class="num" data-value="@Fmt.Raw(svc.Findings)">@Found.Cell(svc.Findings)</td><td class="num" data-value="@Fmt.Raw(svc.Weighted)">@(svc.Weighted is { } w ? Found.Now.Column("WeightedTotal", w) ?? SI.Management.Web.Pages.Collection.CollectionPageModel.Num(w) : "–")</td></tr>
                     }
                 </tbody>
             </table>

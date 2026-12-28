@@ -150,7 +150,12 @@ export function initPageBoxes() {
       if (!isFinite(n)) { box.value = box.getAttribute("data-page"); return; }
       n = Math.min(Math.max(n, 1), max);
       if (String(n) === box.getAttribute("data-page")) { box.value = n; return; }
-      window.location.href = href.split(marker).join(String(n));
+      // the page's own site only: resolved against this page's address, refused when it leaves its origin, and followed as the
+      // whole address that was checked (never its path alone, which can be read as another host)
+      var url;
+      try { url = new URL(href.split(marker).join(String(n)), window.location.href); } catch (e) { return; }
+      if (url.origin !== window.location.origin) { return; }
+      window.location.assign(url.href);
     }
     box.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); go(); } });
     box.addEventListener("change", go);

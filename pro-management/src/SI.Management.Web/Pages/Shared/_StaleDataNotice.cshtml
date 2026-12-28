@@ -5,9 +5,14 @@
    (a reader, the Wallboard screen): the reader's words, no link, no run detail. Collection/StaleDataWarning.cs *@
 @{
     var runsPath = NavModel.PathOf(SI.Management.Web.Collection.StaleDataWarning.RunsPage);
+    var notice = Model.Notice;
+    if (Context.RequestServices.GetService(typeof(SI.Management.Core.ProData.IReportAgeSource)) is SI.Management.Core.ProData.IReportAgeSource ages)
+    {
+        notice = notice with { Figures = SI.Management.Core.ProData.FigureCompleteness.Of(await ages.ReadAsync(Context.RequestAborted), null) };
+    }
 }
 <div class="notice warn" role="alert" data-utc data-stale-data="@(Model.ForAdmin ? "admin" : "reader")">
-    <strong>Warning:</strong> @(Model.ForAdmin ? Model.Notice.AdminText(runsPath) : Model.Notice.ReaderText(runsPath))
+    <strong>Warning:</strong> @(Model.ForAdmin ? notice.Lead : notice.ReaderText(runsPath))
     @if (Model.ForAdmin)
     {
         foreach (var staleLine in Model.Notice.AdminDetail())

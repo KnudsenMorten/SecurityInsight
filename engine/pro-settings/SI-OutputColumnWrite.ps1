@@ -21,6 +21,8 @@
     (setup\_shared\SI-ControlPlaneValues.ps1, SI_UPDATER_OUTPUTS). PS 5.1 and 7; no module.
 #>
 
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
+
 function Get-SIProOutputColumnWriteSql {
     <# PURE. ItemOverrideRepository.WriteSql, character for character (a test compares). #>
     @'
@@ -122,7 +124,7 @@ function Set-SIProOutputColumn {
     if ($r.Length -gt 400) { $r = $r.Substring(0, 400) }
     $by = $(if ($ChangedBy.Length -gt 256) { $ChangedBy.Substring(0, 256) } else { $ChangedBy })
     $p = [ordered]@{ Kind = 'datamodel'; Key = $Key; State = $State; Body = $(if ($State -eq 'override') { ([string]$Body).TrimStart([char]0xFEFF) } else { $null }); Format = 'json'; By = $by; Reason = $r }
-    $rows = @(& $Store.Invoke (Get-SIProOutputColumnWriteSql) $p 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+    $rows = @(Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Sql (Get-SIProOutputColumnWriteSql) -Params $p -Mode reader | ForEach-Object { $_ } | Where-Object { $_ })
     $o = $null
     if ($rows.Count) { $x = $rows[0]; $o = $(if ($x -is [System.Collections.IDictionary]) { $x['Outcome'] } else { $x.Outcome }) }
     if ([string]$o -eq 'Missing') { return 'Missing' }

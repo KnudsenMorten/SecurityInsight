@@ -55,7 +55,7 @@ function Find-SIOpenAIAccountForEndpoint {
     $null
 }
 
-function Test-SIScopeCovers {
+function Test-SIOpenAIScopeCovers {
     <# PURE. $true when an assignment at -Scope applies to -ResourceId (the resource itself or a parent scope of it). #>
     param([string]$Scope, [string]$ResourceId)
     $s = "$Scope".Trim().TrimEnd('/').ToLowerInvariant(); $r = "$ResourceId".Trim().TrimEnd('/').ToLowerInvariant()
@@ -74,7 +74,7 @@ function Get-SIOpenAIRightsPlan {
         $have = @($Assignments | Where-Object {
             $_ -and $_.properties -and ([string]$_.properties.principalId).ToLowerInvariant() -eq $pid_ -and
             (([string]$_.properties.roleDefinitionId) -split '/')[-1].ToLowerInvariant() -eq $role -and
-            (Test-SIScopeCovers -Scope ([string]$_.properties.scope) -ResourceId $ResourceId) })
+            (Test-SIOpenAIScopeCovers -Scope ([string]$_.properties.scope) -ResourceId $ResourceId) })
         if ($have.Count) { $present.Add($p) } else { $missing.Add($p) }
     }
     [pscustomobject]@{ Present = $present.ToArray(); Missing = $missing.ToArray() }

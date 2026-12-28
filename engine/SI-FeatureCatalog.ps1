@@ -415,14 +415,62 @@ function Get-SIEdition {
     return 'Community'
 }
 
+function Get-SILicenceNotRunReason {
+    <#
+        PURE. Why a paid job did nothing, in words for the pages ("Did not run: <this>"), from the licence as the job read it. '' = nothing
+        to say: no licence was found at an install that is not RECORDED as Pro (-Edition; plain Community, or no record) -- there a paid job
+        ends as it always did.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Status, [bool]$TenantOk = $true, [AllowNull()][AllowEmptyString()][string]$Edition)
+    switch -Exact ("$Status".Trim()) {
+        'Expired'     { return 'the licence and its grace period have ended. Renew it with Invardia.' }
+        'Invalid'     { return 'the installed licence does not verify. Install a licence from Invardia.' }
+        'NotYetValid' { return 'the licence has not started yet.' }
+        { $_ -in 'Valid', 'Grace' } {
+            if (-not $TenantOk) { return 'the licence is for another tenant. Ask Invardia for a licence for this tenant.' }
+            return 'the installed licence does not include this job.'
+        }
+    }
+    if ("$Edition".Trim() -ieq 'pro') { return 'no licence was found. Install a licence from Invardia.' }
+    ''
+}
+
+function Set-SILicenceNotRun {
+    <#
+        THIS RUN DID NOTHING BECAUSE OF THE LICENCE (3.1.122): one marker line in the run's own log, and $global:SI_LicenceNotRun for the
+        container's run-health record. The pages show the run by this record ("Did not run: ..."), never by the licence of today. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Feature, [AllowNull()][string]$TenantId)
+    try {
+        $lic = Get-SILicense 3>$null
+        $st = if ($lic) { "$($lic.Status)" } else { 'Missing' }
+        $tenantOk = $true
+        if ($st -in 'Valid', 'Grace') {
+            if (-not "$TenantId".Trim()) { $TenantId = Get-SIRunTenantId }
+            $tenantOk = [bool](Test-AitLicenseTenant -License $lic -TenantId $TenantId)
+        }
+        if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) {
+            $edLib = [System.IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-InstallEdition.ps1')
+            if (Test-Path -LiteralPath $edLib) { . $edLib }
+        }
+        $ed = if (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue) { [string](Get-SIRecordedEdition).Edition } else { '' }
+        $why = Get-SILicenceNotRunReason -Status $st -TenantOk $tenantOk -Edition $ed
+        if (-not $why) { return }
+        $global:SI_LicenceNotRun = [pscustomobject]@{ Feature = $Feature; Text = ('Did not run: {0}' -f $why) }
+        Write-Host (' [LICENCE] Did not run: {0}' -f $why)
+    } catch { }
+}
+
 function Assert-SIFeatureOrSkip {
     <#
     .SYNOPSIS
         The one call a paid engine makes at its start. $true = run. $false = one plain line saying the feature
         is part of SecurityInsight Pro and why it did not run; the engine then ends successfully WITHOUT
         producing output, so nothing downstream reads an empty result as "everything was resolved".
+        -WholeRun: refused = the WHOLE run does nothing, and its own record says so (Set-SILicenceNotRun). A job whose free part goes on
+        never passes it.
     #>
-    param([Parameter(Mandatory)][string]$Feature, [AllowNull()][string]$TenantId)
+    param([Parameter(Mandatory)][string]$Feature, [AllowNull()][string]$TenantId, [switch]$WholeRun)
     $r = Test-SIFeatureAvailable -Feature $Feature -TenantId $TenantId
     # #277: a licence in its grace period, or an installed licence that does not let a Pro job run, is a guard trip
     # (mail + telemetry, once per feature per process). No licence at all is the Community edition -- not a trip.
@@ -448,6 +496,7 @@ function Assert-SIFeatureOrSkip {
     if ($entry) { $what = $entry.Title; if (-not $what) { $what = $entry.Description } }
     if (-not $what) { $what = $Feature }
     Write-Host (" [INFO] {0} is part of SecurityInsight Pro and did not run ({1}). Nothing was changed or published; the previous results stay as they were." -f $what, $r.Reason)
+    if ($WholeRun) { Set-SILicenceNotRun -Feature $Feature -TenantId $TenantId }
     return $false
 }
 

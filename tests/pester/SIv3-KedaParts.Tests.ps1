@@ -269,7 +269,7 @@ Describe 'KEDA by design in the installer, on the managed identity (operator 202
         $b | Should -Match ([regex]::Escape('$GrantIdentityRoles = [switch]$true'))
         $b | Should -Match ([regex]::Escape('-KedaQueueScaler:([bool]$UseKEDA)'))
     }
-    It 'WIRING: queue scaling per engine only for the parts engines, the replaced layout removed after the new one, the wizard passes its choice both ways' {
+    It 'WIRING: queue scaling per engine only for the parts engines, the replaced layout removed after the new one, Bootstrap decides the choice either way' {
         $b = $script:Boot
         $b | Should -Match ([regex]::Escape('$engineKeda   = ([bool]$UseKEDA -and (Test-SIKedaPartsEngine $engine))'))
         $b | Should -Not -Match ([regex]::Escape('($UseKEDA -and -not $isRiskAnalysis'))
@@ -277,7 +277,10 @@ Describe 'KEDA by design in the installer, on the managed identity (operator 202
         $p = $b.IndexOf("Write-Host ('       {0}d producer.' -f `$producerVerb)")
         $r = $b.IndexOf('foreach ($replaced in @(Get-SIBootstrapReplacedJobs -Engine $engine -Keda ([bool]$effectiveUseKEDA))) {')
         ($p -gt 0 -and $r -gt $p) | Should -BeTrue
-        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1')) | Should -Match ([regex]::Escape('$bootstrapArgs.UseKEDA = [bool]$UseKEDA'))
+        # 3.1.112: the wizard's container backend is retired; Bootstrap decides the choice itself (on by design, the install's
+        # opt-out or an explicit -UseKEDA either way) -- Resolve-SIBootstrapKedaChoice
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1') | Should -BeFalse
+        $b | Should -Match ([regex]::Escape("`$kedaChoice = Resolve-SIBootstrapKedaChoice -CliBound (`$cliBound.ContainsKey('UseKEDA')) -CliValue ([bool]`$UseKEDA)"))
     }
 }
 

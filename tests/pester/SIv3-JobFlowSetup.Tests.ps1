@@ -3,7 +3,7 @@
     #269 -- how the daily job flow is SET UP: Bootstrap's mode decision and job triggers (a new install = the flow, an
     existing install keeps its timers), the previewed + reversible switch between flow and schedules (container), the
     ARM job body that moves a job into / out of the flow (the same transformation as the web app's Disable / Enable),
-    and the VM setup step that replaces the per-engine scheduled tasks with one flow task. Offline; PS 5.1 + 7.
+    (DATA-SI3-B007: the server setup step with one flow task is gone with the server route). Offline; PS 5.1 + 7.
 #>
 
 BeforeAll {
@@ -196,32 +196,6 @@ Describe 'the switch script against a fake ARM (REST, no az CLI -- PATCH, and a 
         $s = Get-Code 'setup\Switch-SIJobOrchestration.ps1'
         $s | Should -Match 'if \(-not \$Apply\) \{ return \$plan \}'
         $s | Should -Match 'ConvertTo-SIArmJobTrigger -Job \$job -Action \$p\.Action'
-    }
-}
-
-Describe 'the VM setup step (one flow task instead of one task per engine)' {
-    It 'finds the per-engine tasks that run a step of the flow -- Risk Analysis Summary and Detailed told apart; never the updater''s task' {
-        $d = New-SIDefaultJobFlow -Installed @('ptc', 'identity', 'endpoint', 'risk-analysis', 'risk-analysis-detailed', 'updater') -Map $script:Map
-        $tasks = @(
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = '1. Update'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\Update-SecurityInsight.ps1 -Apply' },
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = '3. Identity'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\launcher\identity\launcher.community-vm.ps1' },
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = '7. RA Summary'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\launcher\risk-analysis\launcher.community-vm.ps1 -Summary' },
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = '8. RA Detailed'; State = 'Disabled'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\launcher\risk-analysis\launcher.community-vm.ps1 -Detailed' },
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = 'Tagging'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\launcher\asset-tagging\launcher.community-vm.ps1' },
-            [pscustomobject]@{ TaskPath = '\SecurityInsight\'; TaskName = 'SecurityInsight (flow)'; State = 'Ready'; Execute = 'powershell.exe'; Arguments = '-File C:\SecurityInsight\engine\flow\Invoke-SIJobFlowRun.ps1 -HostKind Vm' },
-            [pscustomobject]@{ TaskPath = '\Other\'; TaskName = 'Backup'; State = 'Ready'; Execute = 'backup.exe'; Arguments = '' })
-        $r = Get-SIFlowTaskReplacePlan -Tasks $tasks -Definition $d
-        @($r | ForEach-Object { '{0}={1}' -f $_.TaskName, $_.Job }) | Should -Be @('3. Identity=identity', '7. RA Summary=risk-analysis', '8. RA Detailed=risk-analysis-detailed')
-    }
-    It 'the setup step previews by default, disables (never deletes), records what it disabled and -Remove enables exactly those' {
-        $s = Get-Code 'setup\Install-SIFlowTask.ps1'
-        $s | Should -Match 'if \(-not \$Apply\) \{ Write-Host .Preview only'
-        $s | Should -Match 'Disable-ScheduledTask'
-        $s | Should -Not -Match 'Unregister-ScheduledTask -TaskPath \$t\.TaskPath'
-        $s | Should -Match 'Enable-ScheduledTask -TaskPath \$t\.TaskPath'
-        $s | Should -Match 'replaced-tasks\.json'
-        $s | Should -Match "-HostKind Vm"
-        $s | Should -Match 'MultipleInstances IgnoreNew'
     }
 }
 

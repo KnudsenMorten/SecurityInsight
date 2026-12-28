@@ -75,11 +75,14 @@ public sealed class TabCounts(ICiViews cis, ICollectionViews views, IMemoryCache
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the count of the CIs at risk could not be read"); return null; }
     }
 
+    /// Is the tab's count made of findings (the CIs at risk)?
+    public static bool OfFindings(string page) => NavModel.HrefOf(page) == NavModel.HrefOf(AtRiskPage);
+
     /// The count a tab carries (null = none).
     public static long? Of(CiCounts c, string page) =>
         NavModel.HrefOf(page) == NavModel.HrefOf(AllCisPage) ? c.All : NavModel.HrefOf(page) == NavModel.HrefOf(AtRiskPage) ? c.AtRisk : null;
 
     /// "9.903 of 19.847 active CIs have at least one finding" (the viewer's number format); null when either count is unknown.
     public static string? AtRiskSentence(CiCounts c) =>
-        c is { All: { } all, AtRisk: { } risk } ? Fmt.Int(risk) + " of " + Fmt.Int(all) + " active CIs have at least one finding" : null;
+        c is { All: { } all, AtRisk: { } risk } && (risk > 0 || Found.Now.Complete) ? Found.AtLeast(risk) + " of " + Fmt.Int(all) + " active CIs have at least one finding" : null;
 }

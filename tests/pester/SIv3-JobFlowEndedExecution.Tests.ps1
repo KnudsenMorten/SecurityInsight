@@ -15,6 +15,8 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
+    # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-10-29T05:10:00', 'Utc')
     function script:New-Exec([string]$Name, [string]$Status, $EndUtc) {
         $p = [ordered]@{ status = $Status; startTime = '2026-10-26T19:52:00Z' }

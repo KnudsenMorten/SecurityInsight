@@ -292,7 +292,7 @@ Describe 'SIv3-JobStartRequest: the pipeline runner starts what a person asked f
         $pass | Should -BeGreaterThan 0
         $pass | Should -BeLessThan $exit
         # OPEN-04 (772b42cd8) added "-and -not $signedHold.Text" to this condition: a held run makes no starts either
-        $src | Should -Match "if \(\`$HostKind -eq 'Container' -and \`$proStore -and \`$armSeams( -and -not \`$signedHold\.Text)?\) \{\s+try \{\s+\`$jsr = "
+        $src | Should -Match "if \(\`$proStore -and \`$armSeams( -and -not \`$signedHold\.Text)?\) \{\s+try \{\s+\`$jsr = "
     }
 }
 

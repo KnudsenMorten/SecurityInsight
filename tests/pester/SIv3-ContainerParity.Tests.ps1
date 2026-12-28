@@ -9,9 +9,11 @@
     fixed, the Detailed template was fixed, the bucket cache and the classifier's 24-hour skip never survived a run, the
     secret filter refused token LIMITS, and Community containers lost every customisation file on the first update.
 
-    This suite PINS THE PARITY MATRIX (each launcher switch -> the container mechanism that carries it; a new switch
-    fails the suite until it is mapped) and proves each fix, including the negative cases: an absent env var never
-    overwrites a setting, secret names are still refused, a non-customisation file never travels in the overlay.
+    DATA-SI3-B004 / B007 (framework DATA-IN-SQL-1): the VM launchers are gone, and so are the routes that copied the
+    customer's file settings onto a job (SI_CFG_<name>), the job's own Risk Analysis setting variables and the 'sioverlay'
+    copy of the customisation files. A container now takes every setting from the settings database over the shipped
+    defaults; this suite proves each fix still holds on that one route, including the negative cases: a job variable never
+    sets a setting, secret names are still recognised, the overlay is gone.
     Offline: no Azure, no network. Runs on Windows PowerShell 5.1 and PowerShell 7.
 #>
 
@@ -34,15 +36,16 @@ BeforeAll {
             return $out
         } finally { $ps.Dispose() }
     }
-    # The container's whole Risk Analysis settings sequence, as Start-RiskAnalysisInContainer.ps1 runs it: VM defaults ->
-    # SI_CFG_* -> the job's env vars that are PRESENT. Returns the resulting values.
+    # The container's whole Risk Analysis settings sequence, as Start-RiskAnalysisInContainer.ps1 runs it: the shipped
+    # defaults -> the stored settings ($Stored stands in for the settings database's rows) -> the values ONE claimed start
+    # request carried ($Names: the names the request set; $Req: their values). Returns the resulting values.
     $script:RaSequence = @'
-param($Root, $Cfg, $Env)
+param($Root, $Stored, $Names, $Req)
 . ([IO.Path]::Combine($Root, 'container', '_shared', 'SI-ContainerConfig.ps1'))
 $d = Get-SIContainerEngineDefaultsPath -Engine 'risk-analysis' -Root $Root
 if ($d) { . $d }
-$null = Import-SIConfigFromEnv -Environment $Cfg
-$o = Get-SIContainerRaEnvOverrides -Environment $Env
+foreach ($k in @($Stored.Keys)) { Set-Variable -Name $k -Scope Global -Value $Stored[$k] }
+$o = Get-SIRaStartRequestValues -Names @($Names) -Environment $Req
 foreach ($k in $o.Keys) { Set-Variable -Name $k -Scope Global -Value $o[$k] }
 [pscustomobject]@{ SendToLogAnalytics = $global:SendToLogAnalytics; AutoBucketMax = $global:AutoBucketMax; AutoBucketCount = $global:AutoBucketCount
                    AutoBucketCache = $global:AutoBucketCache; BuildSummaryByAI = $global:BuildSummaryByAI; SendMail = $global:SendMail
@@ -51,87 +54,31 @@ foreach ($k in $o.Keys) { Set-Variable -Name $k -Scope Global -Value $o[$k] }
 }
 
 # ======================================================================================================================
-#  THE PARITY MATRIX -- each VM launcher switch, and the container mechanism that carries it
+#  ONE ROUTE FOR SETTINGS -- the settings database over the shipped defaults (DATA-SI3-B004)
 # ======================================================================================================================
-Describe 'the parity matrix: every VM launcher switch has a container mechanism' {
-    BeforeAll {
-        # Kind: 'env' = a job env var Bootstrap sets; 'setting' = the same-named setting, carried as SI_CFG_<name>;
-        #       'runopt' = Resolve-SIContainerRunOptions; 'fixed' = the image decides it; 'vm-only' = no meaning on a
-        #       job (console / developer tool), with the reason.
-        $script:Matrix = @(
-            # ---- every engine ----
-            @{ Engine = '*'; Switch = 'InstallPath';        Kind = 'fixed';   Container = '/app (the image root)' }
-            @{ Engine = '*'; Switch = 'LauncherConfigPath'; Kind = 'setting'; Container = 'LauncherConfig.defaults.ps1 loaded by the entry point; LauncherConfig.custom.ps1 carried as SI_CFG_* per job' }
-            @{ Engine = '*'; Switch = 'WhatIfMode';         Kind = 'setting'; Container = 'SI_CFG_WhatIfMode' }
-            @{ Engine = '*'; Switch = 'SuppressErrors';     Kind = 'vm-only'; Container = 'console noise only; a job keeps its whole transcript in storage' }
-            @{ Engine = '*'; Switch = 'SuppressWarnings';   Kind = 'vm-only'; Container = 'console noise only; a job keeps its whole transcript in storage' }
-            # ---- the four profilers ----
-            @{ Engine = 'profiler'; Switch = 'Mock';               Kind = 'vm-only'; Container = 'test-only provider mock; never on a scheduled job' }
-            @{ Engine = 'profiler'; Switch = 'AssetLimit';         Kind = 'runopt';  Container = 'SI_ASSET_LIMIT, else SI_AssetLimit_<Engine>' }
-            @{ Engine = 'profiler'; Switch = 'Sinks';              Kind = 'runopt';  Container = 'SI_SINKS, else SI_Sinks_<Engine>' }
-            @{ Engine = 'profiler'; Switch = 'ForceFullRun';       Kind = 'runopt';  Container = 'SI_FORCE_FULL_RUN, else SI_ForceFullRun_<Engine>' }
-            @{ Engine = 'profiler'; Switch = 'StorageAccountName'; Kind = 'env';     Container = 'SI_STORAGE_ACCOUNT (reached with the job''s identity)' }
-            # ---- trend ----
-            @{ Engine = 'asset-trend'; Switch = 'DryRun';         Kind = 'setting'; Container = 'SI_CFG_SI_Trend_DryRun' }
-            @{ Engine = 'asset-trend'; Switch = 'Grain';          Kind = 'setting'; Container = 'SI_CFG_SI_Trend_Grain' }
-            @{ Engine = 'asset-trend'; Switch = 'Weeks';          Kind = 'setting'; Container = 'SI_CFG_SI_Trend_Weeks' }
-            @{ Engine = 'asset-trend'; Switch = 'ShowWeeklyRate'; Kind = 'vm-only'; Container = 'prints the weekly rate to the console; the rate itself is computed and written on every run' }
-            # ---- Risk Analysis ----
-            @{ Engine = 'risk-analysis'; Switch = 'ReportTemplate';        Kind = 'env';     Container = 'SI_RA_REPORT_TEMPLATE per job (Get-SIRiskAnalysisJobPlan; RiskAnalysis_ReportTemplate_Default_*; SI_Bootstrap_RiskAnalysisJobs)' }
-            @{ Engine = 'risk-analysis'; Switch = 'Summary';               Kind = 'env';     Container = 'SI_RA_MODE=Summary' }
-            @{ Engine = 'risk-analysis'; Switch = 'Detailed';              Kind = 'env';     Container = 'SI_RA_MODE=Detailed' }
-            @{ Engine = 'risk-analysis'; Switch = 'BuildSummaryByAI';      Kind = 'setting'; Container = 'SI_RA_BUILD_SUMMARY_BY_AI when setup decided it, else SI_CFG_BuildSummaryByAI' }
-            @{ Engine = 'risk-analysis'; Switch = 'AutoBucketCount';       Kind = 'setting'; Container = 'SI_RA_AUTO_BUCKET when present, else SI_CFG_AutoBucketCount, else on' }
-            @{ Engine = 'risk-analysis'; Switch = 'AutoBucketCache';       Kind = 'setting'; Container = 'SI_RA_AUTO_BUCKET_CACHE when present, else SI_CFG_AutoBucketCache; the cache itself kept in storage' }
-            @{ Engine = 'risk-analysis'; Switch = 'AutoBucketMax';         Kind = 'setting'; Container = 'SI_RA_AUTO_BUCKET_MAX when present, else SI_CFG_AutoBucketMax, else 131072' }
-            @{ Engine = 'risk-analysis'; Switch = 'ResetCacheSwitch';      Kind = 'setting'; Container = 'SI_CFG_ResetCache' }
-            @{ Engine = 'risk-analysis'; Switch = 'ShowConfig';            Kind = 'setting'; Container = 'SI_CFG_ShowConfig' }
-            @{ Engine = 'risk-analysis'; Switch = 'DebugQueryHash';        Kind = 'setting'; Container = 'SI_CFG_DebugQueryHash' }
-            @{ Engine = 'risk-analysis'; Switch = 'RunAssetSimulation';    Kind = 'vm-only'; Container = 'developer load simulation; never on a scheduled job' }
-            @{ Engine = 'risk-analysis'; Switch = 'AssetSimulationAmount'; Kind = 'vm-only'; Container = 'developer load simulation; never on a scheduled job' }
-            # ---- asset tagging (its own job and identity, #236) ----
-            @{ Engine = 'asset-tagging'; Switch = 'Apply';        Kind = 'setting'; Container = 'Invoke-SIAssetTaggingJob -Apply, passed only when the Pro setting SI_Pro_AssetTagging_Apply is on (report only otherwise)' }
-            @{ Engine = 'asset-tagging'; Switch = 'Scope';        Kind = 'setting'; Container = 'SI_CFG_Scope' }
-            @{ Engine = 'asset-tagging'; Switch = 'SettingsPath'; Kind = 'setting'; Container = 'the asset-tagging job reads its rules from the Pro templates (SI_ProAssetTaggingPath)' }
-        )
-        $script:LauncherSwitches = foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'launcher') -Recurse -Filter 'launcher.community-vm.ps1') {
-            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$null)
-            foreach ($p in @($ast.ParamBlock.Parameters)) { [pscustomobject]@{ Engine = $f.Directory.Name; Switch = $p.Name.VariablePath.UserPath } }
-        }
-    }
-
-    It 'every switch of every VM launcher is in the matrix (a new switch fails here until it is mapped)' {
-        $profilers = 'endpoint', 'identity', 'azure', 'publicip'
-        $missing = foreach ($s in $script:LauncherSwitches) {
-            $hit = $script:Matrix | Where-Object { $_.Switch -eq $s.Switch -and ($_.Engine -eq '*' -or $_.Engine -eq $s.Engine -or ($_.Engine -eq 'profiler' -and $profilers -contains $s.Engine)) }
-            if (-not $hit) { '{0} -{1}' -f $s.Engine, $s.Switch }
-        }
-        @($missing) | Should -BeNullOrEmpty
-        @($script:LauncherSwitches).Count | Should -BeGreaterThan 40
-    }
-
-    It 'every VM-only row says why' {
-        foreach ($r in @($script:Matrix | Where-Object { $_.Kind -eq 'vm-only' })) { $r.Container | Should -Match '\w{4,}' -Because "$($r.Switch) needs its reason" }
-    }
-
-    It 'every setting-carried switch can travel: its setting name is not refused as a secret or container-owned' {
+Describe 'a container takes every setting from the settings database over the shipped defaults' {
+    It 'the setting-carried switches can all be set by the settings database: none is container-owned or secret-looking' {
+        $owned = @(Get-SIContainerSettingsExclusions -PointerKeyVault 'kv')
         foreach ($n in 'WhatIfMode', 'SI_Trend_DryRun', 'SI_Trend_Grain', 'SI_Trend_Weeks', 'AutoBucketCount', 'AutoBucketCache',
                        'AutoBucketMax', 'ResetCache', 'ShowConfig', 'DebugQueryHash', 'Scope', 'SI_AssetLimit_Endpoint', 'SI_Sinks_PublicIp', 'SI_ForceFullRun_Azure') {
-            $r = Get-SIConfigEnvArgs -Names @($n) -Globals @{ $n = 1 }
-            @($r.EnvArgs).Count | Should -Be 1 -Because "$n must reach a container"
+            $owned | Should -Not -Contain $n -Because "$n must reach a container"
+            Test-SIConfigNameIsSecret -Name $n | Should -BeFalse -Because "$n is no secret"
         }
     }
-    It 'OPENAI-CAP (owner 2026-11-21): the AI switches reach a container ONLY through Settings (the Pro settings layer), never as a copied SI_CFG_ value' {
-        $r = Get-SIConfigEnvArgs -Names @('BuildSummaryByAI') -Globals @{ BuildSummaryByAI = $true }
-        @($r.EnvArgs).Count | Should -Be 0
-        @($r.Refused) | Should -Be @('BuildSummaryByAI')
-        # the settings layer is not narrowed by it: the container's ExcludeNames is the container-owned list only
-        (Get-Code 'container\Start-RiskAnalysisInContainer.ps1') | Should -Match 'Invoke-SIProSettingsLayer -Engine ''risk-analysis'' -ExcludeNames \$script:SIConfigProtected'
+    It 'OPENAI-CAP (owner 2026-11-21): the AI switches reach a container ONLY through Settings (the settings layer), which they are not excluded from' {
+        @(Get-SIContainerSettingsExclusions -PointerKeyVault 'kv') | Should -Not -Contain 'BuildSummaryByAI'
+        (Get-Code 'container\Start-RiskAnalysisInContainer.ps1') | Should -Match 'Invoke-SIProSettingsLayer -Engine ''risk-analysis'' -ExcludeNames \(Get-SIContainerSettingsExclusions -PointerKeyVault \$siPointer\.KeyVault\)'
+    }
+    It 'the copied-setting channel and the VM launchers are gone' {
+        foreach ($f in 'Get-SIConfigEnvArgs', 'Import-SIConfigFromEnv', 'Get-SIContainerRaEnvOverrides', 'Read-SILauncherCustomSettings', 'Merge-SIConfigEnvArgs') {
+            Get-Command -Name $f -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because $f
+        }
+        @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'launcher') -Recurse -Filter 'launcher.*-vm.ps1').Count | Should -Be 0
     }
 
     It 'every engine with a launcher config has its defaults loaded by the container' {
         foreach ($e in 'endpoint', 'identity', 'azure', 'publicip', 'privilege-tier-classifier', 'asset-trend', 'risk-analysis', 'risk-analysis-detailed', 'ra-weekly') {
-            Get-SIContainerEngineDefaultsPath -Engine $e -Root $script:SIRoot | Should -Not -BeNullOrEmpty -Because "$e has a VM launcher config"
+            Get-SIContainerEngineDefaultsPath -Engine $e -Root $script:SIRoot | Should -Not -BeNullOrEmpty -Because "$e has a shipped defaults file"
         }
         Get-SIContainerEngineDefaultsPath -Engine 'asset-correlation' -Root $script:SIRoot | Should -BeNullOrEmpty
     }
@@ -141,16 +88,16 @@ Describe 'the parity matrix: every VM launcher switch has a container mechanism'
 #  Risk Analysis: the copy of the report rows to Log Analytics OFF by default (#830), and the customer's config is never overwritten
 # ======================================================================================================================
 Describe 'Risk Analysis in a container copies its report rows to Log Analytics only when told to, as a VM does' {
-    It 'the default (OFF, #830 -- an optional output) holds when neither setup nor the customer says otherwise' {
-        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{}, @{})
+    It 'the default (OFF, #830 -- an optional output) holds when neither the settings nor a request say otherwise' {
+        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{}, @(), @{})
         $r.SendToLogAnalytics | Should -BeFalse
     }
-    It 'setup writes SI_RA_SEND_TO_LOG_ANALYTICS only when it decided it' {
-        $a = Get-SIRaJobEnvArgs -Template 'RiskAnalysis_Summary' -Mode 'Summary'
-        @($a | Where-Object { $_ -like 'SI_RA_SEND_TO_LOG_ANALYTICS=*' }) | Should -BeNullOrEmpty
-        @($a | Where-Object { $_ -like 'SI_RA_BUILD_SUMMARY_BY_AI=*' }) | Should -BeNullOrEmpty
-        (Get-SIRaJobEnvArgs -Template 'T' -Mode 'Summary' -SendToLogAnalytics $true) | Should -Contain 'SI_RA_SEND_TO_LOG_ANALYTICS=1'
-        (Get-SIRaJobEnvArgs -Template 'T' -Mode 'Summary' -SendToLogAnalytics $false) | Should -Contain 'SI_RA_SEND_TO_LOG_ANALYTICS=0'
+    It 'setup never writes the Log Analytics copy or the AI summary onto a job (DATA-SI3-B004: both are settings)' {
+        foreach ($v in $null, $true, $false) {
+            $a = Get-SIRaJobEnvArgs -Template 'RiskAnalysis_Summary' -Mode 'Summary' -SendToLogAnalytics $v -BuildSummaryByAI $v
+            @($a | Where-Object { $_ -like 'SI_RA_SEND_TO_LOG_ANALYTICS=*' }) | Should -BeNullOrEmpty
+            @($a | Where-Object { $_ -like 'SI_RA_BUILD_SUMMARY_BY_AI=*' }) | Should -BeNullOrEmpty
+        }
     }
     It 'appended the way Bootstrap does, every RA variable is its OWN argument (live 2026-10-04: they arrived as one)' {
         $envArgs = @('SI_ENGINE=risk-analysis')
@@ -161,8 +108,8 @@ Describe 'Risk Analysis in a container copies its report rows to Log Analytics o
         $envArgs | Should -Contain 'SI_RA_REPORT_TEMPLATE=RiskAnalysis_Detailed'
         $envArgs | Should -Contain 'SI_RA_MODE=Detailed'
     }
-    It 'the customer''s own "off" is honoured when setup did not decide' {
-        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ SI_CFG_SendToLogAnalytics = 'false' }, @{})
+    It 'the customer''s own stored "off" is honoured' {
+        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ SendToLogAnalytics = $false }, @(), @{})
         $r.SendToLogAnalytics | Should -BeFalse
     }
     It 'WIRING -- Bootstrap no longer writes the switch as 0 on every job' {
@@ -173,15 +120,14 @@ Describe 'Risk Analysis in a container copies its report rows to Log Analytics o
     }
 }
 
-Describe 'the job''s Risk Analysis env vars win only when present -- precedence env > customer setting > VM default' {
-    It 'NEGATIVE -- no env var: nothing is overridden (an absent env var never overwrites the config)' {
-        $o = Get-SIContainerRaEnvOverrides -Environment @{}
-        @($o.Keys).Count | Should -Be 0
-        $o = Get-SIContainerRaEnvOverrides -Environment @{ SI_RA_AUTO_BUCKET_MAX = '  '; SI_RA_SEND_MAIL = '' }
-        @($o.Keys).Count | Should -Be 0
+Describe 'Risk Analysis settings: stored setting > shipped default -- a job variable never sets one, only a claimed request may' {
+    It 'NEGATIVE -- no request, or a request that did not carry the name: nothing is overridden, whatever the job carries' {
+        @((Get-SIRaStartRequestValues -Names @() -Environment @{ SI_RA_SEND_MAIL = '1' }).Keys).Count | Should -Be 0
+        @((Get-SIRaStartRequestValues -Names @('SI_RA_SEND_MAIL') -Environment @{ SI_RA_SEND_MAIL = '  ' }).Keys).Count | Should -Be 0
+        @((Get-SIRaStartRequestValues -Names @('SI_RA_AUTO_BUCKET_MAX') -Environment @{ SI_RA_AUTO_BUCKET_MAX = '4096' }).Keys).Count | Should -Be 0 -Because 'bucketing is a setting, never a request value'
     }
-    It 'with nothing set anywhere, the VM launcher''s defaults apply (cap 131072, bucketing + cache on, mail and AI off)' {
-        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{}, @{})
+    It 'with nothing stored, the shipped defaults apply (cap 131072, bucketing + cache on, mail and AI off)' {
+        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{}, @(), @{})
         $r.AutoBucketMax | Should -Be 131072
         $r.AutoBucketCount | Should -BeTrue
         $r.AutoBucketCache | Should -BeTrue
@@ -190,52 +136,90 @@ Describe 'the job''s Risk Analysis env vars win only when present -- precedence 
         $r.TableSummary | Should -BeExactly 'SI_RiskAnalysis_Summary'
         $r.TableDetailed | Should -BeExactly 'SI_RiskAnalysis_Detailed'
     }
-    It 'the customer''s config wins over the VM default' {
-        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ SI_CFG_AutoBucketMax = '2048'; SI_CFG_SendMail = 'true'; SI_CFG_BuildSummaryByAI = 'true'
-                                                                     SI_CFG_SI_RiskAnalysis_TableName_Summary = 'SI_RA_Custom' }, @{})
+    It 'the stored setting wins over the shipped default' {
+        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ AutoBucketMax = 2048; SendMail = $true; SI_RiskAnalysis_TableName_Summary = 'SI_RA_Custom' }, @(), @{})
         $r.AutoBucketMax | Should -Be 2048
         $r.SendMail | Should -BeTrue
-        # OPENAI-CAP (owner 2026-11-21): a copied config value never switches AI on -- only a person's Settings do
-        $r.BuildSummaryByAI | Should -BeFalse
         $r.TableSummary | Should -BeExactly 'SI_RA_Custom'
     }
-    It 'a PRESENT job env var wins over the customer''s config' {
-        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ SI_CFG_AutoBucketMax = '2048'; SI_CFG_SendToLogAnalytics = 'false' },
-                                                  @{ SI_RA_AUTO_BUCKET_MAX = '4096'; SI_RA_SEND_TO_LOG_ANALYTICS = '1'; SI_RA_TABLE_DETAILED = 'X_Detailed' })
-        $r.AutoBucketMax | Should -Be 4096
-        $r.SendToLogAnalytics | Should -BeTrue
-        $r.TableDetailed | Should -BeExactly 'X_Detailed'
+    It 'a claimed request (a certification run) switches the Log Analytics copy / mail for its run, over the stored setting' {
+        $r = Invoke-Isolated $script:RaSequence @($script:SIRoot, @{ SendToLogAnalytics = $true; SendMail = $true }, @('SI_RA_SEND_TO_LOG_ANALYTICS', 'SI_RA_SEND_MAIL'),
+                                                  @{ SI_RA_SEND_TO_LOG_ANALYTICS = '0'; SI_RA_SEND_MAIL = '0' })
+        $r.SendToLogAnalytics | Should -BeFalse
+        $r.SendMail | Should -BeFalse
     }
-    It 'a malformed bucket cap in the env is ignored, never turned into 0' {
-        (Get-SIContainerRaEnvOverrides -Environment @{ SI_RA_AUTO_BUCKET_MAX = 'lots' }).Contains('AutoBucketMax') | Should -BeFalse
-    }
-    It 'WIRING -- the entry point loads the VM defaults, THEN the customer''s settings, THEN only the present env vars; the old 1024 fallback is gone' {
+    It 'WIRING -- the entry point loads the shipped defaults, THEN the settings layer, and applies the request''s values before AND after it; no job variable is read (but the AI summary''s own SI_RA_BUILD_SUMMARY_BY_AI, as 3.1.111 read it -- owner decision 3.1.114)' {
         $c = Get-Code 'container\Start-RiskAnalysisInContainer.ps1'
         $c | Should -Not -Match "SI_RA_AUTO_BUCKET_MAX' '1024'"
-        $c | Should -Not -Match "Get-OptionalEnv 'SI_RA_SEND_TO_LOG_ANALYTICS' '0'"
-        $c | Should -Not -Match "Get-OptionalEnv 'SI_RA_SEND_MAIL' '0'"
+        $c | Should -Not -Match "Get-OptionalEnv 'SI_RA_SEND_TO_LOG_ANALYTICS'"
+        $c | Should -Not -Match "Get-OptionalEnv 'SI_RA_SEND_MAIL'"
+        $c | Should -Not -Match 'Get-SIContainerRaEnvOverrides|Import-SIConfigFromEnv'
         $defaults = $c.IndexOf("Get-SIContainerEngineDefaultsPath -Engine 'risk-analysis'")
-        $cfg = $c.IndexOf('Import-SIConfigFromEnv')
-        $env = $c.IndexOf('Get-SIContainerRaEnvOverrides')
+        $req = $c.IndexOf("Get-SIRaStartRequestValues -Names @(`$raStartRequest['Names'])")
+        $layer = $c.IndexOf('Invoke-SIProSettingsLayer')
+        $again = $c.IndexOf('foreach ($k in $raRequestValues.Keys)', $layer)
         $run = $c.IndexOf('& $engineScript')
         $defaults | Should -BeGreaterThan 0
-        $defaults | Should -BeLessThan $cfg
-        $cfg | Should -BeLessThan $env
-        $env | Should -BeLessThan $run
+        $defaults | Should -BeLessThan $req
+        $req | Should -BeLessThan $layer
+        $again | Should -BeGreaterThan $layer
+        $again | Should -BeLessThan $run
     }
-    It 'an AI summary switched on only in the config, without Azure OpenAI on the job, runs without it instead of failing' {
+    It 'an AI summary switched on in the settings, without Azure OpenAI on the job, runs without it instead of failing' {
         $c = Get-Code 'container\Start-RiskAnalysisInContainer.ps1'
-        # #1257: the endpoint is still required there; the key is optional (the engine signs in as its own identity)
-        $c | Should -Match "(?s)if \(\`$raEnv\.Contains\('BuildSummaryByAI'\)\) \{.{0,400}Get-RequiredEnv 'OPENAI_ENDPOINT'"
-        $c | Should -Match "Get-OptionalEnv 'OPENAI_APIKEY' ''"
-        $c | Should -Match '(?s)Resolve-SIContainerAi -OpenAi \$aiParts -Requested \$true.{0,600}\$global:BuildSummaryByAI = \$false'
+        # #1257: the key is optional (the engine signs in as its own identity)
+        $c | Should -Match 'apiKey = \(& \$GetEnv ''OPENAI_APIKEY''\)'; $c | Should -Match 'Get-OptionalEnv \$n \$null'
+        $c | Should -Not -Match "Get-RequiredEnv 'OPENAI_"
+        $c | Should -Match '(?s)Resolve-SIContainerAi -OpenAi \$aiParts -Requested \$true.{0,1500}\$global:BuildSummaryByAI = \$false'
+    }
+    It 'review 3.1.114 (owner decision): the AI summary is decided EXACTLY as in 3.1.111 -- the job value (else the value before the layer) AND the setting after it; a stored on never switches it on' {
+        $c = Get-Code 'container\Start-RiskAnalysisInContainer.ps1'
+        $layer = $c.IndexOf('Invoke-SIProSettingsLayer')
+        $pre = $c.IndexOf('$raAiPreLayer = $global:BuildSummaryByAI')
+        $call = $c.IndexOf('$null = Resolve-SIContainerRaAiSummary -PreLayer $raAiPreLayer -JobValue ([Environment]::GetEnvironmentVariable(''SI_RA_BUILD_SUMMARY_BY_AI''))')
+        $layer | Should -BeGreaterThan 0
+        $pre | Should -BeGreaterThan 0; $pre | Should -BeLessThan $layer -Because 'the value before the layer is kept before the layer'
+        $call | Should -BeGreaterThan $layer -Because 'the setting after the layer is the second half of the 3.1.111 rule'
+        $c.IndexOf('$null = Resolve-SIContainerRaAiSummary', $call + 1) | Should -Be -1 -Because 'decided once'
+        # one line when the stored value says on and the job's says off -- the setting's name and on / off only
+        $c | Should -Match ([regex]::Escape('the stored setting BuildSummaryByAI says on, the job''''s own value says off'))
+        # the function itself, from the script (its AST), with seams
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'container\Start-RiskAnalysisInContainer.ps1'), [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-SIContainerRaAiSummary' }, $true)
+        $fn | Should -Not -BeNullOrEmpty
+        $body = @(
+            'param($Fn)'
+            'function Test-SITruthy { param($Value) if ($null -eq $Value) { return $false }; if ($Value -is [bool]) { return [bool]$Value }; ("$Value".Trim() -match ''^(?i)(true|1|yes)$'') }'
+            '. ([scriptblock]::Create($Fn))'
+            '$envs = @{ OPENAI_ENDPOINT = ''https://example.openai.azure.com/''; OPENAI_DEPLOYMENT = ''dep'' }'
+            '$get = { param($n) $envs[$n] }.GetNewClosure()'
+            '$ok = { param($p) [pscustomobject]@{ Enabled = [bool]$p.endpoint; Reason = ''no endpoint'' } }'
+            '$case = { param($pre, $job, $stored, $g) $global:OpenAI_endpoint = $null; $on = Resolve-SIContainerRaAiSummary -PreLayer $pre -JobValue $job -Stored $stored -GetEnv $g -ResolveAi $ok 3>$null 6>$null; [pscustomobject]@{ On = $on; Endpoint = $global:OpenAI_endpoint } }'
+            '[pscustomobject]@{'
+            '    Job1Stored1  = & $case $false ''1'' $true $get'
+            '    Job0Stored1  = & $case $false ''0'' $true $get'
+            '    NoJobStored1 = & $case $false '''' $true $get'
+            '    Job1Stored0  = & $case $false ''1'' $false $get'
+            '    Job1NoAi     = & $case $false ''1'' $true { param($n) $null }'
+            '}'
+        ) -join "`n"
+        $r = Invoke-Isolated $body @($fn.Extent.Text)
+        # job on, stored on (the move imported the job's value): fetched and built
+        $r.Job1Stored1.On | Should -BeTrue; $r.Job1Stored1.Endpoint | Should -Be 'https://example.openai.azure.com/'
+        # job off, stored on: none -- 3.1.111 fetched nothing and the report's AI gate built no summary (no AI call, no new cost)
+        $r.Job0Stored1.On | Should -BeFalse; $r.Job0Stored1.Endpoint | Should -BeNullOrEmpty
+        # no job value, the shipped default off, stored on: none
+        $r.NoJobStored1.On | Should -BeFalse; $r.NoJobStored1.Endpoint | Should -BeNullOrEmpty
+        # job on, stored off: none -- 3.1.111 fetched the values, then the settings layer switched the summary off
+        $r.Job1Stored0.On | Should -BeFalse
+        # on, but Azure OpenAI does not reach the job: built without it, never a failure
+        $r.Job1NoAi.On | Should -BeFalse
     }
 }
-
 # ======================================================================================================================
 #  The per-engine launcher configs reach a container
 # ======================================================================================================================
-Describe 'the engine launcher configs (defaults and custom) reach the container' {
+Describe 'the engines'' shipped defaults reach the container (the customer''s launcher configs are no source any more)' {
     It 'the shipped defaults files carry no tenant value, no secret read and nothing the container owns' {
         foreach ($f in Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'launcher') -Recurse -Filter 'LauncherConfig.defaults.ps1') {
             $code = ((Get-Content -LiteralPath $f.FullName) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
@@ -259,42 +243,13 @@ $global:SI_PublicIp_TableName
 '@ @($script:SIRoot)
         "$r" | Should -BeExactly 'SI_PublicIP_Profile'
     }
-    It 'WIRING -- the collection entry point loads the engine''s defaults BEFORE the customer''s settings' {
+    It 'WIRING -- the collection entry point loads the engine''s defaults BEFORE the stored settings' {
         $c = Get-Code 'container\Start-SIInContainer.ps1'
         $d = $c.IndexOf('Get-SIContainerEngineDefaultsPath -Engine $engine')
         $d | Should -BeGreaterThan 0
-        $d | Should -BeLessThan $c.IndexOf('Import-SIConfigFromEnv')
+        $d | Should -BeLessThan $c.IndexOf('Invoke-SIProSettingsLayer')
         # ...and storage has no mode a defaults file could flip: the job's identity is the only way in (#307).
         $c | Should -Not -Match 'UseStorageOAuth'
-    }
-    It 'a LauncherConfig.custom.ps1 is read in isolation: its settings come back, the caller''s globals are untouched' {
-        $f = Join-Path $TestDrive 'LauncherConfig.custom.ps1'
-        Set-Content -LiteralPath $f -Value "`$global:SI_Sinks_Endpoint = @('LA')`n`$global:SI_ParityProbe = 7`n`$global:SI_SPN_Secret = 'nope'`n`$global:SI_Bootstrap_Cpu_Endpoint = '2'`n`$local = 1"
-        Remove-Variable -Name SI_ParityProbe -Scope Global -ErrorAction SilentlyContinue
-        $r = Read-SILauncherCustomSettings -Path $f
-        @($r.Errors) | Should -BeNullOrEmpty
-        @($r.Settings['SI_Sinks_Endpoint']) | Should -Be @('LA')
-        $r.Settings['SI_ParityProbe'] | Should -Be 7
-        $r.Settings.ContainsKey('SI_Bootstrap_Cpu_Endpoint') | Should -BeFalse -Because 'setup knobs are not job settings'
-        $r.Settings.ContainsKey('local') | Should -BeFalse
-        (Get-Variable -Name SI_ParityProbe -Scope Global -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
-        # NEGATIVE: the secret it sets is refused on the way to the job
-        $pass = Get-SIConfigEnvArgs -Names @($r.Settings.Keys) -Globals $r.Settings
-        @($pass.Refused) | Should -Contain 'SI_SPN_Secret'
-        @($pass.EnvArgs | Where-Object { $_ -like 'SI_CFG_SI_SPN_Secret=*' }) | Should -BeNullOrEmpty
-    }
-    It 'a failing custom file returns what it set before the failure, with the error' {
-        $f = Join-Path $TestDrive 'Broken.custom.ps1'
-        Set-Content -LiteralPath $f -Value "`$global:SI_First = 'a'`nthrow 'boom'`n`$global:SI_Second = 'b'"
-        $r = Read-SILauncherCustomSettings -Path $f
-        $r.Settings['SI_First'] | Should -Be 'a'
-        $r.Settings.ContainsKey('SI_Second') | Should -BeFalse
-        (@($r.Errors) -join ' ') | Should -Match 'boom'
-    }
-    It 'the engine''s own value wins over the config''s, one entry per name' {
-        $m = Merge-SIConfigEnvArgs -Base @('SI_CFG_A=1', 'SI_CFG_B=2') -Override @('SI_CFG_B=3', 'SI_CFG_C=4')
-        @($m) | Should -Be @('SI_CFG_A=1', 'SI_CFG_B=3', 'SI_CFG_C=4')
-        @(Merge-SIConfigEnvArgs -Base @('SI_CFG_A=1') -Override @()) | Should -Be @('SI_CFG_A=1')
     }
     It 'every Risk Analysis job shares the risk-analysis launcher folder; engines without one have none' {
         Get-SIContainerEngineLauncherFolder -Engine 'risk-analysis-detailed' | Should -Be 'risk-analysis'
@@ -302,21 +257,10 @@ $global:SI_PublicIp_TableName
         Get-SIContainerEngineLauncherFolder -Engine 'privilege-tier-classifier' | Should -Be 'privilege-tier-classifier'
         Get-SIContainerEngineLauncherFolder -Engine 'asset-cmdb' | Should -BeNullOrEmpty
     }
-    It 'WIRING -- Bootstrap reads each engine''s LauncherConfig.custom.ps1 and merges it into that engine''s jobs only' {
+    It 'WIRING -- Bootstrap copies no launcher config onto a job: each job carries only its pointer' {
         $c = Get-Code 'Bootstrap-ContainerAppJob.ps1'
-        $c | Should -Match "launcher\\\{0\}\\LauncherConfig\.custom\.ps1' -f \`$folder"
-        $c | Should -Match 'Read-SILauncherCustomSettings -Path \$lcPath'
-        $c | Should -Match 'Merge-SIConfigEnvArgs -Base \$cfgEnvArgs -Override'
-        $c | Should -Not -Match '\) \+ \$cfgEnvArgs'
-        # 2026-10-04 (r1-pro-ca): @( ) around the call wrapped an EMPTY result into one '' element and az refused the job.
-        $c | Should -Not -Match '@\(Merge-SIConfigEnvArgs'
-    }
-    It 'an empty merged config adds NO element to the job''s env list (a Pro install keeps its settings in SQL)' {
-        $env1 = @('SI_ENGINE=endpoint')
-        $cfgMerged = Merge-SIConfigEnvArgs -Base @() -Override @()
-        $env1 += @($cfgMerged | Where-Object { $_ })
-        $env1.Count | Should -Be 1
-        @($env1 | Where-Object { [string]::IsNullOrEmpty([string]$_) }).Count | Should -Be 0
+        $c | Should -Not -Match 'Read-SILauncherCustomSettings|Merge-SIConfigEnvArgs|\$engineCfgArgs|\$cfgEnvArgs'
+        $c | Should -Match '\$envArgs \+= @\(\$jobPointerEnv \| Where-Object \{ \$_ \}\)'
     }
     It 'publicip publishes to SI_PublicIP_Profile even without the launcher default (robust casing)' {
         $c = Get-Code 'engine\asset-profiling\stages\Invoke-Output.ps1'
@@ -380,26 +324,30 @@ Describe 'the classifier and publicip have their own schedules' {
 #  Per-engine asset limit / sinks / full run
 # ======================================================================================================================
 Describe 'the per-engine AssetLimit, Sinks and ForceFullRun settings reach a profiler job' {
-    It 'the VM settings apply when the job sets no env var' {
-        $r = Resolve-SIContainerRunOptions -Engine 'endpoint' -Environment @{} -Globals @{ SI_AssetLimit_Endpoint = 250; SI_Sinks_Endpoint = @('LA', 'Excel'); SI_ForceFullRun_Endpoint = $true }
+    It 'the stored per-engine settings apply' {
+        $r = Resolve-SIContainerRunOptions -Engine 'endpoint' -Globals @{ SI_AssetLimit_Endpoint = 250; SI_Sinks_Endpoint = @('LA', 'Excel'); SI_ForceFullRun_Endpoint = $true }
         $r.AssetLimit | Should -Be 250
         @($r.Sinks) | Should -Be @('LA', 'Excel')
         $r.ForceFullRun | Should -BeTrue
         $r.Source.Sinks | Should -Be 'SI_Sinks_Endpoint'
     }
     It 'publicip reads SI_*_PublicIp, as its VM launcher does' {
-        $r = Resolve-SIContainerRunOptions -Engine 'publicip' -Environment @{} -Globals @{ SI_Sinks_PublicIp = @('LA') }
+        $r = Resolve-SIContainerRunOptions -Engine 'publicip' -Globals @{ SI_Sinks_PublicIp = @('LA') }
         @($r.Sinks) | Should -Be @('LA')
     }
-    It 'a PRESENT job env var wins' {
-        $r = Resolve-SIContainerRunOptions -Engine 'identity' -Environment @{ SI_ASSET_LIMIT = '10'; SI_SINKS = 'JSON'; SI_FORCE_FULL_RUN = '0' } `
-            -Globals @{ SI_AssetLimit_Identity = 250; SI_Sinks_Identity = @('LA'); SI_ForceFullRun_Identity = $true }
-        $r.AssetLimit | Should -Be 10
-        @($r.Sinks) | Should -Be @('JSON')
-        $r.ForceFullRun | Should -BeFalse
+    It 'NEGATIVE -- a job variable never wins (DATA-SI3-B004): the stored settings decide' {
+        $keep = @{}; foreach ($n in 'SI_ASSET_LIMIT', 'SI_SINKS', 'SI_FORCE_FULL_RUN') { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
+        try {
+            [Environment]::SetEnvironmentVariable('SI_ASSET_LIMIT', '10'); [Environment]::SetEnvironmentVariable('SI_SINKS', 'JSON'); [Environment]::SetEnvironmentVariable('SI_FORCE_FULL_RUN', '0')
+            $r = Resolve-SIContainerRunOptions -Engine 'identity' -Globals @{ SI_AssetLimit_Identity = 250; SI_Sinks_Identity = @('LA'); SI_ForceFullRun_Identity = $true }
+            $r.AssetLimit | Should -Be 250
+            @($r.Sinks) | Should -Be @('LA')
+            $r.ForceFullRun | Should -BeTrue
+            (Get-Command Resolve-SIContainerRunOptions).Parameters.ContainsKey('Environment') | Should -BeFalse
+        } finally { foreach ($n in $keep.Keys) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) } }
     }
     It 'NEGATIVE -- nothing set: the VM defaults (all assets, JSON + Excel + LA, incremental); another engine''s setting is ignored' {
-        $r = Resolve-SIContainerRunOptions -Engine 'azure' -Environment @{} -Globals @{ SI_AssetLimit_Endpoint = 5; SI_Sinks_Endpoint = @('LA') }
+        $r = Resolve-SIContainerRunOptions -Engine 'azure' -Globals @{ SI_AssetLimit_Endpoint = 5; SI_Sinks_Endpoint = @('LA') }
         $r.AssetLimit | Should -Be 0
         @($r.Sinks) | Should -Be @('JSON', 'Excel', 'LA')
         $r.ForceFullRun | Should -BeFalse
@@ -597,21 +545,15 @@ Describe 'the Risk Analysis bucket cache is kept in storage between container ru
 #  The secret filter lets token LIMITS through -- and nothing else
 # ======================================================================================================================
 Describe 'the secret-name filter lets known token limits through, and still refuses secrets' {
-    It 'AI_MaxTokens, AI_MaxTokensPerRequest, OpenAI_MaxTokensPerRequest and SI_IdentityTokenTenantId travel' {
+    It 'AI_MaxTokens, AI_MaxTokensPerRequest, OpenAI_MaxTokensPerRequest and SI_IdentityTokenTenantId are no secrets' {
         foreach ($n in 'AI_MaxTokens', 'AI_MaxTokensPerRequest', 'OpenAI_MaxTokensPerRequest', 'SI_IdentityTokenTenantId') {
             Test-SIConfigNameIsSecret -Name $n | Should -BeFalse -Because "$n is not a secret"
         }
-        $r = Get-SIConfigEnvArgs -Names @('OpenAI_MaxTokensPerRequest') -Globals @{ OpenAI_MaxTokensPerRequest = 16384 }
-        @($r.EnvArgs) | Should -Be @('SI_CFG_OpenAI_MaxTokensPerRequest=16384')
-        (Import-SIConfigFromEnv -Environment @{ SI_CFG_AI_MaxTokens = '4000' }).Applied | Should -Be @('AI_MaxTokens')
-        Remove-Variable -Name AI_MaxTokens -Scope Global -ErrorAction SilentlyContinue
     }
     It 'NEGATIVE -- every secret-looking name is still refused, including other *Token* names' {
         foreach ($n in 'SI_SPN_Secret', 'OpenAI_apiKey', 'SMTPPassword', 'SI_StorageKey', 'SI_License', 'SI_GraphToken', 'AI_MaxTokensX', 'MyAccessToken', 'SI_SPN_CertThumbprint') {
             Test-SIConfigNameIsSecret -Name $n | Should -BeTrue -Because "$n must never travel as a plain setting"
         }
-        $imp = Import-SIConfigFromEnv -Environment @{ SI_CFG_SI_GraphToken = 'x' }
-        @($imp.Refused) | Should -Contain 'SI_GraphToken'
     }
 }
 
@@ -643,107 +585,13 @@ Describe 'the classifier skips a rebuild within 24 hours in a container too' {
 }
 
 # ======================================================================================================================
-#  Community customisation files reach every job, on day 1 and after every update
+#  The customisation files: no copy in the storage account any more (DATA-SI3-B004/B007)
 # ======================================================================================================================
-Describe 'the install''s customisation files reach the container jobs through its storage account' {
-    It 'only customisation files may travel' -ForEach @(
-        @{ P = 'asset-profiling-providers/generic-cmdb/CMDB.csv'; Ok = $true }
-        @{ P = 'asset-profiling-providers\servicenow-cmdb\CMDB.csv'; Ok = $true }
-        @{ P = 'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml'; Ok = $true }
-        @{ P = 'risk-analysis-detection/custom/RiskAnalysis_Queries_Custom.yaml'; Ok = $true }
-        @{ P = 'risk-analysis-detection/Device_Missing_CVEs_Summary.exclude.json'; Ok = $true }
-        @{ P = 'risk-analysis-detection/Device_Missing_CVEs_Summary.exclude.custom.json'; Ok = $true }
-        @{ P = 'risk-analysis-detection/RiskAnalysisGlobalExclusions.custom.json'; Ok = $true }
-        @{ P = 'risk-analysis-detection/Report.weighted.custom.json'; Ok = $true }
-        @{ P = 'asset-profiling-enrichment/endpoint/AssetProfileByApplicationServiceDetection/Mine.custom.yaml'; Ok = $true }
-        @{ P = 'asset-profiling-schema/endpoint.schema.custom.json'; Ok = $true }
-        @{ P = 'config/asset-decisions.custom.yaml'; Ok = $true }
-        @{ P = 'config/cmdb-source-ownership.custom.json'; Ok = $true }
-        @{ P = 'config/SecurityInsight.custom.ps1'; Ok = $false }
-        @{ P = 'launcher/endpoint/LauncherConfig.custom.ps1'; Ok = $false }
-        @{ P = 'risk-analysis-detection/riskscore.index.custom.csv'; Ok = $true }    # #398: the customer's own risk rows
-        @{ P = 'risk-analysis-detection/riskscore.index.locked.csv'; Ok = $false }
-        @{ P = 'risk-analysis-detection/RiskAnalysis_Queries_Locked.yaml'; Ok = $false }
-        @{ P = 'risk-analysis-detection/Device_Missing_CVEs_Summary.exclude.json.sample'; Ok = $false }
-        @{ P = 'asset-profiling-enrichment/_TEMPLATE.custom.sample.yaml'; Ok = $false }
-        @{ P = 'privilege-tier-catalog/privilege-tier-catalog.custom.json'; Ok = $false }
-        @{ P = 'engine/risk-analysis/Invoke-RiskAnalysis.ps1'; Ok = $false }
-        @{ P = '../risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml'; Ok = $false }
-        @{ P = '/etc/RiskAnalysis_Queries_Custom.yaml'; Ok = $false }
-        @{ P = 'config/connector-jira-issues.json'; Ok = $false }
-    ) {
-        Test-SIOverlayPath -RelativePath $P | Should -Be $Ok
-    }
-    It 'the install''s files are found where a VM keeps them; samples, scripts and run output are not' {
-        $root = Join-Path $TestDrive 'install'
-        foreach ($rel in 'asset-profiling-providers/generic-cmdb/CMDB.csv', 'asset-profiling-providers/generic-cmdb/sample/CMDB.csv',
-                         'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml', 'risk-analysis-detection/RiskAnalysis_Queries_Custom.sample.yaml',
-                         'risk-analysis-detection/A.exclude.json', 'config/SecurityInsight.custom.ps1', 'config/asset-decisions.custom.yaml',
-                         'risk-analysis-detection/OUTPUT/AutoBucketCache.json') {
-            $p = Join-Path $root $rel; New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; 'x' | Set-Content -LiteralPath $p
+Describe 'the install''s customisation files never travel through its storage account' {
+    It 'the overlay is gone: no function publishes or restores it' {
+        foreach ($f in 'Publish-SIContainerOverlay', 'Publish-SIContainerOverlayRest', 'Restore-SIContainerOverlay', 'Get-SIContainerOverlayFiles', 'Test-SIOverlayPath') {
+            Get-Command -Name $f -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because $f
         }
-        @(Get-SIContainerOverlayFiles -Root $root | ForEach-Object RelativePath) | Should -Be @(
-            'asset-profiling-providers/generic-cmdb/CMDB.csv', 'config/asset-decisions.custom.yaml',
-            'risk-analysis-detection/A.exclude.json', 'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml')
-    }
-    It '#521 the update shares them over the blob data plane (REST, OAuth only) -- no az; removes only overlay names, every list page read' {
-        $root = Join-Path $TestDrive 'install3'
-        $p = Join-Path $root 'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml'; New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null; 'q' | Set-Content $p
-        $script:RestCalls = New-Object System.Collections.Generic.List[object]
-        $rest = { param([string]$Method, [string]$Uri, $Body, [string]$Resource, [hashtable]$Headers)
-            $script:RestCalls.Add([pscustomobject]@{ M = $Method; U = $Uri; R = $Resource; H = $Headers })
-            if ($Method -eq 'PUT' -and $Uri -like '*restype=container') { return [pscustomobject]@{ Status = 409; Body = 'ContainerAlreadyExists' } }
-            if ($Method -eq 'PUT') { return [pscustomobject]@{ Status = 201; Body = '' } }
-            if ($Method -eq 'GET' -and $Uri -notlike '*marker=*') { return [pscustomobject]@{ Status = 200; Body = '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml</Name></Blob><Blob><Name>someone-elses/file.txt</Name></Blob></Blobs><NextMarker>p2</NextMarker></EnumerationResults>' } }
-            if ($Method -eq 'GET') { return [pscustomobject]@{ Status = 200; Body = '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>asset-profiling-providers/generic-cmdb/CMDB.csv</Name></Blob></Blobs><NextMarker /></EnumerationResults>' } }
-            if ($Method -eq 'DELETE') { return [pscustomobject]@{ Status = 202; Body = '' } }
-            [pscustomobject]@{ Status = 400; Body = 'unexpected' } }
-        $r = Publish-SIContainerOverlay -Root $root -AccountName 'stacct' -Rest $rest
-        $r.Uploaded | Should -Be 1
-        @($r.Removed) | Should -Be @('asset-profiling-providers/generic-cmdb/CMDB.csv') -Because 'the second list page is read too'
-        @($script:RestCalls | Where-Object { $_.R -ne 'https://storage.azure.com/' }) | Should -BeNullOrEmpty -Because 'OAuth only (the storage audience), never an account key'
-        $put = @($script:RestCalls | Where-Object { $_.M -eq 'PUT' -and $_.U -like '*RiskAnalysis_Queries_Custom.yaml' })[0]
-        $put.U | Should -Be 'https://stacct.blob.core.windows.net/sioverlay/risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml'
-        $put.H['x-ms-blob-type'] | Should -Be 'BlockBlob'
-        @($script:RestCalls | Where-Object { $_.U -like '*someone-elses*' }) | Should -BeNullOrEmpty
-        # unreachable: one line, the run goes on
-        $deny = { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 403; Body = 'AuthorizationPermissionMismatch' } }
-        $n = Publish-SIContainerOverlay -Root $root -AccountName 'stacct' -Rest $deny
-        @($n.Failed) | Should -Be @('(container)'); $n.Message | Should -Match 'Storage Blob Data Contributor'
-        { Publish-SIContainerOverlay -Root $root -AccountName 'stacct' } | Should -Throw '*pass -Rest*'
-    }
-    It 'NEGATIVE -- storage unreachable: setup carries on with one warning line; no storage account: nothing is attempted' {
-        $deny = { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 403; Body = 'AuthorizationPermissionMismatch' } }
-        $r = Publish-SIContainerOverlay -Root $TestDrive -AccountName 'stacct' -Rest $deny
-        @($r.Failed).Count | Should -BeGreaterThan 0
-        $r.Message | Should -Match 'Storage Blob Data Contributor'
-        $script:Called = $false
-        $r = Publish-SIContainerOverlay -Root $TestDrive -AccountName '' -Rest { param($Method, $Uri, $Body, $Resource, $Headers) $script:Called = $true; [pscustomobject]@{ Status = 200; Body = '' } }
-        $script:Called | Should -BeFalse
-        (Get-Command Publish-SIContainerOverlay).Parameters.ContainsKey('Az') | Should -BeFalse -Because 'the az seam is gone (#521)'
-    }
-    It 'a job restores them where a VM has them; a name outside the allow-list is never written, whoever uploaded it' {
-        $target = Join-Path $TestDrive 'app'
-        Mock New-SIAzStorageContext { [pscustomobject]@{} }
-        Mock Get-SIAzStorageBlob { @([pscustomobject]@{ Name = 'asset-profiling-providers/generic-cmdb/CMDB.csv' },
-                                     [pscustomobject]@{ Name = 'engine/risk-analysis/Invoke-RiskAnalysis.ps1' },
-                                     [pscustomobject]@{ Name = 'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml' }) }
-        Mock Get-SIAzStorageBlobContent { ('content of ' + $Blob) | Set-Content -LiteralPath $Destination }
-        $r = Restore-SIContainerOverlay -AccountName 'stacct' -TargetRoot $target -RunFolder (Join-Path $TestDrive 'run')
-        @($r.Applied) | Should -Be @('asset-profiling-providers/generic-cmdb/CMDB.csv', 'risk-analysis-detection/RiskAnalysis_Queries_Custom.yaml')
-        @($r.Skipped) | Should -Be @('engine/risk-analysis/Invoke-RiskAnalysis.ps1')
-        Get-Content -LiteralPath (Join-Path $target 'asset-profiling-providers\generic-cmdb\CMDB.csv') | Should -Be 'content of asset-profiling-providers/generic-cmdb/CMDB.csv'
-        Join-Path $target 'engine\risk-analysis\Invoke-RiskAnalysis.ps1' | Should -Not -Exist
-        Should -Invoke Get-SIAzStorageBlobContent -Times 2 -Exactly
-    }
-    It 'NEGATIVE -- nothing shared yet, or storage failing: the run continues on the shipped files' {
-        Mock New-SIAzStorageContext { [pscustomobject]@{} }
-        Mock Get-SIAzStorageBlob { throw "Can not find the container 'sioverlay' (ContainerNotFound)." }
-        $r = Restore-SIContainerOverlay -AccountName 'stacct' -TargetRoot $TestDrive
-        $r.Source | Should -Be 'none'
-        Mock Get-SIAzStorageBlob { throw 'This request is not authorized (403).' }
-        { Restore-SIContainerOverlay -AccountName 'stacct' -TargetRoot $TestDrive -WarningAction SilentlyContinue } | Should -Not -Throw
-        (Restore-SIContainerOverlay -AccountName '' -TargetRoot $TestDrive).Source | Should -Be 'none'
     }
     It 'the image carries none of them, so the first image and every update image are the same' {
         $di = Get-Content -LiteralPath (Join-Path $script:SIRoot '.dockerignore')
@@ -753,13 +601,9 @@ Describe 'the install''s customisation files reach the container jobs through it
         # the shipped sample CMDB stays (it is two folders deep, so the rule does not match it)
         $di | Should -Not -Contain 'asset-profiling-providers/**/CMDB.csv'
     }
-    It 'WIRING -- every job restores them only when no Pro settings layer is active; setup and the update hook share them' {
-        foreach ($f in 'container\Start-SIInContainer.ps1', 'container\Start-RiskAnalysisInContainer.ps1') {
-            $c = Get-Code $f
-            $c | Should -Match '(?s)Invoke-SIProSettingsLayer.{0,1800}\} else \{.{0,400}Restore-SIContainerOverlay' -Because "$f restores the overlay only without the Pro layer"
-            $c | Should -Not -Match 'Assert-SIFeatureOrSkip.{0,200}Restore-SIContainerOverlay' -Because 'Community needs no licence for its own files'
+    It 'WIRING -- no job restores them and neither setup nor the update shares them' {
+        foreach ($f in 'container\Start-SIInContainer.ps1', 'container\Start-RiskAnalysisInContainer.ps1', 'Bootstrap-ContainerAppJob.ps1', 'setup\Invoke-SIContainerUpdate.ps1') {
+            (Get-Code $f) | Should -Not -Match 'Restore-SIContainerOverlay|Publish-SIContainerOverlay|sioverlay' -Because $f
         }
-        (Get-Code 'Bootstrap-ContainerAppJob.ps1') | Should -Match 'Publish-SIContainerOverlay -Root \$PSScriptRoot -AccountName'
-        (Get-Code 'setup\Invoke-SIContainerUpdate.ps1') | Should -Match 'Publish-SIContainerOverlay -Root \$solRoot -AccountName \$ovAccount'
     }
 }

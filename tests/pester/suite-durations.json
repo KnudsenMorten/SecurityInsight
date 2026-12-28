@@ -55,7 +55,6 @@
     "SI-RuleKindRegistry.Tests.ps1": 3.6,
     "SI-RuleLoadFailures.Tests.ps1": 1.3,
     "SI-RuleSchemaCompliance.Tests.ps1": 21.9,
-    "SI-RunModeTemplateRouting.Tests.ps1": 0.4,
     "SI-SchemaTableNames.Tests.ps1": 14.3,
     "SI-SettingsPage.Tests.ps1": 13.8,
     "SI-SeverityScopeParity.Tests.ps1": 0.8,
@@ -126,7 +125,6 @@
     "SIv3-CollectParts.Tests.ps1": 3.6,
     "SIv3-CommunityDefaults.Tests.ps1": 40.1,
     "SIv3-ConfigJournal.Tests.ps1": 5.7,
-    "SIv3-ConfigMerge.Tests.ps1": 0.7,
     "SIv3-ConfigReference.Tests.ps1": 0.4,
     "SIv3-ConnectorChangeLog.Tests.ps1": 4.4,
     "SIv3-Connectors.Tests.ps1": 8.6,
@@ -159,7 +157,6 @@
     "SIv3-EgOnlyEndpointName.Tests.ps1": 11.4,
     "SIv3-EmptyKeyJoin.Tests.ps1": 0.9,
     "SIv3-EndpointAssetNameIsText.Tests.ps1": 0.7,
-    "SIv3-EngineRunConfigPath.Tests.ps1": 0.3,
     "SIv3-EnrichmentKeys.Tests.ps1": 0.3,
     "SIv3-ErrorClass.Tests.ps1": 1.1,
     "SIv3-ExcelColumnTypes.Tests.ps1": 2.4,
@@ -347,7 +344,6 @@
     "SIv3-VulnSyncGuards.Tests.ps1": 5.2,
     "SIv3-VulnTargetLoop.Tests.ps1": 17.0,
     "SIv3-WeightColumnsSurviveProject.Tests.ps1": 0.5,
-    "SIv3-WizardSafety.Tests.ps1": 5.2,
     "SIv3-XlsxWriter.Tests.ps1": 24.5
   }
 }

@@ -35,6 +35,8 @@ public static class ExcelExport
                 if (SI.Management.Web.Collection.RebuildMarkScope.Current is { } rebuildMarks)
                     foreach (var line in await SI.Management.Web.Collection.RebuildMarkView.ExportLinesAsync(rebuildMarks, collection ?? info.Collection, ct))
                         if (!info.Notes.Contains(line)) info.Notes.Add(line);
+                // 3.1.121 a report that is not from this run: the page's sentence, with its date, on the Export sheet too
+                if (await SI.Management.Web.Collection.ReportAgeView.ExportAsync(collection ?? info.Collection, ct) is { } age) info.Notes.Add(SI.Management.Core.ProData.FigureCompleteness.Sentence(age));
                 // #1400 what the export found about itself (its rows against the count it began with): on the Export sheet too
                 if (SI.Management.Web.Data.ExportSession.Current is { } session)
                     foreach (var n in session.Notes) if (!info.Notes.Contains(n)) info.Notes.Add(n);

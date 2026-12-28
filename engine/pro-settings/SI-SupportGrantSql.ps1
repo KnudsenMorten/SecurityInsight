@@ -268,6 +268,18 @@ function Get-SISupportGrantProcedureSha256 {
     try { '0x' + (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) -join '') } finally { $sha.Dispose() }
 }
 
+function Get-SISupportGrantReleasedSha256 {
+    <# PURE. Every text SecurityInsight RELEASED of each support grant procedure, as SHA-256: this release's and the earlier ones
+       of the contract (procedure name -> hashes). What proves that a signed procedure of an existing install is the product's
+       own (setup\_shared\SI-SqlVaBaseline.ps1): an update does not renew them, so an install may still carry an earlier text. #>
+    $out = @{}
+    foreach ($n in 'Open', 'Close', 'Sweep', 'Status') {
+        $old = @(if ($script:SISupportGrant.Earlier.Contains($n)) { @($script:SISupportGrant.Earlier[$n]) })
+        $out['cfg.SupportGrant' + $n] = @(@(Get-SISupportGrantProcedureSha256 -Name $n) + $old)
+    }
+    $out
+}
+
 function Get-SISupportGrantSchemaSql {
     <#
         PURE. THE SCHEMA BLOCK -- the tables, the consent trigger and the four procedures, created ONCE (each guarded statement
@@ -415,6 +427,9 @@ IF DATABASE_PRINCIPAL_ID(N'$rr') IS NULL EXEC (N'CREATE ROLE [$rr] AUTHORIZATION
 GRANT VIEW DEFINITION TO [$rr];
 GRANT VIEW DATABASE STATE TO [$rr];
 GRANT SHOWPLAN TO [$rr];
+-- DATA-SI3-040 (3.1.112): never the trail's value columns, also while a just-in-time support grant is open (the masked view
+-- cfg.vAuditEventSupport is what support reads; sql\si-pro-settings.sql states the same DENY)
+IF OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL DENY SELECT ON OBJECT::cfg.AuditEvent (BeforeJson, AfterJson) TO [$rr];
 IF NOT EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'$rr') AND m.member_principal_id = DATABASE_PRINCIPAL_ID(@n))
 BEGIN SET @s = N'ALTER ROLE [$rr] ADD MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); END
 SELECT @n + N'|' + CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'$rr') AND m.member_principal_id = DATABASE_PRINCIPAL_ID(@n)) THEN N'1' ELSE N'0' END AS Value;

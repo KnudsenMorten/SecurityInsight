@@ -568,69 +568,12 @@ function Get-SIDevCommunityRows {
 # =====================================================================================================================
 #  COMMUNITY / VM -- THE READER (files only; nothing is written)
 # =====================================================================================================================
-function Get-SIDevAssignments {
-    <#
-        PURE. Every `$global:Name = ...` assignment of a PowerShell text: Name, TopLevel (not inside an if / function /
-        loop), Literal (a plain value -- text, number, $true/$false/$null, or a list of those) and Value (when literal).
-        The text is parsed, never run.
-    #>
-    param([AllowEmptyString()][string]$Text)
-    $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseInput([string]$Text, [ref]$tokens, [ref]$errors)
-    $found = $ast.FindAll({ param($n)
-        $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-        $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-        $n.Left.VariablePath.UserPath -match '^global:[A-Za-z_][A-Za-z0-9_]*$'
-    }, $true)
-    foreach ($a in $found) {
-        $p = $a.Parent; $top = $true
-        while ($p -and -not ($p -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -eq $p.Parent)) {
-            if ($p -isnot [System.Management.Automation.Language.NamedBlockAst] -and $p -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $top = $false; break }
-            $p = $p.Parent
-        }
-        $expr = $null; $right = $a.Right
-        if ($right -is [System.Management.Automation.Language.PipelineAst] -and $right.PipelineElements.Count -eq 1 -and
-            $right.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst]) { $expr = $right.PipelineElements[0].Expression }
-        elseif ($right -is [System.Management.Automation.Language.CommandExpressionAst]) { $expr = $right.Expression }
-        $literal = $false; $value = $null
-        if ($expr -and $a.Operator -eq [System.Management.Automation.Language.TokenKind]::Equals) {
-            $bad = @($expr.FindAll({ param($n)
-                ($n -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -notin 'true', 'false', 'null') -or
-                $n -is [System.Management.Automation.Language.CommandAst] -or $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or
-                $n -is [System.Management.Automation.Language.SubExpressionAst] -or $n -is [System.Management.Automation.Language.HashtableAst] -or
-                $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)).Count -gt 0
-            if (-not $bad) { try { $value = $expr.SafeGetValue(); $literal = $true } catch { $literal = $false } }
-        }
-        [pscustomobject]@{ Name = ($a.Left.VariablePath.UserPath -replace '^global:', ''); TopLevel = $top; Literal = $literal; Value = $value }
-    }
-}
-
-function Get-SIDevLayerValues {
-    <# A settings file -> name -> @{ Literal; Value } (the last assignment wins; any assignment by code makes it code). #>
-    param([string]$Path)
-    $map = @{}
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $map }
-    $text = [System.IO.File]::ReadAllText($Path)
-    foreach ($a in @(Get-SIDevAssignments -Text $text)) {
-        $code = -not ($a.Literal -and $a.TopLevel)
-        if ($map.ContainsKey($a.Name) -and -not $map[$a.Name].Literal) { continue }
-        $map[$a.Name] = [pscustomobject]@{ Literal = (-not $code); Value = $(if ($code) { $null } else { $a.Value }) }
-    }
-    $map
-}
-
-# DATA-SI3-040: whether a setting's value may be read into the report is the ONE shared rule (SI-Redact.ps1): a
-# non-secret setting of the catalog, and a name that does not look like a secret. Loaded beside this file.
-if (Test-Path -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Redact.ps1'))) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Redact.ps1')) }
 
 function Read-SICommunityDeviationInput {
     <#
-        Reads a Community / VM install's custom files and the shipped files they deviate from. Nothing is written.
-          settings     config\SecurityInsight.custom.ps1 and launcher\<engine>\LauncherConfig.custom.ps1, against the
-                       shipped defaults (launcher\_lib\SecurityInsight.shared-defaults.ps1 and each engine's
-                       LauncherConfig.defaults.ps1) -- or a settings catalog, when -CatalogPath names one. A value is
-                       read into the report only for a non-secret setting of the catalog (-CatalogPath, else the
-                       install's own) whose name does not look like a secret (SI-Redact.ps1); any other is a secret.
+        Reads an install's customisation files and the shipped files they deviate from. Nothing is written.
+          settings     none (DATA-SI3-B004): settings live only in the settings database -- the web app's Deviations
+                       page reports them. (-CatalogPath is accepted and ignored.)
           exclusions   <SettingsPath>\RiskAnalysisGlobalExclusions.custom.json, <Report>.exclude.custom.json (and a
                        report's <Report>.exclude.json when it has no custom file -- the engine reads it then).
           weights      <SettingsPath>\riskscore_weighted.schema.custom.json
@@ -645,53 +588,9 @@ function Read-SICommunityDeviationInput {
     $rel = { param($full) $r = $full; if ($full.StartsWith($SIRoot, [StringComparison]::OrdinalIgnoreCase)) { $r = $full.Substring($SIRoot.Length).TrimStart('\', '/') }; $r.Replace('/', '\') }
     $touch = { param($full) $k = & $rel $full; $times[$k] = [System.IO.File]::GetLastWriteTimeUtc($full); $k }
 
-    # ---- settings ----
-    $catalog = @{}
-    if ($CatalogPath -and (Test-Path -LiteralPath $CatalogPath)) {
-        foreach ($s in @((Get-Content -LiteralPath $CatalogPath -Raw -Encoding UTF8 | ConvertFrom-Json).settings)) { $catalog[[string]$s.name] = $s }
-    }
-    $launcher = Join-Path $SIRoot 'launcher'
-    $shared = Get-SIDevLayerValues -Path (Join-Path (Join-Path $launcher '_lib') 'SecurityInsight.shared-defaults.ps1')
-    $engineDefaults = [ordered]@{}
-    foreach ($d in @(Get-ChildItem -LiteralPath $launcher -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        if ($d.Name -eq '_lib') { continue }
-        $engineDefaults[$d.Name] = Get-SIDevLayerValues -Path (Join-Path $d.FullName 'LauncherConfig.defaults.ps1')
-    }
-    $defaultOf = {
-        param([string]$name, [string]$engine)
-        $cs = $catalog[$name]
-        if ($cs -and $null -ne $cs.default) { return [pscustomobject]@{ Has = $true; Value = $cs.default } }
-        if ($engine -and $engineDefaults.Contains($engine) -and $engineDefaults[$engine].ContainsKey($name) -and $engineDefaults[$engine][$name].Literal) {
-            return [pscustomobject]@{ Has = $true; Value = $engineDefaults[$engine][$name].Value }
-        }
-        if ($shared.ContainsKey($name) -and $shared[$name].Literal) { return [pscustomobject]@{ Has = $true; Value = $shared[$name].Value } }
-        if (-not $engine) {
-            # a solution-wide value against the engine defaults: a default only when every engine that has one agrees
-            $vals = @(foreach ($e in $engineDefaults.Keys) { if ($engineDefaults[$e].ContainsKey($name) -and $engineDefaults[$e][$name].Literal) { ConvertTo-SIDevDisplay $engineDefaults[$e][$name].Value } })
-            $distinct = @($vals | Sort-Object -Unique)
-            if ($distinct.Count -eq 1) {
-                foreach ($e in $engineDefaults.Keys) { if ($engineDefaults[$e].ContainsKey($name)) { return [pscustomobject]@{ Has = $true; Value = $engineDefaults[$e][$name].Value } } }
-            }
-        }
-        [pscustomobject]@{ Has = $false; Value = $null }
-    }
+    # ---- settings ---- (DATA-SI3-B004: never read from a settings file -- config\SecurityInsight.custom.ps1 and the engines'
+    # launcher config files are no source; the web app's Deviations page reports the stored settings from the database)
     $settings = New-Object System.Collections.Generic.List[object]
-    # DATA-SI3-040: the allow-list -- the catalog named, else the install's own; none readable = every value a secret
-    $canRedact = [bool](Get-Command -Name Test-SIRedactClear -ErrorAction SilentlyContinue)
-    $redactCatalog = if (-not $canRedact) { $null } elseif ($CatalogPath) { Get-SIRedactCatalog -Path $CatalogPath } else { Get-SIRedactCatalog -SIRoot $SIRoot }
-    $customs = @(@{ Scope = 'solution'; Engine = ''; Path = (Join-Path (Join-Path $SIRoot 'config') 'SecurityInsight.custom.ps1') })
-    foreach ($e in $engineDefaults.Keys) { $customs += @{ Scope = ('engine:' + $e); Engine = $e; Path = (Join-Path (Join-Path $launcher $e) 'LauncherConfig.custom.ps1') } }
-    foreach ($cf in $customs) {
-        if (-not (Test-Path -LiteralPath $cf.Path)) { continue }
-        $file = & $touch $cf.Path
-        $vals = Get-SIDevLayerValues -Path $cf.Path
-        foreach ($n in @($vals.Keys | Sort-Object)) {
-            $secret = -not ($canRedact -and (Test-SIRedactClear -Name $n -Catalog $redactCatalog))
-            $def = & $defaultOf $n $cf.Engine
-            $settings.Add([pscustomobject]@{ Name = $n; Scope = $cf.Scope; File = $file; Literal = $vals[$n].Literal
-                Value = $(if ($secret) { $null } else { $vals[$n].Value }); HasDefault = $def.Has; Default = $def.Value; Secret = $secret })
-        }
-    }
 
     # ---- exclusions + weights ----
     $excl = New-Object System.Collections.Generic.List[object]

@@ -554,5 +554,71 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
         $null = & $script:A @($script:Steps | Where-Object Step -eq 'schema')[0].Sql @{} 'scalar'
         [string](& $script:A "SELECT OBJECT_DEFINITION(OBJECT_ID(N'cfg.SupportGrantOpen'))" @{} 'scalar') | Should -Match '-- changed'
     }
-}
 
+    # LAST in this file: it takes the Support app's user away
+    It 'the customer''s off-switch (Grant-SISupportAccess.ps1 -Remove): its own statement drops the Support app''s user and says so; a second run says absent; every other user stays; a user that owns a schema is refused, never said to be removed' {
+        # the statement is the script's own: its one assignment, with the client id's bytes as the script makes them
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'setup/Grant-SISupportAccess.ps1'), [ref]$null, [ref]$null)
+        $as = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($x.Left)" -eq '$sql' -and "$($x.Right)" -match 'DROP USER' }, $true))
+        $as.Count | Should -Be 1
+        $AppId = $script:App; $sid = '0x' + ((([guid]$AppId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '')
+        $sql = Invoke-Command -NoNewScope ([scriptblock]::Create("$($as[0].Right)"))
+        $users = { @(& $script:A "SELECT name AS Value FROM sys.database_principals WHERE [type] IN ('S', 'E', 'C', 'U', 'X') ORDER BY name" @{} 'rows' | ForEach-Object { [string]$_.Value }) }
+        # as the support grant leaves it: the user, its read-only role -- and a right of its own
+        & $script:A 'GRANT SELECT ON OBJECT::cfg.SupportConsent TO [Invardia Support];' @{} 'nonquery'
+        (& $script:Member 'si_support_read') | Should -Be 1
+        $before = & $users
+        $before | Should -Contain 'Invardia Support'
+        # the script's own read-back at its end, with the script's own statement
+        $fnAst = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-SupportUserReadBack' }, $true)
+        . ([scriptblock]::Create($fnAst.Extent.Text))
+        $ck = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($x.Left)" -eq '$userCheckSql' }, $true))
+        $ck.Count | Should -Be 1
+        $checkSql = Invoke-Command -NoNewScope ([scriptblock]::Create("$($ck[0].Right)"))
+        $asAdmin = { param($Database) & $script:A $checkSql @{} 'scalar' }; $asEngine = { param($Database) & $script:Eng $checkSql @{} 'scalar' }
+        (Get-SupportUserReadBack -Read $asAdmin -Database 'db1').Text | Should -Be 'the support user is STILL there in db1'
+
+        # a user that owns a schema: SQL Server refuses, the caller sees why, nothing is said to be removed
+        & $script:A 'CREATE SCHEMA si_t_owned AUTHORIZATION [Invardia Support];' @{} 'nonquery'
+        $said = $null; $why = ''; try { $said = & $script:A $sql @{} 'scalar' } catch { $why = $_.Exception.Message }
+        $said | Should -BeNullOrEmpty; $why | Should -Match 'owns a schema'
+        (& $users) | Should -Be $before
+        & $script:A 'DROP SCHEMA si_t_owned;' @{} 'nonquery'
+
+        [string](& $script:A $sql @{} 'scalar') | Should -Be 'removed'
+        (& $users) | Should -Be @($before | Where-Object { $_ -ne 'Invardia Support' }) -Because 'only the Support app''s own user goes'
+        [string](& $script:A $sql @{} 'scalar') | Should -Be 'absent'
+        $gone = Get-SupportUserReadBack -Read $asAdmin -Database 'db1'
+        $gone.Text | Should -Be 'the support user is gone from db1'; $gone.Ok | Should -BeTrue
+        # an account that may not see the users, and a database that does not answer: never "gone"
+        foreach ($rd in $asEngine, { param($Database) throw 'no connection' }) {
+            $u = Get-SupportUserReadBack -Read $rd -Database 'db1'
+            $u.Ok | Should -BeFalse; $u.Text | Should -Match '^the support user in db1 could not be checked -- '
+        }
+    }
+
+    # after the off-switch: it makes the user and the consent again, and hands both over
+    It 'the SQL the script hands to someone else (-Remove without the rights) does its work when it is run exactly as it is printed' {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'setup/Grant-SISupportAccess.ps1'), [ref]$null, [ref]$null)
+        # every handed-over text that carries SQL; the support grant step's own text only points to this script
+        $adds = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($x.Expression)" -eq '$tasks' -and "$($x.Arguments[0])" -match 'as the SQL Entra admin' -and "$($x.Arguments[0])" -notmatch 'run setup' }, $true))
+        $adds.Count | Should -Be 3 -Because 'the user, the consent, the read-only role with its consent'
+        $as = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($x.Left)" -eq '$sql' -and "$($x.Right)" -match 'DROP USER' }, $true))
+        $AppId = $script:App; $sid = '0x' + ((([guid]$AppId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join ''); $db = 'db1'
+        $sql = Invoke-Command -NoNewScope ([scriptblock]::Create("$($as[0].Right)"))
+        $sgRes = [pscustomobject]@{ Sql = "SELECT N'ran';" }
+        $texts = @($adds | ForEach-Object { [string](Invoke-Command -NoNewScope ([scriptblock]::Create("$($_.Arguments[0])"))) })
+        $userText = @($texts | Where-Object { $_ -match 'DROP USER' }); $consentText = @($texts | Where-Object { $_ -match 'DELETE FROM cfg.SupportConsent' }); $grantText = @($texts | Where-Object { $_ -match "N'ran'" })
+        $userText.Count | Should -Be 1; $consentText.Count | Should -Be 1; $grantText.Count | Should -Be 1
+
+        & $script:A ("IF DATABASE_PRINCIPAL_ID(N'Invardia Support') IS NULL CREATE USER [Invardia Support] FOR LOGIN [{0}];" -f $script:Login) @{} 'nonquery'
+        & $script:A "IF NOT EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1) INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, @a, N'troubleshoot', N'customer', N'pester');" @{ a = $script:App } 'nonquery'
+        [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportConsent' @{} 'scalar') | Should -Be 1
+
+        & $script:A $consentText[0] @{} 'nonquery'
+        [int](& $script:A 'SELECT COUNT(*) FROM cfg.SupportConsent' @{} 'scalar') | Should -Be 0 -Because 'the printed text removes the consent'
+        [string](& $script:A $userText[0] @{} 'scalar') | Should -Be 'removed'
+        [int](& $script:A "SELECT COUNT(*) FROM sys.database_principals WHERE name = N'Invardia Support'" @{} 'scalar') | Should -Be 0 -Because 'the printed text removes the user'
+        [string](& $script:A $grantText[0] @{} 'scalar') | Should -Be 'ran'
+    }
+}

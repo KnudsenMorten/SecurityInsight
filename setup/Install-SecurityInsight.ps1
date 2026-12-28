@@ -165,8 +165,8 @@
 .PARAMETER SupportAccess
     troubleshoot (default) or setup.
 .PARAMETER InstallId
-    The install's name (default securityinsight): its state folder ~/clouddrive/invardia/<installId> keeps the answers,
-    so the install continues with -Resume alone.
+    The install's name (default securityinsight): its state folder, one per tenant and subscription, keeps the answers,
+    so the install continues with -Resume alone (with more than one saved install: -Resume -TenantId -SubscriptionId).
 .PARAMETER ConfigPath
     Kept for compatibility only: a file with the answers, keyed as in setup\install-parameters.json. A parameter given
     wins over it. Not needed: every setting is a parameter.
@@ -183,7 +183,8 @@
     Continue an install that stopped: the steps already done are skipped, with the answers of its first run (a parameter
     given now changes that one answer).
 .PARAMETER StatePath
-    The folder for the install's state file. Default: ~/clouddrive/invardia/<installId> (kept by Cloud Shell).
+    The folder for the install's state file. Default: ~/clouddrive/invardia/<installId>.<tenant id>.<subscription id>
+    (one folder per tenant and subscription). A folder that holds another tenant's or subscription's install is refused.
 
 .OUTPUTS
     Exit code: 0 installed (warnings included), 1 a step failed, 2 a check failed, 3 the settings are not valid.
@@ -337,6 +338,7 @@ $direct = Resolve-SIInstallDirectConfig -Bound $PSBoundParameters -InstallId $In
     -ConfigPath $ConfigPath -SpecPath ([IO.Path]::Combine($siRoot, 'setup', 'install-parameters.json'))
 if (-not $direct.Ok) { Write-Host $direct.Message -ForegroundColor Red; exit 3 }
 $ConfigPath = $direct.ConfigPath
+if (-not "$StatePath".Trim() -and $direct.StateDirectory) { $StatePath = $direct.StateDirectory }   # the folder decided above
 if ($direct.Message) { Write-Host $direct.Message }
 # a bundle's install key (from a -ConfigPath file merged with parameters) stays in memory: never in the state folder's copy
 $keyArg = @{}; if ($direct.InstallKey) { $keyArg.InstallKey = $direct.InstallKey }

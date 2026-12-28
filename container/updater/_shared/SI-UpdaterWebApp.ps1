@@ -5,6 +5,11 @@
     being left out (owner 2026-10-27, #750 (3): it answers only while cfg.InstallState 'Licence' names a Pro edition in force,
     pro-management/src/SI.Management.Core/Licensing/McpLicenceGate.cs), so this roll keeps both on the release in both editions.
 #>
+# a settings write is run again as a whole when the settings' history refuses it (in the updater's image the engine files are under /si)
+foreach ($siRetryLib in [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1'), '/si/engine/_shared/SI-SqlRetry.ps1') {
+    if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $siRetryLib)) { . $siRetryLib }
+}
+
 function Get-SIAppImageSources {
     <# PURE. What each app image's Dockerfile copies (relative to the SecurityInsight folder; BUILD.json left out on purpose, #416). #>
     param([Parameter(Mandatory)][ValidateSet('si-management', 'si-management-mcp')][string]$Repo)
@@ -1214,17 +1219,13 @@ function Set-SIUpdaterPublicAddress {
         $cur = $null; try { $cur = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $cur = $raw }
         if ("$cur".Trim().TrimEnd('/') -ine $From.TrimEnd('/')) { return [pscustomobject]@{ Ok = $false; Why = 'the public address setting changed in the meantime' } }
         $json = ConvertTo-Json -InputObject $To.TrimEnd('/') -Compress
+        # DATA-SI3-B004: through cfg.SettingSet, the one writer of cfg.Setting -- only while the row still holds the old address
+        # (@ExpectedValueJson: Stale otherwise, nothing written), its change-log row in the same transaction
         $sql = @"
-SET XACT_ABORT ON;
-BEGIN TRAN;
-UPDATE cfg.Setting SET ValueJson = @ValueJson, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater'
- WHERE Name = N'SIWeb_PublicBaseUrl' AND Scope = N'engine:management-web' AND ValueJson = @OldJson;
-IF @@ROWCOUNT = 1
-    INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason)
-    VALUES (N'SIWeb_PublicBaseUrl', N'engine:management-web', N'Set', @OldJson, @ValueJson, N'caj-si-updater', N'the web app moved to its standard name');
-COMMIT;
+EXEC cfg.SettingSet @Name = N'SIWeb_PublicBaseUrl', @Scope = N'engine:management-web', @Action = N'Set', @ValueJson = @ValueJson,
+     @ExpectedValueJson = @OldJson, @ChangedBy = N'caj-si-updater', @Reason = N'the web app moved to its standard name';
 "@
-        $null = & $Store.Invoke $sql ([ordered]@{ ValueJson = $json; OldJson = $raw }) 'nonquery'
+        $null = Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Mode nonquery -Sql $sql -Params ([ordered]@{ ValueJson = $json; OldJson = $raw })
         if ((Read-SIUpdaterPublicAddress -Store $Store).TrimEnd('/') -ine $To.TrimEnd('/')) { return [pscustomobject]@{ Ok = $false; Why = 'the public address setting does not read back' } }
         [pscustomobject]@{ Ok = $true; Why = '' }
     } catch { [pscustomobject]@{ Ok = $false; Why = $_.Exception.Message } }
@@ -1484,7 +1485,8 @@ function Invoke-SIUpdaterWebAppSteps {
     try {
         $get = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
         # the switch governs ONLY the name move; the sign-in app's owner (not a URL) is checked on every update
-        $moveOn = Test-SIUpdaterWebAppMoveOn -Value (& $get 'SI_UPDATER_WEB_APP_MOVE')
+        # DATA-SI3-B011: the setting SI_Updater_WebAppMove in the database, never the job's environment
+        $moveOn = Test-SIUpdaterWebAppMoveOn -Value $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_WebAppMove' } else { '' })
         if (-not $SaveState) { $SaveState = { param($n, $v) if ($Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name $n -Value $v } } }
         if (-not $GetApp) { $GetApp = { param([string]$N) Get-SIUpdaterContainerApp -App $N -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId } }
         # THE WEB APP IS ca-si-management AT EVERY INSTALL (framework 5.5, owner 2026-11-09: identities get standard names,

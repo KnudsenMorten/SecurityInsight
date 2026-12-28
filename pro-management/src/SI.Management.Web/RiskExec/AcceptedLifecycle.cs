@@ -24,8 +24,8 @@ public sealed record AcceptedLifecycle(bool Readable, IReadOnlyList<(string Type
 
     /// "This applies to patches ...; every other finding ... counts from the day it is found" (or its grace per asset type).
     public string OtherWords => Other is not { Count: > 0 } o || o.All(g => g.Days == 0)
-        ? " This applies to patches (a vulnerability with a vendor fix); every other finding -- configuration, identity, Azure, attack paths -- counts from the day it is found."
-        : " This applies to patches (a vulnerability with a vendor fix); every other finding -- configuration, identity, Azure, attack paths -- after: " + string.Join(", ", o.Select(g => g.Type + " " + D(g.Days) + (g.Default ? " (default)" : ""))) + ".";
+        ? " This applies to patches (a vulnerability with a vendor fix); every other finding (configuration, identity, Azure, attack paths) counts from the day it is found."
+        : " This applies to patches (a vulnerability with a vendor fix); every other finding (configuration, identity, Azure, attack paths) after: " + string.Join(", ", o.Select(g => g.Type + " " + D(g.Days) + (g.Default ? " (default)" : ""))) + ".";
 
     /// The engine's defaults (Get-SIProtectionScoreSettings).
     public const int DefaultDays = 30;
@@ -64,14 +64,14 @@ public sealed record AcceptedLifecycle(bool Readable, IReadOnlyList<(string Type
 
     /// The line under the "within Accepted Lifecycle" score: what it means, with the values in force.
     public string Line => Readable && Grace.Count > 0
-        ? "An open " + SeverityWords + " finding counts as a risk only after its accepted time to fix -- like monthly patching: " + PerType + "." + OtherWords
-        : "A finding counts as a risk only after its accepted time to fix -- like monthly patching. The accepted time to fix could not be read from the settings, so it is not shown here.";
+        ? "An open " + SeverityWords + " finding counts as a risk only after its accepted time to fix, like monthly patching: " + PerType + "." + OtherWords
+        : "A finding counts as a risk only after its accepted time to fix, like monthly patching. The accepted time to fix could not be read from the settings, so it is not shown here.";
 
     /// #1355 (owner 2026-11-24: "Keep score text + new line"): the line beside the TABLE choice -- the wall board's table toggle and
     /// Security recommendations > Summary / Detailed. The table counts every severity past its accepted time to fix, so it names
     /// none; the rest is <see cref="Line"/>'s, identical. The score tile keeps <see cref="Line"/>.
     public string TableLine => Readable && Grace.Count > 0
-        ? "An open finding counts as a risk only after its accepted time to fix -- like monthly patching: " + PerType + "." + OtherWords
+        ? "An open finding counts as a risk only after its accepted time to fix, like monthly patching: " + PerType + "." + OtherWords
         : Line;
 
     /// The accepted lifecycle from the settings in force. Never throws: a store that cannot be read gives <see cref="Unknown"/>.

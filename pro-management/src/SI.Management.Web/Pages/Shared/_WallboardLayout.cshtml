@@ -39,6 +39,8 @@
         {
             <partial name="_StaleDataNotice" model="(stale, false)" />
         }
+        @* 3.1.121: which run the board shows, and every report that is not from it -- the most visible screen says it too *@
+        <partial name="_RunLine" view-data='new ViewDataDictionary(ViewData) { ["RunLineWall"] = true }' />
         @RenderBody()
     </main>
     @* BRAND-2.10 (#313): the times in the browser's own zone (the page reloads itself, so no live update is needed) *@

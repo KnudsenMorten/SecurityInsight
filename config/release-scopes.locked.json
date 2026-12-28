@@ -95,7 +95,6 @@
       "label": "Collection: asset properties",
       "engines": [ "asset-properties" ],
       "patterns": [
-        "launcher/asset-properties/**",
         "engine/asset-properties/**"
       ]
     },
@@ -104,7 +103,6 @@
       "label": "Correlation",
       "engines": [ "asset-correlation", "correlation" ],
       "patterns": [
-        "launcher/asset-correlation/**",
         "engine/asset-correlation/**",
         "engine/data-model/SI-Ci*.ps1",
         "engine/data-model/identity/**"
@@ -115,7 +113,6 @@
       "label": "Data out: CMDB hand-off",
       "engines": [ "asset-cmdb", "cmdb", "asset-cmdb-sql" ],
       "patterns": [
-        "launcher/asset-cmdb/**",
         "engine/asset-cmdb/Invoke-SICmdb*.ps1",
         "engine/asset-cmdb/_shared/SI-Cmdb*.ps1",
         "engine/asset-cmdb/_shared/SI-ServiceNowClient.ps1",

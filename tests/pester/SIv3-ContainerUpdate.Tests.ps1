@@ -14,6 +14,9 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:Updater = Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'
+    # DATA-SI3-B011 / B004: the update reads the install's database or HOLDS -- the tests' database is the script's Pester-gated
+    # seam ($global:SI_UpdateTestSettings: the stored values; empty = a database with nothing set). A test about the hold removes it.
+    $global:SI_UpdateTestSettings = @{}
     . (Join-Path $script:SIRoot 'setup\_shared\SI-ContainerUpdate.ps1')
 
     # A fake Azure: answers the handful of calls the update makes, from $global:FakeAz state.
@@ -92,13 +95,14 @@ BeforeAll {
     }
     # every ARM call names the install's subscription in its URL (never a default context)
     function script:Get-ArmCallsOutsideSubscription { @($global:AzCalls | Where-Object { $_ -match ' https://management\.azure\.com/' -and $_ -notmatch '/subscriptions/00000000-0000-0000-0000-000000000001/' }) }
-    $script:HookLibs = 'SI-ContainerUpdate.ps1', 'SI-BuildStage.ps1', 'SI-FastRoll.ps1', 'SI-ScriptRun.ps1', 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1', 'SI-UpdateSqlBeat.ps1', 'SI-ConfigMerge.ps1'   # SI-ConfigMerge.ps1: Save-SIContainerHostingConfig's redacted backup (DATA-SI3-B008)
+    $script:HookLibs = 'SI-ContainerUpdate.ps1', 'SI-BuildStage.ps1', 'SI-FastRoll.ps1', 'SI-ScriptRun.ps1', 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1', 'SI-UpdateSqlBeat.ps1'
     $script:Tag = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $script:SIRoot 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $script:SIRoot)
     $script:NewImage = "regexample.azurecr.io/si-orchestrator:$($script:Tag)"
     $script:Common = @{ ResourceGroupName = 'rg-x'; AcrName = 'acrx'; SubscriptionId = '00000000-0000-0000-0000-000000000001' }
 }
 
 AfterAll {
+    Remove-Variable -Name SI_UpdateTestSettings -Scope Global -ErrorAction SilentlyContinue
     foreach ($f in 'Invoke-SIFakeAzure', 'Invoke-SIAzRestRequest', 'Invoke-SIAzRestHttp', 'Get-SIAzRestState', 'Get-SIAzureToken', 'Invoke-SIArm') { Remove-Item -LiteralPath ("Function:\{0}" -f $f) -ErrorAction SilentlyContinue }
     Remove-Variable -Name FakeRestState -Scope Global -ErrorAction SilentlyContinue
 }
@@ -298,15 +302,14 @@ Describe 'the updater, end to end against a fake az' {
 # #756 (live 2026-10-19): S2 was set, the updater found its release applied already, and the database stayed S3 -- the size
 # steps ran only with a roll. -SizingOnly runs them with the code current: nothing built, nothing rolled.
 Describe 'the code is current, the sizes still follow the settings (-SizingOnly, #756)' {
-    BeforeEach {
-        $script:PrevObjective = $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE; $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = $null
-        $global:SI_UpdateSqlTier = ''
-    }
-    AfterEach { $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = $script:PrevObjective }
+    # DATA-SI3-B011: the size is the install's stored setting (SI_Bootstrap_SqlServiceObjective) -- the tests' database seam
+    # ($global:SI_UpdateTestSettings, gated on Pester in the script), never the job's SI_UPDATER_SQL_SERVICE_OBJECTIVE
+    BeforeEach { $global:SI_UpdateTestSettings = @{}; $global:SI_UpdateSqlTier = '' }
+    AfterEach { $global:SI_UpdateTestSettings = @{} }
     It 'current code + S2 set: the Pro database S3 -> S2 by ONE sku PATCH; no image built, no job rolled, exit 0' {
         # the jobs run another image and its tag is NOT in the registry: a roll or a build would show at once
         New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @() -SqlObjective 'S3'
-        $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = 'S2'
+        $global:SI_UpdateTestSettings = @{ SI_Bootstrap_SqlServiceObjective = 'S2' }
         $out = (& $script:Updater @script:Common -Apply -SizingOnly *>&1 | Out-String)
         $LASTEXITCODE | Should -Be 0
         @($global:FakeAz.SqlPatches.Keys) | Should -Be @('sqldb-si-pro')
@@ -331,7 +334,7 @@ Describe 'the code is current, the sizes still follow the settings (-SizingOnly,
     }
     It 'without -Apply it plans only: S2 set would lower, nothing is sent' {
         New-FakeState -Jobs @{ 'caj-si-endpoint' = $script:NewImage } -SqlObjective 'S3'
-        $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = 'S2'
+        $global:SI_UpdateTestSettings = @{ SI_Bootstrap_SqlServiceObjective = 'S2' }
         $out = (& $script:Updater @script:Common -SizingOnly *>&1 | Out-String)
         $LASTEXITCODE | Should -Be 0
         $global:FakeAz.SqlPatches.Count | Should -Be 0
@@ -341,7 +344,7 @@ Describe 'the code is current, the sizes still follow the settings (-SizingOnly,
     It 'every Azure call refused (no sign-in): exit 0, nothing sent -- the size check never fails the run' {
         New-FakeState -Jobs @{ 'caj-si-endpoint' = $script:NewImage } -SqlObjective 'S3'
         $global:FakeAz.NotSignedIn = $true
-        $env:SI_UPDATER_SQL_SERVICE_OBJECTIVE = 'S2'
+        $global:SI_UpdateTestSettings = @{ SI_Bootstrap_SqlServiceObjective = 'S2' }
         { $script:OutNs = (& $script:Updater @script:Common -Apply -SizingOnly *>&1 | Out-String) } | Should -Not -Throw
         $LASTEXITCODE | Should -Be 0
         $global:FakeAz.SqlPatches.Count | Should -Be 0
@@ -441,35 +444,31 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
         } finally { Remove-Item -Recurse -Force $d }
     }
 
-    It 'END TO END: -Save once, and a later run with NO parameters finds the containers and rolls them' {
+    It 'DATA-SI3-B004: -Save records the containers in the install''s DATABASE (never a file); a run without them is a clean no-op' {
         $d = New-HookCopy
         try {
-            $cfg = Join-Path $d 'config\SecurityInsight.custom.ps1'
-            [IO.File]::WriteAllText($cfg, $script:Keep, [Text.UTF8Encoding]::new($true))
             $hook = Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1'
             $tag  = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $d 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $d)
-
-            # Before: nothing saved -> the hook sees a VM install and changes nothing (the old, silent failure).
+            # nothing given: no container hosting -- nothing changed, exit 0
             New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
             & $hook -Apply *> $null
             $LASTEXITCODE | Should -Be 0
             $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old'
-
-            # Once: record the containers.
+            # -Save: into the database (the tests' seam records it)
+            $global:SI_UpdateTestSaved = New-Object System.Collections.Generic.List[object]; $global:SI_UpdateTestSettings = @{}
             & $hook @script:Common -Save *> $null
             $LASTEXITCODE | Should -Be 0
-            (Read-HostingGlobals $cfg).SI_Bootstrap_AcrName | Should -Be 'acrx'
-            (Read-HostingGlobals $cfg).SI_Keep | Should -Be 'yes'
-
-            # After: the sync's own call -- no parameters -- finds them and rolls the job.
+            $global:SI_UpdateTestSaved.Count | Should -Be 1
+            $global:SI_UpdateTestSaved[0].AcrName | Should -Be 'acrx'
+            Test-Path -LiteralPath (Join-Path $d 'config\SecurityInsight.custom.ps1') | Should -BeFalse -Because 'no settings file is written'
+            # the update with the install's names rolls the job
             New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
-            & $hook -Apply *> $null
+            & $hook @script:Common -Apply *> $null
             $LASTEXITCODE | Should -Be 0
             $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('regexample.azurecr.io/si-orchestrator:' + $tag)
             @(Get-ArmCallsOutsideSubscription).Count | Should -Be 0
-        } finally { Remove-Item -Recurse -Force $d }
+        } finally { Remove-Item -Recurse -Force $d; Remove-Variable -Name SI_UpdateTestSaved -Scope Global -ErrorAction SilentlyContinue; $global:SI_UpdateTestSettings = @{} }
     }
-
     It '-Save with nothing to save is refused, not silently a no-op' {
         $d = New-HookCopy
         try {
@@ -477,12 +476,45 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
         } finally { Remove-Item -Recurse -Force $d }
     }
 
-    It 'WIRING: every container setup path saves -- the wizard/unattended step and the bootstrap itself' {
-        foreach ($f in 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1', 'Bootstrap-ContainerAppJob.ps1') {
+    It 'WIRING (DATA-SI3-B004): the container location is saved in the install''s database -- the guided install and -Save' {
+        foreach ($f in 'setup\_shared\SI-GuidedInstall.ps1', 'setup\Invoke-SIContainerUpdate.ps1') {
             $src = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot $f)
             $code = (($src -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-            $code | Should -Match 'Save-SIContainerHostingConfig' -Because "$f must save the container location"
+            $code | Should -Match 'Save-SIContainerHostingSql' -Because "$f must save the container location in the database"
         }
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1') | Should -BeFalse -Because 'DATA-SI3-B007: the server-install route is retired'
+    }
+}
+
+Describe 'DATA-SI3-B011: no database, no update -- a pointer not known or a database that cannot be read HOLDS it' {
+    AfterEach { $global:SI_UpdateTestSettings = @{}; foreach ($n in 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE') { [Environment]::SetEnvironmentVariable($n, $null) } }
+    It 'no pointer (none on the job, none given): exit 1, one hold line, the failure on the run report -- nothing built, nothing rolled' {
+        Remove-Variable -Name SI_UpdateTestSettings -Scope Global -ErrorAction SilentlyContinue
+        $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object]
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @()
+        $out = (& $script:Updater @script:Common -Apply *>&1 | Out-String)
+        $LASTEXITCODE | Should -Be 1
+        $out | Should -Match 'the update is held: the install''s database is not known'
+        @($global:SI_UpdateFailures | Where-Object { $_.Text -match 'the update is held' }).Count | Should -Be 1
+        @($global:AzCalls | Where-Object { $_ -match 'scheduleRun|listBuildSourceUploadUrl' -or $_ -like 'PATCH *' }).Count | Should -Be 0
+        $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be 'regexample.azurecr.io/si-orchestrator:old'
+    }
+    It 'a pointer whose database cannot be read: exit 1, the hold names the database -- never fallback values' {
+        Remove-Variable -Name SI_UpdateTestSettings -Scope Global -ErrorAction SilentlyContinue
+        New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @()
+        $out = (& $script:Updater @script:Common -SqlServer 'sql-si-nowhere' -SqlDatabase 'sqldb-si-pro' -Apply *>&1 | Out-String)
+        $LASTEXITCODE | Should -Be 1
+        $out | Should -Match 'the update is held: (its database sql-si-nowhere|no sign-in for the install''s database)'
+        @($global:AzCalls | Where-Object { $_ -match 'scheduleRun' -or $_ -like 'PATCH *' }).Count | Should -Be 0
+    }
+    It 'WIRING: the hold sits before the build, and no step reads a default when the database was not read' {
+        $code = (((Get-Content -Raw -LiteralPath $script:Updater) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code.IndexOf('the update is held: {0}') | Should -BeGreaterThan 0
+        # (the overlay publish went with the file route, DATA-SI3-B004: the settings move's step 1d, before the build, is the next step)
+        $code.IndexOf('the update is held: {0}') | Should -BeLessThan $code.IndexOf("Step '1d. SETTINGS MOVE")
+        $code.IndexOf('the update is held: {0}') | Should -BeLessThan $code.IndexOf('si-upd-0829')
+        $code.IndexOf('si-upd-0829') | Should -BeLessThan $code.IndexOf("Step '1d. SETTINGS MOVE")
+        $code | Should -Not -Match 'each step uses its own default'
     }
 }
 
@@ -526,10 +558,9 @@ Describe 'container setup works in ONE subscription, named explicitly on every a
         $r.Source | Should -Be 'the -SubscriptionId parameter'
         $b = Get-Content -Raw (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
         $b | Should -Match '\[Parameter\(\)\]\[string\]\$SubscriptionId'
-        $b | Should -Match '\[Parameter\(\)\]\[string\]\$ConfigPath'
         $b | Should -Match '-ContextSubscriptionId \$azCtxSubId -Explicit \$SubscriptionId'
-        $b | Should -Match '\$customFile = \$ConfigPath'
-        $b | Should -Match '\$siConfig = if \(\$ConfigPath\) \{ \$customFile \}'
+        $b | Should -Not -Match '\[string\]\$ConfigPath' -Because 'DATA-SI3-B004: Bootstrap reads no settings file -- its settings are parameters'
+        $b | Should -Match '\[hashtable\]\$Settings'
     }
     It 'every subscription-scoped az call gets --subscription; directory / REST / account calls do not; one already named is kept' {
         @(Add-SIAzSubscriptionArg -AzArgs @('containerapp', 'job', 'list') -SubscriptionId 's1')[-2..-1] | Should -Be @('--subscription', 's1')
@@ -551,6 +582,10 @@ Describe 'container setup works in ONE subscription, named explicitly on every a
         { Get-SIRegistryPullArgs -Mode 'ManagedIdentity' -IdentityResourceId '' } | Should -Throw '*could not pull*'
         @(Get-SIRegistryPullArgs -Mode 'Secret' -AdminCredential ([pscustomobject]@{ username = 'u'; passwords = @([pscustomobject]@{ value = 'p' }) })) | Should -Be @('--registry-username', 'u', '--registry-password', 'p')
         { Get-SIRegistryPullArgs -Mode 'Secret' -AdminCredential $null -AcrName 'acr1' } | Should -Throw "*'acr1' gives no admin credentials*"
+        # the way on is the managed identity, and only that
+        $said = ''; try { $null = Get-SIRegistryPullArgs -Mode 'Secret' -AdminCredential $null -AcrName 'acr1' } catch { $said = "$($_.Exception.Message)" }
+        $said | Should -Match '-UseManagedIdentity'
+        $said | Should -Not -Match '(?i)\benable\b|turn(ed)? on'
         $b = Get-Content -Raw (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
         $b | Should -Not -Match "--registry-password',\`$acrPass"
         # the worker pulls with its job's arguments ($engRegistry: the collection's, or asset tagging's own identity, #236); the producer with the collection's;
@@ -565,29 +600,9 @@ Describe 'container setup works in ONE subscription, named explicitly on every a
     }
 }
 
-Describe 'the hook is not killed by a config line that fails here (#182)' {
-    It 'a throwing line AFTER the container settings: warned once, the containers are still found and rolled' {
-        $d = Join-Path ([IO.Path]::GetTempPath()) ('si182-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        try {
-            New-Item -ItemType Directory -Force (Join-Path $d 'setup\_shared'), (Join-Path $d 'config') | Out-Null
-            Copy-Item $script:Updater (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1')
-            Copy-Item (Join-Path $script:SIRoot 'setup\_shared\SI-ContainerUpdate.ps1') (Join-Path $d 'setup\_shared\')
-            foreach ($lib in $script:HookLibs) { Copy-Item (Join-Path $script:SIRoot ('setup\_shared\' + $lib)) (Join-Path $d 'setup\_shared\') }
-            # framework ACA-WRITE-API-1: SI-UpdateRest.ps1 loads its write check from engine/_shared (shipped beside it everywhere)
-            New-Item -ItemType Directory -Force (Join-Path $d 'engine\_shared') | Out-Null; Copy-Item (Join-Path $script:SIRoot 'engine\_shared\SI-AcaWriteApi.ps1') (Join-Path $d 'engine\_shared\')
-            Copy-Item (Join-Path $script:SIRoot 'VERSION') $d
-            $cfg = (Get-SIContainerHostingBlock -SubscriptionId '00000000-0000-0000-0000-000000000001' -ResourceGroupName 'rg-x' -AcrName 'acrx') +
-                   "`r`nthrow 'a Key Vault read this identity cannot make'`r`n"
-            [IO.File]::WriteAllText((Join-Path $d 'config\SecurityInsight.custom.ps1'), $cfg, [Text.UTF8Encoding]::new($true))
-            $tag = Get-SIContainerImageTag -Version ((Get-Content -Raw (Join-Path $d 'VERSION')).Trim()) -ContentHash (Get-SIContainerContentHash -SolutionRoot $d)
-            New-FakeState -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' } -Tags @($tag)
-            $out = (& (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1') -Apply *>&1 | Out-String)
-            $LASTEXITCODE | Should -Be 0
-            $out | Should -Match 'did not load completely here'
-            $global:FakeAz.Jobs['caj-si-endpoint'] | Should -Be ('regexample.azurecr.io/si-orchestrator:' + $tag)
-        } finally { Remove-Item -Recurse -Force $d; foreach ($n in 'SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_SubscriptionId') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
-    }
-    It 'the unattended sample defaults to the Community flavour (a public user never hits the internal module)' {
-        (Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | ConvertFrom-Json).Flavour | Should -Be 'Community'
-    }
-}
+Describe 'no settings file is read by the update (DATA-SI3-B004; #182 retired with it)' {
+    It 'the update script loads no config file and the unattended sample is gone' {
+        $code = (((Get-Content -Raw -LiteralPath $script:Updater) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match 'SecurityInsight\.custom\.ps1'
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | Should -BeFalse
+    }}

@@ -89,6 +89,19 @@ $script:SISignedAutoAdoptDays = 14
 $script:SISignedAutoActor = 'SecurityInsight'
 $script:SISignedAutoAdoptAction = 'signedrequest.adoption.auto-adopt'
 $script:SISignedAutoWaitAction = 'signedrequest.adoption.auto-wait'
+# 3.1.122: changes wait because Microsoft's sign-in keys cannot be read (or the tenant is not known) / none waits for that any more.
+# The status line of the Guards page shows the newest of the two. $script:SISignedKeyWait = the last check's own answer.
+$script:SISignedKeyWaitAction = 'signedrequest.change.wait'
+$script:SISignedKeyWaitOverAction = 'signedrequest.change.wait-over'
+# The signed requests a SuperAdmin's adoption or switch back is decided on: they wait for the keys on an observing install too
+$script:SISignedAdoptionActions = @('signedrequest.adoption.request', 'signedrequest.adoption.revert-request')
+$script:SISignedKeyWait = $null
+# 3.1.122: the two guards that TELL about such a hold (config\guard-catalog.locked.json; framework GUARD-1 point 5). They never
+# decide anything: the hold stands whether they are on or off, and whether their mail or report goes out or not.
+$script:SISignedGuardWait = 'signedrequest.keys.wait'
+$script:SISignedGuardRefused = 'signedrequest.change.refused'
+$script:SISignedGuardHeldHours = 24     # a wait of this long is told as held (a mail, a ticket); before that it is a warning
+$script:SISignedGuardClearTries = 60    # the report that a guard is cleared: sent again 5, 10, 15 ... minutes apart, about six days
 # THE PRODUCT'S OWN (non-person) WRITERS of the enforced kinds, each with how the check sees it. The check refuses only a
 # WEB-WRITTEN change (cfg.ConfigJournal.WebWriter = 1 -- the database's word: the writing identity is in si_audit_writer and
 # not db_owner / si_engine / si_updater -- or ActorSource web / portal). A writer listed here with Web = $true WOULD be
@@ -287,9 +300,17 @@ function Invoke-SISignedRequestCheck {
         summary line. -Invoke: the Pro database seam; -GetKeys { param($TenantId) } -> the JWKS keys (default: Entra's
         published keys, no sign-in); -Log { param($Level, $Message) }. -FromRequestId: the install's cut-over (rows with a
         higher id are ENFORCED: 'refused'; the others 'would-refuse'); -1 = observe only. NEVER THROWS. Returns the verdicts.
+        3.1.122 ENFORCED AND THE KEYS NOT READ (the published keys do not answer or come back empty, or the engine does not know
+        the install's tenant): that says nothing about the change, so a row with a token gets NO verdict -- it keeps its token, holds
+        as "not verified yet" and is checked again at the next wake-up. A key list that was read but does not hold the token's key
+        is read once more (Microsoft changes its keys), then judged; when that second read fails, the row waits too. Nothing passes
+        unproven. There is no age limit on the wait: an ID token's row waits until the keys are read (the purge above only takes
+        the bearer / platform-access tokens of an older web app, whatever their age). An install that only observes records its
+        verdicts as before, except on an adoption or a switch back: that row waits too, or one failed key read would refuse it for good.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TenantId = '', [string]$Audience = '', [scriptblock]$GetKeys, [scriptblock]$Log, [long]$FromRequestId = -1, [scriptblock]$Audit)
     if (-not $Log) { $Log = { param($l, $m) } }
+    $script:SISignedKeyWait = $null
     if (-not $GetKeys) { $GetKeys = { param($t) @((Invoke-RestMethod -Uri ('https://login.microsoftonline.com/{0}/discovery/v2.0/keys' -f $t) -TimeoutSec 30).keys) } }
     $mode = if ($FromRequestId -ge 0) { 'enforced' } else { 'observe only -- nothing is refused' }
     # #1653 (b): the purge FIRST -- a stored bearer / access token never waits for its verification
@@ -297,14 +318,37 @@ function Invoke-SISignedRequestCheck {
     $null = Invoke-SISignedRequestPurge @pa
     $rows = @()
     try { $rows = @(& $Invoke 'SELECT TOP (1000) Id, Action, Actor, TokenSource, Token, Audience, CapturedUtc, Detail FROM cfg.SignedRequest WHERE VerifiedUtc IS NULL ORDER BY Id' @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
-    catch { & $Log 'INFO' ('signed requests ({0}): not read ({1})' -f $mode, (([string]$_.Exception.Message) -split "`n")[0]); return @() }
+    catch { $script:SISignedKeyWait = [pscustomobject]@{ Count = 0 }; & $Log 'INFO' ('signed requests ({0}): not read ({1})' -f $mode, (([string]$_.Exception.Message) -split "`n")[0]); return @() }
     if (-not $rows.Count) { return @() }
-    $keys = @(); $keyWhy = ''
-    if ($TenantId) { try { $keys = @(& $GetKeys $TenantId) } catch { $keyWhy = ('the published keys could not be read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]) } }
+    $keys = @(); $keyWhy = ''; $enforced = ($FromRequestId -ge 0); $waiting = 0; $waitWhy = ''; $waitFirst = $null; $waitSince = $null
+    if ($TenantId) { try { $keys = @(& $GetKeys $TenantId | Where-Object { $null -ne $_ }); if ($enforced -and -not $keys.Count) { $keyWhy = 'the published keys came back empty' } } catch { $keyWhy = ('the published keys could not be read ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]) } }
     else { $keyWhy = 'the install''s tenant is not known to the engine' }
+    # enforced: a token signed with a key that is not in the list -> the list is read once more in this wake-up
+    $actOf = { param($x) if ($x -is [System.Collections.IDictionary]) { [string]$x['Action'] } else { [string]$x.Action } }
+    $waits = { param($x) $enforced -or $script:SISignedAdoptionActions -contains (& $actOf $x) }
+    $anyWaits = @($rows | Where-Object { & $waits $_ }).Count -gt 0
+    if ($anyWaits -and -not $keyWhy -and -not $keys.Count) { $keyWhy = 'the published keys came back empty' }
+    $kidOf = { param($t) $h = ConvertFrom-SIJwtPart -Part ("$t".Split('.')[0]); if ($h) { [string]$h.kid } else { '' } }
+    $known = { param($t) $k = & $kidOf $t; (-not $k) -or @($keys | Where-Object { [string]$_.kid -eq $k }).Count -gt 0 }
+    $againWhy = ''
+    if ($anyWaits -and -not $keyWhy) {
+        $new = @($rows | Where-Object { & $waits $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [string]$_['Token'] } else { [string]$_.Token } } | Where-Object { $_ -and -not (& $known $_) })
+        if ($new.Count) {
+            try { $k2 = @(& $GetKeys $TenantId | Where-Object { $null -ne $_ }); if ($k2.Count) { $keys = $k2 } else { $againWhy = 'the published keys came back empty when they were read again' } }
+            catch { $againWhy = ('the published keys could not be read again ({0})' -f (([string]$_.Exception.Message) -split "`n")[0]) }
+        }
+    }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
+        if (($keyWhy -or $againWhy) -and (& $waits $r)) {
+            $tk = [string](& $get 'Token')
+            if ($tk -and ($keyWhy -or -not (& $known $tk))) {
+                $waiting++; $waitWhy = $(if ($keyWhy) { $keyWhy } else { $againWhy })
+                if ($null -eq $waitFirst) { $waitFirst = & $get 'Id'; $waitSince = & $get 'CapturedUtc' }   # the rows come oldest first
+                continue
+            }
+        }
         $row = [pscustomobject]@{ Id = & $get 'Id'; Action = [string](& $get 'Action'); Actor = [string](& $get 'Actor'); TokenSource = [string](& $get 'TokenSource')
                                   Token = [string](& $get 'Token'); Audience = [string](& $get 'Audience'); CapturedUtc = & $get 'CapturedUtc'; Detail = [string](& $get 'Detail') }
         $v = if ($keyWhy -and $row.Token) { @{ Verdict = 'would-refuse'; Detail = $keyWhy } } else { Get-SISignedRequestVerdict -Row $row -Keys $keys -TenantId $TenantId -Audience $Audience }
@@ -315,6 +359,9 @@ function Invoke-SISignedRequestCheck {
         catch { & $Log 'WARN' ('signed request {0}: the verdict could not be recorded ({1})' -f $row.Id, $_.Exception.Message) }
         $out.Add([pscustomobject]@{ Id = $row.Id; Action = $row.Action; Verdict = $v.Verdict; Detail = $d })
     }
+    if ($waiting) { $script:SISignedKeyWait = [pscustomobject]@{ Count = $waiting; FirstId = $waitFirst; SinceUtc = $waitSince; NoTenant = (-not $TenantId) } }
+    if ($waiting) { & $Log 'WARN' ('signed requests ({0}): {1} change(s) wait -- {2}; nothing is decided about them, and the next wake-up checks them again' -f $mode, $waiting, $waitWhy) }
+    if (-not $out.Count) { return @() }
     # #1653: a hash-only row (observe) is not verifiable -- counted on its own, never as one that would be refused
     $nvN = @($out | Where-Object { $_.Verdict -eq $script:SISignedNotVerifiable }).Count
     $bad = @($out | Where-Object { $_.Verdict -ne 'verified' -and $_.Verdict -ne $script:SISignedNotVerifiable })
@@ -367,14 +414,176 @@ ORDER BY c.SendId;
 "@
 }
 
+function Get-SISignedRequestKeyWaitText {
+    <# PURE. 3.1.122: why the changes wait when the check itself could not be made (-Wait: $script:SISignedKeyWait), since when, and
+       that it goes on by itself. '' = nothing waits for that. #>
+    param($Wait)
+    if ($null -eq $Wait -or [int]$Wait.Count -le 0) { return '' }
+    $since = ''; if ($Wait.SinceUtc) { $since = (', waiting since {0:yyyy-MM-dd HH:mm}Z' -f (ConvertTo-SISignedUtc $Wait.SinceUtc)) }
+    # a missing tenant ID does not come back by itself: a person has to act, and no word promises otherwise
+    if ($Wait.NoTenant) {
+        return ('the pipeline job does not know the tenant ID of this installation, so {0} change(s) made in the web app cannot be checked{1}. No new pipeline run starts while a change to the configuration, a resend or an undo is among them. This does not go away by itself: run the SecurityInsight setup again (it writes the tenant ID), or contact Invardia support. Nothing is refused.' -f $Wait.Count, $since)
+    }
+    ('Microsoft''s sign-in keys cannot be read right now, so {0} change(s) made in the web app cannot be checked yet{1}. No new pipeline run starts while a change to the configuration, a resend or an undo is among them. Nothing is refused; it is tried again by itself at every wake-up, and nobody has to make the change again.' -f $Wait.Count, $since)
+}
+
+function Get-SISignedRequestGuardStates {
+    <#
+        PURE. What the two guards say now, one entry per guard: @{ GuardId; State; Outcome; Severity; Count; Detail; Action; Over }.
+          State 'open'     it is so now      'clear'  it is not (any more)      'unknown'  it could not be read: nothing is said
+          the wait         a warning at the start, held once the oldest change has waited 24 hours; a missing tenant ID is held
+                           at once and critical, because it does not end by itself
+          a refused change held at once and critical; over when it is withdrawn, or made again and verified
+        On an install that only observes nothing holds: both are 'clear'. The texts carry the count and the time, never a change,
+        a person, a key or a setting's content.
+    #>
+    param([bool]$Adopted, $KeyWait, [object[]]$Changes = @(), [bool]$ChangesRead = $true, [Parameter(Mandatory)][datetime]$NowUtc)
+    $old = { param($d) if ($d) { ', the oldest since ' + ([datetime](ConvertTo-SISignedUtc $d)).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + 'Z' } else { '' } }
+    $w = @{ GuardId = $script:SISignedGuardWait; State = 'clear'; Outcome = ''; Severity = ''; Count = 0; Detail = ''; Action = ''; Over = 'No change waits to be checked any more.' }
+    $r = @{ GuardId = $script:SISignedGuardRefused; State = 'clear'; Outcome = ''; Severity = ''; Count = 0; Detail = ''; Action = ''; Over = 'No refused change is left: each was undone, or made again and verified.' }
+    if ($Adopted) {
+        if ($null -ne $KeyWait) {
+            if ([int]$KeyWait.Count -le 0) { $w.State = 'unknown' }
+            else {
+                $w.State = 'open'; $w.Count = [int]$KeyWait.Count
+                $at = & $old $KeyWait.SinceUtc
+                if ($KeyWait.NoTenant) {
+                    $w.Outcome = 'held'; $w.Severity = 'critical'
+                    $w.Detail = ('The pipeline job does not know the tenant ID of this installation, so {0} change(s) cannot be checked{1}. This does not go away by itself.' -f $w.Count, $at)
+                    $w.Action = 'The pipeline job does not know the tenant ID of this installation, so changes made in the web app cannot be checked, and no new pipeline run starts while a change to the configuration, a resend or an undo is among them. This does not go away by itself. Run the SecurityInsight setup for this installation again: it writes the tenant ID on every job. If that does not help, contact Invardia support. Nobody has to make the changes again.'
+                }
+                # (no time known: whether it ends by itself cannot be said, so a person is told)
+                elseif (-not $KeyWait.SinceUtc -or ($NowUtc.ToUniversalTime() - ([datetime](ConvertTo-SISignedUtc $KeyWait.SinceUtc))).TotalHours -ge $script:SISignedGuardHeldHours) {
+                    $w.Outcome = 'held'; $w.Severity = 'warning'
+                    $w.Detail = ('Microsoft''s sign-in keys still cannot be read, so {0} change(s) cannot be checked{1}. It is tried again at every wake-up.' -f $w.Count, $at)
+                }
+                else {
+                    $w.Outcome = 'warning'; $w.Severity = 'warning'
+                    $w.Detail = ('Microsoft''s sign-in keys cannot be read right now, so {0} change(s) cannot be checked yet{1}. It is tried again at every wake-up.' -f $w.Count, $at)
+                    $w.Action = 'Nothing to do now. Microsoft''s sign-in keys cannot be read right now, so changes made in the web app wait to be checked, and no new pipeline run starts while a change to the configuration, a resend or an undo is among them. It is tried again at every wake-up. If it lasts 24 hours, a mail asks for help.'
+                }
+            }
+        }
+        if (-not $ChangesRead) { $r.State = 'unknown' }
+        else {
+            $no = @($Changes | Where-Object { $_ -and -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) })
+            if ($no.Count) {
+                $first = @($no | Where-Object { $_.CommittedUtc } | ForEach-Object { ConvertTo-SISignedUtc $_.CommittedUtc } | Sort-Object) | Select-Object -First 1
+                $r.State = 'open'; $r.Outcome = 'held'; $r.Severity = 'critical'; $r.Count = $no.Count
+                $r.Detail = ('{0} change(s) made in the web app carry no signed request that could be verified{1}.' -f $no.Count, (& $old $first))
+            }
+        }
+    }
+    @($w, $r)
+}
+
+function Send-SISignedRequestGuards {
+    <#
+        Tells the two guards' states (Get-SISignedRequestGuardStates) through the existing guard events. NEVER THROWS, decides
+        nothing, returns nothing. The pipeline runner wakes up every five minutes as a new process, so what was told is kept in
+        the guard state of the database (cfg.GuardState), never in memory:
+          'cause|<guard>|start'  the day the warning was told: at most one a day, also when the wait comes and goes
+          'cause|<guard>|held'   the held state and day that was told: one a day; emptied when it is cleared, so a new refusal on
+                                 the same day is told again
+          'cause|<guard>|clear'  the clear that Invardia has not accepted yet (TripCount = its tries, FirstSeenUtc = when it was
+                                 cleared, PreviousVersion = its row in cfg.GuardEvent)
+        Each is written and read back BEFORE anything is sent: when the database cannot keep it, nothing is sent (never one every
+        five minutes). CLEARED is decided from the stored episode, so it is told also when the runner restarted in between, and is
+        sent again until Invardia takes it, else its ticket stays open. -Seams: the test seams of Send-SIGuardEvent.
+    #>
+    param([object[]]$States = @(), [scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Log, [string]$Version = '', [System.Collections.IDictionary]$Seams = @{})
+    if (-not $Log) { $Log = { param($l, $m) } }
+    if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Send-SIGuardClearReport -ErrorAction SilentlyContinue)) { return }
+    # a report that fails here must not switch off the reports of the run that follows in this process
+    $haltBefore = $global:SI_TelemetryHalted; $runBefore = $global:SI_GuardRunId
+    try {
+        $now = $NowUtc.ToUniversalTime(); $inv = [Globalization.CultureInfo]::InvariantCulture
+        $rs = Resolve-SIGuardStore -Invoke $Invoke -StateStore $Seams['StateStore']
+        if (-not $Seams['StateStore'] -and -not $rs.HasTables) { return }   # nothing that outlives this process: nothing is sent
+        $store = $rs.Store
+        $all = @{ Invoke = $rs.Invoke; StateStore = $store; Now = $now; Engine = 'flow'; Job = 'si-flow'; RunId = ('signedrequest-' + $now.ToString('yyyyMMddHHmmss', $inv)); Log = $Log }
+        foreach ($k in 'TelemetryTransport', 'TelemetryContext', 'RunHealth', 'Globals') { if ($Seams[$k]) { $all[$k] = $Seams[$k] } }
+        if ($Version) { $all['Version'] = $Version }
+        $keep = {   # write a mark and read it back: $true = it is kept
+            param([string]$Key, [string]$Id, [string]$Text, [int]$Tries = 0, $AtUtc = $now, [string]$Row = '')
+            $null = & $store.Set $Key $Id ([pscustomobject]@{ FirstSeenUtc = $AtUtc; LastSeenUtc = $now; TripCount = $Tries; LastMailUtc = $null; FirstRunId = $Text; PreviousVersion = $Row })
+            $back = & $store.Get $Key
+            ([string](Get-SIGuardField $back 'FirstRunId') -eq $Text) -and ([int]('0' + [string](Get-SIGuardField $back 'TripCount')) -eq $Tries)
+        }
+        foreach ($s in @($States | Where-Object { $_ -and $_.State -ne 'unknown' })) {
+            try {
+                $id = [string]$s.GuardId; $pre = 'cause|' + $id + '|'; $clearKey = $pre + 'clear'
+                $owed = & $store.Get $clearKey
+                $tries = [int]('0' + [string](Get-SIGuardField $owed 'TripCount'))
+                if ($s.State -eq 'open') {
+                    # (off = no event and no mail; nothing is marked as told, so switching it on tells it)
+                    if (-not (Test-SIGuardOn -GuardId $id -Globals $Seams['Globals'] -Log $Log)) { continue }
+                    $held = $s.Outcome -ne 'warning'
+                    $key = $pre + $(if ($held) { 'held' } else { 'start' })
+                    $text = '{0}-{1}-{2}' -f $s.Outcome, $s.Severity, $now.ToString('yyyyMMdd', $inv)
+                    if ([string](Get-SIGuardField (& $store.Get $key) 'FirstRunId') -ne $text) {
+                        # held again before Invardia took the last clear: its ticket is still the right one, the old clear is dropped
+                        if ($held -and $tries -gt 0) { $null = & $keep $clearKey $id 'dropped'; $tries = 0 }
+                        if (-not (& $keep $key $id $text)) { & $Log 'WARN' ('{0}: not told in this wake-up, the database did not keep that it is told' -f $id); continue }
+                        $a = $all.Clone(); if ($Seams['MailTransport']) { $a['MailTransport'] = $Seams['MailTransport'] }
+                        $null = Send-SIGuardEvent @a -GuardId $id -Outcome $s.Outcome -Severity $s.Severity -HeldCount ([long]$s.Count) -Detail $s.Detail -Action $s.Action
+                    }
+                    if ($held) { continue }
+                }
+                else {
+                    $ep = & $store.Get $id
+                    if (Test-SIGuardEpisodeOpen -Episode $ep -Key $id) {
+                        $mark = 'episode-' + ([datetime](ConvertTo-SIGuardHealUtc (Get-SIGuardField $ep 'LastSeenUtc'))).ToString('yyyyMMddHHmmss', $inv)
+                        # (the same episode and still owed = a runner stopped in the middle of it: cleared now)
+                        if ([string](Get-SIGuardField $owed 'FirstRunId') -ne $mark -or $tries -gt 0) {
+                            # kept as owed FIRST: a runner that stops right here still sends it at a later wake-up
+                            if (-not (& $keep $clearKey $id $mark 1)) { & $Log 'WARN' ('{0}: not cleared in this wake-up, the database did not keep it' -f $id); continue }
+                            $null = & $keep ($pre + 'held') $id ''
+                            $c = Send-SIGuardClear @all -GuardId $id -How passed -Detail $s.Over -Episode $ep
+                            if ($c.Telemetry.State -in 'failed', 'halted') {
+                                $null = & $keep $clearKey $id $mark 1 $now ([string]$c.Id)
+                                & $Log 'WARN' ('{0}: Invardia was not told yet that this is over -- sent again at the next wake-ups (at most {1} times); nothing waits for it' -f $id, $script:SISignedGuardClearTries)
+                            } else { $null = & $keep $clearKey $id $mark 0 }
+                            continue
+                        }
+                    }
+                }
+                # a clear that Invardia has not taken yet: 5, 10, 15 ... minutes after the last try
+                if ($tries -lt 1) { continue }
+                $last = ConvertTo-SIGuardHealUtc (Get-SIGuardField $owed 'LastSeenUtc'); $cleared = ConvertTo-SIGuardHealUtc (Get-SIGuardField $owed 'FirstSeenUtc')
+                if ($last -and ($now - $last).TotalSeconds -lt (300 * $tries - 60)) { continue }
+                $mark = [string](Get-SIGuardField $owed 'FirstRunId'); $row = [string](Get-SIGuardField $owed 'PreviousVersion')
+                $b = @{}; foreach ($k in 'TelemetryTransport', 'TelemetryContext', 'Globals') { if ($all[$k]) { $b[$k] = $all[$k] } }
+                $global:SI_TelemetryHalted = $false
+                $rep = Send-SIGuardClearReport @b -GuardId $id -How passed -NowUtc $(if ($cleared) { $cleared } else { $now }) -Job 'si-flow' -Text $s.Over -IsTest $rs.IsTest
+                $over = $rep.State -notin 'failed', 'halted'; $next = $(if ($over) { 0 } else { $tries + 1 })
+                $end = $over -or $next -ge $script:SISignedGuardClearTries
+                $null = & $keep $clearKey $id $mark $(if ($end) { 0 } else { $next }) $(if ($cleared) { $cleared } else { $now }) $row
+                if ($end) {
+                    if ($over) { & $Log 'INFO' ('{0}: the report to Invardia that this is over ended as "{1}" after {2} more attempt(s)' -f $id, $rep.State, $tries) }
+                    else { & $Log 'WARN' ('{0}: Invardia could not be told that this is over, {1} attempts -- not tried again; a ticket about it has to be closed by hand' -f $id, $next) }
+                    $n = 0L
+                    if ($rs.HasTables -and [long]::TryParse($row, [ref]$n) -and $n -gt 0) {
+                        $null = & $rs.Invoke (Get-SIGuardSql 'OutboxMark') @{ Id = $n; MailState = 'off'; MailTo = $null; TelemetryState = [string]$rep.State; TripCount = $null; FirstSeenUtc = $null } 'nonquery'
+                    }
+                }
+            } catch { & $Log 'WARN' ('{0}: could not be told in this wake-up ({1}); the hold itself is not affected' -f $s.GuardId, (([string]$_.Exception.Message) -split "`n")[0]) }
+        }
+    } catch { try { & $Log 'WARN' ('signed requests: the guards could not be told in this wake-up ({0}); the hold itself is not affected' -f (([string]$_.Exception.Message) -split "`n")[0]) } catch { } }
+    finally { $global:SI_TelemetryHalted = $haltBefore; $global:SI_GuardRunId = $runBefore }
+}
+
 function Get-SISignedRequestWhy {
     <# PURE. The plain reason of one refused change from its newest signed-request text (Verdict: Detail), or none. #>
-    param([string]$Signed)
+    param([string]$Signed, $KeyWait = $null)
     if (-not "$Signed".Trim()) { return 'no signed request was recorded with this change' }
     $p = "$Signed" -split ': ', 2
     $d = if ($p.Count -gt 1) { $p[1].Trim() } else { '' }
     switch ($p[0]) {
-        'not verified yet' { return 'its signed request is not verified yet (the next wake-up verifies it)' }
+        'not verified yet' {
+            if ($null -ne $KeyWait -and [int]$KeyWait.Count -gt 0) { return ('its signed request is not verified yet ({0})' -f $(if ($KeyWait.NoTenant) { 'the pipeline job does not know the tenant ID of this installation; a person has to act' } else { 'Microsoft''s sign-in keys cannot be read right now; tried again at every wake-up' })) }
+            return 'its signed request is not verified yet (the next wake-up verifies it)'
+        }
         'not-verifiable' { return 'its signed request keeps only the token''s claims and SHA-256, so it cannot be verified (make the change again in the browser, signed in)' }
         default { if ($d) { return ('its signed request did not verify: {0}' -f $d) } else { return 'its signed request did not verify' } }
     }
@@ -396,14 +605,19 @@ function Test-SISignedRequestNotVerifiable {
 function Get-SISignedRequestHoldText {
     <#
         PURE. The one plain sentence a held wake-up says, from the refused changes (CommitId, Entity, EntityKey, InitiatedBy,
-        CommittedUtc, Signed) and the waiting resends. '' = nothing holds.
+        CommittedUtc, Signed) and the waiting resends. '' = nothing holds. -KeyWait ($script:SISignedKeyWait): the check itself could not
+        be made -- when everything that holds only waits for that, the sentence says so and asks nobody to undo anything.
     #>
-    param([object[]]$Changes = @(), [object[]]$Sends = @())
+    param([object[]]$Changes = @(), [object[]]$Sends = @(), $KeyWait = $null)
     $c = @($Changes | Where-Object { $_ }); $s = @($Sends | Where-Object { $_ })
     if (-not $c.Count -and -not $s.Count) { return '' }
+    $kwText = Get-SISignedRequestKeyWaitText -Wait $KeyWait
+    if ($kwText -and @($c | Where-Object { -not (Test-SISignedRequestPending -Signed ([string]$_.Signed)) }).Count -eq 0) {
+        return ('signed requests: {0} A running run is not stopped.' -f $kwText)
+    }
     $parts = New-Object System.Collections.Generic.List[string]
     foreach ($x in @($c | Select-Object -First 3)) {
-        $parts.Add(('{0} {1} by {2} at {3:yyyy-MM-dd HH:mm}Z ({4})' -f $x.Entity, $x.EntityKey, $(if ("$($x.InitiatedBy)".Trim()) { $x.InitiatedBy } else { 'an unknown writer' }), (ConvertTo-SISignedUtc $x.CommittedUtc), (Get-SISignedRequestWhy -Signed ([string]$x.Signed))))
+        $parts.Add(('{0} {1} by {2} at {3:yyyy-MM-dd HH:mm}Z ({4})' -f $x.Entity, $x.EntityKey, $(if ("$($x.InitiatedBy)".Trim()) { $x.InitiatedBy } else { 'an unknown writer' }), (ConvertTo-SISignedUtc $x.CommittedUtc), (Get-SISignedRequestWhy -Signed ([string]$x.Signed) -KeyWait $KeyWait)))
     }
     foreach ($x in @($s | Select-Object -First 2)) { $parts.Add(('a {0} into {1} asked by {2} (its signed request is not verified yet)' -f $x.Kind, $x.Connector, $x.RequestedBy)) }
     $more = ($c.Count + $s.Count) - $parts.Count
@@ -714,7 +928,7 @@ function Invoke-SISignedRequestEnforcement {
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TenantId = '', [string]$Audience = '', [string]$Version = '',
           [scriptblock]$GetKeys, [scriptblock]$Log, [scriptblock]$Audit, [datetime]$NowUtc = ([datetime]::UtcNow), [object[]]$Catalog,
-          [object[]]$Writers = $script:SISignedProductWriters)
+          [object[]]$Writers = $script:SISignedProductWriters, [System.Collections.IDictionary]$GuardSeams = @{})
     if (-not $Log) { $Log = { param($l, $m) } }
     $res = [ordered]@{ Enforced = $false; Mode = 'observe'; Hold = ''; Changes = @(); Sends = @(); Refused = @(); Adoption = ''; Auto = '' }
     $first = { param($e) (([string]$e.Exception.Message) -split "`n")[0] }
@@ -772,6 +986,22 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     if ($GetKeys) { $chk.GetKeys = $GetKeys }
     if ($Audit) { $chk.Audit = $Audit }
     $null = Invoke-SISignedRequestCheck @chk
+    # 3.1.122: the customer sees WHY runs do not start: one audit row when changes wait for the keys (again when the number changes,
+    # and once a day), one when none does any more -- the Signed requests line of the Guards page shows the newest of the two
+    if ($adopted) {
+        $kw = $script:SISignedKeyWait
+        if ($kw -and [int]$kw.Count -gt 0) {
+            & $writeAudit @{ Action = $script:SISignedKeyWaitAction; ActorSource = 'engine'; Outcome = 'held'; Target = 'changes made in the web app'; Reason = (Get-SISignedRequestKeyWaitText -Wait $kw)
+                             CorrelationId = ('key-wait-{0}-{1}-{2:yyyyMMdd}{3}' -f $kw.FirstId, $kw.Count, $NowUtc.ToUniversalTime(), $(if ($kw.NoTenant) { '-t' } else { '' })); After = [ordered]@{ waiting = [int]$kw.Count } } -Once
+        } elseif ($null -eq $kw) {   # (Count 0 = the waiting changes could not be read: nothing is said about them)
+            try {
+                $last = @(& $Invoke 'SELECT TOP (1) Action AS Newest, CorrelationId AS Cid FROM cfg.AuditEvent WHERE Action IN (@Wait, @Over) ORDER BY TsUtc DESC' @{ Wait = $script:SISignedKeyWaitAction; Over = $script:SISignedKeyWaitOverAction } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                if ($last -and [string](& $get $last 'Newest') -eq $script:SISignedKeyWaitAction) {
+                    & $writeAudit @{ Action = $script:SISignedKeyWaitOverAction; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = ('over-' + [string](& $get $last 'Cid')); Target = 'changes made in the web app'; Reason = 'no change waits for the sign-in keys any more'; After = [ordered]@{ waiting = 0 } } -Once
+                }
+            } catch { & $Log 'WARN' ('signed requests: whether the wait for the sign-in keys was over could not be recorded ({0})' -f (& $first $_)) }
+        }
+    }
     if (-not $cut) { return [pscustomobject]$res }
     # 3. the adoption
     if (-not $adopted) {
@@ -781,7 +1011,8 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                 $why = ''
                 if (-not $verdict) {
                     $age = $NowUtc.ToUniversalTime() - (ConvertTo-SISignedUtc (& $get $a 'RequestedUtc'))
-                    if ($age.TotalHours -lt 24) { & $Log 'INFO' ('signed requests: the adoption asked by {0} waits for its signed request to be verified' -f $by); continue }
+                    # 3.1.122: the keys cannot be read now: nobody could verify it, so it waits longer than a day too
+                    if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the adoption asked by {0} waits for its signed request to be verified' -f $by); continue }
                     $why = 'no signed request was verified for it within a day'
                 }
                 elseif ($verdict -ne 'verified') { $why = ('its signed request did not verify: {0}' -f $detail) }
@@ -814,7 +1045,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
             elseif (-not $reason) { $why = 'a switch back to observe only needs a reason' }
             elseif (-not $verdict) {
                 $age = $NowUtc.ToUniversalTime() - (ConvertTo-SISignedUtc (& $get $rv 'RequestedUtc'))
-                if ($age.TotalHours -lt 24) { & $Log 'INFO' ('signed requests: the switch back asked by {0} waits for its signed request to be verified' -f $by); continue }
+                if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the switch back asked by {0} waits for its signed request to be verified' -f $by); continue }
                 $why = 'no signed request was verified for it within a day'
             }
             elseif ($verdict -ne 'verified') { $why = ('its signed request did not verify: {0}' -f $detail) }
@@ -891,8 +1122,9 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
     }
     $res.Enforced = [bool]$adopted; $res.Mode = $(if ($adopted) { 'enforce' } else { 'observe' })
     # 4. the changes after the record
+    $changesRead = $true
     try { $res.Changes = @(Read-SISignedRequestChanges -Invoke $Invoke -From ([long](& $get $cut 'FromJournalId')) -NowUtc $NowUtc) }
-    catch { & $Log 'WARN' ('signed requests: the changes made in the web app could not be checked in this wake-up ({0}) -- nothing is held for it' -f (& $first $_)); $res.Changes = @() }
+    catch { $changesRead = $false; & $Log 'WARN' ('signed requests: the changes made in the web app could not be checked in this wake-up ({0}) -- nothing is held for it' -f (& $first $_)); $res.Changes = @() }
     # the resends into a connector after the record
     $wait = New-Object System.Collections.Generic.List[object]; $refused = New-Object System.Collections.Generic.List[object]; $would = New-Object System.Collections.Generic.List[object]
     try {
@@ -907,6 +1139,11 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
         }
     } catch { & $Log 'WARN' ('signed requests: the resends into a connector could not be checked in this wake-up ({0})' -f (& $first $_)) }
     $res.Sends = $wait.ToArray(); $res.Refused = $refused.ToArray()
+    # 3.1.122 (GUARD-1 point 5): the hold is told as a guard event -- LAST, after everything above is decided and recorded
+    $tell = {
+        try { Send-SISignedRequestGuards -States (Get-SISignedRequestGuardStates -Adopted ([bool]$adopted) -KeyWait $script:SISignedKeyWait -Changes $res.Changes -ChangesRead $changesRead -NowUtc $NowUtc) -Invoke $Invoke -NowUtc $NowUtc -Log $Log -Version $Version -Seams $GuardSeams }
+        catch { & $Log 'WARN' ('signed requests: the guards could not be told in this wake-up ({0})' -f (& $first $_)) }
+    }
     $recs = @(Get-SISignedRequestAuditRecords -Changes $res.Changes -Observe:(-not $adopted))
     if (-not $adopted) {
         # OBSERVE: reported, nothing held, nothing refused
@@ -916,9 +1153,11 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
         $line = Get-SISignedRequestObserveText -Changes $res.Changes -Sends $would.ToArray()
         if ($line) { & $Log $(if ($line -like '*would be refused once adopted*') { 'WARN' } else { 'INFO' }) $line }
         foreach ($rec in $recs) { & $writeAudit $rec -Once }
+        & $tell
         return [pscustomobject]$res
     }
-    $res.Hold = Get-SISignedRequestHoldText -Changes $res.Changes -Sends $res.Sends
+    $res.Hold = Get-SISignedRequestHoldText -Changes $res.Changes -Sends $res.Sends -KeyWait $script:SISignedKeyWait
     if ($res.Hold) { & $Log 'WARN' $res.Hold; foreach ($rec in $recs) { & $writeAudit $rec -Once } }
+    & $tell
     [pscustomobject]$res
 }

@@ -8,20 +8,23 @@
     install, no failure report -- unless its user said yes to "Connect this install to Invardia: health reports + updates
     on request". A Pro install is connected (its licence is the agreement), as before.
 
-      1. the setting, when it is set: $global:SI_Invardia_Connect (the install's configuration), else the job's environment
-         SI_CFG_SI_Invardia_Connect, else SI_INVARDIA_CONNECT -- on / true / yes / 1 = connected; off / false / no / 0 = not;
-      2. not set: connected for a Pro install (the edition the caller knows: pro / trial), or an install that holds an
-         Invardia install key (it was connected when the key was given); a Community install is NOT connected.
+      DATA-SI3-030 (framework DATA-IN-SQL-1, Invardia's ruling 2026-12-22): consent is a SETTING in the database only --
+      never the job's environment, never a file.
+      1. a Pro install (the edition the caller knows: pro / trial) is ALWAYS connected -- its licence is the agreement;
+      2. a Community install: the setting SI_Invardia_Connect ($global:SI_Invardia_Connect from the settings layer, or
+         -Value from a caller that read the database itself) -- on / true / yes / 1 = connected; off / false / no / 0 = not;
+      3. not set, or not readable: NOT connected (privacy) -- except an install with no recorded edition yet that holds an
+         Invardia install key (it was connected when the key was given; the design's 'until a row exists' rule).
 
     Every call that carries a tenant id or an install id asks Test-SIInvardiaConnect first. A call that carries neither --
     the anonymous read of the signed release manifest for a ring -- needs no yes. PURE; never throws.
 #>
 
 function Get-SIInvardiaConnectSetting {
-    <# PURE. The setting's value when it is set: $true / $false; $null when it is not set (or not a yes / no word). #>
-    param([AllowNull()]$Value = $global:SI_Invardia_Connect,
-          [AllowNull()][AllowEmptyString()][string]$EnvValue = $(if ("$env:SI_CFG_SI_Invardia_Connect".Trim()) { $env:SI_CFG_SI_Invardia_Connect } else { $env:SI_INVARDIA_CONNECT }))
-    foreach ($v in @($Value, $EnvValue)) {
+    <# PURE. The setting's value when it is set: $true / $false; $null when it is not set (or not a yes / no word).
+       -EnvValue: accepted for older callers, never read (DATA-SI3-030). #>
+    param([AllowNull()]$Value = $global:SI_Invardia_Connect, [AllowNull()][AllowEmptyString()][string]$EnvValue = '')
+    foreach ($v in @($Value)) {
         if ($null -eq $v) { continue }
         if ($v -is [bool]) { return $v }
         $s = ([string]$v).Trim().Trim('$').ToLowerInvariant()
@@ -33,14 +36,17 @@ function Get-SIInvardiaConnectSetting {
 }
 
 function Test-SIInvardiaConnect {
-    <# PURE. Is this install connected to Invardia (may a call carry its tenant id or install id)? See the header. #>
+    <# PURE. Is this install connected to Invardia (may a call carry its tenant id or install id)? See the header.
+       -Recorded: the install's recorded edition ('pro' | 'community' | '' = no record yet; default: the seam
+       Get-SIRecordedEdition when loaded). -EnvValue: accepted for older callers, never read. #>
     param([AllowEmptyString()][string]$Edition = '', [bool]$HasInstallKey = $false,
-          [AllowNull()]$Value = $global:SI_Invardia_Connect,
-          [AllowNull()][AllowEmptyString()][string]$EnvValue = $(if ("$env:SI_CFG_SI_Invardia_Connect".Trim()) { $env:SI_CFG_SI_Invardia_Connect } else { $env:SI_INVARDIA_CONNECT }))
-    $set = Get-SIInvardiaConnectSetting -Value $Value -EnvValue $EnvValue
-    if ($null -ne $set) { return [bool]$set }
+          [AllowNull()]$Value = $global:SI_Invardia_Connect, [AllowNull()][AllowEmptyString()][string]$EnvValue = '',
+          [AllowNull()][AllowEmptyString()][string]$Recorded = $(if (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue) { [string](Get-SIRecordedEdition).Edition } else { '' }))
     if ("$Edition".Trim().ToLowerInvariant() -in @('pro', 'trial')) { return $true }
-    [bool]$HasInstallKey
+    $set = Get-SIInvardiaConnectSetting -Value $Value
+    if ($null -ne $set) { return [bool]$set }
+    # not set: not connected -- unless nothing is recorded yet and the install holds an install key (connected when it was given)
+    [bool]($HasInstallKey -and -not "$Recorded".Trim())
 }
 
 function Get-SIInvardiaConnectSkipText {

@@ -916,16 +916,24 @@ SELECT @n AS Written;
 
 function Get-SISoftwareEvidenceRetentionSql {
     <# One batch of the retention: the devices whose evidence was last written more than @days days before the newest run (a
-       device no run reads any more -- retired, out of scope) go, their rows first, then their state. Answers the rows removed. #>
+       device no run reads any more -- retired, out of scope) go: first they are no longer 'read' (readers take 'read' devices only, so
+       one is shown whole or not at all, also when the run stops half way), then their rows, then their state. Answers the rows removed.
+       The record seam sends every parameter as text (nvarchar(max)): both numbers are converted HERE, and one that is no whole
+       number of at least 1 stops the statement before anything is removed (3.1.121). #>
     @'
 SET NOCOUNT ON;
+DECLARE @keepDays INT = TRY_CONVERT(INT, @days), @take INT = TRY_CONVERT(INT, @batch);
+IF @keepDays IS NULL OR @keepDays < 1 THROW 50000, N'the clean-up of older software evidence: @days must be a whole number of at least 1 -- nothing was removed', 1;
+IF @take IS NULL OR @take < 1 THROW 50000, N'the clean-up of older software evidence: @batch must be a whole number of at least 1 -- nothing was removed', 1;
 IF OBJECT_ID(N'sidata.SoftwareEvidenceDevice') IS NULL OR OBJECT_ID(N'sidata.SoftwareEvidence') IS NULL BEGIN SELECT 0 AS Removed; RETURN; END
 DECLARE @newest DATETIME2(3) = (SELECT MAX(CollectionTime) FROM sidata.SoftwareEvidenceDevice);
 IF @newest IS NULL BEGIN SELECT 0 AS Removed; RETURN; END
-DECLARE @cut DATETIME2(3) = DATEADD(day, -@days, @newest);
-DELETE TOP (@batch) e FROM sidata.SoftwareEvidence e JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = e.DeviceId WHERE s.CollectionTime < @cut;
+DECLARE @cut DATETIME2(3) = DATEADD(day, -@keepDays, @newest);
+-- before its first row goes, a device is no longer shown as read; its state row stays until its rows are gone, so the next run finds it
+UPDATE sidata.SoftwareEvidenceDevice SET State = N'writing' WHERE CollectionTime < @cut AND State = N'read';
+DELETE TOP (@take) e FROM sidata.SoftwareEvidence e JOIN sidata.SoftwareEvidenceDevice s ON s.DeviceId = e.DeviceId WHERE s.CollectionTime < @cut;
 DECLARE @n INT = @@ROWCOUNT;
-IF @n = 0 BEGIN DELETE TOP (@batch) FROM sidata.SoftwareEvidenceDevice WHERE CollectionTime < @cut; SET @n = @@ROWCOUNT; END
+IF @n = 0 BEGIN DELETE TOP (@take) FROM sidata.SoftwareEvidenceDevice WHERE CollectionTime < @cut; SET @n = @@ROWCOUNT; END
 SELECT @n AS Removed;
 '@
 }
@@ -1169,12 +1177,22 @@ function Write-SISoftwareEvidenceUnknown {
 
 function Invoke-SISoftwareEvidenceRetention {
     <# Removes the evidence of devices no run has read for -Days (Get-SISoftwareEvidenceStaleDays) before the newest run, in
-       batches. Never throws: @{ Removed; Error }. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [int]$Days = (Get-SISoftwareEvidenceStaleDays), [int]$Batch = 5000)
-    $res = @{ Removed = 0L; Error = $null }
+       batches -- at most -MaxBatches in one run (200 of 5,000 = 1,000,000 rows; 3.1.121), and no new batch once -MaxSeconds have
+       passed (3.1.121): what is left goes with the next runs, oldest rule unchanged. A batch that started always finishes, so
+       nothing is cut off half way. 600 s: the largest table seen (about 560,000 rows, 1.4 GB) is about 112 batches; at an
+       assumed 5 s a batch on a small database the whole backlog fits in one run, and a slower database goes on in the next
+       run instead of holding this one.
+       Never throws: @{ Removed; Error; More } (More = a bound was reached, there may be more). -Elapsed: a test's clock. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [int]$Days = (Get-SISoftwareEvidenceStaleDays), [int]$Batch = 5000, [int]$MaxBatches = 200,
+          [int]$MaxSeconds = 600, [scriptblock]$Elapsed)
+    $res = @{ Removed = 0L; Error = $null; More = $false }
     if ($Days -lt 1) { $Days = 1 }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        for ($n = 0; $n -lt 100000; $n++) {
+        for ($n = 0; ; $n++) {
+            if ($n -ge $MaxBatches) { $res.More = $true; break }
+            $sec = if ($Elapsed) { [double](& $Elapsed) } else { $clock.Elapsed.TotalSeconds }
+            if ($n -gt 0 -and $sec -ge $MaxSeconds) { $res.More = $true; break }
             $r = @(Get-SIEvRows (& $Invoke (Get-SISoftwareEvidenceRetentionSql) @{ days = $Days; batch = $Batch } 'rows'))[0]
             $x = [long](Get-SIEvValue $r 'Removed')
             if ($x -le 0) { break }

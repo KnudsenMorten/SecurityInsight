@@ -13,9 +13,9 @@ public static class MailHealth
     public const string Amber = "amber";
     public const string Ok = "none";
 
-    public const string RedTitle = "Mail is not set up -- reports, safety-check alerts and close-loop mails are not sent.";
+    public const string RedTitle = "Mail is not set up. Reports, safety-check alerts and close-loop mails are not sent.";
     public const string SmtpTitle = "Mail goes through your own SMTP relay";
-    public const string LegacyPolicyTitle = "Mail works, but Mail.Send is restricted by an Application Access Policy -- move it to RBAC for Applications";
+    public const string LegacyPolicyTitle = "Mail works, but Mail.Send is restricted by an Application Access Policy. Move it to RBAC for Applications";
     public const string MoveHint = "Move to an Office 365 shared mailbox";
     /// The SMTP relay kept by choice (SI_Mail_SmtpKept): mail is set up, the move hint is not shown.
     public const string SmtpKeptTitle = "Mail goes through your own SMTP relay (kept by choice)";

@@ -902,7 +902,9 @@ function Get-RACollectionTrustVerdict {
 function Get-RAStreamStatusSql {
     # #690 (34): the report's query fingerprint (@QueryHash) is written only where the database has the column (dynamic SQL:
     # a database the updater has not updated yet stores the verdict exactly as before)
-    @'
+    # #1786 -Hold: the verdict carries a kind of the list (@HoldKind) and its runs in a row (@HeldRuns), in the same batch
+    param([switch]$Hold)
+    $sql = @'
 DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
 DELETE FROM sidata.RaReportStatus WHERE CollectionTime = @t AND Grain = @Grain AND ReportName = @ReportName;
 INSERT sidata.RaReportStatus (CollectionTime, Grain, ReportName, ExpectedRows, RetrievedRows, StoredRows, State, Reason)
@@ -914,6 +916,26 @@ IF COL_LENGTH('sidata.RaReportStatus', 'QueryHash') IS NOT NULL AND NULLIF(@Quer
 IF COL_LENGTH('sidata.RaReportStatus', 'QueryHashCarry') IS NOT NULL AND NULLIF(@QueryHashCarry, '') IS NOT NULL
     EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET QueryHashCarry = LEFT(@c, 400) WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r',
          N'@c nvarchar(400), @t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @c = @QueryHashCarry, @t = @t, @g = @Grain, @r = @ReportName;
+SELECT 1;
+'@
+    if (-not $Hold) { return $sql }
+    # a database without the columns keeps the plain verdict: the closes then take EVERY not verified report of the run as one
+    # whose missing findings are not known (Get-SIReportCompletenessSql)
+    # (the row stands as NotComplete until its mark is on it: a write that breaks off in between is never a 'not verified' without
+    # its mark, which the closes would take as verified)
+    ($sql -replace '\s*SELECT 1;\s*$', '').Replace("NULLIF(@Stored, '')), @State,", "NULLIF(@Stored, '')), N'NotComplete',") + @'
+
+IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL
+    EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HoldKind = @k WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r',
+         N'@k nvarchar(32), @t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @k = @HoldKind, @t = @t, @g = @Grain, @r = @ReportName;
+IF COL_LENGTH('sidata.RaReportStatus', 'HeldRuns') IS NOT NULL
+    EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HeldRuns = @h WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r',
+         N'@h int, @t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @h = @HeldRuns, @t = @t, @g = @Grain, @r = @ReportName;
+IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NULL
+    UPDATE sidata.RaReportStatus SET State = @State WHERE CollectionTime = @t AND Grain = @Grain AND ReportName = @ReportName;
+ELSE
+    EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET State = @s WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r AND HoldKind = @k',
+         N'@s nvarchar(32), @k nvarchar(32), @t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @s = @State, @k = @HoldKind, @t = @t, @g = @Grain, @r = @ReportName;
 SELECT 1;
 '@
 }
@@ -1917,13 +1939,87 @@ function Set-RAStreamReportStatus {
           # #690 (34): the report's query fingerprint at this run (Get-RAReportQueryFingerprint; '' = not known)
           [string]$QueryHash = '',
           # #692: the fingerprint(s) it had before a declared structure-only change (Get-RAReportQueryFingerprintCarry, ';')
-          [string]$QueryHashCarry = '')
+          [string]$QueryHashCarry = '',
+          # #1786: an Unverified report read in parts that could not be compared with the whole ('cut-unverified', a kind of
+          # THE list) and how many runs in a row. The closes read the kind, so a kind that is not in the list is never stored
+          # as if it were nothing: it throws, and the caller takes the report as not complete.
+          [string]$HoldKind = '', [int]$HeldRuns = 1)
+    if ($HoldKind -and -not (Test-SIHoldKind -Kind $HoldKind)) { throw ("the report's mark '{0}' is not in the list of hold kinds" -f $HoldKind) }
     $p = @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain; ReportName = $ReportName; State = $State; Reason = [string]$Reason; QueryHash = [string]$QueryHash; QueryHashCarry = [string]$QueryHashCarry
             Expected = $(if ($null -ne $Expected) { [string][long]$Expected } else { '' }); Retrieved = $(if ($null -ne $Retrieved) { [string][long]$Retrieved } else { '' })
             Stored = $(if ($null -ne $Stored) { [string][long]$Stored } else { '' }) }
-    $null = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamStatusSql) -Params $p
+    if ($HoldKind) { $p['HoldKind'] = [string]$HoldKind; $p['HeldRuns'] = [int][Math]::Max(1, $HeldRuns) }
+    # 3.1.121: a verdict that could not be stored is kept (its mark with it), and tried again at the end of the run (Repair-RAStreamVerdicts)
+    if ($Stream -is [System.Collections.IDictionary]) { if (-not $Stream.Contains('StatusPending') -or $null -eq $Stream['StatusPending']) { $Stream['StatusPending'] = @{} }; $Stream['StatusPending'][$ReportName] = $p }
+    $null = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamStatusSql -Hold:([bool]$HoldKind)) -Params $p
+    if ($Stream -is [System.Collections.IDictionary]) { $Stream['StatusPending'].Remove($ReportName) }
     # #1337 a Detailed report that is complete: the data sync's field fill of its rows starts now, beside the run
     Update-RAStreamEarlyLoad -Stream $Stream -ReportName $ReportName -State $State
+}
+
+# =====================================================================================================================
+#  3.1.121 A REPORT WITHOUT A FINAL VERDICT IS NOT COMPLETE -- also when writing the verdict is what failed. The run's own list
+#  of reports is what the stored verdicts are held against: at the end of the run (Repair-RAStreamVerdicts), and once more in
+#  the step that marks the run's result in (Complete-RAStream -Reports), so a result that is in has a verdict for every report.
+# =====================================================================================================================
+function Get-RAStreamStoredVerdictsSql {
+    @'
+SELECT ReportName, State FROM sidata.RaReportStatus WHERE CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126) AND Grain = @Grain;
+'@
+}
+
+function Get-RAStreamCloseVerdictsSql {
+    <# Every report of @Names without a verdict in this collection gets NotComplete; answers their names. #>
+    @'
+DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
+INSERT sidata.RaReportStatus (CollectionTime, Grain, ReportName, State, Reason)
+OUTPUT inserted.ReportName
+SELECT @t, @Grain, n.R, N'NotComplete', @Reason
+FROM (SELECT DISTINCT CONVERT(nvarchar(256), [value]) AS R FROM OPENJSON(@Names)) AS n
+WHERE NOT EXISTS (SELECT 1 FROM sidata.RaReportStatus AS s WHERE s.CollectionTime = @t AND s.Grain = @Grain AND s.ReportName = n.R);
+'@
+}
+
+function Get-RAStreamNoVerdictReason { 'this run did not record how the report ended' }
+
+function Repair-RAStreamVerdicts {
+    <#
+        The verdicts of -Names (the run's own reports) as the database has them: one whose write failed is written again; one that
+        is not there at all is written as NotComplete. -Done: report -> the verdict the run gave. Answers the reports that the
+        run took for complete and that are NOT (@{ Report; Why }) -- the caller counts them as failed reports. A list that cannot
+        be read answers what is known from the failed writes; the step that marks the result in checks once more. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Stream, [AllowEmptyCollection()][string[]]$Names = @(), [System.Collections.IDictionary]$Done = @{})
+    $say = { param($l, $m) if ($Stream.Log) { try { & $Stream.Log $l $m } catch { } } }
+    $pend = @{}; if ($Stream -is [System.Collections.IDictionary] -and $Stream.Contains('StatusPending') -and $Stream['StatusPending']) { $pend = $Stream['StatusPending'] }
+    $still = @{}
+    foreach ($n in @($pend.Keys)) {
+        try {
+            $null = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamStatusSql -Hold:($pend[$n].ContainsKey('HoldKind'))) -Params $pend[$n]
+            Update-RAStreamEarlyLoad -Stream $Stream -ReportName $n -State ([string]$pend[$n]['State'])
+            $pend.Remove($n)
+            & $say 'INFO' ("completeness: the verdict of report '{0}' is stored now (the first try failed)" -f $n)
+        } catch { $still[$n] = [string]$_.Exception.Message }
+    }
+    $stored = $null
+    try {
+        $stored = @{}
+        foreach ($r in @(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamStoredVerdictsSql) -Params @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain } -Mode 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            if ($r -is [System.Collections.IDictionary]) { $rn = [string]$r['ReportName']; $rs = [string]$r['State'] } else { $rn = [string]$r.ReportName; $rs = [string]$r.State }
+            if ($rn) { $stored[$rn] = $rs }
+        }
+    } catch { $stored = $null; & $say 'WARN' ("completeness: the stored verdicts could not be read back ({0}) -- a report without one is recorded as not complete when the run's result is marked in" -f $_.Exception.Message) }
+    foreach ($n in @($Names | Where-Object { "$_".Trim() } | Sort-Object -Unique)) {
+        $why = ''
+        if ($still.ContainsKey($n)) { $why = 'its verdict could not be stored: {0}' -f $still[$n] }
+        elseif ($null -ne $stored -and -not $stored.ContainsKey($n)) {
+            $why = Get-RAStreamNoVerdictReason
+            try { Set-RAStreamReportStatus -Stream $Stream -ReportName $n -State NotComplete -Reason $why } catch { & $say 'WARN' ("completeness: report '{0}' could not be recorded as not complete -- {1}" -f $n, $_.Exception.Message) }
+        }
+        if (-not $why) { continue }
+        if ([string]$Done[$n] -eq 'NotComplete') { if ($still.ContainsKey($n)) { & $say 'WARN' ("completeness: report '{0}' is not complete, and {1}" -f $n, $why) }; continue }
+        [pscustomobject]@{ Report = $n; Why = $why }
+    }
 }
 
 # =====================================================================================================================
@@ -2080,6 +2176,10 @@ BEGIN
     INSERT sidata.RaReportStatus (CollectionTime, Grain, ReportName, State, Reason) VALUES (@t, @Grain, @ReportName, N'NotComplete', NULLIF(LEFT(@Reason, 2000), N''));
     SET @n = 1;
 END
+-- #1786: a report that was 'not verified' and is not complete after all loses that mark (it is not a hold)
+IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL AND COL_LENGTH('sidata.RaReportStatus', 'HeldRuns') IS NOT NULL
+    EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HoldKind = NULL, HeldRuns = NULL WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r AND State = N''NotComplete'' AND HoldKind = N''cut-unverified''',
+         N'@t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @t = @t, @g = @Grain, @r = @ReportName;
 IF @n = 1 AND NULLIF(@HoldKind, N'') IS NOT NULL AND COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL
     EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HoldKind = @k WHERE CollectionTime = @t AND Grain = @g AND ReportName = @r',
          N'@k nvarchar(32), @t datetime2(3), @g nvarchar(16), @r nvarchar(256)', @k = @HoldKind, @t = @t, @g = @Grain, @r = @ReportName;
@@ -2099,36 +2199,102 @@ SELECT 1;
 
 function Get-RAStreamHoldStreakSql {
     # #902 (4): per report named (@Names, JSON), its PREVIOUS verdict row of this grain (the newest before this collection):
-    # its HoldKind and HeldRuns where the database has the columns (else NULL), and the collection time of its newest
-    # COMPLETE row before this collection (the kept result). One statement.
+    # its HoldKind and HeldRuns where the database has the columns (else NULL), and the collection time of the result the pages
+    # show for it (KeptResultAt; NULL = it has none): the newest run before this collection that finished it. The SAME rule the
+    # data sync carries by (SI-DataSync.ps1: any verdict but NotComplete, a collection from before the verdicts, never one the
+    # retention took), so the run and the pages never disagree on "no result yet". 3.1.122: NotCompleteRuns / NotCompleteSince =
+    # the runs in a row right before this one in which it was not complete, and the first of them. One statement.
     @'
 DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
 IF OBJECT_ID('sidata.RaReportStatus') IS NULL
 BEGIN
-    SELECT CAST(NULL AS NVARCHAR(256)) AS ReportName, CAST(NULL AS NVARCHAR(32)) AS HoldKind, CAST(NULL AS INT) AS HeldRuns, CAST(NULL AS DATETIME2(3)) AS KeptResultAt WHERE 1 = 0;
+    SELECT CAST(NULL AS NVARCHAR(256)) AS ReportName, CAST(NULL AS NVARCHAR(32)) AS HoldKind, CAST(NULL AS INT) AS HeldRuns, CAST(NULL AS DATETIME2(3)) AS KeptResultAt,
+           CAST(NULL AS INT) AS NotCompleteRuns, CAST(NULL AS DATETIME2(3)) AS NotCompleteSince WHERE 1 = 0;
     RETURN;
 END
 DECLARE @k nvarchar(200) = CASE WHEN COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL THEN N'p.HoldKind' ELSE N'CAST(NULL AS NVARCHAR(32))' END;
 DECLARE @h nvarchar(200) = CASE WHEN COL_LENGTH('sidata.RaReportStatus', 'HeldRuns') IS NOT NULL THEN N'p.HeldRuns' ELSE N'CAST(NULL AS INT)' END;
-DECLARE @sql nvarchar(max) = N'SELECT n.[value] AS ReportName, ' + @k + N' AS HoldKind, ' + @h + N' AS HeldRuns, c.T AS KeptResultAt
+DECLARE @retired bit = CASE WHEN COL_LENGTH('sidata.Collection', 'RetiredAt') IS NOT NULL THEN 1 ELSE 0 END;
+DECLARE @live nvarchar(400) = CASE WHEN @retired = 1 THEN N' AND NOT EXISTS (SELECT 1 FROM sidata.Collection z WHERE z.CollectionTime = s.CollectionTime AND z.Kind = @g AND z.RetiredAt IS NOT NULL)' ELSE N'' END;
+DECLARE @before nvarchar(max) = CASE WHEN OBJECT_ID('sidata.Collection') IS NULL OR OBJECT_ID('sidata.CollectionPartial') IS NULL THEN N'SELECT CAST(NULL AS DATETIME2(3)) AS T'
+    ELSE N'SELECT MAX(q.CollectionTime) AS T FROM sidata.Collection q WHERE @g = N''Detailed'' AND q.Kind = N''Detailed'' AND q.Status = N''Complete'' AND q.CollectionTime < @t'
+       + CASE WHEN @retired = 1 THEN N' AND q.RetiredAt IS NULL' ELSE N'' END
+       + N' AND NOT EXISTS (SELECT 1 FROM sidata.RaReportStatus v WHERE v.CollectionTime = q.CollectionTime AND v.Grain = N''Detailed'')
+       AND NOT EXISTS (SELECT 1 FROM sidata.CollectionPartial w WHERE w.CollectionId = q.CollectionId)' END;
+DECLARE @sql nvarchar(max) = N'SELECT n.[value] AS ReportName, ' + @k + N' AS HoldKind, ' + @h + N' AS HeldRuns,
+       CASE WHEN o.T IS NOT NULL AND (c.T IS NULL OR o.T > c.T) THEN o.T ELSE c.T END AS KeptResultAt, x.N AS NotCompleteRuns, x.S AS NotCompleteSince
 FROM OPENJSON(@n) n
 OUTER APPLY (SELECT TOP (1) s.* FROM sidata.RaReportStatus s WHERE s.Grain = @g AND s.ReportName = n.[value] AND s.CollectionTime < @t ORDER BY s.CollectionTime DESC) p
-OUTER APPLY (SELECT MAX(s.CollectionTime) AS T FROM sidata.RaReportStatus s WHERE s.Grain = @g AND s.ReportName = n.[value] AND s.State = N''Complete'' AND s.CollectionTime < @t) c;';
+OUTER APPLY (SELECT MAX(s.CollectionTime) AS T FROM sidata.RaReportStatus s WHERE s.Grain = @g AND s.ReportName = n.[value] AND s.State <> N''NotComplete'' AND s.CollectionTime < @t' + @live + N') c
+OUTER APPLY (' + @before + N') o
+OUTER APPLY (SELECT COUNT(*) AS N, MIN(s.CollectionTime) AS S FROM sidata.RaReportStatus s WHERE s.Grain = @g AND s.ReportName = n.[value] AND s.State = N''NotComplete'' AND s.CollectionTime < @t
+             AND s.CollectionTime > ISNULL((SELECT MAX(d.CollectionTime) FROM sidata.RaReportStatus d WHERE d.Grain = @g AND d.ReportName = n.[value] AND d.State <> N''NotComplete'' AND d.CollectionTime < @t), ''19000101'')) x;';
 EXEC sp_executesql @sql, N'@t datetime2(3), @g nvarchar(16), @n nvarchar(max)', @t = @t, @g = @Grain, @n = @Names;
 '@
+}
+
+function Read-RAStreamNotCompleteStreak {
+    <#
+        3.1.122: how many runs of this grain in a row each report named is not complete, THIS run included, and since when --
+        from the reports' own verdicts, the same rows the pages say "not complete since" from. report -> @{ Runs; Since }; a
+        report the last run finished: Runs 1, Since = this run. $null as a whole = could not be read. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Stream, [AllowEmptyCollection()][string[]]$Reports = @())
+    $names = @($Reports | Where-Object { "$_".Trim() } | Sort-Object -Unique)
+    $out = @{}
+    if (-not $names.Count) { return $out }
+    try {
+        $now = [datetime]::SpecifyKind([datetime]::Parse([string]$Stream.TimeText, [Globalization.CultureInfo]::InvariantCulture), 'Utc')
+        $rows = @(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamHoldStreakSql) -Params @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain; Names = (ConvertTo-Json -InputObject @($names) -Compress) } -Mode 'reader' -Attempts 1 | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if (-not $rows.Count) { return $null }
+        foreach ($r in $rows) {
+            if ($r -is [System.Collections.IDictionary]) { $rn = [string]$r['ReportName']; $n = $r['NotCompleteRuns']; $s = $r['NotCompleteSince'] } else { $rn = [string]$r.ReportName; $n = $r.NotCompleteRuns; $s = $r.NotCompleteSince }
+            if (-not $rn) { continue }
+            $c = 0; if ($null -ne $n -and -not ($n -is [System.DBNull])) { $c = [int]$n }
+            $since = $now
+            if ($c -gt 0 -and $null -ne $s -and -not ($s -is [System.DBNull])) { $since = [datetime]::SpecifyKind([datetime]$s, 'Utc') }
+            $out[$rn] = [pscustomobject]@{ Runs = 1 + $c; Since = $since }
+        }
+    } catch { return $null }
+    $out
+}
+
+function Read-RAStreamLastComplete {
+    <#
+        3.1.121: when each report named was last complete (this grain, before this collection) -- the mail and the run record
+        say how old a report is that this run did not finish. report -> UTC time, $null = never complete. $null as a whole =
+        could not be read: "not known" is never told as "no result yet". Never throws.
+    #>
+    param([Parameter(Mandatory)]$Stream, [AllowEmptyCollection()][string[]]$Reports = @())
+    $names = @($Reports | Where-Object { "$_".Trim() } | Sort-Object -Unique)
+    $out = @{}
+    foreach ($n in $names) { $out[[string]$n] = $null }
+    if (-not $names.Count) { return $out }
+    try {
+        $rows = @(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamHoldStreakSql) -Params @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain; Names = (ConvertTo-Json -InputObject @($names) -Compress) } -Mode 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        # one row per name asked: none back = the table is not there, so nothing is known
+        if (-not $rows.Count) { return $null }
+        foreach ($r in $rows) {
+            if ($r -is [System.Collections.IDictionary]) { $rn = [string]$r['ReportName']; $kept = $r['KeptResultAt'] } else { $rn = [string]$r.ReportName; $kept = $r.KeptResultAt }
+            if (-not $rn -or $null -eq $kept -or $kept -is [System.DBNull] -or "$kept" -eq '') { continue }
+            $out[$rn] = [datetime]::SpecifyKind([datetime]$kept, 'Utc')
+        }
+    } catch { return $null }
+    $out
 }
 
 function Read-RAStreamHoldStreak {
     <#
         #902 (4): the reports held ON PURPOSE this run -- -Holds report -> kind -- each with how many runs of this grain in a
         row it is held (Get-RAHoldStreak over its previous verdict row) and its kept result's collection time (UTC, $null =
-        none). report -> @{ Kind; HeldRuns; KeptResultAt }. A database that cannot be read: every hold counts 1 run and its
-        kept result is not known (no escalation by guess). Never throws.
+        none). report -> @{ Kind; HeldRuns; KeptResultAt; KeptRead }. A database that cannot be read: every hold counts 1 run
+        and its kept result is not known (no escalation by guess; KeptRead = $false). KeptRead = $true and no KeptResultAt: the
+        database SAYS it has no earlier result (Remove-RAHoldWithoutResult). Never throws.
     #>
     param([Parameter(Mandatory)]$Stream, [hashtable]$Holds = @{})
     $out = @{}
     $names = @(@($Holds.Keys) | Where-Object { "$_".Trim() } | Sort-Object -Unique)
-    foreach ($n in $names) { $out[[string]$n] = [pscustomobject]@{ Kind = [string]$Holds[$n]; HeldRuns = 1; KeptResultAt = $null } }
+    foreach ($n in $names) { $out[[string]$n] = [pscustomobject]@{ Kind = [string]$Holds[$n]; HeldRuns = 1; KeptResultAt = $null; KeptRead = $false } }
     if (-not $names.Count) { return $out }
     try {
         $rows = @(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamHoldStreakSql) -Params @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain; Names = (ConvertTo-Json -InputObject @($names) -Compress) } -Mode 'reader' -Attempts 1 | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
@@ -2137,7 +2303,8 @@ function Read-RAStreamHoldStreak {
             if ($r -is [System.Collections.IDictionary]) { $rn = [string]$r['ReportName']; $kept = $r['KeptResultAt'] } else { $rn = [string]$r.ReportName; $kept = $r.KeptResultAt }
             if (-not $rn -or -not $out.ContainsKey($rn)) { continue }
             $out[$rn].HeldRuns = Get-RAHoldStreak -Kind $out[$rn].Kind -Previous $r
-            if ($null -ne $kept -and -not ($kept -is [System.DBNull]) -and "$kept" -ne '') { try { $out[$rn].KeptResultAt = [datetime]::SpecifyKind([datetime]$kept, 'Utc') } catch { } }
+            $out[$rn].KeptRead = $true
+            if ($null -ne $kept -and -not ($kept -is [System.DBNull]) -and "$kept" -ne '') { try { $out[$rn].KeptResultAt = [datetime]::SpecifyKind([datetime]$kept, 'Utc') } catch { $out[$rn].KeptRead = $false } }
         }
     } catch { }
     $out
@@ -2224,6 +2391,10 @@ IF @@ROWCOUNT = 0
     INSERT sidata.RaReportStatus (CollectionTime, Grain, ReportName, State, Reason) VALUES (@t, N'Detailed', @ReportName, N'NotComplete', LEFT(@Reason, 2000));
 EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HeldRaReport = CONVERT(int, @r) WHERE CollectionTime = @t2 AND Grain = N''Detailed'' AND ReportName = @n',
      N'@r nvarchar(20), @t2 datetime2(3), @n nvarchar(256)', @r = @Report, @t2 = @t, @n = @ReportName;
+-- #1786: a 'not verified' mark of the report goes with its verdict (it is not complete now)
+IF COL_LENGTH('sidata.RaReportStatus', 'HoldKind') IS NOT NULL AND COL_LENGTH('sidata.RaReportStatus', 'HeldRuns') IS NOT NULL
+    EXEC sp_executesql N'UPDATE sidata.RaReportStatus SET HoldKind = NULL, HeldRuns = NULL WHERE CollectionTime = @t2 AND Grain = N''Detailed'' AND ReportName = @n AND HoldKind = N''cut-unverified''',
+         N'@t2 datetime2(3), @n nvarchar(256)', @t2 = @t, @n = @ReportName;
 SELECT 1;
 '@
 }
@@ -2494,11 +2665,22 @@ function Complete-RAStream {
     # -Scope (per-report loading): what the run's incompleteness covers -- 'reports' (every cause is a named report, whose
     # verdict is NotComplete) or 'run'; '' = a complete run. Stored on a Detailed collection (sidata.Collection.RaPartialScope)
     # when the database has the column; the data sync and the closes act per report only on 'reports'.
-    param([Parameter(Mandatory)]$Stream, [string]$Partial = '', [ValidateSet('', 'reports', 'run')][string]$Scope = '')
+    # -Reports: the run's own reports -- one without a stored verdict is recorded as not complete FIRST (3.1.121)
+    param([Parameter(Mandatory)]$Stream, [string]$Partial = '', [ValidateSet('', 'reports', 'run')][string]$Scope = '', [AllowEmptyCollection()][string[]]$Reports = @())
     $p = @{ CollectionTime = $Stream.TimeText; CollectionId = [string]$Stream.CollectionId }
     # #1337 the early field fill stops first (after the range in hand); a report not complete loses its mark
     Stop-RAStreamEarlyLoad -Stream $Stream
     $rows = [long](Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamCountSql -Grain $Stream.Grain -Source All) -Params $p)
+    $own = @($Reports | Where-Object { "$_".Trim() } | Sort-Object -Unique)
+    if ($own.Count) {
+        $closed = @(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamCloseVerdictsSql) -Mode 'reader' -Params @{ CollectionTime = $Stream.TimeText; Grain = $Stream.Grain; Names = (ConvertTo-Json -InputObject $own -Compress); Reason = (Get-RAStreamNoVerdictReason) } |
+                    ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [string]$_['ReportName'] } else { [string]$_.ReportName } } | Where-Object { $_ })
+        if ($closed.Count) {
+            if (-not $Scope) { $Scope = 'reports' }
+            $Partial = (@($Partial, ('no recorded end: {0}' -f ($closed -join ', '))) | Where-Object { "$_".Trim() }) -join '; '
+            & $Stream.Log 'WARN' ("completeness: {0} report(s) had no recorded verdict and are NOT COMPLETE in this run: {1}" -f $closed.Count, ($closed -join ', '))
+        }
+    }
     $p['Rows'] = [string]$rows; $p['Partial'] = [string]$Partial
     $n = [int](Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamCompleteSql -Grain $Stream.Grain) -Params $p)
     if ($n -ne 1) { throw ("the run's result could not be marked complete in the database ({0} row(s))" -f $rows) }

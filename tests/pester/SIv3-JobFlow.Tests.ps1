@@ -9,6 +9,8 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
+    # DATA-SI3-B004/B007: the file run-record store is a TEST double now (the runner keeps its record in SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     # #636: a new pipeline has the Risk Analysis Summary step switched OFF (SIv3-SummaryGroupings.Tests.ps1). The runner's
     # mechanics here use it as an ordinary step -- an install that switched it on -- so the default flow has every step on.
     $script:SINewDefaultFlowShipped = ${function:New-SIDefaultJobFlow}
@@ -666,10 +668,10 @@ Describe 'the runner: a job that is already running is not started again (owner 
         $parts.Running('identity') | Should -BeNullOrEmpty
         @($inner.Asked) | Should -Be @('endpoint-producer', 'identity') -Because 'never the worker job: several workers at once is normal'
         $inner.Started.Count | Should -Be 0
-        # seams that cannot list executions (the VM flow): nothing is checked
+        # seams that cannot list executions: nothing is checked
         $plain = New-SIJobFlowSeams -Fields @{} -Methods @{ Start = { param($Job) 'x1' }; Poll = { param($Job, $Execution) 'Succeeded' }; List = { @() } }
         (Add-SIJobFlowCollectParts -Seams $plain -Store ([pscustomobject]@{}) -ProducerJobs @()).Running('identity') | Should -BeNullOrEmpty
-        (New-SIJobFlowVmSeams -Root $script:SIRoot -Flavour 'community-vm').PSObject.Methods['Running'] | Should -BeNullOrEmpty
+
     }
     It 'a FORCED start while a pipeline run is going (fresh heartbeat) starts nothing and says so' {
         $arm = New-FakeArm
@@ -686,7 +688,7 @@ Describe 'the runner: a job that is already running is not started again (owner 
 
 Describe 'the run-record stores' {
     BeforeEach { Reset-Clock }
-    It 'the file store keeps the record across a restart (and the runner reads it from the store)' {
+    It 'a store keeps the record across a restart (and the runner reads it from the store) -- the file test double' {
         $path = Join-Path ([IO.Path]::GetTempPath()) ('siflow-{0}\flow-run.json' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
         try {
             $store = New-SIJobFlowFileStore -Path $path
@@ -739,38 +741,6 @@ Describe 'the run-record stores' {
         $inv = { param($sql, $p, $mode) , @() }
         (New-SIJobFlowSqlStore -Invoke $inv).Load() | Should -BeNullOrEmpty
         (New-SIJobFlowSqlStore -Invoke $inv).ReadDefinition() | Should -BeNullOrEmpty
-    }
-}
-
-Describe 'the VM adapter' {
-    It 'maps each step to its launcher (Risk Analysis -Summary / -Detailed, the updater -Apply), and a Pro job to none' {
-        $root = Join-Path ([IO.Path]::GetTempPath()) ('sivm-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-        try {
-            foreach ($f in 'privilege-tier-classifier', 'risk-analysis', 'endpoint') { New-Item -ItemType Directory -Path (Join-Path $root "launcher\$f") -Force | Out-Null; Set-Content (Join-Path $root "launcher\$f\launcher.community-vm.ps1") '#' }
-            New-Item -ItemType Directory -Path (Join-Path $root 'launcher\asset-correlation') -Force | Out-Null; Set-Content (Join-Path $root 'launcher\asset-correlation\launcher.internal-vm.ps1') '#'
-            Set-Content (Join-Path $root 'Update-SecurityInsight.ps1') '#'
-            (Get-SIJobFlowVmCommand -Job 'ptc' -Root $root).File | Should -BeLike '*privilege-tier-classifier*launcher.community-vm.ps1'
-            (Get-SIJobFlowVmCommand -Job 'risk-analysis-detailed' -Root $root).Arguments | Should -Be @('-Detailed')
-            (Get-SIJobFlowVmCommand -Job 'risk-analysis' -Root $root).Arguments | Should -Be @('-Summary')
-            (Get-SIJobFlowVmCommand -Job 'updater' -Root $root).Arguments | Should -Be @('-Apply')
-            (Get-SIJobFlowVmCommand -Job 'asset-correlation' -Root $root).File | Should -BeLike '*launcher.internal-vm.ps1'
-            Get-SIJobFlowVmCommand -Job 'asset-datasync' -Root $root | Should -BeNullOrEmpty
-            @(Get-SIJobFlowVmInstalled -Root $root -Map $script:Map) | Should -Be @('ptc', 'endpoint', 'asset-correlation', 'risk-analysis', 'risk-analysis-detailed')
-        } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
-    }
-    It 'runs real processes in order and reads their exit codes' {
-        $root = Join-Path ([IO.Path]::GetTempPath()) ('sivm-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-        try {
-            New-Item -ItemType Directory -Path (Join-Path $root 'launcher\privilege-tier-classifier') -Force | Out-Null
-            New-Item -ItemType Directory -Path (Join-Path $root 'launcher\endpoint') -Force | Out-Null
-            Set-Content (Join-Path $root 'launcher\privilege-tier-classifier\launcher.community-vm.ps1') 'exit 0'
-            Set-Content (Join-Path $root 'launcher\endpoint\launcher.community-vm.ps1') 'exit 3'
-            $exe = (Get-Process -Id $PID).Path
-            $d = New-SIDefaultJobFlow -Installed @('ptc', 'endpoint') -Map $script:Map
-            $r = Invoke-SIJobFlow -Definition $d -Seams (New-SIJobFlowVmSeams -Root $root -Exe $exe) -Log $script:Quiet -Map $script:Map -PollSeconds 1 -Previous $null -Force -Trigger manual
-            @($r.Steps.State) | Should -Be @('Success', 'Failed')
-            @($r.Steps)[0].Execution | Should -Match '^\d+@'
-        } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -1007,7 +977,11 @@ Describe '#277 live (ring 1 2026-10-05): a flow wake-up during a flow run is NOT
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\Start-SIInContainer.ps1'))
         $a = $src.IndexOf('$guardJob = [Environment]::GetEnvironmentVariable(''CONTAINER_APP_JOB_NAME'')'); $b = $src.IndexOf('# #211 (2)')
         $a | Should -BeGreaterThan 0; $b | Should -BeGreaterThan $a
-        $script:GuardBlock = $src.Substring($a, $b - $a) -replace '\bexit 0\b', 'return ''exited-0'''
+        # DATA-SI3-B004: every job has the database pointer, so the start request and the flow's lock check always run here --
+        # their loads point at the shipped files (the block runs outside its script), the start request's seam is a stub
+        $script:GuardBlock = $src.Substring($a, $b - $a) -replace '\bexit 0\b', 'return ''exited-0''' `
+            -replace "\. \(Join-Path \`$PSScriptRoot '\.\./engine/_shared/SI-JobStartRequest\.ps1'\)", '$null = 0' `
+            -replace '\$PSScriptRoot\b', ("'" + (Join-Path $script:SIRoot 'container').Replace("'", "''") + "'")
         $script:Running = @([pscustomobject]@{ name = 'caj-si-flow-29852960'; properties = [pscustomobject]@{ status = 'Running'; startTime = '2026-10-05T01:00:00Z' } },
                             [pscustomobject]@{ name = 'caj-si-flow-29853040'; properties = [pscustomobject]@{ status = 'Running'; startTime = '2026-10-05T01:05:00Z' } })
         function script:Invoke-GuardBlock {
@@ -1021,6 +995,8 @@ Describe '#277 live (ring 1 2026-10-05): a flow wake-up during a flow run is NOT
                 $engine = $Engine; $exs = $Executions
                 function Get-OptionalEnv { param([string]$Name, $Default = $null) $v = [Environment]::GetEnvironmentVariable($Name); if ([string]::IsNullOrWhiteSpace($v)) { $Default } else { $v } }
                 function Invoke-SIArm { param($Path, $ApiVersion, [switch]$List) $exs }
+                function Invoke-SIJobStartRequestIsolated { param($GuardPath, $Job, $Execution, $RequestId) @{ Claimed = $false } }
+                function Get-SIGuardProInvoke { $null }   # no lock rows to read: every running execution counts, nothing is stopped
                 function Send-SIRunHealthRow { param($Phase, $ExitReason, $ErrorMessage, [switch]$NoTelemetry, $RunContext) $script:Rows.Add([pscustomobject]@{ Phase = $Phase; Exit = $ExitReason }) }
                 function Send-SIGuardEvent { param($GuardId, $Outcome, $Engine, $Subject, $RunId, $Detail) $script:GuardEvents.Add($GuardId); [pscustomobject]@{ Status = 'recorded' } }
                 $out = @(. ([scriptblock]::Create($script:GuardBlock)) 3>&1 6>&1)

@@ -54,6 +54,9 @@ param(
     # After a v2.2 import: switching a tagging write switch ON while the v2.2 import check is open needs its open differences'
     # exact words here (the refusal names them); the confirmation is recorded. Nothing else uses it.
     [string]$ParityConfirm = '',
+    # DATA-SI3-B004: optional -- a name recorded with the change as its approver (cfg.Setting ApprovedBy). Nothing requires it:
+    # a CONTROL switch is changed by one person, audited and alerted (owner 2026-12-22: "there should be no second approval").
+    [string]$ApprovedBy = '',
     [switch]$Apply,
     [string]$SqlServer = [string]$global:SI_ProSqlServer,
     [string]$Database = [string]$global:SI_ProSqlDatabase,
@@ -126,7 +129,7 @@ $result = [pscustomobject]@{ Name = $Name; Scope = $Scope; Action = $action; Val
 if (-not $Apply) { Write-Host 'Plan only -- run again with -Apply to write.' -ForegroundColor Yellow; if ($PassThru) { return $result }; return }
 
 if (-not $Store) {
-    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (or load config\SecurityInsight.custom.ps1: SI_ProSqlServer / SI_ProSqlDatabase)' }
+    if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
     if ($SupportSql) {
         if (-not (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue)) { throw '-SupportSql needs the Invardia Support session (Connect-InvardiaSupport.ps1) open in this shell: Invoke-InvardiaSupportSql was not found. Nothing was written.' }
         $Store = New-SIProSettingSupportStore -Server $SqlServer -Database $Database -Reason ('SecurityInsight setting {0}: {1}' -f $Name, $why)
@@ -134,7 +137,7 @@ if (-not $Store) {
         $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
     }
 }
-$write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why -ParityConfirm $ParityConfirm }
+$write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why -ParityConfirm $ParityConfirm -ApprovedBy $ApprovedBy }
 if ($SupportSql -and -not $SupportGrant) { $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
 if ($SupportGrant) {
     # the Support session: where the Support app is read-only in the database, the support grant is opened for this write

@@ -349,7 +349,8 @@ function Get-SISetupControlStatesFromHeartbeat {
         & $cant 'sources-returned-rows' 'the run-health query failed, so no source can be judged' 'read-failed'
     } else {
         if ($null -ne (& $g $la 'lagMin')) { & $set 'la-ingestion' 'ok' ('ingestion lag {0} min' -f (& $g $la 'lagMin')) $null }
-        else { & $cant 'la-ingestion' 'no run-health row of the last 6 hours to measure the ingestion by' 'not-measured' }
+        # #1774: lagMin is run health's lag, else the job log's -- unknown only when no SI table has a row of the last 6 hours
+        else { & $cant 'la-ingestion' 'no SI table (run health or the job log) has a row of the last 6 hours to measure the ingestion by' 'not-measured' }
         $bad = New-Object System.Collections.Generic.List[string]
         foreach ($n in $st.ExpectedSources) {
             $x = $bySrc[$n]

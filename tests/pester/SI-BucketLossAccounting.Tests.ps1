@@ -43,6 +43,8 @@ BeforeAll {
     foreach ($f in $fns) { . ([scriptblock]::Create($f.Extent.Text)) }
     # #1200: the recovery budget's loss lines build their text with Format-RARecoveryBudgetLoss (RA-AutoBucketing.ps1)
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-AutoBucketing.ps1')
+    . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-FaultPlace.ps1')
+    . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ProfileAugment.ps1')
 
     # Capture what the verdict prints instead of writing to the host.
     $script:Emitted = New-Object System.Collections.Generic.List[string]
@@ -143,7 +145,7 @@ Describe '🔑 WIRING -- every loss path must actually report' {
         # remaining buckets after a 900s ceiling) keyed on a flag nothing ever set, so it could never run;
         # the branch was removed with its recording line (SIv3-NoUnwiredRiskAnalysisCode).
         $calls = [regex]::Matches($script:CodeNC, '(?m)^\s*Add-RABucketLoss ')
-        $calls.Count | Should -Be 19   # #1557 (2026-12-05): + a smaller slice refused as too large whose key-cut lookups did not get smaller over two splits, and the #880 stop of such a slice named by that reason; #1200 (2026-11-11): + the three slices a spent recovery time budget leaves unread (a late-retry bucket, a queued smaller slice, a smaller slice about to be asked); (merged 2026-10-22: - the futile-prune, one mechanism) #882 (2026-10-22): the late retry's slices still refused when a pass recovers nothing are named apart from its defect / unrecognised failure; #880 (2026-10-22): a sub-slice not split further because splitting did not reduce its bucket's failure; #641 (2026-10-13): a slice that stays SHORT against the source's count of it -- main loop and sub-buckets; #803 (2026-10-19): a sub-slice too large for memory even at the deepest split
+        $calls.Count | Should -Be 22   # 3.1.122: + the three of a slice whose parts by the lookup keys Defender refused; #1557 (2026-12-05): + a smaller slice refused as too large whose key-cut lookups did not get smaller over two splits, and the #880 stop of such a slice named by that reason; #1200 (2026-11-11): + the three slices a spent recovery time budget leaves unread (a late-retry bucket, a queued smaller slice, a smaller slice about to be asked); (merged 2026-10-22: - the futile-prune, one mechanism) #882 (2026-10-22): the late retry's slices still refused when a pass recovers nothing are named apart from its defect / unrecognised failure; #880 (2026-10-22): a sub-slice not split further because splitting did not reduce its bucket's failure; #641 (2026-10-13): a slice that stays SHORT against the source's count of it -- main loop and sub-buckets; #803 (2026-10-19): a sub-slice too large for memory even at the deepest split
     }
 
     It 'LOSS PATH 2 -- a throttled/unavailable API survived BOTH the in-loop and the late retries' {
@@ -295,10 +297,14 @@ Describe '🔴 EXECUTION -- every recording line is RUN from the shipped source,
         $script:__rbNotRead            = @{ 11 = '504 Gateway Timeout' }
         $script:__rbSl                 = 'sub-bucket 41/128 (depth 2) of bucket 10'
         $script:subAttempt             = 3
+        # 3.1.122: a slice asked in parts by its lookup keys, and Defender refused the parts
+        $script:pLS                    = @{ Label = '5/8'; Lookup = '_ciPeer'; Refused = $true; Short = $false }
+        $script:subLS                  = $script:pLS
+        $script:__lpNo                 = '400 BadRequest: SyntaxError'
     }
 
     It 'every recording line was lifted out of the engine' {
-        $script:LossLines.Count | Should -Be 19   # #1557: + the two fixed-lookup losses (named "query slice N/M"); #1200: + the three recovery-budget losses; (merged 2026-10-22: - the futile-prune, one mechanism) #882: + the late retry's slices still refused after a pass that recovered nothing; #880: + a sub-slice not split further (splitting did not reduce the failure); #803: + a sub-slice too large for memory at the deepest split; #641: + the two short-slice paths; loss path 1 was unreachable and is removed (see the call-site count)
+        $script:LossLines.Count | Should -Be 22   # 3.1.122: + the three of a slice whose parts by the lookup keys Defender refused; #1557: + the two fixed-lookup losses (named "query slice N/M"); #1200: + the three recovery-budget losses; (merged 2026-10-22: - the futile-prune, one mechanism) #882: + the late retry's slices still refused after a pass that recovered nothing; #880: + a sub-slice not split further (splitting did not reduce the failure); #803: + a sub-slice too large for memory at the deepest split; #641: + the two short-slice paths; loss path 1 was unreachable and is removed (see the call-site count)
     }
 
     It '🔴 EVERY one of them, executed verbatim, records exactly one loss' {

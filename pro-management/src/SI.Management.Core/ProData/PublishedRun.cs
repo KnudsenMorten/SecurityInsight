@@ -73,13 +73,15 @@ IF OBJECT_ID(N'sidata.PublishedRun') IS NULL OR OBJECT_ID(N'sidata.vPublishedCol
     SELECT TOP (0) CAST(NULL AS nvarchar(16)) AS Name, CAST(NULL AS datetime2(3)) AS ShownTime, CAST(NULL AS datetime2(0)) AS At,
            CONVERT(bit, 0) AS [Partial], CAST(NULL AS nvarchar(400)) AS Note, CONVERT(bit, 0) AS Running, CAST(NULL AS datetime2(3)) AS CiFindingsTime,
            CAST(NULL AS datetime2(0)) AS ShownCompletedTime, CAST(NULL AS nvarchar(64)) AS FlowRunId, CAST(NULL AS nvarchar(64)) AS RunningId,
-           CONVERT(bit, 0) AS CopiesBehind;
+           CONVERT(bit, 0) AS CopiesBehind, CAST(NULL AS nvarchar(64)) AS ShownId;
 ELSE
     SELECT x.Name, (SELECT TOP (1) pc.CollectionTime FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownTime,
            x.PublishedAt AS At, x.[Partial], x.Note, @running AS Running, x.CiFindingsTime,
            -- #1396: when the shown collection became Complete (its own LoadedAt -- a later republish of it never resets it)
            (SELECT TOP (1) pc.LoadedAt FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownCompletedTime,
-           x.FlowRunId, @runningId AS RunningId, x.CopiesBehind
+           x.FlowRunId, @runningId AS RunningId, x.CopiesBehind,
+           -- 3.1.121: the shown collection's id -- the age of its reports is read by it (ReportAge.cs)
+           (SELECT TOP (1) CONVERT(nvarchar(64), pc.CollectionId) FROM sidata.vPublishedCollection AS pc WHERE pc.Kind = N'Detailed') AS ShownId
     FROM (SELECT pr.Name, pr.PublishedAt, pr.[Partial], pr.Note, pr.CiFindingsTime, pr.FlowRunId, pr.CopiesBehind
           -- review S2: as of when the findings per CI are, when they are NOT the published run's -- the STORED column
           -- sidata.PublishedRun.CiFindingTime. A database the update has not given the column yet answers NULL instead of
@@ -107,7 +109,9 @@ public sealed record PublishedRunState(
     DateTime? ShownCompletedTime = null,  // #1396: when the shown collection became Complete (UTC; null = not known: its collection time counts)
     bool ShownRunFinishing = false,       // #1650: the shown data is the run going now (shown when its data sync finished): its last steps still run
     bool ShownRunIncomplete = false,      // #1650: the newest run that did not publish IS the shown one: its data is shown, its last steps did not complete
-    bool CiCopiesUpdating = false)        // #1741: the copies the CI and asset pages read are older than the run shown (CopiedAt < PublishedAt): being written
+    bool CiCopiesUpdating = false,        // #1741: the copies the CI and asset pages read are older than the run shown (CopiedAt < PublishedAt): being written
+    string? ShownId = null,               // 3.1.121: the shown collection's id (its reports' ages)
+    bool Unread = false)                  // 3.1.121: which run is shown could not be read (never shown as "nothing to say")
 {
     public static readonly PublishedRunState None = new(null, null, false, null, "", false);
 
@@ -139,6 +143,6 @@ public sealed record PublishedRunState(
         var finishing = running && shownRun.Length > 0 && string.Equals(S(rows[0], "RunningId"), shownRun, StringComparison.Ordinal);
         return new PublishedRunState(T(rows[0], "ShownTime"), published, running, refusedAt, why, cur is not null && B(cur, "Partial"),
                                      cur is null ? null : T(cur, "CiFindingsTime"), T(rows[0], "ShownCompletedTime"), finishing, incomplete,
-                                     cur is not null && B(cur, "CopiesBehind"));
+                                     cur is not null && B(cur, "CopiesBehind"), S(rows[0], "ShownId") is { Length: > 0 } sid ? sid : null);
     }
 }

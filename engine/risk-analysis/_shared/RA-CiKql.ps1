@@ -177,6 +177,36 @@ function Get-RACiKqlCast {
     }
 }
 
+function Get-RACiRoleFilterLine {
+    <#
+        PURE. The line that lets a report about ONE Entra role build its asset list only for the ids that can be in it: the ids
+        that hold the role (permanent or eligible) in ANY row of the window. '' without a role. It never decides who is listed
+        -- the newest row, the newest build, the class, the scope and the report's own role test do that after it, on ALL rows
+        of those ids. An id with the role in its newest row has it in a row of the window, so none is lost; an id that lost
+        the role since goes on to the newest-row test and falls there, as without the line.
+    #>
+    param([AllowEmptyString()][string]$RoleInAnyRow = '', [int]$StaleDays = 30)
+    if (-not $RoleInAnyRow) { return '' }
+    if ($RoleInAnyRow -notmatch '^[A-Za-z][A-Za-z0-9 ._-]{0,79}$') { throw 'a role name may hold letters, digits, spaces, dots, dashes and underscores only' }
+    return ("`n        | where _ciId in (SI_CI_CL | where TimeGenerated > ago({0}d) | where tostring(column_ifexists(""si_entra_roles_permanent"", dynamic(null))) has ""{1}"" or tostring(column_ifexists(""si_entra_roles_eligible"", dynamic(null))) has ""{1}"" | summarize by _ciWithRole = tostring(si_ci_id))" -f $StaleDays, $RoleInAnyRow)
+}
+
+function Get-RACiBlockRole {
+    <# PURE. The role a block's id filter was written with (Get-RACiRoleFilterLine), '' without one -- kept when the block is regenerated. #>
+    param([string]$Block)
+    $m = [regex]::Match([string]$Block, '(?m)^[ \t]*\| where _ciId in \(SI_CI_CL [^\r\n]*"si_entra_roles_permanent"[^\r\n]*? has "(?<r>[^"\r\n]+)"[^\r\n]*_ciWithRole = ')
+    if ($m.Success) { return $m.Groups['r'].Value }
+    return ''
+}
+
+function Get-RACiBlockPeerFactor {
+    <# PURE. The factor id a peer block is limited to (-PeerFactor), '' without one -- kept when the block is regenerated. #>
+    param([string]$Block)
+    $m = [regex]::Match([string]$Block, '(?m)^[ \t]*\| where set_has_element\(si_rf_p, "(?<f>[a-z][a-z0-9_]*)"\)[ \t]*\r?\n[ \t]*\| project _peerKey = _ciKey')
+    if ($m.Success) { return $m.Groups['f'].Value }
+    return ''
+}
+
 function Get-RACiKqlCore {
     <#
         PURE. The shared head of both blocks: the current CIs, each with its latest full row, its liveness and its factor
@@ -185,8 +215,10 @@ function Get-RACiKqlCore {
         -FactorNames (owner 2026-10-10, "catalog display names"): factor id -> the catalog's name; si_rf_names_ = the
         names of si_rf_p's factors (the id where the catalog has no name) -- what a report SHOWS; the ids stay for machines.
     #>
-    param([int]$StaleDays = 30, [string[]]$Classes = @(), [AllowEmptyCollection()][string[]]$FactorSet = @(), [hashtable]$FactorNames = @{})
+    param([int]$StaleDays = 30, [string[]]$Classes = @(), [AllowEmptyCollection()][string[]]$FactorSet = @(), [hashtable]$FactorNames = @{},
+          [AllowEmptyString()][string]$RoleInAnyRow = '')
     $d = '{0}d' -f $StaleDays
+    $roleOnly = Get-RACiRoleFilterLine -RoleInAnyRow $RoleInAnyRow -StaleDays $StaleDays
     $cls = ''
     if (@($Classes | Where-Object { $_ }).Count -gt 0) { $cls = "`n        | where tostring(si_class) in (" + ((@($Classes | Where-Object { $_ }) | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ')' }
     $fs = ''
@@ -202,7 +234,7 @@ function Get-RACiKqlCore {
         SI_CI_CL
         | where TimeGenerated > ago($d)
         | extend _ciId = tostring(si_ci_id), _ciT = todatetime(si_collection_time), _ciKind = tostring(column_ifexists("si_row_kind", ""))
-        | where isnotempty(_ciId)
+        | where isnotempty(_ciId)$roleOnly
         | summarize _ciBuild = max(_ciT), _ciSeen = max(todatetime(column_ifexists("si_last_seen", datetime(null)))), arg_max(iff(_ciKind == "seen", datetime(1900-01-01), _ciT), *) by _ciId
         | where _ciKind != "seen"
         | where _ciBuild == toscalar(SI_CI_CL | where TimeGenerated > ago($d) | summarize max(todatetime(si_collection_time)))$cls
@@ -224,10 +256,18 @@ function Get-RACiKqlBlock {
                                _ciAsset keeps the CIs it accepts; _ciLink carries it as si_in_scope_ (the report keeps
                                coalesce(si_in_scope_, true) after its join). Empty / 'true' = no scope line. _ciLink /
                                _ciPeer always carry si_in_scope_ / peer_in_scope: the scope AND not a stale record's key.
+    .PARAMETER RoleInAnyRow    asset only: the list is built only for the ids that hold this Entra role in any row of the
+                               window (Get-RACiRoleFilterLine) -- for a report that lists the holders of that one role
+    .PARAMETER PeerFactor      peer only: the lookup holds only the CIs with this factor id (after one CI per key is chosen,
+                               so a key keeps the CI it had) -- for a report that keeps a row only when its peer has the factor
     #>
     param([Parameter(Mandatory)][ValidateSet('link', 'asset', 'subtier', 'peer')][string]$Kind, [int]$StaleDays = 30, [string[]]$Classes = @(),
-          [AllowEmptyCollection()][string[]]$FactorSet = @(), [AllowEmptyString()][string]$ScopePredicate = '', [hashtable]$FactorNames = @{})
+          [AllowEmptyCollection()][string[]]$FactorSet = @(), [AllowEmptyString()][string]$ScopePredicate = '', [hashtable]$FactorNames = @{},
+          [AllowEmptyString()][string]$RoleInAnyRow = '', [AllowEmptyString()][string]$PeerFactor = '')
     if ($StaleDays -le 0) { $StaleDays = 30 }
+    if ($PeerFactor -and $Kind -ne 'peer') { throw 'the factor filter is for the peer lookup only' }
+    if ($PeerFactor -and $PeerFactor -notmatch '^[a-z][a-z0-9_]{0,60}$') { throw 'a factor id holds lower-case letters, digits and underscores only' }
+    if ($RoleInAnyRow -and $Kind -ne 'asset') { throw 'the role filter is for the asset list only (a lookup must hold every CI a finding can match)' }
     if ($ScopePredicate -match '[;\r\n]') { throw 'a scope predicate may not contain a semicolon or a line break (the hybrid path cuts a CI block at its first semicolon)' }
     if ($Kind -eq 'subtier') {
         # #675: the same CI set and the same "one CI per link key" rule as _ciLink (so the tier is the one an unsliced
@@ -257,7 +297,7 @@ $($script:RACiSubTierBegin)
 $($script:RACiSubTierEnd)
 "@
     }
-    $core = Get-RACiKqlCore -StaleDays $StaleDays -Classes $Classes -FactorSet $FactorSet -FactorNames $FactorNames
+    $core = Get-RACiKqlCore -StaleDays $StaleDays -Classes $Classes -FactorSet $FactorSet -FactorNames $FactorNames -RoleInAnyRow $RoleInAnyRow
     $hasScope = ($ScopePredicate -and $ScopePredicate.Trim() -ne 'true')
     # A STALE RECORD'S KEY IS OUT OF SCOPE (a CI with two Defender device records -- a rebuilt server: its old record, not
     # seen for longer than the not-seen window, kept the vulnerabilities the current record no longer has open on the CI).
@@ -302,6 +342,7 @@ $($script:RACiLinkEnd)
         $scopeLine = ''
         if ($hasScope) { $scopeLine = "`n        | extend si_in_scope_ = $ScopePredicate" }
         $scopeCol = ', peer_in_scope = ' + $inScope
+        $factorOnly = ''; if ($PeerFactor) { $factorOnly = "`n        | where set_has_element(si_rf_p, ""$PeerFactor"")" }
         return @"
 $($script:RACiPeerBegin)
     let _ciPeer =
@@ -309,7 +350,7 @@ $core$scopeLine$staleApply
         | extend _ciKeys = set_union(extract_all(@'"id"\s*:\s*"([^"]+)"', tolower(tostring(column_ifexists("si_linked_objects", dynamic([]))))), pack_array($($keys -join ', ')))
         | mv-expand _ciKey = _ciKeys to typeof(string)
         | where isnotempty(_ciKey)$staleOff
-        | summarize arg_max(_ciBuild, *) by _ciKey
+        | summarize arg_max(_ciBuild, *) by _ciKey$factorOnly
         | project _peerKey = _ciKey, peer_ci_id = _ciId, peer_tier = toint(column_ifexists("si_tier", int(null))),
                   peer_cmdb_id = tostring(column_ifexists("si_cmdb_id", "")), peer_cmdb_name = tostring(column_ifexists("si_cmdb_name", "")),
                   peer_cmdb_criticality = tostring(column_ifexists("si_cmdb_criticality", "")), peer_cmdb_data_sensitivity = tostring(column_ifexists("si_cmdb_data_sensitivity", "")),
@@ -415,7 +456,9 @@ function Resolve-RACiBlocks {
                 if ($null -ne $newNames) { $fn = $newNames }
                 if ($null -ne $newFs) { $fs = $newFs }
                 if ($null -ne $newPred) { $pr = $newPred }
-                $fresh = Get-RACiKqlBlock -Kind $kind -StaleDays $StaleDays -Classes (Get-RACiBlockClasses -Block $m.Value) -FactorSet $fs -ScopePredicate $pr -FactorNames $fn
+                $role = ''; if ($kind -eq 'asset') { $role = Get-RACiBlockRole -Block $m.Value }
+                $peerFactor = ''; if ($kind -eq 'peer') { $peerFactor = Get-RACiBlockPeerFactor -Block $m.Value }
+                $fresh = Get-RACiKqlBlock -Kind $kind -StaleDays $StaleDays -Classes (Get-RACiBlockClasses -Block $m.Value) -FactorSet $fs -ScopePredicate $pr -FactorNames $fn -RoleInAnyRow $role -PeerFactor $peerFactor
                 ConvertTo-RACiIndentedBlock -Block $fresh -Indent $ind
             })
     }

@@ -87,6 +87,37 @@ function Test-SISqlShapedFailure {
     [bool]("$Text" -match '(?i)Exception calling "Execute(Scalar|Reader|NonQuery)(Async)?"|\bSQL error -?\d+\b')
 }
 
+function Test-SISqlHistoryRace {
+    <#
+        PURE and SELF-CONTAINED. Is this failure SQL error 13535, by its number? The settings tables keep their history, and SQL
+        Server refuses a change of a row that a transaction which began LATER has changed first. Nothing is wrong with either write.
+    #>
+    param([AllowNull()]$ErrorRecord)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+    while ($ex) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) { foreach ($er in @($ex.Errors)) { if ([int]$er.Number -eq 13535) { return $true } } }
+        try { if ($ex.Data -and $ex.Data.Contains('SISqlNumbers') -and @($ex.Data['SISqlNumbers'] | ForEach-Object { [string]$_ }) -contains '13535') { return $true } } catch { }
+        $ex = $ex.InnerException
+    }
+    $false
+}
+
+function Invoke-SISqlWriteUnit {
+    <#
+        ONE write of a settings table (cfg.Setting, Document, ItemOverride, Connector) through a store's seam (-Invoke: sql, params,
+        mode). THE CALLER SAYS BY CALLING THIS that its batch is one unit: one EXEC of cfg.SettingSet, or one transaction the batch
+        itself begins and ends with XACT_ABORT ON -- so a failure rolled ALL of it back. The batch text is never judged here.
+        Refused by the history (13535, Test-SISqlHistoryRace) = the WHOLE unit is run again, 3 times in all, after a short random
+        pause: it then begins after the other write, and the version check inside it is made again. Every other failure, and the
+        third refusal, is thrown as it came. Never for a batch inside a transaction the caller holds open (mode 'transaction').
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, $Params, [ValidateSet('reader', 'nonquery', 'scalar')][string]$Mode = 'nonquery')
+    for ($attempt = 1; ; $attempt++) {
+        try { & $Invoke $Sql $Params $Mode; return }
+        catch { if ($attempt -ge 3 -or -not (Test-SISqlHistoryRace $_)) { throw } }
+        Start-Sleep -Milliseconds (Get-Random -Minimum (50 * $attempt) -Maximum (400 * $attempt))
+    }
+}
 function Get-SISqlErrorNumbers {
     <#
         PURE. SQL's own error numbers in a failure's chain, distinct and comma-joined ('9001,3314'), '' when it has none. The

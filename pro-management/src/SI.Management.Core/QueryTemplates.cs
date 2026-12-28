@@ -198,8 +198,22 @@ ORDER BY RiskScore DESC
 SI_RunHealth_CL
 | where TimeGenerated > ago({{DAYS}}d)
 | project TimeGenerated, CollectionTime, Engine = tostring(Engine), Phase = tostring(Phase), DurationSec = todouble(DurationSec),
-          ExitReason = tostring(ExitReason), RunId = tostring(RunId), PermissionGaps = tostring(column_ifexists('PermissionGaps', ''))
+          ExitReason = tostring(ExitReason), RunId = tostring(RunId), PermissionGaps = tostring(column_ifexists('PermissionGaps', '')),
+          NotRun = iff(tostring(ExitReason) == 'skipped', extract('(Did not run: .+)', 1, tostring(column_ifexists('ErrorMessage', ''))), ''),
+          SkipWhy = iff(tostring(ExitReason) == 'skipped', tostring(column_ifexists('ErrorMessage', '')), '')
 | order by TimeGenerated desc, CollectionTime desc
+| take 500
+""";
+
+    /// 3.1.122: the runs that did nothing because of the licence, by their own record (Start-SIInContainer.ps1 / the flow's step record).
+    public const string RunsNotRun = """
+SI_RunHealth_CL
+| where TimeGenerated > ago({{DAYS}}d)
+| where tostring(ExitReason) == 'skipped'
+| extend NotRun = extract('(Did not run: .+)', 1, tostring(column_ifexists('ErrorMessage', '')))
+| where isnotempty(NotRun)
+| project TimeGenerated, CollectionTime, Engine = tostring(Engine), Phase = tostring(Phase), ExitReason = tostring(ExitReason), RunId = tostring(RunId), NotRun
+| order by TimeGenerated desc
 | take 500
 """;
 

@@ -5329,9 +5329,10 @@ CREATE TABLE sidata.DataOutLock (
 --   SoftwareEvidenceDevice  one row per device: State 'read' (its evidence of the run in CollectionTime; Rows may be 0 = nothing
 --                           found), 'unknown' (its evidence could not be read that run -- it holds NO rows: an older run's paths
 --                           are never shown as current) or 'writing' (a write in progress: its rows are not shown until the
---                           write ends with 'read'). A run REPLACES a device's rows: the old rows go and the state turns
---                           'writing' in one transaction, the rows follow in chunks, the last chunk sets 'read' -- readers take
---                           rows of 'read' devices only, so a device is shown whole or not at all.
+--                           write ends with 'read'; since 3.1.121 also a device being cleaned up by the retention below: its
+--                           rows are no longer shown and are on their way out, its state row goes last).
+--                           A run REPLACES a device's rows: the old rows go and the state turns 'writing' in one transaction, the
+--                           rows follow in chunks, the last chunk sets 'read' -- readers take rows of 'read' devices only, so a device is shown whole or not at all.
 -- Retention: a device whose evidence was last written more than SI_ActiveStaleDays (default 30) before the newest run is
 -- removed with its rows (Invoke-SISoftwareEvidenceRetention). Additive and guarded.
 -- ---------------------------------------------------------------------------------------------

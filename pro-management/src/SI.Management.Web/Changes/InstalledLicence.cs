@@ -80,11 +80,15 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value, UpdatedAt FROM cfg.I
     public InstalledLicenceReader(ISqlExecutor sql) => _sql = sql;
 
     /// null = nothing recorded yet (the updater job has not verified the installed licence on this install).
-    public async Task<InstalledLicence?> ReadAsync(CancellationToken ct)
+    public async Task<InstalledLicence?> ReadAsync(CancellationToken ct) => (await ReadRecordAsync(ct)).Licence;
+
+    /// The recorded licence, and whether there IS a record that does not read as one (Garbled: not known, never "none recorded").
+    public async Task<(InstalledLicence? Licence, bool Garbled)> ReadRecordAsync(CancellationToken ct)
     {
         var rows = await _sql.QueryAsync(Sql, new Dictionary<string, object?>(), ct);
-        var row = rows.FirstOrDefault(r => r.ContainsKey("Value"));
-        return row is null ? null : Parse(row.Str("Value"));
+        var text = rows.FirstOrDefault(r => r.ContainsKey("Value"))?.Str("Value");
+        var licence = Parse(text);
+        return (licence, licence is null && !string.IsNullOrWhiteSpace(text));
     }
 
     /// The compact JSON the updater writes (ConvertTo-SILicenceSummaryJson). Garbage reads as nothing recorded.

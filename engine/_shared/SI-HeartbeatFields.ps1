@@ -28,7 +28,7 @@
       Sources   [<= 10] { source, lastGoodUtc, lastErrorCode, retries24h, throttled24h, lagMin }
                 source defender | graph | azure | exposureGraph | logAnalytics -- from run health (SI_RunHealth_CL, ONE query);
                 lastErrorCode = SecurityInsight's error class (the closed list of SI-ErrorClass.ps1); lagMin = the ingestion lag
-                of SI's own run-health rows (logAnalytics only)
+                of the workspace (logAnalytics only): SI's run-health rows, else its job log (#1774)
       Database  { tier, dtu, maxSizeMb, usedMb, peakLogWritePct1h, minutesAtLimit1h } -- the Pro database from ARM + ONE
                 metrics read; #904 (owner 2026-10-27): maxSizeMb / usedMb = the same cheap read as Counts.sqlMaxMb / sqlUsedMb
                 (sys.database_files FILEPROPERTY SpaceUsed + DATABASEPROPERTYEX MaxSizeInBytes), taken from the Counts when
@@ -57,11 +57,18 @@
                 impactedAssets, detailedRows, cveDevicePairs, cveDevices, missingCves, recommendations, recommendationPairs } }
                 domain endpoint | identity | azure | publicip -- the latest COMPLETE Risk Analysis collections
                 (sidata.RaReportStatus + sidata.SummaryRow of ONE Summary collection) and the #719 Counts keys; never
-                sidata.Finding; a domain without a complete report is left out; partial = reportsComplete < reports
+                sidata.Finding; a domain without any report is left out, one with none complete is sent as 0 of n (3.1.121); partial = reportsComplete < reports
       Published { collectionId, collectionUtc, publishedUtc, copiedUtc, newestCompleteUtc } (2026-10-26, Invardia 1.0.593): the
                 collection customers SEE (sidata.PublishedRun 'current') next to the newest complete one; left out when nothing is
                 published yet. Its own switch; auto = ring 0 first (ConfirmedRings).
-      LastRun   { runId, kind, startedUtc, endedUtc, totalSec, result, collectionUtc, steps[<= 40] { step, startedUtc, sec, result [, code, class -- a failed step's si-* code and cause class, 3.1.83] } [, version] }
+      LastRun   { runId, kind, startedUtc, endedUtc, totalSec, result, collectionUtc, steps[<= 40] { step, startedUtc, sec, result [, code, class -- a failed step's si-* code and cause class, 3.1.83] } [, version] [, firstOfModel]
+                [, reportsNotComplete { total, count, withoutResult, names[<= 10] }] [, reportsNotApplicable { count, items[<= 40] { name, reason } }] }
+                (3.1.121: sent whenever a run ended, also with count 0; total = the reports of the run, count = of them not completed
+                by it, withoutResult = of those with no earlier complete result; reason switched-off | no-data-source | no-licence |
+                removed (no longer in this version, renamed -- its old name -- or the customer's own and deleted; named when a result
+                where it was not complete is stored, and until 90 days after its last stored verdict). Over 40 items: of those that were
+                not complete in an earlier run removed / switched-off first, then no-data-source / no-licence, then the others. Left
+                out only when not readable, or when no Risk Analysis has ever recorded a report. ONLY here, never in a per-version list)
                 (FLEET-STATUS-1: a KILLED run -- see Pipeline -- is the last run, result failed, endedUtc = its detection time;
                 result cancelled only for a run cancelled the product's way, a run ended Stopped is failed. version = the version
                 the run STARTED on, the LAST key, left out when not known -- Invardia FLEET-TELEMETRY-1, live 9f8e838)
@@ -147,6 +154,7 @@ if (-not (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue)) { .
 if (-not (Get-Command -Name Get-SIErrorCatalogue -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-UplinkCauses.ps1')) }
 if (-not (Get-Command -Name Get-SIJobFlowDue -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-JobFlow.ps1')) }
 # framework 8.4: UplinkBacklog -- the run reports kept unsent in the outbox
+if (-not (Get-Command -Name Get-SIRunPlannedReports -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-RunPlannedReports.ps1')) }
 if (-not (Get-Command -Name ConvertTo-SIUplinkBacklog -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-UplinkOutbox.ps1')) }
 # framework SEC-LANE-1: Update.runningImages -- the images the install RUNS (the rule and the registry reader)
 if (-not (Get-Command -Name Get-SIRunningImages -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ImageOnlyRelease.ps1')) }
@@ -236,6 +244,12 @@ $script:SIHeartbeatFields = @{
     LastRunStepFields  = @('step', 'startedUtc', 'sec', 'result', 'code', 'class')
     # #1423: Invardia's cap (heartbeatstate.ts LastRun.steps max 40)
     MaxLastRunSteps    = 40
+    # 3.1.121: LastRun.reportsNotComplete { total, count, withoutResult, names[<= 10] } and reportsNotApplicable { count, items[<= 40] { name, reason } }
+    LastRunNotCompleteFields = @('total', 'count', 'withoutResult', 'names')
+    LastRunNotApplicableReasons = @('switched-off', 'no-data-source', 'no-licence', 'removed')
+    MaxLastRunReportNames = 10; MaxLastRunReportItems = 40
+    # 3.1.122 (Invardia): 'removed' ends this long after the report's last stored verdict (the verdicts themselves are never deleted by age)
+    LastRunRemovedDays = 90
     LastRunIdMax       = 80
     # a pipeline run whose record still says Running / Starting but whose runner has not beaten for this long was KILLED (its
     # executions stopped or crashed): Pipeline reads 'failed' and LastRun takes it as 'failed', both with endedUtc = its last
@@ -272,6 +286,9 @@ $script:SIHeartbeatFields = @{
     # the run states a stopped run ends in (SI-JobFlow: RunFinished minus Succeeded / Failed)
     PipelineStoppedRunStates = @('Stopped', 'Cancelled')
     JobResults       = @('succeeded', 'failed', 'stopped', 'running')
+    # 3.1.122: a job that did nothing because of the licence -- Invardia's word (2026-12-25), no failure there: sent
+    # and allowed only with the switch on (Test-SIHeartbeatLicenceNotRunOn)
+    JobNotRunResult  = 'skipped'
     Sources          = @('defender', 'graph', 'azure', 'exposureGraph', 'logAnalytics')
     UpdateResults    = @('succeeded', 'failed', 'nothing-to-do')
     MailJobStates    = @('present', 'missing')
@@ -432,7 +449,9 @@ $script:SIHeartbeatFields = @{
         # version (framework FLEET-STATUS-1; Invardia FLEET-TELEMETRY-1 LIVE, 9f8e838): the version the last finished run
         # STARTED on (cfg.FlowRun.Version), the LAST key, left out when not known
         # firstOfModel (#1567, RUN-HISTORY-1; Invardia soft bool, heartbeatstate.ts LastRun): after version, only when known
-        LastRun  = @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel')
+        LastRun  = @('runId', 'kind', 'startedUtc', 'endedUtc', 'totalSec', 'result', 'collectionUtc', 'steps', 'version', 'firstOfModel',
+                     # 3.1.121 (Invardia 2026-12-24): ONLY in LastRun, never in a per-version list
+                     'reportsNotComplete', 'reportsNotApplicable')
         DataOut  = @('output', 'phase', 'batchId', 'startedUtc', 'rowsPlanned', 'rowsSent', 'rowsHeld', 'rowsPerSec', 'lastProgressUtc', 'stalled',
                      'lastEndedUtc', 'lastResult', 'lastErrorCode', 'heldReason')
         BuildPool = @('tier', 'count', 'building', 'checkedUtc')
@@ -534,8 +553,10 @@ $script:SIHeartbeatFields = @{
     ClassSources     = @{ 'graph-401' = 'graph'; 'graph-403' = 'graph'; 'defender-403' = 'defender'; 'arm-403' = 'azure' }
     # the report families of each security domain (Attack_Paths_* reports cross domains -- they are Counts.attackPaths)
     DomainPrefixes   = [ordered]@{ endpoint = @('Device_', 'Endpoint_'); identity = @('Identity_'); azure = @('Azure_'); publicip = @('PublicIP_') }
+    # si-upd-0833: from this many days before the hand-over key's date (cfg.InstallState 'SecretHandover' expiresUtc)
+    HandoverKeyWarnDays = 90
     # the customer-action codes of data-model/errors.locked.json this file can raise
-    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; SupportQuerySenderMissing = 'si-upd-0827';WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; EngineRgRightKept = 'si-upd-0821'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
+    WarningCodes     = @{ SecretHandover = 'si-upd-0801'; SecretHandoverKeyExpiry = 'si-upd-0833'; UpdaterDatabase = 'si-upd-0802'; RgOwnerTagMissing = 'si-upd-0807'; SupportQueryChanged = 'si-upd-0808'; SupportQueryIdsMissing = 'si-upd-0820'; SupportQuerySenderMissing = 'si-upd-0827';WakeRightsFinding = 'si-upd-0811'; WakeCheckNotDone = 'si-upd-0816'; WakeStartsOff = 'si-upd-0817'; EngineRgRightKept = 'si-upd-0821'; WakeJobChanged = 'si-upd-0812'; VaultForeignRoles = 'si-upd-0813'; PostRollDbInitPending = 'si-upd-0814'; GraphPermission = 'si-perm-1001'; DefenderPermission = 'si-perm-1002'
                           AzurePermission = 'si-perm-1003'; ScoresPermission = 'si-perm-1004'; MailUnrestricted = 'si-mail-1101'; MailNotGranted = 'si-mail-1102'; MailNotVerified = 'si-mail-1103'
                           # #732: the pipeline runner (caj-si-flow) has no timer -- the pipeline never starts by itself
                           FlowRunnerNotScheduled = 'si-flow-1201'
@@ -1083,7 +1104,7 @@ function Test-SIHeartbeatField {
                 if ($has -and $null -eq $j.lastResult) { return 'Jobs.lastResult is null (left out when the job has no result)' }
                 if (-not ($j.name -is [string] -and $j.name -cmatch '^[a-z0-9][a-z0-9-]{0,59}$')) { return ("Jobs.name '{0}' is not a job key" -f $j.name) }
                 if ($seen.ContainsKey($j.name)) { return ("job {0} appears more than once" -f $j.name) }; $seen[$j.name] = 1
-                if (-not (& $inList $j.lastResult $c.JobResults $true)) { return ("Jobs.lastResult '{0}' is not in the list" -f $j.lastResult) }
+                if (-not (& $inList $j.lastResult (@($c.JobResults) + @($(if (Test-SIHeartbeatLicenceNotRunOn) { $c.JobNotRunResult }) | Where-Object { $_ })) $true)) { return ("Jobs.lastResult '{0}' is not in the list" -f $j.lastResult) }
                 foreach ($t in 'lastStartUtc', 'lastEndUtc') { if (-not (& $isTime $j.$t)) { return "Jobs.$t is not ISO-8601 UTC" } }
                 foreach ($n in 'durationMin', 'prevDurationMin') { if (-not (& $isInt $j.$n)) { return "Jobs.$n is not a whole number >= 0" } }
                 foreach ($n in 'cpu', 'memoryGi', 'timeoutHours') { if (-not (& $isNum $j.$n)) { return "Jobs.$n is not a number >= 0" } }
@@ -1267,7 +1288,8 @@ function Test-SIHeartbeatField {
                 if (-not (& $inList $d.domain $c.Domains $false)) { return ("Security.domain '{0}' is not in the list" -f $d.domain) }
                 if ($seen.ContainsKey($d.domain)) { return ("domain {0} appears more than once" -f $d.domain) }; $seen[$d.domain] = 1
                 foreach ($n in @($c.Fields.Domain | Select-Object -Skip 1)) { if (-not (& $isInt $d.$n)) { return "Security.$($d.domain).$n is not a whole number >= 0" } }
-                if ($null -eq $d.reportsComplete -or $d.reportsComplete -lt 1) { return "Security.$($d.domain) has no complete report (the domain is left out then)" }
+                # 3.1.121: a domain none of whose reports is complete is SENT, as 0 of n -- never only missing
+                if ($null -eq $d.reports -or $d.reports -lt 1 -or $null -eq $d.reportsComplete) { return "Security.$($d.domain) has no report (the domain is left out then)" }
                 if ($null -ne $d.reports -and $d.reportsComplete -gt $d.reports) { return "Security.$($d.domain).reportsComplete is more than reports" }
             }
             return ''
@@ -1316,6 +1338,28 @@ function Test-SIHeartbeatField {
             if (-not (& $inList $Value.result $c.LastRunResults $true)) { return ("LastRun.result '{0}' is not in the list" -f $Value.result) }
             foreach ($t in 'startedUtc', 'endedUtc', 'collectionUtc') { if (-not (& $isTime $Value.$t)) { return "LastRun.$t is not ISO-8601 UTC" } }
             if (-not (& $isInt $Value.totalSec)) { return 'LastRun.totalSec is not a whole number >= 0' }
+            $rn = '^[a-z0-9][a-z0-9._-]{0,79}$'
+            if ($Value.PSObject.Properties['reportsNotComplete']) {
+                $x = $Value.reportsNotComplete
+                $w = & $exact $x $c.LastRunNotCompleteFields 'LastRun.reportsNotComplete'; if ($w) { return $w }
+                foreach ($k in 'total', 'count', 'withoutResult') { if ($null -eq $x.$k -or -not (& $isInt $x.$k)) { return "LastRun.reportsNotComplete.$k is not a whole number >= 0" } }
+                if ($x.count -gt $x.total -or $x.withoutResult -gt $x.count) { return 'LastRun.reportsNotComplete counts do not fit each other' }
+                $w = & $array $x.names $c.MaxLastRunReportNames 'LastRun.reportsNotComplete.names'; if ($w) { return $w }
+                if (@($x.names).Count -gt $x.count) { return 'LastRun.reportsNotComplete has more names than its count' }
+                foreach ($k in @($x.names)) { if (-not ($k -is [string] -and $k -cmatch $rn)) { return ("LastRun.reportsNotComplete name '{0}' is not a report name" -f $k) } }
+            }
+            if ($Value.PSObject.Properties['reportsNotApplicable']) {
+                $x = $Value.reportsNotApplicable
+                $w = & $exact $x @('count', 'items') 'LastRun.reportsNotApplicable'; if ($w) { return $w }
+                if ($null -eq $x.count -or -not (& $isInt $x.count)) { return 'LastRun.reportsNotApplicable.count is not a whole number >= 0' }
+                $w = & $array $x.items $c.MaxLastRunReportItems 'LastRun.reportsNotApplicable.items'; if ($w) { return $w }
+                if (@($x.items).Count -gt $x.count) { return 'LastRun.reportsNotApplicable has more items than its count' }
+                foreach ($k in @($x.items)) {
+                    $w = & $exact $k @('name', 'reason') 'a LastRun.reportsNotApplicable item'; if ($w) { return $w }
+                    if (-not ($k.name -is [string] -and $k.name -cmatch $rn)) { return ("LastRun.reportsNotApplicable name '{0}' is not a report name" -f $k.name) }
+                    if (-not (& $inList $k.reason $c.LastRunNotApplicableReasons $false)) { return ("LastRun.reportsNotApplicable reason '{0}' is not in the list" -f $k.reason) }
+                }
+            }
             $w = & $array $Value.steps $c.MaxLastRunSteps 'LastRun.steps'; if ($w) { return $w }
             foreach ($s in @($Value.steps)) {
                 $w = & $known $s $c.LastRunStepFields 'a LastRun.steps entry' @('step'); if ($w) { return $w }
@@ -1685,9 +1729,9 @@ IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
 -- #1548 WEBAPP-ONDEMAND-1: the web app's 24 x 7 setting (Sizing.webAppAlwaysOn, read live on every heartbeat)
 IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name = N'WebAppAlwaysOn' AND Scope = N'solution';
--- #1722: the customer's updates switch (Update.hold)
+-- #1722: the customer's updates switch and block (Update.hold) -- DATA-SI3-B011: from the database only, never the updater job's variables
 IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
-    INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name = N'SI_InvardiaUpdate_Enabled' AND Scope = N'solution';
+    INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 200) FROM cfg.Setting WHERE Name IN (N'SI_InvardiaUpdate_Enabled', N'SI_Updater_Block') AND Scope = N'solution';
 IF OBJECT_ID(N'cfg.ExemptionMail') IS NOT NULL
     INSERT @r (K, Name, T1, N1, Txt, T2)
     SELECT N'mail', N'ExemptionMail', (SELECT MAX(SentAt) FROM cfg.ExemptionMail), (SELECT COUNT_BIG(*) FROM cfg.ExemptionMail WHERE SentAt IS NULL),
@@ -1708,7 +1752,8 @@ function Get-SIHeartbeatHoldSql {
         #902: ONE read of the data database for the Warnings: the reports held ON PURPOSE in the newest collection of each
         grain (sidata.RaReportStatus NotComplete with a HoldKind) -- Grain, ReportName, HoldKind, HeldRuns and SinceUtc (the
         first run of the streak: the earliest row after the report's newest row that was NOT held for that kind). A database
-        without the columns answers nothing.
+        without the columns answers nothing. #1786: and the reports that can't be verified (State Unverified with the mark
+        'cut-unverified'). The names stay here: a warning says its code and since when (Get-SIHeartbeatHoldWarnings).
     #>
     @'
 SET NOCOUNT ON;
@@ -1726,7 +1771,7 @@ SELECT s.Grain, s.ReportName, s.HoldKind, ' + @h + N' AS HeldRuns,
                                          WHERE y.Grain = s.Grain AND y.ReportName = s.ReportName AND (y.HoldKind IS NULL OR y.HoldKind <> s.HoldKind)), ''19000101'')) AS SinceUtc
 FROM sidata.RaReportStatus s
 JOIN (SELECT Grain, MAX(CollectionTime) AS T FROM sidata.RaReportStatus GROUP BY Grain) n ON n.Grain = s.Grain AND n.T = s.CollectionTime
-WHERE s.State = N''NotComplete'' AND NULLIF(s.HoldKind, N'''') IS NOT NULL;';
+WHERE (s.State = N''NotComplete'' AND NULLIF(s.HoldKind, N'''') IS NOT NULL) OR (s.State = N''Unverified'' AND s.HoldKind = N''cut-unverified'');';
 EXEC sp_executesql @sql;
 '@
 }
@@ -1734,11 +1779,12 @@ EXEC sp_executesql @sql;
 function Get-SIHeartbeatHoldWarnings {
     <# PURE. #902: the Warnings of the reports held on purpose (-HoldRows: Get-SIHeartbeatHoldSql) -- per row its kind's code
        (the escalation code once Test-SIHoldEscalated) and the first run of the streak, @(@{ Code; SinceUtc }); a kind that is
-       not in the list says nothing. #>
+       not in the list says nothing. Get-SIHeartbeatWarnings sends each code ONCE, with the oldest of its dates, and no name
+       of a report (they stand on Run health > Reports). #>
     param([AllowNull()][object[]]$HoldRows)
     foreach ($r in @($HoldRows | Where-Object { $null -ne $_ })) {
         $k = [string](Get-SIHeartbeatRowValue $r 'HoldKind')
-        if (-not (Test-SIHoldKind -Kind $k)) { continue }
+        if (-not (Test-SIHoldKind -Kind $k) -or -not (Test-SIHoldKindUplink -Kind $k)) { continue }
         $esc = Test-SIHoldEscalated -HeldRuns (Get-SIHeartbeatRowValue $r 'HeldRuns') -Grain ([string](Get-SIHeartbeatRowValue $r 'Grain'))
         [pscustomobject]@{ Code = (Get-SIHoldKindCode -Kind $k -Escalated:$esc); SinceUtc = (Get-SIHeartbeatRowValue $r 'SinceUtc') }
     }
@@ -1923,6 +1969,211 @@ IF OBJECT_ID(N'sidata.PublishedRun') IS NOT NULL AND COL_LENGTH(N'sidata.Publish
 '@
 }
 
+function Get-SIHeartbeatLastRunReportsSql {
+    <#
+        3.1.121. ONE read of the DATA database: the reports of the last run and how each ended. Params: FromTime / ToTime = the
+        run's start and end (UTC, no zone mark); Resumed '1' = the run was started after its Risk Analysis step, so the result it
+        stands on is the newest one before it; Planned = the JSON list of the reports the run was to do (SI-RunPlannedReports.ps1),
+        '' = the run left none. Rows: K 'run' (S = '1' when the run's Detailed result is marked in, '0' when it is
+        not or there is none, R 'Detailed' = the run began a Detailed collection, G 'Summary' = a Summary result of this run is there) | 'now' (R, G, S = the verdict, Why = only the
+        words "not applicable ...", Ever = 1 when an earlier complete result exists) | 'planned' (the run's own list, when its
+        result is not marked in) | 'before' (the same without an own list: the reports of the newest result before the run). Small tables by their keys, never sidata.Finding.
+    #>
+@'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.RaReportStatus') IS NOT NULL AND OBJECT_ID(N'sidata.Collection') IS NOT NULL
+BEGIN
+    DECLARE @f datetime2(3) = CONVERT(datetime2(3), @FromTime, 126), @e datetime2(3) = CONVERT(datetime2(3), @ToTime, 126);
+    DECLARE @d datetime2(3) = NULL, @in bit = 0, @p datetime2(3) = NULL, @s datetime2(3) = NULL;
+    SELECT TOP (1) @p = CollectionTime FROM sidata.Collection
+    WHERE Kind = N'Detailed' AND CollectionTime < @f AND (RaCompletedAt IS NOT NULL OR Status = N'Complete') ORDER BY CollectionTime DESC;
+    IF @Resumed = N'1' SELECT @d = @p, @in = CASE WHEN @p IS NULL THEN 0 ELSE 1 END;
+    ELSE SELECT TOP (1) @d = CollectionTime, @in = CASE WHEN RaCompletedAt IS NOT NULL OR Status = N'Complete' THEN 1 ELSE 0 END
+         FROM sidata.Collection WHERE Kind = N'Detailed' AND CollectionTime >= @f AND CollectionTime <= @e ORDER BY CollectionTime DESC;
+    IF OBJECT_ID(N'sidata.SummaryLoad') IS NOT NULL AND @Resumed <> N'1'
+        EXEC sp_executesql N'SELECT @s = MAX(CollectionTime) FROM sidata.SummaryLoad WHERE CollectionTime >= @f AND CollectionTime <= @e;', N'@f datetime2(3), @e datetime2(3), @s datetime2(3) OUTPUT', @f = @f, @e = @e, @s = @s OUTPUT;
+    SELECT N'run' AS K, CAST(CASE WHEN @d IS NULL THEN NULL ELSE N'Detailed' END AS nvarchar(256)) AS R, CASE WHEN @s IS NULL THEN NULL ELSE N'Summary' END AS G, CASE WHEN @in = 1 THEN N'1' ELSE N'0' END AS S, CAST(NULL AS nvarchar(100)) AS Why, CAST(0 AS int) AS Ever
+    UNION ALL
+    SELECT N'now', r.ReportName, r.Grain, r.State, CASE WHEN r.Reason LIKE N'not applicable in this tenant (%' THEN LEFT(r.Reason, 100) END,
+           CASE WHEN r.State IN (N'Complete', N'Unverified') OR EXISTS (SELECT 1 FROM sidata.RaReportStatus AS x WHERE x.Grain = r.Grain AND x.ReportName = r.ReportName AND x.State IN (N'Complete', N'Unverified') AND x.CollectionTime < r.CollectionTime) THEN 1 ELSE 0 END
+    FROM sidata.RaReportStatus AS r WHERE (r.Grain = N'Detailed' AND r.CollectionTime = @d) OR (r.Grain = N'Summary' AND r.CollectionTime = @s)
+    UNION ALL
+    SELECT N'before', r.ReportName, r.Grain, r.State, NULL,
+           CASE WHEN EXISTS (SELECT 1 FROM sidata.RaReportStatus AS x WHERE x.Grain = r.Grain AND x.ReportName = r.ReportName AND x.State IN (N'Complete', N'Unverified') AND x.CollectionTime <= @p) THEN 1 ELSE 0 END
+    FROM sidata.RaReportStatus AS r WHERE @in = 0 AND @Planned = N'' AND r.Grain = N'Detailed' AND r.CollectionTime = @p
+    UNION ALL
+    SELECT N'planned', LEFT(j.value, 256), N'Detailed', N'', NULL,
+           CASE WHEN EXISTS (SELECT 1 FROM sidata.RaReportStatus AS x WHERE x.Grain = N'Detailed' AND x.ReportName = LEFT(j.value, 256) COLLATE DATABASE_DEFAULT AND x.State IN (N'Complete', N'Unverified') AND x.CollectionTime < @f) THEN 1 ELSE 0 END
+    FROM OPENJSON(CASE WHEN @in = 0 AND @Planned <> N'' THEN @Planned ELSE N'[]' END) AS j;
+END
+'@
+}
+
+function Get-SIHeartbeatReportsOffSql {
+    <# 3.1.121. The reports switched off in Settings (cfg.ItemOverride) that this release still ships. R = the report. #>
+@'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.ItemOverride') IS NOT NULL AND OBJECT_ID(N'cfg.Template') IS NOT NULL
+    EXEC sp_executesql N'SELECT SUBSTRING(o.ItemKey, 8, 256) AS R FROM cfg.ItemOverride AS o
+WHERE o.Kind = N''rareport'' AND o.State = N''disable'' AND o.ItemKey LIKE N''report/%''
+  AND EXISTS (SELECT 1 FROM cfg.Template AS t WHERE t.Kind = o.Kind AND t.ItemKey = o.ItemKey AND t.RetiredAt IS NULL);';
+'@
+}
+
+function Get-SIHeartbeatReportsKnownSql {
+    <# 3.1.121. The reports this install HAS, switched off or not, in a run or not: the live templates and the customer's own (or
+       changed) ones. R = the report. NO rows = not known (the reports are not served from this database), never "it has none". #>
+@'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.ItemOverride') IS NOT NULL AND OBJECT_ID(N'cfg.Template') IS NOT NULL
+    EXEC sp_executesql N'IF EXISTS (SELECT 1 FROM cfg.Template WHERE Kind = N''rareport'' AND ItemKey LIKE N''report/%'' AND RetiredAt IS NULL)
+SELECT SUBSTRING(t.ItemKey, 8, 256) AS R FROM cfg.Template AS t WHERE t.Kind = N''rareport'' AND t.ItemKey LIKE N''report/%'' AND t.RetiredAt IS NULL
+UNION
+SELECT SUBSTRING(o.ItemKey, 8, 256) FROM cfg.ItemOverride AS o WHERE o.Kind = N''rareport'' AND o.ItemKey LIKE N''report/%'' AND o.State = N''override'';';
+'@
+}
+
+function Get-SIHeartbeatReportsFailedSql {
+    <#
+        3.1.121. ONE read of the DATA database: every report with a STORED result where it was not complete, in any run still kept.
+        R = the report, L = when its last verdict was stored, whatever it said (UTC). Param PlannedRuns = the kept own lists of the
+        runs (Get-SIRunPlannedRunsJson): a report a run was to do and for which no completed verdict was written from that run's
+        start to the next one's was not complete either -- a run that stopped leaves no verdict of it; a report without any
+        verdict: L = the start of the last such run. sidata.RaReportStatus only (one small row per report and run), read once each way.
+    #>
+@'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.RaReportStatus') IS NOT NULL
+BEGIN
+    WITH p AS (
+        SELECT j.FromAt, j.Reports, LEAD(j.FromAt) OVER (ORDER BY j.FromAt) AS NextAt
+        FROM OPENJSON(@PlannedRuns) WITH (FromAt datetime2(0) '$.at', Reports nvarchar(max) '$.reports' AS JSON) AS j
+    )
+    , f AS (
+        SELECT ReportName AS R, CAST(NULL AS datetime2(0)) AS At FROM sidata.RaReportStatus WHERE State NOT IN (N'Complete', N'Unverified')
+        UNION ALL
+        SELECT LEFT(n.value, 256) COLLATE DATABASE_DEFAULT, p.FromAt FROM p CROSS APPLY OPENJSON(p.Reports) AS n
+        WHERE NOT EXISTS (SELECT 1 FROM sidata.RaReportStatus AS x WHERE x.ReportName = LEFT(n.value, 256) COLLATE DATABASE_DEFAULT
+                          AND x.State IN (N'Complete', N'Unverified') AND x.CheckedAt >= p.FromAt AND (p.NextAt IS NULL OR x.CheckedAt < p.NextAt))
+    )
+    SELECT f.R, COALESCE(MAX(v.L), MAX(f.At)) AS L FROM f
+    LEFT JOIN (SELECT ReportName, MAX(CheckedAt) AS L FROM sidata.RaReportStatus GROUP BY ReportName) AS v ON v.ReportName = f.R
+    GROUP BY f.R;
+END
+'@
+}
+
+function ConvertTo-SIHeartbeatReportSlug {
+    <# PURE. A report's stable wire name: lower case, every other character a hyphen, at most 80. #>
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    $k = (("$Name".Trim().ToLowerInvariant()) -replace '[^a-z0-9]+', '-').Trim('-')
+    if ($k.Length -gt 80) { $k = $k.Substring(0, 80).TrimEnd('-') }
+    $k
+}
+
+function Test-SIHeartbeatRunAfterRiskAnalysis {
+    <# PURE. Was the run started from a step AFTER its Detailed Risk Analysis (that step is 'before-rerun' in it)? #>
+    param([AllowNull()][object[]]$Rows)
+    [bool]@(@($Rows) | Where-Object { $null -ne $_ -and [string](Get-SIHeartbeatRowValue $_ 'K') -eq 'step' -and (ConvertTo-SIHeartbeatStepSlug -Job ([string](Get-SIHeartbeatRowValue $_ 'Job'))) -eq 'risk-analysis-detailed' -and [string](Get-SIHeartbeatRowValue $_ 'Txt') -eq 'before-rerun' }).Count
+}
+
+function Test-SIHeartbeatRunReachedReports {
+    <# PURE. Did the run reach its reports? From what was recorded, never from a report that is not there: $true = its Detailed
+       Risk Analysis started (the step's start time, or the collection it began); $false = the step was never started; $null =
+       not known (no step record), or the step is switched off in the pipeline. -Rows: Get-SIHeartbeatLastRunReportsSql;
+       -RunRows: Get-SIHeartbeatLastRunSql. #>
+    param([AllowNull()][object[]]$Rows, [AllowNull()][object[]]$RunRows)
+    foreach ($r in @(@($Rows) | Where-Object { $null -ne $_ })) {
+        $k = [string](Get-SIHeartbeatRowValue $r 'K')
+        if (($k -eq 'run' -and [string](Get-SIHeartbeatRowValue $r 'R') -eq 'Detailed') -or ($k -eq 'now' -and [string](Get-SIHeartbeatRowValue $r 'G') -eq 'Detailed')) { return $true }
+    }
+    $s = @(@($RunRows) | Where-Object { $null -ne $_ -and [string](Get-SIHeartbeatRowValue $_ 'K') -eq 'step' -and (ConvertTo-SIHeartbeatStepSlug -Job ([string](Get-SIHeartbeatRowValue $_ 'Job'))) -eq 'risk-analysis-detailed' })[0]
+    if ($null -eq $s) { return $null }
+    if ($null -ne (Get-SIHeartbeatRowValue $s 'T1') -or [string](Get-SIHeartbeatRowValue $s 'Txt') -eq 'before-rerun') { return $true }
+    if ([string](Get-SIHeartbeatRowValue $s 'S') -in @('Waiting', 'Skipped', 'Failed', 'Interrupted', 'TimedOut')) { return $false }
+    $null
+}
+
+function Get-SIHeartbeatRunReports {
+    <#
+        PURE. 3.1.121: LastRun.reportsNotComplete and .reportsNotApplicable from the rows of Get-SIHeartbeatLastRunReportsSql (-Rows)
+        and Get-SIHeartbeatReportsOffSql (-OffRows; $null = not read: then reportsNotApplicable is $null). A report without a
+        verdict in the run counts as NOT complete. A run whose result is marked in has a verdict for every one of its reports; one
+        that STOPPED AMONG ITS REPORTS is held against the reports it was to do -- total = all of them, count = every one not
+        completed, the never started included: its own list ('planned'). Without an own list ('before'): the reports of the result
+        before it, less those switched off. That can be WRONG in the first run after a release that added or took out reports, and
+        is not there at all in an install's first run (then nothing is sent); an own list is missing only for a run of an earlier
+        release or when it could not be stored or read.
+        A run that NEVER REACHED its reports (-RunRows, Test-SIHeartbeatRunReachedReports): total 0, count 0, no names. $null for
+        both when nothing was read, or it is not known whether the run reached them (a number nobody knows is not sent as 0).
+        'removed': a report with a stored result where it was not complete (-FailedRows, Get-SIHeartbeatReportsFailedSql) that this
+        install no longer has (-KnownRows, Get-SIHeartbeatReportsKnownSql). Judged on what the install HAS, never on what the run
+        did: a run asked for some reports only does not name the others. Not known (either is $null, or -KnownRows is empty) = none
+        is named; a name that is missing stays open at Invardia. A name the install still has under the same wire name is not removed.
+        It ends LastRunRemovedDays (90) after the report's last stored verdict (L of -FailedRows, against -NowUtc); no time = not named.
+        More items than fit: first those that answer an earlier failure for good -- 'removed' and 'switched-off' of a report that was
+        once not complete -- then 'no-data-source' / 'no-licence' of such a report, then the others; each part by name.
+    #>
+    param([AllowNull()][object[]]$Rows, [AllowNull()][object[]]$OffRows, [AllowNull()][object[]]$RunRows,
+          [AllowNull()][object[]]$FailedRows, [AllowNull()][object[]]$KnownRows, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = [pscustomobject]@{ NotComplete = $null; NotApplicable = $null }
+    $c = $script:SIHeartbeatFields
+    $all = @(@($Rows) | Where-Object { $null -ne $_ })
+    $g = { param($r, $n) [string](Get-SIHeartbeatRowValue $r $n) }
+    $run = @($all | Where-Object { (& $g $_ 'K') -eq 'run' })[0]
+    if ($null -eq $run) { return $out }
+    $off = @{}; foreach ($o in @(@($OffRows) | Where-Object { $null -ne $_ })) { $n = & $g $o 'R'; if ($n) { $off[$n] = $true } }
+    $st = @{}
+    foreach ($r in $all) { if ((& $g $r 'K') -eq 'now') { $n = & $g $r 'R'; if ($n) { $st[$n] = @{ State = (& $g $r 'S'); Why = (& $g $r 'Why'); Ever = ((& $g $r 'Ever') -eq '1') } } } }
+    $reached = $true
+    if ((& $g $run 'S') -ne '1') {
+        $reached = Test-SIHeartbeatRunReachedReports -Rows $all -RunRows $RunRows
+        if ($reached) { foreach ($r in $all) { if ((& $g $r 'K') -eq 'planned') { $n = & $g $r 'R'; if ($n -and -not $st.ContainsKey($n)) { $st[$n] = @{ State = ''; Why = ''; Ever = ((& $g $r 'Ever') -eq '1') } } } } }
+        if ($reached) { foreach ($r in $all) { if ((& $g $r 'K') -eq 'before') { $n = & $g $r 'R'; if ($n -and -not $st.ContainsKey($n) -and -not $off.ContainsKey($n)) { $st[$n] = @{ State = ''; Why = ''; Ever = ((& $g $r 'Ever') -eq '1') } } } } }
+    }
+    if (-not $st.Count -and $false -ne $reached) { return $out }   # never reached ($false): 0 of 0; $null = not known: nothing
+    # Unverified = the run finished the report, the source could not count it: completed by this run
+    $nc = @($st.Keys | Where-Object { $st[$_].State -notin @('Complete', 'Unverified') } | Sort-Object)
+    # each wire name once ("My Report" and "My-Report" are one there): Invardia refuses a list that names one twice
+    $names = @($nc | ForEach-Object { ConvertTo-SIHeartbeatReportSlug $_ } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First ([int]$c.MaxLastRunReportNames))
+    $out.NotComplete = [pscustomobject][ordered]@{ total = [long]$st.Count; count = [long]$nc.Count; withoutResult = [long]@($nc | Where-Object { -not $st[$_].Ever }).Count; names = [object[]]$names }
+    if ($null -eq $OffRows) { return $out }
+    $summary = ((& $g $run 'G') -eq 'Summary')
+    $failed = @{}; foreach ($o in @(@($FailedRows) | Where-Object { $null -ne $_ })) { $n = & $g $o 'R'; if ($n) { $failed[$n] = Get-SIHeartbeatRowValue $o 'L' } }
+    $gone = @{}
+    $from = $NowUtc.AddDays(-[int]$c.LastRunRemovedDays)
+    $known = @(@($KnownRows) | Where-Object { $null -ne $_ } | ForEach-Object { & $g $_ 'R' } | Where-Object { $_ })
+    if ($known.Count) {
+        # by the wire name: a report renamed only in its case or its signs is the same one there
+        $have = @{}; foreach ($n in @($known) + @($st.Keys) + @($off.Keys)) { $have[(ConvertTo-SIHeartbeatReportSlug $n)] = $true }
+        foreach ($n in @($failed.Keys | Sort-Object)) {
+            $last = $failed[$n]
+            if ($null -eq $last -or $last -is [DBNull] -or [datetime]$last -le $from) { continue }
+            $k = ConvertTo-SIHeartbeatReportSlug $n
+            if ($k -and -not $have.ContainsKey($k)) { $have[$k] = $true; $gone[$n] = $true }
+        }
+    }
+    $items = New-Object System.Collections.Generic.List[object]
+    $first = New-Object System.Collections.Generic.List[object]; $second = New-Object System.Collections.Generic.List[object]; $rest = New-Object System.Collections.Generic.List[object]
+    # each wire name once, as above, and never one that a report with a result in this run has too; the count keeps both
+    $used = @{}; $extra = 0
+    foreach ($n in $st.Keys) { if ($nc -contains $n -or $st[$n].Why -notmatch '^not applicable in this tenant \((no data source|no licence)\)') { $used[(ConvertTo-SIHeartbeatReportSlug $n)] = $true } }
+    foreach ($n in @(@($st.Keys) + @($off.Keys) + @($gone.Keys) | Select-Object -Unique | Sort-Object)) {
+        $why = ''
+        if ($gone.ContainsKey($n)) { $why = 'removed' }
+        elseif ($st.ContainsKey($n)) { if ($nc -notcontains $n -and $st[$n].Why -match '^not applicable in this tenant \((no data source|no licence)\)') { $why = $Matches[1] -replace ' ', '-' } }
+        elseif ($summary -or $n -notmatch '_Summary(_|$)') { $why = 'switched-off' }   # the Summary reports count only when their step ran
+        $k = ConvertTo-SIHeartbeatReportSlug $n
+        if ($why -and $k -and $used.ContainsKey($k)) { $extra++; continue }
+        if ($why -and $k) { $used[$k] = $true; $i = [pscustomobject][ordered]@{ name = $k; reason = $why }; $items.Add($i); if (-not $failed.ContainsKey($n)) { $rest.Add($i) } elseif ($why -in 'removed', 'switched-off') { $first.Add($i) } else { $second.Add($i) } }
+    }
+    # more than fit: only 'removed' and 'switched-off' answer an earlier failure at Invardia, so those of a once failed report first
+    $send = $items.ToArray()
+    if ($items.Count -gt [int]$c.MaxLastRunReportItems) { $send = @($first.ToArray()) + @($second.ToArray()) + @($rest.ToArray()) }
+    $out.NotApplicable = [pscustomobject][ordered]@{ count = [long]($items.Count + $extra); items = [object[]]@($send | Select-Object -First ([int]$c.MaxLastRunReportItems)) }
+    $out
+}
+
 function Test-SIHeartbeatLastRunWholePipeline {
     <# PURE. Is the run a run of the WHOLE pipeline (Scope pipeline / from-step, or none recorded on an older schema)? A
        person's run of one stage or one step is not -- LastRun never reports it. #>
@@ -1949,6 +2200,13 @@ function Test-SIHeartbeatLastRunStepEndedOnPurpose {
     ("$State" -eq 'Interrupted' -and "$ErrorClass" -in @('cancelled', 'stopped'))
 }
 
+function Test-SIHeartbeatLicenceNotRunOn {
+    <# Does Jobs[].lastResult say that a paid job did not run because of the licence? The runner's one switch (Test-SIUplinkLicenceNotRunOn,
+       SI-JobFlow.ps1): on since Invardia takes the word there. Not loaded = off. LastRun has no switch. #>
+    if (Get-Command -Name Test-SIUplinkLicenceNotRunOn -ErrorAction SilentlyContinue) { return [bool](Test-SIUplinkLicenceNotRunOn) }
+    $false
+}
+
 function ConvertTo-SIHeartbeatLastRunStepResult {
     <# PURE. A step's state in a finished run as LastRun.steps[].result: Success = ok; Interrupted because the run was cancelled
        or stopped from outside (class cancelled / stopped) = cancelled; any other Failed / TimedOut / Interrupted = failed;
@@ -1962,6 +2220,8 @@ function ConvertTo-SIHeartbeatLastRunStepResult {
         if ("$State" -eq 'Waiting') { return 'skipped' }
     }
     $stopped = ("$RunState" -in @($script:SIHeartbeatFields.PipelineStoppedRunStates))
+    # 3.1.122: a paid job that did nothing because of the licence -- 'skipped', which Invardia takes here (no switch)
+    if ("$State" -eq 'Success' -and "$ErrorClass" -eq 'licence-not-run') { return 'skipped' }
     if (Test-SIHeartbeatLastRunStepEndedOnPurpose -State $State -ErrorClass $ErrorClass) { return 'cancelled' }
     switch -Exact ("$State") {
         'Success' { return 'ok' }
@@ -2238,18 +2498,36 @@ function Get-SIHeartbeatSourcesKql {    <#
         ONE Log Analytics query: run health (SI_RunHealth_CL, the END records of the first shard) -- per engine its newest
         success in 8 days ('good'), every END that was not a success in 24 hours ('fail', at most 200, the first 600
         characters of the message), and the ingestion lag of SI's own run-health rows of the last 6 hours in seconds ('lag').
+        #1774 (framework UPLINK-SETUP, unknown = could not check): run health is written when a step starts and ends, so a
+        step longer than 6 hours left no row to measure by -- 'lagJob' is the same lag of the install's JOB LOG of the last
+        6 hours (the Container Apps console lines: the runner every 5 min, the heartbeat every 15 min, the step itself), from
+        ContainerAppConsoleLogs or the classic ContainerAppConsoleLogs_CL, whichever exists. Run health wins
+        (Get-SIHeartbeatSources); the job log only when it has no row. The query's caller names both console tables as
+        may-be-missing (Get-SIHeartbeatSourcesMayBeMissing), so a workspace without one of them still answers whole.
     #>
 @'
 let rh = SI_RunHealth_CL | where TimeGenerated > ago(8d) | where tostring(Phase) == 'End' and toint(ShardIndex) == 0
     | where not(tolower(tostring(Engine)) endswith '-recommendations')
     | project T = TimeGenerated, E = tolower(tostring(Engine)), X = tolower(tostring(ExitReason)), M = substring(tostring(ErrorMessage), 0, 600);
 let lagSec = toscalar(SI_RunHealth_CL | where TimeGenerated > ago(6h) | summarize avg(datetime_diff('second', ingestion_time(), TimeGenerated)));
+let jobLagSec = toscalar(union isfuzzy=true
+    (ContainerAppConsoleLogs | where TimeGenerated > ago(6h) | project L = datetime_diff('second', ingestion_time(), TimeGenerated)),
+    (ContainerAppConsoleLogs_CL | where TimeGenerated > ago(6h) | project L = datetime_diff('second', ingestion_time(), TimeGenerated)),
+    (SI_RunHealth_CL | take 0 | project L = long(0))
+    | summarize avg(L));
 union
  (rh | where X == 'success' | summarize T = max(T) by E | extend K = 'good', X = '', M = '', N = real(null)),
  (rh | where X != 'success' and T > ago(24h) | top 200 by T desc | extend K = 'fail', N = real(null)),
- (print K = 'lag', N = todouble(lagSec), T = now(), E = '', X = '', M = '')
+ (print K = 'lag', N = todouble(lagSec), T = now(), E = '', X = '', M = ''),
+ (print K = 'lagJob', N = todouble(jobLagSec), T = now(), E = '', X = '', M = '')
 | project K, T, E, X, M, N
 '@
+}
+
+function Get-SIHeartbeatSourcesMayBeMissing {
+    <# #1774: the tables of Get-SIHeartbeatSourcesKql a workspace may not have (their fuzzy-union legs answer nothing, the
+       answer is still whole -- Test-SILaAnswerWhole): the job log under its two names. #>
+    @('ContainerAppConsoleLogs', 'ContainerAppConsoleLogs_CL')
 }
 
 # =====================================================================================================================
@@ -2389,7 +2667,9 @@ function Get-SIHeartbeatPipeline {
     $allSteps = @(Get-SIHeartbeatRowsOf $Rows 'step' | ForEach-Object { & $asStep $_ })
     $runList = @($runs | ForEach-Object { [pscustomobject]@{ FlowRunId = [string](Get-SIHeartbeatRowValue $_ 'Name'); State = [string](Get-SIHeartbeatRowValue $_ 'S'); StartedUtc = (Get-SIHeartbeatRowValue $_ 'T1') } })
     $topId = if ($top) { [string](Get-SIHeartbeatRowValue $top 'Name') } else { '' }
-    $prev = Get-SIPipelinePreviousMinutes -Runs $runList -Steps $allSteps -ExcludeRunId $topId
+    # 3.1.122: the seconds of a job that did not run because of the licence are not "how long it took last time"
+    $etaSteps = @(Get-SIHeartbeatRowsOf $Rows 'step' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Txt2') -ne 'licence-not-run' } | ForEach-Object { & $asStep $_ })
+    $prev = Get-SIPipelinePreviousMinutes -Runs $runList -Steps @($etaSteps) -ExcludeRunId $topId
     $q = @(Get-SIHeartbeatRowsOf $Rows 'queue')[0]
     $e = Get-SIPipelineEta -Steps @($allSteps | Where-Object { $topId -and $_.FlowRunId -eq $topId }) -PreviousMinutes $prev -NowUtc $NowUtc `
             -RunState $(if ($null -ne $killedAt) { 'Stopped' } elseif ($top) { [string](Get-SIHeartbeatRowValue $top 'S') } else { '' }) -Queued $(if ($q) { Get-SIHeartbeatRowValue $q 'N1' } else { $null }) `
@@ -2688,10 +2968,8 @@ function ConvertFrom-SIHeartbeatArmJob {
     $cron = ''; try { if ($cfg.scheduleTriggerConfig.cronExpression) { $cron = [string]$cfg.scheduleTriggerConfig.cronExpression } } catch { }
     # #732: when the job was last changed (ARM systemData) -- since when a trigger it has now holds
     $mod = $null; try { if ($Job.PSObject.Properties['systemData'] -and $Job.systemData -and $Job.systemData.PSObject.Properties['lastModifiedAt']) { $mod = $Job.systemData.lastModifiedAt } } catch { }
-    # #1722: the updater's own two variables that hold its updates (no other job's, no other variable) -- never on the wire as they are
-    $hv = @{}
-    if ((ConvertTo-SIHeartbeatJobName $Job.name) -eq 'updater') { try { foreach ($ev in @(@($p.template.containers)[0].env)) { if ($ev -and "$($ev.name)" -cin 'SI_UPDATER_BLOCK', 'SI_INVARDIA_UPDATE_ENABLED') { $hv["$($ev.name)"] = "$($ev.value)".Trim() } } } catch { $hv = @{} } }
-    [pscustomobject]@{ Name = [string]$Job.name; Key = (ConvertTo-SIHeartbeatJobName $Job.name); Modified = $mod; HoldVars = $hv
+    # (DATA-SI3-B011: the updater's block and updates switch come from the database settings, never from a job's variables)
+    [pscustomobject]@{ Name = [string]$Job.name; Key = (ConvertTo-SIHeartbeatJobName $Job.name); Modified = $mod
         Cpu = $(if ($res -and $res.PSObject.Properties['cpu']) { ConvertTo-SIHeartbeatNumber $res.cpu } else { $null }); MemoryGi = $mem; TimeoutHours = $to
         Cron = $cron; Trigger = $(if ($cfg -and $cfg.PSObject.Properties['triggerType']) { [string]$cfg.triggerType } else { '' }); ReplicaTimeoutSec = $toSec }
 }
@@ -2745,6 +3023,7 @@ function Get-SIHeartbeatJobs {
         $n = $recs[0]
         $res = ConvertTo-SIHeartbeatJobResult ([string](Get-SIHeartbeatRowValue $n 'S'))
         if ($null -eq $res -and [string](Get-SIHeartbeatRowValue $n 'S') -eq 'Skipped') { $res = 'stopped' }
+        if ($res -eq 'succeeded' -and [string](Get-SIHeartbeatRowValue $n 'Txt2') -eq 'licence-not-run' -and (Test-SIHeartbeatLicenceNotRunOn)) { $res = [string]$script:SIHeartbeatFields.JobNotRunResult }
         $end = $(if ($res -eq 'running') { $null } else { Get-SIHeartbeatRowValue $n 'T2' })
         $prev = @($recs | Select-Object -Skip 1 | Where-Object { $null -ne (ConvertTo-SIHeartbeatMinutes (Get-SIHeartbeatRowValue $_ 'T1') (Get-SIHeartbeatRowValue $_ 'T2')) } | Select-Object -First 1)
         $out.Add((& $mk $k (Get-SIHeartbeatRowValue $n 'T1') $end $res (ConvertTo-SIHeartbeatMinutes (Get-SIHeartbeatRowValue $n 'T1') $end) $(if ($prev.Count) { ConvertTo-SIHeartbeatMinutes (Get-SIHeartbeatRowValue $prev[0] 'T1') (Get-SIHeartbeatRowValue $prev[0] 'T2') } else { $null })))
@@ -2775,7 +3054,7 @@ function Get-SIHeartbeatSources {
           lastErrorCode  the error class of the newest failed run in 24 hours that named it (null when none)
           retries24h     the runs in 24 hours that ended without success on it (each is retried by the next run)
           throttled24h   of them, the runs that were throttled (class / exit reason 'throttled')
-          lagMin         logAnalytics only: the ingestion lag of SI's own run-health rows (null when unreadable)
+          lagMin         logAnalytics only: the ingestion lag of SI's run-health rows, else of the job log (#1774); null when neither has a row in 6 h
         -Failed: the query could not be read (its error text) -- then logAnalytics alone, with that error's class.
         A source with nothing known is left out. $null when nothing is left.
     #>
@@ -2801,8 +3080,12 @@ function Get-SIHeartbeatSources {
                 if ($null -eq $a.codeAt -or $t -gt $a.codeAt) { $a.codeAt = $t; $a.code = ConvertTo-SIHeartbeatErrorCode $cls }
             }
         }
-        $lag = @(Get-SIHeartbeatRowsOf $Rows 'lag')[0]
-        if ($lag) { $sec = ConvertTo-SIHeartbeatNumber (Get-SIHeartbeatRowValue $lag 'N'); if ($null -ne $sec) { $acc['logAnalytics'].lag = [long][Math]::Round($sec / 60, [MidpointRounding]::AwayFromZero) } }
+        # #1774: run health's lag first; else the job log's (a step longer than 6 hours wrote no run-health row); null only
+        # when neither has a row of the last 6 hours
+        foreach ($kind in 'lag', 'lagJob') {
+            $lag = @(Get-SIHeartbeatRowsOf $Rows $kind)[0]
+            if ($lag) { $sec = ConvertTo-SIHeartbeatNumber (Get-SIHeartbeatRowValue $lag 'N'); if ($null -ne $sec) { $acc['logAnalytics'].lag = [long][Math]::Round($sec / 60, [MidpointRounding]::AwayFromZero); break } }
+        }
     }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($s in $acc.Keys) {
@@ -3650,25 +3933,27 @@ function Get-SIHeartbeatUpdateReason {
 function Get-SIHeartbeatUpdateHold {
     <#
         PURE. #1722: are this install's updates held, and by what? @{ hold; lastResultReason } -- in this order the first that holds:
-          * the customer's block on the updater job (SI_UPDATER_BLOCK names engine-image: the images come from the customer's own
+          * the customer's block (the setting SI_Updater_Block names engine-image: the images come from the customer's own
             pipeline)  -> "held by the customer's block: ..." (no release at all, a security release neither);
           * the last release the updater found is on hold (a manual step, a minimum version, ...) -> "held release: ...";
-          * the updates switch is off (SI_InvardiaUpdate_Enabled, the Settings page first, else the job's variable)
+          * the updates switch is off (the setting SI_InvardiaUpdate_Enabled; not stored = on)
             -> hold FALSE with "updates switched off: ..." (and whether a security release is installed all the same).
-        None = hold false, no reason. -Updater: ConvertFrom-SIHeartbeatArmJob of the updater job; $null (the jobs were not read) or
-        no settings rows = $null: never a "not held" that was not read.
+        None = hold false, no reason. DATA-SI3-B011: both come from the database settings rows only, never from the updater job's
+        variables; -Updater is accepted and not read. No rows (the database was not read) = $null: never a "not held" that was not read.
     #>
     param([AllowNull()][object[]]$Rows, [AllowNull()]$Updater)
-    if ($null -eq $Rows -or $null -eq $Updater -or -not $Updater.PSObject.Properties['HoldVars']) { return $null }
+    if ($null -eq $Rows) { return $null }
     $b = @($script:SIHeartbeatFields.UpdateHoldReasons)
     $txt = { param($t) $s = ([regex]::Replace("$t", '[\p{C}\p{Zl}\p{Zp}<>]+', ' ') -replace '\s+', ' ' -replace '(?i)\bdied\b', 'ended').Trim(); if ($s.Length -gt 200) { $s.Substring(0, 197).Trim() + '...' } else { $s } }   # (Invardia reads the word "died" in this key in a special way)
     $held = { param($t) [pscustomobject][ordered]@{ hold = $true; lastResultReason = (& $txt $t) } }
-    $blk = @("$($Updater.HoldVars['SI_UPDATER_BLOCK'])" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($blk -contains 'engine-image') { return (& $held ($b[0] + 'engine-image (SI_UPDATER_BLOCK) -- the images come from the customer''s own pipeline, no release is installed here, a security release neither')) }
-    # the updates switch: the Settings page first, else the job's variable
+    $bset = @(Get-SIHeartbeatRowsOf $Rows 'setting' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'SI_Updater_Block' })[0]
+    $btxt = if ($bset) { [string](Get-SIHeartbeatRowValue $bset 'Txt') } else { '' }
+    $bval = $btxt; try { if ($btxt.Trim()) { $bj = $btxt | ConvertFrom-Json -ErrorAction Stop; $bval = (@($bj) | ForEach-Object { "$_" }) -join ',' } } catch { $bval = $btxt }
+    $blk = @("$bval" -split '[,\s]+' | ForEach-Object { $_.Trim().Trim('"').Trim() } | Where-Object { $_ })   # components only ('engine-image', space or comma separated)
+    if ($blk -contains 'engine-image') { return (& $held ($b[0] + 'engine-image (SI_Updater_Block) -- the images come from the customer''s own pipeline, no release is installed here, a security release neither')) }
+    # the updates switch: the Settings page only (not stored = on)
     $set = @(Get-SIHeartbeatRowsOf $Rows 'setting' | Where-Object { [string](Get-SIHeartbeatRowValue $_ 'Name') -eq 'SI_InvardiaUpdate_Enabled' })[0]
     $v = if ($set) { [string](Get-SIHeartbeatRowValue $set 'Txt') } else { '' }
-    if (-not $v.Trim().Trim('"').Trim()) { $v = "$($Updater.HoldVars['SI_INVARDIA_UPDATE_ENABLED'])" }
     $off = $v.Trim().Trim('"').Trim() -match '^(?i)(false|off|no|0)$'
     $passes = (Get-Command -Name Test-SIProSecurityPassesSwitch -ErrorAction SilentlyContinue) -and (Test-SIProSecurityPassesSwitch)
     # nothing is asked or installed while updates are off, so an earlier hold of a release says nothing any more (and is never cleared)
@@ -4128,6 +4413,9 @@ function Get-SIHeartbeatWarnings {
         since when it holds:
           si-upd-0801   the updater may not use its Key Vault hand-over key (cfg.InstallState 'SecretHandover' missing,
                         checked within 3 days -- the kv-403 grant)
+          si-upd-0833   3.1.121: the hand-over key's version in use ends within 90 days, or has ended (cfg.InstallState
+                        'SecretHandover' expiresUtc, written by the updater) -- however old the record is: updates that stand still
+                        are one of its causes; since = 90 days before the date
           si-upd-0802   the updater may not change the database (its last update failed on its database rights)
           si-upd-0807   #1296: the install's resource group has no owner tag and no owner is recorded on its own resources
                         (cfg.InstallState 'RgOwnerTag' state missing, checked by the nightly update within RgOwnerTagRecordDays;
@@ -4335,6 +4623,11 @@ function Get-SIHeartbeatWarnings {
     if ($ho -and "$($ho.state)" -eq 'missing') {
         $at = ConvertTo-SIHeartbeatTime $(if ($ho.PSObject.Properties['checkedUtc']) { $ho.checkedUtc } else { $null })
         if ($at -and ($NowUtc - $at).TotalDays -le 3) { & $add $c.WarningCodes.SecretHandover $(if ($ho.PSObject.Properties['sinceUtc'] -and $ho.sinceUtc) { $ho.sinceUtc } else { $at }) }
+    }
+    # ... and its key's date (si-upd-0833): the updater renews it a year before; here so that it is also said when no update runs
+    if ($ho -and $ho.PSObject.Properties['expiresUtc']) {
+        $hx = ConvertTo-SIHeartbeatTime $ho.expiresUtc
+        if ($null -ne $hx -and ($hx - $NowUtc).TotalDays -le [double]$c.HandoverKeyWarnDays) { & $add $c.WarningCodes.SecretHandoverKeyExpiry $hx.AddDays(-[double]$c.HandoverKeyWarnDays) }
     }
     # #1296: the resource group's owner tag missing (the updater's record, checked within RgOwnerTagRecordDays)
     $rot = & $stateRow 'RgOwnerTag'; $roto = & $json $rot
@@ -4578,7 +4871,7 @@ function Get-SIHeartbeatSecurity {
                     cveDevices (distinct devices) / cves (distinct CVE ids) / recommendations / recommendationDevicePairs
           azure:    recommendations = Counts azureRecommendations
           anything else: null
-        A domain with no Complete report is left out. $null when no domain is left.
+        A domain with no report at all is left out; one whose reports are all not complete is sent as 0 of n (3.1.121). $null when no domain is left.
     #>
     param([object[]]$Rows, [System.Collections.IDictionary]$Counts = @{})
     $c = $script:SIHeartbeatFields
@@ -4610,7 +4903,7 @@ function Get-SIHeartbeatSecurity {
     $domains = New-Object System.Collections.Generic.List[object]
     foreach ($d in $acc.Keys) {
         $a = $acc[$d]
-        if ($a.complete -lt 1) { continue }
+        if ($a.reports -lt 1) { continue }   # 3.1.121: a domain with reports and none complete goes as 0 of n
         $v = @{ domain = $d; reports = [long]$a.reports; reportsComplete = [long]$a.complete; findings = $a.findings; findingsCritical = $a.crit; findingsHigh = $a.high
                 impactedAssets = $a.assets; detailedRows = $a.detailed }
         if ($d -eq 'endpoint') {
@@ -5156,15 +5449,15 @@ function ConvertFrom-SIHeartbeatWebAppRows {
 }
 
 function Resolve-SIHeartbeatSizingLiveRead {
-    <# PURE (#1548). Is the web app's live read on? Three routes: the config file's $global:SI_Uplink_SizingLiveRead, the job
-       variable SI_CFG_SI_Uplink_SizingLiveRead and the job variable SI_UPLINK_SIZINGLIVEREAD. An 'off' (off / false / no / 0 /
+    <# PURE (#1548). Is the web app's live read on? Two routes: the setting $global:SI_Uplink_SizingLiveRead and the job
+       variable SI_UPLINK_SIZINGLIVEREAD (DATA-SI3-B004: no copied SI_CFG_ value any more). An 'off' (off / false / no / 0 /
        disabled, or $false) from ANY of them wins (review 3: an emergency switch must never be overridden by another route);
        anything else (also not set) = on. Not a cfg.Setting value (not in the settings catalog). -Value (the config) /
        -EnvValue (one value or a list: the job variables) override the reads (tests). #>
     param($Value = '__read__', $EnvValue = '__read__')
     $name = [string]$script:SIHeartbeatFields.SizingLiveReadSetting
     if ("$Value" -eq '__read__') { $Value = Get-Variable -Name $name -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
-    if ("$EnvValue" -eq '__read__') { $EnvValue = @([Environment]::GetEnvironmentVariable('SI_CFG_' + $name), [Environment]::GetEnvironmentVariable($name.ToUpperInvariant())) }
+    if ("$EnvValue" -eq '__read__') { $EnvValue = @([Environment]::GetEnvironmentVariable($name.ToUpperInvariant())) }
     foreach ($v in @(@($Value) + @($EnvValue))) {
         if ($null -eq $v) { continue }
         if ($v -is [bool]) { if (-not $v) { return $false }; continue }
@@ -5441,6 +5734,10 @@ function New-SIHeartbeatFields {
           # #1395: the rows of Get-SIHeartbeatLastRunSql / Get-SIHeartbeatLastRunPublishedSql (the test seams -- default: ONE
           # read through -CfgInvoke and ONE key read through -DataInvoke, only while LastRun's switch is on; never in a test session)
           [object[]]$LastRunRows, [object[]]$LastRunPublishedRows,
+          # 3.1.121: the rows of Get-SIHeartbeatLastRunReportsSql / Get-SIHeartbeatReportsOffSql (the same rule)
+          [object[]]$LastRunReportRows, [object[]]$LastRunOffRows,
+          # the rows of Get-SIHeartbeatReportsFailedSql / Get-SIHeartbeatReportsKnownSql (the same rule)
+          [object[]]$LastRunFailedRows, [object[]]$LastRunKnownRows,
           # SI #1414: the Update.revisions value (the test seam -- default: Get-SIHeartbeatRevisions, never in a test session)
           $Revisions,
           # #1548: the web app's ARM record for Sizing (the test seam -- default: ONE list of the install's container apps
@@ -5515,7 +5812,7 @@ function New-SIHeartbeatFields {
         # run health: ONE Log Analytics query (Sources, and the source refusals among the Warnings)
         $srcFailed = ''
         if ($null -eq $SourceRows -and (& $want @('Sources', 'Warnings', 'Alerts'))) {
-            if (-not $RunQuery -and -not $testSession -and (Get-Command -Name Invoke-SITelemetryLaQuery -ErrorAction SilentlyContinue)) { $RunQuery = { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } }
+            if (-not $RunQuery -and -not $testSession -and (Get-Command -Name Invoke-SITelemetryLaQuery -ErrorAction SilentlyContinue)) { $RunQuery = { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql -MayBeMissing (Get-SIHeartbeatSourcesMayBeMissing) } }
             if ($RunQuery) {
                 try { $SourceRows = & $RunQuery (Get-SIHeartbeatSourcesKql); if ($null -ne $SourceRows) { $SourceRows = @($SourceRows) } }
                 catch { $SourceRows = @(); $srcFailed = [string]$_.Exception.Message; if (-not $srcFailed) { $srcFailed = 'the query failed' } }
@@ -5896,9 +6193,9 @@ function New-SIHeartbeatFields {
                 $updWhy = ''
                 if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows) { try { $updWhy = Get-SIHeartbeatUpdateReason -Rows @($CfgRows) -NowUtc $NowUtc } catch { $problems.Add(('why the update is not done could not be told ({0}) -- Update goes without it' -f $_.Exception.Message)) } }
                 # #1722: are the updates held here, and by what (the LAST keys) -- from the two reads already made, in its own try
-                if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows -and $null -ne $armJobs) {
+                if ($null -ne $uv -and $c.UpdateSendHold -and $null -ne $CfgRows) {
                     try {
-                        $hd = Get-SIHeartbeatUpdateHold -Rows @($CfgRows) -Updater @($armJobs | Where-Object { $_.Key -eq 'updater' })[0]
+                        $hd = Get-SIHeartbeatUpdateHold -Rows @($CfgRows)
                         if ($null -ne $hd) {
                             if ($hd.PSObject.Properties['lastResultReason']) { $updWhy = '' }
                             $uh = [ordered]@{}; foreach ($pp in @($uv.PSObject.Properties) + @($hd.PSObject.Properties)) { $uh[$pp.Name] = $pp.Value }; $uh = [pscustomobject]$uh
@@ -5954,6 +6251,41 @@ function New-SIHeartbeatFields {
                 }
                 $left = New-Object System.Collections.Generic.List[string]
                 $lv = Get-SIHeartbeatLastRun -Rows @($lr) -PublishedRows $lp -LeftOut $left -NowUtc $NowUtc
+                # 3.1.121: which reports the run did not complete, and which do not run here -- a read that fails leaves them out and says so
+                $rr = $LastRunReportRows; $ro = $LastRunOffRows; $planned = ''; $rf = $LastRunFailedRows; $rk = $LastRunKnownRows; $plannedRuns = '[]'
+                if ($lv -and -not $testSession -and $lv.PSObject.Properties['startedUtc'] -and $lv.PSObject.Properties['endedUtc']) {
+                    $asRow = { param($x) if ($x -is [System.Collections.IDictionary]) { [pscustomobject]$x } else { $x } }
+                    if ($null -eq $rr -and $CfgInvoke) {
+                        # the run's own list of reports; not readable = '' (the reports of the result before it are used)
+                        try {
+                            $plannedValue = [string](@(& $CfgInvoke (Get-SIRunPlannedReadSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $asRow $_ })[0].Value)
+                            $planned = Get-SIRunPlannedReports -Value $plannedValue -FromUtc $lv.startedUtc -ToUtc $lv.endedUtc
+                            $plannedRuns = Get-SIRunPlannedRunsJson -Value $plannedValue -ToUtc $lv.endedUtc
+                        } catch { $planned = ''; $plannedRuns = '[]' }
+                    }
+                    if ($null -eq $rr -and $DataInvoke) {
+                        try { $rr = @(& $DataInvoke (Get-SIHeartbeatLastRunReportsSql) @{ FromTime = $lv.startedUtc.TrimEnd('Z'); ToTime = $lv.endedUtc.TrimEnd('Z'); Resumed = $(if (Test-SIHeartbeatRunAfterRiskAnalysis -Rows @($lr)) { '1' } else { '0' }); Planned = "$planned" } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $asRow $_ }) }
+                        catch { $rr = $null; $problems.Add(('the reports of the last run could not be read ({0}) -- LastRun goes without them' -f $_.Exception.Message)) }
+                    }
+                    if ($null -eq $ro -and $CfgInvoke) {
+                        try { $ro = @(& $CfgInvoke (Get-SIHeartbeatReportsOffSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $asRow $_ }) }
+                        catch { $ro = $null; $problems.Add(('the reports that are switched off could not be read ({0}) -- LastRun goes without them' -f $_.Exception.Message)) }
+                    }
+                    # a removed report: what this install has, next to every stored result that was not complete; one not read = none is named
+                    if ($null -eq $rk -and $CfgInvoke) {
+                        try { $rk = @(& $CfgInvoke (Get-SIHeartbeatReportsKnownSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $asRow $_ }) }
+                        catch { $rk = $null; $problems.Add(('the reports this install has could not be read ({0}) -- LastRun names no removed report' -f $_.Exception.Message)) }
+                    }
+                    if ($null -eq $rf -and $DataInvoke) {
+                        try { $rf = @(& $DataInvoke (Get-SIHeartbeatReportsFailedSql) @{ PlannedRuns = "$plannedRuns" } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $asRow $_ }) }
+                        catch { $rf = $null; $problems.Add(('the reports of earlier runs could not be read ({0}) -- LastRun names no removed report' -f $_.Exception.Message)) }
+                    }
+                }
+                if ($lv) {
+                    $rep = Get-SIHeartbeatRunReports -Rows $rr -OffRows $ro -RunRows @($lr) -FailedRows $rf -KnownRows $rk -NowUtc $NowUtc
+                    if ($rep.NotComplete) { $lv | Add-Member -NotePropertyName reportsNotComplete -NotePropertyValue $rep.NotComplete }
+                    if ($rep.NotApplicable) { $lv | Add-Member -NotePropertyName reportsNotApplicable -NotePropertyValue $rep.NotApplicable }
+                }
                 # over Invardia's cap of 40 steps (#1423): the most relevant 40 go, the others are named once a day (never dropped silently)
                 # its OWN line, once per UTC day (the 00:00 half hour; once per process within it) -- never folded into the
                 # shared problems line, which is said once per process and may already be taken

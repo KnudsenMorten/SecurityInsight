@@ -186,6 +186,8 @@ function Read-SIDefenderSoftwareEvidence {
     elseif ($Invoke) {
         $ret = Invoke-SISoftwareEvidenceRetention -Invoke $Invoke
         if ($ret.Error) { $res.StoreNote = ('the older evidence could not be removed: {0}' -f $ret.Error) }
+        # a run removes a bounded part at a time -- said, never a warning
+        elseif ($ret.More) { Write-Host ('       software evidence: {0:N0} older row(s) removed in this run; the rest goes with the next runs' -f [long]$ret.Removed) -ForegroundColor Gray }
     }
     return $res
 }

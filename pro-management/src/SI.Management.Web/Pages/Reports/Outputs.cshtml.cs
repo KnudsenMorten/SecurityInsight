@@ -94,7 +94,7 @@ public class OutputsModel : ReportsPage
     /// "N findings on M assets would be sent (of T)" -- by the filters, from the newest collection.
     public string? Sent(OutputScope s) =>
         Counts.TryGetValue(s.Destination, out var c) && c is not null
-            ? $"{Fmt.Int(c.Findings)} {"finding(s)"} on {Fmt.Int(c.Assets)} asset(s) would be sent (of {Fmt.Int(c.TotalFindings)})"
+            ? $"{Found.AtLeast(c.Findings)} {"finding(s)"} on {Found.AtLeast(c.Assets)} asset(s) would be sent (of {Found.AtLeast(c.TotalFindings)})"
               + (c.NotCounted.Count > 0 ? " -- not counted: " + string.Join(", ", c.NotCounted) + " (no column of the findings yet)" : "")
             : null;
 
@@ -192,7 +192,7 @@ public class OutputsModel : ReportsPage
         try
         {
             var counts = await Store.ValueCountsAsync(column, ct);
-            return new JsonResult(new { ok = true, column = col, values = counts.Select(x => new { value = x.Value, label = col == "Tiers" && int.TryParse(x.Value, out var t) && t is >= 0 and <= 3 ? ReportVocabulary.Tiers[t] : x.Value, n = x.N, text = Fmt.Int(x.N) }) });
+            return new JsonResult(new { ok = true, column = col, none = Found.Cell(0), values = counts.Select(x => new { value = x.Value, label = col == "Tiers" && int.TryParse(x.Value, out var t) && t is >= 0 and <= 3 ? ReportVocabulary.Tiers[t] : x.Value, n = x.N, text = Fmt.Int(x.N) }) });
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { return new JsonResult(new { ok = false, message = ViewerError.Text(ex) }); }
     }

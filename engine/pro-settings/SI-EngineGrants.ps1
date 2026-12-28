@@ -231,6 +231,9 @@ $script:SIEngineNeverGranted = @(
     @{ Object = 'cfg.ConfigJournal';     Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.ConfigBackup';      Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.Setting';           Verbs = 'INSERT, UPDATE, DELETE' }
+    # DATA-SI3-B004: the one settings writer and the recorded edition -- never the engine's (both procedures refuse si_engine too)
+    @{ Object = 'cfg.SettingSet';        Verbs = 'EXECUTE' }
+    @{ Object = 'cfg.InstallEditionSet'; Verbs = 'EXECUTE' }
     @{ Object = 'cfg.Document';          Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.ItemOverride';      Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.Template';          Verbs = 'DELETE' }
@@ -286,6 +289,10 @@ $script:SIEngineNotEngine = @(
     @{ File = (Get-SIProPartRelative -Name 'snow.testpack');  Function = '*';  Why = ('{0} (reads the schema text, runs nothing)' -f (Get-SIProPartRelative -Name 'snow.testpacktool' -Windows)) }
     @{ File = (Get-SIProPartRelative -Name 'cmdb.connector');     Function = 'Set-SIConnector';               Why = 'setup\Import-SIProSettings.ps1' }
     @{ File = 'engine/pro-settings/SI-ProSettingWrite.ps1';     Function = 'Set-SIProSetting';              Why = 'setup\Set-SIProSetting.ps1 / Import-SIProSettings.ps1 / the updater''s control-plane step (#1270)' }
+    # DATA-SI3-B004: the settings write DENY's statements and record -- run only by the updater's post-roll step and the admin's
+    # repair path (Install-SIGrantProcedure.ps1 -LiftSettingWriteDeny), never by an engine job
+    @{ File = 'engine/pro-settings/SI-SettingsHistory.ps1';     Function = '*';  Why = 'the database setup job caj-si-dbinit (admin-group rights): system versioning on the settings tables; the updater only reads the state' }
+    @{ File = 'engine/pro-settings/SI-SettingWriteDeny.ps1';    Function = '*';  Why = 'the updater''s post-roll step (container\updater\_shared\SI-UpdaterSettingDeny.ps1) and Install-SIGrantProcedure.ps1 -LiftSettingWriteDeny' }
     # the output column writer (cfg.ItemOverride + its cfg.ChangeLog row): called ONLY by the updater's control-plane step
     # (setup\_shared\SI-ControlPlaneValues.ps1, SI_UPDATER_OUTPUTS) as caj-si-updater, whose db_datawriter covers it -- the
     # same right Set-SIProSetting writes cfg.Setting with; cfg.ItemOverride stays on the engine's never-list
@@ -302,11 +309,13 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/_shared/SI-InstallNames.ps1';             Function = 'Save-SIInstallNamesRecord';     Why = 'the updater' }
     @{ File = 'engine/_shared/SI-TelemetryEndpoints.ps1';       Function = 'Save-SIInstallEndpointsRow';    Why = 'the updater' }
     @{ File = 'engine/_shared/SI-InstallRing.ps1';              Function = 'Get-SIInstallRingSql';          Why = 'setup\Set-SIInstallRing.ps1 and the updater' }
+    @{ File = 'engine/_shared/SI-InstallEdition.ps1';           Function = 'Get-SIInstallEditionSetSql';    Why = 'setup and the updater record the edition (cfg.InstallEditionSet refuses the engine)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = '';  Why = 'the file''s header and its contract (the names of the procedures and tables, not statements)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantContract'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantSignedCheckSql'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantProcedureText'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantProcedureSha256'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantReleasedSha256'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantSchemaSql'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantSchemaFileBlock'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantRenewSql'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
@@ -337,6 +346,8 @@ $script:SIEngineNotSqlText = @(
 $script:SIEngineGatedProcedures = @('cfg.AuditRetentionApply', 'cfg.ConfigBackupPrune', 'cfg.ConfigBackupTake', 'cfg.ConfigJournalRetentionApply', 'cfg.ConnectorChangeRetentionApply', 'cfg.JobFlowSetMode', 'cfg.PerfSampleSave')
 # ...and the gated procedures that keep si_engine OUT on purpose (3.1.82 V1-PARITY-1: a v2.2 confirmation is a person's --
 # no job identity under least privilege records one). The cut-over never waits for them to let the engine in.
+# DATA-SI3-B004: the one settings writer and the recorded edition refuse si_engine too -- the engine never writes either
+# (security review 3.1.112 finding 2: cfg.SettingSet and cfg.InstallEditionSet admit no bare db_datawriter any more -- no job-identity gate to keep the engine out of)
 $script:SIEngineKeptOutProcedures = @('cfg.V1ParityConfirm')
 
 $script:SIEngineProductSchemas = @('sidata', 'cfg', 'cmdbsync', 'vuln', 'snowstage')

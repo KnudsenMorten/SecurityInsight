@@ -109,7 +109,11 @@ function Import-SIDbInitSqlSources {
                        # framework §12.23 (Invardia 2026-11-20): SQL least privilege switched on through the updater
                        'setup/_shared/SI-SqlLeastPrivilege.ps1',
                        # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read's user, journal, views and rights
-                       'setup/_shared/SI-SupportReadSql.ps1')) {
+                       'setup/_shared/SI-SupportReadSql.ps1',
+                       # DATA-SI3-B004: the settings' history switched on (system versioning -- more than the updater's rights)
+                       'engine/pro-settings/SI-SettingsHistory.ps1',
+                       # #1764 (framework SQL-VA-BASELINE-1 v3): the grant record and the live sets
+                       'setup/_shared/SI-SqlVaBaseline.ps1')) {
         $p = [IO.Path]::Combine($SIRoot, $rel)
         if (Test-Path -LiteralPath $p) { . $p }
     }
@@ -169,6 +173,11 @@ function Read-SIDbInitInput {
                          on -- setup\_shared\SI-SqlLeastPrivilege.ps1; anything else = not done, said, NEVER a refusal of
                          the run), SI_DBINIT_SQLLP_NAMES ('a;b': the names the install recorded for its identities),
                          SI_DBINIT_SQLLP_REASON (who asked and why, into the record)
+                         SI_DBINIT_SUPPORT_LEVEL (#1775 SUPPORT-ACCESS-1: 'none|<Support app client id>' -- the support level is None:
+                         the Support app's read-only user and the support read's user are REMOVED from every SI database;
+                         'restore|<client id>|<user name>' -- the level is no longer None: the Support app's user is made
+                         again where None removed it; '-' for an unknown client id; a value that is not one of them is said,
+                         never a refused run)
     #>
     param([hashtable]$Env = @{})
     $e = { param($k) if ($Env.ContainsKey($k)) { [string]$Env[$k] } else { [string][Environment]::GetEnvironmentVariable($k) } }
@@ -234,10 +243,20 @@ function Read-SIDbInitInput {
     # the support read's user, journal, views and rights; a value that is not a client id is said, never a refused run
     $srRaw = (& $e 'SI_DBINIT_SUPPORT_READ').Trim(); $sr = ''; $srNote = ''
     if ($srRaw) { $g = [guid]::Empty; if ([guid]::TryParse($srRaw, [ref]$g) -and $g -ne [guid]::Empty) { $sr = $g.ToString() } else { $srNote = 'SI_DBINIT_SUPPORT_READ is not a client id -- the support read is not done in this run' } }
+    # #1775 (SUPPORT-ACCESS-1): the support level the updater hands on ('none|<cid>' / 'restore|<cid>|<user>'), per execution
+    $slRaw = (& $e 'SI_DBINIT_SUPPORT_LEVEL').Trim(); $sl = $null; $slNote = ''
+    if ($slRaw) {
+        $sp = $slRaw.Split('|'); $g = [guid]::Empty
+        $cidOk = ($sp.Count -ge 2 -and ($sp[1] -eq '-' -or ([guid]::TryParse($sp[1], [ref]$g) -and $g -ne [guid]::Empty)))
+        if ($sp[0] -eq 'none' -and $sp.Count -eq 2 -and $cidOk) { $sl = [pscustomobject]@{ Mode = 'none'; ClientId = $(if ($sp[1] -eq '-') { '' } else { $g.ToString() }); UserName = '' } }
+        elseif ($sp[0] -eq 'restore' -and $sp.Count -eq 3 -and $cidOk -and ($sp[2] -eq '-' -or $sp[2] -match '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$')) { $sl = [pscustomobject]@{ Mode = 'restore'; ClientId = $(if ($sp[1] -eq '-') { '' } else { $g.ToString() }); UserName = $(if ($sp[2] -eq '-') { '' } else { $sp[2] }) } }
+        else { $slNote = 'SI_DBINIT_SUPPORT_LEVEL is not "none|<client id>" or "restore|<client id>|<user name>" -- the support level is not applied in this run' }
+    }
     [pscustomobject]@{ Ok = $true; Reason = ''; Server = $server; Database = $db; LedgerDatabase = $ledger; MiClientId = $mi; Principals = $p.ToArray()
                        Support = $sup; SignedGrants = (& $on 'SI_DBINIT_SIGNED_GRANTS'); EngineRoleOnly = (& $on 'SI_DBINIT_ENGINE_ROLE_ONLY'); Run = $run; By = $by; Steps = $steps
                        Moves = @($mv.Items); Drops = @($dr.Items); StandingOff = $off; SigninDrop = [bool](& $on 'SI_DBINIT_SIGNIN_DROP')
-                       SqlLp = $lp; SqlLpNote = $lpNote; SqlLpNames = $lpNames; SqlLpReason = $lpReason; SupportRead = $sr; SupportReadNote = $srNote }
+                       SqlLp = $lp; SqlLpNote = $lpNote; SqlLpNames = $lpNames; SqlLpReason = $lpReason; SupportRead = $sr; SupportReadNote = $srNote
+                       SupportLevel = $sl; SupportLevelNote = $slNote }
 }
 
 function Read-SIDbInitMoveList {
@@ -578,7 +597,10 @@ function Get-SIDbInitPlan {
     #>
     param([Parameter(Mandatory)]$DbInput, [hashtable]$Users = @{}, [hashtable]$LedgerUsers = @{}, [bool]$ProcedureInstalled = $false, [string]$Consent = '',
           # #1021: the product databases OTHER than the Pro one (the ledger, the data database) and the Pro database's consent row
-          [string[]]$SupportDatabases = @(), $ProConsent = $null)
+          [string[]]$SupportDatabases = @(), $ProConsent = $null,
+          # #1775 (SUPPORT-ACCESS-1): the Pro database's marker says the support level is None -- nothing that makes the
+          # Support app's user (support-user, support-user-replace, the support grant's user / consent steps) is planned
+          [bool]$SupportNone = $false)
     $b = New-Object System.Collections.Generic.List[object]
     $skipped = New-Object System.Collections.Generic.List[string]
     $pro = $DbInput.Database; $led = $DbInput.LedgerDatabase
@@ -654,13 +676,16 @@ function Get-SIDbInitPlan {
 
     # the Invardia Support app: only when the caller names it (the install's Support setting, or a support repair) -- the
     # update never touches it (owner 2026-10-18: Invardia repairs a missing part itself)
+    if ($DbInput.Support -and $SupportNone) {
+        $skipped.Add('support-user, support-grant user and consent (the support level is None in the Invardia portal: no Invardia access is made -- the customer''s choice)')
+    }
     if ($DbInput.Support) {
         $dbs = @($pro) + @($(if ($led) { $led }))
         # support-user-replace (Invardia, framework owner, 2026-11-05): a user under the Support app's NAME whose SID is not
         # the SID of THIS run's Support app (another tenant's Support app id typed by hand) blocks the CREATE below. Only
         # then -- and only when no user carries the right SID under another name -- that one user is dropped (its role
         # memberships go with it) and the next step makes the right one. Both SIDs are said in the job's lines.
-        if (& $has 'Get-SIDbInitSupportUserReplaceSql') {
+        if (-not $SupportNone -and (& $has 'Get-SIDbInitSupportUserReplaceSql')) {
             $want = $DbInput.Support.ClientId.ToLowerInvariant()
             foreach ($d in $dbs) {
                 $uu = if ($d -eq $pro) { $Users } else { $LedgerUsers }
@@ -677,7 +702,8 @@ function Get-SIDbInitPlan {
         # comes only just in time through the signed support grant procedures (the support-grant-* steps below). A db_owner
         # of an earlier release is not changed by this step: the updater's run takes it off where the just-in-time path reads
         # back (SI_DBINIT_SUPPORT_STANDING_OFF), and never after a deliberate rollback.
-        if (& $has 'Get-SISupportAppReadOnlyAccessSql') {
+        if ($SupportNone) { }
+        elseif (& $has 'Get-SISupportAppReadOnlyAccessSql') {
             foreach ($d in $dbs) { & $add 'support-user' $d ('the Invardia Support app''s own user ({0}) in {1}, in the read-only role si_support_read (no db_owner)' -f $DbInput.Support.UserName, $d) (Get-SISupportAppReadOnlyAccessSql -UserName $DbInput.Support.UserName -ClientId $DbInput.Support.ClientId) $null $true }
         } else { $skipped.Add('support-user (this package has no Support app access)') }
         # the install records WHICH Support app this is (cfg.InstallState 'SupportApp' = its client id: the heartbeat reports its
@@ -690,7 +716,7 @@ function Get-SIDbInitPlan {
             $lv = ''; $src = 'derived'
             if ($Consent -and $Consent -ne '-') { $lv, $src = $Consent -split '\|', 2; if ($lv -notin 'troubleshoot', 'setup') { $lv = '' }; if ($src -ne 'customer') { $src = 'derived' } }
             foreach ($d in $dbs) {
-                foreach ($x in @(Get-SISupportGrantAdminSteps -ClientId $DbInput.Support.ClientId -UserName $DbInput.Support.UserName -Level $lv -Source $src -By 'the database setup job')) {
+                foreach ($x in @(Get-SISupportGrantAdminSteps -ClientId $DbInput.Support.ClientId -UserName $DbInput.Support.UserName -Level $lv -Source $src -By 'the database setup job' | Where-Object { -not $SupportNone -or $_.Step -notin 'user', 'consent' })) {
                     & $add ('support-grant-' + $x.Step) $d ('the support grant ({0}): {1}' -f $d, $x.Purpose) $x.Sql $null $true
                 }
             }
@@ -712,11 +738,20 @@ function Get-SIDbInitPlan {
                 @{ AppId = [string](Get-SIDbInitProp $ProConsent @('AppId')); Level = $pl; Source = [string](Get-SIDbInitProp $ProConsent @('Source')); By = [string](Get-SIDbInitProp $ProConsent @('ConsentedBy')) } $true
         }
     }
+    # DATA-SI3-B004 (coordinator 2026-12-22, decision (a); Invardia agreed): the settings keep their history -- system versioning on
+    # cfg.Setting / Document / ItemOverride / Connector, which the updater's rights cannot switch on. On its own,
+    # whatever order the job and the updater run in: the period columns first when missing, then versioning on; read back in
+    # the same batch. Not required: a refusal is a warning and the next run tries again (re-run = nothing changes).
+    if (& $has 'Get-SISettingsHistorySql') { & $add 'settings-history' $pro 'the settings keep their history: cfg.Setting, cfg.Document, cfg.ItemOverride and cfg.Connector system-versioned (read back)' (Get-SISettingsHistorySql) $null $false }
+    else { $skipped.Add('settings-history (this package does not carry the settings history)') }
+    # 3.1.115: many jobs write the install's own records at the same time -- a history an earlier release switched on there goes off
+    if (& $has 'Get-SIInstallStateHistoryOffSql') { & $add 'install-state-history-off' $pro 'the install''s own records keep no history: cfg.InstallState not system-versioned (read back)' (Get-SIInstallStateHistoryOffSql) $null $false }
+
     # SI_DBINIT_STEPS=grants (Invardia 2026-11-06, framework §8.18): beside a running pipeline run only users, role memberships
     # and grants -- the batches that create or change a procedure (the signed grant procedure, the support grant), a schema
     # (signin-schema), a database setting (stats-async) or drop a user (support-user-replace) are left out and said
     if ([string](Get-SIDbInitProp $DbInput @('Steps')) -eq 'grants') {
-        $ddl = '^(procedure-|support-grant-|signin-schema$|stats-async$|support-user-replace$)'
+        $ddl = '^(procedure-|support-grant-|signin-schema$|stats-async$|support-user-replace$|settings-history$|install-state-history-off$)'
         foreach ($x in @($b | Where-Object { $_.Step -match $ddl } | Select-Object -ExpandProperty Step -Unique)) { $skipped.Add(('{0} (grants only: it changes a procedure, a schema or a database setting)' -f $x)) }
         $keep = @($b | Where-Object { $_.Step -notmatch $ddl })
         return [pscustomobject]@{ Batches = $keep; Skipped = $skipped.ToArray(); Procedure = $false }
@@ -901,6 +936,129 @@ function New-SIDbInitStandingOffRecordValue {
     $v = ConvertTo-Json -InputObject $o -Compress
     while ($v.Length -gt $max -and $o.Contains('why') -and ([string]$o.why).Length -gt 16) { $o.why = ([string]$o.why).Substring(0, ([string]$o.why).Length - 13) + '...'; $v = ConvertTo-Json -InputObject $o -Compress }
     $v
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+#  #1775 (framework SUPPORT-ACCESS-1 v2 points 1-2; Invardia ruling 2026-12-23 (a)): SUPPORT LEVEL NONE = NO INVARDIA ACCESS.
+#  The updater names the level to the job (SI_DBINIT_SUPPORT_LEVEL); the job -- the identity that holds the SQL rights --
+#  removes the Support app's read-only user (and its si_support_read membership) from every SI database and the support
+#  read's user (id-si-support-read) from the Pro database, or (restore) makes the Support app's user again where None removed
+#  it; the support read's user comes back through the support read step of the same run. Read back; its own row.
+# ---------------------------------------------------------------------------------------------------------------------
+
+function Get-SIDbInitSupportLevelNames {
+    <# PURE. The job's row of the support level (cfg.InstallState), read by the updater and the heartbeat's setup step. #>
+    @{ Record = 'DbJobSupportLevel'; ReadUser = 'id-si-support-read'; DefaultUser = 'invardia-support-app' }
+}
+
+function ConvertFrom-SIDbInitSupportLevelRecord {
+    <# PURE. The row DbJobSupportLevel -> @{ Level; State; App (ordered db -> state); Read; User; At } or $null. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if (-not "$Value".Trim()) { return $null }
+    try { $o = "$Value" | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    $g = { param($k) if ($o.PSObject.Properties[$k]) { [string]$o.$k } else { '' } }
+    $app = [ordered]@{}
+    foreach ($p in @((& $g 'app') -split ';' | Where-Object { $_ -match '^[^:]+:[a-z-]+$' })) { $kv = $p.Split(':'); $app[$kv[0]] = $kv[1] }
+    [pscustomobject]@{ Level = (& $g 'level'); State = (& $g 'state'); App = $app; Read = (& $g 'read'); User = (& $g 'user'); At = (& $g 'at') }
+}
+
+function New-SIDbInitSupportLevelRecordValue {
+    <# PURE. The row DbJobSupportLevel: compact JSON { level (none | restore), state (removed | absent | kept | restored |
+       failed | unknown), app 'db:removed;db2:absent', read (removed | absent | kept | ''), user, run, at, why }, <= 400. #>
+    param([Parameter(Mandatory)][ValidateSet('none', 'restore')][string]$Level, [Parameter(Mandatory)][ValidateSet('removed', 'absent', 'kept', 'restored', 'failed', 'unknown')][string]$State,
+          [System.Collections.IDictionary]$App = @{}, [string]$Read = '', [string]$User = '', [string]$Run = '', [string]$Why = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = [ordered]@{ level = $Level; state = $State; app = ((@($App.Keys) | ForEach-Object { '{0}:{1}' -f $_, $App[$_] }) -join ';') }
+    if ($o.app.Length -gt 160) { $o.app = $o.app.Substring(0, 157) + '...' }
+    if ($Read) { $o.read = $Read }
+    if ($User) { $o.user = $(if ($User.Length -gt 60) { $User.Substring(0, 60) } else { $User }) }
+    if ($Run) { $o.run = $Run }
+    $o.at = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $w = [regex]::Replace([regex]::Replace("$Why", '[\x00-\x1F]', ' '), '\s+', ' ').Trim()
+    $room = (Get-SIDbInitNames).RecordMax - (ConvertTo-Json -InputObject $o -Compress).Length - 12
+    if ($w.Length -gt $room) { $w = $(if ($room -gt 3) { $w.Substring(0, $room - 3).TrimEnd() + '...' } else { '' }) }
+    if ($w) { $o.why = $w }
+    ConvertTo-Json -InputObject $o -Compress
+}
+
+function Invoke-SIDbInitSupportLevel {
+    <#
+        THE JOB'S SIDE of #1775. -DbInput.SupportLevel: @{ Mode none | restore; ClientId; UserName }. -Databases: the Pro
+        database first, then every other product database. -LevelNone: the Pro database's marker says None NOW (read by the
+        job itself: a stale decision never acts). -Sql: the job's seam. Never throws. Returns @{ State; Record; Lines }.
+          none     the Support app's user (by its client id) removed in each database, the support read's user in the Pro
+                   database -- Get-SISupportUserRemoveSql (never dbo, never an install identity, never while a support grant is
+                   open; read back). Only while the marker says None.
+          restore  the Support app's user made again (Get-SISupportAppReadOnlyAccessSql) ONLY in the databases the job's own
+                   row says None removed it from; never while the marker still says None.
+    #>
+    param([Parameter(Mandatory)]$DbInput, [Parameter(Mandatory)][scriptblock]$Sql, [string[]]$Databases = @(), [bool]$LevelNone = $false,
+          [scriptblock]$Now = { [datetime]::UtcNow })
+    $n = Get-SIDbInitSupportLevelNames
+    $lines = New-Object System.Collections.Generic.List[string]
+    $sl = $DbInput.SupportLevel; $pro = [string]$DbInput.Database; $run = [string]$DbInput.Run
+    $app = [ordered]@{}; $why = New-Object System.Collections.Generic.List[string]; $user = ''
+    $done = { param($lv, $st, $rd) [pscustomobject]@{ State = $st; Lines = $lines.ToArray(); Record = (New-SIDbInitSupportLevelRecordValue -Level $lv -State $st -App $app -Read $rd -User $user -Run $run -Why ($why.ToArray() -join '; ') -NowUtc (& $Now)) } }
+    $one = { param($db, $q) $r = @(& $Sql $db $q @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        [pscustomobject]@{ State = [string](Get-SIDbInitProp $r @('State')); Why = [string](Get-SIDbInitProp $r @('Why')); User = [string](Get-SIDbInitProp $r @('User')); Value = [string](Get-SIDbInitProp $r @('Value')) } }
+    $dbs = @($Databases | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $dbs.Count) { $dbs = @($pro) }
+    $prot = @(@($DbInput.Principals | ForEach-Object { [string]$_.ClientId }) + @([string]$DbInput.MiClientId) | Where-Object { $_ })
+    # security review 3.1.113 B1: the install's OWN identities are never the Support app -- neither removed (the statement checks
+    # it too) nor added to si_support_read; the client id comes from the updater's trusted read, never from a row the engine writes
+    $isProt = ([string]$sl.ClientId) -and @($prot | Where-Object { "$_".Trim() -ieq ([string]$sl.ClientId).Trim() }).Count
+    if ($isProt) {
+        $why.Add('protected: the client id named is one of this install''s own identities -- never the Support app')
+        $lines.Add(('WARNING: support level {0}: the client id named is one of this install''s own identities -- nothing removed or made' -f $(if ([string]$sl.Mode -eq 'none') { 'None' } else { 'restore' })))
+        return (& $done $(if ([string]$sl.Mode -eq 'none') { 'none' } else { 'restore' }) 'kept' '')
+    }
+    if ([string]$sl.Mode -eq 'none') {
+        if (-not $LevelNone) { $why.Add('level-changed: the support level is no longer None -- nothing removed'); $lines.Add('support level: None was asked, but the Pro database no longer says None -- nothing was removed'); return (& $done 'none' 'kept' '') }
+        if (-not (Get-Command -Name Get-SISupportUserRemoveSql -ErrorAction SilentlyContinue)) { $why.Add('not in this package'); $lines.Add('support level: not in this package -- nothing was removed'); return (& $done 'none' 'unknown' '') }
+        if ([string]$sl.ClientId) {
+            foreach ($d in $dbs) {
+                try { $r = & $one $d (Get-SISupportUserRemoveSql -ClientId ([string]$sl.ClientId) -ProtectedClientIds $prot) } catch { $r = [pscustomobject]@{ State = 'kept'; Why = ('could not be removed ({0})' -f (($_.Exception.Message -split "`n")[0])); User = '' } }
+                $st = if ($r.State -in 'removed', 'absent', 'kept') { $r.State } else { 'kept' }
+                $app[$d] = $st
+                if ($r.User -and -not $user) { $user = $r.User }
+                switch ($st) {
+                    'removed' { $lines.Add(('support level None: {0}: the Invardia Support app''s user {1} and its role memberships removed, read back' -f $d, $r.User)) }
+                    'absent'  { $lines.Add(('support level None: {0}: the Invardia Support app has no user here' -f $d)) }
+                    default   { $why.Add(('{0}: {1}' -f $d, $r.Why)); $lines.Add(('WARNING: support level None: {0}: the Invardia Support app''s user KEPT -- {1}' -f $d, $(if ($r.Why) { $r.Why } else { 'no answer' }))) }
+                }
+            }
+        } else { $lines.Add('support level None: no Support app is recorded on this install -- only the support read''s user is checked') }
+        $rd = 'kept'
+        try { $r = & $one $pro (Get-SISupportUserRemoveSql -UserName $n.ReadUser -ProtectedClientIds $prot); $rd = $(if ($r.State -in 'removed', 'absent', 'kept') { $r.State } else { 'kept' }); if ($rd -eq 'kept') { $why.Add(('support read: {0}' -f $r.Why)) } }
+        catch { $why.Add(('support read: could not be removed ({0})' -f (($_.Exception.Message -split "`n")[0]))) }
+        $lines.Add($(switch ($rd) { 'removed' { 'support level None: {0}: the support read''s user {1} removed, read back' -f $pro, $n.ReadUser } 'absent' { 'support level None: {0}: the support read has no user here' -f $pro } default { 'WARNING: support level None: {0}: the support read''s user KEPT' -f $pro } }))
+        $all = @(@($app.Values) + @($rd))
+        $st = if ($all -contains 'kept') { 'kept' } elseif ($all -contains 'removed') { 'removed' } else { 'absent' }
+        return (& $done 'none' $st $rd)
+    }
+    # restore
+    if ($LevelNone) { $why.Add('the support level is still None -- nothing made'); $lines.Add('support level: a restore was asked, but the Pro database still says None -- nothing was made'); return (& $done 'restore' 'kept' '') }
+    $prev = $null
+    try { $prev = ConvertFrom-SIDbInitSupportLevelRecord -Value ([string](Get-SIDbInitProp (@(& $Sql $pro (Get-SIDbInitRecordReadSql -Name $n.Record) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1) @('Value'))) } catch { $prev = $null }
+    # the databases None removed it from (or a restore that failed there: tried again)
+    # security review 3.1.113 B1: ONLY the databases this job lists itself (the Pro database and the product databases it was
+    # given) -- a database name in the record that is not one of them is never touched (said)
+    $want = @(); if ($prev -and $prev.Level -in 'none', 'restore') { $want = @($prev.App.Keys | Where-Object { $prev.App[$_] -eq $(if ($prev.Level -eq 'none') { 'removed' } else { 'failed' }) }) }
+    $foreign = @($want | Where-Object { $dbs -notcontains $_ })
+    if ($foreign.Count) { $why.Add(('not a database of this install: {0}' -f ($foreign -join ', '))); $lines.Add(('WARNING: support level: the record names {0} database(s) that are not this install''s ({1}) -- nothing is made there' -f $foreign.Count, ($foreign -join ', '))) }
+    $want = @($want | Where-Object { $dbs -contains $_ })
+    $user = if ([string]$sl.UserName) { [string]$sl.UserName } elseif ($prev -and $prev.User) { $prev.User } else { $n.DefaultUser }
+    if (-not $want.Count) { $lines.Add('support level: nothing to make again -- None removed no Support app user here (the support read''s user is made by the support read step)'); return (& $done 'restore' 'restored' '') }
+    if (-not [string]$sl.ClientId) { $why.Add('no Support app recorded'); $lines.Add('WARNING: support level: the Support app''s user cannot be made again -- no Support app is recorded on this install'); foreach ($d in $want) { $app[$d] = 'failed' }; return (& $done 'restore' 'failed' '') }
+    $failed = $false
+    foreach ($d in $want) {
+        try {
+            $r = & $one $d (Get-SISupportAppReadOnlyAccessSql -UserName $user -ClientId ([string]$sl.ClientId))
+            $a = ConvertFrom-SISupportAppReadRoleAnswer $r.Value
+            if ($a.User -and $a.ReadOnly) { $app[$d] = 'restored'; $lines.Add(('support level {0}: {1}: the Invardia Support app''s user {2} made again in the read-only role si_support_read, read back' -f 'restored', $d, $a.User)) }
+            else { $app[$d] = 'failed'; $failed = $true; $lines.Add(('WARNING: support level: {0}: the Invardia Support app''s user is not there after it was made again' -f $d)) }
+        } catch { $app[$d] = 'failed'; $failed = $true; $why.Add(('{0}: {1}' -f $d, (($_.Exception.Message -split "`n")[0]))); $lines.Add(('WARNING: support level: {0}: the Invardia Support app''s user could not be made again ({1}) -- the next run tries again' -f $d, (($_.Exception.Message -split "`n")[0]))) }
+    }
+    & $done 'restore' $(if ($failed) { 'failed' } else { 'restored' }) ''
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1093,8 +1251,15 @@ function Invoke-SIDbInit {
         } catch { & $say ('the server''s other databases could not be listed ({0}) -- only the identity ledger is checked for the support grant' -f $_.Exception.Message) }
         $proConsent = $null
         try { $proConsent = @(& $Sql $pro (Get-SIDbInitConsentReadSql) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1 } catch { $proConsent = $null }
+        # #1775 (SUPPORT-ACCESS-1): the support level set in the Invardia portal is None (the Pro database's marker) -- this run
+        # makes NO Invardia access (the Support app's user, the support read's user), whoever started it
+        $supportNone = $false
+        if (Get-Command -Name Get-SISupportLevelNoneCheckSql -ErrorAction SilentlyContinue) {
+            try { $supportNone = ([string](Get-SIDbInitProp (@(& $Sql $pro (Get-SISupportLevelNoneCheckSql) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1) @('Value'))).Trim() -eq 'level-none' } catch { $supportNone = $false }
+        }
+        if ($supportNone) { & $say 'the support level is None in the Invardia portal: no Invardia access is made in this run (the customer''s choice)' }
         # 3. the batches, in order
-        $plan = Get-SIDbInitPlan -DbInput $in -Users $users -LedgerUsers $ledUsers -ProcedureInstalled $procInstalled -Consent $consent -SupportDatabases $others.ToArray() -ProConsent $proConsent
+        $plan = Get-SIDbInitPlan -DbInput $in -Users $users -LedgerUsers $ledUsers -ProcedureInstalled $procInstalled -Consent $consent -SupportDatabases $others.ToArray() -ProConsent $proConsent -SupportNone $supportNone
         foreach ($s in $plan.Skipped) { & $say ('not in this package: {0}' -f $s) }
         $planned = @{}
         foreach ($bt in $plan.Batches) {
@@ -1124,6 +1289,21 @@ function Invoke-SIDbInit {
             $soVal = New-SIDbInitStandingOffRecordValue -Run $in.Run -State $so.State -Databases $so.Databases -Why $so.Why -NowUtc (& $Now)
             try { $null = & $Sql $pro (Get-SIDbInitRecordSql -Name (Get-SIDbInitStandingOffNames).Record) @{ Value = $soVal; Version = $null; By = (Get-SIDbInitNames).Job } 'nonquery'; & $say ('support standing access recorded: {0}' -f $soVal) }
             catch { & $say ('WARNING: the support standing access result could not be recorded: {0}' -f $_.Exception.Message) }
+        }
+        # 3c-bis. #1775 (SUPPORT-ACCESS-1): the support level the updater handed on -- None: the Support app's read-only user and
+        # the support read's user REMOVED from every SI database (only while the marker still says None); restore: the Support
+        # app's user made again where None removed it. Its own row 'DbJobSupportLevel' -- never part of this run's verdict
+        $slNote = [string](Get-SIDbInitProp $in @('SupportLevelNote'))
+        if ($slNote) { & $say ('WARNING: ' + $slNote) }
+        $slIn = Get-SIDbInitProp $in @('SupportLevel')
+        if ($slIn -and [string]$slIn.Mode) {
+            $slDbs = @(@($pro) + @($others.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
+            $sl = Invoke-SIDbInitSupportLevel -DbInput $in -Sql $Sql -Databases $slDbs -LevelNone $supportNone
+            foreach ($l in @($sl.Lines)) { & $say $l }
+            if ($sl.Record) {
+                try { $null = & $Sql $pro (Get-SIDbInitRecordSql -Name (Get-SIDbInitSupportLevelNames).Record) @{ Value = $sl.Record; Version = $null; By = (Get-SIDbInitNames).Job } 'nonquery'; & $say ('support level recorded: {0}' -f $sl.Record) }
+                catch { & $say ('WARNING: the support level''s result could not be recorded: {0}' -f $_.Exception.Message) }
+            }
         }
         # 3d. the earlier sign-in front's store (the schema signin and its tables) dropped -- only when the updater read the web
         # app back SWITCHED to Microsoft's built-in sign-in; idempotent, read back, never part of the verdict (a refusal is a
@@ -1167,7 +1347,9 @@ function Invoke-SIDbInit {
         $srNote = [string](Get-SIDbInitProp $in @('SupportReadNote'))
         if ($srNote) { & $say ('WARNING: ' + $srNote) }
         if ([string](Get-SIDbInitProp $in @('SupportRead'))) {
-            $srRes = if ([string](Get-SIDbInitProp $in @('Steps')) -eq 'grants') { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not done in a grants-only run -- the next full run does it'); Why = 'grants only' } }
+            # #1775: at None the support read's user is not made (3c-bis removes it); a change back makes it again here
+            $srRes = if ($supportNone) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not made -- the support level is None in the Invardia portal (no Invardia access)'); Why = 'support level None' } }
+                     elseif ([string](Get-SIDbInitProp $in @('Steps')) -eq 'grants') { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not done in a grants-only run -- the next full run does it'); Why = 'grants only' } }
                      elseif (-not (Get-Command -Name Invoke-SIDbInitSupportRead -ErrorAction SilentlyContinue)) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not in this package'); Why = 'not in this package' } }
                      else { Invoke-SIDbInitSupportRead -Sql $Sql -Database $pro -ClientId ([string]$in.SupportRead) -EngineClientId ([string](@(@(Get-SIDbInitProp $in @('Principals')) | Where-Object { $_ -and [string]$_.Component -eq 'engine' })[0]).ClientId) }
             foreach ($l in @($srRes.Lines)) { & $say $l }
@@ -1192,7 +1374,7 @@ function Invoke-SIDbInit {
             $proc = Test-SIGrantProcedureReady -State (ConvertFrom-SIGrantProcedureState -Row (@(& $Sql $pro (Get-SIGrantProcedureStateSql -UpdaterUser $un) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1)) -RequireUpdaterMember
         }
         $sg = @{}
-        if ($in.Support -and $planned.ContainsKey('support-grant-schema') -and (Get-Command -Name Get-SISupportGrantStateSql -ErrorAction SilentlyContinue)) {
+        if ($in.Support -and -not $supportNone -and $planned.ContainsKey('support-grant-schema') -and (Get-Command -Name Get-SISupportGrantStateSql -ErrorAction SilentlyContinue)) {
             foreach ($d in @($pro) + @($(if ($in.LedgerDatabase) { $in.LedgerDatabase }))) {
                 $sg[$d] = ConvertFrom-SISupportGrantState -Row (@(& $Sql $d (Get-SISupportGrantStateSql -ClientId $in.Support.ClientId) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1)
             }
@@ -1216,6 +1398,24 @@ function Invoke-SIDbInit {
         try { $null = & $Sql $pro (Get-SIDbInitDatabasesRecordSql) @{ Value = ($sgDbs.ToArray() -join ';') } 'nonquery' } catch { & $say ('WARNING: the list of the other product databases could not be recorded: {0}' -f $_.Exception.Message) }
         foreach ($l in $t.Lines) { & $say $l }
         foreach ($p in $t.Problems) { & $say ('NOT OK: {0}' -f $p) }
+        # 4b. framework SQL-VA-BASELINE-1 v3 (#1764): THE GRANT RECORD -- what THIS run granted and reads back (a fixed-role
+        # membership of VA2108's roles, a product signer and its signatures), a removed one marked removed, and the live sets of
+        # each product database, written in the Pro database for the updater's baseline step. Never a copy of the catalog;
+        # NEVER part of this run's verdict (a failure is a warning; the next update records again)
+        if (Get-Command -Name Invoke-SISqlVaRecordStep -ErrorAction SilentlyContinue) {
+            $vaUpd = @($in.Principals | Where-Object { $_.Component -eq 'updater' })[0]
+            $vaUpdUser = if ($vaUpd -and $after[$pro].ContainsKey(([string]$vaUpd.ClientId).ToLowerInvariant())) { [string]$after[$pro][([string]$vaUpd.ClientId).ToLowerInvariant()].Name } else { '' }
+            $vaSupportDbs = @(@($pro) + @($(if ($in.LedgerDatabase) { $in.LedgerDatabase })))
+            $vaGrantedOf = {
+                param([string]$Db, $Live)
+                $u = if ($after.ContainsKey($Db)) { $after[$Db] } else { @{} }
+                Get-SISqlVaGrantedItems -Database $Db -Expect $expect -Users $u -Live $Live `
+                    -SupportSigned ([bool]($planned.ContainsKey('support-grant-sign') -and ($vaSupportDbs -contains $Db))) -GrantSigned ([bool]($planned.ContainsKey('procedure-sign') -and $Db -eq $pro))
+            }
+            $va = Invoke-SISqlVaRecordStep -Sql $Sql -ProDatabase $pro -Databases @(@($(if ($in.LedgerDatabase) { $in.LedgerDatabase })) + @($sgDbs.ToArray())) -GrantedOf $vaGrantedOf -Release $Version -Run $in.Run -UpdaterUser $vaUpdUser `
+                -SupportTexts $(if (Get-Command -Name Get-SISupportGrantReleasedSha256 -ErrorAction SilentlyContinue) { Get-SISupportGrantReleasedSha256 } else { @{} })
+            foreach ($l in @($va.Lines)) { & $say $l }
+        }
         if (-not $t.Ok) {
             $rec = & $writeRecord 'failed' $t.Count (($t.Problems | Select-Object -First 2) -join '; ')
             & $say 'verdict: FAILED -- see the lines above'
@@ -2047,7 +2247,7 @@ function Start-SIDbInitRun {
     $run = New-SIDbInitRunId
     $env = [ordered]@{ SI_DBINIT_RUN = $run; SI_DBINIT_BY = $By; SI_DBINIT_STEPS = $Steps }
     if ($Support) { $env.SI_DBINIT_SUPPORT = $Support }
-    foreach ($k in @($Extra.Keys)) { if ([string]$k -match '^SI_DBINIT_(MOVES|DROPS|PRINCIPALS|SUPPORT_STANDING_OFF|SIGNIN_DROP|SQLLP|SQLLP_NAMES|SQLLP_REASON|SUPPORT_READ)$') { $env[[string]$k] = [string]$Extra[$k] } }
+    foreach ($k in @($Extra.Keys)) { if ([string]$k -match '^SI_DBINIT_(MOVES|DROPS|PRINCIPALS|SUPPORT_STANDING_OFF|SIGNIN_DROP|SQLLP|SQLLP_NAMES|SQLLP_REASON|SUPPORT_READ|SUPPORT_LEVEL)$') { $env[[string]$k] = [string]$Extra[$k] } }
     $start = & $Arm 'POST' ('{0}/start?api-version={1}' -f $JobId, (Get-SIDbInitNames).AppApi) (Get-SIDbInitStartBody -Job $Job -Env $env)
     $exec = [string](Get-SIDbInitProp $start @('name')); if (-not $exec) { $exec = (([string](Get-SIDbInitProp $start @('id'))) -split '/')[-1] }
     if (-not $exec) { return [pscustomobject]@{ Ok = $false; Status = 'NotStarted'; Execution = ''; Run = $run; Seconds = 0; Why = '' } }

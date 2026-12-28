@@ -1,0 +1,13 @@
+{
+  "version": "3.1.117",
+  "date": "2026-12-24",
+  "type": "fix-only",
+  "summary": "SecurityInsight is built on Microsoft's newest .NET images.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Microsoft's newest .NET images",
+      "text": "SecurityInsight is built on Microsoft's .NET SDK 10.0.405 image of 24 December 2026. Everything in 3.1.116 is in this version too; there is no other change."
+    }
+  ]
+}

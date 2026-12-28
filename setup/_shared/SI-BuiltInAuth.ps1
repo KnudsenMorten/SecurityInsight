@@ -1206,7 +1206,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
         }
         # ---- 3. the Key Vault rights go ----
         if (-not "$VaultId".Trim()) { $lines.Add(('{0}: runs on its own key store; the install''s Key Vault is not known here, so {1}''s Key Vault rights were not checked' -f $web, $IdentityName)); return (& $res $true 'waiting') }
-        $removed = 0; $failed = 0; $kept = 0
+        $removed = 0; $failed = 0; $kept = 0; $refusedSteps = New-Object System.Collections.Generic.List[string]
         foreach ($k in $script:SIBuiltInAuthWebKeyNames) {
             $scope = '{0}/keys/{1}' -f $VaultId.Trim().TrimEnd('/'), $k
             $step = 'the Support app removes {0}''s role "Key Vault Crypto Service Encryption User" on the key {1} ({2}) -- the web app no longer uses it' -f $IdentityName, $k, $scope
@@ -1227,7 +1227,19 @@ function Invoke-SIBuiltInAuthKeyRingMove {
                 if ("$($dec.Line)".Trim()) { $lines.Add(('{0}: {1} (the key {2})' -f $web, [string]$dec.Line, $k)) }
                 try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $aid, $RoleApiVersion) $null }
                 catch {
-                    if ("$($_.Exception.Message)" -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') { $support.Add($step); continue }
+                    # framework UPDATER-LEAST-PRIV-1: refused = the updater's role-assignment right allows no delete -- ONE warning
+                    # line naming the assignment (instead of the plain support-step line); the support step itself stays
+                    if ("$($_.Exception.Message)" -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') {
+                        $support.Add($step); $refusedSteps.Add($step)
+                        # (review 3.1.113 S2) 401 = a sign-in failure; 403 outside the install's resource group = no right there at
+                        # all; 403 inside = the role-assignment right allows no delete
+                        $emK = "$($_.Exception.Message)"; $rgK = (("$AppId".Trim() -split '(?i)/providers/', 2)[0]).TrimEnd('/').ToLowerInvariant(); $scK = $scope.TrimEnd('/').ToLowerInvariant()
+                        $fmtK = if ($emK -match '(?i)\b401\b') { 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.' }
+                                elseif ($rgK -match '/resourcegroups/' -and $scK -ne $rgK -and -not $scK.StartsWith($rgK + '/')) { 'WARNING: cleanup pending -- the role assignment "{0}" of {1} at {2} lies outside the install''s resource group, where the updater holds no right; Invardia support removes it.' }
+                                else { 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' }
+                        $lines.Add(($fmtK -f 'Key Vault Crypto Service Encryption User', $IdentityName, $scope))
+                        continue
+                    }
                     $lines.Add(('{0}: {1}''s role on the key {2} could NOT be removed ({3}) -- the next update tries again' -f $web, $IdentityName, $k, $_.Exception.Message)); $failed++; continue
                 }
                 $gone = $false
@@ -1239,7 +1251,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
                 else { $failed++; $lines.Add(('{0}: {1}''s role on the key {2} was removed but still reads back -- the next update checks again' -f $web, $IdentityName, $k)) }
             }
         }
-        foreach ($s in $support) { $lines.Add(('{0}: Support-app step: {1}' -f $web, $s)) }
+        foreach ($s in $support) { if ($refusedSteps.Contains($s)) { continue }; $lines.Add(('{0}: Support-app step: {1}' -f $web, $s)) }
         if ($failed) { return (& $res $false 'failed') }
         if ($support.Count) { return (& $res $true 'needs-support') }
         if ($removed) { return (& $res $true 'removed') }

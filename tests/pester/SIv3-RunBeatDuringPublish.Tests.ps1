@@ -28,6 +28,8 @@ BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-JobFlow.ps1'))
     if (-not (Get-Command -Name New-SIPipelineDocControl -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-Pipeline.ps1')) }
+    # DATA-SI3-B004/B007: the file-backed stores are test doubles now (the runner ships SQL only)
+    . (Join-Path $PSScriptRoot '_SIFlowFileStores.ps1')
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'data-sql', 'SI-DataPublishedRun.ps1'))
     . ([IO.Path]::Combine($script:SIRoot, 'engine', '_shared', 'SI-HeartbeatJob.ps1'))
     $script:Km = [int]$script:SIHeartbeatFields.KilledRunMinutes

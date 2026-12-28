@@ -278,6 +278,12 @@ BEGIN
     SELECT @ledgerDb = ValueJson FROM cfg.Setting WHERE Scope = N'solution' AND Name = N'SI_LedgerDatabase';
     SELECT @ledgerSrv = ValueJson FROM cfg.Setting WHERE Scope = N'solution' AND Name = N'SI_LedgerSqlServer';
 END
+-- DATA-SI3-B004 (review 3.1.112 B2): the identity ledger is the install's wiring, kept in its record -- not a setting
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    SELECT @ledgerDb = ISNULL(@ledgerDb, JSON_VALUE(Value, N'$.ledgerDatabase')), @ledgerSrv = ISNULL(@ledgerSrv, JSON_VALUE(Value, N'$.ledgerSqlServer'))
+      FROM cfg.InstallState WHERE Name = N'InstallNames' AND ISJSON(Value) = 1;
+END
 SELECT DB_NAME() AS DatabaseName, @data AS DataDatabase, @ledgerDb AS LedgerDatabase, @ledgerSrv AS LedgerServer;
 '@ }
         'Inventory' {

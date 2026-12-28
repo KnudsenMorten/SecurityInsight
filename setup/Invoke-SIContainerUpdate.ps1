@@ -7,8 +7,8 @@
     Same flow as PIM4EntraPS's update hook (operator ruling 2026-09-29), run by the sync engine through
     solution.deploy.json after a sync that changed SecurityInsight:
 
-      1. DETECT   -- is this a container install? (SI_Bootstrap_ResourceGroupName + SI_Bootstrap_AcrName in
-                     config\SecurityInsight.custom.ps1, or parameters). No -> "nothing to update", exit 0.
+      1. DETECT   -- the install's containers (-ResourceGroupName, -AcrName, -SubscriptionId; the updater passes them) and
+                     its settings, read from its DATABASE (DATA-SI3-B004: never a file). None -> "nothing to update", exit 0.
                      Which jobs run this registry's si-orchestrator image, and is any not on the image
                      built from THIS tree (tag = v<VERSION>-<content hash>)?
       2. BUILD    -- the registry builds the image from this solution folder (never a fixed path), only when the tag
@@ -187,9 +187,11 @@
                      takes the new one. A job that already runs this tree's image by its digest is left as it is.
 
     -DetectOnly is the default (reports, changes nothing). -Apply performs the update.
-    -Save records the resource group / registry / subscription you pass in config\SecurityInsight.custom.ps1,
-    once, so every later sync finds the containers: the way an install made before 3.0.0 -- when setup never
-    saved them -- is brought under automatic updates (#166).
+    -Save records the resource group / registry / subscription you pass in the install's database (the settings
+    SI_Bootstrap_ResourceGroupName / _AcrName / _SubscriptionId through the one settings writer), so every later run finds the
+    containers (#166). DATA-SI3-B004 (framework DATA-IN-SQL-1): this script reads NO settings file -- the install's settings come
+    from its database: the updater job's own pointer (SI_UPDATER_PRO_SQL_SERVER / _DATABASE), else -SqlServer / -SqlDatabase,
+    else the updater job of -ResourceGroupName read over ARM.
     Authentication (#521, no az CLI, no PowerShell module): SecurityInsight's own REST token client, signed in ONCE
     (setup/_shared/SI-UpdateRest.ps1) -- the updater job's identity (SI_UPDATER_AUTH / SI_UPDATER_CLIENT_ID: its managed
     identity or its certificate), else the run's own sign-in from the config (the SI_SPN_* app or managed identity, as
@@ -206,6 +208,9 @@ param(
     [string]$AcrName,
     [string]$SubscriptionId,
     [switch]$Save,
+    # DATA-SI3-B004: the install's database (the settings are read there); not given = the updater job's own pointer
+    [string]$SqlServer,
+    [string]$SqlDatabase,
     # Roll by hand even though an updater job owns this install's rollout (Upgrade-SIToPro.ps1). The job will
     # move the containers back to the version your ring approves on its next run.
     [switch]$Force,
@@ -226,7 +231,7 @@ param(
 # framework section 12.7 / 12.10: the documentation link first, a transcript of the run, -WhatIf writes nothing
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Invoke-SIContainerUpdate' -Quiet:($false)
-if ($WhatIfPreference) { $Apply = [switch]$false; if ($Save) { $Save = [switch]$false; Write-Host '-WhatIf: the container hosting is not saved to config\SecurityInsight.custom.ps1.' -ForegroundColor Yellow } }   # -WhatIf = detect + plan: nothing is built or rolled
+if ($WhatIfPreference) { $Apply = [switch]$false; if ($Save) { $Save = [switch]$false; Write-Host '-WhatIf: the container hosting is not saved in the install''s database.' -ForegroundColor Yellow } }   # -WhatIf = detect + plan: nothing is built or rolled
 try {
 
 $ErrorActionPreference = 'Stop'
@@ -278,17 +283,106 @@ function Add-SIUpdateBuildPoolFailure([string]$Text) {
 $bpLib = Join-Path $PSScriptRoot '_shared/SI-AcrBuildPool.ps1'
 if (Test-Path -LiteralPath $bpLib) { . $bpLib }
 
+# A SIZE THE CUSTOMER SET, as the update reads it (owner 2026-10-18: support sets it per install through the product's settings
+# path): the install database's value (cfg.Setting, solution scope -- the Settings page, setup\Set-SIProSetting.ps1). '' when
+# none is set. DATA-SI3-B004 / B011: never a file, never the updater job's variable (-EnvName is accepted and not read). The
+# database is read ONCE per update, every name below (and the job sizes SI_Bootstrap_Cpu_* / _Memory_* / _ReplicaTimeout_*)
+# in one parameterised statement, signed in with this update's own token; a database that cannot be read HOLDS the update
+# (step 1b: nothing built or rolled -- never fallback values).
+$script:SIUpdateProSettings = $null
+$script:SIUpdateProSettingsRaw = @{}
+$script:SIUpdateProSettingNames = @('SI_Bootstrap_SqlServiceObjective', 'SI_Bootstrap_WebAppCpu', 'SI_Bootstrap_WebAppMemory', 'WebAppAlwaysOn', 'SI_Updater_WebAppAlwaysOn')
+function ConvertFrom-SIUpdateSettingJson {
+    <# PURE. A cfg.Setting ValueJson ('"S2"', '2.5', 'null') -> its text ('' for none); text that is not JSON is taken as it is. #>
+    param([AllowNull()]$Json)
+    if ($null -eq $Json -or $Json -is [DBNull]) { return '' }
+    $raw = "$Json".Trim()
+    if (-not $raw) { return '' }
+    $v = $raw; try { $v = ConvertFrom-Json -InputObject $raw } catch { $v = $raw }
+    if ($null -eq $v) { return '' }
+    if ($v -is [double] -or $v -is [decimal] -or $v -is [single]) { return $v.ToString([Globalization.CultureInfo]::InvariantCulture) }
+    "$v".Trim()
+}
+# the tests' one seam for the install's database (gated on Pester, the guard's class-E rule -- DATA-IN-SQL-1 2b): a table of the
+# stored values (name -> its JSON value; '(edition)' = the recorded edition) instead of the database; -Save records into a list
+function Get-SIUpdateTestSettings { if ((Get-Module -Name Pester) -and $global:SI_UpdateTestSettings -is [System.Collections.IDictionary]) { $global:SI_UpdateTestSettings } else { $null } }
+function Get-SIUpdateSetting {
+    param([Parameter(Mandatory)][string]$Name, [string]$EnvName)
+    if ($null -eq $script:SIUpdateProSettings -and (Get-SIUpdateTestSettings)) {
+        $script:SIUpdateProSettings = @{}
+        $ts = Get-SIUpdateTestSettings
+        foreach ($k in @($ts.Keys)) {
+            if ([string]$k -eq '(edition)') { $script:SIUpdateRecordedEdition = ([string]$ts[$k]).Trim().ToLowerInvariant(); continue }
+            $script:SIUpdateProSettingsRaw[[string]$k] = $ts[$k]
+            $script:SIUpdateProSettings[[string]$k] = $(if ($null -eq $ts[$k]) { '' } elseif ($ts[$k] -is [double] -or $ts[$k] -is [decimal]) { $ts[$k].ToString([Globalization.CultureInfo]::InvariantCulture) } else { "$($ts[$k])".Trim() })
+        }
+    }
+    if ($null -eq $script:SIUpdateProSettings) {
+        $script:SIUpdateProSettings = @{}
+        $proSrv = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_SERVER'))".Trim(); if (-not $proSrv -and $globals.ContainsKey('SI_ProSqlServer')) { $proSrv = "$($globals['SI_ProSqlServer'])".Trim() }
+        $proDb = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_DATABASE'))".Trim(); if (-not $proDb -and $globals.ContainsKey('SI_ProSqlDatabase')) { $proDb = "$($globals['SI_ProSqlDatabase'])".Trim() }
+        if ($proSrv -and $proDb -and (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue)) {
+            if ($proSrv -notmatch '\.') { $proSrv = $proSrv + '.database.windows.net' }
+            $cn = $null
+            try {
+                $tok = ([string](Get-SIAzureToken -Resource 'https://database.windows.net/')).Trim()
+                if (-not $tok) { throw 'no access token for the database' }
+                $cn = New-Object System.Data.SqlClient.SqlConnection
+                $cn.ConnectionString = "Server=tcp:$proSrv,1433;Database=$proDb;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;"
+                $cn.AccessToken = $tok
+                $cn.Open(); $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 0
+                $ps = @(); $i = 0
+                foreach ($n in $script:SIUpdateProSettingNames) { $p = '@n{0}' -f $i; $null = $cmd.Parameters.AddWithValue($p, $n); $ps += $p; $i++ }
+                $cmd.CommandText = "IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT Name, ValueJson FROM cfg.Setting WHERE Scope = N'solution' AND (Name IN ({0}) OR Name LIKE N'SI[_]Bootstrap[_]Cpu[_]%' OR Name LIKE N'SI[_]Bootstrap[_]Memory[_]%' OR Name LIKE N'SI[_]Bootstrap[_]ReplicaTimeout[_]%'); IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'Edition'; IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT JSON_VALUE(Value, N'`$.ledgerSqlServer') AS LedgerSqlServer, JSON_VALUE(Value, N'`$.ledgerDatabase') AS LedgerDatabase FROM cfg.InstallState WHERE Name = N'InstallNames' AND ISJSON(Value) = 1;" -f ($ps -join ', ')
+                Invoke-SIUpdateSqlBeat -What 'the settings' -Action {
+                    $rd = $cmd.ExecuteReader()
+                    try { while ($rd.Read()) {
+                        $nm = [string]$rd.GetValue(0); $raw = $rd.GetValue(1)
+                        $script:SIUpdateProSettings[$nm] = ConvertFrom-SIUpdateSettingJson $raw
+                        $pv = $null; if ($null -ne $raw -and $raw -isnot [DBNull]) { try { $pv = ConvertFrom-Json -InputObject ([string]$raw) } catch { $pv = [string]$raw } }
+                        $script:SIUpdateProSettingsRaw[$nm] = $pv
+                    }
+                    # DATA-SI3-030: the install's recorded edition (cfg.InstallState 'Edition'), in the same statement
+                    if ($rd.NextResult() -and $rd.Read() -and -not $rd.IsDBNull(0)) { $script:SIUpdateRecordedEdition = ([string]$rd.GetValue(0)).Trim().ToLowerInvariant() }
+                    # DATA-SI3-B004 (review 3.1.112 B2): the identity ledger's server and database are the install's WIRING, kept in
+                    # its record (cfg.InstallState 'InstallNames') -- never a setting; read in the same statement so step 7 sizes it
+                    if ($rd.NextResult() -and $rd.Read()) {
+                        # (the two names of the list above; the statement's columns are named without the SI_ prefix)
+                        foreach ($wn in @($script:SIUpdateGlobalNames | Where-Object { $_ -like 'SI_Ledger*' })) {
+                            $wi = $rd.GetOrdinal(([string]$wn).Substring(3))
+                            if (-not $rd.IsDBNull($wi) -and "$($rd.GetValue($wi))".Trim() -and -not $script:SIUpdateProSettings.ContainsKey($wn)) { $script:SIUpdateProSettings[$wn] = "$($rd.GetValue($wi))".Trim(); $script:SIUpdateProSettingsRaw[$wn] = "$($rd.GetValue($wi))".Trim() }
+                        }
+                    }
+                    } finally { $rd.Dispose() }
+                }
+            } catch { $script:SIUpdateSettingsError = ("its database {0}/{1} could not be read ({2})" -f $proSrv, $proDb, $_.Exception.Message) }
+            finally { if ($cn) { $cn.Dispose() } }
+        } elseif ($proSrv -and $proDb) { $script:SIUpdateSettingsError = 'no sign-in for the install''s database here' }
+    }
+    if ($script:SIUpdateProSettings.ContainsKey($Name) -and "$($script:SIUpdateProSettings[$Name])".Trim()) { return "$($script:SIUpdateProSettings[$Name])".Trim() }
+    ''
+}
+$script:SIUpdateRecordedEdition = ''
+$script:SIUpdateSettingsError = ''
+function Get-SIUpdateRecordedEdition {
+    <# DATA-SI3-030. The install's RECORDED edition ('pro' | 'community' | ''), read with the settings (never a tag, never a file). #>
+    $null = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective'
+    if ($script:SIUpdateRecordedEdition -in 'pro', 'community') { return $script:SIUpdateRecordedEdition }
+    ''
+}
+function Get-SIUpdateSettingValue {
+    <# The stored value as its JSON type (a bool stays a bool, a list a list); $null when not set or not read. DATA-SI3-B004. #>
+    param([Parameter(Mandatory)][string]$Name)
+    $null = Get-SIUpdateSetting -Name $Name
+    if ($script:SIUpdateProSettingsRaw.ContainsKey($Name)) { return $script:SIUpdateProSettingsRaw[$Name] }
+    $null
+}
 # ---- 1. DETECT --------------------------------------------------------------------------------
 Step '1. DETECT'
-$customFile = Join-Path $solRoot 'config/SecurityInsight.custom.ps1'
+# DATA-SI3-B004: the install's settings this update decides with -- read from the install's DATABASE after the sign-in (step 1b
+# below), never from a file. $globals keeps the names the steps read; the database pointer comes first.
 $globals = @{}
-if (Test-Path -LiteralPath $customFile) {
-    # Read the customer's values in a child scope and keep only the names this script needs.
-    # #182: a line in the customer's config that fails HERE (a Key Vault read this identity cannot make, say)
-    # must not fail the update: the four names below are plain assignments, and everything the file set before
-    # the failure is already in place. Say it once and carry on.
-    try { & { . $customFile } 3>$null } catch { Warn ("config\SecurityInsight.custom.ps1 did not load completely here ({0}) -- continuing with what it set." -f $_.Exception.Message) }
-    foreach ($n in 'SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_SubscriptionId', 'SI_WorkspaceResourceId', 'SI_Bootstrap_UpdaterJob',
+$script:SIUpdateGlobalNames = @('SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_SubscriptionId', 'SI_WorkspaceResourceId', 'SI_Bootstrap_UpdaterJob',
                    # #507: the SQL databases this install uses, and a database size the customer set (step 7)
                    'SI_ProSqlServer', 'SI_ProSqlDatabase', 'SI_LedgerSqlServer', 'SI_LedgerDatabase', 'SI_Pro_DataSqlServer', 'SI_Pro_DataSqlDatabase',
                    'SI_Bootstrap_SqlServiceObjective',
@@ -310,20 +404,23 @@ if (Test-Path -LiteralPath $customFile) {
                    # the display names at an existing install (step 12): the switch, and the engine application's client id
                    'SI_Update_RenameDisplayNames', 'SI_SPN_AppId',
                    # #852: the install's Key Vault -- the sign-in front's key (step 9g)
-                   'SI_KeyVaultName') {
-        $v = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction Ignore
-        if ($null -ne $v) { $globals[$n] = $v }
-    }
-    # #509: a job size the customer set (step 8 keeps it)
-    foreach ($gvar in @(Get-Variable -Scope Global -ErrorAction Ignore | Where-Object { $_.Name -match '^SI_Bootstrap_(Cpu|Memory|ReplicaTimeout)_' })) {
-        if ($null -ne $gvar.Value) { $globals[$gvar.Name] = $gvar.Value }
-    }
+                   'SI_KeyVaultName',
+                   # DATA-SI3-B011: the updater's switches this script decides with (never the job's environment)
+                   'SI_Updater_KedaConvert', 'SI_Updater_IdentityCleanup', 'SI_Updater_WebAppAlwaysOn')
+# the database pointer: the updater job's own (SI_UPDATER_PRO_SQL_SERVER / _DATABASE, class A -- it runs this script), else the
+# parameters, else read over ARM after the sign-in (1b). A pointer found here is put where every step of this script reads it
+# (the updater's own pointer names, for this process only -- put back at the end)
+function Get-SIUpdatePointer { [pscustomobject]@{ Server = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_SERVER'))".Trim(); Database = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_DATABASE'))".Trim() } }
+$script:SIUpdatePointerSet = $false
+# the pointer this script set for itself (a person's run) is put back at the end (the updater's own is never touched)
+function Clear-SIUpdatePointer { foreach ($n in 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE') { [Environment]::SetEnvironmentVariable($n, $null) } }
+function Set-SIUpdatePointer([string]$Server, [string]$Database) {
+    [Environment]::SetEnvironmentVariable('SI_UPDATER_PRO_SQL_SERVER', $Server); [Environment]::SetEnvironmentVariable('SI_UPDATER_PRO_SQL_DATABASE', $Database)
+    $script:SIUpdatePointerSet = $true
 }
-# THE NIGHTLY SCHEDULE, the folder's part (setup/_shared/SI-NightlySchedule.ps1): a pipeline start time in this folder's config
-# files on a shipped value (23:30 Europe/Copenhagen, or the old 22:00) becomes 23:30 in the time zone of the install's Azure
-# region, once -- before the files are shared with the container jobs below (after the sign-in, which reads the region; with no
-# container hosting there is no region: Danish time). Only where the folder has its own config (an extracted release has
-# none). Never fails the update.
+if (-not (Get-SIUpdatePointer).Server -and "$SqlServer".Trim() -and "$SqlDatabase".Trim()) { Set-SIUpdatePointer "$SqlServer".Trim() "$SqlDatabase".Trim() }
+# THE NIGHTLY SCHEDULE (setup/_shared/SI-NightlySchedule.ps1): the database's part (cfg.Setting / cfg.JobFlow) -- DATA-SI3-B004:
+# no folder files are read or written
 $nightlyLib = Join-Path $PSScriptRoot '_shared/SI-NightlySchedule.ps1'
 $script:SINightlyRegion = $null
 if (Test-Path -LiteralPath $nightlyLib) { . $nightlyLib }
@@ -345,38 +442,120 @@ if (Test-Path -LiteralPath $snowStagingStatusLib) { . $snowStagingStatusLib }
 # #914 one route into ServiceNow: the older push's settings are named once and left in place (9o)
 $snowOneRouteLib = Join-Path $PSScriptRoot '_shared/SI-SnowOneRoute.ps1'
 if (Test-Path -LiteralPath $snowOneRouteLib) { . $snowOneRouteLib }
-function Invoke-SIUpdateNightlyFiles {
-    # -NoHosting: no container hosting, so no Azure region -- Danish time. With hosting, a region that could not be read leaves
-    # the files for the next update (never records Danish time for an install whose region is simply not read yet).
-    param([switch]$NoHosting)
-    if ($SizingOnly) { return }   # #756: the settings-only size check writes no config file
-    if (-not (Get-Command -Name Invoke-SINightlyPipelineFiles -ErrorAction SilentlyContinue)) { return }
-    if (-not $NoHosting -and -not ($script:SINightlyRegion -and "$($script:SINightlyRegion.Region)".Trim())) { return }
-    $rz = if ($script:SINightlyRegion) { $script:SINightlyRegion } else { Get-SINightlyRegionZone '' }
-    $nf = Invoke-SINightlyPipelineFiles -Root $solRoot -Zone $rz.Zone -Region $rz.Region -WhatIf:(-not $Apply -or $DetectOnly)
-    if (@($nf.Lines).Count -and $rz.Line) { Info $rz.Line }
-    foreach ($l in @($nf.Lines)) { if ($nf.Action -eq 'failed') { Warn $l } else { Info $l } }
-    # 9l: the 19:00 move of the folder's pipeline start, once, after the region step's files (owner 2026-10-21)
-    if (Get-Command -Name Invoke-SINightly1900PipelineFiles -ErrorAction SilentlyContinue) {
-        $n9 = Invoke-SINightly1900PipelineFiles -Root $solRoot -Zone $rz.Zone -Region $rz.Region -WhatIf:(-not $Apply -or $DetectOnly)
-        if (@($n9.Lines).Count -and $rz.Line -and -not @($nf.Lines).Count) { Info $rz.Line }
-        foreach ($l in @($n9.Lines)) { if ($n9.Action -eq 'failed') { Warn $l } else { Info $l } }
+# DATA-SI3-B004 THE SETTINGS MOVE (step 1d before the build, step 4c after the roll; container\updater\_shared\SI-UpdaterDataMove.ps1).
+# THIS release's own libraries, loaded here in this order on purpose: the updater that runs this script may be an older release
+# whose process already holds older functions of the same names (the settings writer before cfg.SettingSet) -- what is
+# dot-sourced here is what this script calls.
+$script:SIDataMoveOn = $false
+# S3 (review 3.1.112): the release carries the move -- a library of it that does not load HOLDS the
+# update at step 1d (si-upd-0829): never a build and a roll without the move and the database pointer
+$script:SIDataMoveLoadError = ''
+$dataMoveLib = Join-Path $solRoot 'container/updater/_shared/SI-UpdaterDataMove.ps1'
+if (Test-Path -LiteralPath $dataMoveLib) {
+    try {
+        foreach ($dl in 'engine/pro-settings/SI-Settings.ps1', 'engine/pro-settings/SI-V1Parity.ps1', 'engine/pro-settings/SI-ProSettings.ps1',
+                        'engine/_shared/SI-InstallRing.ps1', 'container/_shared/SI-ContainerConfig.ps1',
+                        # review 3.1.112 B2: the install's wiring -- its record (SI-InstallNames)
+                        'engine/_shared/SI-InstallNames.ps1') { . (Join-Path $solRoot $dl) }
+        # the close-loop's connector row (a Pro part, PUB-6: named only through the ONE seam). The Community copy does not carry
+        # it (the gate 3.1.112: loading it unconditionally held every Community update at step 1d). A Community install's jobs
+        # DO carry SI_VulnSync_* (the guided install), but no close-loop ever ran there: without this part the move records
+        # that and goes on (Invoke-SIDataMoveConnectorFill's guard; 3.1.114, the Community update proof)
+        if (-not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine/_shared/SI-ProParts.ps1') }
+        $dmConn = Get-SIProPartPath -Root $solRoot -Name 'cmdb.connector'
+        if ($dmConn) { . $dmConn }
+        . $dataMoveLib
+        $script:SIDataMoveOn = $true
+    } catch { $script:SIDataMoveLoadError = $_.Exception.Message; Warn ("the settings move could not be loaded ({0}) -- the update is held at step 1d" -f $_.Exception.Message) }
+}
+$script:SIDataMoveReads = $null
+function Get-SIUpdateDataMoveStore {
+    <# The install's database for the settings move: the update's one pointer (Get-SIUpdatePointer -- the updater job's
+       SI_UPDATER_PRO_SQL_*, -SqlServer / -SqlDatabase, or the pointer its updater job names). $null = none. #>
+    $ptr = Get-SIUpdatePointer; $srv = $ptr.Server
+    $db = $ptr.Database
+    if (-not $srv -or -not $db) { return $null }
+    New-SIDataMoveStore -Server $srv -Database $db -Token { Get-SIAzureToken -Resource 'https://database.windows.net/' }
+}
+function Get-SIUpdateRgTagEdition {   # the settings move's RgTag seam (evidence only): the resource group's edition tag (a GET, not a Container Apps write)
+        $g = Invoke-SIRestJson -Rest $rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $target.ResourceGroupName) -ApiVersion '2021-04-01') -AllowNotFound -What 'the resource group'
+        if (-not $g -or -not $g.PSObject.Properties['tags'] -or -not $g.tags) { return '' }
+        $tv = { param($n) $p = @($g.tags.PSObject.Properties | Where-Object { $_.Name -ieq $n }) | Select-Object -First 1; if ($p) { "$($p.Value)".Trim().ToLowerInvariant() } else { '' } }
+        if ((& $tv 'product') -eq 'si' -or (& $tv 'purpose') -eq 'securityinsight') { return (& $tv 'edition') }
+        '' }
+function Get-SIUpdateDataMoveSeams {
+    <# The settings move's Azure calls, through this update's one REST sign-in (api-version = the roll's own). #>
+    # (no closures: each call runs where this script's $rest / $sub / $target and its functions are in reach)
+    @{
+        ListJobs = { @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName) }
+        PatchJob = { param($Name, $Body) & $rest 'PATCH' (Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $sub, $target.ResourceGroupName, $Name) -ApiVersion $script:SIFastRollArmApi) $Body 'https://management.azure.com/' @{ 'Content-Type' = 'application/json' } }
+        RgTag    = { Get-SIUpdateRgTagEdition }
+        Log      = { param($m) Info $m }
     }
+}
+function Get-SIUpdateDataMoveDefaultPointer {
+    [pscustomobject]@{
+        Server   = (Get-SIUpdatePointer).Server
+        Database = (Get-SIUpdatePointer).Database
+        KeyVault = $(if ("$([Environment]::GetEnvironmentVariable('SI_UPDATER_KEY_VAULT'))".Trim()) { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_KEY_VAULT'))".Trim() } elseif ($globals.ContainsKey('SI_KeyVaultName')) { "$($globals['SI_KeyVaultName'])".Trim() } else { '' })
+    }
+}
+# 4c THE SETTINGS STRIP: the moved settings taken off every engine job that runs this release (or later) -- after the roll read
+# back, and on a run with no new code (a strip that did not finish is finished then). Never fails the update.
+function Invoke-SIUpdateDataMoveStrip {
+    param([string[]]$JobNames)
+    # EXPAND FIRST, CONTRACT LATER (Invardia ruling 2026-12-23): this release leaves SI_CFG_* and the moved job values on every
+    # job (unread), so a rollback to 3.1.111 still finds them -- the strip is SWITCHED OFF here ($script:SIDataMoveStripOn in
+    # container\updater\_shared\SI-UpdaterDataMove.ps1) and switched on by the later release, once every install runs 3.1.112+
+    if (-not $script:SIDataMoveStripOn) { return }
+    if (-not $script:SIDataMoveOn -or -not $rest -or $ImageOnly) { return }
+    try {
+        $st = Get-SIUpdateDataMoveStore
+        if (-not $st) { return }
+        if (-not $script:SIDataMoveReads) { $script:SIDataMoveReads = Get-SIDataMoveTreeReads -Root $solRoot }
+        $seams = Get-SIUpdateDataMoveSeams
+        if (-not @($JobNames).Count) { $JobNames = @(& $seams.ListJobs | Where-Object { @($_.properties.template.containers | Where-Object { [string]$_.image -match '/si-orchestrator[:@]' }).Count } | ForEach-Object { [string]$_.name }) }
+        $rel = (Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw).Trim()
+        $null = Invoke-SIDataMoveStrip -Seams $seams -Store $st -Root $solRoot -Release $rel -JobNames $JobNames -Reads $script:SIDataMoveReads -Apply:($Apply -and -not $DetectOnly) -MarkDone
+    } catch { Warn ("settings move: the moved settings were not taken off the jobs ({0}) -- harmless; the next update tries again" -f $_.Exception.Message) }
+}
+# (3.1.115) THE SETTINGS THAT WAITED FOR THIS RELEASE: step 1d keeps a value the running release does not know in the move's record --
+# written HERE, once every engine job read back on this release and the updater is 3.1.115 or later (an earlier one leaves them to the
+# post-roll run); also in the size pass: an update stopped in between. Never fails the update: this release reads a waiting value
+# from the record.
+function Invoke-SIUpdateDataMoveLate {
+    if (-not $script:SIDataMoveOn -or -not $rest -or $ImageOnly -or -not $Apply -or $DetectOnly) { return }
+    try {
+        $st = Get-SIUpdateDataMoveStore
+        if (-not $st) { return }
+        $null = Invoke-SIDataMoveLateRows -Seams (Get-SIUpdateDataMoveSeams) -Store $st -Catalog @(Get-SISettingsCatalog -SIRoot $solRoot) -Retired @(Get-SISettingsRetiredNames -SIRoot $solRoot) `
+                    -Root $solRoot -Release (Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw).Trim() -Reads $script:SIDataMoveReads
+    } catch { Warn ("settings move: the settings that waited for this release were not written now ({0}) -- the next run tries again" -f $_.Exception.Message) }
+}
+function Add-SIUpdateHeldSettings {
+    <# The values that still wait (step 1d) are this run's settings too: the updater's own switches among them apply now. A value in
+       the database wins. A record that cannot be read = $script:SIUpdateSettingsError (the caller holds the update). #>
+    param([Parameter(Mandatory)]$Store)
+    try {
+        $byName = Get-SIWaitingSettingMap -Catalog @(Get-SISettingsCatalog -SIRoot $solRoot)
+        foreach ($h in @(Get-SIDataMoveHeldRows -State (Read-SIDataMoveState -Store $Store -Strict))) {
+            $n = [string]$h.n; $v = Get-SIDataMoveField $h 'v'
+            if ([string]$h.s -ne 'solution' -or $null -eq $v -or $script:SIUpdateProSettingNames -notcontains $n -or $script:SIUpdateProSettingsRaw.ContainsKey($n)) { continue }
+            if (Get-SIWaitingSettingProblem -Row $h -ByName $byName) { continue }   # (named in the log by the move itself)
+            $script:SIUpdateProSettings[$n] = ConvertFrom-SIUpdateSettingJson $v
+            $script:SIUpdateProSettingsRaw[$n] = (Get-SIDataMoveRowValue -Row (ConvertFrom-SIDataMoveHeldRow -Held $h)).Value
+            if ($script:SIUpdateGlobalNames -contains $n) { $globals[$n] = Get-SIUpdateSettingValue -Name $n }
+        }
+    } catch { $script:SIUpdateSettingsError = $_.Exception.Message }
 }
 $target =Resolve-SIContainerUpdateTarget -ResourceGroupName $ResourceGroupName -AcrName $AcrName -SubscriptionId $SubscriptionId -Globals $globals
 if (-not $target) {
-    if ($Save) { throw '-Save needs the containers to save: pass -ResourceGroupName and -AcrName (and -SubscriptionId unless the config has SI_WorkspaceResourceId).' }
-    Invoke-SIUpdateNightlyFiles -NoHosting
-    Info 'No container hosting is configured for this install -- nothing to update (the engines run from this folder).'
+    if ($Save) { throw '-Save needs the containers to save: pass -ResourceGroupName, -AcrName and -SubscriptionId.' }
+    Info 'No container hosting given -- pass -ResourceGroupName, -AcrName and -SubscriptionId of the install (its settings are read from its database).'
     exit 0
 }
 $sub = $target.SubscriptionId
 Info ("resource group {0}, registry {1}" -f $target.ResourceGroupName, $target.AcrName)
-if ($Save) {
-    $saved = Save-SIContainerHostingConfig -ConfigPath $customFile -SubscriptionId $sub `
-        -ResourceGroupName $target.ResourceGroupName -AcrName $target.AcrName
-    Info ("saved in config\SecurityInsight.custom.ps1 ({0}) -- every later sync finds these containers." -f $(if ($saved.Changed) { 'written' } else { 'already there' }))
-}
 
 # #521: THE ONE SIGN-IN of this update -- SecurityInsight's own REST token client, no az, no module. The updater job's
 # identity (SI_UPDATER_*: managed identity or certificate), else the run's own sign-in from the config. A sign-in the
@@ -384,44 +563,115 @@ if ($Save) {
 $rest = $null; $signInError = ''
 try { $who = Connect-SIUpdateRest -SubscriptionId $sub; $rest = New-SIUpdateRestSeam; Info ("signed in to Azure over REST as {0}" -f $who) }
 catch { $signInError = $_.Exception.Message }
+
+# ---- 1b. THE INSTALL'S SETTINGS, FROM ITS DATABASE (DATA-SI3-B004) ----------------------------------------------------
+# no pointer yet: the install's updater job names it (read over ARM, as this sign-in); then every name above is read in ONE
+# statement (Get-SIUpdateSetting) -- a pointer not known or a database that cannot be read HOLDS the update (below)
+if (-not (Get-SIUpdatePointer).Server -and $rest -and -not (Get-SIUpdateTestSettings)) {
+    # (a pointer that cannot be read is one line; the hold below then stops the update)
+    try {
+        . (Join-Path $PSScriptRoot '_shared/SI-SetupInstallTarget.ps1')
+        $ptr = Resolve-SISetupInstall -SubscriptionId $sub -ResourceGroupName $target.ResourceGroupName -Script 'Invoke-SIContainerUpdate' `
+                    -Arm { param([string]$Path) Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com{0}?api-version=2024-03-01' -f $Path) -AllowNotFound }
+        if ($ptr.Ok) { Set-SIUpdatePointer $ptr.Server $ptr.Database; Info ("the install's database: {0}/{1} (named by its updater job)" -f $ptr.Server, $ptr.Database) }
+        else { Warn $ptr.Line }
+    } catch { Warn ("the install's database could not be found ({0})" -f $_.Exception.Message) }
+}
+$script:SIUpdateProSettingNames = @(@($script:SIUpdateProSettingNames) + @($script:SIUpdateGlobalNames) | Select-Object -Unique)
+function Read-SIUpdateGlobals {
+    <# The names the steps decide with, from the install's database into $globals (step 1b) -- and AGAIN after step 1d (S4, review
+       3.1.112, DATA-SI3-B011): the values the settings move just imported (the updater's own switches among them: the identity
+       clean-up, the queue conversion, the SQL size, ...) apply in the SAME run, never only from the next update on. #>
+    param([switch]$Again)
+    if ($Again) { $script:SIUpdateProSettings = $null; $script:SIUpdateProSettingsRaw = @{}; $script:SIUpdateRecordedEdition = ''; $script:SIUpdateSettingsError = '' }
+    foreach ($n in @($script:SIUpdateGlobalNames)) { $v = Get-SIUpdateSettingValue -Name $n; if ($null -ne $v) { $globals[$n] = $v } }
+    foreach ($n in @($script:SIUpdateProSettingsRaw.Keys)) { if ($n -match '^SI_Bootstrap_(Cpu|Memory|ReplicaTimeout)_' -and $null -ne $script:SIUpdateProSettingsRaw[$n]) { $globals[$n] = $script:SIUpdateProSettingsRaw[$n] } }
+}
+if ((Get-SIUpdatePointer).Server -or (Get-SIUpdateTestSettings)) { Read-SIUpdateGlobals }
+# (3.1.115) ... and the values that still wait in the settings move's record: they are this install's settings
+if ($script:SIDataMoveOn -and $rest -and (Get-SIUpdatePointer).Server -and -not (Get-SIUpdateTestSettings) -and -not $script:SIUpdateSettingsError) {
+    try { $waitStore = Get-SIUpdateDataMoveStore; if ($waitStore) { Add-SIUpdateHeldSettings -Store $waitStore } } catch { $script:SIUpdateSettingsError = $_.Exception.Message }
+}
+# DATA-SI3-B011 / B004: THE INSTALL'S DATABASE DECIDES EVERY SETTING THIS UPDATE ACTS ON. A database pointer that is not known,
+# or a database that cannot be read, HOLDS the update -- nothing built, nothing rolled, the install keeps the version it runs
+# (exit 1 with one line, the failure on the run report), as the settings move's own hold does. Never an update on fallback
+# values. (A sign-in that failed is said by its own step below.)
+if ($rest) {
+    $dbWhy = ''
+    if (Get-SIUpdateTestSettings) { $dbWhy = '' }
+    elseif (-not (Get-SIUpdatePointer).Server) { $dbWhy = 'the install''s database is not known (the updater job names no SI_UPDATER_PRO_SQL_SERVER / _DATABASE, and -SqlServer / -SqlDatabase were not given)' }
+    else { $null = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective'; $dbWhy = "$script:SIUpdateSettingsError" }
+    if ($dbWhy) {
+        $holdLine = ('the update is held: {0} -- nothing was built or changed; the install keeps the version it runs, and the next update tries again' -f $dbWhy)
+        Warn $holdLine
+        if ($null -eq $global:SI_UpdateFailures) { $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object] }
+        # si-upd-0829: the settings move's own code for "the database or the jobs could not be read" -- the same hold
+        $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = 'si-upd-0829'; Text = $holdLine })
+        exit 1
+    }
+}
+if ($Save -and (Get-Module -Name Pester) -and $global:SI_UpdateTestSaved -is [System.Collections.IList]) {
+    # (tests, gated on Pester: what would be saved in the install's database)
+    $null = $global:SI_UpdateTestSaved.Add([pscustomobject]@{ SubscriptionId = $sub; ResourceGroupName = $target.ResourceGroupName; AcrName = $target.AcrName })
+    Info "saved in the install's database (test) -- every later run finds these containers."
+} elseif ($Save) {
+    $sp = Get-SIUpdatePointer
+    if (-not $sp.Server) { throw ('-Save: the install''s database is not known -- give -SqlServer and -SqlDatabase') }
+    . (Join-Path $PSScriptRoot '_shared/SI-SetupInstallTarget.ps1')
+    $saved = Save-SIContainerHostingSql -Store (New-SISetupSqlStore -Server $sp.Server -Database $sp.Database -Token { [string](Get-SIAzureToken -Resource 'https://database.windows.net/') }) `
+                -By 'setup: Invoke-SIContainerUpdate -Save' -SubscriptionId $sub -ResourceGroupName $target.ResourceGroupName -AcrName $target.AcrName
+    Info ("saved in the install's database ({0}) -- every later run finds these containers." -f $(if ($saved.Changed) { 'written' } else { 'already there' }))
+}
 # the install's Azure region (its Container Apps environment, else its resource group) -> the nightly schedule's time zone
 # (#756 -SizingOnly: no config file is written, so neither the region nor the folder's schedule is read)
 if ($rest -and -not $SizingOnly -and (Get-Command -Name Get-SINightlyInstallRegion -ErrorAction SilentlyContinue)) {
     $script:SINightlyRegion = Get-SINightlyRegionZone (Get-SINightlyInstallRegion -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
 }
-Invoke-SIUpdateNightlyFiles
 
 # #1516: THE RESOURCE PROVIDERS, before any create of this update -- the install's one list (engine\_shared\SI-AzRest.ps1
-# Get-SIResourceProviderList; Pro adds Azure SQL), each not Registered registered and waited for (about 4 minutes at most).
+# Get-SIResourceProviderList; Pro adds Azure SQL, a private install Microsoft.Network), each not Registered registered and waited
+# for (about 4 minutes at most). A private install's network may be in another subscription: Microsoft.Network is checked there too, and
+# read (never registered) in the subscriptions of its central DNS zones and of its hub (INSTALL-PROVIDERS-1 point 4).
 # Never fails the update: one still registering is said, and the create that needs it registers and retries once itself.
 if ($rest -and $Apply -and -not $DetectOnly -and -not $SizingOnly -and (Get-Command -Name Invoke-SIResourceProviderEnsure -ErrorAction SilentlyContinue)) {
     try {
         $rpPro = [bool]((Get-Variable -Name SI_ProSqlServer -Scope Global -ValueOnly -ErrorAction Ignore) -or (Get-Variable -Name SI_Pro_DataSqlServer -Scope Global -ValueOnly -ErrorAction Ignore))
-        $rpGet = { param($Ns) $p = Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}?api-version=2021-04-01' -f $sub, $Ns) -AllowNotFound; if ($p) { [string]$p.registrationState } else { '' } }
-        $rpReg = { param($Ns) $null = Invoke-SIRestJson -Rest $rest -Method POST -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}/register?api-version=2021-04-01' -f $sub, $Ns) -Body '{}' -Headers @{ 'Content-Type' = 'application/json' } }
-        $rp = Invoke-SIResourceProviderEnsure -Namespace @(Get-SIResourceProviderList -Pro:$rpPro) -Get $rpGet -Register $rpReg
+        $rpSub = $sub; $rpPrivate = $false; $rpOther = @(); $rpNet = $null
+        $rpArm = { param([string]$Method, [string]$Path, $Body) Invoke-SIRestJson -Rest $rest -Method $Method -Uri $(if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }) -Body $Body -AllowNotFound }
+        try {
+            $rpLib = Join-Path $PSScriptRoot '_shared/SI-PrivateNetwork.ps1'
+            if (-not (Get-Command -Name Get-SIInstalledNetworkSubscriptions -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $rpLib)) { . $rpLib }
+            $rpState = Get-SIInstallPrivateState -Arm $rpArm -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $target.ResourceGroupName)
+            $rpPrivate = [bool]$rpState.Private
+            if ($rpPrivate) {
+                $rpNet = Get-SIInstalledNetworkSubscriptions -Arm $rpArm -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $target.ResourceGroupName) -VnetId ([string]$rpState.VnetId) -SubscriptionId $sub
+                $rpOther = @($rpNet.Network)
+            }
+        } catch { Info ("whether this installation has its own network could not be read before the resource providers were checked ({0})" -f $_.Exception.Message) }
+        $rpGet = { param($Ns) $p = Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}?api-version=2021-04-01' -f $rpSub, $Ns) -AllowNotFound; if ($p) { [string]$p.registrationState } else { '' } }
+        $rpReg = { param($Ns) $null = Invoke-SIRestJson -Rest $rest -Method POST -Uri ('https://management.azure.com/subscriptions/{0}/providers/{1}/register?api-version=2021-04-01' -f $rpSub, $Ns) -Body '{}' -Headers @{ 'Content-Type' = 'application/json' } }
+        $rp = Invoke-SIResourceProviderEnsure -Namespace @(Get-SIResourceProviderList -Pro:$rpPro -Private:$rpPrivate) -Get $rpGet -Register $rpReg
         foreach ($l in @($rp.Lines)) { if (@($rp.Pending).Count -or @($rp.Failed).Count) { Warn $l } else { Info $l } }
+        foreach ($rpSub in $rpOther) {
+            # another subscription the update may not read: said, nothing to do there -- a create that needs it says so
+            $rpSt = Get-SINetworkProviderLine -SubscriptionId $rpSub -Place 'the network of this installation' -Get { param($s) & $rpGet 'Microsoft.Network' }
+            if (-not $rpSt.Warn) { Info $rpSt.Text; continue }
+            $rp = Invoke-SIResourceProviderEnsure -Namespace @('Microsoft.Network') -Get $rpGet -Register $rpReg
+            foreach ($l in @($rp.Lines)) { $l2 = 'subscription {0}: {1}' -f $rpSub, $l; if (@($rp.Pending).Count -or @($rp.Failed).Count) { Warn $l2 } else { Info $l2 } }
+        }
+        if ($rpNet) {
+            foreach ($l in @($rpNet.Lines)) { Info $l }
+            foreach ($rpAt in @(@($rpNet.Zones | ForEach-Object { @{ Id = $_; Place = 'a DNS zone of its private endpoints' } }) + @($rpNet.Hub | ForEach-Object { @{ Id = $_; Place = 'a network it is peered with, such as the hub' } }))) {
+                $rpSub = [string]$rpAt.Id
+                $rpLine = Get-SINetworkProviderLine -SubscriptionId $rpSub -Place $rpAt.Place -Get { param($s) & $rpGet 'Microsoft.Network' }
+                if ($rpLine.Warn) { Warn $rpLine.Text } else { Info $rpLine.Text }
+            }
+        }
     } catch { Warn ("the resource providers could not be checked ({0}) -- a create that needs one registers it itself" -f $_.Exception.Message) }
 }
 
-# The install's customisation files (CMDB.csv, custom queries, exclusions, enrichment rules...) reach the container jobs
-# through its storage account, never through the image -- so a change made here since the last sync is shared now, whoever
-# rolls the image. Not on an install that keeps its configuration in the Pro settings database. Never fails the update.
-$ovAccount = [string](Get-Variable -Name SI_StorageAccount -Scope Global -ValueOnly -ErrorAction Ignore)
-$ovPro = (Get-Variable -Name SI_ProSqlServer -Scope Global -ValueOnly -ErrorAction Ignore) -and (Get-Variable -Name SI_ProSqlDatabase -Scope Global -ValueOnly -ErrorAction Ignore) -and
-         (Test-Path -LiteralPath (Join-Path $solRoot 'engine/pro-settings/SI-ProSettings.ps1'))
-$ovLib = Join-Path $solRoot 'container/_shared/SI-ContainerRunState.ps1'
-if ($ovAccount -and -not $ovPro -and -not $SizingOnly -and (Test-Path -LiteralPath $ovLib)) {
-    . $ovLib
-    if ($Apply -and -not $DetectOnly) {
-        if ($rest) {
-            $ov = Publish-SIContainerOverlay -Root $solRoot -AccountName $ovAccount -Rest $rest
-            if (@($ov.Failed).Count) { Warn $ov.Message } else { Info $ov.Message }
-        } else { Warn ("the customisation files were not shared: no Azure sign-in ({0})" -f $signInError) }
-    } else {
-        Info ("{0} customisation file(s) would be shared with the container jobs (re-run with -Apply)." -f @(Get-SIContainerOverlayFiles -Root $solRoot).Count)
-    }
-}
+# DATA-SI3-B004/B007: no customisation files are copied to the storage account any more -- every job reads its settings
+# and the customer's own items from the settings database.
 # Pro: once Upgrade-SIToPro.ps1 has installed the updater job, the JOB rolls these containers -- to what this
 # customer's ring approves. A roll from here would put them on whatever this folder holds instead.
 # #250: Pro -- the default templates (template pack 1.0), installed or kept current once the jobs run this tree.
@@ -444,56 +694,6 @@ function Install-SIUpdateDefaultTemplates {
     }
     0
 }
-# A SIZE THE CUSTOMER SET, as the update reads it (owner 2026-10-18: support sets it per install through the product's settings
-# path): the Pro database's value (cfg.Setting, solution scope -- the Settings page, setup\Set-SIProSetting.ps1) first, then the
-# install's config, then the updater job's variable (-EnvName). '' when none is set. The Pro database is read ONCE per update,
-# every name below in one parameterised statement, signed in with this update's own token; a database that cannot be read is
-# one line, and the config and the variable still count.
-$script:SIUpdateProSettings = $null
-$script:SIUpdateProSettingNames = @('SI_Bootstrap_SqlServiceObjective', 'SI_Bootstrap_WebAppCpu', 'SI_Bootstrap_WebAppMemory')
-function ConvertFrom-SIUpdateSettingJson {
-    <# PURE. A cfg.Setting ValueJson ('"S2"', '2.5', 'null') -> its text ('' for none); text that is not JSON is taken as it is. #>
-    param([AllowNull()]$Json)
-    if ($null -eq $Json -or $Json -is [DBNull]) { return '' }
-    $raw = "$Json".Trim()
-    if (-not $raw) { return '' }
-    $v = $raw; try { $v = ConvertFrom-Json -InputObject $raw } catch { $v = $raw }
-    if ($null -eq $v) { return '' }
-    if ($v -is [double] -or $v -is [decimal] -or $v -is [single]) { return $v.ToString([Globalization.CultureInfo]::InvariantCulture) }
-    "$v".Trim()
-}
-function Get-SIUpdateSetting {
-    param([Parameter(Mandatory)][string]$Name, [string]$EnvName)
-    if ($null -eq $script:SIUpdateProSettings) {
-        $script:SIUpdateProSettings = @{}
-        $proSrv = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_SERVER'))".Trim(); if (-not $proSrv -and $globals.ContainsKey('SI_ProSqlServer')) { $proSrv = "$($globals['SI_ProSqlServer'])".Trim() }
-        $proDb = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_PRO_SQL_DATABASE'))".Trim(); if (-not $proDb -and $globals.ContainsKey('SI_ProSqlDatabase')) { $proDb = "$($globals['SI_ProSqlDatabase'])".Trim() }
-        if ($proSrv -and $proDb -and (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue)) {
-            if ($proSrv -notmatch '\.') { $proSrv = $proSrv + '.database.windows.net' }
-            $cn = $null
-            try {
-                $tok = ([string](Get-SIAzureToken -Resource 'https://database.windows.net/')).Trim()
-                if (-not $tok) { throw 'no access token for the database' }
-                $cn = New-Object System.Data.SqlClient.SqlConnection
-                $cn.ConnectionString = "Server=tcp:$proSrv,1433;Database=$proDb;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;"
-                $cn.AccessToken = $tok
-                $cn.Open(); $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 0
-                $ps = @(); $i = 0
-                foreach ($n in $script:SIUpdateProSettingNames) { $p = '@n{0}' -f $i; $null = $cmd.Parameters.AddWithValue($p, $n); $ps += $p; $i++ }
-                $cmd.CommandText = "IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT Name, ValueJson FROM cfg.Setting WHERE Scope = N'solution' AND Name IN ({0});" -f ($ps -join ', ')
-                Invoke-SIUpdateSqlBeat -What 'the settings' -Action {
-                    $rd = $cmd.ExecuteReader()
-                    try { while ($rd.Read()) { $script:SIUpdateProSettings[[string]$rd.GetValue(0)] = ConvertFrom-SIUpdateSettingJson $rd.GetValue(1) } } finally { $rd.Dispose() }
-                }
-            } catch { Info ("settings: the Pro database's settings could not be read ({0}) -- the config and the job's variables count" -f $_.Exception.Message) }
-            finally { if ($cn) { $cn.Dispose() } }
-        }
-    }
-    if ($script:SIUpdateProSettings.ContainsKey($Name) -and "$($script:SIUpdateProSettings[$Name])".Trim()) { return "$($script:SIUpdateProSettings[$Name])".Trim() }
-    if ($globals.ContainsKey($Name) -and "$($globals[$Name])".Trim()) { return "$($globals[$Name])".Trim() }
-    if ($EnvName) { $v = [Environment]::GetEnvironmentVariable($EnvName); if ("$v".Trim()) { return "$v".Trim() } }
-    ''
-}
 # #507: THE SQL DATABASE SIZE (setup/_shared/SI-SqlTier.ps1) -- every update raises a Basic (or smaller-than-the-rule)
 # SI database to its size (#509: the Pro database S3, the identity ledger S1), by one online ARM PATCH of its sku. Without a
 # size the customer set it never lowers, and never touches a database above S3, on Premium, on vCore or in an elastic pool.
@@ -515,13 +715,14 @@ function Invoke-SIUpdateSqlTier {
         $sizeFrom = 'the directory'
         if ($null -eq $objects) { $objects = Get-SISqlTierObjectsFromJobs -Jobs @($script:SISqlTierJobs); $sizeFrom = 'the collection jobs'' size' }
         Info ("tenant size: {0}" -f $(if ($null -ne $objects) { '{0:N0}+ directory objects (from {1})' -f $objects, $sizeFrom } else { 'not readable by this identity (no directory read, no sized collection job)' }))
-        $override = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective' -EnvName 'SI_UPDATER_SQL_SERVICE_OBJECTIVE'
+        $override = Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective'
         $servers = @((& $envOr 'SI_UPDATER_PRO_SQL_SERVER'), (& $gv 'SI_ProSqlServer'), (& $gv 'SI_LedgerSqlServer'), (& $gv 'SI_Pro_DataSqlServer')) | Where-Object { $_ }
         $dbs = @((& $envOr 'SI_UPDATER_PRO_SQL_DATABASE'), (& $gv 'SI_ProSqlDatabase'), (& $gv 'SI_Pro_DataSqlDatabase')) | Where-Object { $_ }
         # the identity ledger: S1 at any tenant size (identifiers only; the record writes are in the Pro database)
         $ledger = @((& $gv 'SI_LedgerDatabase')) | Where-Object { $_ }
         # only a Pro install's database below its minimum is raised (to the minimum); a Community one never (owner 2026-11-30)
-        $sqlEdition = Resolve-SISqlTierEdition -Recorded (& $gv 'SI_Edition') -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName
+        # DATA-SI3-030: the RECORDED edition (cfg.InstallState 'Edition'), never a resource group tag
+        $sqlEdition = Resolve-SISqlTierEdition -Recorded (Get-SIUpdateRecordedEdition)
         Info ('SQL database size: the edition is {0}' -f $(if ($sqlEdition) { $sqlEdition } else { 'not known (treated as Community: no tier is raised)' }))
         $up = Invoke-SISqlTierUpgrade -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) `
                 -Objects $objects -Override $override -Band (Get-SISizingTenantBand -Counts $sqlCounts) -Edition $sqlEdition -WhatIf:(-not $Apply -or $DetectOnly)
@@ -584,9 +785,9 @@ function Invoke-SIUpdateKedaConvert {
     try {
         . $lib
         Step '9. QUEUE SCALING'
-        # ON for every install (owner 2026-10-10: "live for r1 and r2"); SI_UPDATER_KEDA_CONVERT = off on an install's updater
-        # job keeps that install on the PLAN only ("would move ..."), nothing changes there
-        $kcOn = -not ("$([Environment]::GetEnvironmentVariable('SI_UPDATER_KEDA_CONVERT'))".Trim() -match '^(?i)(0|false|off|no)$')
+        # ON for every install (owner 2026-10-10: "live for r1 and r2"); the setting SI_Updater_KedaConvert = off
+        # keeps that install on the PLAN only ("would move ..."), nothing changes there
+        $kcOn = -not ((Get-SIUpdateSetting -Name 'SI_Updater_KedaConvert') -match '^(?i)(0|false|off|no)$')   # DATA-SI3-B011: the setting, never the job's variable
         if ($Apply -and -not $DetectOnly -and -not $kcOn) { Info 'queue scaling: the plan only -- queue scaling is switched off for this install''s updater.' }
         $kcWhatIf = (-not $Apply -or $DetectOnly -or -not $kcOn)
         if (-not $rest) { $kcWhatIf = $true }   # no Azure sign-in here: the plan only
@@ -600,7 +801,7 @@ function Invoke-SIUpdateKedaConvert {
             try { $v = @(Get-SIArmJobList -Rest $kcRest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName); if ($v.Count) { $kcJobs = $v } } catch { }
         } else { $kcRest = { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 0; Body = '-WhatIf' } } }
         $kc = Invoke-SIKedaConvert -Rest $kcRest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $kcJobs -Globals $globals `
-                -UpdaterUseKeda ([string][Environment]::GetEnvironmentVariable('SI_UPDATER_USE_KEDA')) -WhatIf:$kcWhatIf
+                -UpdaterUseKeda '' -WhatIf:$kcWhatIf   # DATA-SI3-B011: SI_Bootstrap_UseKEDA from the database (in -Globals) only
         foreach ($l in @($kc.Lines)) { if ($l -match 'NOT moved|not checked|could not') { Warn $l } else { Info $l } }
     } catch { Warn ("queue scaling: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
@@ -625,7 +826,7 @@ function Invoke-SIUpdateRaWorkers {
         if (-not $rwWhatIf) { try { $v = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName); if ($v.Count) { $rwJobs = $v } } catch { } }
         $rwRest = if ($rwWhatIf) { { param($Method, $Uri, $Body, $Resource, $Headers) [pscustomobject]@{ Status = 0; Body = '-WhatIf' } } } else { $rest }
         $rw = Invoke-SIRaWorkerJobs -Rest $rwRest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $rwJobs -Globals $globals `
-                -UpdaterUseKeda ([string][Environment]::GetEnvironmentVariable('SI_UPDATER_USE_KEDA')) -UpdaterRaScaleOut ([string][Environment]::GetEnvironmentVariable('SI_UPDATER_RA_SCALE_OUT')) -WhatIf:$rwWhatIf
+                -UpdaterUseKeda '' -UpdaterRaScaleOut '' -WhatIf:$rwWhatIf   # DATA-SI3-B011: the settings (in -Globals) only
         foreach ($l in @($rw.Lines)) { if ($l -match 'NOT |not checked|could not') { Warn $l } else { Info $l } }
     } catch { Warn ("risk analysis workers: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
@@ -907,7 +1108,7 @@ function Invoke-SIUpdateWebAppSize {
         Step '8d. WEB APP SIZE (1 CPU / 2 GiB; 24 x 7 or on demand by WebAppAlwaysOn)'
         $webCpu = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppCpu'; $webMem = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppMemory'
         # WEBAPP-ONDEMAND-1: the setting WebAppAlwaysOn (the Settings page / the support script), recorded as the app's tag
-        $webOn = Get-SIUpdateSetting -Name 'WebAppAlwaysOn' -EnvName 'SI_UPDATER_WEBAPP_ALWAYSON'
+        $webOn = Get-SIUpdateSetting -Name 'WebAppAlwaysOn'; if (-not $webOn) { $webOn = Get-SIUpdateSetting -Name 'SI_Updater_WebAppAlwaysOn' }
         $r = Invoke-SIWebAppSize -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Name $name -Cpu $webCpu -Memory $webMem -AlwaysOn $webOn -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($r.Lines)) { if ($l -match 'NOT raised|NOT lowered|could not') { Warn $l } else { Info $l } }
     } catch { Warn ("web app size: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
@@ -967,7 +1168,7 @@ function Invoke-SIUpdateSizingRule {
         $dbs = @((& $envOr 'SI_UPDATER_PRO_SQL_DATABASE'), (& $gv 'SI_ProSqlDatabase'), (& $gv 'SI_Pro_DataSqlDatabase')) | Where-Object { $_ }
         $ledger = @((& $gv 'SI_LedgerDatabase')) | Where-Object { $_ }
         $sq = Invoke-SISizingSqlLower -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) `
-                -Band $band -Override (Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective' -EnvName 'SI_UPDATER_SQL_SERVICE_OBJECTIVE') -WhatIf:$wi
+                -Band $band -Override (Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective') -WhatIf:$wi
         foreach ($l in @($sq.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
         foreach ($i in @($sq.Items)) { $items.Add($i) }
         # the apps: the web app and the MCP app -- reserved and the 7-day peak; the MCP app only while AI is on
@@ -1127,8 +1328,8 @@ function Invoke-SIUpdateMissingJobs {
 function Invoke-SIUpdateDeadIdentities {
     if (-not $rest) { return }
     if (-not (Get-Command -Name Invoke-SIDeadIdentityCleanup -ErrorAction SilentlyContinue)) { $lib = Join-Path $PSScriptRoot '_shared/SI-LiveIdentities.ps1'; if (-not (Test-Path -LiteralPath $lib)) { return }; . $lib }
-    # the off-switch (SI_UPDATER_IDENTITY_CLEANUP = off on the updater job): a live problem is stopped without a release
-    if (-not (Test-SIDeadIdentityCleanupOn ([Environment]::GetEnvironmentVariable('SI_UPDATER_IDENTITY_CLEANUP')))) { Info 'identities: the clean-up of deleted identities is switched off (SI_UPDATER_IDENTITY_CLEANUP = off) -- nothing checked'; return }
+    # the off-switch (the setting SI_Updater_IdentityCleanup = off; DATA-SI3-B011): a live problem is stopped without a release
+    if (-not (Test-SIDeadIdentityCleanupOn (Get-SIUpdateSetting -Name 'SI_Updater_IdentityCleanup'))) { Info 'identities: the clean-up of deleted identities is switched off (SI_Updater_IdentityCleanup = off) -- nothing checked'; return }
     try {
         $r = Invoke-SIDeadIdentityCleanup -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -WhatIf:(-not $Apply -or $DetectOnly)
         if (-not @($r.Removed).Count -and -not @($r.Problems).Count -and -not @($r.Held).Count -and -not @($r.Soft).Count -and -not @($r.Lines | Where-Object { $_ -match 'would lose|nothing removed|exists \(its own read' }).Count) { return }
@@ -1221,13 +1422,6 @@ function Invoke-SIUpdateNightlySchedule {
             if (@($p9.Lines).Count) { Step '9l. NIGHTLY 19:00 (the daily pipeline)' }
             foreach ($l in @($p9.Lines)) { if ($p9.Action -eq 'failed') { Warn $l } else { Info $l } }
         }
-        # 9u #986: the pipeline's start time lives in the Pro database only -- its stale copy is removed from the jobs' settings
-        # (a start time the customer chose that exists only there is kept in the database first)
-        if ($rest -and (Get-Command -Name Invoke-SINightlyJobEnvCleanup -ErrorAction SilentlyContinue)) {
-            $je = Invoke-SINightlyJobEnvCleanup -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Sql $sql -WhatIf:$wi
-            if (@($je.Lines).Count) { Step '9u. THE PIPELINE''S START TIME (the database only)' }
-            foreach ($l in @($je.Lines)) { if ($je.Action -eq 'failed') { Warn $l } else { Info $l } }
-        }
     } catch { Warn ("nightly schedule: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
 # #830 THE REPORT-ROW COPY (setup/_shared/SI-ReportCopyDefault.ps1): the copy of the Risk Analysis report rows to Log Analytics
@@ -1319,7 +1513,7 @@ function Invoke-SIUpdateSummaryRebuild {
         }
         $sql = { param([string]$Query, $Params, [string]$Mode) & $open $proSrv $proDb $Query $Params }        # dynamic scope: this function's values
         $dataSql = { param([string]$Query, $Params, [string]$Mode) & $open $dataSrv $dataDb $Query $Params }
-        $r = Invoke-SISummaryGroupsRebuild -DataSql $dataSql -Sql $sql -Hash ([string](Get-SISummaryGroupingDefinition).Hash) -DataSyncInstalled $hasDataSync -WhatIf:(-not $Apply -or $DetectOnly) -FullRunFollows:("$([Environment]::GetEnvironmentVariable('SI_UPDATE_FULL_RUN_FOLLOWS'))".Trim() -eq '1')
+        $r = Invoke-SISummaryGroupsRebuild -DataSql $dataSql -Sql $sql -Hash ([string](Get-SISummaryGroupingDefinition).Hash) -DataSyncInstalled $hasDataSync -WhatIf:(-not $Apply -or $DetectOnly) -FullRunFollows:([bool]$global:SI_UpdateFullRunFollows)
         if (@($r.Lines).Count) { Step '9f. SUMMARY VIEWS' }
         foreach ($l in @($r.Lines)) { if ($r.Action -eq 'failed') { Warn $l } else { Info $l } }
         $global:SI_UpdateSummaryRebuild = $r
@@ -1972,6 +2166,8 @@ if ($SizingOnly) {
     catch { Info ("sizes: the jobs could not be listed ({0}) -- the job size is not checked this run" -f $_.Exception.Message) }
     $null = Invoke-SIUpdateSqlTier; $null = Invoke-SIUpdateJobSizing; $null = Invoke-SIUpdateWebAppSize; $null = Invoke-SIUpdateSizingRule
     Info 'sizes: the code is current -- the SQL database, job and web app sizes were checked against the settings; no image was built or rolled.'
+    # 4c: a strip an earlier update could not finish is finished now (only jobs that run this release, never an older image)
+    Invoke-SIUpdateDataMoveLate; Invoke-SIUpdateDataMoveStrip
     exit 0
 }
 
@@ -2012,10 +2208,14 @@ if ($Apply -and -not $DetectOnly -and -not $ImageOnly -and (Test-Path -LiteralPa
             $u = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }
             Invoke-SIRestJson -Rest $rest -Method $Method -Uri $u -Body $Body -AllowNotFound -What ('{0} {1}' -f $Method, ($Path -replace '\?.*$', ''))
         }
-        $pr = Invoke-SIUpdatePrivateRegistry -Arm $pnArm -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $acr.ResourceGroup) -RegistryId ([string]$acr.Id)
+        # the registry's sign-in user is the updater's own step in the same update (Start-SIUpdater.ps1, the post-roll run at
+        # the latest): ONE place decides it, writes its record and honours support's -- never changed or said here
+        $pr = Invoke-SIUpdatePrivateRegistry -Arm $pnArm -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $sub, $acr.ResourceGroup) -RegistryId ([string]$acr.Id) -AdminHandled
         if ($pr.Private) {
             Step '1b. PRIVATE REGISTRY'
             foreach ($l in @($pr.Lines)) { if ($pr.Ok) { Info $l } else { Warn $l } }
+            # started by hand (no updater run around it): that step is not in this run
+            if (-not (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue)) { Info 'the registry''s admin user is not handled in a run started by hand: the updater''s next run does it' }
             if (@($pr.Changed).Count) {
                 # the registry read at the start is stale now (its public access): read again, so the build picks the agent pool
                 $script:SIAcrRegistryCache = @{}
@@ -2058,6 +2258,64 @@ $tag     = Get-SIContainerImageTag -Version $version -ContentHash (Get-SIContain
 $newImage = ('{0}/si-orchestrator:{1}' -f $acr.LoginServer, $tag)
 Info "image for this tree: $newImage"
 
+# ---- 1d. SETTINGS MOVE (DATA-SI3-B004 / 030 / B011) -- BEFORE the build -----------------------------------------------------
+# The release this script belongs to reads settings from the database only. What every job runs with today -- its SI_CFG_*
+# values and the job values that are settings -- is kept (cfg.DataMoveSnapshot), imported where the database has no row
+# (an existing row is never changed), compared row by row (cfg.DataMoveResult), and the database pointer is put on every
+# engine job. ANY difference, or anything that could not be read: the update is HELD here -- nothing is built or rolled, the
+# install keeps the version it runs, the failure report carries si-upd-0828 / 0829 (the count and up to five names, never a
+# value), and the next nightly update tries again (container\updater\_shared\SI-UpdaterDataMove.ps1). -DetectOnly: the plan.
+$dm = $null
+function Stop-SIUpdateDataMoveHold {
+    <# S3 (review 3.1.112): the update is HELD at step 1d -- nothing built or rolled; the failure report carries -Code / -Text. #>
+    param([string]$Code, [string]$Text)
+    $global:SI_UpdateFirstWarn = $Text
+    Write-Host ("    {0}" -f $Text) -ForegroundColor Yellow
+    if ($null -eq $global:SI_UpdateFailures) { $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object] }
+    $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = $Code; Text = $Text })
+    exit 1
+}
+if ($script:SIDataMoveLoadError -and -not $ImageOnly) {
+    Step '1d. SETTINGS MOVE (the jobs'' settings into the database, compared row by row)'
+    $dmLine = ('the update is held: the settings move could not be loaded ({0}); nothing was changed -- the next nightly update tries again' -f $script:SIDataMoveLoadError)
+    if ($Apply -and -not $DetectOnly) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text $dmLine }
+    Info ("-DetectOnly: {0}" -f $dmLine)
+}
+if ($script:SIDataMoveOn -and -not $ImageOnly) {
+    Step '1d. SETTINGS MOVE (the jobs'' settings into the database, compared row by row)'
+    $dmApply = [bool]($Apply -and -not $DetectOnly)
+    $dmStore = $null; try { $dmStore = Get-SIUpdateDataMoveStore } catch { $dmStore = $null }
+    $dmSeams = Get-SIUpdateDataMoveSeams
+    # S3 (review 3.1.112): ONE job list for the move -- a list that cannot be read HOLDS the update (never an empty engine list
+    # that skips the pointer step); the move works on exactly this list (-Jobs)
+    $dmJobs = $null; $dmListError = ''
+    try { $dmJobs = @(& $dmSeams.ListJobs) } catch { $dmListError = $_.Exception.Message }
+    if ($dmListError -or $null -eq $dmJobs) {
+        $dmLine = ('the update is held: the settings move could not read the jobs ({0}); nothing was changed -- the next nightly update tries again' -f $dmListError)
+        if ($dmApply) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text $dmLine }
+        Info ("-DetectOnly: {0}" -f $dmLine); $dmJobs = @()
+    }
+    $dmEngine = @()
+    try { $dmEngine = @($dmJobs | Where-Object { @($_.properties.template.containers | Where-Object { ([string]$_.image).ToLowerInvariant().StartsWith(($acr.LoginServer + '/si-orchestrator').ToLowerInvariant()) }).Count } | ForEach-Object { [string]$_.name }) } catch { $dmEngine = @() }
+    $dmCatalog = @(); try { $dmCatalog = @(Get-SISettingsCatalog -SIRoot $solRoot) } catch { $dmCatalog = @() }
+    $dm = Invoke-SIDataMovePreRoll -Seams $dmSeams -Store $dmStore -Catalog $dmCatalog -Retired @(try { Get-SISettingsRetiredNames -SIRoot $solRoot } catch { }) -Root $solRoot `
+              -Release $version -JobList $dmJobs -EngineJobs $dmEngine -Default (Get-SIUpdateDataMoveDefaultPointer) -Reads $script:SIDataMoveReads -Apply:$dmApply
+    if ($dm.Hold -and $dmApply) {
+        $global:SI_UpdateFirstWarn = [string]$dm.Text
+        Write-Host ("    {0}" -f $dm.Text) -ForegroundColor Yellow
+        if ($null -eq $global:SI_UpdateFailures) { $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object] }
+        $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = [string]$dm.Code; Text = [string]$dm.Text })
+        exit 1
+    }
+    if ($dm.Hold) { Info ("-DetectOnly: the update would be HELD -- {0}" -f $dm.Text) }
+    # S4 (review 3.1.112, DATA-SI3-B011): what the move imported -- the updater's own switches too -- applies in THIS run
+    if ($dmApply -and -not $dm.Hold -and ((Get-SIUpdatePointer).Server -or (Get-SIUpdateTestSettings))) {
+        Read-SIUpdateGlobals -Again
+        if ($dmStore -and -not $script:SIUpdateSettingsError) { Add-SIUpdateHeldSettings -Store $dmStore }
+        if ($script:SIUpdateSettingsError) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text ('the update is held: the settings could not be read again after the settings move ({0}); nothing was built or rolled -- the next nightly update tries again' -f $script:SIUpdateSettingsError) }
+        Info 'the settings were read again after the move -- every step of this run uses what the database holds now'
+    }
+}
 $jobsRaw = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
 $script:SISqlTierJobs = @($jobsRaw)   # #507: the tenant-size fallback (the collection jobs setup sized for the tenant)
 $jobs = foreach ($j in $jobsRaw) {
@@ -2071,6 +2329,14 @@ if ($plan.Count -eq 0) {
     exit 0
 }
 $toUpdate = @($plan | Where-Object { $_.Action -eq 'update' })
+# S3 (review 3.1.112): NEVER this release's image on a job without its database pointer -- every engine job the roll changes
+# carries SI_SQL_SERVER / SI_SQL_DATABASE (put on by step 1d; read back here on the roll's own list), else the update is HELD
+# (only where the move had a database to point the jobs at: an install with no database named and no setting on its jobs moves
+# nothing and needs no pointer -- the move said so, State none)
+if ($script:SIDataMoveOn -and -not $ImageOnly -and $Apply -and -not $DetectOnly -and $dm -and [string]$dm.State -ne 'none') {
+    $noPtr = @(foreach ($u in $toUpdate) { $rj = @($jobsRaw | Where-Object { [string]$_.name -eq [string]$u.Name })[0]; if ($rj -and -not (Get-SIDataMoveCurrentPointer -Job $rj)) { [string]$u.Name } })
+    if ($noPtr.Count) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text ('the update is held: {0} job(s) carry no database pointer ({1}) -- this release reads its settings from the database only; nothing was built or rolled, the next nightly update tries again' -f $noPtr.Count, ($noPtr -join ', ')) }
+}
 # THE VERSION MARK (invardia-code-version): the release being rolled -- the build the updater names when it is a build of this
 # tree's VERSION, else that VERSION. Written on each job in the same PATCH as its image, and read back (Invoke-SIJobImageRoll)
 $codeVersion = $version
@@ -2112,7 +2378,7 @@ function Invoke-SIUpdateSelfMove {
 }
 # SEC-LANE-1 -ImageOnly: nothing after the roll (and the updater moves itself last, in the updater's short path)
 if ($toUpdate.Count -eq 0 -and $ImageOnly) { Info 'image-only update: every engine job runs this image already -- nothing to roll'; exit 0 }
-if ($toUpdate.Count -eq 0) { Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove; exit (Complete-SIUpdate) }
+if ($toUpdate.Count -eq 0) { Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove; Invoke-SIUpdateDataMoveStrip -JobNames @($plan | ForEach-Object { [string]$_.Name }); exit (Complete-SIUpdate) }
 if (-not $Apply -or $DetectOnly) { Info ("{0} job(s) would move to the new image. Re-run with -Apply to update." -f $toUpdate.Count); if ($ImageOnly) { exit 0 }; exit (Complete-SIUpdate) }
 
 # ---- 2. BUILD ---------------------------------------------------------------------------------
@@ -2242,6 +2508,22 @@ if ($failed.Count) {
         $back.Add([pscustomobject]@{ Name = $r.Name; Image = $r.Image; CodeVersion = [string]$codeBefore[[string]$r.Name] })
     }
     if ($back.Count) {
+        # ROLLBACK (Invardia 2026-12-23, DATA-SI3-B004): the jobs go back to the version each ran before -- when that is OLDER than
+        # the release that recorded the settings write block (its web app writes cfg.Setting directly), the block THIS release
+        # recorded is lifted first (container\updater\_shared\SI-UpdaterSettingDeny.ps1 Invoke-SIUpdaterSettingDenyLiftForRollback:
+        # audited, read back). A lift that fails = NO swap: one clear line, the failure on the run report.
+        $liftLib = [IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdaterSettingDeny.ps1')
+        $oldest = @($back | ForEach-Object { [string]$_.CodeVersion } | Where-Object { $_ -match '\d+\.\d+\.\d+' } | Sort-Object { [version]([regex]::Match($_, '\d+\.\d+\.\d+').Value) }) | Select-Object -First 1
+        if ($oldest -and (Test-Path -LiteralPath $liftLib)) {
+            . $liftLib
+            $liftStore = $null; try { $liftStore = Get-SIUpdateDataMoveStore } catch { $liftStore = $null }
+            $lift = Invoke-SIUpdaterSettingDenyLiftForRollback -Store $liftStore -SIRoot $solRoot -TargetVersion $oldest -Release $version -Log { param($m) Info $m }
+            if (-not $lift.Ok) {
+                Warn ([string]$lift.Line)
+                $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'restore'; Code = 'si-upd-0829'; Text = [string]$lift.Line })
+                exit 1
+            }
+        }
         foreach ($r in @(Invoke-SIJobImageRoll -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Targets $back.ToArray() -Jobs $nowList -RepoPrefix $repoPrefix -Log $rollLog)) {
             $prev = @($back | Where-Object { $_.Name -eq $r.Name })[0].Image
             if ($r.Ok) { Info ("{0} restored to {1}" -f $r.Name, $prev) }
@@ -2257,13 +2539,19 @@ if ($failed.Count) {
 Info ("{0} job(s) now run {1}." -f $toUpdate.Count, $tag)
 # SEC-LANE-1 -ImageOnly: the images only -- none of the steps after the roll, and the updater moves itself last (the updater)
 if ($ImageOnly) { Info 'image-only update: the engine jobs are done -- no step after the roll runs in an image-only update'; exit 0 }
+# (3.1.115) every engine job runs this release: the settings that waited for it are written now
+Invoke-SIUpdateDataMoveLate
 # every engine job read back healthy: the updater moves itself NOW, before the steps that follow (4b above)
 Invoke-SIUpdateSelfMove
+# 4c (DATA-SI3-B004): the moved settings off every engine job that now runs this release -- SWITCHED OFF in this release (expand
+# first, contract later: the jobs keep their old values, unread, so a rollback to 3.1.111 works); the later release switches it on
+Invoke-SIUpdateDataMoveStrip -JobNames @($plan | ForEach-Object { [string]$_.Name })
 # The update NEVER stops a running pipeline (owner 2026-10-16, reversing 2026-10-15: "i dont want it to stop it ... otherwise it
 # will newer complete on large env where it takes more than 24 hr to complete"). A run in progress finishes: a job already
 # running ends on the version it started with, every job started after the roll runs the new version.
 exit (Complete-SIUpdate)
 } finally {
+    if ($script:SIUpdatePointerSet) { Clear-SIUpdatePointer }   # a person's run: the pointer it set is put back
     if ($script:SIUpdateWatchOwn -and (Get-Command -Name Stop-SIUpdateWatch -ErrorAction SilentlyContinue)) { Stop-SIUpdateWatch }
     Stop-SIScriptRun -Run $siRun
 }

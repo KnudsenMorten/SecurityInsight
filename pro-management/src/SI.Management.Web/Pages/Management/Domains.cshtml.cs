@@ -45,7 +45,7 @@ public sealed class DomainsModel : PageModel
         var domains = Points.Select(p => p.Domain).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(d => d, StringComparer.OrdinalIgnoreCase).ToList();
         var shown = domains.Take(domains.Count > MaxSeries ? MaxSeries - 1 : MaxSeries).ToList();
         var series = shown.Select((d, i) => new ChartSeries(d,
-            days.Select(day => Points.Where(p => p.Day == day && p.Domain.Equals(d, StringComparison.OrdinalIgnoreCase)).Select(p => ScoreFormat.Round(p.AverageRiskScore)).FirstOrDefault()).ToList(), i + 1)).ToList();
+            days.Select(day => Points.Where(p => p.Day == day && p.Domain.Equals(d, StringComparison.OrdinalIgnoreCase)).Select(p => ScoreFormat.Round(Known(p))).FirstOrDefault()).ToList(), i + 1)).ToList();
         if (domains.Count > MaxSeries)
         {
             // several domains in one line: their combined average (every finding's score over every finding), never a sum
@@ -62,12 +62,18 @@ public sealed class DomainsModel : PageModel
 
     /// The Trends cells split by domain as one point per domain and day (the label Trends shows: "(none)" for no domain).
     public static IReadOnlyList<DomainTrendPoint> Build(IEnumerable<TrendCell> cells) =>
-        cells.Select(c => new DomainTrendPoint(c.Day, c.Dimension.Length == 0 ? "(none)" : c.Dimension, c.ScoreAverage, (int)c.Findings)).ToList();
+        cells.Select(c => new DomainTrendPoint(c.Day, c.Dimension.Length == 0 ? "(none)" : c.Dimension, c.ScoreAverage, (int)c.Findings, c.CollectionId)).ToList();
+
+    /// 3.1.122: the average of a day without a report's result is not known: a gap in the chart, never a point.
+    public static double? Known(DomainTrendPoint p) => Found.Of(p.CollectionId).InDomain(p.Domain).Complete ? p.AverageRiskScore : null;
+    /// The newest and the first point of a domain (their runs decide what the table can say).
+    public DomainTrendPoint Newest(string domain) => Points.Where(p => p.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase)).MaxBy(p => p.Day)!;
+    public DomainTrendPoint Oldest(string domain) => Points.Where(p => p.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase)).MinBy(p => p.Day)!;
 
     /// The combined average of several domains on one day, weighted by their findings.
     public static double? Average(IEnumerable<DomainTrendPoint> points)
     {
-        var withScore = points.Where(p => p.AverageRiskScore is not null && p.Findings > 0).ToList();
+        var withScore = points.Where(p => Known(p) is not null && p.Findings > 0).ToList();
         var n = withScore.Sum(p => (long)p.Findings);
         return n == 0 ? null : withScore.Sum(p => p.AverageRiskScore!.Value * p.Findings) / n;
     }

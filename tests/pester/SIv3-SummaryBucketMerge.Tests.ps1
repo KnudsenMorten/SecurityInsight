@@ -256,6 +256,31 @@ Describe 'shapes and guards' {
         $m.UniqueIssues | Should -Be 1
         $m.TotalIssues  | Should -Be 5
     }
+    It '#1786 sliced: the assets of the slices add up in every report that counts them as dcount(si_ci_id) -- never the largest slice''s number' {
+        $counting = @($script:Catalog.Reports | Where-Object { [string]$_.ReportQuery -match '\bAssetCount\s*=\s*dcount\(si_ci_id\)' })
+        $counting.Count | Should -BeGreaterThan 40
+        foreach ($rep in $counting) {
+            $q = [string]$rep.ReportQuery
+            $plan = Get-RASummaryMergePlan -Query $q
+            $rows = foreach ($s in @(@{ N = 3; A = 'a' }, @{ N = 2; A = 'b' })) {
+                $o = [ordered]@{}
+                foreach ($k in $plan.Keys) { $o[$k] = 'same' }
+                $o['AssetCount'] = $s.N; $o['TotalIssues'] = $s.N; $o['ImpactedAssets'] = $s.A
+                [pscustomobject]$o
+            }
+            $m = Merge-RASummaryBucketRows -Rows @($rows) -Query $q
+            @($m.Rows).Count | Should -Be 1 -Because $rep.ReportName
+            $m.Rows[0].AssetCount | Should -Be 5 -Because ('{0}: an asset is in one slice only' -f $rep.ReportName)
+        }
+    }
+    It '#1786 the risk weights over the group''s own columns are the same in every slice; over a column the merge works out they are not taken for that' {
+        $q = { param($field) "T`n| summarize TotalIssues = count(), cmdbName = min(tostring(cmdbName)) by CriticalityTier, cmdbCriticality`n" +
+               "| extend RF_W_x = case(tolower(tostring(column_ifexists(`"$field`", `"`"))) == `"critical`", 150, 100)`n| extend RiskScore_Weight_Factor = RF_W_x`n| extend RiskFactor_Weight = RiskScore_Weight_Factor" }
+        $p = Get-RASummaryMergePlan -Query (& $q 'cmdbCriticality')
+        foreach ($c in 'RF_W_x', 'RiskScore_Weight_Factor', 'RiskFactor_Weight') { $p.Derived[$c].Kind | Should -Be 'key' }
+        (Get-RASummaryMergePlan -Query (& $q 'noSuchColumn')).Derived['RiskFactor_Weight'].Kind | Should -Be 'key'
+        (Get-RASummaryMergePlan -Query (& $q 'cmdbName')).Derived['RiskFactor_Weight'].Kind | Should -Be 'unknown'
+    }
     It 'an unreadable by clause, or a key the rows lack, leaves the rows UNCHANGED' {
         $a = [pscustomobject]@{ K = 1; N = 1 }; $b = [pscustomobject]@{ K = 1; N = 2 }
         $r1 = Merge-RASummaryBucketRows -Rows @($a, $b) -Query "T | summarize N = count() by bin(TimeGenerated, 1d)"

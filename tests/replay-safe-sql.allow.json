@@ -713,13 +713,6 @@
       "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
     },
     {
-      "file": "engine/pro-settings/SI-ProSettingWrite.ps1",
-      "kind": "insert",
-      "target": "cfg.changelog",
-      "count": 1,
-      "reason": "harmless: a log / history row with its own identity key -- a redo after a COMMIT writes the same line a second time; nothing is counted, totalled or keyed from these rows (shown as history only)"
-    },
-    {
       "file": "engine/pro-settings/SI-SupportGrantSql.ps1",
       "kind": "insert",
       "target": "cfg.supportgrant",

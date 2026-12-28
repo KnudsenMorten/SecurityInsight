@@ -12,8 +12,16 @@
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
 
-$script:SIMailPdfRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$script:SIMailPdfState = @{ Loaded = $false; Error = $null }
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIMailPdfState {
+    <# Whether the PDF builder is loaded, and why not (Loaded, Error). #>
+    if ($null -eq $script:SIMailPdfState) {
+        $script:SIMailPdfState = @{ Loaded = $false; Error = $null }
+    }
+    $script:SIMailPdfState
+}
+$null = Get-SIMailPdfState
 
 function Get-SIPdfPackageManifest {
     <# The pinned package list (engine/_shared/pdf/SI.Pdf.packages.json). #>
@@ -49,9 +57,9 @@ function Find-SIPdfLibrary {
 
 function Import-SIPdfBuilder {
     <# Loads the PDF DLLs and compiles the ONE builder (SIMailPdf.cs) once per process. $true, or $false with the reason
-       in $script:SIMailPdfState.Error. Never throws. #>
+       in (Get-SIMailPdfState).Error. Never throws. #>
     param([string[]]$Dirs)
-    if ('SecurityInsight.Pdf.SIMailPdf' -as [type]) { $script:SIMailPdfState.Loaded = $true; return $true }
+    if ('SecurityInsight.Pdf.SIMailPdf' -as [type]) { (Get-SIMailPdfState).Loaded = $true; return $true }
     try {
         $lib = Find-SIPdfLibrary -Dirs $Dirs
         if (@($lib.Missing).Count) { throw ('the PDF library is not installed (missing: {0}; the images carry it in /opt/si/pdf)' -f (@($lib.Missing) -join ', ')) }
@@ -72,10 +80,10 @@ function Import-SIPdfBuilder {
         else { $netRefs = @(([string][AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')) -split [IO.Path]::PathSeparator | Where-Object { $_ -match '[\\/](System|Microsoft\.CSharp|netstandard|mscorlib)[^\\/]*\.dll$' }) }
         $refs = @(@($lib.Files.Values | ForEach-Object { [string]$_ }) + $netRefs)
         Add-Type -Path $src -ReferencedAssemblies $refs -IgnoreWarnings -ErrorAction Stop
-        $script:SIMailPdfState.Loaded = $true; $script:SIMailPdfState.Error = $null
+        (Get-SIMailPdfState).Loaded = $true; (Get-SIMailPdfState).Error = $null
         return $true
     } catch {
-        $script:SIMailPdfState.Error = $_.Exception.Message
+        (Get-SIMailPdfState).Error = $_.Exception.Message
         return $false
     }
 }
@@ -96,7 +104,7 @@ function New-SIMailPdf {
         The footer line names SecurityInsight and the environment (-Footer).
     #>
     param([string]$Title, [AllowEmptyString()][string]$Html, [string]$Footer = 'SecurityInsight')
-    if (-not (Import-SIPdfBuilder)) { return [pscustomobject]@{ Bytes = $null; Error = [string]$script:SIMailPdfState.Error } }
+    if (-not (Import-SIPdfBuilder)) { return [pscustomobject]@{ Bytes = $null; Error = [string](Get-SIMailPdfState).Error } }
     try {
         $bytes = [SecurityInsight.Pdf.SIMailPdf]::FromHtml($Title, $Html, $Footer)
         if (-not $bytes -or $bytes.Length -lt 100) { throw 'the PDF came out empty' }

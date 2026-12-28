@@ -379,23 +379,15 @@ function Invoke-SISqlTierPatch {
 
 function Resolve-SISqlTierEdition {
     <#
-        The install's edition for the SQL size rule: the edition the installer RECORDED (SI_Edition, -Recorded) wins; else the
-        resource group's 'edition' tag on a SecurityInsight group (tag product si or purpose securityinsight), read over -Rest.
-        'pro' | 'community' | '' (not known -- treated like Community: no tier is raised). Never throws.
+        The install's edition for the SQL size rule: the RECORDED edition (-Recorded: cfg.InstallState 'Edition', read by the
+        caller through the seam Get-SIRecordedEdition). DATA-SI3-030: a resource group tag is a label and is never read for this.
+        'pro' | 'community' | '' (not known -- treated like Community: no tier is raised). -Rest / -SubscriptionId /
+        -ResourceGroup: accepted for older callers, never used. Never throws.
     #>
     param([AllowEmptyString()][string]$Recorded = '', [scriptblock]$Rest, [string]$SubscriptionId, [string]$ResourceGroup)
     $r = "$Recorded".Trim().ToLowerInvariant()
     if ($r -in @('pro', 'community')) { return $r }
-    if (-not $Rest -or -not "$SubscriptionId".Trim() -or -not "$ResourceGroup".Trim()) { return '' }
-    try {
-        $g = Invoke-SIRestJson -Rest $Rest -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}?api-version=2021-04-01' -f $SubscriptionId, $ResourceGroup) -What 'the resource group'
-        if (-not $g -or -not $g.PSObject.Properties['tags'] -or -not $g.tags) { return '' }
-        $t = $g.tags
-        $tv = { param($n) $p = @($t.PSObject.Properties | Where-Object { $_.Name -ieq $n }) | Select-Object -First 1; if ($p) { "$($p.Value)".Trim().ToLowerInvariant() } else { '' } }
-        $ed = & $tv 'edition'
-        if (((& $tv 'product') -eq 'si' -or (& $tv 'purpose') -eq 'securityinsight') -and $ed -in @('pro', 'community')) { return $ed }
-        ''
-    } catch { '' }
+    ''
 }
 
 function Invoke-SISqlTierUpgrade {

@@ -143,7 +143,7 @@ if (-not $Arm) {
         # the install's database (where its run record and audit trail are), as its runner names it; reached only the
         # way it already answers from here -- never opened (a private install's database stays private)
         $db = Get-SIStopRunDatabase -Jobs $jobs -Flow (@($jobs | Where-Object { [string]$_.name -eq $script:SIStopRun.FlowJob })[0])
-        if (-not $db.Server -or -not $db.Database) { $sqlWhy = 'the install names no Pro database (its runs are kept in its storage)' }
+        if (-not $db.Server -or -not $db.Database) { $sqlWhy = 'the install''s jobs name no settings database (SI_SQL_SERVER / SI_SQL_DATABASE)' }
         else {
             try {
                 $cand = if ($support -and (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue)) {

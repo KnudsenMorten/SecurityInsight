@@ -253,7 +253,7 @@ Describe '#1540 (b) support goes down -> an open grant is closed at once (the he
         $calls[0] | Should -Match ([regex]::Escape((Get-SISupportGrantCallSql -Name Close)))
         $calls[0] | Should -Match '\|caj-si-heartbeat\|closed at once: Invardia says'
         $r.Closed | Should -Be 2; $r.RolesRemoved | Should -Be 2; $r.SessionsEnded | Should -Be 2; @($r.Failed).Count | Should -Be 0
-        $r.Line | Should -Be 'support access: closed at once -- Invardia says the support session is closed: 2 open grant marker(s) closed, 2 role membership(s) removed, 2 session(s) of the Support app ended; the read-only access stays'
+        $r.Line | Should -Be 'support access: closed at once -- Invardia says the support session is closed: 2 open grant marker(s) closed, 2 role membership(s) removed, 2 session(s) of the Support app ended; the read-only access stays (at support level None the database setup job removes it)'
         $bad = Invoke-SISupportGrantCloseNow -Databases ([ordered]@{ pro = $ok; ledger = { throw 'login failed' } }) -Reason 'x'
         @($bad.Failed).Count | Should -Be 1; $bad.Line | Should -Match 'NOT everywhere: ledger: login failed'
     }

@@ -141,6 +141,41 @@ Describe 'the size helpers are exact and never over-estimate' {
     }
 }
 
+Describe 'What the uncut text is made of is named, by name and size, when no lookup explains it (3.1.122)' {
+    BeforeAll {
+        $script:Big = 'SECRETVALUE' * 20000   # 220,000 characters
+        function New-Shape($Query, $Lookups) { $script:_RAHybridLookups = $Lookups; Get-RAHybridRequestShape -Query $Query -BucketCount 2 }
+    }
+    It 'a table text nobody recorded is named with its size, and its content is not' {
+        $link = "let _ciLink = datatable(a:string) [`n`"x;y`",`n];"
+        $q = "let SI_Some_Table_CL = datatable(a:string) [`n`"$script:Big`",`n];`n$link`nlet _users = ExposureGraphNodes;`n_users | count"
+        $l = @(@{ Name = '_ciLink'; Rows = 1; WireBytes = (Get-RARequestWireBytes -Text $link); Whole = $false })
+        $t = Format-RAUncutTextPieces -Query $q -Shape (New-Shape $q $l)
+        $t | Should -BeLike '; the largest pieces of the query text: SI_Some_Table_CL 215 KB, _users *'
+        $t | Should -Not -Match 'SECRETVALUE'
+        $t | Should -Not -Match '_ciLink [1-9]\d* KB' -Because 'what is split per part is not uncut text'
+    }
+    It 'text that got into a split lookup beyond its recorded rows shows under that lookup' {
+        $q = "let _ciLink = datatable(a:string) [`n`"$script:Big`",`n];`n_ciLink | count"
+        $p = @(Get-RAUncutTextPieces -Query $q -Lookups @(@{ Name = '_ciLink'; Rows = 1; WireBytes = 1000; Whole = $false }))
+        $p[0].Name | Should -Be '_ciLink'; $p[0].Bytes | Should -BeGreaterThan 218000
+    }
+    It 'the refusal carries it, and is still the one recognised error' {
+        $global:SI_HuntingRequestCapBytes = 100000
+        try {
+            $script:_RAHybridLookups = @()
+            $err = $null
+            try { Assert-RAHybridQueryFits -Query "let _odd = print a = `"$script:Big`";`n_odd" -BucketCount 2 } catch { $err = $_ }
+            Test-RALookupTooLargeError -Err $err | Should -BeTrue
+            [string]$err.Exception.Message | Should -Match 'the query text is needed whole in every part of the query -- .*cannot make it fit; the largest pieces of the query text: _odd 215 KB$'
+        } finally { $global:SI_HuntingRequestCapBytes = $null }
+    }
+    It 'nothing is added when a lookup that goes whole explains the size' {
+        $q = "let _pairs = datatable(a:string) [`n`"$script:Big`",`n];`n_pairs | count"
+        Format-RAUncutTextPieces -Query $q -Shape (New-Shape $q @(@{ Name = '_pairs'; Rows = 1; WireBytes = 220050; Whole = $true })) | Should -Be ''
+    }
+}
+
 Describe 'CERTAIN -- a lookup copied whole that is larger than one request fails the report before anything is sent' {
     BeforeEach {
         Reset-State

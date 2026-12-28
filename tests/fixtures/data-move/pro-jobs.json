@@ -1,0 +1,886 @@
+{
+  "value": [
+    {
+      "name": "caj-si-flow",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ENGINE",
+                  "value": "flow"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-endpoint-producer",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ENGINE",
+                  "value": "endpoint"
+                },
+                {
+                  "name": "SI_ROLE",
+                  "value": "producer"
+                },
+                {
+                  "name": "SI_ASSET_LIMIT",
+                  "value": "500"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-endpoint-worker",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ENGINE",
+                  "value": "endpoint"
+                },
+                {
+                  "name": "SI_ROLE",
+                  "value": "worker"
+                },
+                {
+                  "name": "SI_ASSET_LIMIT",
+                  "value": "500"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-identity",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ENGINE",
+                  "value": "identity"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-risk-analysis-detailed",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ROLE",
+                  "value": "ra"
+                },
+                {
+                  "name": "SI_ENGINE",
+                  "value": "risk-analysis-detailed"
+                },
+                {
+                  "name": "SI_RA_SEND_MAIL",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_RA_MODE",
+                  "value": "Detailed"
+                },
+                {
+                  "name": "SI_CFG_AutoBucketMax",
+                  "value": "8"
+                },
+                {
+                  "name": "SMTP_PASSWORD",
+                  "secretRef": "smtp-password"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-heartbeat",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ENGINE",
+                  "value": "heartbeat"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlServer",
+                  "value": "server.database.windows.net"
+                },
+                {
+                  "name": "SI_CFG_SI_ProSqlDatabase",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_CFG_SI_KeyVaultName",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_CFG_AI_MaxAttempts",
+                  "value": "3"
+                },
+                {
+                  "name": "SI_CFG_CsaAttributeSet",
+                  "value": "Security"
+                },
+                {
+                  "name": "SI_CFG_DedupeKeyCandidates",
+                  "value": "[\"DeviceId\",\"Name\"]"
+                },
+                {
+                  "name": "SI_CFG_SI_AISummary_Mode",
+                  "value": "Consistent"
+                },
+                {
+                  "name": "SI_CFG_SI_CVE_MinCvssScore",
+                  "value": "7.5"
+                },
+                {
+                  "name": "SI_CFG_SI_PrestageInfra",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_StorageAccount",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_CFG_SI_EnableAI_endpoint",
+                  "value": "true"
+                },
+                {
+                  "name": "SI_CFG_SI_Pipeline_StartTime",
+                  "value": "22:00"
+                },
+                {
+                  "name": "SI_CFG_SI_Operator_Note",
+                  "value": "hello"
+                },
+                {
+                  "name": "SI_STORAGE_ACCOUNT",
+                  "value": "stsitest"
+                },
+                {
+                  "name": "SI_UAMI_CLIENTID",
+                  "value": "00000000-0000-0000-0000-000000000001"
+                },
+                {
+                  "name": "OPENAI_APIKEY",
+                  "secretRef": "openai-apikey"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-index-build",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-orchestrator:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_ROLE",
+                  "value": "index-build"
+                },
+                {
+                  "name": "SI_UPDATER_PRO_SQL_SERVER",
+                  "value": "server"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-updater",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "v3.1.110-abc"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-updater:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_UPDATER_RESOURCE_GROUP",
+                  "value": "rg-si-example"
+                },
+                {
+                  "name": "SI_UPDATER_SUBSCRIPTION_ID",
+                  "value": "00000000-0000-0000-0000-0000000000aa"
+                },
+                {
+                  "name": "SI_UPDATER_PRO_SQL_SERVER",
+                  "value": "server"
+                },
+                {
+                  "name": "SI_UPDATER_PRO_SQL_DATABASE",
+                  "value": "sqldb-si"
+                },
+                {
+                  "name": "SI_UPDATER_KEY_VAULT",
+                  "value": "kv-si-example"
+                },
+                {
+                  "name": "SI_UPDATER_RING",
+                  "value": "2"
+                },
+                {
+                  "name": "SI_UPDATER_IMAGE_PRUNE",
+                  "value": "off"
+                },
+                {
+                  "name": "SI_UPDATER_WAIT_MINUTES",
+                  "value": "45"
+                },
+                {
+                  "name": "SI_UPDATER_CERT_PASSWORD",
+                  "value": "PlainSecretValue-DoNotStore-1"
+                },
+                {
+                  "name": "SI_UPDATER_TOKEN_HINT",
+                  "value": "eyJhbGciOiJIUzI1NiJ9dummy.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+                },
+                {
+                  "name": "SI_UPDATER_CERT_PFX_B64",
+                  "secretRef": "updater-pfx"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-image-check",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "v3.1.110-abc"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-updater:v3.1.110-abc",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "SI_UPDATER_RESOURCE_GROUP",
+                  "value": "rg-si-example"
+                },
+                {
+                  "name": "SI_UPDATER_MODE",
+                  "value": "image-check"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "caj-si-image-update",
+      "type": "Microsoft.App/jobs",
+      "tags": {
+        "product": "si",
+        "invardia-code-version": "3.1.110"
+      },
+      "properties": {
+        "provisioningState": "Succeeded",
+        "configuration": {
+          "triggerType": "Manual",
+          "replicaTimeout": 3600,
+          "replicaRetryLimit": 0,
+          "secrets": [
+            {
+              "name": "smtp-password",
+              "keyVaultUrl": "https://kv-si-example.vault.azure.net/secrets/smtp",
+              "identity": "id"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "main",
+              "image": "acrsiexample.azurecr.io/si-image-update:1",
+              "resources": {
+                "cpu": 1.0,
+                "memory": "2Gi"
+              },
+              "env": [
+                {
+                  "name": "IU_CHANNEL",
+                  "value": "ring2"
+                },
+                {
+                  "name": "IU_STAGE",
+                  "value": "prod"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

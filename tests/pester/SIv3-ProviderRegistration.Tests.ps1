@@ -36,12 +36,14 @@ Describe 'the refusal is told and its provider named (pure)' {
         Get-SIArmMissingRegistrationNamespace -Message 'MissingSubscriptionRegistration' -Uri "https://management.azure.com/subscriptions/$($script:Sub)/resourceGroups/r/providers/Microsoft.Sql/servers/s?api-version=1" | Should -Be 'Microsoft.Sql'
         Get-SIArmMissingRegistrationNamespace -Message 'x' -Uri 'https://management.azure.com/subscriptions/x' | Should -Be ''
     }
-    It 'the ONE list: the guided install''s list is the engine''s; Pro adds Azure SQL; no network provider' {
+    It 'the ONE list: the guided install''s list is the engine''s; Pro adds Azure SQL; only a private install adds the network provider' {
         (@(Get-SIResourceProviderList) -join ',') | Should -Be 'Microsoft.App,Microsoft.OperationalInsights,Microsoft.Insights,Microsoft.ContainerRegistry,Microsoft.ManagedIdentity,Microsoft.KeyVault,Microsoft.Storage'
         @(Get-SIResourceProviderList -Pro) | Should -Contain 'Microsoft.Sql'
         @(Get-SIResourceProviderList -Pro) | Should -Not -Contain 'Microsoft.Network'
+        @(Get-SIResourceProviderList -Private) | Should -Contain 'Microsoft.Network'
+        @(Get-SIResourceProviderList -Private) | Should -Not -Contain 'Microsoft.Sql'
         $sa = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-SetupAzure.ps1'))
-        $sa | Should -Match 'Get-SIResourceProviderList -Pro:\$Pro'
+        $sa | Should -Match 'Get-SIResourceProviderList -Pro:\$Pro -Private:\$Private'
         $sa | Should -Not -Match "'Microsoft\.ManagedIdentity', 'Microsoft\.KeyVault'" -Because 'the list is written once, in SI-AzRest.ps1'
     }
 }
@@ -88,17 +90,55 @@ Describe 'a create refused for a provider that is not registered: register, wait
         { Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create' } | Should -Throw '*MissingSubscriptionRegistration*'
         @($script:Calls | Where-Object { $_ -like 'POST */register' }).Count | Should -Be 1
     }
-    It 'an identity that may not register is not waited for: the create''s error stands at once' {
+    It '3.1.121 an account that may not register, and the provider reads <State>: somebody else registered it -- waited for, and the write sent once more' -ForEach @(
+        @{ State = 'Registering'; States = @('Registering', 'Registering', 'Registered'); Sleeps = 1 }, @{ State = 'Registered'; States = @('Registered', 'Registered'); Sleeps = 0 }) {
         $script:RegisterRefused = $true
+        $States | ForEach-Object { $script:States.Enqueue($_) }
         $script:PutAnswers.Enqueue((Resp 409 $script:Refusal))
-        { Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create' } | Should -Throw '*MissingSubscriptionRegistration*'
-        @($script:Calls | Where-Object { $_ -like 'sleep *' }).Count | Should -Be 0
+        [int](Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create').StatusCode | Should -Be 200
+        @($script:Calls | Where-Object { $_ -like 'PUT *' }).Count | Should -Be 2
+        @($script:Calls | Where-Object { $_ -like 'POST */register' }).Count | Should -Be 1
+        @($script:Calls | Where-Object { $_ -like 'sleep *' }).Count | Should -Be $Sleeps
     }
-    It 'a provider that never reads Registered: waited for at most the wait time, then the create''s error' {
+    It '3.1.121 an account that may not register, and the provider reads <State>: not waited for, one clear line instead of Azure''s own 409' -ForEach @(
+        @{ State = 'NotRegistered' }, @{ State = 'Unregistered' }, @{ State = '' }) {
+        $script:RegisterRefused = $true
+        1..4 | ForEach-Object { $script:States.Enqueue($State) }
+        $script:PutAnswers.Enqueue((Resp 409 $script:Refusal))
+        $e = ''; try { $null = Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create' } catch { $e = $_.Exception.Message }
+        $e | Should -Match ('MissingSubscriptionRegistration -- the resource provider Microsoft\.App is not registered in subscription {0} \(it reads {1}\), and this account could not register it \(HTTP 403\)' -f $script:Sub, $(if ($State) { $State } else { 'no answer' }))
+        $e | Should -Match 'An Owner or Contributor of the subscription registers it \(Azure portal: .*Then run the same command again: it goes on from here'
+        $e | Should -Not -Match 'is not registered to use namespace' -Because 'never Azure''s raw 409'
+        @($script:Calls | Where-Object { $_ -like 'sleep *' }).Count | Should -Be 0
+        @($script:Calls | Where-Object { $_ -like 'PUT *' }).Count | Should -Be 1
+        # a caller that takes the 409 back itself (the updater's REST client) reads the same line
+        $script:PutAnswers.Enqueue((Resp 409 $script:Refusal))
+        $r = Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -AllowStatus 409
+        [int]$r.StatusCode | Should -Be 409
+        ($r.Content | ConvertFrom-Json).error.message | Should -Match '^the resource provider Microsoft\.App is not registered in subscription .*run the same command again'
+    }
+    It 'a provider that never reads Registered: waited for at most the wait time, the write sent once more, and the error names the provider and what goes on' {
+        1..20 | ForEach-Object { $script:States.Enqueue('Registering') }
+        $script:PutAnswers.Enqueue((Resp 409 $script:Refusal)); $script:PutAnswers.Enqueue((Resp 409 $script:Refusal))
+        $e = ''; try { $null = Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create' } catch { $e = $_.Exception.Message }
+        $e | Should -Match 'MissingSubscriptionRegistration'
+        $e | Should -Match ('had not finished registering the resource provider Microsoft\.App in subscription {0} after 1 minutes' -f $script:Sub)
+        $e | Should -Match 'Run the same command again'
+        @($script:Calls | Where-Object { $_ -eq 'sleep 10' }).Count | Should -Be 6 -Because 'SI_ArmProviderWaitSeconds = 60, every 10 s'
+        @($script:Calls | Where-Object { $_ -like 'PUT *' }).Count | Should -Be 2
+    }
+    It 'still Registering after the wait, but this region is ready: the second try answers and nothing is an error' {
         1..20 | ForEach-Object { $script:States.Enqueue('Registering') }
         $script:PutAnswers.Enqueue((Resp 409 $script:Refusal))
-        { Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create' } | Should -Throw '*MissingSubscriptionRegistration*'
-        @($script:Calls | Where-Object { $_ -eq 'sleep 10' }).Count | Should -Be 6 -Because 'SI_ArmProviderWaitSeconds = 60, every 10 s'
+        [int](Invoke-SIAzRestRequest -Method PUT -Uri $script:Put -Body '{}' -What 'create').StatusCode | Should -Be 200
+    }
+    It 'the wait is 15 minutes with a line every minute when nothing else is set' {
+        Remove-Variable -Scope Global -Name SI_ArmProviderWaitSeconds
+        1..200 | ForEach-Object { $script:States.Enqueue('Registering') }
+        $said = @(Invoke-SIArmProviderRegisterWait -SubscriptionId $script:Sub -Namespace 'Microsoft.App' 6>&1)
+        $r = @($said | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] })[0]
+        $r.Accepted | Should -BeTrue; $r.Registered | Should -BeFalse; $r.Waited | Should -Be 900
+        @($said | Where-Object { "$_" -match 'still waiting for Azure to finish registering Microsoft\.App -- \d+ min so far' }).Count | Should -Be 15
     }
     It 'a GET and any other 409 are not touched (no register, no retry)' {
         $script:PutAnswers.Enqueue((Resp 409 '{"error":{"code":"Conflict","message":"exists"}}'))
@@ -127,12 +167,46 @@ Describe 'the provider step of the update (Invoke-SIResourceProviderEnsure) and 
         (@($r.Pending) -join ',') | Should -Be 'Microsoft.App'
         ($r.Lines -join "`n") | Should -Match 'still registering after 20 s'
     }
+    It '3.1.121 the update reads where a running private install''s network, DNS zones and hub are (INSTALL-PROVIDERS-1 points 1 and 4): each other subscription once, a failed read is a line' {
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-PrivateNetwork.ps1')
+        $own = '11111111-1111-1111-1111-111111111111'; $net = '22222222-2222-2222-2222-222222222222'; $dns = '33333333-3333-3333-3333-333333333333'; $hub = '55555555-5555-5555-5555-555555555555'
+        $rg = "/subscriptions/$own/resourceGroups/rg-si"; $vnet = "/subscriptions/$net/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-a"
+        $zone = { param($s, $z) [pscustomobject]@{ properties = [pscustomobject]@{ privateDnsZoneConfigs = @([pscustomobject]@{ properties = [pscustomobject]@{ privateDnsZoneId = "/subscriptions/$s/resourceGroups/rg-dns/providers/Microsoft.Network/privateDnsZones/$z" } }) } } }
+        $peer = { param($s) [pscustomobject]@{ properties = [pscustomobject]@{ remoteVirtualNetwork = [pscustomobject]@{ id = "/subscriptions/$s/resourceGroups/rg-hub/providers/Microsoft.Network/virtualNetworks/vnet-hub" } } } }
+        $fail = @{ Zones = $false; Net = $false }
+        $arm = { param($Method, $Path, $Body)
+            if ($Method -ne 'GET') { throw "only read: $Method" }
+            if ($Path -like '*/privateDnsZoneGroups/*') { if ($fail.Zones) { throw 'HTTP 403' }; if ($Path -like '*/pe-si-vault/*') { return (& $zone $dns 'privatelink.vaultcore.azure.net') }; if ($Path -like '*/pe-si-registry/*') { return (& $zone $own 'privatelink.azurecr.io') }; return $null }
+            if ($Path -like "$vnet*") { if ($fail.Net) { throw 'HTTP 403' }; return [pscustomobject]@{ properties = [pscustomobject]@{ virtualNetworkPeerings = @((& $peer $hub), (& $peer $dns)) } } }
+            throw "unexpected $Path" }.GetNewClosure()
+        $r = Get-SIInstalledNetworkSubscriptions -Arm $arm -ResourceGroupId $rg -VnetId $vnet -SubscriptionId $own
+        @($r.Network) | Should -Be @($net); @($r.Zones) | Should -Be @($dns); @($r.Hub) | Should -Be @($hub); @($r.Lines).Count | Should -Be 0
+        $fail.Zones = $true; $fail.Net = $true
+        $r = Get-SIInstalledNetworkSubscriptions -Arm $arm -ResourceGroupId $rg -VnetId $vnet -SubscriptionId $own
+        @($r.Network) | Should -Be @($net); @($r.Zones).Count | Should -Be 0; @($r.Hub).Count | Should -Be 0
+        ($r.Lines -join "`n") | Should -Match 'DNS zones .* could not be read \(HTTP 403\)'
+        ($r.Lines -join "`n") | Should -Match 'network of this installation could not be read \(HTTP 403\)'
+    }
+    It '3.1.121 a zone''s or hub''s subscription is only read: Registered = nothing to do, another state = who registers it, not readable = said; never a stop' {
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-PrivateNetwork.ps1')
+        $l = Get-SINetworkProviderLine -SubscriptionId 's1' -Place 'a DNS zone' -Get { param($s) 'Registered' }
+        $l.Warn | Should -BeFalse; $l.Text | Should -Be 'Microsoft.Network is registered in subscription s1, where a DNS zone is'
+        $l = Get-SINetworkProviderLine -SubscriptionId 's1' -Place 'a DNS zone' -Get { param($s) 'NotRegistered' }
+        $l.Warn | Should -BeTrue; $l.Text | Should -Match '^Microsoft\.Network reads NotRegistered in subscription s1, where a DNS zone is -- the update goes on\. An Owner or Contributor of that subscription registers it'
+        foreach ($g in { param($s) throw 'HTTP 403' }, { param($s) '' }) { $l = Get-SINetworkProviderLine -SubscriptionId 's1' -Place 'a DNS zone' -Get $g; $l.Warn | Should -BeFalse; $l.Text | Should -Match 'could not be read in subscription s1.*the update goes on$' }
+        # the update: the network's subscription is registered where it is missing, the zones' and the hub's are only read
+        $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1')).Replace("`r", '')
+        $u | Should -Match 'Get-SIInstalledNetworkSubscriptions -Arm \$rpArm'
+        $a = $u.IndexOf('foreach ($rpAt in @(@($rpNet.Zones'); $a | Should -BeGreaterThan 0; $b = $u.IndexOf('the resource providers could not be checked', $a)
+        $u.Substring($a, $b - $a) | Should -Not -Match 'ProviderEnsure|rpReg|throw|exit'
+    }
     It 'the update runs it with the one list after its sign-in, before its creates, only on -Apply' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
-        $i = $u.IndexOf('Invoke-SIResourceProviderEnsure -Namespace @(Get-SIResourceProviderList -Pro:$rpPro)')
+        $i = $u.IndexOf('Invoke-SIResourceProviderEnsure -Namespace @(Get-SIResourceProviderList -Pro:$rpPro -Private:$rpPrivate)')
         $i | Should -BeGreaterThan 0
         $i | Should -BeGreaterThan $u.IndexOf('$rest = New-SIUpdateRestSeam')
         $i | Should -BeLessThan $u.IndexOf("Step '2. BUILD'")
+        $u | Should -Match ([regex]::Escape('foreach ($rpSub in $rpOther)')) -Because 'a private install''s network can be in another subscription'
         $u | Should -Match ([regex]::Escape('if ($rest -and $Apply -and -not $DetectOnly -and -not $SizingOnly -and (Get-Command -Name Invoke-SIResourceProviderEnsure'))
     }
 }

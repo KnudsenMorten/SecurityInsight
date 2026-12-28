@@ -17,9 +17,9 @@
 
     This is the switch from the first to the second: it installs (or refreshes) the updater job and records it as the
     Pro edition's; with the licence installed, the job asks Invardia's install route. It reads the container
-    hosting your setup SAVED in config\SecurityInsight.custom.ps1 and your engine identity, and runs
-    setup\Install-SIUpdaterJob.ps1 with them. On success it records the updater job in the saved hosting block; from
-    then on setup\Invoke-SIContainerUpdate.ps1 leaves the containers to the job.
+    hosting your setup recorded in the install's DATABASE (DATA-SI3-B004: never a settings file) and your engine identity,
+    and runs setup\Install-SIUpdaterJob.ps1 with them. On success it records the updater job and the Pro edition there
+    (cfg.InstallEditionSet, one way, audited); from then on setup\Invoke-SIContainerUpdate.ps1 leaves the containers to the job.
 
     Without -Apply nothing changes: the plan is printed, including anything missing.
 
@@ -31,9 +31,11 @@
 .PARAMETER CertSecretName
     Without -UseManagedIdentity: the Key Vault secret holding the SPN certificate (PFX) the updater signs in with.
 .PARAMETER KeyVaultName
-    Your Key Vault. Default: SI_KeyVaultName from your config.
+    Your Key Vault. Default: SI_KeyVaultName from the install's settings.
 .PARAMETER EnvName
     The Container Apps environment, when your saved hosting predates SI_Bootstrap_EnvName.
+.PARAMETER SqlServer
+    The install's database server (with -SqlDatabase). Not given: the updater job of -ResourceGroupName names it.
 .PARAMETER GrantSpnRoles
     Passed to Install-SIUpdaterJob.ps1: grant the identity what the updater needs on the registry, resource group and vault.
 .PARAMETER Apply
@@ -55,6 +57,11 @@ param(
     [string]$EnvName,
     [string]$JobName = 'caj-si-updater',
     [switch]$GrantSpnRoles,
+    # DATA-SI3-B004: the install's database (its settings and the hosting are read there)
+    [string]$SqlServer,
+    [string]$SqlDatabase,
+    [string]$SubscriptionId,
+    [string]$ResourceGroupName,
     [switch]$Apply
 )
 
@@ -68,16 +75,15 @@ $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot '_shared/SI-ContainerUpdate.ps1')
 
-$customFile = Join-Path $solRoot 'config/SecurityInsight.custom.ps1'
-if (-not (Test-Path -LiteralPath $customFile)) { throw 'config\SecurityInsight.custom.ps1 not found -- run setup first; it saves the container hosting this upgrade reuses.' }
-# Read the customer's values in a child scope and keep only the names needed (the same way Invoke-SIContainerUpdate.ps1 does).
-try { & { . $customFile } 3>$null } catch { Write-Host ("config\SecurityInsight.custom.ps1 did not load completely here ({0}) -- continuing with what it set." -f $_.Exception.Message) -ForegroundColor Yellow }
-$globals = @{}
-foreach ($n in 'SI_Bootstrap_SubscriptionId', 'SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_AcrName', 'SI_Bootstrap_EnvName', 'SI_Bootstrap_Location',
-               'SI_Bootstrap_UpdaterJob', 'SI_WorkspaceResourceId', 'SI_KeyVaultName', 'SpnKeyVaultName', 'SI_SPN_AppId', 'SI_SPN_TenantId') {
-    $v = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction Ignore
-    if ($null -ne $v) { $globals[$n] = $v }
-}
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's hosting and settings from its DATABASE -- never a settings file
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
+if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure -SubscriptionId $SubscriptionId }
+$inst = Get-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $(if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }) -ResourceGroupName $ResourceGroupName -Script 'Upgrade-SIToPro'
+if (-not $inst.Ok) { throw $inst.Line }
+$globals = Read-SIContainerHostingSql -Settings $inst.Settings -Store $inst.Store
+if ($ResourceGroupName -and -not $globals.ContainsKey('SI_Bootstrap_ResourceGroupName')) { $globals['SI_Bootstrap_ResourceGroupName'] = $ResourceGroupName }
+if ($SubscriptionId -and -not $globals.ContainsKey('SI_Bootstrap_SubscriptionId')) { $globals['SI_Bootstrap_SubscriptionId'] = $SubscriptionId }
 if (-not (Resolve-SIContainerUpdateTarget -Globals $globals)) {
     throw 'This install has no container hosting saved -- the updater job updates CONTAINERS. (An install made before 3.0.0 records its containers once with: .\setup\Invoke-SIContainerUpdate.ps1 -ResourceGroupName <rg> -AcrName <acr> -Save)'
 }
@@ -88,7 +94,7 @@ foreach ($k in $plan.Args.Keys) { Write-Host ("    {0,-20} {1}" -f $k, $(if ($pl
 $already = Get-SIUpdaterManagedJob -Globals $globals
 if ($already) { Write-Host ("    already upgraded: '{0}' owns the rollout -- re-running refreshes it in place." -f $already) }
 if (@($plan.Missing).Count) {
-    throw ('Missing: {0}. Pass them as parameters (-KeyVaultName, -EnvName), or set SI_SPN_AppId / SI_SPN_TenantId in config\SecurityInsight.custom.ps1.' -f (@($plan.Missing) -join ', '))
+    throw ('Missing: {0}. Pass them as parameters (-KeyVaultName, -EnvName), or set SI_SPN_AppId / SI_SPN_TenantId on the Settings page.' -f (@($plan.Missing) -join ', '))
 }
 if (-not $Apply) {
     Write-Host '    nothing changed -- re-run with -Apply to install the updater job.'
@@ -98,12 +104,26 @@ if (-not $Apply) {
 
 $install = @{} + $plan.Args
 $install['JobName'] = $JobName
+# the updater job reads the install's database (its ring, its switches, the recorded edition)
+$install['ProSqlServer'] = $inst.Server; $install['ProSqlDatabase'] = $inst.Database
 if ($UseManagedIdentity) { $install['UseManagedIdentity'] = $true }
 if ($UpdateRing -ge 0) { $install['UpdateRing'] = $UpdateRing }
 if ($GrantSpnRoles) { $install['GrantSpnRoles'] = $true }
 & (Join-Path $PSScriptRoot 'Install-SIUpdaterJob.ps1') @install -Apply
-# Only after the job exists: record it, so the Community update stops rolling these containers.
-$saved = Save-SIContainerHostingConfig -ConfigPath $customFile -SubscriptionId $plan.Args.SubscriptionId -ResourceGroupName $plan.Args.ResourceGroupName `
+# Only after the job exists: record it -- and the Pro edition (DATA-SI3-030: one way, audited) -- in the install's database.
+$saved = Save-SIContainerHostingSql -Store $inst.Store -By 'setup: Upgrade-SIToPro' -SubscriptionId $plan.Args.SubscriptionId -ResourceGroupName $plan.Args.ResourceGroupName `
     -AcrName $plan.Args.AcrName -EnvName $plan.Args.EnvName -Location ([string]$globals['SI_Bootstrap_Location']) -UpdaterJob $JobName
-Write-Host ("[OK]   upgraded: '{0}' now updates these containers on your ring ({1})." -f $JobName, $(if ($saved.Changed) { 'recorded in config\SecurityInsight.custom.ps1' } else { 'already recorded' })) -ForegroundColor Green
+# Security review 3.1.112 finding 5 (DATA-SI3-030): Pro is recorded ONLY with a valid SecurityInsight Pro licence that names this
+# tenant (Test-SIProLicenceSummary: the updater's signature-checked summary) -- a Pro record connects the install to Invardia for
+# good and never goes back, so the script alone never makes it. Without one, nothing is recorded: the updater records Pro on its
+# next run once a valid licence is installed (Invoke-SIUpdaterEditionFromLicence).
+if (-not (Get-Command -Name Test-SIProLicenceSummary -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-InstallEdition.ps1')) }
+if (Test-SIProLicenceSummary -Summary (Read-SIInstallLicenceSummary -Store $inst.Store)) {
+    $ed = Set-SIRecordedEdition -Store $inst.Store -Edition pro -SetBy 'setup: Upgrade-SIToPro' -Reason 'upgraded to SecurityInsight Pro updates, with a valid Pro licence for this tenant' -Evidence @{ script = 'Upgrade-SIToPro'; updaterJob = $JobName; licence = 'valid, this tenant' }
+} else {
+    $ed = [pscustomobject]@{ Outcome = 'not recorded' }
+    if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
+    Write-Host ('[--]   the edition is NOT recorded as Pro: no valid SecurityInsight Pro licence for this tenant is installed ({0}). The updater records Pro on its next run once one is.' -f (Get-SIProPartRelative -Name 'licence.set' -Windows)) -ForegroundColor Yellow
+}
+Write-Host ("[OK]   upgraded: '{0}' now updates these containers on your ring ({1}; edition {2})." -f $JobName, $(if ($saved.Changed) { 'recorded in the install''s database' } else { 'already recorded' }), $ed.Outcome) -ForegroundColor Green
 } finally { Stop-SIScriptRun -Run $siRun }

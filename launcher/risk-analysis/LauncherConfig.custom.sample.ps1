@@ -44,8 +44,6 @@
 # ----- METHOD 2: SPN + secret stored in Azure Key Vault ------------------------
 # $global:SpnTenantId     = '<your-tenant-id-guid>'
 # $global:SpnClientId     = '<your-app-client-id-guid>'
-# $global:SpnKeyVaultName = '<kv-name>'
-# $global:SpnSecretName   = 'SecurityInsight-Secret'
 
 # ----- METHOD 3: SPN + certificate (thumbprint in local cert store) ------------
 # $global:SpnTenantId              = '<your-tenant-id-guid>'

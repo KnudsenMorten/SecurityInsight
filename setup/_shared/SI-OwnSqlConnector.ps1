@@ -23,6 +23,7 @@
     PURE planning (Get-SIOwnSqlConnectorPlan) over a SQL seam.
 #>
 
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
 $script:SIOwnSqlConnector = @{
     By     = 'SecurityInsight update'
     Reason = 'SecurityInsight''s own SQL vulnerability target is always on (apply, create and close): in test mode it records nothing and Changes & trends stays empty (owner decision 2026-10-21)'
@@ -117,7 +118,7 @@ function Invoke-SIOwnSqlConnectorOn {
         $done = New-Object System.Collections.Generic.List[string]
         foreach ($n in @($plan.Change)) {
             $a = Get-SIOwnSqlConnectorSql -Statement Apply -Name $n
-            $o = & $norm (& $Sql $a.Sql $a.Params 'reader')
+            $o = & $norm (Invoke-SISqlWriteUnit -Invoke $Sql -Sql $a.Sql -Params $a.Params -Mode reader)
             if (@($o | Where-Object { [string]$_.Outcome -eq 'changed' }).Count) { $done.Add($n) }
         }
         # READ BACK: every own SQL target the plan moved must now be on

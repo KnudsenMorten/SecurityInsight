@@ -79,6 +79,14 @@ $global:SIArmStoreFake = {
     $toKey = ($b.Contains('properties') -and $b['properties'] -and $b['properties'].Contains('encryption') -and [string]$b['properties']['encryption']['keySource'] -eq 'Microsoft.Keyvault') -or
              ($p -match '(?i)/encryptionProtector/current$' -and [string]$b['properties']['serverKeyType'] -eq 'AzureKeyVault')
     if ($toKey -and $S.RefuseKeyAccess -gt 0) { $S.RefuseKeyAccess--; throw 'Azure answered 400: AzureKeyVaultMissingPermissions -- the identity does not have the required permissions on the key' }
+    if ($Method -eq 'PATCH' -and $key -match '^(.+)/providers/microsoft\.resources/tags/default$' -and $S.Items.Contains($Matches[1])) {
+        # Azure's tags call: Merge into the resource's own tags
+        if ($S['RefuseTags']) { throw 'Azure answered 403: RequestDisallowedByPolicy' }
+        if ([string]$b['operation'] -cne 'Merge') { throw 'the fake knows Merge only' }
+        $res = $S.Items[$Matches[1]]; if (-not $res.Contains('tags') -or $null -eq $res['tags']) { $res['tags'] = [ordered]@{} }
+        foreach ($t in @($b['properties']['tags'].Keys)) { $res['tags'][$t] = $b['properties']['tags'][$t] }
+        return $null
+    }
     if ($Method -eq 'PATCH') {
         if (-not $S.Items.Contains($key)) { throw ('Azure answered 404 to PATCH {0}' -f $p) }
         Merge-SIArmStoreHash $S.Items[$key] $b

@@ -269,6 +269,8 @@ builder.Services.AddRazorPages(o =>
 // #1400 every export handler reads ONE snapshot of the Pro database over one connection, and says what it found about itself
 // (DataAccess/ExportSession.cs) -- inside the audit scope, so its notes are on the export's audit row
 .AddMvcOptions(m => m.Filters.Add<SI.Management.Web.Data.ExportSessionPageFilter>())
+// 3.1.122 what the figures of the page are made without, read once before its handler (Pages/Shared/Found.cs)
+.AddMvcOptions(m => m.Filters.Add<SI.Management.Web.Pages.FoundPageFilter>())
 // ONE WEB APP, BOTH VERSIONS (owner 2026-10-18): a paid page or handler without a Pro licence is refused HERE, server side, on
 // every request (Licensing/ProFeatures.cs) -- after the audit filter, so a refused change is on the audit trail as refused.
 .AddMvcOptions(m => m.Filters.Add<SI.Management.Web.Licensing.ProFeaturePageFilter>())
@@ -388,6 +390,10 @@ builder.Services.AddSingleton<ICloseLoopReader, SqlCloseLoopReader>();
 builder.Services.AddMemoryCache();
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSingleton<IProSql, ExecutorProSql>();
+// 3.1.121 how old each report shown is: the ONE source for the pages, the exports, the mails and the assistant (after the
+// Core's own registration, which this one replaces)
+builder.Services.AddSingleton<IReportAgeSource, SI.Management.Web.Collection.WebReportAges>();
+builder.Services.AddSingleton<SI.Management.Web.Collection.ISwitchedOffReports, SI.Management.Web.Collection.SqlSwitchedOffReports>();   // 3.1.121: what a page of a switched-off report says
 // What the views over the CURRENT data read is kept per DATA VERSION: the data sync's mark plus a few narrow figures of the
 // tables they read (asked at most every few seconds). A page of All CIs, the findings per CI, the findings per finding key,
 // the records, the correlation figures and trend, the findings browser's pivot and the tier-0 ranking is read once until
@@ -508,6 +514,8 @@ builder.Services.AddSingleton<DimensionMappingPreview>();   // #772 the sub-CI /
 builder.Services.AddSingleton<SI.Management.Web.Settings.PatchCycleSettings>();   // #772 the patch cycle's threshold in words (a view's scope line)
 // Settings > Updates: claim the install key again (one request row, written through cfg.InstallKeyClaimAgainRequest)
 builder.Services.AddSingleton<InstallKeyClaimAgain>();
+// DATA-SI3-B011: Settings > Updates: accept a release's manual step (one approved cfg.ConfigApproval row the updater takes once)
+builder.Services.AddSingleton<UpdaterManualStepAccept>();
 // the first sign-in on this web app, recorded once per process for the updater's move to ca-si-web (cfg.WebAppSignedInRecord)
 builder.Services.AddSingleton(sp => new SI.Management.Web.Updating.WebAppSignedInRecorder(sp.GetRequiredService<ISqlExecutor>(),
     sp.GetRequiredService<ILogger<SI.Management.Web.Updating.WebAppSignedInRecorder>>()));
@@ -749,6 +757,7 @@ app.Use(async (ctx, next) =>
     // the request's source notes, for code without services at hand (the Excel export adds them to its info sheet)
     SI.Management.Web.Collection.SourceNoteScope.Current = ctx.RequestServices.GetService<SI.Management.Web.Collection.ISourceNotes>();
     // 3.1.66 the rebuild marks, for the same export sheet
+    SI.Management.Web.Collection.ReportAgeView.Current = ctx;   // 3.1.121 how old each report is, for the exports
     SI.Management.Web.Collection.RebuildMarkScope.Current = ctx.RequestServices.GetService<SI.Management.Web.Collection.IRebuildMarks>();
     await next();
 });

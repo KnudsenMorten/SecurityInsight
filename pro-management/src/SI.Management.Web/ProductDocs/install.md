@@ -18,7 +18,7 @@ ends as a warning with the exact command for the person who can.
 | Contributor and Role Based Access Control Administrator on the resource group (or Owner on the subscription, to create the group) | To create SecurityInsight's resources and give its identities access to them |
 | Owner or User Access Administrator on what SecurityInsight reads (a subscription, a management group or the tenant root group), and on your Microsoft Sentinel / Defender workspace | Only to give the engine identity read access |
 | Privileged Role Administrator or Global Administrator | Only to give the engine identity its read-only Microsoft Graph and Defender permissions, and to create the role-assignable SQL admin group |
-| Contributor on the subscription | To register the Azure resource providers SecurityInsight uses (Microsoft.App, Microsoft.OperationalInsights, Microsoft.Insights, Microsoft.ContainerRegistry, Microsoft.ManagedIdentity, Microsoft.KeyVault, Microsoft.Storage and Microsoft.Sql) |
+| Contributor on the subscription | To register the Azure resource providers SecurityInsight uses (Microsoft.App, Microsoft.OperationalInsights, Microsoft.Insights, Microsoft.ContainerRegistry, Microsoft.ManagedIdentity, Microsoft.KeyVault, Microsoft.Storage and Microsoft.Sql; a private installation also Microsoft.Network, in the subscriptions of its network and its private DNS zones too) |
 
 | Edition | Licence |
 |---|---|

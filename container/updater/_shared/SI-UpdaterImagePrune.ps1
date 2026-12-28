@@ -56,8 +56,8 @@
     ran before, and they are still there because nothing was deleted.
 
     THE SWITCH: SI_Updater_ImagePrune -- 'on' by default (the owner's decision); 'off' turns it off. Read from the
-    configuration ($global:SI_Updater_ImagePrune), else the updater job's SI_CFG_SI_Updater_ImagePrune, else
-    SI_UPDATER_IMAGE_PRUNE. PowerShell 5.1 and 7.
+    install's settings ($global:SI_Updater_ImagePrune where the settings layer ran, else the setting in the database the
+    updater read -- Get-SIUpdaterSetting). DATA-SI3-B011: never the job's environment. PowerShell 5.1 and 7.
 #>
 
 $script:SIImagePruneManifestAccept = 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json'
@@ -93,14 +93,12 @@ function Get-SIUpdaterImagePruneMode {
 }
 
 function Get-SIUpdaterImagePruneSetting {
-    <# The setting's value: $global:SI_Updater_ImagePrune, else SI_CFG_SI_Updater_ImagePrune, else SI_UPDATER_IMAGE_PRUNE (via -Get). #>
+    <# The setting's value: $global:SI_Updater_ImagePrune, else the setting the updater read from the database
+       (Get-SIUpdaterSettingText). -Get: accepted for the callers, never read (DATA-SI3-B011: never the job's environment). #>
     param([scriptblock]$Get)
     $g = $null; try { $g = Get-Variable -Name 'SI_Updater_ImagePrune' -Scope Global -ValueOnly -ErrorAction Stop } catch { $g = $null }
     if ($null -ne $g -and "$g".Trim()) { return "$g".Trim() }
-    foreach ($n in 'SI_CFG_SI_Updater_ImagePrune', 'SI_UPDATER_IMAGE_PRUNE') {
-        $v = if ($Get) { [string](& $Get $n) } else { [string][Environment]::GetEnvironmentVariable($n) }
-        if ($v.Trim()) { return $v.Trim() }
-    }
+    if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { return (Get-SIUpdaterSettingText -Name 'SI_Updater_ImagePrune') }
     ''
 }
 

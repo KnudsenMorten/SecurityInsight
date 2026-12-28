@@ -270,13 +270,14 @@ Context 'registry, environment, Key Vault, role assignments, SQL' {
         @($empty).Count | Should -Be 0
         Get-SIKeyVaultSecretNames -VaultName 'kv-locked' | Should -BeNullOrEmpty
     }
-    It 'a role is present when the principal holds it at the scope or above' {
+    It 'a role is present when the principal holds it at the scope or above; a role that is not in the answer is not "absent" but an error' {
         $script:Handler = { param($m, $u, $b)
-            if ($u -like '*/roleDefinitions?*') { return (Resp 200 @{ value = @(@{ name = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'; properties = @{ roleName = 'Reader' } }) }) }
+            if ($u -like '*/roleDefinitions?*') { return (Resp 200 @{ value = @(@{ name = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'; properties = @{ roleName = 'Reader' } }, @{ name = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; properties = @{ roleName = 'Owner' } }) }) }
             if ($u -like '*/roleAssignments?*') { return (Resp 200 @{ value = @(@{ properties = @{ roleDefinitionId = '/x/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7'; scope = "/subscriptions/$($script:Sub)" } }) }) }
         }
         Test-SIRoleAssignmentPresent -ObjectId 'p1' -Scope "/subscriptions/$($script:Sub)/resourceGroups/rg-si" -RoleDefinitionName 'Reader' | Should -BeTrue
         Test-SIRoleAssignmentPresent -ObjectId 'p1' -Scope "/subscriptions/$($script:Sub)/resourceGroups/rg-si" -RoleDefinitionName 'Owner' | Should -BeFalse
+        { Test-SIRoleAssignmentPresent -ObjectId 'p1' -Scope "/subscriptions/$($script:Sub)/resourceGroups/rg-si" -RoleDefinitionName 'Contributor' } | Should -Throw '*Contributor was not in the answer*'
     }
     It 'a SQL server is Entra-only from the first second, the database at the target size with local backups' {
         $b = Get-SISqlServerEntraOnlyBody -Location 'westeurope' -AdminName 'admin@contoso' -AdminSid 'oid-1' -AdminType 'Application'
@@ -326,11 +327,11 @@ Context 'the image build (az acr build over REST): ONE implementation -- phase 1
         (Get-Command Invoke-SIAcrQueueBuild).ScriptBlock.File | Should -BeLike '*setup*_shared*SI-AcrBuild.ps1'
     }
 }
-Context 'the customisation share (overlay) over the blob REST API' {
-    It 'Bootstrap shares the files through phase 1''s -Rest path (the update''s REST seam) -- never the az seam' {
-        $b = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1'))
-        $b | Should -Match ([regex]::Escape('Publish-SIContainerOverlay -Root $PSScriptRoot -AccountName ([string]$global:SI_StorageAccount) -Rest (New-SIUpdateRestSeam)'))
-        $b | Should -Not -Match 'Publish-SIContainerOverlay[^\r\n]*-Az '
+Context 'no customisation share (DATA-SI3-B004/B007)' {
+    It 'Bootstrap and the update copy no customisation files to the storage account any more' {
+        foreach ($rel in 'Bootstrap-ContainerAppJob.ps1', 'setup\Invoke-SIContainerUpdate.ps1') {
+            [IO.File]::ReadAllText((Join-Path $script:SIRoot $rel)) | Should -Not -Match 'Publish-SIContainerOverlay|SI-ContainerRunState\.ps1' -Because $rel
+        }
     }
 }
 }

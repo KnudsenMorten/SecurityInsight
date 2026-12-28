@@ -1715,16 +1715,51 @@ ELSE IF EXISTS (SELECT 1 FROM sidata.RemediationTaskBuildInput WHERE CollectionI
 DECLARE @bbid UNIQUEIDENTIFIER = (SELECT BuildId FROM sidata.RemediationTaskBuildInput WHERE CollectionId = @b);
 IF @why IS NULL AND @bbid IS NULL SET @why = N'the previous build kept no working rows';
 IF @why IS NULL
-    UPDATE ow SET Ok = 1
-    FROM #ow AS ow JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ow.OwnerKey
+BEGIN
+    -- (#1671) IN SETS, each table read a fixed number of times: the CIs that can be carried, then the CIs among them with a link that
+    -- does not find its finding row again, then the mark. As ONE statement the working set of all links was read again from its first
+    -- row for EVERY link (two large installs: 9 million rows for each of 100,000 links and more, over a day). HASH / MERGE only: a
+    -- nested loop over these tables is never chosen, whatever the database expects. The database's statistics do not know this build's
+    -- rows yet (they are made later, in the background), so those rows go into a temporary table first: its own are made at once
+    IF OBJECT_ID('tempdb..#ca') IS NOT NULL DROP TABLE #ca;
+    IF OBJECT_ID('tempdb..#lo') IS NOT NULL DROP TABLE #lo;
+    IF OBJECT_ID('tempdb..#rn') IS NOT NULL DROP TABLE #rn;
+    IF OBJECT_ID('tempdb..#rk') IS NOT NULL DROP TABLE #rk;
+    CREATE TABLE #ca (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+    CREATE TABLE #lo (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+    -- this build's rows of the CIs that can be carried
+    CREATE TABLE #rn (RowHash BINARY(32) NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL);
+    -- the base's finding rows whose content this collection has again, with the CI and key it stands on now (one row per finding as
+    -- a rule); the index comes after the rows, so its statistics are those of all of them
+    CREATE TABLE #rk (FindingId BIGINT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL);
+    INSERT #ca (OwnerKey) SELECT ow.OwnerKey FROM #ow AS ow JOIN sidata.RemediationTaskCiInput AS bi ON bi.CollectionId = @b AND bi.OwnerKey = ow.OwnerKey
     WHERE bi.InputHash = ow.H AND (bi.Stable = 1 OR bi.Stable IS NULL)
-      -- every link of the base worked out from its collection finds its finding row again (it always does when the rows are equal)
-      AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskFinding AS bl
-                      WHERE bl.CollectionId = @b AND bl.OwnerKey = ow.OwnerKey AND bl.InThisCollection = 1
-                        AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskLinkInput AS li
-                                        JOIN sidata.RemediationTaskRowStage AS brs ON brs.BuildId = @bbid AND brs.FindingId = li.FindingId
-                                        JOIN sidata.RemediationTaskRowStage AS rs ON rs.BuildId = @bid AND rs.OwnerKey = bl.OwnerKey AND rs.FindingKey = li.FindingKey AND rs.RowHash = brs.RowHash
-                                        WHERE li.CollectionId = @b AND li.TaskId = bl.TaskId AND li.FindingKey = bl.FindingKey));
+    OPTION (HASH JOIN, MERGE JOIN, RECOMPILE);
+    INSERT #rn WITH (TABLOCK) (RowHash, FindingKey, OwnerKey)
+    SELECT x.RowHash, x.FindingKey, x.OwnerKey FROM sidata.RemediationTaskRowStage AS x JOIN #ca AS ca ON ca.OwnerKey = x.OwnerKey
+    WHERE x.BuildId = @bid
+    OPTION (HASH JOIN, MERGE JOIN, RECOMPILE);
+    INSERT #rk WITH (TABLOCK) (FindingId, FindingKey, OwnerKey)
+    SELECT brs.FindingId, rs.FindingKey, rs.OwnerKey
+    FROM sidata.RemediationTaskRowStage AS brs
+    JOIN (SELECT DISTINCT x.RowHash, x.FindingKey, x.OwnerKey FROM #rn AS x) AS rs ON rs.RowHash = brs.RowHash
+    WHERE brs.BuildId = @bbid
+    OPTION (HASH JOIN, MERGE JOIN, RECOMPILE);
+    DROP TABLE #rn;
+    CREATE CLUSTERED INDEX CX_rk ON #rk (FindingId);
+    -- every link of the base worked out from its collection finds its finding row again (it always does when the rows are equal)
+    INSERT #lo (OwnerKey)
+    SELECT DISTINCT bl.OwnerKey
+    FROM sidata.RemediationTaskFinding AS bl JOIN #ca AS ca ON ca.OwnerKey = bl.OwnerKey
+    WHERE bl.CollectionId = @b AND bl.InThisCollection = 1
+      AND NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskLinkInput AS li
+                      JOIN #rk AS rk ON rk.FindingId = li.FindingId AND rk.FindingKey = li.FindingKey
+                      WHERE li.CollectionId = @b AND li.TaskId = bl.TaskId AND li.FindingKey = bl.FindingKey AND rk.OwnerKey = bl.OwnerKey)
+    OPTION (HASH JOIN, MERGE JOIN, RECOMPILE);
+    UPDATE ow SET Ok = 1 FROM #ow AS ow JOIN #ca AS ca ON ca.OwnerKey = ow.OwnerKey WHERE NOT EXISTS (SELECT 1 FROM #lo AS lo WHERE lo.OwnerKey = ow.OwnerKey);
+    DROP TABLE #ca; DROP TABLE #lo; DROP TABLE #rk;
+END
+SET @ph = @ph + CONCAT(N'links=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
 -- #1484 WHETHER THE BASE'S BUILD OF A CI CHANGED NOTHING (Stable), decided here -- lazily, and only for a CI whose inputs did not
 -- change: the base's rows against the rows of the build before it (BuildInput.BaseId), exactly, without the per-run fields. A
 -- CI that differs (or whose earlier build is not there to compare with) is built, and the answer is kept on the base's inputs.

@@ -35,6 +35,14 @@
              that suite too, hub or not, when the change reaches what it reads: one of its 12+-character string literals
              is in a changed line, or the change is inside a function it names (owner 2026-10-25; no cap; -Paths without
              a diff = every reader);
+           - THE READ SET (3.1.122; tests\_SIGateReadSet.ps1, worked out from each suite's own code every time, never from a
+             list of names): a suite runs when a changed file is in what it reads -- 1 a json / yaml / csv file it names; 2 a
+             folder walk that takes the file in; 3 code it reads as text, when a changed line holds a text it looks for (its
+             regexes' fixed parts too) or the change is in a function it names; 4 code it loads, when the change is in a
+             function it names, or outside every function (not for a hub); 5 a suite of 10 s or less, or never measured: every
+             read and load; 7 a walk that cannot be worked out: it runs, named. Each added suite is one line with its rule.
+             The suites that load a changed hub and are not run are counted on the last lines and named in the result
+             (HubLoadersNotRun). Documents and release-bump files keep their own guards only;
            - documents (any .md) -> only their doc guards; release-bump files (VERSION, RELEASENOTES.md) -> only the
              suites that name them -- no core set when only those changed;
            - -Suites 'A;B' alone = exactly those + the core set, nothing added (what changed is not read).
@@ -44,7 +52,8 @@
          touched test project is BUILT (the project, not the solution) and only the test classes that match the changed
          pages / files run (dotnet test --filter; Get-SIFastGateDotnetFilter -NoWhole): at most 15 classes + the always-on
          ones, never the whole project in a quick gate -- a shared piece (Program.cs, the layout) runs the classes that
-         name it.
+         name it. Not counted in the 15 (rule 8): the classes that name a changed script / stylesheet / data file, and the
+         ones that expect a tag or data- attribute of a changed page, script or tag helper line.
       4. HOW IT RUNS (Invoke-SIQuickGateRun): every suite in its own pwsh 7 process (tests\pester\_Invoke-GateShard.ps1),
          the web app's build + tests in one more (tests\pester\_Invoke-GateDotnet.ps1), up to 12 at once, each with an empty
          standard input. A line the moment each finishes; at least every 30 s what still runs (TEST-PROGRESS-1).
@@ -159,6 +168,7 @@ $env:SI_TELEMETRY_ENABLED = 'false'; $env:SI_TEST_GATE = '1'
 $started = Get-Date
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-GitText.ps1'))   # #917: git text as UTF-8 whatever the console
+. (Join-Path $PSScriptRoot '_SIGateReadSet.ps1')                         # 3.1.122: what a suite reads (Get-SIGateReadSet)
 $pesterDir = Join-Path $PSScriptRoot 'pester'
 $durationsFile = Join-Path $pesterDir 'suite-durations.json'
 $mapFile = Join-Path $pesterDir 'fast-gate.map.json'
@@ -213,14 +223,34 @@ function Remove-SIFastGateComments {
 }
 
 function Get-SIFastGateKeys {
-    <# PURE. What a suite would write to name a file: its file name, and its name without the extension (8+ characters). #>
+    <#
+        PURE. What a suite would write to name a file: its file name, whatever its length, and its name without the extension
+        (8+ characters). A file name under 6 characters counts only as a whole name (Get-SIFastGateKeyPattern): 'ui.js' is
+        not in 'gui.js' -- until 3.1.122 such a name was left out, and nothing was ever selected for that file.
+    #>
     param([Parameter(Mandatory)][string]$RelativePath)
     $leaf = ($RelativePath -split '/')[-1]
     $keys = New-Object System.Collections.Generic.List[string]
-    if ($leaf.Length -ge 6) { $keys.Add($leaf) }
+    if ($leaf) { $keys.Add($leaf) }
     $stem = [IO.Path]::GetFileNameWithoutExtension($leaf)
     if ($stem.Length -ge 8 -and $stem -ne $leaf) { $keys.Add($stem) }
     $keys.ToArray()
+}
+
+function Get-SIFastGateKeyPattern {
+    <# PURE. The regex that finds a key of Get-SIFastGateKeys in a text (use it ignoring case): under 6 characters only as a whole file name. #>
+    param([Parameter(Mandatory)][string]$Key)
+    if ($Key.Length -lt 6) { '(?<![\w.-])' + [regex]::Escape($Key) + '(?![\w-])' } else { [regex]::Escape($Key) }
+}
+
+function Test-SIFastGateNames {
+    <# PURE. Does -Text name one of -Keys (Get-SIFastGateKeys)? #>
+    param([AllowEmptyString()][string]$Text, [string[]]$Keys = @())
+    foreach ($k in $Keys) {
+        if ($Text.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        if ($k.Length -ge 6 -or [regex]::IsMatch($Text, (Get-SIFastGateKeyPattern -Key $k), 'IgnoreCase')) { return $true }
+    }
+    $false
 }
 
 function Get-SIFastGateSelection {
@@ -249,7 +279,7 @@ function Get-SIFastGateSelection {
     $byKey = {
         param([string[]]$keys)
         $hit = New-Object System.Collections.Generic.List[string]
-        foreach ($s in $SuiteText.Keys) { foreach ($k in $keys) { if ($SuiteText[$s].IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit.Add($s); break } } }
+        foreach ($s in $SuiteText.Keys) { if (Test-SIFastGateNames -Text $SuiteText[$s] -Keys $keys) { $hit.Add($s) } }
         $hit.ToArray()
     }
     foreach ($p in $Changed) {
@@ -275,9 +305,7 @@ function Get-SIFastGateSelection {
         if ($keys.Count -and $rel -match '\.(ps1|psm1|psd1|yaml|yml|json|csv|sql)$') {
             foreach ($c in $CodeText.Keys) {
                 if ($c -eq $rel) { continue }
-                $t = $CodeText[$c]; $found = $false
-                foreach ($k in $keys) { if ($t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found = $true; break } }
-                if (-not $found) { continue }
+                if (-not (Test-SIFastGateNames -Text $CodeText[$c] -Keys $keys)) { continue }
                 $hop = @(Get-SIFastGateKeys -RelativePath $c)
                 if (-not $hop.Count) { continue }
                 foreach ($s in @(& $byKey $hop)) { & $add $s ("names {0}, which loads {1}" -f ($c -split '/')[-1], $leaf); $covered = $true }
@@ -319,6 +347,7 @@ function Get-SIFastGateHotfixSelection {
     <# PURE. The -Hotfix selection (Get-SIFastGateSelection -Hotfix explains it). #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Changed, [Parameter(Mandatory)][hashtable]$SuiteText,
           [Parameter(Mandatory)]$Map, [hashtable]$CodeText = @{}, [switch]$NoSafety, [hashtable]$Seconds = @{}, [double]$BudgetSeconds = 300, [double]$SuiteMaxSeconds = 120)
+    $rxKey = @{}
     $dotnet = [ordered]@{}; $unmapped = New-Object System.Collections.Generic.List[string]
     # candidate -> rank (0 changed suite, 1 named after the file, 2 explicit map, 3 names the file, 4 one hop / folder), score, why, paths
     $cand = @{}
@@ -330,7 +359,7 @@ function Get-SIFastGateHotfixSelection {
         if ($rank -lt $c.Rank -or ($rank -eq $c.Rank -and $score -gt $c.Score)) { $c.Rank = $rank; $c.Score = $score; $c.Why = $why }
         if (-not $c.Paths.Contains($path)) { $c.Paths.Add($path) }
     }
-    $count = { param([string]$text, [string[]]$keys) $n = 0; foreach ($k in $keys) { $n += [regex]::Matches($text, [regex]::Escape($k), 'IgnoreCase').Count }; $n }
+    $count = { param([string]$text, [string[]]$keys) $n = 0; foreach ($k in $keys) { if (-not $rxKey.ContainsKey($k)) { $rxKey[$k] = Get-SIFastGateKeyPattern -Key $k }; $n += [regex]::Matches($text, $rxKey[$k], 'IgnoreCase').Count }; $n }
     $sec = { param($x) if ($Seconds.ContainsKey($x) -and $Seconds[$x] -gt 0) { [double]$Seconds[$x] } else { 20.0 } }
     foreach ($p in $Changed) {
         $rel = ($p -replace '\\', '/').TrimStart('/')
@@ -389,7 +418,7 @@ function Get-SIQuickGateLoads {
     $t = [string]$CodeText[$RelativePath]; $n = 0
     foreach ($c in $CodeText.Keys) {
         if ($c -eq $RelativePath) { continue }
-        foreach ($k in @(Get-SIFastGateKeys -RelativePath $c)) { if ($t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $n++; break } }
+        if (Test-SIFastGateNames -Text $t -Keys @(Get-SIFastGateKeys -RelativePath $c)) { $n++ }
     }
     $n
 }
@@ -591,16 +620,26 @@ function Get-SIQuickGateSelection {
               * seen by none -> UNMAPPED: the core set (never everything) -- and named in Unmapped.
               * in EVERY case above: a suite that READS the file's text runs when the change reaches what it reads
                 (Get-SIQuickGateTextReaders, owner 2026-10-25; -ChangedLines $null = every reader) -- TextReaders names them.
+              * and in EVERY case a suite runs when the changed file is in what it reads (Get-SIGateReadSet, rules 1-5 and 7:
+                tests\_SIGateReadSet.ps1) -- a document / release-bump file keeps its own guards alone.
           - THE CORE SET (Map.Core) whenever a path is not a document / release-bump file (or nothing changed at all).
         -Suites given by name (-Named) = exactly those + the core set, and -Changed is ignored.
         Returns @{ Suites (name -> reason); Dotnet (project -> reason); Unmapped; Broad (path -> suites that see it);
-        Hubs (paths); Narrow (paths); Notes; Core (bool: the core set was added) }.
+        Hubs (paths); Narrow (paths); Notes; Core (bool: the core set was added); HubLoaders (the suites that load a changed
+        hub, selected or not); ReadSeconds (what working out the read set took) }.
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Changed, [Parameter(Mandatory)][hashtable]$SuiteText,
           [Parameter(Mandatory)]$Map, [hashtable]$CodeText = @{}, [AllowEmptyCollection()][string[]]$Named = @(),
           # what changed inside each path (Get-SIFastGateChangedLines), for the text-reader rule; $null = no diff known
           # (-Paths): every suite that reads a changed file's text is selected
-          [hashtable]$ChangedLines = $null)
+          [hashtable]$ChangedLines = $null,
+          # the measured seconds of every suite (Get-SIGateMeasuredSeconds), for rule 5; $null = rule 5 is off
+          [hashtable]$Seconds = $null,
+          # tests: the read-set rules left out (the proof that each one is needed)
+          [int[]]$WithoutRules = @(),
+          # the test data the suites work from (Get-SIGateDataText)
+          [hashtable]$DataText = @{})
+    $rxKey = @{}; $readPaths = New-Object System.Collections.Generic.List[string]
     $needleCache = @{}; $textReaders = [ordered]@{}
     $q = if ($Map.PSObject.Properties['Quick'] -and $Map.Quick) { $Map.Quick } else { [pscustomobject]@{ BroadOver = 3; NamedMax = 3; HubLoads = 20 } }
     $hubList = @(if ($Map.PSObject.Properties['Hubs']) { $Map.Hubs })
@@ -614,7 +653,7 @@ function Get-SIQuickGateSelection {
         foreach ($n in $named) { if ($SuiteText.ContainsKey($n)) { & $add $n '-Suites (named)' } else { $notes.Add("no suite named $n here") } }
         $Changed = @()
     } elseif ($Changed.Count) { $needCore = $false }
-    $count = { param([string]$text, [string[]]$keys) $n = 0; foreach ($k in $keys) { $n += [regex]::Matches($text, [regex]::Escape($k), 'IgnoreCase').Count }; $n }
+    $count = { param([string]$text, [string[]]$keys) $n = 0; foreach ($k in $keys) { if (-not $rxKey.ContainsKey($k)) { $rxKey[$k] = Get-SIFastGateKeyPattern -Key $k }; $n += [regex]::Matches($text, $rxKey[$k], 'IgnoreCase').Count }; $n }
     foreach ($p in $Changed) {
         $rel = ($p -replace '\\', '/').TrimStart('/')
         $leaf = ($rel -split '/')[-1]
@@ -623,7 +662,7 @@ function Get-SIQuickGateSelection {
         $sgChange = if ($null -ne $ChangedLines -and $ChangedLines.ContainsKey($rel)) { $ChangedLines[$rel] } else { $null }
         $sg = Get-SIQuickGateScanGuards -RelativePath $rel -Guards @(if ($Map.PSObject.Properties['ScanGuards']) { $Map.ScanGuards }) -Change $sgChange
         foreach ($s in $sg.Keys) { & $add $s $sg[$s] }
-        if ($rel -match '^tests/pester/[^/]+\.Tests\.ps1$') { & $add $leaf 'changed suite'; $needCore = $true; continue }
+        if ($rel -match '^tests/pester/[^/]+\.Tests\.ps1$') { & $add $leaf 'changed suite'; $needCore = $true; $readPaths.Add($rel); continue }
         $hits = @(@($Map.Explicit) | Where-Object { [regex]::IsMatch($rel, $_.Pattern) })
         foreach ($m in $hits) {
             $mm = [regex]::Match($rel, $m.Pattern)
@@ -632,7 +671,7 @@ function Get-SIQuickGateSelection {
         }
         $kinds = @($hits | ForEach-Object { if ($_.PSObject.Properties['Kind']) { "$($_.Kind)" } else { '' } })
         $isDocOrBump = $hits.Count -and -not @($kinds | Where-Object { $_ -notin 'doc', 'bump' }).Count
-        if (-not $isDocOrBump) { $needCore = $true }
+        if (-not $isDocOrBump) { $needCore = $true; $readPaths.Add($rel) }
         if (@($hits | Where-Object { $_.Exclusive }).Count) { continue }
         # the suites that SEE it: they name it; when none does, they name a script whose code names it (one hop)
         $keys = @(Get-SIFastGateKeys -RelativePath $rel)
@@ -644,14 +683,12 @@ function Get-SIQuickGateSelection {
             $via = 'hop'
             foreach ($c in @($CodeText.Keys | Sort-Object)) {
                 if ($c -eq $rel) { continue }
-                $t = $CodeText[$c]; $found = $false
-                foreach ($k in $keys) { if ($t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found = $true; break } }
-                if (-not $found) { continue }
+                if (-not (Test-SIFastGateNames -Text $CodeText[$c] -Keys $keys)) { continue }
                 $hop = @(Get-SIFastGateKeys -RelativePath $c)
                 if (-not $hop.Count) { continue }
                 foreach ($s in @($SuiteText.Keys | Sort-Object)) {
                     if ($seen.Contains($s)) { continue }
-                    foreach ($k in $hop) { if ($SuiteText[$s].IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $seen[$s] = ("names {0}, which loads {1}" -f ($c -split '/')[-1], $leaf); break } }
+                    if (Test-SIFastGateNames -Text $SuiteText[$s] -Keys $hop) { $seen[$s] = ("names {0}, which loads {1}" -f ($c -split '/')[-1], $leaf) }
                 }
             }
         }
@@ -693,8 +730,13 @@ function Get-SIQuickGateSelection {
         foreach ($s in $pick) { & $add $s $(if (Get-SIFastGateOwnSuite -Suite $s -RelativePath $rel) { "named after $leaf (a broad file: $($seen.Count) suites see it)" } else { "names $leaf $($direct[$s]) x (a broad file: $($seen.Count) suites see it)" }) }
         $notes.Add(("{0} is BROAD: {1} suites see it ({2}) -- the core set + {3} of them" -f $rel, $seen.Count, $(if ($via -eq 'hop') { 'through a script that loads it' } else { 'they name it' }), $pick.Count))
     }
+    # THE READ SET (3.1.122): a suite runs when a changed file is in what it reads (tests\_SIGateReadSet.ps1)
+    $rs = Get-SIGateReadSet -Changed $readPaths.ToArray() -SuiteText $SuiteText -CodeText $CodeText -DataText $DataText -ChangedLines $ChangedLines -Seconds $Seconds -Hubs @(@($hubs.ToArray()) + $hubList | Select-Object -Unique) -Without $WithoutRules
+    foreach ($s in $rs.Suites.Keys) { & $add $s $rs.Suites[$s] }
+    if ($rs.Unknown.Count) { $notes.Add(('{0} suite(s) have a folder walk that could not be worked out, so they run: {1}' -f $rs.Unknown.Count, (@($rs.Unknown.Keys) -join ', '))) }
     if ($needCore) { foreach ($s in @(if ($Map.PSObject.Properties['Core']) { $Map.Core })) { & $add $s 'core set (every quick gate)' } }
-    [pscustomobject]@{ Suites = $suites; Dotnet = $dotnet; Unmapped = $unmapped.ToArray(); Broad = $broad; Hubs = $hubs.ToArray(); Narrow = $narrow.ToArray(); Notes = $notes.ToArray(); Core = [bool]$needCore; TextReaders = $textReaders }
+    [pscustomobject]@{ Suites = $suites; Dotnet = $dotnet; Unmapped = $unmapped.ToArray(); Broad = $broad; Hubs = $hubs.ToArray(); Narrow = $narrow.ToArray(); Notes = $notes.ToArray(); Core = [bool]$needCore; TextReaders = $textReaders
+                       HubLoaders = @($rs.HubLoaders.Keys); ReadSeconds = $rs.Seconds }
 }
 
 function Get-SIFastGateExcludeTags {
@@ -717,6 +759,27 @@ function Get-SIFastGateExcludeTags {
     $t += 'CertStore'
     $t -join ','
 }
+function Get-SIFastGateMarkup {
+    <#
+        PURE. What a test would write to expect the markup of the changed lines (-Change: Get-SIFastGateChangedLines) of a page
+        (.cshtml), a script (.js) or a tag helper (...TagHelper.cs): every data- attribute (a script's dataset.rowKey is
+        data-row-key), every tag of our own (<si-grid) and every tag with its first attribute (<tr data-key). A plain tag, and
+        one with only class / id / style / type / href / src / name / value, says nothing: every page has it.
+    #>
+    param([Parameter(Mandatory)][string]$RelativePath, $Change)
+    if ($null -eq $Change -or $RelativePath -notmatch '(\.cshtml|\.js|TagHelper\.cs)$') { return }
+    $seen = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($l in @(@($Change.Old) + @($Change.New))) {
+        foreach ($m in [regex]::Matches("$l", '(?<![\w-])data-[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?![\w-])')) { if ($seen.Add($m.Value)) { $m.Value } }
+        foreach ($m in [regex]::Matches("$l", '\.dataset\.([a-z]\w*)')) { $v = 'data-' + ([regex]::Replace($m.Groups[1].Value, '[A-Z]', '-$0')).ToLowerInvariant(); if ($seen.Add($v)) { $v } }
+        foreach ($m in [regex]::Matches("$l", '<([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?:\s+([a-z][\w-]*))?(?=[\s=>/]|$)')) {
+            $tag = $m.Groups[1].Value; $at = $m.Groups[2].Value
+            $v = if ($at -and $at -notin 'class', 'id', 'style', 'type', 'href', 'src', 'name', 'value') { "<$tag $at" } elseif ($tag.Contains('-')) { "<$tag" } else { '' }
+            if ($v -and $seen.Add($v)) { $v }
+        }
+    }
+}
+
 function Get-SIFastGateDotnetFilter {
     <#
         PURE. Which test classes of ONE test project cover the change (#416, 2026-10-09: the whole web suite -- ~4,000
@@ -733,6 +796,9 @@ function Get-SIFastGateDotnetFilter {
             Store / Model / Page / Repository / Controller, under -SourcePrefix), and the classes whose CODE names its class
             (-TestText) or, for a page, its route ("/Admin/Guards");
           - any other file (a config file, a stylesheet, a script): the classes whose code names the file.
+        RULE 8 (3.1.122), never counted in -MaxClasses: a class that names a changed file that is no .cs / .cshtml (ui.js),
+        and a class whose text holds a tag or attribute of a changed page, script or tag helper line (-ChangedLines;
+        Get-SIFastGateMarkup).
         A change nothing names runs -Always only (the build still compiles it) and says so in Notes. More than
         -WholeOverShare of the classes picked -> the whole project (one run is as fast).
     #>
@@ -744,7 +810,10 @@ function Get-SIFastGateDotnetFilter {
           # THE QUICK GATE (owner 2026-10-13: "never all 2,433 for a one-file change"): never the whole project -- a shared
           # piece or a fixture runs the classes that name it -- and at most -MaxClasses classes (+ -Always), in the order
           # found: a changed test class, a class named after the file, then a class whose code names it
-          [switch]$NoWhole, [int]$MaxClasses = 0)
+          [switch]$NoWhole, [int]$MaxClasses = 0,
+          # path -> what changed inside it (Get-SIFastGateChangedLines), for the expected markup of rule 8
+          [hashtable]$ChangedLines = $null)
+    $free = New-Object System.Collections.Generic.List[string]      # rule 8: these run whatever the cap
     $whole = { param($why) [pscustomobject]@{ Whole = $true; Filter = ''; Classes = @(); Notes = @($why) } }
     $pick = New-Object System.Collections.Generic.List[string]
     $pickAdd = { param([string]$c) if (-not @($pick | Where-Object { $_ -ieq $c }).Count) { $pick.Add($c) } }
@@ -756,7 +825,7 @@ function Get-SIFastGateDotnetFilter {
             if ($cls -notmatch 'Tests$' -or -not $TestText.ContainsKey($cls)) { continue }
             foreach ($k in $keys) {
                 if (-not $k) { continue }
-                $rx = if ($Word) { '(?<![A-Za-z0-9_])' + [regex]::Escape($k) + '(?![A-Za-z0-9_])' } else { [regex]::Escape($k) }
+                $rx = if ($Word) { '(?<![A-Za-z0-9_])' + [regex]::Escape($k) + '(?![A-Za-z0-9_])' } else { Get-SIFastGateKeyPattern -Key $k }
                 if ([regex]::IsMatch([string]$TestText[$cls], $rx, 'IgnoreCase')) { $hit += $cls; break }
             }
         }
@@ -769,6 +838,15 @@ function Get-SIFastGateDotnetFilter {
         if ($isShared -and -not $NoWhole) { return (& $whole "a shared piece changed ($c) -- the whole project runs") }
         if ($isShared) { $notes.Add("a shared piece changed ($c) -- the quick gate runs the classes that name it + the always-on classes (the whole project only in a full run, on the owner's words)") }
         $leaf = ($c -split '/')[-1]
+        if ($c -notlike "$TestPrefix*" -and $null -ne $ChangedLines -and $ChangedLines.ContainsKey($c)) {
+            $mk = @(Get-SIFastGateMarkup -RelativePath $c -Change $ChangedLines[$c])
+            if ($mk.Count) {
+                $mrx = '(?i)(?<![\w-])(?:' + (@($mk | ForEach-Object { [regex]::Escape($_) -replace '\\ ', '\s+' }) -join '|') + ')(?![\w-])'
+                $mh = @($TestClasses | Where-Object { $_ -match 'Tests$' -and $TestText.ContainsKey($_) -and [regex]::IsMatch([string]$TestText[$_], $mrx) })
+                foreach ($h in $mh) { if (-not $free.Contains($h)) { $free.Add($h) } }
+                if ($mh.Count) { $notes.Add(('rule 8: {0} class(es) expect markup a changed line of {1} holds ({2}): {3}' -f $mh.Count, $leaf, ((@($mk) | Select-Object -First 6) -join ', '), ($mh -join ', '))) }
+            }
+        }
         if ($c -like "$TestPrefix*") {
             $stem = $leaf -replace '\.cs$', ''
             if ($leaf -notmatch '\.cs$' -or $TestClasses -notcontains $stem -or $stem -notmatch 'Tests$') {
@@ -801,6 +879,8 @@ function Get-SIFastGateDotnetFilter {
             }
         } else {
             $hits += @(& $named @(Get-SIFastGateKeys -RelativePath $c))
+            foreach ($h in $hits) { if (-not $free.Contains($h)) { $free.Add($h) } }
+            if ($hits.Count) { $notes.Add(('rule 8: {0} class(es) name {1}: {2}' -f $hits.Count, $leaf, ($hits -join ', '))) }
         }
         if (-not $hits.Count) { $notes.Add("no test class names $leaf -- the build and the always-on classes check it") }
         foreach ($h in $hits) { & $pickAdd $h }
@@ -812,6 +892,7 @@ function Get-SIFastGateDotnetFilter {
         $notes.Add(("{0} classes cover the change -- the quick gate runs the first {1} (a changed test class, then the classes named after the file, then the ones whose code names it)" -f $pick.Count, $MaxClasses))
         $pick.RemoveRange($MaxClasses, $pick.Count - $MaxClasses)
     }
+    foreach ($h in $free) { & $pickAdd $h }
     foreach ($a in $Always) { if ($TestClasses -contains $a) { & $pickAdd $a } }
     $list = $pick.ToArray(); [Array]::Sort($list, [StringComparer]::Ordinal)
     [pscustomobject]@{ Whole = $false; Filter = (@($list | ForEach-Object { 'FullyQualifiedName~' + $_ }) -join '|'); Classes = $list; Notes = $notes.ToArray() }
@@ -1261,7 +1342,8 @@ if (Test-Path -LiteralPath $durationsFile) {
         $dj = [IO.File]::ReadAllText($durationsFile) | ConvertFrom-Json
         foreach ($rt in 'pwsh', 'ps51') { if ($dj.$rt) { foreach ($p in $dj.$rt.PSObject.Properties) { $durations[$rt][$p.Name] = [double]$p.Value } } }
     } catch { Write-Host "  NOTE suite-durations.json is unreadable -- shards balanced by count" -ForegroundColor Yellow }
-}# ---- 1-3. what to run -------------------------------------------------------------------------------------------------
+}
+# ---- 1-3. what to run -------------------------------------------------------------------------------------------------
 $reasons = [ordered]@{}; $dotnetPick = [ordered]@{}; $unmapped = @(); $changed = @(); $overBudget = [ordered]@{}; $quickSel = $null
 $phase = [ordered]@{}; $selectSw = [Diagnostics.Stopwatch]::StartNew()
 if ($Precise -and -not $ListOnly) { Write-Host '  -Precise (the older covering selection) is a diagnostic: -ListOnly only -- the gate is the quick gate' -ForegroundColor Red; exit 2 }
@@ -1287,7 +1369,8 @@ if ($pre) {
     $unmapped = @($pre.Unmapped | Where-Object { $_ })
     $pv = { param([string]$n) if ($pre.PSObject.Properties[$n]) { $pre.$n } else { $null } }
     $quickSel = [pscustomobject]@{ Core = [bool](& $pv 'CoreSet'); Broad = $(if (& $pv 'Broad') { & $pv 'Broad' } else { [ordered]@{} }); Hubs = @(& $pv 'Hubs' | Where-Object { $_ }); Narrow = @(& $pv 'Narrow' | Where-Object { $_ })
-                                   Notes = @(& $pv 'Notes' | Where-Object { $_ }); TextReaders = (& $pv 'TextReaders') }
+                                   Notes = @(& $pv 'Notes' | Where-Object { $_ }); TextReaders = (& $pv 'TextReaders')
+                                   HubLoaders = @(& $pv 'HubLoadersNotRun' | Where-Object { $_ }); ReadSeconds = 0.0 }
     if ($NoSafety) { foreach ($k in @($reasons.Keys)) { if ("$($reasons[$k])" -like 'core set*') { $reasons.Remove($k) } } }
     Write-Host ('  the selection handed in is used (made once for this commit and base: {0} suite(s)) -- nothing is selected again' -f $reasons.Count) -ForegroundColor DarkGray
 } elseif ($Full) {
@@ -1326,7 +1409,8 @@ if ($pre) {
             foreach ($cp in $changed) { $changedLines[$cp] = Get-SIFastGateChangedLines -RepoRoot $repoRoot -Base $Base -RelativePath $cp -SIRoot $siRoot }
         }
         $sel = if ($namedList.Count -and -not "$Paths".Trim()) { Get-SIQuickGateSelection -Changed @() -Named $namedList -SuiteText $suiteText -Map $map -CodeText $codeText }
-               else { Get-SIQuickGateSelection -Changed $changed -SuiteText $suiteText -Map $map -CodeText $codeText -ChangedLines $changedLines }
+               else { Get-SIQuickGateSelection -Changed $changed -SuiteText $suiteText -Map $map -CodeText $codeText -ChangedLines $changedLines -Seconds (Get-SIGateMeasuredSeconds -Folder $pesterDir) -DataText (Get-SIGateDataText -SIRoot $siRoot) }
+        $phase['select: read set'] = $sel.ReadSeconds
         $quickSel = $sel
         if ($NoSafety) { foreach ($k in @($sel.Suites.Keys)) { if ("$($sel.Suites[$k])" -like 'core set*') { $sel.Suites.Remove($k) } } }
     }
@@ -1361,6 +1445,10 @@ if (-not $Full) {
     $fullRun = Test-SIFastGateFullRun -OwnerWords $OwnerWords -Selected $reasons.Count -Total $allSuites.Count
     if (-not $ListOnly -and -not $fullRun.Allowed) { Stop-SIFastGateRefused -Decision $fullRun }
 }
+# the suites that LOAD a changed hub and are not in the whole selection (before a lane's share is taken): counted on the last
+# lines, named in the selection file and the result -- a reviewer sees what was not run
+$hubNotRun = @(if ($quickSel -and -not $Full) { @($quickSel.HubLoaders | Where-Object { $_ -and (-not $reasons.Contains([string]$_) -or @($map.NotInGate | ForEach-Object { $_.Suite }) -contains [string]$_) } | Sort-Object) })
+$hubLine = '{0} suites that load a changed hub weren''t run' -f $hubNotRun.Count
 # TEST-FAST: a test-VM LANE's share (-Only) -- of the selection, only these suites run here; the lane split and the merge
 # are tests\Invoke-GateOnTestVm.ps1's (after the full-run check above: a share never hides a selection of every suite)
 $onlyList = @($Only -split ';' | ForEach-Object { $n = $_.Trim(); if ($n) { if ($n -like '*.Tests.ps1') { $n } else { "$n.Tests.ps1" } } })
@@ -1378,6 +1466,11 @@ if ($NoPester) { foreach ($k in @($reasons.Keys)) { $reasons.Remove($k) } }
 foreach ($k in @($reasons.Keys)) { if (-not $suiteText.ContainsKey($k)) { $sp = Join-Path $pesterDir $k; if (Test-Path -LiteralPath $sp) { $suiteText[$k] = [IO.File]::ReadAllText($sp) } } }
 # the web app's test classes that cover the change (fast-gate.map.json dotnetFilter) -- decided here, so -ListOnly shows it
 $dotnetPlan = @()
+# rule 8 reads the changed lines of the web files -- a selection handed in carries none, so they are read here
+$webLines = @{}
+if ($dotnetPick.Count -and $Base -and -not $Full -and -not "$Paths".Trim()) {
+    foreach ($cp in @($changed | Where-Object { $_ -match '(\.cshtml|\.js|TagHelper\.cs)$' })) { $webLines[$cp] = Get-SIFastGateChangedLines -RepoRoot $repoRoot -Base $Base -RelativePath $cp -SIRoot $siRoot }
+}
 if ($dotnetPick.Count) {
     $dotnetPlan = @(foreach ($d in $dotnetPick.Keys) {
         $proj = Get-ChildItem -LiteralPath $dotnetTests -Filter "$d.csproj" -Recurse -File | Select-Object -First 1
@@ -1394,7 +1487,7 @@ if ($dotnetPick.Count) {
                 foreach ($k in $decl) { if (-not $tt.ContainsKey($k)) { $tt[$k] = $tx }; if (-not $cls.Contains($k)) { $cls.Add($k) } }
             }
             # the quick gate: never the whole project, at most dotnetMaxClasses classes (+ the always-on ones)
-            $df = Get-SIFastGateDotnetFilter -Changed $changed -SourcePrefix $nf.Source -TestPrefix $nf.Tests -TestClasses $cls.ToArray() -Always $nf.Always -TestText $tt -Related $nf.Related -Shared $nf.Shared -FileClasses $fc -NoWhole:(-not $Precise) -MaxClasses $(if ($Precise) { 0 } else { $map.Quick.DotnetMaxClasses })
+            $df = Get-SIFastGateDotnetFilter -Changed $changed -SourcePrefix $nf.Source -TestPrefix $nf.Tests -TestClasses $cls.ToArray() -Always $nf.Always -TestText $tt -Related $nf.Related -Shared $nf.Shared -FileClasses $fc -NoWhole:(-not $Precise) -MaxClasses $(if ($Precise) { 0 } else { $map.Quick.DotnetMaxClasses }) -ChangedLines $webLines
         }
         # the grant checks: the class alone when nothing else of this project runs, else added to what runs
         if ($grantDotnet.ContainsKey($d)) { $df = Add-SIFastGateGrantClasses -Plan $df -Classes @($grantDotnet[$d]) -Only:([bool]$grantDotnet["only:$d"]) }
@@ -1418,7 +1511,12 @@ if (-not $Full) {
     foreach ($pj in $dotnetPlan) { foreach ($n in @($pj.Notes)) { Write-Host ("  dotnet {0}: {1}" -f $pj.Name, $n) -ForegroundColor DarkGray } }
     if ($ListOnly -or $VerbosePreference -ne 'SilentlyContinue') {
         foreach ($k in $reasons.Keys) { Write-Host ('    {0,-52} {1}' -f $k, $reasons[$k]) -ForegroundColor DarkGray }
+    } else {
+        # every suite the read set added: one line with its rule and the file
+        foreach ($k in $reasons.Keys) { if ("$($reasons[$k])" -match '^rule \d: ') { Write-Host ('    + {0,-50} {1}' -f $k, $reasons[$k]) -ForegroundColor DarkGray } }
     }
+    if ($quickSel -and $quickSel.ReadSeconds) { Write-Host ('  what every suite reads was worked out in {0:N1} s; {1} suite(s) run by it' -f $quickSel.ReadSeconds, @($reasons.Keys | Where-Object { "$($reasons[$_])" -match '^rule \d: ' }).Count) -ForegroundColor DarkGray }
+    if ($ListOnly -and $quickSel) { Write-Host ('  ' + $hubLine) -ForegroundColor DarkYellow }
 }
 if ($SelectionFile) {
     $sd = Split-Path -Parent $SelectionFile; if ($sd -and -not (Test-Path -LiteralPath $sd)) { New-Item -ItemType Directory -Force -Path $sd | Out-Null }
@@ -1435,7 +1533,7 @@ if ($SelectionFile) {
     $selDoc.AllSuites = $allSuites.Count; $selDoc.MeasuredSeconds = [Math]::Round($selTotal, 1); $selDoc.LongestSeconds = [Math]::Round($selLongest, 1); $selDoc.LongestSuite = $selLongestName
     # the quick gate's own account: the core set, the broad files and hubs it met, its notes
     $selDoc.Mode = $(if ($Full) { 'full' } elseif ($Precise) { 'precise' } else { 'quick' })
-    if ($quickSel) { $selDoc.CoreSet = [bool]$quickSel.Core; $selDoc.Broad = $quickSel.Broad; $selDoc.Hubs = @($quickSel.Hubs); $selDoc.Narrow = @($quickSel.Narrow); $selDoc.Notes = @($quickSel.Notes); $selDoc.TextReaders = $quickSel.TextReaders }
+    if ($quickSel) { $selDoc.CoreSet = [bool]$quickSel.Core; $selDoc.Broad = $quickSel.Broad; $selDoc.Hubs = @($quickSel.Hubs); $selDoc.Narrow = @($quickSel.Narrow); $selDoc.Notes = @($quickSel.Notes); $selDoc.TextReaders = $quickSel.TextReaders; $selDoc.HubLoadersNotRun = @($hubNotRun); $selDoc.ReadSetSeconds = $quickSel.ReadSeconds }
     [IO.File]::WriteAllText($SelectionFile, (ConvertTo-Json -InputObject $selDoc -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 }
 if ($ListOnly) { exit 0 }
@@ -1558,7 +1656,7 @@ $summary = [ordered]@{ Mode = $(if ($Full) { 'full' } else { 'quick' }); Base = 
                        Limits = [ordered]@{ HangSeconds = $qHang; TargetSeconds = $map.Quick.TargetSeconds; Throttle = $qThrottle }
                        Only = @($onlyList)
                        CoreSet = $(if ($quickSel) { [bool]$quickSel.Core } else { $false }); Broad = $(if ($quickSel) { $quickSel.Broad } else { [ordered]@{} }); Hubs = $(if ($quickSel) { @($quickSel.Hubs) } else { @() })
-                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words; NotInGate = $notInGate
+                       SuiteResults = @(); OwnerWords = [string]$fullRun.Words; NotInGate = $notInGate; HubLoadersNotRun = @($hubNotRun)
                        ScriptParse = [ordered]@{ Ok = [bool]$scriptParse.Ok; Parsed = $scriptParse.Parsed; Errors = $scriptParse.Errors; Tracked = $scriptParse.Tracked; Excluded = $scriptParse.Excluded; Line = $scriptParse.Line; Problems = @($scriptParse.Problems) } }
 $global:LASTEXITCODE = 0
 $newDurations = @{ pwsh = @{}; ps51 = @{} }
@@ -1621,6 +1719,7 @@ foreach ($n in @($verdict.Hung)) { $tn = @($runRes | Where-Object { $_.Name -eq 
 foreach ($n in @($verdict.Skipped)) { Write-Host ('  {0} NOT GREEN (skipped tests are not passes): {1}' -f $gateName, $n) -ForegroundColor Red }
 Write-Host ('  {0} RESULT: {1} of {2} green -- {3}' -f $gateName, @($outs | Where-Object { $_.Ok -and -not $_.ScaleOnly }).Count, ($outs.Count - @($verdict.ScaleOnly).Count), $verdict.Text)
 Write-Host ('  ' + $scriptParse.Line) -ForegroundColor $(if ($scriptParse.Ok) { 'Green' } else { 'Red' })
+if ($quickSel) { Write-Host ('  ' + $hubLine) -ForegroundColor DarkYellow }
 $bad = $verdict.Status -ne 'PASS'
 Write-Host ('  GATE: {0}   in {1} min' -f $summary.Status, [int][Math]::Ceiling(((Get-Date) - $started).TotalMinutes)) -BackgroundColor $(if ($bad) { 'DarkRed' } else { 'DarkGreen' }) -ForegroundColor White
 Write-Host ''

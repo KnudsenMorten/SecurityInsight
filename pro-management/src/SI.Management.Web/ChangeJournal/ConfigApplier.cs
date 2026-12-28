@@ -85,6 +85,15 @@ public sealed class ConfigApplier
         sb.Append($"DECLARE @cur NVARCHAR(MAX) = {cur};\n");
         sb.Append("IF ISNULL(@cur, N'') COLLATE Latin1_General_BIN2 <> ISNULL(@Expected, N'') COLLATE Latin1_General_BIN2\n");
         sb.Append("BEGIN ROLLBACK; SELECT N'Stale' AS Outcome, @cur AS Cur; RETURN; END\n");
+        if (e.Name == "setting")
+        {
+            // DATA-SI3-B004: a setting goes back ONLY through cfg.SettingSet, the one writer of cfg.Setting -- the row, its
+            // cfg.ChangeLog row (Kind undo / restore) and the row read back, in this transaction; the procedure answers the row
+            sb.Append("EXEC cfg.SettingSet @Name = @c_Name, @Scope = @c_Scope, @Action = @LogAction, @ValueJson = @c_ValueJson, @KvName = @c_KeyVaultSecretName,\n");
+            sb.Append("     @ChangedBy = @Actor, @Reason = @Reason, @LogKind = @LogKind;\n");
+            sb.Append("COMMIT;");
+            return sb.ToString();
+        }
         var writable = e.Columns.Where(c => !string.Equals(c, e.Identity, StringComparison.Ordinal)).ToList();
         string ValueOf(string c) => c == e.UpdatedAt ? "SYSUTCDATETIME()" : c == e.UpdatedBy ? "@Actor" : "@c_" + c;
         switch (op)
@@ -204,11 +213,12 @@ public sealed class ConfigApplier
         // #1560 V1-PARITY-1: an undo, a restore or an imported backup never switches a tenant write on while the v2.2 import
         // check is open and not confirmed -- it carries no confirmation (that is given where the write is switched on)
         if (w.Op != "Remove" && await ParityRefusalAsync(e, w, ct) is { } parity) return new WriteResult(WriteStatus.Refused, parity);
-        var rows = await _sql.QueryAsync(WriteSql(e, w.Op), ParamsFor(e, w, actor), ct);
+        var rows = await _sql.WriteUnitAsync(WriteSql(e, w.Op), ParamsFor(e, w, actor), ct);
+
         var outcome = rows.FirstOrDefault()?.Str("Outcome");
         return outcome switch
         {
-            "Saved" => new WriteResult(WriteStatus.Saved, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} {(w.Op == "Add" ? "put back" : w.Op == "Remove" ? "taken out" : "set back")}"),
+            "Saved" or "Same" => new WriteResult(WriteStatus.Saved, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} {(w.Op == "Add" ? "put back" : w.Op == "Remove" ? "taken out" : "set back")}"),
             "Stale" => new WriteResult(WriteStatus.Stale, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} changed since you looked -- review it again"),
             _ => new WriteResult(WriteStatus.Refused, "the write returned no outcome"),
         };

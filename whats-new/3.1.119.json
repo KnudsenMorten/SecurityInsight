@@ -1,0 +1,13 @@
+{
+  "version": "3.1.119",
+  "date": "2026-12-24",
+  "type": "fix-only",
+  "summary": "An update checks more of the installation's own Azure setup and corrects it where needed.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The update checks the installation's setup",
+      "text": "An update checks more of the installation's own Azure setup, corrects it where needed and says in the update report what it found. Everything in 3.1.117 is in this version too."
+    }
+  ]
+}

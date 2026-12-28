@@ -22,6 +22,8 @@ BeforeAll {
     $script:TestBase = 'https://invardia.test'
     $script:PrevBase = $env:SI_UPDATER_INVARDIA_BASE_URL
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:TestBase
+    # DATA-SI3-B011: the address is the setting SI_InvardiaUpdate_BaseUrl (the updater reads settings only) -- the tests' one seam
+    $global:SI_InvardiaUpdate_BaseUrl = $script:TestBase; $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_InvardiaUpdate_BaseUrl = $script:TestBase }; Secrets = @{}; Error = '' }
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1')
@@ -116,6 +118,7 @@ BeforeAll {
     function script:Invoke-IORun($World, $Store, [string]$Deployed = '3.0.1') {
         $e = @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_UPDATER_RING = '1' }
         $World.Seams.Now = { [datetime]'2026-11-14T10:00:00Z' }
+        $ringRec = "$($e['SI_UPDATER_RING'])"; $World.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
         $log = @(Invoke-SIUpdaterFromInvardia -Env $e -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Store $Store -Deployed $Deployed `
                     -SIRoot $script:SIRoot -Seams $World.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
         [pscustomobject]@{ Code = (@($log | Where-Object { $_ -is [int] }) | Select-Object -Last 1); Log = (@($log | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" }) -join "`n")
@@ -124,6 +127,7 @@ BeforeAll {
 }
 AfterAll {
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:PrevBase
+    Remove-Variable -Name SI_InvardiaUpdate_BaseUrl, SI_UpdaterSettings -Scope Global -ErrorAction SilentlyContinue
     if ($script:Rsa) { $script:Rsa.Dispose() }
     Remove-Variable -Name IOOrder -Scope Global -ErrorAction SilentlyContinue
 }
@@ -296,7 +300,7 @@ Describe 'the release script''s image-only mode (setup\Invoke-SIContainerUpdate.
         # nothing to roll: the image-only exit comes BEFORE the line that moves the updater and runs the steps after the roll
         $k = $script:Src.IndexOf("if (`$toUpdate.Count -eq 0 -and `$ImageOnly) { Info 'image-only update: every engine job runs this image already -- nothing to roll'; exit 0 }")
         $k | Should -BeGreaterThan 0
-        $k | Should -BeLessThan $script:Src.IndexOf("Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove; exit (Complete-SIUpdate)")
+        $k | Should -BeLessThan $script:Src.IndexOf("Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove;")   # (then the settings move's strip, DATA-SI3-B004, and the exit)
         # every Invoke-SIUpdateSelfMove call after the roll comes after the image-only exit
         $script:Src.LastIndexOf("`nInvoke-SIUpdateSelfMove") | Should -BeGreaterThan $i
     }

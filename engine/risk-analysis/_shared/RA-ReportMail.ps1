@@ -21,6 +21,7 @@
 #>
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
+if (-not (Get-Command -Name Get-SIFigureLine -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-FigureCompleteness.ps1')) }
 if (-not (Get-Command -Name New-SIMailFrameHtml -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-MailLayout.ps1')) }
 
 function Get-RAReportMailValue {
@@ -34,13 +35,13 @@ function Get-RAReportMailValue {
 
 function ConvertTo-RAReportMailSeverityText {
     <# PURE. "Very High 3, High 30, Medium 500, Low 367" as HTML (the KPI key Critical is printed as the SI severity Very High); a very high or high count above zero in bold. #>
-    param($Counts)
+    param($Counts, $Completeness)
     $get = { param($k) $v = 0; try { $x = Get-RAReportMailValue $Counts $k; if ($null -ne $x) { $v = [int]$x } } catch { $v = 0 }; $v }
     $parts = foreach ($k in @('Critical', 'High', 'Medium', 'Low')) {
         $n = [int](& $get $k)
         if ($n -gt 0 -and $k -eq 'Critical') { '<strong style="color:#7a1414;">Very High {0}</strong>' -f $n }
         elseif ($n -gt 0 -and $k -eq 'High') { '<strong style="color:#8a3d00;">High {0}</strong>' -f $n }
-        else { '{0} {1}' -f $(if ($k -eq 'Critical') { 'Very High' } else { $k }), $n }
+        else { '{0} {1}' -f $(if ($k -eq 'Critical') { 'Very High' } else { $k }), (Format-SIFigureCell -Of $Completeness -Value $n -Shown "$n") }
     }
     ($parts -join ', ')
 }
@@ -58,7 +59,8 @@ function ConvertTo-RAReportMailProtectionHtml {
         figures the web app shows). Format as the web app's mail (owner 2026-10-22): "96.5 % [middle dot] Very Good" (invariant 0.0), the
         band's words and ink. Without a score: ONE plain line why (-Reason, else the stored score's Note) and no section.
     #>
-    param($Protection, [string]$Reason)
+    # -Completeness (3.1.122): what the score was made without: "at most 87" without a band, or "not known" (SI-FigureCompleteness.ps1)
+    param($Protection, [string]$Reason, $Completeness)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $dot = [string][char]0x00B7
     $L = $script:SIMailLayout
@@ -73,6 +75,17 @@ function ConvertTo-RAReportMailProtectionHtml {
         [string]::Format($inv, '<strong>Protection Score, within Accepted Lifecycle:</strong> <strong data-band="{2}" style="color:{1};">{0:0.0} % {3} {4}</strong> (higher is better)', [double]$Protection.Lifecycle, $bl.Ink, $bl.Tone, $dot, $bl.Name),
         [string]::Format($inv, '<strong>Protection Score, Actual Risks:</strong> <strong data-band="{2}" style="color:{1};">{0:0.0} % {3} {4}</strong> (higher is better)', [double]$Protection.Technical, $bt.Ink, $bt.Tone, $dot, $bt.Name)
     ) -join '<br>')
+    $whole = Test-SIFigureComplete $Completeness
+    $falls = $(if ($whole) { $true } else { Test-SIFigureOnlyFalls -Points (Get-RAReportMailValue $Protection 'Points') })
+    $score = { param($x) Format-SIFigureScore -Of $Completeness -OnlyFalls $falls -Shown ([string]::Format($inv, '{0:0.0} %', [double]$x)) }
+    if (-not $whole) {
+        # no band, no colour, and never "good" of a score that can only be lower
+        $sum = (@(
+            ('<strong>Protection Score, within Accepted Lifecycle:</strong> <strong data-mail-protection="incomplete">{0}</strong> (higher is better)' -f (& $score $Protection.Lifecycle)),
+            ('<strong>Protection Score, Actual Risks:</strong> <strong data-mail-protection="incomplete">{0}</strong> (higher is better)' -f (& $score $Protection.Technical)),
+            [System.Net.WebUtility]::HtmlEncode((Get-SIFigureLine $Completeness))
+        ) -join '<br>')
+    }
     # ----- the protection score by asset type: one line per type, both views (#636) -----
     $c = New-Object System.Text.StringBuilder
     [void]$c.Append((ConvertTo-SIMailHeadingHtml 'Protection Score by asset type'))
@@ -81,11 +94,11 @@ function ConvertTo-RAReportMailProtectionHtml {
         $l = @($pr | Where-Object { $_.Figure -eq 'lifecycle' -and $_.Dim1 -eq $ty -and $_.Dim2 -eq '(all)' })
         $tc = @($pr | Where-Object { $_.Figure -eq 'technical' -and $_.Dim1 -eq $ty -and $_.Dim2 -eq '(all)' })
         if ($l.Count -eq 0 -or $null -eq $l[0].Value) { continue }
-        [void]$c.Append((ConvertTo-SIMailLineHtml -Topic $ty -Html ([string]::Format($inv, '<strong>{0:0.0} %</strong> within Accepted Lifecycle {1} {2:0.0} % Actual Risks {1} {3:N0} assets', [double]$l[0].Value, $dot, [double]$tc[0].Value, [int]$l[0].Total))))
+        [void]$c.Append((ConvertTo-SIMailLineHtml -Topic $ty -Html ([string]::Format($inv, '<strong>{0}</strong> within Accepted Lifecycle {1} {2} Actual Risks {1} {3:N0} assets', (& $score $l[0].Value), $dot, (& $score $tc[0].Value), [int]$l[0].Total))))
     }
     $gr = Get-RAReportMailValue $Protection 'Grace'; $gv = @(@($(if ($gr -is [System.Collections.IDictionary]) { $gr.Values } elseif ($null -ne $gr) { $gr.PSObject.Properties | ForEach-Object { $_.Value } })) | Sort-Object -Unique)
     $gw = $(if ($gv.Count -eq 1) { [string]::Format($inv, '{0} days', $gv[0]) } else { 'per asset type (your settings)' })
-    [void]$c.Append([string]::Format($inv, '<p style="{0}font-size:12px;line-height:1.5;color:{1};margin:4px 0 14px 0;">Higher is better {2} {6} {2} accepted lifecycle: {3} (per your settings) {2} {4:N0} of {5:N0} counted findings had no usable date and count as open.</p>', $L.Font, $L.Muted, $dot, $gw, [long]$Protection.NoDate, [long]$Protection.Findings,
+    [void]$c.Append([string]::Format($inv, '<p style="{0}font-size:12px;line-height:1.5;color:{1};margin:4px 0 14px 0;">Higher is better {2} {6} {2} accepted lifecycle: {3} (per your settings) {2} {4} of {5} counted findings had no usable date and count as open.</p>', $L.Font, $L.Muted, $dot, $gw, (Format-SIFigureCell -Of $Completeness -Value $Protection.NoDate -Shown ([string]::Format($inv, '{0:N0}', [long]$Protection.NoDate))), (Format-SIFigureCell -Of $Completeness -Value $Protection.Findings -Shown ([string]::Format($inv, '{0:N0}', [long]$Protection.Findings))),
         [System.Net.WebUtility]::HtmlEncode($(if (Get-Command -Name Get-SIProtectionModelWords -ErrorAction SilentlyContinue) { Get-SIProtectionModelWords -Points (Get-RAReportMailValue $Protection 'Points') -Shares (Get-RAReportMailValue $Protection 'Shares') -MinorCap (Get-RAReportMailValue $Protection 'MinorCap') } else { 'the tier-share weighted health of the active assets' }))))
     @{ Summary = $sum; Types = $c.ToString() }
 }
@@ -95,9 +108,22 @@ function Set-RAReportMailProtection {
         PURE. A mail that waited for its score (ConvertTo-RAReportMailHtml -ProtectionPending) with the score put in its two
         places (ConvertTo-RAReportMailProtectionHtml). A body without the marks is returned as it is.
     #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$BodyHtml, $Protection, [string]$Reason)
-    $p = ConvertTo-RAReportMailProtectionHtml -Protection $Protection -Reason $Reason
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$BodyHtml, $Protection, [string]$Reason, $Completeness)
+    $p = ConvertTo-RAReportMailProtectionHtml -Protection $Protection -Reason $Reason -Completeness $Completeness
     $BodyHtml.Replace($script:RAMailProtectionSummaryMark, [string]$p.Summary).Replace($script:RAMailProtectionTypesMark, [string]$p.Types)
+}
+
+function Get-RAReportMailSinceText {
+    <# PURE. 3.1.122: " Not complete since 2026-12-09 (17 runs in a row)." for -Report, from -Since (@{ Report; Runs; Since }
+       each: the reports not complete on several runs in a row); '' when it is not one of them. #>
+    param([AllowEmptyCollection()][object[]]$Since = @(), [string]$Report)
+    foreach ($s in @($Since | Where-Object { $_ })) {
+        if ([string](Get-RAReportMailValue $s 'Report') -ne $Report) { continue }
+        $at = Get-RAReportMailValue $s 'Since'
+        if ($null -eq $at -or "$at" -eq '') { return '' }
+        return (' Not complete since {0} ({1} runs in a row).' -f ([datetime]$at).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture), [int](Get-RAReportMailValue $s 'Runs'))
+    }
+    ''
 }
 
 function ConvertTo-RAReportMailHeldHtml {
@@ -109,7 +135,7 @@ function ConvertTo-RAReportMailHeldHtml {
     # #902: an entry with KeptResultAt says when the kept result is from; an ESCALATED entry (Escalated: a Detailed hold of
     # escalateAfterDetailedRuns runs in a row -- a real problem) is a "Needs attention" line with its runs and its code
     # (data-model/hold-kinds.locked.json escalationCode) -- the result is still the last complete one, nothing is closed.
-    param([AllowEmptyCollection()][object[]]$Held = @())
+    param([AllowEmptyCollection()][object[]]$Held = @(), [AllowEmptyCollection()][object[]]$NotCompleteSince = @())
     $sb = New-Object System.Text.StringBuilder
     foreach ($h in @($Held | Where-Object { $_ })) {
         $r = [string](Get-RAReportMailValue $h 'Report')
@@ -118,6 +144,7 @@ function ConvertTo-RAReportMailHeldHtml {
         $kept = Get-RAReportMailValue $h 'KeptResultAt'
         $keptText = ''
         if ($null -ne $kept -and "$kept" -ne '') { try { $keptText = (' The kept result is from {0} UTC.' -f ([datetime]$kept).ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) } catch { $keptText = '' } }
+        $keptText += Get-RAReportMailSinceText -Since $NotCompleteSince -Report $r
         if ([bool](Get-RAReportMailValue $h 'Escalated')) {
             $code = ''; try { if (Get-Command -Name Get-SIHoldKindCode -ErrorAction SilentlyContinue) { $code = Get-SIHoldKindCode -Kind ([string](Get-RAReportMailValue $h 'Kind')) -Escalated } } catch { $code = '' }
             $n = 0; [void][int]::TryParse([string](Get-RAReportMailValue $h 'HeldRuns'), [ref]$n)
@@ -128,6 +155,24 @@ function ConvertTo-RAReportMailHeldHtml {
         $t = if ($w) { '{0} -- {1}. Its last complete result is shown; nothing of it is closed.' -f $r, $w } else { '{0}. Its last complete result is shown; nothing of it is closed.' -f $r }
         $t += $keptText
         [void]$sb.Append((ConvertTo-SIMailLineHtml -Topic 'Held on purpose' -Text $t))
+    }
+    $sb.ToString()
+}
+
+function ConvertTo-RAReportMailFailedHtml {
+    <#
+        PURE. 3.1.121: one plain line per report this run did not finish, with the age of what is shown for it: "Not finished:
+        <report> -- the pages show its result of <date> UTC." / "... it has no result yet." -LastComplete: report -> UTC time
+        ($null = never complete); $null as a whole = could not be read, and the line says that. Every value encoded.
+    #>
+    param([AllowEmptyCollection()][object[]]$Failed = @(), $LastComplete, [AllowEmptyCollection()][object[]]$NotCompleteSince = @())
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($r in @($Failed | Where-Object { $_ } | ForEach-Object { [string](Get-RAReportMailValue $_ 'Report') } | Where-Object { $_.Trim() } | Select-Object -Unique)) {
+        $t = if ($null -eq $LastComplete -or -not $LastComplete.ContainsKey($r)) { '{0} -- when it was last complete could not be read.' -f $r }
+             elseif ($null -eq $LastComplete[$r]) { '{0} -- it has no result yet.' -f $r }
+             else { '{0} -- its last complete result is from {1} UTC.' -f $r, ([datetime]$LastComplete[$r]).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+        $t += Get-RAReportMailSinceText -Since $NotCompleteSince -Report $r
+        [void]$sb.Append((ConvertTo-SIMailLineHtml -Topic 'Not finished' -Text $t))
     }
     $sb.ToString()
 }
@@ -151,7 +196,15 @@ function ConvertTo-RAReportMailHtml {
           [string]$ProtectionReason, [switch]$ProtectionPending,
           # SUP-2026-00322: the reports held ON PURPOSE this run (#901; Split-RAReportFailures .Held -- @{ Report; Kind; Why }):
           # one plain line each, as information, never in the 'Not complete' line (that one is -NotComplete: the real ones)
-          [AllowEmptyCollection()][object[]]$HeldReports = @())
+          [AllowEmptyCollection()][object[]]$HeldReports = @(),
+          # 3.1.121: the reports that did not finish (Split-RAReportFailures .Real) and when each was last complete
+          [AllowEmptyCollection()][object[]]$FailedReports = @(), $LastComplete,
+          # 3.1.122: @{ Report; Runs; Since } of every report not complete on several runs in a row (held on purpose too)
+          [AllowEmptyCollection()][object[]]$NotCompleteSince = @())
+    # 3.1.122: this mail counts the findings of THIS run only, so a report the run did not finish (or that SI held) is missing from
+    # its counts, also when the pages still show its last result
+    $of = New-SIFigureCompleteness -OfThisRun -Missing @(@($FailedReports) + @($HeldReports) | Where-Object { $_ } | ForEach-Object { [string](Get-RAReportMailValue $_ 'Report') }) -Partial ([bool]$NotComplete -and @($FailedReports | Where-Object { $_ }).Count -eq 0)
+    $cnt = { param($x) Format-SIFigureCount -Of $of -Value $x -Shown "$x" }
     $L = $script:SIMailLayout
     $e = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
     $dot = [string][char]0x00B7
@@ -161,14 +214,16 @@ function ConvertTo-RAReportMailHtml {
     $crit = [int](Get-RAReportMailValue $sev 'Critical'); $high = [int](Get-RAReportMailValue $sev 'High')
     $total = [long]$Kpi.TotalRows
     $protHtml = $(if ($ProtectionPending) { @{ Summary = $script:RAMailProtectionSummaryMark; Types = $script:RAMailProtectionTypesMark } }
-                  else { ConvertTo-RAReportMailProtectionHtml -Protection $prot -Reason $ProtectionReason })
+                  else { ConvertTo-RAReportMailProtectionHtml -Protection $prot -Reason $ProtectionReason -Completeness $of })
 
     # ----- the summary: 2-4 short lines -----
     $sum = New-Object System.Collections.Generic.List[string]
     $sum.Add([string]$protHtml.Summary)
-    $sum.Add(('Total: <strong>{0}</strong> {1} {2}' -f $total, [char]0x2014, (ConvertTo-RAReportMailSeverityText $sev)))
+    $sum.Add(('Total: <strong>{0}</strong> {1} {2}' -f (& $cnt $total), [char]0x2014, (ConvertTo-RAReportMailSeverityText $sev $of)))
     if ($NotComplete) { $sum.Add('<strong>Not complete:</strong> a report of this run did not finish &mdash; see the references below.') }
-    if ($crit -gt 0) { $sum.Add(('<strong>Action needed:</strong> {0} very high &mdash; start with those.' -f $crit)) }
+    if (-not $of.Complete -and ($ProtectionPending -or $null -eq (Get-RAReportMailValue $prot 'Lifecycle'))) { $sum.Add((& $e (Get-SIFigureLine $of))) }   # (else the score above said it)
+    if ($crit -gt 0) { $sum.Add(('<strong>Action needed:</strong> {0} very high &mdash; start with those.' -f (& $cnt $crit))) }
+    elseif (-not $of.Complete) { $sum.Add((& $e ('Very high findings: {0}. High findings: {1}.' -f (& $cnt $crit), (& $cnt $high)))) }
     elseif ($high -gt 0) { $sum.Add(('No very high findings; {0} high to plan.' -f $high)) }
     else { $sum.Add('No very high or high findings &mdash; no action needed.') }
 
@@ -176,7 +231,8 @@ function ConvertTo-RAReportMailHtml {
     [void]$c.Append((ConvertTo-SIMailSummaryHtml -Html @($sum)))
     if ("$NoticeHtml".Trim()) { [void]$c.Append($NoticeHtml) }
     # ----- the reports held on purpose: one plain line each, every value encoded (SUP-2026-00322) -----
-    [void]$c.Append((ConvertTo-RAReportMailHeldHtml -Held $HeldReports))
+    [void]$c.Append((ConvertTo-RAReportMailFailedHtml -Failed $FailedReports -LastComplete $LastComplete -NotCompleteSince $NotCompleteSince))
+    [void]$c.Append((ConvertTo-RAReportMailHeldHtml -Held $HeldReports -NotCompleteSince $NotCompleteSince))
     # #636 (owner 2026-10-19: "include both angles with gaps vs. monthly lifecycle"): the missing patches as their three groups
     if ("$PatchHtml".Trim()) { [void]$c.Append($PatchHtml) }
 
@@ -185,9 +241,10 @@ function ConvertTo-RAReportMailHtml {
     foreach ($d in @(@('Endpoint', 'Endpoint'), @('Identity', 'Identity'), @('Azure', 'Azure'), @('Public IP', 'PublicIP'))) {
         $row = Get-RAReportMailValue $sbd $d[1]
         $n = 0; try { $x = Get-RAReportMailValue $row 'Total'; if ($null -ne $x) { $n = $x } } catch { }
-        [void]$c.Append((ConvertTo-SIMailLineHtml -Topic $d[0] -Html ('{0} {1} {2}' -f $n, [char]0x2014, (ConvertTo-RAReportMailSeverityText $row))))
+        $ofD = Select-SIFigureDomain -Of $of -Domain $d[1]   # another domain's report does not touch this line
+        [void]$c.Append((ConvertTo-SIMailLineHtml -Topic $d[0] -Html ('{0} {1} {2}' -f (Format-SIFigureCount -Of $ofD -Value $n -Shown "$n"), [char]0x2014, (ConvertTo-RAReportMailSeverityText $row $ofD))))
     }
-    [void]$c.Append((ConvertTo-SIMailLineHtml -Topic 'Total' -Html ('<strong>{0}</strong> {1} {2}' -f $total, [char]0x2014, (ConvertTo-RAReportMailSeverityText $sev))))
+    [void]$c.Append((ConvertTo-SIMailLineHtml -Topic 'Total' -Html ('<strong>{0}</strong> {1} {2}' -f (& $cnt $total), [char]0x2014, (ConvertTo-RAReportMailSeverityText $sev $of))))
     if ("$GrainNoteHtml".Trim()) { [void]$c.Append(('<p style="{0}font-size:12px;line-height:1.5;color:{1};margin:4px 0 14px 0;">{2}</p>' -f $L.Font, $L.Muted, $GrainNoteHtml)) }
 
     # ----- the protection score by asset type: one line per type, both views (#636) -----

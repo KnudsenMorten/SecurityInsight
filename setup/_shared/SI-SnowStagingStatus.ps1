@@ -24,6 +24,7 @@
     (Get-SISnowStagingStatusPlan) over a SQL seam.
 #>
 
+if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it
 $script:SISnowStagingStatusUpdate = @{
     By       = 'SecurityInsight update'
     Setting  = 'SI_DataOut_ServiceNowStagingStatusTable'
@@ -62,17 +63,11 @@ function Get-SISnowStagingStatusSql {
     }
     [pscustomobject]@{ Params = [ordered]@{ N = $c.Setting; V = '""'; By = $c.By; Reason = 'the staging status table is created by your ServiceNow team first -- until then the rows go as before, with a warning' }; Sql = @'
 SET XACT_ABORT ON;
-BEGIN TRAN;
-IF EXISTS (SELECT 1 FROM cfg.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @N AND Scope = N'solution')
-BEGIN
-    COMMIT;
-    SELECT N'stale' AS Outcome;
-    RETURN;
-END;
-INSERT cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedBy) VALUES (@N, N'solution', @V, NULL, @By);
-INSERT cfg.ChangeLog (Name, Scope, Action, OldValue, NewValue, ChangedBy, Reason) VALUES (@N, N'solution', N'Set', NULL, @V, @By, LEFT(@Reason, 400));
-COMMIT;
-SELECT N'changed' AS Outcome;
+-- DATA-SI3-B004: through cfg.SettingSet, the one writer of cfg.Setting -- only while no row exists (@IfAbsent: Kept = a row
+-- appeared meanwhile, answered stale), the row and its change-log row in one transaction
+DECLARE @why nvarchar(400) = LEFT(@Reason, 400), @o nvarchar(16);
+EXEC cfg.SettingSet @Name = @N, @Scope = N'solution', @Action = N'Set', @ValueJson = @V, @ChangedBy = @By, @Reason = @why, @IfAbsent = 1, @Quiet = 1, @Result = @o OUTPUT;
+SELECT CASE WHEN @o = N'Saved' THEN N'changed' ELSE N'stale' END AS Outcome;
 '@ }
 }
 
@@ -102,7 +97,7 @@ function Invoke-SISnowStagingStatusUpdate {
         if ($plan.Action -eq 'none') { return (& $out 'none' @() @()) }
         if ($WhatIf) { return (& $out 'plan' @(('{0} (re-run with -Apply)' -f $plan.Line)) @()) }
         $q = Get-SISnowStagingStatusSql -Statement Set
-        $o = [string](@(& $Sql $q.Sql $q.Params 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Outcome'] } else { $_.Outcome } } | Select-Object -First 1)
+        $o = [string](@(Invoke-SISqlWriteUnit -Invoke $Sql -Sql $q.Sql -Params $q.Params -Mode reader | ForEach-Object { $_ } | Where-Object { $_ }) | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Outcome'] } else { $_.Outcome } } | Select-Object -First 1)
         if ($o -ne 'changed') { return (& $out 'none' @() @(('ServiceNow: {0} was set by someone while the update read it -- left as it is' -f $script:SISnowStagingStatusUpdate.Setting))) }
         # READ BACK
         $after = Read-SISnowStagingStatusSettings -Sql $Sql

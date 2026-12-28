@@ -224,16 +224,20 @@ Describe 'audit #28 -- the shipped catalog must stay the shipped catalog' {
         $si = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
         . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\SI-Yaml.ps1')   # SecurityInsight's own YAML reader
         $script:Cat28 = Get-Content -Raw -LiteralPath (Join-Path $si 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml') | ConvertFrom-SIYaml
-        $script:LauncherText = Get-Content -Raw -LiteralPath (Join-Path $si 'launcher\risk-analysis\launcher.community-vm.ps1')
+        # the Risk Analysis jobs' templates (DATA-SI3-B007: the server launcher is gone): the job plan's own fallbacks and
+        # the catalog defaults of the two template settings
+        $script:PlanText = Get-Content -Raw -LiteralPath (Join-Path $si 'container\_shared\SI-ContainerConfig.ps1')
+        $script:CatalogDefaults = @((Get-Content -Raw -LiteralPath (Join-Path $si 'config\settings.catalog.locked.json') | ConvertFrom-Json).settings |
+            Where-Object { $_.name -in 'RiskAnalysis_ReportTemplate_Default_Summary', 'RiskAnalysis_ReportTemplate_Default_Detailed' -and $_.default } | ForEach-Object { [string]$_.default })
     }
 
-    It 'defines every template the launcher can ask for' {
+    It 'defines every template a Risk Analysis job can ask for' {
         # The actual failure mode, asserted directly rather than via a report count.
-        $wanted = [regex]::Matches($script:LauncherText, "ReportTemplate_Default_\w+\s*=\s*'([^']+)'") |
-                    ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+        $wanted = @(@([regex]::Matches($script:PlanText, "else \{ '(RiskAnalysis_[A-Za-z]+)' \}") | ForEach-Object { $_.Groups[1].Value }) + $script:CatalogDefaults) | Select-Object -Unique
+        @($wanted).Count | Should -BeGreaterThan 1 -Because 'SELF-CHECK: the job plan names its fallback templates'
         $defined = @($script:Cat28.ReportTemplates | ForEach-Object { $_.ReportName })
         $missing = @($wanted | Where-Object { $_ -notin $defined })
-        $missing | Should -BeNullOrEmpty -Because "the engine throws on a missing template; launcher wants: $($wanted -join ', '); catalog defines: $($defined -join ', ')"
+        $missing | Should -BeNullOrEmpty -Because "the engine throws on a missing template; the jobs want: $($wanted -join ', '); catalog defines: $($defined -join ', ')"
     }
 
     It 'still carries the hand-curated template set, not the regenerated pair' {

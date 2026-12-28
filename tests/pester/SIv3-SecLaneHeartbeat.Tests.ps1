@@ -239,7 +239,11 @@ Describe 'THE HEARTBEAT BODY: the four image values together, Jobs.lastResult an
         $script:Imgs = @((New-Img 'caj-si-heartbeat' $script:DImg), (New-Img 'caj-si-updater' $script:DImg2))
     }
     It 'Update: runningImages[].baseDigest + imageUpdatePhase / imageUpdateResult / imageUpdateSequence, and SI''s own check passes' {
-        $f = New-SIHeartbeatFields -Ring 0 -NowUtc $script:Now -Switch @{ Update = $true } -CfgRows $script:Rows -Installed '3.1.99' -RunningImages $script:Imgs
+        # (the hold keys -- #1722, the LAST keys, from the settings rows -- are added AFTER the image keys inside New-SIHeartbeatFields;
+        #  this test adds the image keys afterwards itself, so the hold keys are left out here: SIv3-HeartbeatFields covers them)
+        $wasHold = $script:SIHeartbeatFields.UpdateSendHold
+        try { $script:SIHeartbeatFields.UpdateSendHold = $false; $f = New-SIHeartbeatFields -Ring 0 -NowUtc $script:Now -Switch @{ Update = $true } -CfgRows $script:Rows -Installed '3.1.99' -RunningImages $script:Imgs }
+        finally { $script:SIHeartbeatFields.UpdateSendHold = $wasHold }
         $u = Add-SIHeartbeatUpdateImageUpdate -Update $f['Update'] -Values (ConvertTo-SIHeartbeatImageUpdate -Job $script:Job)
         Test-SIHeartbeatField -Name 'Update' -Value $u | Should -Be ''
         $body = [ordered]@{ Update = $u } | ConvertTo-Json -Depth 8 -Compress

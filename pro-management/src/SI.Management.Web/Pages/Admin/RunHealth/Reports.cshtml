@@ -7,9 +7,10 @@
     var admin = User.IsAdmin();
 }
 <h1>Risk Analysis reports</h1>
-<p class="lede">Every report of a Risk Analysis run: how many rows the source says it holds, how many the run retrieved and stored, and whether the report is complete. A report that is <strong>not complete</strong> may miss findings: what it missed is unknown for that run, not resolved, and nothing is closed on it. A report that is <strong>held</strong> was kept at its last complete result on purpose (for example, a source it reads returned no rows): that result is shown and nothing of it is closed.</p>
+<p class="lede">Every report of a Risk Analysis run: how many rows the source says it holds, how many the run retrieved and stored, and whether the report is complete. A report that is <strong>not complete</strong> may miss findings: what it missed is unknown for that run, not resolved, and nothing is closed on it. A report that is <strong>held</strong> was kept at its last complete result on purpose (for example, a source it reads returned no rows): that result is shown and nothing of it is closed. A report that <strong>can't be verified</strong> was read in parts that could not be compared with the whole answer: what it returned is shown, and nothing that is missing from it is closed.</p>
 <p class="hint"><a href="/Admin/RunHealth">Back to Run health</a></p>
 @foreach (var p in Model.Problems) { <div class="notice error" role="alert" data-problem>@p</div> }
+@if (Model.StoppedBefore is { } sb) { <p class="hint" data-stopped-before-reports>@(SI.Management.Web.Jobs.JobFlow.StoppedBeforeReportsText) (the run started @Fmt.Time(sb.StartedUtc)).@(v.Rows.Count > 0 ? " The list below is from the run before it." : "")</p> }
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 else if (!v.HasTable) { <div class="notice" role="status" data-no-table>This database has no report verdicts yet. The next update applies the table; the next Risk Analysis run fills it.</div> }
 else if (!v.RunFound) { <div class="notice" role="status" data-no-run>No Risk Analysis run with this id has report verdicts.</div> }
@@ -17,15 +18,15 @@ else if (v.Rows.Count == 0) { <div class="notice" role="status" data-no-rows>No 
 else
 {
     <section class="card" aria-labelledby="h-reports" data-run-reports>
-        <h2 id="h-reports">Reports (@Fmt.Int((long)v.Rows.Count)) -- @Fmt.Int((long)v.Incomplete) not complete@(v.Held > 0 ? ", " + Fmt.Int((long)v.Held) + " held" : "")</h2>
+        <h2 id="h-reports">Reports (@Fmt.Int((long)v.Rows.Count)) -- @Fmt.Int((long)v.Incomplete) not complete@(v.Held > 0 ? ", " + Fmt.Int((long)v.Held) + " held" : "")@(v.CantBeVerified > 0 ? ", " + Fmt.Int((long)v.CantBeVerified) + " can't be verified" : "")</h2>
         <div class="table-wrap">
             <table data-sortable>
                 <thead><tr><th>Run</th><th>When</th><th>Report</th><th class="num">Source holds</th><th class="num">Retrieved</th><th class="num">Stored</th><th>State</th><th>Reason</th></tr></thead>
                 <tbody>
                     @foreach (var r in v.Rows)
                     {
-                        <tr data-report="@r.Report" data-state="@(r.Escalated ? "HeldTooLong" : r.Held ? "Held" : r.State)">
-                            <td>@r.Grain</td><td>@Fmt.Time(DateTime.SpecifyKind(r.CollectionTime, DateTimeKind.Utc))</td><td>@r.Report</td>
+                        <tr data-report="@r.Report" data-state="@(r.Escalated ? "HeldTooLong" : r.Held ? "Held" : r.UnverifiedTooLong ? "UnverifiedTooLong" : r.State)">
+                            <td>@r.Grain</td><td>@Fmt.Time(DateTime.SpecifyKind(r.CollectionTime, DateTimeKind.Utc))</td><td>@r.Report@if (r.Since is { } since) {<br /><span class="hint" data-not-complete-since>Not complete since @Fmt.Time(DateTime.SpecifyKind(since, DateTimeKind.Utc), "date") (@Fmt.Int((long)r.NotCompleteRuns) runs in a row)</span>}</td>
                             <td class="num">@Fmt.Int(r.Expected)</td><td class="num">@Fmt.Int(r.Retrieved)</td><td class="num">@Fmt.Int(r.Stored)</td>
                             @if (r.Escalated)
                             {
@@ -35,9 +36,16 @@ else
                             {
                                 <td><span class="badge warn" data-held>Held: last good result kept</span></td>
                             }
+                            else if (r.CantBeVerified)
+                            {
+                                <td>
+                                    <span class="badge @(r.UnverifiedTooLong ? "bad" : "warn")" data-cant-verify>Can't be verified since @Fmt.Time(DateTime.SpecifyKind(r.UnverifiedFrom, DateTimeKind.Utc))</span>
+                                    @if (r.UnverifiedTooLong) { <br /><span data-cant-verify-long>@Fmt.Int((long)(r.HeldRuns ?? 0)) runs in a row</span> }
+                                </td>
+                            }
                             else
                             {
-                                <td>@(r.NotComplete ? "Not complete" : r.Unverified ? "Not verified" : "Complete")</td>
+                                <td>@(r.NotComplete ? "Not complete" : r.Unverified ? "Not verified" : r.NotApplicable is { } na ? "Does not apply: " + na : "Complete")</td>
                             }
                             @if (r.Held)
                             {
@@ -62,14 +70,36 @@ else
                             }
                             else
                             {
-                                <td>@r.Reason</td>
+                                <td>
+                                    @r.Reason
+                                    @if (r.CantBeVerified) { <br /><span class="hint" data-cant-verify-text>What the report returned is shown. Nothing that is missing from it is closed until it can be verified again.</span> }
+                                </td>
                             }
                         </tr>
                     }
                 </tbody>
             </table>
         </div>
-        <p class="hint">Not verified: the source could not count the report's rows in one query, so the run could not check it. Held: SecurityInsight kept the report's last complete result on purpose; held for 3 Detailed runs in a row, SecurityInsight support is told.</p>
+        <p class="hint">Not verified: the source could not count the report's rows in one query, so the run could not check it. When such a report was read in parts by its rows, it is not complete: it could not be checked, and no row is known to be missing. Can't be verified: the report was read in parts and the parts could not be compared with the whole; the date is the first run of the unbroken row of such runs. Held: SecurityInsight kept the report's last complete result on purpose; held for 3 Detailed runs in a row, SecurityInsight support is told.</p>
+    </section>
+}
+@if (!Model.OffKnown) { <p class="hint" data-switched-off-not-read>Which reports are switched off in Settings could not be read.</p> }
+else if (Model.Off.Count > 0)
+{
+    <section class="card" aria-labelledby="h-off" data-switched-off>
+        <h2 id="h-off">Switched off in Settings (@Fmt.Int((long)Model.Off.Count))</h2>
+        <p class="hint">Risk Analysis does not run these reports, so they are not in the list of a run.</p>
+        <div class="table-wrap">
+            <table data-sortable>
+                <thead><tr><th>Report</th><th>Switched off by</th><th>When</th><th>Look at it again</th></tr></thead>
+                <tbody>
+                    @foreach (var o in Model.Off)
+                    {
+                        <tr data-switched-off-row="@o.ReportName"><td>@o.ReportName</td><td>@(string.IsNullOrWhiteSpace(o.By) ? "not known" : o.By)</td><td>@if (o.SinceUtc is { } at) {@Fmt.Time(DateTime.SpecifyKind(at, DateTimeKind.Utc))} else {<text>not known</text>}</td><td>no date set</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
     </section>
 }
 @if (Model.Accepts.Count > 0)

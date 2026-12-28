@@ -40,18 +40,18 @@
     @foreach (var (code, _) in SI.Management.Web.RiskExec.ExecutiveFigures.ProtectionViews)
     {
         var p = Model.Protection.Headline("protection_" + code);
-        var band = SI.Management.Core.ProData.ProtectionBands.Of(p.Raw);
+        var band = Model.Protection.Band(p.Raw);
         @* owner 2026-10-20: the headline readable from the back of the room, the value balanced with it (app.css .wb-score);
            the accepted lifecycle's actual values under its score; #1360 (owner 2026-11-25): the (i) with the formula beside it *@
         <div class="ps-host">
-        <a class="wb-kpi wb-score@(code == pv ? " chosen" : "")" href="/Wallboard?@(pKiosk)view=@code" data-protection-view="@code" data-band="@band.Tone" aria-current="@(code == pv ? "true" : "false")"><div class="label ps-cap">@p.Label</div><div class="value ps-value band-@band.Tone">@p.Value</div>@if (p.Change is { } c1) { <partial name="_ChangeSince" model="c1" /> }@if (code == "lifecycle") { <div class="ps-explain" data-lifecycle-line>@SI.Management.Web.RiskExec.ExecWords.LifecycleLine(Model.Protection.Lifecycle, Model.Protection.Model)</div> } else { <div class="ps-explain" data-actual-line>@SI.Management.Web.RiskExec.ExecWords.ActualLine(Model.Protection.Model)</div> }<div class="ps-explain ps-hint" data-ps-hint>@SI.Management.Web.RiskExec.ExecWords.InfoHint</div></a>
+        <a class="wb-kpi wb-score@(code == pv ? " chosen" : "")" href="/Wallboard?@(pKiosk)view=@code" data-protection-view="@code" data-band="@band.Tone" aria-current="@(code == pv ? "true" : "false")"><div class="label ps-cap">@p.Label</div><div class="value ps-value band-@band.Tone">@p.Value</div>@if (p.Change is { } c1) { <partial name="_ChangeSince" model="c1" /> }@if (p.Note is not null) { <div class="delta" data-without>@p.Note</div> }@if (code == "lifecycle") { <div class="ps-explain" data-lifecycle-line>@SI.Management.Web.RiskExec.ExecWords.LifecycleLine(Model.Protection.Lifecycle, Model.Protection.Model)</div> } else { <div class="ps-explain" data-actual-line>@SI.Management.Web.RiskExec.ExecWords.ActualLine(Model.Protection.Model)</div> }<div class="ps-explain ps-hint" data-ps-hint>@SI.Management.Web.RiskExec.ExecWords.InfoHint</div></a>
         <partial name="_ProtectionScoreInfo" model="psInfo" />
         </div>
     }
     @* #860 (owner 2026-10-21: "we have a risk with no first seen date"): its own count beside the score, never hidden *@
     @if (Model.Protection.Get("protection", "agebasis", "no date (counted)") is { Available: true } nd)
     {
-        <div class="wb-kpi @(nd.Value > 0 ? "bad" : "")" data-wb-nodate title="@SI.Management.Web.RiskExec.ExecWords.NoDateTip"><div class="label">@SI.Management.Web.RiskExec.ExecutiveFigures.NoDateLabel</div><div class="value">@Fmt.Int((long)Math.Round(nd.Value ?? 0))</div><div class="wb-sub">@SI.Management.Web.RiskExec.ExecWords.NoDateSub</div></div>
+        <div class="wb-kpi @(nd.Value > 0 ? "bad" : "")" data-wb-nodate title="@SI.Management.Web.RiskExec.ExecWords.NoDateTip"><div class="label">@SI.Management.Web.RiskExec.ExecutiveFigures.NoDateLabel</div><div class="value">@Found.AtLeast((long)Math.Round(nd.Value ?? 0))</div><div class="wb-sub">@SI.Management.Web.RiskExec.ExecWords.NoDateSub</div></div>
     }
     <div class="wb-kpi"><div class="label">The table below shows</div><div class="value seg" role="group">@foreach (var (code, label) in SI.Management.Web.RiskExec.ExecutiveFigures.ProtectionViews) { <a href="/Wallboard?@(pKiosk)view=@code" data-view="@code" aria-current="@(code == pv ? "true" : "false")">@label</a> }</div>@* #1355 the table counts every severity: its own line (the score tile keeps its sentence) *@@if (pv == "lifecycle") { <div class="ps-explain" data-lifecycle-table-line>@Model.Protection.Lifecycle.TableLine</div> }</div>
 </section>
@@ -59,25 +59,28 @@
 @* #1382 (owner 2026-11-25: "new what ?", "very high what ?" / "this is for executives"): each tile names what it counts in
    plain words, a short line under the value says what it means, and its tooltip says exactly what is counted (ExecWords) *@
 @{
+    // 3.1.122: the counts of the week are made of every run of the week
+    var week = Found.During(DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-6)), DateOnly.FromDateTime(DateTime.UtcNow)).On("vulnerability");
     async Task Kpi(SI.Management.Web.RiskExec.KpiText t, string value, string tone = "")
     {
+        tone = SI.Management.Core.ProData.FigureCompleteness.Tone(value, tone);     // "not known" is neither good nor bad
         <div class="wb-kpi@(tone.Length > 0 ? " " + tone : "")" data-kpi="@t.Key" title="@t.Tip"><div class="label">@t.Label</div><div class="value">@value</div><div class="wb-sub">@t.Sub</div></div>
     }
 }
 <div class="wb-kpis" data-wb-kpis>
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenFindings, k is null ? "–" : Fmt.Int(k.Findings)); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.Tier0Findings, k is null ? "–" : Fmt.Int(k.Tier0Findings), k is { Tier0Findings: > 0 } ? "bad" : ""); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.VeryHigh, k is null ? "–" : Fmt.Int(k.VeryHigh), k is { VeryHigh: > 0 } ? "bad" : ""); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.High, k is null ? "–" : Fmt.Int(k.High)); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.AverageRisk, k is null ? "–" : Fmt.Score(k.AverageRiskScore)); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.HighestRisk, k is null ? "–" : Fmt.Score(k.HighestRiskScore)); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenVulns, Model.OpenNow is { } o ? Fmt.Int(o) : "–"); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.NewVulns, Fmt.Int(Model.Opened7)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenFindings, Found.AtLeast(k?.Findings)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.Tier0Findings, Found.AtLeast(k?.Tier0Findings), k is { Tier0Findings: > 0 } ? "bad" : ""); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.VeryHigh, Found.AtLeast(k?.VeryHigh), k is { VeryHigh: > 0 } ? "bad" : ""); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.High, Found.AtLeast(k?.High)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.AverageRisk, Found.Average(k?.AverageRiskScore)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.HighestRisk, Found.Highest(k?.HighestRiskScore)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenVulns, Found.AtLeast(Model.OpenNow, Found.Now.On("vulnerability"))); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.NewVulns, Found.AtLeast(Model.Opened7, week)); }
     @* the fixed ones when the close-loop splits its closes by reason; before that, every close (fixed or the asset retired) *@
-    @{ await Kpi(Model.Fixed7 is null ? SI.Management.Web.RiskExec.ExecWords.ClosedVulns : SI.Management.Web.RiskExec.ExecWords.FixedVulns, Fmt.Int(Model.Fixed7 ?? Model.Closed7), "good"); }
+    @{ await Kpi(Model.Fixed7 is null ? SI.Management.Web.RiskExec.ExecWords.ClosedVulns : SI.Management.Web.RiskExec.ExecWords.FixedVulns, Found.AtLeast(Model.Fixed7 ?? Model.Closed7, week), "good"); }
 </div>
 <section class="card" aria-labelledby="h-t0" data-wb-tier0>
-    <h2 id="h-t0">Top 10 Tier-0 assets -- by Very High, then High vulnerabilities</h2>
+    <h2 id="h-t0">Top 10 Tier-0 assets, by Very High, then High vulnerabilities</h2>
     <p class="muted">Vulnerabilities = distinct CVEs per asset, in the run shown. Total risk score = the sum of the risk scores of all findings on the asset.</p>
     @if (Model.Tier0Prepared is not true)
     {
@@ -87,7 +90,7 @@
     }
     else if (Model.Tier0.Count == 0)
     {
-        <p class="muted">No Tier-0 asset has findings in the newest collection.</p>
+        <p class="muted">@Found.Nothing("No Tier-0 asset has findings in the newest collection.")</p>
     }
     else
     {
@@ -103,9 +106,9 @@
                             <td class="num">@Fmt.Int(i)</td>
                             <td class="wrap"><a href="/Collection/Asset?key=@Uri.EscapeDataString(a.AssetKey)">@(a.AssetName.Length > 0 ? a.AssetName : a.AssetKey)</a></td>
                             <td>@a.AssetKind</td>
-                            <td class="num @(a.VeryHigh > 0 ? "vh" : "")">@Fmt.Int(a.VeryHigh)</td>
-                            <td class="num">@Fmt.Int(a.High)</td>
-                            <td class="num">@Fmt.Score(a.RiskTotal)</td>
+                            <td class="num @(a.VeryHigh > 0 ? "vh" : "")">@Found.Cell(a.VeryHigh)</td>
+                            <td class="num">@Found.Cell(a.High)</td>
+                            <td class="num">@Found.HighestCell(a.RiskTotal)</td>
                         </tr>
                     }
                 </tbody>

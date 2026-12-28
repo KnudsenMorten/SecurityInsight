@@ -404,6 +404,67 @@
         }
       ],
       "reports": {}
+    },
+    {
+      "id": "report-spn-one-ci-per-azure-id-2026-12-25",
+      "decided": "Security Insight 2026-12-25, review of 3.1.121 (a tie between two CIs with the same Azure id made the same finding read differently at every question)",
+      "description": "The Detailed report of service principals with a role on a publicly exposed resource takes one CI per Azure id, the one with the lowest si_ci_id. Every Azure id stays, and a finding is one service principal on one Azure id, so no finding is added or lost and no key changes: only the resource's name and type in the text no longer change from question to question. The fingerprint is carried and nothing closes as report changed.",
+      "reports": {
+        "Identity_SPN_OwnsResourcePublicAccess_Detailed": {
+          "restoreText": [
+            {
+              "now": "ResourceName = si_asset_name // two CIs can hold the same Azure id -- one row per Azure id, of the CI with the lowest si_ci_id, so the name and // the type in the finding never depend on which CI a question reads first | summarize arg_min(ResourceCiId, ResourceType, ResourceName) by LinkedAzureResourceId;",
+              "was": "ResourceName = si_asset_name;"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-global-admin-id-filter-2026-12-25",
+      "decided": "Security Insight 2026-12-25 for 3.1.122 (the asset list of a large installation took more memory than one question may use)",
+      "description": "The two reports on the number of Global Administrators build their asset list only for the ids that hold the role in any row of the window. Which row of an id counts, the newest build, the class, the scope and the report's own role test are as before, so the same assets are listed and counted. The fingerprint is carried and nothing closes as report changed.",
+      "reports": {
+        "Identity_TooManyGlobalAdmins_Summary": {
+          "restoreText": [
+            {
+              "now": "| where isnotempty(_ciId) | where _ciId in (SI_CI_CL | where TimeGenerated > ago(30d) | where tostring(column_ifexists(\"si_entra_roles_permanent\", dynamic(null))) has \"Global Administrator\" or tostring(column_ifexists(\"si_entra_roles_eligible\", dynamic(null))) has \"Global Administrator\" | summarize by _ciWithRole = tostring(si_ci_id)) | summarize _ciBuild",
+              "was": "| where isnotempty(_ciId) | summarize _ciBuild"
+            }
+          ]
+        },
+        "Identity_TooManyGlobalAdmins_Detailed": {
+          "restoreText": [
+            {
+              "now": "| where isnotempty(_ciId) | where _ciId in (SI_CI_CL | where TimeGenerated > ago(30d) | where tostring(column_ifexists(\"si_entra_roles_permanent\", dynamic(null))) has \"Global Administrator\" or tostring(column_ifexists(\"si_entra_roles_eligible\", dynamic(null))) has \"Global Administrator\" | summarize by _ciWithRole = tostring(si_ci_id)) | summarize _ciBuild",
+              "was": "| where isnotempty(_ciId) | summarize _ciBuild"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-admin-logon-exposed-device-lookup-2026-12-25",
+      "decided": "Security Insight 2026-12-25 for 3.1.122 (a smaller device lookup)",
+      "description": "The two reports on admins who can sign in to an internet-exposed device put only the exposed devices in their device lookup. The report keeps a row only when its device is exposed, as before, so no row is lost. A row can be added where one device key belongs to two CIs, one exposed and one not: which of them held the key was arbitrary before. The fingerprint is carried and nothing closes as report changed.",
+      "reports": {
+        "Identity_Admin_LogonTo_InternetExposedDevice_Summary": {
+          "restoreText": [
+            {
+              "now": "| summarize arg_max(_ciBuild, *) by _ciKey | where set_has_element(si_rf_p, \"internet_exposed\") | project _peerKey",
+              "was": "| summarize arg_max(_ciBuild, *) by _ciKey | project _peerKey"
+            }
+          ]
+        },
+        "Identity_Admin_LogonTo_InternetExposedDevice_Detailed": {
+          "restoreText": [
+            {
+              "now": "| summarize arg_max(_ciBuild, *) by _ciKey | where set_has_element(si_rf_p, \"internet_exposed\") | project _peerKey",
+              "was": "| summarize arg_max(_ciBuild, *) by _ciKey | project _peerKey"
+            }
+          ]
+        }
+      }
     }
   ]
 }

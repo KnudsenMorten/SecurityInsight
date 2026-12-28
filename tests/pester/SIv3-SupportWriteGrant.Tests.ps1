@@ -253,6 +253,8 @@ Describe 'setup\Set-SIProSetting.ps1 from a Support session (a fake store)' {
                 param($sql, $p, $mode)
                 $state.Calls.Add(@{ Sql = $sql; P = $p; Mode = $mode })
                 if ($sql -match 'AS IsReadOnly') { return , @(& $W.Probe) }
+                # DATA-SI3-B004: the setting goes through the one writer cfg.SettingSet (a row back: its outcome)
+                if ($sql -match 'EXEC cfg\.SettingSet') { $pr = & $W.Probe; if (-not [int]$pr.IsOwner) { throw 'The EXECUTE permission was denied on the object ''SettingSet''.' }; $W.Writes.Add([string]$p.Name); return , @(@{ Outcome = 'Saved' }) }
                 if ($mode -eq 'nonquery') { $pr = & $W.Probe; if (-not [int]$pr.IsOwner) { throw 'The INSERT permission was denied on the object ''Setting''.' }; $W.Writes.Add([string]$p.Name); return 1 }
                 , @()
             }.GetNewClosure()

@@ -159,7 +159,8 @@ Describe 'the resource group tags' {
         $gi | Should -Match '-Tenant \$tenantTag -Owner \$ownerTag'
     }
     It 'no personal address is baked into shipped code as an owner' {
-        foreach ($f in 'setup\_shared\SI-SetupNaming.ps1', 'config\setup-unattended.sample.json', 'setup\install-parameters.json') {
+        # (3.1.112: config\setup-unattended.sample.json is retired with the unattended setup -- asserted gone below)
+        foreach ($f in 'setup\_shared\SI-SetupNaming.ps1', 'setup\install-parameters.json') {
             Read-SI $f | Should -Not -Match '(?i)owner[^\r\n]{0,40}[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}' -Because "$f must not default the owner to a person"
         }
     }
@@ -176,8 +177,15 @@ Describe 'the resource group tags' {
             foreach ($l in $lines) { $l | Should -Match '-Tag \(' -Because "$f`: $($l.Trim())" }
         }
         Read-SI 'setup\ConfigWizard\backend\Initialize-SIInfra.ps1' | Should -Match 'Get-SIResourceGroupTags -Ring \$Ring -Edition \$rgTagEdition -Hosting \$Hosting'
-        Read-SI 'Setup-SecurityInsight-Unattended.ps1' | Should -Match 'Hosting\s+= \$nHosting'
-        Read-SI 'setup\ConfigWizard\Start-SetupWizard.ps1' | Should -Match "Hosting\s+= \`$\(if \(\`$st\.hostType -eq 'azureContainerMI'\) \{ 'ca' \} else \{ 'vm' \}\)"
+        # the guided install (the one setup since 3.1.112): its own resource group carries the tags, and Initialize-SIInfra gets the hosting
+        $g = Read-SI 'setup\_shared\SI-GuidedInstall.ps1'
+        $g | Should -Match "Get-SIResourceGroupTags -Ring 'prod' -Edition \`$ctx\.Edition -Hosting 'ca'"
+        $g | Should -Match "New-SIAzResourceGroup' -Arguments \(\[ordered\]@\{ Name = \`$n\.ResourceGroup; Location = \[string\]\`$v\['location'\]; Tag = "
+        $g | Should -Match "Ring = 'prod'; Edition = \`$Ctx\.Edition; Hosting = 'ca'"
+        # 3.1.112 (DATA-IN-SQL-1): the unattended setup, its sample and the local setup wizard are retired -- no setup path left behind
+        foreach ($f in 'Setup-SecurityInsight-Unattended.ps1', 'config\setup-unattended.sample.json', 'setup\ConfigWizard\Start-SetupWizard.ps1') {
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $f) | Should -BeFalse -Because "$f is retired"
+        }
     }
 }
 
@@ -200,23 +208,15 @@ Describe 'the tenant tag (REST sign-in, no module, never signs anyone in)' {
 
 Describe 'the setup defaults follow the pattern' {
     It 'the unattended sample leaves every resource name to the pattern, with the naming knobs' {
-        $j = Read-SI 'config\setup-unattended.sample.json' | ConvertFrom-Json
-        foreach ($k in 'ResourceGroupName', 'WorkspaceName', 'DceName', 'StorageAccountName') { $j.Resources.$k | Should -BeNullOrEmpty -Because "Resources.$k defaults to the pattern" }
-        $j.Auth_Community.DisplayName | Should -BeNullOrEmpty
-        $j.Container.EnvName | Should -BeNullOrEmpty
-        $j.Naming.Ring | Should -BeExactly 'prod'
-        $j.Naming.Owner | Should -BeExactly ''
-        foreach ($sec in 'Naming', 'Resources', 'Auth_Community', 'Container') {
-            foreach ($p in $j.$sec.PSObject.Properties) { if ($p.Value -is [string]) { $p.Value | Should -Not -Match $script:BadInDefault -Because "$sec.$($p.Name)" } }
-        }
+        # 3.1.112 (DATA-IN-SQL-1): the unattended setup and its sample are retired; the guided install's parameter file is the
+        # one setup default (checked by the next tests) -- the sample is gone, never a second set of defaults left behind
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'config\setup-unattended.sample.json') | Should -BeFalse
     }
     It 'the unattended setup fills ONLY empty names, and keeps a customer resource group''s storage derivation as before' {
-        $c = Read-SI 'Setup-SecurityInsight-Unattended.ps1'
-        $c | Should -Match '\$defaultNames = Get-SISetupResourceNames -Ring \$nRing -Edition \$nEdition -Hosting \$nHosting'
-        $c | Should -Match "\`$nHosting = if \(\[bool\]\(_CfgValue \`$cfg\.Container 'Enabled'\)\) \{ 'ca' \} else \{ 'vm' \}"
-        $c | Should -Match "Resolve-SISetupEdition -Edition \`$nEditionIn -LicencePath"
-        $c | Should -Match "if \(\`$rgDefaulted\)\s+\{ _CfgSet \`$cfg\.Resources 'ResourceGroupName'"
-        $c | Should -Match "\('st' \+ \(\(\`$cfg\.Resources\.ResourceGroupName -replace '\[\^a-z0-9\]',''\) \+ 'si'\)\)"
+        # 3.1.112: the unattended setup is retired; the guided install names every resource from the pattern (Get-SIInstallNames)
+        # and keeps an existing install's own names (Select-SIInstallExistingName, tested below)
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1') | Should -BeFalse
+        Read-SI 'setup\_shared\SI-GuidedInstall.ps1' | Should -Match 'function Get-SIInstallNames'
     }
     It 'the guided install defaults to the framework section 5.5 names for both editions (rg-si, log-si; SIv3-NewInstallNames)' {
         $j = Read-SI 'setup\install-parameters.json' | ConvertFrom-Json
@@ -230,33 +230,27 @@ Describe 'the setup defaults follow the pattern' {
         foreach ($p in $j.parameters) { if ($p.PSObject.Properties['default'] -and $p.default -is [string]) { $p.default | Should -Not -Match $script:BadInDefault -Because $p.key } }
     }
     It 'the wizard page''s name defaults follow the pattern (the storage container and the secret NAME are not resource names)' {
-        $html = Read-SI 'setup\ConfigWizard\Setup-SecurityInsight.html'
-        $defs = @([regex]::Matches($html, 'data-default="([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
-        $defs | Should -Contain 'rg-si-prod-community-vm'
-        $defs | Should -Contain 'log-si-prod-community-vm'
-        $defs | Should -Contain 'dce-si-prod-community-vm'
-        $defs | Should -Contain 'SecurityInsight (prod-community-vm)'
-        foreach ($d in $defs | Where-Object { $_ -notin 'SecurityInsight-Secret', 'securityinsight' }) { $d | Should -Not -Match $script:BadInDefault -Because "data-default '$d'" }
-        $html | Should -Not -Match '(?i)myorg'
+        # 3.1.112: the local setup wizard (its page, script and backend) is retired -- the guided install is the one setup
+        foreach ($f in 'setup\ConfigWizard\Setup-SecurityInsight.html', 'setup\ConfigWizard\app.js', 'setup\ConfigWizard\Start-SetupWizard.ps1') {
+            Test-Path -LiteralPath (Join-Path $script:SIRoot $f) | Should -BeFalse -Because "$f is retired"
+        }
     }
     It 'the wizard script swaps vm for ca when the engines run as container jobs, and never sends a hard-coded environment name' {
-        $js = Read-SI 'setup\ConfigWizard\app.js'
-        $js | Should -Match "const SI_DEFAULT_LABEL_CA = 'prod-community-ca'"
-        $js | Should -Match "if \(key === 'hostType'\) syncHostingDefaults\(\)"
-        $js | Should -Not -Match "\|\| '(rg|log|dce|cae|sp)-[a-z-]*securityinsight[a-z-]*'"
-        $js | Should -Not -Match "EnvName:\s+'cae-securityinsight'"
-        $js | Should -Match '\[A-Za-z0-9 \\-_\.\(\)\]' -Because 'the display name default has the environment in brackets'
+        # 3.1.112: retired with the wizard (above); the guided install sends no hard-coded environment name either
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\app.js') | Should -BeFalse
+        Read-SI 'setup\_shared\SI-GuidedInstall.ps1' | Should -Not -Match "EnvName\s*=\s*'cae-securityinsight'"
     }
     It 'the SQL admin group default is grp-si-sql-admins' {
         Get-ParamDefault 'setup\Set-SISqlAdminGroup.ps1' 'GroupName' | Should -BeExactly 'grp-si-sql-admins'
     }
     It 'the container setup takes a saved name first, then the pattern, then the name earlier releases used' {
-        foreach ($p in 'EnvName', 'ManagedIdentityName') { Get-ParamDefault 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1' $p | Should -BeExactly '' }
-        $c = Read-SI 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1'
-        $c | Should -Match "_PickName \`$EnvName 'SI_Bootstrap_EnvName' 'ContainerEnv' 'cae-securityinsight'"
-        # #1755: no earlier-name literal -- Bootstrap resolves the identity by role (the one the resource group has, else id-si-engine)
-        $c | Should -Match "_PickName \`$ManagedIdentityName 'SI_Bootstrap_ManagedIdentityName' 'ManagedIdentity' ''"
-        $c | Should -Match '-ManagedIdentityName \$ManagedIdentityName'
+        # 3.1.112: the container setup (Initialize-SIContainerInfra) is retired; the guided install gives Bootstrap its names
+        # (the pattern, or an existing install's own -- Select-SIInstallExistingName) and Bootstrap keeps the earlier names as
+        # its own defaults (LOCKED below)
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1') | Should -BeFalse
+        $g = Read-SI 'setup\_shared\SI-GuidedInstall.ps1'
+        $g | Should -Match 'AcrName = \$n\.Acr; EnvName = \$n\.ContainerEnv'
+        $g | Should -Match 'ManagedIdentityName = \$n\.ManagedIdentity'
     }
     It 'the engine jobs'' identity name is saved with the hosting, and kept when a later run does not pass it' {
         $f = Join-Path ([IO.Path]::GetTempPath()) ('si-naming-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -374,28 +368,15 @@ Describe 'server / unattended / container setup: a defaulted storage or registry
         $acr.Length | Should -BeLessOrEqual 50; $acr | Should -Match ('^acrsi[a-z0-9]+' + $script:Sfx + '$')
     }
     It 'the unattended setup defaults both names with the suffix and resolves them against the group after sign-in, before Phase 2' {
-        $u = Read-SI 'Setup-SecurityInsight-Unattended.ps1'
-        $u | Should -Match 'Get-SISetupSubscriptionSuffix -SubscriptionId \(\[string\]\$cfg\.Sub\.SubscriptionId\)'
-        $u | Should -Match "_NewGlobalName 'StorageAccount' \`$siPatternLabel \`$saOld"
-        $u | Should -Match "_NewGlobalName 'StorageAccount' \(\[string\]\`$cfg\.Resources\.ResourceGroupName\) \`$saOld"
-        $u | Should -Match "_NewGlobalName 'Acr' \`$siPatternLabel \`$acrOld"
-        $u | Should -Match 'Resolve-SISetupDefaultGlobalNames -Defaults \$siGlobalDefaults -InRg \$siInRg -ReadFailed:\$siReadFailed'
-        $u | Should -Match 'Get-SIAzResourceGroup -Name \$cfg\.Resources\.ResourceGroupName -ErrorAction Stop' -Because 'review round 2: a failed read of the group is never "missing"'
-        $u | Should -Match 'Test-SISetupNotFoundError -Text'
-        $u | Should -Match 'Label = \$saLabel'
-        $u | Should -Match 'Label = \$siPatternLabel'
-        $call = $u.IndexOf('$siPicks = Resolve-SISetupDefaultGlobalNames')
-        $call | Should -BeLessThan $u.IndexOf('# Phase 2 -- Infrastructure')
-        $call | Should -BeGreaterThan $u.IndexOf('Community flavour -- using this session''s sign-in')
-        $u | Should -Match "\('st' \+ \(\(\`$cfg\.Resources\.ResourceGroupName -replace '\[\^a-z0-9\]',''\) \+ 'si'\)\)\.ToLowerInvariant\(\)" -Because 'the name earlier releases derived from the customer''s own group stays the legacy candidate'
+        # 3.1.112: the unattended setup is retired; the guided install defaults both names with the suffix and keeps an existing
+        # install's own (Get-SIInstallNames / Select-SIInstallExistingName -- the same rule, tested above)
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'Setup-SecurityInsight-Unattended.ps1') | Should -BeFalse
     }
     It 'the container setup: an explicit or saved registry name wins; otherwise the group''s existing registry; otherwise the suffixed name' {
-        $c = Read-SI 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1'
-        $c | Should -Match "_PickName \`$AcrName 'SI_Bootstrap_AcrName' '' ''"
-        $c | Should -Match "Get-SIArmResource -ResourceGroupName \`$ResourceGroupName -SubscriptionId \`$SubscriptionId"   # #521: ARM; every resource of the group (round 2: a half-made install's 6-hex token)
-        $c | Should -Match 'Resolve-SISetupDefaultGlobalNames -Defaults \(\[ordered\]@\{ Acr = @\{ Wanted = \$acrNew; Legacy = @\(\$acrOld\)'
-        $c | Should -Match '-InRg \$acrInRg -ReadFailed:\$acrReadFailed'
-        $c | Should -Match "\('acr' \+ \(\`$ResourceGroupName -replace '\[\^a-z0-9\]',''\)\)\.ToLowerInvariant\(\)" -Because 'the name earlier releases derived stays the legacy candidate'
+        # 3.1.112: the container setup is retired; the guided install's registry name: the pattern with the suffix, or the
+        # group's existing one (Select-SIInstallExistingName over every global name, the registry included)
+        Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1') | Should -BeFalse
+        Read-SI 'setup\_shared\SI-GuidedInstall.ps1' | Should -Match 'Select-SIInstallExistingName -Existing \$names -Wanted \$n\[\$k\] -Legacy \$legacy\[\$k\]'
     }
 }
 
@@ -441,7 +422,8 @@ Describe 'LOCKED: the runtime fallbacks an existing install may rely on are UNCH
         }
     }
     It 'the container update finds the engine jobs by the same prefix' {
-        Read-SI 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1' | Should -Match "-like 'caj-si-\*'"
+        # (the container setup that listed them is retired in 3.1.112; the update itself lists them by the same prefix)
+        Read-SI 'setup\Invoke-SIContainerUpdate.ps1' | Should -Match "Where-Object \{ \`$_ -like 'caj-si-\*' \}"
     }
 }
 

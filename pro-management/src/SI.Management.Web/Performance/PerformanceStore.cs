@@ -77,7 +77,7 @@ SELECT TOP (20) FlowRunId, Trg, State, StartedUtc, EndedUtc, HeartbeatUtc FROM c
 
     public const string StepsSql = """
 IF OBJECT_ID(N'cfg.FlowStepRun') IS NOT NULL
-SELECT s.FlowRunId, s.StepOrder, s.GroupNo, s.Job, s.State, s.StartedUtc, s.EndedUtc
+SELECT s.FlowRunId, s.StepOrder, s.GroupNo, s.Job, CASE WHEN s.ErrorClass = N'licence-not-run' THEN N'NotRun' ELSE s.State END AS State, s.StartedUtc, s.EndedUtc
 FROM cfg.FlowStepRun AS s
 JOIN (SELECT TOP (20) FlowRunId FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC) AS r ON r.FlowRunId = s.FlowRunId;
 """;

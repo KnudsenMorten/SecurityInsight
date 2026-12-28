@@ -20,9 +20,9 @@
         {
             <section class="card" aria-label="This service" data-service="@s.ServiceKey">
                 <dl class="kv">
-                    <dt>Weighted total</dt><dd>@ScoreFormat.Whole(s.WeightedTotal)</dd>
-                    <dt>Assets</dt><dd>@Fmt.Int(s.Assets)@(s.SharedAssets > 0 ? $" ({Fmt.Int(s.SharedAssets)} also in another service)" : "")</dd>
-                    <dt>Findings</dt><dd>@Fmt.Int(s.Findings): @Fmt.Int(s.Critical) Very High, @Fmt.Int(s.High) high, @Fmt.Int(s.Medium) medium, @Fmt.Int(s.Low) low</dd>
+                    <dt>Weighted total</dt><dd>@Found.Highest(s.WeightedTotal)</dd>
+                    <dt>Assets</dt><dd>@Found.AtLeast(s.Assets)@(s.SharedAssets > 0 ? $" ({Fmt.Int(s.SharedAssets)} also in another service)" : "")</dd>
+                    <dt>Findings</dt><dd>@Found.AtLeast(s.Findings): @Found.Counted(s.Critical, "Very High", "Very High"), @Found.Counted(s.High, "high", "high"), @Found.Counted(s.Medium, "medium", "medium"), @Found.Counted(s.Low, "low", "low")</dd>
                     @if (!s.IsNoService) { <dt>Service id</dt><dd>@s.ServiceKey</dd> }
                 </dl>
             </section>
@@ -60,7 +60,7 @@
                         <a class="button small secondary" href="@Model.NotInCmdbLink" data-not-in-cmdb>Not in the CMDB (correlation)</a>
                     </span>
                 </div>
-                <p class="hint">@Fmt.Int(ns.Assets) asset(s) with @Fmt.Int(ns.Findings) finding(s) belong to no CMDB service: weighted total @ScoreFormat.Whole(ns.WeightedTotal)@(ns.TopAssetName is { } top ? ", the highest: " + top : ""). They are not in the list below.</p>
+                <p class="hint">@Found.AtLeast(ns.Assets) asset(s) with @Found.AtLeast(ns.Findings) finding(s) belong to no CMDB service: weighted total @Found.Highest(ns.WeightedTotal)@(ns.TopAssetName is { } top ? ", the highest: " + top : ""). They are not in the list below.</p>
             </section>
         }
     }

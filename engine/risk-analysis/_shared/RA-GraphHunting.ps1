@@ -70,6 +70,14 @@ function Test-RAHuntingNotProvisioned {
     return ([string]$Message -match 'Account is not provisioned|SI-RA: advanced hunting is not provisioned')
 }
 
+function Get-RANotApplicableReason {
+    <# PURE. 3.1.121: the stored reason of a report that does not apply here: 'no licence' ONLY when Microsoft's own answer
+       says Defender XDR is not provisioned; everything else, a missing Defender table too, is 'no data source' (a table can be
+       absent for other reasons, and 'no licence' is a statement about the customer). The heartbeat and Run health read these words. #>
+    param([AllowNull()][AllowEmptyString()][string]$Why)
+    $lic = (Test-RAHuntingNotProvisioned -Message $Why) -or ("$Why" -match 'advanced hunting is not provisioned')
+    'not applicable in this tenant ({0})' -f $(if ($lic) { 'no licence' } else { 'no data source' })
+}
 function Test-RANoDataSource {
     <#
         PURE. A query that has NO data source in this tenant -- not a failure, nothing to lose: Defender XDR advanced
@@ -929,7 +937,9 @@ function Invoke-GraphHuntingQuery {
                 Write-Info "submitting query to Log Analytics direct (may take several minutes for large workspaces)..."
                 $_laSw = [System.Diagnostics.Stopwatch]::StartNew()
                 # #690 (37): read in parts when one answer is too short for a limit (also a report without query slices)
-                $rows = Invoke-LogAnalyticsKqlQueryParted -WorkspaceResourceId $wsResId -Query $finalQuery -What 'the report''s query'
+                # 3.1.121: the running report's name (the caller's $ReportName; '' when there is none) decides how it may be cut
+                $__laReport = [string](Get-Variable -Name ReportName -ValueOnly -ErrorAction SilentlyContinue)
+                $rows = Invoke-LogAnalyticsKqlQueryParted -WorkspaceResourceId $wsResId -Query $finalQuery -What 'the report''s query' -ReportName $__laReport
                 $_laSw.Stop()
                 Write-Info ("Log Analytics returned in {0:F1}s" -f $_laSw.Elapsed.TotalSeconds)
             } catch {
@@ -943,7 +953,7 @@ function Invoke-GraphHuntingQuery {
                 $shouldFallback = $crossWorkspaceLet -and ($_.Exception.Message -match "BadRequest|Failed to resolve|SemanticError")
                 if ($shouldFallback) {
                     Write-Warn2 ("Cross-workspace XDR lookup failed ({0}). Retrying as direct LA query against `$global:SI_WorkspaceResourceId (single-workspace fallback)." -f $_.Exception.Message)
-                    $rows = Invoke-LogAnalyticsKqlQueryParted -WorkspaceResourceId $wsResId -Query $Query -What 'the report''s query'
+                    $rows = Invoke-LogAnalyticsKqlQueryParted -WorkspaceResourceId $wsResId -Query $Query -What 'the report''s query' -ReportName $__laReport
                 } else { throw }
             }
             } catch {

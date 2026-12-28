@@ -309,10 +309,11 @@ ELSE INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'Grant
 $script:SIUpdaterPartitionMinutes = @{ Applied = 4; Current = 8 }
 
 function Get-SIUpdaterPartitionSwitch {
-    <# SI_Data_RetireByPartition for the updater: $global:, else SI_CFG_SI_Data_RetireByPartition; not set = ON (the default). #>
+    <# SI_Data_RetireByPartition for the updater: $global: (the settings layer), else the setting in the database (Get-SIUpdaterSetting);
+       not set = ON (the default). DATA-SI3-B011: never the job's environment; -Get is accepted and never read. #>
     param([scriptblock]$Get)
     $g = $null; try { $g = Get-Variable -Name 'SI_Data_RetireByPartition' -Scope Global -ValueOnly -ErrorAction Stop } catch { $g = $null }
-    if ($null -eq $g -or ("$g".Trim() -eq '' -and $g -isnot [bool])) { $g = if ($Get) { [string](& $Get 'SI_CFG_SI_Data_RetireByPartition') } else { [string][Environment]::GetEnvironmentVariable('SI_CFG_SI_Data_RetireByPartition') } }
+    if (($null -eq $g -or ("$g".Trim() -eq '' -and $g -isnot [bool])) -and (Get-Command -Name Get-SIUpdaterSetting -ErrorAction SilentlyContinue)) { $g = Get-SIUpdaterSetting -Name 'SI_Data_RetireByPartition' }
     if ($null -eq $g -or ($g -isnot [bool] -and "$g".Trim() -eq '')) { return $true }
     if ($g -is [bool]) { return $g }
     -not (("$g".Trim().ToLowerInvariant()) -in @('0', 'false', 'off', 'no', '$false'))
@@ -591,6 +592,13 @@ function Invoke-SIUpdaterDatabase {
     $null = Invoke-SIUpdaterMemberRebuildAbort -Store $Store
     try { $apply = Invoke-SIProSchemaApply @applyArgs }
     finally { if ($outerWindow -or ($hasWindow -and $global:SI_UpdaterDbWindow)) { $null = Set-SIUpdaterDatabaseWindow -On $false } }
+    # DATA-SI3-B004: the settings' history is switched on by the database setup job (the updater's rights cannot) -- ONE info line
+    # while it is not, never a hold or a failure
+    try {
+        $shLib = [IO.Path]::Combine($SIRoot, 'engine', 'pro-settings', 'SI-SettingsHistory.ps1')
+        if (-not (Get-Command -Name Get-SISettingsHistoryInfoLine -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $shLib)) { . $shLib }
+        if (Get-Command -Name Get-SISettingsHistoryInfoLine -ErrorAction SilentlyContinue) { $shLine = Get-SISettingsHistoryInfoLine -Store $Store; if ($shLine) { Write-UpdLog $shLine } }
+    } catch { }
     switch ($apply.Action) {
         'refused' {
             $null = Send-SIUpdaterDatabaseGuard -SIRoot $SIRoot -Store $Store -GuardId 'schema.gate.refused' -Outcome 'refused' -Subject $apply.FailedFile -Detail $apply.Reason
@@ -1007,12 +1015,14 @@ function Invoke-SIUpdaterSupportQueryRegister {
             # $sqVault is read from this function's scope when the block runs
             $read = { param([string]$Name) if ($sqVault -and (Get-Command -Name Get-SIKeyVaultSecretValue -ErrorAction SilentlyContinue)) { [string](Get-SIKeyVaultSecretValue -VaultName $sqVault -Name $Name) } else { '' } }
         }
+        # the stored key IS sent here, also at a Community installation without its yes: the customer asked for this support, and without
+        # it support cannot answer at a private installation
         $key = ''; try { $key = ([string](& $read 'SI-Invardia-InstallKey')).Trim() } catch { $key = '' }
         if (-not (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) -and $SIRoot) {
             $idLib = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-InvardiaInstallId.ps1'); if (Test-Path -LiteralPath $idLib) { . $idLib }
         }
         $iid = if (Get-Command -Name Get-SIInvardiaInstallId -ErrorAction SilentlyContinue) { Get-SIInvardiaInstallId -ReadSecret $read } else { '' }
-        $a = @{ ObjectId = $ObjectId; InstallKey = $key; InstallId = $iid; BaseUrl = (& $get 'SI_UPDATER_INVARDIA_BASE_URL') }
+        $a = @{ ObjectId = $ObjectId; InstallKey = $key; InstallId = $iid; BaseUrl = (Get-SIUpdaterBaseUrl) }
         if ($Seams['Http']) { $a.Http = $Seams['Http'] }
         $r = Register-SISupportQueryIdentity @a
         $key = $null
@@ -1276,6 +1286,10 @@ function Invoke-SIUpdaterDbJob {
         $so = Get-SIUpdaterSupportStandingInput -SIRoot $SIRoot -Store $Store
         $extra = @{}; if ($so.ClientId) { $extra['SI_DBINIT_SUPPORT_STANDING_OFF'] = $so.ClientId }
         if ($so.Why) { Write-UpdLog $so.Why }
+        # #1775 (SUPPORT-ACCESS-1): the support level set in the Invardia portal -- None: the job removes the Support app's and
+        # the support read's users; a change back: it makes them again (Get-SIUpdaterSupportLevelInput)
+        $slIn = Get-SIUpdaterSupportLevelInput -Store $Store
+        if ($slIn.Value) { $extra['SI_DBINIT_SUPPORT_LEVEL'] = $slIn.Value; Write-UpdLog ('support level: {0} handed to the database setup job ({1})' -f $slIn.Value.Split('|')[0], $slIn.Why) }
         # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read identity id-si-support-read kept present (made, read back)
         # BEFORE the run, and named to it -- the job makes its user, the journal, the views and exactly its approved rights
         # (setup\_shared\SI-SupportReadSql.ps1). Never a hold: a failure is one line, the next update tries again.
@@ -1643,10 +1657,14 @@ function Invoke-SIUpdaterPostRollDbInitOnce {
           [hashtable]$Env = @{}, [scriptblock]$Arm, [scriptblock]$Lists, [scriptblock]$Graph, [scriptblock]$GraphRoles,
           [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$TimeoutSeconds = 1500,
           [string]$Image = '', [AllowNull()]$RegistryServer = $null, [scriptblock]$Digest, [scriptblock]$TagsOf,
-          [scriptblock]$Gate, [scriptblock]$ExitGate, [int[]]$SettleWaits = @(300, 600, 900), [int]$LateResultSeconds = 300)
+          [scriptblock]$Gate, [scriptblock]$ExitGate, [int[]]$SettleWaits = @(300, 600, 900), [int]$LateResultSeconds = 300,
+          # #1775: 'support-level' = the same run for a support level change (None / back): its words say so, and a run that
+          # does not complete is a warning only (never si-upd-0814 -- the support level try mark retries it)
+          [ValidateSet('post-roll', 'support-level')][string]$Purpose = 'post-roll')
     $c = $script:SIUpdaterPostRollDbInit
     $res = { param($ok, $a, $why, $img = '') [pscustomobject]@{ Ok = [bool]$ok; Action = $a; Reason = [string]$why; Image = [string]$img } }
     $loud = { param($why)
+        if ($Purpose -eq 'support-level') { Write-UpdLog ('WARNING: support level: ' + ($why -replace 'in the post-roll run', 'for the support level change')); return }
         $l = 'WARNING: {0}: {1}' -f $c.Code, $why
         Write-UpdLog $l
         if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'post-roll' $why $c.Code } }
@@ -1759,6 +1777,116 @@ function Get-SIUpdaterSupportStandingInput {
         $get = { param($k) if ($null -eq $row) { '' } elseif ($row -is [System.Collections.IDictionary]) { [string]$row[$k] } elseif ($row -is [System.Data.DataRow]) { $x = $row[$k]; if ($x -is [System.DBNull]) { '' } else { [string]$x } } elseif ($row.PSObject.Properties[$k]) { [string]$row.$k } else { '' } }
         Get-SISupportStandingOffInput -SupportApp (& $get 'SupportApp') -Cutover (& $get 'Cutover')
     } catch { [pscustomobject]@{ ClientId = ''; Why = ('support standing access: not checked ({0}) -- checked again at the next update' -f $_.Exception.Message) } }
+}
+
+function Get-SIUpdaterSupportLevelReadSql {
+    <# PURE. READ ONLY, one row on the Pro database (#1775): the portal's level (the marker), the job's support level row, the
+       TRUSTED Support app id and whether its user / the support read's user is in this database now. @AnswerApp: the Support
+       app id Invardia named in THIS run's answer ('' = none). Security review 3.1.113 B1: the client id the database setup job
+       acts on is ONLY that answer's, else cfg.SupportConsent.AppId (written by the updater from Invardia's answer or by the
+       install's admin, guarded by its trigger), else cfg.SupportQueryInstall.SupportAppId (Invardia's answer kept by the
+       updater; the engine is denied every write) -- NEVER cfg.InstallState 'SupportApp'. #>
+@'
+SET NOCOUNT ON;
+DECLARE @app uniqueidentifier = TRY_CONVERT(uniqueidentifier, NULLIF(LTRIM(RTRIM(@AnswerApp)), N''));
+IF @app IS NULL AND OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL SELECT @app = AppId FROM cfg.SupportConsent WHERE Id = 1;
+-- the third source (B1, coordinator 2026-12-23): the Support app Invardia named, kept by the updater only (the engine is denied
+-- every write) -- at level None the consent row is gone and an answer may carry no appId, yet the Support app's user must go
+IF @app IS NULL AND OBJECT_ID(N'cfg.SupportQueryInstall') IS NOT NULL SELECT @app = TRY_CONVERT(uniqueidentifier, NULLIF(LTRIM(RTRIM(SupportAppId)), N'')) FROM cfg.SupportQueryInstall WHERE Id = 1;
+IF OBJECT_ID(N'cfg.InstallState') IS NULL SELECT N'' AS Level, N'' AS TrustedApp, N'' AS Record, 0 AS AppUser, 0 AS ReadUser;
+ELSE SELECT
+    ISNULL((SELECT CASE WHEN ISJSON(Value) = 1 THEN LEFT(JSON_VALUE(Value, N'$.level'), 16) END FROM cfg.InstallState WHERE Name = N'SupportConsentPortal'), N'') AS Level,
+    ISNULL(CONVERT(nvarchar(36), @app), N'') AS TrustedApp,
+    ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'DbJobSupportLevel'), N'') AS Record,
+    CASE WHEN @app IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = CAST(@app AS varbinary(16))) THEN 1 ELSE 0 END AS AppUser,
+    CASE WHEN DATABASE_PRINCIPAL_ID(N'id-si-support-read') IS NOT NULL THEN 1 ELSE 0 END AS ReadUser;
+'@
+}
+
+function Get-SIUpdaterSupportLevelDecision {
+    <#
+        PURE (#1775, framework SUPPORT-ACCESS-1). The value the updater hands the database setup job (SI_DBINIT_SUPPORT_LEVEL),
+        from one row of Get-SIUpdaterSupportLevelReadSql. Returns @{ Value ('' = nothing to do); Why }.
+          None      'none|<Support app client id or ->' while a user is still there, or the job's row is not a complete
+                    removal for None (absent / removed)
+          read / troubleshoot / setup
+                    'restore|<client id or ->|<user or ->' while the job's row says None removed something (or a restore
+                    failed) -- the support read's user comes back in the same run
+          no level  nothing (Invardia not read yet: the last level stays)
+    #>
+    param($Row)
+    $g = { param($k) if ($null -eq $Row) { '' } elseif ($Row -is [System.Collections.IDictionary]) { [string]$Row[$k] } elseif ($Row -is [System.Data.DataRow]) { $x = $Row[$k]; if ($x -is [System.DBNull]) { '' } else { [string]$x } } elseif ($Row.PSObject.Properties[$k]) { [string]$Row.$k } else { '' } }
+    $out = { param($v, $w) [pscustomobject]@{ Value = $v; Why = $w } }
+    $level = (& $g 'Level').Trim().ToLowerInvariant()
+    # security review 3.1.113 B1: the TRUSTED app id only (Invardia's answer of this run, else cfg.SupportConsent.AppId) -- a row
+    # the engine could write ('SupportApp') never names the principal the database setup job (dbo) removes or adds
+    $gd = [guid]::Empty; $app = if ([guid]::TryParse((& $g 'TrustedApp').Trim(), [ref]$gd) -and $gd -ne [guid]::Empty) { $gd.ToString() } else { '' }
+    $rec = $null; try { if ((& $g 'Record').Trim()) { $rec = (& $g 'Record') | ConvertFrom-Json -ErrorAction Stop } } catch { $rec = $null }
+    $rl = if ($rec -and $rec.PSObject.Properties['level']) { [string]$rec.level } else { '' }
+    $rs = if ($rec -and $rec.PSObject.Properties['state']) { [string]$rec.state } else { '' }
+    $ru = if ($rec -and $rec.PSObject.Properties['user']) { [string]$rec.user } else { '' }
+    $appUser = (& $g 'AppUser') -eq '1'; $readUser = (& $g 'ReadUser') -eq '1'
+    if ($level -eq 'none') {
+        if ($appUser -or $readUser) { return (& $out ('none|{0}' -f $(if ($app) { $app } else { '-' })) ('the level is None and {0} is still in the Pro database' -f $(if ($appUser -and $readUser) { 'the Support app''s and the support read''s user' } elseif ($appUser) { 'the Support app''s user' } else { 'the support read''s user' }))) }
+        if ($rl -ne 'none' -or $rs -notin 'removed', 'absent') { return (& $out ('none|{0}' -f $(if ($app) { $app } else { '-' })) 'the level is None and the job has not yet removed them from every database') }
+        return (& $out '' 'the level is None; both users are removed, read back')
+    }
+    if ($level -in 'read', 'troubleshoot', 'setup') {
+        if ($rl -eq 'none' -or ($rl -eq 'restore' -and $rs -eq 'failed')) {
+            $u = if ($ru -match '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { $ru } else { '-' }
+            return (& $out ('restore|{0}|{1}' -f $(if ($app) { $app } else { '-' }), $u) ('the level is {0} again: what None removed is made again' -f $level))
+        }
+    }
+    & $out '' ''
+}
+
+function Get-SIUpdaterSupportLevelInput {
+    <# #1775: Get-SIUpdaterSupportLevelDecision over one read of the Pro database. Never throws (anything unreadable = nothing). #>
+    param($Store, [AllowEmptyString()][string]$AnswerAppId = $(if ($global:SI_UpdaterInvardiaSupportAppId) { [string]$global:SI_UpdaterInvardiaSupportAppId } else { '' }))
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return [pscustomobject]@{ Value = ''; Why = '' } }
+        $row = @(& $Store.Invoke (Get-SIUpdaterSupportLevelReadSql) @{ AnswerApp = "$AnswerAppId".Trim() } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        Get-SIUpdaterSupportLevelDecision -Row $row
+    } catch { [pscustomobject]@{ Value = ''; Why = ('support level: not read ({0}) -- read again at the next run' -f (($_.Exception.Message -split "`n")[0])) } }
+}
+
+function Invoke-SIUpdaterSupportLevelDbInit {
+    <#
+        #1775 (framework SUPPORT-ACCESS-1): the support level CHANGED to or from None between updates -- the updater's next FULL run
+        (review 3.1.113 A2: never the 15-minute image check, which returns before the support consent step; so it acts at the next
+        full updater run, not within 15 minutes) starts the database setup job ONCE, right after it applied the portal's level,
+        through the same gate, busy check, pinned image and read-back as the post-roll run (Invoke-SIUpdaterPostRollDbInitOnce;
+        never beside a pipeline run, never beside a run of the job). Nothing to do = no ARM call. A try that did not finish the
+        job's work waits -RetryMinutes before the next (cfg.UpdaterWakeState 'DbJobSupportLevelTry', the updater's own row).
+        Never throws, never holds anything. -Invoke: the run (test seam). Returns the run's result, or $null.
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId,
+          [hashtable]$Env = @{}, [scriptblock]$Now = { [datetime]::UtcNow }, [int]$RetryMinutes = 60, [scriptblock]$Invoke, [hashtable]$Seams = @{})
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return $null }
+        $d = Get-SIUpdaterSupportLevelInput -Store $Store
+        if (-not $d.Value) { return $null }
+        $mk = 'DbJobSupportLevelTry'
+        $nowUtc = ([datetime](& $Now)).ToUniversalTime()
+        $last = $null
+        try {
+            $v = [string](@(& $Store.Invoke ("SELECT CASE WHEN OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.UpdaterWakeState WHERE Name = N'$mk' AND UpdatedBy = N'caj-si-updater'), N'') END AS Value;") @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_.PSObject.Properties['Value']) { $_.Value } else { '' } }) | Select-Object -First 1)
+            if ($v.Trim()) { $o = $v | ConvertFrom-Json -ErrorAction Stop; if ($o.PSObject.Properties['value'] -and [string]$o.value -eq $d.Value) { $t = [datetime]::MinValue; if ([datetime]::TryParse([string]$o.at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$t)) { $last = $t } } }
+        } catch { $last = $null }
+        if ($last -and ($nowUtc - $last).TotalMinutes -lt $RetryMinutes) {
+            Write-UpdLog ('support level: the database setup job was started for this ({0}) at {1:yyyy-MM-dd HH:mm}Z and its work is not complete yet -- tried again {2} minutes after it' -f $d.Why, $last, $RetryMinutes)
+            return $null
+        }
+        try {
+            $mv = ConvertTo-Json -Compress -InputObject ([ordered]@{ value = $d.Value; at = $nowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) })
+            $null = & $Store.Invoke ("IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NOT NULL BEGIN IF EXISTS (SELECT 1 FROM cfg.UpdaterWakeState WHERE Name = N'$mk') UPDATE cfg.UpdaterWakeState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'$mk'; ELSE INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'$mk', @Value, N'caj-si-updater'); END") @{ Value = $mv } 'nonquery'
+        } catch { Write-UpdLog ('WARNING: support level: the try could not be recorded ({0})' -f $_.Exception.Message) }
+        Write-UpdLog ('support level: {0} -- the database setup job is started now, by this updater run' -f $d.Why)
+        if ($Invoke) { return (& $Invoke $d) }
+        $a = @{ SIRoot = $SIRoot; Store = $Store; ResourceGroup = $ResourceGroup; SubscriptionId = $SubscriptionId; Env = $Env; Now = $Now; Purpose = 'support-level' }
+        foreach ($k in @($Seams.Keys)) { $a[$k] = $Seams[$k] }
+        Invoke-SIUpdaterPostRollDbInitOnce @a
+    } catch { Write-UpdLog ('WARNING: support level: the database setup job was not started ({0}) -- the next updater run tries again' -f $_.Exception.Message); $null }
 }
 
 function Invoke-SIUpdaterSupportStanding {

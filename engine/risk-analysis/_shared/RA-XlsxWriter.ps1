@@ -1164,7 +1164,10 @@ function Write-SIXlsxWorksheet {
         $sstBody = $sstText.Substring($m.Index + $m.Length, $close - ($m.Index + $m.Length))
       }
       $sstHead = $sstText.Substring(0, $m.Index) + $open
-      $sstBase = [regex]::Matches($sstBody, '<si[\s>/]').Count
+      # 3.1.122: one match at a time, never .Count of all of them: a getter that fails for memory gives nothing in PowerShell,
+      # and a base of 0 would point the new sheet's cells at other sheets' texts
+      $sstBase = 0
+      for ($sm = [regex]::Match($sstBody, '<si[\s>/]'); $sm.Success; $sm = $sm.NextMatch()) { $sstBase++ }
     } else {
       $sstPart = (& { if ($wbDir) { $wbDir + '/sharedStrings.xml' } else { 'sharedStrings.xml' } })
       $usedIds = New-Object 'System.Collections.Generic.HashSet[string]'

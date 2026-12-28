@@ -23163,6 +23163,7 @@ Reports:
                 | where TimeGenerated > ago(30d)
                 | extend _ciId = tostring(si_ci_id), _ciT = todatetime(si_collection_time), _ciKind = tostring(column_ifexists("si_row_kind", ""))
                 | where isnotempty(_ciId)
+                | where _ciId in (SI_CI_CL | where TimeGenerated > ago(30d) | where tostring(column_ifexists("si_entra_roles_permanent", dynamic(null))) has "Global Administrator" or tostring(column_ifexists("si_entra_roles_eligible", dynamic(null))) has "Global Administrator" | summarize by _ciWithRole = tostring(si_ci_id))
                 | summarize _ciBuild = max(_ciT), _ciSeen = max(todatetime(column_ifexists("si_last_seen", datetime(null)))), arg_max(iff(_ciKind == "seen", datetime(1900-01-01), _ciT), *) by _ciId
                 | where _ciKind != "seen"
                 | where _ciBuild == toscalar(SI_CI_CL | where TimeGenerated > ago(30d) | summarize max(todatetime(si_collection_time)))
@@ -25054,6 +25055,7 @@ Reports:
                 | where isnotempty(_ciKey)
                 | extend _ciOff = set_has_element(_ciLive, tostring(_ciOld[_ciKey]))
                 | summarize arg_max(_ciBuild, *) by _ciKey
+                | where set_has_element(si_rf_p, "internet_exposed")
                 | project _peerKey = _ciKey, peer_ci_id = _ciId, peer_tier = toint(column_ifexists("si_tier", int(null))),
                           peer_cmdb_id = tostring(column_ifexists("si_cmdb_id", "")), peer_cmdb_name = tostring(column_ifexists("si_cmdb_name", "")),
                           peer_cmdb_criticality = tostring(column_ifexists("si_cmdb_criticality", "")), peer_cmdb_data_sensitivity = tostring(column_ifexists("si_cmdb_data_sensitivity", "")),
@@ -26450,6 +26452,7 @@ Reports:
                 | where isnotempty(_ciKey)
                 | extend _ciOff = set_has_element(_ciLive, tostring(_ciOld[_ciKey]))
                 | summarize arg_max(_ciBuild, *) by _ciKey
+                | where set_has_element(si_rf_p, "internet_exposed")
                 | project _peerKey = _ciKey, peer_ci_id = _ciId, peer_tier = toint(column_ifexists("si_tier", int(null))),
                           peer_cmdb_id = tostring(column_ifexists("si_cmdb_id", "")), peer_cmdb_name = tostring(column_ifexists("si_cmdb_name", "")),
                           peer_cmdb_criticality = tostring(column_ifexists("si_cmdb_criticality", "")), peer_cmdb_data_sensitivity = tostring(column_ifexists("si_cmdb_data_sensitivity", "")),
@@ -33963,6 +33966,7 @@ Reports:
                 | where TimeGenerated > ago(30d)
                 | extend _ciId = tostring(si_ci_id), _ciT = todatetime(si_collection_time), _ciKind = tostring(column_ifexists("si_row_kind", ""))
                 | where isnotempty(_ciId)
+                | where _ciId in (SI_CI_CL | where TimeGenerated > ago(30d) | where tostring(column_ifexists("si_entra_roles_permanent", dynamic(null))) has "Global Administrator" or tostring(column_ifexists("si_entra_roles_eligible", dynamic(null))) has "Global Administrator" | summarize by _ciWithRole = tostring(si_ci_id))
                 | summarize _ciBuild = max(_ciT), _ciSeen = max(todatetime(column_ifexists("si_last_seen", datetime(null)))), arg_max(iff(_ciKind == "seen", datetime(1900-01-01), _ciT), *) by _ciId
                 | where _ciKind != "seen"
                 | where _ciBuild == toscalar(SI_CI_CL | where TimeGenerated > ago(30d) | summarize max(todatetime(si_collection_time)))
@@ -37614,7 +37618,10 @@ Reports:
             | extend LinkedAzureResourceId = tolower(si_link_azure)
             // an empty id must never be a join key
             | where isnotempty(LinkedAzureResourceId)
-            | project LinkedAzureResourceId, ResourceType = si_asset_type, ResourceCiId = si_ci_id, ResourceName = si_asset_name;
+            | project LinkedAzureResourceId, ResourceType = si_asset_type, ResourceCiId = si_ci_id, ResourceName = si_asset_name
+            // two CIs can hold the same Azure id -- one row per Azure id, of the CI with the lowest si_ci_id, so the name and
+            // the type in the finding never depend on which CI a question reads first
+            | summarize arg_min(ResourceCiId, ResourceType, ResourceName) by LinkedAzureResourceId;
         // #690 (3): every scope a role on the resource can be assigned at -- the resource itself, a parent resource, its
         // resource group, its subscription -- so a role INHERITED from the resource group or subscription counts
         let _publicResourceScopes =

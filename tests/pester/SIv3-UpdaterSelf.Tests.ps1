@@ -360,7 +360,7 @@ Describe 'the updater moves itself RIGHT AFTER the engine roll reads back health
         $iVerify | Should -BeGreaterThan 0
         $iMove | Should -BeGreaterThan $iExit1 -Because 'a failed roll exits 1 before it -- never moved after an unhealthy read-back'
         $iMove | Should -BeLessThan $iComplete -Because 'before the steps that follow the roll'
-        $u | Should -Match ([regex]::Escape("Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove; exit (Complete-SIUpdate)"))
+        $u | Should -Match ([regex]::Escape("Info 'Every job already runs this tree -- nothing to roll.'; Invoke-SIUpdateSelfMove; Invoke-SIUpdateDataMoveStrip -JobNames @(`$plan | ForEach-Object { [string]`$_.Name }); exit (Complete-SIUpdate)"))   # DATA-SI3-B004: the move's strip runs after the self move, before the steps that follow
         # the run plans it before the release's script runs, and forgets it at its end
         $inv = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
         $inv.IndexOf('$global:SI_UpdaterSelfMove = New-SIUpdaterSelfMovePlan') | Should -BeLessThan $inv.IndexOf('$roll = Invoke-SIUpdaterRoll -SIRoot $si')

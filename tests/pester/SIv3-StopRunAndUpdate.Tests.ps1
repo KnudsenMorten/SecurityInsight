@@ -49,7 +49,7 @@ BeforeAll {
     function New-TestWorld {
         param([bool]$Running = $true, [int]$CancelPolls = 1, [int]$StepPolls = 3, [switch]$NeverStop, [int]$UpdPolls = 2, [string]$UpdTo = '3.0.41', [switch]$UpdSkips)
         $jobs = @(
-            (New-TestJob 'caj-si-flow' @{ SI_ProSqlServer = 'server.database.windows.net'; SI_ProSqlDatabase = 'sqldb-x' })
+            (New-TestJob 'caj-si-flow' @{ SI_SQL_SERVER = 'server.database.windows.net'; SI_SQL_DATABASE = 'sqldb-x' })
             (New-TestJob 'caj-si-identity'); (New-TestJob 'caj-si-azure-producer'); (New-TestJob 'caj-si-azure-worker'); (New-TestJob 'caj-si-asset-datasync')
             (New-TestJob 'caj-si-heartbeat')
             (New-TestJob 'caj-si-updater' @{ SI_UPDATER_RING = '2'; SI_UPDATER_KEY_VAULT = 'kv-x' } @{ 'si-installed' = '3.0.40'; 'si-installed-utc' = '2026-11-01T18:30:00Z' })
@@ -252,7 +252,7 @@ Describe 'THE ORDER: the updater is never started before the stop is confirmed' 
         $env['SI_AUDIT_STARTED_BY'] | Should -Be 'support (test)'
         $env['SI_FLOW_CANCEL_RUN'] | Should -Be 'run-8'
         $env['SI_KEEP'] | Should -Be 'kept'; $env['SI_SECRET'] | Should -Be '@a-secret'
-        $env['SI_ProSqlServer'] | Should -Be 'server.database.windows.net'
+        $env['SI_SQL_SERVER'] | Should -Be 'server.database.windows.net'
         ($script:Said -join "`n") | Should -Match '1\. CANCEL: caj-si-flow started once with SI_FLOW_CANCEL=1 for run run-8 -- execution caj-si-flow-z\d+ \(read back: Running\); audit: job\.flowrun\.cancel written'
     }
     It 'framework UPDATE-NOW: -CancelEnv marks the cancel forced (SI_FLOW_CANCEL_FORCED=1) and never replaces the cancel''s own values; -SkipUpdate starts no updater' {
@@ -515,15 +515,19 @@ Describe 'the one start-body builder (engine\_shared\SI-UpdaterStart.ps1)' {
 }
 
 Describe 'the database seams (no parameters on Invardia''s audited SQL path)' {
-    It 'Get-SIStopRunDatabase reads the jobs'' SI_CFG_ names (live 2026-11-04) and the plain names' {
-        $cfg = New-TestJob -Name 'caj-si-flow' -Env @{ SI_CFG_SI_ProSqlServer = 'server.database.windows.net'; SI_CFG_SI_ProSqlDatabase = 'sqldb-si-pro' }
-        $d = Get-SIStopRunDatabase -Jobs @($cfg) -Flow $cfg
+    It 'Get-SIStopRunDatabase reads the jobs'' pointer (DATA-SI3-B004), else the updater job''s own -- never a copied SI_CFG_ setting' {
+        $ptr = New-TestJob -Name 'caj-si-flow' -Env @{ SI_SQL_SERVER = 'server.database.windows.net'; SI_SQL_DATABASE = 'sqldb-si-pro' }
+        $d = Get-SIStopRunDatabase -Jobs @($ptr) -Flow $ptr
         $d.Server | Should -Be 'server.database.windows.net'
         $d.Database | Should -Be 'sqldb-si-pro'
-        $plain = New-TestJob -Name 'caj-si-flow' -Env @{ SI_ProSqlServer = 'server'; SI_ProSqlDatabase = 'db-b' }
-        $p = Get-SIStopRunDatabase -Jobs @($plain) -Flow $plain
+        # before the move: the jobs carry only the old copied names -- the updater job's own pointer finds the database
+        $old = New-TestJob -Name 'caj-si-flow' -Env @{ SI_CFG_SI_ProSqlServer = 'old-server'; SI_CFG_SI_ProSqlDatabase = 'db-old' }
+        $upd = New-TestJob -Name 'caj-si-updater' -Env @{ SI_UPDATER_PRO_SQL_SERVER = 'server'; SI_UPDATER_PRO_SQL_DATABASE = 'db-b' }
+        $p = Get-SIStopRunDatabase -Jobs @($old, $upd) -Flow $old
         $p.Server | Should -Be 'server.database.windows.net'
         $p.Database | Should -Be 'db-b'
+        $none = Get-SIStopRunDatabase -Jobs @($old) -Flow $old
+        $none.Server | Should -BeNullOrEmpty
     }
     It 'STATIC: the script''s ARM and update-state seams call captured functions (a GetNewClosure block does not see the script''s functions)' {
         $src = Get-Content -LiteralPath ([IO.Path]::Combine($script:SIRoot, 'setup', 'Stop-SIRunAndUpdate.ps1')) -Raw
@@ -798,5 +802,26 @@ Describe '#1158: a cancel only on a run the run record NAMES -- never on a recor
         $guard = $body.IndexOf('if ($dec.Verdict -ne ''cancel'' -or -not $targetId) { throw')
         $cancel = $body.IndexOf('{0}/{1}/start?api-version={2}'' -f $inst.Base, $c.FlowJob')
         $guard | Should -BeGreaterThan 0; $cancel | Should -BeGreaterThan $guard
+    }
+}
+
+Describe 'DATA-SI3-B011: the ring is read from the install''s database, never from the updater job''s environment' {
+    It 'cfg.InstallState ''Ring'' first, else the Update ring setting; nothing readable = '''' (the ring of the updater''s last check)' {
+        $sqlOf = { param($state, $setting) { param([string]$Query, $Params, [string]$Mode)
+            $Query | Should -Match "cfg\.InstallState WHERE Name = N'Ring'"; $Query | Should -Match "Name = N'SI_UpdateRing'"; $Mode | Should -Be 'reader'
+            $r = @(); if ($null -ne $state) { $r += @{ K = 'state'; V = $state } }; if ($null -ne $setting) { $r += @{ K = 'setting'; V = $setting } }; , $r }.GetNewClosure() }
+        Read-SIStopRunRecordedRing -Sql (& $sqlOf '{"ring":3,"setBy":"t"}' '1') | Should -Be '3'
+        Read-SIStopRunRecordedRing -Sql (& $sqlOf $null '"2"') | Should -Be '2'
+        Read-SIStopRunRecordedRing -Sql (& $sqlOf '{"ring":"prod"}' '1') | Should -Be '1' -Because 'a recorded value that is not a ring falls to the setting'
+        Read-SIStopRunRecordedRing -Sql (& $sqlOf $null $null) | Should -Be ''
+        Read-SIStopRunRecordedRing -Sql { param($q, $p, $m) throw 'denied' } | Should -Be '' -Because 'never throws'
+        Read-SIStopRunRecordedRing -Sql $null | Should -Be ''
+    }
+    It 'an SI_UPDATER_RING on the updater job has no effect on the ring said' {
+        $job = New-TestJob 'caj-si-updater' @{ SI_UPDATER_RING = '0' } @{ 'si-installed' = '3.0.40' }
+        (Get-SIStopRunVersions -Updater $job -UpdateStateJson '' -RecordedRing '3').Ring | Should -Be '3'
+        (Get-SIStopRunVersions -Updater $job -UpdateStateJson '').Ring | Should -Be '' -Because 'the job''s variable is never read'
+        $src = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'setup', '_shared', 'SI-StopRunAndUpdate.ps1'))
+        $src | Should -Not -Match "'SI_UPDATER_RING'"
     }
 }

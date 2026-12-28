@@ -39,7 +39,7 @@
             }
             else
             {
-                <p class="rs-note" data-rs-note>@m.ViewName: counts @m.Counts@if (m.FromKpi) { <text> (the Risk Analysis table of the run -- the per-view counts come with the next data sync)</text> } &middot; @m.Grain report, run @if (m.GeneratedAt is { } g) { @Fmt.Time(g) }</p>
+                <p class="rs-note" data-rs-note>@m.ViewName: counts @m.Counts@if (m.FromKpi) { <text> (the Risk Analysis table of the run; the per-view counts come with the next data sync)</text> } &middot; @m.Grain report, run @if (m.GeneratedAt is { } g) { @Fmt.Time(g) }</p>
             }
         }
     </div>

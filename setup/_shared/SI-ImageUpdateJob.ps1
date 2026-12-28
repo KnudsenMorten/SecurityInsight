@@ -215,7 +215,8 @@ function Resolve-SIImageUpdateCodeVersions {
     <#
         PURE. The SecurityInsight version each resource's image was built from -- per resource, never one version for all:
           * the image is named by a release tag (v<version>-<hash>: the engine jobs, the updater's) -> that version; -Version when
-            it is a build of it (3.0.0 -> 3.0.0.202610142040);
+            it is a build of it (3.0.0 -> 3.0.0.202610142040). The updater image setup builds carries the version alone
+            (si-updater:v<version>, Install-SIUpdaterJob.ps1): that version;
           * the image is named by another tag (the web app's and the MCP server's src-<hash>) -> its own mark; none yet = the
             install's record (-Installed, si-installed on the updater job), which is written only after those apps read back on it;
           * the image is named by its digest alone -> its own mark; none = the version of a resource that runs exactly the same
@@ -234,7 +235,7 @@ function Resolve-SIImageUpdateCodeVersions {
         $m = [regex]::Match($img, ':([^:/]+)$'); $tag = if ($m.Success) { $m.Groups[1].Value } else { '' }
         $own = [string](Get-SIIuProp $r.Tags @($n.TagCode)); if ($own -notmatch $rx) { $own = '' }
         $v = ''
-        if ($tag -match '^v(\d+(?:\.\d+){2,3})-') { $v = $Matches[1]; foreach ($b in $own, $ver) { if ($b -and $b.StartsWith($v + '.', [StringComparison]::Ordinal)) { $v = $b; break } } }
+        if ($tag -match $(if ($r.Component -eq 'updater') { '^v(\d+(?:\.\d+){2,3})(?:-|$)' } else { '^v(\d+(?:\.\d+){2,3})-' })) { $v = $Matches[1]; foreach ($b in $own, $ver) { if ($b -and $b.StartsWith($v + '.', [StringComparison]::Ordinal)) { $v = $b; break } } }
         elseif ($tag -and -not $own -and $r.Component -in 'web', 'mcp') { $v = $rec }
         else { $v = $own }
         $r | Add-Member -NotePropertyName CodeVersion -NotePropertyValue $v -Force
@@ -324,10 +325,11 @@ function Get-SIImageUpdateJobBody {
         if ($Report) { [ordered]@{ name = 'IU_REPORT'; value = $(if ($Report -eq 'on') { 'on' } else { 'off' }) } }
         # 'hook' (tool 1.2.5, SI #1713): the tool asks SecurityInsight's own script at every run, which reads the customer's setting itself --
         # so an "off" always arrives. IU_REPORT stays off beside it: 1.2.5 ignores it then, and an older tool (after a put-back) knows no hook
-        # and must not send. The script needs the database the updater names and the updater's own SI_TELEMETRY_ENABLED (names, no secret)
+        # and must not send. The script needs only the database the updater names (names, no secret): DATA-SI3-030, the telemetry
+        # and the consent settings are read from that database, never copied onto the job
         if ($Report -eq 'hook') {
             [ordered]@{ name = 'IU_REPORT_HOOK'; value = $n.ReportHook }
-            foreach ($x in 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE', 'SI_TELEMETRY_ENABLED', 'SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT') { if ("$($uenv[$x])".Trim()) { [ordered]@{ name = $x; value = "$($uenv[$x])".Trim() } } }
+            foreach ($x in 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE') { if ("$($uenv[$x])".Trim()) { [ordered]@{ name = $x; value = "$($uenv[$x])".Trim() } } }
         }
         # the random start of its run (tool 1.2.4; not there = the tool's own 0-60 s): a value set on the job is kept
         if ("$(Get-SIImageUpdateStartJitter -Job $CurrentJob)") { [ordered]@{ name = 'IU_START_JITTER_SEC'; value = (Get-SIImageUpdateStartJitter -Job $CurrentJob) } }
@@ -446,6 +448,8 @@ function Compare-SIImageUpdateJob {
     $num = { param($v) $d = 0.0; if ([double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { $d } else { -1.0 } }
     if ((& $num (& $p $jc @('resources', 'cpu'))) -ne (& $num (& $p $bc @('resources', 'cpu'))) -or [string](& $p $jc @('resources', 'memory')) -ne [string](& $p $bc @('resources', 'memory'))) { & $add ('its size is {0} CPU / {1}' -f (& $safe (& $p $jc @('resources', 'cpu'))), (& $safe (& $p $jc @('resources', 'memory')))) $true }
     # the environment: every name once, every value and kind
+    # (SI_TELEMETRY_ENABLED and the two consent names: written by releases before DATA-SI3-030 -- still SecurityInsight's own, so a
+    # job that carries them is put right, never reported as someone else's change)
     $ownEnv = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_ACR_AGENT_POOL', 'IU_IMAGE_DIGEST', 'IU_REPORT', 'IU_START_JITTER_SEC',
         'IU_REPORT_HOOK', 'SI_UPDATER_PRO_SQL_SERVER', 'SI_UPDATER_PRO_SQL_DATABASE', 'SI_TELEMETRY_ENABLED', 'SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT')
     $want = [ordered]@{}; foreach ($e in @(& $lst $bc @('env'))) { if (-not (Get-SIImageUpdateLayerKind -Kind Env -Entry $e)) { $want[[string](& $p $e @('name'))] = [string](& $p $e @('value')) } }

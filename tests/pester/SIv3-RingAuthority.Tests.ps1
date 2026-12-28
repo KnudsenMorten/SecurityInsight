@@ -30,6 +30,8 @@ BeforeAll {
     $script:TestBase = 'https://invardia.test'
     $script:PrevBase = $env:SI_UPDATER_INVARDIA_BASE_URL
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:TestBase
+    # DATA-SI3-B011: the address is the setting SI_InvardiaUpdate_BaseUrl (the updater reads settings only) -- the tests' one seam
+    $global:SI_InvardiaUpdate_BaseUrl = $script:TestBase; $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_InvardiaUpdate_BaseUrl = $script:TestBase }; Secrets = @{}; Error = '' }
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1')
@@ -59,6 +61,7 @@ BeforeAll {
 
 AfterAll {
     $env:SI_UPDATER_INVARDIA_BASE_URL = $script:PrevBase
+    Remove-Variable -Name SI_InvardiaUpdate_BaseUrl, SI_UpdaterSettings -Scope Global -ErrorAction SilentlyContinue
     # no global this suite set leaks into the next suite of the same process
     foreach ($g in 'SI_UpdaterRingSource', 'SI_UpdaterResolvedRing', 'SI_UpdaterForce', 'SI_ImageCheckIdle', 'SI_UpdaterFailures') { Set-Variable -Scope Global -Name $g -Value $null }
 }
@@ -254,6 +257,7 @@ Describe 'the updater pulls for the effective ring (Invoke-SIUpdaterFromInvardia
             $script:W.Seams.HeadHttp = $hd.Http
             $e = @{ SI_UPDATER_KEY_VAULT = 'kv-test'; SI_UPDATER_RING = $OwnRing }
             if ($Mode) { $e['SI_UPDATER_MODE'] = $Mode }
+            $ringRec = "$($e['SI_UPDATER_RING'])"; $script:W.Seams['InstallRing'] = { $ringRec }.GetNewClosure()   # DATA-SI3-B011: the harness's ring is the RECORDED ring (cfg.InstallState 'Ring'); the job's SI_UPDATER_RING is never read
             $out = @(Invoke-SIUpdaterFromInvardia -Env $e -SubscriptionId 'sub' -ResourceGroup 'rg' -AcrName 'acr' -Store $null -Deployed '3.1.82' `
                         -SIRoot $script:SIRoot -Seams $script:W.Seams -Work (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 6>&1 | ForEach-Object { $_ })
             $lines = @($out | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" } | Where-Object { $_.Trim() })

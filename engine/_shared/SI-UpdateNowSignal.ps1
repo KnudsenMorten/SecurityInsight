@@ -94,7 +94,8 @@ $script:SIUpdateNow = @{
 #  The switch -- PURE
 # =====================================================================================================================
 function Resolve-SIUpdateNowSwitch {
-    param([AllowNull()]$Value = $global:SI_UpdateNow_Enabled, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPDATENOW_ENABLED, [AllowNull()]$Ring,
+    param([AllowNull()]$Value = $global:SI_UpdateNow_Enabled, [AllowNull()][AllowEmptyString()][string]$EnvValue = '',   # DATA-SI3-B011: never the job's environment
+          [AllowNull()]$Ring,
           [int[]]$ConfirmedRings = @($script:SIUpdateNow.ConfirmedRings))
     Resolve-SIUplinkFieldSwitch -Name 'SI_UpdateNow_Enabled' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings
 }

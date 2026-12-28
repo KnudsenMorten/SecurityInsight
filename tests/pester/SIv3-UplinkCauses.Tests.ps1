@@ -87,6 +87,11 @@ Describe 'the cause and the code of one report' {
         @{ State = 'Failed'; Why = 'it failed: 413 Request Entity Too Large'; Code = 'si-ra-0302'; Cls = 'too-large'; Name = 'query-body' }
         @{ State = 'Failed'; Why = 'it failed: SQL error 40 on the settings database sql-si-x'; Code = 'si-set-0401'; Cls = 'settings-unreachable'; Name = '' }
         @{ State = 'NotComplete'; Why = 'not complete: the source holds 449 row(s) for this report, the run retrieved 0'; Code = 'si-ra-0907'; Cls = 'count-less'; Name = '' }
+        # 3.1.122: as many rows, but not equal to the whole answer: the same class, its own code -- fewer rows stay si-ra-0907, whatever else the text says
+        @{ State = 'NotComplete'; Why = 'not complete: the query of report ''R'' was read in 2 parts (its result rows were cut) and could not be shown to be whole: the source holds 8 row(s) for this report, the run retrieved 8, but they are not the same rows. The findings are unknown for this run, not resolved.'; Code = 'si-ra-0921'; Cls = 'count-less'; Name = 'same-count' }
+        @{ State = 'NotComplete'; Why = 'not complete: the source holds 8 row(s) for this report, the run retrieved 8, but 8 of the source''s have a tier and 7 of the run''s'; Code = 'si-ra-0921'; Cls = 'count-less'; Name = 'same-count' }
+        @{ State = 'NotComplete'; Why = 'not complete: the source holds 2 row(s) for this report, the run retrieved 2, but the source''s count 21 issue(s) and the run''s 20'; Code = 'si-ra-0921'; Cls = 'count-less'; Name = 'same-count' }
+        @{ State = 'NotComplete'; Why = 'not complete: the query of report ''R'' was read in 2 parts (its result rows were cut) and could not be shown to be whole: the source holds 8 row(s) for this report, the run retrieved 7. The findings are unknown for this run, not resolved.'; Code = 'si-ra-0907'; Cls = 'count-less'; Name = '' }
         @{ State = 'Failed'; Why = 'it failed: Response status code does not indicate success: 403 (Forbidden). graph.microsoft.com Authorization_RequestDenied'; Code = 'si-ra-0909'; Cls = 'permission'; Name = '' }
         @{ State = 'Failed'; Why = 'it failed: The request was canceled due to the configured HttpClient.Timeout of 900 seconds elapsing. TaskCanceledException'; Code = 'si-ra-0904'; Cls = 'platform-timeout'; Name = '' }
         @{ State = 'NotApplicable'; Why = 'SI-RA: advanced hunting is not provisioned in this tenant'; Code = 'si-ra-0901'; Cls = 'no-data-source'; Name = 'defender-xdr' }
@@ -108,6 +113,18 @@ Describe 'the cause and the code of one report' {
         $cause.CauseClass | Should -Be $Cls
         $cause.MissingName | Should -Be $Name
         Resolve-SIReportCauseCode -Cause $cause | Should -Be $Code
+    }
+    It '3.1.122 read in parts and the source gave no count (<How>): <Code>, and the sentence says that -- never that rows are missing' -ForEach @(
+        @{ How = 'too large to count'; Code = 'si-ra-0302'; Says = 'the source did not count it, so its rows could not be checked -- no row is known to be missing (report ''R'': its query could not be counted: it is more than Log Analytics can answer in one question -- Query execution has exceeded the allowed limits)' }
+        @{ How = 'short of memory'; Code = 'si-ra-0904'; Says = 'the source did not count it, so its rows could not be checked -- no row is known to be missing (the report''s query could not be read -- Log Analytics is temporarily unavailable for it: it was short of memory each time it was asked, also after waiting. The findings are unknown for this run, not resolved.)' }
+        @{ How = 'no number'; Code = 'si-ra-0904'; Says = 'the source''s count came back without a number, so its rows could not be checked -- no row is known to be missing' }
+    ) {
+        $why = 'not complete: the query of report ''R'' was read in 4 parts (its result rows were cut) and could not be shown to be whole: {0}. The findings are unknown for this run, not resolved.' -f $Says
+        Resolve-SIReportCauseCode -Cause (Get-SIReportCause -State 'NotComplete' -Text $why) | Should -Be $Code
+        $s = Get-SIReportCauseSentence -Fact ([pscustomobject]@{ Report = 'R_Detailed'; State = 'NotComplete'; Why = $why })
+        $s | Should -Match 'checking its rows against the source'
+        $s | Should -Match 'the source could not count the report, so it could not be checked -- no row is known to be missing'
+        $s | Should -Not -Match 'fewer|retrieved'
     }
     It 'a full database: the catalogue''s si-data-1404 is too-large, opens a ticket and gives the customer a step' {
         $e = @($script:Catalogue | Where-Object code -eq 'si-data-1404')[0]
@@ -137,6 +154,25 @@ Describe 'the cause and the code of one report' {
         Resolve-SIReportCauseCode -Cause $t | Should -Be 'si-ra-0904'
         # a text without a lookup stays the unknown catch-all
         Resolve-SIReportCauseCode -Cause (Get-SIReportCause -State 'Failed' -Text 'it is not in this run') | Should -Be 'si-ra-0900'
+    }
+    It 'as many rows but not the same ones (si-ra-0921): its own title, customer text and support step, none of them saying that rows are missing' {
+        $e = @($script:Catalogue | Where-Object code -eq 'si-ra-0921')[0]
+        $few = @($script:Catalogue | Where-Object code -eq 'si-ra-0907')[0]
+        $e | Should -Not -BeNullOrEmpty
+        ($e.causeClass, $e.opensTicket, $e.action, $e.priority) | Should -Be @('count-less', $true, 'support', 'P2')
+        $e.title | Should -Not -Be $few.title; $e.customerText | Should -Not -Be $few.customerText; $e.steps[0].text | Should -Not -Be $few.steps[0].text
+        $e.customerText | Should -Match 'has as many rows as the source, but not the same ones'
+        $e.customerText | Should -Match 'keeps its last complete result'
+        $e.customerText | Should -Match 'read again at the next run'
+        "$($e.title) $($e.customerText)" | Should -Not -Match '(?i)fewer|missing'
+        "$($e.title) $($e.customerText) $($e.internalNote) $($e.steps[0].text)" | Should -Not -Match '(?i)\bparts?\b|\bcut at|\bslices?\b|\bhash|\bkey sum|PartedRead|too large' -Because 'how it was read is nothing for the reader (as si-ra-0919 and 0920)'
+        ([IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'release', 'error-catalogue-changes.json')) | ConvertFrom-Json).'3.1.122'.'si-ra-0921' | Should -Not -BeNullOrEmpty
+    }
+    It 'the sentence of the cause: equal numbers never stand alone (<Says>)' -ForEach @(
+        @{ But = 'they are not the same rows'; Says = 'not the same rows' }, @{ But = '8 of the source''s have a tier and 7 of the run''s'; Says = 'not with the same tiers' }
+        @{ But = 'the source''s count 21 issue(s) and the run''s 20'; Says = 'not with the same number of issues' }) {
+        $t = 'not complete: the source holds 8 row(s) for this report, the run retrieved 8, but ' + $But
+        Get-SIReportCauseWhy -State 'NotComplete' -Text $t -Cause (Get-SIReportCause -State 'NotComplete' -Text $t) | Should -Match ('as many as the source holds, but ' + $Says)
     }
     It '#1462: si-ra-0918 is in the catalogue (support, opens a ticket) and both catalogue copies are the same' {
         $e = @($script:Catalogue | Where-Object code -eq 'si-ra-0918')[0]
@@ -298,7 +334,7 @@ Describe 'SQL''s own error number: the log and the Detail only' {
     It 'the report loop notes it apart from the reason it records (source)' {
         $eng = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'))
         $eng | Should -Match 'Set-RAReportNote -ReportName \(\[string\]\$ReportName\) -Values @\{ SqlNumbers = \[string\]\$__sqlNumbers \}'
-        $eng | Should -Match ([regex]::Escape('-Reason ("it failed: {0}" -f $_.Exception.Message)'))
+        $eng | Should -Match ([regex]::Escape('-Reason ("it failed{1}: {0}" -f $_.Exception.Message, (Get-RAFaultPlace -ErrorRecord $_))'))
     }
 }
 

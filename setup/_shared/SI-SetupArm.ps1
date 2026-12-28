@@ -430,6 +430,7 @@ function Merge-SIContainerAppJobUpdate {
           -ScaleRule                   replaces the rule of that name (eventTriggerConfig.scale.rules)
           -SetSecrets                  adds / overwrites (name=value | keyvaultref)   -RemoveSecrets  drops these names
           -AddIdentity                 a user-assigned identity resource id (kept identities stay)
+          -RemoveIdentity              a user-assigned identity taken off the job; the LAST one is never taken off
           -RegistryServer + -RegistryIdentity   the registry entry for that server pulls as the identity
         Returns the body (an ordered dictionary) for a PUT.
     #>
@@ -437,7 +438,7 @@ function Merge-SIContainerAppJobUpdate {
         [Parameter(Mandatory)]$Job, [hashtable]$SecretValues = @{},
         [string]$Image, [string]$Cpu, [string]$Memory, [object[]]$Env, [object[]]$SetEnv = @(), [string[]]$RemoveEnv = @(),
         [string]$Cron, [int]$ReplicaTimeout = 0, [object[]]$Tags = @(), $ScaleRule,
-        [object[]]$SetSecrets = @(), [string[]]$RemoveSecrets = @(), [string]$AddIdentity, [string]$RegistryServer, [string]$RegistryIdentity
+        [object[]]$SetSecrets = @(), [string[]]$RemoveSecrets = @(), [string]$AddIdentity, [string]$RegistryServer, [string]$RegistryIdentity, [string]$RemoveIdentity
     )
     $b = ConvertTo-SISetupArmHashtable $Job
     foreach ($ro in 'systemData', 'etag') { if ($b.Contains($ro)) { $b.Remove($ro) } }
@@ -503,6 +504,11 @@ function Merge-SIContainerAppJobUpdate {
         $idn.userAssignedIdentities = $newUa
         $t = [string]$idn.type
         $idn.type = $(if ($t -match '(?i)SystemAssigned') { 'SystemAssigned,UserAssigned' } else { 'UserAssigned' })
+    }
+
+    if ($RemoveIdentity -and $b.identity -and $b.identity.userAssignedIdentities -is [System.Collections.IDictionary]) {
+        $keepUa = [ordered]@{}; foreach ($k in @($b.identity.userAssignedIdentities.Keys)) { if ("$k" -ine $RemoveIdentity) { $keepUa[[string]$k] = [ordered]@{} } }
+        if ($keepUa.Count) { $b.identity.userAssignedIdentities = $keepUa }
     }
 
     # ---- tags (merged) ----
@@ -703,7 +709,7 @@ function Update-SIContainerAppJob {
     param([Parameter(Mandatory)][string]$ResourceGroupName, [Parameter(Mandatory)][string]$Name, [string]$SubscriptionId,
           [string]$Image, [string]$Cpu, [string]$Memory, [object[]]$Env, [object[]]$SetEnv = @(), [string[]]$RemoveEnv = @(),
           [string]$Cron, [int]$ReplicaTimeout = 0, [object[]]$Tags = @(), $ScaleRule,
-          [object[]]$SetSecrets = @(), [string[]]$RemoveSecrets = @(), [string]$AddIdentity, [string]$RegistryServer, [string]$RegistryIdentity,
+          [object[]]$SetSecrets = @(), [string[]]$RemoveSecrets = @(), [string]$AddIdentity, [string]$RegistryServer, [string]$RegistryIdentity, [string]$RemoveIdentity,
           $Job, [scriptblock]$Sleep)
     if (-not $Job) { $Job = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $Name -SubscriptionId $SubscriptionId }
     if (-not $Job) { throw ("The Container Apps job '{0}' was not found in resource group '{1}'." -f $Name, $ResourceGroupName) }
@@ -715,7 +721,7 @@ function Update-SIContainerAppJob {
         throw ("The job {0} is NOT written: its secret(s) {1} have no value that could be read back (listSecrets did not return them), and writing the job would blank them. Check that this sign-in may read the job's secrets (Microsoft.App/jobs/listSecrets/action) and run the same command again." -f $Name, (($noValue | ForEach-Object { "'" + $_ + "'" }) -join ', '))
     }
     $m = @{ Job = $Job; SecretValues = $vals }
-    foreach ($k in 'Image', 'Cpu', 'Memory', 'Env', 'SetEnv', 'RemoveEnv', 'Cron', 'ReplicaTimeout', 'Tags', 'ScaleRule', 'SetSecrets', 'RemoveSecrets', 'AddIdentity', 'RegistryServer', 'RegistryIdentity') {
+    foreach ($k in 'Image', 'Cpu', 'Memory', 'Env', 'SetEnv', 'RemoveEnv', 'Cron', 'ReplicaTimeout', 'Tags', 'ScaleRule', 'SetSecrets', 'RemoveSecrets', 'AddIdentity', 'RegistryServer', 'RegistryIdentity', 'RemoveIdentity') {
         if ($PSBoundParameters.ContainsKey($k)) { $m[$k] = $PSBoundParameters[$k] }
     }
     $body = Merge-SIContainerAppJobUpdate @m
@@ -834,6 +840,14 @@ function Remove-SIManagedEnvironment {
     $path = Get-SISetupArmPath $sub $ResourceGroupName 'Microsoft.App/managedEnvironments' $Name
     $null = Invoke-SIArm -Method DELETE -Path $path -ApiVersion '2025-07-01' -AllowNotFound
     $null = Wait-SIArmResourceGone -Path $path -ApiVersion '2025-07-01' -TimeoutSec $TimeoutSec -PollSec 15 -Sleep $Sleep -What ('the Container Apps environment {0}' -f $Name)
+}
+
+function Get-SIManagedEnvironmentRegion {
+    <# PURE. The region the jobs of -Environment are created in: the environment's own (Azure takes no job in another one),
+       -Location when it shows none. An install continued in another region can find its environment where it was first made. #>
+    param([AllowNull()]$Environment, [string]$Location)
+    $r = ([string](Get-SISetupArmProp $Environment @('location')) -replace '\s', '').ToLowerInvariant()
+    if ($r) { $r } else { $Location }
 }
 
 function Get-SIManagedEnvironmentUse {
@@ -1114,11 +1128,12 @@ function Test-SIScopeCovers {
 
 function Test-SIRoleAssignmentPresent {
     <# `az role assignment list --assignee <oid> --scope <s> --role <r>` is not empty: does -ObjectId hold
-       -RoleDefinitionName (directly) at -Scope or above? #>
+       -RoleDefinitionName (directly) at -Scope or above? THROWS when that could not
+       be told (the read failed, or the role itself was not in the answer) -- never $false for it. #>
     param([Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$RoleDefinitionName)
     $subScope = if ($Scope -match '^(/subscriptions/[^/]+)') { $Matches[1] } else { $Scope }
     $def = @(Get-SIAzRestRoleDefinitions -Scope $subScope | Where-Object { [string]$_.properties.roleName -eq $RoleDefinitionName }) | Select-Object -First 1
-    if (-not $def) { return $false }
+    if (-not $def) { throw ("the role {0} was not in the answer of {1}, so its assignments could not be checked" -f $RoleDefinitionName, $subScope) }
     $rid = ([string]$def.name).ToLowerInvariant()
     $path = $Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments?$filter=' + [uri]::EscapeDataString(("principalId eq '{0}'" -f $ObjectId))
     foreach ($a in @(Invoke-SIArm -Path $path -ApiVersion '2022-04-01' -List)) {

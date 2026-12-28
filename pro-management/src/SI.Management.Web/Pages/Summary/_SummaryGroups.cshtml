@@ -27,7 +27,7 @@ else if (st.CollectionId is null) { <div class="notice" role="status" data-not-l
 else if (!st.Prepared) { <div class="notice" role="status" data-preparing>@SI.Management.Web.Pages.Summary.IndexModel.GroupsPreparingText</div> }
 else
 {
-    <p class="hint" data-scope>The run of @Fmt.Time(st.CollectionTime) · @Fmt.Int(st.Findings) finding(s) · @(Model.Counted ? "exempted findings left out" : "exempted findings included") · grouped @Fmt.Time(st.BuiltAt).</p>
+    <p class="hint" data-scope>The run of @Fmt.Time(st.CollectionTime) · @Found.AtLeast(st.Findings) finding(s) · @(Model.Counted ? "exempted findings left out" : "exempted findings included") · grouped @Fmt.Time(st.BuiltAt).</p>
     <form method="get" class="filterbar noprint" aria-label="Grouping">
         @if (Model.SummaryOn) { <input type="hidden" name="view" value="groups" /> }
         <div>
@@ -78,20 +78,20 @@ else
                         else { <td>@text</td> }
                     }
                     @if (g.Id is "recommendation" or "asset") { <td>@r.Label</td> }
-                    <td class="num">@Fmt.Int(r.Findings)</td>
-                    <td class="num">@Fmt.Int(r.Assets)</td>
-                    @if (g.Id != "recommendation") { <td class="num">@Fmt.Int(r.Recommendations)</td> }
-                    <td class="num">@Fmt.Int(r.CriticalFindings)</td>
-                    <td class="num">@Fmt.Int(r.HighFindings)</td>
-                    <td class="num">@Fmt.Int(r.Tier0Findings)</td>
+                    <td class="num">@Found.Cell(r.Findings)</td>
+                    <td class="num">@Found.Cell(r.Assets)</td>
+                    @if (g.Id != "recommendation") { <td class="num">@Found.Cell(r.Recommendations)</td> }
+                    <td class="num">@Found.Cell(r.CriticalFindings)</td>
+                    <td class="num">@Found.Cell(r.HighFindings)</td>
+                    <td class="num">@Found.Cell(r.Tier0Findings)</td>
                     <td>@(r.BestTier is { } t ? "Tier " + t : "Unclassified")</td>
-                    <td class="num">@Fmt.Score(r.MaxRisk)</td>
+                    <td class="num">@Found.HighestCell(r.MaxRisk)</td>
                 </tr>
             }
             </tbody>
         </table>
     </div>
-    @if (Model.GroupRows.Count == 0) { <p class="muted" data-empty>No group matches.</p> }
+    @if (Model.GroupRows.Count == 0) { <p class="muted" data-empty>@Found.Nothing("No group matches.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
     <p class="hint noprint" data-pager>Showing @Fmt.Int(Model.GroupRows.Count == 0 ? 0 : (Model.PageNo - 1) * (long)Model.Size + 1)–@Fmt.Int((Model.PageNo - 1) * (long)Model.Size + Model.GroupRows.Count) of @Fmt.Int(Model.GroupTotal) group(s) · page @Model.PageNo of @pages
         @if (Model.PageNo > 1) { <text> · </text><a href="@Model.GroupLink(("p", (Model.PageNo - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)))">previous</a> }
         @if (Model.PageNo < pages) { <text> · </text><a href="@Model.GroupLink(("p", (Model.PageNo + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)))">next</a> }

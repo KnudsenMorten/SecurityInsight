@@ -357,11 +357,11 @@ public abstract class CollectionPageModel : PageModel
 
     /// A cell as this view shows it (on screen; with <paramref name="csv"/> in the CSV export). Default: <see cref="Text"/>.
     public virtual string CellText(GridColumn c, IReadOnlyDictionary<string, object?> row, bool csv = false) =>
-        GridLayout.IsExtra(c) ? GridLayout.Text(row, c.Key) : RiskPartText(c.Key, row, csv) ?? Text(c, row, csv);
+        GridLayout.IsExtra(c) ? GridLayout.Text(row, c.Key) : RiskPartText(c.Key, row, csv) ?? Found.Column(c.Key, row) ?? Text(c, row, csv);
 
     /// A cell as this view's Excel export holds it. Default: <see cref="ExcelValue"/>.
     public virtual object? CellExcel(GridColumn c, IReadOnlyDictionary<string, object?> row) =>
-        GridLayout.IsExtra(c) ? GridLayout.Excel(row, c.Key) : RiskPartExcel(c.Key, row) ?? ExcelValue(c, row);
+        GridLayout.IsExtra(c) ? GridLayout.Excel(row, c.Key) : RiskPartExcel(c.Key, row) ?? Found.Column(c.Key, row) ?? ExcelValue(c, row);
 
     /// <summary>
     /// The risk score's parts of a findings row that carries them as stored columns (CollectionViewSql.RiskPartColumns): in
@@ -476,6 +476,7 @@ public abstract class CollectionPageModel : PageModel
             Current = Collections.FirstOrDefault(c => c.CollectionId == C);
             if (Current is null) { Error = "That collection is not in the Pro database (it may have passed retention). Pick another one."; return false; }
         }
+        SI.Management.Web.Collection.ReportAgeView.Shows(HttpContext, Current.CollectionId);
         return true;
     }
 
@@ -752,7 +753,7 @@ public abstract class CollectionPageModel : PageModel
             var counts = (await Views.ValueCountsAsync(new GridQuery(plan.Spec, plan.Parameters, plan.Scope, ReadGrid(plan)), c.Key, ct)).Data;
             return new JsonResult(new
             {
-                ok = true, column = c.Key,
+                ok = true, column = c.Key, none = Found.Cell(0),
                 values = counts.Select(x => new { value = x.Key, label = ValueLabel(c, x.Key), n = x.N, text = Fmt.Int(x.N) }),
             });
         }

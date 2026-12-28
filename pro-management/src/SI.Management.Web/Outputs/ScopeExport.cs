@@ -78,6 +78,8 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         var assets = new HashSet<string>(StringComparer.Ordinal);
         var maps0 = OutputMapper.ShippedValueMaps;
         var now = DateTime.UtcNow;
+        // 3.1.121: the columns are the receiver's, so the file's NAME (and the workbook's Scope sheet) says a report is not from this run
+        var age = await SI.Management.Web.Collection.ReportAgeView.ExportAsync(null, ct);
         // owner 2026-10-20 ("the export must contain data from the source (si)"): the findings per CI when the data sync has
         // built them, else the published run's own findings -- what the vulnerability connectors' snapshot reads anyway
         var fromRun = !await items.HasCiFindingsAsync(ct);
@@ -120,7 +122,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
                 new object?[] { "Destination", d.Label }, new object?[] { "Output (Fields sent)", map is null ? output + " -- not in the settings database yet: the finding's own fields" : map.Entry.Label },
                 new object?[] { "Scope", scope.Describe() }, new object?[] { "Mode", mode }, new object?[] { "Source", source },
                 new object?[] { "Findings read", total }, new object?[] { "Findings it would send", sent }, new object?[] { "Assets it would send", (long)assets.Count },
-                new object?[] { "Exported (UTC)", now }, new object?[] { "Columns", string.Join(", ", header) },
+                new object?[] { "Exported (UTC)", now }, new object?[] { "Reports not from this run", age is null ? "none" : SI.Management.Core.ProData.FigureCompleteness.Sentence(age) }, new object?[] { "Columns", string.Join(", ", header) },
                 new object?[] { "Note", "The findings the data model holds now (the newest CI build), the scope applied with the rule the connector applies; the run's own values say " + OutputMapper.ComputedAtSend + "." },
             });
             x.Complete();
@@ -128,7 +130,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         }
         log.LogInformation("test mode export of {Destination}: {Sent} of {Total} findings on {Assets} assets ({Format}; {Source})", d.Key, sent, total, assets.Count, csv ? "csv" : "xlsx", fromRun ? "the run's findings" : "the findings per CI");
         fs.Position = 0;
-        var name = "SecurityInsight_" + d.Key + "_would-send_" + now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + (csv ? ".csv" : ".xlsx");
+        var name = "SecurityInsight_" + d.Key + "_would-send" + (age?.FileNamePart() ?? "") + "_" + now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + (csv ? ".csv" : ".xlsx");
         return new ScopeExportFile(fs, csv ? "text/csv; charset=utf-8" : XlsxWriter.ContentType, name, sent);
     }
 
@@ -175,6 +177,8 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         long total = 0, sent = 0;
         var vmaps = OutputMapper.ShippedValueMaps;
         var now = DateTime.UtcNow;
+        // 3.1.121: the columns are the receiver's, so the file's NAME (and the workbook's Scope sheet) says a report is not from this run
+        var age = await SI.Management.Web.Collection.ReportAgeView.ExportAsync(null, ct);
         if (csv)
         {
             await using var w = new StreamWriter(fs, new UTF8Encoding(true), 1 << 16, leaveOpen: true) { NewLine = "\r\n" };
@@ -210,7 +214,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
                 new object?[] { "Columns (Fields sent)", (map is null ? "the output map is not in the settings database yet -- the item's own fields: " : "") + string.Join(", ", header) },
                 new object?[] { "Filter", scopeWords }, new object?[] { "Mode", mode }, new object?[] { "Source", source },
                 new object?[] { isCi ? "CIs read" : "Findings read", total }, new object?[] { "Rows it would send", sent },
-                new object?[] { "Exported (UTC)", now },
+                new object?[] { "Exported (UTC)", now }, new object?[] { "Reports not from this run", age is null ? "none" : SI.Management.Core.ProData.FigureCompleteness.Sentence(age) },
                 new object?[] { "Values", "exactly as the connector sends them: true / false, a list as JSON text, dates in ISO 8601 UTC; " + OutputMapper.ComputedAtSend + " = a value the run sets when it sends" },
                 new object?[] { "Note", "Every sync sends every row in scope, each with its u_action and u_row_hash (an unchanged record has the same hash); this file holds every row the filter lets through, so the ServiceNow team can test with all of them." },
             });
@@ -218,7 +222,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         }
         log.LogInformation("ServiceNow export of {Output}: {Sent} of {Total} rows ({Format}; {Source})", e.Output, sent, total, csv ? "csv" : "xlsx", source);
         fs.Position = 0;
-        var name = "SecurityInsight_" + e.Output + "_would-send_" + now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + (csv ? ".csv" : ".xlsx");
+        var name = "SecurityInsight_" + e.Output + "_would-send" + (age?.FileNamePart() ?? "") + "_" + now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + (csv ? ".csv" : ".xlsx");
         return new ScopeExportFile(fs, csv ? "text/csv; charset=utf-8" : XlsxWriter.ContentType, name, sent);
     }
 

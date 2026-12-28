@@ -32,8 +32,6 @@
 # Block 2 -- SPN + Key Vault secret
 # $global:SpnTenantId      = '<your-tenant-guid>'
 # $global:SpnClientId      = '<your-app-registration-client-id>'
-# $global:SpnKeyVaultName  = '<your-keyvault-name>'
-# $global:SpnSecretName    = '<your-secret-name-in-keyvault>'
 
 # Block 3 -- SPN + certificate (certificate in the machine or user store)
 # $global:SpnTenantId              = '<your-tenant-guid>'
@@ -52,8 +50,6 @@
 # 'Summary' (default) = one point per report per day. 'Detailed' also rolls up per-asset rows.
 # $global:SI_Trend_Grain = 'Detailed'
 
-# Weeks that -ShowWeeklyRate looks back over (default 12).
-# $global:SI_Trend_Weeks = 26
 
 # Compute and print, but do not publish (default $false).
 # $global:SI_Trend_DryRun = $true

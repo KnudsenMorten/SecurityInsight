@@ -21,9 +21,9 @@
     -Invoke on Get-ATSpnAccessToken is a test seam: { param($Uri, $Body) } returning the token response.
 
     MANAGED IDENTITY (#236). When the run signs in as a managed identity ($global:SI_UseManagedIdentity, set by the
-    container entry point or by the sign-in decision in auth\SI-AuthMethod.ps1), every token -- Graph, Defender for
+    container entry point), every token -- Graph, Defender for
     Endpoint and Azure Resource Manager -- comes from the identity endpoint (Get-SIManagedIdentityToken, loaded by the
-    host: the container entry point or the launcher's config loader). The SPN paths below (certificate, then secret) are unchanged and still used whenever
+    host: the container entry point). The SPN paths below (certificate, then secret) are unchanged and still used whenever
     the switch is off.
 #>
 

@@ -19,8 +19,11 @@
                              SI only because the heartbeat lists it in SupportLevels (Invardia sends troubleshoot otherwise).
                              'read' is NEVER written into cfg.SupportConsent: an install's earlier signed open procedure
                              would read any level it does not know as troubleshoot (db_datareader).
-      none / anything else   the row is removed: the support grant refuses to open (the read-only user is NOT touched --
-                             framework point 5: never lose access)
+      none / anything else   the row is removed: the support grant refuses to open; #1775 (SUPPORT-ACCESS-1 v2, Invardia
+                             2026-12-23): NO Invardia access at all -- the updater then has the database setup job remove the
+                             Support app's read-only user (and its si_support_read membership) and the support read's user from
+                             every SI database, read back (Invoke-SIUpdaterSupportLevelDbInit); a change back makes them again.
+                             "Never lose access" protects the customer's own admin / break-glass, never the Support app.
       Invardia unreachable, an answer without supportConsent, or a supportConsent with no / an empty level (SUPPORT-ACCESS-1
       point 2: doubt): nothing is changed -- the last level stays
     The consent trigger lets the updater write exactly such a row, or remove the row. The marker cfg.InstallState
@@ -160,7 +163,7 @@ function Invoke-SISupportPortalConsent {
         $rowLevel = if ($p.Level -in $c.Levels) { $p.Level } else { '' }
         # review round 1: true words -- a session open right now is not closed by THIS step (the updater may not run the close);
         # the heartbeat closes it at its next tick (#1540 b)
-        $what = if ($p.Level -in 'read', 'none') { (' -- {0}: no new support session can open; one still open is closed by the heartbeat at its next tick' -f $(if ($p.Level -eq 'read') { 'the standing read-only access only' } else { 'no support access' })) } else { '' }
+        $what = if ($p.Level -in 'read', 'none') { (' -- {0}: no new support session can open; one still open is closed by the heartbeat at its next tick' -f $(if ($p.Level -eq 'read') { 'the standing read-only access only' } else { 'no support access: the Support app''s and the support read''s database users are removed by the database setup job' })) } else { '' }
         # 'reader': the updater's Pro store reads rows only in that mode (any other mode runs the statement without an answer)
         $r = @(& $Sql (Get-SISupportPortalConsentSql) @{ Level = $rowLevel; MarkLevel = $p.Level; AppId = $p.AppId; By = 'caj-si-updater' } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
         $o = & $val $r 'Outcome'; $now = & $val $r 'Consent'; $pm = & $val $r 'PrevMark'

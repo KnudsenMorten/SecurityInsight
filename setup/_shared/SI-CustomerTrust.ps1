@@ -25,8 +25,8 @@
           'Value'       every resource on the value route (one line to change; tested).
       * THE SETUP (Invoke-SICustomerTrustSetup, the cmdlet's core): ARM ONLY (the Support app's setup level is control plane --
         Contributor + User Access Administrator, no Key Vault data-plane right): the secret written by ARM PUT and read back by
-        ARM GET (metadata -- the value is never read back); -Remove takes the layer off every app and job, then sets the
-        removal marker tag on the vault and DISABLES the secret by ARM (attributes.enabled = false), each read back.
+        ARM GET (metadata -- the value is never read back); -Remove takes the layer off every app and job, then DISABLES the
+        secret by ARM (attributes.enabled = false) and THEN sets the removal marker tag on the vault, each read back.
       * THE UPDATER'S CONVERGE (Invoke-SICustomerTrustConverge): reads the secret with its own identity inside the network,
         decides with the helper (carry / strip / keep), carries the layer to every SI app and job (the value route by the
         helper's carry-as-is: an expired bundle never blocks an update), falls back to the value route for a resource whose
@@ -456,14 +456,15 @@ function Set-SICustomerTrustOnResource {
           the helper's carry-as-is when the stored value is byte-identical) -> nothing to change = no write -> PATCH ->
           read back (Test-CustomerTrustMounted, the value route by SHA-256 against -Pem; Remove: no layer left).
         -Tags: the tags to set / take off with the write (name -> value, $null = take off). -WhatIf: the plan only.
+        -Before: asked right before the write; a text = nothing is written, and the text says why.
         Returns @{ Name; Kind; Route; Ok; Changed; Line; Expired; Properties (as read back, plain secrets filled) }. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)]$Target, [Parameter(Mandatory)][ValidateSet('Add', 'Remove')][string]$Action,
           [ValidateSet('Env', 'Value')][string]$Route = 'Env', [string]$Identity = '', [string]$VaultName = '', [AllowNull()][AllowEmptyString()][string]$Pem,
-          [hashtable]$Tags = @{}, [switch]$WhatIf, [scriptblock]$Sleep, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+          [hashtable]$Tags = @{}, [switch]$WhatIf, [scriptblock]$Sleep, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [scriptblock]$Before)
     $c = $script:SICustomerTrust
     $kind = if ($Target.Kind -eq 'app') { 'app' } else { 'job' }
-    $unguarded = $false
+    $unguarded = $false; $sent = $false
     $out = { param($ok, $changed, $line, $expired, $props) [pscustomobject]@{ Name = $Target.Name; Kind = $kind; Route = $Route; Ok = [bool]$ok; Changed = [bool]$changed; Line = $line; Expired = @($expired); Properties = $props; Unguarded = [bool]$unguarded } }
     try {
         for ($try = 1; ; $try++) {
@@ -494,8 +495,10 @@ function Set-SICustomerTrustOnResource {
         $etag = [string](Get-SICtMember $cur.Resource @('etag'))
         # re-check S5: no etag on the read = this write goes without If-Match (said once per run by the caller)
         if (-not $etag) { $unguarded = $true }
+        if ($Before) { $stop = [string](& $Before); if ($stop) { return (& $out $false $false ('{0} {1}: not changed -- {2}' -f $kind, $Target.Name, $stop) @() $cur.Properties) } }
         try { Invoke-SICtWrite -Rest $Rest -Id $Target.Id -Body (New-SICustomerTrustPatchBody -Properties $u.Properties -Tags $tagSet) -Sleep $Sleep -ETag $etag }
-        catch { if ($try -lt 3 -and "$($_.Exception.Message)" -match 'HTTP 412') { continue }; throw }
+        catch { if ($try -lt 3 -and "$($_.Exception.Message)" -match 'HTTP 412') { continue }; if ("$($_.Exception.Message)" -match 'no answer|HTTP 5\d\d') { $sent = $true }; throw }
+        $sent = $true
         break
         }
         # ---- read back (the write is followed until Azure has provisioned it)
@@ -514,7 +517,7 @@ function Set-SICustomerTrustOnResource {
         if ($Action -eq 'Remove' -and $hasSecret) { return (& $out $false $true ('{0} {1}: written, but the read-back still shows the secret customer-trust-ca' -f $kind, $Target.Name) $u.Expired $back.Properties) }
         & $out $true $true ('{0} {1}: {2}, read back' -f $kind, $Target.Name, $(if ($Action -eq 'Add') { 'the layer is on ({0} route{1})' -f $(if ($Route -eq 'Value') { 'value' } else { 'Key Vault reference' }), $(if ($u.Carried) { ', carried as it was' } else { '' }) } else { 'the layer is off' })) $u.Expired $back.Properties
     } catch {
-        & $out $false $false ('{0} {1}: not changed -- {2}' -f $kind, $Target.Name, (Get-SICtSafeError $_)) @() $null
+        & $out $false $sent ('{0} {1}: {2} -- {3}' -f $kind, $Target.Name, $(if ($sent) { 'the change was sent but could not be confirmed' } else { 'not changed' }), (Get-SICtSafeError $_)) @() $null
     }
 }
 
@@ -772,6 +775,31 @@ function Invoke-SICustomerTrustConverge {
                 if ($d.Reason) { $lines.Add('customer CA certificate: ' + $d.Reason) }
                 $hbRes = [System.Collections.Generic.List[object]]::new()
                 $expiredSaid = $false
+                # framework CUSTOMER-TRUST-LAYER-1 point 16 "never a carry onto a disabled secret": -Remove may disable the secret
+                # after this run read it, and a job with a reference to a disabled secret cannot start. So the secret is looked at
+                # once more right before every write; not enabled = nothing more is written, the next run reads the vault anew
+                $ctHalt = @{ Why = ''; Unread = $false }
+                # (its path is made here: inside the write -VaultName is that function's own parameter)
+                $ctSecretPath = (Get-SICtVaultPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $VaultName) + '/secrets/customer-trust-ca'
+                $ctStillOn = {
+                    $sm = Invoke-SICtCall -Rest $Rest -Uri (Get-SICtUri -Path $ctSecretPath -ApiVersion $script:SICustomerTrust.KvApi)
+                    $sr = Get-CustomerTrustReadState -StatusCode $sm.Status -Uri ($script:SICustomerTrust.ArmBase + $ctSecretPath) -Body $sm.Body
+                    if ($sr.State -ne 'ok') {
+                        $ctHalt.Unread = $sr.State -notin 'disabled', 'absent'
+                        $ctHalt.Why = $(if ($ctHalt.Unread) { 'the secret customer-trust-ca could not be read again' } else { 'the secret customer-trust-ca was switched off while this run went on' })
+                    }
+                    $ctHalt.Why
+                }
+                # switched off = a person's own step: the record before stays, the next run decides. Not read = not known: it is a
+                # failure of this run and reported as 'unreadable', with the apps and jobs written so far as they are now (3.1.121)
+                $ctStop = {
+                    $msg = 'customer CA certificate: {0} -- nothing more is put on; the next run reads the vault anew' -f $ctHalt.Why
+                    $lines.Add($msg)
+                    if (-not $ctHalt.Unread) { return (& $done $null) }
+                    $fails.Add($msg)
+                    $written = @($hbRes | ForEach-Object { $_.Name })
+                    & $done (& $unread ($ctHalt.Why + ' - the layer is kept unchanged') (@($hbRes) + @(& $asEnv @($res | Where-Object { $written -notcontains $_.Name }))) 'keep' $true)
+                }
                 foreach ($r in $res) {
                     $rt = Get-SICustomerTrustRoute -Name $r.Name -Resource $r.Resource -Names $Names -Mode $Mode
                     # a Key Vault reference that did not resolve: to the value route, said, si-trust-1804 (never the pipeline stopped unnoticed)
@@ -783,7 +811,8 @@ function Invoke-SICustomerTrustConverge {
                         } catch { $ex = @(); $rev = $null }
                         $rf = Test-SICustomerTrustRefFailed -Resource $r.Resource -Kind $r.Kind -Executions $ex -Revision $rev
                         if ($rf.Failed) {
-                            $x = Set-SICustomerTrustOnResource -Rest $Rest -Target $r -Action Add -Route Value -Pem $pem -Tags @{ $c.RouteTag = 'value'; $c.AppliedTag = $null } -Sleep $Sleep -Now $Now; if ($x.Unguarded) { $ung.Add($r.Name) }
+                            $x = Set-SICustomerTrustOnResource -Rest $Rest -Target $r -Action Add -Route Value -Pem $pem -Tags @{ $c.RouteTag = 'value'; $c.AppliedTag = $null } -Sleep $Sleep -Now $Now -Before $ctStillOn; if ($x.Unguarded) { $ung.Add($r.Name) }
+                            if ($ctHalt.Why) { return (& $ctStop) }
                             $msg = ('the Key Vault reference on {0} {1} did not resolve ({2}) -- moved to the value route: {3} [{4}]' -f $r.Kind, $r.Name, $rf.Why, $x.Line, $c.Warn.Unusable)
                             $lines.Add('customer CA certificate: ' + $msg); $fails.Add('customer CA certificate: ' + $msg)
                             if ($x.Changed) { $changed = $true }
@@ -794,7 +823,8 @@ function Invoke-SICustomerTrustConverge {
                     }
                     $had = Get-SICtText (Get-SICtMember $r.Resource @('tags', $c.AppliedTag))
                     $tg = if ($rt.Route -eq 'Env') { @{ $c.AppliedTag = $(if ($had) { $had } else { Format-SICtTime $Now.UtcDateTime }) } } else { @{ $c.AppliedTag = $null } }
-                    $x = Set-SICustomerTrustOnResource -Rest $Rest -Target $r -Action Add -Route $rt.Route -Identity $rt.Identity -VaultName $VaultName -Pem $pem -Tags $tg -Sleep $Sleep -Now $Now; if ($x.Unguarded) { $ung.Add($r.Name) }
+                    $x = Set-SICustomerTrustOnResource -Rest $Rest -Target $r -Action Add -Route $rt.Route -Identity $rt.Identity -VaultName $VaultName -Pem $pem -Tags $tg -Sleep $Sleep -Now $Now -Before $ctStillOn; if ($x.Unguarded) { $ung.Add($r.Name) }
+                    if ($ctHalt.Why) { return (& $ctStop) }
                     if ($x.Changed -or -not $x.Ok) { $lines.Add('customer CA certificate: ' + $x.Line) }
                     if ($x.Changed) { $changed = $true }
                     if (-not $x.Ok) { $fails.Add('customer CA certificate: ' + $x.Line) }
@@ -912,8 +942,11 @@ function Invoke-SICustomerTrustSetup {
                   read back (ARM GET, metadata: enabled, a new version -- the value is never read back); 4. the removal
                   marker cleared (the vault's whole tags object), read back; 5. every app and job to its route, read back.
           REMOVE  1. every app and job that carries the layer: off, read back (one still carrying it = NOT DONE, nothing more);
-                  2. the removal marker set on the vault, read back; 3. the secret DISABLED (ARM PATCH attributes.enabled =
-                  false), read back. No right is granted or removed: no SI identity holds a right only for the layer.
+                  2. the secret DISABLED (ARM PATCH attributes.enabled = false), read back; 3. THEN the removal marker set on
+                  the vault, read back (CUSTOMER-TRUST-LAYER-1; a marker that fails after the disable = a WARNING and NOT
+                  DONE: the updater reads the secret as disabled outside setup and carries nothing); 4. the apps and jobs
+                  listed again, anything carrying the layer taken off. No right is granted or removed: no SI identity holds
+                  a right only for the layer.
         -Out { param($Line) }. Returns @{ ExitCode (0 done / preview, 1 not done / refused); Lines }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
@@ -924,6 +957,16 @@ function Invoke-SICustomerTrustSetup {
     $say = { param($l) $lines.Add([string]$l); if ($Out) { & $Out ([string]$l) } }
     $ung = [System.Collections.Generic.List[string]]::new()
     $end = { param([int]$code) [pscustomobject]@{ ExitCode = $code; Lines = $lines.ToArray() } }
+    # -Remove that stops: what stands now and the exact command to run again. $clean: the apps and jobs without the certificate.
+    $clean = [System.Collections.Generic.List[string]]::new()
+    $cmdFor = { param([string]$what) '.\Set-SICustomerTrustCa.ps1 {0} -ResourceGroupName ''{1}'' -SubscriptionId ''{2}''{3}' -f $what, $ResourceGroup, $SubscriptionId, $(if ($VaultName) { " -VaultName '$VaultName'" } else { '' }) }
+    $sayHowToGoOn = {
+        if (-not $Remove) { return }
+        if ($WhatIf) { & $say ('Then run this command again: {0} -WhatIf' -f (& $cmdFor '-Remove')); return }
+        if ($clean.Count) { & $say ('Now without your company''s CA certificate: {0}. Their connections through a firewall that inspects TLS can fail until the certificate is back or the firewall no longer inspects them.' -f ($clean -join ', ')) }
+        & $say ('To finish the removal, run this command again: {0}' -f (& $cmdFor '-Remove'))
+        if ($clean.Count) { & $say ('To put the certificate back instead: {0}' -f (& $cmdFor "-Path '<your CA file.pem>'")) }
+    }
     & $say ((Get-SICustomerTrustText -Id 'CT-SCRIPT-BANNER') + $(if ($Remove) { ' -- REMOVE' } else { '' }) + $(if ($WhatIf) { ' -- PREVIEW' } else { '' }))
     $check = $null
     if (-not $Remove) {
@@ -935,7 +978,7 @@ function Invoke-SICustomerTrustSetup {
         }
     }
     try { $res = @(Get-SICustomerTrustResources -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Names $Names) }
-    catch { & $say ('NOT DONE: the install''s apps and jobs could not be read ({0}). Nothing was written.' -f (Get-SICtSafeError $_)); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+    catch { & $say ('NOT DONE: the install''s apps and jobs could not be read ({0}). Nothing was written.' -f (Get-SICtSafeError $_)); & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
     if (-not $res.Count) { & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-NOTARGET'); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
     if (-not $Remove) {
         $priv = Test-SICustomerTrustPrivate -Rest $Rest -Resources $res
@@ -946,11 +989,11 @@ function Invoke-SICustomerTrustSetup {
         }
     }
     $VaultName = Get-SICustomerTrustVaultName -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Resources $res -VaultName $VaultName -UpdaterName $(if ($Names['updater']) { $Names['updater'] } else { 'caj-si-updater' })
-    if (-not $VaultName) { & $say 'NOT DONE: the install''s Key Vault could not be told (give -VaultName). Nothing was written.'; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+    if (-not $VaultName) { & $say 'NOT DONE: the install''s Key Vault could not be told (give -VaultName). Nothing was written.'; if ($Remove) { & $say ('Run this command again: {0} -VaultName ''<the install''s Key Vault>''{1}' -f (& $cmdFor '-Remove'), $(if ($WhatIf) { ' -WhatIf' } else { '' })) }; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
     $vaultPath = Get-SICtVaultPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $VaultName
     $secretPath = $vaultPath + '/secrets/customer-trust-ca'
     try { $vault = Invoke-SICtArm -Rest $Rest -Path $vaultPath -ApiVersion $c.KvApi -What 'reading the install''s Key Vault' }
-    catch { & $say ('NOT DONE: {0}. Nothing was written.' -f (Get-SICtSafeError $_)); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+    catch { & $say ('NOT DONE: {0}. Nothing was written.' -f (Get-SICtSafeError $_)); & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
     if ($null -eq $vault) { & $say ('NOT DONE: the Key Vault {0} was not found in the install''s resource group. Nothing was written.' -f $VaultName); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
     $carries = { param($r) @(@(Get-SICtMember $r.Resource @('properties', 'configuration', 'secrets')) | Where-Object { $_ -and [string]$_['name'] -ceq 'customer-trust-ca' }).Count -gt 0 }
 
@@ -960,7 +1003,8 @@ function Invoke-SICustomerTrustSetup {
             foreach ($r in @($list | Where-Object { & $carries $_ })) {
                 $x = Set-SICustomerTrustOnResource -Rest $Rest -Target $r -Action Remove -Tags @{ $c.RouteTag = $null; $c.AppliedTag = $null } -Sleep $Sleep -Now $Now; if ($x.Unguarded) { if (-not $ung.Count) { & $say ('{0} {1}: Azure gave no etag when it was read -- the write was unguarded this run (no If-Match)' -f $x.Kind, $x.Name) }; $ung.Add($r.Name) }
                 & $say $x.Line
-                if (-not $x.Ok) { $left.Add($r.Name) }
+                if ($x.Ok) { if (-not $clean.Contains($r.Name)) { $clean.Add($r.Name) } }
+                else { $left.Add($r.Name); $null = $clean.Remove($r.Name) }
             }
             , $left.ToArray() }
         if ($WhatIf) {
@@ -969,23 +1013,20 @@ function Invoke-SICustomerTrustSetup {
             & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-PREVIEW'); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-PREVIEW')
             return (& $end 0)
         }
-        # ---- 1. the removal marker FIRST (review A-S4): from here the updater carries nothing, so it cannot put the layer back
-        #      while this runs. The vault's whole tags object, read back.
-        try {
-            $mk = Update-CustomerTrustRemovalTag -Tags $vault['tags'] -Product $c.Product -Action Mark -Now $Now
-            $null = Invoke-SICtArm -Rest $Rest -Method PATCH -Path $vaultPath -ApiVersion $c.KvApi -Body ([ordered]@{ tags = $mk.Tags }) -What 'setting the removal marker on the Key Vault'
-            $vb = Invoke-SICtArm -Rest $Rest -Path $vaultPath -ApiVersion $c.KvApi -What 'reading the Key Vault back'
-            if (-not (Test-CustomerTrustRemovalTag -Tags $vb['tags'] -Product $c.Product).Marked) { throw 'the read-back does not show the removal marker' }
-            & $say ('Key Vault {0}: the removal marker {1} = {2} set, read back' -f $VaultName, $mk.Name, $mk.Value)
-        } catch { & $say ('NOT DONE: the removal marker was not set ({0}). Nothing else was changed.' -f (Get-SICtSafeError $_)); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
-        # ---- 2. off every app and job that carries it, read back (one still carrying it = NOT DONE, the secret kept)
+        # framework CUSTOMER-TRUST-LAYER-1: the secret is DISABLED and read back FIRST, THEN the removal marker is written and
+        # read back -- a run that stops half-way never leaves the marker on a vault whose secret is still enabled. A disabled
+        # secret without the marker is read by the updater as "disabled outside setup": nothing is carried.
+        # ---- 1. off every app and job that carries it, read back (one still carrying it = NOT DONE, the secret kept, no marker)
+        foreach ($r in @($res | Where-Object { -not (& $carries $_) })) { $clean.Add($r.Name) }
         $left = & $stripAll $res
         if (@($left).Count) {
             & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-KEPT')
+            & $say ('Not confirmed off: {0}.' -f (@($left) -join ', '))
+            & $sayHowToGoOn
             & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE')
             return (& $end 1)
         }
-        # ---- 3. the secret DISABLED by ARM (never deleted, never purged), read back; an absent one is already gone
+        # ---- 2. the secret DISABLED by ARM (never deleted, never purged), read back; an absent one is already gone
         try {
             $m = Invoke-SICtArm -Rest $Rest -Path $secretPath -ApiVersion $c.KvApi -AllowNotFound -What 'reading the secret customer-trust-ca'
             if ($null -eq $m) { & $say 'the secret customer-trust-ca is not there (nothing to disable)' }
@@ -995,12 +1036,27 @@ function Invoke-SICustomerTrustSetup {
                 if ((Get-SICtMember $mb @('properties', 'attributes', 'enabled')) -ne $false) { throw 'the read-back does not show it disabled' }
                 & $say 'the secret customer-trust-ca is disabled, read back'
             }
-        } catch { & $say ('NOT DONE: the secret customer-trust-ca was not disabled ({0}). The layer is off every app and job and the marker is set; run -Remove again.' -f (Get-SICtSafeError $_)); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+        } catch { & $say ('NOT DONE: the secret customer-trust-ca could not be confirmed as disabled ({0}). This run wrote no removal marker.' -f (Get-SICtSafeError $_)); & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+        # ---- 3. THEN the removal marker: the vault's whole tags object, read just before the write (taking the layer off can
+        #      take minutes -- a tag written meanwhile is kept), read back
+        $markerSet = $false
+        try {
+            $vn = Invoke-SICtArm -Rest $Rest -Path $vaultPath -ApiVersion $c.KvApi -What 'reading the Key Vault'
+            $mk = Update-CustomerTrustRemovalTag -Tags $vn['tags'] -Product $c.Product -Action Mark -Now $Now
+            $null = Invoke-SICtArm -Rest $Rest -Method PATCH -Path $vaultPath -ApiVersion $c.KvApi -Body ([ordered]@{ tags = $mk.Tags }) -What 'setting the removal marker on the Key Vault'
+            $vb = Invoke-SICtArm -Rest $Rest -Path $vaultPath -ApiVersion $c.KvApi -What 'reading the Key Vault back'
+            if (-not (Test-CustomerTrustRemovalTag -Tags $vb['tags'] -Product $c.Product).Marked) { throw 'the read-back does not show the removal marker' }
+            & $say ('Key Vault {0}: the removal marker {1} = {2} set, read back' -f $VaultName, $mk.Name, $mk.Value)
+            $markerSet = $true
+        } catch {
+            & $say ('WARNING: the removal marker on the Key Vault {0} could not be confirmed ({1}); it may be set or not. The secret customer-trust-ca is disabled, so SecurityInsight does not put the certificate back.' -f $VaultName, (Get-SICtSafeError $_))
+        }
         # ---- 4. listed AGAIN, and anything that carries the layer now (written while this ran) taken off, read back
         try { $again = @(Get-SICustomerTrustResources -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Names $Names) }
-        catch { & $say ('NOT DONE: the install''s apps and jobs could not be listed again ({0}); run -Remove again.' -f (Get-SICtSafeError $_)); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+        catch { & $say ('NOT DONE: the secret is disabled, but the install''s apps and jobs could not be listed again ({0}), so it is not known whether one got the certificate back meanwhile.' -f (Get-SICtSafeError $_)); & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
         $left2 = & $stripAll $again
-        if (@($left2).Count) { & $say ('NOT DONE: {0} still carry the layer after the secret was disabled; run -Remove again.' -f (@($left2) -join ', ')); & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+        if (@($left2).Count) { & $say ('NOT DONE: not confirmed off after the secret was disabled: {0}. Such an app or job can fail at its next start.' -f (@($left2) -join ', ')); & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
+        if (-not $markerSet) { & $sayHowToGoOn; & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-NOTDONE'); return (& $end 1) }
         & $say (Get-SICustomerTrustText -Id 'CT-SCRIPT-RESULT-REMOVE')
         return (& $end 0)
     }

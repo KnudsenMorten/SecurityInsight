@@ -52,8 +52,7 @@ param(
     # Enrich + Classify regardless of cache state. Used after rule/prompt
     # changes invalidate prior verdicts. Resolution order (highest wins):
     #   1. -ForceFullRun switch on CLI
-    #   2. $env:SI_FORCE_FULL_RUN = '1'
-    #   3. $global:SI_ForceFullRun = $true (custom.ps1)
+    #   2. $global:SI_ForceFullRun = $true (the setting)
     [Parameter()]
     [switch]$ForceFullRun,
 
@@ -144,34 +143,8 @@ if ($global:SI_SPN_CertThumbprint -and $global:SI_SPN_Secret) {
     $global:SI_SPN_Secret = $null
 }
 
-# auto-load customer-overlay file each engine launch.
-# Lookup order (first hit wins; cycle stops at filesystem root):
-#   1. $global:SI_CustomConfigPath  (explicit override set in $PROFILE / launcher)
-#   2. SOLUTIONS/SecurityInsight/config/SecurityInsight.custom.ps1
-#      (relative to this script's location -- standard internal-VM layout)
-# Customers no longer have to manually re-source custom.ps1 after editing it;
-# every `& '.\Invoke-SIEngineRun.ps1' ...' picks up the latest globals.
-# Skipped silently when nothing is found (mock / CI / minimal layouts).
-# WHO LOADED THE CONFIG ALREADY? A launcher (and the container entrypoint) applies the config layers
-# itself -- shared defaults, custom.ps1, LauncherConfig, THEN the CLI flags that must win over all of
-# them. Re-sourcing custom.ps1 here would run it AFTER those flags and silently invert that precedence.
-# So the auto-load is for a DIRECT run only; the call stack says which one this is (#130).
-$__calledByLauncher = @(Get-PSCallStack | Where-Object {
-    $_.ScriptName -and ([System.IO.Path]::GetFileName([string]$_.ScriptName) -match '^(launcher\..+|Start-.+InContainer)\.ps1$')
-}).Count -gt 0
-$customConfigPath = if ($global:SI_CustomConfigPath) {
-    [string]$global:SI_CustomConfigPath
-} elseif ($__calledByLauncher) {
-    ''
-} else {
-    # $PSScriptRoot = ...\SecurityInsight\engine\asset-profiling
-    # one Split-Path -Parent = ...\SecurityInsight\engine
-    # two Split-Path -Parent = ...\SecurityInsight            <-- the solution root, which holds config\
-    # It used THREE (#130) -- a leftover of the old v2.2\ layer -- and resolved to SOLUTIONS\config\,
-    # which does not exist, so a direct run silently never loaded the customer's config. $siRoot below
-    # already used two; both now agree.
-    Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'config/SecurityInsight.custom.ps1'   # forward slash works on both Win + Linux
-}
+# DATA-SI3-B004: the engine reads NO settings file. Its settings are the globals its host set from the settings
+# database (the container entry point); a direct run gets nothing from config\SecurityInsight.custom.ps1 any more.
 # ----------------------------------------------------------------------
 # Visual style helpers (Write-SIBanner / -Phase / -Step / -Ok / -Err /
 # -Warn / -Info / -Done + Invoke-SIQuietBlock for Az SDK noise).
@@ -195,10 +168,6 @@ if ($script:SIVerbose) {
     $global:VerbosePreference = 'SilentlyContinue'
 }
 
-if ($customConfigPath -and (Test-Path -LiteralPath $customConfigPath)) {
-    Write-SIInfo ("loading customer config: {0}" -f $customConfigPath)
-    . $customConfigPath
-}
 
 $siRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $siRoot 'engine\asset-profiling\storage\StorageContext.ps1')
@@ -355,12 +324,8 @@ foreach ($q in @('discover','collect','enrich','classify')) {
     Initialize-SIQueue -Context $ctx -QueueName "si-$Engine-$q" | Out-Null
 }
 
-# ForceFullRun resolution: CLI switch > env var > custom-file global.
+# ForceFullRun resolution: CLI switch > the setting (DATA-SI3-B004: never a job variable).
 $forceFullRun = [bool]$ForceFullRun
-if (-not $forceFullRun) {
-    $envFf = [Environment]::GetEnvironmentVariable('SI_FORCE_FULL_RUN')
-    if ($envFf -in '1','true','True','yes') { $forceFullRun = $true }
-}
 if (-not $forceFullRun -and $global:SI_ForceFullRun) { $forceFullRun = $true }
 
 $runContext = [pscustomobject]@{

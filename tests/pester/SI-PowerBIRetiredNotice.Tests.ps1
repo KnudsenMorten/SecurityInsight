@@ -4,41 +4,39 @@
 
     2.2 refreshed a Power BI dataset after each Risk Analysis run when $global:SendToPowerBI was $true
     (PowerBI_WorkspaceName / _DatasetName / _AuthTenantId / _AuthClientId / _AuthClientSecret). 3.0 removed it.
-    An upgraded config that still turns it on was ignored in silence -- the dataset just stopped refreshing.
-    Initialize-LauncherConfig now prints ONE line when the refresh is still configured, and nothing otherwise.
+    An upgraded configuration that still turns it on was ignored in silence -- the dataset just stopped refreshing.
+    The run's safety layer (engine\_shared\SI-FirstRun.ps1, Write-SIPowerBIRetiredNotice; the container entry points run
+    it) prints ONE line when the refresh is still configured, and nothing otherwise. (DATA-SI3-B007: the server loader
+    that also ran it is gone.)
 
-    Each scenario runs the REAL loader in a CHILD process of the current shell (run the suite on powershell.exe
-    AND pwsh), with the customer's settings in config\SecurityInsight.custom.ps1, and counts the lines.
+    Each scenario sets the settings as globals in a CHILD process of the current shell and counts the lines.
 #>
 
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:Exe    = [Diagnostics.Process]::GetCurrentProcess().Path
 
-    # Runs Initialize-LauncherConfig (community mode, risk-analysis launcher) with the given solution-wide
-    # settings and returns every line it wrote, from every stream.
+    # Runs the safety layer's Power BI line with the given settings (PowerShell assignments) and returns every line it
+    # wrote, from every stream.
     function script:Invoke-LoadOutput {
         param([string]$SolutionCustom)
         $root = Join-Path ([IO.Path]::GetTempPath()) ('si275pbi-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        New-Item -ItemType Directory -Force (Join-Path $root 'config') | Out-Null
+        New-Item -ItemType Directory -Force $root | Out-Null
         try {
-            [IO.File]::WriteAllText((Join-Path $root 'config\SecurityInsight.custom.ps1'), $SolutionCustom, [Text.UTF8Encoding]::new($true))
-            # An explicit per-engine file, so a developer's own launcher\<engine>\LauncherConfig.custom.ps1 never leaks in.
-            $engineCustomPath = Join-Path $root 'engine.custom.ps1'
-            [IO.File]::WriteAllText($engineCustomPath, '# none', [Text.UTF8Encoding]::new($true))
+            $settings = Join-Path $root 'settings.ps1'
+            [IO.File]::WriteAllText($settings, $SolutionCustom, [Text.UTF8Encoding]::new($true))
             $out = Join-Path $root 'out.txt'
-            $lib = Join-Path $script:SIRoot 'launcher\_lib\Initialize-LauncherConfig.ps1'
-            $dir = Join-Path $script:SIRoot 'launcher\risk-analysis'
+            $lib = Join-Path $script:SIRoot 'engine\_shared\SI-FirstRun.ps1'
             $cmd = @"
 `$ErrorActionPreference = 'Stop'
 . '$lib'
-Initialize-LauncherConfig -Solution 'SecurityInsight' -Engine 'RiskAnalysis' -LauncherDir '$dir' -RepoRoot '$root' -Mode 'community' -CustomConfigPath '$engineCustomPath' *>&1 | ForEach-Object { [string]`$_ } | Set-Content -LiteralPath '$out' -Encoding UTF8
+. '$settings'
+& { Write-SIPowerBIRetiredNotice | Out-Null } *>&1 | ForEach-Object { [string]`$_ } | Set-Content -LiteralPath '$out' -Encoding UTF8
 "@
             & $script:Exe -NoProfile -NonInteractive -Command $cmd | Out-Null
-            @(Get-Content -LiteralPath $out -Encoding UTF8)
+            @(Get-Content -LiteralPath $out -Encoding UTF8 -ErrorAction SilentlyContinue)
         } finally { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue }
     }
-
     function script:Get-NoticeLines([string[]]$Lines) {
         @($Lines | Where-Object { $_ -match 'Power BI refresh was retired' })
     }

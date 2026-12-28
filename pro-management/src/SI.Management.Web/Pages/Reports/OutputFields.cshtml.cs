@@ -88,7 +88,7 @@ public class OutputFieldsModel : PageModel
                     var (scope, resolved) = await ScopeOfAsync(e, ct);
                     var store = HttpContext.RequestServices.GetService<SI.Management.Web.Reports.IReportStore>();
                     var c = scope is null || store is null ? null : await store.ScopeCountAsync(scope, resolved, ct);
-                    SnowCounts[e.Output] = (c is null ? "not counted yet (no published run)" : Fmt.Int(c.Findings) + " row(s) would be sent (of " + Fmt.Int(c.TotalFindings) + " findings)")
+                    SnowCounts[e.Output] = (c is null ? "not counted yet (no published run)" : Found.AtLeast(c.Findings) + " row(s) would be sent (of " + Found.AtLeast(c.TotalFindings) + " findings)")
                         + " -- the scope in force: " + (scope?.Describe() ?? "everything (no scope)");
                 }
             }

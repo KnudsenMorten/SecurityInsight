@@ -44,9 +44,13 @@ function script:New-CtWorld {
         DataStatus = 0; DataBody = ''          # the data plane forced to answer this (0 = from Secret)
         ArmSecretStatus = 0; ArmSecretBody = ''   # the secret's ARM metadata forced to answer this
         VaultStatus = 0
+        VaultPatchStatus = 0                   # the vault's tags PATCH (the removal marker) forced to answer this
         EnvStatus = 0; ListStatus = 0          # the environment GET / the job list forced to answer this
         PutConflict = $false
         PatchMessage = ''                        # the error message a refused PATCH answers with
+        ArmSecretPatchStatus = 0               # disabling the secret refused with this
+        OnMark = $null                         # a scriptblock run when the vault's tags are written (the removal marker)
+        OnPatch = @{}                          # name -> a scriptblock run after a write of that app / job was accepted
         OnDisable = $null                      # a scriptblock run when the secret is disabled (a writer racing -Remove)
         Executions = @{}; Revisions = @{}; AfterPatch = @{}; PatchStatus = @{}
         Bump = @{}                               # name -> n: another writer changes the resource (its etag) before the next n PATCHes
@@ -111,7 +115,8 @@ function script:Invoke-CtFake {
     # ---- the vault and the secret's metadata (ARM)
     if ($p -eq $vaultPath) {
         if ($w.VaultStatus) { return (& $err $w.VaultStatus 'AuthorizationFailed') }
-        if ($Method -eq 'PATCH') { $w.Vault.tags = $b['tags']; return (& $ok @{ id = $vaultPath; name = $w.VaultName; tags = $w.Vault.tags }) }
+        if ($Method -eq 'PATCH' -and $w.VaultPatchStatus) { return (& $err $w.VaultPatchStatus 'AuthorizationFailed') }
+        if ($Method -eq 'PATCH') { $w.Vault.tags = $b['tags']; if ($w.OnMark) { & $w.OnMark }; return (& $ok @{ id = $vaultPath; name = $w.VaultName; tags = $w.Vault.tags }) }
         return (& $ok @{ id = $vaultPath; name = $w.VaultName; tags = $w.Vault.tags })
     }
     if ($p -eq "$vaultPath/secrets/customer-trust-ca") {
@@ -127,6 +132,7 @@ function script:Invoke-CtFake {
         }
         if ($Method -eq 'PATCH') {
             if ($null -eq $w.Secret) { return (& $err 404 'ResourceNotFound') }
+            if ($w.ArmSecretPatchStatus) { return (& $err $w.ArmSecretPatchStatus 'Forbidden') }
             $w.Secret.enabled = [bool]$b.properties.attributes.enabled
             if ($w.OnDisable -and -not $w.Secret.enabled) { & $w.OnDisable }
             return (& $ok @{ id = "$vaultPath/secrets/customer-trust-ca" })
@@ -150,6 +156,7 @@ function script:Invoke-CtFake {
                 $r.properties.template = $b.properties.template
                 if ($b.Contains('tags')) { $r.tags = $b['tags'] }
                 if ($w.AfterPatch.ContainsKey($n)) { $r.properties.provisioningState = $w.AfterPatch[$n] }
+                if ($w.OnPatch.ContainsKey($n)) { & $w.OnPatch[$n] }
                 return (& $ok @{ id = $r.id })
             }
         }

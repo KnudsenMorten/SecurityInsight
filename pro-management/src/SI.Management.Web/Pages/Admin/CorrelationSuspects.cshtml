@@ -55,7 +55,7 @@
                             <td>@m.Class</td>
                             <td>@m.AssetType</td>
                             <td data-value="@(m.Tier?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "9")">@(m.Tier is { } t ? "Tier " + t : "no tier")@if (!string.IsNullOrEmpty(m.TierSetBy)) { <div class="hint">set by @m.TierSetBy</div> }</td>
-                            <td class="num" data-value="@(m.OpenFindings ?? -1)">@(m.OpenFindings is { } f ? Fmt.Int(f) : "–")</td>
+                            <td class="num" data-value="@(m.OpenFindings ?? -1)">@Found.Cell(m.OpenFindings)</td>
                             <td class="num">@(m.WeightedRiskScore is { } w ? Fmt.Int((long)Math.Round(w)) : "–")</td>
                             <td>@(m.Anchored ? "yes" : "no")</td>
                             <td class="num">@Fmt.Int(m.ActiveLinks)</td>

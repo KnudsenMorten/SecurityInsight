@@ -12,7 +12,7 @@
       1. the install key: in the install's Key Vault (SI-Invardia-InstallKey), else CLAIMED from Invardia with the licence
          and the tenant of the SPN's own token (a 409 is reported and never claimed again in a loop). CLAIM AGAIN, ONCE:
          after Invardia reset the install's key, an Admin asks for one more claim (Settings > Updates in the web app writes
-         cfg.InstallState 'InstallKeyClaimAgain'; or SI_UPDATER_CLAIM_AGAIN=1 on ONE execution of the job). The run takes
+         cfg.InstallState 'InstallKeyClaimAgain' -- DATA-SI3-B011: the request row only, never the job's environment). The run takes
          the request away first, then claims once -- claimed, or held again on another 409; never a loop;
       2. Pro: the TEMPLATES manifest -- is a template pack released for this install's ring at all (then templates follow
          that channel, and a code roll does not republish the release's own templates);
@@ -26,18 +26,18 @@
     THE RING (framework RING-AUTHORITY-1, owner 2026-11-30 "Invardia's record (Recommended)"; replaces the ring part of
     UPDATE-1.7): on the INSTALL route (Pro) the ring is Invardia's RECORD of this install -- the updater asks POST /head
     WITHOUT a ring and pulls for the ring it names (Resolve-SIInvardiaRingAuthority, the same rule as PIM and EPS). The
-    install's OWN ring -- SI_UPDATER_RING on the job, else the ring recorded for the install (cfg.InstallState 'Ring'), else
-    the admin's 'Update ring' setting -- is used only when Invardia cannot be reached (no answer / 408 / 5xx), answers 409
+    install's OWN ring -- the ring recorded for the install (cfg.InstallState 'Ring'), else the admin's 'Update ring'
+    setting (DATA-SI3-B011: never the job's environment) -- is used only when Invardia cannot be reached (no answer / 408 / 5xx), answers 409
     noRingOnRecord, or an older Invardia answers 422 [ring]. A 429, a refusal (401 / 403 / 404 / another 4xx, also on the
     repeat with the own ring) or a 200 without a usable ring = NO pull this run and never the own ring (said, asked again next
     run). The signed manifest must name the ring pulled for. The anonymous Community route is out of scope: it keeps its own
     ring, and one that never recorded one takes ring 3 (broad). Rings 0-3 for both editions.
 
-    Configuration (environment on the updater job): SI_UPDATER_KEY_VAULT (required), [SI_UPDATER_RING = 0..3],
-    [SI_UPDATER_INVARDIA_BASE_URL],
-    [SI_UPDATER_ACCEPT_MANUAL_STEP = 'code:<sequence>,templates:<sequence>' -- releases a manual-step HOLD for exactly that
-    sequence], [SI_UPDATER_CLAIM_AGAIN = 1 -- set on ONE execution only (an execution started with it): claim the
-    install key once more after Invardia reset it], plus the template-gate settings the feed path uses. The updater SPN needs Key Vault Secrets Officer there.
+    The updater job's environment: SI_UPDATER_KEY_VAULT (required) and the pointer / sign-in only. DATA-SI3-B011: the ring,
+    the address (SI_InvardiaUpdate_BaseUrl) and the switches come from the database; the one-shot acceptances are rows --
+    the manual-step acceptance (cfg.ConfigApproval, Kind update-manual-step, an Admin on Settings > Updates: releases a
+    manual-step HOLD for exactly that sequence), the 'claim it again' request (cfg.InstallState 'InstallKeyClaimAgain') and
+    the template change (the Template releases page). The updater SPN needs Key Vault Secrets Officer there.
 #>
 
 function Find-SIUpdaterInvardiaRoot {
@@ -68,6 +68,10 @@ function ConvertFrom-SIUpdaterManualStepAccept {
 # framework SEC-LANE-1: the short image-only update path (an image patch of the release the install runs)
 $__siIoLib = [IO.Path]::Combine($PSScriptRoot, 'SI-UpdaterImageOnly.ps1')
 if (Test-Path -LiteralPath $__siIoLib) { . $__siIoLib }
+# DATA-SI3-B011: the updater's settings from the database (Get-SIUpdaterSetting): the code the image carries (/si), else this checkout's
+foreach ($__siPa in @('/si/engine/_shared/SI-ProAutomation.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-ProAutomation.ps1'))) { if (-not (Get-Command -Name Get-SIUpdaterSetting -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__siPa)) { . $__siPa } }
+# DATA-SI3-030: the install's recorded edition (cfg.InstallState 'Edition'), one seam
+foreach ($__siEd in @('/si/engine/_shared/SI-InstallEdition.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-InstallEdition.ps1'))) { if (-not (Get-Command -Name Get-SILicenceHere -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__siEd)) { . $__siEd } }
 # the ONE opt-in rule (framework PRO-COMMUNITY-SAME): the code the image carries (/si), else this checkout's
 foreach ($__siConn in @('/si/engine/_shared/SI-InvardiaConnect.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-InvardiaConnect.ps1'))) { if (-not (Get-Command -Name Test-SIInvardiaConnect -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__siConn)) { . $__siConn } }
 
@@ -75,49 +79,96 @@ function Resolve-SIUpdaterUpdateRoute {
     <#
         PURE. Which MANIFEST ADDRESS this install asks -- the only thing that differs between the editions (framework
         PRO-COMMUNITY-SAME). Returns @{ Route ('invardia' | 'community'); Reason }:
-          * a licence is installed (SI-License in the install's Key Vault)  -> 'invardia': the install route, with the install key;
-          * no licence, and the install IS the Community edition -- the resource group's 'edition' tag (-Edition, what the
-            install recorded), else the job's SI_UPDATER_SOURCE = community (-Source, an install made before the tag)
+          * a licence is installed (SI-License in the install's Key Vault; -HasLicence = Get-SIUpdaterInstalledLicence: at a Community
+            install without its yes only one that counts here)              -> 'invardia': the install route, with the install key;
+          * no licence, and the install IS the Community edition -- its recorded edition (-Edition: cfg.InstallState
+            'Edition'; DATA-SI3-030: never a tag, never the job's environment)
                                                                             -> 'community': Invardia's anonymous Community route;
           * otherwise (a Pro install whose licence is not there yet)        -> 'invardia': it waits for its licence (INSTALL-1),
             never takes the Community package.
-        The step set follows the licence, never which files the image carries.
+        The step set follows the licence, never which files the image carries. -Source: the setting SI_Updater_Source (the
+        install's database; DATA-SI3-B011 -- never the job's SI_UPDATER_SOURCE): 'community' on an install with no licence that
+        is not recorded Pro takes the Community route, 'invardia' the install route; not set = the rules above.
     #>
-    param([bool]$HasLicence, [AllowEmptyString()][string]$Edition = '', [AllowEmptyString()][string]$Source = '')
-    $ed = "$Edition".Trim().ToLowerInvariant(); $src = "$Source".Trim().ToLowerInvariant()
+    param([bool]$HasLicence, [AllowEmptyString()][string]$Edition = '', [AllowEmptyString()][string]$Source = '',
+          # 3.1.122: whether a licence counts here is NOT KNOWN this run (Get-SIUpdaterInstalledLicence NotKnown): the same route, other words
+          [switch]$LicenceNotKnown)
+    $ed = "$Edition".Trim().ToLowerInvariant()
+    $src = "$Source".Trim().ToLowerInvariant()
     if ($HasLicence) { return [pscustomobject]@{ Route = 'invardia'; Reason = 'a licence is installed: Invardia''s install route, with the install key' } }
-    if ($ed -eq 'community') { return [pscustomobject]@{ Route = 'community'; Reason = 'the Community edition (the resource group''s edition tag), no licence: Invardia''s Community route for this ring' } }
-    if (-not $ed -and $src -eq 'community') { return [pscustomobject]@{ Route = 'community'; Reason = 'the Community edition (SI_UPDATER_SOURCE on the updater job), no licence: Invardia''s Community route for this ring' } }
-    [pscustomobject]@{ Route = 'invardia'; Reason = $(if ($ed -eq 'pro') { 'SecurityInsight Pro (the resource group''s edition tag): Invardia''s install route -- it waits for its licence' } else { 'Invardia''s install route' }) }
+    $lk = if ($LicenceNotKnown) { $script:SILicenceNotKnownText } else { 'no licence' }
+    if ($ed -eq 'community') { return [pscustomobject]@{ Route = 'community'; Reason = ('the Community edition (the recorded edition), {0}: Invardia''s Community route for this ring' -f $lk) } }
+    if ($src -eq 'community' -and $ed -ne 'pro') { return [pscustomobject]@{ Route = 'community'; Reason = ('the update source set for this install (SI_Updater_Source = community), {0}: Invardia''s Community route for this ring' -f $lk) } }
+    [pscustomobject]@{ Route = 'invardia'; Reason = $(if ($ed -eq 'pro') { 'SecurityInsight Pro (the recorded edition): Invardia''s install route -- it waits for its licence' } else { 'Invardia''s install route' }) }
+}
+
+# the one sentence for "it is not known whether a licence counts here" (never "no licence")
+$script:SILicenceNotKnownText = 'the licence could not be read, this run stays Community, the next run asks again'
+
+function Get-SIUpdaterInstalledLicence {
+    <#
+        "Is a licence installed?" for the update's route (3.1.122). One question, asked by the update (Invoke-SIUpdaterFromInvardia)
+        and the forced update's check (SI-UpdaterForce.ps1). Returns @{ Installed; Refused; NotKnown; UseKey; Why }. Three answers:
+        it counts (Installed), it does not count (Refused, with Why; or there is none), and NOT KNOWN: the vault did not give it, it
+        could not be checked, or the tenant could not be proven. Not known at a recorded Community install, with or without its yes: this
+        run takes the Community route (an install whose vault cannot be read never loses its updates), sends no install key, and the
+        next run asks again; nothing is recorded and the edition never changes for it. Never worded as "no licence".
+          * Recorded Community (-Edition) and no yes to "Connect this install to Invardia" (-SaidYes): only a licence that COUNTS HERE
+            (Get-SILicenceHere: it verifies, valid or in its grace period, and names this tenant). Any other one = Installed $false,
+            Refused $true, Why in plain words: the Community route, no key claim, no install key used, nothing sent that identifies it.
+          * Every other install -- recorded Pro, no record, a Community install that said yes: a licence text is there = installed, and
+            it is not looked at. A Pro install whose licence has expired, is missing or cannot be read keeps its route and its key.
+        UseKey: may the forced update's check and the update run's tracking send a stored install key? $false at a recorded Community
+        install without its yes and without a licence that counts here -- also when there is no licence at all. The key stays in the vault.
+        -Seams: ReadSecret { param($Name) }, TenantId { }, CurrentLicence { } (tests: the verified licence). Reads only. Never throws.
+    #>
+    param([AllowEmptyString()][string]$Edition = '', [bool]$SaidYes, [System.Collections.IDictionary]$Seams = @{}, [AllowEmptyString()][string]$SIRoot = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $com = ("$Edition".Trim() -ieq 'community'); $look = ($com -and -not $SaidYes)
+    $out = { param($i, $w = '') [pscustomobject]@{ Installed = [bool]$i; Refused = [bool]"$w"; NotKnown = $false; UseKey = [bool]($i -or -not $look); Why = "$w" } }
+    $unk = { param($w) [pscustomobject]@{ Installed = $false; Refused = $false; NotKnown = $true; UseKey = [bool](-not $com); Why = "$w" } }
+    if (-not $Seams -or -not $Seams['ReadSecret']) { return (& $out $false) }
+    $licText = ''
+    try { $licText = "$(& $Seams.ReadSecret 'SI-License')".Trim() } catch { return (& $unk 'the Key Vault did not give it') }
+    if (-not $licText) { return (& $out $false) }
+    if (-not $look) { return (& $out $true) }
+    if ($licText -eq '-') { return (& $out $false) }   # a cleared secret: no licence
+    try {
+        if ($Seams['CurrentLicence']) { $licNow = & $Seams.CurrentLicence }
+        else {
+            if (-not (Get-Command -Name Get-SILicense -ErrorAction SilentlyContinue)) {
+                foreach ($c in @($(if ($SIRoot) { [IO.Path]::Combine($SIRoot, 'engine', 'SI-FeatureCatalog.ps1') }), '/si/engine/SI-FeatureCatalog.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', 'SI-FeatureCatalog.ps1'))) { if ($c -and (Test-Path -LiteralPath $c)) { . $c; break } }
+            }
+            $licNow = Get-SILicense -SecretText $licText -Now $NowUtc
+        }
+        $licTid = ''; if ($Seams['TenantId']) { try { $licTid = [string](& $Seams.TenantId) } catch { $licTid = '' } }
+        $here = Get-SILicenceHere -License $licNow -TenantId $licTid
+        if ($here.Counts) { return (& $out $true) }
+        if ($here.NotKnown) { return (& $unk $here.Why) }
+        & $out $false $here.Why
+    } catch { & $unk 'it could not be checked' }
 }
 
 function Test-SIUpdaterInvardiaConnected {
     <# Is this install connected to Invardia (framework PRO-COMMUNITY-SAME, opt-in)? The install route = yes (Pro, as before);
-       the Community route = only when SI_Invardia_Connect says yes (the job's SI_CFG_SI_Invardia_Connect / SI_INVARDIA_CONNECT,
-       else the configuration's global). One rule: engine\_shared\SI-InvardiaConnect.ps1. Never throws. #>
-    param([Parameter(Mandatory)][string]$Route, [scriptblock]$Get)
+       the Community route = only when the setting SI_Invardia_Connect says yes (DATA-SI3-030: the database only -- not set or
+       not readable = NOT connected). One rule: engine\_shared\SI-InvardiaConnect.ps1. -Get: accepted, never read. Never throws. #>
+    param([Parameter(Mandatory)][string]$Route, [scriptblock]$Get, [AllowNull()]$Value = $(if (Get-Command -Name Get-SIUpdaterSetting -ErrorAction SilentlyContinue) { Get-SIUpdaterSetting -Name 'SI_Invardia_Connect' } else { $null }))
     try {
         if (-not (Get-Command -Name Test-SIInvardiaConnect -ErrorAction SilentlyContinue)) {
             foreach ($c in @('/si/engine/_shared/SI-InvardiaConnect.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'engine', '_shared', 'SI-InvardiaConnect.ps1'))) { if (Test-Path -LiteralPath $c) { . $c; break } }
         }
-        $ev = ''
-        if ($Get) { foreach ($n in 'SI_CFG_SI_Invardia_Connect', 'SI_INVARDIA_CONNECT') { $v = [string](& $Get $n); if ($v.Trim()) { $ev = $v; break } } }
-        return [bool](Test-SIInvardiaConnect -Edition $(if ($Route -eq 'community') { 'community' } else { 'pro' }) -EnvValue $ev)
+        return [bool](Test-SIInvardiaConnect -Edition $(if ($Route -eq 'community') { 'community' } else { 'pro' }) -Value $Value)
     } catch { return ($Route -ne 'community') }
 }
 
 function Get-SIUpdaterInstallEdition {
-    <# The install's recorded edition: the resource group's 'edition' tag ('community' / 'pro', on a SecurityInsight group:
-       tag product si or purpose securityinsight), '' when none or it cannot be read. Never throws. #>
-    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    <# The install's recorded edition (DATA-SI3-030): the row cfg.InstallState 'Edition' through -Store (default the updater's
+       own database store), 'community' / 'pro', '' when none or it cannot be read. A resource group tag is a LABEL and is never
+       read for this. -SubscriptionId / -ResourceGroup: accepted for the callers. Never throws. #>
+    param([string]$SubscriptionId, [string]$ResourceGroup, $Store = $script:SIUpdaterProStore)
     try {
-        $g = Invoke-SIUpdaterArm -Path ('/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup) -ApiVersion '2021-04-01' -AllowNotFound
-        if (-not $g -or -not $g.PSObject.Properties['tags'] -or -not $g.tags) { return '' }
-        $t = $g.tags
-        $tv = { param($n) $p = @($t.PSObject.Properties | Where-Object { $_.Name -ieq $n }) | Select-Object -First 1; if ($p) { "$($p.Value)".Trim().ToLowerInvariant() } else { '' } }
-        $ed = & $tv 'edition'
-        if ((& $tv 'product') -eq 'si' -or (& $tv 'purpose') -eq 'securityinsight') { if ($ed -in 'community', 'pro') { return $ed } }
-        ''
+        if (-not $Store -or -not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) { return '' }
+        [string](Get-SIRecordedEdition -Store $Store).Edition
     } catch { '' }
 }
 
@@ -312,27 +363,31 @@ function Resolve-SIUpdaterInvardiaRing {
         The install's OWN ring (UPDATE-1.7). On the install route it is only the FALLBACK of RING-AUTHORITY-1 (Invardia's
         record decides: Resolve-SIInvardiaRingAuthority); on the anonymous Community route it is the ring. Returns
         @{ Ring (0..3 or $null); Source; Reason }:
-          1. SI_UPDATER_RING on the updater job (-EnvRing) -- also recorded as the install's ring (cfg.InstallState 'Ring');
-          2. else the ring recorded for the install (cfg.InstallState 'Ring'; the admin's 'Update ring' setting is recorded
+          1. the ring recorded for the install (cfg.InstallState 'Ring'; the admin's 'Update ring' setting is recorded
              there first, a ring read from the resource-group name never replaces a recorded one);
-          3. else the admin's 'Update ring' setting (SI_UpdateRing in the database);
-          4. else -DefaultRing (0-3; the Community route's 3, for an install that never recorded one);
-          5. else none -> no pull is made, and Reason says why in plain words.
-        Rings 0-3 for both editions (PRO-COMMUNITY-SAME). An SI_UPDATER_RING that is not 0-3 is NOT replaced by the recorded
-        ring -- a wrong setting is reported, not guessed. -Channel: the route recorded with the ring. Never throws.
+          2. else the admin's 'Update ring' setting (SI_UpdateRing in the database);
+          3. else -DefaultRing (0-3; the Community route's 3, for an install that never recorded one);
+          4. else none -> no pull is made, and Reason says why in plain words.
+        DATA-SI3-B011 (framework DATA-IN-SQL-1): the job's environment is NEVER read -- an SI_UPDATER_RING left on an older
+        job has no effect (the move recorded it in cfg.InstallState before this release rolled). Rings 0-3 for both editions
+        (PRO-COMMUNITY-SAME). -Channel: the route recorded with the ring. Never throws.
+        -RecordedRing: the tests' seam for the recorded ring (Seams.InstallRing) -- given, it stands for cfg.InstallState 'Ring'
+        and no store is read; a value that is not 0-3 = no ring, said in plain words.
     #>
-    param([AllowEmptyString()][string]$EnvRing, $Store, [string]$ResourceGroup = '', [int]$DefaultRing = -1, [string]$Channel = 'invardia')
+    param($Store, [string]$ResourceGroup = '', [int]$DefaultRing = -1, [string]$Channel = 'invardia', [AllowNull()]$RecordedRing)
     $out = { param($r, $src, $why) [pscustomobject]@{ Ring = $r; Source = $src; Reason = $why } }
-    $envText = "$EnvRing".Trim()
-    $envN = ConvertTo-SIInvardiaPullRing $envText
-    if ($envText -and $envN -lt 0) { return (& $out $null 'SI_UPDATER_RING' (Get-SIInvardiaNoRingReason -Ring $envText)) }
+    if ($PSBoundParameters.ContainsKey('RecordedRing') -and $null -ne $RecordedRing -and "$RecordedRing".Trim() -ne '') {
+        $t = "$RecordedRing".Trim()
+        if ($t -match '^[0-3]$') { return (& $out ([int]$t) 'install' ("ring {0} (recorded for this install)" -f $t)) }
+        return (& $out $t '' (Get-SIInvardiaNoRingReason -Ring $t))   # (not a ring: passed on as it is, so every later step says which value it was -- no pull is made)
+    }
     if ($Store -and (Get-Command -Name Invoke-SIRecordInstallRing -ErrorAction SilentlyContinue)) {
         try {
-            $rec = Invoke-SIRecordInstallRing -Store $Store -Ring $(if ($envN -ge 0) { $envN } else { $null }) -RingSource updater -ResourceGroupName $ResourceGroup -Channel $Channel -SetBy 'caj-si-updater'
+            # no ring of its own: records the 'Update ring' setting's ring (or the group name's) when none is recorded yet
+            $rec = Invoke-SIRecordInstallRing -Store $Store -Ring $null -RingSource updater -ResourceGroupName $ResourceGroup -Channel $Channel -SetBy 'caj-si-updater'
             if ($rec.Written -or $rec.Reason -like 'the update ring could not be recorded*') { Write-UpdLog ("update ring: {0}" -f $rec.Reason) }
         } catch { Write-UpdLog ("update ring: could not be recorded ({0})" -f $_.Exception.Message) }
     }
-    if ($envN -ge 0) { return (& $out $envN 'SI_UPDATER_RING' ("ring {0} (SI_UPDATER_RING on the updater job)" -f $envN)) }
     if ($Store -and (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) {
         $row = $null; try { $row = Read-SIInstallRing -Store $Store } catch { $row = $null }
         if ($row -and $null -ne $row.Ring) { return (& $out ([int]$row.Ring) 'install' ("ring {0} (recorded for this install{1})" -f $row.Ring, $(if ($row.SetBy) { " by $($row.SetBy)" } else { '' }))) }
@@ -343,6 +398,17 @@ function Resolve-SIUpdaterInvardiaRing {
     }
     if ($DefaultRing -ge 0 -and $DefaultRing -le 3) { return (& $out $DefaultRing 'default' ("ring {0} (none recorded for this install -- the default ring of the Community route)" -f $DefaultRing)) }
     & $out $null '' (Get-SIInvardiaNoRingReason -Ring $null)
+}
+
+function Get-SIUpdaterRecordedRing {
+    <# DATA-SI3-B011. The install's ring for a step that only READS it (the forced update, the shared image update): the ring
+       recorded for the install (cfg.InstallState 'Ring'), else the 'Update ring' setting; $null when neither (or no store).
+       Never the job's environment. Never throws. #>
+    param($Store)
+    if (-not $Store) { return $null }
+    try { if (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue) { $rr = Read-SIInstallRing -Store $Store; if ($rr -and $null -ne $rr.Ring) { return [int]$rr.Ring } } } catch { }
+    try { if (Get-Command -Name Read-SIUpdateRingSetting -ErrorAction SilentlyContinue) { $set = Read-SIUpdateRingSetting -Store $Store; if ($null -ne $set -and [int]$set -ge 0 -and [int]$set -le 3) { return [int]$set } } } catch { }
+    $null
 }
 
 function Get-SIUpdaterClaimAgainTakeSql {
@@ -360,19 +426,70 @@ END
 '@
 }
 
+function Get-SIUpdaterManualStepTakeSql {
+    <# DATA-SI3-B011. The Admin's manual-step acceptance (cfg.ConfigApproval, Kind 'update-manual-step', State 'approved', not
+       expired) TAKEN in one statement: marked 'applied' and returned (who asked, who approved, the payload). #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.ConfigApproval') IS NULL
+    SELECT CAST(NULL AS bigint) AS ApprovalId, CAST(NULL AS nvarchar(max)) AS PayloadJson, CAST(NULL AS nvarchar(256)) AS RequestedBy, CAST(NULL AS nvarchar(256)) AS DecidedBy WHERE 1 = 0;
+ELSE
+BEGIN
+    DECLARE @t TABLE (ApprovalId BIGINT, PayloadJson NVARCHAR(MAX), RequestedBy NVARCHAR(256), DecidedBy NVARCHAR(256));
+    UPDATE cfg.ConfigApproval SET State = N'applied', OutcomeText = N'taken by the updater'
+    OUTPUT inserted.ApprovalId, inserted.PayloadJson, inserted.RequestedBy, inserted.DecidedBy INTO @t
+    WHERE Kind = N'update-manual-step' AND State = N'approved' AND ExpiresUtc > SYSUTCDATETIME();
+    SELECT ApprovalId, PayloadJson, RequestedBy, DecidedBy FROM @t;
+END
+'@
+}
+
+function ConvertFrom-SIUpdaterManualStepPayload {
+    <# PURE. The rows' payloads ({"kind":"code"|"templates","sequence":n}) -> @{ code; templates } (-1 = nothing accepted),
+       the same shape ConvertFrom-SIUpdaterManualStepAccept returns. A payload that does not parse is ignored. #>
+    param([AllowEmptyCollection()][object[]]$Payloads = @())
+    $h = ConvertFrom-SIUpdaterManualStepAccept ''
+    foreach ($p in @($Payloads)) {
+        $o = $null; try { $o = [string]$p | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        if (-not $o -or -not $o.PSObject.Properties['kind'] -or -not $o.PSObject.Properties['sequence']) { continue }
+        $k = ([string]$o.kind).Trim().ToLowerInvariant(); if ($k -eq 'community') { $k = 'code' }
+        $n = [long]-1; if ($k -in 'code', 'templates' -and [long]::TryParse([string]$o.sequence, [ref]$n) -and $n -ge 0) { $h[$k] = $n }
+    }
+    $h
+}
+
+function Receive-SIUpdaterManualStepAccept {
+    <#
+        DATA-SI3-B011. 'ACCEPT THE MANUAL STEP' -- a one-shot acceptance an Admin gave on Settings > Updates (a cfg.ConfigApproval
+        row, Kind update-manual-step, with who approved it). TAKEN here (marked applied in the same statement), so it is used
+        once whatever the update then does. Returns @{ Accept = @{ code; templates }; Reason }. A row that cannot be taken =
+        nothing accepted (the hold stays). Never throws; never the job's environment.
+    #>
+    param($Store)
+    $res = [pscustomobject]@{ Accept = (ConvertFrom-SIUpdaterManualStepAccept ''); Reason = '' }
+    if (-not $Store -or -not $Store.Invoke) { return $res }
+    try {
+        $rows = @(& $Store.Invoke (Get-SIUpdaterManualStepTakeSql) ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if (-not $rows.Count) { return $res }
+        $g = { param($row, $n) if ($row -is [System.Collections.IDictionary]) { $row[$n] } elseif ($row.PSObject.Properties[$n]) { $row.$n } else { $null } }
+        $res.Accept = ConvertFrom-SIUpdaterManualStepPayload -Payloads @($rows | ForEach-Object { & $g $_ 'PayloadJson' })
+        $who = @($rows | ForEach-Object { $d = [string](& $g $_ 'DecidedBy'); if ($d.Trim()) { $d.Trim() } else { [string](& $g $_ 'RequestedBy') } } | Where-Object { $_ } | Select-Object -Unique)
+        $res.Reason = 'accepted on the Settings page by {0} (code {1}, templates {2}) -- taken now, used once' -f $(if ($who.Count) { $who -join ', ' } else { 'an Admin' }), $res.Accept['code'], $res.Accept['templates']
+    } catch { $res.Reason = ("the acceptance on the Settings page could not be read and taken ({0}) -- the hold stays" -f $_.Exception.Message) }
+    $res
+}
+
 function Receive-SIUpdaterClaimAgain {
     <#
         'CLAIM THE INSTALL KEY AGAIN' -- a one-shot request, for after Invardia reset the install's key. NEVER throws.
-        Returns @{ Asked; By; Reason }:
-          * SI_UPDATER_CLAIM_AGAIN = 1 / true / yes / on (-EnvValue) on this execution -> asked;
+        Returns @{ Asked; By; Reason }. DATA-SI3-B011: the request is a ROW only -- -EnvValue (the job's old
+        SI_UPDATER_CLAIM_AGAIN) is accepted for the callers and never read:
           * the web app's request (cfg.InstallState 'InstallKeyClaimAgain', set by an Admin on Settings > Updates) -> TAKEN
             here, read and deleted in one statement, BEFORE any claim. Whatever the claim then answers, the request is gone:
             a refused claim is never asked again by the same request. A request that cannot be taken = NOT asked (no loop).
     #>
     param([AllowEmptyString()][string]$EnvValue, $Store)
     $asked = $false; $by = ''; $why = New-Object System.Collections.Generic.List[string]
-    if ("$EnvValue".Trim() -match '^(?i)(1|true|yes|on)$') { $asked = $true; $by = 'SI_UPDATER_CLAIM_AGAIN on this updater run'; $why.Add('SI_UPDATER_CLAIM_AGAIN is set on this run') }
-    elseif ("$EnvValue".Trim()) { $why.Add(("SI_UPDATER_CLAIM_AGAIN = '{0}' is not 1 -- ignored" -f "$EnvValue".Trim())) }
     if ($Store) {
         try {
             $row = @(& $Store.Invoke (Get-SIUpdaterClaimAgainTakeSql) ([ordered]@{}) 'reader' | ForEach-Object { $_ }) | Select-Object -First 1
@@ -426,7 +543,7 @@ function Invoke-SIUpdaterFromInvardia {
     $vault = & $get 'SI_UPDATER_KEY_VAULT'
     $s = if ($Seams -and $Seams['ReadSecret'] -and $Seams['WriteSecret']) { @{} } else { New-SIInvardiaUpdateSeams -VaultName $vault -Mode Rest -SubscriptionId $SubscriptionId }
     if ($Seams) { foreach ($k in @($Seams.Keys)) { $s[$k] = $Seams[$k] } }
-    $base = & $get 'SI_UPDATER_INVARDIA_BASE_URL'
+    $base = Get-SIUpdaterBaseUrl
     $now = if ($s['Now']) { ([datetime](& $s.Now)).ToUniversalTime() } else { [datetime]::UtcNow }
     if (-not $Work) { $Work = Join-Path ([IO.Path]::GetTempPath()) ('si-upd-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
     New-Item -ItemType Directory -Force -Path $Work | Out-Null
@@ -434,7 +551,7 @@ function Invoke-SIUpdaterFromInvardia {
     # #427: every failure of this run is recorded for Invardia's uplink (SI-UpdaterTelemetry.ps1; absent = nothing recorded)
     $fail = { param($step, $text) if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step $step -Text $text } }
     # #506: the run's stages to Invardia (SI-UpdaterRunTrack.ps1; absent = not tracked, never a failed update)
-    $track = { param($what, $a, $b) if (Get-Command -Name Invoke-SIUpdaterTrackHook -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterTrackHook -What $what -A $a -B $b -Seams $s -Store $Store -Env $Env -Deployed $Deployed -Ring $ringPick.Ring -BaseUrl $base -KeptRun ([string]$state.code['trackRun']) -KeepRun $keepTrack } }
+    $track = { param($what, $a, $b) if (Get-Command -Name Invoke-SIUpdaterTrackHook -ErrorAction SilentlyContinue) { $null = Invoke-SIUpdaterTrackHook -NoKey:([bool]($licHere -and -not $licHere.UseKey)) -What $what -A $a -B $b -Seams $s -Store $Store -Env $Env -Deployed $Deployed -Ring $ringPick.Ring -BaseUrl $base -KeptRun ([string]$state.code['trackRun']) -KeepRun $keepTrack } }
     $stateJson = $null; try { $stateJson = & $s.ReadSecret 'SI-Update-State' } catch { Write-UpdLog ("updates from Invardia: the update state could not be read ({0}) -- starting from none" -f $_.Exception.Message) }
     $state = ConvertFrom-SIInvardiaUpdateState -Json $stateJson
     # #1743 (3): the tracked update run's id is kept in THIS state (code.trackRun) -- written at once, also by the run's end after this
@@ -444,19 +561,23 @@ function Invoke-SIUpdaterFromInvardia {
     if ($wsTrack -and $toJsonTrack -and $state.code.Contains('trackRun')) { $keepTrack = { param($Value) $state.code['trackRun'] = "$Value"; $null = & $wsTrack 'SI-Update-State' (& $toJsonTrack -State $state) }.GetNewClosure() }
 
     # ---- THE MANIFEST ADDRESS (PRO-COMMUNITY-SAME): the only thing that differs between the editions. The licence decides
-    # (an installed licence = the install route); without one, the install's recorded edition (the resource group's tag, else
-    # the job's SI_UPDATER_SOURCE). Every other step below is the same for both. ----
-    $hasLicence = $false
-    if ($s['ReadSecret']) { try { $hasLicence = [bool]"$(& $s.ReadSecret $script:SIInvardiaUpdateSecretLicence)".Trim() } catch { $hasLicence = $false } }
-    $edition = if ($s['ReadEdition']) { [string](& $s.ReadEdition) } elseif (-not (Get-Module -Name Pester)) { Get-SIUpdaterInstallEdition -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { '' }
-    $routePick = Resolve-SIUpdaterUpdateRoute -HasLicence $hasLicence -Edition $edition -Source (& $get 'SI_UPDATER_SOURCE')
+    # (an installed licence = the install route); without one, the install's recorded edition (cfg.InstallState 'Edition';
+    # DATA-SI3-030: never a tag, never the job's environment). Every other step below is the same for both.
+    # 3.1.122: at a Community install that did not say yes, a licence that does not count here (expired, another tenant's, not
+    # readable) is no licence (Get-SIUpdaterInstalledLicence); a Pro install and one that said yes are asked as before ----
+    $edition = if ($s['ReadEdition']) { [string](& $s.ReadEdition) } elseif (-not (Get-Module -Name Pester)) { Get-SIUpdaterInstallEdition -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store } else { '' }
+    $licHere = Get-SIUpdaterInstalledLicence -Edition $edition -SaidYes (Test-SIUpdaterInvardiaConnected -Route 'community') -Seams $s -SIRoot $SIRoot -NowUtc $now
+    $hasLicence = $licHere.Installed
+    if ($licHere.NotKnown) { Write-UpdLog ('licence: not known this run -- {0}{1}' -f $licHere.Why, $(if ("$edition".Trim() -ieq 'community') { '; ' + $script:SILicenceNotKnownText + '; no install key is sent' } else { '; the next run asks again' })) }
+    if ($licHere.Refused) { Write-UpdLog ('licence: the installed licence does not count here -- {0}. This installation is recorded as Community and not connected to Invardia: it takes its updates from the Community route, claims no install key and does not use a stored one for the update' -f $licHere.Why) }
+    $routePick = Resolve-SIUpdaterUpdateRoute -HasLicence $hasLicence -Edition $edition -Source $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Source' } else { '' }) -LicenceNotKnown:([bool]$licHere.NotKnown)
     $route = $routePick.Route
     Write-UpdLog ("update source: {0}" -f $routePick.Reason)
     # framework PRO-COMMUNITY-SAME (opt-in, owner 2026-11-11): the install route (a licence, or Pro waiting for its licence) is a
     # connected install, as before; an install on the Community route claims nothing and sends nothing that identifies it until
     # it said yes to "Connect this install to Invardia" (SI_Invardia_Connect, Test-SIInvardiaConnect). The Community manifest is
     # read anonymously (the ring only) either way.
-    $connected = Test-SIUpdaterInvardiaConnected -Route $route -Get $get
+    $connected = Test-SIUpdaterInvardiaConnected -Route $route
     $global:SI_UpdaterConnected = $connected
     if ($route -eq 'community') {
         # COMPAT: an existing Community install kept what it applied in cfg.InstallState 'CommunityUpdateState' -- carried over once
@@ -487,7 +608,9 @@ function Invoke-SIUpdaterFromInvardia {
     }
 
     # UPDATE-1.7: the ring this environment pulls for -- SI decides it; none = no pull (Request-SIInvardiaManifest says why)
-    $ringPick = Resolve-SIUpdaterInvardiaRing -EnvRing (& $get 'SI_UPDATER_RING') -Store $Store -ResourceGroup $ResourceGroup -Channel $route -DefaultRing $(if ($route -eq 'community') { 3 } else { -1 })
+    $ringArgs = @{ Store = $Store; ResourceGroup = $ResourceGroup; Channel = $route; DefaultRing = $(if ($route -eq 'community') { 3 } else { -1 }) }
+    if ($s['InstallRing']) { $ringArgs['RecordedRing'] = & $s.InstallRing }   # (tests: the recorded ring without a database)
+    $ringPick = Resolve-SIUpdaterInvardiaRing @ringArgs
     Write-UpdLog ("update ring: {0}" -f $ringPick.Reason)
     # the ring the updater's own status reports to Invardia carry (Send-SIUpdaterFailureReports -> Get-SITelemetryContext)
     $global:SI_UpdaterResolvedRing = $ringPick.Ring
@@ -618,12 +741,13 @@ function Invoke-SIUpdaterFromInvardia {
         # ---- 1. the install key: stored, or claimed (never in a loop after a 409) ----
         # 'claim it again' (one-shot): the request is taken away BEFORE the claim, so it is used once whatever the answer
         $global:SI_UpdaterStep = 'claim'
-        $again = if ($imgCheck -or $SecurityOnly) { [pscustomobject]@{ Asked = $false; Reason = ''; By = '' } } else { Receive-SIUpdaterClaimAgain -EnvValue (& $get 'SI_UPDATER_CLAIM_AGAIN') -Store $Store }
+        $again = if ($imgCheck -or $SecurityOnly) { [pscustomobject]@{ Asked = $false; Reason = ''; By = '' } } else { Receive-SIUpdaterClaimAgain -Store $Store }
         if ($again.Reason) { Write-UpdLog ("install key, claim again: {0}" -f $again.Reason) }
         $force = [bool]($again.Asked -and $state.claimResult -eq 'conflict')
         if ($again.Asked -and -not $force) { Write-UpdLog ("install key, claim again: the claim is not held (last claim: {0}) -- nothing to claim again" -f $(if ($state.claimResult) { $state.claimResult } else { 'none' })) }
         $icUnread = ''   # why the stored install key could not be read ('' = it was read): never the same as "none is stored"
         $claim = if ($imgCheck -or $SecurityOnly) { $icKey = ''; try { $icKey = "$(& $s.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $icKey = ''; $icUnread = "$($_.Exception.Message)" }; [pscustomobject]@{ Action = $(if ($icKey -or $imgCheck) { 'present' } else { 'off' }); Reason = $(if ($imgCheck) { 'the image check reads the stored install key only (it never claims one)' } elseif ($icKey -or $route -eq 'community') { 'updates are switched off: the stored install key is read only, never claimed' } elseif ($icUnread) { 'updates are switched off, and the stored install key could not be read ({0}) -- the next check reads it again' -f (Hide-SIInvardiaSecret $icUnread) } else { 'updates are switched off and NO install key is stored: none is claimed, so a security release cannot be checked here until updates are switched on once' }); HasKey = [bool]$icKey } }
+                  elseif ($licHere.NotKnown -and $route -eq 'community') { [pscustomobject]@{ Action = 'off'; Reason = ('no claim and no key this run: ' + $script:SILicenceNotKnownText); HasKey = $false } }
                   elseif ($connected) { Request-SIInvardiaInstallKey -State $state -Seams $s -BaseUrl $base -NowUtc $now -Force:$force -Community:($route -eq 'community') }
                   else { [pscustomobject]@{ Action = 'off'; Reason = (Get-SIInvardiaConnectSkipText -What 'no install key claim'); HasKey = $false } }
         if ($force) {
@@ -651,7 +775,13 @@ function Invoke-SIUpdaterFromInvardia {
         }
         $global:SI_UpdaterStep = 'manifest'
         $ep = Get-SIInvardiaUpdatesEndpoint -State $state -BaseUrl $base
-        $accept = ConvertFrom-SIUpdaterManualStepAccept (& $get 'SI_UPDATER_ACCEPT_MANUAL_STEP')
+        # DATA-SI3-B011: an Admin's acceptance of a manual step is a ROW (cfg.ConfigApproval, Kind update-manual-step, with who
+        # approved), taken once here -- never the job's environment. Not on the image check / a security-only run.
+        $msa = if ($imgCheck -or $SecurityOnly) { [pscustomobject]@{ Accept = (ConvertFrom-SIUpdaterManualStepAccept ''); Reason = '' } }
+           elseif ($s['ManualStepAccept']) { [pscustomobject]@{ Accept = (ConvertFrom-SIUpdaterManualStepPayload -Payloads @(& $s.ManualStepAccept)); Reason = 'accepted on the Settings page (test seam)' } }   # (tests: the taken rows' payloads)
+           else { Receive-SIUpdaterManualStepAccept -Store $Store }
+        if ($msa.Reason) { Write-UpdLog ("manual step: {0}" -f $msa.Reason) }
+        $accept = $msa.Accept
         # Invardia S16: the install's LASTING id (SI-InstallId, made once by the licence knock), read once for both pulls and
         # sent as X-Invardia-Install-Id -- read only; none / unreadable = no header, never a made-up one
         # live 2026-11-01: an install whose licence was renewed before 3.0.17 never knocked again, and the heartbeat's identity
@@ -724,21 +854,21 @@ function Invoke-SIUpdaterFromInvardia {
             # every scheduled check asks)
             # #1726: the sequence this install applied is the one OF THE RING it asks for. Moved to another ring since the last
             # applied release: the manifest is verified without a sequence, and the ring-change rule below decides (both routes)
-            $askRing = if ($null -ne $ringPick.Ring) { $ringPick.Ring } else { & $get 'SI_UPDATER_RING' }
+            $askRing = $ringPick.Ring
             $ringSeq = Get-SIInvardiaRingSequence -KindState $k -Ring $askRing
             $askSeq = if ($ringSeq.Other) { [long]-1 } else { [long]$k.appliedSequence }
             $r = if ($route -eq 'community') {
                      # the Community route (anonymous, per ring): the same signed-manifest checks, answered in the same shape
                      if ($null -eq $ringPick.Ring) { New-SIInvardiaManifestResult -Kind $kind -Action 'off' -Reason $ringPick.Reason }
                      else {
-                         $cb = Get-SIUpdaterCommunityBase -Override (& $get 'SI_UPDATER_COMMUNITY_BASE_URL')
+                         $cb = Get-SIUpdaterCommunityBase -Override $(if ($s['CommunityBaseUrl']) { $cbo = $s['CommunityBaseUrl']; if ($cbo -is [scriptblock]) { [string](& $cbo) } else { [string]$cbo } } else { '' })   # (tests only: Seams.CommunityBaseUrl)
                          if ($cb.Note) { Write-UpdLog $cb.Note }
                          Request-SIUpdaterCommunityCode -Ring ([int]$ringPick.Ring) -AppliedSequence $askSeq -RunningVersion "$Deployed" -AcceptManualStepSequence $accept[$kind] -BaseUrl $cb.Base -Seams $s -FeatureUpdatesOff:$SecurityOnly
                      }
                  } else {
                      Request-SIInvardiaManifest -Kind $kind -Seams $s -BaseUrl $base -AppliedSequence $askSeq -AcceptManualStepSequence $accept[$kind] -FeatureUpdatesOff:$SecurityOnly `
                          -ManifestUri $ep.ManifestUri -KeyHeader $ep.KeyHeader -RunningVersion $(if ($kind -eq 'code') { "$Deployed" } else { '' }) `
-                         -Ring $(if ($null -ne $ringPick.Ring) { $ringPick.Ring } else { (& $get 'SI_UPDATER_RING') }) `
+                         -Ring $ringPick.Ring `
                          -AppliedWave $(if ($k.Contains('appliedWave')) { [string]$k.appliedWave } else { '' }) -AppliedVersion ([string]$k.appliedVersion) -InstallId $installId
                  }
             if (($ringSeq.Other -or $ringSeq.Highest -gt [long]$k.appliedSequence) -and $r -and $r.Action -in 'update', 'hold' -and $r.Manifest) {
@@ -954,7 +1084,7 @@ function Invoke-SIUpdaterFromInvardia {
                 # never roll under a manual deploy; a running pipeline run holds the update (owner 2026-10-23, the run gate
                 # below -- replaces the 2026-10-12 rule); a release that says it must be installed while no SI job runs at
                 # all still waits for them here (SI_UPDATER_WAIT_MINUTES is that wait) -- never an image-only one
-                $waitMin = 60; [void][int]::TryParse((& $get 'SI_UPDATER_WAIT_MINUTES'), [ref]$waitMin); if ($waitMin -le 0) { $waitMin = 60 }
+                $waitMin = 60; [void][int]::TryParse((Get-SIUpdaterSettingText -Name 'SI_Updater_WaitMinutes'), [ref]$waitMin); if ($waitMin -le 0) { $waitMin = 60 }
                 $pre = if ($s['PreRoll']) { & $s.PreRoll } else { Invoke-SIUpdaterInvardiaPreRoll -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -WaitMinutes $waitMin -SIRoot $si -NoQuietWait:$imageOnly }
                 if (-not $pre.Go) {
                     $gate.CodeDeferred = $true; $state.code.lastAction = 'deferred'; $state.code.lastReason = $pre.Reason
@@ -1012,7 +1142,7 @@ function Invoke-SIUpdaterFromInvardia {
                 $ioRes = if ($s['ImageOnlyRun']) { & $s.ImageOnlyRun $si "$($code.Version)" $relCommit $pre.Environment }
                          else { Invoke-SIUpdaterImageOnly -SIRoot $si -Version "$($code.Version)" -Commit $relCommit -Environment $pre.Environment -ResourceGroup $ResourceGroup `
                                     -AcrName $AcrName -SubscriptionId $SubscriptionId -UpdaterJob (& $nameOf 'updater') -WebApp (& $nameOf 'web') -McpApp (& $nameOf 'mcp') `
-                                    -SelfOff:((& $get 'SI_UPDATER_SELF_UPDATE') -match '^(?i)(0|false|off|no)$') }
+                                    -SelfOff:(Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate') }
                 Write-UpdLog ("image-only update {0}: {1}{2} -- {3}" -f $code.Version, $ioRes.Result, $(if ("$($ioRes.Component)".Trim()) { " at the $($ioRes.Component)" } else { '' }), $ioRes.Why)
                 if ($Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) {
                     $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'ImageOnlyUpdate' -Value (ConvertTo-SIUpdaterImageOnlyValue -Result $ioRes -Version "$($code.Version)" -From "$Deployed")
@@ -1069,6 +1199,29 @@ function Invoke-SIUpdaterFromInvardia {
                     & $markWaits $gr; Write-UpdLog ("code: deferred -- {0}" -f $gr.Reason); & $save; return 0
                 }
                 & $beat ('installing {0}' -f $code.Version)
+                # ROLLBACK (Invardia 2026-12-23, DATA-SI3-B004): before the jobs go to a release OLDER than the one that recorded the
+                # settings write block (that web app writes cfg.Setting directly), THIS release lifts only the block it recorded --
+                # audited, read back. The lift must succeed BEFORE the swap: a failed lift = nothing rolled, one clear line, the
+                # failure on the run report. A forward update finds nothing to do here.
+                if (Get-Command -Name Invoke-SIUpdaterSettingDenyLiftForRollback -ErrorAction SilentlyContinue) {
+                    $denyLift = if ($s['DenyLift']) { & $s.DenyLift "$($code.Version)" } else { Invoke-SIUpdaterSettingDenyLiftForRollback -Store $Store -SIRoot $SIRoot -TargetVersion "$($code.Version)" -Log { param($m) Write-UpdLog $m } }
+                    if ($denyLift -and -not $denyLift.Ok) {
+                        $state.code.lastAction = 'refused'; $state.code.lastReason = [string]$denyLift.Line; $state.lastError = "code: $($denyLift.Line)"
+                        Write-UpdLog ('WARNING: ' + [string]$denyLift.Line); & $fail 'roll' ([string]$denyLift.Line); & $save
+                        return 0
+                    }
+                }
+                # (3.1.115) the same for the SETTINGS the older release does not know: its jobs do not start on such a row. Kept aside in the
+                # settings move's record (a person's own too -- it comes back as it was), read back; not done = nothing rolled.
+                $takeBack = $null
+                if (Get-Command -Name Invoke-SIDataMoveTakeBackForRollback -ErrorAction SilentlyContinue) {
+                    $takeBack = if ($s['TakeBack']) { & $s.TakeBack "$($code.Version)" } else { Invoke-SIDataMoveTakeBackForRollback -Store $Store -TargetVersion "$($code.Version)" -Log { param($m) Write-UpdLog $m } }
+                    if ($takeBack -and -not $takeBack.Ok) {
+                        $state.code.lastAction = 'refused'; $state.code.lastReason = [string]$takeBack.Line; $state.lastError = "code: $($takeBack.Line)"
+                        Write-UpdLog ('WARNING: ' + [string]$takeBack.Line); & $fail 'roll' ([string]$takeBack.Line); & $save
+                        return 0
+                    }
+                }
                 # IMAGE-PRUNE: what ran until now, as the install records it on its jobs and apps -- read BEFORE anything is rolled
                 # (SI-UpdaterImagePrune.ps1), for the release record's history only (owner 2026-11-16: current only -- it keeps no
                 # image). The clean-up itself runs after a healthy post-roll below.
@@ -1087,7 +1240,7 @@ function Invoke-SIUpdaterFromInvardia {
                 if ((Get-Command -Name New-SIUpdaterSelfMovePlan -ErrorAction SilentlyContinue) -and ($pre.Environment -or $s['SelfMove'])) {
                     $global:SI_UpdaterSelfMove = New-SIUpdaterSelfMovePlan -SIRoot $si -Version "$($code.Version)" -Commit $relCommit -Environment $pre.Environment `
                         -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -UpdaterJob (& $nameOf 'updater') `
-                        -SelfOff:((& $get 'SI_UPDATER_SELF_UPDATE') -match '^(?i)(0|false|off|no)$') -SelfRoll $s['SelfMove']
+                        -SelfOff:(Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate') -SelfRoll $s['SelfMove']
                 }
                 # #1406 (review round 2): a half-done update FINISHED again -- counted HERE, where it really starts (the run gate
                 # passed, the release script runs next), and saved before the roll: a run stopped in it still counts. From
@@ -1114,7 +1267,12 @@ function Invoke-SIUpdaterFromInvardia {
                             -WebApp (& $nameOf 'web') `
                             -McpApp (& $nameOf 'mcp') `
                             -UpdaterJob (& $nameOf 'updater') `
-                            -SelfOff:((& $get 'SI_UPDATER_SELF_UPDATE') -match '^(?i)(0|false|off|no)$')
+                            -SelfOff:(Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate')
+                # (3.1.115) a rollback that did not roll: the jobs still run the newer release, so its settings go back into the table
+                # (nothing is written while one job runs the older one)
+                if ($takeBack -and $takeBack.Count -and ($roll.Held -or $roll.Code -ne 0) -and (Get-Command -Name Invoke-SIUpdaterDataMovePostRoll -ErrorAction SilentlyContinue)) {
+                    $null = Invoke-SIUpdaterDataMovePostRoll -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+                }
                 # FLEET-STATUS-1: the result into the state row AT ONCE, before anything else this run does (the heartbeat on the
                 # new version reads it): Held / failed here; succeeded or failed after the post-roll below
                 $saveResult = { if (Get-Command -Name Set-SIInvardiaUpdateInProgress -ErrorAction SilentlyContinue) { Set-SIInvardiaUpdateInProgress -State $state -Clear }; & $save }
@@ -1146,7 +1304,7 @@ function Invoke-SIUpdaterFromInvardia {
                                        -AcrName $AcrName -SubscriptionId $SubscriptionId -UpdaterJob (& $nameOf 'updater') `
                                        -WebApp (& $nameOf 'web') `
                                        -McpApp (& $nameOf 'mcp') `
-                                       -SelfOff:((& $get 'SI_UPDATER_SELF_UPDATE') -match '^(?i)(0|false|off|no)$') }
+                                       -SelfOff:(Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate') }
                     Write-UpdLog ("code: {0}" -f $post.Text)
                     # (one decision, Get-SIUpdaterPostRollOutcome: the post-roll check and the second pass exactly as before;
                     # #1406's resume count is its own outcome beside them)
@@ -1217,12 +1375,12 @@ function Invoke-SIUpdaterFromInvardia {
         }
         # #350 (c): nothing rolled this run, but an earlier run could not move the updater itself -- try that again (the image
         # in the registry; a failed build is rebuilt with the next release). A failure here never fails the run.
-        if (-not $imgCheck -and -not $siNow -and -not ((& $get 'SI_UPDATER_SELF_UPDATE') -match '^(?i)(0|false|off|no)$')) {
+        if (-not $imgCheck -and -not $siNow -and -not (Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate')) {
             if ($s['SelfRetry']) { $null = & $s.SelfRetry } else { $null = Invoke-SIUpdaterInvardiaSelfRetry -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId `
                                                                         -UpdaterJob (& $nameOf 'updater') }
         }
 
-        # ---- 3b. a template change that waited while the code rolled, accepted since by SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT ----
+        # ---- 3b. a template change that waited while the code rolled, accepted since (a test seam: -AcceptFingerprint; the Template releases page publishes through the templates job) ----
         # (owner 2026-11-09: the code never waited for it; an Admin's accept on the Template releases page publishes it through
         # the templates job instead). Only for the release the jobs run now; nothing waits = nothing done. Still waiting = said
         # again in the update state (the template check of this run cleared its hold line).
@@ -1233,7 +1391,7 @@ function Invoke-SIUpdaterFromInvardia {
         }
         $pendAccepted = [bool]($pendFp -and "$AcceptFingerprint".Length -ge 12 -and $pendFp.StartsWith("$AcceptFingerprint", [StringComparison]::OrdinalIgnoreCase))
         if ($pendFp -and -not $pendAccepted -and -not "$($state.templates.hold)".Trim()) {
-            $state.templates.hold = 'the template change of the release the jobs run waits for an Admin (fingerprint {0}): accept it on the Template releases page, or with SI_UPDATER_ACCEPT_TEMPLATE_FINGERPRINT on the updater job' -f $pendFp.Substring(0, [Math]::Min(12, $pendFp.Length))
+            $state.templates.hold = 'the template change of the release the jobs run waits for an Admin (fingerprint {0}): accept it on the Template releases page' -f $pendFp.Substring(0, [Math]::Min(12, $pendFp.Length))
         }
         if (-not $imgCheck -and $pendAccepted -and $Store -and -not $siNow -and
             $code -and $code.Action -in @('update', 'current') -and $runs -and (Compare-SIInvardiaVersion $code.Version $runs) -eq 0 -and (& $templatesGo)) {

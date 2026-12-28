@@ -205,14 +205,9 @@ Describe 'the Community CLI: the custom files against the shipped ones' {
         $script:Rows.Count | Should -BeGreaterThan 0
         @($script:Rows[0].PSObject.Properties.Name) | Should -Be @(Get-SIDeviationColumns)
     }
-    It 'settings: a different value against the shipped default, code shown as code, equal values and install configuration left out' {
-        $s = @($script:Rows | Where-Object Kind -eq 'Setting')
-        $w = $s | Where-Object Item -eq 'WorkspaceName'
-        $w.ShippedDefault | Should -Be '"log-si"'; $w.Current | Should -Be '"log-custom"'; $w.Scope | Should -Be 'solution'
-        $w.Owner | Should -Be 'first@example.test'; $w.ChangedBy | Should -Be 'second@example.test'; $w.ChangedAt | Should -Be '2026-09-02T08:00:00Z'
-        ($s | Where-Object Item -eq 'SI_EnableSignInEnrich').Current | Should -Be '(set by code)'
-        ($s | Where-Object Item -eq 'MailTo').Scope | Should -Be 'engine:endpoint'
-        @($s | Where-Object { $_.Item -in 'SI_AssetLimit', 'SI_TenantId' }) | Should -BeNullOrEmpty
+    It 'settings: none from the install folder (DATA-SI3-B004: settings live in the settings database; the web app reports them)' {
+        # the folder carries config\SecurityInsight.custom.ps1 and a launcher config with changed values -- neither is read
+        @($script:Rows | Where-Object Kind -eq 'Setting') | Should -BeNullOrEmpty
     }
     It 'a secret is never in the report or its CSV' {
         @($script:Rows | Where-Object Item -eq 'SI_SPN_Secret') | Should -BeNullOrEmpty

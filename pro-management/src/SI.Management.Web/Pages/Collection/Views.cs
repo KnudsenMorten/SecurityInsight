@@ -206,7 +206,7 @@ public sealed class RowsModel(ICollectionViews views, ILogger<RowsModel> log) : 
         get
         {
             if (string.IsNullOrWhiteSpace(Fix)) return null;
-            var count = Grid is { } g ? $"the {Fmt.Int(g.Total)} finding{(g.Total == 1 ? "" : "s")}" : "the findings";
+            var count = Grid is { } g ? $"the {Fmt.Int(g.Total)} finding{(g.Total == 1 ? "" : "s")}" + (Found.Now.Complete ? "" : " known") : "the findings";
             var text = $"Showing {count} of this collection that the fix \"{Fix}\" closes. Your remembered filters for this view are not applied to a fix's link.";
             var added = new List<string>();
             if (Grid?.State is { } st)

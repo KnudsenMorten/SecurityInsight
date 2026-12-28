@@ -812,7 +812,7 @@ function Write-SIControlPlaneReportRow {
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Report, [Parameter(Mandatory)][ValidateSet('disable', 'inherit')][string]$State, [string]$Reason = '')
     $n = Get-SIControlPlaneNames
     $p = [ordered]@{ Kind = 'rareport'; Key = 'report/' + $Report; State = $State; Body = $null; Format = 'json'; By = $n.ChangedBy; Reason = $Reason }
-    $rows = @(& $Store.Invoke (Get-SIProOutputColumnWriteSql) $p 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+    $rows = @(Invoke-SISqlWriteUnit -Invoke $Store.Invoke -Sql (Get-SIProOutputColumnWriteSql) -Params $p -Mode reader | ForEach-Object { $_ } | Where-Object { $_ })
     $o = $null
     if ($rows.Count) { $x = $rows[0]; $o = $(if ($x -is [System.Collections.IDictionary]) { $x['Outcome'] } else { $x.Outcome }) }
     if ([string]$o -eq 'Missing') { return 'Missing' }

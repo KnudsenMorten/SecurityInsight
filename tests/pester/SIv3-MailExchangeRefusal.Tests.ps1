@@ -164,6 +164,8 @@ Describe 'the run: Exchange refuses -- 401 to an admin whose shared mailbox exis
             $graphTok = New-FakeJwt @{ tid = '11111111-1111-1111-1111-111111111111'; upn = 'admin@contoso.example'; scp = 'Directory.AccessAsUser.All' }
             $child = @"
 `$env:SI_SCRIPT_RUN_QUIET = '1'
+# the file the fake Get-SISetupAccessToken stands in front of gives the script its wait for a new identity too: the real one
+& { . '$((Join-Path $script:Root 'setup\_shared\SI-SetupArm.ps1'))'; foreach (`$n in 'Invoke-SIRetryNotThereYet', 'Test-SINotThereYetAnswer') { Set-Item -Path "function:global:`$n" -Value (Get-Item -Path "function:`$n").ScriptBlock } }
 function global:Connect-SISetupAzure { param([string]`$TenantId, [string]`$SubscriptionId) }
 function global:Get-SISetupAccessToken { param([string]`$Resource) if (`$Resource -like '*outlook*') { '$ExoTok' } else { '$graphTok' } }
 function global:Invoke-SIRestMethod { [CmdletBinding()]

@@ -75,12 +75,12 @@ $script:SIReleaseControl = $null; $null = Get-SIReleaseControlState
 # =====================================================================================================================
 function Resolve-SIReleaseControlSwitch {
     <#
-        PURE. Do wave + releaseMode go out from this install? The setting wins when set (SI_Telemetry_ReleaseControl), then
-        the job variable SI_TELEMETRY_RELEASECONTROL, else 'auto'. on / true / 1 / yes = on; off / false / 0 / no = off;
+        PURE. Do wave + releaseMode go out from this install? The setting when set (SI_Telemetry_ReleaseControl; DATA-SI3-030:
+        never the job's environment -- -EnvValue is a caller's own value), else 'auto'. on / true / 1 / yes = on; off / false / 0 / no = off;
         anything else = auto. auto = on only for a ring in ConfirmedRings (-Ring; not known = off).
         Returns @{ On; Setting (on | off | auto); Reason }.
     #>
-    param([AllowNull()]$Value = $global:SI_Telemetry_ReleaseControl, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_TELEMETRY_RELEASECONTROL,
+    param([AllowNull()]$Value = $global:SI_Telemetry_ReleaseControl, [AllowNull()][AllowEmptyString()][string]$EnvValue = '',
           [AllowNull()]$Ring, [int[]]$ConfirmedRings = @((Get-SIReleaseControlState).ConfirmedRings),
           # #1624 (owner 2026-12-08 "health telemetry must be on acrosss all solutions"): an IDENTIFIED caller -- every ring
           # confirmed = on also when the ring is not known (a ring that could not be read never silences the release fields)

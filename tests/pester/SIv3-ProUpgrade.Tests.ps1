@@ -29,7 +29,7 @@ BeforeAll {
         New-Item -ItemType Directory -Force (Join-Path $d 'setup\_shared'), (Join-Path $d 'config'), (Join-Path $d 'engine\_shared') | Out-Null
         # (engine\_shared\SI-AcaWriteApi.ps1: SI-UpdateRest.ps1's write check, framework ACA-WRITE-API-1 -- shipped beside it everywhere)
         foreach ($f in 'setup\Upgrade-SIToPro.ps1', 'setup\Invoke-SIContainerUpdate.ps1', 'setup\_shared\SI-ContainerUpdate.ps1', 'setup\_shared\SI-BuildStage.ps1', 'setup\_shared\SI-FastRoll.ps1', 'setup\_shared\SI-ScriptRun.ps1',
-                       'setup\_shared\SI-UpdateRest.ps1', 'setup\_shared\SI-AcrBuild.ps1', 'setup\_shared\SI-UpdateSqlBeat.ps1', 'setup\_shared\SI-ConfigMerge.ps1', 'engine\_shared\SI-AcaWriteApi.ps1', 'VERSION') {
+                       'setup\_shared\SI-UpdateRest.ps1', 'setup\_shared\SI-AcrBuild.ps1', 'setup\_shared\SI-UpdateSqlBeat.ps1', 'engine\_shared\SI-AcaWriteApi.ps1', 'VERSION') {
             Copy-Item (Join-Path $script:SIRoot $f) (Join-Path $d $f)
         }
         $stub = 'param([string]$SubscriptionId,[string]$ResourceGroupName,[string]$AcrName,[string]$EnvName,[string]$KeyVaultName,[string]$CertSecretName,[string]$SpnClientId,[string]$TenantId,[string]$JobName,[int]$UpdateRing = -1,[switch]$UseManagedIdentity,[switch]$GrantSpnRoles,[switch]$Apply)' + "`r`n" +
@@ -89,83 +89,45 @@ Describe 'the upgrade plan: saved values, nothing guessed' {
     }
 }
 
-Describe 'Upgrade-SIToPro.ps1, end to end on a throwaway install' {
-    AfterEach { Clear-ConfigGlobals; Remove-Variable InstallCall -Scope Global -ErrorAction SilentlyContinue }
-    It 'without -Apply: the plan only -- the installer is not called and the config is untouched' {
-        $d = New-Install ($script:Identity + $script:Block + "`r`n")
-        try {
-            $before = [IO.File]::ReadAllText((Join-Path $d 'config\SecurityInsight.custom.ps1'))
-            $out = & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -CertSecretName 'cert' *>&1 | Out-String
-            $out | Should -Match 'nothing changed'
-            $global:InstallCall | Should -BeNullOrEmpty
-            [IO.File]::ReadAllText((Join-Path $d 'config\SecurityInsight.custom.ps1')) | Should -BeExactly $before
-        } finally { Remove-Item -Recurse -Force $d }
+# DATA-SI3-B004 / B007 (3.1.112): the install's hosting and settings come from its DATABASE, never a settings file -- the
+# file-based end-to-end runs (a throwaway folder with config\SecurityInsight.custom.ps1) tested the retired route. The flow
+# is held here on the script's text, in order; the database seams themselves are covered by SIv3-DataReadersUpdaterSetup.
+Describe 'Upgrade-SIToPro.ps1 reads and records the install in its database (DATA-SI3-B004)' {
+    BeforeAll {
+        $script:Up = (([IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Upgrade-SIToPro.ps1')) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
     }
-    It '-Apply: installs the job with the SAVED hosting + identity, then records it as the owner of the rollout' {
-        $d = New-Install ($script:Identity + $script:Block + "`r`n")
-        try {
-            & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -CertSecretName 'cert' -Apply *>&1 | Out-Null
-            $c = $global:InstallCall
-            $c.SubscriptionId | Should -Be 'sub-1'; $c.ResourceGroupName | Should -Be 'rg-x'; $c.AcrName | Should -Be 'acrx'; $c.EnvName | Should -Be 'cae-si'
-            $c.KeyVaultName | Should -Be 'kv-1'; $c.SpnClientId | Should -Be 'app-1'; $c.TenantId | Should -Be 'ten-1'
-            $c.ContainsKey('SourceUrlSecretName') | Should -BeFalse; $c.CertSecretName | Should -Be 'cert'; $c.JobName | Should -Be 'caj-si-updater'; [bool]$c.Apply | Should -BeTrue
-            $t = [IO.File]::ReadAllText((Join-Path $d 'config\SecurityInsight.custom.ps1'))
-            Get-SIContainerHostingValue -Text $t -Name 'SI_Bootstrap_UpdaterJob' | Should -Be 'caj-si-updater'
-            Get-SIContainerHostingValue -Text $t -Name 'SI_Bootstrap_Location' | Should -Be 'westeurope'
-            $t | Should -Match ([regex]::Escape("`$global:SI_KeyVaultName = 'kv-1'"))
-        } finally { Remove-Item -Recurse -Force $d }
+    It 'the settings and the saved hosting are read from the database; no settings file is read or written' {
+        $script:Up | Should -Match 'Get-SISetupInstallSettings -SqlServer \$SqlServer -SqlDatabase \$SqlDatabase'
+        $script:Up | Should -Match 'Read-SIContainerHostingSql -Settings \$inst\.Settings -Store \$inst\.Store'
+        $script:Up | Should -Match 'if \(-not \$inst\.Ok\) \{ throw \$inst\.Line \}'
+        $script:Up | Should -Not -Match 'SecurityInsight\.custom\.ps1|Save-SIContainerHostingConfig'
     }
-    It '-UseManagedIdentity -UpdateRing 3: no certificate or SPN asked for; the job gets its ring' {
-        $d = New-Install ($script:Identity + $script:Block + "`r`n")
-        try {
-            & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -UseManagedIdentity -UpdateRing 3 -Apply *>&1 | Out-Null
-            $c = $global:InstallCall
-            [bool]$c.UseManagedIdentity | Should -BeTrue; $c.UpdateRing | Should -Be 3
-            $c.ContainsKey('CertSecretName') | Should -BeFalse; $c.ContainsKey('SpnClientId') | Should -BeFalse
-        } finally { Remove-Item -Recurse -Force $d }
-        (Get-SIProUpgradePlan -Globals @{ SI_Bootstrap_SubscriptionId = 's'; SI_Bootstrap_ResourceGroupName = 'r'; SI_Bootstrap_AcrName = 'a'; SI_Bootstrap_EnvName = 'e'; SI_KeyVaultName = 'k'; SI_SPN_TenantId = 't' } -UseManagedIdentity).Missing.Count | Should -Be 0
+    It 'refused with the reason: no container hosting saved, or a value it cannot know -- before anything is installed' {
+        $i = $script:Up.IndexOf("Install-SIUpdaterJob.ps1')")
+        $i | Should -BeGreaterThan 0
+        $script:Up.IndexOf('no container hosting saved') | Should -BeLessThan $i
+        $script:Up.IndexOf("throw ('Missing: {0}.") | Should -BeLessThan $i
     }
-    It '🔴 a failed install records NOTHING -- the Community update keeps working' {
-        $d = New-Install ($script:Identity + $script:Block + "`r`n") -InstallFails
-        try {
-            { & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -CertSecretName 'cert' -Apply *>&1 | Out-Null } | Should -Throw '*refused the build*'
-            Get-SIContainerHostingValue -Text ([IO.File]::ReadAllText((Join-Path $d 'config\SecurityInsight.custom.ps1'))) -Name 'SI_Bootstrap_UpdaterJob' | Should -Be ''
-        } finally { Remove-Item -Recurse -Force $d }
+    It 'without -Apply: the plan only -- it returns before the installer' {
+        $script:Up.IndexOf('nothing changed -- re-run with -Apply') | Should -BeLessThan $script:Up.IndexOf("Install-SIUpdaterJob.ps1')")
     }
-    It 'refused with the reason: no container hosting saved (a VM install), or a value it cannot know' {
-        $d = New-Install ($script:Identity)
-        try { { & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -CertSecretName 'cert' -Apply *>&1 | Out-Null } | Should -Throw '*no container hosting saved*' }
-        finally { Remove-Item -Recurse -Force $d }
-        Clear-ConfigGlobals
-        $d = New-Install ((Get-SIContainerHostingBlock -SubscriptionId 'sub-1' -ResourceGroupName 'rg-x' -AcrName 'acrx') + "`r`n")
-        try {
-            { & (Join-Path $d 'setup\Upgrade-SIToPro.ps1') -CertSecretName 'cert' -Apply *>&1 | Out-Null } | Should -Throw '*Missing: EnvName, KeyVaultName, SpnClientId, TenantId*'
-            $global:InstallCall | Should -BeNullOrEmpty
-        } finally { Remove-Item -Recurse -Force $d }
+    It '-Apply: installs the job with the saved hosting + the database pointer, and only THEN records the job and the Pro edition' {
+        $script:Up | Should -Match '\$install\[''ProSqlServer''\] = \$inst\.Server; \$install\[''ProSqlDatabase''\] = \$inst\.Database'
+        $script:Up | Should -Match 'if \(\$UseManagedIdentity\) \{ \$install\[''UseManagedIdentity''\] = \$true \}'
+        $script:Up | Should -Match 'if \(\$UpdateRing -ge 0\) \{ \$install\[''UpdateRing''\] = \$UpdateRing \}'
+        $i = $script:Up.IndexOf("Install-SIUpdaterJob.ps1')")
+        $script:Up.IndexOf('Save-SIContainerHostingSql -Store $inst.Store') | Should -BeGreaterThan $i -Because 'a failed install records NOTHING'
+        $script:Up.IndexOf('Set-SIRecordedEdition -Store $inst.Store -Edition pro') | Should -BeGreaterThan $i
+        $script:Up | Should -Match '\$ErrorActionPreference = ''Stop'''
     }
 }
 
 Describe 'after the upgrade, the Community roll steps aside' {
-    AfterEach { Clear-ConfigGlobals }
-    It '🔴 the container update leaves job-managed containers alone: exit 0, says why, and makes no Azure call' {
-        $d = New-Install ((Get-SIContainerHostingBlock -SubscriptionId 'sub-1' -ResourceGroupName 'rg-x' -AcrName 'acrx' -UpdaterJob 'caj-si-updater') + "`r`n")
-        try {
-            $global:AzCalls = New-Object System.Collections.Generic.List[string]
-            $out = & (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1') -Apply *>&1 | Out-String
-            $LASTEXITCODE | Should -Be 0
-            $out | Should -Match "updater job 'caj-si-updater'"
-            $out | Should -Match '-Force'
-            $global:AzCalls.Count | Should -Be 0
-        } finally { Remove-Item -Recurse -Force $d }
-    }
-    It '-Force still rolls by hand (it reaches Azure)' {
-        $d = New-Install ((Get-SIContainerHostingBlock -SubscriptionId 'sub-1' -ResourceGroupName 'rg-x' -AcrName 'acrx' -UpdaterJob 'caj-si-updater') + "`r`n")
-        try {
-            $global:AzCalls = New-Object System.Collections.Generic.List[string]
-            & (Join-Path $d 'setup\Invoke-SIContainerUpdate.ps1') -Force *>&1 | Out-Null
-            @($global:AzCalls | Where-Object { $_ -like 'GET https://management.azure.com/subscriptions/sub-1/*Microsoft.ContainerRegistry/registries*' }).Count | Should -BeGreaterThan 0 -Because 'it reads the registry over ARM (#521: no az)'
-            @($global:AzCalls | Where-Object { $_ -notlike 'GET *' -and $_ -notlike 'POST *' -and $_ -notlike 'PATCH *' -and $_ -notlike 'PUT *' -and $_ -notlike 'HEAD *' -and $_ -notlike 'DELETE *' }) | Should -BeNullOrEmpty -Because 'no az call at all'
-        } finally { Remove-Item -Recurse -Force $d }
+    It 'the container update leaves job-managed containers alone unless -Force, and says why' {
+        $u = (([IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1')) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $u | Should -Match '\$managedBy = Get-SIUpdaterManagedJob -Globals \$globals\s+if \(\$managedBy -and -not \$Force\) \{'
+        $u | Should -Match "updated by the updater job '\{0\}'"
+        $u | Should -Match 're-run with -Force'
     }
     It 'container setup tells the customer how THIS install is updated' {
         $c = Get-SIContainerUpdateGuidance -UpdaterJob ''

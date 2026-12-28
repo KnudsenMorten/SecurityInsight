@@ -2,11 +2,14 @@
 <#
     Container entrypoint for the SecurityInsight v2.2 orchestrator.
 
-    Reads configuration from environment variables (Container App Job
-    secrets are surfaced as env vars), populates the matching $global:*
-    names the engine code expects, then dispatches to Invoke-SIEngineRun.ps1.
+    Reads the job's POINTER, sign-in, targets and secrets from its environment (Container App Job secrets are
+    surfaced as env vars), takes every SETTING from the settings database (DATA-SI3-B004, framework DATA-IN-SQL-1),
+    populates the matching $global:* names the engine code expects, then dispatches to the engine.
 
     Required env vars:
+      SI_SQL_SERVER, SI_SQL_DATABASE -- the job's pointer: its settings database. Missing = the job does nothing
+                                     (one line, exit 1); it never reads settings from a file or the storage account.
+      SI_KEY_VAULT                -- the install's Key Vault (optional; the stored SI_KeyVaultName otherwise)
       SI_ENGINE                   -- 'endpoint' or 'identity'
       SI_STORAGE_ACCOUNT          -- v2.2 transient-state storage account (reached with the job's identity)
       SI_GRAPH_APPID              -- Graph SPN app id
@@ -33,11 +36,8 @@
       SI_SPN_CERT_PFX_B64 (+ SI_SPN_APPID/TENANTID)     -- the SPN by certificate (Key Vault reference)
       SI_SPN_SECRET (+ SI_SPN_APPID/TENANTID/OBJECTID)  -- the SPN by client secret (Community default)
 
-    Optional (each wins only when present; absent, the VM setting SI_AssetLimit_<Engine> / SI_Sinks_<Engine> /
-    SI_ForceFullRun_<Engine> applies, then the VM default):
-      SI_ASSET_LIMIT              -- if set + > 0, slice discovery to N assets
-      SI_SINKS                    -- comma-separated, default 'JSON,Excel,LA'
-      SI_FORCE_FULL_RUN           -- '1' bypasses the fingerprint cache for one execution
+    What a profiler collects and where it sends it are settings (SI_AssetLimit_<Engine>, SI_Sinks_<Engine>,
+    SI_ForceFullRun_<Engine>, SI_ForceFullRun) -- never a job variable.
 #>
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
@@ -59,7 +59,7 @@ $ErrorActionPreference = 'Stop'
 . /app/launcher/_lib/Publish-LauncherTranscript.ps1
 # How settings, storage mode, AI and the directly-dispatched engines are decided (pure; #170/#184/#185).
 . /app/container/_shared/SI-ContainerConfig.ps1
-# The install's customisation files restored from its storage account (Community; no licence needed).
+# The run state kept in the install's storage account between runs (never a setting, never a customisation file).
 . /app/container/_shared/SI-ContainerRunState.ps1
 
 # ----------- SI_ROLE dispatcher ---------------------------------------
@@ -195,24 +195,26 @@ $engine     = Get-RequiredEnv 'SI_ENGINE'
 # covered by the orchestrator's own try/catch and the publish at the end.
 Start-SILauncherTranscript -Engine $engine -Flavour container -RepoRoot '/app' | Out-Null
 
-# The SHIPPED DEFAULT of every catalog setting whose global is unset (config\settings.catalog.locked.json; never the
-# VM's shared-defaults file) FIRST -- the engine's defaults, the customer's SI_CFG_* values and the stored cfg.Setting rows
-# below all still win. Without it an unstored setting was $null here and a switch shipped ON ran off.
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): THE JOB'S POINTER, before anything else is read. Its settings come only from
+# the settings database it names; a job without it does nothing -- it never falls back to a file, a copied setting or the
+# storage account. Nothing can be recorded yet (no target is known), so the one line and the exit code say it.
+$siPointer = Resolve-SIContainerPointer
+if (-not $siPointer.Ok) { Write-Host $siPointer.Line -ForegroundColor Red; exit 1 }
+$global:SI_ProSqlServer = $siPointer.Server
+$global:SI_ProSqlDatabase = $siPointer.Database
+if ($siPointer.KeyVault) { $global:SI_KeyVaultName = $siPointer.KeyVault }
+
+# The SHIPPED DEFAULT of every catalog setting whose global is unset (config\settings.catalog.locked.json) FIRST -- the
+# engine's defaults and the stored cfg.Setting rows below both still win. Without it an unstored setting was $null here and
+# a switch shipped ON ran off.
 $catDefaults = Set-SIContainerCatalogDefaults -CatalogPath ([IO.Path]::Combine('/app', 'config', 'settings.catalog.locked.json'))
 Write-Host ('[config] {0} shipped default(s) applied to settings with no value' -f @($catDefaults.Applied).Count)
-# The engine's own VM launcher defaults (launcher/<engine>/LauncherConfig.defaults.ps1) FIRST, as on a VM -- the
-# customer's settings below override them. They carry no tenant value and no credential, and nothing in them decides the
-# storage mode or the sign-in (both are stated from this job's own env vars below). Without them a container lacked
-# e.g. the publicip table name (SI_PublicIP_Profile) and the Shodan defaults every VM run has.
+# The engine's own shipped defaults (launcher/<engine>/LauncherConfig.defaults.ps1) FIRST -- the stored settings below
+# override them. They carry no tenant value and no credential, and nothing in them decides the storage mode or the
+# sign-in (both are stated from this job's own env vars below). Without them a container lacked e.g. the publicip table
+# name (SI_PublicIP_Profile) and the Shodan defaults.
 $engineDefaults = Get-SIContainerEngineDefaultsPath -Engine $engine -Root '/app'
 if ($engineDefaults) { . $engineDefaults }
-
-# #170/#187: the customer's NON-SECRET settings that Bootstrap passed as SI_CFG_<name> -- the config AND this engine's
-# own LauncherConfig.custom.ps1. Applied before the credentials and targets this script hydrates from its own env vars
-# below, so those still win.
-$cfgImport = Import-SIConfigFromEnv
-if (@($cfgImport.Applied).Count) { Write-Host ('[config] {0} setting(s) from the customer config: {1}' -f @($cfgImport.Applied).Count, (@($cfgImport.Applied) -join ', ')) }
-if (@($cfgImport.Refused).Count) { Write-Warning ('[config] refused (secret-looking or container-owned, never passed this way): {0}' -f (@($cfgImport.Refused) -join ', ')) }
 
 # Storage (for v2.2 fingerprint cache + staging + queues)
 $global:SI_StorageAccount = Get-RequiredEnv 'SI_STORAGE_ACCOUNT'
@@ -292,11 +294,12 @@ $global:SI_DcrResourceGroup    = Get-RequiredEnv 'SI_DCR_RESOURCEGROUP'
 # OpenAI for Stage Classify (#184): OPTIONAL. It used to be required -- so a customer without Azure OpenAI
 # could not deploy container hosting at all -- while AI could never actually be switched on here (nothing
 # mapped SI_EnableAI_*). Now: configured only when all four are present; ON only when also asked for
-# (SI_ENABLE_AI=1, or SI_EnableAI_<engine> passed through from the customer's config).
+# (the setting SI_EnableAI_<engine>, from the database).
 $openAi = @{ apiKey = (Get-OptionalEnv 'OPENAI_APIKEY'); endpoint = (Get-OptionalEnv 'OPENAI_ENDPOINT')
              deployment = (Get-OptionalEnv 'OPENAI_DEPLOYMENT'); apiVersion = (Get-OptionalEnv 'OPENAI_APIVERSION') }
-$aiAsked = ((Get-OptionalEnv 'SI_ENABLE_AI' '0') -in '1', 'true', 'True', 'yes') -or
-           [bool](Get-Variable -Name ("SI_EnableAI_{0}" -f $engine) -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+# DATA-SI3-B004 (review 3.1.112, expand first): the job value SI_ENABLE_AI is NOT read any more -- the settings move imported it
+# into SI_EnableAI_<engine>, and 3.1.112 leaves the old value on the job (unread) for a rollback: read, it would beat the setting
+$aiAsked = [bool](Get-Variable -Name ("SI_EnableAI_{0}" -f $engine) -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
 $ai = Resolve-SIContainerAi -OpenAi $openAi -Requested $aiAsked
 if ($ai.Configured) {
     $global:OpenAI_apiKey     = $openAi.apiKey
@@ -320,7 +323,7 @@ $licence = Get-OptionalEnv 'SI_LICENSE' $null
 if ($licence) { $global:SI_License = $licence }
 
 # The SMTP password for the close-loop daily mail (close-loop-mail): a Key Vault-referenced secret, as the Risk Analysis
-# entrypoint receives it. It never travels as a plain setting; the relay's other settings arrive as SI_CFG_*.
+# entrypoint receives it. It never travels as a plain setting; the relay's other settings come from the settings database.
 $smtpPassword = Get-OptionalEnv 'SMTP_PASSWORD' $null
 if ($smtpPassword) { $global:SMTPPassword = $smtpPassword }
 
@@ -366,7 +369,7 @@ $guardSub = Get-OptionalEnv 'SI_JOBS_SUBSCRIPTIONID' (Get-OptionalEnv 'SI_FLOW_S
 # BEFORE the guard below, which reads them; handed back when this execution does nothing, so the next one takes it.
 # The database seam is loaded inside the call only (Invoke-SIJobStartRequestIsolated): nothing it brings may reach the engine.
 $startRequest = @{ Claimed = $false }; $startRequestGuard = $null
-if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase -and $guardJob -and $guardExec -and (Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -ne '1' -and -not (Get-OptionalEnv 'SI_COLLECT_PHASE' $null)) {
+if ($guardJob -and $guardExec -and (Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -ne '1' -and -not (Get-OptionalEnv 'SI_COLLECT_PHASE' $null)) {
     try {
         $startRequestGuard = Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1'
         . (Join-Path $PSScriptRoot '../engine/_shared/SI-JobStartRequest.ps1')
@@ -390,14 +393,13 @@ if ($guardJob -and $guardExec -and $guardSub -and $guardRg -and (Get-OptionalEnv
     # its start. A dead one is STOPPED, said, raised to Invardia, and this wake-up goes on to the queue. Lock rows that
     # cannot be read keep the old rule (every running one counts, nothing is stopped).
     $guardLockStore = $null
-    if ($guardOther -and ($engine -eq 'flow' -or $guardJob -eq 'caj-si-flow') -and (($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) -or [string]$global:SI_StorageAccount)) {
+    if ($guardOther -and ($engine -eq 'flow' -or $guardJob -eq 'caj-si-flow')) {
         try {
             if (-not (Get-Command -Name Select-SIFlowGuardOther -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-ExecutionLiveness.ps1') }
-            if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) {
-                if (-not (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1') }
-                $guardInv = Get-SIGuardProInvoke
-                if ($guardInv) { $guardLockStore = New-SIExecutionLockStore -Invoke $guardInv }
-            } elseif ([string]$global:SI_StorageAccount) { $guardLockStore = New-SIExecutionLockStore -Docs (New-SIExecutionLockBlobDocs -Account ([string]$global:SI_StorageAccount)) }
+            # the locks live in the settings database only (DATA-SI3-B004: no storage-account lock)
+            if (-not (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1') }
+            $guardInv = Get-SIGuardProInvoke
+            if ($guardInv) { $guardLockStore = New-SIExecutionLockStore -Invoke $guardInv }
             $guardLocks = @(); $guardKnown = $false
             if ($guardLockStore) { $glr = Read-SIExecutionLocks -Store $guardLockStore; $guardLocks = @($glr.Rows); $guardKnown = [bool]$glr.Known }
             if ($null -eq $global:SI_ExecutionStopped) { $global:SI_ExecutionStopped = @{} }
@@ -473,15 +475,19 @@ if (-not $flowHousekeepingOnly) {
     catch { Write-Warning ('[permissions] the permission check could not run: {0}' -f $_.Exception.Message) }
 }
 
-# #211 (2): SecurityInsight Pro keeps every setting in its database, and Pro is container-only -- so containers load that
-# layer too, as launcher Layer 5b does on a VM. Only where the Pro module is present AND a Pro database is configured;
-# a settings database that cannot be read (or an invalid row) STOPS the run, as on a VM.
+# #211 (2) / DATA-SI3-B004: EVERY setting comes from the settings database (both editions have it, #750 (a)) -- the layer
+# is REQUIRED: no module, or a database that cannot be read (or an invalid row), STOPS the run. There is no other source:
+# no settings file, no copied setting, no customisation file from the storage account.
 $proSettingsModule = '/app/engine/pro-settings/SI-ProSettings.ps1'
-if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) {
+if (-not (Test-Path -LiteralPath $proSettingsModule)) {
+    Write-Host '[pro-settings] this image does not carry the settings layer (engine/pro-settings/SI-ProSettings.ps1) -- the job does nothing; re-run the update.' -ForegroundColor Red
+    exit 1
+}
+. {
     try {
         . $proSettingsModule
-        # The container owns its sign-in, targets and platform switches: the database never overrides them.
-        $proLayer = Invoke-SIProSettingsLayer -Engine (Get-SIProSettingsEngineName -ContainerEngine $engine) -ExcludeNames $script:SIConfigProtected
+        # The container owns its sign-in, targets, pointer and platform switches: the database never overrides them.
+        $proLayer = Invoke-SIProSettingsLayer -Engine (Get-SIProSettingsEngineName -ContainerEngine $engine) -ExcludeNames (Get-SIContainerSettingsExclusions -PointerKeyVault $siPointer.KeyVault)
         Write-Host ('[pro-settings] loaded from {0} (settings version {1})' -f $proLayer.Store, $global:SI_ProSettingsVersion)
         if (@($global:SI_ProSettingsSkipped).Count) { Write-Host ('[pro-settings] not applied here (container-owned): {0}' -f (@($global:SI_ProSettingsSkipped) -join ', ')) }
     } catch {
@@ -496,12 +502,6 @@ if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -an
             exit $sfa.Exit
         }
     }
-} else {
-    # No settings database: the install's customisation files (CMDB.csv, enrichment rules, schema overlays, decision
-    # files) that setup shared to its storage account go where a VM has them. No licence needed.
-    $overlay = Restore-SIContainerOverlay -AccountName ([string]$global:SI_StorageAccount) -TargetRoot '/app'
-    if (@($overlay.Applied).Count) { Write-Host ('[customisation] {0} file(s) from the install: {1}' -f @($overlay.Applied).Count, (@($overlay.Applied) -join ', ')) }
-    if (@($overlay.Skipped).Count) { Write-Warning ('[customisation] not used (not a customisation file): {0}' -f (@($overlay.Skipped) -join ', ')) }
 }
 
 # NO OVERLAP (2026-10-25): a SCHEDULED collection never runs beside the pipeline (engine/_shared/SI-CollectionRunGate.ps1).
@@ -509,60 +509,58 @@ if ((Test-Path -LiteralPath $proSettingsModule) -and $global:SI_ProSqlServer -an
 # -- never a queue worker, never a collect child. The pipeline's own collection step always runs. While a pipeline run
 # holds the install: SKIP when the run collects this job itself, WAIT (no cap; the job's run limit counts) when it does not.
 # A state that cannot be read = the collection runs as before.
-if ($global:SI_ProSqlServer -and $global:SI_ProSqlDatabase) {
-    try {
-        . (Join-Path $PSScriptRoot '../engine/_shared/SI-CollectionRunGate.ps1')
-        $gateKeys = @(Get-SICollectionRunGateKeys -MapPath (Join-Path $PSScriptRoot '../config/job-flow.locked.json'))
-        if (Test-SICollectionRunGateApplies -JobName ([string]$guardJob) -Execution ([string]$guardExec) -FromQueue ((Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -eq '1') -CollectPhase ([string](Get-OptionalEnv 'SI_COLLECT_PHASE' '')) -CollectKeys $gateKeys) {
-            if (-not (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1') }
-            $gateInvoke = Get-SIGuardProInvoke
-            # the job's own run limit: this execution's start + the job's replica timeout (not known = said so, the wait goes on)
-            $gateDeadline = $null
-            # #1096: the job's own trigger (Schedule = its timer started this execution unless the pipeline did) and how the
-            # jobs run when no pipeline is stored (caj-si-flow on its timer = the pipeline). Not read = '' (no skip).
-            $gateJobTrigger = ''; $gatePipelineMode = ''
-            if ($guardSub -and $guardRg) {
-                try {
-                    $gateFlowArm = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/caj-si-flow' -f $guardSub, $guardRg) -ApiVersion '2025-07-01' -AllowNotFound
-                    if ($gateFlowArm) { $gatePipelineMode = if ([string]$gateFlowArm.properties.configuration.triggerType -eq 'Schedule') { 'flow' } else { 'schedules' } }
-                } catch { $gatePipelineMode = '' }
-                try {
-                    $gateJobArm = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $guardSub, $guardRg, $guardJob) -ApiVersion '2025-07-01'
-                    $gateJobTrigger = [string]$gateJobArm.properties.configuration.triggerType
-                    $gateLimit = 0; [void][int]::TryParse([string]$gateJobArm.properties.configuration.replicaTimeout, [ref]$gateLimit)
-                    $gateMine = @(@($guardList) | Where-Object { $_ -and [string]$_.name -eq [string]$guardExec })[0]
-                    $gateStart = if ($gateMine -and $gateMine.properties.startTime) { [datetime]$gateMine.properties.startTime } else { [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() }
-                    $gateDeadline = Get-SICollectionRunGateDeadline -StartedUtc $gateStart -LimitSeconds $gateLimit
-                } catch { $gateDeadline = $null }
-            }
-            # #947: A WAITING UPDATE GOES FIRST -- the updater's wait mark (tag si-update-waits on the updater job, the same mark
-            # the pipeline runner obeys); the updater job's name from the install record, else today's name. Unreadable = no hold.
-            $gateUpdateWaits = $null
-            if ($guardSub -and $guardRg) {
-                $gateUpdateWaits = {
-                    if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-InstallNames.ps1') }
-                    $updName = Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store ([pscustomobject]@{ Invoke = $gateInvoke }))
-                    $updJob = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $guardSub, $guardRg, $updName) -ApiVersion '2025-07-01' -AllowNotFound
-                    if (-not $updJob -or -not $updJob.tags -or -not $updJob.tags.PSObject.Properties['si-update-waits']) { return $null }
-                    ConvertFrom-SICollectionUpdateWaitsTag -Value ([string]$updJob.tags.'si-update-waits')
-                }
-            }
-            $gate = Invoke-SICollectionRunGate -Invoke $gateInvoke -Job (Get-SICollectionRunGateJobKey $guardJob) -Self ([string]$guardExec) -DeadlineUtc $gateDeadline `
-                        -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-Host $m } } -UpdateWaits $gateUpdateWaits `
-                        -JobTrigger $gateJobTrigger -PipelineMode $gatePipelineMode
-            if ($gate.Action -in @('Skip', 'Limit')) {
-                try {
-                    if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { . '/app/engine/asset-profiling/shared/Send-SIRunHealthRow.ps1' }
-                    Send-SIRunHealthRow -Phase End -ExitReason 'skipped' -ErrorMessage ('skipped: {0}' -f $gate.Reason) -NoTelemetry `
-                        -RunContext ([pscustomobject]@{ RunId = $guardExec; Engine = $engine; ShardIndex = 0; ShardCount = 1; CollectionTime = [datetime]::UtcNow; StartedAt = [datetime]::UtcNow })
-                } catch { }
-                try { Publish-SILauncherTranscript -Engine $engine -Context (New-SIRunLogStorageContext) | Out-Null } catch { }
-                Undo-SIStartRequestClaim
-                exit 0
+try {
+    . (Join-Path $PSScriptRoot '../engine/_shared/SI-CollectionRunGate.ps1')
+    $gateKeys = @(Get-SICollectionRunGateKeys -MapPath (Join-Path $PSScriptRoot '../config/job-flow.locked.json'))
+    if (Test-SICollectionRunGateApplies -JobName ([string]$guardJob) -Execution ([string]$guardExec) -FromQueue ((Get-OptionalEnv 'SI_TRIGGER_FROM_QUEUE' '0') -eq '1') -CollectPhase ([string](Get-OptionalEnv 'SI_COLLECT_PHASE' '')) -CollectKeys $gateKeys) {
+        if (-not (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-Guard.ps1') }
+        $gateInvoke = Get-SIGuardProInvoke
+        # the job's own run limit: this execution's start + the job's replica timeout (not known = said so, the wait goes on)
+        $gateDeadline = $null
+        # #1096: the job's own trigger (Schedule = its timer started this execution unless the pipeline did) and how the
+        # jobs run when no pipeline is stored (caj-si-flow on its timer = the pipeline). Not read = '' (no skip).
+        $gateJobTrigger = ''; $gatePipelineMode = ''
+        if ($guardSub -and $guardRg) {
+            try {
+                $gateFlowArm = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/caj-si-flow' -f $guardSub, $guardRg) -ApiVersion '2025-07-01' -AllowNotFound
+                if ($gateFlowArm) { $gatePipelineMode = if ([string]$gateFlowArm.properties.configuration.triggerType -eq 'Schedule') { 'flow' } else { 'schedules' } }
+            } catch { $gatePipelineMode = '' }
+            try {
+                $gateJobArm = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $guardSub, $guardRg, $guardJob) -ApiVersion '2025-07-01'
+                $gateJobTrigger = [string]$gateJobArm.properties.configuration.triggerType
+                $gateLimit = 0; [void][int]::TryParse([string]$gateJobArm.properties.configuration.replicaTimeout, [ref]$gateLimit)
+                $gateMine = @(@($guardList) | Where-Object { $_ -and [string]$_.name -eq [string]$guardExec })[0]
+                $gateStart = if ($gateMine -and $gateMine.properties.startTime) { [datetime]$gateMine.properties.startTime } else { [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() }
+                $gateDeadline = Get-SICollectionRunGateDeadline -StartedUtc $gateStart -LimitSeconds $gateLimit
+            } catch { $gateDeadline = $null }
+        }
+        # #947: A WAITING UPDATE GOES FIRST -- the updater's wait mark (tag si-update-waits on the updater job, the same mark
+        # the pipeline runner obeys); the updater job's name from the install record, else today's name. Unreadable = no hold.
+        $gateUpdateWaits = $null
+        if ($guardSub -and $guardRg) {
+            $gateUpdateWaits = {
+                if (-not (Get-Command -Name Get-SIInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../engine/_shared/SI-InstallNames.ps1') }
+                $updName = Get-SIInstallName -Role updater -Record (Read-SIInstallNamesRecord -Store ([pscustomobject]@{ Invoke = $gateInvoke }))
+                $updJob = Invoke-SIArm -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $guardSub, $guardRg, $updName) -ApiVersion '2025-07-01' -AllowNotFound
+                if (-not $updJob -or -not $updJob.tags -or -not $updJob.tags.PSObject.Properties['si-update-waits']) { return $null }
+                ConvertFrom-SICollectionUpdateWaitsTag -Value ([string]$updJob.tags.'si-update-waits')
             }
         }
-    } catch { Write-Warning ('[no-overlap] whether a pipeline run is going could not be checked ({0}) -- the collection runs as before' -f $_.Exception.Message) }
-}
+        $gate = Invoke-SICollectionRunGate -Invoke $gateInvoke -Job (Get-SICollectionRunGateJobKey $guardJob) -Self ([string]$guardExec) -DeadlineUtc $gateDeadline `
+                    -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-Host $m } } -UpdateWaits $gateUpdateWaits `
+                    -JobTrigger $gateJobTrigger -PipelineMode $gatePipelineMode
+        if ($gate.Action -in @('Skip', 'Limit')) {
+            try {
+                if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { . '/app/engine/asset-profiling/shared/Send-SIRunHealthRow.ps1' }
+                Send-SIRunHealthRow -Phase End -ExitReason 'skipped' -ErrorMessage ('skipped: {0}' -f $gate.Reason) -NoTelemetry `
+                    -RunContext ([pscustomobject]@{ RunId = $guardExec; Engine = $engine; ShardIndex = 0; ShardCount = 1; CollectionTime = [datetime]::UtcNow; StartedAt = [datetime]::UtcNow })
+            } catch { }
+            try { Publish-SILauncherTranscript -Engine $engine -Context (New-SIRunLogStorageContext) | Out-Null } catch { }
+            Undo-SIStartRequestClaim
+            exit 0
+        }
+    }
+} catch { Write-Warning ('[no-overlap] whether a pipeline run is going could not be checked ({0}) -- the collection runs as before' -f $_.Exception.Message) }
 
 # #276: no dry run from the job's settings (SI_WHATIF=1 on one execution asks for one), the retired Power BI line, and the
 # one-time notices after an upgrade -- the same safety layer a VM launcher runs (engine/_shared/SI-FirstRun.ps1).
@@ -612,6 +610,7 @@ if ($dispatchDirect) {
         Write-Host ("[SI_ROLE=worker SI_ENGINE={0}] dispatching to {1} {2}" -f $engine, $script, (($d.Args.GetEnumerator() | ForEach-Object { "-$($_.Key) $($_.Value)" }) -join ' ')) -ForegroundColor Cyan
         try {
             $argsForEngine = $d.Args
+            $global:SI_LicenceNotRun = $null
             # the exit code is the ENGINE's own (its `exit N`), never one a program run earlier in this process left behind:
             # an engine that ends normally -- e.g. the mail job with every mail switched off -- exits 0
             $global:LASTEXITCODE = 0
@@ -620,6 +619,16 @@ if ($dispatchDirect) {
         } catch {
             Write-Warning ('{0} threw: {1}' -f $engine, $_.Exception.Message)
             $directExit = 1
+        }
+        # 3.1.122: a paid job that did nothing because of the licence. Its run record says so in its own words (exit reason 'skipped',
+        # "Did not run: ..."): not a success, not a failure. Not reported (-NoTelemetry); the exit code stays the engine's.
+        if ($directExit -eq 0 -and $global:SI_LicenceNotRun) {
+            try {
+                if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { . '/app/engine/asset-profiling/shared/Send-SIRunHealthRow.ps1' }
+                $notRunId = if ("$guardExec".Trim()) { $guardExec } else { [guid]::NewGuid().ToString() }
+                Send-SIRunHealthRow -Phase End -ExitReason 'skipped' -ErrorMessage ([string]$global:SI_LicenceNotRun.Text) -NoTelemetry `
+                    -RunContext ([pscustomobject]@{ RunId = $notRunId; Engine = $engine; ShardIndex = 0; ShardCount = 1; CollectionTime = [datetime]::UtcNow; StartedAt = [datetime]::UtcNow })
+            } catch { }
         }
     }
     Publish-SILauncherTranscript -Engine $engine -Context (New-SIRunLogStorageContext) | Out-Null

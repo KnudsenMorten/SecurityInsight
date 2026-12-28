@@ -13,7 +13,7 @@
         // the early retirement of one asset (Admin): its own form in the row, antiforgery included
         notSeen.Table.Html["Retire"] = @<form method="post" asp-page-handler="Retire" class="stack-form" data-retire-form
                   data-confirm-title="Retire @(string.IsNullOrEmpty(((NotSeenAsset)item).Name) ? ((NotSeenAsset)item).CiKey : ((NotSeenAsset)item).Name) now?"
-                  data-confirm="Its @Fmt.Int(((NotSeenAsset)item).OpenFindings) open finding(s) close as Asset retired (not as fixed) in the vulnerability connector's next run, and ServiceNow gets the state retired. If the asset is seen again it becomes active again.">
+                  data-confirm="Its @Found.AtLeast(((NotSeenAsset)item).OpenFindings) open finding(s) close as Asset retired (not as fixed) in the vulnerability connector's next run, and ServiceNow gets the state retired. If the asset is seen again it becomes active again.">
                 <input type="hidden" name="CiKey" value="@(((NotSeenAsset)item).CiKey)" />
                 <label class="sr-only">Why retire it now? (on the audit trail) <input name="Reason" required maxlength="400" placeholder="Why (audited)" /></label>
                 <button type="submit" class="secondary">Retire now</button>

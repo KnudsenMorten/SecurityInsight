@@ -64,8 +64,14 @@ param(
     [switch]$Remove,
     # refused since 3.1.99 (framework SQLADMIN-SUPPORT-NEVER-1): kept only so an old command gets a plain answer
     [switch]$LegacyStandingAccess,
+    # RETIRED (DATA-SI3-B004): no settings file is read -- given, it is refused with one line
     [string]$ConfigPath,
-    [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$ManagementAppId = ''
+    [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$ManagementAppId = '',
+    # DATA-SI3-B004: the install's database (its settings are read there); not given = the updater job of -ResourceGroupName names it
+    [string]$SqlServer,
+    [string]$SqlDatabase,
+    [string]$SubscriptionId,
+    [string]$ResourceGroupName
 )
 
 #Requires -Version 7.0   # after the help and the param block: before the help, it hides the help from Get-Help
@@ -90,14 +96,25 @@ if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
 # #1151 SEC-01: the support grant's admin steps and read-back -- the ONE source the database setup job, the guided install and
 # Install-SISupportGrantProcedure run (engine\pro-settings ships in both editions)
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
-if (-not $ConfigPath) { $ConfigPath = Join-Path $siRoot 'config\SecurityInsight.custom.ps1' }
-if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "config not found: $ConfigPath" }
-. $ConfigPath
+# DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's settings from its DATABASE -- never a settings file
+if ("$ConfigPath".Trim()) { throw '-ConfigPath is no longer read: give -SqlServer and -SqlDatabase of the install (or -SubscriptionId and -ResourceGroupName).' }
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+$inst = Use-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $(if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }) -ResourceGroupName $ResourceGroupName -Script 'Grant-SISupportAccess'
 if (-not $ManagementAppId -and $global:SI_Management_AppId) { $ManagementAppId = [string]$global:SI_Management_AppId }
 
 $tasks = New-Object System.Collections.Generic.List[string]
 $failed = 0
 function Show([string]$State, [string]$What) { Write-Host ('  [{0,-8}] {1}' -f $State, $What) }
+function Get-SupportUserReadBack([scriptblock]$Read, [string]$Database) {
+    # -Remove, the last word per database: is the support user gone? -Read answers present | gone | hidden (this account may not
+    # see the database's users: an empty answer then proves nothing). Only a real "gone" is said as gone.
+    $why = ''; $v = ''
+    try { $v = [string](& $Read $Database) } catch { $why = $_.Exception.Message }
+    if ($v -eq 'gone') { return [pscustomobject]@{ Ok = $true; State = 'gone'; Text = "the support user is gone from $Database" } }
+    if ($v -eq 'present') { return [pscustomobject]@{ Ok = $false; State = 'STILL'; Text = "the support user is STILL there in $Database" } }
+    if (-not $why) { $why = 'this account may not see the users of the database' }
+    [pscustomobject]@{ Ok = $false; State = 'UNKNOWN'; Text = "the support user in $Database could not be checked -- $why" }
+}
 function Get-Token([string]$Resource) {
     [string](Get-SIAzureToken -Resource $Resource)
 }
@@ -140,8 +157,8 @@ if ($kvName) {
 } else { Show 'skipped' 'no Key Vault in this install (SI_KeyVaultName)' }
 
 # ---- 2. Pro database(s) ----
-$sqlServer = [string]$global:SI_ProSqlServer
-$dbs = @(@([string]$global:SI_ProSqlDatabase, [string]$global:SI_LedgerDatabase, [string]$global:SI_Pro_DataSqlDatabase) | Where-Object { $_ } | Select-Object -Unique)
+$sqlServer = [string]$inst.Server   # DATA-SI3-B004: the install's database as resolved above
+$dbs = @(@([string]$inst.Database, [string]$global:SI_LedgerDatabase, [string]$global:SI_Pro_DataSqlDatabase) | Where-Object { $_ } | Select-Object -Unique)
 if ($sqlServer -and $dbs.Count) {
     $short = $sqlServer.Split('.')[0]
     $srv = @(Get-SIArmResource -ResourceType 'Microsoft.Sql/servers' -Name $short -ErrorAction SilentlyContinue)[0]
@@ -153,16 +170,22 @@ if ($sqlServer -and $dbs.Count) {
     # The DROP below runs ONLY with -Remove: the customer's own off-switch.
     if ($Remove) {
         $sqlTok = Get-Token 'https://database.windows.net/'
+        # one statement in one database, one answer: the drop below and the read-back at the end
+        $userSql = {
+            param([string]$Database, [string]$Query)
+            $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$Database;Encrypt=True;Connect Timeout=30;")
+            $cn.AccessToken = $sqlTok; $cn.Open()
+            try { $c = $cn.CreateCommand(); $c.CommandText = $Query; $c.ExecuteScalar() } finally { $cn.Dispose() }
+        }
+        $userCheckSql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid AND principal_id > 4) THEN 'present' WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1 OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER ANY USER') = 1 THEN 'gone' ELSE 'hidden' END;"
         foreach ($db in $dbs) {
-            $sql = "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid AND principal_id > 4) BEGIN DECLARE @n sysname = (SELECT name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4); EXEC(N'DROP USER ' + QUOTENAME(@n)); SELECT 'removed'; END ELSE SELECT 'absent';"
+            $sql = "SET XACT_ABORT ON; IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid AND principal_id > 4) BEGIN DECLARE @n sysname = (SELECT name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4); DECLARE @s nvarchar(300) = N'DROP USER ' + QUOTENAME(@n); EXEC (@s); SELECT 'removed'; END ELSE SELECT 'absent';"
             if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'drop the support user')) { Show 'plan' ("{0}: drop the support user" -f $db); continue }
             try {
-                $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$db;Encrypt=True;Connect Timeout=30;")
-                $cn.AccessToken = $sqlTok; $cn.Open()
-                try { $c = $cn.CreateCommand(); $c.CommandText = $sql; Show ([string]$c.ExecuteScalar()) ("{0}: support user" -f $db) } finally { $cn.Dispose() }
+                Show ([string](& $userSql $db $sql)) ("{0}: support user" -f $db)
             } catch {
                 $failed++; Show 'FAILED' ("{0}: {1}" -f $db, $_.Exception.Message)
-                $tasks.Add(("-- as the SQL Entra admin, in database {0}:  {1}" -f $db, $sql))
+                $tasks.Add(("-- as the SQL Entra admin, in database {0}:`n{1}" -f $db, $sql))
             }
         }
     }
@@ -258,7 +281,7 @@ if ($sqlServer -and $dbs.Count) {
         if ($Remove) {
             if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'remove the consent to the support grant')) { Show 'plan' ("{0}: remove the consent to the support grant" -f $db); continue }
             try { $null = & $sgRun $db "IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL DELETE FROM cfg.SupportConsent WHERE Id = 1; SELECT N'removed';"; Show 'removed' ("{0}: the consent to the support grant" -f $db) }
-            catch { $failed++; Show 'FAILED' ("{0}: remove the consent -- {1}" -f $db, $_.Exception.Message); $tasks.Add(("-- as the SQL Entra admin, in database {0}:  DELETE FROM cfg.SupportConsent WHERE Id = 1;" -f $db)) }
+            catch { $failed++; Show 'FAILED' ("{0}: remove the consent -- {1}" -f $db, $_.Exception.Message); $tasks.Add(("-- as the SQL Entra admin, in database {0}:`nDELETE FROM cfg.SupportConsent WHERE Id = 1;" -f $db)) }
             continue
         }
         # the Support app in the standing READ-ONLY role where the database has it (the role and its rights -- metadata, health and
@@ -346,6 +369,16 @@ foreach ($a in $apps) {
             try { Invoke-Graph Delete "https://graph.microsoft.com/v1.0/applications/$($app.id)/owners/$($sp.id)/`$ref" $null | Out-Null; Show 'removed' "owner of $($app.displayName)" }
             catch { $failed++; Show 'FAILED' "remove owner of $($app.displayName)"; $tasks.Add(("# Entra admin center: App registrations -> {0} -> Owners -> remove '{1}'" -f $app.displayName, $sp.displayName)) }
         } else { Show 'plan' "remove as owner of $($app.displayName)" }
+    }
+}
+
+# ---- 4. -Remove: read back, per database, whether the support user is gone ----
+if ($Remove -and $sqlServer -and $dbs.Count -and -not $WhatIfPreference) {
+    $readUser = { param([string]$Database) & $userSql $Database $userCheckSql }
+    foreach ($db in $dbs) {
+        $back = Get-SupportUserReadBack -Read $readUser -Database $db
+        Show $back.State $back.Text
+        if (-not $back.Ok) { $failed++ }
     }
 }
 

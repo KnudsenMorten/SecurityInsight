@@ -61,7 +61,6 @@ These paths are delivered only to licensed customers through the private Automat
   engine/pro-data/_shared/SI-DepartmentReport.ps1
   engine/pro-data/_shared/SI-GovernanceMail.ps1
   engine/pro-data/_shared/SI-TaskDigest.ps1
-  launcher/asset-cmdb
   setup/Set-SIServiceNowCredential.ps1
   config/cmdb-source-ownership.custom.sample.json
   config/cmdb-source-ownership.locked.json

@@ -617,6 +617,7 @@ if (-not (Get-Variable -Name _SupersededAttempts -Scope Script -ErrorAction Sile
 # still valid"; they all call the one function in here, because when they each had their
 # own copy of the age test they did not agree.
 . (Join-Path $PSScriptRoot '_shared/RA-AISummaryMode.ps1')   # forward slash works on both Win + Linux
+. (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared/SI-InstallEdition.ps1')   # DATA-SI3-034: the install's recorded edition, one seam
 # #288: the executive view snapshot (what each mail showed, one file per grain, for the Pro web app).
 . (Join-Path $PSScriptRoot '_shared/RA-ExecView.ps1')
 $script:_RAExecTopAssets = @(); $script:_RAExecTopFindings = @(); $script:_RAExecFiguresFrom = $null; $script:_RAExecFiguresAt = $null
@@ -909,6 +910,7 @@ function Add-DynamicGroupKeyCasts {
 
 # AUDIT #16: Advanced Hunting query submission, retry policy and deterministic-failure classification. Moved to _shared/RA-GraphHunting.ps1; dot-sourced HERE to preserve load order.
 . (Join-Path $PSScriptRoot '_shared/RA-GraphHunting.ps1')   # forward slash works on both Win + Linux
+. (Join-Path $PSScriptRoot '_shared/RA-FaultPlace.ps1')     # 3.1.121: where a report's own fault happened
 
 function Export-AISummaryWorksheet {
   [CmdletBinding()]
@@ -2135,7 +2137,7 @@ if ([bool]$global:AutomationFramework) {
         $global:Report_To       = if ($__exactTo) { $__detailedTo } else { @($global:MailTo) }
     }
     # #636: the Summary mail settings move to the management mail (this Detailed report's mail) while the Summary step is
-    # not on (engine\_shared\SI-SummaryStep.ps1 -- config\job-flow.custom.json, else the shipped default: off)
+    # not on (engine\_shared\SI-SummaryStep.ps1 -- cfg.JobFlow, else the shipped default: off)
     $script:RAMgmtMail = $null
     if ([bool]$global:Detailed -and (Test-Path -LiteralPath ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-SummaryStep.ps1')))) {
         $__ssLib = [System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-SummaryStep.ps1'); if (-not (Get-Command -Name Resolve-SIManagementMailRouting -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__ssLib)) { . $__ssLib }
@@ -3986,6 +3988,29 @@ function Complete-RAReportCompleteness {
         $__npOwn = Resolve-RANotProvisionedReport -ReportName ([string]$ReportName) -StoreOn ([bool]$script:RAStreamOn) -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) }
         if (-not $__npOwn.NotApplicable) { $v = @{ State = 'NotComplete'; Reason = [string]$__npOwn.Why }; $script:RANotApplicableWhy = '' }
     }
+    # #1786 (3.1.122) A REPORT READ IN PARTS THAT COULD NOT BE COMPARED WITH THE WHOLE: its rows are used, and the report is
+    # NOT VERIFIED in this run whatever the row count says -- stored with the mark 'cut-unverified', which the closes read:
+    # a finding that is missing from it is never counted as gone, also when the run itself ends well. A report that is not
+    # complete stays so. The mark needs the database: without one (or when it cannot be stored, below) nothing could tell the
+    # closes, so a Detailed report is then not complete.
+    $__countState = [string]$v.State
+    $__cutHold = @{}
+    $__cutWhy = ''
+    if ($v.State -ne 'NotComplete' -and (Get-Command -Name Get-RALaUnverifiedReport -ErrorAction SilentlyContinue)) { $__cutWhy = [string](Get-RALaUnverifiedReport -ReportName ([string]$ReportName)) }
+    if ($__cutWhy) {
+        $__cutText = 'can''t be verified in this run: ' + $__cutWhy
+        $__cutState = $(if (-not $script:RAStreamOn -and [string]$ReportName -notlike '*_Summary*') { 'NotComplete' } else { 'Unverified' })
+        $v = @{ State = $__cutState; Reason = (@($__cutText, [string]$v.Reason) | Where-Object { $_ }) -join ' | ' }
+        if ($script:RAStreamOn) {
+            $__cutRuns = 1
+            $__cutS = (Read-RAStreamHoldStreak -Stream $script:RAStream -Holds @{ [string]$ReportName = 'cut-unverified' })[[string]$ReportName]
+            if ($__cutS -and $__cutS.HeldRuns) { $__cutRuns = [int]$__cutS.HeldRuns }
+            $__cutHold = @{ HoldKind = 'cut-unverified'; HeldRuns = $__cutRuns }
+            if (Test-SIHoldEscalated -HeldRuns $__cutRuns -Grain ([string]$script:RAStream.Grain)) {
+                Write-Warn2 ("completeness: report '{0}' could not be verified for {1} Detailed runs in a row -- nothing that is missing from it is closed until it can be ({2})" -f $ReportName, $__cutRuns, (Get-SIHoldKindCode -Kind 'cut-unverified' -Escalated))
+            }
+        }
+    }
     switch ($v.State) {
         'Complete'    { Write-Info ("completeness: the source holds {0} row(s) for this report, the run retrieved {0}" -f $Retrieved) }
         'Unverified'  { Write-Warn2 ("completeness: not verified for this report -- {0}" -f $v.Reason) }
@@ -3996,7 +4021,8 @@ function Complete-RAReportCompleteness {
     }
     $script:RAReportStatusDone[[string]$ReportName] = $v.State
     $__naWhy = if ($Retrieved -eq 0 -and "$($script:RANotApplicableWhy)".Trim()) { [string]$script:RANotApplicableWhy } else { '' }
-    Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = $(if ($__naWhy -and $v.State -ne 'NotComplete') { 'NotApplicable' } else { [string]$v.State }); Why = $(if ($__naWhy -and $v.State -ne 'NotComplete') { $__naWhy } else { [string]$v.Reason }); Rows = $Retrieved
+    if ($__naWhy -and $v.State -ne 'NotComplete') { $v.Reason = (@((Get-RANotApplicableReason -Why $__naWhy), [string]$v.Reason) | Where-Object { $_ }) -join ' | ' }
+    Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = $(if ($__naWhy -and $v.State -ne 'NotComplete') { 'NotApplicable' } elseif ($__cutWhy -and $v.State -eq 'Unverified') { $__countState } else { [string]$v.State }); Why = $(if ($__naWhy -and $v.State -ne 'NotComplete') { $__naWhy } else { [string]$v.Reason }); Rows = $Retrieved
                                                                SourceCount = $__expShown; Handed = $(if ($__dfcOn) { [long]$__dfcTot.Handed } else { $null }); Buckets = [int]$script:RACountBuckets; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
     # #674: this report received findings from a report whose hand-off list read empty when it ran -- if THIS report found
     # rows, that report listed them too, so it is not complete (the end of the run stores its verdict as NotComplete)
@@ -4010,8 +4036,12 @@ function Complete-RAReportCompleteness {
         }
     }
     if ($script:RAStreamOn) {
-        try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected $__expShown -Retrieved $Retrieved -Stored $Stored -State $v.State -Reason $v.Reason -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) }
-        catch { Write-Warn2 ("completeness: the verdict could not be stored -- {0}" -f $_.Exception.Message) }
+        try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected $__expShown -Retrieved $Retrieved -Stored $Stored -State $v.State -Reason $v.Reason -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) @__cutHold }
+        catch {
+            # tried again at the end of the run, with its mark (Repair-RAStreamVerdicts). #1786: a 'not verified' the closes cannot
+            # read would be taken as verified, so one that still cannot be stored there makes the report not complete
+            Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message)
+        }
     }
 }
 
@@ -4092,6 +4122,14 @@ if (Test-RAStreamWanted) {
             $script:RAScaleAttachError = [string]$_.Exception.Message
             Write-Warn2 ("the result is kept in memory as before -- it cannot go to the database: {0}" -f $_.Exception.Message)
         }
+        # 3.1.121: the reports this run is to do, written once before the first of them (the producer, never a queue worker) -- a
+        # run that stops among them can then say how many it left. Never fails the run.
+        if ([bool]$global:Detailed -and $script:RAScaleRole -ne 'worker' -and $global:SI_ProSettingsStore -and $global:SI_ProSettingsStore.Invoke) {
+            try {
+                if (-not (Get-Command -Name Save-SIRunPlannedReports -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-RunPlannedReports.ps1')) }
+                $null = Save-SIRunPlannedReports -Invoke $global:SI_ProSettingsStore.Invoke -Reports @($global:RA_TemplateReportNames | Where-Object { $_ } | ForEach-Object { [string]$_ }) -AtUtc ([datetime]::UtcNow) -Log { param($m) Write-Info $m }
+            } catch { Write-Info ('the list of the reports this run is to do was not stored ({0}) -- the run goes on' -f $_.Exception.Message) }
+        }
     }
 }
 
@@ -4129,6 +4167,10 @@ if ($global:SI_ProSettingsStore -and $global:SI_ProSettingsStore.Invoke) {
 # joins its producer's run); with the result in the database only. Never fails the run: a count that cannot be had is said,
 # and the fallback judges its reports.
 $script:RASourceMap = $null; $script:RASourceCounts = $null
+$script:RANoDataSource = @{}   # report -> why it has no data source yet (3.1.122); a queue worker takes the producer's answer
+if ($script:RAScaleRole -eq 'worker' -and $null -ne $script:RAScaleManifest -and $script:RAScaleManifest['NoDataSource'] -is [System.Collections.IDictionary]) {
+    foreach ($__ndK in @($script:RAScaleManifest['NoDataSource'].Keys)) { $script:RANoDataSource[[string]$__ndK] = [string]$script:RAScaleManifest['NoDataSource'][$__ndK] }
+}
 if ($script:RAStreamOn -and $script:RAScaleRole -ne 'worker') {
     try {
         $script:RASourceMap = Get-RASourceTableMap -Reports @($global:Exposure_Reports) -Names @($global:RA_TemplateReportNames)
@@ -4155,6 +4197,10 @@ if ($script:RAStreamOn -and $script:RAScaleRole -ne 'worker') {
             }
             $script:RASourceCounts = Invoke-RASourceCounts -Routes $script:RASourceMap.Routes -RunQuery $__ssRun -Phase $__ssPhase -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warn2 $m } else { Write-Info $m } }
             Write-Info (Format-RASourceCountLine -Counts $script:RASourceCounts)
+            # 3.1.122: which reports have no data source yet -- decided here, once; a queue worker reads it from the manifest
+            $script:RANoDataSource = Resolve-RANoDataSourceReports -Names @($global:RA_TemplateReportNames) -Map $script:RASourceMap.Reports -Counts $script:RASourceCounts `
+                -CountGraph { & $__ssRun 'hunting' (Get-RAGraphVulnCountKql) } -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) } `
+                -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warn2 $m } else { Write-Info $m } }
         }
     } catch {
         # the counts are not had: with the map known, every route is FAILED -- the fallback judges the reports (never "no source went silent")
@@ -4236,6 +4282,8 @@ function Complete-RAScaleOutSplitPart {
     param([Parameter(Mandatory)][hashtable]$Evidence, [Parameter(Mandatory)][string]$ReportName)
     $sp = $script:RAScaleSplit
     $state = Get-RAScaleOutEngineState
+    # #1786: this part could not be compared with the whole -- the process that finishes the report has to know it
+    if (Get-Command -Name Get-RALaUnverifiedReport -ErrorAction SilentlyContinue) { $Evidence['CutUnverified'] = [string](Get-RALaUnverifiedReport -ReportName $ReportName) }
     if (-not $sp.Done) {
         $part = New-RAScaleOutPartial -State $state -Mark $script:RAScaleMark -Report $ReportName -Item ([int]$sp.Item) -Part ([int]$sp.Part) -Parts ([int]$sp.Parts) `
                     -Entry $script:RAStream.Current -BucketLoss @($script:_RABucketLoss | Where-Object { $_ }) -Evidence $Evidence -NotApplicableWhy ([string]$script:RANotApplicableWhy) -Worker ([string]$script:RAScaleWorkerName)
@@ -4276,6 +4324,10 @@ function Complete-RAScaleOutSplitPart {
     $script:RANotApplicableWhy = [string]$m.NotApplicableWhy
     # count timing: the report's two counts are the earliest any part took before its read and the latest any took after it
     $script:RAReadCounts = Merge-RAReadCounts -Counts @(foreach ($__rcP in @($req.Partials.Values)) { if ($null -ne $__rcP -and $__rcP['Evidence'] -is [System.Collections.IDictionary]) { $__rcP['Evidence']['ReadCounts'] } })
+    # #1786: one part that could not be compared = the report is not verified (every part's own word, not only this one's)
+    if (Get-Command -Name Add-RALaUnverifiedReport -ErrorAction SilentlyContinue) {
+        foreach ($__cuP in @($req.Partials.Values)) { if ($null -ne $__cuP -and $__cuP['Evidence'] -is [System.Collections.IDictionary]) { Add-RALaUnverifiedReport -ReportName $ReportName -Why ([string]$__cuP['Evidence']['CutUnverified']) } }
+    }
     if ($m.StartedUtc) { $t = [datetime]::MinValue; if ([datetime]::TryParse([string]$m.StartedUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$t)) { if ($script:RAReportNotes[[string]$ReportName]) { $script:RAReportNotes[[string]$ReportName]['StartedUtc'] = $t.ToUniversalTime() } } }
     # #401: the first part returned the whole report in one slice -- the other parts' rows go (they would double it)
     foreach ($d in @($m.Drop)) {
@@ -4364,6 +4416,7 @@ function Invoke-RAScaleOutProducerPass {
             # every report's remembered slices: the run's fair share, and the queue's largest-first order (#831)
             $nb = Get-RAScaleOutRememberedBuckets -Cache $__soCache -Report ([string]$n)
             $rw = Get-RAScaleOutMeasuredRows -History $__soHist -Report ([string]$n)
+            if ($script:RANoDataSource.ContainsKey([string]$n)) { $sp = $false; $nb = 0; $rw = 0L; $sec = 0.0 }   # 3.1.122: its query is not sent -- one item, no slices
         }
         [pscustomobject]@{ Name = [string]$n; HasEntry = [bool]$e; Buckets = $nb; Splittable = $sp; Rows = $rw; Seconds = $sec } }))
     $__soFirst = @($plan | Sort-Object -Property @{ Expression = { [double]$_.Cost }; Descending = $true } | Select-Object -First 1)
@@ -4405,6 +4458,7 @@ function Invoke-RAScaleOutProducerPass {
             -ProducerExecution ([string]$env:CONTAINER_APP_JOB_EXECUTION_NAME)
     $m['RaCollectionTime'] = ([datetime]$global:RA_CollectionTime).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
     $m['GraphStage'] = $gps
+    $m['NoDataSource'] = $script:RANoDataSource
     $script:RAScaleManifest = $m
     $earlier = @(Close-RAScaleOutEarlierRuns -Store $store -Engine $engine -RunId ([string]$m.RunId))
     if ($earlier.Count) { Write-Info ('[scale-out] {0} earlier run(s) whose producer did not finish are closed -- their reports are not run again' -f $earlier.Count) }
@@ -4735,17 +4789,16 @@ foreach ($includeItem in $script:RALoopList) {
     # reads and DeviceInfo counted 0 rows this run (the source counts above): advanced hunting answers its query with HTTP 500,
     # not with an empty result -- it has no data source here. It finishes as "no data source" and its query is NOT sent (never
     # a lost slice, never an 'unreadable-slices' hold). A source that had rows before is still held as silent at the run's end.
-    $__nvWhy = ''
-    if ($null -ne $script:RASourceCounts -and $null -ne $script:RASourceMap -and (Get-Command -Name Get-RANoVulnSourceWhy -ErrorAction SilentlyContinue)) {
-        try { $__nvWhy = [string](Get-RANoVulnSourceWhy -Report ([string]$ReportName) -Map $script:RASourceMap.Reports -Counts $script:RASourceCounts) } catch { $__nvWhy = '' }
-    }
+    # 3.1.122: decided once for the run (Resolve-RANoDataSourceReports), only for a report that had no findings before, and the
+    # same in a queue worker. The empty tables are the LIKELY cause of that 500, not proven.
+    $__nvWhy = [string]$script:RANoDataSource[[string]$ReportName]
     if ($__nvWhy) {
         Write-Info ("report '{0}' does not apply in this tenant: {1}" -f $ReportName, $__nvWhy)
         $script:RANotApplicableWhy = $__nvWhy
         if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
         $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
         Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = $__nvWhy; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
-        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source)' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { } }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source) -- no data source yet' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message) } }
         continue
     }
 
@@ -4825,6 +4878,8 @@ foreach ($includeItem in $script:RALoopList) {
     $ResultAll = @()
     # #697 (3): a key answer of the previous report is never used for this one
     if (Get-Command -Name Clear-RALookupKeyAnswerMemo -ErrorAction SilentlyContinue) { Clear-RALookupKeyAnswerMemo }
+    # #1786: not verified is said per run, from this run's own read of the report
+    if (Get-Command -Name Clear-RALaUnverifiedReport -ErrorAction SilentlyContinue) { Clear-RALaUnverifiedReport -ReportName ([string]$ReportName) }
     # #641: the slices the report's rows are asked in -- its completeness count is asked in the same (set after the bucket loop)
     $script:RACountBuckets = 1
     # count timing: the report's two counts of the source (just before its first slice, just after its last) are not taken yet
@@ -5150,6 +5205,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
   Write-Info ("query contains placeholder '{0}' and bucketing is enabled. Using {1} bucket(s)." -f $effectivePlaceholder,$bucketCountToUse)
 
   $needEscalation = $false
+  $__abFirstCount = 0   # 3.1.122: the count a report starts again with when its first slice was too large to build (Get-RAFirstSliceCount)
   # v2.2.277 -- track buckets that timed out at 900s deterministically. Instead
   # of throwing away ALL successful buckets and restarting at higher bucket
   # count (the v2.2.272 escalation), record failed indices and sub-bucket only
@@ -5345,6 +5401,16 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               # #880: a busy answer ("preempted ... high CPU and/or memory") carries the overflow wording but is NOT a size
               # answer -- it goes to 2) below (Get-RABucketFailureAction -> Retry: backoff + re-auth, then the late retry), never split
               elseif ((Test-IsBucketOverflowError $_) -and -not (Test-RABucketBusyAnswer -Err $_)) {
+                  # 3.1.122: the first slice was too large to build and nothing of the report was asked yet -- the report starts
+                  # again at the count its largest lookup needs, instead of splitting every slice level by level
+                  if ($b -eq $__soFrom -and $null -eq $script:RAScaleSplit -and $failedBucketIndices.Count -eq 0) { $__abFirstCount = Get-RAFirstSliceCount -Err $_ -Current ([int]$bucketCountToUse) -Cap ([int]$capBucket) }
+                  if ($__abFirstCount -gt 0) {
+                      Write-Info ("query slices: '{0}' needs {1} by the size of its lookup, not {2} -- nothing was asked yet, it starts with {1}" -f $ReportName, $__abFirstCount, $bucketCountToUse)
+                      $needEscalation = $true; $lastBucketRunError = $errMsg
+                      $bucketAttemptDone = $true
+                      $resp = $null
+                      continue
+                  }
                   $bucketOverflowAttempt++
                   # #737: "preempted ... high CPU and/or memory" is a busy backend -- sent once more at the same size first
                   $__ovBusy = Test-RABucketBusyAnswer -Err $_
@@ -5467,7 +5533,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                       $resp              = $null
                   }
                   else {
-                      $whyLost = if ($bucketAction -eq 'Defect') { 'query defect -- the query must be fixed, re-running fails identically' } else { 'query failed' }
+                      $whyLost = if ($bucketAction -eq 'Defect') { 'query defect -- the query must be fixed, re-running fails identically' } else { 'query failed' + (Get-RAFaultPlace -ErrorRecord $_) }   # (its place BEFORE the text: the reason is cut to a length)
                       Write-Err2 ("query failed for bucket {0}/{1}: {2}" -f $bucketNo, $bucketCountToUse, $errMsg)
                       # #62 LOSS PATH 3 -- only a DEFECT or an unrecognised failure reaches here now.
                       Add-RABucketLoss ("bucket {0}/{1}: {2} -- {3}" -f $bucketNo, $bucketCountToUse, $whyLost, $errMsg)
@@ -5547,7 +5613,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               Write-Err2 ("result conversion failed for bucket {0}/{1}: {2}" -f $bucketNo, $bucketCountToUse, $_.Exception.Message)
               # #62 LOSS PATH 4 -- the query SUCCEEDED and the rows were still lost. Easily the most
               # deceptive of the six: nothing upstream reports a failure at all.
-              Add-RABucketLoss ("bucket {0}/{1}: query succeeded but result conversion threw -- {2}" -f $bucketNo, $bucketCountToUse, $_.Exception.Message)
+              Add-RABucketLoss ("bucket {0}/{1}: query succeeded but result conversion threw{3} -- {2}" -f $bucketNo, $bucketCountToUse, $_.Exception.Message, (Get-RAFaultPlace -ErrorRecord $_))
               continue
           }
       }
@@ -5658,6 +5724,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
       Reset-RABucketLoss
   }
 
+  if ($needEscalation -and $__abFirstCount -gt 0) { $bucketCountToUse = [int]$__abFirstCount; continue }
   if ($needEscalation) {
 
       if ($bucketCountToUse -ge $capBucket) {
@@ -5981,6 +6048,8 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
       $subQueue = New-Object System.Collections.Generic.Queue[object]
       foreach ($idx in $failedBucketIndices) {
           # #737: R = the bucket of THIS report the sub-slice belongs to; its sub-slices' answers are summed under it
+          # How = 'lookup' (3.1.122): the slice's rows divided by the lookup keys they need (LC / LI), because its key-cut lookups
+          # alone are over the request limit and no finer slice makes them smaller.
           # How = 'key' (split by the bucket key, as always) | 'row' (split by the row: one key value alone is too large for the
           # worker's memory). RC / RI: the slice's own row split (1 / 0 = none). M: the slice is split because the worker had no
           # memory for it -- such a slice is split again until it fits (no depth cap; Get-RAMemorySplitNext).
@@ -5997,6 +6066,10 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
       # not split deeper. And a smaller slice Defender keeps refusing as BUSY is asked again after its siblings (How = 'again',
       # the same slice, A = its rounds, as the late retry of the main pass) -- never split.
       $__subTried = @{}; $__subFailed = @{}
+      # 3.1.122 the slices asked in parts by the lookup keys their rows need (New-RALookupPartSlice): what the one log line per report
+      # says, and a slice of which one part is lost is never counted as read
+      $__lpSlices = New-Object System.Collections.Generic.List[object]; $__lpNow = $null; $__lpAt = 0
+      $__lossCount = { if ($null -ne $script:_RABucketLoss) { [int]$script:_RABucketLoss.Count } else { 0 } }
       $__subOk = 0L   # #882: smaller slices recovered so far (Test-RASubSliceAskAgain)
       $__subLateRounds = if ($null -ne $global:SI_BucketLateRetries) { [int]$global:SI_BucketLateRetries } else { 3 }
       $__subCount = {
@@ -6015,6 +6088,24 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
           $pHow    = if ($item.ContainsKey('How') -and $item.How) { [string]$item.How } else { 'key' }
           $pRC     = if ($item.ContainsKey('RC')) { [long]$item.RC } else { 1L }
           $pRI     = if ($item.ContainsKey('RI')) { [long]$item.RI } else { 0L }
+          # 3.1.122 LC / LI: the slice's own part by the lookup keys its rows need (1 / 0 = none; Add-RALookupPartFilter)
+          $pLC     = if ($item.ContainsKey('LC')) { [long]$item.LC } else { 1L }
+          $pLI     = if ($item.ContainsKey('LI')) { [long]$item.LI } else { 0L }
+          # LS: the slice those parts belong to (one record, shared by all its parts)
+          $pLS     = if ($item.ContainsKey('LS')) { $item.LS } else { $null }
+          if ($null -ne $__lpNow -and (& $__lossCount) -gt $__lpAt) { $__lpNow.Short = $true }
+          $__lpNow = $pLS; $__lpAt = (& $__lossCount)
+          if ($null -ne $pLS) {
+              # Defender refused the filter the parts need: the slice is lost as a whole, by name -- its other parts are not asked
+              if ([bool]$pLS.Refused) { continue }
+              $__lpNo = Get-RALookupPartRefusal -Report $ReportName
+              if ($__lpNo) {
+                  $pLS.Refused = $true
+                  if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true }
+                  Add-RABucketLoss (Format-RALookupPartLoss -Slice $pLS -Why $__lpNo)
+                  continue
+              }
+          }
           $pAgain  = ($pHow -eq 'again')
           $pRounds = if ($item.ContainsKey('A')) { [int]$item.A } else { 0 }
           # #1200: the report's recovery budget is spent -- this slice (queued to be asked again or split) is not asked: a named
@@ -6030,6 +6121,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
           $pFan    = if ($item.ContainsKey('K') -and [int]$item.K -ge 2) { [int]$item.K } else { $subFanOut }
           $pGw     = [bool]$item.G
           $newT    = if ($pHow -eq 'row' -or $pAgain) { $pT } else { $pT * $pFan }
+          if ($pHow -eq 'lookup') { $newT = $pT }
           $kids    = if ($pAgain) { 1 } else { $pFan }
           # #880: a deeper key split runs only while the split reduced the failure of this bucket (measured, see above) -- a
           # memory split and a request that shrinks with every split (F) always make the next slice smaller and are not judged here
@@ -6063,13 +6155,24 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
           }
           # parent-key identifies THIS parent across its own children below
           $thisParentKey = if ($pRC -gt 1 -or $pHow -eq 'row') { ('{0}/{1}/{2}/r{3}/{4}' -f $pN, $pT, $depth, $pRI, $pRC) } else { ('{0}/{1}/{2}' -f $pN, $pT, $depth) }
+          if ($pLC -gt 1) { $thisParentKey += ('/k{0}/{1}' -f $pLI, $pLC) }
           # this parent's children that ran out of the worker's memory (split again below, after the futile check, never pruned)
           # and how many answered with no row (all rows in ONE child of a key split = one key value carries them)
           $__memKids = New-Object System.Collections.Generic.List[object]
           $__emptyKids = 0
 
           for ($j = 0; $j -lt $kids; $j++) {
-              if ($pAgain) {
+              if ($null -ne $pLS -and [bool]$pLS.Refused) { break }   # 3.1.122: one part was refused for its filter -- no further part
+              $subLC = $pLC; $subLI = $pLI; $subLS = $pLS
+              if ($pHow -eq 'lookup') {
+                  # 3.1.122: the same slice, one part of its rows by the lookup keys they need
+                  $subN   = $pN
+                  $subRC  = $pRC
+                  $subRI  = $pRI
+                  $subLC  = [long]($pLC * $pFan)
+                  $subLI  = [long]($pLI + ($j * $pLC))
+                  $subFilter  = New-BucketFilterKql -BucketCount $pT -BucketIndex $pN -ReportName $ReportName
+              } elseif ($pAgain) {
                   # #880: the slice itself (its key slice and its own row part), asked again
                   $subN   = $pN
                   $subRC  = $pRC
@@ -6088,6 +6191,11 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               }
               $subQuery   = Add-RARowSplitFilter -Query (Replace-BucketFilterBlock -Query $Query -BucketFilterKql $subFilter) -RowCount $subRC -RowIndex $subRI
               $subLabel   = if ($subRC -gt 1) { ('sub:{0}/{1}/row:{2}/{3}' -f $subN, $newT, $subRI, $subRC) } else { ('sub:{0}/{1}' -f $subN, $newT) }
+              if ($subLC -gt 1) {
+                  $subQuery = Add-RALookupPartFilter -Query $subQuery -PartCount $subLC -PartIndex $subLI
+                  if ([string]::IsNullOrEmpty($subQuery)) { throw 'a query slice could not be divided by the lookup keys its rows need' }
+                  $subLabel += ('/keys:{0}/{1}' -f $subLI, $subLC)
+              }
               # v2.2.428 -- narrow the CL side to the SAME partition as the EG filter above.
               # This pass rewrote only the EG-side __BUCKET_FILTER__ and left
               # $script:_CurrentBucketCount/_Index holding whatever the MAIN loop finished on, so
@@ -6105,7 +6213,8 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               $script:_CurrentBucketCount = $newT
               $script:_CurrentBucketIndex = $subN
 
-              if ($subRC -gt 1) { Write-Info ("[sub-bucket] depth={0} parent={1}/{2}: running row part {3}/{4} (row split {5}/{6})" -f $depth, $pN, $pT, ($j + 1), $pFan, $subRI, $subRC) }
+              if ($subLC -gt 1) { Write-Info ("[sub-bucket] depth={0} slice {1}/{2}: running part {3}/{4} by the lookup keys its rows need" -f $depth, ($subN + 1), $newT, ($subLI + 1), $subLC) }
+              elseif ($subRC -gt 1) { Write-Info ("[sub-bucket] depth={0} parent={1}/{2}: running row part {3}/{4} (row split {5}/{6})" -f $depth, $pN, $pT, ($j + 1), $pFan, $subRI, $subRC) }
               else { Write-Info ("[sub-bucket] depth={0} parent={1}/{2}: running sub {3}/{4} (effective index {5}/{6})" -f $depth, $pN, $pT, ($j + 1), $pFan, $subN, $newT) }
               # One child, with its own recovery: a THROTTLED/unavailable API is retried at the same size
               # (backoff + re-auth) -- never split, which would multiply calls against a throttling API;
@@ -6127,7 +6236,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                   Step-RARecoveryBudgetCall -Budget $__rb   # #1200: counted (and the progress ticked) as the call starts
                   if ($null -ne $__rpBeat) { Step-RAReportProgressBeat -Beat $__rpBeat }   # #1274: the report's progress record moves with the call
                   # #1216: this smaller slice stops asking the same query at its second 504 (halved again), while a finer slice exists
-                  $__gwKey = ('{0}/{1}/{2}/{3}' -f $subN, $newT, $subRI, $subRC)
+                  $__gwKey = ('{0}/{1}/{2}/{3}/{4}/{5}' -f $subN, $newT, $subRI, $subRC, $subLI, $subLC)
                   $script:RAGatewayTimeoutStopAt = Get-RAGatewayTimeoutStopAt -Seen ([int]('0' + [string]$__gwSeen[$__gwKey])) -Off:(-not (& $__gwCanSplit $newT))
                   $script:_LastGraphHuntingGatewayTimeouts = -1
                   $__abSubSw = [System.Diagnostics.Stopwatch]::StartNew()   # #737
@@ -6141,7 +6250,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           # no memory to convert this smaller slice's answer either: split it again (below, after its siblings)
                           $__memErr = [string]$subConv.Error; $subConv = $null
                           [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
-                          $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; Why = $__memErr })
+                          $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; LC = $subLC; LI = $subLI; LS = $subLS; Why = $__memErr })
                       }
                       elseif (-not $subConv.Ok) {
                           Write-Err2 ("[sub-bucket] result conversion failed for sub {0}/{1} (parent={2}/{3} depth={4}): {5}" -f ($j + 1), $pFan, $pN, $pT, $depth, $subConv.Error)
@@ -6178,7 +6287,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                                   # its siblings) -- a memory split always makes the next slice smaller, so it has no depth cap
                                   if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Rows -= $__subRowsN; $__abSplitSlices[$root].OutOfMemory = $true }
                                   $subConv = $null
-                                  $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; Why = ('not enough memory to process its {0:N0} row(s) at once' -f $__subRowsN) })
+                                  $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; LC = $subLC; LI = $subLI; LS = $subLS; Why = ('not enough memory to process its {0:N0} row(s) at once' -f $__subRowsN) })
                               } elseif ($__abSplitSlices.ContainsKey($root) -and $__subRowsN -gt [long]$__abSplitSlices[$root].MaxPartRows) {
                                   # the largest smaller slice this worker DID hold -- what the next run's count is sized from
                                   $__abSplitSlices[$root].MaxPartRows = $__subRowsN
@@ -6218,6 +6327,18 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           $subAction = 'Split'
                       }
                       $__abSubSw.Stop()
+                      # 3.1.122: a part by the lookup keys was refused by Defender (never a throttle, never its size): the slice is a
+                      # named loss as a whole -- what its other parts brought stays as partial rows -- and the report does not try
+                      # this way again in this run
+                      if ($subLC -gt 1 -and $null -ne $subLS -and (Test-RALookupPartRefused -Action $subAction -Err $_)) {
+                          $subDone = $true
+                          Set-RALookupPartRefusal -Report $ReportName -Why $subErr
+                          $subLS.Refused = $true
+                          if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true }
+                          Write-Err2 ("[sub-bucket] query slice {0}: Microsoft Defender refused part {1}/{2} by the lookup keys -- the slice is not complete, and '{3}' is not asked this way again in this run. Error: {4}" -f $subLS.Label, ($subLI + 1), $subLC, $ReportName, $subErr)
+                          Add-RABucketLoss (Format-RALookupPartLoss -Slice $subLS -Why $subErr)
+                          continue
+                      }
                       # #880: a busy answer is the backend's load -- counted as busy evidence for the bucket (never its size)
                       $__subBusy = ($subAction -eq 'Retry') -and (Test-RABucketBusyAnswer -Err $_)
                       if ($__subBusy) { $__abBusySlices++; if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Busy = [int]$__abSplitSlices[$root].Busy + 1 } }
@@ -6240,7 +6361,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                       if ($subAction -eq 'Retry' -and (Test-RASubSliceAskAgain -Rounds $pRounds -LateRounds $__subLateRounds -RecoveredNow $__subOk -RecoveredAtAsk $__subAtAsk)) {
                           # #880: its retries ran out -- the same slice is asked again after its siblings (How = 'again'), never split
                           Write-Warn2 ("[sub-bucket] slice {0}/{1}: still refused after {2} attempt(s) -- asked again at the same size after the other slices (round {3}/{4}). Error: {5}" -f $subN, $newT, $subTransientRetries, ($pRounds + 1), $__subLateRounds, $subErr)
-                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = $depth; PK = $thisParentKey; R = $root; How = 'again'; RC = $subRC; RI = $subRI; M = $false; A = ($pRounds + 1); S = $__subOk })
+                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = $depth; PK = $thisParentKey; LC = $subLC; LI = $subLI; LS = $subLS; R = $root; How = 'again'; RC = $subRC; RI = $subRI; M = $false; A = ($pRounds + 1); S = $__subOk })
                           continue
                       }
                       if ($subAction -eq 'Retry' -and $__subBusy -and $__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].LostBusy = $true }
@@ -6255,7 +6376,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           # after its siblings) -- never counted towards the futile-prune, never capped by depth
                           [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
                           if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].OutOfMemory = $true; $__abSplitSlices[$root].Seconds += [double]$__abSubSw.Elapsed.TotalSeconds }
-                          $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; Why = 'its answer is too large for this worker''s memory' })
+                          $__memKids.Add(@{ N = $subN; T = $newT; RC = $subRC; RI = $subRI; LC = $subLC; LI = $subLI; LS = $subLS; Why = 'its answer is too large for this worker''s memory' })
                           continue
                       }
                       # a child refused for its REQUEST size whose inlined CL rows shrink with every split is not futile:
@@ -6266,6 +6387,27 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                       # get smaller over TWO splits in a row (NS: the parent's own measure), this slice is a named loss (si-ra-0302);
                       # its siblings go on. Live 2026-12-03: 29 slices, the same 1.8 MB at every depth 6..12.
                       $__fx = Get-RAFixedLookupMeasure -Err $_ -Shape $script:_RAHybridLastRequest -ParentCutBytes $(if ($item.ContainsKey('PC')) { [long]$item.PC } else { -1L })
+                      if ($subAction -eq 'Split' -and [bool]$__fx.NotShrunk -and [bool]$__fx.AtLimit -and $item.ContainsKey('NS') -and [bool]$item.NS) {
+                          # 3.1.122: the log names every lookup of the refused request and its size (the customer's reason does not)
+                          Write-Warn2 ("query slice {0}/{1} of bucket {2} is too large (si-ra-0302) and splitting it did not make it smaller: {3}" -f ($subN + 1), $newT, ($root + 1), (Format-RARequestSizeParts -Shape $script:_RAHybridLastRequest))
+                          # its rows are divided by the lookup keys they need instead: each part carries only its own keys' lookup rows,
+                          # so this always makes the request smaller (one account on very many devices is one slice at any count)
+                          if (Test-RALookupPartPossible -Query $Query -PartCount ([long]$subLC * $subFanOut) -ReportName ([string]$ReportName)) {
+                              if ($null -eq $subLS) { $subLS = New-RALookupPartSlice -Label ('{0}/{1}' -f ($subN + 1), $newT) -Shape $script:_RAHybridLastRequest; $__lpSlices.Add($subLS) }
+                              $__lpNo = Get-RALookupPartRefusal -Report $ReportName
+                              if ($__lpNo) {
+                                  # refused once in this run already: not asked again, the slice is a named loss at once
+                                  $subLS.Refused = $true
+                                  if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true; $__abSplitSlices[$root].SizeFails = [int]$__abSplitSlices[$root].SizeFails + 1 }
+                                  Add-RABucketLoss (Format-RALookupPartLoss -Slice $subLS -Why $__lpNo)
+                                  continue
+                              }
+                              Write-Info ("[sub-bucket] query slice {0}/{1} of bucket {2}: asked in {3} parts by the lookup keys its rows need" -f ($subN + 1), $newT, ($root + 1), ([long]$subLC * $subFanOut))
+                              $subQueue.Enqueue(@{ N = $subN; T = $newT; D = ($depth + 1); PK = $thisParentKey; LC = $subLC; LI = $subLI; LS = $subLS; R = $root; How = 'lookup'; RC = $subRC; RI = $subRI; M = $false; F = $true; K = $subFanOut; G = $false; PC = [long]$__fx.CutBytes; NS = $false; FX = '' })
+                              if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Seconds += [double]$__abSubSw.Elapsed.TotalSeconds }
+                              continue
+                          }
+                      }
                       if ($subAction -eq 'Split' -and $subRC -le 1 -and [bool]$__fx.NotShrunk -and [bool]$__fx.OverLimit -and $item.ContainsKey('NS') -and [bool]$item.NS) {
                           if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Lost = $true; $__abSplitSlices[$root].SizeFails = [int]$__abSplitSlices[$root].SizeFails + 1 }
                           Write-Warn2 ("query slice {0}/{1} of bucket {2}: {3}" -f ($subN + 1), $newT, ($root + 1), [string]$__fx.Reason)
@@ -6291,7 +6433,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
                           if ($__subCanFit) { Write-Info ("[sub-bucket] depth={0} parent={1}/{2} sub={3}/{4}: the request is still over the service's size limit, and a finer split makes it smaller -- split again (depth {5})" -f $depth, $pN, $pT, ($j + 1), $pFan, ($depth + 1)) }
                           else { Write-Warn2 ("[sub-bucket] depth={0} parent={1}/{2} sub={3}/{4} still too large or too slow -- queueing for further split (depth {5})" -f $depth, $pN, $pT, ($j + 1), $pFan, ($depth + 1)) }
                           # a row part stays a row part (its children split its rows further, never the whole key slice again)
-                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = ($depth + 1); PK = $thisParentKey; R = $root; How = $(if ($subRC -gt 1) { 'row' } else { 'key' }); RC = $subRC; RI = $subRI; M = $false; F = [bool]$__subCanFit; K = $(if ($__subGw) { 2 } else { $subFanOut }); G = [bool]$__subGw
+                          $subQueue.Enqueue(@{ N = $subN; T = $newT; D = ($depth + 1); PK = $thisParentKey; LC = $subLC; LI = $subLI; LS = $subLS; R = $root; How = $(if ($subRC -gt 1) { 'row' } else { 'key' }); RC = $subRC; RI = $subRI; M = $false; F = [bool]$__subCanFit; K = $(if ($__subGw) { 2 } else { $subFanOut }); G = [bool]$__subGw
                                              PC = [long]$__fx.CutBytes; NS = [bool]$__fx.NotShrunk; FX = $(if ([bool]$__fx.NotShrunk -and [bool]$__fx.OverLimit -and $item.ContainsKey('NS') -and [bool]$item.NS) { [string]$__fx.Reason } else { '' }) })   # #1557: FX only after two splits in a row
                           # #737: a sub-slice that had to go deeper is itself evidence the bucket was large (or slow)
                           if ($__abSplitSlices.ContainsKey($root)) { $__abSplitSlices[$root].Seconds += [double]$__abSubSw.Elapsed.TotalSeconds }
@@ -6321,6 +6463,7 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
           # answered with no row), until it fits. No depth cap: every split makes the next answer smaller; only a slice that
           # cannot be made smaller (a single row, Get-RAMemorySplitNext 'none') is left unknown -- never resolved.
           $__oneKey = ($pHow -ne 'row' -and $__memKids.Count -eq 1 -and $__emptyKids -eq ($subFanOut - 1))
+          if ($pHow -eq 'lookup') { $__oneKey = $false }
           foreach ($__mk in $__memKids) {
               $__nx = Get-RAMemorySplitNext -KeyCount ([long]$__mk.T) -RowCount ([long]$__mk.RC) -FanOut $subFanOut -SingleKey:$__oneKey
               if ($__nx.Kind -eq 'none') {
@@ -6331,9 +6474,11 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               }
               if ($__nx.Kind -eq 'row') { Write-Warn2 ("[sub-bucket] slice {0}/{1}: still too large for this worker's memory ({2}) -- {3}; split by row into {4} parts" -f $__mk.N, $__mk.T, $__mk.Why, $(if ($__oneKey -and [long]$__mk.RC -le 1) { 'one key value carries its rows' } else { 'its rows are split further' }), $subFanOut) }
               else { Write-Warn2 ("[sub-bucket] slice {0}/{1}: still too large for this worker's memory ({2}) -- split into {3} smaller slices" -f $__mk.N, $__mk.T, $__mk.Why, $subFanOut) }
-              $subQueue.Enqueue(@{ N = [int]$__mk.N; T = [int]$__mk.T; D = ($depth + 1); PK = $thisParentKey; R = $root; How = [string]$__nx.Kind; RC = [long]$__mk.RC; RI = [long]$__mk.RI; M = $true })
+              $subQueue.Enqueue(@{ N = [int]$__mk.N; T = [int]$__mk.T; D = ($depth + 1); PK = $thisParentKey; LC = [long]$__mk.LC; LI = [long]$__mk.LI; LS = $__mk.LS; R = $root; How = [string]$__nx.Kind; RC = [long]$__mk.RC; RI = [long]$__mk.RI; M = $true })
           }
       }
+      if ($null -ne $__lpNow -and (& $__lossCount) -gt $__lpAt) { $__lpNow.Short = $true }
+      if ($__lpSlices.Count -gt 0) { Write-Info (Format-RALookupPartSummary -ReportName $ReportName -Slices $__lpSlices.ToArray() -Refusal (Get-RALookupPartRefusal -Report $ReportName)) }
       if ($prunedSubtreeCount -gt 0) {
           Write-Warn2 ("[sub-bucket] pass complete; total rows after sub-bucketing: {0}. Note: {1} futile sub-bucket attempts skipped (would have cost {2} minutes of additional 900s timeouts). Report has structural cardinality skew on the bucket key -- consider re-keying via the YAML's `crossDomainBucketCoalesce:` block if available." -f $ResultAll.Count, $prunedSubtreeCount, ($prunedSubtreeCount * 15))
       } else {
@@ -6426,12 +6571,12 @@ if ($reportCannotFit) {
         if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
         $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
         Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = $__npWhy; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
-        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source)' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { } }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason (Get-RANotApplicableReason -Why $__npWhy) -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message) } }
         continue
     }
     Write-Err2 ("report '{0}' is NOT in this run: {1}. Its findings are unknown for this run, not resolved. The run continues with the next report." -f $ReportName, $reportCannotFit)
-    # #674: a lookup it needs could not be read -- said as that, not as a query that could not be sent
-    $__cannotWhy = if (Test-RALookupUnavailableError -Err $reportCannotFit) { 'it was not run: {0}' } else { 'its query could not be sent: {0}' }
+    # #674: a lookup it needs could not be read -- said as that, not as a query that could not be sent; 3.1.121: a report read in parts and not shown to be whole WAS run
+    $__cannotWhy = if ($reportCannotFit -match 'could not be shown to be whole') { 'not complete: {0}' } elseif (Test-RALookupUnavailableError -Err $reportCannotFit) { 'it was not run: {0}' } else { 'its query could not be sent: {0}' }
     Add-RAReportFailure -ReportName $ReportName -Reason ($__cannotWhy -f $reportCannotFit)
     continue
 }
@@ -6627,17 +6772,18 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
             if ((Get-Command Test-RANoDataSource -ErrorAction SilentlyContinue) -and (Test-RANoDataSource -Message $_.Exception.Message)) {
                 # No data source in this tenant (no Defender XDR, or an SI profile table with no row yet): not a failed report
                 # (live 2026-10-06, Community rehearsal; a tenant without Defender is a normal Community customer).
-                Write-Info ("not applicable in this tenant: {0}" -f $_.Exception.Message)
+                $__naMsg = [string]$_.Exception.Message
+                Write-Info ("not applicable in this tenant: {0}" -f $__naMsg)
                 if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
                 $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
                 Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = [string]$_.Exception.Message; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
-                if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source)' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { } }
+                if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason (Get-RANotApplicableReason -Why $__naMsg) -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message) } }
                 continue
             }
             Write-Err2 "query failed: $($_.Exception.Message)"
             # The report produced NOTHING because its query failed -- not because nothing is wrong. Recorded, so the run
             # ends partial and nothing downstream reads the findings it would have reported as fixed.
-            Add-RAReportFailure -ReportName $ReportName -Reason ("its query failed: {0}" -f $_.Exception.Message)
+            Add-RAReportFailure -ReportName $ReportName -Reason ("its query failed{1}: {0}" -f $_.Exception.Message, (Get-RAFaultPlace -ErrorRecord $_))
             continue
         }
 
@@ -6676,7 +6822,7 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
                 else { $ResultSingle = ConvertTo-PSObjectDeep $rawResults -StripOData -CastPrimitiveArrays }
             } catch {
                 Write-Err2 "result conversion failed: $($_.Exception.Message)"
-                Add-RAReportFailure -ReportName $ReportName -Reason ("its result could not be read: {0}" -f $_.Exception.Message)
+                Add-RAReportFailure -ReportName $ReportName -Reason ("its result could not be read{1}: {0}" -f $_.Exception.Message, (Get-RAFaultPlace -ErrorRecord $_))
                 continue
             }
             Tick "result conversion"
@@ -6707,7 +6853,7 @@ if ($bucketRunSucceeded -and [bool]$global:AutoBucketCount) {
     }
     # #638: a part of a report never goes out as the report -- what its buckets already wrote is removed
     if ($script:RAStreamOn) { try { Clear-RAStreamReport -Stream $script:RAStream -Why 'the report failed' } catch { Set-RAReportRowsHeld -Cause $_.Exception.Message } }
-    Add-RAReportFailure -ReportName ([string]$ReportName) -Reason ("it failed: {0}" -f $_.Exception.Message)
+    Add-RAReportFailure -ReportName ([string]$ReportName) -Reason ("it failed{1}: {0}" -f $_.Exception.Message, (Get-RAFaultPlace -ErrorRecord $_))
     continue
   }
 }
@@ -6718,6 +6864,8 @@ Complete-RALoopPass
 # finishes the run (the guards, the completion, the mail). Nothing below runs in a worker.
 if ($script:RAScaleRole -eq 'worker') {
     try { Write-RAGraphStageNote } catch { }
+    # 3.1.121: a verdict this worker could not store is tried again; one that still is not there is not complete (the producer's check)
+    if ($script:RAStreamOn -and $null -ne $script:RAStream) { $null = @(Repair-RAStreamVerdicts -Stream $script:RAStream) }
     Write-Section ('worker finished: {0} report(s) run' -f [int]$script:RAScaleDone)
     return
 }
@@ -7792,9 +7940,24 @@ try {
         if (-not $__why) { $__why = 'it is not in this run'; Add-RAReportFailure -ReportName ([string]$__tn) -Reason $__why }
         Write-Warn2 ("completeness: report '{0}' is NOT COMPLETE in this run -- {1}" -f $__tn, $__why)
         $script:RAReportStatusDone[[string]$__tn] = 'NotComplete'
-        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName ([string]$__tn) -State NotComplete -Reason ([string]$__why) } catch { } }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName ([string]$__tn) -State NotComplete -Reason ([string]$__why) } catch { Write-Warn2 ("completeness: that report '{0}' is not complete could not be stored -- {1}; it is tried again" -f $__tn, $_.Exception.Message) } }
     }
 } catch { Write-Warn2 ("completeness: the reports not in this run could not all be recorded -- {0}" -f $_.Exception.Message) }
+# 3.1.121: a report without a stored verdict is NOT COMPLETE, also when storing the verdict is what failed -- the stored ones are
+# held against the run's own list of reports before anything counts them.
+if ($script:RAStreamOn -and $null -ne $script:RAStream) {
+    foreach ($__lv in @(Repair-RAStreamVerdicts -Stream $script:RAStream -Names @($global:RA_TemplateReportNames | Where-Object { $_ } | ForEach-Object { [string]$_ }) -Done $script:RAReportStatusDone)) {
+        Write-Warn2 ("completeness: report '{0}' is NOT COMPLETE in this run -- {1}" -f $__lv.Report, $__lv.Why)
+        Add-RAReportFailure -ReportName ([string]$__lv.Report) -Reason ("not complete: {0}" -f $__lv.Why)
+        $script:RAReportStatusDone[[string]$__lv.Report] = 'NotComplete'
+    }
+}
+# 3.1.121: the reports that are not in the result by design, each with its reason -- never only missing from the list
+try {
+    foreach ($__nn in @($script:RAReportNotes.Keys | Sort-Object)) { if ([string]$script:RAReportNotes[$__nn]['State'] -eq 'NotApplicable') { Write-Info ("report '{0}': {1}" -f $__nn, (Get-RANotApplicableReason -Why ([string]$script:RAReportNotes[$__nn]['Why']))) } }
+    $__offG = $(if ([string]$global:ReportTemplate -match '(?i)summary') { 'Summary' } else { 'Detailed' })
+    foreach ($__on in @($global:SI_ProDisabledItems | Where-Object { "$_" -like 'rareport/report/*' } | ForEach-Object { "$_".Substring(16) } | Where-Object { $_ -match "_$__offG(_|$)" -or $_ -notmatch '_(Summary|Detailed)(_|$)' } | Sort-Object -Unique)) { Write-Info ("report '{0}': switched off in Settings -- it is not in this run" -f $__on) }
+} catch { Write-Diag ("the reports that do not run here could not all be named: {0}" -f $_.Exception.Message) }
 # #1323 (owner: "a report fails alone, the job completes ... we use last known good data"): a report NOT COMPLETE only because
 # query slices of it could not be read is held on purpose at its last complete result, like a silent source -- after every
 # other hold and the row-count guard, so a report with anything else wrong stays a real failure. Never fails the run: not
@@ -7804,7 +7967,7 @@ try {
         $__usHeld = @(Add-RAUnreadableSliceHolds -Store $script:RADeliberateHolds -Failures @($script:_RAReportFailures.ToArray()) `
                         -BucketLoss @($script:_RABucketLossRun | Where-Object { $_ } | ForEach-Object { [string]$_ }) -Flagged @($script:_RARowCountFlagged) `
                         -HeldBack @(Get-RAStreamHeldReports -Stream $script:RAStream | Where-Object { $_ } | ForEach-Object { [string]$_.Report }))
-        if ($__usHeld.Count) { Write-Warn2 ("{0} report(s) could not be read in full this run and keep their last complete result: {1} -- every other report is current; nothing of them is closed" -f $__usHeld.Count, ($__usHeld -join ', ')) }
+        if ($__usHeld.Count) { Write-Warn2 ("{0} report(s) could not be read in full this run: {1} -- every other report is current; nothing of them is closed" -f $__usHeld.Count, ($__usHeld -join ', ')) }
     }
 } catch { Write-Diag ("unreadable-slice holds: not decided ({0}) -- those reports stay not complete" -f $_.Exception.Message) }
 # #902 (4): each report held on purpose -- how many runs of this grain in a row it is held (its previous verdict row) and when
@@ -7814,6 +7977,10 @@ try {
     if ($script:RAStreamOn -and $null -ne $script:RAStream -and @($script:RADeliberateHolds.Keys).Count) {
         $__hsKinds = @{}; foreach ($__k in @($script:RADeliberateHolds.Keys)) { $__hsKinds[[string]$__k] = [string]$script:RADeliberateHolds[$__k].Kind }
         $script:RAHoldStreak = Read-RAStreamHoldStreak -Stream $script:RAStream -Holds $__hsKinds
+        # 3.1.122: a report without any earlier result is not "held at its last complete result" -- it is NOT COMPLETE, everywhere
+        foreach ($__nr in @(Remove-RAHoldWithoutResult -Store $script:RADeliberateHolds -Streak $script:RAHoldStreak)) {
+            Write-Warn2 ("{0} has no earlier complete result to be held at ({1}) -- it is NOT COMPLETE: nothing of it is shown, and its numbers are not known" -f $__nr, $__hsKinds[$__nr])
+        }
         foreach ($__hs in @((Get-RARunFailureSplit).Held | Where-Object { $_ -and $_.Escalated })) {
             Write-Warn2 ("{0} has been held at its last complete result for {1} {2} runs in a row ({3}) -- a real problem now: SecurityInsight support is told ({4}); nothing of it is closed" -f $__hs.Report, $__hs.HeldRuns, $script:RAStream.Grain, $__hs.Kind, (Get-SIHoldKindCode -Kind $__hs.Kind -Escalated))
         }
@@ -7822,14 +7989,13 @@ try {
 # #641: the run's report counts ride on its run record to Invardia (numbers only; the names are in this log and the
 # database) -- with the web app page of the run's reports. Set on the run context the run-health END record reports from.
 try {
-    $__incAllNames = @($script:RAReportStatusDone.Keys | Where-Object { [string]$script:RAReportStatusDone[$_] -eq 'NotComplete' })
     # SUP-2026-00322: a report held ON PURPOSE (#901) is not counted as incomplete on the run record to Invardia (no
     # report-incomplete class for it); it is still NotComplete in sidata.RaReportStatus, and it is not counted as stored
     # #902 (4): an ESCALATED hold (a Detailed hold of 3 runs in a row) IS counted: it is a real problem now
-    $__incHeld = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    try { foreach ($__h in @((Get-RARunFailureSplit).Held)) { if ($__h -and [string]$__h.Report -and -not $__h.Escalated) { [void]$__incHeld.Add([string]$__h.Report) } } } catch { }
-    $__incNames = @($__incAllNames | Where-Object { -not $__incHeld.Contains([string]$_) })
-    if ($__incAllNames.Count -gt $__incNames.Count) { Write-Warn2 ("{0} report(s) held at their last complete result on purpose -- not counted as incomplete: {1}" -f ($__incAllNames.Count - $__incNames.Count), ((@($__incAllNames | Where-Object { $__incHeld.Contains([string]$_) }) | Sort-Object) -join ', ')) }
+    # 3.1.122: counted from ONE list (Get-RARunNotCompleteNames) -- also a report whose verdict is only written when the run is marked in
+    $__ncNow = Get-RARunNotCompleteNames -Done $script:RAReportStatusDone -Incomplete @($script:_RAIncompleteReports) -HeldNow @((Get-RARunFailureSplit).Held)
+    $__incAllNames = @($__ncNow.All); $__incNames = @($__ncNow.Counted)
+    if (@($__ncNow.Held).Count) { Write-Warn2 ("{0} report(s) held at their last complete result on purpose -- not counted as incomplete: {1}" -f @($__ncNow.Held).Count, (@($__ncNow.Held) -join ', ')) }
     if ($__incNames.Count -gt 0) {
         $__exp = [Math]::Max(@($global:RA_TemplateReportNames | Where-Object { $_ }).Count, $script:RAReportStatusDone.Count)
         $__link = ''
@@ -7844,9 +8010,15 @@ try {
             Add-Member -InputObject $script:_RunHealthCtx -NotePropertyName $__kv[0] -NotePropertyValue $__kv[1] -Force
         }
         Write-Warn2 ("{0} of {1} report(s) are NOT COMPLETE in this run: {2}" -f $__incNames.Count, $__exp, (($__incNames | Sort-Object) -join ', '))
+    }
+    if ($__incAllNames.Count -gt 0) {
         # #1155: a report that has not been complete on several runs in a row is said AS SUCH (from its bucket history: the runs
-        # before this one), never only as one more daily warning
+        # before this one), never only as one more daily warning -- 3.1.122: a report held on purpose too (it was left out, so 16
+        # runs in a row were said nowhere). First from the reports' own verdicts (the rows the pages say "not complete since"
+        # from), so the log, the mail and the pages name the same date; its bucket history when those cannot be read
         try {
+            $__ncDb = $null
+            if ($script:RAStreamOn -and $null -ne $script:RAStream) { $__ncDb = Read-RAStreamNotCompleteStreak -Stream $script:RAStream -Reports @($__incAllNames) }
             $__hist = if ($script:AutoBucketSql -and $script:AutoBucketSql.History) { $script:AutoBucketSql.History } else { @{} }
             # runs before a data reset are not counted: the reset empties the pipeline's run records, so the oldest one on
             # record is the boundary (no reset = simply the oldest run kept)
@@ -7858,13 +8030,15 @@ try {
                     if ($null -ne $__m -and -not ($__m -is [System.DBNull])) { $__notBefore = [datetime]$__m }
                 }
             } catch { $__notBefore = $null }
-            foreach ($__in in @($__incNames | Sort-Object)) {
-                $__st = Get-RAIncompleteStreak -History @($(if ($__hist.ContainsKey([string]$__in)) { $__hist[[string]$__in] } else { @() })) -NowUtc ([datetime]::UtcNow) -NotBefore $__notBefore
+            foreach ($__in in @($__incAllNames | Sort-Object)) {
+                $__st = $null
+                if ($null -ne $__ncDb -and $__ncDb.ContainsKey([string]$__in)) { $__st = $__ncDb[[string]$__in] }
+                if ($null -eq $__st) { $__st = Get-RAIncompleteStreak -History @($(if ($__hist.ContainsKey([string]$__in)) { $__hist[[string]$__in] } else { @() })) -NowUtc ([datetime]::UtcNow) -NotBefore $__notBefore }
                 if ($__st.Runs -ge 2) {
                     Write-Warn2 ("{0} has NOT been complete on {1} runs in a row (since {2:yyyy-MM-dd}) -- this is not a passing failure; it needs a fix, not another run" -f $__in, $__st.Runs, $__st.Since)
                     $script:_RAIncompleteStreaks = @(@($script:_RAIncompleteStreaks) + @([pscustomobject]@{ Report = [string]$__in; Runs = [int]$__st.Runs; Since = $__st.Since }))
                     # from 3 runs in a row the cause the uplink sends carries it, so the fix request says it is not a passing failure
-                    if ($__st.Runs -ge 3) {
+                    if ($__st.Runs -ge 3 -and @($__incNames) -contains [string]$__in) {
                         foreach ($__ir in @($script:_RAIncompleteReports | Where-Object { $_ -and [string]$_.Report -eq [string]$__in })) {
                             if ([string]$__ir.Why -notmatch 'runs in a row') { $__ir.Why = ('{0} -- not complete on {1} runs in a row (since {2:yyyy-MM-dd})' -f [string]$__ir.Why, $__st.Runs, $__st.Since) }
                         }
@@ -7922,7 +8096,14 @@ if ($script:RAStreamOn -and $null -eq $script:_RAEndFailure) {
             # #1323: a report NotComplete by its own verdict keeps it -- unless that verdict IS its hold (lost slices,
             # 'unreadable-slices'): then only the hold's kind and facts are written on its row (-OwnVerdict)
             $__ownNc = ([string]$script:RAReportStatusDone[[string]$__rn] -eq 'NotComplete')
-            if ($__ownNc -and -not ($script:RADeliberateHolds.ContainsKey([string]$__rn) -and [string]$script:RADeliberateHolds[[string]$__rn].Kind -eq 'unreadable-slices')) { continue }
+            if ($__ownNc -and -not ($script:RADeliberateHolds.ContainsKey([string]$__rn) -and [string]$script:RADeliberateHolds[[string]$__rn].Kind -eq 'unreadable-slices')) {
+                # 3.1.121: its verdict is written again in case the first write did not reach the database (nothing changes when
+                # it did). Without that row the closes would take this report as complete; when this write fails too, the scope
+                # stays 'run' (the catch below) and nothing at all is counted as gone on this run.
+                $__ownWhy = @(@($script:_RAIncompleteReports) + @($__raInc) | Where-Object { $_ -and [string]$_.Report -eq $__rn } | ForEach-Object { [string]$_.Why }) | Select-Object -First 1
+                Set-RAStreamReportNotComplete -Stream $script:RAStream -ReportName ([string]$__rn) -Reason ([string]$__ownWhy)
+                continue
+            }
             $__w = @(@($script:_RAIncompleteReports) + @($__raInc) | Where-Object { $_ -and [string]$_.Report -eq $__rn } | ForEach-Object { [string]$_.Why }) | Select-Object -First 1
             if (-not $__w) { $__w = 'a query slice of the report could not be read this run' }
             $script:RAReportStatusDone[[string]$__rn] = 'NotComplete'
@@ -7980,7 +8161,7 @@ if ($script:RAStreamOn -and $null -eq $script:_RAEndFailure) {
         # complete it if this run stops in between (a collection without it is never completed that way).
         try { Set-RAStreamVerdictsFinal -Stream $script:RAStream -Partial $__raPartial -Scope $__raScope } catch { Write-Diag ("the run's verdicts could not be recorded as final on its collection: {0}" -f $_.Exception.Message) }
         try {
-            $__raRows = Complete-RAStream -Stream $script:RAStream -Partial $__raPartial -Scope $__raScope
+            $__raRows = Complete-RAStream -Stream $script:RAStream -Partial $__raPartial -Scope $__raScope -Reports @($global:RA_TemplateReportNames | Where-Object { $_ } | ForEach-Object { [string]$_ })
             Write-Ok ("the run's result is complete in the database: {0} row(s)" -f $__raRows)
         } catch {
             $script:_RAEndFailure = [pscustomobject]@{ Health = ("the result could not be marked complete in the database: {0}" -f $_.Exception.Message); Lines = @()
@@ -8193,11 +8374,12 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
     # config consumed by an unattended scheduled job; a typo must not cost a
     # customer their nightly report.
     #
-    # SecurityInsight Pro (a run whose settings came from the Pro settings database)
+    # SecurityInsight Pro (an install whose RECORDED edition is pro -- DATA-SI3-034)
     # defaults to 'PerReport' instead (operator, 2026-10-05): in the web app Summary
     # and Detailed are one click apart, so each showing its own figures reads better.
     # Community keeps 'Consistent'. An explicitly set value wins in both editions.
-    $script:_AISummaryEdition = Get-RAAISummaryEdition -ProSettingsVersion ([string]$global:SI_ProSettingsVersion)
+    # DATA-SI3-034: the INSTALL's edition (recorded; no record yet -> the licence), never "this run read the database"
+    $script:_AISummaryEdition = Get-RAAISummaryEdition -Edition (Resolve-RAInstallEdition -Recorded (Get-SIRecordedEdition) -LicenceEdition { Get-SILicenceEditionName })
     $__modeResolved = Resolve-RAAISummaryMode -Value ([string]$global:SI_AISummary_Mode) -Edition $script:_AISummaryEdition
     $script:_AISummaryMode = $__modeResolved.Mode
     if (-not $__modeResolved.Recognised) {
@@ -9727,7 +9909,7 @@ try {
     } elseif ($__evRows -eq 0) {
         Write-Info "executive view: no rows this run -- the last kept view stays."
     } else {
-        $__evMode   = if ($script:_AISummaryMode)   { [string]$script:_AISummaryMode }   else { (Resolve-RAAISummaryMode -Value ([string]$global:SI_AISummary_Mode) -Edition (Get-RAAISummaryEdition -ProSettingsVersion ([string]$global:SI_ProSettingsVersion))).Mode }
+        $__evMode   = if ($script:_AISummaryMode)   { [string]$script:_AISummaryMode }   else { (Resolve-RAAISummaryMode -Value ([string]$global:SI_AISummary_Mode) -Edition $(if ($script:_AISummaryEdition) { [string]$script:_AISummaryEdition } else { Get-RAAISummaryEdition -Edition (Resolve-RAInstallEdition -Recorded (Get-SIRecordedEdition) -LicenceEdition { Get-SILicenceEditionName }) })).Mode }
         $__evLeader = if ($script:_AISummaryLeader) { [string]$script:_AISummaryLeader } else { (Resolve-RAAISummaryLeader -Value ([string]$global:SI_AISummary_Leader)).Leader }
         $__evFrom = [string]$global:ReportTemplate; $__evFromAt = $null
         if ((Test-RAAISummaryUseCachedKpi -Mode $__evMode -CachedKpi $script:_CachedRAKPI) -and $script:_CachedRAKPI.SourceTemplate) {
@@ -10067,6 +10249,15 @@ if ([bool]$global:Report_SendMail -eq $true) {
         SolutionVersion = $solVer; NoticeHtml = $_attachNotice; GrainNoteHtml = $grainNote; CodeSectionHtml = $codeSection; AiSectionHtml = $aiSection
         PatchHtml = $(if ($kpi.PSObject.Properties['PatchCycle'] -and (Get-Command -Name ConvertTo-SIPatchCycleMailHtml -ErrorAction SilentlyContinue)) { ConvertTo-SIPatchCycleMailHtml -Summary $kpi.PatchCycle } else { '' })
         NotComplete = ([bool]($__mailReal.Count -gt 0)); HeldReports = $__mailHeld }
+    # 3.1.121: each report that did not finish, with the date of the result the pages show for it
+    $__mailArgs.FailedReports = $__mailReal
+    if ($__mailArgs.PatchHtml) {   # 3.1.122: a report about vulnerabilities this run did not finish: its patches are not in these counts
+        $__patchOf = Select-SIFigureSubject -Subject 'vulnerability' -Of (New-SIFigureCompleteness -Missing @(@($__mailReal) + @($__mailHeld) | Where-Object { $_ } | ForEach-Object { [string]$_.Report }))
+        if (-not $__patchOf.Complete) { $__mailArgs.PatchHtml = ConvertTo-SIPatchCycleMailHtml -Summary $kpi.PatchCycle -Completeness $__patchOf }
+    }
+    # 3.1.122: and since when, for every report (held on purpose too) that was not complete on several runs in a row
+    $__mailArgs.NotCompleteSince = @($script:_RAIncompleteStreaks)
+    $__mailArgs.LastComplete = $(if ($script:RAStreamOn -and $null -ne $script:RAStream -and $__mailReal.Count) { Read-RAStreamLastComplete -Stream $script:RAStream -Reports @($__mailReal | ForEach-Object { [string]$_.Report }) } else { $null })
     $bodyHtml = ConvertTo-RAReportMailHtml -Kpi $kpi @__mailArgs -GroupingsHtml $__sgHtml -ProtectionReason ([string]$script:RAProtectionReason)
 
     # Auto-assemble the SMTP PSCredential if the customer only provided

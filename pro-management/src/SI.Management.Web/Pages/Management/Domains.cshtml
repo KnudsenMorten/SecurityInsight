@@ -23,13 +23,15 @@
             <tbody>
                 @foreach (var s in Model.Summary)
                 {
-                    var d = s.Then is { } th && s.Now is { } nw ? nw - th : (double?)null;
+                    var (nowOf, thenOf) = (Found.Of(Model.Newest(s.Domain).CollectionId).InDomain(s.Domain), Found.Of(Model.Oldest(s.Domain).CollectionId).InDomain(s.Domain));
+                    var instead = s.Then is null ? null : nowOf.InsteadOfChange(thenOf);
+                    var d = instead is null && s.Then is { } th && s.Now is { } nw ? nw - th : (double?)null;
                     <tr>
                         <td>@s.Domain</td>
-                        <td class="num">@Fmt.Score(s.Now)</td>
-                        <td class="num">@Fmt.Score(s.Then)</td>
-                        <td class="num"><span class="@(d > 0 ? "up" : d < 0 ? "down" : "")">@(d is { } dd ? Fmt.SignedScore(dd) : "–")</span></td>
-                        <td class="num">@Fmt.Int(s.Findings)</td>
+                        <td class="num">@Found.Average(s.Now, nowOf)</td>
+                        <td class="num">@Found.Average(s.Then, thenOf)</td>
+                        <td class="num"><span class="@(d > 0 ? "up" : d < 0 ? "down" : "")">@(instead ?? (d is { } dd ? Fmt.SignedScore(dd) : "–"))</span></td>
+                        <td class="num">@Found.Cell(s.Findings, nowOf)</td>
                     </tr>
                 }
             </tbody>

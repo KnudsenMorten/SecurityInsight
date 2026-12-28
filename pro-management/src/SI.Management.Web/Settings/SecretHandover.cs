@@ -15,7 +15,27 @@ namespace SI.Management.Web.Settings;
 /// who/when go to cfg.PendingSecret. The updater (container/updater/_shared/SI-UpdaterSecretHandover.ps1) unwraps the data
 /// key INSIDE the vault, writes the secret, points the setting at the secret's name and removes the row.
 /// </summary>
-public sealed record HandoverKey(string KeyVersion, string KeyName, string N, string E);
+/// ExpiresUtc: the version's expiry date as the updater published it with the public half (null = a version without one).
+/// The updater makes a new version once a year, each valid for two; the web app reads the published one on EVERY save.
+public sealed record HandoverKey(string KeyVersion, string KeyName, string N, string E, DateTime? ExpiresUtc = null)
+{
+    /// From this long before the date the page says that the key was not renewed (the same 90 days as the updater and the
+    /// status report, si-upd-0833).
+    public static readonly TimeSpan WarnBefore = TimeSpan.FromDays(90);
+
+    /// An expired version never encrypts a new secret (it still decrypts the ones that wait).
+    public bool Expired(DateTime utcNow) => ExpiresUtc is { } e && e <= utcNow;
+
+    /// The page's words from 90 days before the date, "" before that and without a date.
+    public string ExpiryNote(DateTime utcNow)
+    {
+        if (ExpiresUtc is not { } e || e - utcNow > WarnBefore) return "";
+        var day = e.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        return Expired(utcNow)
+            ? " The key that protects pasted secrets expired on " + day + ": no new secret can be stored until the updater has renewed it."
+            : " The key that protects pasted secrets expires on " + day + " and the updater has not renewed it yet. Check that the updater runs (" + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/Jobs") + ").";
+    }
+}
 
 /// What the web app stores: base64url text of each part. Never the secret.
 public sealed record SealedSecret(string WrappedKey, string Nonce, string Tag, string Ciphertext);
@@ -76,8 +96,8 @@ public static class SecretEnvelope
         return Convert.FromBase64String(t.PadRight(t.Length + (4 - t.Length % 4) % 4, '='));
     }
 
-    /// The public JWK the updater publishes ({"kty":"RSA","n":"...","e":"..."}); null when it is not an RSA public key of
-    /// at least 3072 bits.
+    /// The public JWK the updater publishes ({"kty":"RSA","n":"...","e":"..."[,"exp":seconds since 1970]}); null when it is
+    /// not an RSA public key of at least 3072 bits, or its expiry date cannot be read.
     public static HandoverKey? ParseJwk(string keyVersion, string keyName, string? jwk)
     {
         if (string.IsNullOrWhiteSpace(jwk)) return null;
@@ -88,9 +108,48 @@ public static class SecretEnvelope
             if (!r.TryGetProperty("kty", out var kty) || !(kty.GetString() ?? "").StartsWith("RSA", StringComparison.Ordinal)) return null;
             var n = r.GetProperty("n").GetString(); var e = r.GetProperty("e").GetString();
             if (string.IsNullOrEmpty(n) || string.IsNullOrEmpty(e) || FromB64Url(n).Length < 384) return null;
-            return new HandoverKey(keyVersion, keyName, n, e);
+            DateTime? expires = r.TryGetProperty("exp", out var exp) ? DateTimeOffset.FromUnixTimeSeconds(exp.GetInt64()).UtcDateTime : null;
+            return new HandoverKey(keyVersion, keyName, n, e, expires);
         }
-        catch (Exception ex) when (ex is JsonException or FormatException or KeyNotFoundException or InvalidOperationException) { return null; }
+        catch (Exception ex) when (ex is JsonException or FormatException or KeyNotFoundException or InvalidOperationException or ArgumentOutOfRangeException) { return null; }
+    }
+}
+
+/// <summary>
+/// The end date the customer gave a stored credential in the Key Vault, as the page says it (SECRET-EXPIRY-1: SecurityInsight never
+/// makes one up): a reminder to save a new value. Nothing is switched off at the date. The dates are the updater's record (container/updater/_shared/SI-UpdaterSecretExpiry.ps1): names
+/// and dates, never a value.
+/// </summary>
+public static class SecretEndDate
+{
+    /// From this long before the date the page says so.
+    public static readonly TimeSpan WarnBefore = TimeSpan.FromDays(30);
+
+    /// The page's words from 30 days before the date, "" before that and without a date. The day in the viewer's own format.
+    public static string Note(DateTime? endsUtc, DateTime utcNow)
+    {
+        if (endsUtc is not { } e || e - utcNow > WarnBefore) return "";
+        var day = e.ToString("d", System.Globalization.CultureInfo.CurrentUICulture);
+        return e <= utcNow
+            ? " This value is due for renewal since " + day + ". SecurityInsight goes on using it. Save a new one when you can."
+            : " This value is due for renewal on " + day + ". Save a new one before then.";
+    }
+
+    /// The date of one secret in the updater's record ({ "name": "ISO UTC" }); null = none, or the record cannot be read.
+    public static DateTime? Of(string? json, string secretName)
+    {
+        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(secretName)) return null;
+        try
+        {
+            using var d = JsonDocument.Parse(json);
+            if (d.RootElement.ValueKind != JsonValueKind.Object) return null;
+            foreach (var p in d.RootElement.EnumerateObject())
+                if (p.Name.Equals(secretName, StringComparison.OrdinalIgnoreCase))
+                    return p.Value.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(p.Value.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at.UtcDateTime : null;
+            return null;
+        }
+        catch (JsonException) { return null; }
     }
 }
 
@@ -105,6 +164,8 @@ public interface ISecretHandoverStore
     /// When the updater last STORED a secret for this hand-over key, and who handed it over (#822: a connector secret has no
     /// setting row to show it -- the updater's 'secret-stored' line in cfg.ChangeLog does). Null = never.
     Task<(DateTime At, string By)?> LastStoredAsync(string settingName, CancellationToken ct) => Task.FromResult<(DateTime, string)?>(null);
+    /// The end date of a stored secret by its Key Vault name, from the updater's record. Null = none.
+    Task<DateTime?> EndDateAsync(string secretName, CancellationToken ct) => Task.FromResult<DateTime?>(null);
 }
 
 public sealed class SqlSecretHandoverStore(ISqlExecutor sql) : ISecretHandoverStore
@@ -141,6 +202,14 @@ FROM cfg.PendingSecret WHERE SettingName = @Setting ORDER BY CreatedAt DESC, Pen
 SELECT TOP (1) ChangedAt, ChangedBy FROM cfg.ChangeLog
 WHERE Name = @Setting AND Scope = N'secret-stored' AND Action = N'Set' ORDER BY ChangedAt DESC;
 """;
+
+    public const string EndDatesSql = "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'SecretDates';";
+
+    public async Task<DateTime?> EndDateAsync(string secretName, CancellationToken ct)
+    {
+        var rows = await sql.QueryAsync(EndDatesSql, new Dictionary<string, object?>(), ct);
+        return rows.Count == 0 ? null : SecretEndDate.Of(rows[0].Str("Value"), secretName);
+    }
 
     public async Task<(DateTime At, string By)?> LastStoredAsync(string settingName, CancellationToken ct)
     {
@@ -201,6 +270,7 @@ public sealed class SecretHandoverService(ISecretHandoverStore store, IJobsClien
     public static readonly TimeSpan Overdue = TimeSpan.FromDays(2);
 
     public const string NoKeyText = "Nothing was stored yet: the updater has not prepared the secure hand-over on this install. It does that on its next run -- paste the key again after that.";
+    public const string ExpiredKeyText = "Nothing was stored: the key that protects pasted secrets on this install has expired and is not renewed yet. The updater renews it on its next run -- paste the key again after that. If this message comes back, contact support.";
     public const string MissingTablesText = "Nothing was stored: the database is not ready for the secure hand-over yet. The updater prepares it on its next run -- paste the key again after that.";
     public const string NextRunText = "the updater stores it on its next run (daily, at night)";
 
@@ -215,6 +285,12 @@ public sealed class SecretHandoverService(ISecretHandoverStore store, IJobsClien
             // ask the updater to prepare its key now; the person pastes again once it is there
             await StartApplyAsync(ct);
             return new(false, NoKeyText);
+        }
+        if (key.Expired(DateTime.UtcNow))
+        {
+            // an expired key encrypts nothing: said, never silent -- and the updater is asked to renew it now
+            await StartApplyAsync(ct);
+            return new(false, ExpiredKeyText);
         }
         var sealedSecret = SecretEnvelope.Seal(key, settingName, secretName, value);
         var outcome = await store.PutAsync(settingName, secretName, key.KeyVersion, sealedSecret, by, ct);
@@ -248,19 +324,38 @@ public sealed class SecretHandoverService(ISecretHandoverStore store, IJobsClien
         PendingSecretState? p = null;
         try { p = await store.StateAsync(settingName, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the pending secret could not be read"); }
-        return Describe(p, setting, utcNow);
+        return await WithExpiryNoteAsync(await WithEndDateAsync(Describe(p, setting, utcNow), setting?.KeyVaultSecretName, utcNow, ct), utcNow, ct);
+    }
+
+    /// The state with the stored value's end date, from 30 days before it. Only for a stored value: a new one that waits is the
+    /// renewal. A date that cannot be read adds nothing.
+    private async Task<SecretStateView> WithEndDateAsync(SecretStateView view, string? secretName, DateTime utcNow, CancellationToken ct)
+    {
+        if (view.State != SecretState.Stored || string.IsNullOrWhiteSpace(secretName)) return view;
+        try { return SecretEndDate.Note(await store.EndDateAsync(secretName, ct), utcNow) is { Length: > 0 } note ? view with { Text = view.Text + note } : view; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the secret's end date could not be read"); return view; }
+    }
+
+    /// The state with the key's expiry note, from 90 days before its date (nothing is added before that, nor when the key
+    /// cannot be read).
+    private async Task<SecretStateView> WithExpiryNoteAsync(SecretStateView view, DateTime utcNow, CancellationToken ct)
+    {
+        try { return await store.CurrentKeyAsync(ct) is { } key && key.ExpiryNote(utcNow) is { Length: > 0 } note ? view with { Text = view.Text + note } : view; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the hand-over key's date could not be read"); return view; }
     }
 
     /// The state of ANY hand-over key (a setting or a connector secret, #822): waiting / failed from the pending row, else
     /// "set at ... by ..." from the updater's Stored line, else the setting row (a setting set before #822).
-    public async Task<SecretStateView> StateOfAsync(string target, SettingRow? setting, DateTime utcNow, CancellationToken ct)
+    /// <paramref name="secretName"/>: its Key Vault name, for its end date (else the one the setting row names).
+    public async Task<SecretStateView> StateOfAsync(string target, SettingRow? setting, DateTime utcNow, CancellationToken ct, string? secretName = null)
     {
+        var kvName = string.IsNullOrWhiteSpace(secretName) ? setting?.KeyVaultSecretName : secretName;
         PendingSecretState? p = null; (DateTime At, string By)? stored = null;
         try { p = await store.StateAsync(target, ct); stored = await store.LastStoredAsync(target, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the secret's state could not be read"); }
         if (p is null && stored is { } s)
-            return new(SecretState.Stored, "Set " + s.At.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " UTC" + (s.By.Length > 0 ? " by " + s.By : "") + " -- stored in your Key Vault.", s.At);
-        return Describe(p, setting, utcNow);
+            return await WithExpiryNoteAsync(await WithEndDateAsync(new(SecretState.Stored, "Set " + s.At.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " UTC" + (s.By.Length > 0 ? " by " + s.By : "") + " -- stored in your Key Vault.", s.At), kvName, utcNow, ct), utcNow, ct);
+        return await WithExpiryNoteAsync(await WithEndDateAsync(Describe(p, setting, utcNow), kvName, utcNow, ct), utcNow, ct);
     }
 
     public static SecretStateView Describe(PendingSecretState? p, SettingRow? setting, DateTime utcNow)

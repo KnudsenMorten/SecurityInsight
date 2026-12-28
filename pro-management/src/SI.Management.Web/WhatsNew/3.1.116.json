@@ -1,0 +1,17 @@
+{
+  "version": "3.1.116",
+  "date": "2026-12-24",
+  "type": "fix-only",
+  "summary": "Community installations update themselves from the first day, and the daily health report goes to Invardia once a day.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Community installations update themselves from the first day",
+      "text": "A Community installation made with this version finds and installs new versions by itself. If yours was made with 3.1.115 or older, run the install command once more; your settings and data are kept."
+    },
+    {
+      "title": "The daily health report goes once a day",
+      "text": "Installations connected to Invardia send one daily health report at the end of a run, also when many jobs run that day. A run that stopped at its start checks reports only itself."
+    }
+  ]
+}

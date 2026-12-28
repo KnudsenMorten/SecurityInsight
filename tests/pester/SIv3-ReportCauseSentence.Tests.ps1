@@ -66,7 +66,7 @@ Describe 'the sentence: which report, which step, and why' {
         Get-SIReportCauseSentence -Fact (Fact 'R' 'Failed' 'it failed: SQL error 40 on the settings database') | Should -Be 'r, reading its settings: the settings database could not be reached.'
     }
     It 'a cause no rule reads says so -- never an empty sentence' {
-        Get-SIReportCauseSentence -Fact (Fact 'R' 'Failed' 'it failed: something nobody has seen before') | Should -Match '^r, .+: the cause was not recognised -- the run''s log has the error\.$'
+        Get-SIReportCauseSentence -Fact (Fact 'R' 'Failed' 'it failed: something nobody has seen before') | Should -Match '^r, .+: the cause was not recognised -- the log of the run has the error\.$'
     }
     It 'the report is named by its uplink id (the one Reports[] carries), never its display name' {
         Get-SIReportCauseSentence -Fact (Fact 'Identity_PrivilegedSPN_NoLogin180Days_Detailed' 'NotComplete' $script:CountLess) | Should -Match '^identity-privilegedspn-nologin180days-detailed, '

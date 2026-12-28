@@ -24,11 +24,11 @@
                     {
                         <tr data-department="@s.DepartmentId">
                             <td><a href="@Model.ViewLink("/Departments/Detail", ("id", s.DepartmentId.ToString(System.Globalization.CultureInfo.InvariantCulture)))">@s.Name</a></td>
-                            <td class="num">@Model.Weighted(s)</td>
-                            <td class="num">@Fmt.Int(s.Findings)</td>
-                            <td class="num">@Fmt.Int(s.Critical)</td>
-                            <td class="num">@Fmt.Int(s.High)</td>
-                            <td class="num">@Fmt.Int(s.FindingAssets)</td>
+                            <td class="num">@Model.WeightedCell(s)</td>
+                            <td class="num">@Found.Cell(s.Findings)</td>
+                            <td class="num">@Found.Cell(s.Critical)</td>
+                            <td class="num">@Found.Cell(s.High)</td>
+                            <td class="num">@Found.Cell(s.FindingAssets)</td>
                             <td class="num">@Fmt.Int(Model.OwnedAssets.TryGetValue(s.DepartmentId, out var o) ? o : 0)</td>
                         </tr>
                     }
@@ -36,7 +36,7 @@
                     {
                         <tr data-department="@d.DepartmentId">
                             <td><a href="@Model.ViewLink("/Departments/Detail", ("id", d.DepartmentId.ToString(System.Globalization.CultureInfo.InvariantCulture)))">@d.Name</a></td>
-                            <td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">0</td>
+                            @for (var z = 0; z < 5; z++) { <td class="num">@Found.Cell(0)</td> }
                             <td class="num">@Fmt.Int(Model.OwnedAssets.TryGetValue(d.DepartmentId, out var o2) ? o2 : 0)</td>
                         </tr>
                     }
@@ -44,11 +44,11 @@
                     {
                         <tr data-department="0" class="warn" data-sort-fixed>
                             <td><a href="@Model.ViewLink("/Departments/Unassigned")">Unassigned</a></td>
-                            <td class="num">@Model.Weighted(u)</td>
-                            <td class="num">@Fmt.Int(u.Findings)</td>
-                            <td class="num">@Fmt.Int(u.Critical)</td>
-                            <td class="num">@Fmt.Int(u.High)</td>
-                            <td class="num">@Fmt.Int(u.FindingAssets)</td>
+                            <td class="num">@Model.WeightedCell(u)</td>
+                            <td class="num">@Found.Cell(u.Findings)</td>
+                            <td class="num">@Found.Cell(u.Critical)</td>
+                            <td class="num">@Found.Cell(u.High)</td>
+                            <td class="num">@Found.Cell(u.FindingAssets)</td>
                             <td class="num">@Fmt.Int(Model.OwnedAssets.TryGetValue(0, out var o3) ? o3 : 0)</td>
                         </tr>
                     }

@@ -191,8 +191,9 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
             @($e[0].steps).Count | Should -BeGreaterThan 0
             $e[0].since | Should -Be '3.1.83'
         }
-        # the generic run codes are exactly the codes marked generic
-        $gen = @($c.RunGenericCodes.Values | ForEach-Object { $_.Code }) + $c.OwnTableGeneric.Code | Sort-Object -Unique
+        # the generic run codes are exactly the codes marked generic -- and, since 3.1.121, the two catch-all codes of a REPORT
+        # whose different faults shared one fix request (si-ra-0900, si-ra-0904)
+        $gen = @($c.RunGenericCodes.Values | ForEach-Object { $_.Code }) + $c.OwnTableGeneric.Code + 'si-ra-0900' + 'si-ra-0904' | Sort-Object -Unique
         @($script:Catalogue | Where-Object { $_.PSObject.Properties['generic'] } | ForEach-Object code | Sort-Object) | Should -Be @($gen)
         # in order: the flow codes right after si-flow-1207, the collection codes right after si-col-0506
         $codes = @($script:Catalogue | ForEach-Object code)
@@ -215,9 +216,9 @@ Describe '3.1.83: the step-failure, run-generic and discovery codes in the catal
         [regex]::Match($cc, '(?s)function Get-SIJobRunLimit \{.*?\n\s+(\d+)\r?\n\}').Groups[1].Value | Should -Be '604800' -Because '7 days, as the step text says'
         (@($script:Catalogue | Where-Object code -eq 'si-flow-1220'))[0].title | Should -BeExactly 'A step ran until its job''s run limit'
     }
-    It 'the internal notes say what 1210 / 1213 rely on, and every generic code says it is behind the switch' {
+    It 'the internal notes say what 1210 / 1213 rely on, and every generic RUN code says it is behind the switch' {
         foreach ($k in 'si-flow-1210', 'si-flow-1213') { (@($script:Catalogue | Where-Object code -eq $k))[0].internalNote | Should -Match 'RELIES on Invardia''s platform-5xx change' -Because $k }
-        foreach ($e in @($script:Catalogue | Where-Object { $_.PSObject.Properties['generic'] })) { $e.internalNote | Should -Match 'SendRunGenericCodes is on' -Because $e.code }
+        foreach ($e in @($script:Catalogue | Where-Object { $_.PSObject.Properties['generic'] -and $_.code -notin 'si-ra-0900', 'si-ra-0904' })) { $e.internalNote | Should -Match 'SendRunGenericCodes is on' -Because $e.code }
     }
     It 'each item can be built (the mapper drops a code the catalogue cannot give)' {
         foreach ($k in $script:Want.Keys) {

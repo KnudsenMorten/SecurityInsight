@@ -221,6 +221,107 @@ Describe '#1670 (b) (c) the mark for every real seam, and a call that is no wait
     }
 }
 
+Describe '#1878 a call that outlives its token: the mark gets a current one at the job''s own identity endpoint' {
+    BeforeAll {
+        # a connection that takes only the token the endpoint gives now, and an endpoint on this machine that counts its questions
+        if (-not ('SITest.WbCn' -as [type])) {
+            Add-Type -Language CSharp -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Data; using System.Data.Common; using System.Net; using System.Net.Sockets; using System.Text; using System.Threading;
+namespace SITest {
+  public class WbCn : DbConnection {
+    public static string Good = ""; public static List<string> Seen = new List<string>();
+    public string AccessToken { get; set; }
+    public WbCn(string cs) { ConnectionString = cs; }
+    public override string ConnectionString { get; set; }
+    public override string Database { get { return "x"; } } public override string DataSource { get { return "x"; } } public override string ServerVersion { get { return "1"; } }
+    public override ConnectionState State { get { return ConnectionState.Open; } }
+    public override void ChangeDatabase(string d) { } public override void Close() { }
+    public override void Open() { lock (Seen) { Seen.Add(AccessToken); } if (AccessToken != Good) throw new InvalidOperationException("Login failed: token is expired."); }
+    protected override DbTransaction BeginDbTransaction(IsolationLevel l) { throw new NotSupportedException(); }
+    protected override DbCommand CreateDbCommand() { return new WbCmd(); }
+  }
+  public class WbCmd : DbCommand {
+    private readonly DbParameterCollection _p = new WbPars();
+    public override string CommandText { get; set; } public override int CommandTimeout { get; set; } public override CommandType CommandType { get; set; }
+    public override bool DesignTimeVisible { get; set; } public override UpdateRowSource UpdatedRowSource { get; set; }
+    protected override DbConnection DbConnection { get; set; } protected override DbTransaction DbTransaction { get; set; } protected override DbParameterCollection DbParameterCollection { get { return _p; } }
+    public override void Cancel() { } public override void Prepare() { } public override int ExecuteNonQuery() { return 1; } public override object ExecuteScalar() { return 1; }
+    protected override DbParameter CreateDbParameter() { return new WbPar(); }
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior b) { throw new NotSupportedException(); }
+  }
+  public class WbPar : DbParameter {
+    public override DbType DbType { get; set; } public override ParameterDirection Direction { get; set; } public override bool IsNullable { get; set; } public override string ParameterName { get; set; }
+    public override int Size { get; set; } public override string SourceColumn { get; set; } public override bool SourceColumnNullMapping { get; set; } public override object Value { get; set; } public override void ResetDbType() { }
+  }
+  public class WbPars : DbParameterCollection {
+    private readonly List<object> _l = new List<object>();
+    public override int Count { get { return _l.Count; } } public override object SyncRoot { get { return _l; } }
+    public override int Add(object v) { _l.Add(v); return _l.Count - 1; } public override void AddRange(Array v) { } public override void Clear() { _l.Clear(); }
+    public override bool Contains(object v) { return _l.Contains(v); } public override bool Contains(string v) { return false; } public override void CopyTo(Array a, int i) { }
+    public override System.Collections.IEnumerator GetEnumerator() { return _l.GetEnumerator(); } protected override DbParameter GetParameter(int i) { return (DbParameter)_l[i]; } protected override DbParameter GetParameter(string n) { return null; }
+    public override int IndexOf(object v) { return _l.IndexOf(v); } public override int IndexOf(string n) { return -1; } public override void Insert(int i, object v) { _l.Insert(i, v); } public override void Remove(object v) { _l.Remove(v); }
+    public override void RemoveAt(int i) { _l.RemoveAt(i); } public override void RemoveAt(string n) { } protected override void SetParameter(int i, DbParameter v) { _l[i] = v; } protected override void SetParameter(string n, DbParameter v) { }
+  }
+  public class WbEndpoint : IDisposable {
+    private readonly TcpListener _l = new TcpListener(IPAddress.Loopback, 0); private volatile bool _end; public string Body = ""; public int Status = 200; public List<string> Asked = new List<string>();
+    public int Port { get { return ((IPEndPoint)_l.LocalEndpoint).Port; } }
+    public WbEndpoint() { _l.Start(); new Thread(Loop) { IsBackground = true }.Start(); }
+    private void Loop() { while (!_end) { try { using (var c = _l.AcceptTcpClient()) { var s = c.GetStream(); var b = new byte[8192]; int n = s.Read(b, 0, b.Length); lock (Asked) { Asked.Add(Encoding.ASCII.GetString(b, 0, n)); }
+      var o = Encoding.ASCII.GetBytes("HTTP/1.1 " + Status + " X\r\nContent-Type: application/json\r\nContent-Length: " + Body.Length + "\r\nConnection: close\r\n\r\n" + Body); s.Write(o, 0, o.Length); s.Flush(); } } catch { } } }
+    public void Dispose() { _end = true; _l.Stop(); }
+  }
+}
+'@
+        }
+        $script:Mark = {
+            param([double]$After = 30, [string]$First = 'token-of-yesterday', [int]$Ms = 900)
+            $b = Start-SIWaitBeat -What 'x' -FirstMs 100 -EveryMs 120 -Quiet -BeatType (Get-SIWaitBeatType) -MarkSql 'SELECT 1' -ConnectionString 'x' -AccessToken $First -ConnectionType ([SITest.WbCn]) -Execution 'e-1' -Job 'e' -RenewUri ('http://127.0.0.1:{0}/msi/token?resource=r' -f $script:Ep.Port) -RenewHeader 'the-header' -RenewAfterMinutes $After
+            Start-Sleep -Milliseconds $Ms; $n = [int]$b.Renewals; $r = Stop-SIWaitBeat -Beat $b
+            [pscustomobject]@{ Marks = $r.Marks; Beats = $r.Beats; Renewals = $n; LastError = $r.LastError }
+        }
+    }
+    BeforeEach { $script:Ep = [SITest.WbEndpoint]::new(); $script:Ep.Body = '{"access_token":"token-of-today","expires_on":"1","resource":"r"}'; [SITest.WbCn]::Good = 'token-of-today'; [SITest.WbCn]::Seen.Clear() }
+    AfterEach { $script:Ep.Dispose() }
+    It 'the token it began with is refused: the next beat asks for a current one, and the marks go on' {
+        $r = & $script:Mark
+        $r.Marks | Should -BeGreaterOrEqual 2; $r.Renewals | Should -Be 1 -Because 'one question is enough'
+        [SITest.WbCn]::Seen[0] | Should -Be 'token-of-yesterday'; [SITest.WbCn]::Seen[-1] | Should -Be 'token-of-today'
+        $script:Ep.Asked[0] | Should -Match '(?i)X-IDENTITY-HEADER: the-header'
+    }
+    It 'the token is old: it is renewed before the mark, none is lost' {
+        $r = & $script:Mark -After 0.00001
+        $r.Marks | Should -Be $r.Beats; @([SITest.WbCn]::Seen | Where-Object { $_ -eq 'token-of-yesterday' }).Count | Should -Be 0
+    }
+    It 'a token that still works is not asked for again' {
+        [SITest.WbCn]::Good = 'token-of-yesterday'; $r = & $script:Mark
+        $r.Marks | Should -BeGreaterOrEqual 2; $r.Renewals | Should -Be 0; $script:Ep.Asked.Count | Should -Be 0
+    }
+    It 'the endpoint does not answer with a token: the beat says its lines on, and no token stands in the error' {
+        $script:Ep.Status = 500; $script:Ep.Body = '{}'; $r = & $script:Mark
+        $r.Beats | Should -BeGreaterOrEqual 3; $r.Marks | Should -Be 0; $r.LastError | Should -Not -BeNullOrEmpty; $r.LastError | Should -Not -Match 'token-of-|the-header'
+    }
+    It 'Get-SIWaitBeatRenewal: the container job''s own identity only -- not a certificate, not an install''s own sign-in, not another host' {
+        $was = $global:SI_UseManagedIdentity, $global:SI_InstallTokenProvider
+        try {
+            $env1 = { param($n) @{ IDENTITY_ENDPOINT = 'http://localhost:42356/msi/token'; IDENTITY_HEADER = 'h' }[$n] }
+            $global:SI_UseManagedIdentity = $false; $global:SI_InstallTokenProvider = $null
+            Get-SIWaitBeatRenewal -ClientId 'c1' -GetEnv $env1 | Should -BeNullOrEmpty
+            $global:SI_UseManagedIdentity = $true
+            $r = Get-SIWaitBeatRenewal -ClientId 'c1' -GetEnv $env1
+            $r.Uri | Should -BeExactly 'http://localhost:42356/msi/token?resource=https%3A%2F%2Fdatabase.windows.net%2F&api-version=2019-08-01&client_id=c1'; $r.Header | Should -BeExactly 'h'
+            (Get-SIWaitBeatRenewal -ClientId '' -GetEnv $env1).Uri | Should -Not -Match 'client_id'
+            Get-SIWaitBeatRenewal -ClientId 'c1' -GetEnv { param($n) '' } | Should -BeNullOrEmpty
+            $global:SI_InstallTokenProvider = { 'x' }
+            Get-SIWaitBeatRenewal -ClientId 'c1' -GetEnv $env1 | Should -BeNullOrEmpty
+        } finally { $global:SI_UseManagedIdentity = $was[0]; $global:SI_InstallTokenProvider = $was[1] }
+    }
+    It 'the seam hands it on: only for its own sign-in, never for a test''s token' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\_shared\data-sql\SI-DataSql.ps1'))
+        $src | Should -Match ([regex]::Escape('if (-not $TokenSeam) { try { $beatRenew = Get-SIWaitBeatRenewal }'))
+        $src | Should -Match ([regex]::Escape("`$__wbArgs['RenewUri'] = `$beatRenew.Uri; `$__wbArgs['RenewHeader'] = `$beatRenew.Header"))
+    }
+}
+
 Describe 'the mark in real SQL: this execution''s progress time moves, its words stay' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:Db = 'si_test_wb_' + [guid]::NewGuid().ToString('N').Substring(0, 8)

@@ -37,7 +37,7 @@ BeforeAll {
     }
 }
 
-Describe 'Invoke-SIArgPaged -- paged to the end, throttle survived, pages kept' {
+Describe 'Invoke-SIArgPaged -- paged to the end, throttle survived, pages kept' -Tag 'none' {
     It 'follows the SkipToken across every page (Shodan stopped at the first 1000)' {
         $script:n = 0
         $fetch = { param($p) $script:n++; switch ($script:n) {

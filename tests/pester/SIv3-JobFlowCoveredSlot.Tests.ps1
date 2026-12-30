@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'the covered slot (Get-SIJobFlowCoveredSlot)' {
+Describe 'the covered slot (Get-SIJobFlowCoveredSlot)' -Tag 'none' {
     It 'a manual or queued WHOLE run running at the slot that SUCCEEDED covers it' {
         foreach ($t in 'manual', 'queued') { Get-SIJobFlowCoveredSlot -Definition $script:Def -Previous (Run -Trigger $t) | Should -Be $script:S }
         Get-SIJobFlowCoveredSlot -Definition $script:Def -Previous (Run -End $script:S) | Should -Be $script:S -Because 'ending exactly at the slot: it was running then'

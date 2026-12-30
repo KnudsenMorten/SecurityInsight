@@ -46,7 +46,7 @@ BeforeAll {
     }
 }
 
-Describe 'the container never loads config from /app/config (#111)' {
+Describe 'the container never loads config from /app/config (#111)' -Tag 'none' {
 
     It 'found the entrypoints -- the sweep must not pass by looking at nothing' {
         $script:Entrypoints.Count | Should -BeGreaterThan 1

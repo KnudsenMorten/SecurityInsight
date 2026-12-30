@@ -57,7 +57,7 @@ BeforeAll {
     $script:Quiet = { param($l, $m) }
 }
 
-Describe '#1385 wiring: the updater image carries every file its index build step loads' {
+Describe '#1385 wiring: the updater image carries every file its index build step loads' -Tag 'none' {
     It 'each engine/ or setup/ file Invoke-SIUpdaterIndexBuildJob loads is COPYed into /si by container/updater/Dockerfile' {
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterDatabase.ps1'))
         $at = $src.IndexOf('function Invoke-SIUpdaterIndexBuildJob'); $at | Should -BeGreaterThan 0

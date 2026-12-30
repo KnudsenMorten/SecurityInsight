@@ -68,7 +68,7 @@ BeforeAll {
     }
 }
 
-Describe 'the advanced-hunting table probe (v2.2.445)' {
+Describe 'the advanced-hunting table probe (v2.2.445)' -Tag 'none' {
 
     BeforeAll { $script:Probe = script:BodyOf -File $script:LAQuery -Name 'Test-AdvancedHuntingHasTable' }
 

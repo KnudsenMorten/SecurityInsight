@@ -22,7 +22,7 @@ BeforeAll {
     }
 }
 
-Describe 'The cmdb_owner authority: only the owner decides a CMDB field' {
+Describe 'The cmdb_owner authority: only the owner decides a CMDB field' -Tag 'none' {
     It 'owner servicenow: its value wins even when SI''s own CMDB record is newer' {
         $r = Resolve-SICiField -Field $script:Field -Candidates @((Cand 'servicenow' 'Business Critical' 48), (Cand 'cmdb' 'Low' 1)) -Now $script:Now -CmdbOwner 'servicenow'
         $r.Value | Should -Be 'Business Critical'

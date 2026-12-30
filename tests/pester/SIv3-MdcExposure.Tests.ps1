@@ -27,7 +27,7 @@ BeforeAll {
     $script:Model = Get-SIDataModel
 }
 
-Describe 'the Defender for Cloud exposure query' {
+Describe 'the Defender for Cloud exposure query' -Tag 'none' {
     It 'reads the Unhealthy internet-exposure assessments, one row per resource' {
         $q = Get-SIMdcExposureKql
         $q | Should -Match "(?m)^securityresources\r?$"

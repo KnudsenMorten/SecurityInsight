@@ -18,7 +18,7 @@ BeforeAll {
     $script:Src = [IO.File]::ReadAllText((Join-Path $script:Root 'setup\Set-SIMail.ps1'))
 }
 
-Describe 'the address' {
+Describe 'the address' -Tag 'none' {
     It 'is the given address, else name@domain, else name@initial domain' {
         (Resolve-SIMailSenderAddress -SharedMailbox 'x@contoso.example' -MailboxName 'ignored' -MailDomain 'other.example').Address | Should -Be 'x@contoso.example'
         (Resolve-SIMailSenderAddress -MailboxName 'it-alerts' -MailDomain 'contoso.example' -InitialDomain 'contoso.onmicrosoft.com').Address | Should -Be 'it-alerts@contoso.example'

@@ -248,6 +248,34 @@ src
 "@
 }
 
+function Get-SIDataObjectMapLastSeenKql {
+    <#
+        PURE. #1884: the map rows of the assets that are NOT in the newest correlation map, each from the LAST map of the window
+        that held it. An asset a collection missed (a source that answered in part) keeps the durable id it was last given; the
+        newest map wins for every asset it holds, so those are never answered here.
+        COST: one more scan of the same bounded window as Get-SIDataObjectMapKql (one map a day, six short columns), all of it
+        in the service; the answer holds the missing assets only. Read in parts like the newest map (the let 'snap' is the one
+        the parts are pinned to). SI_AssetId alone decides -- never a name.
+    #>
+    param([int]$LookbackDays = 8, [AllowNull()][Nullable[datetime]]$WindowEnd = $null)
+    $window = Get-SIDataWindowKql -LookbackDays $LookbackDays -WindowEnd $WindowEnd
+    @"
+let src = SI_ObjectMap_CL | where $window | extend SI_AssetId = tostring(column_ifexists("SI_AssetId", "")) | where isnotempty(SI_AssetId);
+let snap = toscalar(src | summarize max(CollectionTime));
+let gone = src | summarize SILastSeen = max(CollectionTime) by SI_AssetId | where SILastSeen < snap;
+gone
+| join kind=inner (src | where CollectionTime < snap
+    | project SI_AssetId, CollectionTime,
+              SI_CorrelationId = tostring(column_ifexists("SI_CorrelationId", "")),
+              SI_IdSource = tostring(column_ifexists("SI_IdSource", "")),
+              SI_MemberEngine = tostring(column_ifexists("SI_MemberEngine", "")),
+              SI_IdentifierType = tostring(column_ifexists("SI_IdentifierType", "")),
+              SI_IdentifierValue = tostring(column_ifexists("SI_IdentifierValue", ""))) on SI_AssetId
+| where CollectionTime == SILastSeen
+| distinct SI_AssetId, SI_CorrelationId, SI_IdSource, SI_MemberEngine, SI_IdentifierType, SI_IdentifierValue
+"@
+}
+
 function Get-SIDataEvidenceProfileKql {
     <#
         PURE. #299 -- what each source record says about ITSELF, for the correlation evidence: every key it carries with the

@@ -144,6 +144,11 @@ function Invoke-SIUpdaterImageOnly {
     $out = { param([int]$code, $res, $comp, $why, $self = '') [pscustomobject]@{ Code = $code; Result = $res; Component = $comp; Why = $why; Parts = $parts.ToArray(); SelfAction = $self } }
     try {
         $tag = if (Get-Command -Name New-SIUpdaterBuildTag -ErrorAction SilentlyContinue) { New-SIUpdaterBuildTag -Version $Version -Commit $Commit } else { 'v' + $Version }
+        # 3.1.122: every step that needs the registry finds it now, else nothing is changed (Start-SIUpdater.ps1)
+        if (Get-Command -Name Get-SIUpdaterRegistryStepsHold -ErrorAction SilentlyContinue) {
+            $regHold = Get-SIUpdaterRegistryStepsHold -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+            if ($regHold) { if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'roll' $regHold 'si-upd-0831' }; return (& $out 1 'build-failed' 'registry' $regHold) }
+        }
         # 1. THE ENGINE JOBS: built and swapped by digest, nothing after the roll (the release's own script, -ImageOnly)
         $global:SI_UpdaterStep = 'build'
         $parts.Add('engine jobs')

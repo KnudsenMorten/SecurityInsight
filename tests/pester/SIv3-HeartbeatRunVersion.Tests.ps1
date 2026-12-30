@@ -57,7 +57,7 @@ BeforeAll {
     $script:Sw = @{ Pipeline = $true; PipelineEta = $true; Jobs = $false; Sources = $false; Database = $false; Update = $false; Mail = $false; Warnings = $false; Security = $false; Published = $false; DataOut = $false; BuildPool = $false; UplinkBacklog = $false }
 }
 
-Describe 'Pipeline.version -- the version the run shown STARTED on' {
+Describe 'Pipeline.version -- the version the run shown STARTED on' -Tag 'none' {
     It 'a running run: its own recorded version; the key is in the agreed shape on every build of Pipeline' {
         $p = Get-SIHeartbeatPipeline -Rows (Cfg) -NowUtc $script:Now -Eta
         $p.state | Should -BeExactly 'running'

@@ -67,7 +67,7 @@ BeforeAll {
     }
 }
 
-Describe 'the pager hands every page over and keeps nothing (-OnPage)' {
+Describe 'the pager hands every page over and keeps nothing (-OnPage)' -Tag 'none' {
     It 'calls the block once per page with that page''s rows; Rows is empty and Count says how many came' {
         $script:Pages = New-Object System.Collections.Generic.List[int]
         Mock Invoke-RestMethod {

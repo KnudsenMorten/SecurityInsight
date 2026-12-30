@@ -94,7 +94,7 @@ BeforeAll {
     }
 }
 
-Describe 'Setup runs with no PowerShell modules (#305)' {
+Describe 'Setup runs with no PowerShell modules (#305)' -Tag 'none' {
 
     It '<Rel> loads, requires and calls no Az / Microsoft Graph module' -ForEach $script:SetupScripts {
         $f = @(Get-SINoModuleFindings -Path $Path)

@@ -36,7 +36,7 @@ BeforeAll {
     $script:Schema = [IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-data-schema.sql'))
 }
 
-Describe 'the statements' {
+Describe 'the statements' -Tag 'database' {
     It 'one parse per row: one ISJSON, one OPENJSON, no JSON_VALUE / JSON_QUERY of DetailJson; the parts in the same statement' {
         $s = Get-SIDataDeriveTypedSql -Services -Fix -Category -RowColumns -RiskParts
         # one OPENJSON for a row that is a JSON object (every row Risk Analysis writes); the second answers only for a JSON

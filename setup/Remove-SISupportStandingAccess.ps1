@@ -75,6 +75,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
     [string]$SubscriptionId,
     [switch]$Apply,
+    # no right is taken away on any install (owner 2026-12-27): -Apply needs the id of a NEWER owner decision that says otherwise
+    [ValidatePattern('^$|^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')][string]$OwnerDecision = '',
     # db-owner, admin-group (default: both, in that order)
     [string[]]$Steps = @(),
     # refused since 3.1.99 (SQLADMIN-SUPPORT-NEVER-1): kept only so an old command gets a plain answer
@@ -108,6 +110,10 @@ param(
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Remove-SISupportStandingAccess' -Quiet:([bool]$Arm)
 if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: nothing is changed
+if ($Apply -and -not $OwnerDecision) {
+    Write-Host '  No right is taken away on any install: -Apply is off, this run only shows the plan. It works again with -OwnerDecision <id of the decision>.' -ForegroundColor Yellow
+    $Apply = [switch]$false
+}
 try {
 $ErrorActionPreference = 'Stop'
 if ($Rollback) { throw 'Refused: -Rollback is gone -- the Invardia Support app never administers the database, so its standing admin is not put back (admin comes just in time, in a support session). Nothing was changed.' }

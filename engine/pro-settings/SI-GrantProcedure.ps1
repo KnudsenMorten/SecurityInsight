@@ -501,8 +501,7 @@ function Get-SIReleaseGrantRows {
           0. the members: -WebUser into si_web + si_audit_writer, -McpUser into si_mcp (existing users only; never a CREATE)
           1. the schema files' own GRANT / DENY (public, si_audit_writer)          Get-SISchemaSecurityRows
           2. the engine role si_engine (schema / object grants, its DENYs)        engine\pro-settings\SI-EngineGrants.ps1
-          3. the web app's role si_web (EXECUTE on cfg.SettingSet, cfg.ChangeLog + WebWriteGrants) and the revokes of what an earlier
-             release granted the web app (from si_web and from the web app's user)  pro-management\deploy\SI-ManagementGrants.ps1
+          3. the web app's role si_web (EXECUTE on cfg.SettingSet, cfg.ChangeLog + WebWriteGrants)   pro-management\deploy\SI-ManagementGrants.ps1
           4. the MCP server's role si_mcp (DENY SELECT on the sign-in key ring)
 
         The engine's user is NOT made a member here: the engine's cut-over (setup\Move-SIEngineToLeastPrivilege.ps1) or the
@@ -533,13 +532,6 @@ function Get-SIReleaseGrantRows {
         & $add 'GRANT' 'EXECUTE' 'cfg.SettingSet' 'si_web'
         & $add 'GRANT' 'INSERT' 'cfg.ChangeLog' 'si_web'
         foreach ($g in $script:WebWriteGrants) { foreach ($v in ($g.Verbs -split ',\s*')) { & $add 'GRANT' $v $g.Object 'si_web' } }
-        foreach ($r in $script:WebRevokedWrites) {
-            $obj = ($r -split 'OBJECT::')[1]; $verbs = ($r -split '\s+ON\s+')[0]
-            foreach ($v in ($verbs -split ',\s*')) {
-                & $add 'REVOKE' $v.Trim() $obj 'si_web'
-                if ($WebUser) { & $add 'REVOKE' $v.Trim() $obj $WebUser }
-            }
-        }
         & $add 'DENY' 'SELECT' 'cfg.WebKeyRing' 'si_mcp'
     }
     $rows.ToArray()

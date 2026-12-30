@@ -251,7 +251,16 @@ function Test-SIAssetMatchesRule {
 #  written yet is not a failure (nothing to look up): said once, no issue.
 # =====================================================================================================================
 
-function Reset-SIEnrichIssues { $global:SI_EnrichIssues = New-Object System.Collections.Generic.List[string] }
+function Reset-SIEnrichIssues { $global:SI_EnrichIssues = New-Object System.Collections.Generic.List[string]; $global:SI_EnrichNotRead = New-Object System.Collections.Generic.List[string] }
+
+function Add-SIEnrichNotRead {
+    <# Evidence of ONE rule that could not be read: a warning, and said on the run's END record ('not-read: ...'). The run
+       stays whole: held for one rule, the install would stay on old data for as long as the cause stands. #>
+    param([Parameter(Mandatory)][string]$Text)
+    if ($null -eq $global:SI_EnrichNotRead) { $global:SI_EnrichNotRead = New-Object System.Collections.Generic.List[string] }
+    $global:SI_EnrichNotRead.Add($Text)
+    Write-Warning $Text
+}
 
 function Add-SIEnrichIssue {
     <# One caught failure of the Enrich stage: a plain line on the run log, kept for the stage's summary (INCOMPLETE). #>
@@ -259,6 +268,16 @@ function Add-SIEnrichIssue {
     if ($null -eq $global:SI_EnrichIssues) { Reset-SIEnrichIssues }
     $global:SI_EnrichIssues.Add($Text)
     Write-Warning $Text
+}
+
+function Read-SIEnrichHunting {
+    <# One Defender hunting read of the Enrich stage. A read that leaves data unknown THROWS (the caller names what is unknown,
+       Add-SIEnrichNotRead); a table that is not there or a product without a licence stays an empty answer, as before. #>
+    param([Parameter(Mandatory)][string]$Query)
+    $o = @{}
+    $rows = Invoke-SIHuntingQuery -Query $Query -Outcome $o
+    if (Test-SIHuntingUnread -Message ([string]$o['Error'])) { throw [string]$o['Error'] }
+    $rows
 }
 
 function Get-SIEnrichIssues { if ($null -eq $global:SI_EnrichIssues) { return }; foreach ($x in $global:SI_EnrichIssues) { $x } }
@@ -309,7 +328,8 @@ function Invoke-SIEnrichKeyedLookup {
             $msg = $_.Exception.Message
             # the table missing (the other engine has not run yet) -- a cheap existence probe tells it from a query that failed
             $tableMissing = $false
-            try { Invoke-SIAzOperationalInsightsQuery -WorkspaceId $WorkspaceGuid -Query ($Table + ' | take 0') -ErrorAction Stop | Out-Null } catch { $tableMissing = $true }
+            try { Invoke-SIAzOperationalInsightsQuery -WorkspaceId $WorkspaceGuid -Query ($Table + ' | take 0') -ErrorAction Stop | Out-Null }
+            catch { $tableMissing = Test-SIHuntingQueryDefect -Message ('{0} {1}' -f $_.Exception.Message, $(if ($_.ErrorDetails) { [string]$_.ErrorDetails.Message } else { '' })) }   # a refused look is not a missing table
             if ($tableMissing) {
                 Write-SIInfo ('[x-engine] {0} not yet present -- {1} (skipping)' -f $Table, $MissingHint)
                 return @{ Complete = $true; Rows = $n; Lists = $lists.Count; Missing = $true }
@@ -461,7 +481,7 @@ DeviceLogonEvents
 | join kind=inner users on AccountSid
 | summarize Devices = make_set(tolower(DeviceName), 100) by AccountObjectId
 "@
-    $rows = Invoke-SIHuntingQuery -Query $kql
+    $rows = Read-SIEnrichHunting -Query $kql
     $byUser = @{}
     foreach ($r in $rows) {
         if ($r.AccountObjectId) {
@@ -501,7 +521,7 @@ DeviceTvmSoftwareInventory
 | summarize Software = make_set(strcat(SoftwareVendor, '|', SoftwareName, '|', SoftwareVersion), 200) by DeviceId
 "@
 
-    $rows = Invoke-SIHuntingQuery -Query $kql
+    $rows = Read-SIEnrichHunting -Query $kql
     $byDevice = @{}
     if ($null -eq $rows) { return $byDevice }
     foreach ($r in $rows) {
@@ -622,7 +642,7 @@ logonEdges
 "@
     $logonRows = @()
     try {
-        $logonRows = @(Invoke-SIHuntingQuery -Query $logonKql)
+        $logonRows = @(Read-SIEnrichHunting -Query $logonKql)
     } catch {
         # #639: a run issue, never a silent empty map
         Add-SIEnrichIssue ('The most frequent users of the devices were not read (Exposure Graph: {0}) -- the device-user tier is unknown for this run, not absent.' -f $_.Exception.Message)
@@ -921,7 +941,7 @@ DeviceLogonEvents
   by DeviceName
 "@
 
-    $rows = Invoke-SIHuntingQuery -Query $kql
+    $rows = Read-SIEnrichHunting -Query $kql
     $byName = @{}
     # index returned rows under BOTH DeviceLogonEvents' short
     # name AND -- if any of the input FQDNs share that short prefix -- the
@@ -1538,13 +1558,15 @@ function Invoke-SIEnrich {
         # the whole answer), and only the hits of THIS part's assets are kept (the keys the asset loop below looks up) -- a
         # rule answers for the whole tenant. A rule whose read fails adds nothing, as before.
         $partHitKeys = Get-SIEnrichPostureKeys -Records @($records)
+        $rulesUnread = New-Object System.Collections.Generic.List[string]; $rulesUnreadWhy = ''
         foreach ($rule in $kqlRules) {
             $_kqlIdx++
             $_ruleStart = [System.Diagnostics.Stopwatch]::StartNew()
             $ruleHits = New-Object System.Collections.Generic.List[object]
             $ruleRows = @{ N = 0L }   # a holder: the -OnRows block runs in its own scope
             # v2: route per QueryEngine. v1 rules default to DefenderGraph.
-            $ruleOk = Invoke-SIHuntingQuery -Query $rule.Query -QueryEngine $rule.QueryEngine `
+            $ruleOut = @{}
+            $ruleOk = Invoke-SIHuntingQuery -Query $rule.Query -QueryEngine $rule.QueryEngine -Outcome $ruleOut `
                 -OnRestart { $ruleHits.Clear(); $ruleRows.N = 0L } `
                 -OnRows {
                     param($part)
@@ -1560,7 +1582,10 @@ function Invoke-SIEnrich {
                     }
                 }
             $_ruleStart.Stop()
-            if (-not $ruleOk) { $ruleHits.Clear() }
+            if (-not $ruleOk) {
+                $ruleHits.Clear()
+                if (Test-SIHuntingUnread -Message ([string]$ruleOut['Error'])) { $rulesUnread.Add([string]$rule.Name); $rulesUnreadWhy = [string]$ruleOut['Error'] }
+            }
             Write-SIInfo ('  [{0,3}/{1}] rule="{2}" engine={3} rows={4} took={5:N1}s' -f $_kqlIdx, $_kqlTotal, $rule.Name, $rule.QueryEngine, $(if ($ruleOk) { $ruleRows.N } else { 0 }), $_ruleStart.Elapsed.TotalSeconds)
             try { Write-SIProgress -Label 'KqlPostureRules' -Index $_kqlIdx -Total $_kqlTotal } catch { }
             $rulesRun++
@@ -1585,6 +1610,10 @@ function Invoke-SIEnrich {
             }
             $ruleHits = $null
         }
+        if ($rulesUnread.Count -gt 0) {
+            # one rule (also the only one): said, the rest is used; EVERY rule of several: the whole source is missing, so the run is partial and nothing is closed
+            & $(if ($rulesUnread.Count -gt 1 -and $rulesUnread.Count -ge $_kqlTotal) { 'Add-SIEnrichIssue' } else { 'Add-SIEnrichNotRead' }) ('{0} of {1} posture rule(s) could not be read ({2}): {3} -- what they find is unknown for this run, not absent.' -f $rulesUnread.Count, $_kqlTotal, (@($rulesUnread | Select-Object -First 5) -join ', '), $rulesUnreadWhy)
+        }
 
         if ($RunContext.Engine -eq 'endpoint') {
             # Logon correlation -- one round-trip for all device assets
@@ -1596,7 +1625,8 @@ function Invoke-SIEnrich {
                 if ($n) { [void]$names.Add([string]$n) }
             }
             if ($names.Count -gt 0) {
-                $logonsByName = Get-SILogonsByDeviceName -DeviceNames $names.ToArray()
+                try { $logonsByName = Get-SILogonsByDeviceName -DeviceNames $names.ToArray() }
+                catch { Add-SIEnrichIssue ('The logons on the devices were not read ({0}) -- unknown for this run, not absent.' -f $_.Exception.Message); $logonsByName = @{} }
             }
 
             # TVM software bulk fetch -- ONE hunting query against
@@ -1716,7 +1746,8 @@ function Invoke-SIEnrich {
                 # logons. Both fail gracefully (return empty) if endpoint
                 # engine hasn't run yet OR if perms are missing.
                 # #639: the users' devices first, then the tiers of THOSE devices only -- never the whole endpoint table
-                $userDevices    = Get-SIDeviceLogonsByUserObjectId -UserObjectIds $userIds.ToArray()
+                try { $userDevices = Get-SIDeviceLogonsByUserObjectId -UserObjectIds $userIds.ToArray() }
+                catch { Add-SIEnrichIssue ('The devices the users sign into were not read ({0}) -- their tier evidence is unknown for this run, not absent.' -f $_.Exception.Message); $userDevices = @{} }
                 $touched = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
                 foreach ($uk in @($userDevices.Keys)) { foreach ($dn in @($userDevices[$uk])) { if ($dn) { [void]$touched.Add(([string]$dn).ToLowerInvariant()) } } }
                 $endpointTierMap = Get-SIEndpointTierMap -WorkspaceResourceId $global:SI_WorkspaceResourceId -DeviceNames ([string[]]@($touched))
@@ -1730,7 +1761,7 @@ function Invoke-SIEnrich {
             # discovery moved from v2.2/engine/discovery/ to v2.2/engine/asset-profiling/discovery/
             . (Join-Path (Split-Path -Parent $PSScriptRoot) 'discovery\Get-DiscoveryFromAzureExposureGraph.ps1')
             # #1398: only the edges that reach THIS part's resources (by node id and resource name) -- never the whole graph
-            try { $azureEgEdges = Get-AzureExposureGraphAccessEdges -Keys (Get-SIAzureEgAccessEdgeKeys -Records @($records)) }
+            try { $azureEgEdges = Get-AzureExposureGraphAccessEdges -Keys (Get-SIAzureEgAccessEdgeKeys -Records @($records)) -Outcome ($edgeOut = @{}); if (Test-SIHuntingUnread -Message ([string]$edgeOut['Error'])) { throw [string]$edgeOut['Error'] } }
             catch { Add-SIEnrichIssue ('Which identities can reach this part''s Azure resources was not read ({0}) -- unknown this run, not "none".' -f $_.Exception.Message); $azureEgEdges = @{} }
             # #639: the identities that reach THIS part's resources only -- never the whole identity table
             $identityTierMap = Get-SIIdentityTierMap -WorkspaceResourceId $global:SI_WorkspaceResourceId -Keys ([string[]]@(Get-SIEnrichAccessorKeys -Records $records -Edges $azureEgEdges))
@@ -2126,6 +2157,7 @@ function Invoke-SIEnrich {
         XEngUsers     = $userDevices.Count
         Summary       = ($enrichIncomplete + ('{0} enriched -- {1} kql rules ran, {2} metadata-rule hits, {3} matched, {4} {5}, {6} reuse cached{7}' -f $enriched.Count, $rulesRun, $metadataRuleHits, $hitAssets, $behaviourHits, $behaviourLabel, $skipAi, $crossEngineNote))
         Issues        = $enrichIssues
+        NotRead       = [string[]]@($global:SI_EnrichNotRead | Where-Object { $_ })
     }
 }
 

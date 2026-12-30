@@ -87,7 +87,7 @@ BeforeAll {
     $script:RunnerText = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1'))
 }
 
-Describe 'HB-EDGE-1: one edge heartbeat per 15 min per install' {
+Describe 'HB-EDGE-1: one edge heartbeat per 15 min per install' -Tag 'database' {
     BeforeEach { $script:Db.Row = $null; $script:Db.WriteFail = 0; $script:Db.TickSent = $null }
 
     It 'HB-EDGE-1 cap: a second edge within 15 min of the last sent edge is not sent; one 15 min later is' {

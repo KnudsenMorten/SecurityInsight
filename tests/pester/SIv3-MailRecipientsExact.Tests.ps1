@@ -20,7 +20,7 @@ BeforeAll {
     $script:Ra = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'))
 }
 
-Describe 'Resolve-SIReportRecipients: a report''s recipients' {
+Describe 'Resolve-SIReportRecipients: a report''s recipients' -Tag 'none' {
     It 'before the list is confirmed: its own list, else the older name, else the default list (as always)' {
         @(Resolve-SIReportRecipients -Own @('own@contoso.example') -Legacy @('old@contoso.example') -Default @('all@contoso.example')) | Should -Be @('own@contoso.example')
         @(Resolve-SIReportRecipients -Own @() -Legacy @('old@contoso.example') -Default @('all@contoso.example')) | Should -Be @('old@contoso.example')

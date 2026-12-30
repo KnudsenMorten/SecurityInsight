@@ -9,7 +9,7 @@
     This suite RUNS the script with node in a sandbox (a fake fetch, location, timers and session storage; nothing reaches a
     network) and checks what it does. Offline. Needs node on the test machine; without it the suite FAILS.
 #>
-Describe 'auth-refresh.js: refresh before expiry, once on a 401, never a loop' {
+Describe 'auth-refresh.js: refresh before expiry, once on a 401, never a loop' -Tag 'none' {
     BeforeAll {
         $script:Node = (Get-Command -Name node -ErrorAction SilentlyContinue | Select-Object -First 1)
         $script:Script = Join-Path $PSScriptRoot ('..{0}..{0}pro-management{0}src{0}SI.Management.Web{0}wwwroot{0}js{0}auth-refresh.js' -f [IO.Path]::DirectorySeparatorChar)

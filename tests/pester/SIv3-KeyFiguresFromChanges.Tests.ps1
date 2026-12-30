@@ -30,7 +30,7 @@ BeforeAll {
     $script:Quiet = { param($l, $m) }
 }
 
-Describe 'the statement' {
+Describe 'the statement' -Tag 'database' {
     It 'carries only the lifecycle and CI figures, each behind its own inputs, and compares every column' {
         $s = Get-SIDataHistoryKeyFiguresCheckSql
         foreach ($f in 'opened_30d', 'fixed_30d', 'mean_days_to_fix', 'not_onboarded', 'not_onboarded_status', 'not_seen_30d', 'azure_vm_no_agent', 'users_without_mfa') { $s | Should -Match ([regex]::Escape("N'$f'")) }

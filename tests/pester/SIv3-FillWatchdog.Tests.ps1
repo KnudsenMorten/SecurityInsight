@@ -25,7 +25,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine/pro-data/_shared/SI-DataViewContext.ps1')
 }
 
-Describe 'the watchdog is wired (no fixed limit, the wait is watched)' {
+Describe 'the watchdog is wired (no fixed limit, the wait is watched)' -Tag 'database' {
     It 'a statement still has no time limit; the wait is a watched WaitAny, never a bare EndInvoke on an open range' {
         $d = (Get-Command Invoke-SIDataParallelRanges).Definition
         $d | Should -Match '\$c\.CommandTimeout = 0'

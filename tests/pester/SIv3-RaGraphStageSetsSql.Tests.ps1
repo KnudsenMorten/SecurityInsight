@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE ATTACK-PATH SETS BUILT IN SQL (REQUIREMENTS #1275 rest, engine\risk-analysis\_shared\RA-GraphPathStage.ps1): the base

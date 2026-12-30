@@ -63,7 +63,7 @@ BeforeAll {
     }
 }
 
-Describe 'the Support app is read-only: the grant is opened, read back, the write made, the grant closed' {
+Describe 'the Support app is read-only: the grant is opened, read back, the write made, the grant closed' -Tag 'none' {
     It 'opens at the setup level with the tool and the purpose as the reason, waits for the read-back, writes, closes -- one line each' {
         $W = New-GrantWorld -LagReads 1
         $r = Invoke-Grant $W

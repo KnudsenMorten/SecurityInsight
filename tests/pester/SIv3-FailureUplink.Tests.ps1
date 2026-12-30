@@ -32,7 +32,7 @@ BeforeAll {
     function script:New-Capture { $l = New-Object System.Collections.Generic.List[object]; [pscustomobject]@{ List = $l; Transport = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) $l.Add($Record); [pscustomobject]@{ Status = 'ok' } }.GetNewClosure() } }
 }
 
-Describe 'Send-SITelemetryFailure: one failed run report, no heartbeat' {
+Describe 'Send-SITelemetryFailure: one failed run report, no heartbeat' -Tag 'none' {
     BeforeEach { $global:SI_TelemetryHalted = $false; $global:SI_Telemetry_Enabled = $null }
     It 'identified: Job si-install, FailedStep the step id, failed, an error class, the text, the version -- and no heartbeat even when one is due' {
         $c = New-Capture

@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 5.1
 <#
     COLUMNSTORE x PARTITIONS (REQUIREMENTS #1316 x #1317, SCALE-2 #1314; 2026-11-23). Both features are ON by default and meet on

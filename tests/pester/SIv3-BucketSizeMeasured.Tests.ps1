@@ -101,7 +101,7 @@ BeforeAll {
 
 AfterAll { $global:SettingsPath = $null }
 
-Describe 'a changed query starts from its MEASURED need, not from its earlier query''s count' {
+Describe 'a changed query starts from its MEASURED need, not from its earlier query''s count' -Tag 'none' {
     BeforeEach { Reset-BucketState }
 
     It 'the live case: 644 rows, at most 80 a slice, 33 s at 16 slices -> 2 buckets, not the 16 its earlier queries proved' {

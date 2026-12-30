@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'the host''s identity endpoint' {
+Describe 'the host''s identity endpoint' -Tag 'none' {
     BeforeEach { $script:SavedEnv = Save-Env; Reset-MiState }
     AfterEach  { Restore-Env $script:SavedEnv; Reset-MiState }
     It 'detects container, Arc and Azure VM' {

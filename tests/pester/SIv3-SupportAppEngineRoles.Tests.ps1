@@ -81,7 +81,7 @@ BeforeAll {
     }
 }
 
-Describe 'the Support app is told by its app id, never by a name -- from every source, fail-closed' {
+Describe 'the Support app is told by its app id, never by a name -- from every source, fail-closed' -Tag 'none' {
     It 'ids are compared through [guid]::TryParse: {GUID}, upper case and spaces are the same id; a name is never one' {
         ConvertTo-SISetupGuid ('  {' + $script:SupportApp.ToUpperInvariant() + '}  ') | Should -BeExactly $script:SupportApp
         ConvertTo-SISetupGuid 'Invardia Support' | Should -BeExactly ''

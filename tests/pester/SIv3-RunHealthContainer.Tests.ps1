@@ -67,7 +67,7 @@ BeforeAll {
     function script:New-RHContext { [pscustomobject]@{ RunId = 'r1'; Engine = 'identity'; ShardIndex = 0; ShardCount = 1; StartedAt = [datetime]::UtcNow; CollectionTime = [datetime]::UtcNow } }
 }
 
-Describe 'the container''s env -> ingest globals mapping (#281)' {
+Describe 'the container''s env -> ingest globals mapping (#281)' -Tag 'none' {
     BeforeEach { $script:st = Save-RHState; Clear-RHState; Set-Ring1Env }
     AfterEach  { Restore-RHState $script:st }
 

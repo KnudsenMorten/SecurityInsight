@@ -1,7 +1,7 @@
 {
   "schema": "invardia.support-query-pack/1",
   "product": "si",
-  "packVersion": "3",
+  "packVersion": "4",
   "viewSchema": "sisupportread",
   "queries": [
     {
@@ -104,6 +104,14 @@
       "consent": "metadata",
       "columns": ["collectionTime", "kind", "runId", "loadedRows", "status", "loadedAt", "solutionVersion"],
       "orderBy": [ { "column": "collectionTime", "desc": true } ]
+    },
+    {
+      "name": "table.copyState",
+      "view": "table_copystate",
+      "viewSha256": "99251451c6c45675cf15c1d67e53b302c9d5e67954afebfc9245faf2da20d30d",
+      "consent": "metadata",
+      "columns": ["tableName", "moveState", "reason", "changedOverAt", "checkedAt", "updatedAt", "originalKept", "copyThere"],
+      "orderBy": [ { "column": "tableName" } ]
     },
     {
       "name": "install.current",

@@ -22,7 +22,7 @@ BeforeAll {
     }
 }
 
-Describe 'THE GUARD: every Container Apps stop call passes a JSON body' {
+Describe 'THE GUARD: every Container Apps stop call passes a JSON body' -Tag 'none' {
     BeforeAll {
         # THE GUARD (as ScheduleIT's: the STOP PATH alone marks a call, whatever the method word, the line breaks or a variable
         # in between). A stop path = a string holding executions/<x>/stop or /stop/{n}, or a call of the path builder

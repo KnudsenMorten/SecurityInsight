@@ -13,7 +13,7 @@ BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 }
 
-Describe 'the setup signs in through setup\_shared (#305): the guided install (the unattended server setup is retired in 3.1.112)' {
+Describe 'the setup signs in through setup\_shared (#305): the guided install (the unattended server setup is retired in 3.1.112)' -Tag 'none' {
     BeforeAll {
         function script:Get-Code([string]$Rel) { ((Get-Content -LiteralPath (Join-Path $script:SIRoot $Rel)) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n" }
     }

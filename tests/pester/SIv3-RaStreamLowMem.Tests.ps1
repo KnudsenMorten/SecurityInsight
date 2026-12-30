@@ -197,7 +197,7 @@ AfterAll {
     $global:SI_RA_HuntingStreamRead = $null
 }
 
-Describe 'the switch (default ON, owner 2026-11-23)' {
+Describe 'the switch (default ON, owner 2026-11-23)' -Tag 'database' {
     It 'SI_RA_HuntingStreamRead is on unless it says off; the hunting call passes nothing when off' {
         Test-SIHuntingStreamOn -Setting $null | Should -BeTrue
         Test-SIHuntingStreamOn -Setting '' | Should -BeTrue

@@ -75,7 +75,7 @@ ExposureGraphNodes
     $script:Pairs = @([pscustomobject]@{ _dfcKey = 'h123' }, [pscustomobject]@{ _dfcKey = 'h456' })
 }
 
-Describe 'REPRODUCED -- a lookup that cannot be read used to reach Defender unread; now the report stops' {
+Describe 'REPRODUCED -- a lookup that cannot be read used to reach Defender unread; now the report stops' -Tag 'none' {
     BeforeEach {
         Reset-State
         Mock Resolve-ProfileAugmentPlan { @{ Query = $Query; Plans = @() } }

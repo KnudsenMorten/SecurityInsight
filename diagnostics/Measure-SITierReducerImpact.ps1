@@ -28,7 +28,7 @@
     enumerable offline, which is why this exists.
 #>
 $ErrorActionPreference = 'Stop'
-$si = 'C:\claude-sessions\SI-v3\SOLUTIONS\SecurityInsight'
+$si = Split-Path -Parent $PSScriptRoot
 . "$si\engine\asset-profiling\shared\Get-SITierTrustList.ps1"
 . "$si\engine\asset-profiling\shared\Resolve-SITierClaims.ps1"
 

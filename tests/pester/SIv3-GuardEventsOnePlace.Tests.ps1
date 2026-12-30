@@ -32,7 +32,7 @@ BeforeAll {
     function script:Get-Inserts($Db) { @($Db.Calls | Where-Object { $_.Sql -match 'INSERT cfg\.GuardEvent' }) }
 }
 
-Describe 'Resolve-SIGuardEventInvoke -- which database a guard event is written to' {
+Describe 'Resolve-SIGuardEventInvoke -- which database a guard event is written to' -Tag 'none' {
     BeforeEach { $script:SavedSeam = $global:SI_GuardInvoke; $global:SI_GuardInvoke = $null }
     AfterEach { $global:SI_GuardInvoke = $script:SavedSeam }
 

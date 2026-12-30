@@ -76,7 +76,7 @@ BeforeAll {
     }
 }
 
-Describe 'SQL-VA-BASELINE-1: the copies, the schema block, the roles bound, the audit actions' {
+Describe 'SQL-VA-BASELINE-1: the copies, the schema block, the roles bound, the audit actions' -Tag 'none' {
     It 'the signer names and procedures are the support grant''s and the grant procedure''s own (copies the updater image carries)' {
         . ([IO.Path]::Combine($script:SIRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
         $c = Get-SISupportGrantContract

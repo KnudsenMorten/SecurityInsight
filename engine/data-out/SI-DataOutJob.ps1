@@ -27,6 +27,8 @@
     $Path, $Body) } (Azure Resource Manager), -Sleep { param($Seconds) }, -Now { [datetime] }. Never throws unless said.
     PowerShell 7; parses on 5.1. No PowerShell modules.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 $script:SIDataOutJob = @{
     Job              = 'caj-si-data-out'
@@ -197,11 +199,11 @@ function Set-SIDataOutReadyMark {
 # =====================================================================================================================
 
 function Get-SIDataOutJobTarget {
-    <# PURE over the environment: where the install's jobs are (SI_JOBS_* as every job has them, else SI_FLOW_*). #>
-    param([hashtable]$Environment)
-    $ev = { param($n) if ($Environment) { [string]$Environment[$n] } else { [string][Environment]::GetEnvironmentVariable($n) } }
-    $sub = (& $ev 'SI_JOBS_SUBSCRIPTIONID'); if (-not $sub.Trim()) { $sub = (& $ev 'SI_FLOW_SUBSCRIPTIONID') }
-    $rg = (& $ev 'SI_JOBS_RESOURCEGROUP'); if (-not $rg.Trim()) { $rg = (& $ev 'SI_FLOW_RESOURCEGROUP') }
+    <# Where the install's jobs are: the install record (DATA-SI3-043, Get-SIInstallTopology; -Record = a record a caller holds, else
+       this process's). Never an environment value. #>
+    param([AllowNull()]$Record = $null)
+    $sub = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId -Record $Record })
+    $rg = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup -Record $Record })
     [pscustomobject]@{ SubscriptionId = $sub.Trim(); ResourceGroup = $rg.Trim() }
 }
 
@@ -214,7 +216,7 @@ function Test-SIDataOutJobInstalled {
     <# Is caj-si-data-out a job of this install? @{ Installed; Known; Why }. Not known (no target, ARM not readable) =
        not installed for the caller: the data sync then sends data out itself (the safe side). Never throws. #>
     param([scriptblock]$Arm, [string]$SubscriptionId, [string]$ResourceGroup)
-    if (-not $SubscriptionId -or -not $ResourceGroup) { return [pscustomobject]@{ Installed = $false; Known = $false; Why = 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)' } }
+    if (-not $SubscriptionId -or -not $ResourceGroup) { return [pscustomobject]@{ Installed = $false; Known = $false; Why = 'where the install''s jobs are is not known (the install record: jobsSubscriptionId / jobsResourceGroup)' } }
     if (-not $Arm) { $Arm = { param($Method, $Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion $script:SIDataOutJob.ArmApi -Body $Body -AllowNotFound } }
     try {
         $j = & $Arm 'GET' (Get-SIDataOutJobPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) $null

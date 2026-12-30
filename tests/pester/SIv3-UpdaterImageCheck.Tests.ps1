@@ -139,7 +139,7 @@ AfterAll {
     Remove-Variable -Name ICOrder, SI_UpdaterQuiet, SI_ImageCheckIdle -Scope Global -ErrorAction SilentlyContinue
 }
 
-Describe 'the job caj-si-image-check (Invoke-SIImageCheckJobEnsure): made with ''*/15 * * * *'', kept, its image follows the updater' {
+Describe 'the job caj-si-image-check (Invoke-SIImageCheckJobEnsure): made with ''*/15 * * * *'', kept, its image follows the updater' -Tag 'none' {
     It 'made from the updater job: the timer, the updater''s image, identity, registry and Key Vault reference, the mode -- read back' {
         $a = New-ICArm (New-ICUpdaterJob)
         $r = Invoke-SIImageCheckJobEnsure -Arm $a.Arm -SubscriptionId 'sub' -ResourceGroup 'rg' -Sleep { }

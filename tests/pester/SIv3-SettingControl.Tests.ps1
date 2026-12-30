@@ -29,7 +29,7 @@ BeforeAll {
     }
 }
 
-Describe 'the catalog: control switches and the keys that were only a job''s environment' {
+Describe 'the catalog: control switches and the keys that were only a job''s environment' -Tag 'none' {
     It 'every guard switch and the design''s list are control switches with a failSafe' {
         foreach ($n in 'SI_Guards_Enabled', 'SI_GuardMail_Enabled', 'SI_DataHealth_Enabled', 'SI_InvardiaUpdate_Enabled', 'SI_Telemetry_Enabled', 'SI_Uplink_SizingLiveRead',
                        'SI_Updater_Block', 'SI_Updater_SqlLeastPrivilege', 'SI_SecurityBaseline_NewInstall', 'SI_Inside_Exempt') {

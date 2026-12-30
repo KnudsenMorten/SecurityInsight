@@ -36,7 +36,7 @@ BeforeAll {
     }
 }
 
-Describe 'the .NET lock files match the projects (the images restore --locked-mode)' {
+Describe 'the .NET lock files match the projects (the images restore --locked-mode)' -Tag 'none' {
     It '<_> carries packages.lock.json and RestorePackagesWithLockFile' -ForEach @('SI.Management.Core', 'SI.Management.Mcp', 'SI.Management.Web') {
         Test-Path (Join-Path $script:Src "$_\packages.lock.json") | Should -BeTrue
         Get-Content (Join-Path $script:Src "$_\$_.csproj") -Raw | Should -Match '<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>'

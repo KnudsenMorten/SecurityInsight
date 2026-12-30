@@ -14,7 +14,7 @@ BeforeAll {
     $script:Sync = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\pro-data\_shared\SI-DataSync.ps1'))
     $script:Scale = [IO.File]::ReadAllText((Join-Path $script:Root 'engine\risk-analysis\_shared\RA-ScaleOut.ps1'))
 }
-Describe 'a paused index build of the finding table never fails the data sync (3.1.59)' {
+Describe 'a paused index build of the finding table never fails the data sync (3.1.59)' -Tag 'none' {
     It 'the exemption columns are added inside a try whose catch takes the resumable-build refusal as INFO and rethrows the rest' {
         $line = @($script:Sync -split "`r?`n" | Where-Object { $_ -match 'Get-SIDataExemptionColumnsSql' -and $_ -match "'scalar'" })
         $line.Count | Should -Be 1

@@ -26,7 +26,7 @@ BeforeAll {
     . $script:MapPath
 }
 
-Describe 'the asset-identity resolver -- key derivation' {
+Describe 'the asset-identity resolver -- key derivation' -Tag 'none' {
 
     It 'derives the short key by stripping the DNS suffix' {
         # EG names a device by FQDN, the endpoint profile stores the MDE short name. Measured: a

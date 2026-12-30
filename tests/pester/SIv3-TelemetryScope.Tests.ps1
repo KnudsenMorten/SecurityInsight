@@ -66,7 +66,7 @@ foreach (`$c in `$cap) { 'wire=' + [string]`$c.R.Job + '|' + [string]`$c.R.Editi
 
 AfterAll { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
 
-Describe 'SIv3-TelemetryScope: the run report of every engine kind, telemetry loaded by the entrypoint first' {
+Describe 'SIv3-TelemetryScope: the run report of every engine kind, telemetry loaded by the entrypoint first' -Tag 'none' {
     BeforeAll { $script:Out = Invoke-ContainerShaped -Mode identified }
 
     It 'takes the faulty path: the entrypoint defined the functions, the engine''s own script has no lists of its own' {

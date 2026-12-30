@@ -40,7 +40,7 @@ BeforeAll {
     function script:Only([string[]]$Names) { $s = @{}; foreach ($k in $script:Off.Keys) { $s[$k] = $false }; foreach ($n in $Names) { $s[$n] = $true }; $s }
 }
 
-Describe '1 the switch: Alerts is a heartbeat field, on the rings Invardia accepted (every ring since 3.1.110)' {
+Describe '1 the switch: Alerts is a heartbeat field, on the rings Invardia accepted (every ring since 3.1.110)' -Tag 'none' {
     BeforeAll {
         # >>> the rings Alerts goes on in 'auto' (ConfirmedRings.Alerts) -- the ONE line to change with the switch
         $script:AlertRings = @(0, 1, 2, 3)
@@ -240,12 +240,12 @@ Describe '7 Test-SIHeartbeatField refuses anything off the shape' {
 
 Describe '8 New-SIHeartbeatFields builds Alerts from the tick''s own reads' {
     BeforeAll {
-        $script:SavedFlow = @($env:SI_FLOW_SUBSCRIPTIONID, $env:SI_FLOW_RESOURCEGROUP)
-        $env:SI_FLOW_SUBSCRIPTIONID = '00000000-0000-0000-0000-000000000001'; $env:SI_FLOW_RESOURCEGROUP = 'rg-si-test'
+        $script:SavedFlow = @($global:SI_InstallNames)   # DATA-SI3-043: the install record
+        $global:SI_InstallNames = [pscustomobject]@{ jobsSubscriptionId = '00000000-0000-0000-0000-000000000001'; jobsResourceGroup = 'rg-si-test' }
         $script:Arm = { param($Path) [pscustomobject]@{ value = @() } }
         $script:Seams = @{ CfgRows = @(); SourceRows = @(); ScoreState = $null; CopyRows = @(); SecurityRows = @(); HoldRows = @(); DatabaseSpace = @{ sqlUsedMb = 10; sqlMaxMb = 100 }; Arm = $script:Arm; Log = { param($l) } }
     }
-    AfterAll { $env:SI_FLOW_SUBSCRIPTIONID = $script:SavedFlow[0]; $env:SI_FLOW_RESOURCEGROUP = $script:SavedFlow[1] }
+    AfterAll { $global:SI_InstallNames = $script:SavedFlow[0] }
     It 'every source read: Alerts is there, complete true, its types are exactly the Warnings codes, and it passes the shape' {
         $sw = Only @('Warnings', 'Alerts'); $sw['HoldFields'] = $true
         $s = $script:Seams

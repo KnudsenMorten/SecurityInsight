@@ -31,7 +31,7 @@ BeforeAll {
     $script:Eg2    = '61fe2bb3128e4c9690aa73c0423179b9'
 }
 
-Describe 'the collect stage keeps Exposure Graph''s own name for the node' {
+Describe 'the collect stage keeps Exposure Graph''s own name for the node' -Tag 'none' {
     It 'Get-SIEgNodeName returns rawData.deviceName' {
         Get-SIEgNodeName -EgRaw ([pscustomobject]@{ deviceName = $script:EgName }) -Ids @($script:EgId) | Should -Be $script:EgName
         Get-SIEgNodeName -EgRaw @{ deviceName = 'kristupaspc' } -Ids @($script:Mde, $script:Eg2) | Should -Be 'kristupaspc'

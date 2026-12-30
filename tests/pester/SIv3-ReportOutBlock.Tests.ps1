@@ -28,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'every Risk Analysis report carries the generated data-out block (#692)' {
+Describe 'every Risk Analysis report carries the generated data-out block (#692)' -Tag 'none' {
     It 'every query report has exactly one block, at the end of its query (control: the catalog is read)' {
         $script:Blocks.Count | Should -BeGreaterThan 100
         @($script:Blocks.Keys | Where-Object { -not $script:Blocks[$_] }) -join ', ' | Should -BeExactly '' -Because 'run tools\ra-ci\Set-RaOutBlock.ps1'

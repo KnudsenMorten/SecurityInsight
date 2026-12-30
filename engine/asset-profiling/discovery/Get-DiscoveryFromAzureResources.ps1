@@ -262,25 +262,34 @@ $whereType
         }
     }
 
+    # where the time of this step goes: the seconds of every part, said in one line at the end
+    $partSec = [ordered]@{ 'the resources' = ([datetime]::UtcNow - $_argStart).TotalSeconds }
+    $partSw = [System.Diagnostics.Stopwatch]::StartNew()
     # #527 (7): Defender for Cloud's internet-exposure assessments -> provider 'mdc' records (si_internet_exposed); never fails the run
     if (-not (Get-Command -Name Invoke-SIMdcExposureCapture -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIMdcExposure.ps1') }
     try { $mdcN = Invoke-SIMdcExposureCapture -SubscriptionIds $SubscriptionIds; if ($mdcN -gt 0) { Write-SIInfo ("   Defender for Cloud: {0} internet-exposed resource(s)" -f $mdcN) } } catch { Write-Warning ('Defender for Cloud exposure: ' + $_.Exception.Message) }
+    $partSec['Defender for Cloud assessments and exposure'] = $partSw.Elapsed.TotalSeconds; $partSw.Restart()
     # DEFENDER FOR CLOUD RECORD CAPTURE, summarised per resource (Get-SIMdcAssessmentSummary.ps1): how many assessments are
     # unhealthy and per severity, the top ones with id + name, oldest / newest dates -- ONE Resource Graph query, never a
     # record per assessment; the findings themselves keep arriving through Risk Analysis. Never fails the run.
     if (-not (Get-Command -Name Invoke-SIMdcAssessmentSummaryCapture -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIMdcAssessmentSummary.ps1') }
     try { $mdcSumN = Invoke-SIMdcAssessmentSummaryCapture -SubscriptionIds $SubscriptionIds; if ($mdcSumN -gt 0) { Write-SIInfo ("   Defender for Cloud: assessment summary of {0} resource(s)" -f $mdcSumN) } } catch { Write-Warning ('Defender for Cloud assessment summary: ' + $_.Exception.Message) }
+    $partSec['Defender for Cloud summary'] = $partSw.Elapsed.TotalSeconds; $partSw.Restart()
     # #500 the AWS / GCP resources Defender for Cloud's multicloud connectors report -> cloud_resource records (no connector: the source is not present)
     if (-not (Get-Command -Name Invoke-SIMulticloudCapture -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIMulticloudResources.ps1') }
     try { $mc = Invoke-SIMulticloudCapture -SubscriptionIds $SubscriptionIds; Write-SIInfo ('   ' + $mc.Text) } catch { Write-Warning ('Other clouds (AWS / GCP): ' + $_.Exception.Message) }
+    $partSec['other clouds'] = $partSw.Elapsed.TotalSeconds; $partSw.Restart()
     # the management-group chain of every subscription -> each Azure record's 'mg' part (derived.managementGroupPath); never fails the run
     if (-not (Get-Command -Name Invoke-SIManagementGroupCapture -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIDerivedSources.ps1') }
     try { $null = Invoke-SIManagementGroupCapture -SubscriptionIds $SubscriptionIds } catch { Write-Warning ('Management groups: ' + $_.Exception.Message) }
+    $partSec['management groups'] = $partSw.Elapsed.TotalSeconds; $partSw.Restart()
     # what Azure knows about each resource beyond its own properties -> parts on its record: backup, who has privileged access
     # at the resource / resource group, policy non-compliance, the last change, pending updates, the Defender plan, and what
     # a public IP address is attached to (each summarised in its query; read only; never fails the run)
     if (-not (Get-Command -Name Invoke-SIAzureContextCapture -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-SIAzureContext.ps1') }
     try { $null = Invoke-SIAzureContextCapture -SubscriptionIds $SubscriptionIds -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-SIInfo ('   ' + $m) } } } catch { Write-Warning ('Azure context: ' + $_.Exception.Message) }
+    $partSec['backup, access, policy, changes and updates'] = $partSw.Elapsed.TotalSeconds
+    Write-SIInfo ('   AzureResources: seconds per part -- ' + ((@($partSec.Keys) | ForEach-Object { '{0} {1:n0} s' -f $_, [double]$partSec[$_] }) -join ', '))
 
     if ($stream) {
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['AzureResources'] = $streamTaken }

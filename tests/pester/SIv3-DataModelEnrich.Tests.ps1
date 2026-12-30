@@ -35,7 +35,7 @@ BeforeAll {
     function script:Conv($rules) { (ConvertTo-SICiRules -RuleSet @($rules)).Rules }
 }
 
-Describe 'Converting the rule files to SI-field conditions' {
+Describe 'Converting the rule files to SI-field conditions' -Tag 'none' {
     It 'converts <kind>' -TestCases @(
         @{ kind = 'hasSoftwareInstalled'; spec = @{ kind = 'hasSoftwareInstalled'; tvmSoftwareNames = @('microsoft/active_directory_certificate_services') }; field = 'si_installed_software'; op = 'like' }
         @{ kind = 'osPlatform'; spec = @{ kind = 'osPlatform'; osPatterns = @('(?i)^Windows11$') }; field = 'si_os_name'; op = 'matches' }

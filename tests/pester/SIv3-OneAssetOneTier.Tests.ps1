@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'the reports: a resolved identity names its asset' {
+Describe 'the reports: a resolved identity names its asset' -Tag 'none' {
     BeforeEach { Set-TestIdentityMap }
     It 'a device id named by ExposureGraph takes the profile''s name' {
         $c = Resolve-SICanonicalAsset -Name 'host1.contoso.local' -Id 'fa6a7a3b-246e-40e6-be2d-ac527133da0e'

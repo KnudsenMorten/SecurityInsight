@@ -578,6 +578,7 @@ if ($kedaMovesToIdentity) {
 . ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-SetupAzure.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-SetupArm.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-AcrBuild.ps1'))
+. ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-EngineQueueCondition.ps1'))   # the engine's queue role has its condition from the start
 $azCtx = $null
 try { $azCtx = Get-SISetupAzureContext } catch { }
 # ONE connect path (#524 / #521): nobody signed in in this process (the guided install signs in before it runs this) =
@@ -772,8 +773,8 @@ function Invoke-SIIdentityGrantPlan {
         try { $have = [bool](Test-SIRoleAssignmentPresent -ObjectId $PrincipalId -Scope $g.Scope -RoleDefinitionName $g.Role) } catch { $have = $false }
         $state = if ($have) { 'present' } elseif ($Apply) {
             # Microsoft.Authorization PUT with a new GUID, the principal type stated (a new identity has not replicated yet)
-            $ok = $true
-            try { $null = New-SIRoleAssignment -ObjectId $PrincipalId -Scope $g.Scope -RoleDefinitionName $g.Role -PrincipalType ServicePrincipal }
+            $ok = $true; $cd = Get-SIEngineQueueGiveCondition -RoleName $g.Role
+            try { $null = New-SIRoleAssignment -ObjectId $PrincipalId -Scope $g.Scope -RoleDefinitionName $g.Role -PrincipalType ServicePrincipal -Condition $cd }
             catch { $ok = ([string]$_.Exception.Message -match '(?i)RoleAssignmentExists|already exists') }
             if ($ok) { 'granted' } else { $missing++; 'FAILED' }
         } else { $missing++; 'MISSING' }
@@ -1701,8 +1702,7 @@ if ($orch.Mode -eq 'flow' -and @($Engines) -contains 'flow') {
 # #1672 (owner decision 3ef43d9b, framework RIGHTS-1): the engine identity's "Container Apps Jobs Contributor" as ONE assignment
 # PER ENGINE-OWN JOB -- now, after every job is made (stable names, read back; setup\_shared\SI-EngineJobGrants.ps1). Never on
 # caj-si-updater, caj-si-support-query or a job that runs as another identity. 3.1.107: this is the engine's ONLY job right at a
-# new install (no resource-group-wide grant above); an older install's resource-group one is removed by the updater, said as
-# si-upd-0821 while it is there.
+# new install (no resource-group-wide grant above); an older install keeps its resource-group one (the updater says it).
 # Only with -GrantIdentityRoles and jobs that sign in with the managed identity. Never fails setup.
 if ($GrantIdentityRoles -and $authMode -eq 'ManagedIdentity') {
     try {

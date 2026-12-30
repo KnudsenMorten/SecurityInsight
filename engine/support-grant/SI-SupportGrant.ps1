@@ -49,6 +49,8 @@
 
     PURE except the seams. Strict-mode safe; PS 5.1 and 7.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 if (-not (Get-Command -Name Get-SISupportGrantCallSql -ErrorAction SilentlyContinue)) {
     . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
@@ -516,14 +518,14 @@ function Start-SISupportAccessHeartbeat {
         SI_HEARTBEAT_EXTRA=support-access, the way the pipeline runner starts a job (its own container, every variable kept,
         New-SIJobStartTemplate). That execution sends the heartbeat at once (no half-hour claim) with SupportAccess read
         from the install. -Arm { param($Method, $Path, $Body) } (default Invoke-SIArm); -SubscriptionId / -ResourceGroup
-        (default the job's SI_JOBS_* / SI_FLOW_* variables). Returns @{ Started; Execution; Why }. NEVER throws.
+        (default the install record's jobsSubscriptionId / jobsResourceGroup, DATA-SI3-043). Returns @{ Started; Execution; Why }. NEVER throws.
     #>
     param([scriptblock]$Arm, [string]$SubscriptionId, [string]$ResourceGroup, [string]$Job = 'caj-si-heartbeat', [string]$ArmApi = '2025-07-01')
     $res = { param($ok, $ex, $why) [pscustomobject]@{ Started = [bool]$ok; Execution = [string]$ex; Why = [string]$why } }
     try {
-        if (-not $SubscriptionId) { $SubscriptionId = "$([Environment]::GetEnvironmentVariable('SI_JOBS_SUBSCRIPTIONID'))".Trim(); if (-not $SubscriptionId) { $SubscriptionId = "$([Environment]::GetEnvironmentVariable('SI_FLOW_SUBSCRIPTIONID'))".Trim() } }
-        if (-not $ResourceGroup) { $ResourceGroup = "$([Environment]::GetEnvironmentVariable('SI_JOBS_RESOURCEGROUP'))".Trim(); if (-not $ResourceGroup) { $ResourceGroup = "$([Environment]::GetEnvironmentVariable('SI_FLOW_RESOURCEGROUP'))".Trim() } }
-        if (-not $SubscriptionId -or -not $ResourceGroup) { return (& $res $false '' 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)') }
+        if (-not $SubscriptionId) { $SubscriptionId = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }))".Trim() }
+        if (-not $ResourceGroup) { $ResourceGroup = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }))".Trim() }
+        if (-not $SubscriptionId -or -not $ResourceGroup) { return (& $res $false '' 'where the install''s jobs are is not known (the install record names no subscription / resource group)') }
         if (-not $Arm) {
             if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { return (& $res $false '' 'no Azure client is loaded') }
             # a PLAIN block, used only in this function (it sees $ArmApi and Invoke-SIArm by scope). Never .GetNewClosure(): that
@@ -747,7 +749,7 @@ function Invoke-SISupportGrantJob {
             # point 1: no right for a log line) -- where it is refused the line says so and the close goes on as before
             try {
                 $og = @(& $Databases[$db] (Get-SISupportGrantOpenGrantsSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
-                foreach ($l in @(Get-SISupportGrantOtherSessionLines -Rows $og -Session ([string]$pick.Session) -Database ([string]$db))) { & $Say 'WARN' $l }
+                foreach ($l in (Get-SISupportGrantOtherSessionLines -Rows $og -Session ([string]$pick.Session) -Database ([string]$db))) { & $Say 'WARN' $l }
             } catch { & $Say 'INFO' ('{0}: could not read the other open grants -- which other support sessions this close ends is not known here ({1}); the close goes on' -f $db, (($_.Exception.Message -split "`n")[0])) }
             try {
                 $row = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Close) -Params $p

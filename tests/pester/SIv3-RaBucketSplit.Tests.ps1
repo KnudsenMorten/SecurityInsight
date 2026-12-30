@@ -127,7 +127,7 @@ BeforeAll {
     $script:Heavy = { param($C, $I, $A) $r = & $script:Slice $C $I; if ($r.Count -gt $script:HeavyN) { throw 'Response status code does not indicate success: 504 (Gateway Timeout).' }; $r }
 }
 
-Describe '#1216 the fake source is the engine''s own partition' {
+Describe '#1216 the fake source is the engine''s own partition' -Tag 'none' {
     It 'the precomputed slice of a key is Get-SISha256Bucket, and halves are exactly their parent' {
         foreach ($k in $script:Keys[0..39]) {
             foreach ($c in 8, 16, 42, 84) { [int]([long]$script:U[$k] % $c) | Should -Be ([int](Get-SISha256Bucket -Key $k -BucketCount $c)) }

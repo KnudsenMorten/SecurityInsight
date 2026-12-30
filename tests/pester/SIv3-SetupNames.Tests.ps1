@@ -19,7 +19,7 @@ BeforeAll {
 }
 AfterAll { Clear-Names }
 
-Describe 'Initialize-SIIngestGlobals -- the publishers get the names they need' {
+Describe 'Initialize-SIIngestGlobals -- the publishers get the names they need' -Tag 'none' {
     BeforeEach { Clear-Names }
 
     It 'the subscription comes from the workspace resource id' {

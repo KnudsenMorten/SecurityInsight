@@ -72,7 +72,8 @@ Set-StrictMode -Off
 # Edition = 'Pro' (every Pro edition has it) | 'MSP' (multi-tenant; the MSP edition only).
 # AddOn   = $true only for an explicit paid add-on that the licence must LIST in features[] (#510). None today.
 # ---------------------------------------------------------------------------
-$script:SIFeatureCatalog = @(
+# (3.1.121) made by a function: a script started from another one finds these functions, but not the file's own $script: values.
+function New-SIFeatureCatalog { @(
     [pscustomobject]@{
         Name        = 'servicenow-connector'
         Edition     = 'Pro'
@@ -97,11 +98,13 @@ $script:SIFeatureCatalog = @(
         Title       = 'The CMDB in SQL and its connectors'
         Description = 'The CMDB kept in the SecurityInsight database: the SQL CMDB connector and the CMDB import. Distinct from the free inbound CMDB CSV file.'
     }
-)
+) }
+$script:SIFeatureCatalog = New-SIFeatureCatalog
 
 function Get-SIFeatureCatalog {
     <# .SYNOPSIS Every PAID feature SI knows about. Everything else is free by default. #>
     [CmdletBinding()] param()
+    if ($null -eq $script:SIFeatureCatalog) { $script:SIFeatureCatalog = New-SIFeatureCatalog }
     return @($script:SIFeatureCatalog)
 }
 
@@ -115,7 +118,7 @@ function Test-SIFeatureIsPaid {
         ungated paid feature -- recoverable, and the wiring tests name every paid call site.
     #>
     [CmdletBinding()] param([Parameter(Mandatory)][string]$Feature)
-    foreach ($f in $script:SIFeatureCatalog) {
+    foreach ($f in @(Get-SIFeatureCatalog)) {
         if ("$($f.Name)" -ieq "$Feature".Trim()) { return ("$($f.Edition)" -in @('Pro', 'MSP')) }
     }
     return $false
@@ -299,6 +302,8 @@ function Get-SILicense {
                 $PSBoundParameters.ContainsKey('TrustedCertsB64') -or $PSBoundParameters.ContainsKey('Now')
     if ($script:SILicenseCache -and -not $Refresh -and -not $injected) { return $script:SILicenseCache }
 
+    # (3.1.121) a script started from another one finds the verifier's functions, but not the certificates it checks with: load it here
+    if ($null -eq $script:AitLicenseTrustedCertsB64) { $fw = Get-SIFrameworkLicensePath; if ($fw) { . $fw } }
     if (-not (Get-Command -Name Resolve-AitLicenseStatus -ErrorAction SilentlyContinue)) {
         return [pscustomobject]@{ Status = 'Missing'; Reason = 'the framework licence verifier is not installed'; Customer = ''; Features = @(); TenantIds = @(); Source = 'none'; Limits = $null }
     }
@@ -395,9 +400,10 @@ function Test-SIFeatureAvailable {
     } elseif (-not (Test-AitLicenseTenant -License $License -TenantId $TenantId)) {
         $res = [pscustomobject]@{ Allowed = $false; Reason = "licence '$($License.Customer)' is not valid for tenant $TenantId" }
     } else {
-        $entry = $script:SIFeatureCatalog | Where-Object { "$($_.Name)" -ieq "$Feature".Trim() } | Select-Object -First 1
+        $entry = Get-SIFeatureCatalog | Where-Object { "$($_.Name)" -ieq "$Feature".Trim() } | Select-Object -First 1
         $res = Test-SILicenceCoversFeature -License $License -Entry $entry
     }
+    if ($null -eq $script:SILicenseWarned) { $script:SILicenseWarned = @{} }
     if ($res.Allowed -and "$($License.Status)" -eq 'Grace' -and -not $script:SILicenseWarned[$Feature]) {
         $script:SILicenseWarned[$Feature] = $true
         Write-Warning ("Your SecurityInsight Pro licence {0}. '{1}' keeps running until the grace period ends." -f $License.Reason, $Feature)
@@ -409,7 +415,7 @@ function Get-SIEdition {
     <# 'Pro' when the licence entitles any paid EDITION feature for this tenant, else 'Community'. An add-on alone (#510)
        does not make an install Pro. #>
     param([AllowNull()][object]$License, [AllowNull()][string]$TenantId)
-    foreach ($f in @($script:SIFeatureCatalog | Where-Object { -not [bool]$_.AddOn })) {
+    foreach ($f in @(Get-SIFeatureCatalog | Where-Object { -not [bool]$_.AddOn })) {
         if ((Test-SIFeatureAvailable -Feature $f.Name -License $License -TenantId $TenantId).Allowed) { return 'Pro' }
     }
     return 'Community'
@@ -491,7 +497,7 @@ function Assert-SIFeatureOrSkip {
         }
     }
     if ($r.Allowed) { return $true }
-    $entry = $script:SIFeatureCatalog | Where-Object { $_.Name -ieq $Feature } | Select-Object -First 1
+    $entry = Get-SIFeatureCatalog | Where-Object { $_.Name -ieq $Feature } | Select-Object -First 1
     $what = $null
     if ($entry) { $what = $entry.Title; if (-not $what) { $what = $entry.Description } }
     if (-not $what) { $what = $Feature }
@@ -505,17 +511,16 @@ function Assert-SIFeatureOrSkip {
 # SIGNED payload; SecurityInsight accepts only its own. The envelope's 'product' is NOT signed and decides nothing. Kept here,
 # in SI's own catalog -- the shared engine/_shared/AitLicense.ps1 is not changed (isolation rule).
 # ---------------------------------------------------------------------------------------------------------------------
-$script:SILicenceProductCode = 'SecurityInsight'   # Invardia's catalogue licence.product -- compared exactly, case-sensitive
+# (3.1.121) both are functions, so a script started from another one reads the same values
+function Get-SILicenceProductCode { 'SecurityInsight' }   # Invardia's catalogue licence.product -- compared exactly, case-sensitive
 # Framework 12.6c TRANSITION -- a CODE DEFAULT, never a setting (review round 1, 3.1.81): a licence issued before format
 # revision 2 names no product and is accepted ONLY until Invardia confirms SecurityInsight's live licences were re-issued.
-# Invardia then flips the framework rule, and a SecurityInsight release sets this to $false -- for EVERY install at once. No
+# Invardia then flips the framework rule, and a SecurityInsight release makes the function below return $false -- for EVERY install at once. No
 # settings row, no environment variable and no $global: can change it (a customer must not be able to keep or end it).
-$script:SILicenceAcceptLegacyWithoutProduct = $true
-
 function Test-SILicenceAcceptWithoutProduct {
-    <# Framework 12.6c: is a licence that names no product still accepted? THE ONE PLACE the transition is read: the code
-       default set just above (the reference verifier's option of the same meaning). #>
-    [bool]$script:SILicenceAcceptLegacyWithoutProduct
+    <# Framework 12.6c: is a licence that names no product still accepted? THE ONE PLACE the transition is decided: the
+       constant below (the reference verifier's option of the same meaning). #>
+    $true
 }
 
 function Get-SILicenceSignedProduct {
@@ -539,7 +544,7 @@ function Get-SILicenceProductProblem {
     # the signed payload could not be read again (a config file that failed its second read): unknown, never "names no product"
     if ($License.PSObject.Properties['ProductUnread'] -and [bool]$License.ProductUnread) { return '' }
     if ([bool]$License.ProductPresent) {
-        if ("$($License.Product)" -cne $script:SILicenceProductCode) { return ('this licence is for {0}' -f $License.Product) }
+        if ("$($License.Product)" -cne (Get-SILicenceProductCode)) { return ('this licence is for {0}' -f $License.Product) }
         return ''
     }
     if (Test-SILicenceAcceptWithoutProduct) { return '' }
@@ -602,7 +607,7 @@ function Test-SILicenseForInstall {
     elseif ($st -notin 'Valid', 'Grace', 'NotYetValid') { $problems.Add(("the licence does not verify: {0} ({1})" -f $st, $License.Reason)) }
     $feats = @($License.Features | Where-Object { $_ } | ForEach-Object { "$_".Trim() })
     $edition = Get-SILicenceEdition -License $License
-    $addOns = @($script:SIFeatureCatalog | Where-Object { [bool]$_.AddOn } | ForEach-Object { "$($_.Name)" })
+    $addOns = @(Get-SIFeatureCatalog | Where-Object { [bool]$_.AddOn } | ForEach-Object { "$($_.Name)" })
     $listedAddOns = @($feats | Where-Object { $addOns -contains $_ })
     if ($edition -eq 'Community' -and -not $listedAddOns.Count) {
         $skuText = "$($License.Sku)".Trim(); if (-not $skuText) { $skuText = 'none' }

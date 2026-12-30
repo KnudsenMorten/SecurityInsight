@@ -198,7 +198,11 @@ $script:SICiBuildVersion = 15
 # no CI changes: re-baselined, version unchanged. Both 2026-12-07 changes together: re-baselined at the 3.1.84 release merge.
 # 2026-12-12 (PUB-6): SI-CiGraph loads the same Pro service model file through the seam (engine/_shared/SI-ProParts.ps1) --
 # no CI changes: re-baselined, version unchanged.
-$script:SICiBuildLogicHash = '6598188849700c38bb77c00fa49fdd2d060782d0968c4fda5ab3a315e255080a'
+# 2026-12-28: the batches are read and built ahead in up to three lanes (SI-CiBuildLanes.ps1, now one of the hashed files), one
+# writer in batch order -- every CI is the same with one lane and with three (SIv3-CiBuildLanes): re-baselined, version unchanged.
+# 2026-12-28: the two statements that name a merged CI's survivor also set UpdatedAt (the mark by which the pages' copy takes a
+# CI's document) -- no CI comes out different: re-baselined, version unchanged.
+$script:SICiBuildLogicHash = 'c45bfb5020a0a3ae563b2020d005ca1a68a68bed2352f4e5c01b4c0428dec3d0'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')
@@ -2027,10 +2031,11 @@ IF OBJECT_ID('sidata.AssetIdHistory') IS NOT NULL
     SELECT x.IntoCiId, N'merge', x.CiId, x.IntoCiId, LEFT(ISNULL(x.Provider, N'ci_build'), 64), LEFT(x.NativeId, 256), SYSUTCDATETIME(), 0
     FROM @r x WHERE NOT EXISTS (SELECT 1 FROM sidata.AssetIdHistory t WHERE t.AssetKey = x.IntoCiId AND t.EventType = N'merge' AND t.PreviousId = x.CiId);
 -- the survivor is named on the twin, and a CI an earlier merge pointed at the twin now points at the survivor
-UPDATE c SET DocJson = JSON_MODIFY(c.DocJson, '$.si_merged_into', x.IntoCiId)
+-- (UpdatedAt moves with EVERY write of DocJson: it is the mark by which the pages' copy takes the document)
+UPDATE c SET DocJson = JSON_MODIFY(c.DocJson, '$.si_merged_into', x.IntoCiId), UpdatedAt = SYSUTCDATETIME()
 FROM sidata.Ci c JOIN @r x ON x.CiId = c.CiId WHERE ISJSON(c.DocJson) = 1 /* one-statement-ok: only the merged twins of this build (@r) and their survivors */;
 IF EXISTS (SELECT 1 FROM @r)
-    UPDATE o SET DocJson = JSON_MODIFY(o.DocJson, '$.si_merged_into', x.IntoCiId)
+    UPDATE o SET DocJson = JSON_MODIFY(o.DocJson, '$.si_merged_into', x.IntoCiId), UpdatedAt = SYSUTCDATETIME()
     FROM sidata.Ci o JOIN @r x ON JSON_VALUE(o.DocJson, '$.si_merged_into') = x.CiId
     WHERE ISNULL(o.Lifecycle, N'') = N'retired' AND ISJSON(o.DocJson) = 1 /* one-statement-ok: only the merged twins of this build (@r) and their survivors */;
 -- EVERY MERGED TWIN SAYS IT IN PLAIN WORDS, also one an earlier build retired (owner 2026-11-05: merged twins went to the
@@ -2292,7 +2297,7 @@ function ConvertTo-SICiCanonicalText {
 
 function Get-SICiBuildLogicFiles {
     <# PURE. The scripts a CI is made by (relative to engine\data-model) -- what Get-SICiBuildLogicHash hashes, in order. #>
-    @('SI-CiBuild.ps1', 'SI-CiBuildRun.ps1', 'SI-CiBuildSql.ps1', 'SI-CiEnrich.ps1', 'SI-CiRules.ps1', 'SI-FieldResolution.ps1', 'SI-Conditions.ps1', 'SI-CiGraph.ps1', 'identity\SI-ObjectIdentity.ps1', 'SI-Classification.ps1', 'SI-CiLifecycle.ps1', 'SI-CiCutoff.ps1')
+    @('SI-CiBuild.ps1', 'SI-CiBuildRun.ps1', 'SI-CiBuildLanes.ps1', 'SI-CiBuildSql.ps1', 'SI-CiEnrich.ps1', 'SI-CiRules.ps1', 'SI-FieldResolution.ps1', 'SI-Conditions.ps1', 'SI-CiGraph.ps1', 'identity\SI-ObjectIdentity.ps1', 'SI-Classification.ps1', 'SI-CiLifecycle.ps1', 'SI-CiCutoff.ps1')
 }
 
 function Get-SICiBuildLogicHash {

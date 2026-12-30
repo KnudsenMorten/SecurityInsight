@@ -42,7 +42,7 @@ BeforeAll {
     function script:Converge($fake, [string]$Edition = '') { Invoke-SIRgTagConverge -Arm $fake.Arm -SubscriptionId $script:Sub -ResourceGroup $fake.Rg -TenantId $script:Tid -Edition $Edition }
 }
 
-Describe '#1296: the updater sets the MISSING resource-group tags with PROVEN values, merged and read back' {
+Describe '#1296: the updater sets the MISSING resource-group tags with PROVEN values, merged and read back' -Tag 'none' {
     It 'a resource group named by the installer''s pattern: every missing tag gets the installer''s value (owner from the ONE owner on the install''s own resources)' {
         $f = New-FakeArm -Resources @((Res 'kv-si' (Own 'secops@contoso.example')), (Res 'ca-si-management' (Own 'SECOPS@contoso.example ')), (Res 'st' $null))
         $r = Converge $f
@@ -203,6 +203,11 @@ Describe '#1296: the UPDATER STEP -- the record for the heartbeat''s Warnings, t
         $h = New-FakeArm -Rg 'rg-si'
         $null = & $script:Step $h (New-FakeStore) -Env @{ SI_UPDATER_SOURCE = '' } -Licensed { $false }
         $h.Bodies[0].properties.tags.Contains('edition') | Should -BeFalse
+        # 3.1.122: a licence that could not be READ is not "no licence" but not known: no label, and the log says so
+        $script:UpdLog.Clear(); $u = New-FakeArm -Rg 'rg-si'
+        $null = & $script:Step $u (New-FakeStore) -Licensed { throw 'HTTP 503' }
+        $u.Bodies[0].properties.tags.Contains('edition') | Should -BeFalse
+        @($script:UpdLog | Where-Object { $_ -like 'WARNING: resource group tags: whether a licence is installed could not be read (HTTP 503) -- not known*' }).Count | Should -Be 1
         $k = New-FakeArm -Rg 'rg-si'
         $null = & $script:Step $k $null -Env @{ SI_UPDATER_SOURCE = '' } -Licensed { $true }
         $k.Bodies[0].properties.tags.Contains('edition') | Should -BeFalse -Because 'no Pro database: Pro is not proven'

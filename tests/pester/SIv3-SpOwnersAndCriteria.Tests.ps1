@@ -23,7 +23,7 @@ BeforeAll {
     # not 'Sp': that is PowerShell's alias of Set-ItemProperty, and an alias wins over a function
     function script:SpProfile([hashtable]$Meta) { [pscustomobject]@{ IsServicePrincipal = $true; Upn = ''; Metadata = $Meta } }
 }
-Describe 'the owners read' {
+Describe 'the owners read' -Tag 'none' {
     AfterEach { $global:SISpOwnerState = $null }
     It 'pages at $top=100 with owners expanded, and counts each principal''s owners' {
         $script:U = $null

@@ -40,7 +40,7 @@ BeforeAll {
     $script:ExclusionFilterRx = 'not\(si_tags_ has_any \(dynamic\(|not\(tolower\(EgNodeTags\) has_any \(SI_ExcludedAssetTags\)\)'
 }
 
-Describe 'every report is paired' {
+Describe 'every report is paired' -Tag 'none' {
     It 'has both a Summary and a Detailed variant' {
         $unpaired = @()
         foreach ($k in $script:Pairs.Keys) {

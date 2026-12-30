@@ -57,7 +57,7 @@ AfterAll {
     foreach ($s in $script:Servers) { try { $s.Stop() } catch { }; try { $s.Dispose() } catch { } }
 }
 
-Describe 'FingerprintCache -- the InvalidInput self-heal can actually fire' {
+Describe 'FingerprintCache -- the InvalidInput self-heal can actually fire' -Tag 'none' {
     It 'a real HttpWebRequest 400 arrives wrapped, and the helper finds the WebException inside' {
         $err = $null
         try { Invoke-Real400 } catch { $err = $_ }

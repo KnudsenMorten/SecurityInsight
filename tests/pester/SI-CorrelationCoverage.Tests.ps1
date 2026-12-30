@@ -48,7 +48,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #27 -- coverage arithmetic' {
+Describe 'audit #27 -- coverage arithmetic' -Tag 'none' {
 # ============================================================================
 
     It 'reports the share of records that carry a usable id' {

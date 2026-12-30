@@ -34,10 +34,7 @@
 
     WHETHER IT MAY BE MADE is decided in ONE place, Test-SIImageUpdateJobMayBeMade: the updater signs in as its managed identity
     (SI_UPDATER_AUTH = ManagedIdentity), the install has its Invardia install key and its ring is known. Otherwise one line
-    says why and nothing is made. The engine identity's job right on the resource group (read live, Get-SIEngineJobRgRightState)
-    only WARNS (si-upd-0821; owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects"): the job
-    is made all the same, and the updater takes that right off once this job has run green at the install
-    (SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove). A job that is there is compared and kept right all the same.
+    says why and nothing is made. No right is a condition. A job that is there is compared and kept right all the same.
     KEPT RIGHT (every 15 minutes, by the image check, and at the end of every update): the whole job as Azure has it is compared
     with the job written here (Compare-SIImageUpdateJob) -- its image, command, arguments, environment, containers, volumes,
     secrets, registries, identity, timer, limits and size. A difference is said and put back. The job is never written while
@@ -52,9 +49,6 @@ if (-not (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyConti
 if (-not (Get-Command -Name Get-SIImageMarkNames -ErrorAction SilentlyContinue)) { $__siIuRs = Join-Path $PSScriptRoot 'SI-UpdateRest.ps1'; if (Test-Path -LiteralPath $__siIuRs) { . $__siIuRs } }
 if (-not (Get-Command -Name Resolve-SIAcrAgentPool -ErrorAction SilentlyContinue)) { $__siIuAb = Join-Path $PSScriptRoot 'SI-AcrBuild.ps1'; if (Test-Path -LiteralPath $__siIuAb) { . $__siIuAb } }
 if (-not (Get-Command -Name Select-SILiveIdentityKeys -ErrorAction SilentlyContinue)) { $__siIuLi = Join-Path $PSScriptRoot 'SI-LiveIdentities.ps1'; if (Test-Path -LiteralPath $__siIuLi) { . $__siIuLi } }
-
-# the live read-back of the engine's job right on the resource group (Get-SIEngineJobRgRightState): a WARNING when it is not gone (si-upd-0821), never a hold
-if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue)) { $__siIuEg = Join-Path $PSScriptRoot 'SI-EngineJobGrants.ps1'; if (Test-Path -LiteralPath $__siIuEg) { . $__siIuEg } }
 
 function Get-SIImageUpdateJobNames {
     <# PURE. The job's fixed names and values. #>
@@ -215,8 +209,8 @@ function Resolve-SIImageUpdateCodeVersions {
     <#
         PURE. The SecurityInsight version each resource's image was built from -- per resource, never one version for all:
           * the image is named by a release tag (v<version>-<hash>: the engine jobs, the updater's) -> that version; -Version when
-            it is a build of it (3.0.0 -> 3.0.0.202610142040). The updater image setup builds carries the version alone
-            (si-updater:v<version>, Install-SIUpdaterJob.ps1): that version;
+            it is a build of it (3.0.0 -> 3.0.0.202610142040). The updater image a setup before 3.1.122 built carries the version
+            alone (si-updater:v<version>): that version;
           * the image is named by another tag (the web app's and the MCP server's src-<hash>) -> its own mark; none yet = the
             install's record (-Installed, si-installed on the updater job), which is written only after those apps read back on it;
           * the image is named by its digest alone -> its own mark; none = the version of a resource that runs exactly the same
@@ -496,44 +490,18 @@ function Test-SIImageUpdateJobMayBeMade {
     <#
         THE ONE DECISION whether caj-si-image-update may be MADE at this install (a job that is there already is kept right
         without it): the updater job is there and signs in as its managed identity, the install has its Invardia install key and
-        its update ring is known. The engine identity's job right on the whole resource group is read live from Azure
-        (Get-SIEngineJobRgRightState, SI-EngineJobGrants.ps1) and is a WARNING only (owner 2026-12-18: a rights check may warn
-        but never blocks an image update): any answer but 'yes' -- 'no', 'unknown', another answer, an error, an image without
-        that function -- = Ok with Warn (si-upd-0821). Asked last, so nothing is read where another condition fails.
-        Every further condition for making the job belongs here, and nowhere else. Reads only (-Arm, as the ensure's; -Sql: the
-        recorded engine identity is checked too). @{ Ok; Why; Warn }. Never throws.
+        its update ring is known. No right is a condition (owner 2026-12-18: a rights check never blocks an image update).
+        Every further condition for making the job belongs here, and nowhere else. PURE. @{ Ok; Why }. Never throws.
     #>
-    param([AllowNull()]$UpdaterJob, [AllowEmptyString()][string]$Stage = '', [bool]$HasInstallKey = $false, [string]$UpdaterName = 'caj-si-updater',
-          [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [scriptblock]$Sql)
-    $no = { param($w) [pscustomobject]@{ Ok = $false; Why = $w; Warn = '' } }
+    param([AllowNull()]$UpdaterJob, [AllowEmptyString()][string]$Stage = '', [bool]$HasInstallKey = $false, [string]$UpdaterName = 'caj-si-updater')
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Why = $w } }
     if (-not $UpdaterJob) { return (& $no ('the updater job {0} is not there' -f $UpdaterName)) }
     if (-not $HasInstallKey) { return (& $no 'this install has no Invardia install key yet -- made once it has one') }
     $c0 = @(Get-SIIuProp $UpdaterJob @('properties', 'template', 'containers'))[0]
     $auth = [string](@(@(Get-SIIuProp $c0 @('env')) | Where-Object { $_ -and [string](Get-SIIuProp $_ @('name')) -ceq 'SI_UPDATER_AUTH' } | ForEach-Object { [string](Get-SIIuProp $_ @('value')) })[0])
     if ($auth -cne 'ManagedIdentity') { return (& $no 'the updater signs in with a certificate, not its managed identity -- the image update job runs only as the managed identity') }
     if ("$Stage" -notin 'ring0', 'ring1', 'ring2', 'ring3') { return (& $no 'the install''s update ring is not known yet') }
-    # owner 2026-12-18 (relayed by Invardia: "it is blocking rollouts more than it protects"): the engine's job right on the
-    # resource group is a WARNING (si-upd-0821), never a reason not to make the job. The updater takes that right off only after
-    # this job has run green at the install (SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove).
-    $code = 'si-upd-0821'
-    $warn = { param($head) [pscustomobject]@{ Ok = $true; Why = ''; Warn = ('{0} ({1}) -- the image update job is made all the same; the engine''s right on the whole resource group is taken off once this job has run green' -f $head, $code) } }
-    if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue)) { return (& $warn 'whether the engine identity can still change every job of the resource group cannot be checked in this image') }
-    if (-not $Arm) { return (& $warn 'whether the engine identity can still change every job of the resource group was not checked (no sign-in to Azure)') }
-    $gone = ''; $why = ''
-    try {
-        # (its -Arm carries the api-version in the path; the ensure's takes it on its own -- another name: the callee has an $Arm too)
-        $iuArm4 = $Arm
-        $a = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup
-                Arm = { param([string]$Method, [string]$Path, $Body) & $iuArm4 $Method $Path $Body ([regex]::Match($Path, '[?&]api-version=([^&]+)').Groups[1].Value) } }
-        if ($Sql) { $a.Sql = $Sql }
-        $st = @(Get-SIEngineJobRgRightState @a)
-        if ($st.Count -eq 1 -and $st[0]) { if ($st[0].Gone -is [string]) { $gone = $st[0].Gone }; $why = "$($st[0].Why)" }
-    } catch { $gone = ''; $why = (("$($_.Exception.Message)") -split "`n")[0] }
-    if ($gone -cne 'yes') {
-        $head = if ($gone -ceq 'no') { 'the engine identity can still change every job of the resource group' } else { 'it could not be read that the engine identity''s job right on the resource group is gone' }
-        return (& $warn ('{0}{1}' -f $head, $(if ($why.Trim()) { ' ({0})' -f (($why.Trim() -split "`n")[0]) } else { '' })))
-    }
-    [pscustomobject]@{ Ok = $true; Why = ''; Warn = '' }
+    [pscustomobject]@{ Ok = $true; Why = '' }
 }
 
 function Resolve-SIImageUpdateAgentPool {
@@ -813,7 +781,7 @@ function Invoke-SIImageUpdateJobEnsure {
         if (-not $cur) { $lines.Add(('the image update job {0}: its read answered not found (404) -- it is made' -f $n.Job)) }
         # 1. the registry: its login server, and the mode warning (si-upd-0815; never a failure)
         $reg = & $Arm 'GET' ('{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $rg, $AcrName) $null $n.AcrApi
-        if (-not $reg) { return (& $res $true 'not-ready' ('the image update job {0}: the registry {1} was not found -- checked again at the next update' -f $n.Job, $AcrName)) }
+        if (-not $reg) { return (& $res $true 'not-ready' ('the image update job {0}: the registry {1} is not in the install''s resource group (or cannot be read), and the shared image update uses only one that is there -- checked again at the next update' -f $n.Job, $AcrName)) }
         $abac = Test-SIRegistryAbacMode -Registry $reg
         if ($abac.Abac) { $lines.Add($abac.Line) }
         $login = [string](Get-SIIuProp $reg @('properties', 'loginServer')); if (-not $login) { $login = ('{0}.azurecr.io' -f $AcrName.ToLowerInvariant()) }
@@ -859,10 +827,8 @@ function Invoke-SIImageUpdateJobEnsure {
         if (-not $map.Ok) { return (& $res $true 'not-ready' ('the image update job {0}: {1} -- checked again at the next update' -f $n.Job, $map.Problem)) }
         if (-not $cur) {
             if ($null -eq $HasInstallKey) { return (& $res $true 'not-known' ('the image update job {0} is not at this install yet; whether it may be made is decided by the next image check (every 15 minutes)' -f $n.Job)) }
-            $may = Test-SIImageUpdateJobMayBeMade -UpdaterJob $upd -Stage $Stage -HasInstallKey ([bool]$HasInstallKey) -UpdaterName $UpdaterJob -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Sql $Sql
+            $may = Test-SIImageUpdateJobMayBeMade -UpdaterJob $upd -Stage $Stage -HasInstallKey ([bool]$HasInstallKey) -UpdaterName $UpdaterJob
             if (-not $may.Ok) { return (& $res $true 'not-ready' ('the image update job {0}: {1} -- checked again at the next update' -f $n.Job, $may.Why)) }
-            # a rights finding only WARNS (si-upd-0821, owner 2026-12-18): the job is made all the same
-            if ($may.PSObject.Properties['Warn'] -and "$($may.Warn)".Trim()) { $lines.Add(('WARNING: the image update job {0}: {1}' -f $n.Job, "$($may.Warn)".Trim())) }
         }
         $pool = Resolve-SIImageUpdateAgentPool -Arm $Arm -Registry $reg -UpdaterJob $upd
         if ($pool.Line) { $lines.Add($pool.Line); if ($curEnv['IU_ACR_AGENT_POOL'] -match '^[A-Za-z0-9-]{3,50}$') { $pool.Pool = $curEnv['IU_ACR_AGENT_POOL'] } }

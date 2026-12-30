@@ -46,7 +46,7 @@ AfterAll {
     Clear-ConfigGlobals; Remove-Variable InstallCall, AzCalls, ProUpgRestState -Scope Global -ErrorAction SilentlyContinue
 }
 
-Describe 'the saved hosting block carries who owns the rollout' {
+Describe 'the saved hosting block carries who owns the rollout' -Tag 'none' {
     It 'a value reads back exactly (a quote included); absent is empty' {
         $b = Get-SIContainerHostingBlock -SubscriptionId 's' -ResourceGroupName 'r' -AcrName 'a' -UpdaterJob ("caj-o" + [char]0x27 + "x")
         Get-SIContainerHostingValue -Text $b -Name 'SI_Bootstrap_UpdaterJob' | Should -BeExactly ("caj-o" + [char]0x27 + "x")
@@ -107,6 +107,12 @@ Describe 'Upgrade-SIToPro.ps1 reads and records the install in its database (DAT
         $i | Should -BeGreaterThan 0
         $script:Up.IndexOf('no container hosting saved') | Should -BeLessThan $i
         $script:Up.IndexOf("throw ('Missing: {0}.") | Should -BeLessThan $i
+    }
+    It '3.1.121: an install whose database is not updated yet is refused before the updater job is touched' {
+        $a = $script:Up.IndexOf('Assert-SISettingStoreCurrent -Store $inst.Store'); $a | Should -BeGreaterThan 0
+        $a | Should -BeLessThan $script:Up.IndexOf("Install-SIUpdaterJob.ps1')")
+        # a check of setup, loaded by the script itself: the engine never asks it, so its database identity needs no right for it
+        $l = $script:Up.IndexOf("'_shared', 'SI-SettingStoreCurrent.ps1'"); $l | Should -BeGreaterThan 0; $l | Should -BeLessThan $a
     }
     It 'without -Apply: the plan only -- it returns before the installer' {
         $script:Up.IndexOf('nothing changed -- re-run with -Apply') | Should -BeLessThan $script:Up.IndexOf("Install-SIUpdaterJob.ps1')")

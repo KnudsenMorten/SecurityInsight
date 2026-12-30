@@ -145,7 +145,7 @@ function Get-SIUpdaterFailures {
 }
 
 # a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
-$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827', 'si-upd-0832', 'si-upd-0830', 'si-upd-0833'); Steps = @('updater-wake', 'build-pool') }
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827', 'si-upd-0832', 'si-upd-0830', 'si-upd-0833', 'si-upd-0834'); Steps = @('updater-wake', 'build-pool') }
 # the steps of the roll itself (its database, templates, build, roll and restore)
 $script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
 
@@ -165,6 +165,24 @@ function Get-SIUpdaterRollFailures {
        one of the roll's own steps, and no warning. #>
     param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @(), [int]$Skip = 0)
     @(@($Failures | Where-Object { $_ }) | Select-Object -Skip $Skip | Where-Object { $script:SIUpdaterRollSteps -contains "$($_.Step)" -and -not (Test-SIUpdaterFailureWarning $_) })
+}
+
+function Get-SIUpdaterHoldShort {
+    <# PURE. 3.1.121: a HELD update (si-upd-0828 / 0829 / 0831 / 0835) among -Failures as the short text of the update state row, which the
+       web app says in full (UpdateStateReader.cs HeldText): 'held <code>', for 0828 with the settings' names -- never a value, never a
+       scope -- as many whole names as fit, then '+N'. '' = no hold. At most 88 characters (the row shortens a text over 90). #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @())
+    $f = @(@($Failures | Where-Object { $_ }) | Where-Object { "$($_.Code)" -in @('si-upd-0828', 'si-upd-0829', 'si-upd-0831', 'si-upd-0835') })[-1]
+    if (-not $f) { return '' }
+    $out = 'held ' + [string]$f.Code
+    if ([string]$f.Code -ne 'si-upd-0828' -or "$($f.Text)" -notmatch '\(first: (.+?)\); nothing was changed') { return $out }
+    $names = @($Matches[1] -split '\), ' | ForEach-Object { ($_ -replace '\s*\(.*$', '').Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.:-]{1,80}$' } | Select-Object -Unique)
+    $all = $names.Count
+    if ("$($f.Text)" -match 'is held: (\d+) value') { $all = [Math]::Max($all, [int]$Matches[1]) }
+    $shown = @()
+    foreach ($n in $names) { if (($out + ': ' + ((@($shown) + $n) -join ', ')).Length -gt 83) { break }; $shown += $n }
+    if (-not $shown.Count) { return $out }
+    $out + ': ' + ($shown -join ', ') + $(if ($all -gt $shown.Count) { ' +{0}' -f ($all - $shown.Count) } else { '' })
 }
 
 function Get-SIUpdaterFailureCause {

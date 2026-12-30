@@ -48,7 +48,7 @@ BeforeAll {
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
 }
 
-Describe 'the gate: the shipped merge rules leave no duplicate' {
+Describe 'the gate: the shipped merge rules leave no duplicate' -Tag 'database' {
     It 'the shipped template has a live fold rule and the key groups -- the check has something to check' {
         @(Test-SIRecommendationEquivalence -Document $script:Doc).Count | Should -Be 0
         @($script:Idx.Folds | ForEach-Object { $_.Group }) | Should -Contain 'mdc-update-software-on-mde-cve'

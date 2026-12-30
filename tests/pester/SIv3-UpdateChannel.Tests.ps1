@@ -13,8 +13,10 @@
 #>
 
 BeforeAll {
+    $global:SI_InstallNames = [pscustomobject]@{ acr = 'acrsi' }   # DATA-SI3-043: the registry is the install record's (the job's SI_UPDATER_ACR is never read)
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
+    Mock Get-SIUpdaterRegistryProblem { '' }   # 3.1.115 review B-S1: the run's check of the record's registry in its own resource group (its own test: SIv3-InstallTopology)
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     $script:Source = 'https://feedacct.blob.core.windows.net/si-src-internal?sv=2024-01-01&si=srcread&sr=c&sig=TOPSECRETSIG'
     $script:Env = { param([hashtable]$Extra = @{})
@@ -26,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'the manual-deploy mark (pure)' {
+Describe 'the manual-deploy mark (pure)' -Tag 'none' {
     It 'a manual-deploy mark: fresh = locked; older than 3 h = a deploy that died, ignored and said so; none = free' {
         $now = [datetime]::new(2026, 10, 5, 17, 0, 0, [DateTimeKind]::Utc)
         (Test-SIUpdaterDeployLock -Value '2026-10-05T16:30:00Z fast-deploy-r1' -NowUtc $now).Locked | Should -BeTrue

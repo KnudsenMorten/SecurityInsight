@@ -2939,6 +2939,54 @@ function Send-SIDataOutContractTestBatch {
     [string]$t.BatchState
 }
 
+function New-SIDataOutLengthNote {
+    <#
+        THE LONGEST VALUE PER COLUMN, NOTED WHILE THE SEND BUILDS ITS ROWS. The contract writer builds every row of the output on
+        every run, so the daily ServiceNow check need not build them all again to know whether a value is longer than its column.
+        One entry per column, no row kept; the same measure the check makes itself (Add-SISnowLengthMeasure), over the item pages.
+        $null = not noted here (no settings database, or the ServiceNow helpers are not installed). Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Session)
+    try {
+        if (-not $W.Store -or $W.WhatIf -or $Session.Unavailable) { return $null }
+        foreach ($f in 'New-SISnowLengthMeasure', 'Add-SISnowLengthMeasure', 'Write-SISnowLengthFigures') { if (-not (Get-Command -Name $f -ErrorAction SilentlyContinue)) { return $null } }
+        $lim = @{}
+        if ($Session.Check -and $Session.Check.Columns -and $Session.Check.Columns.Read) { $lim = Get-SISnowColumnLimits -Columns $Session.Check.Columns.Columns }
+        @{ Measure = (New-SISnowLengthMeasure); Limits = $lim; Watch = (New-Object System.Diagnostics.Stopwatch); Failed = $false }
+    } catch { $null }
+}
+
+function Add-SIDataOutLengthNote {
+    <# One built page into the note (New-SIDataOutLengthNote), before it is sent. A failure ends the noting, said once; the send
+       goes on exactly the same. Never throws. #>
+    param([AllowNull()]$Note, [AllowNull()]$Page, [Parameter(Mandatory)][hashtable]$W)
+    if ($null -eq $Note -or $Note.Failed -or $null -eq $Page) { return }
+    try {
+        $Note.Watch.Start()
+        Add-SISnowLengthMeasure -Measure $Note.Measure -Rows @($Page.Rows) -NameCol ([string]$W.NameCol) -Limits $Note.Limits
+        $Note.Watch.Stop()
+    } catch {
+        $Note.Failed = $true
+        try { & $W.Log 'WARN' ('{0}: the longest value of each column is not noted this run ({1}) -- the send is not affected; the daily ServiceNow check uses the figures of an earlier send' -f $W.Label, $_.Exception.Message) } catch { }
+    }
+}
+
+function Save-SIDataOutLengthNote {
+    <# The note, recorded for the daily check (Write-SISnowLengthFigures). -Complete: every row was read. A send that stopped
+       before its first page leaves nothing. Never throws, never changes the send. #>
+    param([AllowNull()]$Note, [Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Session, [bool]$Complete)
+    if ($null -eq $Note -or $Note.Failed) { return }
+    try {
+        if (-not $Complete -and [long]$Note.Measure.Rows -eq 0) { return }
+        $why = $(if ($Complete) { '' } else { 'the send stopped before every row was read' })
+        $e = Write-SISnowLengthFigures -Store $W.Store -Output ([string]$W.OutputId) -Table ([string]$Session.Table) -Connector ([string]$Session.Connector) -Measure $Note.Measure -Complete:$Complete -Why $why `
+                -DataRun (Get-SIDataOutDataRun -Store $W.Store) -Version (Get-SISnowSiVersion) -Seconds $Note.Watch.Elapsed.TotalSeconds
+        if ($e) { & $W.Log 'WARN' ('{0}: the longest value of each column could not be recorded ({1}) -- the send is not affected; the daily ServiceNow check uses the figures of an earlier send' -f $W.Label, $e); return }
+        & $W.Log 'INFO' ('{0}: the longest value of {1} column(s) noted over {2:N0} row(s) in {3:N1} s{4}' -f $W.Label, $Note.Measure.Columns.Count, [long]$Note.Measure.Rows, $Note.Watch.Elapsed.TotalSeconds,
+            $(if ($Complete) { ' -- the daily ServiceNow check compares them with the columns' } else { (' -- {0}, so the daily ServiceNow check does not use them' -f $why) }))
+    } catch { try { & $W.Log 'WARN' ('{0}: the longest value of each column could not be recorded ({1}) -- the send is not affected' -f $W.Label, $_.Exception.Message) } catch { } }
+}
+
 function Invoke-SIDataOutSnowContract {
     <#
         #914 ONE CONTRACT OUTPUT, ONE RUN (Invoke-SIDataOutWriter's ServiceNow branch): the request (a resync or a test
@@ -2950,7 +2998,8 @@ function Invoke-SIDataOutSnowContract {
           # #1044 (2) THE FULL-DATA PRE-FLIGHT: with -MeasureInto (New-SISnowLengthMeasure) every page is built exactly as the push
           # builds it (the scope, the action, the map, the envelope) and MEASURED -- no session, no batch, no row sent, no state
           # read for sending and none written. -MeasureLimits: the column lengths (column, lower case -> max) for the counts.
-          $MeasureInto, [System.Collections.IDictionary]$MeasureLimits)
+          # -MeasureUntil (UTC): a time limit -- past it no further page is built and the answer is Ok = $false, TimedOut = $true.
+          $MeasureInto, [System.Collections.IDictionary]$MeasureLimits, [datetime]$MeasureUntil = [datetime]::MaxValue)
     $e = $W.Entry; $out = [string]$e.output
     if (-not $W.ContainsKey('CutHeldKeys') -or $null -eq $W.CutHeldKeys) { $W.CutHeldKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal) }
     if (-not $W.ContainsKey('Replaced') -or $null -eq $W.Replaced) { $W.Replaced = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal) }
@@ -3011,6 +3060,7 @@ function Invoke-SIDataOutSnowContract {
         if (Get-Command -Name Get-SISnowBatchId -ErrorAction SilentlyContinue) { try { $W.BatchId = [string](Get-SISnowBatchId -RunId $W.RunId -Output $out) } catch { } }
         $mp = 0L
         while ($null -ne ($mpg = Get-SIDataOutNextPage -Cursor $W.Cursor)) {
+            if ([datetime]::UtcNow -ge $MeasureUntil) { return [pscustomobject]@{ Ok = $false; Why = 'the time limit was reached before every row was read'; Pages = $mp; Rows = [long]$MeasureInto.Rows; Measured = $false; TimedOut = $true } }
             $mr = Invoke-SIDataOutContractPage -W $W -Items @($mpg.Items) -NoState; $mpg = $null
             if ($null -ne $mr) { $mp++; Add-SISnowLengthMeasure -Measure $MeasureInto -Rows @($mr.Rows) -NameCol ([string]$W.NameCol) -Limits $MeasureLimits }
             $mr = $null
@@ -3094,6 +3144,8 @@ function Invoke-SIDataOutSnowContract {
         }
     }
     $pgIn = $first
+    # the longest value per column, noted from the rows as they are built (the daily ServiceNow check reads it)
+    $lenNote = New-SIDataOutLengthNote -W $W -Session $sn; $allRead = $false
     # #1043 a push that is over (failed / held / rows not accepted) is said AT ONCE and reads no further page
     $nPages = 0L
     while ($true) {
@@ -3101,17 +3153,19 @@ function Invoke-SIDataOutSnowContract {
         if ($null -eq $pgIn) {
             Step-SIDataOutProgress -Progress $prog -Phase read
             $pgIn = Get-SIDataOutNextPage -Cursor $W.Cursor
-            if ($null -eq $pgIn) { break }
+            if ($null -eq $pgIn) { $allRead = $true; break }
         }
         Step-SIDataOutProgress -Progress $prog -Phase build -RowsRead (@($pgIn.Items).Count)
         if ($pgIn.ContainsKey('FrozenByList') -and @($pgIn.FrozenByList).Count -and $W.ContainsKey('FrozenByList')) { $null = Add-SIDataOutKeys -Set $W.FrozenByList -Keys ([string[]]@($pgIn.FrozenByList)) }
         $r = Invoke-SIDataOutContractPage -W $W -Items @($pgIn.Items) -Frozen ([string[]]@($pgIn.Frozen)); $pgIn = $null
         if ($prog -and $null -ne $r) { Step-SIDataOutProgress -Progress $prog -ItemsBuilt (@($r.Rows).Count) }
         if ($null -ne $r) { $nPages++ }
+        Add-SIDataOutLengthNote -Note $lenNote -Page $r -W $W
         & $send $r
         $r = $null
     }
     Write-SIDataOutProgress -Progress $prog
+    Save-SIDataOutLengthNote -Note $lenNote -W $W -Session $sn -Complete $allRead
     # what was sent before and is not in this run's items
     $W.PrevAfter = ''; $W.PrevDone = $false
     while (-not (Write-SIDataOutSnowStop -Session $sn -Log $W.Log -Label $W.Label -Pages $nPages)) {
@@ -3329,8 +3383,8 @@ function Invoke-SIDataOutWriter {
         [scriptblock]$ProgressClock,
         # #1044 (2) the full-data pre-flight of a ServiceNow contract output: the pages built as the push builds them and measured
         # into -MeasureInto (New-SISnowLengthMeasure) -- nothing sent, no batch, no state, no run recorded. Returns
-        # @{ Ok; Why; Pages; Rows; Measured } instead of a run result.
-        $MeasureInto, [System.Collections.IDictionary]$MeasureLimits
+        # @{ Ok; Why; Pages; Rows; Measured } instead of a run result. -MeasureUntil (UTC): its time limit.
+        $MeasureInto, [System.Collections.IDictionary]$MeasureLimits, [datetime]$MeasureUntil = [datetime]::MaxValue
     )
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
     $id = [string]$Entry.output
@@ -3440,7 +3494,7 @@ function Invoke-SIDataOutWriter {
             $W.BatchId = ''; $W.Resync = $false; $W.Scope = $null; $W.CiCheck = $false; $W.CiScope = $null; $W.Contract = $true; $W.ContractGone = (New-Object System.Collections.Generic.List[string]); $W.SentWritten = 0; $W.SentUpdated = 0
             $W.CutHeldKeys = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal))
             # #1044 (2) measured only: returned before anything is recorded (the finally clears the key sets)
-            if ($null -ne $MeasureInto) { return (Invoke-SIDataOutSnowContract -W $W -MeasureInto $MeasureInto -MeasureLimits $MeasureLimits) }
+            if ($null -ne $MeasureInto) { return (Invoke-SIDataOutSnowContract -W $W -MeasureInto $MeasureInto -MeasureLimits $MeasureLimits -MeasureUntil $MeasureUntil) }
             $dw = Invoke-SIDataOutSnowContract -W $W -SnowConnect $SnowConnect
             $sent.Written = [int]$W.SentWritten; $sent.Updated = [int]$W.SentUpdated
         }
@@ -3574,6 +3628,8 @@ function Invoke-SIDataOutWriter {
             if ($W.OwnCarry) { Clear-SIDataOutKeySet -Set $W.CarrySet }
         }
     }
+    # a measure that failed is no run of the output: nothing was to be sent, so no failed run is said or recorded
+    if ($null -ne $MeasureInto) { return [pscustomobject]@{ Ok = $false; Why = $(if ($res.Why) { [string]$res.Why } else { 'the output could not be built' }); Pages = 0L; Rows = [long]$MeasureInto.Rows; Measured = $false } }
     # #1043 the end of the output's progress: the time of every phase (the final line, the batch row's last progress) and
     # the stalls as a note on the run record. Never fails the output.
     if ($W -and $W.ContainsKey('Progress') -and $W.Progress) {
@@ -3749,7 +3805,8 @@ SELECT @rows AS PublishedRows, @pub AS PublishedHas, @ci AS CiHas;
 #  The pilot's first push found a too-long value only INSIDE the push, one page at a time. The check at connector set-up
 #  (Verify), the daily check and the check after an update now measure EVERY row the push would send -- built by the
 #  push's own path (Invoke-SIDataOutWriter -> Invoke-SIDataOutSnowContract -MeasureInto), nothing sent -- against the
-#  table's column lengths, before the push day.
+#  table's column lengths, before the push day. Since 2026-12-28 only Verify does that every time: the send notes the longest
+#  value per column itself (New-SIDataOutLengthNote), and the daily check compares that with the columns.
 # =====================================================================================================================
 
 function Get-SIDataOutDataRunSql {
@@ -3780,13 +3837,28 @@ function Measure-SIDataOutSnowLengths {
         ONE ServiceNow contract output, measured on the FULL data: every page read from the data database (-Invoke), built by
         the push's own path and measured (Add-SISnowLengthMeasure) -- per column the longest value, its record and, with
         -Limits (column, lower case -> max length), how many are longer. Nothing is sent, no batch is opened, no state and no
-        run is recorded. Returns @{ Ok; Why; Measure (New-SISnowLengthMeasure); Pages; DataRun }. Never throws.
+        run is recorded. Returns @{ Ok; Why; Measure (New-SISnowLengthMeasure); Pages; DataRun; TimedOut }. Never throws.
+        -TimeLimitSec: 0 = no limit (Verify). Else no page is built past it, and every read of the data database gets the time
+        that is left as its own limit; a measure that is not finished then is Ok = $false with TimedOut = $true.
         -Store: the settings database (the scope, the state each action is decided from); -Model / -Catalog / -Disabled*: tests.
     #>
     param([Parameter(Mandatory)][string]$Output, [Parameter(Mandatory)][scriptblock]$Invoke, $Store, [System.Collections.IDictionary]$Limits,
-          $Model, [object[]]$Catalog, [scriptblock]$Log, $DisabledPolicy, [string[]]$DisabledCis, [int]$PageSize = 5000)
+          $Model, [object[]]$Catalog, [scriptblock]$Log, $DisabledPolicy, [string[]]$DisabledCis, [int]$PageSize = 5000, [double]$TimeLimitSec = 0)
     if (-not $Log) { $Log = { param($l, $m) } }
     $acc = New-SISnowLengthMeasure
+    $until = [datetime]::MaxValue
+    if ($TimeLimitSec -gt 0) {
+        $until = [datetime]::UtcNow.AddSeconds($TimeLimitSec)
+        # SICommandTimeoutSec: the data database's own limit for one call (New-SIDataSqlInvoke; never sent as a parameter)
+        $inner = $Invoke
+        $Invoke = {
+            param($sql, $p, $mode)
+            $q = @{}; if ($p) { foreach ($k in @($p.Keys)) { $q[$k] = $p[$k] } }
+            $q['SICommandTimeoutSec'] = [int][Math]::Max(1, [Math]::Ceiling(($until - [datetime]::UtcNow).TotalSeconds))
+            & $inner $sql $q $mode
+        }.GetNewClosure()
+    }
+    $late = { param($built) 'the time limit of {0:0.#} minutes was reached after {1:N0} row(s)' -f ($TimeLimitSec / 60), [long]$built }
     try {
         if (-not (Test-SIDataOutContractOutput -Output $Output)) { return [pscustomobject]@{ Ok = $false; Why = ('{0} is not a ServiceNow output' -f $Output); Measure = $null; Pages = 0L; DataRun = '' } }
         if (-not $Catalog) { $Catalog = Get-SIDataOutCatalog }
@@ -3806,14 +3878,17 @@ function Measure-SIDataOutSnowLengths {
         }
         $dataRun = Get-SIDataOutDataRun -Store $Store
         $cur = New-SIDataOutItemCursor -Invoke $Invoke -Grain ([string]$map.grain) -Disabled $doDisabled -PageSize $PageSize
-        $r = Invoke-SIDataOutWriter -Entry $e -Map $map -Cursor $cur -ValueMaps $vm -Store $Store -Log $Log -Selected -NoProgress -PageSize $PageSize -MeasureInto $acc -MeasureLimits $Limits
+        $r = Invoke-SIDataOutWriter -Entry $e -Map $map -Cursor $cur -ValueMaps $vm -Store $Store -Log $Log -Selected -NoProgress -PageSize $PageSize -MeasureInto $acc -MeasureLimits $Limits -MeasureUntil $until
         if (-not $r -or -not $r.PSObject.Properties['Measured'] -or -not $r.Ok) {
             $why = if ($r -and $r.PSObject.Properties['Why'] -and $r.Why) { [string]$r.Why } else { 'the output could not be built' }
-            return [pscustomobject]@{ Ok = $false; Why = $why; Measure = $null; Pages = 0L; DataRun = $dataRun }
+            $timedOut = ($TimeLimitSec -gt 0 -and [datetime]::UtcNow -ge $until)
+            if ($timedOut) { $why = & $late $acc.Rows }
+            return [pscustomobject]@{ Ok = $false; Why = $why; Measure = $null; Pages = 0L; DataRun = $dataRun; TimedOut = $timedOut }
         }
         [pscustomobject]@{ Ok = $true; Why = ''; Measure = $acc; Pages = [long]$r.Pages; DataRun = $dataRun }
     } catch {
-        [pscustomobject]@{ Ok = $false; Why = [string]$_.Exception.Message; Measure = $null; Pages = 0L; DataRun = '' }
+        $timedOut = ($TimeLimitSec -gt 0 -and [datetime]::UtcNow -ge $until)
+        [pscustomobject]@{ Ok = $false; Why = $(if ($timedOut) { & $late $acc.Rows } else { [string]$_.Exception.Message }); Measure = $null; Pages = 0L; DataRun = ''; TimedOut = $timedOut }
     }
 }
 

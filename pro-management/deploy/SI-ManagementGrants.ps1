@@ -26,6 +26,7 @@ $script:WebWriteGrants = @(
     @{ Object = 'cfg.ConfigBackupImport';      Verbs = 'EXECUTE' }          # #404 CONFIG-1.3: the backups are written only through their procedures
     @{ Object = 'cfg.ConfigBackupPin';         Verbs = 'EXECUTE' }
     @{ Object = 'cfg.ConfigBackupTake';        Verbs = 'EXECUTE' }
+    @{ Object = 'cfg.CmdbServiceNumberTake';   Verbs = 'EXECUTE' }      # a new business service takes the next number (the sequence itself is never granted)
     @{ Object = 'cfg.Connector';               Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.Department';              Verbs = 'INSERT, UPDATE' }
     @{ Object = 'cfg.DepartmentAdvisor';       Verbs = 'INSERT, UPDATE' }
@@ -37,7 +38,7 @@ $script:WebWriteGrants = @(
     @{ Object = 'cfg.Exemption';               Verbs = 'INSERT, UPDATE' }
     @{ Object = 'cfg.ExemptionMail';           Verbs = 'INSERT' }
     @{ Object = 'cfg.ExemptionRequest';        Verbs = 'INSERT, UPDATE' }
-    @{ Object = 'cfg.ExemptionRequestItem';    Verbs = 'INSERT' }
+    @{ Object = 'cfg.ExemptionRequestItem';    Verbs = 'INSERT, UPDATE' }   # an approval writes its exemption's id on the request's rows
     @{ Object = 'cfg.FindingComment';          Verbs = 'INSERT' }
     @{ Object = 'cfg.FindingTask';             Verbs = 'INSERT, UPDATE' }
     @{ Object = 'cfg.FindingTaskHistory';      Verbs = 'INSERT' }
@@ -89,13 +90,7 @@ $script:WebWriteGrants = @(
     @{ Object = 'cmdbsync.AssetLifecycleEvent'; Verbs = 'INSERT' }   # #406: ... with who and why
 )
 
-# Writes an earlier release granted the web app and this one no longer needs -- REVOKED from the web identity by the
-# install and by every update, so an install upgraded from that release loses them too (a GRANT list alone never takes
-# a right away). cfg.InstallState: the web app writes its rows only through procedures (MAIL-1 confirmation, the v2.2 import check's confirmation (cfg.V1ParityConfirm), the
-# install-key claim); the licence, the ring, the update state and the proven mail restriction are not the web app's.
-$script:WebRevokedWrites = @(
-    'INSERT, UPDATE ON OBJECT::cfg.InstallState'
-)
+# A write an earlier release granted the web app and this one does not need stays (owner 2026-12-27: no right is taken away).
 
 function Get-SIManagementSid {
     <# PURE. The database SID of an Entra identity by its client id (CREATE USER ... WITH SID = <this>, TYPE = E). #>
@@ -128,10 +123,6 @@ IF DATABASE_PRINCIPAL_ID(N'si_setting_writer') IS NOT NULL EXEC (N'ALTER ROLE si
 "@
         foreach ($g in $script:WebWriteGrants) {
             $sql += "`nIF OBJECT_ID(N'$($g.Object)') IS NOT NULL EXEC (N'GRANT $($g.Verbs) ON OBJECT::$($g.Object) TO [$n]');"
-        }
-        foreach ($r in $script:WebRevokedWrites) {
-            $obj = ($r -split 'OBJECT::')[1]
-            $sql += "`nIF OBJECT_ID(N'$obj') IS NOT NULL EXEC (N'REVOKE $r FROM [$n]');"
         }
         $sql += "`n"
     }

@@ -20,9 +20,9 @@
 #>
 [CmdletBinding()]
 param(
-    # config\SecurityInsight.custom.ps1 is GITIGNORED, so a git worktree never receives it. Default to
-    # the canonical tree's copy, the same way Measure-SICorrelationCoverage.ps1 does.
-    [string] $ConfigPath = 'C:\SCRIPTS\AutomateIT\SOLUTIONS\SecurityInsight\config\SecurityInsight.custom.ps1'
+    # config\SecurityInsight.custom.ps1 of the tree this script is in. It is GITIGNORED, so a git worktree never
+    # receives it: there, name the file with -ConfigPath.
+    [string] $ConfigPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\SecurityInsight.custom.ps1')
 )
 
 $ErrorActionPreference = 'Stop'

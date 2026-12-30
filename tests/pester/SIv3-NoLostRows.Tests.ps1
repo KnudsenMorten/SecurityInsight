@@ -54,7 +54,7 @@ BeforeAll {
     }
 }
 
-Describe 'A. a one-item list stays a list from the profile to SI_CI_CL' {
+Describe 'A. a one-item list stays a list from the profile to SI_CI_CL' -Tag 'none' {
     It 'parse_json keeps a bare one-item text as the value (it used to drop it)' {
         $v = [System.Collections.Generic.List[object]]::new(); $v.Add('Global Administrator')
         $out = Invoke-SINormalizeOp -Values $v -Op 'parse_json' -Arg '' -ValueMaps $null

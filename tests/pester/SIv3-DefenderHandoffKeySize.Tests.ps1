@@ -26,7 +26,7 @@ BeforeAll {
     $script:Hashed = 'strcat("h", tostring(hash(strcat('
 }
 
-Describe 'both graph recommendation reports compare the hand-off pairs as short hashes' {
+Describe 'both graph recommendation reports compare the hand-off pairs as short hashes' -Tag 'none' {
     It 'the report blocks are found' {
         @($script:Graph | Where-Object { $_.Length -gt 1000 }).Count | Should -Be 2
     }

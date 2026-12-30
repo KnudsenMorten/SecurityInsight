@@ -57,7 +57,7 @@ AfterAll {
 }
 
 # ============================================================================
-Describe 'audit #29 -- an unparseable rule file is reported, not just skipped' {
+Describe 'audit #29 -- an unparseable rule file is reported, not just skipped' -Tag 'none' {
 # ============================================================================
 
     It 'the corrupted shape really is invalid YAML (pins the reproduction)' {

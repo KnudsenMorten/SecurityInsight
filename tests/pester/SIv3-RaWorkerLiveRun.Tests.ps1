@@ -42,7 +42,7 @@ BeforeAll {
 
 AfterAll { $global:SettingsPath = $null; $script:AutoBucketWriteGate = $null }
 
-Describe 'is this worker''s run the live one? (Test-RAScaleOutRunLive, fail closed)' {
+Describe 'is this worker''s run the live one? (Test-RAScaleOutRunLive, fail closed)' -Tag 'none' {
     It 'live: not closed, the manifest is there, its collection is Loading' {
         (Test-RAScaleOutRunLive -Store (New-LiveRun) -Engine 'ra-detailed' -RunId 'ct-1' -CollectionState { 'Loading' }).Live | Should -BeTrue
         (Test-RAScaleOutRunLive -Store (New-LiveRun) -Engine 'ra-detailed' -RunId 'ct-1').Live | Should -BeTrue -Because 'before the collection is attached only the store is asked'

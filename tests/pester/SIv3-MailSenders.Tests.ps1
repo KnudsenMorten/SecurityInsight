@@ -26,7 +26,7 @@ BeforeAll {
     }
 }
 
-Describe 'only the identities of the jobs that send mail get the right' {
+Describe 'only the identities of the jobs that send mail get the right' -Tag 'none' {
     It 'an install as shipped: the engine''s and the updater''s identity, and nobody else -- the support read identity gets nothing' {
         $ids = 'id-si-engine', 'id-si-updater', 'id-si-web', 'id-si-mcp', 'id-si-tagging', 'id-si-dbinit', 'id-si-sql', 'id-si-keys', 'id-si-support-read'
         $jobs = @(

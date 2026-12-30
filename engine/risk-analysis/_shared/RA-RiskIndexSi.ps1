@@ -33,9 +33,22 @@
 #  PowerShell 7 (v3); written 5.1-safe. Pure functions except Get-SIRiskIndexTranslation (reads the shipped table once).
 #######################################################################################################
 
-$script:SIRiskIndexSiColumns = @('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class',
-    'si_severity', 'VulnerabilityBase', 'si_tier', 'AssetBase', 'Comments', 'Precedence')
-$script:SIRiskIndexSiMatchers = @('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class')
+# (3.1.116) the columns are read through functions, never $script:X: PowerShell resolves $script: at RUN time, in the script that
+# CALLS the function. setup\Import-SIProSettings.ps1 -Apply -CreateSchema loads this file (through the settings layer) and runs
+# setup\Publish-SITemplates.ps1, which finds the functions loaded, skips its own load and read NO columns: a customer's own risk
+# index row stored under the v2.2 columns was carried over EMPTY.
+# ($script:SIRiskIndexV22Columns, ...TranslationPath, ...TranslationDefault and ...TranslationCache stay: no script reads them through
+# functions another script loaded -- the carry-over passes its -Translation, SI-ProConfig.ps1 has the v2.2 columns of its own, and
+# the risk analysis loads this file itself)
+function Get-SIRiskIndexSiColumns {
+    <# PURE. The columns of the risk index keyed by the SI fields, in the file's order. #>
+    @('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class',
+      'si_severity', 'VulnerabilityBase', 'si_tier', 'AssetBase', 'Comments', 'Precedence')
+}
+function Get-SIRiskIndexSiMatchers {
+    <# PURE. The six columns a row is matched on (the first of the columns). #>
+    @('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class')
+}
 $script:SIRiskIndexV22Columns = @('SecurityDomain', 'Category', 'SubCategory', 'ConfigurationId', 'SecuritySeverity',
     'RiskConsequenceScore_SecuritySeverity', 'CriticalityTierLevel', 'RiskProbablityScore_CriticialityTierLevel')
 $script:SIRiskIndexTranslationPath = [System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))), 'risk-analysis-detection', 'riskscore.index.translation.locked.json')
@@ -117,21 +130,22 @@ function ConvertTo-SIRiskIndexSiRow {
        ConvertTo-SIRiskIndexSiRows (the ladder needs every row). #>
     param([Parameter(Mandatory)]$Row, [hashtable]$Translation)
     if (-not $Translation) { $Translation = Get-SIRiskIndexTranslation }
-    $o = [ordered]@{}; foreach ($c in $script:SIRiskIndexSiColumns) { $o[$c] = '' }
+    $siCols = @(Get-SIRiskIndexSiColumns)
+    $o = [ordered]@{}; foreach ($c in $siCols) { $o[$c] = '' }
     if (Test-SIRiskIndexV22Form @($Row)) {
         foreach ($src in $Translation.columns.Keys) {
             $dst = [string]$Translation.columns[$src]
             if ($o.Contains($dst)) { $o[$dst] = ConvertTo-SIRiskIndexSiValue -Column $dst -Value (Get-SIRiskIndexCellSi $Row $src) -Translation $Translation }
         }
     } else {
-        foreach ($c in $script:SIRiskIndexSiColumns) { $o[$c] = Get-SIRiskIndexCellSi $Row $c }
+        foreach ($c in $siCols) { $o[$c] = Get-SIRiskIndexCellSi $Row $c }
     }
     return $o
 }
 
 function ConvertTo-SIRiskIndexSiRows {
     <#
-        PURE. Index rows -> SI-keyed rows ([ordered] dictionaries with $script:SIRiskIndexSiColumns), in first-match order.
+        PURE. Index rows -> SI-keyed rows ([ordered] dictionaries with the columns of Get-SIRiskIndexSiColumns), in first-match order.
           * SI rows (AssetBase / VulnerabilityBase columns): kept, ordered by Precedence (stable)
           * v2.2 rows: a file without Precedence is converted by the v2.2 ladder first (ConvertTo-SIRiskIndexFirstMatch),
             then every row is translated column by column (riskscore.index.translation.locked.json), keeping its order
@@ -141,12 +155,13 @@ function ConvertTo-SIRiskIndexSiRows {
     $rows = @($Rows | Where-Object { $null -ne $_ })
     if ($rows.Count -eq 0) { return }
     if (-not $Translation) { $Translation = Get-SIRiskIndexTranslation }
+    $siCols = @(Get-SIRiskIndexSiColumns)
     $out = [System.Collections.Generic.List[object]]::new()
     if (Test-SIRiskIndexV22Form $rows) {
         $ordered = @()
         if (Get-Command -Name Get-SIRiskIndexOrderedRows -ErrorAction SilentlyContinue) { $ordered = @(Get-SIRiskIndexOrderedRows -Rows $rows) } else { $ordered = $rows }
         foreach ($r in $ordered) {
-            $o = [ordered]@{}; foreach ($c in $script:SIRiskIndexSiColumns) { $o[$c] = '' }
+            $o = [ordered]@{}; foreach ($c in $siCols) { $o[$c] = '' }
             foreach ($src in $Translation.columns.Keys) {
                 $dst = [string]$Translation.columns[$src]
                 if (-not $o.Contains($dst)) { continue }
@@ -162,7 +177,7 @@ function ConvertTo-SIRiskIndexSiRows {
         }
         $idx = [int[]](0..($rows.Count - 1))
         foreach ($i in @($idx | Sort-Object -Property @{ Expression = { $keys[$_] } }, @{ Expression = { $_ } })) {
-            $o = [ordered]@{}; foreach ($c in $script:SIRiskIndexSiColumns) { $o[$c] = (Get-SIRiskIndexCellSi $rows[$i] $c) }
+            $o = [ordered]@{}; foreach ($c in $siCols) { $o[$c] = (Get-SIRiskIndexCellSi $rows[$i] $c) }
             $out.Add($o)
         }
     }
@@ -178,6 +193,7 @@ function New-SIRiskIndexSiRules {
     #>
     param([AllowEmptyCollection()][object[]]$OrderedRows)
     $res = @{}
+    $matchCols = @(Get-SIRiskIndexSiMatchers)
     foreach ($kind in 'Asset', 'Vulnerability') {
         $scoreCol = 'AssetBase'; $vCol = 'si_tier'
         if ($kind -eq 'Vulnerability') { $scoreCol = 'VulnerabilityBase'; $vCol = 'si_severity' }
@@ -188,7 +204,7 @@ function New-SIRiskIndexSiRules {
             $s = Get-SIRiskIndexCellSi $r $scoreCol
             if ([string]::IsNullOrWhiteSpace($s)) { continue }
             $m = New-Object 'object[]' 7
-            for ($i = 0; $i -lt 6; $i++) { $v = (Get-SIRiskIndexCellSi $r $script:SIRiskIndexSiMatchers[$i]).Trim(); $m[$i] = $(if ($v -eq '') { $null } else { $v.ToLowerInvariant() }) }
+            for ($i = 0; $i -lt 6; $i++) { $v = (Get-SIRiskIndexCellSi $r $matchCols[$i]).Trim(); $m[$i] = $(if ($v -eq '') { $null } else { $v.ToLowerInvariant() }) }
             $vv = (Get-SIRiskIndexCellSi $r $vCol).Trim(); $m[6] = $(if ($vv -eq '') { $null } else { $vv.ToLowerInvariant() })
             $n = 0.0
             [void][double]::TryParse($s.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)
@@ -347,11 +363,12 @@ function ConvertTo-SIRiskIndexSiCsvText {
     param([AllowEmptyCollection()][object[]]$OrderedRows)
     $q = { param([string]$s) if ($s -match '[",\r\n]' -or $s -ne $s.Trim()) { '"' + $s.Replace('"', '""') + '"' } else { $s } }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add(($script:SIRiskIndexSiColumns -join ','))
+    $siCols = @(Get-SIRiskIndexSiColumns)
+    $lines.Add(($siCols -join ','))
     $k = 0
     foreach ($r in @($OrderedRows)) {
         $k++
-        $lines.Add((@(foreach ($c in $script:SIRiskIndexSiColumns) { if ($c -eq 'Precedence') { [string]$k } else { & $q (Get-SIRiskIndexCellSi $r $c) } }) -join ','))
+        $lines.Add((@(foreach ($c in $siCols) { if ($c -eq 'Precedence') { [string]$k } else { & $q (Get-SIRiskIndexCellSi $r $c) } }) -join ','))
     }
     ($lines.ToArray() -join "`r`n") + "`r`n"
 }

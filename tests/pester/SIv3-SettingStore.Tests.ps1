@@ -50,7 +50,7 @@ BeforeAll {
     }
 }
 
-Describe 'the procedure''s control list is the catalog''s (offline)' {
+Describe 'the procedure''s control list is the catalog''s (offline)' -Tag 'database' {
     It 'every catalog control entry is in cfg.SettingSet with its failSafe, and nothing else' {
         $cat = (Get-Content -Raw (Join-Path $script:SIRoot 'config\settings.catalog.locked.json') | ConvertFrom-Json).settings
         $want = @{}

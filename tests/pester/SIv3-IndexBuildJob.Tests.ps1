@@ -81,7 +81,7 @@ BeforeAll {
     }
 }
 
-Describe '#1111 the index build job: one index, the right statement, one outcome' {
+Describe '#1111 the index build job: one index, the right statement, one outcome' -Tag 'database' {
     It 'a waiting FILTERED index is built from its statement under the install''s lock: built, the rate recorded, the lock released, ONE outcome line' {
         $w = New-W
         $r = Invoke-Job $w
@@ -293,7 +293,7 @@ Describe '#1111 the updater: no index-build mode; it takes the job''s lock at on
         $sql = Get-SIUpdaterRunGateSql
         $sql | Should -Match ([regex]::Escape('OR (@TakeFrom IS NOT NULL AND Holder LIKE @TakeFrom)'))
         $cap = [pscustomobject]@{ P = $null }
-        $store = [pscustomobject]@{ Invoke = { param($q, $p, $mode) $cap.P = $p; , @(@{ Verdict = 'Go'; RunId = $null }) }.GetNewClosure() }
+        $store = [pscustomobject]@{ Invoke = { param($q, $p, $mode) if ($q -match 'APPLOCK_TEST') { return 1 }; $cap.P = $p; , @(@{ Verdict = 'Go'; RunId = $null }) }.GetNewClosure() }
         (Invoke-SIUpdaterRunGate -Store $store -Holder 'caj-si-updater:u1').Go | Should -BeTrue
         $cap.P['TakeFrom'] | Should -Be 'caj-si-index-build:%'
         $null = Invoke-SIUpdaterRunGate -Store $store -Holder 'caj-si-index-build:e1' -TakeFrom '' -BusyRetries 0
@@ -367,6 +367,15 @@ Describe '#1111 every install gets the job from the updater (made, kept, read ba
         $w.Job.tags.'si-index-build-spec' = 'something-else'
         $r3 = & $script:Ens $w
         $r3.Action | Should -Be 'updated'; $w.Puts | Should -Be 2
+    }
+    It '#1864: setup moves an existing job to the engine jobs'' image and reads it back; an update leaves the image to its roll' {
+        $w = New-Arm; $null = & $script:Ens $w
+        $w.Job.properties.template.containers[0].image = 'acrsi.azurecr.io/si-orchestrator:3.0.40'
+        (& $script:Ens $w).Action | Should -Be 'kept'; $w.Puts | Should -Be 1
+        $r = Invoke-SIIndexBuildJobEnsure -EngineImage -Arm $w.Arm -Lists $w.Lists -SubscriptionId 's' -ResourceGroup 'rg' -Server 'server.database.windows.net' -Database 'sqldb-si-pro' -Sleep { param($s) } -Polls 2
+        $r.Action | Should -Be 'updated'; $w.Puts | Should -Be 2; $w.Body.properties.template.containers[0].image | Should -Be 'acrsi.azurecr.io/si-orchestrator:3.0.41'
+        $g = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstallData.ps1'))
+        $g | Should -Match '(?s)\} finally \{.{0,600}Set-SIInstallIndexBuildJob -Ctx \$Ctx -Arm \$arm -Jobs \$jobs'
     }
     It 'a read-back that does not match is a WARNING (Ok false), never silently "made"' {
         $w = New-Arm; $w.NoTag = $true

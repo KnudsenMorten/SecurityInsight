@@ -23,7 +23,7 @@ AfterAll {
     foreach ($g in 'SI_DumpAIPayload', 'OpenAI_endpoint', 'OpenAI_deployment') { Remove-Variable -Scope Global -Name $g -ErrorAction SilentlyContinue }
 }
 
-Describe 'the AI request is sent, never saved to disk (DATA-SI3-B013)' {
+Describe 'the AI request is sent, never saved to disk (DATA-SI3-B013)' -Tag 'none' {
 
     It 'with both old switches on, no file is written and the request is still sent' {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ('sib013-' + [guid]::NewGuid().ToString('N').Substring(0, 8))

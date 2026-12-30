@@ -39,7 +39,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_Telemetry_Enabled = $null
 }
 
-Describe 'the sentence: which report, which step, and why' {
+Describe 'the sentence: which report, which step, and why' -Tag 'none' {
     It 'a lookup too large for one Defender query names the lookup, its size and the limit' {
         $s = Get-SIReportCauseSentence -Fact (Fact 'Azure_Recommendations_Detailed' 'Failed' $script:LookupTooLarge)
         $s | Should -Be 'azure-recommendations-detailed, sending its query to Microsoft Defender: the lookup _dfcPairs is 1.4 MB (the query 1.5 MB in every part), over the 1.0 MB one Microsoft Defender query can carry -- more parts cannot make it fit.'

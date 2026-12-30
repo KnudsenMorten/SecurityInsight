@@ -13,7 +13,7 @@ BeforeDiscovery {
         Where-Object { ($_.Extension -eq '.ps1' -or $_.Extension -eq '.psm1') -and $_.FullName -notmatch '[\\/](node_modules|bin|obj|\.git)[\\/]' } |
         ForEach-Object { @{ Path = $_.FullName; Rel = $_.FullName.Substring($script:siRoot.Length + 1) } })
 }
-Describe 'Shipped PowerShell has no merge leftovers' {
+Describe 'Shipped PowerShell has no merge leftovers' -Tag 'none' {
     It '<Rel> parses and runs no merge leftover' -ForEach $script:files {
         $tokens = $null; $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)

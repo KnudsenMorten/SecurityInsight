@@ -15,7 +15,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
 }
 
-Describe 'the post-update smoke allows a cold start' {
+Describe 'the post-update smoke allows a cold start' -Tag 'none' {
     BeforeEach { Mock Start-Sleep { } }
     It 'the first ask and its retry wait 90 s, later asks 30 s; a 200 on the third ask is healthy' {
         $script:Asks = New-Object System.Collections.Generic.List[int]

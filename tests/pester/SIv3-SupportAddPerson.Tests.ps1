@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.2
 <#
     THE SUPPORT ADD-PERSON ACTION (owner 2026-12-16: "build the support add-person action"; framework SUPPORT-CHANGE-SIGNED-1 + SUPPORT-SETTABLE-1). What these tests keep true:
@@ -20,7 +21,7 @@
         row held back = expired; the Access page's "Support" mark (SqlAccessStore.SupportAddsSql) shows the row and goes
         away after a later save on the page;
       * RIGHTS: the engine is denied every write on cfg.AccessAssignment and cfg.SupportChangeJournal (its lists);
-      * THE HEARTBEAT FIELD SupportChanges is OFF on every ring until Invardia takes it; on only by its switch;
+      * THE HEARTBEAT FIELD SupportChanges is ON on every ring (Invardia takes it since 2026-12-26); its switch turns it off;
       * WIRING: the grant job's entry passes the change seam; the updater runs the step before an apply-settings run ends;
         the updater image carries the files.
     PowerShell 7.2+ (Invardia's signature helper). Runs on the Linux test runner.
@@ -571,10 +572,13 @@ Describe 'the support grant job: a change request is its own request, handed ove
     }
 }
 
-Describe 'the heartbeat field SupportChanges: OFF on every ring until Invardia takes it' {
-    It 'auto = off for rings 0-3 and an unknown ring; on / a ring list turns it on' {
-        foreach ($r in 0, 1, 2, 3, $null) { (Resolve-SIUplinkSupportChangesSwitch -Value $null -EnvValue '' -Ring $r -RingUnknownOn).On | Should -BeFalse }
-        (Resolve-SIUplinkSupportChangesSwitch -Value 'on' -EnvValue '' -Ring 2).On | Should -BeTrue
+Describe 'the heartbeat field SupportChanges: ON on every ring, off by its switch' {
+    It 'auto = on for rings 0-3 and an unknown ring; off turns it off everywhere; a ring list names its rings' {
+        foreach ($r in 0, 1, 2, 3, $null) {
+            (Resolve-SIUplinkSupportChangesSwitch -Value $null -EnvValue '' -Ring $r -RingUnknownOn).On | Should -BeTrue -Because "ring '$r'"
+            (Resolve-SIUplinkSupportChangesSwitch -Value 'off' -EnvValue '' -Ring $r -RingUnknownOn).On | Should -BeFalse -Because "the way back, ring '$r'"
+            (Resolve-SIUplinkSupportChangesSwitch -Value $null -EnvValue 'off' -Ring $r -RingUnknownOn).On | Should -BeFalse -Because "the way back by the job's variable, ring '$r'"
+        }
         (Resolve-SIUplinkSupportChangesSwitch -Value $null -EnvValue '0' -Ring 0).On | Should -BeTrue
         (Resolve-SIUplinkSupportChangesSwitch -Value $null -EnvValue '0' -Ring 1).On | Should -BeFalse
     }
@@ -586,10 +590,34 @@ Describe 'the heartbeat field SupportChanges: OFF on every ring until Invardia t
         Get-SISupportChangesField -Value 'not json' | Should -BeNullOrEmpty
         Get-SISupportChangesField -Value '' | Should -BeNullOrEmpty
     }
-    It 'the heartbeat adds the field only where the switch is on' {
-        $hb = [IO.File]::ReadAllText((Join-Path $script:Root 'engine/_shared/SI-HeartbeatJob.ps1'))
-        $hb | Should -Match ([regex]::Escape("if ((Resolve-SIUplinkSupportChangesSwitch -Ring `$ring).On) {"))
-        $hb | Should -Match 'SupportChangesConfirmedRings = @\(\)'
+    It 'a real heartbeat: sent with no setting made (also with an unknown ring); off = not sent; no record or an unreadable one = left out; the heartbeat always goes' {
+        . (Join-Path $script:Root 'engine/_shared/SI-TelemetrySend.ps1')
+        $now = [datetime]::UtcNow
+        $at = $now.AddHours(-1).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $record = ConvertTo-SITestJsonArray @([ordered]@{ requestId = 'r1'; result = 'added'; changeId = 1; atUtc = $at; ticket = 'SUP-1'; principal = 'p'; role = 'Admin' })
+        $keep = @{ G = $global:SI_Uplink_SendSupportChanges; E = $env:SI_UPLINK_SENDSUPPORTCHANGES }
+        $tick = {
+            param($Ring, $Value)
+            $sent = New-Object System.Collections.Generic.List[string]
+            $ctx = [pscustomobject]@{ Mode = 'identified'; Endpoint = 'https://stub.example.test/report'; AccessCode = 'inv-TESTKEYabcdefghijklmnopqrstuvwxyz'; Edition = 'pro'; LicenceState = 'valid'; Version = '3.1.91'
+                Hosting = 'container'; RuntimeIdentity = 'mi-container'; Ring = $Ring; InstallId = ''; TenantId = '7f3e2a10-4b5c-4d6e-8f90-a1b2c3d4e5f6'; StateDirectory = ''; EnvironmentName = 'Contoso'; LicenceId = ''; Endpoints = @(); AnonymousReason = '' }
+            $off = @{}; foreach ($n in 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security') { $off[$n] = $false }
+            $transport = { param($Record, $Endpoint, $AccessCode, $TimeoutSec) $sent.Add(($Record | ConvertTo-Json -Depth 8 -Compress)); [pscustomobject]@{ Status = 'ok'; Reason = 'ok'; SupersededBy = '' } }.GetNewClosure()
+            $r = Send-SIHeartbeatTick -Context $ctx -Transport $transport -Now $now -HeartbeatCounts { @{} } -Collections $false -RunProgress $false -FieldSwitch $off -SupportSessionRows @() -SupportChangesValue $Value
+            $r.Status | Should -Be 'sent'
+            $sent[$sent.Count - 1] | ConvertFrom-Json
+        }
+        try {
+            $global:SI_Uplink_SendSupportChanges = $null; $env:SI_UPLINK_SENDSUPPORTCHANGES = $null
+            foreach ($ring in 1, 3, $null) {
+                $f = (& $tick $ring $record).SupportChanges
+                $f.count24h | Should -Be 1 -Because "ring '$ring'"
+                $f.last.kind | Should -BeExactly 'access-add'; $f.last.ticket | Should -BeExactly 'SUP-1'
+            }
+            foreach ($none in '', 'not json') { (& $tick 1 $none).PSObject.Properties['SupportChanges'] | Should -BeNullOrEmpty -Because "record '$none'" }
+            $global:SI_Uplink_SendSupportChanges = 'off'
+            (& $tick 1 $record).PSObject.Properties['SupportChanges'] | Should -BeNullOrEmpty -Because 'the setting turns it off again'
+        } finally { $global:SI_Uplink_SendSupportChanges = $keep.G; $env:SI_UPLINK_SENDSUPPORTCHANGES = $keep.E }
     }
 }
 
@@ -672,7 +700,7 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
             '6f6f6f6f-0000-4000-8000-0000000000f6'      = [pscustomobject]@{ id = '6f6f6f6f-0000-4000-8000-0000000000f6'; displayName = 'Reader Six'; userPrincipalName = 'six@contoso.example'; accountEnabled = $true }
             $script:Admin                               = [pscustomobject]@{ id = $script:Admin; displayName = 'Admin One'; userPrincipalName = 'admin@contoso.example'; mail = 'admin@contoso.example'; accountEnabled = $true }
         }
-        $script:Graph = { param([string]$Uri) $k = [uri]::UnescapeDataString(($Uri -replace '^https://graph\.microsoft\.com/v1\.0/(users|groups)/', '' -replace '\?.*$', '')); if ($script:Dir.ContainsKey($k)) { $script:Dir[$k] } else { $null } }
+        $script:Graph = { param([string]$Uri) $k = [uri]::UnescapeDataString(($Uri -replace '^https://graph\.microsoft\.com/beta/(users|groups)/', '' -replace '\?.*$', '')); if ($script:Dir.ContainsKey($k)) { $script:Dir[$k] } else { $null } }
         $script:Mails = [System.Collections.Generic.List[object]]::new()
         $script:Mail = { param($n) $script:Mails.Add($n); $true }
         # one request through the whole path: the engine's hand-over (its own statement), then the updater's step
@@ -801,10 +829,141 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
         $q = New-ChangeRequest -Principal $id -Role 'Reader'
         (Invoke-Path -Request $q).Results[0].Result | Should -Be 'added'
         $n = Get-ChangeCount $id
-        (Invoke-Path -Request $q).Results[0].Result | Should -Be 'replay'
+        # (a real second use: the same message reaches the queue again, so its receipt time is another)
+        (Invoke-Path -Request $q -Inserted $script:Now.AddSeconds(-20)).Results[0].Result | Should -Be 'replay'
         Get-ChangeCount $id | Should -Be $n
         [void](& $script:S 'DELETE FROM cfg.SupportChangeJournal WHERE RequestId = @r;' @{ r = $q.RequestId } 'nonquery')
         (Invoke-Path -Request $q).Results[0].Result | Should -Not -Be 'replay' -Because 'the journal''s claim is what refuses the replay'
+    }
+    Context 'a run stopped on the way is answered by the next one (3.1.123)' {
+        BeforeAll {
+            # a store that dies like a stopped run: -At chooses the call, -Cut changes its text (an error inside the transaction)
+            # or, with no -Cut (or nothing in the text to cut), the call is carried out and the run dies right after it; every
+            # later call fails. So the same tests stop code that claims and writes in two calls between the two.
+            function script:New-DyingStore([scriptblock]$At, [scriptblock]$Cut) {
+                $script:Dead = $false; $script:DieAt = $At; $script:DieCut = $Cut
+                [pscustomobject]@{ Invoke = {
+                    param($sql, $p, $mode)
+                    if ($script:Dead) { throw 'the run is gone' }
+                    if (& $script:DieAt $sql) {
+                        $script:Dead = $true
+                        if ($script:DieCut) { $sql = [string](& $script:DieCut $sql) }
+                        [void](& $script:S $sql $p $mode); throw 'the run is gone'
+                    }
+                    & $script:S $sql $p $mode
+                } }
+            }
+            function script:New-Person([string]$Id, [string]$Name) { $script:Dir[$Id] = [pscustomobject]@{ id = $Id; displayName = $Name; userPrincipalName = ($Name.ToLowerInvariant() + '@contoso.example'); mail = ($Name.ToLowerInvariant() + '@contoso.example'); accountEnabled = $true; userType = 'Member' } }
+            function script:Get-Waiting([string]$Rid) { [int](& $script:S 'SELECT COUNT(*) FROM cfg.InstallState WHERE Name = @n;' @{ n = 'SupportChange:' + $Rid } 'scalar') }
+            $script:IsClaim = { param($sql) $sql.Contains('INSERT cfg.SupportChangeJournal') }
+            $script:IsWrite = { param($sql) $sql.Contains('si.cfg.initiatedBy') }
+            # a row as an older version left it: claimed by its own statement, no outcome
+            function script:Add-HalfRow($Request, [string]$Principal, [string]$Role) {
+                [void](& $script:S (Get-SISupportAccessAddApplySql -Name Claim) ([ordered]@{ RequestId = $Request.RequestId; Nonce = $Request.Nonce; KeyId = $script:K.change.Kid; Action = 'access-add'
+                    TargetJson = (ConvertTo-Json -Compress -InputObject ([ordered]@{ principal = $Principal; principalType = 'User'; role = $Role; scope = 'all' })); Ticket = $script:Ticket; RequestedBy = 'staff@invardia.example'
+                    Reason = 'a colleague needs the same access as the administrator'; IssuedUtc = $script:Now.AddMinutes(-1); ExpiresUtc = $script:Now.AddMinutes(9); ReceivedUtc = $script:Now }) 'nonquery')
+            }
+            function script:Set-SessionsClosed([bool]$Closed) {
+                if ($Closed) { $script:SessBefore = [string](& $script:S "SELECT Value FROM cfg.InstallState WHERE Name = N'SupportSessions';" @{} 'scalar') }
+                [void](& $script:S "UPDATE cfg.InstallState SET Value = @v WHERE Name = N'SupportSessions';" @{ v = $(if ($Closed) { '[]' } else { $script:SessBefore }) } 'nonquery')
+            }
+        }
+        # a test that fails leaves no request waiting for the next one
+        AfterEach { $script:Dead = $false; [void](& $script:S "DELETE FROM cfg.InstallState WHERE Name LIKE N'SupportChange:%';" @{} 'nonquery') }
+        It 'stopped after the claim, inside the transaction: nothing is left, and the next run carries it out' {
+            $id = 'a1a1a1a1-0000-4000-8000-0000000000a1'; New-Person $id 'Anna'; $script:Mails.Clear()
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            $dying = New-DyingStore -At $script:IsClaim -Cut { param($sql) $sql.Replace('DECLARE @before bigint', ";THROW 50999, N'stopped', 1;`nDECLARE @before bigint") }
+            $r = Invoke-Path -Request $q -Store $dying
+            Get-Journal $q.RequestId | Should -BeNullOrEmpty -Because 'the claim goes with the write'
+            @($r.Results).Count | Should -Be 0 -Because 'a stopped run says nothing'
+            Get-Row $id | Should -BeNullOrEmpty
+            Get-Waiting $q.RequestId | Should -Be 1
+            (Invoke-Path -Request $q -NoHandover).Results[0].Result | Should -Be 'added'
+            Get-ChangeCount $id | Should -Be 1; $script:Mails.Count | Should -Be 1
+        }
+        It 'stopped after the write, before the commit: nothing is left, and the next run carries it out once' {
+            $id = 'a2a2a2a2-0000-4000-8000-0000000000a2'; New-Person $id 'Bent'
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            $dying = New-DyingStore -At $script:IsWrite -Cut { param($sql) if (-not $sql.Contains('INSERT cfg.SupportChangeJournal')) { return $sql }; $i = $sql.LastIndexOf('COMMIT;'); $sql.Substring(0, $i) + ";THROW 50999, N'stopped', 1;" }
+            $null = Invoke-Path -Request $q -Store $dying
+            Get-Row $id | Should -BeNullOrEmpty; Get-ChangeCount $id | Should -Be 0; Get-Journal $q.RequestId | Should -BeNullOrEmpty
+            (Invoke-Path -Request $q -NoHandover).Results[0].Result | Should -Be 'added'
+            Get-ChangeCount $id | Should -Be 1
+        }
+        It 'stopped after the commit: the next run answers done and sends the mail, also when the support session is over by then; nothing applied twice' {
+            $id = 'a3a3a3a3-0000-4000-8000-0000000000a3'; New-Person $id 'Carl'; $script:Mails.Clear()
+            $q = New-ChangeRequest -Principal $id -Role 'Admin'
+            $null = Invoke-Path -Request $q -Store (New-DyingStore -At $script:IsWrite)
+            $j = Get-Journal $q.RequestId
+            $j.Outcome | Should -Be 'added' -Because 'the outcome is in the same transaction'; $j.DoneUtc | Should -Not -BeNullOrEmpty; $j.MailSent | Should -BeNullOrEmpty
+            $script:Mails.Count | Should -Be 0; Get-Waiting $q.RequestId | Should -Be 1
+            Set-SessionsClosed $true
+            try { $r = Invoke-Path -Request $q -NoHandover } finally { Set-SessionsClosed $false }
+            $r.Results[0].Result | Should -Be 'added' -Because ($r.Lines -join ' | ')
+            $r.Results[0].ChangeId | Should -Be $j.ChangeId
+            Get-ChangeCount $id | Should -Be 1; $script:Mails.Count | Should -Be 1; $script:Mails[0].Subject | Should -Match 'Carl'
+            (Get-Journal $q.RequestId).MailSent | Should -BeTrue; Get-Waiting $q.RequestId | Should -Be 0
+            # a real second use of it stays a replay, and sends nothing
+            (Invoke-Path -Request $q -Inserted $script:Now.AddSeconds(-20)).Results[0].Result | Should -Be 'replay'
+            $script:Mails.Count | Should -Be 1
+        }
+        It 'the same nonce under another request id is a replay' {
+            $id = 'a4a4a4a4-0000-4000-8000-0000000000a4'; New-Person $id 'Dora'
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            (Invoke-Path -Request $q).Results[0].Result | Should -Be 'added'
+            (Invoke-Path -Request (New-ChangeRequest -Principal $id -Role 'Admin' -Nonce $q.Nonce)).Results[0].Result | Should -Be 'replay'
+            (Get-Row $id).Role | Should -Be 'Reader'
+        }
+        It 'Entra refuses: nothing applied, the request on record with its outcome in one step' {
+            $q = New-ChangeRequest -Principal '3c3c3c3c-0000-4000-8000-0000000000c3' -Role 'Reader'
+            (Invoke-Path -Request $q).Results[0].Result | Should -Be 'disabled'
+            $j = Get-Journal $q.RequestId
+            $j.Outcome | Should -Be 'disabled'; $j.DoneUtc | Should -Not -BeNullOrEmpty; $j.Detail | Should -Match 'disabled in Entra'; $j.ChangeId | Should -BeNullOrEmpty
+        }
+        It 'a mail that could not be sent is on record; the access stands' {
+            $id = 'a5a5a5a5-0000-4000-8000-0000000000a5'; New-Person $id 'Egon'
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            $keep = $script:Mail; $script:Mail = { param($n) throw 'no mail today' }
+            try { (Invoke-Path -Request $q).Results[0].Result | Should -Be 'added' } finally { $script:Mail = $keep }
+            $j = Get-Journal $q.RequestId; $j.Outcome | Should -Be 'added'; $j.MailSent | Should -BeFalse; $j.MailSent | Should -Not -BeNullOrEmpty
+        }
+        It 'a row an older version left without an outcome, written: answered as done from the change history, once, also after the session' {
+            $id = 'a6a6a6a6-0000-4000-8000-0000000000a6'; $script:Mails.Clear()
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            Add-HalfRow $q $id 'Reader'
+            $by = Get-SISupportAccessAddBy -RequestedBy 'staff@invardia.example' -Ticket $script:Ticket -RequestId $q.RequestId
+            @(& $script:S (Get-SIAccessWriteSql) ([ordered]@{ PrincipalId = $id; PrincipalType = 'User'; DisplayName = 'Frida'; Role = 'Reader'; ScopeJson = $null; AccountMail = 'frida@contoso.example'; ForwardTo = $null; Expected = $null; By = $by; Reason = 'x' }) 'reader')[0].Outcome | Should -Be 'Saved'
+            Set-SessionsClosed $true
+            try { $r = Invoke-Path -Request $q } finally { Set-SessionsClosed $false }
+            $r.Results[0].Result | Should -Be 'added' -Because ($r.Lines -join ' | ')
+            $j = Get-Journal $q.RequestId; $j.Outcome | Should -Be 'added'; $j.PrincipalId | Should -Be $id; $j.ChangeId | Should -Be $r.Results[0].ChangeId; $j.DoneUtc | Should -Not -BeNullOrEmpty
+            Get-ChangeCount $id | Should -Be 1; $script:Mails.Count | Should -Be 1
+            # the same row handed over once more: the same answer, nothing sent or written again
+            (Invoke-Path -Request $q).Results[0].Result | Should -Be 'added'
+            Get-ChangeCount $id | Should -Be 1; $script:Mails.Count | Should -Be 1
+        }
+        It 'a row an older version left without an outcome, never written: interrupted, not done, the same answer twice; the access there already: already' {
+            $id = 'a7a7a7a7-0000-4000-8000-0000000000a7'; New-Person $id 'Gerd'
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'; Add-HalfRow $q $id 'Reader'
+            foreach ($n in 1, 2) {
+                $r = Invoke-Path -Request $q
+                $r.Results[0].Result | Should -Be 'failed'; ($r.Lines -join "`n") | Should -Match 'interrupted, not done -- send a new request'
+            }
+            Get-Row $id | Should -BeNullOrEmpty; (Get-Journal $q.RequestId).Outcome | Should -Be 'failed'
+            (Invoke-Path -Request (New-ChangeRequest -Principal $id -Role 'Reader')).Results[0].Result | Should -Be 'added'
+            $q2 = New-ChangeRequest -Principal $id -Role 'Reader'; Add-HalfRow $q2 $id 'Reader'
+            (Invoke-Path -Request $q2).Results[0].Result | Should -Be 'already'
+            Get-ChangeCount $id | Should -Be 1
+        }
+        It 'the journal cannot be read: nothing said or removed, the next run answers it' {
+            $id = 'a8a8a8a8-0000-4000-8000-0000000000a8'; New-Person $id 'Hans'
+            $q = New-ChangeRequest -Principal $id -Role 'Reader'
+            $blind = [pscustomobject]@{ Invoke = { param($sql, $p, $mode) if ($sql.Contains('WHERE RequestId = @RequestId OR Nonce = @Nonce')) { throw 'not now' }; & $script:S $sql $p $mode } }
+            @((Invoke-Path -Request $q -Store $blind).Results).Count | Should -Be 0
+            Get-Waiting $q.RequestId | Should -Be 1; Get-Row $id | Should -BeNullOrEmpty
+            (Invoke-Path -Request $q -NoHandover).Results[0].Result | Should -Be 'added'
+        }
     }
     It 'a row changed between the read and the write: read again and carried out; changed every time: busy, nothing written' {
         $id = '8b8b8b8b-0000-4000-8000-0000000000b8'
@@ -825,6 +984,7 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
         $script:Interfere = 9
         (Invoke-Path -Request (New-ChangeRequest -Principal $id -Role 'Admin') -Store $busyStore).Results[0].Result | Should -Be 'busy'
         (Get-Row $id).Role | Should -Be 'Reader'
+        [int](& $script:S 'SELECT COUNT(*) FROM cfg.SupportChangeJournal WHERE Outcome = N''busy'' AND PrincipalId = @p;' @{ p = $id } 'scalar') | Should -Be 1 -Because 'a request that could not be carried out is on record'
         Get-ChangeCount $id | Should -Be ($n + 2) -Because 'only the two changes on the page were written'
     }
     It 'a hand-over row held back (written long after the request reached the queue): expired, nothing applied -- and the counter-proof' {

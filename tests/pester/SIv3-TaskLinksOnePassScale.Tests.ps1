@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE CARRY CHECK OF THE REMEDIATION TASKS AT THE SIZE OF THE LARGEST INSTALLS (#1671, #1821) -- tag Scale, on demand only. Everything is made up.

@@ -94,6 +94,7 @@ if ($why.Length -lt 10) { throw 'say why the setting is changed (-Reason, at lea
 
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportWrite.ps1'))
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SettingStoreCurrent.ps1'))
 $catalog = @((Get-Content -Raw -LiteralPath ([IO.Path]::Combine($siRoot, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings)
 $s = $catalog | Where-Object { $_.name -eq $Name } | Select-Object -First 1
 if (-not $s) { throw "'$Name' is not a SecurityInsight setting (config\settings.catalog.locked.json)" }
@@ -137,6 +138,7 @@ if (-not $Store) {
         $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
     }
 }
+Assert-SISettingStoreCurrent -Store $Store   # 3.1.121: an install not updated yet -- one plain line, before anything is changed
 $write = { Set-SIProSetting -Store $Store -Catalog $catalog -Name $Name -Scope $Scope -Action $action -Value $typed -KeyVaultSecretName $KeyVaultSecretName -ChangedBy $by -Reason $why -ParityConfirm $ParityConfirm -ApprovedBy $ApprovedBy }
 if ($SupportSql -and -not $SupportGrant) { $SupportGrant = New-SISupportGrantSeams -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroupName -Ticket $Ticket -OpenMode $(if ($Signed) { 'signed' } elseif ($Unsigned) { 'unsigned' } else { '' }) }
 if ($SupportGrant) {

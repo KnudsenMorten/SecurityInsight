@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     #1484 THE REMEDIATION TASKS FROM CHANGES (SCALE-3; the ONE switch SI_Data_OneModel). The ORACLE is the base commit's code, read

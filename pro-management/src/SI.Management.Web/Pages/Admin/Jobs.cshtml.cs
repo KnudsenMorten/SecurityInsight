@@ -63,11 +63,38 @@ SELECT N'Saved' AS Outcome;
     /// #306: the pipeline a new install gets: 19:00 in the local time of its Azure region (owner 2026-10-15; the install writes
     /// that start time and zone), or the start time set, read in the install's
     /// time zone (the setting SI_Pipeline_TimeZone) -- what the page shows until a pipeline is stored.
-    private FlowDefinition DefaultFlow() => JobFlow.Default(List.Select(j => j.Name), _config?["SI_Pipeline_StartTime"], _config?["SI_Pipeline_TimeZone"]);
+    private FlowDefinition DefaultFlow() => JobFlow.Default(List.Select(j => j.Name), _pipelineStart.StartTime, _pipelineStart.TimeZone);
+    /// DATA-SI3-043: the settings SI_Pipeline_StartTime / SI_Pipeline_TimeZone as cfg.Setting holds them (InstallTopologyReader),
+    /// read with the flow -- never an app setting.
+    private (string? StartTime, string? TimeZone) _pipelineStart;
 
     // ---- #306: the queue, the lock, and each step's last outcome ----
     public IReadOnlyList<PipelineRequest> Queue { get; private set; } = Array.Empty<PipelineRequest>();
     public PipelineLock? Lock { get; private set; }
+    /// #1885: the requests that wait, and what the first of them waits for (null = none waits).
+    public IReadOnlyList<PipelineRequest> Waiting { get; private set; } = Array.Empty<PipelineRequest>();
+    public PipelineWait? Wait { get; private set; }
+
+    /// #1885: read only when a request waits: the forced update's row, and -- when no live runner holds the pipeline -- whether the
+    /// updater's job runs (an update waits and works without the lock). Best effort: what cannot be read is not claimed.
+    private async Task LoadWaitAsync(CancellationToken ct)
+    {
+        Waiting = PipelineWait.Waiting(Queue);
+        if (Waiting.Count == 0) return;
+        var now = DateTimeOffset.UtcNow;
+        ForcedUpdateHold? force = null; JobExecution? update = null;
+        try { force = PipelineWait.ReadForce(await _flow.ForcedUpdateAsync(ct), now); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogDebug(ex, "the forced update's state was not read"); }
+        var updater = JobOpts.UpdaterJobName;
+        if (!PipelineWait.Alive(Lock, now) && List.Any(j => string.Equals(j.Name, updater, StringComparison.OrdinalIgnoreCase)))
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            budget.CancelAfter(StepExecutionBudget);
+            try { update = JobRules.RunningExecution(await _jobs.ExecutionsAsync(updater, 5, budget.Token)); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { _log.LogDebug(ex, "the updater's executions were not read"); }
+        }
+        Wait = PipelineWait.For(Lock, LastFlowRun, force, update?.StartTime, update is not null, now);
+    }
     public IReadOnlyDictionary<string, FlowStepRun> LastSteps { get; private set; } = new Dictionary<string, FlowStepRun>();
     /// #576: the progress records of the running executions (cfg.StepProgress).
     public IReadOnlyList<StepProgress> Progress { get; private set; } = Array.Empty<StepProgress>();
@@ -117,6 +144,7 @@ SELECT N'Saved' AS Outcome;
 
     private async Task LoadFlowAsync(CancellationToken ct)
     {
+        _pipelineStart = await SI.Management.Web.Changes.InstallTopologyReader.PipelineStartAsync(_sql, ct);
         try
         {
             var stored = await _flow.ReadAsync(ct);
@@ -131,6 +159,7 @@ SELECT N'Saved' AS Outcome;
             {
                 LastSteps = (await _flow.LastStepRunsAsync(ct)).GroupBy(s => s.Job).ToDictionary(g => g.Key, g => g.First());
                 (Queue, Lock) = await _flow.QueueAsync(ct);
+                await LoadWaitAsync(ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the pipeline queue failed (apply the Pro database schema again)"); }
             // #576: the running steps' progress -- best effort: none read = each running step shows "Running" as before

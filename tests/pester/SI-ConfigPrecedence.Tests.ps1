@@ -11,7 +11,7 @@
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 }
-Describe 'the shipped samples no longer carry values that would now take effect by surprise' {
+Describe 'the shipped samples no longer carry values that would now take effect by surprise' -Tag 'none' {
 
     It '<_> sets no active placeholder ExportDestination, no forced full run, and the engine''s AutoBucketMax' -ForEach @(
         'config\SecurityInsight.custom.sample.ps1', 'config\SecurityInsight.community.custom.sample.ps1'

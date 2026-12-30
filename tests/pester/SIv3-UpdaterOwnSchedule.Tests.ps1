@@ -26,7 +26,7 @@ BeforeAll {
     function script:New-TempDir { $d = Join-Path ([IO.Path]::GetTempPath()) ('si393-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 10))); New-Item -ItemType Directory -Path $d -Force | Out-Null; $d }
 }
 
-Describe 'the map and the default pipeline' {
+Describe 'the map and the default pipeline' -Tag 'none' {
     It 'the updater is never in the default pipeline, even when it is installed' {
         $d = New-SIDefaultJobFlow -Installed $script:Installed -Map $script:Map -StartTime '22:00' -TimeZone 'UTC'
         @($d.Steps | ForEach-Object Job) | Should -Not -Contain 'updater'

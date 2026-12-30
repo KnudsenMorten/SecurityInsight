@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe '1. the catalog carries the v2 model' {
+Describe '1. the catalog carries the v2 model' -Tag 'none' {
     It 'every factor has shortName, name, appliesTo, group, class (explicit), impact 1..5, state -- and no stage' {
         $groups = @('Exposure', 'Device health', 'Identity', 'Privilege', 'Apps', 'Importance', 'Exploitability', 'Impact', 'Severity', 'Lifecycle')
         foreach ($f in @($script:Raw.factors)) {

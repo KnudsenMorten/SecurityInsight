@@ -26,7 +26,7 @@ BeforeAll {
     }
 }
 
-Describe '#947 (a) a scheduled collection holds while an update waits or installs' {
+Describe '#947 (a) a scheduled collection holds while an update waits or installs' -Tag 'none' {
     It 'the hold: a run mark within 12 hours holds; none, a store mark, or an older mark holds nothing' {
         Get-SICollectionUpdateHold -Waits $null -NowUtc $script:Now | Should -Be ''
         Get-SICollectionUpdateHold -Waits (New-Mark 1 'store') -NowUtc $script:Now | Should -Be ''

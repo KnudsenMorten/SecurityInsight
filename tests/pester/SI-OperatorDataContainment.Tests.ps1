@@ -43,7 +43,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #34 -- operator rules never enter the shipped payload' {
+Describe 'audit #34 -- operator rules never enter the shipped payload' -Tag 'none' {
 # ============================================================================
 
     It 'no *.custom.yaml is TRACKED anywhere under the solution' -Tag 'PrivateRepo' {

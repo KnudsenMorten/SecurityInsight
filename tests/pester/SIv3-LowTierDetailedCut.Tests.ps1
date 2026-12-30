@@ -33,7 +33,7 @@ AfterAll {
     if ($script:Sha1) { $script:Sha1.Dispose() }
 }
 
-Describe '#770 the Detailed report as the engine loads it' {
+Describe '#770 the Detailed report as the engine loads it' -Tag 'none' {
     BeforeEach { Reset-State }
 
     It 'declares _ciPeer and _deviceTierOwn with the same device-key lines as the Summary, and both apply to its query' {

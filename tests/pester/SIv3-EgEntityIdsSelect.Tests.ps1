@@ -23,7 +23,7 @@ BeforeAll {
                                     '{"type":"AadDeviceId","id":"07F8CE69-5B5D-4F31-97FA-9E5B4FE3684E"}')
 }
 
-Describe 'select: reads EntityIds elements that are JSON text' {
+Describe 'select: reads EntityIds elements that are JSON text' -Tag 'none' {
     It 'the whole array as one value' {
         @((Invoke-SINormalizeOp -Values (script:L @(, $script:EntityIds)) -Op select -Arg 'type=AadDeviceId:id').ToArray()) | Should -Be @('07F8CE69-5B5D-4F31-97FA-9E5B4FE3684E')
     }

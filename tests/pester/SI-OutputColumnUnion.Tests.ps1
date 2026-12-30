@@ -38,7 +38,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #26 -- the export column list is the union across all rows' {
+Describe 'audit #26 -- the export column list is the union across all rows' -Tag 'none' {
 # ============================================================================
 
     It 'keeps a column that is missing from the FIRST row' {

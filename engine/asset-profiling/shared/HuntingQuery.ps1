@@ -48,16 +48,21 @@ function Invoke-SIHuntingQuery {
         # answer -- the caller drops what it staged). -OnRestart { } is called before a Log Analytics read is asked again
         # (its parts so far are then asked again too, so the caller drops what it staged).
         [scriptblock]$OnRows,
-        [scriptblock]$OnRestart
+        [scriptblock]$OnRestart,
+        # a hashtable of the caller: .Error = why the read failed ('' = it was read). An empty answer alone does not say it.
+        [hashtable]$Outcome
     )
+    if ($Outcome) { $Outcome['Error'] = '' }
 
     if ($QueryEngine -in 'LogAnalytics','MultiWorkspace') {
         $targetWs = if (-not [string]::IsNullOrWhiteSpace($WorkspaceResourceId)) { $WorkspaceResourceId } else { $global:SI_WorkspaceResourceId }
         if ([string]::IsNullOrWhiteSpace($targetWs)) {
+            if ($Outcome) { $Outcome['Error'] = 'no Log Analytics workspace is configured for this read' }
             Write-Warning 'Invoke-SIHuntingQuery: LogAnalytics route needs $global:SI_WorkspaceResourceId or -WorkspaceResourceId.'
             return @()
         }
         if ($targetWs -notmatch '^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.OperationalInsights/workspaces/(?<name>[^/]+)$') {
+            if ($Outcome) { $Outcome['Error'] = 'the configured Log Analytics workspace id is not valid' }
             Write-Warning ("Invoke-SIHuntingQuery (LA): Workspace ResourceId malformed: {0}" -f $targetWs)
             return @()
         }
@@ -138,6 +143,7 @@ function Invoke-SIHuntingQuery {
         Write-Warning ("Invoke-SIHuntingQuery (LA): {0} consecutive attempts failed. Last error: {1}" -f $maxRetries, $lastMsg)
         $qPreview = if ($Query.Length -gt 500) { $Query.Substring(0, 500) + '... [truncated]' } else { $Query }
         Write-Warning ('Invoke-SIHuntingQuery (LA): failing query (first 500 chars): {0}' -f $qPreview)
+        if ($Outcome) { $Outcome['Error'] = [string]$lastMsg }
         if ($OnRows) { return $false }
         return @()
     }
@@ -166,6 +172,7 @@ function Invoke-SIHuntingQuery {
         Write-Warning ('Invoke-SIHuntingQuery: query failed -- {0}' -f $one.Error)
         $qPreview = if ($Query.Length -gt 500) { $Query.Substring(0, 500) + '... [truncated]' } else { $Query }
         Write-Warning ('Invoke-SIHuntingQuery: failing query (first 500 chars): {0}' -f $qPreview)
+        if ($Outcome) { $Outcome['Error'] = [string]$one.Error }
         if ($OnRows) { return $false }
         return @()
     }
@@ -179,6 +186,7 @@ function Invoke-SIHuntingQuery {
     $whole = Invoke-SIHuntingCutSplit -Query $Query -Rows $oneCount -OnRows $OnRows
     if (-not $whole.Ok) {
         Write-Warning ('Invoke-SIHuntingQuery: the answer was cut at {0:N0} rows (Microsoft''s limit) and could not be read whole in parts -- {1}' -f $script:SIHuntingRowCut, $whole.Error)
+        if ($Outcome) { $Outcome['Error'] = [string]$whole.Error }
         if ($OnRows) { return $false }
         return @()
     }
@@ -220,6 +228,16 @@ function Test-SIHuntingQueryDefect {
     $m = [string]$Message
     if ($m -match '(?i)exceeded the allowed (limits|result size)|preempted|high cpu|memory resource consumption') { return $false }
     [bool]($m -match '(?i)Fix syntax errors in your query|Fix semantic errors in your query|SyntaxError|SemanticError|\bSEM\d{4}\b|\bSYN\d{4}\b|Failed to resolve|semantic error|syntax error|BadRequest|HTTP 400\b|\(400\)')
+}
+
+function Test-SIHuntingUnread {
+    <# PURE. Does this error leave data UNKNOWN that the tenant has -- a refused permission, a busy service, a cut answer?
+       $false for: no error; a query that must be fixed or a table that is not there (Test-SIHuntingQueryDefect: running it
+       again gives the same answer); a product the tenant has no licence for (nothing to read, every run). #>
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
+    if ($Message -match '(?i)not provisioned|not onboarded|InvalidLicense|MissingLicense|no valid licen[cs]e') { return $false }
+    -not (Test-SIHuntingQueryDefect -Message $Message)
 }
 
 $script:SIHuntingRowCut = 100000

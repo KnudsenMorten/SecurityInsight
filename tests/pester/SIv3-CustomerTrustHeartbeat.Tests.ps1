@@ -28,7 +28,7 @@ BeforeAll {
     $script:Cat = @(Get-Content -LiteralPath (Join-Path $script:SIRoot 'data-model/errors.locked.json') -Raw | ConvertFrom-Json)
 }
 
-Describe 'the field TrustLayer: on every ring, the agreed shape, never the PEM' {
+Describe 'the field TrustLayer: on every ring, the agreed shape, never the PEM' -Tag 'none' {
     It 'is a field of the heartbeat, confirmed on every ring (LIVE at Invardia), dropped late over the size limit' {
         $c = Get-SIHeartbeatFieldsContract
         $c.Names | Should -Contain 'TrustLayer'

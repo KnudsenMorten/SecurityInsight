@@ -74,7 +74,7 @@ BeforeAll {
     function Get-Step { param($State, [string]$Job) @($State.Steps | Where-Object { $_.Job -eq $Job })[0] }
 }
 
-Describe 'classifying a failed step (pure)' {
+Describe 'classifying a failed step (pure)' -Tag 'none' {
     It 'no START record of the execution, a short run: never started -- retried once' {
         $c = Get-SIJobFlowFailureClass -ErrorClass 'job-failed' -HasStartRecord $false -HasTranscript $false -DurationSeconds 31 -Attempts 1 -Retries 1
         $c.Class | Should -Be 'never-started'; $c.Retry | Should -BeTrue; $c.Signal | Should -Be 'transcript+duration+run-health'

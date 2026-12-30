@@ -35,7 +35,7 @@ BeforeAll {
     $script:AllOn = [pscustomobject]@{ Mode = 'on'; Ready = $true; Why = ''; Services = $true; Fix = $true; Category = $true; RowColumns = $true; RiskParts = $true; Mask = 63; Print = (Get-SIDataTypedFingerprint -Services -Fix -Category -RowColumns -RiskParts) }
 }
 
-Describe 'the setting and the statements' {
+Describe 'the setting and the statements' -Tag 'database' {
     It 'the setting: ON by default (owner 2026-11-23) and for anything unknown; off / shadow / on in any case' {
         Get-SIDataParseAtInsertMode -Value $null | Should -Be 'on'
         Get-SIDataParseAtInsertMode -Value '' | Should -Be 'on'

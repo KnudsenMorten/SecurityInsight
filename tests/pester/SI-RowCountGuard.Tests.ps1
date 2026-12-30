@@ -13,7 +13,7 @@ BeforeAll {
     . (Join-Path $shared 'RA-RowCountGuard.ps1')
 }
 
-Describe 'row-count guard -- audit #57.1(a)' {
+Describe 'row-count guard -- audit #57.1(a)' -Tag 'none' {
 
     It 'flags a report that produced findings yesterday and none today (the #57 signature)' {
         # Azure_Recommendations_Summary went 75 -> 0 overnight and nothing noticed.

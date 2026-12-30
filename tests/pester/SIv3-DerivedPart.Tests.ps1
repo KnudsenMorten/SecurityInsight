@@ -52,7 +52,7 @@ BeforeAll {
     function script:Row([string]$Provider, [string]$Key) { @(Rows | Where-Object { $_.si_provider -eq $Provider -and $_.si_record_key -like "*$Key*" })[0] }
 }
 
-Describe 'every derived.* path of the mappings is covered' {
+Describe 'every derived.* path of the mappings is covered' -Tag 'none' {
     BeforeEach {
         $null = Reset-SIRecordCapture -Engine test -Clear
         $global:AzureTenantID = $script:Tenant

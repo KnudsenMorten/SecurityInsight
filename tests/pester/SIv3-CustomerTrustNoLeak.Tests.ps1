@@ -36,7 +36,7 @@ AfterAll {
     Remove-Item -LiteralPath $script:PemFile -ErrorAction SilentlyContinue
 }
 
-Describe 'Set-SICustomerTrustCa.ps1: no value in any stream or in what it returns' {
+Describe 'Set-SICustomerTrustCa.ps1: no value in any stream or in what it returns' -Tag 'none' {
     It '<Mode>' -ForEach @(
         @{ Mode = 'set up, normal'; Remove = $false; Verbose = $false; Fail = $false }
         @{ Mode = 'set up, -Verbose'; Remove = $false; Verbose = $true; Fail = $false }

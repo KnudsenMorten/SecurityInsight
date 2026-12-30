@@ -21,7 +21,7 @@ BeforeAll {
     $script:EngineSrc  = Get-Content -LiteralPath $script:EnginePath -Raw
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:EnginePath, [ref]$null, [ref]$null)
     $script:Lifted = @()
-    foreach ($name in 'Get-PTCRetryDelaySeconds','Restore-PTCPriorTiers','Invoke-AISingleChunk','Connect-AzWithSPN') {
+    foreach ($name in 'Get-PTCRetryDelaySeconds','Restore-PTCPriorTiers','Add-PTCPriorUnread','Invoke-AISingleChunk','Connect-AzWithSPN') {
         $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) | Select-Object -First 1
         if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)); $script:Lifted += $name }
     }
@@ -39,9 +39,9 @@ BeforeAll {
     $script:Chunk = @([pscustomobject]@{ Name = 'Org Tier0 Admin' }, [pscustomobject]@{ Name = 'Reader' })
 }
 
-Describe 'the fixed functions exist' {
-    It 'all four were lifted from the engine' {
-        $script:Lifted.Count | Should -Be 4 -Because ($script:Lifted -join ',')
+Describe 'the fixed functions exist' -Tag 'none' {
+    It 'all five were lifted from the engine' {
+        $script:Lifted.Count | Should -Be 5 -Because ($script:Lifted -join ',')
     }
 }
 
@@ -125,6 +125,13 @@ Describe 'a known tier is never erased by an unresolved run' {
         $t.AzureRoles[0].Tier   | Should -Be 0
         $t.ADGroups[0].Tier     | Should -Be 0
     }
+    It 'only the custom Azure roles refused: the previous custom ones are kept, a built-in one is not brought back' {
+        $f = Join-Path $TestDrive 'azprior.json'
+        @{ Azure_CustomRoles_Tier0 = @(@{ Name = 'Org Owner'; Reason = 'r' }); Azure_BuiltInRoles_Tier0 = @(@{ Name = 'Owner'; Reason = 'r' }) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $f -Encoding UTF8
+        $t = @{ AzureRoles = @([pscustomobject]@{ Name = 'Reader'; Tier = 3; Reason = 'x' }) }
+        Add-PTCPriorUnread -Tiered $t -PriorPath $f -Unread @('AzureRoles:custom') | Should -Be 1
+        @($t.AzureRoles | ForEach-Object Name) | Should -Be @('Reader', 'Org Owner')
+    }
     It 'no previous catalog: nothing restored, nothing thrown' {
         Restore-PTCPriorTiers -Tiered @{ EntraRoles = @() } -PriorPath (Join-Path $TestDrive 'none.json') | Should -Be 0
     }
@@ -133,7 +140,9 @@ Describe 'a known tier is never erased by an unresolved run' {
         Restore-PTCPriorTiers -Tiered @{ EntraRoles = @() } -PriorPath $bad | Should -Be 0
     }
     It 'WIRING -- Main restores between tiering and export, and reports real AI call counts' {
-        $script:EngineSrc | Should -Match '(?s)Invoke-AllAITiering.{0,400}Restore-PTCPriorTiers -Tiered \$tiered -PriorPath \$OutputFile.{0,800}Export-TieredJSON'
+        $script:EngineSrc | Should -Match '(?s)Invoke-AllAITiering.{0,400}Restore-PTCPriorTiers -Tiered \$tiered -PriorPath \$OutputFile.{0,1800}Export-TieredJSON'
+        $script:EngineSrc | Should -Match '(?s)Restore-PTCPriorTiers -Tiered \$tiered.{0,900}Add-PTCPriorUnread -Tiered \$tiered -PriorPath \$OutputFile -Unread \$_unread'
+        $script:EngineSrc | Should -Match ':unread=' -Because 'a refused part is part of the fingerprint, so an unchanged catalogue is not rebuilt every run'
         $script:EngineSrc | Should -Not -Match 'AICallsUsed\s*=\s*4'
     }
 }

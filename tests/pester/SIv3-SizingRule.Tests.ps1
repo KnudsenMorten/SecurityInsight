@@ -88,7 +88,7 @@ BeforeAll {
     }
 }
 
-Describe 'the rule itself (pure, table-driven)' {
+Describe 'the rule itself (pure, table-driven)' -Tag 'none' {
     It 'the ladder: 0.5/1 -> 1/2 -> 2/4 -> 4/8; a size between steps is the step whose memory fits' {
         foreach ($c in @(@(0.5, 1, 0, $true), @(1, 2, 1, $true), @(2, 4, 2, $true), @(4, 8, 3, $true), @(1.5, 3, 1, $false), @(0.25, 0.5, 0, $false))) {
             $s = Get-SISizingLadderStep -Cpu $c[0] -MemGi $c[1]

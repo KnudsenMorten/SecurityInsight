@@ -1,3 +1,4 @@
+# TEST-NEEDS: none
 #Requires -Version 5.1
 # SI-TestScope: PrivateRepo
 #   reads sync/ and solution.deploy.json against the private repository (see _SITestScope.ps1)

@@ -63,7 +63,7 @@ BeforeAll {
     }
 }
 
-Describe 'the scope preamble emits every list as dynamic([...])' {
+Describe 'the scope preamble emits every list as dynamic([...])' -Tag 'none' {
     It 'with EMPTY settings and with ONE-ITEM settings, for every report' {
         $empty = @{ ExcludedAssets = @(); ExcludedAssetTags = @(); ExcludedConfigurationIds = @(); ExcludedCves = @(); ExcludedIpRanges = @(); FactorSet = @(); Tiers = @() }
         $one = @{ ExcludedAssets = @('host1'); ExcludedAssetTags = @('tag1'); ExcludedConfigurationIds = @('scid-1'); ExcludedCves = @('CVE-2024-0001'); ExcludedIpRanges = @('10.0.0.0/8'); FactorSet = @('internet_exposed'); Tiers = @(0) }

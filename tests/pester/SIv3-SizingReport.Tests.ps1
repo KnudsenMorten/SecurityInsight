@@ -149,7 +149,7 @@ BeforeAll {
     }
 }
 
-Describe 'the copy of Invardia''s validator is a real one' {
+Describe 'the copy of Invardia''s validator is a real one' -Tag 'none' {
     It 'refuses the 3.1.80 shape (an item''s alwaysOn: an unknown key) -- the whole block would have been dropped' {
         $old = [pscustomobject]@{ countedUtc = (& $script:Iso $script:T0); webAppAlwaysOn = $true
             items = @([pscustomobject]@{ name = 'ca-si-management'; kind = 'app'; alwaysOn = $true; minReplicas = 1 }) }
@@ -479,6 +479,26 @@ Describe 'the real wiring: the web app found by every name it may have, the read
 }
 
 Describe 'the wire as it is sent, and Invardia''s constants (#1548 review 1)' {
+    BeforeAll {
+        # SecurityInsight's own limits against the text of Invardia's heartbeatstate.ts (the file itself, or the dated copy)
+        function script:Assert-InvSizingLimits([string]$src) {
+            $c = $script:SIHeartbeatFields
+            [int]([regex]::Match($src, 'SIZING_ITEMS_MAX\s*=\s*(\d+)').Groups[1].Value) | Should -Be $c.MaxSizingItems
+            [int]([regex]::Match($src, 'SIZING_RAISES_MAX\s*=\s*(\d+)').Groups[1].Value) | Should -Be $c.MaxSizingRaises
+            [int](([regex]::Match($src, 'SIZING_MAX_BYTES\s*=\s*([\d_]+)').Groups[1].Value) -replace '_', '') | Should -Be $c.SizingMaxBytes
+            ([regex]::Match($src, 'SIZING_NAME\s*=\s*/(.+?)/;').Groups[1].Value) | Should -BeExactly $c.SizingNameRe
+            (([regex]::Match($src, 'SIZING_SIZE\s*=\s*/(.+?)/;').Groups[1].Value) -replace '\\/', '/') | Should -BeExactly $c.SizingSizeRe
+            $reasons = @([regex]::Matches([regex]::Match($src, 'SIZING_RAISE_REASONS\s*=\s*\[([^\]]*)\]').Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+            $reasons | Should -Be @($c.SizingReasons)
+            $kinds = @([regex]::Matches([regex]::Match($src, 'SIZING_KINDS\s*=\s*\[([^\]]*)\]').Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+            $kinds | Should -Be @($c.SizingKinds)
+        }
+    }
+    It 'SI''s caps, patterns and reasons equal the dated copy of Invardia''s limits (tests\fixtures); one that differs is found' {
+        $copy = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'tests', 'fixtures', 'invardia-sizing-limits-2026-12-25.ts.txt'))
+        Assert-InvSizingLimits $copy
+        { Assert-InvSizingLimits ($copy -replace 'SIZING_RAISES_MAX = 3', 'SIZING_RAISES_MAX = 4') } | Should -Throw
+    }
     It 'a WHOLE record at the real send depth (ConvertTo-Json -Depth 6) carries a Sizing Invardia takes -- raises and all' {
         foreach ($s in @(
             (Get-SIHeartbeatSizing -Rows @((New-StateRow (New-Record -Jobs 3)), (New-SettingRow 'false')) -WebApp (New-WebApp -MinReplicas 0) -NowUtc $script:T0),
@@ -494,17 +514,7 @@ Describe 'the wire as it is sent, and Invardia''s constants (#1548 review 1)' {
     It 'SI''s caps, patterns and reasons still equal Invardia''s heartbeatstate.ts (skipped, said, where the Invardia repo is not here)' -Tag 'Live' {
         $ts = @($env:INVARDIA_REPO, 'C:\claude-sessions\Invardia', (Join-Path $script:SIRoot '..\..\..\Invardia')) | Where-Object { $_ } | ForEach-Object { [IO.Path]::Combine([string]$_, 'packages', 'core', 'src', 'heartbeatstate.ts') } | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
         if (-not $ts) { Set-ItResult -Skipped -Because 'the Invardia repo (packages/core/src/heartbeatstate.ts) is not on this machine'; return }
-        $src = [IO.File]::ReadAllText($ts)
-        $c = $script:SIHeartbeatFields
-        [int]([regex]::Match($src, 'SIZING_ITEMS_MAX\s*=\s*(\d+)').Groups[1].Value) | Should -Be $c.MaxSizingItems
-        [int]([regex]::Match($src, 'SIZING_RAISES_MAX\s*=\s*(\d+)').Groups[1].Value) | Should -Be $c.MaxSizingRaises
-        [int](([regex]::Match($src, 'SIZING_MAX_BYTES\s*=\s*([\d_]+)').Groups[1].Value) -replace '_', '') | Should -Be $c.SizingMaxBytes
-        ([regex]::Match($src, 'SIZING_NAME\s*=\s*/(.+?)/;').Groups[1].Value) | Should -BeExactly $c.SizingNameRe
-        (([regex]::Match($src, 'SIZING_SIZE\s*=\s*/(.+?)/;').Groups[1].Value) -replace '\\/', '/') | Should -BeExactly $c.SizingSizeRe
-        $reasons = @([regex]::Matches([regex]::Match($src, 'SIZING_RAISE_REASONS\s*=\s*\[([^\]]*)\]').Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-        $reasons | Should -Be @($c.SizingReasons)
-        $kinds = @([regex]::Matches([regex]::Match($src, 'SIZING_KINDS\s*=\s*\[([^\]]*)\]').Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-        $kinds | Should -Be @($c.SizingKinds)
+        Assert-InvSizingLimits ([IO.File]::ReadAllText($ts))
     }
 }
 

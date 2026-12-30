@@ -35,6 +35,8 @@
     <div class="tile"><div class="label">Reopened (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Reopened, Model.OfPeriod)</div></div>
     <div class="tile"><div class="label">Open now</div><div class="value">@Found.AtLeast(Model.OpenNow, Model.OfNow)</div></div>
 </div>
+@* the counts are written after a run's findings are shown: the page says as of when they are *@
+@if (Model.OpenCountedAt is { } asOf) { <p class="hint" data-utc data-closeloop-asof>The figures on this page are as of @Fmt.When(asOf): they are counted after the findings of a run are shown.</p> }
 
 <div class="grid-2">
     <section class="card" aria-labelledby="h-flow">

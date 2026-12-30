@@ -1,0 +1,17 @@
+{
+  "version": "3.1.130",
+  "date": "2026-12-28",
+  "type": "fix-only",
+  "summary": "The rebuild of the findings table notices everyone who waits for it, and starts when there is time.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Nobody waits long for the findings table",
+      "text": "While the table with your findings is rebuilt, the rebuild now notices everyone who waits for it, also when only writing is stuck. It stops after about a minute, and nothing is lost."
+    },
+    {
+      "title": "The rebuild starts when there is time",
+      "text": "A check for updates stops the rebuild. Where a gap between two checks is long enough, it now starts there, so its work is not lost."
+    }
+  ]
+}

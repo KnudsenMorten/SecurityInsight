@@ -22,7 +22,7 @@ BeforeAll {
     }
 }
 
-Describe 'the packages of the web app and the MCP server have no known security finding' {
+Describe 'the packages of the web app and the MCP server have no known security finding' -Tag 'none' {
     It '<_>' -ForEach @('SI.Management.Core', 'SI.Management.Mcp', 'SI.Management.Web') {
         $proj = Join-Path $script:Src "$_/$_.csproj"
         $r = & dotnet restore $proj --nologo 2>&1 | Out-String

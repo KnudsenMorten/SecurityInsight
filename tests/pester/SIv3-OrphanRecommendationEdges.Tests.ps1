@@ -34,7 +34,7 @@ BeforeAll {
     $script:Hashed = 'strcat("h", tostring(hash(strcat('
 }
 
-Describe 'a recommendation edge whose recommendation node is missing is rebuilt from the edge' {
+Describe 'a recommendation edge whose recommendation node is missing is rebuilt from the edge' -Tag 'none' {
     It 'both report blocks are found' {
         foreach ($g in 'Summary', 'Detailed') { $script:Graph[$g].Length | Should -BeGreaterThan 1000 }
     }

@@ -74,6 +74,12 @@ function Get-SIKqlErrorSummary {
     return ('{0} -- {1}' -f $base, $detail)
 }
 
+function Test-SIKqlAccessRefused {
+    <# PURE. True when the workspace REFUSED the read (a missing permission), never for a query fault or a busy service. #>
+    param([Parameter(Mandatory)][AllowNull()]$ErrorRecord)
+    (Get-SIKqlErrorText -ErrorRecord $ErrorRecord) -match '(?i)InsufficientAccessError|AuthorizationFailed|does not have (authorization|access)|HTTP 403\b|\(403\)|\b403 \(?Forbidden|"code"\s*:\s*"Forbidden"'
+}
+
 function Test-SIKqlTableMissing {
     <# PURE. True only when the failure says THIS table does not exist in the workspace. #>
     param([Parameter(Mandatory)][AllowNull()]$ErrorRecord, [Parameter(Mandatory)][string]$TableName)

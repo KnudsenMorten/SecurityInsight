@@ -55,7 +55,7 @@ function Invoke-SIUpdaterSizingGuard {
         $jobs = if ($Seams.ContainsKey('Jobs')) { @($Seams.Jobs) } else { @(Get-SIRestList -Rest $rest -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs?api-version=2025-07-01' -f $SubscriptionId, $ResourceGroup) -What 'the jobs') }
         # the runs that ended out of memory (the Container Apps system log, ONE query) -- none readable = the memory peaks only
         $oom = @()
-        $ws = if ($Env.ContainsKey('SI_UPDATER_WORKSPACE_RESOURCE_ID')) { "$($Env['SI_UPDATER_WORKSPACE_RESOURCE_ID'])" } else { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_WORKSPACE_RESOURCE_ID'))" }
+        $ws = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))"   # DATA-SI3-043: the install record
         if ($ws.Trim()) {
             try {
                 $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.Trim().TrimEnd('/')
@@ -431,7 +431,7 @@ function Invoke-SIUpdaterImageCheckRun {
           [Parameter(Mandatory)][string]$AcrName, [string[]]$Blocked = @(), [hashtable]$Seams = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
     $get = { param($k) $v = if ($Env.ContainsKey($k)) { $Env[$k] } else { [Environment]::GetEnvironmentVariable($k) }; if ([string]::IsNullOrWhiteSpace($v)) { '' } else { "$v".Trim() } }
     $n = Get-SIImageCheckJobNames
-    $updJob = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { Get-SIUpdaterInstallName -Role updater -Env $Env } elseif (& $get 'SI_UPDATER_JOB_NAME') { & $get 'SI_UPDATER_JOB_NAME' } else { 'caj-si-updater' }
+    $updJob = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { Get-SIUpdaterInstallName -Role updater -Env $Env } else { 'caj-si-updater' }
     if ($null -eq $global:SI_UpdaterQuiet) { Start-SIUpdaterQuiet }
     $idle = { param($line) Stop-SIUpdaterQuiet; $global:SI_ImageCheckIdle = $true; Write-UpdLog $line; 0 }
     $global:SI_UpdaterStep = 'image-check'
@@ -502,6 +502,10 @@ function Invoke-SIUpdaterImageCheckRun {
         @(Invoke-SIUpdaterFromInvardia @fa)[-1]
     } catch {
         Stop-SIUpdaterQuiet -Flush
+        # a refused read stops the check (it could run beside an update): which permission, and that the installed version stays
+        if ("$($_.Exception.Message)" -match '(?i)HTTP 40[13]\b|\(40[13]\)|AuthorizationFailed|does not have authorization') {
+            Write-UpdLog 'WARNING: image check: a permission is missing (the updater identity needs Contributor on the resource group) -- nothing was checked; the installed version stays as it is, and the next check tries again'
+        }
         throw
     } finally {
         if ($global:SI_UpdaterQuiet) { Stop-SIUpdaterQuiet -Flush }

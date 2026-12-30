@@ -13,6 +13,107 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.130 — The rebuild of the findings table notices everyone who waits
+
+This is 3.1.129 with two fixes. Everything listed under 3.1.129, 3.1.128, 3.1.125 and 3.1.122 below applies here too.
+
+### Fixes
+- **fix: the rebuild of the findings table notices everyone who waits for the table.** Version 3.1.129 stopped the rebuild only when
+  reading the table got stuck, and could miss it when only some connections waited or only writing was stuck. Now it stops in those
+  cases too, after about a minute. It is undone, and every finding stays as it was.
+- **fix: the rebuild starts when there is time for it.** It cannot pause, and it stops when the installation checks for updates. It now
+  starts only when it fits before the next check, or waits for a later gap, for a day at most. Where no gap is long enough, it starts
+  as before.
+
+## v3.1.129 — The rebuild of the findings table makes way for everything else
+
+This is 3.1.128 with fixes. Everything listed under 3.1.128, 3.1.125 and 3.1.122 below applies here too.
+
+### Fixes
+- **fix: the rebuild of the findings table no longer keeps others waiting.** When a run or a page gets no answer from the table for
+  about a minute, the rebuild stops and is undone; every finding stays as it was. It tries again another day. The database's own
+  upkeep in the background waits behind them too.
+- **fix: an update checks every job.** It adds the daily backup of the settings where an installation was made without it, and names
+  a job it cannot add. When it could not check at all, the update says so as a fault.
+- **fix: the backup of the settings is read back before it counts.** When nothing changed, it points at an earlier copy only while
+  that copy is whole; otherwise it makes a new one.
+- **fix: a failed read closes no ticket.** When SecurityInsight cannot read which findings were joined with another one, no finding
+  counts as gone in that run. Findings of a retired asset still close as retired.
+- **fix: support's read-only access includes the settings.** Only where you allow support. A setting holds the name of a secret in
+  your Key Vault, never the secret. Who changed a setting is not part of it.
+
+### Prepared, not in use yet
+- **A full run on request.** Support will be able to order one full run, signed by Invardia. The installation starts it from its own
+  queue, once, and refuses it when your support level is None.
+
+## v3.1.128 — New findings are shown sooner at large installations
+
+This is 3.1.125 with changes for speed and fixes. Everything listed under 3.1.125 and 3.1.122 below applies here too. Versions
+3.1.126 and 3.1.127 were not released; all they held is here.
+
+### Improvements
+- **New findings are shown before the remediation tasks are ready.** Findings and assets no longer wait for the longest step of the
+  run. Until that step is done, the tasks page says which run its tasks are from.
+- **Slow steps work side by side.** Linking assets and reading Azure use several lanes at large installations. The results are the
+  same.
+- **Only what changed is copied to the pages.** A weekly full check confirms that every copied record is correct.
+- **The daily ServiceNow check no longer builds every row again.** It uses the longest values noted while the data was sent.
+
+### Fixes
+- **fix: an asset keeps its durable id when a source answers only in part.** A second record made earlier is retired as soon as the
+  id is known again. One that a person tied something to stays, and the job's log names it.
+- **fix: extra columns and lists with several entries come out complete.** An installation with two or more extra columns switched on
+  got them empty; now they are filled.
+- **fix: a job skips only the part it may not read, and says which permission is missing.** This holds for the collections, asset
+  tagging, the privilege catalogue, the Azure recommendations and the configuration backup. What was stored before stays.
+- **fix: what could not be read is said as unknown, never as "nothing found".** Where a whole part is missing, the run is marked as
+  partial and nothing is closed because of it. Where a single rule could not be read, the run names it and uses the rest. The
+  verification checks for Azure are "not checked" when no subscription can be read.
+- **fix: an update gives the permissions it needs before it builds anything, and reads them back.** Where it may not give one, it
+  names it. A permission SecurityInsight already has in Azure is never taken away or made smaller by an update. In its own database the
+  engine keeps its limits: they are on tables it does not change.
+- **fix: SecurityInsight keeps the identities it uses now.** The change to the new standard names waits until every permission is copied
+  with it. The permission check looks at the identities the jobs really use.
+- **fix: an update never changes the support access you have set.** An answer it cannot read changes
+  nothing. Where you allowed support in the Invardia portal after the installation, the next update makes what that needs in the
+  database.
+- **fix: creating a service and approving an exemption always work**, also where SecurityInsight's web app has only its own permissions.
+- **fix: asset tagging takes the start you asked for, and records a start that was skipped.** The update gives it what that needs in the
+  database.
+- **fix: setup calls a permission given only when it reads back.** When another person goes on with an installation, setup says at the
+  start what that person may not change and who can. At the end it takes back the temporary Key Vault access of the
+  person who finishes, and names anybody else who still has it.
+- **fix: setup brings every job to the version it installs.** Two of them could stay on the version before.
+- **fix: a new installation has every column in the pages' tables from the start.** Until now three columns came with the first update.
+  No page showed them, so nothing was missing on a page.
+- **fix: a request that waits says why.**
+- **fix: the reports' look-ups work also where their compiled part cannot be built.** They then use more memory.
+- **fix: an update that waits for a run is installed before the next run starts.** This also holds where a run takes many hours.
+  A running run is never stopped for an update. An update that meets the updating of the pages after a run waits and is tried again
+  instead of being given up.
+- **fix: Settings > Updates says why an update is held or waits.** It names the settings that differ when that is the reason, who
+  acts and what happens next. The installation keeps running the version it has.
+- **fix: an update checks first and builds after.** It checks where the installation's parts are, its container registry and its own
+  templates before it builds anything. Updates you start yourself refresh the default templates too.
+- **fix: an update that was interrupted is finished by the next run.** Only the missing parts are done.
+- **fix: the clean-up of older collections is lighter.** The table with your findings is rebuilt in the hours when nothing runs, when
+  there is enough time for it. The rebuild stops for an update or a run. A table above 40 GB is not rebuilt. An unfinished
+  copy of a larger table is removed in the first quiet time, and its space is free again. Without the rebuild older collections are
+  removed as today.
+- **fix: the install command can be run again during an identity change.** It keeps the identities in use, and says up front how many
+  times it asks you to sign in.
+- **fix: the settings and Pro upgrade commands say when the installation has to be updated first.**
+- **fix: running the setup again brings an older updater to the release of the setup.** A newer one is never moved back.
+- **fix: a support request to add a person is recorded and carried out in one step.** It is answered also after an interruption.
+- **fix: the support read gets its rights without the database administrator group.**
+- **fix: a Community installation that is not connected to Invardia does not send its install key for support access.** Support
+  access that is already set stays as it is. A change of it in the Invardia portal, None included, reaches the
+  installation once it is connected.
+- **fix: a licence that can't be read just now is said as that, never as "needs Pro".** Settings > Updates says why the install key was refused.
+- **fix: your own risk index changes are all kept.** Where two name the same row, the update says which one is used.
+- **fix: run reports that could not be delivered are sent again later.**
+- **fix: a department or governance mail says "not known" where a report without a result leaves a figure open.** It could be blank.
+
 ## v3.1.125 — At large installations, the check for unchanged remediation tasks no longer takes many hours
 
 This is 3.1.122 with two fixes. Everything listed under 3.1.122 below applies here too. Versions 3.1.123 and 3.1.124 were not

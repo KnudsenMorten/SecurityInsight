@@ -1274,7 +1274,7 @@ function ConvertTo-SIDataQualityMail {
           # 3.1.122: what this run was made without (SI-FigureCompleteness.ps1); $null = complete
           $Completeness)
     $enc = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $a = @($Anomalies)
     # a one-per-source warning stands for its fields: the sentence and the summary count key numbers
     $numbers = Get-SIDataQualityNumberCount -Anomalies $a
@@ -1383,7 +1383,7 @@ function ConvertTo-SIDataQualityNormalMail {
         the alert (ConvertTo-SIDataQualityMail). Returns @{ Subject; Html; Text }.
     #>
     param([AllowEmptyCollection()][string[]]$Left = @(), $CollectionTime, $LastMail, [string]$WebBaseUrl, [string]$TenantTag, [string]$RunId, $Completeness)
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $headline = 'Data quality: back to normal'
     $ctU = ConvertTo-SIDataQualityUtc $CollectionTime; $when = if ($ctU) { $ctU.ToString('yyyy-MM-dd HH:mm', $script:SIDataQuality.Invariant) + ' UTC' } else { 'the latest run' }
     $lmU = ConvertTo-SIDataQualityUtc $LastMail

@@ -25,7 +25,7 @@ BeforeAll {
     }
 }
 
-Describe 'launcher banner: <Name>' -ForEach $script:Launchers {
+Describe 'launcher banner: <Name>' -Tag 'none' -ForEach $script:Launchers {
     It 'no internal marker in the support line' {
         @(Get-SupportLines $Path | Where-Object { $_ -match '\(internal\)' }).Count | Should -Be 0
     }

@@ -17,7 +17,7 @@ BeforeAll {
     $script:HelperLine = [regex]::Match($script:Src, '(?m)^\s*\$script:_RAFmtInv = \{.*\}\s*$').Value
 }
 
-Describe 'the numbers in the AI prompt' {
+Describe 'the numbers in the AI prompt' -Tag 'none' {
     It 'the prompt rollup uses no culture-dependent number format' {
         $a | Should -BeGreaterThan 0
         $script:PromptBlock | Should -Not -Match '\{\d+:N\d\}'

@@ -8,7 +8,7 @@
       * THE JOURNAL: the shared helper's journal (engine/_shared/vendor/support-query, Get-SupportQueryJournalSql) deployed
         VERBATIM with the two schema names sisupportread / cfg -- the two append-only ledger tables in cfg, the procedure
         sisupportread.usp_SupportQueryJournal and the customer-facing audit view sisupportread.SupportQueryAuditVisible.
-      * THE TWELVE VIEWS of sisupportread (Get-SISupportReadViews): each reads ONE base schema's TABLES only (no view, function or
+      * THE THIRTEEN VIEWS of sisupportread (Get-SISupportReadViews): each reads ONE base schema's TABLES only (no view, function or
         synonym), explicit columns, no JSON / free-text / person column, CIs of the non-identity classes only (device,
         cloud_resource, public_ip; point (a): device and asset names stay), the last-N limit inside the view.
         ONE EXCEPTION, by decision (#1749 a review, coordinator 2026-12-20, AUTO-DECIDE-1): finding_endpoint_pair reads
@@ -17,7 +17,7 @@
         (tests/pester/SIv3-SupportReadSql.Tests.ps1): every Device_ / Endpoint_ report of the shipped Risk Analysis catalogue is
         about devices only in data-model/report-scope.locked.json and carries no user or person column -- a planted
         identity report named Device_X turns it red.
-      * THE RIGHTS, exactly the approved list: SELECT on the twelve views (by object), EXECUTE on the journal procedure, VIEW
+      * THE RIGHTS, exactly the approved list: SELECT on the thirteen views (by object), EXECUTE on the journal procedure, VIEW
         DEFINITION on the database; DENY SELECT / INSERT / UPDATE / DELETE / EXECUTE / ALTER / REFERENCES / TAKE OWNERSHIP on
         SI's own schemas (sidata, cfg, vuln, cmdbsync, snowstage, si). No role, no other grant.
       * THE READ-BACK: the helper's Test-SupportQueryOwnership (exact text, ledger shape, owners, no function / synonym, no
@@ -49,7 +49,7 @@ function Get-SISupportReadNames {
 
 function Get-SISupportReadViews {
     <#
-        PURE. THE TWELVE VIEWS of sisupportread (the nine support views, the two of #1749 (3.1.109: finding_endpoint_pair, collection_detailed) + the job's own install values), in order: @{ Name; Sources (the base tables it reads, schema.table); Text (the
+        PURE. THE THIRTEEN VIEWS of sisupportread (the nine support views, the two of #1749 (3.1.109: finding_endpoint_pair, collection_detailed), table_copystate (#1848, 3.1.124) + the job's own install values), in order: @{ Name; Sources (the base tables it reads, schema.table); Text (the
         exact CREATE OR ALTER VIEW batch -- its SHA-256 by Get-SupportQueryViewHash is the viewSha256 in the signed pack) }.
         Non-identity CIs only; no JSON, free text or person column; the last-N limit inside each view.
         THE CAPS: a view caps its rows PER KEY (per name, per CI, per CVE, per feed); WHICH key a request reads is enforced by
@@ -281,6 +281,27 @@ FROM (
 WHERE x.rn <= 60;
 "@
 
+    # 3.1.124 (#1848, Invardia 2026-12-27): did a large table change over to its copy, and what did the check afterwards say -- one row
+    # per table, metadata only. The state is one of the known words (else 'other') and reason a FIXED text of that state: the
+    # record's own note is never read, because it can hold the database's error text and with it a value from the data.
+    & $add 'table_copystate' @('sidata.PartitionMove') @"
+SELECT x.tableName, x.moveState, x.reason, x.changedOverAt, x.checkedAt, x.updatedAt, x.originalKept, x.copyThere
+FROM (
+  SELECT t.TableName AS tableName,
+    CASE WHEN m.State IS NULL THEN N'none'
+      WHEN m.State IN (N'copying', N'ready', N'swapped', N'checked', N'done', N'stopped', N'blocked', N'gave-up', N'check-differs', N'waiting-space') THEN m.State
+      ELSE N'other' END AS moveState,
+    CASE m.State WHEN N'check-differs' THEN N'the check after the change-over found a difference to the original'
+      WHEN N'gave-up' THEN N'the move stopped after repeated failures' WHEN N'blocked' THEN N'the move cannot be made'
+      WHEN N'waiting-space' THEN N'the move waits for free space' WHEN N'stopped' THEN N'the move was stopped' ELSE N'' END AS reason,
+    m.SwappedAt AS changedOverAt, m.CheckedAt AS checkedAt, m.UpdatedAt AS updatedAt,
+    CASE WHEN OBJECT_ID(N'sidata.' + t.TableName + N'_Unpartitioned', N'U') IS NULL THEN 0 ELSE 1 END AS originalKept,
+    CASE WHEN OBJECT_ID(N'sidata.' + t.TableName + N'_Partitioned', N'U') IS NULL THEN 0 ELSE 1 END AS copyThere
+  FROM (VALUES (N'Finding'), (N'Recommendation'), (N'IssueContext')) AS t (TableName)
+  LEFT JOIN sidata.PartitionMove AS m ON m.TableName = t.TableName
+) AS x;
+"@
+
     # framework PRIVATE-SUPPORT-READ-1 point 10 (Invardia 2026-12-10): THE JOB'S OWN INSTALL VALUES, from stored state the ENGINE
     # CANNOT WRITE -- never from the job's environment (a start override or a jobs/write principal could set that), never from
     # cfg.InstallState (the engine holds INSERT / UPDATE there). One row: the product; the Invardia environment and the
@@ -489,7 +510,7 @@ function New-SISupportReadRecordValue {
 function Invoke-SIDbInitSupportRead {
     <#
         THE JOB'S SIDE (caj-si-dbinit, as the SQL admin group): in -Database, the read identity's user (-ClientId), the helper's
-        journal (verbatim), the twelve views (each only when every base table it reads is there -- else left out, said, the next
+        journal (verbatim), the thirteen views (each only when every base table it reads is there -- else left out, said, the next
         update tries again), the rights, then the read-back. -Sql: the job's seam { param($Database, $Query, $Params, $Mode) }.
         Needs the vendored helper loaded (PowerShell 7.2+). Returns @{ State (ok | partial | failed); Views (made); Lines; Why }.
         NEVER throws; changes nothing but the read schema, the two journal tables, the reader's user and its rights.

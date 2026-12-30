@@ -17,7 +17,7 @@ BeforeAll {
     . (Join-Path $shared 'RA-ColumnFillGuard.ps1')
 }
 
-Describe 'column-fill guard -- audit #57.1(d)' {
+Describe 'column-fill guard -- audit #57.1(d)' -Tag 'none' {
 
     Context 'the snapshot' {
 

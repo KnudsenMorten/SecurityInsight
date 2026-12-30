@@ -42,7 +42,7 @@ BeforeAll {
 
 AfterAll { [Environment]::SetEnvironmentVariable('SI_COLLECT_PHASE', $null) }
 
-Describe 'the profile part in a run collected in parts' {
+Describe 'the profile part in a run collected in parts' -Tag 'none' {
     It 'a part that holds no Entra record still keeps the profile part, and hands it over' {
         $null = Reset-SIRecordCapture -Engine 'identity' -Clear
         Add-SIRecordPartsFromProfileRows -Rows (ProfileRows) -InParts $true

@@ -26,7 +26,7 @@ BeforeAll {
     $script:StrictError = 'cannot be retrieved because it has not been set'
 }
 
-Describe 'Validate-SIOpenAI: no direct read of a global' {
+Describe 'Validate-SIOpenAI: no direct read of a global' -Tag 'none' {
     It 'every $global: in the script is an assignment; launcher values go through Get-SIValidateGlobal' {
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($script:Text, [ref]$null, [ref]$null)
         $reads = @($ast.FindAll({ param($n)

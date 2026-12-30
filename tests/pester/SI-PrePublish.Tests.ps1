@@ -1,3 +1,4 @@
+# TEST-NEEDS: none
 #Requires -Version 5.1
 <#
 .SYNOPSIS

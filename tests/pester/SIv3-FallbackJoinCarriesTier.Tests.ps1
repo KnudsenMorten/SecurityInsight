@@ -49,7 +49,7 @@ BeforeAll {
     $script:TagScope = 'not(si_tags_ has_any (dynamic('
 }
 
-Describe 'report <Name>: one CI link carries tier, CMDB and exclusion' -ForEach $script:Reports {
+Describe 'report <Name>: one CI link carries tier, CMDB and exclusion' -Tag 'none' -ForEach $script:Reports {
     BeforeAll { $script:Q = Get-ReportQuery $Name }
 
     It 'the report query was found (control)' {

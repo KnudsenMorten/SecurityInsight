@@ -1064,16 +1064,21 @@ function ConvertFrom-SIInvardiaUpdateState {
     # 'community' (the anonymous Community route); sequences are counted per address
     $s = [ordered]@{ source = ''; channel = ''; lastCheckUtc = $null; lastError = ''; updatesEndpoint = ''; updatesHeader = ''
                      claimResult = ''; claimReason = ''; claimUtc = $null
+                     # 3.1.123: why a claim is held (Get-SIInvardiaClaimWhy); for this install's own Settings page, never sent
+                     claimWhy = ''
                      claimAgainResult = ''; claimAgainBy = ''; claimAgainUtc = $null
                      # 2026-10-23: the update waits for a pipeline run (the run gate) -- since when, why, run | store
                      waitsSinceUtc = $null; waitsReason = ''; waitsKind = ''
+                     # 3.1.121: runs in a row in which neither the lock of a large table's rebuild nor its record could be read
+                     buildUnreadRuns = 0; buildUnreadUtc = $null   # (counted at most once an hour: when the last one was counted)
                      # RING-AUTHORITY-1 4(d): where the last run's ring came from -- 'record' (Invardia's /head), 'own', '' (none)
                      ringSource = ''
                      code = (New-SIInvardiaKindState); templates = (New-SIInvardiaKindState) }
     if ([string]::IsNullOrWhiteSpace($Json)) { return $s }
     try { $o = $Json | ConvertFrom-Json -ErrorAction Stop } catch { return $s }
-    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind', 'ringSource') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
-    foreach ($k in 'lastCheckUtc', 'claimUtc', 'claimAgainUtc', 'waitsSinceUtc') { if ($o.PSObject.Properties[$k]) { $s[$k] = ConvertTo-SIInvardiaUtc $o.$k } }
+    foreach ($k in 'source', 'channel', 'lastError', 'updatesEndpoint', 'updatesHeader', 'claimResult', 'claimReason', 'claimWhy', 'claimAgainResult', 'claimAgainBy', 'waitsReason', 'waitsKind', 'ringSource') { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { $s[$k] = "$($o.$k)" } }
+    if ($o.PSObject.Properties['buildUnreadRuns']) { $bn = 0; if ([int]::TryParse("$($o.buildUnreadRuns)", [ref]$bn) -and $bn -gt 0) { $s.buildUnreadRuns = $bn } }
+    foreach ($k in 'lastCheckUtc', 'claimUtc', 'claimAgainUtc', 'waitsSinceUtc', 'buildUnreadUtc') { if ($o.PSObject.Properties[$k]) { $s[$k] = ConvertTo-SIInvardiaUtc $o.$k } }
     foreach ($kind in $script:SIInvardiaUpdateKinds) {
         if (-not $o.PSObject.Properties[$kind] -or $null -eq $o.$kind) { continue }
         $src = $o.$kind; $dst = $s[$kind]
@@ -1101,8 +1106,10 @@ function ConvertTo-SIInvardiaUpdateStateJson {
                          updatesEndpoint = $State.updatesEndpoint; updatesHeader = $State.updatesHeader
                          claimResult = $State.claimResult; claimReason = $State.claimReason; claimUtc = (& $iso $State.claimUtc)
                          claimAgainResult = $State.claimAgainResult; claimAgainBy = $State.claimAgainBy; claimAgainUtc = (& $iso $State.claimAgainUtc) }
+        if ($State.Contains('claimWhy') -and "$($State.claimWhy)") { $o['claimWhy'] = "$($State.claimWhy)" }
         if ($State.Contains('waitsSinceUtc') -and $State.waitsSinceUtc) { $o['waitsSinceUtc'] = (& $iso $State.waitsSinceUtc); $o['waitsReason'] = $State.waitsReason; $o['waitsKind'] = $State.waitsKind }
         if ($State.Contains('ringSource') -and "$($State.ringSource)".Trim()) { $o['ringSource'] = [string]$State.ringSource }
+        if ($State.Contains('buildUnreadRuns') -and [int]$State.buildUnreadRuns -gt 0) { $o['buildUnreadRuns'] = [int]$State.buildUnreadRuns; $o['buildUnreadUtc'] = (& $iso $State.buildUnreadUtc) }
         foreach ($kind in $script:SIInvardiaUpdateKinds) {
             $k = [ordered]@{}
             foreach ($f in $State[$kind].Keys) { $v = $State[$kind][$f]; if ($f -like '*Utc') { $v = & $iso $v }; $k[$f] = $v }
@@ -1125,6 +1132,8 @@ function ConvertTo-SIInvardiaUpdateStateJson {
             if ("$($k.appliedWave)".Trim()) { $c[$kind]['wave'] = [ordered]@{ name = "$($k.appliedWave)"; version = $k.appliedVersion; ring = $k.appliedRing } }
         }
         if ($State.claimResult -and $State.claimResult -notin @('claimed', 'present', 'bundle')) { $c['claim'] = $State.claimResult }
+        # 3.1.123: why it is held, one word, for the Settings page of this install (the heartbeat does not read it)
+        if ($State.claimResult -eq 'conflict' -and $State.Contains('claimWhy') -and $script:SIInvardiaClaimWhys -ccontains "$($State.claimWhy)") { $c['claimWhy'] = "$($State.claimWhy)" }
         # the last 'claim the install key again' (an Admin on the Settings page) and its outcome
         if ($State.claimAgainResult) { $c['claimAgain'] = $State.claimAgainResult; $c['claimAgainUtc'] = (& $iso $State.claimAgainUtc) }
         $c['error'] = (& $short $State.lastError)
@@ -1140,12 +1149,13 @@ function ConvertTo-SIInvardiaUpdateStateJson {
     }
     # FLEET-STATUS-1 (review): still over 400 with every text shortened away (both kinds held in pre-release waves, a claim
     # again, a wait...): the parts the heartbeat's update result needs least give way, in this order, until it fits -- the
-    # templates' wave, the claim-again, the wait, the templates, the claim. The code's record WITH ITS WAVE, the error and
+    # reason of a held claim (the page then says only that it was refused), the templates' wave, the claim-again, the wait, the templates, the claim. The code's record WITH ITS WAVE, the error and
     # the "installing" mark stay: the heartbeat (Get-SIReleaseWaveFromUpdateState) and the web app's header read the code's
     # wave from this row with no other source, so it is never dropped -- as the very last step its NAME is shortened (to
     # 40, then 20, then 8 characters), never removed. The Key Vault state keeps everything; this row is the shown copy (an
     # install whose column is not widened yet refuses a longer value, and the whole save would fail).
     $drop = @(
+        { $c.Remove('claimWhy') },
         { if ($c.Contains('templates') -and $c['templates'].Contains('wave')) { $c['templates'].Remove('wave') } },
         { $c.Remove('claimAgain'); $c.Remove('claimAgainUtc') },
         { $c.Remove('waits') },
@@ -1299,13 +1309,44 @@ function New-SIInvardiaClaimBody {
     ([ordered]@{ product = $script:SIInvardiaUpdateProduct; tenantId = $TenantId.Trim().ToLowerInvariant(); licence = $Licence }) | ConvertTo-Json -Compress
 }
 
+# Invardia's own words (2026-12-25) for a claim answered "a key exists": word for word, here and in the web app
+$script:SIInvardiaKeyElsewhereText = 'Another installation of SecurityInsight in this tenant already holds the key. This one will not get updates or support. Use the installation you have, or contact Invardia before you remove it.'
+$script:SIInvardiaKeyLostText = 'this installation was connected to Invardia before, and its key is no longer in its Key Vault -- contact Invardia support, then claim the key again once (Settings > Updates in the web app)'
+
+# why a claim is held: another installation has the key | this one's own key is gone | the first answer was lost | the tenant is another
+# company's | anything else
+$script:SIInvardiaClaimWhys = @('elsewhere', 'lost', 'busy', 'company', 'other')
+
+function Get-SIInvardiaClaimWhy {
+    <# PURE. A held claim's kept reason -> one of $script:SIInvardiaClaimWhys. #>
+    param([AllowEmptyString()][string]$Reason)
+    if ($Reason -ceq $script:SIInvardiaKeyElsewhereText) { 'elsewhere' }
+    elseif ($Reason -ceq $script:SIInvardiaKeyLostText) { 'lost' }
+    elseif ($Reason -like 'Invardia was busy at the first ask*') { 'busy' }
+    elseif ($Reason -like 'this tenant belongs to another company*') { 'company' }
+    else { 'other' }
+}
+
+function Get-SIInvardiaKeyExistsText {
+    <#
+        3.1.123. What a claim answered 409 keyExists means HERE. Invardia keeps one key per tenant and product and its answer does not
+        say whose key it is; this installation's own records do when it had one: -State carries the updates endpoint only a claim
+        served here writes, and -Seams.HadKey { } (the updater: cfg.InstallState 'InvardiaEnvironment', only ever written with an
+        install key) says so also when the Key Vault was emptied. Neither = another installation holds it. Never throws.
+    #>
+    param([AllowNull()]$State, [AllowNull()]$Seams)
+    $own = [bool]($State -and "$($State['updatesEndpoint'])".Trim())
+    if (-not $own -and $Seams -and $Seams['HadKey']) { try { $own = [bool](& $Seams['HadKey']) } catch { $own = $false } }
+    if ($own) { $script:SIInvardiaKeyLostText } else { $script:SIInvardiaKeyElsewhereText }
+}
+
 function Request-SIInvardiaInstallKey {
     <#
         Make sure the install has its Invardia install key, in the install's Key Vault (SI-Invardia-InstallKey). NEVER throws.
           1. -BundleKey (the guided install's bundle field installKey) -> stored, and NO claim;
           2. a key is stored already                                  -> nothing to do;
-          3. an earlier claim answered 409                            -> NOT claimed again (no loop): someone must ask
-                                                                         Invardia for a reset; -Force claims once anyway;
+          3. an earlier claim answered 409                            -> NOT claimed again (no loop); -Force claims once
+                                                                         anyway (Get-SIInvardiaKeyExistsText: what it means);
           4. otherwise CLAIM: POST <base>/api/install-keys/claim { product, tenantId, licence }. The tenant is the 'tid' of
              the identity's own token (-Seams.TenantId), never config. 201 -> the key is stored and read back, and the
              answer's updates.endpoint / updates.header are kept in the state for the manifest pulls.
@@ -1330,7 +1371,7 @@ function Request-SIInvardiaInstallKey {
     $newKey = $null
     $out = {
         param($act, $why, $code = 0, $has = $false, $envName = '', $tel = $null)
-        if ($act -notin @('present')) { $State.claimResult = $act; $State.claimReason = $why; $State.claimUtc = $now }
+        if ($act -notin @('present')) { $State.claimResult = $act; $State.claimReason = $why; $State.claimUtc = $now; $State['claimWhy'] = $(if ($act -eq 'conflict') { Get-SIInvardiaClaimWhy -Reason $why } else { '' }) }
         [pscustomobject]@{ Action = $act; Reason = $why; StatusCode = $code; HasKey = [bool]$has; Environment = $envName; TelemetryEnabled = $tel }
     }
     try {
@@ -1352,7 +1393,13 @@ function Request-SIInvardiaInstallKey {
         if (Test-SIInvardiaInstallKeyFormat $have) { $have = $null; return (& $out 'present' 'the install key is in the Key Vault' 0 $true) }
         $have = $null
         if (-not $Force -and $State.claimResult -eq 'conflict') {
-            return [pscustomobject]@{ Action = 'held'; Reason = ("not claimed again: an earlier claim was refused ({0}) -- ask Invardia support for a reset of this install's key, then claim it again once (Settings > Updates in the web app)" -f $State.claimReason); StatusCode = 0; HasKey = $false; Environment = ''; TelemetryEnabled = $null }
+            # (the reason kept by an earlier version is said, and kept, in today's words)
+            $kept = "$($State.claimReason)".Trim()
+            if ($kept -match '^(the key was reset or exists|Another installation of SecurityInsight|this installation was connected to Invardia before)') { $kept = Get-SIInvardiaKeyExistsText -State $State -Seams $Seams; $State.claimReason = $kept }
+            elseif ($kept -like 'Invardia was busy at the first ask*') { $kept = $kept.Replace(' (or reset it)', ''); $State.claimReason = $kept }
+            $State['claimWhy'] = Get-SIInvardiaClaimWhy -Reason $kept
+            if ($State['claimWhy'] -in 'company', 'other') { $kept = 'an earlier claim was refused ({0}); it can be claimed again once (Settings > Updates in the web app)' -f $kept }
+            return [pscustomobject]@{ Action = 'held'; Reason = ('not claimed again: ' + $kept); StatusCode = 0; HasKey = $false; Environment = ''; TelemetryEnabled = $null }
         }
         if (-not $Seams['TenantId']) { throw "the install key claim needs the 'TenantId' seam" }
         $tenant = $null
@@ -1407,15 +1454,15 @@ function Request-SIInvardiaInstallKey {
                 if ($Community -and $err -eq 'keyExists') {
                     $back = ''; try { $back = "$(& $Seams.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $back = '' }
                     $has = [bool](Test-SIInvardiaInstallKeyFormat $back); $back = $null
-                    return [pscustomobject]@{ Action = 'exists'; Reason = $(if ($has) { 'this install is already connected to Invardia -- the key stored for it is kept' } else { 'this install is already connected to Invardia, but its key is not in this install''s Key Vault -- ask Invardia support to send it again; the install goes on' }); StatusCode = 409; HasKey = $has; Environment = ''; TelemetryEnabled = $null }
+                    return [pscustomobject]@{ Action = 'exists'; Reason = $(if ($has) { 'this install is already connected to Invardia -- the key stored for it is kept' } else { Get-SIInvardiaKeyExistsText -State $State -Seams $Seams }); StatusCode = 409; HasKey = $has; Environment = ''; TelemetryEnabled = $null }
                 }
                 $msg = switch -Regex ($err) {
-                    '^keyExists$'                     { 'the key was reset or exists: ask Invardia support for a reset of this install''s key' }
+                    '^keyExists$'                     { Get-SIInvardiaKeyExistsText -State $State -Seams $Seams }
                     '^tenantBelongsToAnotherCompany$' { 'this tenant belongs to another company at Invardia -- contact Invardia support' }
                     default                           { "Invardia refused the claim (409{0}) -- contact Invardia support" -f $(if ($err) { ": $err" } else { '' }) }
                 }
                 if ($err -eq 'keyExists' -and $claimSeen.Waits -gt 0) {
-                    $msg = 'Invardia was busy at the first ask and then answered that the key already exists: the first ask was probably served, so the key exists at Invardia but did not reach this install -- ask Invardia support to send this install''s key again (or reset it), then claim it again once'
+                    $msg = 'Invardia was busy at the first ask and then answered that the key already exists: the first ask was probably served, so the key exists at Invardia but did not reach this install -- ask Invardia support to send this install''s key again, then claim it again once'
                 }
                 return (& $out 'conflict' $msg 409)
             }

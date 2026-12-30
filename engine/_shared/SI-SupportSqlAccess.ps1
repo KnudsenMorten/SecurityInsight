@@ -32,6 +32,8 @@
     The single home of the SID and the read statements: setup\_shared\SI-SupportAppDatabase.ps1 (the writer) loads this
     file. Pure except the seams; PowerShell 5.1 and 7; no PowerShell module; NEVER throws where the heartbeat calls it.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 function ConvertTo-SISqlSidFromClientId {
     <# PURE. The SID Azure SQL gives an Entra application: its CLIENT id (never the object id) as the 16 bytes of
@@ -256,8 +258,8 @@ function New-SISupportSqlAccessSeams {
         [string]$r.Content | ConvertFrom-Json
     }
     $adminSid = {
-        $sub = @([string]$env:SI_FLOW_SUBSCRIPTIONID, [string]$global:SI_AzSubscriptionId, [string]$global:SI_Bootstrap_SubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
-        $rg = @([string]$env:SI_FLOW_RESOURCEGROUP, [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+        $sub = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId, [string]$global:SI_Bootstrap_SubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+        $rg = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
         if (-not "$sub".Trim() -or -not "$rg".Trim()) { throw 'the install''s subscription / resource group is not known in this job' }
         $short = ([string]$global:SI_ProSqlServer).Split('.')[0]
         $r = Invoke-SIAzRestRequest -Method GET -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}?api-version=2021-11-01' -f "$sub".Trim(), "$rg".Trim(), $short) -MaxAttempts 2 -TimeoutSec 30 -What 'the database server (support SQL access)'

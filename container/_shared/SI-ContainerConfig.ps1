@@ -1927,15 +1927,16 @@ function Get-SIEngineJobsGrant {
 #   * Microsoft Graph CustomSecAttributeAssignment.ReadWrite.All -- Entra custom security attributes (PATCH on
 #     /users/{id} and /servicePrincipals/{id}; the KustoCL rules)
 # Its read permissions are what the rules' queries need: Resource Graph (Reader), advanced hunting
-# (ThreatHunting.Read.All), the identities the attributes are set on (User.Read.All, Application.Read.All), and the SI
+# (ThreatHunting.Read.All), the identities the attributes are set on (User.Read.All, Application.Read.All), the values and
+# devices a report-only run looks at too (CustomSecAttributeAssignment.Read.All, Defender Machine.Read.All; #1862), and the SI
 # workspace for KustoCL rules (Log Analytics Reader). Its activity rows and run log go to SI's OWN workspace and storage
 # (Monitoring Metrics Publisher on the DCR resource group, Storage Blob Data Contributor on SI's storage account).
 # OPT-IN: setup grants this plan only when asked (Bootstrap-ContainerAppJob.ps1 -GrantTaggingRoles,
 # setup\Grant-SIIdentity.ps1 -Tagging -Apply); without it the job can only report.
 $script:SIAssetTaggingIdentityAppRoles = @(
     [pscustomobject]@{ Resource = 'Microsoft Graph'; ResourceAppId = '00000003-0000-0000-c000-000000000000'
-        Roles = @('ThreatHunting.Read.All', 'User.Read.All', 'Application.Read.All', 'CustomSecAttributeAssignment.ReadWrite.All') }
-    [pscustomobject]@{ Resource = 'WindowsDefenderATP'; ResourceAppId = 'fc780465-2017-40d4-a0c5-307022471b92'; Roles = @('Machine.ReadWrite.All') }
+        Roles = @('ThreatHunting.Read.All', 'User.Read.All', 'Application.Read.All', 'CustomSecAttributeAssignment.Read.All', 'CustomSecAttributeAssignment.ReadWrite.All') }
+    [pscustomobject]@{ Resource = 'WindowsDefenderATP'; ResourceAppId = 'fc780465-2017-40d4-a0c5-307022471b92'; Roles = @('Machine.Read.All', 'Machine.ReadWrite.All') }
 )
 # The write permissions in that plan -- the ONLY ones it may hold (the tests assert it, and that the collection plan holds none).
 $script:SIAssetTaggingWriteGrants = @('Tag Contributor', 'Machine.ReadWrite.All', 'CustomSecAttributeAssignment.ReadWrite.All')

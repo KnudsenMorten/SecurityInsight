@@ -73,7 +73,7 @@ BeforeAll {
     }
 }
 
-Describe 'the measured defect: the unnamed answer alone reads as a query defect' {
+Describe 'the measured defect: the unnamed answer alone reads as a query defect' -Tag 'none' {
     BeforeEach { Reset-Probe }
     It 'the catalog still carries the report and its fuzzy DeviceInfo read (the test would prove nothing otherwise)' {
         $script:EosQuery | Should -Match 'DeviceTvmSoftwareInventory'

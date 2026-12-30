@@ -72,25 +72,41 @@ SELECT @n AS UserName,
 "@
 }
 
+function Get-SITaggingDatabaseStartWrites {
+    <# PURE. What EVERY job writes in the Pro database at its start, before its engine runs (container\Start-SIInContainer.ps1), so asset
+       tagging's own identity needs it too (#1872): the start a person asked for is taken (or handed back), and a start skipped
+       because the one before still runs is recorded. cfg.PipelineLock is the pipeline job's only. Key = the state's columns
+       <Key>Table and <Key>Write. #>
+    @(
+        [pscustomobject]@{ Key = 'StartRequest'; Object = 'cfg.JobTriggerRequest'; Verbs = @('UPDATE');           What = 'taking a start somebody asked for (UPDATE on cfg.JobTriggerRequest)' }
+        [pscustomobject]@{ Key = 'GuardEvent';   Object = 'cfg.GuardEvent';        Verbs = @('INSERT', 'UPDATE'); What = 'recording a skipped start (INSERT and UPDATE on cfg.GuardEvent)' }
+        [pscustomobject]@{ Key = 'GuardState';   Object = 'cfg.GuardState';        Verbs = @('INSERT', 'UPDATE'); What = 'recording how often a start is skipped (INSERT and UPDATE on cfg.GuardState)' }
+    )
+}
+
 function Get-SITaggingDatabaseAccessSql {
     <#
         PURE. Asset tagging (#236) runs under its OWN identity, and like every Pro engine it reads its settings from the Pro
         database at run start -- so that identity needs a contained user there with db_datareader, and INSERT on
         cfg.AuditEvent: the settings layer writes the job's 'settings.change.apply' rows at run start (refused before --
-        "The INSERT permission was denied on the object 'AuditEvent'", the audit rows lost). Nothing else is written. The
-        grant only when cfg.AuditEvent exists (the guided install runs this again in its settings step, once it does). Without it the 05:50 run fails its settings check
+        "The INSERT permission was denied on the object 'AuditEvent'", the audit rows lost), and INSERT + UPDATE on cfg.ConnectorRun:
+        the run's own record, and what every job writes at its start (Get-SITaggingDatabaseStartWrites). Nothing else is written. Each
+        grant only when its table exists (the guided install runs this again in its settings step, once it does). Without it the 05:50 run fails its settings check
         on every install (fix request 85bd728f, 2026-10-07/08). The user is found by SID (the client id), reused whatever
         its name. Run by the server's Entra admin: the guided install (pro-schema) or setup\Grant-SITaggingDatabase.ps1.
     #>
     param([Parameter(Mandatory)][string]$UserName, [Parameter(Mandatory)][string]$ClientId)
     $sid = '0x' + ((([guid]$ClientId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '')
     $n = $UserName.Replace(']', ']]'); $q = $UserName.Replace("'", "''")
+    $start = @(Get-SITaggingDatabaseStartWrites | ForEach-Object { "IF OBJECT_ID(N'{0}') IS NOT NULL BEGIN SET @s = N'GRANT {1} ON OBJECT::{0} TO ' + QUOTENAME(@n); EXEC (@s); END" -f $_.Object, ($_.Verbs -join ', ') }) -join "`n"
     @"
 DECLARE @n sysname = (SELECT name FROM sys.database_principals WHERE sid = $sid);
 IF @n IS NULL BEGIN CREATE USER [$n] WITH SID = $sid, TYPE = E; SET @n = N'$q'; END
 DECLARE @s nvarchar(400);
 SET @s = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@n); EXEC (@s);
 IF OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL BEGIN SET @s = N'GRANT INSERT ON OBJECT::cfg.AuditEvent TO ' + QUOTENAME(@n); EXEC (@s); END
+IF OBJECT_ID(N'cfg.ConnectorRun') IS NOT NULL BEGIN SET @s = N'GRANT INSERT, UPDATE ON OBJECT::cfg.ConnectorRun TO ' + QUOTENAME(@n); EXEC (@s); END
+$start
 SELECT @n AS UserName, IS_ROLEMEMBER(N'db_datareader', @n) AS DataReader;
 "@
 }
@@ -100,11 +116,25 @@ function Get-SITaggingDatabaseStateSql {
         PURE. READ-ONLY, one row: what asset tagging's identity holds in the Pro database today -- its user (found by SID, the
         client id; NULL = none), read access (db_datareader, or the component role si_tagging), whether cfg.AuditEvent is
         there and whether the identity may INSERT into it (a grant to the user or to one of its roles, on the table or on
-        the cfg schema, or db_datawriter). The product updater reads it on every update (no person needed; framework
+        the cfg schema, or db_datawriter); the same for its run's record (INSERT + UPDATE on cfg.ConnectorRun)
+        and for what every job writes at its start (<Key>Table, <Key>Write). The product updater reads it on every update (no person needed; framework
         SEC-08) and gives what is missing (Get-SITaggingDatabaseUpdatePlan).
     #>
     param([Parameter(Mandatory)][string]$ClientId)
     $sid = '0x' + ((([guid]$ClientId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '')
+    $start = @(foreach ($w in @(Get-SITaggingDatabaseStartWrites)) {
+        @"
+       CASE WHEN OBJECT_ID(N'$($w.Object)') IS NULL THEN 0 ELSE 1 END AS $($w.Key)Table,
+       CASE WHEN @n IS NULL THEN 0
+            WHEN ISNULL(IS_ROLEMEMBER(N'db_datawriter', @n), 0) = 1 THEN 1
+            WHEN (SELECT COUNT(DISTINCT dp.permission_name) FROM sys.database_permissions AS dp
+                  WHERE dp.permission_name IN ($(@($w.Verbs | ForEach-Object { "N'$_'" }) -join ', ')) AND dp.[state] IN ('G', 'W')
+                    AND ((dp.class = 1 AND dp.major_id = OBJECT_ID(N'$($w.Object)') AND dp.minor_id = 0) OR (dp.class = 3 AND dp.major_id = SCHEMA_ID(N'cfg')))
+                    AND (dp.grantee_principal_id = @pid
+                         OR dp.grantee_principal_id IN (SELECT m.role_principal_id FROM sys.database_role_members AS m WHERE m.member_principal_id = @pid))) = $(@($w.Verbs).Count) THEN 1
+            ELSE 0 END AS $($w.Key)Write
+"@
+    }) -join ",`n"
     @"
 DECLARE @n sysname, @pid int;
 SELECT @n = name, @pid = principal_id FROM sys.database_principals WHERE sid = $sid;
@@ -120,7 +150,17 @@ SELECT @n AS UserName,
                            AND ((dp.class = 1 AND dp.major_id = OBJECT_ID(N'cfg.AuditEvent') AND dp.minor_id = 0) OR (dp.class = 3 AND dp.major_id = SCHEMA_ID(N'cfg')))
                            AND (dp.grantee_principal_id = @pid
                                 OR dp.grantee_principal_id IN (SELECT m.role_principal_id FROM sys.database_role_members AS m WHERE m.member_principal_id = @pid))) THEN 1
-            ELSE 0 END AS AuditInsert;
+            ELSE 0 END AS AuditInsert,
+       CASE WHEN OBJECT_ID(N'cfg.ConnectorRun') IS NULL THEN 0 ELSE 1 END AS RunTable,
+       CASE WHEN @n IS NULL THEN 0
+            WHEN ISNULL(IS_ROLEMEMBER(N'db_datawriter', @n), 0) = 1 THEN 1
+            WHEN (SELECT COUNT(DISTINCT dp.permission_name) FROM sys.database_permissions AS dp
+                  WHERE dp.permission_name IN (N'INSERT', N'UPDATE') AND dp.[state] IN ('G', 'W')
+                    AND ((dp.class = 1 AND dp.major_id = OBJECT_ID(N'cfg.ConnectorRun') AND dp.minor_id = 0) OR (dp.class = 3 AND dp.major_id = SCHEMA_ID(N'cfg')))
+                    AND (dp.grantee_principal_id = @pid
+                         OR dp.grantee_principal_id IN (SELECT m.role_principal_id FROM sys.database_role_members AS m WHERE m.member_principal_id = @pid))) = 2 THEN 1
+            ELSE 0 END AS RunWrite,
+$start;
 "@
 }
 
@@ -135,9 +175,11 @@ function Get-SITaggingDatabaseUpdatePlan {
           current    everything is there -- nothing is done, nothing is said;
           procedure  the install has the signed grant procedure (-Procedure): ONE call gives all of it -- the identity's
                      contained user by its client id into its component role si_tagging (USER row), SELECT on the product
-                     schemas, INSERT on cfg.AuditEvent and a DENY of SELECT on the sign-in key ring, all to si_tagging;
+                     schemas, INSERT on cfg.AuditEvent, INSERT + UPDATE on cfg.ConnectorRun, what every job
+                     writes at its start (Get-SITaggingDatabaseStartWrites), all to si_tagging; a user that reads nothing yet also gets a
+                     DENY of SELECT on the sign-in key ring there (never one that reads today: an update takes no right away);
           grant      today's grant path (the updater holds db_securityadmin, never ALTER ANY USER or a fixed role): the
-                     user and its read access are there and only the INSERT on cfg.AuditEvent is missing -- one GRANT;
+                     user and its read access are there and only writes on named tables (cfg.AuditEvent, cfg.ConnectorRun, a job's start) are missing;
           task       what is missing needs the server's admin on this install (no user, or no read access, and no grant
                      procedure): one plain warning naming the one-time customer action. The update goes on.
         -Schemas: the product schemas the role may read (default: the grant procedure's list).
@@ -155,6 +197,9 @@ function Get-SITaggingDatabaseUpdatePlan {
     if (-not $user) { $missing.Add('its database user') }
     if (-not $user -or -not ((& $on 'DataReader') -or (& $on 'TaggingRole'))) { $missing.Add('read access to its settings') }
     if ((& $on 'AuditTable') -and -not (& $on 'AuditInsert')) { $missing.Add('writing its audit rows (INSERT on cfg.AuditEvent)') }
+    if ((& $on 'RunTable') -and -not (& $on 'RunWrite')) { $missing.Add('recording its runs (INSERT and UPDATE on cfg.ConnectorRun)') }
+    $startMissing = @(Get-SITaggingDatabaseStartWrites | Where-Object { (& $on ($_.Key + 'Table')) -and -not (& $on ($_.Key + 'Write')) })
+    foreach ($w in $startMissing) { $missing.Add($w.What) }
     if (-not $missing.Count) { return (& $out 'current') }
     $what = $missing -join ', '
     if ($Procedure) {
@@ -165,12 +210,18 @@ function Get-SITaggingDatabaseUpdatePlan {
         $rows.Add([pscustomobject]@{ action = 'USER'; component = 'tagging'; user = $n; appId = ([guid]$ClientId).ToString() })
         foreach ($s in $Schemas) { $rows.Add([pscustomobject]@{ action = 'GRANT'; permission = 'SELECT'; on = ('SCHEMA::' + $s); to = 'si_tagging' }) }
         $rows.Add([pscustomobject]@{ action = 'GRANT'; permission = 'INSERT'; on = 'cfg.AuditEvent'; to = 'si_tagging' })
-        $rows.Add([pscustomobject]@{ action = 'DENY'; permission = 'SELECT'; on = 'cfg.WebKeyRing'; to = 'si_tagging' })
+        foreach ($v in 'INSERT', 'UPDATE') { $rows.Add([pscustomobject]@{ action = 'GRANT'; permission = $v; on = 'cfg.ConnectorRun'; to = 'si_tagging' }) }
+        foreach ($w in @(Get-SITaggingDatabaseStartWrites)) { foreach ($v in $w.Verbs) { $rows.Add([pscustomobject]@{ action = 'GRANT'; permission = $v; on = $w.Object; to = 'si_tagging' }) } }
+        # only for a user that reads nothing yet: an update takes no read away from one that has it (the owner's order: only add)
+        if (-not $user -or -not ((& $on 'DataReader') -or (& $on 'TaggingRole'))) { $rows.Add([pscustomobject]@{ action = 'DENY'; permission = 'SELECT'; on = 'cfg.WebKeyRing'; to = 'si_tagging' }) }
         return (& $out 'procedure' $missing.ToArray() '' $rows.ToArray() ("asset tagging's database access: {0} -- given by this update through the product's grant procedure" -f $what))
     }
-    if ($user -and $missing.Count -eq 1 -and $missing[0] -like 'writing its audit rows*') {
+    if ($user -and -not @($missing | Where-Object { $_ -notlike 'writing its audit rows*' -and $_ -notlike 'recording its runs*' -and $_ -notin @($startMissing | ForEach-Object What) }).Count) {
         $q = $user.Replace(']', ']]')
-        return (& $out 'grant' $missing.ToArray() ("IF OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL GRANT INSERT ON OBJECT::cfg.AuditEvent TO [{0}];" -f $q) @() ("asset tagging's database access: {0} -- given by this update" -f $what))
+        $g = @(@($missing | Where-Object { $_ -like 'writing its audit rows*' } | ForEach-Object { "IF OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL GRANT INSERT ON OBJECT::cfg.AuditEvent TO [{0}];" -f $q }) +
+               @($missing | Where-Object { $_ -like 'recording its runs*' } | ForEach-Object { "IF OBJECT_ID(N'cfg.ConnectorRun') IS NOT NULL GRANT INSERT, UPDATE ON OBJECT::cfg.ConnectorRun TO [{0}];" -f $q }) +
+               @($startMissing | ForEach-Object { "IF OBJECT_ID(N'{0}') IS NOT NULL GRANT {1} ON OBJECT::{0} TO [{2}];" -f $_.Object, ($_.Verbs -join ', '), $q })) -join ' '
+        return (& $out 'grant' $missing.ToArray() $g @() ("asset tagging's database access: {0} -- given by this update" -f $what))
     }
     & $out 'task' $missing.ToArray() '' @() ("WARNING: asset tagging's database access: {0} -- this update may not give it on this install, so the asset tagging run stops at its settings check. One time, as the SQL server's admin (or through the Support app): setup\Grant-SITaggingDatabase.ps1 -Apply" -f $what)
 }
@@ -808,6 +859,41 @@ COMMIT;
     & $Invoke $sql ([ordered]@{ Value = (ConvertTo-SIProSchemaStateValue -Hash $Hash -Files $Files -Grants $Grants -NowUtc $NowUtc); Version = $v; By = $By }) 'nonquery'
 }
 
+function Invoke-SIProSchemaFileRun {
+    <#
+        3.1.122: ONE schema file (-Batches) in ONE transaction on the open -Connection, rolled back on any error. The work itself has no time
+        limit (-Timeout 0); the WAIT FOR A LOCK has: a statement that waits for a table keeps every new reader of it waiting behind it,
+        so it gives up after -LockSeconds, the file is rolled back, the readers go on for -PauseSeconds, and the file is tried again -- at
+        most -Tries times (10 = about 10 minutes of waiting), and no new try once -MaxMinutes are over. Then it throws in plain words: the
+        update stops with nothing of the file changed, and the next one tries again. -Sleep: tests.
+    #>
+    param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][string[]]$Batches, [int]$Timeout = 0, [int]$LockSeconds = 30, [int]$PauseSeconds = 30,
+          [int]$Tries = 10, [int]$MaxMinutes = 60, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    for ($n = 1; ; $n++) {
+        $tx = $null
+        try {
+            $tx = $Connection.BeginTransaction()
+            foreach ($b in $Batches) {
+                # (before every batch: a batch may set its own)
+                foreach ($q in ('SET LOCK_TIMEOUT {0};' -f ($LockSeconds * 1000)), $b) {
+                    $cmd = $Connection.CreateCommand(); $cmd.Transaction = $tx; $cmd.CommandText = $q; $cmd.CommandTimeout = $Timeout
+                    [void]$cmd.ExecuteNonQuery()
+                }
+            }
+            $tx.Commit(); return
+        } catch {
+            $base = $_.Exception.GetBaseException()
+            if ($tx) { try { $tx.Rollback() } catch { } }
+            if (-not ($base.PSObject.Properties['Number'] -and [int]$base.Number -eq 1222)) { throw }
+            if ($n -ge $Tries -or $sw.Elapsed.TotalMinutes -ge $MaxMinutes) {
+                throw ('a table it changes is in use by another statement of the database: tried {0} time(s) in {1} min, {2} s each; nothing of it was changed, and the next update tries again' -f $n, [int][Math]::Ceiling($sw.Elapsed.TotalMinutes), $LockSeconds)
+            }
+        }
+        & $Sleep $PauseSeconds
+    }
+}
+
 function New-SIProSchemaRunner {
     <#
         -RunFile for Invoke-SIProSchemaApply: ONE connection, ONE transaction for all batches of one file; rolled back on any
@@ -819,13 +905,13 @@ function New-SIProSchemaRunner {
     $timeout = $CommandTimeoutSec
     # #1050: the build that beats while it runs, captured (this closure's own scope does not see a function dot-sourced into
     # the updater's database step; a captured one runs where it was defined)
+    $fileRun = ${function:Invoke-SIProSchemaFileRun}   # (captured for the same reason)
     $buildCmd = ${function:Invoke-SIIndexBuildCommand}; $beatSec = if ($script:SIIndexBuild) { [int]$script:SIIndexBuild.BeatSeconds } else { 30 }
     {
         param([string]$Name, [string[]]$Batches, [scriptblock]$Beat)
         $cn = New-Object System.Data.SqlClient.SqlConnection($cs)
         $cn.AccessToken = [string](& $GetToken)
         $cn.Open()
-        $tx = $null
         try {
             if ($Name -eq '#index') {
                 # a deferred index (ONLINE, RESUMABLE): never inside a transaction -- a resumable build cannot be. #1050: run so
@@ -836,15 +922,7 @@ function New-SIProSchemaRunner {
                 }
                 return
             }
-            $tx = $cn.BeginTransaction()
-            foreach ($b in $Batches) {
-                $cmd = $cn.CreateCommand(); $cmd.Transaction = $tx; $cmd.CommandText = $b; $cmd.CommandTimeout = $timeout
-                [void]$cmd.ExecuteNonQuery()
-            }
-            $tx.Commit(); $tx = $null
-        } catch {
-            if ($tx) { try { $tx.Rollback() } catch { } }
-            throw
+            & $fileRun -Connection $cn -Batches $Batches -Timeout $timeout
         } finally { $cn.Dispose() }
     }.GetNewClosure()
 }

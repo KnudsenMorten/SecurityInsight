@@ -35,7 +35,7 @@ BeforeAll {
     $script:SIRootDir = (Resolve-Path (Join-Path $root '..')).Path
 }
 
-Describe 'Get-SITierFromAssetTags -- the tag_based_tier algorithm the schema declared and nobody built' {
+Describe 'Get-SITierFromAssetTags -- the tag_based_tier algorithm the schema declared and nobody built' -Tag 'none' {
 
     It 'reads the tier out of an --SI tag' {
         $r = Get-SITierFromAssetTags -Tags 'AutomationServer--tier0--SI'

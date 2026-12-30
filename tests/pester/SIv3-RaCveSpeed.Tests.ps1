@@ -193,7 +193,7 @@ AfterAll {
     $script:RASliceMerge = $null
 }
 
-Describe '1. the exposed-devices count reads the slice''s own CVEs first -- the same count, the same rows' {
+Describe '1. the exposed-devices count reads the slice''s own CVEs first -- the same count, the same rows' -Tag 'none' {
     BeforeAll {
         # a fixture tenant: 90 devices (every 11th excluded in Defender), 30 CVEs, exposure-graph assets with findings
         $script:Tvm = New-Object System.Collections.Generic.List[object]

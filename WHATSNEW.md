@@ -1,5 +1,52 @@
 # What's new in SecurityInsight
 
+## 3.1.130 · 2026-12-28 · Fix-only
+
+The rebuild of the findings table notices everyone who waits for it, and starts when there is time.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Nobody waits long for the findings table** - While the table with your findings is rebuilt, the rebuild now notices everyone who waits for it, also when only writing is stuck. It stops after about a minute, and nothing is lost.
+- **The rebuild starts when there is time** - A check for updates stops the rebuild. Where a gap between two checks is long enough, it now starts there, so its work is not lost.
+
+## 3.1.129 · 2026-12-28 · Fix-only
+
+The rebuild of the findings table makes way for everything else, and every update checks that all jobs are there.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The findings table stays available** - While the table with your findings is rebuilt, a run or a page may need it. If they wait for about a minute, the rebuild stops, nothing is lost, and it tries again another day.
+- **Every job is there** - An update now checks every job and adds the daily backup of your settings where it was missing. It names a job it cannot add.
+- **The settings backup is checked** - The daily backup of your settings is read back before it counts as taken.
+- **A failed read closes no ticket** - When SecurityInsight cannot read which findings were joined with another one, it counts none of them as fixed. Tickets stay open until a run that can read it.
+- **Support can read the settings** - Where you allow support, its read-only access now includes your settings, so a question is answered sooner. Secrets are not part of it: a setting holds only the name of the secret.
+
+## 3.1.128 · 2026-12-28 · Feature update
+
+New findings are shown sooner at large installations, and a waiting update is installed before the next run.
+
+### New features
+
+- **Findings before the tasks** - New findings and assets are shown before the longest step of the run is done. Until then, the tasks page says which run its tasks are from.
+- **Long runs take less time** - At large installations assets are linked and Azure is read in several lanes, with the same results. Only what changed is copied to the pages; a weekly full check confirms every copied record.
+- **A lighter clean-up of older collections** - The table with your findings is rebuilt in the hours when nothing runs, up to 40 GB. Without the rebuild older collections are removed as today.
+
+### Fixes
+
+- **A waiting update goes before the next run** - An update that waits for a long run is installed when that run has ended; a running run is never stopped for it. Settings > Updates says why an update is held and what happens next.
+- **A missing permission stops only its part** - A job names the missing permission and does the rest. When a whole part could not be read, the run is partial and nothing is closed because of it.
+- **Permissions and the install key** - An update gives the permissions it needs first or names what someone else must give, and takes none away. A Community installation that is not connected to Invardia does not send its install key for support access.
+- **An asset keeps its durable id** - When a source answers only in part, the asset keeps the id it had, so it never gets a second record.
+- **Extra columns are filled** - Where two or more extra columns were switched on, they came out empty. Now they are filled.
+
 ## 3.1.125 · 2026-12-28 · Fix-only
 
 At large installations, the check for unchanged remediation tasks no longer takes many hours.

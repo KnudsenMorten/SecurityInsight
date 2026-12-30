@@ -38,7 +38,7 @@ BeforeAll {
     }
 }
 
-Describe 'the weight columns in the shipped catalog' {
+Describe 'the weight columns in the shipped catalog' -Tag 'none' {
     It 'every report that declares them still carries them after its final project' {
         $hits = @(Get-DroppedWeightColumns -Reports @($script:Catalog.Reports))
         $hits.Count | Should -Be 0 -Because ($hits -join '; ')

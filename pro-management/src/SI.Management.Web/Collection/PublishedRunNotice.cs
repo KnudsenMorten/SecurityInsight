@@ -22,11 +22,12 @@ public static class PublishedRunNoticeText
     /// so the CI pages never present that copy as current.
     public const string CiFindingsAsOf = " · findings per CI as of ";
 
-    /// 3.1.88 (#1650, owner 2026-12-09): a run is shown as soon as its data sync has finished. While its last steps still run
+    /// 3.1.88 (#1650, owner 2026-12-09): a run is shown as soon as its data sync has finished -- since SI_Data_ShowFindingsFirst as
+    /// soon as its findings are stored, before its remediation tasks. While its last steps still run
     /// the line says so -- no newer data is on its way from it ...
-    public const string Finishing = " · this run is finishing its last steps (the daily mail and the checks)";
+    public const string Finishing = " · this run is finishing its last steps (its remediation tasks, the daily mail and the checks)";
     /// ... and when those last steps then did not complete, its data is still what the pages show: said plainly, not as a warning.
-    public const string LastStepsIncomplete = " · the last steps of this run (the daily mail and the checks) did not complete";
+    public const string LastStepsIncomplete = " · the last steps of this run (its remediation tasks, the daily mail or the checks) did not complete";
 
     /// 3.1.107 (#1741): the pointer moved to the run shown, and the copies the CI and asset pages read are still being written
     /// (sidata.PublishedRun CopiedAt older than PublishedAt) -- said plainly until they are done.

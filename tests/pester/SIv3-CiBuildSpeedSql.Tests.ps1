@@ -18,7 +18,7 @@ BeforeAll {
 
 AfterAll { Restore-CiPerfSpeedGlobals }
 
-Describe 'The CI build makes the same CIs as before its speed-up, in the database (real SQL Server)' -Skip:(-not $script:IsPwsh) {
+Describe 'The CI build makes the same CIs as before its speed-up, in the database (real SQL Server)' -Tag 'database' -Skip:(-not $script:IsPwsh) {
     It 'the database holds the same CIs after the whole build, CI for CI (real SQL Server)' -Skip:(-not $script:HasSql) {
         $dbs = @()
         try {

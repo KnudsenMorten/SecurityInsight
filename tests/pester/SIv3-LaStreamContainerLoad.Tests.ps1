@@ -149,7 +149,7 @@ $out | ConvertTo-Json -Compress -Depth 3
     $script:Status = 200
 }
 
-Describe 'LOADED THE CONTAINER''S WAY, THE STREAMING READER IS ON (#836)' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core')) {
+Describe 'LOADED THE CONTAINER''S WAY, THE STREAMING READER IS ON (#836)' -Tag 'none' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core')) {
     It 'the fresh process ran and answered' {
         $script:On.R | Should -Not -BeNullOrEmpty -Because $script:On.Raw
         $script:On.R.PSObject.Properties['Error'] | Should -BeNullOrEmpty -Because $script:On.Raw

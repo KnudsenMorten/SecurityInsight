@@ -33,35 +33,82 @@
 
     Every call goes through -Rest (setup/_shared/SI-UpdateRest.ps1); tests drive a fake registry. PowerShell 5.1-compatible.
 #>
+# DATA-SI3-043: the install's topology (the build pool) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 if (-not (Get-Command -Name Invoke-SIRestJson -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-UpdateRest.ps1')) }
 # framework rule 11g: a private install's build pool is at 0 agents between builds -- scaled up just before a build on it
 if (-not (Get-Command -Name Request-SIBuildPoolUp -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([IO.Path]::Combine($PSScriptRoot, 'SI-AcrBuildPool.ps1')))) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-AcrBuildPool.ps1')) }
 
-$script:SIAcrTasksApi = '2019-06-01-preview'
-$script:SIAcrRegistryApi = '2023-07-01'
-$script:SIAcrRunDone = @('Succeeded', 'Failed', 'Canceled', 'Cancelled', 'Error', 'Timeout')
+# functions, never $script:X: $script: is read in the script that CALLS a function, and a setup script the updater starts finds these
+# functions there already, does not load this file again and would read empty values
+function Get-SIAcrTasksApi { '2019-06-01-preview' }
+function Get-SIAcrRegistryApi { '2023-07-01' }
 if (-not ($script:SIAcrRegistryCache -is [hashtable])) { $script:SIAcrRegistryCache = @{} }
+
+function Set-SIInstallRegistry {
+    <#
+        3.1.122 THE INSTALL'S REGISTRY, ONE PLACE FOR THE WHOLE UPDATE ($global:SI_InstallRegistry): name, address, id and the resource
+        group it is in, written once by the step that PROVED it (Start-SIUpdater.ps1 at the start of a run; the release's
+        setup\Invoke-SIContainerUpdate.ps1 Get-SIUpdateRegistryHold) and read by every step after it (Get-SIAcrRegistry,
+        Get-SIUpdaterRegistry) -- no step finds a registry on its own rule. -InstallGroup: the install's own resource group, which every
+        step names; -Registry: @{ Id; Name; LoginServer }. No -Registry = forgotten (a new proof starts).
+    #>
+    param([string]$SubscriptionId, [string]$InstallGroup, $Registry)
+    $global:SI_InstallRegistry = if (-not $Registry) { $null } else {
+        [pscustomobject]@{ SubscriptionId = "$SubscriptionId".Trim(); InstallGroup = "$InstallGroup".Trim(); Id = [string]$Registry.Id; Name = [string]$Registry.Name
+                           ResourceGroup = $(if ([string]$Registry.Id -match '/resourceGroups/([^/]+)/') { $Matches[1] } else { "$InstallGroup".Trim() }); LoginServer = [string]$Registry.LoginServer } }
+}
+
+function Get-SIInstallRegistry {
+    <# The registry Set-SIInstallRegistry keeps, when it is the one asked for (the same subscription, install group and name); else $null. #>
+    param([string]$SubscriptionId, [string]$InstallGroup, [string]$AcrName)
+    $g = $global:SI_InstallRegistry
+    if ($g -and "$InstallGroup".Trim() -and $g.SubscriptionId -ieq "$SubscriptionId".Trim() -and $g.InstallGroup -ieq "$InstallGroup".Trim() -and $g.Name -ieq "$AcrName".Trim()) { return $g }
+    $null
+}
+
+function Find-SIAcrRegistryByServer {
+    <# The one registry of the subscription with exactly the address -LoginServer (an address is unique in all of Azure) and the name
+       -AcrName; $null when there is none. Throws when the registries cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][string]$LoginServer)
+    $all = @(Get-SIRestList -Rest $Rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/providers/Microsoft.ContainerRegistry/registries' -f $SubscriptionId) -ApiVersion (Get-SIAcrRegistryApi)) -What 'the container registries of the subscription')
+    $hit = @($all | Where-Object { $_ -and $_.properties -and [string]$_.properties.loginServer -ieq $LoginServer -and [string]$_.name -ieq $AcrName })
+    if ($hit.Count -ne 1) { return $null }
+    [pscustomobject]@{ Id = [string]$hit[0].id; Name = [string]$hit[0].name; LoginServer = [string]$hit[0].properties.loginServer }
+}
 
 function Get-SIAcrRegistry {
     <#
-        The registry -AcrName as ARM knows it: @{ Id; Name; ResourceGroup; LoginServer; PublicNetworkAccess }. Looked up in
-        -ResourceGroup first, else among every registry of the subscription (as `az acr show --name`). Cached per run.
-        Throws when it cannot be found or read.
+        The registry -AcrName as ARM knows it: @{ Id; Name; ResourceGroup; LoginServer; PublicNetworkAccess }. With
+        -ResourceGroup it is looked up ONLY there (3.1.116: the updater accepts only a registry in the install's own resource
+        group -- one found elsewhere built and rolled an update after which every later update stopped). Without -ResourceGroup:
+        among every registry of the subscription (as `az acr show --name`; the name is unique in all of Azure) -- only for a
+        caller that does not know the group (an updater image from before 3.1.116, which passes none, and a build script run by
+        hand). Cached per run. Throws when it cannot be found or read; -AllowNotFound: $null when it is not there (a read that
+        fails still throws).
+        3.1.122: the registry this run has proven (Set-SIInstallRegistry) is read where it is, in whatever resource group; nothing
+        else is looked for outside the install's own group -- never by the name alone.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$AcrName, [string]$ResourceGroup)
-    $key = ('{0}|{1}' -f $SubscriptionId, $AcrName).ToLowerInvariant()
+    param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$AcrName, [string]$ResourceGroup, [switch]$AllowNotFound)
+    $key = ('{0}|{1}|{2}' -f $SubscriptionId, "$ResourceGroup".Trim(), $AcrName).ToLowerInvariant()
     if ($script:SIAcrRegistryCache -is [hashtable] -and $script:SIAcrRegistryCache.ContainsKey($key)) { return $script:SIAcrRegistryCache[$key] }
     $reg = $null
     if ($ResourceGroup) {
-        $reg = Invoke-SIRestJson -Rest $Rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ContainerRegistry/registries/{2}' -f $SubscriptionId, $ResourceGroup, $AcrName) -ApiVersion $script:SIAcrRegistryApi) `
+        $given = Get-SIInstallRegistry -SubscriptionId $SubscriptionId -InstallGroup $ResourceGroup -AcrName $AcrName
+        $reg = Invoke-SIRestJson -Rest $Rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.ContainerRegistry/registries/{2}' -f $SubscriptionId, $(if ($given) { $given.ResourceGroup } else { $ResourceGroup }), $AcrName) -ApiVersion (Get-SIAcrRegistryApi)) `
                    -AllowNotFound -What ("the container registry '{0}'" -f $AcrName)
+        # (one that has the name but not the address that was proven is not the install's)
+        if ($reg -and $given -and $reg.properties -and [string]$reg.properties.loginServer -and [string]$reg.properties.loginServer -ine $given.LoginServer) { $reg = $null }
     }
-    if (-not $reg) {
-        $all = @(Get-SIRestList -Rest $Rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/providers/Microsoft.ContainerRegistry/registries' -f $SubscriptionId) -ApiVersion $script:SIAcrRegistryApi) -What 'the container registries of the subscription')
+    else {
+        $all = @(Get-SIRestList -Rest $Rest -Uri (Get-SIArmUri -Path ('/subscriptions/{0}/providers/Microsoft.ContainerRegistry/registries' -f $SubscriptionId) -ApiVersion (Get-SIAcrRegistryApi)) -What 'the container registries of the subscription')
         $reg = @($all | Where-Object { $_ -and ([string]$_.name) -ieq $AcrName }) | Select-Object -First 1
     }
-    if (-not $reg) { throw ("the container registry '{0}' was not found in subscription {1} (or this identity cannot read it)" -f $AcrName, $SubscriptionId) }
+    if (-not $reg) {
+        if ($AllowNotFound) { return $null }
+        throw ("the container registry '{0}' was not found in {1} (or this identity cannot read it)" -f $AcrName, $(if ($ResourceGroup) { 'the resource group {0} of subscription {1}' -f $ResourceGroup, $SubscriptionId } else { 'subscription {0}' -f $SubscriptionId }))
+    }
     $id = [string]$reg.id
     $rg = if ($id -match '/resourceGroups/([^/]+)/') { $Matches[1] } else { $ResourceGroup }
     $p = $reg.properties
@@ -277,16 +324,16 @@ function Get-SIAcrRunId {
 
 function Resolve-SIAcrAgentPool {
     <#
-        The agent pool a build runs on: SI_UPDATER_ACR_AGENT_POOL (or $global:SI_Bootstrap_AcrAgentPool) when set; else, for a
+        The agent pool a build runs on: the install record's acrAgentPool (DATA-SI3-043; or $global:SI_Bootstrap_AcrAgentPool) when set; else, for a
         registry with public access Disabled (the shared agents are refused there), its first agent pool; else '' (shared).
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)]$Registry)
-    $set = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL'))".Trim()
+    $set = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key acrAgentPool }))".Trim()   # DATA-SI3-043: the install record
     if (-not $set) { $set = "$(Get-Variable -Name SI_Bootstrap_AcrAgentPool -Scope Global -ValueOnly -ErrorAction Ignore)".Trim() }
     if ($set) { return $set }
     if ([string]$Registry.PublicNetworkAccess -ine 'Disabled') { return '' }
     try {
-        $pools = @(Get-SIRestList -Rest $Rest -Uri (Get-SIArmUri -Path ($Registry.Id + '/agentPools') -ApiVersion $script:SIAcrTasksApi) -What 'the registry''s agent pools')
+        $pools = @(Get-SIRestList -Rest $Rest -Uri (Get-SIArmUri -Path ($Registry.Id + '/agentPools') -ApiVersion (Get-SIAcrTasksApi)) -What 'the registry''s agent pools')
         $p = @($pools | Where-Object { $_ }) | Select-Object -First 1
         if ($p) { return [string]$p.name }
     } catch { }
@@ -335,11 +382,11 @@ function Invoke-SIAcrQueueBuild {
     try {
         $tgz = Join-Path $WorkDir 'context.tar.gz'
         $pack = New-SIBuildContextArchive -Path $ctx -OutFile $tgz -Extra $extra -Keep @($dfRel)
-        $slot = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($reg.Id + '/listBuildSourceUploadUrl') -ApiVersion $script:SIAcrTasksApi) -What 'the build upload slot'
+        $slot = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($reg.Id + '/listBuildSourceUploadUrl') -ApiVersion (Get-SIAcrTasksApi)) -What 'the build upload slot'
         if (-not $slot -or -not "$($slot.uploadUrl)".Trim()) { throw ("registry '{0}' returned no upload URL" -f $AcrName) }
         $bytes = Send-SIAcrBuildContext -Rest $Rest -UploadUrl ([string]$slot.uploadUrl) -Path $tgz
         $body = New-SIAcrDockerBuildRequest -SourceLocation ([string]$slot.relativePath) -Image $Image -DockerfilePath $dfRel -LoginServer $reg.LoginServer -TimeoutSeconds $TimeoutSeconds -AgentPoolName $pool
-        $run = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($reg.Id + '/scheduleRun') -ApiVersion $script:SIAcrTasksApi) -Body (ConvertTo-Json -InputObject $body -Depth 10 -Compress) -What ('the build of {0}' -f $Image)
+        $run = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($reg.Id + '/scheduleRun') -ApiVersion (Get-SIAcrTasksApi)) -Body (ConvertTo-Json -InputObject $body -Depth 10 -Compress) -What ('the build of {0}' -f $Image)
         if ($pool -and (Get-Command -Name Add-SIBuildPoolRun -ErrorAction SilentlyContinue)) { Add-SIBuildPoolRun -RunId (Get-SIAcrRunId -Run $run) }
         [pscustomobject]@{ RunId = (Get-SIAcrRunId -Run $run); Image = $body.imageNames[0]; Bytes = $bytes; Files = @($pack.Files).Count; Writer = $pack.Writer; Registry = $reg }
     } finally { if ($own) { Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -349,7 +396,7 @@ function Get-SIAcrRunStatus {
     <# The status of run -RunId ('' when it cannot be read -- the caller polls again). Never throws. #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$RunId)
     try {
-        $r = Invoke-SIRestJson -Rest $Rest -Uri (Get-SIArmUri -Path ($Registry.Id + '/runs/' + $RunId) -ApiVersion $script:SIAcrTasksApi) -What ('build run {0}' -f $RunId)
+        $r = Invoke-SIRestJson -Rest $Rest -Uri (Get-SIArmUri -Path ($Registry.Id + '/runs/' + $RunId) -ApiVersion (Get-SIAcrTasksApi)) -What ('build run {0}' -f $RunId)
         $s = ''
         if ($r -and $r.PSObject.Properties['properties'] -and $r.properties) { $s = "$($r.properties.status)".Trim() }
         if (-not $s -and $r -and $r.PSObject.Properties['status']) { $s = "$($r.status)".Trim() }
@@ -363,7 +410,7 @@ function Get-SIAcrRunLogTail {
     <# The last -Lines lines of a run's log (POST runs/<id>/listLogSasUrl, then the SAS link read WITHOUT a token). @() when unreadable. #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)]$Registry, [Parameter(Mandatory)][string]$RunId, [int]$Lines = 30)
     try {
-        $l = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($Registry.Id + '/runs/' + $RunId + '/listLogSasUrl') -ApiVersion $script:SIAcrTasksApi) -What ('the log link of run {0}' -f $RunId)
+        $l = Invoke-SIRestJson -Rest $Rest -Method POST -Uri (Get-SIArmUri -Path ($Registry.Id + '/runs/' + $RunId + '/listLogSasUrl') -ApiVersion (Get-SIAcrTasksApi)) -What ('the log link of run {0}' -f $RunId)
         $link = if ($l -and $l.PSObject.Properties['logLink']) { [string]$l.logLink } else { '' }
         if (-not $link) { return @() }
         $t = & $Rest 'GET' $link $null '' @{ Accept = 'text/plain' }
@@ -380,7 +427,7 @@ function Find-SIAcrRunId {
     $img = ConvertTo-SIAcrRelativeImage -Image $Image -LoginServer $Registry.LoginServer
     $repo = ($img -split ':')[0]; $tag = ($img -split ':')[-1]
     try {
-        $runs = @(Invoke-SIRestJson -Rest $Rest -Uri ((Get-SIArmUri -Path ($Registry.Id + '/runs') -ApiVersion $script:SIAcrTasksApi) + '&$top=10') -What 'the registry''s runs').value
+        $runs = @(Invoke-SIRestJson -Rest $Rest -Uri ((Get-SIArmUri -Path ($Registry.Id + '/runs') -ApiVersion (Get-SIAcrTasksApi)) + '&$top=10') -What 'the registry''s runs').value
         foreach ($r in @($runs)) {
             if (-not $r) { continue }
             $p = if ($r.PSObject.Properties['properties']) { $r.properties } else { $r }

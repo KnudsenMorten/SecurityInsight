@@ -26,10 +26,20 @@ BeforeAll {
         $j = { param($o) [pscustomobject]@{ Status = 200; Content = (ConvertTo-Json -InputObject $o -Depth 10 -Compress) } }
         $jobList = { @($global:FakeAz.Jobs.GetEnumerator() | ForEach-Object {
                         $img = if ($global:FakeAz.VerifyLies -and $global:FakeAz.Patched) { 'regexample.azurecr.io/si-orchestrator:wrong' } else { $_.Value }
-                        @{ name = $_.Key; tags = $(if ($global:FakeAz.JobTags -and $global:FakeAz.JobTags[$_.Key]) { $global:FakeAz.JobTags[$_.Key] } else { @{} }); properties = @{ provisioningState = 'Succeeded'; template = @{ containers = @(@{ name = 'c'; image = $img; imageType = 'ContainerImage'; env = @(@{ name = 'X'; value = '1' }; if ($img -match '@(sha256:[0-9a-f]{64})$') { @{ name = 'IU_IMAGE_DIGEST'; value = $Matches[1] } }) }) } } } }) }
+                        @{ name = $_.Key; tags = $(if ($global:FakeAz.JobTags -and $global:FakeAz.JobTags[$_.Key]) { $global:FakeAz.JobTags[$_.Key] } else { @{} }); properties = @{ provisioningState = 'Succeeded'; template = @{ containers = @(@{ name = 'c'; image = $img; imageType = 'ContainerImage'; env = @(@{ name = 'X'; value = '1' }; if ($global:FakeAz.JobEnv -and $global:FakeAz.JobEnv[$_.Key]) { foreach ($jk in @($global:FakeAz.JobEnv[$_.Key].Keys)) { @{ name = [string]$jk; value = [string]$global:FakeAz.JobEnv[$_.Key][$jk] } } }; if ($img -match '@(sha256:[0-9a-f]{64})$') { @{ name = 'IU_IMAGE_DIGEST'; value = $Matches[1] } }) }) } } } }) }
         # regexes, not -like: in -like '?' is ANY one character, so '.../registries/acrx?*' also matched '.../registries/acrx/runs/<id>?...'
         # and answered the run-status poll with the registry (found on the test VM, 2026-10-09: the poll then waited out its 30 min)
-        if ($Method -eq 'GET' -and $Uri -match '/resourceGroups/rg-x/providers/Microsoft\.ContainerRegistry/registries/acrx\?api-version=') { return (& $j @{ id = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-x/providers/Microsoft.ContainerRegistry/registries/acrx'; name = 'acrx'; properties = @{ loginServer = 'regexample.azurecr.io'; publicNetworkAccess = 'Enabled' } }) }
+        if ($Method -eq 'GET' -and $Uri -match '/resourceGroups/rg-x/providers/Microsoft\.ContainerRegistry/registries/(?<acr>acrx|acrsix)\?api-version=') { $rn = $Matches['acr']; return (& $j @{ id = ('/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-x/providers/Microsoft.ContainerRegistry/registries/' + $rn); name = $rn; properties = @{ loginServer = 'regexample.azurecr.io'; publicNetworkAccess = 'Enabled' } }) }
+        # one of them read where it is (the proven one: its own resource group), as Azure answers it
+        if ($Method -eq 'GET' -and $global:SIFakeSubRegistries -ne 'refused' -and $Uri -match '/resourceGroups/(?<g>[^/]+)/providers/Microsoft\.ContainerRegistry/registries/(?<a>[^?/]+)\?api-version=') {
+            $ga = $Matches['a']; $gg = $Matches['g']
+            foreach ($one in @($global:SIFakeSubRegistries | Where-Object { $_ })) { $sp = $one -split '\|'; if ($sp[0] -ieq $ga -and $sp[2] -ieq $gg) { return (& $j @{ id = ('/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $sp[2], $sp[0]); name = $sp[0]; properties = @{ loginServer = $sp[1]; publicNetworkAccess = 'Enabled' } }) } }
+        }
+        # 3.1.121: every registry of the subscription ('name|address|group'; $null = refused)
+        if ($Method -eq 'GET' -and $Uri -match '/subscriptions/[^/]+/providers/Microsoft\.ContainerRegistry/registries\?api-version=') {
+            if ($global:SIFakeSubRegistries -eq 'refused') { return [pscustomobject]@{ Status = 403; Content = '{"error":{"code":"AuthorizationFailed","message":"no"}}' } }
+            return (& $j @{ value = @($global:SIFakeSubRegistries | Where-Object { $_ } | ForEach-Object { $sp = $_ -split '\|'; @{ id = ('/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/{0}/providers/Microsoft.ContainerRegistry/registries/{1}' -f $sp[2], $sp[0]); name = $sp[0]; properties = @{ loginServer = $sp[1]; publicNetworkAccess = 'Enabled' } } }) })
+        }
         # #416 (live 2026-10-06): the roll reads the jobs with the PATCH's own api-version
         if ($Method -eq 'GET' -and $Uri -match '/providers/Microsoft\.App/jobs\?api-version=') { return (& $j @{ value = @(& $jobList) }) }
         # #756: the install's SQL server with its Pro database (New-FakeState -SqlObjective), the identity's rights, the size PATCH
@@ -107,7 +117,7 @@ AfterAll {
     Remove-Variable -Name FakeRestState -Scope Global -ErrorAction SilentlyContinue
 }
 
-Describe 'where the container hosting is' {
+Describe 'where the container hosting is' -Tag 'none' {
     It 'nothing configured = a VM install = $null (no update, no default infrastructure)' {
         Resolve-SIContainerUpdateTarget -Globals @{} | Should -BeNullOrEmpty
     }
@@ -483,6 +493,173 @@ Describe 'setup SAVES where the containers live, so later updates find them (#16
             $code | Should -Match 'Save-SIContainerHostingSql' -Because "$f must save the container location in the database"
         }
         Test-Path -LiteralPath (Join-Path $script:SIRoot 'setup\ConfigWizard\backend\Initialize-SIContainerInfra.ps1') | Should -BeFalse -Because 'DATA-SI3-B007: the server-install route is retired'
+    }
+}
+
+Describe '3.1.116: the update checks its registry BEFORE anything changes (the updated updater accepts only the one the install record names, in the install''s own resource group)' {
+    BeforeAll {
+        # the install record behind the script's Pester-gated seam: the settings move's one-key merge, in memory
+        function script:New-RegistryStore([string]$Value = '', [switch]$NoReadBack, [switch]$Unreadable) {
+            $st = [pscustomobject]@{ Value = $Value; Merges = (New-Object System.Collections.Generic.List[string]); NoReadBack = [bool]$NoReadBack; Unreadable = [bool]$Unreadable; CallsAtMerge = @() }
+            $inv = {
+                param([string]$sql, $p, [string]$mode)
+                if ($st.Unreadable) { throw 'the database is waking' }
+                if ($sql -match 'JSON_MODIFY') {
+                    $k = ([string]$p['Key']).Substring(2); $st.Merges.Add(('{0}={1}' -f $k, $p['KeyValue'])); $st.CallsAtMerge = @($global:AzCalls)
+                    if (-not $st.NoReadBack) { $o = if ($st.Value) { $st.Value | ConvertFrom-Json } else { [pscustomobject]@{} }; $o | Add-Member -NotePropertyName $k -NotePropertyValue ([string]$p['KeyValue']) -Force; $st.Value = ($o | ConvertTo-Json -Compress) }
+                    return
+                }
+                if ($sql -match "N'InstallNames'" -and $st.Value) { return , @([pscustomobject]@{ Value = $st.Value }) }
+                , @()
+            }.GetNewClosure()
+            [pscustomobject]@{ Name = 'fake'; Invoke = $inv; State = $st }
+        }
+        $script:RegJobs = { @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old'; 'caj-si-updater' = 'regexample.azurecr.io/si-updater:old' } }
+        function script:Invoke-RegUpdate([hashtable]$With = @{}, $Store, [hashtable]$Jobs, [hashtable]$JobEnv, [switch]$NoApply) {
+            New-FakeState -Jobs $(if ($Jobs) { $Jobs } else { & $script:RegJobs }) -Tags @($script:Tag)
+            if ($JobEnv) { $global:FakeAz.JobEnv = $JobEnv }
+            $global:SI_UpdateTestSettings = @{}; if ($Store) { $global:SI_UpdateTestSettings['(installstore)'] = $Store }
+            $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object]
+            $a = @{} + $script:Common; $a.AcrName = 'acrsix'; foreach ($k in $With.Keys) { $a[$k] = $With[$k] }
+            if (-not $NoApply) { $a.Apply = $true }
+            $err = ''
+            $out = try { & $script:Updater @a *>&1 | Out-String } catch { $err = "$_"; '' }
+            [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out; Error = $err; Fail = @($global:SI_UpdateFailures | ForEach-Object { $_ }); Rolled = ($global:FakeAz.Jobs['caj-si-endpoint'] -eq $script:NewImage)
+                               Changes = @($global:AzCalls | Where-Object { $_ -match '^(PUT|PATCH|DELETE) ' -or $_ -match '^POST https://management' }) }
+        }
+        function script:Assert-RegHeld($R, [string]$Code, [string]$Text, $Store) {
+            $R.Error | Should -BeExactly ''
+            $R.Code | Should -Be 1 -Because $R.Out
+            @($R.Fail).Count | Should -Be 1; $R.Fail[0].Step | Should -Be 'roll'; $R.Fail[0].Code | Should -Be $Code
+            $R.Fail[0].Text | Should -Match '^the update is held: '; $R.Fail[0].Text | Should -Match $Text
+            $R.Rolled | Should -BeFalse; @($R.Changes).Count | Should -Be 0 -Because ('nothing is built or changed: ' + ($R.Changes -join ' | '))
+            if ($Store) { $Store.State.Merges.Count | Should -Be 0 -Because 'a held update writes nothing into the record' }
+        }
+    }
+    AfterEach { $global:SI_UpdateTestSettings = @{}; Remove-Variable -Name SI_UpdateTestSaved, SI_UpdateFailures -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'a registry that is not in the install''s own resource group holds the update: <Name>' -TestCases @(
+        @{ Name = 'another registry name'; With = @{ AcrName = 'acrother' } }
+        @{ Name = 'another resource group'; With = @{ ResourceGroupName = 'rg-y' } }
+        @{ Name = 'an image-only update'; With = @{ AcrName = 'acrother'; ImageOnly = $true } }
+        @{ Name = 'a run by hand with -Force'; With = @{ AcrName = 'acrother'; Force = $true } }
+    ) {
+        param($Name, $With)
+        $s = New-RegistryStore '{"acr":"acrsix"}'
+        Assert-RegHeld (Invoke-RegUpdate -With $With -Store $s) 'si-upd-0831' "is not in the install's own resource group .*nothing was built or rolled; the install keeps the version it runs" $s
+    }
+    It '3.1.121 a registry in another resource group: <Name>' -TestCases @(
+        @{ Name = 'the one every job pulls from: the update goes on'; All = @('acrelse|regexample.azurecr.io|rg-reg') }
+        @{ Name = 'HELD, the same name with another address'; All = @('acrelse|acrelse.azurecr.io|rg-reg'); Text = 'is not in the install''s own resource group' }
+        @{ Name = 'HELD, the jobs pull from two'; All = @('acrelse|regexample.azurecr.io|rg-reg'); Two = $true; Text = 'more than one' }
+        @{ Name = '#1842 HELD, the updater''s own job names no registry'; All = @('acrelse|regexample.azurecr.io|rg-reg'); NoUpdater = $true; Text = 'the updater job''s own image does not name a registry' }
+        @{ Name = 'no updater job at all: the update goes on'; All = @('acrelse|regexample.azurecr.io|rg-reg'); GoneUpdater = $true; Text = '' }
+        @{ Name = 'HELD, the registries cannot be read'; All = 'refused'; Text = 'the registries of the subscription could not be read' }
+    ) {
+        param($Name, $All, $Two, $Text, $NoUpdater, $GoneUpdater)
+        $global:SIFakeSubRegistries = $All; $s = New-RegistryStore '{"acr":"acrelse"}'
+        $jobs = & $script:RegJobs; if ($Two) { $jobs['caj-si-identity'] = 'elsewhere.azurecr.io/si-orchestrator:old' }; if ($NoUpdater) { $jobs['caj-si-updater'] = 'mcr.microsoft.com/k8se/quickstart-jobs:latest' }; if ($GoneUpdater) { $jobs.Remove('caj-si-updater') }
+        try {
+            $r = Invoke-RegUpdate -With @{ AcrName = 'acrelse' } -Store $s -Jobs $jobs
+            if ($Text) { Assert-RegHeld $r 'si-upd-0831' $Text $s; $r.Fail[0].Text | Should -Match 'SecurityInsight support puts it right; nothing is needed from you' }
+            else { $r.Code | Should -Be 0 -Because ($r.Error + $r.Out); $r.Rolled | Should -BeTrue; $s.State.Merges.Count | Should -Be 0; $r.Out | Should -Match "'acrelse' is in the resource group 'rg-reg'" }
+        } finally { $global:SIFakeSubRegistries = $null }
+    }
+    It '3.1.121 the record names a registry that is nowhere and every job pulls from this update''s own: it is recorded, before the roll; one that is there elsewhere = held' {
+        $s = New-RegistryStore '{"acr":"acrgone","web":"x"}'
+        $r = Invoke-RegUpdate -Store $s
+        $r.Code | Should -Be 0 -Because ($r.Error + $r.Out); $r.Rolled | Should -BeTrue; @($s.State.Merges) | Should -Be @('acr=acrsix'); $r.Out | Should -Match 'it named acrgone, which was not found'
+        $global:SIFakeSubRegistries = @('acrgone|acrgone.azurecr.io|rg-reg'); $s = New-RegistryStore '{"acr":"acrgone"}'
+        try { Assert-RegHeld (Invoke-RegUpdate -Store $s) 'si-upd-0831' "the install record names is not in the install's own resource group" $s } finally { $global:SIFakeSubRegistries = $null }
+    }
+    It '-Save with such a registry saves nothing; -DetectOnly says the plan would be held and ends with 0' {
+        $global:SI_UpdateTestSaved = New-Object System.Collections.Generic.List[object]
+        $r = Invoke-RegUpdate -With @{ AcrName = 'acrother'; Save = $true } -NoApply
+        $r.Code | Should -Be 1; $r.Fail[0].Code | Should -Be 'si-upd-0831'; $global:SI_UpdateTestSaved.Count | Should -Be 0
+        $d = Invoke-RegUpdate -With @{ AcrName = 'acrother'; DetectOnly = $true }
+        $d.Code | Should -Be 0 -Because $d.Error; @($d.Fail).Count | Should -Be 0; $d.Out | Should -Match 'the plan only -- on -Apply the update is held'; @($d.Changes).Count | Should -Be 0
+    }
+    It 'the record names the install''s registry: the update goes on and writes nothing into the record' {
+        $s = New-RegistryStore '{"acr":"ACRSIX","web":"ca-si-management"}'
+        $r = Invoke-RegUpdate -Store $s
+        $r.Code | Should -Be 0 -Because ($r.Error + $r.Out); $r.Rolled | Should -BeTrue; $s.State.Merges.Count | Should -Be 0
+    }
+    It 'an install with no updater job is asked for no record (nothing reads one there)' {
+        $r = Invoke-RegUpdate -Jobs @{ 'caj-si-endpoint' = 'regexample.azurecr.io/si-orchestrator:old' }
+        $r.Code | Should -Be 0 -Because ($r.Error + $r.Out); $r.Rolled | Should -BeTrue
+    }
+    It 'FILL IN: the record names none, the registry is the install''s own and every job runs from it -- written once, read back, said in one line, before the roll' {
+        $s = New-RegistryStore '{"web":"ca-si-management"}'
+        $r = Invoke-RegUpdate -Store $s
+        $r.Code | Should -Be 0 -Because ($r.Error + $r.Out); $r.Rolled | Should -BeTrue
+        @($s.State.Merges) | Should -Be @('acr=acrsix')
+        # 3.1.121: ... and the rest of THIS run reads the record as it is now (the process held the older one)
+        $global:SI_InstallNames.acr | Should -BeExactly 'acrsix'; $global:SI_InstallNames.web | Should -BeExactly 'ca-si-management'
+        ($s.State.Value | ConvertFrom-Json).web | Should -Be 'ca-si-management' -Because 'every other key is kept'
+        @($s.State.CallsAtMerge | Where-Object { $_ -match '^PATCH |scheduleRun' }).Count | Should -Be 0
+        @([regex]::Matches($r.Out, 'the install record names the container registry now: acrsix')).Count | Should -Be 1
+        # the next update finds it: nothing written again
+        (Invoke-RegUpdate -Store $s).Code | Should -Be 0; $s.State.Merges.Count | Should -Be 1
+    }
+    It '3.1.121: what the settings move recorded (a build pool, the workspace) is read into the process right after it, before the build; unreadable = held' {
+        $u = [IO.File]::ReadAllText($script:Updater)
+        $a = $u.IndexOf('$syncWhy = Sync-SIUpdateInstallRecord'); $a | Should -BeGreaterThan $u.IndexOf('$dm = Invoke-SIDataMovePreRoll'); $a | Should -BeLessThan $u.IndexOf("Step '2. BUILD'")
+        $u.IndexOf('if ($syncWhy) { Stop-SIUpdateDataMoveHold -Code ''si-upd-0829''') | Should -BeGreaterThan $a
+        $fn = [System.Management.Automation.Language.Parser]::ParseInput($u, [ref]$null, [ref]$null).Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Sync-SIUpdateInstallRecord' }, $true)
+        $fn | Should -Not -BeNullOrEmpty
+        $keep = $global:SI_InstallNames
+        try {
+            . ([scriptblock]::Create($fn.Extent.Text))
+            function Get-SIUpdateRecordStore { [pscustomobject]@{ Invoke = { } } }
+            function Get-SIDataMoveInstallRecord { param($Store) [pscustomobject]@{ web = 'ca'; acrAgentPool = 'pool-now' } }
+            $global:SI_InstallNames = [pscustomobject]@{ web = 'ca' }
+            Sync-SIUpdateInstallRecord | Should -BeExactly ''; $global:SI_InstallNames.acrAgentPool | Should -BeExactly 'pool-now'
+            function Get-SIDataMoveInstallRecord { param($Store) throw 'timeout' }
+            Sync-SIUpdateInstallRecord | Should -Match '^the update is held: .*timeout'; $global:SI_InstallNames.acrAgentPool | Should -BeExactly 'pool-now'
+        } finally { $global:SI_InstallNames = $keep }
+    }
+    It 'FILL IN: not on -DetectOnly' {
+        $s = New-RegistryStore '{"web":"x"}'
+        $r = Invoke-RegUpdate -With @{ DetectOnly = $true } -Store $s
+        $r.Code | Should -Be 0 -Because $r.Error; $s.State.Merges.Count | Should -Be 0; $r.Rolled | Should -BeFalse
+    }
+    It 'FILL IN: a value that does not read back holds the update before the roll (si-upd-0829)' {
+        $s = New-RegistryStore '{"web":"x"}' -NoReadBack
+        $r = Invoke-RegUpdate -Store $s
+        $r.Code | Should -Be 1; $r.Fail[0].Code | Should -Be 'si-upd-0829'; $r.Fail[0].Text | Should -Match 'could not be recorded'; $r.Rolled | Should -BeFalse
+    }
+    It 'FILL IN only after nothing else holds: an update the settings move holds writes no registry into the record' {
+        $s = New-RegistryStore '{"web":"x"}'
+        # a job that carries a setting while the settings move has no database: step 1d holds
+        $r = Invoke-RegUpdate -Store $s -JobEnv @{ 'caj-si-endpoint' = @{ SI_CFG_SI_Environment = 'x' } }
+        Assert-RegHeld $r 'si-upd-0829' 'the settings move could not reach the database' $s
+        # and the step itself sits after the last hold and before the build
+        $u = [IO.File]::ReadAllText($script:Updater)
+        $i = $u.IndexOf('Set-SIUpdateRecordedRegistry -Name $script:SIUpdateRegistryFill')
+        $i | Should -BeGreaterThan $u.IndexOf('if ($noPtr.Count) { Stop-SIUpdateDataMoveHold')
+        $i | Should -BeLessThan $u.IndexOf("Step '2. BUILD'")
+        $u.IndexOf('Stop-SIUpdateDataMoveHold', $i + 400) | Should -Be -1 -Because 'no hold comes after it'
+    }
+    It 'HELD, nothing written: <Name>' -TestCases @(
+        @{ Name = 'the record''s value is no registry name'; Record = '{"acr":"acr/../x"}'; Text = 'names is not a registry name' }
+        @{ Name = 'the record names a registry that is nowhere and a job runs from another one'; Record = '{"acr":"acrother"}'; Other = $true; Text = "the install record names is not in the install's own resource group" }
+        @{ Name = 'the jobs name different registries'; Record = '{"topologyMovedRelease":"3.1.115"}'; Env = @{ 'caj-si-updater' = @{ SI_UPDATER_ACR = 'acrsix' }; 'caj-si-endpoint' = @{ SI_UPDATER_ACR = 'acrother' } }; Text = 'the jobs name different ones' }
+        @{ Name = 'the jobs name another registry'; Record = '{"topologyMovedRelease":"3.1.115"}'; Env = @{ 'caj-si-updater' = @{ SI_UPDATER_ACR = 'acrother' } }; Text = 'the jobs name another one than this update uses' }
+        @{ Name = 'the jobs name no valid registry'; Record = '{"web":"x"}'; Env = @{ 'caj-si-updater' = @{ SI_UPDATER_ACR = 'a/b' } }; Text = 'the one the jobs name is not a registry name' }
+        @{ Name = 'a job runs its image from another registry'; Record = '{"web":"x"}'; Other = $true; Text = 'the jobs run their images from another one' }
+    ) {
+        param($Name, $Record, $Env, $Other, $Text)
+        $s = New-RegistryStore $Record
+        $jobs = & $script:RegJobs; if ($Other) { $jobs['caj-si-identity'] = 'elsewhere.azurecr.io/si-orchestrator:old' }
+        Assert-RegHeld (Invoke-RegUpdate -Store $s -Jobs $jobs -JobEnv $Env) 'si-upd-0831' $Text $s
+    }
+    It 'HELD: no database configured (si-upd-0831); a record that cannot be read (si-upd-0829)' {
+        Assert-RegHeld (Invoke-RegUpdate) 'si-upd-0831' 'no database is configured' $null
+        $s = New-RegistryStore -Unreadable
+        Assert-RegHeld (Invoke-RegUpdate -Store $s) 'si-upd-0829' 'the install record could not be read' $s
+    }
+    It 'WIRING: the settings move is told the place this update runs in' {
+        [IO.File]::ReadAllText($script:Updater) | Should -Match ([regex]::Escape('$dmPlace.Place = [ordered]@{ jobsSubscriptionId = $sub; jobsResourceGroup = $target.ResourceGroupName; acr = [string]$acr.Name }'))
     }
 }
 

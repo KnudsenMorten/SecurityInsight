@@ -32,7 +32,7 @@ if (-not (Get-Command Test-SISettingValue -ErrorAction SilentlyContinue) -or $nu
 # (3.1.115) the settings that wait in the settings move's record: which names, and the check of such a row (Read-SIProHeldSettings)
 . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-WaitingSettings.ps1'))
 # the install's update ring (Read-SIInstallRingFacts): read at run start for the ring every status report carries
-if (-not (Get-Command -Name Read-SIInstallRingFacts -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallRing.ps1')) }
+if (-not (Get-Command -Name Read-SIInstallRingFacts -ErrorAction SilentlyContinue) -or $null -eq $script:SIUpdateRingSettingName) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallRing.ps1')) }
 
 function Get-SIProTokenCacheUntil {
     <#
@@ -77,7 +77,7 @@ function Get-SIProSqlLoginFailureText {
     if ($aud -and $aud.TrimEnd('/') -notmatch '^https://database\.windows\.net$') {
         return ("the Pro database {0}/{1} refused the sign-in: the token was issued for '{2}', not for the database (https://database.windows.net/) -- a product defect, please report it. {3}" -f $Server, $Database, $aud, $ServerText)
     }
-    ("the Pro database {0}/{1} refused the sign-in of {2}, also with a fresh token: it has no user in that database. Re-run the setup's database step (it grants every job's identity), or in the database as an Entra admin: CREATE USER [<the job's identity name>] FROM EXTERNAL PROVIDER; then give it the SecurityInsight roles. {3}" -f $Server, $Database, $who, $ServerText)
+    ("the Pro database {0}/{1} refused the sign-in of {2}, also with a fresh token. The database does not say why. Usual reasons: the identity has no user in that database, its user was made for an earlier identity of the same name, or its access was given only minutes ago. When it stays: re-run the setup's database step (it grants every job's identity); when there is no user for it, an Entra admin can also make one in the database: CREATE USER [<the job's identity name>] FROM EXTERNAL PROVIDER; then give it the SecurityInsight roles. {3}" -f $Server, $Database, $who, $ServerText)
 }
 
 function New-SIProSettingsStore {
@@ -111,7 +111,7 @@ function New-SIProSettingsStore {
             $getToken = { param([switch]$Fresh) & $miFn -Resource 'https://database.windows.net/' -ForceRefresh:$Fresh }.GetNewClosure()
         } else {
             if (-not (Get-Command -Name 'Get-SILedgerAccessToken' -ErrorAction SilentlyContinue)) {
-                . (Join-Path $script:SIProRoot 'engine\data-model\identity\SI-ObjectLedgerStore.ps1')
+                . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\data-model\identity\SI-ObjectLedgerStore.ps1')
             }
             $cert = Get-SILedgerCertificate -Thumbprint $CertThumbprint
             if (-not $cert) { throw ("the engine certificate {0} with a private key was not found" -f $CertThumbprint) }

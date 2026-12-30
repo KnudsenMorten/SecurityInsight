@@ -35,7 +35,7 @@ BeforeAll {
 
 AfterAll { $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null }
 
-Describe 'Get-SIErrorFixKind -- from the closed error-class list only' {
+Describe 'Get-SIErrorFixKind -- from the closed error-class list only' -Tag 'none' {
     It 'every class of the closed list maps to one of Invardia''s two values -- but transient-sql, which is nobody''s fix (#913)' {
         foreach ($c in @(Get-SIErrorClasses | Where-Object { $_ -ne 'transient-sql' })) { $script:FixKinds | Should -Contain (Get-SIErrorFixKind -ErrorClass $c) }
         Get-SIErrorFixKind -ErrorClass 'transient-sql' | Should -Be '' -Because 'an Azure SQL transient that outlasted its retry is never a fix request (no FixKind on the wire)'

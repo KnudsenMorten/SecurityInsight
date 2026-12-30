@@ -35,6 +35,7 @@
 $script:SIRaWorkerJobsLibRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command ConvertFrom-SIJobCreateArgs -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRaWorkerJobsLibRoot, 'setup', '_shared', 'SI-KedaConvert.ps1')) }
 if (-not (Get-Command Get-SIRaWorkerEnvArgs -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRaWorkerJobsLibRoot, 'container', '_shared', 'SI-ContainerConfig.ps1')) }
+if (-not (Get-Command Get-SIEngineQueueGiveCondition -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIRaWorkerJobsLibRoot, 'setup', '_shared', 'SI-EngineQueueCondition.ps1')) }
 
 $script:SIRaWorkerJobsArmApi = '2025-07-01'
 
@@ -317,7 +318,7 @@ function Invoke-SIRaWorkerJobs {
                     $ids = @(@(Get-SIKedaConvertProp (& $parse $r) @('value')) | Where-Object { $_ } | ForEach-Object { ([string](Get-SIKedaConvertProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant() })
                     $roleOk = [bool](@($ids | Where-Object { $_.EndsWith('/974c5e8b-45b9-4653-ba55-5f855dd0fb88') -or $_.EndsWith('/19e7f393-937e-4f77-808e-94535e297925') }).Count)
                     if (-not $roleOk) {
-                        $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = ('/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/974c5e8b-45b9-4653-ba55-5f855dd0fb88' -f $SubscriptionId); principalId = $principal; principalType = 'ServicePrincipal' } }
+                        $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = ('/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/974c5e8b-45b9-4653-ba55-5f855dd0fb88' -f $SubscriptionId); principalId = $principal; principalType = 'ServicePrincipal'; condition = (Get-SIEngineQueueGiveCondition -RoleId '974c5e8b-45b9-4653-ba55-5f855dd0fb88'); conditionVersion = '2.0' } }
                         $g = & $call 'PUT' ('https://management.azure.com{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version=2022-04-01' -f $stgId, [guid]::NewGuid().ToString()) (& $toJson $body) $arm $null
                         if (& $isOk $g) { $roleOk = $true } else { $grantWhy = ('the jobs'' identity lacks Storage Queue Data Contributor on the storage account and it could not be granted here ({0}) -- grant it once to object id {1} on {2}' -f (& $why $g), $principal, $stgId) }
                     }

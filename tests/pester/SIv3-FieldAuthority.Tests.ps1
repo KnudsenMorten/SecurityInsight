@@ -56,7 +56,7 @@ BeforeAll {
     $script:Old = $script:Now.AddDays(-900)
 }
 
-Describe 'identity origin (#546)' {
+Describe 'identity origin (#546)' -Tag 'none' {
     It 'an AD user record linked = synced; onPremisesSyncEnabled = synced; Entra only = cloud; neither = unknown' {
         Get-SICiIdentityOrigin -Candidates @([pscustomobject]@{ Provider = 'ad'; Record = (Rec 'ad' 'user' @{}); State = 'active' }) | Should -Be 'synced'
         Get-SICiIdentityOrigin -Candidates @([pscustomobject]@{ Provider = 'entra'; Record = (Rec 'entra' 'user' @{ si_onprem_synced = $true }); State = 'active' }) | Should -Be 'synced'

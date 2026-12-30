@@ -69,6 +69,8 @@
 
     PS 5.1 safe: no ?. / ??, no ternary. No module.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 # the pacer of each SQL seam, for the life of the process (a seam that is gone takes its pacer with it)
 $script:SISqlPacers = New-Object 'System.Runtime.CompilerServices.ConditionalWeakTable[object,object]'
@@ -503,6 +505,9 @@ function New-SISqlPacingReader {
     $fromRows = ${function:ConvertFrom-SISqlPacingDmvRows}; $fromMetrics = ${function:ConvertFrom-SISqlPacingMetrics}
     # a GetNewClosure() block cannot see functions the caller dot-sourced: ARM travels in as a value (none = no second source)
     $armFn = ${function:Invoke-SIArm}
+    # the same for the install record's reader (3.1.116): called by name inside the block it was never found, so the place came from
+    # the job's globals only
+    $topoFn = ${function:Get-SIInstallTopology}
     $srv = ([string]$Target.Server).Trim(); $db = ([string]$Target.Database).Trim()
     {
         if (-not $Pacer.DmvOff) {
@@ -520,8 +525,8 @@ function New-SISqlPacingReader {
         if (($now - $Pacer.ArmAt) -lt 60) { return $Pacer.Load }
         $Pacer.ArmAt = $now
         if (-not $armFn -or (Get-Module -Name Pester)) { $Pacer.ArmOff = $true; return $null }
-        $sub = @([string]$env:SI_FLOW_SUBSCRIPTIONID, [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
-        $rg = @([string]$env:SI_FLOW_RESOURCEGROUP, [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+        $sub = @([string]$(if ($topoFn) { & $topoFn -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+        $rg = @([string]$(if ($topoFn) { & $topoFn -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
         $short = ($srv -split '\.')[0]
         if (-not "$sub".Trim() -or -not "$rg".Trim() -or -not $short -or -not $db) { $Pacer.ArmOff = $true; return $null }
         $path = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.Sql/servers/{2}/databases/{3}/providers/Microsoft.Insights/metrics?api-version={4}&metricnames=log_write_percent,physical_data_read_percent,cpu_percent&timespan=PT5M&interval=PT1M&aggregation=Average' -f "$sub".Trim(), "$rg".Trim(), $short, $db, $api

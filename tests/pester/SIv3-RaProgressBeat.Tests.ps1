@@ -78,7 +78,7 @@ AfterAll {
     $global:SI_StepProgressTickerNow = $null
 }
 
-Describe '(a) the report''s beat: every advanced-hunting call of a long recovery moves the worker''s record, at most every 15 s' {
+Describe '(a) the report''s beat: every advanced-hunting call of a long recovery moves the worker''s record, at most every 15 s' -Tag 'none' {
     BeforeEach { $script:now = $script:T0; Reset-FakeTable }
     It 'a 3-hour split-finer loop (a call every 1.5 s, no slice finished) writes the record about every 15 s with the same done / total' {
         $env:CONTAINER_APP_JOB_EXECUTION_NAME = 'caj-si-raworker-detailed-a1'

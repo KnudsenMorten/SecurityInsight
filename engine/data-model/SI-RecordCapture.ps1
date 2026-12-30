@@ -69,11 +69,10 @@ function Start-SIRecordCaptureStream {
     if (-not $Directory) { $Directory = [IO.Path]::GetTempPath() }
     if (-not ('System.IO.Compression.GZipStream' -as [type])) { Add-Type -AssemblyName System.IO.Compression }
     $path = [IO.Path]::Combine($Directory, ('si-records-{0}.jsonl.gz' -f [guid]::NewGuid().ToString('N')))
-    # #727: the Azure record index, the groups and the child map live on disk / as keys only (the types: SI-DiskLookup.ps1;
-    # loaded here only for its types -- a function it defines would not outlive this call)
-    if (-not ('SecurityInsight.DiskTextLookup' -as [type])) { . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-DiskLookup.ps1') }
-    $newText = { param([string]$Name) $d = $Directory; if (-not $d) { $d = [IO.Path]::GetTempPath() }
-        New-Object SecurityInsight.DiskTextLookup ([IO.Path]::Combine($d, ('si-lookup-{0}-{1}.txt' -f $Name, [guid]::NewGuid().ToString('N')))) }
+    # #727: the Azure record index, the groups and the child map live on disk / as keys only (SI-DiskLookup.ps1; its
+    # functions are used in this call only: one it defines would not outlive it)
+    if (-not (Get-Command -Name New-SIKeyGroups -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-DiskLookup.ps1') }
+    $newText = { param([string]$Name) , (New-SIDiskTextLookup -Name $Name -Directory $Directory) }
     $fs = [IO.File]::Create($path)
     $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionLevel]::Fastest)
     $s = [pscustomobject]@{
@@ -85,7 +84,7 @@ function Start-SIRecordCaptureStream {
         AzureLines     = 0L
         AzureResources = 0L
         AzureIndex     = (& $newText 'azure-records')
-        Groups         = (New-Object SecurityInsight.KeyGroups)
+        Groups         = (New-SIKeyGroups)
     }
     $st | Add-Member -NotePropertyName Stream -NotePropertyValue $s -Force
     # the child -> parent map on disk (its entries so far go with it)

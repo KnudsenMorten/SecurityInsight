@@ -58,8 +58,8 @@ public sealed record RunCancel(string Outcome, string? Holder, int Running);
 /// One request waiting for (or holding) the install's run lock (cfg.PipelineQueue).
 public sealed record PipelineRequest(long Id, string Scope, string Target, string Trigger, string? RequestedBy, DateTimeOffset? RequestedUtc, string State, string? Note);
 
-/// Who holds the install's run lock now (cfg.PipelineLock); null = nobody.
-public sealed record PipelineLock(string Holder, string? What, DateTimeOffset? HeartbeatUtc);
+/// Who holds the install's run lock now (cfg.PipelineLock); null = nobody. AcquiredUtc (#1885): since when this holder has it.
+public sealed record PipelineLock(string Holder, string? What, DateTimeOffset? HeartbeatUtc, DateTimeOffset? AcquiredUtc = null);
 
 /// One row of a mode switch's preview: what happens to a job.
 public sealed record FlowSwitchRow(string Job, string Action, string? Cron, string Why);

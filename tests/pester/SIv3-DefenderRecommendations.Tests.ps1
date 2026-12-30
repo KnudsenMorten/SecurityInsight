@@ -38,7 +38,7 @@ BeforeAll {
     $script:Rows = @(ConvertTo-SIDefenderRecommendationRows -Raw $script:Raw -CollectionTime ([datetime]'2026-09-28T20:00:00Z') -RunId 'r1')
 }
 
-Describe 'the roll-up keeps every recommendation and doubles none' {
+Describe 'the roll-up keeps every recommendation and doubles none' -Tag 'none' {
     It 'resource and subscription rows pass through one-to-one' {
         @($script:Rows | Where-Object RowKind -eq 'Resource').Count     | Should -Be 1
         @($script:Rows | Where-Object RowKind -eq 'Subscription').Count | Should -Be 1

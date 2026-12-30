@@ -55,7 +55,7 @@ function Get-SISupportAppReadOnlyAccessSql {
     <# PURE, SELF-CONTAINED (the support SQL job carries it word for word). The statements that give the Support app its
        own database user (by SID -- no directory lookup; an existing user with that SID is reused whatever its name) in the
        read-only role si_support_read (made when the database has none: VIEW DEFINITION + VIEW DATABASE STATE + SHOWPLAN --
-       metadata, health and query plans, no data; the three are granted on every run, so a role made before SHOWPLAN
+       metadata, health and query plans; since 3.1.129 the database setup job adds five columns of cfg.Setting, no other table data; the three are granted on every run, so a role made before SHOWPLAN
        (owner 2026-11-27) gains it here). The same right as the support grant's 'user' step (engine\pro-settings\SI-SupportGrantSql.ps1).
        NEVER db_owner, never any other role: it only ADDS the user and that one membership. Ends with ONE value:
        '<user>|<db_owner 1/0>|<si_support_read 1/0>' (a db_owner of an earlier release is READ, never changed here). #>
@@ -67,7 +67,11 @@ function Get-SISupportAppReadOnlyAccessSql {
 DECLARE @s nvarchar(400);
 DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
 -- #1775: nothing is made while this database's marker says the support level is None (no Invardia access)
-IF NOT (OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none'))
+-- (the table is in the main database only: whether it is there and what it says are TWO statements -- in one, a database
+-- without the table refuses the whole batch and the user is never made)
+DECLARE @levelNone bit = 0;
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1;
+IF @levelNone = 0
 BEGIN
 IF @n IS NULL BEGIN EXEC (N'CREATE USER [$un] WITH SID = $sid, TYPE = E'); SET @n = N'$uq'; END
 IF DATABASE_PRINCIPAL_ID(N'si_support_read') IS NULL EXEC (N'CREATE ROLE [si_support_read] AUTHORIZATION [dbo]');
@@ -91,17 +95,19 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + $(& $has 
 # break-glass -- never the Support app.
 # ======================================================================================================================
 
-function Get-SISupportLevelNoneCondition {
-    <# PURE. The T-SQL condition "this database's marker says the support level is None" (cfg.InstallState
-       'SupportConsentPortal', written by the updater from the Invardia portal; the Pro database only -- elsewhere false).
+function Get-SISupportLevelNoneSetSql {
+    <# PURE. T-SQL that sets @levelNone: 1 = this database's marker says the support level is None (cfg.InstallState
+       'SupportConsentPortal', written by the updater from the Invardia portal; the Pro database only -- elsewhere 0).
+       TWO statements on purpose: SQL Server refuses ONE statement that both checks for the table and reads it where the table
+       is missing (the sign-in database).
        Invoke-SISupportAppReadOnlyAccess carries the same text inline (the support SQL job carries it word for word; a test
        holds the two equal). #>
-    "(OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.level') = N'none'))"
+    "DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.level') = N'none') SET @levelNone = 1;"
 }
 
 function Get-SISupportLevelNoneCheckSql {
     <# PURE. READ ONLY, one scalar: 'level-none' = this database's marker says the support level is None, else ''. #>
-    "SELECT CASE WHEN $(Get-SISupportLevelNoneCondition) THEN N'level-none' ELSE N'' END AS Value;"
+    "SET NOCOUNT ON; $(Get-SISupportLevelNoneSetSql) SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
 }
 
 function Get-SISupportUserRemoveSql {
@@ -129,12 +135,17 @@ SET NOCOUNT ON;
 DECLARE @sid varbinary(85) = $sidExpr;
 DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
 DECLARE @state nvarchar(16) = N'', @why nvarchar(400) = N'', @s nvarchar(600), @x nvarchar(128), @spid int;
+$(Get-SISupportLevelNoneSetSql)
+DECLARE @openGrants int = NULL;   -- NULL = not read: the user stays
+IF OBJECT_ID(N'cfg.SupportJitMarker') IS NULL SET @openGrants = 0; ELSE SELECT @openGrants = COUNT(*) FROM cfg.SupportJitMarker WHERE Sid = @sid AND ClosedUtc IS NULL AND ExpiresUtc > SYSUTCDATETIME();
 IF @sid IS NULL OR @n IS NULL SET @state = N'absent';
-ELSE IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND NOT $(Get-SISupportLevelNoneCondition)
+ELSE IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND @levelNone = 0
     SELECT @state = N'kept', @why = N'level-changed: the support level is no longer None here -- nothing was removed';
 ELSE IF @sid = (SELECT sid FROM sys.database_principals WHERE name = N'dbo')$protIn
     SELECT @state = N'kept', @why = N'protected: this SID is the database owner or one of the install''s own identities -- never removed';
-ELSE IF OBJECT_ID(N'cfg.SupportJitMarker') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE Sid = @sid AND ClosedUtc IS NULL AND ExpiresUtc > SYSUTCDATETIME())
+ELSE IF @openGrants IS NULL
+    SELECT @state = N'kept', @why = N'grant-unread: whether a support grant is open for it could not be read -- nothing was removed';
+ELSE IF @openGrants > 0
     SELECT @state = N'kept', @why = N'grant-open: a support grant is still open for it -- the heartbeat closes it at None, the next run removes the user';
 ELSE IF EXISTS (SELECT 1 FROM sys.schemas WHERE principal_id = DATABASE_PRINCIPAL_ID(@n)) OR EXISTS (SELECT 1 FROM sys.objects WHERE principal_id = DATABASE_PRINCIPAL_ID(@n))
     SELECT @state = N'kept', @why = N'owns: it owns a schema or an object -- not removed (Invardia support moves the ownership first)';
@@ -198,10 +209,10 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
     $ownerNote = { param($o) if ($o) { ' -- it STILL holds db_owner from an earlier release (not changed here; the update or Invardia support takes it off)' } else { '' } }
     # #1775 (SUPPORT-ACCESS-1): while the support level set in the Invardia portal is None, nothing is MADE -- not by the
     # guided install, the support repair or the private-network move (inline: the support SQL job carries this function
-    # word for word; the same text as Get-SISupportLevelNoneCondition, a test holds them equal)
+    # word for word; the same text as Get-SISupportLevelNoneSetSql, a test holds them equal)
     $levelNone = $false
     if ($Apply) {
-        $noneQ = "SELECT CASE WHEN (OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none')) THEN N'level-none' ELSE N'' END AS Value;"
+        $noneQ = "SET NOCOUNT ON; DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1; SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
         foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) { try { if (([string](& $Sql $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true } } catch { } }
     }
     $noneNote = ' -- not made: the support level is None in the Invardia portal (no Invardia access, the customer''s choice)'

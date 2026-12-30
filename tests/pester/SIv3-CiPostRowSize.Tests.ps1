@@ -28,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'Limit-SICiPostRowSize' {
+Describe 'Limit-SICiPostRowSize' -Tag 'none' {
     It 'a row that fits is returned as it is' {
         $row = [pscustomobject][ordered]@{ si_ci_id = 'ci-1'; si_class = 'device'; si_linked_objects = @([ordered]@{ provider = 'mde'; id = 'm1' }) }
         $r = Limit-SICiPostRowSize -Row $row

@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'Mapping a CI to an output' {
+Describe 'Mapping a CI to an output' -Tag 'none' {
     It 'builds the Excel CI row in the map''s order with its operations' {
         $r = @(Invoke-SIOutputMap -Map $script:Model.Outputs['excel-ci'] -Items @($script:Ci) -ValueMaps $script:VM)[0]
         @($r.PSObject.Properties.Name)[0..2] | Should -Be @('CI', 'Name', 'Class')

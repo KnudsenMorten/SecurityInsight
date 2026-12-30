@@ -278,7 +278,8 @@ public sealed class DataQualityModel : DataViewPageModel
             var jobs = await _jobs.ListAsync(ct);
             if (!jobs.Any(j => j.Name == JobFlow.FlowJob)) throw new InvalidOperationException($"this installation has no {JobFlow.FlowJob} job -- run setup (Bootstrap) once to create it");
             var stored = await _flow.ReadAsync(ct);
-            var flow = stored.Definition ?? JobFlow.Default(jobs.Select(j => j.Name), _config["SI_Pipeline_StartTime"], _config["SI_Pipeline_TimeZone"]);
+            var pipe = stored.Definition is null ? await SI.Management.Web.Changes.InstallTopologyReader.PipelineStartAsync(_sql, ct) : default;   // DATA-SI3-043: cfg.Setting, never an app setting
+            var flow = stored.Definition ?? JobFlow.Default(jobs.Select(j => j.Name), pipe.StartTime, pipe.TimeZone);
             if (!flow.Steps.Any(s => s.Job == step)) throw new ArgumentException($"{JobSchedule.Label(step)} is not a step of the pipeline");
             PipelineLock? running = null;
             try { running = (await _flow.QueueAsync(ct)).Lock; }

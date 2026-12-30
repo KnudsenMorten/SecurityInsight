@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE REMEDIATION TASKS' INPUTS AND CLEAN-UP, FASTER AND THE SAME (speed lane D2) -- engine\pro-data\_shared\SI-DataRemediationTask.ps1.
@@ -145,6 +146,25 @@ Describe 'the inputs read each key''s folded evidence once (the statement)' {
         $i | Should -Match ([regex]::Escape('LEFT JOIN #feh AS feh ON feh.CanonicalKey = f.RaFindingKey'))
         $i | Should -Match ([regex]::Escape('FROM sidata.FindingEvidence AS e WHERE e.CollectionId = @c) AS z'))
     }
+    It '#1821 from the narrow findings: no document in the first part, every column it names is one they hold, and the build asks for them only when they are whole' {
+        . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataFindingNarrow.ps1')
+        $n = Get-SIRemediationTaskInputSql -Fields $script:Fields -Narrow; $w = Get-SIRemediationTaskInputSql -Fields $script:Fields
+        ($n + $w) | Should -Not -Match '\{[A-Z_]{3,}\}' -Because 'every part of the text is filled in'
+        $w | Should -Not -Match 'FindingNarrow'
+        $i = $n.IndexOf('FROM sidata.FindingNarrow AS f'); $i | Should -BeGreaterThan 0
+        $from = $n.LastIndexOf('INSERT sidata.RemediationTaskRowStage', $i); $part = $n.Substring($from, $n.IndexOf('SET @nRows', $i) - $from)
+        $part | Should -Not -Match 'DetailJson|f\.\[?FixRemediationFull\b'
+        $held = @('CollectionId', 'FindingId', 'DjIsJson') + @($script:SIDataNarrowColumns) + @($script:SIDataNarrowJsonFields | ForEach-Object { 'Dj_' + $_ }) + @($script:SIDataNarrowHashFields.Keys)
+        @([regex]::Matches($part, '\bf\.\[?([A-Za-z_]\w*)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique | Where-Object { $held -notcontains $_ }) | Should -BeNullOrEmpty
+        $script:SIDataNarrowReady = @{}; $asked = [System.Collections.Generic.List[string]]::new()
+        $yes = { param($q, $par, $mode) $asked.Add([string]$q); '1' }.GetNewClosure()
+        Test-SIRemediationTaskNarrow -Invoke $yes -CollectionId 7 | Should -BeFalse; $asked.Count | Should -Be 0 -Because 'never a fill of its own'
+        $script:SIDataNarrowReady = @{ 7L = $true }
+        Test-SIRemediationTaskNarrow -Invoke $yes -CollectionId 7 | Should -BeTrue
+        Test-SIRemediationTaskNarrow -Invoke { '0' } -CollectionId 7 | Should -BeFalse
+        Test-SIRemediationTaskNarrow -Invoke { throw 'no answer' } -CollectionId 7 | Should -BeFalse -Because 'not known = the findings themselves'
+        $script:SIDataNarrowReady = @{}
+    }
     It 'the clean-up removes by key: one build / one collection per batch, found by seeks (never a NOT EXISTS over the whole table)' {
         $r = Get-SIRemediationTaskChangeRetentionSql
         $r | Should -Match ([regex]::Escape('DELETE TOP (CONVERT(int, @Take)) FROM sidata.RemediationTaskRowStage WHERE BuildId = @gone;'))
@@ -192,6 +212,62 @@ Describe 'REAL SQL: the working rows and the CIs'' inputs are byte for byte the 
             $res[$k].FindingRows | Should -Be $res['old'].Rows.Count -Because 'the progress count is the working rows written'
         }
         Write-Host ('[speed-d2] remediation inputs: {0} working row(s) and {1} CI input(s) byte for byte the base''s ({2} findings with folded evidence)' -f $res['old'].Rows.Count, $res['old'].Cis.Count, $withEv)
+    }
+    It '#1821 from the narrow findings: the same working rows, hashes, contexts and CI inputs as from the findings themselves -- and only the lists that do not fit read the document' {
+        . (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataFindingNarrow.ps1')
+        $cn = $script:T.Cn
+        # the documents and what the seed does not have: recommendations with Defender's remediation type (and without a document, with
+        # one that is not JSON), long texts, several products with their software list whole / missing / filling its column, long lists
+        # with and without a document to read them from, a report that says its list is not complete, every prepared column
+        Invoke-TSql $cn @'
+UPDATE f SET FixRemediationFull = CASE f.FindingId % 4 WHEN 0 THEN NULL WHEN 1 THEN N'' WHEN 2 THEN N'do this ' + f.RaFindingKey ELSE REPLICATE(CONVERT(nvarchar(max), N'long text '), 1200) + f.RaFindingKey END,
+    ContextCmdbName = CASE WHEN f.FindingId % 3 = 0 THEN N'cmdb ' + f.AssetKey END, CmdbName = CASE WHEN f.FindingId % 5 = 0 THEN N'name ' + f.AssetKey END,
+    EosStatus = CASE WHEN f.FindingId % 7 = 0 THEN N'End of support' END, EosDate = CASE WHEN f.FindingId % 7 = 0 THEN '2026-10-14' END, FixDueDate = CASE WHEN f.FindingId % 6 = 0 THEN '2026-12-01' END,
+    SourceFirstDetected = CASE WHEN f.FindingId % 4 = 0 THEN '2026-09-01' END, CarriedFrom = CASE WHEN f.FindingId % 17 = 0 THEN '2026-10-30T03:00:00' END, HasExploit = f.FindingId % 2,
+    AffectedSoftwareComplete = CASE f.FindingId % 11 WHEN 0 THEN N'false' WHEN 1 THEN N' False ' WHEN 2 THEN N'true' END,
+    AffectedProduct = CASE f.FindingId % 8 WHEN 1 THEN N'openssl; curl' WHEN 2 THEN N'openssl; curl' WHEN 3 THEN N'openssl; curl' ELSE f.AffectedProduct END,
+    AffectedSoftware = CASE f.FindingId % 8 WHEN 1 THEN N'openssl 3.0 (openssl); curl 8.1 (haxx)' WHEN 2 THEN NULL WHEN 3 THEN LEFT(REPLICATE(N'openssl 3.0 (openssl); ', 100), 2000) END,
+    AffectedVendor = CASE WHEN f.FindingId % 19 = 0 THEN LEFT(REPLICATE(N'vendor;', 80), 400) ELSE f.AffectedVendor END,
+    AffectedVersion = CASE WHEN f.FindingId % 23 = 0 THEN LEFT(REPLICATE(N'1.2.3;', 80), 400) ELSE f.AffectedVersion END,
+    DetailJson = CASE f.FindingId % 5 WHEN 0 THEN NULL WHEN 1 THEN N'not json' ELSE
+        N'{"si_affected_product":"whole product ' + CONVERT(nvarchar(10), f.FindingId) + N'","si_affected_vendor":"whole vendor","si_affected_version":"whole version","si_affected_software":"a 1 (x); b 2 (y)",'
+        + N'"si_recommendation_remediation_type":"' + CASE WHEN f.FindingId % 2 = 0 THEN N'Update' ELSE N'ConfigurationChange' END + N'","si_recommendation_product":"p' + CONVERT(nvarchar(10), f.FindingId % 3) + N'","si_recommendation_vendor":"v"}' END
+FROM sidata.Finding AS f WHERE f.CollectionId = @c;
+'@ @{ c = $script:Cid }
+        # (a closure does not see this file's functions: it carries the function itself)
+        $run = ${function:script:Invoke-TSql}; $said = New-Object System.Collections.Generic.List[string]
+        $seam = { param($q, $par, $mode) if ($null -eq $par) { $par = @{} }; if (-not $mode) { $mode = 'nonquery' }; & $run $cn $q $par $mode }.GetNewClosure()
+        Clear-SIDataFindingNarrow -Invoke $seam
+        Test-SIRemediationTaskNarrow -Invoke $seam -CollectionId $script:Cid | Should -BeFalse -Because 'not filled by this run: the findings themselves'
+        Use-SIDataFindingNarrow -Invoke $seam -CollectionId $script:Cid -FirstSize 61 -TargetMs 1 -Log { param($l, $m) $said.Add("$l $m") }.GetNewClosure() | Should -BeTrue -Because ($said -join '; ')
+        Test-SIRemediationTaskNarrow -Invoke $seam -CollectionId $script:Cid | Should -BeTrue
+        $wide = Get-SIRemediationTaskInputSql -Fields $script:Fields; $slim = Get-SIRemediationTaskInputSql -Fields $script:Fields -Narrow
+        # THE CONTROL: the same statement that never goes to a document -- it must differ, or the data above proves nothing
+        $never = $slim.Replace((Get-SIRemediationTaskNeedsDocSql), '(1 = 0)').Replace((Get-SIRemediationTaskNeedsDocSql -Alias 'nd'), '(1 = 0)')
+        $never | Should -Not -BeExactly $slim
+        $res = @{}
+        foreach ($k in 'wide', 'slim', 'never') {
+            $b = [guid]::NewGuid().ToString(); $sql = @{ wide = $wide; slim = $slim; never = $never }[$k]
+            $a = @(Invoke-TSql $cn $sql @{ CollectionId = [string]$script:Cid; BaseId = ''; BuildId = $b; Fingerprint = $script:Fp; Force = '0'; CheckAll = '0'; RowCarry = '0' } 'reader' | ForEach-Object { $_ })[0]
+            $res[$k] = @{ N = [long]$a['FindingRows']; Doc = [long]$a['DocRows']; Phases = [string]$a['Phases']
+                          Rows = (Get-Lines $cn "SELECT CONCAT(rs.FindingId, N'|', rs.OwnerKey, N'|', rs.FindingKey, N'|', ISNULL(rs.AssetKey, N'<null>'), N'|', CONVERT(varchar(64), rs.SigHash, 2), N'|', CONVERT(varchar(64), rs.RowHash, 2), N'|', CONVERT(varchar(64), rs.CtxHash, 2)) AS J FROM sidata.RemediationTaskRowStage AS rs WHERE rs.BuildId = CONVERT(uniqueidentifier, @b)" @{ b = $b })
+                          Cis = (Get-Lines $cn "SELECT CONCAT(ci.OwnerKey, N'|', CONVERT(varchar(64), ci.InputHash, 2), N'|', ci.Dirty, N'|', ci.Sample) AS J FROM sidata.RemediationTaskCiInput AS ci WHERE ci.CollectionId = @c" @{ c = $script:Cid }) }
+        }
+        $res['wide'].Rows.Count | Should -BeGreaterThan 380
+        $d = @(Compare-Object -ReferenceObject $res['wide'].Rows -DifferenceObject $res['slim'].Rows -CaseSensitive)
+        $d.Count | Should -Be 0 -Because ("the working rows differ:`n" + ((@($d | Select-Object -First 5 | ForEach-Object { '{0} {1}' -f $_.SideIndicator, $_.InputObject })) -join "`n"))
+        @(Compare-Object -ReferenceObject $res['wide'].Cis -DifferenceObject $res['slim'].Cis -CaseSensitive).Count | Should -Be 0 -Because 'the CI inputs are the same'
+        $res['slim'].N | Should -Be $res['wide'].N
+        $res['wide'].Doc | Should -Be -1 -Because 'the findings themselves were read'
+        $needs = [long](Invoke-TSql $cn ('SELECT COUNT(*) FROM sidata.FindingNarrow AS f WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND ' + (Get-SIRemediationTaskNeedsDocSql)) @{ c = $script:Cid } 'scalar')
+        $res['slim'].Doc | Should -Be $needs -Because 'exactly the findings whose lists do not fit read their document'
+        $needs | Should -BeGreaterThan 40; ($res['slim'].N - $needs) | Should -BeGreaterThan 40 -Because 'control: both ways are used'
+        @(Compare-Object -ReferenceObject $res['wide'].Rows -DifferenceObject $res['never'].Rows -CaseSensitive).Count | Should -BeGreaterThan 20 -Because 'control: without the document the hashes are wrong'
+        # a finding moved out after the fill: the findings themselves are read
+        Invoke-TSql $cn "DELETE TOP (1) FROM sidata.FindingNarrow WHERE CollectionId = @c" @{ c = $script:Cid }
+        Test-SIRemediationTaskNarrow -Invoke $seam -CollectionId $script:Cid | Should -BeFalse
+        Clear-SIDataFindingNarrow -Invoke $seam
+        Write-Host ('[1821] {0} working row(s) the same from the narrow findings; {1} read their document' -f $res['slim'].N, $needs)
     }
     It 'the clean-up in small batches leaves exactly the rows the statement of before leaves, and nothing stale' {
         $cn = $script:T.Cn

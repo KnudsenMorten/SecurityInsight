@@ -42,7 +42,7 @@ BeforeAll {
     }
 }
 
-Describe 'the MFA registration read records what it could and could not read' {
+Describe 'the MFA registration read records what it could and could not read' -Tag 'none' {
     BeforeEach {
         Reset-SIIdentityFetcherCache
         $script:Warned = New-Object System.Collections.Generic.List[string]

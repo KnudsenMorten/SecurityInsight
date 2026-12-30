@@ -21,7 +21,7 @@ BeforeAll {
     function New-HexId([int]$i) { ('{0:x40}' -f $i) }
 }
 
-Describe 'Read-SIHuntingPages -- pages, a last try at the end, a refused query never again' {
+Describe 'Read-SIHuntingPages -- pages, a last try at the end, a refused query never again' -Tag 'none' {
     It 'reads every page and keeps the ids of each page read' {
         $ids = 1..5 | ForEach-Object { New-HexId $_ }
         $r = Read-SIHuntingPages -Ids $ids -PageSize 2 -Kql { param($p) ($p -join ',') } -Query { param($q) $q.Split(',') | ForEach-Object { [pscustomobject]@{ DeviceId = $_ } } }

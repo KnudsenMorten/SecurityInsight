@@ -35,7 +35,7 @@ BeforeAll {
         "$web/wwwroot/css/whats-new-theme.css")
 }
 
-Describe 'every path What''s new needs ships in the Pro package and the image context' -Skip:(-not $script:HasRules) {
+Describe 'every path What''s new needs ships in the Pro package and the image context' -Tag 'none' -Skip:(-not $script:HasRules) {
     It 'each needed path exists in the tree' {
         foreach ($p in $script:Needed) { Test-Path -LiteralPath (Join-Path $script:Root $p) | Should -BeTrue -Because "$p is what the product shows" }
     }

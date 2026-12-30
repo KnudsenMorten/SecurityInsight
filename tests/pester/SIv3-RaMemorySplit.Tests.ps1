@@ -46,7 +46,7 @@ BeforeAll {
     }
 }
 
-Describe '(1) running out of memory reading a slice is a SIZE signal, never a query defect' {
+Describe '(1) running out of memory reading a slice is a SIZE signal, never a query defect' -Tag 'none' {
     It 'the live text is recognised -- as text, as an exception, wrapped -- and a busy backend is not' {
         Test-RABucketOutOfMemory -Err $script:LiveOom | Should -BeTrue
         Test-RABucketOutOfMemory -Err ([System.OutOfMemoryException]::new()) | Should -BeTrue

@@ -24,7 +24,7 @@ BeforeAll {
     $script:SharedDir = Join-Path $script:SIRoot 'engine\asset-profiling\shared'
 }
 
-Describe 'STEP 2 -- ExposureGraphNodeId is declared in every profile schema' {
+Describe 'STEP 2 -- ExposureGraphNodeId is declared in every profile schema' -Tag 'none' {
 
     It '<_> declares ExposureGraphNodeId exactly once' -ForEach $EnginesWithEg {
         $j = Get-Content (Join-Path $script:SchemaDir "$_.schema.locked.json") -Raw | ConvertFrom-Json

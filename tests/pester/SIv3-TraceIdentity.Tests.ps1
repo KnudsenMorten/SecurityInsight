@@ -23,7 +23,7 @@ BeforeAll {
     }
 }
 
-Describe 'TraceName / TraceID' {
+Describe 'TraceName / TraceID' -Tag 'none' {
     It 'an asset whose name is unique keeps exactly the id it had' {
         $rows = @((New-Row 'app-one' 'id-1'), (New-Row 'app-two' 'id-2'))
         Set-RATraceIdentity -Rows $rows -IsDetailed $true

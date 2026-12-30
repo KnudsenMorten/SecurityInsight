@@ -27,9 +27,7 @@ public abstract class TaskReportPageModel(ICollectionViews views, ILogger log) :
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Chosen => Dims;
     /// The values each dimension has (the page's choices), by dimension key.
     public IReadOnlyDictionary<string, IReadOnlyList<string>> DimValues { get; private set; } = new Dictionary<string, IReadOnlyList<string>>();
-    /// The collection whose tasks are shown, and its minimum for a fleet-wide candidate.
-    public string? MarkedId { get; private set; }
-    public DateTime? MarkedTime { get; private set; }
+    /// The minimum for a fleet-wide candidate of the collection whose tasks are shown (MarkedId).
     public int MinAssets { get; private set; } = 5;
 
     /// Whether the page offers a "group by" choice (the groups report).
@@ -75,8 +73,8 @@ public abstract class TaskReportPageModel(ICollectionViews views, ILogger log) :
                 var spec = RemediationTaskReports.Values(Visibility);
                 var vp = new Dictionary<string, object?>(p);
                 if (Visibility is not null) foreach (var kv in Visibility.Parameters) vp[kv.Key] = kv.Value;
-                // #1372: cached long per collection (+ visibility); only the department names are read live (cached briefly)
-                var rows = (await Views.ChoicesAsync(new GridQuery(spec, vp, Current.Version + "|remtaskvalues|" + (Visibility?.Key ?? "all"), new GridRequest { Size = 500 }), ct)).Data.Rows;
+                // #1372: cached long per collection whose tasks are read (the one shown gets its own values when its tasks are built) + visibility; only the department names are read live (cached briefly)
+                var rows = (await Views.ChoicesAsync(new GridQuery(spec, vp, Current.Version + "|remtaskvalues|" + MarkedId + "|" + (Visibility?.Key ?? "all"), new GridRequest { Size = 500 }), ct)).Data.Rows;
                 IReadOnlyList<IReadOnlyDictionary<string, object?>> names = [];
                 if (rows.Any(r => string.Equals(Convert.ToString(r["Dim"], System.Globalization.CultureInfo.InvariantCulture), "Department", StringComparison.OrdinalIgnoreCase)))
                     names = (await Views.ChoicesAsync(new GridQuery(RemediationTaskReports.DepartmentNames, new Dictionary<string, object?>(), "-|remtaskdeptnames", new GridRequest { Size = 500 }), ct)).Data.Rows;

@@ -30,7 +30,7 @@ BeforeAll {
     $script:Engine = Get-Content -Raw (Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1')
 }
 
-Describe '#1155 the gateway time limit is recognised' {
+Describe '#1155 the gateway time limit is recognised' -Tag 'none' {
     It '504 / Gateway Timeout / GatewayTimeout are the gateway''s time limit' {
         Test-RABucketGatewayTimeout -Err 'Response status code does not indicate success: 504 (Gateway Timeout).' | Should -BeTrue
         Test-RABucketGatewayTimeout -Err 'The remote server returned an error: (504) Gateway Time-out.' | Should -BeTrue

@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe '#1210 (a) the three keys, present and typed, when the reads work' {
+Describe '#1210 (a) the three keys, present and typed, when the reads work' -Tag 'none' {
     It 'Database = the agreed six, then statsAsync / statsStalePct / statsRefreshedUtc, in that order, typed' {
         $f = Get-Fields -StatsRows @(@{ Async = $true; Total = 200; Stale = 7 }) -CfgRows @($script:StateRow)
         $d = $f['Database']
@@ -248,5 +248,13 @@ Describe '#1210 (e) the update sets the background statistics setting and reads 
         $after | Should -Match 'is_auto_update_stats_async_on FROM sys\.databases' -Because 'read back after the change'
         $after | Should -Match "THROW 51795, N'the background statistics setting did not change \(read back: still off\)'"
         $sql.Substring(0, $at) | Should -Match '= 0\s+BEGIN' -Because 'on already = a read only (idempotent)'
+    }
+    It '3.1.129 the refresh waits at low priority: set only where the server knows the setting and it is off, read back after the change' {
+        $sql = Get-SIDbInitStatsAsyncSql
+        $at = $sql.IndexOf("EXEC (N'ALTER DATABASE SCOPED CONFIGURATION SET ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY = ON;')")
+        $at | Should -BeGreaterThan 0 -Because 'inside EXEC: a server without the setting still reads the batch'
+        $q = "IF EXISTS \(SELECT 1 FROM sys\.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY' AND TRY_CONVERT\(int, value\) = 0\)"
+        $sql.Substring(0, $at) | Should -Match ($q + '\s+BEGIN')
+        $sql.Substring($at) | Should -Match ($q + '\s+THROW 51798,')
     }
 }

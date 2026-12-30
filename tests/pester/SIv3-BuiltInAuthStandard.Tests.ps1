@@ -200,7 +200,7 @@ BeforeAll {
     }
 }
 
-Describe 'the MCP authConfig body' {
+Describe 'the MCP authConfig body' -Tag 'none' {
     It 'is bearer validation only: Return401, the same app registration, both audiences, v2.0 issuer, the named open paths, HTTPS' {
         $p = (ConvertTo-Obj (Get-SIBuiltInAuthMcpConfigBody -TenantId $script:Tenant -ClientId $script:Client)).properties
         $p.platform.enabled | Should -BeTrue

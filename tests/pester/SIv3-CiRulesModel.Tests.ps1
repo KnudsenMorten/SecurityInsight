@@ -50,7 +50,7 @@ BeforeAll {
 
 AfterAll { foreach ($r in $script:Roots) { Remove-Item -Recurse -Force $r -ErrorAction SilentlyContinue } }
 
-Describe 'Native rules: the design shape over SI fields' {
+Describe 'Native rules: the design shape over SI fields' -Tag 'none' {
     It 'converts groups, operations, a list (in) and a single value (eq)' {
         $w = [ordered]@{ any = @([ordered]@{ si_device_roles = [ordered]@{ contains = 'domain_controller' } }, [ordered]@{ si_os_platform = @('windows_server', 'linux') }, [ordered]@{ si_asset_name = 'dc01' }) }
         $c = ConvertTo-SICiNativeCondition -When $w -RuleId 'r'

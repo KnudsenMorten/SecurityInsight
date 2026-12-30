@@ -20,7 +20,7 @@ BeforeAll {
     $script:ParseErrors = $e
 }
 
-Describe 'a Risk Analysis run always reaches its END heartbeat' {
+Describe 'a Risk Analysis run always reaches its END heartbeat' -Tag 'none' {
 
     It 'the engine parses' {
         @($script:ParseErrors).Count | Should -Be 0

@@ -22,7 +22,7 @@ BeforeAll {
                     [pscustomobject]@{ ObjectId = 'o-2'; AppId = 'bbbbbbbb-1111-2222-3333-444444444444'; DisplayName = 'uami-si-updater' })
 }
 
-Describe 'the Exchange request' {
+Describe 'the Exchange request' -Tag 'none' {
     It 'is the InvokeCommand body of the Exchange Online module (cmdlet + parameters)' {
         $j = New-SIMailExoRequestBody -Cmdlet 'New-Mailbox' -Parameters @{ Shared = $true; Name = 'SecurityInsight'; PrimarySmtpAddress = 'si@contoso.example' }
         $o = ConvertFrom-Json $j

@@ -34,7 +34,7 @@ BeforeAll {
     }
 }
 
-Describe 'the recipient filter -- every shape an operator config can produce' {
+Describe 'the recipient filter -- every shape an operator config can produce' -Tag 'none' {
 
     It '🔴 THE REPORTED BUG: a trailing empty string is dropped, the real recipients survive' {
         $to = script:SanitizeTo @("a@x.net","b@y.dk","c@y.dk","d@y.dk","e@y.dk","")

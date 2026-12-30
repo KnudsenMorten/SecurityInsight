@@ -1,0 +1,42 @@
+{
+  "version": "3.1.128",
+  "date": "2026-12-28",
+  "type": "feature",
+  "summary": "New findings are shown sooner at large installations, and a waiting update is installed before the next run.",
+  "new": [
+    {
+      "title": "Findings before the tasks",
+      "text": "New findings and assets are shown before the longest step of the run is done. Until then, the tasks page says which run its tasks are from."
+    },
+    {
+      "title": "Long runs take less time",
+      "text": "At large installations assets are linked and Azure is read in several lanes, with the same results. Only what changed is copied to the pages; a weekly full check confirms every copied record."
+    },
+    {
+      "title": "A lighter clean-up of older collections",
+      "text": "The table with your findings is rebuilt in the hours when nothing runs, up to 40 GB. Without the rebuild older collections are removed as today."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A waiting update goes before the next run",
+      "text": "An update that waits for a long run is installed when that run has ended; a running run is never stopped for it. Settings > Updates says why an update is held and what happens next."
+    },
+    {
+      "title": "A missing permission stops only its part",
+      "text": "A job names the missing permission and does the rest. When a whole part could not be read, the run is partial and nothing is closed because of it."
+    },
+    {
+      "title": "Permissions and the install key",
+      "text": "An update gives the permissions it needs first or names what someone else must give, and takes none away. A Community installation that is not connected to Invardia does not send its install key for support access."
+    },
+    {
+      "title": "An asset keeps its durable id",
+      "text": "When a source answers only in part, the asset keeps the id it had, so it never gets a second record."
+    },
+    {
+      "title": "Extra columns are filled",
+      "text": "Where two or more extra columns were switched on, they came out empty. Now they are filled."
+    }
+  ]
+}

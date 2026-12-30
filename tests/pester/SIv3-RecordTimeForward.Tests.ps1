@@ -83,7 +83,7 @@ BeforeAll {
     function script:Iso([datetime]$At) { $At.ToString('yyyy-MM-ddTHH:mm:ss') }
 }
 
-Describe 'the write statement keeps a record''s collection time moving forward' {
+Describe 'the write statement keeps a record''s collection time moving forward' -Tag 'database' {
     It 'the UPDATE and the MERGE compare the incoming time with the stored one themselves; no function on the stored column' {
         $sql = Get-SIRecordSqlWriteSql
         $guard = '(t.CollectionTime IS NULL OR s.CollectionTime IS NULL OR s.CollectionTime >= t.CollectionTime)'

@@ -34,7 +34,7 @@ BeforeAll {
     }
 }
 
-Describe 'the merge plan is read from the report''s own summarize' {
+Describe 'the merge plan is read from the report''s own summarize' -Tag 'none' {
     It 'Device_Missing_CVEs_Summary: every by-column is a key (cmdbId / cmdbName included) and each aggregate has its rule' {
         $p = Get-RASummaryMergePlan -Query $script:CveQ
         $p | Should -Not -BeNullOrEmpty

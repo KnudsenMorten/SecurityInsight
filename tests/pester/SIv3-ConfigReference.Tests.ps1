@@ -14,7 +14,7 @@ BeforeAll {
     $script:Ref = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'config\SecurityInsight.custom.sample.reference.ps1')
 }
 
-Describe 'a tier cadence given as a bare number is HOURS (#187)' {
+Describe 'a tier cadence given as a bare number is HOURS (#187)' -Tag 'none' {
     It '336 is 14 days, not the 24h fallback' { (Resolve-SITimespan -Spec '336').TotalDays | Should -Be 14 }
     It 'the unit forms are unchanged' {
         (Resolve-SITimespan -Spec '12h').TotalHours | Should -Be 12

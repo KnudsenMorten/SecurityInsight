@@ -1,3 +1,4 @@
+# TEST-NEEDS: none
 #Requires -Version 5.1
 <#
     THE PLATFORM CERTIFICATE CHECK READS THE CERTIFICATE, NOT ITS WRAPPER (#395) -- auth/SI-PlatformConnect.ps1.

@@ -74,7 +74,7 @@ BeforeAll {
     }
 }
 
-Describe '#348 discovery: the same input in any order gives the same assets' {
+Describe '#348 discovery: the same input in any order gives the same assets' -Tag 'none' {
     It 'every order of the ring-1 shape yields the SAME kept set -- keys, ids, names, sources and promoted fields' {
         $rows = New-DummyEstate -Count 26
         $prints = @(Get-Orders $rows | ForEach-Object { Get-Fingerprint (Invoke-Merge $_).ByKey })

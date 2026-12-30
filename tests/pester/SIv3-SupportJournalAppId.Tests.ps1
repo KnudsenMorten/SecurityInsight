@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.2
 <#
     3.1.107 framework SUPPORT-CHANGE-SIGNED-1 point 7 (SI conformance): EVERY journal row of a signed support request names the

@@ -18,7 +18,7 @@ BeforeAll {
 
 AfterAll { Restore-CiPerfSpeedGlobals }
 
-Describe 'The enrichment''s threads share the rules and the catalogs safely' -Skip:(-not $script:IsPwsh) {
+Describe 'The enrichment''s threads share the rules and the catalogs safely' -Tag 'database' -Skip:(-not $script:IsPwsh) {
     It 'reads objects no thread has read before on 8 threads without a failure once they are prepared on one thread' {
         $fails = 0
         for ($r = 0; $r -lt 10; $r++) {

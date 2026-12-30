@@ -20,7 +20,7 @@ BeforeAll {
     $script:V3Fam = 'tostring(column_ifexists("SolutionVersion", "")) endswith "+v3"'
 }
 
-Describe 'the rule' {
+Describe 'the rule' -Tag 'none' {
     It 'a v3 install keeps +v3 rows; a 2.x install keeps the others; no version (empty, (dev), not a version) means no filter' {
         Get-SIInstallFamilyPredicateKql -SolutionVersion '3.0.0+v3'  | Should -Be $script:V3Fam
         Get-SIInstallFamilyPredicateKql -SolutionVersion '2.2.460'   | Should -Be ('not({0})' -f $script:V3Fam)

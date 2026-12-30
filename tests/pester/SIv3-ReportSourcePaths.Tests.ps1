@@ -59,7 +59,7 @@ BeforeAll {
     $script:ScopeTemplate = Get-Content -Raw (Join-Path $script:SIRoot 'data-model\report-scope.locked.json') | ConvertFrom-Json
 }
 
-Describe '(17) the graph''s user and device nodes, read by the names the graph writes' {
+Describe '(17) the graph''s user and device nodes, read by the names the graph writes' -Tag 'none' {
     It 'no report reads a graph node''s rawData.userPrincipalName (the graph holds accountUpn)' {
         $hits = foreach ($r in $script:Reports) { if (((OwnLines $r) -join "`n") -match 'rawData\.userPrincipalName') { [string]$r.ReportName } }
         @($hits) -join ', ' | Should -BeExactly ''

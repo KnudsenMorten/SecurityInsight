@@ -51,7 +51,7 @@ BeforeAll {
     }
 }
 
-Describe '#1306 (a) the database load rides INSIDE the Database field, never a query text' {
+Describe '#1306 (a) the database load rides INSIDE the Database field, never a query text' -Tag 'database' {
     It 'the contract: two keys after the others, behind a switch that is ON since Invardia accepted them; the six unchanged' {
         $c = Get-SIHeartbeatFieldsContract
         @($c.DatabaseLoadFields) | Should -Be @('tables', 'topQueries24h')

@@ -26,7 +26,7 @@ BeforeAll {
         '>> TerminatingError(ConvertFrom-Json): "Conversion from JSON failed with error: Unexpected character encountered while parsing value: m. Path '''', line 0, position 0."')
 }
 
-Describe 'Get-SIErrorLines: the error that ended the run' {
+Describe 'Get-SIErrorLines: the error that ended the run' -Tag 'none' {
     It 'start-up JSON noise, then the real error: the real error is the text (asset-correlation shape)' {
         $log = $script:Head + $script:JsonNoise + @(
             '[INFO] asset-correlation: reading the batches',

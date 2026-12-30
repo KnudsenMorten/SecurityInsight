@@ -58,7 +58,7 @@ BeforeAll {
 
 AfterAll { $global:SIRecordCaptureState = $null }
 
-Describe 'the ramp: double until Microsoft first asks to slow down, then +1 / half' {
+Describe 'the ramp: double until Microsoft first asks to slow down, then +1 / half' -Tag 'none' {
     It 'doubling: 1 -> 2 -> 4 -> 8; a throttled wave halves it and ends doubling for good; then +1' {
         $st = [pscustomobject]@{ Concurrency = 1; ThrottledWaves = 0; Doubling = $true; HeldWaves = 0 }
         (1..3 | ForEach-Object { Update-SIAuthMethodConcurrency -State $st -Throttled $false }) | Should -Be @(2, 4, 8)

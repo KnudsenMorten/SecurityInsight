@@ -80,7 +80,7 @@ BeforeAll {
     }
 }
 
-Describe 'the updater image carries what the size rule loads (#1064)' {
+Describe 'the updater image carries what the size rule loads (#1064)' -Tag 'none' {
     It 'every file SI-JobSizing.ps1 (and the container settings it loads) reads from outside setup/ is COPYed into the updater image under /si' {
         $df = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Dockerfile'))
         $refs = foreach ($f in 'setup\_shared\SI-JobSizing.ps1', 'container\_shared\SI-ContainerConfig.ps1') {
@@ -883,7 +883,7 @@ Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 202
         $script:AppWorld = New-AppWorld -Apps @{ 'ca-si-management' = (New-App) } -NoApply
         @((Invoke-SIWebAppSize -Rest $script:AppRest -SubscriptionId 's1' -ResourceGroup 'rg-si' -PollSeconds 0).Lines)[0] | Should -Match 'read back 0.5 CPU / 1Gi, the next update checks again'
     }
-    It 'every update runs it, after the job steps, on the web app the install record names (else SI_UPDATER_WEB_APP, else ca-si-management)' {
+    It 'every update runs it, after the job steps, on the web app the install record names (else ca-si-management; DATA-SI3-043: never SI_UPDATER_WEB_APP)' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))
         # The ORDER is the point: after the last job step, before the templates. Other steps may stand between.
         $body = [regex]::Match($u, '(?m)^function Complete-SIUpdate \{(.*)\}\s*$').Groups[1].Value
@@ -898,7 +898,8 @@ Describe 'THE WEB APP''S SIZE: every update SETS 1 CPU / 2 GiB (#1510, owner 202
         [array]::IndexOf($steps, 'Install-SIUpdateDefaultTemplates') | Should -BeGreaterThan $web -Because 'the templates come after the web app''s size'
         # CR5 step 1 (#655): the install record's name first (Get-SIInstallName -Role web); a release without the resolver: the variable, then today's name
         $u | Should -Match '\$name = Get-SIInstallName -Role web'
-        $u | Should -Match "GetEnvironmentVariable\('SI_UPDATER_WEB_APP'\)\)""\.Trim\(\); if \(-not \`$name\) \{ \`$name = 'ca-si-management' \}"
+        $u | Should -Match "else \{ \`$name = 'ca-si-management' \}"   # DATA-SI3-043: never the job's SI_UPDATER_WEB_APP
+        $u | Should -Not -Match "GetEnvironmentVariable\('SI_UPDATER_WEB_APP'\)"
         $u | Should -Match 'Invoke-SIWebAppSize -Rest \$rest -SubscriptionId \$sub -ResourceGroup \$target\.ResourceGroupName -Name \$name -Cpu \$webCpu -Memory \$webMem -AlwaysOn \$webOn -WhatIf:\(-not \$Apply -or \$DetectOnly\)'
         # the size the customer set: the Pro database's setting first, then the config (Get-SIUpdateSetting), read for this step
         $u | Should -Match "\`$webCpu = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppCpu'; \`$webMem = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppMemory'"

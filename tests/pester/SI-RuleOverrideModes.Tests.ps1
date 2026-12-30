@@ -45,7 +45,7 @@ AfterAll {
     if ($null -ne $script:Saved) { $global:SI_EnrichmentDataRoot = $script:Saved }
 }
 
-Describe 'A custom rule combines with the shipped rule of the same id by its mode' {
+Describe 'A custom rule combines with the shipped rule of the same id by its mode' -Tag 'none' {
     BeforeEach {
         $script:T = New-Tree
         Write-Rule $script:T 'RuleA.locked.yaml' 'locked' 'shipped' @(@('Web', 2), @('Db', 1))

@@ -65,7 +65,7 @@ AfterAll {
     if ($script:Copy -and (Test-Path -LiteralPath $script:Copy)) { Remove-Item -LiteralPath $script:Copy -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Describe 'the settings catalog is generated, never edited by hand' {
+Describe 'the settings catalog is generated, never edited by hand' -Tag 'none' {
     It 'the builder runs on a copy of its sources' {
         $script:BuildExit | Should -Be 0 -Because $script:BuildOut
         $script:BuildOut | Should -Match 'settings catalog: \d+ settings'

@@ -81,7 +81,7 @@ BeforeAll {
     })
 }
 
-Describe 'rule 1: the usual count is over the runs of the same query version' {
+Describe 'rule 1: the usual count is over the runs of the same query version' -Tag 'none' {
     It 'only rows of the current fingerprint (and rows without one) count' {
         $h = @((New-HRow -Count 16 -Fp 'new'), (New-HRow -Count 1 -Fp 'old'), (New-HRow -Count 1 -Fp 'old'), (New-HRow -Count 1 -Fp 'old'), (New-HRow -Count 16 -Fp ''))
         @(Get-SIRaBucketSameQueryCounts -History $h -Fingerprint 'new') | Should -Be @(16, 16)

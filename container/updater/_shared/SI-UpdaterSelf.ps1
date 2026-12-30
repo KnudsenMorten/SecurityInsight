@@ -70,7 +70,7 @@ function Invoke-SIUpdaterAcrBuild {
     }
     $rest = Get-SIUpdaterRest
     $script:SIUpdaterPlainBuild = $null
-    $act = { param($ctx) $script:SIUpdaterPlainBuild = Invoke-SIAcrQueueBuild -Rest $rest -SubscriptionId $SubscriptionId -AcrName $AcrName -ContextPath ((Get-Location).ProviderPath) -Image $Image -DockerfilePath $File }
+    $act = { param($ctx) $script:SIUpdaterPlainBuild = Invoke-SIAcrQueueBuild -Rest $rest -SubscriptionId $SubscriptionId -AcrName $AcrName -ResourceGroup ([string]$global:SI_UpdaterResourceGroup) -ContextPath ((Get-Location).ProviderPath) -Image $Image -DockerfilePath $File }
     $stageHelper = [IO.Path]::Combine($SIRoot, 'setup', '_shared', 'SI-BuildStage.ps1')
     if (Test-Path -LiteralPath $stageHelper) {
         . $stageHelper

@@ -56,7 +56,7 @@ BeforeAll {
     }
 }
 
-Describe 'FRAMEWORK-FIRST: Invardia''s framework/REQUIREMENTS.md is THE framework in SI''s router' {
+Describe 'FRAMEWORK-FIRST: Invardia''s framework/REQUIREMENTS.md is THE framework in SI''s router' -Tag 'none' {
     It 'FRAMEWORK-FIRST: CLAUDE.md names Invardia''s framework/REQUIREMENTS.md as the framework and never routes framework content to DOCS/REQUIREMENTS.md' -Skip:$script:IsPublicCopy {
         Test-Path -LiteralPath $script:Claude -PathType Leaf | Should -BeTrue -Because 'the private repository carries SI''s CLAUDE.md'
         $text = [IO.File]::ReadAllText($script:Claude)

@@ -35,7 +35,7 @@ BeforeAll {
 
 }
 
-Describe 'the last-resort token is cached no longer than it lives' {
+Describe 'the last-resort token is cached no longer than it lives' -Tag 'none' {
     It 'a token with 10 minutes left is cached for at most ~5 (it was 50)' {
         $saved = @{}
         # SI_AzureAccess_Engine too: a setup suite that ran earlier in this process switched it to 'Rest'

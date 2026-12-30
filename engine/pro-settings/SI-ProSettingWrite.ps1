@@ -15,7 +15,7 @@ if (-not (Get-Command -Name Test-SISettingValue -ErrorAction SilentlyContinue) -
     . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-Settings.ps1'))
 }
 # #1560 V1-PARITY-1: the v2.2 import check (the updater image carries this file too: container\updater\Dockerfile)
-if (-not (Get-Command -Name Test-SIV1ParityWrite -ErrorAction SilentlyContinue) -or $null -eq $script:SIV1ParityWriteSwitches) {
+if (-not (Get-Command -Name Test-SIV1ParityWrite -ErrorAction SilentlyContinue)) {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-V1Parity.ps1'))
 }
 if (-not (Get-Command -Name Invoke-SISqlWriteUnit -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-SqlRetry.ps1')) }   # a settings write, run again as a whole when the history refuses it

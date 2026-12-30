@@ -16,7 +16,7 @@ BeforeAll {
     function script:Read-SICode([string]$Rel) { [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, $Rel)) }
 }
 
-Describe 'the customer docs describe the shipped behaviour' {
+Describe 'the customer docs describe the shipped behaviour' -Tag 'none' {
     It 'support-access names the Access page list of support sessions, the newest 50, as the code reads them' {
         $p = Read-SIDocPage 'support-access.md'
         $p | Should -Match 'The \*Access\* page in the web app \(SuperAdmin\) lists the support sessions Invardia Support opened'

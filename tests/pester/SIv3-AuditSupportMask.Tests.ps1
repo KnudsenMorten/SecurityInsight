@@ -24,7 +24,7 @@ BeforeAll {
     $script:Mask = '"(masked: written before the allow-list)"'
 }
 
-Describe 'DATA-SI3-040: every support read path over the audit trail, and what each may see (static)' {
+Describe 'DATA-SI3-040: every support read path over the audit trail, and what each may see (static)' -Tag 'database' {
     It 'the schema records the cutover once, masks through one view and denies the two value columns to the support role' {
         $script:Schema | Should -Match "SELECT N'AuditAllowListSince', CONVERT\(NVARCHAR\(33\), SYSUTCDATETIME\(\), 126\)"
         $script:Schema | Should -Match "WHERE NOT EXISTS \(SELECT 1 FROM cfg\.InstallState WHERE Name = N'AuditAllowListSince'\)"

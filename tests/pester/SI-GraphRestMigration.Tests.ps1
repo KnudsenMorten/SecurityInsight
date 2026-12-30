@@ -33,7 +33,7 @@ BeforeAll {
     . (Join-Path $script:SIRootDir 'engine/_shared/SI-GraphRest.ps1')
 }
 
-Describe 'the REST client is loadable and complete' {
+Describe 'the REST client is loadable and complete' -Tag 'none' {
 
     It 'defines the transport surface the engines call' {
         foreach ($fn in 'Get-SIGraphRestStatus','Test-SIGraphRestTransient','Invoke-SIGraphRest','Invoke-SIGraphRestPaged','Invoke-SIHuntingQueryRest') {

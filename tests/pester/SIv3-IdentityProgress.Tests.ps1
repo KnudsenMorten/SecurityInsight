@@ -45,7 +45,7 @@ AfterAll {
     $global:SI_EngineProgressInvoke = $null; $global:SI_EngineProgressTicker = $null; $global:SI_EngineProgressInvokeTried = $false
 }
 
-Describe 'the ticker: the step''s progress record at most every 3 minutes, only when the count moved' {
+Describe 'the ticker: the step''s progress record at most every 3 minutes, only when the count moved' -Tag 'none' {
     It 'nothing before 3 minutes; then ONE record with the engine, the count and the total; the same count again writes nothing' {
         $db = New-Db; Use-Run $db
         Step-SIEngineProgress -Unit 'collect objects' -Done 50 -Total 400 | Should -BeFalse -Because 'the run just started'

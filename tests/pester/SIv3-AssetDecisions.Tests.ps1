@@ -26,7 +26,7 @@ BeforeAll {
     $script:Now = [datetime]'2026-08-13'
 }
 
-Describe 'THE LINE THAT MATTERS -- only an override may change the tier' {
+Describe 'THE LINE THAT MATTERS -- only an override may change the tier' -Tag 'none' {
 
     It 'an exemption that tries to set a tier is REJECTED' {
         # This is how a scope decision gets smuggled in as a tier change and becomes unauditable.

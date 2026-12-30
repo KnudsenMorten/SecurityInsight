@@ -69,7 +69,7 @@ BeforeAll {
     function script:New-FakeConn { $c = [pscustomobject]@{ State = 'Open' }; $c | Add-Member -MemberType ScriptMethod -Name CreateCommand -Value { throw 'no command in this test' }; $c | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }; $c }
 }
 
-Describe 'the build-time literals' {
+Describe 'the build-time literals' -Tag 'none' {
     It 'the pack''s SHA-256 is a literal in the job script that matches the shipped file; the pack reads and names the install view' {
         $script:PackSha | Should -Match '^[0-9a-f]{64}$'
         (Get-FileHash -LiteralPath $script:PackPath -Algorithm SHA256).Hash.ToLowerInvariant() | Should -BeExactly $script:PackSha

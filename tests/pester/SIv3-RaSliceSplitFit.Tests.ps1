@@ -42,7 +42,7 @@ BeforeAll {
     function script:Write-Warn2 { param([string]$m) [void]$script:Warned.Add($m) }
 }
 
-Describe 'a refused request that still shrinks with the split is not futile (Test-RASplitCanStillFit)' {
+Describe 'a refused request that still shrinks with the split is not futile (Test-RASplitCanStillFit)' -Tag 'none' {
     It 'a 413 with CL rows inlined per slice and a remainder under the limit: a finer split can fit' {
         Test-RASplitCanStillFit -Err 'Response status code does not indicate success: 413 Request Entity Too Large' -InlineBytes 1519514 -OverheadBytes 120000 | Should -BeTrue
     }

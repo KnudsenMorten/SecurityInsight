@@ -48,7 +48,7 @@ BeforeAll {
     }
 }
 
-Describe 'THE COLLECTION''S OWN VERDICT (Invardia 2026-11-12: "tie the trust check to the collection''s own run")' {
+Describe 'THE COLLECTION''S OWN VERDICT (Invardia 2026-11-12: "tie the trust check to the collection''s own run")' -Tag 'database' {
     It 'Risk Analysis''s verdict: no outcome = nothing recorded; success = trusted; success-partial = not trusted with the reason' {
         (Get-RACollectionTrustVerdict -Outcome $null).Write | Should -BeFalse -Because 'never a guessed verdict'
         $ok = Get-RACollectionTrustVerdict -Outcome ([pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false })

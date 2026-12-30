@@ -34,7 +34,7 @@ BeforeAll {
         NodeProperties = [pscustomobject]@{ rawData = [pscustomobject]@{ deviceRole = @('DomainController'); isDomainController = $true; isTaggedAsExchangeServer = $true; isAdfsServer = $true } } } }
 }
 
-Describe 'no mapping file loses an item in the merge' {
+Describe 'no mapping file loses an item in the merge' -Tag 'none' {
     It 'keeps every item of <name> when the provider has a custom file' -TestCases @($mapNames | ForEach-Object { @{ name = $_ } }) {
         $locked = [IO.File]::ReadAllText((Join-Path $script:DmRoot "mappings\$name.locked.json")) | ConvertFrom-Json
         $ov = New-Overlay @{ $name = [ordered]@{ kind = 'field-mapping'; provider = [string]$locked.provider; mappings = @() } }

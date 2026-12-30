@@ -37,7 +37,7 @@ BeforeAll {
     }
 }
 
-Describe 'TypeProfileCache: every table call waits out Microsoft''s transient answers' {
+Describe 'TypeProfileCache: every table call waits out Microsoft''s transient answers' -Tag 'none' {
     BeforeEach {
         $script:Calls = 0; $script:Pauses = New-Object System.Collections.Generic.List[int]
         Mock Get-SIAzureToken { 'tok' }

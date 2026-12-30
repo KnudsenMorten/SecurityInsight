@@ -71,7 +71,7 @@ BeforeAll {
     function script:Get-Writes($World) { @($World.Calls | Where-Object { $_ -notlike 'GET *' }) }
 }
 
-Describe 'the registry''s admin user: what one update does' {
+Describe 'the registry''s admin user: what one update does' -Tag 'none' {
     It 'on, and nothing pulls with its password: recorded, turned off, read back, said' {
         $w = New-World
         $r = Invoke-Converge $w

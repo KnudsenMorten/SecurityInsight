@@ -52,7 +52,7 @@ BeforeAll {
     $script:Off2 = '{"Device_Certificates_Detailed":"off","Device_BrowserExtensions_Detailed":"off"}'
 }
 
-Describe 'the allow-list is derived from what the release ships' {
+Describe 'the allow-list is derived from what the release ships' -Tag 'none' {
     It 'every shipped report is on it (the two licence-bound reports included); a report template never is' {
         $script:Allow.Reports.Count | Should -BeGreaterThan 100
         $script:Allow.Reports.Contains('Device_Certificates_Detailed') | Should -BeTrue

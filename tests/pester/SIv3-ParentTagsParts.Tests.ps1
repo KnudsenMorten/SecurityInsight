@@ -95,7 +95,7 @@ AfterAll {
     $global:SIRuleIndexesForRecords = $null; $global:SIRecordCaptureState = $null
 }
 
-Describe '1. the producer reads the parent chain once and hands it over' {
+Describe '1. the producer reads the parent chain once and hands it over' -Tag 'none' {
     It 'one read per level, kept beside the records, one INFO line with the counts' {
         $s = MemStore; $script:ArgQueries.Clear()
         $info = @(Save-SIParentChainForParts -Engine azure -RunId 'run-p1' -Store $s 6>&1 | ForEach-Object { "$_" })

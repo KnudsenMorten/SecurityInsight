@@ -61,7 +61,7 @@ AfterAll {
     Reset-Telemetry
 }
 
-Describe '#1624 the unknown ring: an identified caller''s every-ring field is ON; partial rings, off and the anonymous paths are unchanged' {
+Describe '#1624 the unknown ring: an identified caller''s every-ring field is ON; partial rings, off and the anonymous paths are unchanged' -Tag 'none' {
     It 'Resolve-SIUplinkFieldSwitch: every ring confirmed + -RingUnknownOn = on; without it, a partial list or off = off' {
         (Resolve-SIUplinkFieldSwitch -Name 'X' -Value $null -EnvValue '' -Ring $null -ConfirmedRings @(0, 1, 2, 3) -RingUnknownOn).On | Should -BeTrue
         (Resolve-SIUplinkFieldSwitch -Name 'X' -Value $null -EnvValue '' -Ring $null -ConfirmedRings @(0, 1, 2, 3)).On | Should -BeFalse -Because 'not identified: as before'

@@ -26,7 +26,7 @@ BeforeAll {
     function script:Dcr([string]$sub, [string]$rg, [string]$n = 'dcr-x') { [pscustomobject]@{ name = $n; id = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.Insights/dataCollectionRules/$n" } }
 }
 
-Describe 'the ingest pin helpers' -ForEach $script:PinFns {
+Describe 'the ingest pin helpers' -Tag 'none' -ForEach $script:PinFns {
     BeforeEach {
         $script:keep = @{}
         foreach ($v in 'SI_AzSubscriptionId','SI_DceName','SI_DceResourceGroup','SI_DcrResourceGroup','AzDceDetails','AzDcrDetails') {

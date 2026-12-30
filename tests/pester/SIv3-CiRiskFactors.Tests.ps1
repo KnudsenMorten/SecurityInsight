@@ -46,7 +46,7 @@ BeforeAll {
     function script:Factor($Ci, [string]$Id) { @($Ci['si_risk_factors'] | Where-Object { $_.id -eq $Id })[0] }
 }
 
-Describe 'the CI build names every provider behind an any-true risk boolean' {
+Describe 'the CI build names every provider behind an any-true risk boolean' -Tag 'none' {
     It 'Resolve-SICiField returns all providers that said true, and the winner' {
         $field = @($script:Model['field-catalog'].fields | Where-Object { $_.name -eq 'si_internet_exposed' })[0]
         $seen = $script:Now.AddHours(-2)

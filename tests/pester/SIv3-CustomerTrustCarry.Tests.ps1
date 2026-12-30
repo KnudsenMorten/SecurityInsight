@@ -38,7 +38,7 @@ BeforeAll {
     }
 }
 
-Describe 'the carry file''s names are the helper''s' {
+Describe 'the carry file''s names are the helper''s' -Tag 'none' {
     It 'secret, volume, mount and the two env values equal Get-CustomerTrustConstant' {
         $L = Get-SICustomerTrustLayerNames
         $L.SecretName | Should -BeExactly $script:K.SecretName

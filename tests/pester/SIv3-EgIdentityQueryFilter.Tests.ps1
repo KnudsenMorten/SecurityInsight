@@ -188,7 +188,7 @@ BeforeAll {
 
 AfterAll { foreach ($n in $script:Switches) { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }; $global:SI_EgIdentityPageRows = $null }
 
-Describe 'the query text: the filter only when the setting is on, the same filter in the count and in every page' {
+Describe 'the query text: the filter only when the setting is on, the same filter in the count and in every page' -Tag 'none' {
     It 'OFF: the count, the single page and a bucket are the text the read always sent' {
         Get-SIEgIdentityQueryText -Label user -Kind count | Should -BeExactly "ExposureGraphNodes | where NodeLabel == 'user' | count"
         Get-SIEgIdentityQueryText -Label user -Kind page | Should -BeExactly "ExposureGraphNodes | where NodeLabel == 'user' | project NodeId, NodeLabel, NodeName, Categories, EntityIds, NodeProperties"

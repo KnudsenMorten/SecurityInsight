@@ -14,7 +14,7 @@
         2. SecurityInsight's identities registered in Exchange           New-ServicePrincipal
         3. a management scope that matches only that mailbox             New-ManagementScope 'SecurityInsight-Sender'
         4. the role 'Application Mail.Send' on that scope, per identity   New-ManagementRoleAssignment
-        5. NO tenant-wide Microsoft Graph Mail.Send on any of those identities -- one is REMOVED with -Apply.
+        5. NO tenant-wide Microsoft Graph Mail.Send on any of those identities -- one that is there is SAID and stays.
            Exchange RBAC for Applications is ADDITIVE: a tenant-wide Graph Mail.Send next to the scoped role keeps
            winning, and the identity could then send as every mailbox in the tenant.
         6. verify: Test-ServicePrincipalAuthorization -- in scope for the shared mailbox, NOT in scope for another
@@ -220,7 +220,7 @@ function Get-SIMailExcessGrants {
     <#
         PURE. Who else may send as this mailbox: the Application Mail.Send assignments on a scope that filters it (or on no
         scope: every mailbox) held by an identity that is not in -Senders (@{ AppId; ObjectId }). One line each: the identity,
-        the right, the scope, why it is unused. NOTHING is removed here: a right goes only through setup\_shared\SI-RightRemoval.ps1.
+        the right, the scope, why it is unused. NOTHING is removed: SecurityInsight takes no right away from its own identities.
     #>
     param([object[]]$Assignments = @(), [object[]]$Scopes = @(), [object[]]$ExoServicePrincipals = @(), [Parameter(Mandatory)][string]$Address, [string]$ScopeName, [object[]]$Senders = @(), [object[]]$Skipped = @())
     $on = @(@($ScopeName) + @(Get-SIMailScopesFor -Scopes $Scopes -Address $Address) | Where-Object { $_ } | Select-Object -Unique)
@@ -995,16 +995,13 @@ $result.identities = @($identities | ForEach-Object { [ordered]@{ name = $_.Disp
 Step '[3] no tenant-wide Microsoft Graph Mail.Send (it would defeat the scope)'
 $graphSp = @((Invoke-SIMailRest -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'" -Token $script:GraphToken).value)[0]
 $mailSendRole = @($graphSp.appRoles | Where-Object { $_.value -eq 'Mail.Send' -and $_.allowedMemberTypes -contains 'Application' })[0]
+$tenantWide = @()
 foreach ($i in $identities) {
     try { $found = @(Select-SIMailTenantWideMailSend -Assignments @(Get-SIMailGraphAll -Path ("servicePrincipals/{0}/appRoleAssignments" -f $i.ObjectId)) -GraphSpId $graphSp.id -MailSendRoleId $mailSendRole.id) }
     catch { Stop-SIMail ('the Graph permissions of {0} could not be read, so a tenant-wide Mail.Send cannot be ruled out: {1}' -f $i.DisplayName, (Get-SIMailErrorText $_)) }
     if (-not $found.Count) { Note ('{0}: no tenant-wide Mail.Send -- correct' -f $i.DisplayName) 'Green'; Add-Step ('graph-mailsend:' + $i.AppId) 'absent' ''; continue }
-    if (-not $Apply) { Note ('{0}: HOLDS a tenant-wide Mail.Send -- would REMOVE it (-Apply)' -f $i.DisplayName) 'Yellow'; Add-Step ('graph-mailsend:' + $i.AppId) 'would-remove' ''; continue }
-    foreach ($a in $found) {
-        try { $null = Invoke-SIMailRest -Method DELETE -Uri ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignments/{1}' -f $i.ObjectId, $a.id) -Token $script:GraphToken }
-        catch { Stop-SIMail ('the tenant-wide Mail.Send on {0} could not be removed: {1}' -f $i.DisplayName, (Get-SIMailErrorText $_)) }
-    }
-    Note ('{0}: tenant-wide Mail.Send REMOVED' -f $i.DisplayName) 'Green'; Add-Step ('graph-mailsend:' + $i.AppId) 'removed' ''
+    # the owner, 2026-12-27: no right is taken away -- said, with the way the customer's own administrator can narrow it
+    Note ('{0}: HOLDS a tenant-wide Mail.Send, so the mailbox limit below does not bind it -- kept: SecurityInsight takes no right away; an Entra administrator can remove it' -f $i.DisplayName) 'Yellow'; Add-Step ('graph-mailsend:' + $i.AppId) 'kept' ''; $tenantWide += [string]$i.DisplayName
 }
 
 # an identity that sends no mail and still holds it: named (identity, right, scope, why), not removed here
@@ -1202,7 +1199,8 @@ Note 'Settings > E-mail (or the "Set up mail" flow), both editions. SecurityInsi
 $result.ok = [bool]($verified -or -not $Apply)
 Save-Result
 Write-Host ''
-if ($Apply) { Write-Host $(if ($verified) { 'RESULT: shared mailbox ready -- Mail.Send scoped to ' + $address } else { 'RESULT: NOT verified -- see above' }) -ForegroundColor $(if ($verified) { 'Green' } else { 'Red' }) }
+if ($Apply -and $verified -and $tenantWide.Count) { Write-Host ('RESULT: shared mailbox ready -- but {0} can still send as every mailbox: a tenant-wide Mail.Send is there, and an Entra administrator can remove it' -f ($tenantWide -join ', ')) -ForegroundColor Yellow }
+elseif ($Apply) { Write-Host $(if ($verified) { 'RESULT: shared mailbox ready -- Mail.Send scoped to ' + $address } else { 'RESULT: NOT verified -- see above' }) -ForegroundColor $(if ($verified) { 'Green' } else { 'Red' }) }
 else { Write-Host 'RESULT: plan only -- re-run with -Apply to make these changes' -ForegroundColor Yellow }
 if ($Apply -and -not $verified) { exit 1 }
 } finally {

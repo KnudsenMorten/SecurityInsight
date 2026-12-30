@@ -1030,6 +1030,11 @@ IF COL_LENGTH('sidata.CiFinding', 'CvePublished') IS NULL
 -- content keeps its row and gets only the run's time and document. NULL = not known (worked out from the row). Additive.
 IF COL_LENGTH('sidata.CiFinding', 'ContentHash') IS NULL
     ALTER TABLE sidata.CiFinding ADD ContentHash BINARY(32) NULL;
+-- WHEN THE ROW'S RECORD WAS WRITTEN (2026-12-28): every statement that writes DocJson sets it, a new row gets it by itself. The
+-- copy the pages read takes a record only when this or the content hash moved. NULL = a row from before the column (the hash
+-- tells it then). Added without filling the rows: no row is written at the update. Additive.
+IF COL_LENGTH('sidata.CiFinding', 'DocAt') IS NULL
+    ALTER TABLE sidata.CiFinding ADD DocAt DATETIME2(7) NULL CONSTRAINT DF_CiFinding_DocAt DEFAULT SYSUTCDATETIME();
 -- CiFindingStage: where the data sync writes a new finding collection before ONE transaction replaces sidata.CiFinding
 -- from it -- so "Findings per CI" shows the whole previous set or the whole new one, never a part. The same columns as
 -- sidata.CiFinding, no index besides its key (it is written, read once in order, and emptied). Empty between runs. A
@@ -1153,6 +1158,9 @@ CREATE INDEX IX_RecordIdentifier_Id ON sidata.RecordIdentifier (IdType, IdValue)
 -- ---------------------------------------------------------------------------------------------
 IF COL_LENGTH('sidata.CiRecord', 'ContentHash') IS NULL
     ALTER TABLE sidata.CiRecord ADD ContentHash VARBINARY(32) NULL;
+-- when the row's record was written (as sidata.CiFinding.DocAt above)
+IF COL_LENGTH('sidata.CiRecord', 'DocAt') IS NULL
+    ALTER TABLE sidata.CiRecord ADD DocAt DATETIME2(7) NULL CONSTRAINT DF_CiRecord_DocAt DEFAULT SYSUTCDATETIME();
 IF COL_LENGTH('sidata.Ci', 'ContentHash') IS NULL
     ALTER TABLE sidata.Ci ADD ContentHash VARBINARY(32) NULL;
 IF COL_LENGTH('sidata.Ci', 'PostedHash') IS NULL
@@ -3629,6 +3637,9 @@ CREATE TABLE sidata.PublishedCopy (
     Milliseconds  INT            NOT NULL,
     CopiedAt      DATETIME2(0)   NOT NULL CONSTRAINT DF_PublishedCopy_CopiedAt DEFAULT SYSUTCDATETIME()
 );
+-- when every record of the copy was last compared with its source, whatever the marks say (once a week per table; NULL = never)
+IF COL_LENGTH('sidata.PublishedCopy', 'FullAt') IS NULL
+    ALTER TABLE sidata.PublishedCopy ADD FullAt DATETIME2(0) NULL;
 -- the body of sidata.PublishedCopyEnsure is held once in @SIPubEnsure: the procedure is made from it, and the schema apply at
 -- the end of this batch runs it itself (sp_executesql) -- the updater holds db_ddladmin, never EXECUTE on sidata (SUP-2026-00204)
 DECLARE @SIPubEnsure nvarchar(max) = N'BEGIN
@@ -3769,7 +3780,8 @@ BEGIN
 END');
 EXEC (N'CREATE OR ALTER PROCEDURE sidata.PublishedCopyRefreshRange @Table sysname, @HasFrom bit = 0, @From nvarchar(max) = NULL, @Size int = 10000,
     @HasTo bit = 0, @To nvarchar(max) = NULL, @Count int = 0,
-    @Next nvarchar(max) = NULL OUTPUT, @Done bit = NULL OUTPUT, @Rows bigint = NULL OUTPUT
+    @Next nvarchar(max) = NULL OUTPUT, @Done bit = NULL OUTPUT, @Rows bigint = NULL OUTPUT,
+    @Mode int = 0, @Repaired bigint = NULL OUTPUT
 AS
 BEGIN
     -- #881 ONE KEY RANGE OF ONE PUBLISHED COPY (sidata.<Table>Pub) made equal to its source, in its OWN short transaction when
@@ -3787,11 +3799,15 @@ BEGIN
     -- each row''s content (RowHash: the CI links, the findings per CI). ONE REFRESHER at a time: the caller holds the
     -- session lock si-published-copy-refresh (sidata.PublishedCopyRefreshAll; the engine''s driver on a connection of its
     -- own) -- the ranges of one refresh never overlap, so they may run at once.
+    -- @Mode (2026-12-28) 0 = every record of the range read and compared (as before). 1 = BY THE MARK: a record (DocJson of the
+    -- CIs, their records and their findings) is read only where the source''s mark says it was written since the copy took it;
+    -- the other columns are compared as before. 2 = by the mark, then every record compared too: @Repaired = the rows whose
+    -- mark said equal and whose record was not (written now; 0 expected). The rows of the copy are the same in every mode.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     IF ISNULL(IS_ROLEMEMBER(N''db_datawriter''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1
         THROW 51792, N''only a job identity may refresh the published copies -- nothing was changed'', 1;
-    SELECT @Next = NULL, @Done = 1, @Rows = NULL;
+    SELECT @Next = NULL, @Done = 1, @Rows = NULL, @Repaired = NULL;
     IF @Table NOT IN (N''Ci'', N''CiLink'', N''CiFinding'', N''CiService'', N''CiRecord'', N''CiFindingState'', N''CiRelation'', N''Asset'', N''AssetIdentifier'', N''AssetTag'') RETURN;
     DECLARE @src int = OBJECT_ID(N''sidata.'' + @Table), @pub int = OBJECT_ID(N''sidata.'' + @Table + N''Pub''), @kid int = NULL, @cx int = NULL,
             @S nvarchar(300) = N''sidata.'' + QUOTENAME(@Table), @P nvarchar(300) = N''sidata.'' + QUOTENAME(@Table + N''Pub''),
@@ -3804,6 +3820,8 @@ BEGIN
     IF @src IS NULL OR @pub IS NULL RETURN;
     DECLARE @vol TABLE (Name sysname NOT NULL PRIMARY KEY);
     INSERT @vol (Name) VALUES (N''CollectionTime''), (N''UpdatedAt''), (N''SeenAt''), (N''LastSeen''), (N''BuiltAt'');
+    -- by the mark: the lifecycle''s last run is a time a run only moves too (it moves on every open finding)
+    IF ISNULL(@Mode, 0) >= 1 INSERT @vol (Name) VALUES (N''LastSnapshot'');
     DECLARE @c TABLE (Name sysname NOT NULL, ColumnId int NOT NULL, IsKey bit NOT NULL, IsVol bit NOT NULL, IsIdent bit NOT NULL, TypeName sysname NOT NULL);
     -- every column both have (the schema apply keeps the copy''s columns in step with its source)
     SELECT TOP (1) @kid = i.index_id FROM sys.indexes AS i
@@ -3938,7 +3956,7 @@ BEGIN
         SELECT @cvSet = STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(Name) + N'' = s.'' + QUOTENAME(Name)), N'', ''),
                @cvDiff = STRING_AGG(CONVERT(nvarchar(max), N''ISNULL(DATALENGTH(s.'' + QUOTENAME(Name) + N''), -1) <> ISNULL(DATALENGTH(p.'' + QUOTENAME(Name) + N''), -1) OR CAST(s.''
                          + QUOTENAME(Name) + N'' AS varbinary(max)) <> CAST(p.'' + QUOTENAME(Name) + N'' AS varbinary(max))''), N'' OR '')
-        FROM @c WHERE IsIdent = 1 OR Name IN (N''CollectionTime'', N''DocJson'');
+        FROM @c WHERE IsIdent = 1 OR Name IN (N''CollectionTime'', N''DocJson'', N''DocAt'');
         -- #1116 (b) (SCALE-3 A): the same columns in two parts, each written only where IT differs -- the narrow ones (the
         -- identity, CollectionTime: they move every run) and the document (DocJson: it moves only when its content does)
         SELECT @nvSet = STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(Name) + N'' = s.'' + QUOTENAME(Name)), N'', ''),
@@ -3949,6 +3967,9 @@ BEGIN
                @wvDiff = STRING_AGG(CONVERT(nvarchar(max), N''ISNULL(DATALENGTH(s.'' + QUOTENAME(Name) + N''), -1) <> ISNULL(DATALENGTH(q.'' + QUOTENAME(Name) + N''), -1) OR CAST(s.''
                          + QUOTENAME(Name) + N'' AS varbinary(max)) <> CAST(q.'' + QUOTENAME(Name) + N'' AS varbinary(max))''), N'' OR '')
         FROM @c WHERE IsIdent = 0 AND Name = N''DocJson'';
+        -- the record''s mark goes with the record, never on its own
+        IF @wvSet IS NOT NULL AND EXISTS (SELECT 1 FROM @c WHERE Name = N''DocAt'')
+            SELECT @wvSet = @wvSet + N'', [DocAt] = s.[DocAt]'', @wvDiff = @wvDiff + N'' OR EXISTS (SELECT s.[DocAt] EXCEPT SELECT q.[DocAt])'';
         SET @oldBody = SUBSTRING(@sql, DATALENGTH(@pre) / 2 + 1, 2147483647);
         -- the source rows the copy does not hold yet (as often as the source has them)
         SET @insNew = N''INSERT '' + @P + N'' ('' + @cols + N'', RowHash) SELECT '' + @scols + N'', s.ContentHash FROM '' + @S + N'' AS s JOIN #ch AS h ON h.SId = s.'' + @idc
@@ -3983,9 +4004,103 @@ BEGIN
                  + @insNew
                  + N''END; DROP TABLE #pc; DROP TABLE #ch; SET @r = @m; END'';
     END
+    -- 2026-12-28 BY THE MARK (@Mode >= 1). The largest installs read both records of every row to find them equal: hours after
+    -- every run. The mark is (ContentHash, UpdatedAt) of a CI and (ContentHash, DocAt) of a record and a finding: whoever writes
+    -- the record moves it. The mark is written HERE only together with the record, in one statement, from the same source row; the
+    -- other statements take only rows whose marks are equal and never write the mark -- so a record written while the copy runs
+    -- is taken by the next copy, never lost behind its own mark. A row without a mark is compared as before.
+    -- READS ONLY ITS RANGE: the bounds are variables, so the plan guessed a part of the whole table and read a small index of
+    -- ALL its rows for every range. The range is therefore on both sides of every join, and the clustered index is named where
+    -- its first column is the range''s (a range read of it). One core per range: the caller runs the ranges at once.
+    DECLARE @bX bigint = 0;
+    IF ISNULL(@Mode, 0) >= 1
+    BEGIN
+        DECLARE @bIx nvarchar(40) = N'''', @bEnd nvarchar(40) = N'' OPTION (MAXDOP 1); '', @bMk bit = 0, @bS nvarchar(400), @bP nvarchar(400), @bQ nvarchar(400),
+                @bmS nvarchar(max), @bmP nvarchar(max), @bSame nvarchar(max) = N''1 = 1'', @bTake nvarchar(max), @bNew nvarchar(max), @bFrom nvarchar(max), @bWhere nvarchar(max),
+                @bnS nvarchar(max), @bnP nvarchar(max), @bnSet nvarchar(max), @bvS nvarchar(max), @bvP nvarchar(max), @bvSet nvarchar(max);
+        IF @rng <> N''1 = 1'' AND (SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1
+                                 JOIN sys.columns AS x ON x.object_id = ic.object_id AND x.column_id = ic.column_id
+                                 WHERE i.object_id IN (@src, @pub) AND i.type = 1 AND x.name = @lead) = 2 SET @bIx = N'' WITH (INDEX(1))'';
+        SELECT @bS = @S + N'' AS s'' + @bIx, @bP = @P + N'' AS p'' + @bIx, @bQ = @P + N'' AS q'' + @bIx;
+        IF @kid IS NOT NULL
+        BEGIN
+            DECLARE @bM TABLE (Name sysname NOT NULL PRIMARY KEY);
+            INSERT @bM (Name) SELECT Name FROM @c WHERE IsKey = 0 AND ((@Table = N''Ci'' AND Name IN (N''ContentHash'', N''UpdatedAt'')) OR (@Table = N''CiRecord'' AND Name IN (N''ContentHash'', N''DocAt'')));
+            IF (SELECT COUNT(*) FROM @bM) = 2 AND EXISTS (SELECT 1 FROM @c WHERE Name = N''DocJson'') SET @bMk = 1;
+            ELSE DELETE FROM @bM;
+            SELECT @bmS = STRING_AGG(CONVERT(nvarchar(max), N''s.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY Name),
+                   @bmP = STRING_AGG(CONVERT(nvarchar(max), N''p.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY Name) FROM @bM;
+            -- the columns besides the record and its mark, and the times a run only moves
+            SELECT @bnS = STRING_AGG(CONVERT(nvarchar(max), N''s.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY ColumnId),
+                   @bnP = STRING_AGG(CONVERT(nvarchar(max), N''p.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY ColumnId),
+                   @bnSet = STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(Name) + N'' = s.'' + QUOTENAME(Name)), N'', '')
+            FROM @c WHERE IsKey = 0 AND IsVol = 0 AND Name <> N''DocJson'' AND Name NOT IN (SELECT Name FROM @bM);
+            SELECT @bvS = STRING_AGG(CONVERT(nvarchar(max), N''s.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY ColumnId),
+                   @bvP = STRING_AGG(CONVERT(nvarchar(max), N''p.'' + QUOTENAME(Name)), N'', '') WITHIN GROUP (ORDER BY ColumnId),
+                   @bvSet = STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(Name) + N'' = s.'' + QUOTENAME(Name)), N'', '')
+            FROM @c WHERE IsKey = 0 AND IsVol = 1 AND Name NOT IN (SELECT Name FROM @bM);
+            SET @bTake = N''EXISTS (SELECT '' + @cmpS + N'' EXCEPT SELECT '' + @cmpP + N'')'';
+            IF @bMk = 1
+                SELECT @bSame = N''NOT EXISTS (SELECT '' + @bmS + N'' EXCEPT SELECT '' + @bmP + N'')'',
+                       @bTake = N''(EXISTS (SELECT '' + @bmS + N'' EXCEPT SELECT '' + @bmP + N'')''
+                              + CASE WHEN @Table = N''CiRecord'' THEN N'' OR (s.[ContentHash] IS NULL AND s.[DocAt] IS NULL AND '' + @bTake + N'')'' ELSE N'''' END + N'')'';
+            SELECT @bFrom = N'' FROM '' + @bP + N'' JOIN '' + @bS + N'' ON '' + @on, @bWhere = N'' WHERE '' + @rs + N'' AND '' + @rp + N'' AND '';
+            SET @sql = @pre + N''DECLARE @n bigint = 0, @k bigint = 0; ''
+                     + N''DELETE p FROM '' + @bP + N'' WHERE '' + @rp + N'' AND NOT EXISTS (SELECT 1 FROM '' + @bS + N'' WHERE '' + @on + N'' AND '' + @rs + N'')'' + @bEnd + N''SET @n += @@ROWCOUNT; ''
+                     -- the whole row, its record and its mark: where the mark moved (or there is none and the content differs)
+                     + CASE WHEN @set IS NULL THEN N'''' ELSE N''UPDATE p SET '' + @set + ISNULL(N'', '' + @volSet, N'''') + @bFrom + @bWhere + @bTake + @bEnd + N''SET @n += @@ROWCOUNT; '' END
+                     -- the weekly check: the mark says equal, the record is not
+                     + CASE WHEN @Mode >= 2 AND @bMk = 1 THEN N''UPDATE p SET [DocJson] = s.[DocJson]'' + @bFrom + @bWhere + @bSame
+                            + N'' AND (ISNULL(DATALENGTH(s.[DocJson]), -1) <> ISNULL(DATALENGTH(p.[DocJson]), -1) OR CAST(s.[DocJson] AS varbinary(max)) <> CAST(p.[DocJson] AS varbinary(max)))''
+                            + @bEnd + N''SET @k = @@ROWCOUNT; SELECT @n += @k, @x += @k; '' ELSE N'''' END
+                     -- the other columns of a row whose mark is equal: its record is not read
+                     + CASE WHEN @bMk = 0 OR @bnSet IS NULL THEN N'''' ELSE N''UPDATE p SET '' + @bnSet + ISNULL(N'', '' + @bvSet, N'''') + @bFrom + @bWhere + @bSame
+                            + N'' AND EXISTS (SELECT '' + @bnS + N'' EXCEPT SELECT '' + @bnP + N'')'' + @bEnd + N''SET @n += @@ROWCOUNT; '' END
+                     + CASE WHEN @bvSet IS NULL THEN N'''' ELSE N''UPDATE p SET '' + @bvSet + @bFrom + @bWhere + @bSame
+                            + N'' AND EXISTS (SELECT '' + @bvS + N'' EXCEPT SELECT '' + @bvP + N'')'' + @bEnd + N''SET @n += @@ROWCOUNT; '' END
+                     + N''INSERT '' + @P + N'' ('' + @cols + N'') SELECT '' + @scols + N'' FROM '' + @bS + N'' WHERE '' + @rs + N'' AND NOT EXISTS (SELECT 1 FROM '' + @bP + N'' WHERE '' + @on + N'' AND '' + @rp + N'')''
+                     + @bEnd + N''SET @n += @@ROWCOUNT; SET @r = @n;'';
+        END
+        ELSE IF @nvSet IS NOT NULL
+        BEGIN
+            -- the findings per CI: matched by their content hash and their place among equal ones, as before; the record is
+            -- written where its mark moved. A source row whose hash is not known is told by the hash of its columns -- that row
+            -- alone (before, one such row made its whole range be told that way: taken out and put in, and again a run later).
+            IF @wvSet IS NOT NULL AND EXISTS (SELECT 1 FROM @c WHERE Name = N''DocAt'') SET @bMk = 1;
+            SET @bNew = N''INSERT '' + @P + N'' ('' + @cols + N'', RowHash) SELECT '' + @scols + N'', h.H FROM '' + @bS + N'' JOIN #ch AS h ON h.SId = s.'' + @idc + N'' WHERE '' + @rs;
+            SELECT @bFrom = N'' FROM '' + @bQ + N'' JOIN #pc AS pc ON pc.PId = q.'' + @idc + N'' JOIN #ch AS h ON h.H = pc.H AND h.Rn = pc.Rn JOIN '' + @bS + N'' ON s.'' + @idc + N'' = h.SId'',
+                   @bWhere = N'' WHERE '' + @rq + N'' AND '' + @rs + N'' AND '';
+            SET @sql = @pre + N''DECLARE @m bigint = 0, @k bigint = 0; ''
+                     + N''SELECT y.SId, y.H, ROW_NUMBER() OVER (PARTITION BY y.H ORDER BY y.SId) AS Rn INTO #ch FROM (SELECT s.'' + @idc
+                     + N'' AS SId, CONVERT(varbinary(32), CASE WHEN s.ContentHash IS NOT NULL THEN s.ContentHash ELSE '' + @hx + N'' END) AS H FROM '' + @bS + N'' WHERE '' + @rs + N'') AS y'' + @bEnd
+                     + N''CREATE UNIQUE CLUSTERED INDEX CX_ch ON #ch (H, Rn); ''
+                     + N''SELECT q.'' + @idc + N'' AS PId, q.RowHash AS H, ROW_NUMBER() OVER (PARTITION BY q.RowHash ORDER BY q.'' + @idc + N'') AS Rn INTO #pc FROM '' + @bQ + N'' WHERE '' + @rq + @bEnd
+                     + N''IF EXISTS (SELECT 1 FROM #pc GROUP BY PId HAVING COUNT_BIG(*) > 1) BEGIN ''
+                     + SUBSTRING(@oldMatch, 1, (DATALENGTH(@oldMatch) - DATALENGTH(@insNew)) / 2)
+                     + @bNew + N'' AND h.Rn > (SELECT COUNT_BIG(*) FROM '' + @P + N'' AS q WHERE '' + @rq + N'' AND q.RowHash = h.H); SET @m += @@ROWCOUNT; ''
+                     + N''END ELSE BEGIN CREATE UNIQUE CLUSTERED INDEX CX_pc ON #pc (PId); ''
+                     + N''DELETE q FROM '' + @bQ + N'' JOIN #pc AS pc ON pc.PId = q.'' + @idc + N'' WHERE '' + @rq
+                     + N'' AND (pc.H IS NULL OR NOT EXISTS (SELECT 1 FROM #ch AS h WHERE h.H = pc.H AND h.Rn = pc.Rn))'' + @bEnd + N''SET @m += @@ROWCOUNT; ''
+                     + N''SELECT TOP (0) PId INTO #u FROM #pc; ''
+                     + CASE WHEN @wvSet IS NULL THEN N'''' ELSE N''UPDATE q SET '' + @wvSet + N'' OUTPUT pc.PId INTO #u (PId)'' + @bFrom + @bWhere
+                            + CASE WHEN @bMk = 1 THEN N''(EXISTS (SELECT s.[DocAt] EXCEPT SELECT q.[DocAt]) OR (s.[DocAt] IS NULL AND ('' + @wvDiff + N'')))'' ELSE N''('' + @wvDiff + N'')'' END + @bEnd END
+                     -- the weekly check: the mark says equal, the record is not
+                     + CASE WHEN @Mode >= 2 AND @bMk = 1 THEN N''UPDATE q SET '' + @wvSet + N'' OUTPUT pc.PId INTO #u (PId)'' + @bFrom + @bWhere + N''('' + @wvDiff + N'')'' + @bEnd
+                            + N''SET @k = @@ROWCOUNT; SET @x += @k; '' ELSE N'''' END
+                     + N''UPDATE q SET '' + @nvSet + N'' OUTPUT pc.PId INTO #u (PId)'' + @bFrom + @bWhere + N''('' + @nvDiff + N'')'' + @bEnd
+                     + N''SET @m += (SELECT COUNT_BIG(*) FROM (SELECT DISTINCT PId FROM #u) AS d); DROP TABLE #u; ''
+                     -- what the copy does not hold yet: a source row without its partner among the copy''s rows
+                     + @bNew + N'' AND NOT EXISTS (SELECT 1 FROM #pc AS pc WHERE pc.H = h.H AND pc.Rn = h.Rn)'' + @bEnd + N''SET @m += @@ROWCOUNT; ''
+                     + N''END; DROP TABLE #pc; DROP TABLE #ch; SET @r = @m;'';
+        END
+        ELSE IF @bIx <> N''''
+            -- the CI links: the same statements, reading their range only
+            SET @sql = REPLACE(REPLACE(@sql, @P + N'' AS p '', @bP + N'' ''), @S + N'' AS s '', @bS + N'' '');
+    END
     IF @own = 1 BEGIN TRANSACTION;
-    EXEC sp_executesql @sql, N''@f nvarchar(max), @t nvarchar(max), @r bigint OUTPUT'', @f = @From, @t = @hiText, @r = @r OUTPUT;
+    EXEC sp_executesql @sql, N''@f nvarchar(max), @t nvarchar(max), @r bigint OUTPUT, @x bigint OUTPUT'', @f = @From, @t = @hiText, @r = @r OUTPUT, @x = @bX OUTPUT;
     IF @own = 1 COMMIT TRANSACTION;
+    SELECT @Repaired = ISNULL(@bX, 0);
     SELECT @Rows = ISNULL(@r, 0), @Next = @hiText, @Done = @last;
 END');
 EXEC (N'CREATE OR ALTER PROCEDURE sidata.PublishedCopyRefreshAll @Copied int = NULL OUTPUT
@@ -5130,10 +5245,16 @@ BEGIN
                 ELSE t.name END
            + CASE WHEN c.collation_name IS NOT NULL THEN N' COLLATE ' + c.collation_name ELSE N'' END + N' NULL;'
     FROM sys.columns AS c JOIN sys.types AS t ON t.user_type_id = c.user_type_id
-    WHERE c.object_id = OBJECT_ID('sidata.Finding') AND c.name IN (N'EosStatus', N'FixDueDate', N'AffectedVersion', N'AffectedSoftware')
+    WHERE c.object_id = OBJECT_ID('sidata.Finding') AND c.name IN (N'EosStatus', N'FixDueDate', N'AffectedVersion', N'AffectedSoftware',
+          N'Component', N'CmdbName', N'ContextCmdbName', N'CarriedFrom', N'AffectedSoftwareComplete', N'EosDate')   -- #1821 the remediation tasks' fingerprint
       AND COL_LENGTH('sidata.FindingNarrow', c.name) IS NULL
     ORDER BY c.column_id;
     IF COL_LENGTH('sidata.FindingNarrow', 'Dj_si_fix_release_date') IS NULL INSERT @nk (Stmt) VALUES (N'ALTER TABLE sidata.FindingNarrow ADD Dj_si_fix_release_date NVARCHAR(4000) NULL;');
+    -- #1821 the remediation tasks' fingerprint of every finding row: three document fields, and the SHA-256 of the whole remediation text
+    IF COL_LENGTH('sidata.FindingNarrow', 'Dj_si_recommendation_remediation_type') IS NULL INSERT @nk (Stmt) VALUES (N'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_remediation_type NVARCHAR(4000) NULL;');
+    IF COL_LENGTH('sidata.FindingNarrow', 'Dj_si_recommendation_product') IS NULL INSERT @nk (Stmt) VALUES (N'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_product NVARCHAR(4000) NULL;');
+    IF COL_LENGTH('sidata.FindingNarrow', 'Dj_si_recommendation_vendor') IS NULL INSERT @nk (Stmt) VALUES (N'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_vendor NVARCHAR(4000) NULL;');
+    IF COL_LENGTH('sidata.FindingNarrow', 'FixRemediationFullHash') IS NULL INSERT @nk (Stmt) VALUES (N'ALTER TABLE sidata.FindingNarrow ADD FixRemediationFullHash BINARY(32) NULL;');
     DECLARE @nki int = 1, @nkn int = (SELECT COUNT(*) FROM @nk), @nks nvarchar(max);
     WHILE @nki <= @nkn BEGIN SELECT @nks = Stmt FROM @nk WHERE N = @nki; EXEC (@nks); SET @nki += 1; END
 END
@@ -5447,6 +5568,11 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Ci_BreakGlassList' AND
     EXEC (N'CREATE INDEX IX_Ci_BreakGlassList ON sidata.Ci (BreakGlassReason) INCLUDE (Name, Upn, Tier, BreakGlassAttribute, Lifecycle)');
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_AssetMetadata_SourceRecent' AND object_id = OBJECT_ID('sidata.AssetMetadata'))
     EXEC (N'CREATE INDEX IX_AssetMetadata_SourceRecent ON sidata.AssetMetadata (SourceSystem, Dropped, AssetMetadataId DESC)');
+-- columns the copies need as well: added here, before the last copy pass. Added after it (as until 3.1.128), a new database's copies
+-- got them only by its second schema run. What they are for: CiFindingState = the change signal (#1334), CiRecord = #1403, both below.
+IF COL_LENGTH('sidata.CiFindingState', 'ChangedAt') IS NULL ALTER TABLE sidata.CiFindingState ADD ChangedAt DATETIME2(3) NULL;
+IF COL_LENGTH('sidata.CiFindingState', 'ChangedRun') IS NULL ALTER TABLE sidata.CiFindingState ADD ChangedRun NVARCHAR(64) NULL;
+IF COL_LENGTH('sidata.CiRecord', 'FirstSeen') IS NULL ALTER TABLE sidata.CiRecord ADD FirstSeen DATETIME2(3) NULL;
 -- THE COPIES TAKE THE INDEXES ADDED ABOVE TOO (ADDED 2026-11-05): the pages read the published copies (sidata.<Table>Pub), and
 -- the copy pass earlier in this file runs before the indexes added after it -- so the copies would take them only at the
 -- next update. The same pass again, here at the end (the same body, sidata.PublishedCopyEnsure: what a copy lacks).
@@ -6990,9 +7116,8 @@ JOIN sidata.vLatestCollection l ON l.CollectionId = f.CollectionId AND l.Kind = 
 -- for every open row each run) and the columns no aggregate reads never set it. A row that leaves (a DELETE, or a key moved
 -- by an UPDATE) is written to sidata.CiFindingStateGone by that statement's OUTPUT. The every-run update of LastSeen is not
 -- touched (no trigger: measured +31 to +108 % at 1,000,000 rows). Additive; read only by the data sync's build from the changes.
+-- (the two columns are added before the last copy pass, above)
 -- ---------------------------------------------------------------------------------------------
-IF COL_LENGTH('sidata.CiFindingState', 'ChangedAt') IS NULL ALTER TABLE sidata.CiFindingState ADD ChangedAt DATETIME2(3) NULL;
-IF COL_LENGTH('sidata.CiFindingState', 'ChangedRun') IS NULL ALTER TABLE sidata.CiFindingState ADD ChangedRun NVARCHAR(64) NULL;
 IF OBJECT_ID('sidata.CiFindingStateGone') IS NULL
 CREATE TABLE sidata.CiFindingStateGone (
     GoneId      BIGINT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_CiFindingStateGone PRIMARY KEY,
@@ -7342,9 +7467,13 @@ IF COL_LENGTH('sidata.CveSummary', 'InExploitKit') IS NULL ALTER TABLE sidata.Cv
 -- ---------------------------------------------------------------------------------------------
 IF COL_LENGTH('sidata.Finding', 'AffectedSoftwareComplete') IS NULL
     ALTER TABLE sidata.Finding ADD AffectedSoftwareComplete NVARCHAR(8) NULL;
+-- the narrow findings carry it too. Their block above copies the columns sidata.Finding has at that point, and this one is added after
+-- it: without these lines a new database got it only by its second schema run, and read the wide rows until then.
+IF COL_LENGTH('sidata.FindingNarrow', 'FindingId') IS NOT NULL AND COL_LENGTH('sidata.FindingNarrow', 'AffectedSoftwareComplete') IS NULL
+    ALTER TABLE sidata.FindingNarrow ADD AffectedSoftwareComplete NVARCHAR(8) NULL;
 IF COL_LENGTH('sidata.IssueContext', 'AffectedSoftwareComplete') IS NULL
     ALTER TABLE sidata.IssueContext ADD AffectedSoftwareComplete NVARCHAR(MAX) NULL;
-IF COL_LENGTH('sidata.CiRecord', 'FirstSeen') IS NULL ALTER TABLE sidata.CiRecord ADD FirstSeen DATETIME2(3) NULL;
+-- (CiRecord.FirstSeen is added before the last copy pass, above)
 IF OBJECT_ID('sidata.GroupGoneWatch') IS NULL
 CREATE TABLE sidata.GroupGoneWatch (
     GroupId         NVARCHAR(64)   NOT NULL CONSTRAINT PK_GroupGoneWatch PRIMARY KEY,

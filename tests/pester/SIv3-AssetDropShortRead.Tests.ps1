@@ -54,7 +54,7 @@ BeforeAll {
     function script:StreamOff { $global:SI_DiscoverStream = $null; $global:SI_DiscoverStreamCounts = $null }
 }
 
-Describe 'Entra ID devices: a read that stopped early is not complete' {
+Describe 'Entra ID devices: a read that stopped early is not complete' -Tag 'none' {
     BeforeEach {
         $null = Reset-SIRecordCapture
         Mock Get-SIGraphToken { 't' }

@@ -43,7 +43,7 @@ BeforeAll {
         ForEach-Object { $_.Name } | Where-Object { $_ -like 'Test-SIKind_*' })
 }
 
-Describe 'RuleKindRegistry (#35)' {
+Describe 'RuleKindRegistry (#35)' -Tag 'none' {
 
     It 'found the Test-SIKind_* handlers in RuleEval.ps1 (control)' {
         $script:HandlerNames.Count | Should -BeGreaterThan 5

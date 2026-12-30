@@ -80,7 +80,7 @@ BeforeAll {
     }
 }
 
-Describe 'T-SQL lengths are never negative (3.1.58)' {
+Describe 'T-SQL lengths are never negative (3.1.58)' -Tag 'none' {
     It 'every SUBSTRING/LEFT/RIGHT whose length is CHARINDEX / LEN / DATALENGTH(...) - n is guarded (the whole file, every line)' {
         $bad = foreach ($f in $script:Files) {
             foreach ($u in @(Find-NnsUnsafe ([IO.File]::ReadAllText($f.FullName)))) { '{0}:{1}: {2}' -f $f.FullName.Substring($script:Root.Length + 1), $u.Line, $u.Text }

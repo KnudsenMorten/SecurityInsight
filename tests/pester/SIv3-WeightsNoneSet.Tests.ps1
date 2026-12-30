@@ -36,7 +36,7 @@ T
 '@
 }
 
-Describe 'no weights for an engine' {
+Describe 'no weights for an engine' -Tag 'none' {
     It 'the block becomes factor 100 with an EMPTY detail -- the catalog default''s cmdbCriticality string is gone' {
         function Get-WeightedFactorsConfig { param($ReportName, $Engine) $null }
         $q = Resolve-WeightedFactorsBlock -Query $script:Query -ReportName 'PublicIP_OpenPorts_Detailed' -Engine 'publicip'

@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     3.1.107 P1 (Customer Support c3402852): Device_Recommendations_Detailed failed with SQL 651 "Cannot use the ROW

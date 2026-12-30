@@ -70,7 +70,7 @@ BeforeAll {
     }
 }
 
-Describe 'Declared table names resolve to real tables -- audit #59.3 N3/N4' {
+Describe 'Declared table names resolve to real tables -- audit #59.3 N3/N4' -Tag 'none' {
 
     Context 'the publicip name is genuinely shipped (the premise of every assertion below)' {
 

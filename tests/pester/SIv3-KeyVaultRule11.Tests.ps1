@@ -76,7 +76,7 @@ AfterAll {
     if (-not $script:hadGlobalToken) { Remove-Item -Path 'function:global:Get-SIAzureToken' -ErrorAction SilentlyContinue }
 }
 
-Describe 'framework installer rule 11: the Key Vault network shape' {
+Describe 'framework installer rule 11: the Key Vault network shape' -Tag 'none' {
     BeforeEach {
         foreach ($n in $script:GlobalNames) { Remove-Variable -Scope Global -Name $n -ErrorAction SilentlyContinue }
         $global:SI_AzureAccess_Engine = 'Rest'

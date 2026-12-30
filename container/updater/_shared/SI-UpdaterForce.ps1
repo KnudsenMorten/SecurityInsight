@@ -111,15 +111,21 @@ function Set-SIUpdaterForceReport {
 function Get-SIUpdaterForceLicence {
     <#
         The install's recorded edition and "is a licence installed" as the update's route asks them (Get-SIUpdaterInstalledLicence,
-        SI-UpdaterInvardia.ps1), for the forced update's check: @{ Edition; Installed; UseKey; NotKnown } (NotKnown: not known this
+        SI-UpdaterInvardia.ps1), for the forced update's check: @{ Edition; Installed; UseKey; NotKnown; Why } (NotKnown: not known this
         time -- at a recorded Community install no key is sent; never "no licence"). -CommunityOnly: any other edition is
         answered without reading the vault. -Seams (tests): Edition { }; HasLicence { }, or Licence @{ ReadSecret; TenantId;
         CurrentLicence }. Never throws.
     #>
     param([hashtable]$Env = @{}, $Store, [string]$SubscriptionId, [string]$ResourceGroup, [hashtable]$Seams = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$CommunityOnly)
-    $ed = ''; $r = $null
+    $ed = ''; $r = $null; $flWhy = ''
     try {
         $ed = if ($Seams.ContainsKey('Edition')) { [string](& $Seams.Edition) } elseif (-not (Get-Module -Name Pester) -and (Get-Command -Name Get-SIUpdaterInstallEdition -ErrorAction SilentlyContinue)) { Get-SIUpdaterInstallEdition -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store } else { '' }
+        # 3.1.123: '' is "no edition recorded" only when the row could be read -- a read that failed is not known, and no key is sent on it
+        $edRow = if ($Seams['EditionRow']) { $Seams.EditionRow } elseif (-not $Seams.ContainsKey('Edition') -and -not (Get-Module -Name Pester) -and $Store -and $Store.Invoke -and (Get-Command -Name Read-SIRecordedEditionRow -ErrorAction SilentlyContinue)) { { Read-SIRecordedEditionRow -Store $Store } } else { $null }
+        if (-not $ed -and $edRow) {
+            try { $ed = "$(& $edRow)".Trim().ToLowerInvariant(); if ($ed -notin 'community', 'pro') { $ed = '' } }
+            catch { return [pscustomobject]@{ Edition = ''; Installed = $false; UseKey = $false; NotKnown = $true; Why = ('the recorded edition could not be read: {0}' -f (("$($_.Exception.Message)" -split "`n")[0])) } }
+        }
         if ($CommunityOnly -and $ed -ne 'community') { return [pscustomobject]@{ Edition = $ed; Installed = $false; UseKey = $true; NotKnown = $false } }
         if ($Seams.ContainsKey('HasLicence')) { return [pscustomobject]@{ Edition = $ed; Installed = [bool](& $Seams.HasLicence); UseKey = $true; NotKnown = $false } }
         $flSeams = @{}
@@ -135,8 +141,8 @@ function Get-SIUpdaterForceLicence {
             }
         }
         if (Get-Command -Name Get-SIUpdaterInstalledLicence -ErrorAction SilentlyContinue) { $r = Get-SIUpdaterInstalledLicence -Edition $ed -SaidYes (Test-SIUpdaterInvardiaConnected -Route 'community') -Seams $flSeams -NowUtc $NowUtc }
-    } catch { $r = $null }
-    [pscustomobject]@{ Edition = $ed; Installed = [bool]($r -and $r.Installed); UseKey = $(if ($r) { [bool]$r.UseKey } else { $ed -ne 'community' }); NotKnown = [bool]((-not $r) -or $r.NotKnown) }
+    } catch { $r = $null; $flWhy = "$($_.Exception.Message)" }
+    [pscustomobject]@{ Edition = $ed; Why = $(if ($r -and $r.PSObject.Properties['Why']) { [string]$r.Why } else { $flWhy }); Installed = [bool]($r -and $r.Installed); UseKey = $(if ($r) { [bool]$r.UseKey } else { $ed -ne 'community' }); NotKnown = [bool]((-not $r) -or $r.NotKnown) }
 }
 
 function Invoke-SIUpdaterForceCheck {
@@ -200,8 +206,9 @@ function Invoke-SIUpdaterForceCheck {
             # no install key BY DESIGN: the Community edition with no licence installed (the same rule as the update's route)
             if (-not $key) {
                 if (-not $fl) { $fl = Get-SIUpdaterForceLicence -Env $Env -Store $Store -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Seams $Seams -NowUtc $NowUtc }
-                if ($fl.NotKnown -and $fl.Edition -eq 'community') { return (& $out 'none' ('forced update: not checked -- ' + $(if ($script:SILicenceNotKnownText) { $script:SILicenceNotKnownText } else { 'the licence could not be read, the next run asks again' }))) }
-                if ((Get-Command -Name Resolve-SIUpdaterUpdateRoute -ErrorAction SilentlyContinue) -and (Resolve-SIUpdaterUpdateRoute -HasLicence $fl.Installed -Edition $fl.Edition -Source $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Source' } else { '' })).Route -eq 'community') { return (& $out 'none' '') }
+                # not known is never "no licence": then no key is not "by design", and the warning says both
+                if ($fl.NotKnown) { $sg = [pscustomobject]@{ Signal = $null; Why = '{0}; the licence could not be read either ({1}) -- not known' -f "$($sg.Why)".Trim(), $(if ("$($fl.Why)".Trim()) { ("$($fl.Why)".Trim() -split "`n")[0] } else { 'no answer' }) } }
+                elseif ((Get-Command -Name Resolve-SIUpdaterUpdateRoute -ErrorAction SilentlyContinue) -and (Resolve-SIUpdaterUpdateRoute -HasLicence $fl.Installed -Edition $fl.Edition -Source $(if (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { Get-SIUpdaterSettingText -Name 'SI_Updater_Source' } else { '' })).Route -eq 'community') { return (& $out 'none' '') }
             }
             if ($global:SI_UpdaterQuiet -and (Get-Command -Name Stop-SIUpdaterQuiet -ErrorAction SilentlyContinue)) { Stop-SIUpdaterQuiet -Flush }
             $wl = 'WARNING: forced update: not checked -- {0}' -f "$($sg.Why)".Trim(); Write-UpdLog $wl; return (& $out 'none' $wl)
@@ -475,9 +482,12 @@ function Wait-SIUpdaterForceRunEnded {
         is ended by SI's own rules (the runner's dead-execution rule, ROLL-HUNG-1), after which the gate reads it ended. One
         line every -SayEveryMinutes (it beats the update's own sign of life). Returns @{ Ended; Waited (minutes); Verdict;
         RunId; What }. -Peek { } (tests), -Sleep { param($s) }, -Now { }. Never throws.
+        A run that has ended but whose runner still holds the install with a fresh heartbeat (it writes the copies the pages
+        read) counts as still running; a lock with an old heartbeat does not (the peek's own rule). -Holder: this update's own
+        name on that lock, never a reason to wait.
     #>
     param($Store, [int]$Minutes = 60, [int]$PollSeconds = 30, [scriptblock]$Peek, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
-          [scriptblock]$Now = { [datetime]::UtcNow }, [int]$SayEveryMinutes = 5, [string]$Version = '',
+          [scriptblock]$Now = { [datetime]::UtcNow }, [int]$SayEveryMinutes = 5, [string]$Version = '', [string]$Holder = 'caj-si-updater:force-wait',
           # review 3.1.113 A3 (UPDATE-NOW v4: "a run that has DIED or STALLED is not a running run"): the normal path's rules, here
           # too, at most every -SayEveryMinutes: -HungCheck { param($RunId) } (ROLL-HUNG-1: stops a HUNG step; default
           # Invoke-SIUpdaterHungStepGate), -RunnerDead { param($RunId) } (the run's runner no longer beats: its reason, else '')
@@ -491,7 +501,7 @@ function Wait-SIUpdaterForceRunEnded {
         $p = $null
         try {
             $p = if ($Peek) { & $Peek }
-                 elseif (Get-Command -Name Invoke-SIUpdaterRunGatePeek -ErrorAction SilentlyContinue) { Invoke-SIUpdaterRunGatePeek -Store $Store -Holder 'caj-si-updater:force-wait' }
+                 elseif (Get-Command -Name Invoke-SIUpdaterRunGatePeek -ErrorAction SilentlyContinue) { Invoke-SIUpdaterRunGatePeek -Store $Store -Holder $Holder -BusyRetries 0 }   # (this loop asks again itself)
                  else { [pscustomobject]@{ Verdict = 'Unreadable'; Reason = 'update waits: this updater carries no run gate'; RunId = '' } }
         } catch { $p = [pscustomobject]@{ Verdict = 'Unreadable'; Reason = ('update waits: whether a run is going could not be read ({0})' -f $_.Exception.Message); RunId = '' } }
         $v = if ($p -and $p.PSObject.Properties['Verdict']) { [string]$p.Verdict } else { 'Unreadable' }
@@ -545,7 +555,7 @@ function Invoke-SIUpdaterForceRun {
     # running" said (reported to Invardia once per raisedAt), the hold on NEW runs kept (phase waiting, renewed by every try)
     # and the next 15-minute check tries again until the version reads back
     $stillRunning = { param($w)
-        $job = if ("$($w.RunId)".Trim()) { 'pipeline run ' + "$($w.RunId)".Trim() } else { 'the pipeline run' }
+        $job = if ("$($w.RunId)".Trim()) { 'pipeline run ' + "$($w.RunId)".Trim() } else { 'the pipeline is' }
         $line = 'NOT updated: {0} still running ({1}) -- waited {2} min within the update''s wait budget; nothing was cancelled, new pipeline runs stay held, and the forced update to {3} is tried again at the next 15-minute check' -f $job, $w.What, $w.Waited, $ver
         $first = -not "$($state.WaitReported)".Trim()
         if ($first) { $state.WaitReported = & $nowU }
@@ -617,8 +627,9 @@ function Invoke-SIUpdaterForceRun {
         if ($Seams['WaitMinutes']) { $budget = [int](& $Seams.WaitMinutes) }
         elseif (Get-Command -Name Get-SIUpdaterSettingText -ErrorAction SilentlyContinue) { $bm = 0; if ([int]::TryParse("$(Get-SIUpdaterSettingText -Name 'SI_Updater_WaitMinutes')".Trim(), [ref]$bm) -and $bm -gt 0) { $budget = $bm } }
         $peek = $Seams['RunPeek']
+        $ownHolder = if (Get-Command -Name Get-SIUpdaterRunGateHolder -ErrorAction SilentlyContinue) { Get-SIUpdaterRunGateHolder -Env $Env } else { 'caj-si-updater:force-wait' }
         $sleep = if ($Seams['Sleep']) { $Seams['Sleep'] } else { { param($s) Start-Sleep -Seconds $s } }
-        $wt = Wait-SIUpdaterForceRunEnded -Store $Store -Minutes $budget -PollSeconds $c.WaitPollSeconds -Peek $peek -Sleep $sleep -Now $Now -Version $ver -HungCheck $Seams['HungCheck'] -RunnerDead $Seams['RunnerDead'] -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
+        $wt = Wait-SIUpdaterForceRunEnded -Store $Store -Minutes $budget -PollSeconds $c.WaitPollSeconds -Holder $ownHolder -Peek $peek -Sleep $sleep -Now $Now -Version $ver -HungCheck $Seams['HungCheck'] -RunnerDead $Seams['RunnerDead'] -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
         if (-not $wt.Ended) { return (& $stillRunning $wt) }
         Write-UpdLog ('forced update: no pipeline run is going{0} -- the update goes first' -f $(if ($wt.Waited) { " (it ended after $($wt.Waited) min of waiting)" } else { '' }))
         $arm = if ($Seams['Arm']) { $Seams['Arm'] } else { Get-SIUpdaterForceArmSeam }
@@ -636,14 +647,17 @@ function Invoke-SIUpdaterForceRun {
                    else { [int]@(Invoke-SIUpdaterFromInvardia -Env $Env -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -AcrName $AcrName -Blocked $Blocked -Store $Store -Deployed $state.From)[-1] }   # (DATA-SI3-B011: a template change is accepted on the Template releases page only)
         } finally { $global:SI_UpdateFullRunFollows = $false }
         $refused = [string]$global:SI_UpdaterForce.Refused
+        $waits = $global:SI_UpdaterForce['Waits']   # what the update client itself waited for ($null = it did not wait)
         # f. read back
         $readBack = & $depOf
         if ((Compare-SIForceVersion -A $readBack -B $ver) -ne 0) {
             # the update client's own run gate deferred for a run that started meanwhile (a runner that was starting): that is
             # still running, never a failure -- the next check tries again (nothing was changed: the gate defers first)
             if (-not $refused) {
-                $w2 = Wait-SIUpdaterForceRunEnded -Store $Store -Minutes 0 -Peek $peek -Sleep $sleep -Now $Now -Version $ver -HungCheck $Seams['HungCheck'] -RunnerDead $Seams['RunnerDead'] -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
+                $w2 = Wait-SIUpdaterForceRunEnded -Store $Store -Minutes 0 -Holder $ownHolder -Peek $peek -Sleep $sleep -Now $Now -Version $ver -HungCheck $Seams['HungCheck'] -RunnerDead $Seams['RunnerDead'] -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
                 if (-not $w2.Ended) { $w2.Waited = $wt.Waited; return (& $stillRunning $w2) }
+                # the client waited, and what it waited for let go of the install before this second look: the order still stands
+                if ($waits) { return (& $stillRunning ([pscustomobject]@{ Ended = $false; Waited = $wt.Waited; Verdict = 'Wait'; RunId = [string]$waits.RunId; What = (Get-SIUpdaterForceWaitWhat $waits) })) }
             }
             $whyNot = if ($refused) { $refused } else { 'the update ended with exit code {0} and this install still runs {1}' -f $urc, $(if ($readBack) { $readBack } else { 'an unknown release' }) }
             return (& $finish ('NOT updated: {0}' -f $whyNot) $false 1)

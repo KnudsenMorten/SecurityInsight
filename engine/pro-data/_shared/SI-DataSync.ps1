@@ -252,7 +252,11 @@ function Invoke-SIDataSyncCore {
         # #1038 (1) data out as its own job: { param([string]$Stage, $DataModel) } -- called with 'storing' right before the
         # findings per CI are replaced and with 'stored' (+ their result) right after, before every later phase; the data
         # sync marks the collection ready for data out there (engine\data-out\SI-DataOutJob.ps1). Never fails the sync.
-        [scriptblock]$OnFindingsStored
+        [scriptblock]$OnFindingsStored,
+        # SI_Data_ShowFindingsFirst (engine\_shared\data-sql\SI-DataFindingsFirst.ps1): @{ Run (this pipeline run); CollectionId
+        # (filled here); OnReady = { param($Result, $Phase) } } -- OnReady is called once, after the CI findings summary: the web
+        # app moves to this run's findings there, before the tasks. $null = every step in the order of before, word for word.
+        [AllowNull()][hashtable]$FindingsFirst
     )
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Host ('[{0}] {1}' -f $level, $msg) } }
     if ($null -eq $Responsibility -and (Get-Command -Name Resolve-SIDataResponsibilitySettings -ErrorAction SilentlyContinue)) { $Responsibility = Resolve-SIDataResponsibilitySettings -Globals @{} }
@@ -316,6 +320,10 @@ function Invoke-SIDataSyncCore {
         try { , @(& $syncLaRead $kql) }
         catch {
             if (Test-SIKqlTableMissing -ErrorRecord $_ -TableName $table) { & $warn ("{0} does not exist in this workspace yet -- skipped." -f $table); return $null }
+            # a refused read stops the sync (going on would read findings as solved): which permission, and that what is stored stands
+            if ((Get-Command -Name Test-SIKqlAccessRefused -ErrorAction SilentlyContinue) -and (Test-SIKqlAccessRefused -ErrorRecord $_)) {
+                throw ('{0} could not be read: the permission is missing (the role Log Analytics Reader on the workspace, for the identity SecurityInsight runs as). Nothing was changed: the data already stored stands. Azure answered: {1}' -f $table, (([string]$_.Exception.Message -split "`n")[0]))
+            }
             throw
         }
     }
@@ -1041,7 +1049,18 @@ function Invoke-SIDataSyncCore {
     & $phase 'asset metadata'
     # ---- 4g. the v3 data model (V3-DATA-MODEL part 2, M5): CIs, their linked objects, the findings per CI and the provider
     # records -> sidata.Ci / CiLink / CiFinding / CiDaily / CiRecord (SI-DataCi.ps1). Never fails the data sync.
-    if (Get-Command -Name Invoke-SIDataCiSync -ErrorAction SilentlyContinue) {
+    # a data sync started again in the SAME run finds its findings per CI built and shown: they are kept, never replaced again
+    # under the pages (SI-DataFindingsFirst.ps1); the collection is marked ready for data out again, as a second build would
+    $ffKept = $null
+    if ($FindingsFirst -and -not $DryRun) { $ffKept = Read-SIDataFindingsBuilt -Invoke $Invoke -SettingsInvoke $SettingsInvoke -Run ([string]$FindingsFirst.Run) }
+    if ($ffKept) {
+        $FindingsFirst.CollectionId = [string]$ffKept.CollectionId
+        $result['DataModel'] = $ffKept
+        & $info ("v3 model    : the findings per CI of this run are stored already ({0:N0} finding(s)) -- kept as they are; the data sync goes on with what is left" -f [long]$ffKept.Findings)
+        if ($OnFindingsStored) { try { & $OnFindingsStored 'stored' $result['DataModel'] } catch { & $warn ("data out    : the collection was not marked ready for data out ({0}) -- the data sync sends data out itself" -f $_.Exception.Message) } }
+    } elseif (Get-Command -Name Invoke-SIDataCiSync -ErrorAction SilentlyContinue) {
+        # the pages read the copy, never the set that is replaced now
+        if (-not $DryRun -and (Get-Command -Name Clear-SIDataFindingsShownBeforeReplace -ErrorAction SilentlyContinue)) { Clear-SIDataFindingsShownBeforeReplace -Invoke $Invoke -Log $Log }
         # -LaQuery: the raw reader for its pages (#639) -- $readOrSkip reads a variable named $Query, which inside the page reader
         # would be the page reader's own
         if ($OnFindingsStored) { try { & $OnFindingsStored 'storing' $null } catch { & $warn ("data out    : the data-out lock was not taken ({0}) -- the findings per CI are stored as usual" -f $_.Exception.Message) } }
@@ -1067,6 +1086,19 @@ function Invoke-SIDataSyncCore {
         $result['CiFindingSummary'] = Invoke-SIDataCiFindingSummary -Invoke $Invoke -DryRun:$DryRun -Log $Log
     }
     & $phase 'CI findings summary'
+    # ---- THE FINDINGS ARE SHOWN NOW (SI_Data_ShowFindingsFirst): what the pages read of this run is stored -- only when the
+    # findings per CI are the newest collection's, whole; else the run is shown at its data sync's end, as before.
+    if ($FindingsFirst -and -not $DryRun -and $viewsReady -eq 1) {
+        try {
+            $ffWas = $result['DataModel']
+            if (-not $ffKept -and $ffWas -and $ffWas.PSObject.Properties['Status'] -and [string]$ffWas.Status -eq 'ok') {
+                $ffCid = Get-SIDataFindingsStored -Invoke $Invoke
+                if ($ffCid -and (Save-SIDataFindingsBuilt -SettingsInvoke $SettingsInvoke -Run ([string]$FindingsFirst.Run) -CollectionId $ffCid -DataModel $ffWas)) { $FindingsFirst.CollectionId = $ffCid }
+            }
+            if ([string]$FindingsFirst.CollectionId) { & $FindingsFirst.OnReady $result $phase }
+            else { & $info 'shown data  : the findings per CI are not the newest collection''s, whole -- this run is shown when its data sync ends' }
+        } catch { & $warn ("shown data  : the findings could not be shown before the tasks ({0}) -- this run is shown when its data sync ends" -f $_.Exception.Message) }
+    }
     # ---- 4g (2b). the remediation tasks per CI (sidata.RemediationTask / RemediationTaskFinding, SI-DataRemediationTask.ps1):
     # the newest collection's tasks, AFTER the findings per CI and their lifecycle (a task closes only on what the lifecycle
     # knows). Additive to the Remediations of 4d (5), which are unchanged. Never fails the data sync.
@@ -1166,8 +1198,14 @@ function Invoke-SIDataSyncCore {
     # source properties and finding fields the data views offer as extra columns -- after the CI build and the full asset
     # metadata (they are read from both); written again only when the data they are read from moved. The web app reads them
     # instead of sampling the data on a page open. Never fails the data sync.
-    if (Get-Command -Name Invoke-SIDataColumnChoices -ErrorAction SilentlyContinue) {
+    # (a part with a mark for this run and collection ended well before the data sync was started again: Test-SIDataSyncPartDone;
+    # $FindingsFirst $null = no mark is read or written)
+    $ffDone = { param([string]$Part) [bool]($FindingsFirst -and -not $DryRun -and (Test-SIDataSyncPartDone -Invoke $Invoke -First $FindingsFirst -Part $Part)) }
+    $ffMark = { param([string]$Part) if ($FindingsFirst -and -not $DryRun) { Set-SIDataSyncPartDone -Invoke $Invoke -First $FindingsFirst -Part $Part } }
+    if ((& $ffDone 'column choices')) { & $info 'columns     : done earlier in this run' }
+    elseif (Get-Command -Name Invoke-SIDataColumnChoices -ErrorAction SilentlyContinue) {
         $result['ColumnChoices'] = Invoke-SIDataColumnChoices -Invoke $Invoke -DryRun:$DryRun -Log $Log
+        if ($result['ColumnChoices'] -and $result['ColumnChoices'].PSObject.Properties['Status'] -and [string]$result['ColumnChoices'].Status -eq 'ok') { & $ffMark 'column choices' }
     }
 
     & $phase 'column choices'
@@ -1175,15 +1213,19 @@ function Invoke-SIDataSyncCore {
         # ---- 5. close-loop statistics ----------------------------------------------------------------------------
         # 3.1.68 part 2 (RUN-WEIGHT-1): only the days from the earliest day a new event came in for (its mark); every day only when
         # the mark is missing -- the same rows as the full statement (Get-SIDataVulnLifecycleIncrementalSql; SIv3-RunNewestOnly)
-        $n = [int](& $Invoke (Get-SIDataVulnLifecycleIncrementalSql) @{ Full = '0' } 'scalar')
+        $ffLc = & $ffDone 'close-loop statistics'
+        $n = 0
+        if (-not $ffLc) { $n = [int](& $Invoke (Get-SIDataVulnLifecycleIncrementalSql) @{ Full = '0' } 'scalar') }
         $result.Lifecycle = $n
-        if ($n -lt 0) { & $info 'lifecycle   : the vulnerability close-loop is not installed in this database -- no lifecycle statistics.' }
+        if ($ffLc) { & $info 'lifecycle   : the close-loop statistics were done earlier in this run' }
+        elseif ($n -lt 0) { & $info 'lifecycle   : the vulnerability close-loop is not installed in this database -- no lifecycle statistics.' }
         else { & $ok ("lifecycle   : {0} day(s) of opened / closed / reopened statistics recomputed" -f $n) }
         # the open items by severity and asset tier, both variants (sidata.VulnOpenCount, SI-DataPageLists.ps1) -- what
         # Vulnerabilities over time shows as "open now"; never fails the data sync
-        if ($n -ge 0 -and (Get-Command -Name Invoke-SIDataVulnOpenCounts -ErrorAction SilentlyContinue)) {
+        if (-not $ffLc -and $n -ge 0 -and (Get-Command -Name Invoke-SIDataVulnOpenCounts -ErrorAction SilentlyContinue)) {
             $result['VulnOpenCounts'] = Invoke-SIDataVulnOpenCounts -Invoke $Invoke -Log $Log
         }
+        if (-not $ffLc -and ($n -lt 0 -or -not $result['VulnOpenCounts'] -or -not $result['VulnOpenCounts'].PSObject.Properties['Status'] -or [string]$result['VulnOpenCounts'].Status -ne 'failed')) { & $ffMark 'close-loop statistics' }
 
         & $phase 'close-loop statistics'
         # ---- 6. retention ----------------------------------------------------------------------------------------
@@ -1218,11 +1260,13 @@ function Invoke-SIDataSyncCore {
         # same way as a pipeline-started sync's: the pipeline runner's wake-ups finish the marked collections in key ranges
         # inside their time budget -- during a run (#1063) paced by the database's load and giving way to the data sync and a data out, when idle as before -- in both
         # pipeline and schedules mode. A marked collection is never derived, prepared or shown again, so no reader is left on it.
-        if ($retiredReady) {
+        if ($retiredReady -and (& $ffDone 'collection retention')) { & $info 'retention   : the older collections were marked earlier in this run' }
+        elseif ($retiredReady) {
             $byPipeline = Test-SIDataRunByPipeline -Invoke $SettingsInvoke
             $rowsBy = if ($byPipeline) { 'by the pipeline runner''s wake-ups, in key ranges, once this run is over -- during a later run paced by the database''s load, giving way to the data sync and a data out; with nothing going as fast as the load allows' }
                       else { 'by the pipeline runner''s next wake-ups, in key ranges -- after this data sync has sent its data out' }
             $result['CollectionRetention'] = Invoke-SIDataCollectionRetention -Invoke $Invoke -MarkOnly -RowsRemovedBy $rowsBy -Log $Log -KeepCollections $keepNow
+            if (-not ($result['CollectionRetention'] -and [string]$result['CollectionRetention'].Status -eq 'failed')) { & $ffMark 'collection retention' }
         }
     }
     & $phase 'collection retention'

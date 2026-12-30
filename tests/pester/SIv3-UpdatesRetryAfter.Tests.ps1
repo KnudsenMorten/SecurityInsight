@@ -58,7 +58,7 @@ BeforeAll {
     }
 }
 
-Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts (Invoke-SIInvardiaRetry)' {
+Describe 'the rule: 503 / 429 asked again after Retry-After, at most 3 attempts (Invoke-SIInvardiaRetry)' -Tag 'none' {
     It '503 with Retry-After: 5, then 200 -> one wait of 5 s, the 200 is used' {
         $f = New-RtFake @((A 503 '5'), (A 200 $null '{"ok":1}'))
         $r = Invoke-SIInvardiaRetry -Call { & $f.Http } -Sleep $f.Sleep
@@ -457,6 +457,8 @@ Describe 'the wiring: each call to Invardia''s update API sits inside Invoke-SII
         @{ File = 'engine/_shared/SI-InvardiaUpdate.ps1'; Fn = 'Request-SIInvardiaInstallKey'; Seam = 'http' }
         # VENDOR-ONLY-PART-1 (4): the vendor part's pull (POST /api/updates/securityinsight/vendor)
         @{ File = 'engine/_shared/SI-VendorPart.ps1'; Fn = 'Get-SIVendorPart'; Seam = 'http' }
+        # RUN-NOW-1: what became of an ordered run (POST /api/updates/securityinsight/run-now/<id>), asked once a look
+        @{ File = 'engine/_shared/SI-RunOrder.ps1'; Fn = 'Send-SIRunOrderAnswer'; Seam = 'Http' }
         # SEC-RELEASE-TIMELINE-1: the updater's read of the security image release overview (GET /api/updates/securityinsight/security-image-releases)
         @{ File = 'setup/_shared/SI-SecurityImageReleases.ps1'; Fn = 'Invoke-SISecurityImageReleaseRead'; Seam = 'Get' }
     ) {
@@ -502,6 +504,7 @@ Describe 'the wiring: each call to Invardia''s update API sits inside Invoke-SII
             'setup/_shared/SI-SecurityImageReleases.ps1'         = 'the security image release overview read (SEC-RELEASE-TIMELINE-1) -- wrapped'
             'container/updater/_shared/SI-UpdaterCommunity.ps1'  = 'the Community GET -- wrapped'
             'engine/_shared/SI-UpdateNowSignal.ps1'              = 'the signal + head call -- wrapped (the forced-update check uses its address)'
+            'engine/_shared/SI-RunOrder.ps1'                     = 'what became of an ordered run (RUN-NOW-1) -- wrapped'
             'setup/Install-SecurityInsight.Launcher.ps1'         = 'the launcher''s Community release GET -- wrapped'
             (Get-SIProPartRelative -Name 'release.communitypublish') = 'the publisher''s ring read-back -- wrapped'
             # Invardia's verifier, BYTE-IDENTICAL with PIM and EPS (pinned by SIv3-InstallIdS16): its Invoke-InvardiaManifestPull
@@ -652,12 +655,12 @@ Describe 'UPDATE-RETRY-AFTER-1 on the install-key claim (POST /api/install-keys/
         $r.Reason | Should -Match 'probably served'
         $r.Reason | Should -Match 'send this install''s key again'
         $g = New-RtFake @((A 409 $null '{"error":"keyExists"}'))
-        (Invoke-Claim $g).Reason | Should -Match 'the key was reset or exists: ask'
+        (Invoke-Claim $g).Reason | Should -Match '^Another installation of SecurityInsight'
         # scoped review (LOW): a 429 ("slow down") was NOT served -- 429 then 409 keeps today's words
         $h = New-RtFake @((A 429 '2'), (A 409 $null '{"error":"keyExists"}'))
         $rh = Invoke-Claim $h
         $h.Calls.Count | Should -Be 2
-        $rh.Reason | Should -Match 'the key was reset or exists: ask'
+        $rh.Reason | Should -Match '^Another installation of SecurityInsight'
         $rh.Reason | Should -Not -Match 'probably served'
     }
     It 'the install package GET (the launcher) is already inside Invoke-SIInvardiaRetry with its sleep seam (wired above; run end to end in SIv3-InstallLauncher)' {

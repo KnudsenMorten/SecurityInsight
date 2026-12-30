@@ -137,7 +137,7 @@ BeforeAll {
     function script:TextOf($Rows) { (@($Rows) | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.Key, $_.Rec, $_.Ci, $_.Name, $_.Tier } | Sort-Object) -join "`n" }
 }
 
-Describe 'a report''s query with the whole CI lookup in it, refused as too heavy' {
+Describe 'a report''s query with the whole CI lookup in it, refused as too heavy' -Tag 'none' {
     BeforeEach {
         $script:Asked = New-Object System.Collections.Generic.List[string]
         $script:Holds = 100000; $script:Build = 1; $script:Moves = 0; $script:FailMain = $false; $script:CheckFits = $false; $script:Lose = 0

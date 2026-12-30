@@ -82,7 +82,7 @@ BeforeAll {
     }
 }
 
-Describe 'the shipped schema defines each module once unconditionally' {
+Describe 'the shipped schema defines each module once unconditionally' -Tag 'none' {
     It 'the lint catches what it is for (samples)' {
         $two = "EXEC (N'CREATE OR ALTER PROCEDURE x.P AS SELECT 1');`nEXEC (N'CREATE OR ALTER PROCEDURE x.P AS SELECT 2');"
         @(Get-SIUnconditionalDefinitions -Text $two -File 's' | Group-Object Name | Where-Object Count -gt 1).Count | Should -Be 1

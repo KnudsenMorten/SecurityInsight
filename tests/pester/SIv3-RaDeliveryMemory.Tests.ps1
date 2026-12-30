@@ -50,7 +50,7 @@ BeforeAll {
     }
 }
 
-Describe 'Log Analytics in chunks: the same rows, every column, exactly once' {
+Describe 'Log Analytics in chunks: the same rows, every column, exactly once' -Tag 'none' {
     It 'every row and every column of the input arrives exactly once across many chunks; the input rows are not changed' {
         $rows = New-WideRows -Count 900 -Columns 40 -Ragged
         $before = @($rows | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 10 })

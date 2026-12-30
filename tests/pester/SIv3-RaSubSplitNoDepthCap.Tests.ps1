@@ -46,7 +46,7 @@ BeforeAll {
     }
 }
 
-Describe 'the sub-split has no depth cap; it stops only when splitting does not reduce the failure' {
+Describe 'the sub-split has no depth cap; it stops only when splitting does not reduce the failure' -Tag 'none' {
     It 'a deep split whose failure share keeps falling goes PAST the old cap of 6 and ends with nothing lost' {
         # refused share per depth: 3/4, 6/12, 8/24, 8/32, 6/32, 3/24, 1/12, 0/4 -- falling at every level
         $plan = @{ 1 = 3; 2 = 6; 3 = 8; 4 = 8; 5 = 6; 6 = 3; 7 = 1; 8 = 0 }

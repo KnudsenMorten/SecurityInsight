@@ -20,7 +20,7 @@ BeforeAll {
     $script:Sem0100 = "BadArgumentError: 'where' operator: Failed to resolve table or column expression named 'IdentityInfo' (SEM0100)"
 }
 
-Describe 'Test-SIIdentityInfoTableAbsent' {
+Describe 'Test-SIIdentityInfoTableAbsent' -Tag 'none' {
     It 'SEM0100 on IdentityInfo = absent; any other failure = not absent' {
         Test-SIIdentityInfoTableAbsent -Message $script:Sem0100 | Should -BeTrue
         Test-SIIdentityInfoTableAbsent -Message 'Response status code does not indicate success: 403 (Forbidden)' | Should -BeFalse

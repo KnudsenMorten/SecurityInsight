@@ -27,7 +27,7 @@ BeforeAll {
     $script:Native = "& '$((Get-Process -Id $PID).Path)' -NoProfile -NonInteractive -Command 'exit 3'"
 }
 
-Describe '#1427 the run''s outcome -- not the exit code a native program left behind' {
+Describe '#1427 the run''s outcome -- not the exit code a native program left behind' -Tag 'none' {
     AfterEach { $global:SI_LastRunExitReason = $null }
 
     It 'THE BUG: an orchestrator that ends success after a native command returned non-zero -- success, Exit 0, refreshed' {

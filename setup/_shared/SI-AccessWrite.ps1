@@ -95,8 +95,3 @@ ELSE
     FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId;
 '@
 }
-
-function Get-SIAccessChangeIdSql {
-    <# PURE. READ ONLY: the change-history row the write just made for this identity (Name access/<id>, ChangedBy = @By). #>
-    "SELECT TOP (1) ChangeId, CONVERT(nvarchar(19), ChangedAt, 126) + N'Z' AS ChangedAt FROM cfg.ChangeLog WHERE Name = LEFT(N'access/' + @PrincipalId, 128) AND ChangedBy = @By ORDER BY ChangeId DESC;"
-}

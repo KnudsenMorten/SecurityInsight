@@ -140,7 +140,7 @@ if ($false) { $global:SI_Bootstrap_ResourceGroupName = 'rg-conditional' }
 }
 AfterAll { Remove-Item -LiteralPath $script:ConfigPath -Force -ErrorAction SilentlyContinue }
 
-Describe 'the install''s config is read, never run' {
+Describe 'the install''s config is read, never run' -Tag 'none' {
     It 'reads the constant settings: text, arrays, booleans; the last assignment wins' {
         $v = Read-SIInstallConfigValues -Path $script:ConfigPath
         $v['SI_WorkspaceName'] | Should -BeExactly 'log-si-test-community-ca'

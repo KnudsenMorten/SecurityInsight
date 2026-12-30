@@ -56,7 +56,7 @@ BeforeAll {
     }
 }
 
-Describe 'every install path that creates the storage account creates it with shared-key access off' {
+Describe 'every install path that creates the storage account creates it with shared-key access off' -Tag 'none' {
     It 'the create properties are the locked-down set' {
         . (Join-Path $script:SIRoot 'engine\_shared\SI-AzRest.ps1')
         $p = Get-SIStorageAccountCreateProperties

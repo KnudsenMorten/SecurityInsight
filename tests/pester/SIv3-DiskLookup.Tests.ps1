@@ -23,7 +23,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\asset-profiling\shared\IdentityRoleFetcher.ps1')
 }
 
-Describe '1. the on-disk lookup' {
+Describe '1. the on-disk lookup' -Tag 'none' {
     It 'writes entries, reads them back as they were, keys case-insensitive; SetKey replaces, TryAddKey keeps the first' {
         $l = New-SIDiskLookup -Name 'test'
         try {
@@ -57,6 +57,41 @@ Describe '1. the on-disk lookup' {
             $e.when | Should -BeOfType [datetime]; $e.when | Should -Be $dt; $e.when.Kind | Should -Be ([DateTimeKind]::Utc)
             [string]$e.iso | Should -BeExactly '2026-10-16T10:00:00Z' -Because 'never re-formatted as a date'
         } finally { Remove-SIDiskLookup $l }
+    }
+}
+
+Describe '1b. #1826: without the compiled types the same lookups work in PowerShell (more memory, the same answers)' {
+    BeforeAll { $global:SI_DiskLookupOff = $true }
+    AfterAll { Remove-Variable -Name SI_DiskLookupOff -Scope Global -ErrorAction SilentlyContinue }
+    It 'the entry lookup: keys case-insensitive, SetKey replaces, TryAddKey keeps the first, types faithful, Dispose empties' {
+        $l = New-SIDiskLookup -Name 'test'
+        $l.GetType().FullName | Should -Be 'System.Collections.Hashtable' -Because 'the fallback is what is tested here'
+        $a = $l.Append((ConvertTo-SIDiskLookupText ([pscustomobject]@{ id = 'a'; n = 1; empty = @(); iso = '2026-10-16T10:00:00Z' })))
+        $b = $l.Append((ConvertTo-SIDiskLookupText ([pscustomobject]@{ id = 'b' })))
+        $l.SetKey('Key-A', $a); $l.TryAddKey('key-a', $b) | Should -BeFalse; $l.TryAddKey('other', $b) | Should -BeTrue
+        $l.Count | Should -Be 2
+        $l.ContainsKey('KEY-A') | Should -BeTrue; $l.ContainsKey($null) | Should -BeFalse
+        $l['key-a'].id | Should -Be 'a'; $l['key-a'].n | Should -BeOfType [int]; $l['key-a'].iso | Should -BeOfType [string]
+        @($l['key-a'].empty).Count | Should -Be 0
+        $l.SetKey('key-a', $b); $l['key-a'].id | Should -Be 'b'
+        $l['missing'] | Should -BeNullOrEmpty
+        $null = $l.Put('p', (ConvertTo-SIDiskLookupText ([pscustomobject]@{ v = 2 }))); $l['P'].v | Should -Be 2
+        $l.Dispose(); $l.Count | Should -Be 0
+    }
+    It 'the text lookup and the groups: the same answers as the compiled ones' {
+        $l = New-SIDiskTextLookup -Name 'test'
+        $l['A'] = 'one'; $null = $l.Put('b', 'two'); $l['a'] = 'three'
+        $l['A'] | Should -Be 'three'; $l.GetText('B') | Should -Be 'two'; $l.GetText('missing') | Should -BeNullOrEmpty
+        $l.Count | Should -Be 2; @($l.Keys).Count | Should -Be 2
+        $l.PSObject.Methods['Put'] | Should -Not -BeNullOrEmpty -Because 'the identity read puts a changed row back by it'
+        $l.Dispose()
+        $pairs = @(@('vm1', 'nic1'), @('nic1', 'pip1'), @('VM2', 'disk2'), @('disk2', 'x'), @('', 'y'), @('X', 'PIP1'))
+        $g = New-SIKeyGroups; foreach ($p in $pairs) { $g.Union($p[0], $p[1]) }
+        $global:SI_DiskLookupOff = $false
+        try { $c = New-SIKeyGroups; foreach ($p in $pairs) { $c.Union($p[0], $p[1]) } } finally { $global:SI_DiskLookupOff = $true }
+        $c.GetType().FullName | Should -Be 'SecurityInsight.KeyGroups'
+        foreach ($k in 'vm1', 'NIC1', 'pip1', 'vm2', 'disk2', 'x', 'y', 'kv9') { $g.Find($k) | Should -BeExactly $c.Find($k) -Because $k }
+        $g.Count | Should -Be $c.Count
     }
 }
 

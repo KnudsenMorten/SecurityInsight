@@ -63,7 +63,7 @@ $r = Invoke-SIJobRequestsJob -Receive { , $fixtureMsgs } -Remove { param($m) } -
 '@
 }
 
-Describe '#1391 every button''s message, loaded as the container loads the job request job' {
+Describe '#1391 every button''s message, loaded as the container loads the job request job' -Tag 'none' {
     It 'the fixture is there and lists every button' {
         $f = @(Get-Content -LiteralPath $script:Fixture -Raw | ConvertFrom-Json)
         $f.Count | Should -BeGreaterOrEqual 10

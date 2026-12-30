@@ -72,7 +72,7 @@ AfterAll {
     $global:OpenAI_Endpoint = $null; $global:OpenAI_Deployment = $null; $global:OpenAI_ApiKey = $null; $global:OpenAI_ApiVersion = $null
 }
 
-Describe 'the functions exist' {
+Describe 'the functions exist' -Tag 'none' {
     It 'all were lifted from the engine' { $script:Lifted.Count | Should -Be 6 -Because ($script:Lifted -join ',') }
 }
 

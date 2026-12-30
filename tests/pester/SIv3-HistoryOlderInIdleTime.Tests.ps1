@@ -43,7 +43,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_Data_OneModel = $script:OneModelBefore; $global:PSDefaultParameterValues = $script:SIChkDefaults }
 
-Describe 'offline: the data sync''s choice and the statements' {
+Describe 'offline: the data sync''s choice and the statements' -Tag 'database' {
     It 'the data sync passes -Part newest when the history leaves by partition -- and, 3.1.66 S0-6, whenever the run builds the newest collection only (the data sync''s idle mode writes the older ones)' {
         $sync = Get-Content -Raw (Join-Path $script:Root 'engine\pro-data\_shared\SI-DataSync.ps1')
         $sync | Should -Match ([regex]::Escape("`$histPart = 'all'"))

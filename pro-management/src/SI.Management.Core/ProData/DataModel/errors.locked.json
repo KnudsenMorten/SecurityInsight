@@ -1309,7 +1309,7 @@
       "licences": []
     },
     "customerText": "SecurityInsight checks that its engine holds no more rights than it needs on its own update queues (si-wake-*): only a 'send' right is allowed there. This warning means that the check found a right that should not be there; in an older version it can also mean that the check was not completed. Nothing was changed by SecurityInsight; your support partner reads which of the two it is.",
-    "internalNote": "opensTicket stays false until every install runs a version that raises si-upd-0816 for a check that was not completed; it goes back to true in the release after that (older versions raise this code for such a check too, and Invardia shows the newest catalogue for every install). cfg.UpdaterWakeState 'UpdaterWakeRights' (written only by the updater; the engine may not write it) state 'finding' (the updater's read-back, checked within 3 days; setup\\_shared\\SI-UpdaterWakeSetup.ps1 Get-SIUpdaterWakeFindings): the engine principal holds a queue data role on a wake queue other than Storage Queue Data Message Sender -- a role at the queue itself, a Message Processor anywhere, or an account / resource-group / subscription Storage Queue Data Contributor or Reader WITHOUT the wake condition (Get-SIEngineQueueCondition). Raised ONLY for such a PROVEN right (state 'finding'), in the run report and the heartbeat. State 'not-checked' is NOT raised: the read-back could not decide (caj-si-flow unreadable, no engine identity or storage account known, a wake queue or a role definition not readable, a GROUP holds a queue data role reaching a wake queue, the SQL server's Entra admin cannot be read or is the engine) -- an info line in the updater log; or the trust check DECLINED the queue start (the engine is not held off cfg.UpdaterWakeState, or the SQL server's Entra admin is a group) -- the designed fail-safe, the engine starts the updater directly, a warning line with the reason, never a failed stage (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep). The engine identity and storage account are PINNED in that record (engine, account) at the first check -- caj-si-flow is the engine's own job; a later difference is a finding and the checks keep the pinned values (after a confirmed identity move, support removes the record and the next update pins the new values). Owner decision d9d532f5, framework RIGHTS-1 7b. Also a finding: a custom role with queue message dataActions reaching a wake queue, and a role that reads the account keys (Owner, Contributor, Storage Account Contributor, any listKeys) at the account or above. A check that could not be completed, or whose record is missing, older than 3 days or dated in the future, is si-upd-0816, never this code. The updater never removes it; the run report carries the same code and the items. KNOWN RESIDUAL (not raised as a finding): the engine's account-wide Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on si-wake-* and si-support-query -- an ABAC condition cannot narrow control-plane actions; 3.1.92 moves the engine to queue-scoped data roles.",
+    "internalNote": "opensTicket stays false until every install runs a version that raises si-upd-0816 for a check that was not completed; it goes back to true in the release after that (older versions raise this code for such a check too, and Invardia shows the newest catalogue for every install). cfg.UpdaterWakeState 'UpdaterWakeRights' (written only by the updater; the engine may not write it) state 'finding' (the updater's read-back, checked within 3 days; setup\\_shared\\SI-UpdaterWakeSetup.ps1 Get-SIUpdaterWakeFindings): the engine principal holds a queue data role on a wake queue other than Storage Queue Data Message Sender -- a role at the queue itself, or a Message Processor anywhere. Up to 3.1.123 also an account / resource-group / subscription Storage Queue Data Contributor or Reader WITHOUT the wake condition (Get-SIEngineQueueCondition); from 3.1.124 that is a note ('wider than the list, stays'), never this code, and no update adds the condition to a role that is there. Raised ONLY for such a PROVEN right (state 'finding'), in the run report and the heartbeat. State 'not-checked' is NOT raised: the read-back could not decide (caj-si-flow unreadable, no engine identity or storage account known, a wake queue or a role definition not readable, a GROUP holds a queue data role reaching a wake queue, the SQL server's Entra admin cannot be read or is the engine) -- an info line in the updater log; or the trust check DECLINED the queue start (the engine is not held off cfg.UpdaterWakeState, or the SQL server's Entra admin is a group) -- the designed fail-safe, the engine starts the updater directly, a warning line with the reason, never a failed stage (Start-SIUpdater.ps1 Invoke-SIUpdaterWakeStep). The engine identity and storage account are PINNED in that record (engine, account) at the first check -- caj-si-flow is the engine's own job; a later difference is a finding and the checks keep the pinned values (after a confirmed identity move, support removes the record and the next update pins the new values). Owner decision d9d532f5, framework RIGHTS-1 7b. Also a finding: a custom role with queue message dataActions reaching a wake queue, and a role that reads the account keys (Owner, Contributor, Storage Account Contributor, any listKeys) at the account or above. A check that could not be completed, or whose record is missing, older than 3 days or dated in the future, is si-upd-0816, never this code. The updater never removes it; the run report carries the same code and the items. KNOWN RESIDUAL (not raised as a finding): the engine's account-wide Storage Queue Data Contributor keeps its control-plane queue actions (queues/write, queues/delete) on si-wake-* and si-support-query -- an ABAC condition cannot narrow control-plane actions; 3.1.92 moves the engine to queue-scoped data roles.",
     "whoActs": "product",
     "priority": "P1",
     "opensTicket": false,
@@ -1319,7 +1319,7 @@
     "steps": [
       {
         "who": "support",
-        "text": "Tell the two apart first: read the updater's log line 'SECURITY si-upd-0811'. When it says 'could not be checked' or 'cannot be proven', nothing was found: this is the known limit of an older version, and the version named here as the fix ends it -- no right is removed. When it names a role, its scope and the queue, it is a real finding, on every version: open a ticket by hand, remove the extra assignment or give the engine's storage account role the wake condition (the next update does that itself when it may), and confirm with the next update's read-back."
+        "text": "Tell the two apart first: read the updater's log line 'SECURITY si-upd-0811'. When it says 'could not be checked' or 'cannot be proven', nothing was found: this is the known limit of an older version, and the version named here as the fix ends it -- no right is removed. When it names a role, its scope and the queue, write the role and its place on the customer's ticket. Do not remove the assignment and do not change it: rights are only added now. From 3.1.124 the engine's storage account role without its condition is no longer reported here."
       }
     ],
     "lesson": null,
@@ -1605,14 +1605,14 @@
   },
   {
     "code": "si-upd-0821",
-    "title": "SecurityInsight keeps a broader job right because a narrower one did not read back",
+    "title": "A right SecurityInsight needs on one of its own jobs could not be confirmed",
     "causeClass": "permission",
     "appliesTo": {
       "capabilities": [],
       "licences": []
     },
-    "customerText": "SecurityInsight narrows the right its engine has on its own jobs: from the whole resource group to each of its own jobs. At this install the broader right is still there, or the narrower right could not be confirmed on every job, so the broader right is kept for now. The same message comes when the engine holds such a right from outside the resource group, or one that SecurityInsight did not give: SecurityInsight cannot take that one away itself, and support does it with you. Everything keeps working, and Microsoft's newest security images are still applied automatically. SecurityInsight tries again at every update; nothing is needed from you unless support asks.",
-    "internalNote": "Framework RIGHTS-1 7b (Invardia agreed 2026-12-18). The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobRgRightRemove) removes the engine identity's 'Container Apps Jobs Contributor' on the install's resource group only when every per-job assignment (one per engine-own job, stable name) reads back again right before the removal, the queue starts of the jobs of another identity are ready (cfg.UpdaterWakeState 'UpdaterWakeQueue' + 'UpdaterWakeRights'.ready names all five si-wake-* queues) and (owner 2026-12-18, relayed by Invardia: 'it is blocking rollouts more than it protects') Invardia's shared image-update job caj-si-image-update has run green at the install at least once (its tag invardia-iu-result applied / nothing-new / nothing-to-move, first seen kept as rgRight.imageGreenUtc). 3.1.107 (owner decision 3ef43d9b; the declared scope is engine-jobs only): raised WHENEVER the resource-group assignment is read and not removed in that run -- also while the queue starts are not ready, the image-update job has not run green or a pipeline runs (the broader right is a finding, never fine); and when a per-job assignment did not read back (the resource-group right is KEPT, nothing else changed) or the removal did not read back as gone; also a WARNING line on the run report when caj-si-image-update is made while that right is still there or cannot be read (setup\\_shared\\SI-ImageUpdateJob.ps1 Test-SIImageUpdateJobMayBeMade). Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, imageGreenUtc} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update). A rights check only warns: it never holds the image-update job, an image update or a release.",
+    "customerText": "SecurityInsight starts and stops its own jobs and needs a right on each of them. At this install that right could not be confirmed on at least one job, so a run may not start by itself. SecurityInsight gives the right again at every update and checks it, and this message ends by itself when it is there. Support looks at it; nothing is needed from you unless support asks.",
+    "internalNote": "The updater (Start-SIUpdater.ps1 Invoke-SIUpdaterEngineJobGrantsStep -> setup\\_shared\\SI-EngineJobGrants.ps1 Invoke-SIEngineJobGrants, Get-SIEngineJobRgRightReport) gives the engine identity 'Container Apps Jobs Contributor' on each engine-own job (stable name) and reads it back; raised only when at least one of them does not read back. Since 3.1.124 no right of SecurityInsight's own identities is taken away (the owner, 2026-12-27): an older install's resource-group-wide assignment stays, is one information line and raises nothing. Releases 3.1.103 - 3.1.123 raised this code also for that broader right. Record: cfg.UpdaterWakeState 'EngineJobGrants'.rgRight {state, code, sinceUtc, why} (the updater's own row); raised by the heartbeat within 3 days of that record and on the updater's run report (step engine-job-rights, a warning, never a failed update).",
     "whoActs": "support",
     "priority": "P2",
     "opensTicket": true,
@@ -3052,6 +3052,35 @@
     "since": "3.1.112"
   },
   {
+    "code": "si-upd-0831",
+    "title": "The update and the image check stop: the container registry of the installation is not known, not found or not the only one",
+    "causeClass": "settings-unreachable",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight reads the name of its own container registry from its database, and checks it against the registry its jobs get their images from. This time the database could not be read, or it names no registry, or the registry was not found, or the jobs use more than one. The update stopped before it changed anything, and your installation keeps running the version it has. It tries again by itself at the next check. If this stays, SecurityInsight support puts it right; nothing is needed from you.",
+    "internalNote": "DATA-SI3-043. Since 3.1.121 the registry is the one of cfg.InstallState 'InstallNames' (key acr) in the install's own resource group; one that is not there is taken from another resource group of the SAME subscription when every SecurityInsight job pulls from exactly its login server (container/updater/Start-SIUpdater.ps1 Find-SIUpdaterImageRegistry, setup/_shared/SI-AcrBuild.ps1 Get-SIAcrRegistry); a recorded one that is not found anywhere is replaced by that one (Repair-SIUpdaterRecordedRegistry, Set-SIUpdateRecordedRegistry). HELD when: the database cannot be read; the record names none and the jobs do not agree on one; the value is no registry name; no registry with the login server is found in the subscription (deleted, in another subscription, or the updater's identity may not read it); the jobs pull from more than one; the recorded one is there but the jobs pull from another; the jobs or the registries cannot be read. The 15-minute image check, the forced update and the nightly update end on purpose with this code before anything is checked, built or rolled; the update script asks the same before it changes anything (setup/Invoke-SIContainerUpdate.ps1 Get-SIUpdateRegistryHold), also in a run by hand. The held text names no registry; the names are in the updater's log. A record that was replaced is said on the update report too (check stage), with the old and the new registry name and the resource group of the new one.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "For an hour or so: nothing -- a database that is waking or briefly unreachable is read again at the next check."
+      },
+      {
+        "who": "support",
+        "text": "When it stays: read the updater's log lines 'registry:' and the line with si-upd-0831; they name the registries. The database could not be read: put its network or the updater's database user right. Not found or not readable: check that the registry exists in the subscription of the installation and that the updater's identity has Contributor on it, as setup gives it. Jobs on more than one registry: find the job that differs and bring it back to the registry of the others. The next run then finds the registry and records it by itself; never put a value into the record by hand."
+      }
+    ],
+    "lesson": "Where to build and pull images is read from one place; when that place cannot answer, the update stops and says so -- it never guesses.",
+    "since": "3.1.121"
+  },
+  {
     "code": "si-upd-0832",
     "title": "A check of the installation's Azure setup could not finish",
     "causeClass": "unclassified",
@@ -3112,6 +3141,60 @@
     ],
     "lesson": "A date on a key needs a renewal long before it, and a warning when the renewal does not come.",
     "since": "3.1.121"
+  },
+  {
+    "code": "si-upd-0834",
+    "title": "The update could not see whether a table was being rebuilt, and went on",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Before it changes anything, an update looks whether SecurityInsight is rebuilding a large table in its database, and waits for it. For some time the update could not see whether that was so. It waited at three runs, then it went on. Nothing was lost: the database itself lets the update's change of a table wait until a rebuild has ended. SecurityInsight support finds out why. Nothing is needed from you.",
+    "internalNote": "Since 3.1.121. A warning on the settings step of an update, never the reason that an update failed. container/updater/_shared/SI-UpdaterRunGate.ps1 Wait-SIUpdaterPartitionBuildEnd: neither the database lock SecurityInsight.PartitionBuild (APPLOCK_TEST) nor the move's record (sidata.PartitionMove, row '(inplace)') could be read in more than three runs in a row, counted at most once an hour (Step-SIUpdaterBuildUnread; the count is buildUnreadRuns in the Key Vault secret SI-Update-State and goes back to 0 at the first run that can read it). The usual cause is a missing right of the updater's database user.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the updater's log line 'whether a rebuild of a large table's index still runs could not be read': it carries the database's own error for the lock and for the record."
+      },
+      {
+        "who": "support",
+        "text": "A permission error: the updater's database user has the roles db_datareader, db_datawriter and db_ddladmin from setup; put back the one that is missing. Another error: look at the database's health. The next update that can read it reports nothing any more."
+      }
+    ],
+    "lesson": "A right that is missing must not stop updates for good, and must not stay unseen.",
+    "since": "3.1.121"
+  },
+  {
+    "code": "si-upd-0835",
+    "title": "An update is held: a job that works today would stop without a permission",
+    "causeClass": "permission",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Before a new SecurityInsight version is installed, the update checks that SecurityInsight's own identities hold every permission the version needs, and gives the ones it may give. One is still missing, and a job that works today would stop without it. Nothing was built or changed, and your install keeps running the version it has. SecurityInsight support gives the permission, and the next nightly update goes on by itself.",
+    "internalNote": "#1862 (3.1.124). setup/Invoke-SIContainerUpdate.ps1 step 1e, setup/_shared/SI-RightsGive.ps1: the new release's approved rights list against the live read. Only a row with stopsJob.since newer than the version the jobs run holds; every other missing right is said and the release goes in.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Read the update log under '1e. RIGHTS': it names the identity and the right. Give it through the Support app and read it back; the next update goes on."
+      }
+    ],
+    "lesson": "The right comes before the code that needs it.",
+    "since": "3.1.128"
   },
   {
     "code": "si-data-1408",

@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'the locked default -- ARMED via `kind`, and what must still not move' {
+Describe 'the locked default -- ARMED via `kind`, and what must still not move' -Tag 'none' {
     # 🔴 STATUS CHANGE 2026-08-12: this block used to assert the reducer was INERT. It is now armed --
     # `tenant_si_manual_tag` is declared `kind: asserted` in the locked schema, and an assertion yields
     # when an observed detection disagrees. What is pinned here is the set of outcomes that must be

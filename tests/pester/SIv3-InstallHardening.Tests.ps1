@@ -21,7 +21,7 @@ BeforeAll {
     $script:Arm = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-SetupArm.ps1'))
 }
 
-Describe 'a new identity''s registry pull right: waited for, not a failed install' {
+Describe 'a new identity''s registry pull right: waited for, not a failed install' -Tag 'none' {
     It 'tells the propagation refusal from every other failure' {
         Test-SIContainerAppIdentityNotReady "ERROR: (InvalidParameterValueInContainerTemplate) ... 'Invalid value: ""acr.azurecr.io/si:v3"": unable to pull image using Managed identity /subscriptions/s/.../uami-securityinsight-tagging for registry acr.azurecr.io'" | Should -BeTrue
         Test-SIContainerAppIdentityNotReady 'ERROR: (ResourceGroupNotFound) Resource group ''rg-x'' could not be found.' | Should -BeFalse

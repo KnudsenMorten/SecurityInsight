@@ -28,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'saving a process''s records in buckets' {
+Describe 'saving a process''s records in buckets' -Tag 'none' {
     It 'buckets by the record id, keeps parts as JSON text (an object part too), carries the pulls and clears the capture' {
         $null = Reset-SIRecordCapture -Engine 'identity' -Clear
         foreach ($i in 1..40) { Add-SIRecordPart -Provider entra -RecordType user -Key "U$i" -Part user -Object @{ id = "U$i" } }

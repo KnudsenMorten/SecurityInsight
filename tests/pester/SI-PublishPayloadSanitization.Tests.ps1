@@ -343,7 +343,7 @@ BeforeDiscovery {
         })
 }
 
-Describe 'SI publish payload -- public docs carry no real org values' {
+Describe 'SI publish payload -- public docs carry no real org values' -Tag 'none' {
 
     # GUARDED ON PURPOSE -- see the note on the matching guard below. $DocFindings is
     # the VIOLATION list, so it is empty exactly when the payload is clean.

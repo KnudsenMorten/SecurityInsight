@@ -24,7 +24,8 @@ public sealed record HeaderInfo(string Environment, string EnvironmentDetail, bo
 }
 
 public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateReader updates, InstallRingReader installRing, InstallTenantReader installTenant,
-    IConfiguration config, IOptions<EstateOptions> estate, IMemoryCache cache, ILogger<HeaderContext> log, InvardiaEnvironmentReader? invardiaEnvironment = null)
+    IConfiguration config, IOptions<EstateOptions> estate, IMemoryCache cache, ILogger<HeaderContext> log, InvardiaEnvironmentReader? invardiaEnvironment = null,
+    InstallNamesReader? installNames = null)
 {
     public const string EnvironmentNameSetting = "SIWeb_EnvironmentName";
     public const string TenantNameSetting = "SIWeb_TenantName";
@@ -206,10 +207,16 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
         catch (OperationCanceledException) { throw; }
         catch (Exception ex) { log.LogDebug(ex, "Invardia's environment name could not be read for the header"); }
 
+        // DATA-SI3-043: the install's resource group from the install record (cfg.InstallState 'InstallNames'), never an app setting
+        InstallTopology? topology = null;
+        try { if (installNames is not null) topology = await installNames.ReadTopologyAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { log.LogDebug(ex, "the install's topology could not be read for the header"); }
+
         var containerApp = System.Environment.GetEnvironmentVariable("CONTAINER_APP_NAME");
         var (mode, modeDetail) = ModeOf(containerApp);
         var (ring, ringDetail) = RingOf(state, recorded, ringSetting);
-        var (envValue, envDetail, envNamed) = EnvironmentOf(env, config["Jobs:ResourceGroup"], settingRg, containerApp, invardia?.Name);
+        var (envValue, envDetail, envNamed) = EnvironmentOf(env, topology?.JobsResourceGroup, settingRg, containerApp, invardia?.Name);
         var tenantId = TenantIdOf(config["AzureAd:TenantId"]);
         var (tenant, tenantDetail, tenantKnown) = TenantOf(tenantName, tenantRecord, tenantId);
         var db = estate.Value.SqlDatabase;

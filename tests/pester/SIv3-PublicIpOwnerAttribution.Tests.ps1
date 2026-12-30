@@ -103,7 +103,7 @@ foreach (`$p in `$row.PSObject.Properties) { '<VAL>' + `$p.Name + '=' + ([string
     }
 }
 
-Describe 'PublicIP -- the OWNING asset''s tier reaches the row' {
+Describe 'PublicIP -- the OWNING asset''s tier reaches the row' -Tag 'none' {
 
     # The measured case, reduced: an endpoint-owned public IP whose owner is Tier 0, while the publicip
     # classification verdict says 3. Tier must report the OWNER.

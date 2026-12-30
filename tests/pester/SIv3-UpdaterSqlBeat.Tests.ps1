@@ -47,7 +47,7 @@ $true
 }
 AfterAll { $global:SI_UpdateSqlBeatSettings = $null; $global:SI_UpdaterExecBeat = $null; $global:SI_UpdaterLockBeat = $null }
 
-Describe 'a blocking statement keeps the update alive' {
+Describe 'a blocking statement keeps the update alive' -Tag 'database' {
     It 'while the statement blocks the update''s thread, the row is beaten every interval and every beat writes one line' {
         $t = New-FakeTarget; $sw = New-Object IO.StringWriter; $log = [IO.TextWriter]::Synchronized($sw)
         Invoke-SIUpdateSqlBeat -What '9f. SUMMARY VIEWS' -Target $t -IntervalSeconds 0.3 -Log $log -BeatScript $script:FakeBeat -Action { Invoke-Blocked 2000 }

@@ -59,7 +59,7 @@ BeforeAll {
     function script:NotDeclaring([string]$Part) { @(@($script:Template.reports) | Where-Object { $_.scope.$Part -ne $true } | ForEach-Object { [string]$_.id }) }
 }
 
-Describe 'Every report carries the scope block and is described by data-model/report-scope.locked.json (#541)' {
+Describe 'Every report carries the scope block and is described by data-model/report-scope.locked.json (#541)' -Tag 'none' {
 
     It 'the report-scope template is valid (subjects, parts, disabled modes, factor ids)' {
         @(Test-RAReportScopeTemplate -Template $script:Template -Factors $script:Factors) | Should -BeNullOrEmpty

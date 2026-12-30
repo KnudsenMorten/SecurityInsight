@@ -32,7 +32,12 @@ if (-not (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue)) {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ErrorClass.ps1'))
 }
 
-$script:SIThrottle = @{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIThrottleRule {
+    <# When a run counts as throttled by Microsoft, and the words for it. #>
+    if ($null -eq $script:SIThrottle) {
+        $script:SIThrottle = @{
     # the error class that means "Microsoft asked us to slow down" -- ONLY real throttling (Get-SITransientKind); a timeout
     # ('platform-timeout') or an unreachable service ('platform-5xx') is a real failure with its own words
     Classes          = @('throttled')
@@ -49,13 +54,17 @@ $script:SIThrottle = @{
     # the customer words (plain language, no internal numbers)
     Text             = 'Microsoft throttled this run; it runs again automatically at its next scheduled time. Nothing was published from it, so the previous results stay in place.'
 }
+    }
+    $script:SIThrottle
+}
+$null = Get-SIThrottleRule
 
-function Get-SIThrottleClasses { @($script:SIThrottle.Classes) }
+function Get-SIThrottleClasses { @((Get-SIThrottleRule).Classes) }
 
 function Get-SIThrottleText {
     <# PURE. The customer words for a run that ended 'throttled' (run health, the Jobs page, the flow log). A run ends
        'throttled' only when Microsoft really throttled it (Get-SITransientKind), so these words are true. #>
-    $script:SIThrottle.Text
+    (Get-SIThrottleRule).Text
 }
 
 function Get-SIRunFailureClasses {
@@ -70,10 +79,10 @@ function Get-SIRunFailureClasses {
     if ([string]::IsNullOrWhiteSpace($Message)) { return @() }
     foreach ($part in ([regex]::Split([string]$Message, '\s\|\s|\r?\n'))) {
         $p = "$part".Trim()
-        if (-not $p) { continue }
+        if (-not $p -or $p -match '^not-read:') { continue }   # said on the run, never a failure of it
         $c = Get-SIErrorClass -Message $p
         $out.Add($c)
-        if ($script:SIThrottle.Classes -contains $c -and $p -match $script:SIThrottle.AccessRegex) { $out.Add('access-refused') }
+        if ((Get-SIThrottleRule).Classes -contains $c -and $p -match (Get-SIThrottleRule).AccessRegex) { $out.Add('access-refused') }
     }
     $out.ToArray()
 }
@@ -86,7 +95,7 @@ function Test-SIThrottleOnly {
     param([AllowNull()][AllowEmptyCollection()][string[]]$ErrorClasses)
     $c = @(@($ErrorClasses) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($c.Count -eq 0) { return $false }
-    foreach ($x in $c) { if ($script:SIThrottle.Classes -notcontains [string]$x) { return $false } }
+    foreach ($x in $c) { if ((Get-SIThrottleRule).Classes -notcontains [string]$x) { return $false } }
     $true
 }
 
@@ -100,9 +109,9 @@ function Resolve-SIThrottledExitReason {
     param([AllowEmptyString()][string]$ExitReason, [AllowEmptyString()][AllowNull()][string]$ErrorMessage,
           [AllowNull()][string[]]$ErrorClasses, [AllowEmptyString()][AllowNull()][string]$FailedStep, [switch]$WrotePartial)
     $x = "$ExitReason".Trim().ToLowerInvariant()
-    if ($script:SIThrottle.ErrorReasons -notcontains $x) { return $ExitReason }
+    if ((Get-SIThrottleRule).ErrorReasons -notcontains $x) { return $ExitReason }
     if ($WrotePartial) { return $ExitReason }
-    if ($FailedStep -and $FailedStep -match $script:SIThrottle.WriteStageRegex) { return $ExitReason }
+    if ($FailedStep -and $FailedStep -match (Get-SIThrottleRule).WriteStageRegex) { return $ExitReason }
     $cls = if ($null -ne $ErrorClasses -and @($ErrorClasses).Count) { @($ErrorClasses) } else { @(Get-SIRunFailureClasses -Message $ErrorMessage) }
     if (Test-SIThrottleOnly -ErrorClasses $cls) { return 'throttled' }
     $ExitReason
@@ -130,7 +139,7 @@ function Get-SIThrottleStuckVerdict {
         Returns @{ Stuck; AlertDue; Runs; SinceUtc; Hours }.
     #>
     param([AllowNull()][AllowEmptyCollection()][object[]]$History, [Parameter(Mandatory)][datetime]$NowUtc,
-          [int]$Hours = $script:SIThrottle.StuckHours, [int]$Runs = $script:SIThrottle.StuckRuns)
+          [int]$Hours = (Get-SIThrottleRule).StuckHours, [int]$Runs = (Get-SIThrottleRule).StuckRuns)
     $now = $NowUtc.ToUniversalTime()
     $rows = @(@($History) | Where-Object { $_ -and $_.EndedUtc } | Sort-Object { ([datetime]$_.EndedUtc).ToUniversalTime() } -Descending)
     $streak = New-Object System.Collections.Generic.List[object]
@@ -183,8 +192,8 @@ function Invoke-SIThrottleStuckCheck {
     param([Parameter(Mandatory)][string]$Engine, [string]$RunId, [datetime]$NowUtc = [datetime]::UtcNow,
           [scriptblock]$Query, [scriptblock]$Raise, [System.Collections.IDictionary]$Globals)
     try {
-        $hours = Get-SIThrottleSetting -Name 'SI_Throttle_StuckHours' -Default $script:SIThrottle.StuckHours -Globals $Globals
-        $runs = Get-SIThrottleSetting -Name 'SI_Throttle_StuckRuns' -Default $script:SIThrottle.StuckRuns -Globals $Globals
+        $hours = Get-SIThrottleSetting -Name 'SI_Throttle_StuckHours' -Default (Get-SIThrottleRule).StuckHours -Globals $Globals
+        $runs = Get-SIThrottleSetting -Name 'SI_Throttle_StuckRuns' -Default (Get-SIThrottleRule).StuckRuns -Globals $Globals
         $kql = Get-SIThrottleHistoryKql -Engine $Engine
         if (-not $kql) { return $null }
         if (-not $Query) {
@@ -199,11 +208,11 @@ function Invoke-SIThrottleStuckCheck {
             try {
                 if ($Raise) { $null = & $Raise $v $Engine $RunId }
                 else {
-                    if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) { . $script:SIThrottle.GuardFile }
+                    if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) { . (Get-SIThrottleRule).GuardFile }
                     # the cause = this job + the start of this episode: the alert goes out once per episode, and again only
                     # after a successful run has ended the episode and a new one has become stuck
                     $cause = '{0}|{1}' -f $Engine, ([datetime]$v.SinceUtc).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-                    $null = Send-SIGuardEvent -GuardId $script:SIThrottle.GuardId -Outcome 'warning' -Engine $Engine -Subject $Engine -RunId $RunId -Globals $Globals `
+                    $null = Send-SIGuardEvent -GuardId (Get-SIThrottleRule).GuardId -Outcome 'warning' -Engine $Engine -Subject $Engine -RunId $RunId -Globals $Globals `
                         -Detail ('The {0} job was throttled by Microsoft on every run for {1} hours ({2} runs in a row) and has not completed since.' -f $Engine, $v.Hours, $v.Runs) `
                         -Values @(@{ Name = 'hoursStuck'; Label = 'Hours without a completed run'; Measured = $v.Hours }, @{ Name = 'runsThrottled'; Label = 'Throttled runs in a row'; Measured = $v.Runs }) `
                         -CauseKeys @($cause)

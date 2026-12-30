@@ -51,7 +51,7 @@ BeforeAll {
 '@
 }
 
-Describe 'the path from a file on disk to the global -- the half that was missing' {
+Describe 'the path from a file on disk to the global -- the half that was missing' -Tag 'none' {
 
     It 'loads a decisions file that is simply sitting in the shipped tree' {
         $base = Join-Path $TestDrive 'inst1'

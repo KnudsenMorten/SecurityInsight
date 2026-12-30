@@ -40,7 +40,7 @@ BeforeAll {
     }
 }
 
-Describe 'the protection score (the one engine function)' {
+Describe 'the protection score (the one engine function)' -Tag 'none' {
     It '#1361 is the tier-share score of the assets'' health, in two views; groups and inactive assets left out; an empty tier hands its share on' {
         $s = Complete-SIProtectionTally -Tally (NewFixture)
         $s.Assets | Should -Be 6

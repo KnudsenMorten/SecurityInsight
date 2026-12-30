@@ -35,7 +35,7 @@ BeforeAll {
     $script:SnRec = [pscustomobject]@{ si_cmdb_id = 'CI0012'; si_cmdb_name = 'Payroll VM'; si_cmdb_criticality = 'high'; azure_resource_id = @('/subscriptions/s/vm1', '/subscriptions/s/VM2'); entra_object_id = 'E-1'; si_fqdn = 'payroll.corp'; unrelated = 'x' }
 }
 
-Describe 'The owning CMDB staged and looked up per batch' {
+Describe 'The owning CMDB staged and looked up per batch' -Tag 'database' {
     It 'a staged item carries the hash the whole index gave its key, and the batch index finds what the whole index finds' {
         $rows = @(ConvertTo-SICiCmdbStageItem -Item $script:SnRec -Kind record)
         @($rows | ForEach-Object { $_.K }) | Should -Be @('svc|ci0012', 'arm|/subscriptions/s/vm1', 'arm|/subscriptions/s/vm2', 'entra|e-1', 'fqdn|payroll.corp')

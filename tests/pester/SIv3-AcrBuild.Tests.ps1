@@ -82,7 +82,7 @@ BeforeAll {
     }
 }
 
-Describe 'the build context: packed with .NET, .dockerignore applied before anything leaves' {
+Describe 'the build context: packed with .NET, .dockerignore applied before anything leaves' -Tag 'none' {
     It 'Docker''s rules: a pattern matches the path or a folder above it, ** spans folders, the last match wins, ! keeps' {
         $rules = @(Get-SIDockerIgnoreRules -Text "# c`n**/*.custom.ps1`n**/config/`n!config/*.locked.json`ninternal/`nanalyzer-web/**/bin`n")
         Test-SIDockerIgnored -RelativePath 'config/SecurityInsight.custom.ps1' -Rules $rules | Should -BeTrue
@@ -184,19 +184,32 @@ Describe 'the four calls (PIM''s proven REST build)' {
         try { $null = Invoke-SIAcrQueueBuild -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-acr' -ContextPath $c -Image 'si-x:1' -DockerfilePath 'container/Dockerfile' }
         finally { Remove-Item -LiteralPath $c -Recurse -Force -ErrorAction SilentlyContinue }
         $script:W.Scheduled.agentPoolName | Should -Be 'pool-vnet'
-        $prev = [Environment]::GetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL')
-        [Environment]::SetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL', 'pool-set')
+        # DATA-SI3-043: the pool the install record names (acrAgentPool); the job's SI_UPDATER_ACR_AGENT_POOL is never read
+        $prev = [Environment]::GetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL'); $prevRec = $global:SI_InstallNames
+        [Environment]::SetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL', 'pool-from-the-job')
+        $global:SI_InstallNames = [pscustomobject]@{ acrAgentPool = 'pool-set' }
         try { Resolve-SIAcrAgentPool -Rest $script:Rest -Registry ([pscustomobject]@{ Id = 'x'; PublicNetworkAccess = 'Enabled' }) | Should -Be 'pool-set' }
-        finally { [Environment]::SetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL', $prev) }
+        finally { [Environment]::SetEnvironmentVariable('SI_UPDATER_ACR_AGENT_POOL', $prev); $global:SI_InstallNames = $prevRec }
     }
-    It 'the registry is found in its resource group, else among every registry of the subscription (as az acr show --name did)' {
+    It '3.1.116: with a resource group the registry is looked for ONLY there (as the updater does); without one, among every registry of the subscription' {
         $script:W = New-RegWorld
-        (Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-jobs').LoginServer | Should -Be 'acrsi.azurecr.io'
+        { Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-jobs' } | Should -Throw '*was not found in the resource group rg-jobs*'
+        Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-jobs' -AllowNotFound | Should -BeNullOrEmpty
+        @($script:W.Calls | Where-Object { $_.Uri -match '/subscriptions/s1/providers/Microsoft\.ContainerRegistry/registries\?' }).Count | Should -Be 0 -Because 'never the subscription''s list when the group is known'
+        (Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-acr').LoginServer | Should -Be 'acrsi.azurecr.io'
+        { Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'acrsi' -ResourceGroup 'rg-jobs' } | Should -Throw '*was not found*' -Because 'the answer kept for one group is not the answer for another'
         $script:SIAcrRegistryCache = @{}
         $r = Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'ACRSI'
         $r.ResourceGroup | Should -Be 'rg-acr'
         $script:SIAcrRegistryCache = @{}
         { Get-SIAcrRegistry -Rest $script:Rest -SubscriptionId 's1' -AcrName 'nope' } | Should -Throw '*was not found*'
+    }
+    It '3.1.116 WIRING: the updater''s own builds name the install''s resource group' {
+        $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterFastRoll.ps1'))
+        $f | Should -Match ([regex]::Escape('SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup }'))
+        $f | Should -Match ([regex]::Escape('SubscriptionId = $SubscriptionId; ResourceGroup = [string]$global:SI_UpdaterResourceGroup }'))
+        $f | Should -Not -Match 'AcrName = \$AcrName; SubscriptionId = \$SubscriptionId \}'
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterSelf.ps1')) | Should -Match ([regex]::Escape('-AcrName $AcrName -ResourceGroup ([string]$global:SI_UpdaterResourceGroup)'))
     }
 }
 

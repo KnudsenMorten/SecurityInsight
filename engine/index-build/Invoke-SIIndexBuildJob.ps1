@@ -30,6 +30,7 @@ try {
     . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SqlRetry.ps1'))
     . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-IndexBuild.ps1'))
     . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-UpdaterStart.ps1'))
+    . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-CronNext.ps1'))
     # #1317 the collection partitions (a start with SI_INDEXBUILD_PARTITIONS=1, SI_Data_RetireByPartition on)
     . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProPartitionMove.ps1'))
     # the install's lock: the updater's own run gate (the same lock row, the same rules; the job never waits for it)
@@ -85,10 +86,13 @@ $arm = {
     $r.Content | ConvertFrom-Json
 }
 $jobsBase = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $in.SubscriptionId, $in.ResourceGroup
+$siUpdaterTimer = @{ Cron = '' }   # the updater job's own timer, kept from the last look at that job (UpdateFirst: always asked first)
 $seams = @{
+    UpdaterCron  = { [string]$siUpdaterTimer.Cron }
     UpdateFirst  = {
         if (-not $in.SubscriptionId -or -not $in.ResourceGroup) { return 'the job does not know where the updater is (SI_INDEXBUILD_SUBSCRIPTION_ID / _RESOURCE_GROUP)' }
         $j = & $arm ('{0}/{1}' -f $jobsBase, $in.UpdaterJob)
+        $siUpdaterTimer.Cron = [string](Get-SIIndexBuildJobProp $j @('properties', 'configuration', 'scheduleTriggerConfig', 'cronExpression'))
         $x = & $arm ('{0}/{1}/executions' -f $jobsBase, $in.UpdaterJob)
         Get-SIIndexBuildUpdateFirst -Job $j -Executions @($x.value) -NowUtc ([datetime]::UtcNow)
     }

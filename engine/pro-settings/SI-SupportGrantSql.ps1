@@ -582,21 +582,12 @@ function ConvertFrom-SISupportGrantState {
 
 function Get-SISupportStandingOffSql {
     <#
-        PURE. #1151 (1) SEC-01 / OPEN-01 -- THE SUPPORT APP'S STANDING db_owner TAKEN OFF, IN ONE DATABASE, ONLY WHEN THE
-        JUST-IN-TIME PATH READS BACK IN THAT SAME DATABASE, IN THE SAME BATCH. Run by the database setup job (caj-si-dbinit,
-        a member of the SQL admin group) when the updater names the Support app (SI_DBINIT_SUPPORT_STANDING_OFF).
-        The read-back that must hold before anything is changed -- every item, in this database:
-          * the Support app's own user (by the SID of its client id) is in the read-only role si_support_read;
-          * the four support grant procedures are there, THIS release's text, signed (signer certificate to 2099, private key
-            removed) and the signer's user is in db_owner;
-          * the engine (si_engine) may EXECUTE all four; the customer's consent is recorded (cfg.SupportConsent);
-          * no just-in-time grant is open right now (an open grant's db_owner is never taken here).
-        Only then: ONE transaction that takes the Support app's own user out of db_owner -- nothing else. The user and
-        its read-only role stay; no other principal, no group, no server administrator is ever touched (the break-glass
-        Entra admin of the server is the admin GROUP, outside any database: this batch cannot reach it).
-        Never THROWS for "not ready": it answers. ONE row: State (off = taken off now and read back | none = it holds no
-        db_owner | absent = it has no user here | kept = not ready, nothing changed), Roles (its roles after), Why (kept: the
-        items that do not hold).
+        PURE. READS ONLY. #1151 (1), 3.1.124 (framework SUPPORT-APP-DB-1, the owner 2026-12-27): DOES THE SUPPORT APP HOLD A STANDING
+        db_owner IN THIS DATABASE, and does the just-in-time path read back here? An update takes no right away: until 3.1.123
+        this batch took the role off; now it says what is there. Run by the database setup job (caj-si-dbinit) when the updater
+        names the Support app (SI_DBINIT_SUPPORT_STANDING_OFF). Never THROWS for "not ready": it answers. ONE row: State (none =
+        it holds no db_owner | absent = it has no user here | kept = it holds db_owner), Roles (its roles), Why (kept: that an
+        update takes no right away, and what of the just-in-time path does not read back).
     #>
     param([Parameter(Mandatory)][string]$ClientId)
     $c = $script:SISupportGrant
@@ -608,7 +599,7 @@ SET XACT_ABORT ON;
 DECLARE @want TABLE (Name sysname PRIMARY KEY, Sha varbinary(32));
 INSERT @want (Name, Sha) VALUES $($hashes -join ', ');
 DECLARE @uid int = (SELECT TOP (1) principal_id FROM sys.database_principals WHERE sid = $sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
-DECLARE @state nvarchar(10) = N'kept', @why nvarchar(1000) = N'', @s nvarchar(400), @consent int = 0, @open int = 0;
+DECLARE @state nvarchar(10) = N'kept', @why nvarchar(1000) = N'an update takes no right away; ', @consent int = 0, @open int = 0;
 IF @uid IS NULL SET @state = N'absent';
 ELSE IF NOT EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner')) SET @state = N'none';
 ELSE
@@ -626,14 +617,6 @@ BEGIN
     IF @consent = 0 SET @why += N'no consent is recorded; ';
     IF OBJECT_ID(N'cfg.SupportJitMarker') IS NOT NULL EXEC sys.sp_executesql N'SELECT @o = COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND ExpiresUtc > SYSUTCDATETIME();', N'@o int OUTPUT', @o = @open OUTPUT;
     IF @open > 0 SET @why += N'a just-in-time grant is open now; ';
-    IF @why = N''
-    BEGIN
-        BEGIN TRANSACTION;
-        SET @s = N'ALTER ROLE db_owner DROP MEMBER ' + QUOTENAME(USER_NAME(@uid)) + N';'; EXEC (@s);
-        COMMIT TRANSACTION;
-        IF NOT EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner')) SET @state = N'off';
-        ELSE SET @why = N'db_owner is still read back after the change; ';
-    END
 END
 SELECT @state AS State,
        ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), r.name), N',') FROM sys.database_role_members AS m
@@ -667,12 +650,15 @@ function Get-SISupportGrantVersionSql {
     $px = $script:SISupportGrant.SignerPrefix
     $vals = (@($script:SISupportGrant.Procedures) | ForEach-Object { "(N'$_')" }) -join ', '
     @"
+SET NOCOUNT ON;
+DECLARE @dbs nvarchar(max) = N'';
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT @dbs = Value FROM cfg.InstallState WHERE Name = N'SupportGrantDatabases';
 SELECT DB_NAME() AS [Database], v.n AS Name,
        CASE WHEN OBJECT_ID(v.n) IS NULL THEN 0 ELSE 1 END AS Present,
        ISNULL(CONVERT(nvarchar(66), HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(v.n)), NCHAR(13), N'')), 1), N'') AS Sha,
        CASE WHEN EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint
                          WHERE cp.major_id = OBJECT_ID(v.n) AND c.name LIKE N'$px%') THEN 1 ELSE 0 END AS Signed,
-       CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'SupportGrantDatabases'), N'') END AS Databases
+       ISNULL(@dbs, N'') AS Databases
 FROM (VALUES $vals) AS v(n)
 ORDER BY v.n;
 "@

@@ -96,7 +96,7 @@ $engine = 'close-loop-mail'; $dispatchDirect = $true
 }
 AfterAll { try { $script:Listener.Stop() } catch { }; try { $script:Smtp.Dispose() } catch { } }
 
-Describe 'the daily mail, sent by the job the container starts' {
+Describe 'the daily mail, sent by the job the container starts' -Tag 'none' {
     It 'the entry point was read: one dispatch block, its loads' {
         $script:Block.Count | Should -Be 1
         $script:Loads.Count | Should -BeGreaterThan 3

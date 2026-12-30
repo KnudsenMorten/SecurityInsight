@@ -233,9 +233,20 @@ try {
 # never while it runs, never waiting for or stopping a pipeline run. Never fails the job.
 try {
     $fullTick = ($r.Status -in @('sent', 'failed', 'error'))
-    $u = Invoke-SIUpdateNowCheck -Invoke $proInvoke -RunStore $runStore -FullTick:$fullTick
+    if (-not (Get-Command -Name Invoke-SIRunOrderCheck -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-RunOrder.ps1') }
+    $found = @{}
+    $u = Invoke-SIUpdateNowCheck -Invoke $proInvoke -RunStore $runStore -FullTick:$fullTick -Found $found
     if ($u -and "$($u.Line)".Trim()) { & $say $(if ($u.Status -in @('start-failed', 'error')) { 'WARN' } else { 'INFO' }) $u.Line }
 } catch { & $say 'INFO' ('update now: the signal could not be checked ({0})' -f $_.Exception.Message) }
+
+# 3.1.129 A FULL RUN INVARDIA SUPPORT ORDERED: into the install's own queue, once per order; the pipeline runner starts it when
+# nothing else runs. Looked at on every tick (an order that waits has an end). Never fails the job.
+try {
+    if (Get-Command -Name Invoke-SIRunOrderCheck -ErrorAction SilentlyContinue) {
+        $ro = Invoke-SIRunOrderCheck -Invoke $proInvoke -Offered $(if ($found) { $found['RunNow'] }) -Context (Get-SITelemetryContext)
+        if ($ro.Line) { & $say 'INFO' $ro.Line }
+    }
+} catch { & $say 'INFO' ('run order: not looked at this time ({0})' -f $_.Exception.Message) }
 
 # #985 THE PRE-RUN CHECK -- once a day, on the tick 30 minutes before the next scheduled run: the updater looks for a newer
 # release when its last look is more than 15 minutes old (a release after the daily update is installed before the night's

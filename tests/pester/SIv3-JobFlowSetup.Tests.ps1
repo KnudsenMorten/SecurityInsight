@@ -22,7 +22,7 @@ BeforeAll {
     function script:BodyKeys($o) { @($o.PSObject.Properties | ForEach-Object { $_.Name }) -join ',' }
 }
 
-Describe 'Bootstrap: the trigger a NEW job gets' {
+Describe 'Bootstrap: the trigger a NEW job gets' -Tag 'none' {
     It 'flow mode: a job of the flow is Manual with its timer remembered; caj-si-flow is the one timer' {
         $t = Get-SIBootstrapTriggerPlan -Engine 'endpoint' -Mode flow -Cron '0 4 * * *' -Map $script:Map
         $t.Trigger | Should -Be 'Manual'; $t.RememberCron | Should -Be '0 4 * * *'

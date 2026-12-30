@@ -67,7 +67,7 @@ BeforeAll {
 
 AfterAll { Set-SIDataRetiredReady -Ready $false }
 
-Describe 'the setting SI_Data_KeepCollections' {
+Describe 'the setting SI_Data_KeepCollections' -Tag 'database' {
     It 'default 3 (owner 2026-11-12); a whole number at least 2; a wrong value is 3, never a refused run' {
         Get-SIDataKeepCollectionsSetting -Globals @{} | Should -Be 3
         Get-SIDataKeepCollectionsSetting -Globals @{ SI_Data_KeepCollections = '' } | Should -Be 3

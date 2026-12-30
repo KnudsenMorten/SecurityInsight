@@ -15,7 +15,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\asset-profiling\storage\ShodanCache.ps1')
 }
 
-Describe 'Get-SIShodanCreditsUsedThisMonth -- unknown is not zero' {
+Describe 'Get-SIShodanCreditsUsedThisMonth -- unknown is not zero' -Tag 'none' {
     It 'store flagged unreachable at Initialize -> $null, not 0' {
         $ctx = [pscustomobject]@{ Mode = 'OAuth'; AccountName = 'x'; _ShodanStoreUnavailable = $true }
         $r = Get-SIShodanCreditsUsedThisMonth -Context $ctx

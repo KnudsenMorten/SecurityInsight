@@ -50,18 +50,18 @@ if (-not (Get-Command -Name Resolve-SIAssetTaggingFiles -ErrorAction SilentlyCon
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'asset-tagging', 'AssetTagging.Resolve.ps1'))
 }
 # The risk index rule: first match wins in Precedence order, and the conversion of a v2.2 index (same scores).
-if (-not (Get-Command -Name ConvertTo-SIRiskIndexFirstMatch -ErrorAction SilentlyContinue)) {
+if (-not (Get-Command -Name ConvertTo-SIRiskIndexFirstMatch -ErrorAction SilentlyContinue) -or $null -eq $script:SIRiskIndexMatchColumns) {
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared', 'RA-RiskIndexOrder.ps1'))
 }
 # #559: the index keyed by the SI generic fields, and the 2.2 -> SI translation of rows stored with the old columns.
-if (-not (Get-Command -Name ConvertTo-SIRiskIndexSiRows -ErrorAction SilentlyContinue) -or $null -eq $script:SIRiskIndexSiColumns) {
+if (-not (Get-Command -Name ConvertTo-SIRiskIndexSiRows -ErrorAction SilentlyContinue) -or $null -eq $script:SIRiskIndexTranslationDefault) {
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared', 'RA-RiskIndexSi.ps1'))
 }
 # the customer's overrides keyed the pre-v2 way are translated on the next template publish (CONVERGE-DEFAULTS)
 . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ProOverrideMigration.ps1'))
 # #398: the shipped index is riskscore.index.locked.csv; riskscore.index.custom.csv is the customer's own rows, unless it
 # is an unchanged copy of an earlier version's shipped index.
-if (-not (Get-Command -Name Test-SIRiskIndexShippedCopy -ErrorAction SilentlyContinue)) {
+if (-not (Get-Command -Name Test-SIRiskIndexShippedCopy -ErrorAction SilentlyContinue) -or $null -eq $script:SIRiskIndexShippedCustomHashes) {
     . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared', 'RA-RiskIndexFiles.ps1'))
 }
 # #456: the data model (field catalog, provider mappings, ...) as 'datamodel' template items -- rows, validation, the run's folder.

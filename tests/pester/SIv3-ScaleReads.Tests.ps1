@@ -29,7 +29,7 @@ BeforeAll {
     }
 }
 
-Describe 'A1: a paged Graph read renews its token and loses no page' {
+Describe 'A1: a paged Graph read renews its token and loses no page' -Tag 'none' {
     It 'a 401 on page 3 renews the token ONCE and asks page 3 again -- every page is kept, the read is complete' {
         $script:Calls = New-Object System.Collections.Generic.List[string]
         $script:Expired = $true

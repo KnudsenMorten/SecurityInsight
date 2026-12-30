@@ -517,6 +517,55 @@ function Restore-PTCPriorTiers {
     return $restored
 }
 
+function Add-PTCPriorUnread {
+    <#
+        A SECTION THAT COULD NOT BE READ KEEPS WHAT THE PREVIOUS CATALOG HOLDS (#1862). A refused or failed read of the role
+        definitions, or of one application's permissions, left that part out of the catalog every other job reads: the
+        identities holding those roles lost their tier. -Unread names what was not read ('EntraRoles:builtin',
+        'EntraRoles:custom', 'AzureRoles', 'AzureRoles:custom', 'APIPerms:<application id>'); its items of the previous catalog that this run did not
+        read are added to -Tiered with their tier, saying so. Nothing read is replaced. Returns how many were added; the
+        catalog is then not complete, so the next run reads again.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Tiered, [string]$PriorPath, [string[]]$Unread = @())
+    $want = @($Unread | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $want.Count -or [string]::IsNullOrWhiteSpace($PriorPath) -or -not (Test-Path -LiteralPath $PriorPath)) { return 0 }
+    try { $prior = Get-Content -LiteralPath $PriorPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { Write-Log ("Previous catalog could not be read ({0}) -- what this run could not read stays out of the catalog." -f $_.Exception.Message) "WARN"; return 0 }
+    if ($null -eq $prior) { return 0 }
+    $apps = @($want | Where-Object { $_ -like 'APIPerms:*' } | ForEach-Object { $_.Substring(9) })
+    $spec = @(
+        @{ On = ($want -contains 'EntraRoles:builtin'); Cat = 'EntraRoles'; Section = 'EntraID_BuiltInRoles'; Key = { param($x) [string]$x.DisplayName } }
+        @{ On = ($want -contains 'EntraRoles:custom');  Cat = 'EntraRoles'; Section = 'EntraID_CustomRoles';  Key = { param($x) [string]$x.DisplayName } }
+        @{ On = ($want -contains 'AzureRoles');         Cat = 'AzureRoles'; Section = 'Azure_BuiltInRoles';   Key = { param($x) [string]$x.Name } }
+        @{ On = ($want -contains 'AzureRoles' -or $want -contains 'AzureRoles:custom'); Cat = 'AzureRoles'; Section = 'Azure_CustomRoles';    Key = { param($x) [string]$x.Name } }
+        @{ On = ($apps.Count -gt 0);                    Cat = 'APIPerms';   Section = 'EntraID_APIPermissions'; Key = { param($x) '{0}|{1}|{2}' -f $x.AppId, $x.PermissionType, $x.Value } }
+    )
+    $added = 0
+    foreach ($s in $spec) {
+        if (-not $s.On) { continue }
+        $list = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($x in @($Tiered[$s.Cat])) { if ($null -ne $x) { $list.Add($x); [void]$seen.Add((& $s.Key $x)) } }
+        foreach ($t in 0..3) {
+            $p = $prior.PSObject.Properties["$($s.Section)_Tier$t"]
+            if (-not $p) { continue }
+            foreach ($row in @($p.Value)) {
+                if ($null -eq $row) { continue }
+                if ($s.Cat -eq 'APIPerms' -and $apps -notcontains [string]$row.AppId) { continue }
+                $k = & $s.Key $row
+                if (-not "$k".Trim('|', ' ') -or -not $seen.Add($k)) { continue }
+                $copy = $row | Select-Object -Property *
+                $why = ('{0} (kept from the previous catalog -- could not be read this run)' -f ([string]$copy.Reason -replace ' \(kept from the previous catalog -- [^)]*\)', '')).Trim()
+                $copy | Add-Member -NotePropertyName Reason -NotePropertyValue $why -Force
+                $copy | Add-Member -NotePropertyName Tier -NotePropertyValue $t -Force
+                $list.Add($copy); $added++
+            }
+        }
+        $Tiered[$s.Cat] = $list.ToArray()
+    }
+    return $added
+}
+
 function Get-PTCInputFingerprint {
     <#
         PURE. A fingerprint of EVERYTHING the tiered catalog is made from: the Entra role definitions, the API permission
@@ -1126,7 +1175,7 @@ function Get-EntraRoleDefinitions {
         try {
             $custom = @(Invoke-SIGraphRestPaged -Token $script:PtcGraphToken `
                             -RelativeUrl '/roleManagement/directory/roleDefinitions?$filter=isBuiltIn eq false')
-        } catch { Write-Log "Custom role definitions unavailable (continuing): $_" "INFO" }
+        } catch { $script:PtcUnread += 'EntraRoles:custom'; Write-Log "Custom role definitions could not be read (continuing with the previous catalog's): $_" "WARN" }
         foreach ($r in $custom) {
             $perms = @()
             if ($r.rolePermissions) {
@@ -1136,7 +1185,7 @@ function Get-EntraRoleDefinitions {
         }
         Write-Log "Custom roles: $($custom.Count)" "SUCCESS"
     }
-    catch { Write-Log "Error collecting Entra role definitions: $_" "ERROR" }
+    catch { $script:PtcUnread += @('EntraRoles:builtin', 'EntraRoles:custom'); Write-Log "Error collecting Entra role definitions: $_" "ERROR" }
 
     Write-Log "Total Entra roles: $($roles.Count)" "SUCCESS"
     return $roles
@@ -1206,7 +1255,7 @@ function Get-EntraAPIPermissionCatalog {
                 })
             }
         }
-        catch { Write-Log "Error cataloging '$($wellKnownApps[$appId])': $_" "WARN" }
+        catch { $script:PtcUnread += ('APIPerms:' + $appId); Write-Log "Error cataloging '$($wellKnownApps[$appId])': $_" "WARN" }
     }
 
     Write-Log "API permission catalog: $($permissions.Count) entries" "SUCCESS"
@@ -1242,7 +1291,9 @@ function Get-AzureRoleDefinitions {
         # Same suppression + when no custom roles exist Az emits 3 WARNs ("No role
         # definitions were found", "If the role was created recently...", "Please
         # try again later"); zero-custom is normal in lab tenants.
-        $custom = Get-SIAzRoleDefinition -Custom -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+        $custom = @()
+        try { $custom = @(Get-SIAzRoleDefinition -Custom -ErrorAction Stop -WarningAction SilentlyContinue) }
+        catch { $script:PtcUnread += 'AzureRoles:custom'; Write-Log "Custom Azure roles could not be read (continuing with the previous catalog's): $_" "WARN" }
         foreach ($r in $custom) {
             $azureRoles.Add([PSCustomObject]@{
                 Id = $r.Id; Name = $r.Name; Description = $r.Description; IsCustom = $true
@@ -1251,7 +1302,7 @@ function Get-AzureRoleDefinitions {
         }
         Write-Log "Azure custom roles: $($custom.Count)" "SUCCESS"
     }
-    catch { Write-Log "Error collecting Azure role definitions: $_" "ERROR" }
+    catch { $script:PtcUnread += 'AzureRoles'; Write-Log "Error collecting Azure role definitions: $_" "ERROR" }
 
     Write-Log "Total Azure roles: $($azureRoles.Count)" "SUCCESS"
     return $azureRoles
@@ -1678,6 +1729,7 @@ function Main {
     Write-PTCSectionAHeader -NoAI ([bool]$script:PtcNoAI) -Version ([string]$script:PtcCatalog.Version) -GroupCount $BuiltInADGroups.Count
 
     # ---- Collect all data first ----
+    $script:PtcUnread = @()   # what could not be read (Add-PTCPriorUnread keeps the previous catalog's part of it)
     $entraRoles     = Get-EntraRoleDefinitions
     $apiPermissions = Get-EntraAPIPermissionCatalog
     $azureRoles     = Get-AzureRoleDefinitions
@@ -1690,14 +1742,16 @@ function Main {
     try { if ($PSCommandPath) { $_engineHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash } } catch { $_engineHash = '' }
     $_fingerprint = Get-PTCInputFingerprint -EntraRoles @($entraRoles) -APIPermissions @($apiPermissions) -AzureRoles @($azureRoles) -ADGroups @($BuiltInADGroups) `
                         -EngineHash $_engineHash -RunAI ([string]$global:SI_PrivilegeTierClassifier_RunAI) -AIDeployment ([string]$global:OpenAI_Deployment) `
-                        -CatalogSource ('{0}:{1}' -f $script:PtcCatalog.Source, $script:PtcCatalog.Version)
+                        -CatalogSource ('{0}:{1}{2}' -f $script:PtcCatalog.Source, $script:PtcCatalog.Version, $(if (@($script:PtcUnread).Count) { ':unread=' + (@($script:PtcUnread | Sort-Object -Unique) -join ',') }))
+    # a part that stays refused is part of the fingerprint: the same parts refused again = unchanged, one that can be read again = rebuilt
+    if (@($script:PtcUnread).Count) { $_phRH_Err = ('{0} | not-read: {1}' -f $_phRH_Err, (@($script:PtcUnread | Sort-Object -Unique) -join ', ')) }   # said on the END record, skipped or rebuilt
     $_collectionOk = (@($entraRoles).Count -gt 0) -and (@($apiPermissions).Count -gt 0) -and (@($azureRoles).Count -gt 0)
     if (-not $script:PtcWhatIf) {
         $_unchanged = Get-PTCUnchangedDecision -Prior (Get-PTCCatalogState -Path $OutputFile) -Fingerprint $_fingerprint -NowUtc ([datetime]::UtcNow) `
                           -MaxAgeDays (Get-PTCRefreshDays) -Force $_forceRebuild -CollectionOk $_collectionOk
         if ($_unchanged.Skip) {
             Write-Log $_unchanged.Reason "SUCCESS"
-            $_phRH_Err = $_unchanged.Reason + '; ' + $script:PtcCatalog.Note
+            $_phRH_Err = $_unchanged.Reason + '; ' + $_phRH_Err
             return
         }
         Write-Log ("Rebuilding the catalog: {0}." -f $_unchanged.Reason) "INFO"
@@ -1715,6 +1769,11 @@ function Main {
     $keptFromPrior = Restore-PTCPriorTiers -Tiered $tiered -PriorPath $OutputFile
     if ($keptFromPrior -gt 0) {
         Write-Log ("{0} item(s) were not re-evaluated this run; their tier from the previous catalog is kept." -f $keptFromPrior) "WARN"
+    }
+    $_unread = @($script:PtcUnread | Select-Object -Unique)
+    if ($_unread.Count) {
+        $_kept = Add-PTCPriorUnread -Tiered $tiered -PriorPath $OutputFile -Unread $_unread
+        Write-Log ("{0} part(s) of the catalog could not be read this run: {1} item(s) of the previous catalog are kept for them. The next run reads them again." -f $_unread.Count, $_kept) "WARN"
     }
 
     # ---- Build and export JSON ----

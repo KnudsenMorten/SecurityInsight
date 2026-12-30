@@ -64,28 +64,44 @@ END
 '@
 }
 
+function Test-SIImageOnlyWakeMayAsk {
+    <#
+        3.1.123: may this wake-up ask with the install key and the licence (the ask carries both)? The updater's rule: Pro, or no edition recorded = yes, as before; a
+        recorded Community installation only with its yes to "Connect this install to Invardia" or with a licence that counts here. What cannot be
+        read = no, this time. -Edition { } (throws when the row cannot be read); -Connect: the setting's value; -LicenceCounts { }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Edition, [AllowNull()]$Connect, [Parameter(Mandatory)][scriptblock]$LicenceCounts)
+    try {
+        if ("$(& $Edition)".Trim() -ine 'community') { return $true }
+        if ((Get-SIInvardiaConnectSetting -Value $Connect) -eq $true) { return $true }
+        [bool](& $LicenceCounts)
+    } catch { $false }
+}
+
 function Invoke-SIImageOnlyWakeCheck {
     <#
         One check (the file header). Seams -- the runner gives the real ones, tests give fakes:
           -Ask        { } -> the verified code manifest result (Request-SIInvardiaManifest shape: Action, Version, Reason)
+          -MayAsk     { } -> $false = the key may not be sent here (Test-SIImageOnlyWakeMayAsk): nothing is asked, tried again when next due
           -ReadMark   { } -> the recorded mark's JSON ('' = none)      -SaveMark { param($Json) }
           -Executions { } -> the updater job's executions (ARM shape)  -Start    { } -> the started execution's name
         -Installed: the release this install runs; -Ring: its update ring (none = nothing asked). Returns @{ Status; Line;
-        Started } -- Status: no-ring | not-due | none | not-image-only | started-already | updater-running | started |
+        Started } -- Status: no-ring | not-due | not-connected | none | not-image-only | started-already | updater-running | started |
         start-failed | error. Line '' = say nothing.
     #>
     param([AllowEmptyString()][string]$Installed, [AllowNull()]$Ring, [Parameter(Mandatory)][scriptblock]$Ask, [Parameter(Mandatory)][scriptblock]$ReadMark,
           [Parameter(Mandatory)][scriptblock]$SaveMark, [Parameter(Mandatory)][scriptblock]$Executions, [Parameter(Mandatory)][scriptblock]$Start,
-          [datetime]$NowUtc = [datetime]::UtcNow, [int]$AskMinutes = $script:SIImageOnlyWake.AskMinutes)
+          [scriptblock]$MayAsk, [datetime]$NowUtc = [datetime]::UtcNow, [int]$AskMinutes = $script:SIImageOnlyWake.AskMinutes)
     $out = { param($s, $l = '', [bool]$st = $false) [pscustomobject]@{ Status = $s; Line = $l; Started = $st } }
     try {
         $now = $NowUtc.ToUniversalTime()
         if ($null -eq $Ring -or "$Ring".Trim() -notmatch '^[0-3]$') { return (& $out 'no-ring') }
         $mark = ConvertFrom-SIImageOnlyWakeMark -Json ([string](& $ReadMark))
         if ($mark.AskedUtc -and ($now - [datetime]$mark.AskedUtc).TotalMinutes -lt $AskMinutes -and ($now -ge [datetime]$mark.AskedUtc)) { return (& $out 'not-due') }
+        $save = { try { $null = & $SaveMark (ConvertTo-SIImageOnlyWakeMark -Mark $mark) } catch { } }
+        if ($MayAsk -and -not (& $MayAsk)) { $mark.AskedUtc = $now; & $save; return (& $out 'not-connected') }
         $r = & $Ask
         $mark.AskedUtc = $now
-        $save = { try { $null = & $SaveMark (ConvertTo-SIImageOnlyWakeMark -Mark $mark) } catch { } }
         if (-not $r -or "$($r.Action)" -ne 'update') { & $save; return (& $out 'none') }
         $v = "$($r.Version)".Trim()
         $io = Test-SIImageOnlyVersion -Version $v -Running $Installed

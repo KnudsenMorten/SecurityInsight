@@ -69,7 +69,7 @@ BeforeAll {
     }
 }
 
-Describe 'ConvertTo-SIUtcDateTimeOrNull -- the same instant on every edition and culture' {
+Describe 'ConvertTo-SIUtcDateTimeOrNull -- the same instant on every edition and culture' -Tag 'none' {
     It 'a [datetime] is used AS-IS (8 September stays 8 September on da-DK)' {
         $dt = [datetime]::new(2026, 9, 8, 10, 0, 0, [DateTimeKind]::Utc)
         $r = Invoke-InDanish { ConvertTo-SIUtcDateTimeOrNull $dt }

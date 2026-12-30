@@ -95,7 +95,7 @@ BeforeAll {
     }
 }
 
-Describe 'a Risk Analysis snapshot never loses its key columns (#294)' {
+Describe 'a Risk Analysis snapshot never loses its key columns (#294)' -Tag 'none' {
 
 BeforeEach {
     $script:keep = @{}

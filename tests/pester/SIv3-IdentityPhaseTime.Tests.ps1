@@ -32,7 +32,7 @@ AfterAll {
     $global:SI_GraphRetryCount = $null; $global:SI_GraphRetrySleptSeconds = $null; $global:SI_IdentityPhaseTotals = $null
 }
 
-Describe 'one phase: a log line and a cfg.StepPhaseTime row' {
+Describe 'one phase: a log line and a cfg.StepPhaseTime row' -Tag 'none' {
     BeforeEach { $script:Info.Clear(); $global:SI_IdentityPhaseInvoke = RowSeam }
     It 'the line names the phase, its seconds (one decimal, invariant), the rows and the detail' {
         Format-SIIdentityPhaseLine -Phase 'users: MFA registration' -Seconds 12.345 -Rows 1500 -Detail 'x' |

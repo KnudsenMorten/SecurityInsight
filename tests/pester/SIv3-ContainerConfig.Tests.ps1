@@ -17,7 +17,7 @@ BeforeAll {
     }
 }
 
-Describe 'no setting travels on a job (DATA-SI3-B004: the SI_CFG_ channel is gone)' {
+Describe 'no setting travels on a job (DATA-SI3-B004: the SI_CFG_ channel is gone)' -Tag 'none' {
 
     It 'the channel''s functions are gone from the container configuration' {
         foreach ($f in 'Get-SIConfigEnvArgs', 'Import-SIConfigFromEnv', 'ConvertTo-SIConfigEnvValue', 'ConvertFrom-SIConfigEnvValue', 'Get-SIConfigFileSettingNames', 'Read-SILauncherCustomSettings', 'Merge-SIConfigEnvArgs') {

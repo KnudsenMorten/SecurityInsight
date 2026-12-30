@@ -41,7 +41,7 @@ BeforeAll {
     $script:AllOff = { $s = @{}; foreach ($n in (Get-SIHeartbeatFieldsContract).Names) { $s[$n] = $false }; $s['WebApp'] = $true; $s }
 }
 
-Describe '3.1.86 WEBAPP-HEALTH-SIGNAL-1: the restart counts' {
+Describe '3.1.86 WEBAPP-HEALTH-SIGNAL-1: the restart counts' -Tag 'none' {
     It 'maps the system log to EXACTLY the six agreed keys: restarts in 1 h / 24 h, failed probes, the last restart and why' {
         $v = ConvertFrom-SIHeartbeatWebAppRows -Rows $script:Rows -NowUtc $script:Now
         @($v.PSObject.Properties.Name) | Should -Be @('restarts1h', 'restarts24h', 'probeFailures1h', 'lastRestartUtc', 'lastRestartReason', 'readUtc')

@@ -18,10 +18,13 @@
       $l.Put(<key>, <text>)                  Append + SetKey
       $l[<key>] / GetText(<key>)             the entry (a fresh copy) / its text; $null when the key is not there
     Keys compare case-insensitively, like the hashtables they replace. PowerShell 5.1 and 7.
+    #1826 (framework COMPILED-HOT-PATH-1 point 5): where the types cannot be compiled the New- functions hand out a PowerShell
+    object with the same members, held in memory (more memory, the same answers). $global:SI_DiskLookupOff = $true forces it
+    (tests). Callers use the New- functions, never the type names.
 #>
 
-if (-not ('SecurityInsight.DiskLookup' -as [type])) {
-    Add-Type -TypeDefinition @'
+if (-not $global:SI_DiskLookupOff -and -not ('SecurityInsight.DiskLookup' -as [type])) {
+    try { Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -75,6 +78,7 @@ namespace SecurityInsight {
     }
 }
 '@
+    } catch { Write-Verbose ('the lookups on disk could not be compiled ({0}) -- kept in memory' -f $_.Exception.Message) }
 }
 # #727 THE AZURE RECORDS STREAM TOO (owner 2026-10-16: "tenants can have millions of azure obj"). Two more shapes, same rule
 # (each entry on disk, only the keys in memory -- or, for the groups, one small number per key):
@@ -83,8 +87,8 @@ namespace SecurityInsight {
 #                                   backup sets. No serialization: the entry IS the text.
 #   SecurityInsight.KeyGroups       which keys belong together (union / find): an Azure resource and every child resource
 #                                   listed on it -- the hand-over folds a child into its parent one GROUP at a time.
-if (-not ('SecurityInsight.DiskTextLookup' -as [type])) {
-    Add-Type -TypeDefinition @'
+if (-not $global:SI_DiskLookupOff -and -not ('SecurityInsight.DiskTextLookup' -as [type])) {
+    try { Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -144,16 +148,73 @@ namespace SecurityInsight {
     }
 }
 '@
+    } catch { Write-Verbose ('the lookups on disk could not be compiled ({0}) -- kept in memory' -f $_.Exception.Message) }
+}
+
+function Test-SIDiskLookupType {
+    <# Can the compiled type (-Name) be used in this process? #>
+    param([Parameter(Mandatory)][ValidateSet('DiskLookup', 'DiskTextLookup', 'KeyGroups')][string]$Name)
+    (-not $global:SI_DiskLookupOff) -and $null -ne (('SecurityInsight.' + $Name) -as [type])
+}
+
+function New-SIMemoryLookup {
+    <#
+        #1826. The PowerShell fallback of DiskLookup (default) and DiskTextLookup (-Text): a case-insensitive hashtable with
+        the same methods, held in memory. An entry of the first is read back from its text when it is written, so the reader
+        gets an object as before (the same one each time, not a fresh copy).
+    #>
+    param([switch]$Text)
+    $h = New-Object System.Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+    $texts = New-Object 'System.Collections.Generic.List[string]'
+    $asText = [bool]$Text
+    $value = { param($at) $s = $texts[[int]$at]; if ($asText) { $s } else { [System.Management.Automation.PSSerializer]::Deserialize($s) } }.GetNewClosure()
+    $m = [ordered]@{
+        Append      = { param($entry) $texts.Add([string]$entry); [long]($texts.Count - 1) }.GetNewClosure()
+        SetKey      = { param($key, $at) if ($null -ne $key) { $this[[string]$key] = & $value $at } }.GetNewClosure()
+        TryAddKey   = { param($key, $at) if ($null -eq $key -or $this.Contains([string]$key)) { return $false }; $this[[string]$key] = & $value $at; $true }.GetNewClosure()
+        Put         = { param($key, $entry) if ($null -eq $key) { return [long]-1 }; $texts.Add([string]$entry); $at = $texts.Count - 1; $this[[string]$key] = & $value $at; if ($asText) { $texts.Clear() }; [long]$at }.GetNewClosure()
+        GetText     = { param($key) if ($null -eq $key -or -not $this.Contains([string]$key)) { return $null }; $v = $this[[string]$key]; if ($asText) { $v } else { [System.Management.Automation.PSSerializer]::Serialize($v, 20) } }.GetNewClosure()
+        ContainsKey = { param($key) $null -ne $key -and $this.Contains([string]$key) }
+        Dispose     = { $texts.Clear(); $this.Clear() }.GetNewClosure()
+    }
+    foreach ($n in $m.Keys) { Add-Member -InputObject $h -MemberType ScriptMethod -Name $n -Value $m[$n] -Force }
+    # (one object, never its entries)
+    , $h
+}
+
+function New-SIKeyGroups {
+    <# Which keys belong together (#727; Union / Find / Count): the compiled type, else the same in PowerShell (#1826). #>
+    param()
+    if (Test-SIDiskLookupType -Name KeyGroups) { return (New-Object SecurityInsight.KeyGroups) }
+    $idx = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::OrdinalIgnoreCase)
+    $up = New-Object 'System.Collections.Generic.List[int]'; $keys = New-Object 'System.Collections.Generic.List[string]'
+    $root = { param([int]$i) while ($up[$i] -ne $i) { $up[$i] = $up[$up[$i]]; $i = $up[$i] }; $i }.GetNewClosure()
+    $id = { param([string]$k) $i = 0; if (-not $idx.TryGetValue($k, [ref]$i)) { $i = $keys.Count; $idx[$k] = $i; $keys.Add($k); $up.Add($i) }; $i }.GetNewClosure()
+    $o = New-Object psobject
+    Add-Member -InputObject $o -MemberType ScriptMethod -Name Union -Value ({ param($a, $b)
+        if ([string]::IsNullOrEmpty([string]$a) -or [string]::IsNullOrEmpty([string]$b)) { return }
+        $ra = & $root (& $id ([string]$a)); $rb = & $root (& $id ([string]$b))
+        if ($ra -eq $rb) { return }
+        if ($ra -lt $rb) { $up[$rb] = $ra } else { $up[$ra] = $rb }
+    }.GetNewClosure())
+    Add-Member -InputObject $o -MemberType ScriptMethod -Name Find -Value ({ param($k)
+        $i = 0
+        if ($null -eq $k -or -not $idx.TryGetValue([string]$k, [ref]$i)) { return $k }
+        $keys[(& $root $i)]
+    }.GetNewClosure())
+    Add-Member -InputObject $o -MemberType ScriptProperty -Name Count -Value ({ $keys.Count }.GetNewClosure())
+    $o
 }
 
 function New-SIDiskTextLookup {
     <# A new, empty on-disk TEXT lookup (#727). -Name says what it holds (part of the file name). #>
     param([Parameter(Mandatory)][string]$Name, [string]$Directory = '')
+    if (-not (Test-SIDiskLookupType -Name DiskTextLookup)) { return , (New-SIMemoryLookup -Text) }
     if (-not $Directory) { $Directory = [IO.Path]::GetTempPath() }
     New-Object SecurityInsight.DiskTextLookup ([IO.Path]::Combine($Directory, ('si-lookup-{0}-{1}.txt' -f ($Name -replace '[^A-Za-z0-9-]', ''), [guid]::NewGuid().ToString('N'))))
 }
 
-if ($null -eq [SecurityInsight.DiskLookup]::Reader) {
+if ((Test-SIDiskLookupType -Name DiskLookup) -and $null -eq [SecurityInsight.DiskLookup]::Reader) {
     [SecurityInsight.DiskLookup]::Reader = [Func[string, object]] { param([string]$Text) [System.Management.Automation.PSSerializer]::Deserialize($Text) }
 }
 
@@ -166,6 +227,7 @@ function ConvertTo-SIDiskLookupText {
 function New-SIDiskLookup {
     <# A new, empty on-disk lookup (#726). -Name says what it holds (part of the file name). #>
     param([Parameter(Mandatory)][string]$Name, [string]$Directory = '')
+    if (-not (Test-SIDiskLookupType -Name DiskLookup)) { return , (New-SIMemoryLookup) }
     if (-not $Directory) { $Directory = [IO.Path]::GetTempPath() }
     New-Object SecurityInsight.DiskLookup ([IO.Path]::Combine($Directory, ('si-lookup-{0}-{1}.bin' -f ($Name -replace '[^A-Za-z0-9-]', ''), [guid]::NewGuid().ToString('N'))))
 }

@@ -1,3 +1,4 @@
+# TEST-NEEDS: none
 # Static test battery for the v2.2 restructure.
 # Validates: PowerShell parse, JSON parse, YAML parse, schema-merge, rule-load,
 # consolidator output, sample-file isolation, stale-path absence.

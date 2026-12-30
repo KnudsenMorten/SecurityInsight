@@ -118,7 +118,7 @@ UPDATE sidata.Collection SET Status = N'Complete', [Rows] = $Rows WHERE Collecti
     function script:Initialize-Estate($D) { $h = Invoke-SIPartitionHousekeeping -Invoke $D.Updater -Keep 2 -Migrate $false -Sleep { param($ms) }; $h.Status | Should -BeIn @('done', 'nothing') -Because ($h.Lines -join ' / ') }
 }
 
-Describe 'the schema and the wiring' {
+Describe 'the schema and the wiring' -Tag 'database' {
     It 'a new install''s members and states are made on the collection partitions (by CollectionId / HomeCollectionId); additive' {
         $script:Schema | Should -Match ([regex]::Escape("CONSTRAINT PK_FindingStateMember PRIMARY KEY CLUSTERED (CollectionId, FindingId)`r`n) ON PS_SICollection (CollectionId);").Replace('\r\n', '\r?\n'))
         $script:Schema | Should -Match ([regex]::Escape("CONSTRAINT PK_FindingState PRIMARY KEY CLUSTERED (StateId, HomeCollectionId)) ON PS_SICollection (HomeCollectionId);"))

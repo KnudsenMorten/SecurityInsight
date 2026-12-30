@@ -66,7 +66,7 @@ BeforeAll {
     }
 }
 
-Describe 'no pre-fetched let block is cut short by a comment' {
+Describe 'no pre-fetched let block is cut short by a comment' -Tag 'none' {
 
     It 'every pre-fetched let terminates on real KQL, never on a comment semicolon' {
         $bad = script:Get-TruncatedLetBlocks

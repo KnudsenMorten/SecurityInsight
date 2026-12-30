@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe 'the definition' {
+Describe 'the definition' -Tag 'none' {
     It 'compiles into one plan: known fields and kinds, 1-3 keys, a measure per column, a hash' {
         $script:Plan.Groupings.Count | Should -BeGreaterOrEqual 10
         @($script:Plan.Groupings | ForEach-Object Id) | Should -Contain 'recommendation'

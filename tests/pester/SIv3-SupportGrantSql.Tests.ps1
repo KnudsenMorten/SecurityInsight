@@ -23,7 +23,7 @@ BeforeAll {
     $script:Steps = @(Get-SISupportGrantAdminSteps -ClientId $script:App -UserName 'Invardia Support' -Level setup -Source customer)
 }
 
-Describe 'ONE source: the schema file carries the generated block word for word' {
+Describe 'ONE source: the schema file carries the generated block word for word' -Tag 'none' {
     It 'sql\si-pro-settings.sql has exactly the block (markers and all)' {
         $script:File.Contains((Get-SISupportGrantSchemaFileBlock)) | Should -BeTrue -Because 'regenerate the block from Get-SISupportGrantSchemaFileBlock'
         ([regex]::Matches($script:File, 'GENERATED SUPPORT GRANT')).Count | Should -Be 2

@@ -23,7 +23,7 @@ BeforeAll {
     }
 }
 
-Describe 'De-duplicating findings per CI' {
+Describe 'De-duplicating findings per CI' -Tag 'none' {
     It 'makes one finding of the same CVE on one CI from two reports' {
         $rows = @(
             (Row 'ci-1' 'CVE-2024-1111' 'Device_Missing_CVEs_Detailed' 'High' 16 16 'ExploitSignals' 1)

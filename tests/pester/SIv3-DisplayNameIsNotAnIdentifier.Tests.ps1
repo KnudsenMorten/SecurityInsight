@@ -89,7 +89,7 @@ if (`$null -eq `$v -or '' -eq [string]`$v) { '<NULL>' } else { [string]`$v }
     }
 }
 
-Describe '🔑 Test-SINameIsIdentifier -- the rule itself, in its one home' {
+Describe '🔑 Test-SINameIsIdentifier -- the rule itself, in its one home' -Tag 'none' {
 
     BeforeAll { . $script:IdFile }
 

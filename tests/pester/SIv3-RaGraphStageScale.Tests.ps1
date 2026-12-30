@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE ATTACK-PATH GRAPH AT SCALE (REQUIREMENTS #1275 stage 2; Tag 'Scale': on demand only, never in a gate). A synthetic

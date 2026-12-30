@@ -119,7 +119,7 @@ BeforeAll {
     }
 }
 
-Describe 'the compiled mapper equals the old one (every shipped mapping, every record type)' {
+Describe 'the compiled mapper equals the old one (every shipped mapping, every record type)' -Tag 'none' {
     It 'maps <p> exactly as before' -TestCases @(
         @{ p = 'entra' }, @{ p = 'eg' }, @{ p = 'mde' }, @{ p = 'azure' }, @{ p = 'ad' }, @{ p = 'intune' }, @{ p = 'mdi' }, @{ p = 'shodan' }, @{ p = 'cmdb' }, @{ p = 'servicenow' }
     ) {

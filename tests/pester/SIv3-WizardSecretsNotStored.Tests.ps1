@@ -19,7 +19,7 @@ BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 }
 
-Describe 'DATA-SI3-B008 after the settings file retired: no file SecurityInsight writes keeps a secret value' {
+Describe 'DATA-SI3-B008 after the settings file retired: no file SecurityInsight writes keeps a secret value' -Tag 'none' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'setup\_shared\SI-ContainerUpdate.ps1')
         # each form: the line, and the text of the value that must never be kept

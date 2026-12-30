@@ -76,7 +76,7 @@ DROP TABLE #l; DROP TABLE #o;
 '@
 }
 
-Describe 'the text of the carry check' {
+Describe 'the text of the carry check' -Tag 'database' {
     It 'works in sets: the CIs, the working rows found again, the CIs with a lost link, then the mark; no nested loop may be chosen' {
         $n = Get-TlNewBlock
         $n | Should -Match 'INSERT #ca \(OwnerKey\)'; $n | Should -Match 'INSERT #rn '; $n | Should -Match 'INSERT #rk '; $n | Should -Match 'INSERT #lo \(OwnerKey\)'

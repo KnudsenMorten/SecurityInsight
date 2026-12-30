@@ -54,7 +54,7 @@ BeforeAll {
     }
 }
 
-Describe 'the rule: never Basic -- the Pro database S3 at any size (#509; S2 until 2026-10-11), a size the customer set wins' {
+Describe 'the rule: never Basic -- the Pro database S3 at any size (#509; S2 until 2026-10-11), a size the customer set wins' -Tag 'none' {
     It 'S3 for every Pro database, whatever the tenant''s size, max size 250 GB' {
         foreach ($n in 0, 10, 4999, 5000, 31802) {
             $t = Get-SISqlDatabaseTier -Objects $n

@@ -32,8 +32,8 @@
         the identity's memberOf, with GroupMember.Read.All + Application.Read.All) -- it never adds it and never makes or
         renews a PIM-for-Groups assignment; a missing membership is a support step (the support partner adds it again
         through the Support app). Its G5 Graph permissions are granted by setup (Grant-SIDbInitUpdaterGraphRoles) and only
-        checked by the updater (Test-SIDbInitUpdaterGraphRoles); the retired permissions (the PIM-for-Groups ones and the
-        group's PIM policy read) are taken off with read-back (Remove-SIDbInitRetiredGraphRoles), else a support step. It starts the job once the
+        checked by the updater (Test-SIDbInitUpdaterGraphRoles); a retired permission (the PIM-for-Groups ones and the
+        group's PIM policy read) an older install still holds is said and stays (Read-SIDbInitRetiredGraphRoles). It starts the job once the
         membership reads back or a run of it proved it (a 'DbJob' row the job itself wrote) -- until then the update keeps
         today's path and the heartbeat's setup step db-job asks for the one membership; a failed run holds the update
         (nothing is rolled, the old version keeps running), and so does a proven membership that is gone;
@@ -47,8 +47,8 @@
     PS 5.1 safe; no module.
 #>
 
-# framework SEC-CHANGE-1 point 3: a right of the list is removed only with its unused proof recorded (SI-RightRemoval.ps1)
-if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
+# the approved rights list and the one "kept" line (no right of an own identity is taken away: SI-RightRemoval.ps1)
+if (-not (Get-Command -Name Get-SIRightKeptLine -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
 # #1755: the install's names by role (asset tagging's identity candidates) -- the one naming table
 if (-not (Get-Command -Name Get-SIInstallOldIdentityNames -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')))) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-InstallNames.ps1')) }
 
@@ -160,10 +160,11 @@ function Read-SIDbInitInput {
           SI_DBINIT_SIGNED_GRANTS     1 = the signed grant procedure model (SI_Setup_SignedGrantProcedure)
           SI_DBINIT_ENGINE_ROLE_ONLY  1 = the engine gets its role si_engine only (SI_Setup_EngineLeastPrivilege)
           per execution: SI_DBINIT_RUN (the caller's run id), SI_DBINIT_BY (installer | updater | support),
-                         SI_DBINIT_SUPPORT ('<client id>|<user name>': the Invardia Support app -- installer / support only)
+                         SI_DBINIT_SUPPORT ('<client id>|<user name>': the Invardia Support app -- installer, support, and the updater's own
+                         run for a support level that allows it)
                          SI_DBINIT_SUPPORT_STANDING_OFF ('<client id>': #1151 SEC-01 -- the updater names the recorded Support
-                         app; the job takes its STANDING db_owner off in each product database where the just-in-time path
-                         reads back in the same batch, Get-SISupportStandingOffSql; never the group, never a user)
+                         app; the job READS in each product database whether it still holds a STANDING db_owner there,
+                         Get-SISupportStandingOffSql; it changes nothing)
                          SI_DBINIT_STEPS (all | grants: users, role memberships and grants only -- no procedure, schema or
                          database setting is created or changed, so it may run beside a pipeline run; anything else = all)
                          SI_DBINIT_SIGNIN_DROP ('1': the updater READ BACK the web app SWITCHED to Microsoft's built-in
@@ -216,9 +217,10 @@ function Read-SIDbInitInput {
         $parts = $s.Split('|')
         $g = [guid]::Empty
         if ($parts.Count -ne 2 -or -not [guid]::TryParse($parts[0], [ref]$g) -or $parts[1] -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { return (& $no 'SI_DBINIT_SUPPORT is not "<client id>|<user name>"') }
+        if (@($p | Where-Object { [string]$_.ClientId -ieq $g.ToString() }).Count -or $mi -ieq $g.ToString()) { return (& $no 'SI_DBINIT_SUPPORT names one of this install''s own identities -- never the Support app') }
         $sup = [pscustomobject]@{ ClientId = $g.ToString(); UserName = $parts[1] }
     }
-    # #1151 SEC-01: the Support app whose STANDING db_owner the job takes off (where the just-in-time path reads back)
+    # #1151 SEC-01: the Support app whose STANDING db_owner the job looks for (read only: an update takes no right away)
     $off = (& $e 'SI_DBINIT_SUPPORT_STANDING_OFF').Trim()
     if ($off) { $g = [guid]::Empty; if (-not [guid]::TryParse($off, [ref]$g) -or $g -eq [guid]::Empty) { return (& $no 'SI_DBINIT_SUPPORT_STANDING_OFF is not a client id') }; $off = $g.ToString() }
     $run = (& $e 'SI_DBINIT_RUN').Trim(); if ($run -notmatch '^[A-Za-z0-9-]{1,40}$') { $run = '' }
@@ -514,6 +516,26 @@ END
 '@
 }
 
+function Get-SIDbInitSupportSettingsReadSql {
+    <# PURE. 3.1.129 (Invardia 2026-12-28): Invardia support reads the settings with its standing read-only role -- SELECT on
+       five columns of cfg.Setting (never who changed a setting), read back. The store refuses the value of a secret setting and keeps
+       the NAME of its Key Vault secret; should an old row hold one all the same, nothing is given and the update says so. Nothing is given where the role is not there (no Invardia support). Only adds; run again it changes nothing. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.Setting') IS NOT NULL AND DATABASE_PRINCIPAL_ID(N'si_support_read') IS NOT NULL
+BEGIN
+    -- (the secret settings of config\settings.catalog.locked.json, as in cfg.SettingSet; SIv3-DbInitJob holds the lists equal)
+    IF EXISTS (SELECT 1 FROM cfg.Setting WHERE ValueJson IS NOT NULL AND ValueJson NOT IN (N'null', N'""') AND Name IN (N'OpenAI_apiKey', N'SHODAN_ApiKey', N'SI_Bootstrap_UseClientSecret', N'SI_Graph_Secret', N'SI_LogIngest_Secret', N'SI_Shodan_ApiKey', N'SI_SPN_Secret', N'SMTPPassword', N'SpnClientSecret', N'SpnSecretName'))
+        THROW 51799, N'a secret setting holds a value instead of the name of its Key Vault secret: support does not get to read the settings until that is put right', 1;
+    EXEC (N'GRANT SELECT ON OBJECT::cfg.Setting (Name, Scope, ValueJson, KeyVaultSecretName, UpdatedAt) TO [si_support_read];');
+    IF (SELECT COUNT(*) FROM sys.database_permissions AS p JOIN sys.columns AS c ON c.object_id = p.major_id AND c.column_id = p.minor_id
+        WHERE p.class = 1 AND p.major_id = OBJECT_ID(N'cfg.Setting') AND c.name IN (N'Name', N'Scope', N'ValueJson', N'KeyVaultSecretName', N'UpdatedAt')
+          AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_support_read') AND p.permission_name = N'SELECT' AND p.[state] IN ('G', 'W')) <> 5
+        THROW 51794, N'the support role cannot read the settings (read back: the right is not there)', 1;
+END
+'@
+}
+
 function Get-SIDbInitStatsAsyncSql {
     <# PURE. The database's setting that a stale statistic is updated in the background; idempotent (on already = a read only).
        A lock that does not come within 10 seconds is an error the job says as a warning; the next update tries again.
@@ -526,6 +548,14 @@ BEGIN
     SET LOCK_TIMEOUT -1;
     IF (SELECT d.is_auto_update_stats_async_on FROM sys.databases AS d WHERE d.database_id = DB_ID()) = 0
         THROW 51795, N'the background statistics setting did not change (read back: still off)', 1;
+END
+-- 3.1.129: that background refresh waits without holding up anyone (Azure SQL, SQL Server 2022 and later; an older server has no
+-- such setting: nothing is done). Without it a refresh that waits behind a rebuild made every new query of the table wait too.
+IF EXISTS (SELECT 1 FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY' AND TRY_CONVERT(int, value) = 0)
+BEGIN
+    EXEC (N'ALTER DATABASE SCOPED CONFIGURATION SET ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY = ON;');
+    IF EXISTS (SELECT 1 FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY' AND TRY_CONVERT(int, value) = 0)
+        THROW 51798, N'the setting that a background statistics refresh waits at low priority did not change (read back: still off)', 1;
 END
 '@
 }
@@ -675,11 +705,22 @@ function Get-SIDbInitPlan {
     }
 
     # the Invardia Support app: only when the caller names it (the install's Support setting, or a support repair) -- the
-    # update never touches it (owner 2026-10-18: Invardia repairs a missing part itself)
+    # update's support level run makes what is missing (3.1.124) and never takes anything away
     if ($DbInput.Support -and $SupportNone) {
         $skipped.Add('support-user, support-grant user and consent (the support level is None in the Invardia portal: no Invardia access is made -- the customer''s choice)')
     }
-    if ($DbInput.Support) {
+    # an UPDATE never takes a user away (3.1.124): a user under the Support app's name made for another client id stays as it is and is
+    # named, and nothing of the Support app is made in this run -- an install or support run replaces it
+    $supOther = @()
+    if ($DbInput.Support -and [string]$DbInput.By -eq 'updater') {
+        $supWant = $DbInput.Support.ClientId.ToLowerInvariant()
+        $supOther = @(foreach ($d in @($pro) + @($(if ($led) { $led }))) {
+            $uu = if ($d -eq $pro) { $Users } else { $LedgerUsers }
+            if ($uu -and -not $uu.ContainsKey($supWant) -and @($uu.Keys | Where-Object { [string]$uu[$_].Name -ieq $DbInput.Support.UserName }).Count) { $d }
+        })
+        if ($supOther.Count) { $skipped.Add(('support-user (the user {0} in {1} was made for another client id: an update takes no user away -- Invardia support replaces it)' -f $DbInput.Support.UserName, ($supOther -join ', '))) }
+    }
+    if ($DbInput.Support -and -not $supOther.Count) {
         $dbs = @($pro) + @($(if ($led) { $led }))
         # support-user-replace (Invardia, framework owner, 2026-11-05): a user under the Support app's NAME whose SID is not
         # the SID of THIS run's Support app (another tenant's Support app id typed by hand) blocks the CREATE below. Only
@@ -700,8 +741,8 @@ function Get-SIDbInitPlan {
         # #1374 SECAUDIT-1a (owner 2026-11-25): the Support app's own user in the READ-ONLY role si_support_read -- NEVER
         # db_owner, never the SQL admin group. Admin
         # comes only just in time through the signed support grant procedures (the support-grant-* steps below). A db_owner
-        # of an earlier release is not changed by this step: the updater's run takes it off where the just-in-time path reads
-        # back (SI_DBINIT_SUPPORT_STANDING_OFF), and never after a deliberate rollback.
+        # of an earlier release is not changed, by this step or by an update: the updater's run reads it and says so
+        # (SI_DBINIT_SUPPORT_STANDING_OFF); one recorded support step removes it.
         if ($SupportNone) { }
         elseif (& $has 'Get-SISupportAppReadOnlyAccessSql') {
             foreach ($d in $dbs) { & $add 'support-user' $d ('the Invardia Support app''s own user ({0}) in {1}, in the read-only role si_support_read (no db_owner)' -f $DbInput.Support.UserName, $d) (Get-SISupportAppReadOnlyAccessSql -UserName $DbInput.Support.UserName -ClientId $DbInput.Support.ClientId) $null $true }
@@ -746,6 +787,9 @@ function Get-SIDbInitPlan {
     else { $skipped.Add('settings-history (this package does not carry the settings history)') }
     # 3.1.115: many jobs write the install's own records at the same time -- a history an earlier release switched on there goes off
     if (& $has 'Get-SIInstallStateHistoryOffSql') { & $add 'install-state-history-off' $pro 'the install''s own records keep no history: cfg.InstallState not system-versioned (read back)' (Get-SIInstallStateHistoryOffSql) $null $false }
+
+    # 3.1.129: after the steps that make the support role; not required (a refusal is a warning, the next update tries again)
+    & $add 'support-settings-read' $pro 'Invardia support''s read-only role reads the settings, never a secret (read back)' (Get-SIDbInitSupportSettingsReadSql) $null $false
 
     # SI_DBINIT_STEPS=grants (Invardia 2026-11-06, framework §8.18): beside a running pipeline run only users, role memberships
     # and grants -- the batches that create or change a procedure (the signed grant procedure, the support grant), a schema
@@ -891,31 +935,33 @@ function Get-SIDbInitStandingOffNames {
 function Invoke-SIDbInitStandingOff {
     <#
         #1151 (1) SEC-01 / OPEN-01, THE JOB'S SIDE: in each of -Databases, Get-SISupportStandingOffSql (engine\pro-settings\
-        SI-SupportGrantSql.ps1) -- db_owner off the Support app's own user ONLY where the just-in-time path reads back in that
-        database, in the same batch. Nothing else is changed: no user dropped, no group, no server administrator. A database
-        that cannot be read or is not ready keeps what it has. Never throws. -Sql: the job's seam. Returns @{ State (off =
+        SI-SupportGrantSql.ps1), READS ONLY: whether the Support app's own user holds db_owner there. An update takes no right
+        away (3.1.124); nothing is changed. A database that cannot be read, or one with a
+        just-in-time grant open now (its db_owner ends by itself), is unknown. Never throws. -Sql: the job's seam. Returns @{ State (off =
         no product database holds the Support app's standing db_owner any more | kept = at least one still does | unknown =
-        the statement is not in this package); Databases (ordered db -> off | none | absent | kept); Why; Lines }.
+        a database could not be told, or the statement is not in this package); Databases (ordered db -> off | none | absent |
+        kept | unknown); Why; Lines }.
     #>
     param([Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][scriptblock]$Sql, [string[]]$Databases = @())
     $lines = New-Object System.Collections.Generic.List[string]
     $per = [ordered]@{}; $why = New-Object System.Collections.Generic.List[string]
     if (-not (Get-Command -Name Get-SISupportStandingOffSql -ErrorAction SilentlyContinue)) {
-        return [pscustomobject]@{ State = 'unknown'; Databases = $per; Why = 'this package cannot take the standing access off'; Lines = @('not in this package: the Support app''s standing db_owner off (support-standing-off)') }
+        return [pscustomobject]@{ State = 'unknown'; Databases = $per; Why = 'this package cannot read the standing access'; Lines = @('not in this package: the read of the Support app''s standing db_owner (support-standing-off)') }
     }
     foreach ($d in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
         try {
             $r = ConvertFrom-SISupportStandingOffRow -Row (@(& $Sql $d (Get-SISupportStandingOffSql -ClientId $ClientId) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1)
-        } catch { $r = [pscustomobject]@{ State = 'kept'; Roles = @(); Why = ('could not be read ({0})' -f $_.Exception.Message) } }
+            if ($r.State -eq 'kept' -and $r.Why -match 'a just-in-time grant is open now') { $r = [pscustomobject]@{ State = 'unknown'; Roles = $r.Roles; Why = 'db_owner is held while a just-in-time grant is open, which ends by itself' } }
+        } catch { $r = [pscustomobject]@{ State = 'unknown'; Roles = @(); Why = ('could not be read ({0})' -f $_.Exception.Message) } }
         $per[$d] = $r.State
         switch ($r.State) {
-            'off'    { $lines.Add(('support standing access: {0}: db_owner taken off the Invardia Support app''s own user -- the just-in-time path read back first; read back after: {1}' -f $d, $(if (@($r.Roles).Count) { @($r.Roles) -join ', ' } else { '(no role)' }))) }
-            'none'   { $lines.Add(('support standing access: {0}: the Invardia Support app holds no standing db_owner here' -f $d)) }
+            { $_ -in 'off', 'none' } { $lines.Add(('support standing access: {0}: the Invardia Support app holds no standing db_owner here' -f $d)) }
             'absent' { $lines.Add(('support standing access: {0}: the Invardia Support app has no user here' -f $d)) }
+            'unknown' { $why.Add(('{0}: {1}' -f $d, $r.Why)); $lines.Add(('support standing access: {0}: NOT KNOWN this time -- {1}; checked again at the next update' -f $d, $r.Why)) }
             default  { $why.Add(('{0}: {1}' -f $d, $r.Why)); $lines.Add(('support standing access: {0}: db_owner KEPT, nothing changed -- {1}' -f $d, $r.Why)) }
         }
     }
-    $state = if (-not $per.Count) { 'unknown' } elseif (@($per.Values | Where-Object { $_ -eq 'kept' }).Count) { 'kept' } else { 'off' }
+    $state = if (-not $per.Count) { 'unknown' } elseif (@($per.Values | Where-Object { $_ -eq 'kept' }).Count) { 'kept' } elseif (@($per.Values | Where-Object { $_ -eq 'unknown' }).Count) { 'unknown' } else { 'off' }
     [pscustomobject]@{ State = $state; Databases = $per; Why = ($why.ToArray() -join '; '); Lines = $lines.ToArray() }
 }
 
@@ -989,7 +1035,8 @@ function Invoke-SIDbInitSupportLevel {
                    database -- Get-SISupportUserRemoveSql (never dbo, never an install identity, never while a support grant is
                    open; read back). Only while the marker says None.
           restore  the Support app's user made again (Get-SISupportAppReadOnlyAccessSql) ONLY in the databases the job's own
-                   row says None removed it from; never while the marker still says None.
+                   row says None removed it from; where None removed nothing (no such row: the user was never made) in every
+                   database the job lists; never while the marker still says None.
     #>
     param([Parameter(Mandatory)]$DbInput, [Parameter(Mandatory)][scriptblock]$Sql, [string[]]$Databases = @(), [bool]$LevelNone = $false,
           [scriptblock]$Now = { [datetime]::UtcNow })
@@ -1046,6 +1093,7 @@ function Invoke-SIDbInitSupportLevel {
     $foreign = @($want | Where-Object { $dbs -notcontains $_ })
     if ($foreign.Count) { $why.Add(('not a database of this install: {0}' -f ($foreign -join ', '))); $lines.Add(('WARNING: support level: the record names {0} database(s) that are not this install''s ({1}) -- nothing is made there' -f $foreign.Count, ($foreign -join ', '))) }
     $want = @($want | Where-Object { $dbs -contains $_ })
+    if ([string]$sl.ClientId -and -not $foreign.Count -and (-not $prev -or ($prev.Level -eq 'restore' -and $prev.State -eq 'restored'))) { $want = $dbs }   # never made here (3.1.124)
     $user = if ([string]$sl.UserName) { [string]$sl.UserName } elseif ($prev -and $prev.User) { $prev.User } else { $n.DefaultUser }
     if (-not $want.Count) { $lines.Add('support level: nothing to make again -- None removed no Support app user here (the support read''s user is made by the support read step)'); return (& $done 'restore' 'restored' '') }
     if (-not [string]$sl.ClientId) { $why.Add('no Support app recorded'); $lines.Add('WARNING: support level: the Support app''s user cannot be made again -- no Support app is recorded on this install'); foreach ($d in $want) { $app[$d] = 'failed' }; return (& $done 'restore' 'failed' '') }
@@ -1165,8 +1213,8 @@ function Invoke-SIDbInit {
           [string]$Version = '', [int]$LoginTries = 16, [int]$LoginWaitSeconds = 20, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           [scriptblock]$Now = { [datetime]::UtcNow }, [int[]]$DeadlockWaits = (Get-SIDbInitNames).DeadlockWaits,
           # framework §12.23: the release's folder (the engine code inventory the least-privilege step proves the role against);
-          # -SqlLpRequired / -SqlLpReady / -SqlLpAfterChange / -SqlLpTypes: test seams of that step
-          [string]$SIRoot = '', [object[]]$SqlLpRequired, [scriptblock]$SqlLpReady, [scriptblock]$SqlLpAfterChange, [string[]]$SqlLpTypes = @('E'))
+          # -SqlLpRequired / -SqlLpReady / -SqlLpTypes: test seams of that step
+          [string]$SIRoot = '', [object[]]$SqlLpRequired, [scriptblock]$SqlLpReady, [string[]]$SqlLpTypes = @('E'))
     $out = New-Object System.Collections.Generic.List[string]
     $say = { param($m) $out.Add([string]$m); $null = & $Log $m }
     $res = { param($code, $verdict, $rec) [pscustomobject]@{ ExitCode = $code; Verdict = $verdict; Lines = $out.ToArray(); Record = $rec } }
@@ -1260,7 +1308,7 @@ function Invoke-SIDbInit {
         if ($supportNone) { & $say 'the support level is None in the Invardia portal: no Invardia access is made in this run (the customer''s choice)' }
         # 3. the batches, in order
         $plan = Get-SIDbInitPlan -DbInput $in -Users $users -LedgerUsers $ledUsers -ProcedureInstalled $procInstalled -Consent $consent -SupportDatabases $others.ToArray() -ProConsent $proConsent -SupportNone $supportNone
-        foreach ($s in $plan.Skipped) { & $say ('not in this package: {0}' -f $s) }
+        foreach ($s in $plan.Skipped) { & $say $(if ($s -match 'an update takes no user away') { 'WARNING: not done: {0}' -f $s } else { 'not in this package: {0}' -f $s }) }
         $planned = @{}
         foreach ($bt in $plan.Batches) {
             try { & $send $bt.Database $bt.Sql $bt.Params $bt.Name; & $say ('done: {0}' -f $bt.Name); $planned[$bt.Step] = $true }
@@ -1280,8 +1328,8 @@ function Invoke-SIDbInit {
             try { $null = & $Sql $pro (Get-SIDbInitRecordSql -Name 'DbJobMoves') @{ Value = $mvVal; Version = $null; By = (Get-SIDbInitNames).Job } 'nonquery'; & $say ('identity move recorded: {0}' -f $mvVal) }
             catch { & $say ('WARNING: the identity move''s result could not be recorded: {0}' -f $_.Exception.Message) }
         }
-        # 3c. #1151 SEC-01: the Support app's STANDING db_owner taken off (only when the updater names it, only where the
-        # just-in-time path reads back in the same batch) -- never part of the verdict: a database that is not ready keeps it
+        # 3c. #1151 SEC-01: the Support app's STANDING db_owner read (only when the updater names it) -- never taken away by an
+        # update (3.1.124), never part of the verdict
         if ([string](Get-SIDbInitProp $in @('StandingOff'))) {
             $soDbs = @(@($pro) + @($others.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
             $so = Invoke-SIDbInitStandingOff -ClientId ([string]$in.StandingOff) -Sql $Sql -Databases $soDbs
@@ -1328,12 +1376,11 @@ function Invoke-SIDbInit {
                 if ($null -eq $req) {
                     $req = @()
                     if ($SIRoot -and (Get-Command -Name Get-SIEngineSqlReference -ErrorAction SilentlyContinue)) {
-                        try { $req = @(Get-SIEngineRequiredPermission -References (Get-SIEngineSqlReference -SIRoot $SIRoot)) } catch { & $say ('SQL least privilege: the engine code inventory could not be read ({0})' -f $_.Exception.Message); $req = @() }
+                        try { $req = (Get-SIEngineRequiredPermission -References (Get-SIEngineSqlReference -SIRoot $SIRoot)) } catch { & $say ('SQL least privilege: the engine code inventory could not be read ({0})' -f $_.Exception.Message); $req = @() }
                     }
                 }
                 $lpArgs = @{ DbInput = $in; Sql = $Sql; Required = @($req); AllowedTypes = $SqlLpTypes; Now = $Now }
                 if ($SqlLpReady) { $lpArgs.Ready = $SqlLpReady }
-                if ($SqlLpAfterChange) { $lpArgs.AfterChange = $SqlLpAfterChange }
                 $lpRes = Invoke-SIDbInitSqlLeastPrivilege @lpArgs
                 foreach ($l in @($lpRes.Lines)) { & $say $l }
                 $lpLine = Get-SISqlLpRecordLine -Record $(try { $lpRes.Record | ConvertFrom-Json } catch { $null })
@@ -1810,7 +1857,7 @@ function New-SIDbInitMembershipRecordValue {
 #  assignment permissions (PrivilegedAssignmentSchedule.ReadWrite / .Read .AzureADGroup -- tenant-wide, they could make
 #  anyone an active member of ANY PIM-managed group), nor the group's PIM policy read (RoleManagementPolicy.Read.AzureADGroup,
 #  used only for those assignments). It only READS the membership (Read-SIDbInitMembership). Where an install still holds
-#  them they are taken off with read-back (Remove-SIDbInitRetiredGraphRoles), else a support step.
+#  them they are said and stay (Read-SIDbInitRetiredGraphRoles; the owner, 2026-12-27: no right is taken away).
 # ---------------------------------------------------------------------------------------------------------------------
 
 function Get-SIDbInitGraphAppId { <# PURE. Microsoft Graph's application id (the same in every tenant). #> '00000003-0000-0000-c000-000000000000' }
@@ -1908,30 +1955,22 @@ function Get-SIDbInitAppRoleAssignmentRows {
     $out.ToArray()   # enumerated: wrap the call in @( )
 }
 
-function Remove-SIDbInitRetiredGraphRoles {
+function Read-SIDbInitRetiredGraphRoles {
     <#
-        G5a (SI #1253): the updater identity (-PrincipalId, its service principal's object id) keeps NONE of the retired
-        PIM-for-Groups permissions or the group's PIM policy read (Get-SIDbInitRetiredGraphRoleNames). Each one it still holds is DELETED
-        (servicePrincipals/{id}/appRoleAssignments/{assignment id}) and READ BACK. Run by setup (the person's sign-in) and by
-        the updater on every update (with its own token; deleting an app-role assignment needs a right the updater normally
-        does not hold -- then it is a support step: the support partner removes it through the Support app). Nothing else is
-        ever removed. Returns @{ Ok; State (clean | removed | partial | kept | not-checked); Removed; Failed; Kept; Lines }. Never
-        throws; a read that fails is "not checked", never "clean".
-        framework SEC-CHANGE-1 point 3: each one is a row of the approved list (the updater's retired rows), so it is removed only
-        when its row carries the unused proof (setup\_shared\SI-RightRemoval.ps1); without it the right is KEPT, said in one
-        line, and reported by the live-rights read. -RightsList: the list to decide by (default the shipped one; a test seam).
+        G5a (SI #1253): which of the retired PIM-for-Groups permissions and the group's PIM policy read
+        (Get-SIDbInitRetiredGraphRoleNames) does the updater identity (-PrincipalId, its service principal's object id) still
+        hold? READS ONLY: nothing grants them any more, and one that is still there is said in one line and STAYS (the owner,
+        2026-12-27: no right is taken away). Returns @{ Ok; State (clean | kept | not-checked); Kept; Lines }. Never throws; a
+        read that fails is "not checked", never "clean".
     #>
-    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, [scriptblock]$Sleep, [int]$ReadBackTries = 4,
-          $RightsList = '__shipped__')
-    $lines = New-Object System.Collections.Generic.List[string]
-    $removed = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
-    $kept = New-Object System.Collections.Generic.List[string]
-    $out = { param($ok, $st) [pscustomobject]@{ Ok = [bool]$ok; State = $st; Removed = $removed.ToArray(); Failed = $failed.ToArray(); Kept = $kept.ToArray(); Lines = $lines.ToArray() } }
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$PrincipalId, $RightsList = '__shipped__')
+    $lines = New-Object System.Collections.Generic.List[string]; $kept = New-Object System.Collections.Generic.List[string]
+    $out = { param($ok, $st) [pscustomobject]@{ Ok = [bool]$ok; State = $st; Kept = $kept.ToArray(); Lines = $lines.ToArray() } }
     $retired = @(Get-SIDbInitRetiredGraphRoleNames)
     try {
-        $sp = @(Get-SIDbInitProp (& $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id,appId,appRoles" -f (Get-SIDbInitGraphAppId)) $null) @('value') | Where-Object { $_ })[0]
+        $sp = @(Get-SIDbInitProp (& $Graph 'GET' ("https://graph.microsoft.com/beta/servicePrincipals?`$filter=appId eq '{0}'&`$select=id,appId,appRoles" -f (Get-SIDbInitGraphAppId)) $null) @('value') | Where-Object { $_ })[0]
         $spId = [string](Get-SIDbInitProp $sp @('id'))
-        if (-not $spId) { $lines.Add('the updater identity''s earlier permissions it no longer needs: NOT CHECKED (Microsoft Graph''s service principal was not found) -- the next update tries again'); return (& $out $false 'not-checked') }
+        if (-not $spId) { throw 'Microsoft Graph''s service principal was not found' }
         $byId = @{}
         foreach ($r in @(Get-SIDbInitProp $sp @('appRoles') | Where-Object { $_ })) {
             $v = [string](Get-SIDbInitProp $r @('value'))
@@ -1942,32 +1981,14 @@ function Remove-SIDbInitRetiredGraphRoles {
         $lines.Add(('the updater identity''s earlier permissions it no longer needs: NOT CHECKED ({0}) -- the next update tries again' -f ([string]$_.Exception.Message -replace '\s+', ' ')))
         return (& $out $false 'not-checked')
     }
-    if (-not $held.Count) { $lines.Add('the updater identity holds none of the permissions it no longer needs -- none left'); return (& $out $true 'clean') }
-    foreach ($h in $held) {
-        $name = [string]$byId[$h.AppRoleId]; $gone = $false; $why = ''
-        $dec = if (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) { Get-SIRightRemovalSafeDecision -List $RightsList -Role 'updater' -Value $name -Resource 'Microsoft Graph' -Identity 'the updater identity' }
-               else { [pscustomobject]@{ Allowed = $false; Line = ('kept: the updater identity still holds {0} (Microsoft Graph) -- the removal check (SI-RightRemoval.ps1) is not in this release''s files, so it is not removed (framework SEC-CHANGE-1)' -f $name) } }
-        if (-not $dec.Allowed) { $kept.Add($name); $lines.Add([string]$dec.Line); continue }
-        if ("$($dec.Line)".Trim()) { $lines.Add([string]$dec.Line) }
-        try {
-            if (-not $h.Id) { throw 'the assignment has no id' }
-            $null = & $Graph 'DELETE' ('https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignments/{1}' -f $PrincipalId, $h.Id) $null
-            for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
-                $now = @(Get-SIDbInitAppRoleAssignmentRows -Graph $Graph -PrincipalId $PrincipalId -ResourceId $spId | Where-Object { $_.Id -eq $h.Id -or $_.AppRoleId -eq $h.AppRoleId })
-                if (-not $now.Count) { $gone = $true; break }
-                if ($Sleep) { & $Sleep 5 }
-            }
-            if (-not $gone) { $why = 'still there after the removal' }
-        } catch { $why = ([string]$_.Exception.Message -replace '\s+', ' ') }
-        if ($gone) { $removed.Add($name); $lines.Add(('the updater identity''s Microsoft Graph permission {0} is removed (read back) -- it is no longer needed' -f $name)) }
-        else {
-            $failed.Add($name)
-            $refused = $why -match '(?i)\b403\b|Authorization_RequestDenied|Insufficient privileges|Forbidden'
-            if ($refused) { $lines.Add(('support step: the updater identity still holds the Microsoft Graph permission {0}, which it no longer needs -- it may not remove it itself; the support partner removes it through the Support app' -f $name)) }
-            else { $lines.Add(('the updater identity''s Microsoft Graph permission {0} was NOT removed ({1}) -- the next update tries again; if it stays, the support partner removes it through the Support app' -f $name, $why)) }
-        }
+    foreach ($name in @($held | ForEach-Object { [string]$byId[$_.AppRoleId] } | Sort-Object -Unique)) {
+        $kept.Add($name)
+        $lines.Add($(if (Get-Command -Name Get-SIRightKeptLine -ErrorAction SilentlyContinue) { Get-SIRightKeptLine -List $RightsList -Role 'updater' -Value $name -Resource 'Microsoft Graph' -Identity 'the updater identity' }
+                     else { 'kept: the updater identity still holds {0} (Microsoft Graph)' -f $name }))
     }
-    & $out ($failed.Count -eq 0) $(if ($failed.Count) { 'partial' } elseif (-not $removed.Count -and $kept.Count) { 'kept' } else { 'removed' })
+    if ($kept.Count) { return (& $out $true 'kept') }
+    $lines.Add('the updater identity holds none of the permissions it no longer needs')
+    & $out $true 'clean'
 }
 
 function Grant-SIDbInitUpdaterGraphRoles {
@@ -2022,13 +2043,10 @@ function Grant-SIDbInitUpdaterGraphRoles {
         $ok = ($missing.Count -eq 0)
         $d = if ($ok) { 'the updater identity holds the Microsoft Graph application permissions {0} (read back{1})' -f ((@($want | ForEach-Object Value)) -join ', '), $(if ($granted.Count) { '; granted now: ' + ($granted -join ', ') } else { '' }) }
              else { 'the updater identity does not hold {0} -- an Entra administrator grants them (Privileged Role Administrator, or the right to grant application permissions); then run setup again' -f ($missing -join ', ') }
-        # G5a: the retired PIM-for-Groups permissions taken off with the person's sign-in, read back (a leftover is said, it
-        # never fails the grant)
-        $ret = Remove-SIDbInitRetiredGraphRoles -Graph $Graph -PrincipalId $PrincipalId -Sleep $Sleep
+        # G5a: a retired PIM-for-Groups permission that is still there is said (it stays, and never fails the grant)
+        $ret = Read-SIDbInitRetiredGraphRoles -Graph $Graph -PrincipalId $PrincipalId
         foreach ($l in $ret.Lines) { $lines.Add($l) }
-        if ($ret.Removed.Count) { $d += ('; removed (no longer needed): {0}' -f ($ret.Removed -join ', ')) }
-        if ($ret.Failed.Count) { $d += ('; still held, no longer needed: {0} -- the support partner removes it through the Support app' -f ($ret.Failed -join ', ')) }
-        if (@($ret.Kept).Count) { $d += ('; kept (no unused proof recorded, framework SEC-CHANGE-1): {0}' -f (@($ret.Kept) -join ', ')) }
+        if (@($ret.Kept).Count) { $d += ('; kept, no longer needed: {0}' -f (@($ret.Kept) -join ', ')) }
         $o = & $out $ok $d
         $o | Add-Member -NotePropertyName Retired -NotePropertyValue $ret -Force
         $o
@@ -2063,13 +2081,13 @@ function Test-SIDbInitUpdaterGraphRoles {
     # here (Invardia takes them off)
     $jit = @(Get-SIDbInitRefusedGraphRoleNames -JustInTime)
     $extraJit = @($extra | Where-Object { $jit -contains $_ }); $extraNever = @($extra | Where-Object { $jit -notcontains $_ })
-    # G5a: the retired PIM-for-Groups permissions it still holds (the caller takes them off, Remove-SIDbInitRetiredGraphRoles)
+    # G5a: the retired PIM-for-Groups permissions it still holds (the caller says them, Read-SIDbInitRetiredGraphRoles)
     $retired = @(Get-SIDbInitRetiredGraphRoleNames | Where-Object { $h -contains $_ })
     $lines = New-Object System.Collections.Generic.List[string]
     if ($missing.Count) { $lines.Add(('WARNING: the updater identity does not hold the Microsoft Graph application permission(s) {0}, so it cannot read the database setup job''s membership of the SQL admin group -- setup grants them (the guided install, or setup\Start-SIDbInitJob.ps1 through the Support app); the update goes on' -f ($missing -join ', '))) }
     if ($extraNever.Count) { $lines.Add(('WARNING: the updater identity holds {0}, more than it needs -- an Entra administrator removes it' -f ($extraNever -join ', '))) }
     if ($extraJit.Count) { $lines.Add(('WARNING: the updater identity holds {0} standing, more than it needs -- never held standing, granted just in time by the Support app when a step needs it; the support partner removes it' -f ($extraJit -join ', '))) }
-    if ($retired.Count) { $lines.Add(('the updater identity still holds {0}, which it no longer needs (it only reads the membership) -- taken off now' -f ($retired -join ', '))) }
+    if ($retired.Count) { $lines.Add(('the updater identity still holds {0}, which it no longer needs (it only reads the membership) -- it stays' -f ($retired -join ', '))) }
     [pscustomobject]@{ Ok = ($missing.Count -eq 0); Missing = $missing; Extra = $extra; Retired = $retired; Lines = $lines.ToArray() }
 }
 

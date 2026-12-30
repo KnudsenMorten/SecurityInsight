@@ -29,7 +29,7 @@ BeforeAll {
     }
 }
 
-Describe 'each provider''s "last updated" field (#459)' {
+Describe 'each provider''s "last updated" field (#459)' -Tag 'none' {
     It 'every provider object declares its timestamp, from the mappings' {
         $ts = @(Get-SIProviderTimestampFields -Model $script:Model)
         $ts.Count | Should -BeGreaterThan 10

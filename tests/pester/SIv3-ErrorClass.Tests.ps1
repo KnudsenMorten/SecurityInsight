@@ -25,7 +25,7 @@ BeforeAll {
     $script:InstallId = '0f3c9a2e-5b7d-4c1a-9e8f-1a2b3c4d5e6f'
 }
 
-Describe 'the closed list' {
+Describe 'the closed list' -Tag 'none' {
     It 'is exactly the agreed list, in order, with unknown as the fallback' {
         @(Get-SIErrorClasses) | Should -Be @('graph-401', 'graph-403', 'defender-403', 'arm-403', 'kv-403', 'storage-403', 'sql-login', 'mi-unavailable',
             'throttled', 'platform-timeout', 'platform-5xx', 'kql-query-defect', 'table-missing', 'ingest-4xx', 'ingest-short-count', 'settings-error',

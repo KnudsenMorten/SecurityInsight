@@ -45,7 +45,7 @@ BeforeAll {
     }
 }
 
-Describe 'REAL SQL: the grant record and the live sets (#1764, SQL-VA-BASELINE-1)' -Skip:(-not $script:HasSql) {
+Describe 'REAL SQL: the grant record and the live sets (#1764, SQL-VA-BASELINE-1)' -Tag 'database' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:SetupError = $null
         try {

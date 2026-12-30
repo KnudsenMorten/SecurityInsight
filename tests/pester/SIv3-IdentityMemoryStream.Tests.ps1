@@ -47,7 +47,7 @@ BeforeAll {
     $script:DefsJson = ConvertTo-Json -InputObject @($defs) -Depth 8 -Compress
 }
 
-Describe '1a. the role-assignment read keeps role names only -- built-ins once per run (customer B: 1,195 subscriptions)' {
+Describe '1a. the role-assignment read keeps role names only -- built-ins once per run (customer B: 1,195 subscriptions)' -Tag 'none' {
     BeforeEach { $global:SI_AzRestState = $null; $script:DefReads = 0 }
     BeforeAll {
         # a fake ARM: the definition list (fresh objects per call, like a real answer), five assignments per subscription

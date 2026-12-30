@@ -85,7 +85,7 @@ BeforeAll {
     }
 }
 
-Describe '(a) a FAILED execution without endTime (the real ARM shape) is a finished run' {
+Describe '(a) a FAILED execution without endTime (the real ARM shape) is a finished run' -Tag 'none' {
     It 'the ARM shape really has no endTime -- the test does not seed one' {
         $e = Arm-Exec 'caj-si-identity-producer-s9npjjh' 'Failed' $script:T0
         $e.properties.PSObject.Properties['endTime'] | Should -BeNullOrEmpty

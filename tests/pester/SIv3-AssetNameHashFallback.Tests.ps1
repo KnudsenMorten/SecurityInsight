@@ -17,7 +17,7 @@ BeforeAll {
     }
 }
 
-Describe 'the hash fallback separates what the tail cannot' {
+Describe 'the hash fallback separates what the tail cannot' -Tag 'none' {
     It 'five same-named vnets in same-named RGs across subscriptions all end up UNIQUE' {
         $rows = @(1..5 | ForEach-Object { New-Row 'vnet-hub' ("/subscriptions/sub-$_/resourcegroups/rg-net/providers/microsoft.network/virtualnetworks/vnet-hub") 'rg-net' })
         $s = Resolve-SIAssetNameCollisions -Rows $rows -Discriminators @('AzResourceGroup')

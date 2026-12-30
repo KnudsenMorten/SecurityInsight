@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe 'Invardia''s Community route (owner + Invardia + PIM, 2026-10-28)' {
+Describe 'Invardia''s Community route (owner + Invardia + PIM, 2026-10-28)' -Tag 'none' {
     It 'the route is GET <base>/api/updates/securityinsight/community/<ring>' {
         Get-SICommunityManifestUri -BaseUrl 'https://invardia.com/' -Ring 2 | Should -BeExactly 'https://invardia.com/api/updates/securityinsight/community/2'
     }

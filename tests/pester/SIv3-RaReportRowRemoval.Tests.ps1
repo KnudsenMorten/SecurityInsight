@@ -180,7 +180,7 @@ FROM n;
 '@
 }
 
-Describe '#1397 (1) the removal: the 3.1.51 batching, done only when proven -- only that report of that collection' {
+Describe '#1397 (1) the removal: the 3.1.51 batching, done only when proven -- only that report of that collection' -Tag 'database' {
     BeforeEach { $script:RAStreamBatchSize = @{} }
 
     It 'removes exactly the report''s rows of the collection; another report, another collection untouched' {

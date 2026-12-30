@@ -60,7 +60,7 @@ $global:SITestCmdbScriptRan = 'shipped'
     }
 }
 
-Describe 'the CMDB refresh in the Schedule stage after an update that left 2.2 files behind' {
+Describe 'the CMDB refresh in the Schedule stage after an update that left 2.2 files behind' -Tag 'none' {
     BeforeEach {
         $global:SITestCmdbScriptRan = $null
         $global:SI_EnableCmdbProvider = $true

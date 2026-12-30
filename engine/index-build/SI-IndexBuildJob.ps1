@@ -354,6 +354,9 @@ function Get-SIIndexBuildJobHolder {
     'caj-si-index-build:{0}' -f $x
 }
 
+# said when the look at the updater job is refused or fails: which permission, and that nothing stored is touched
+$script:SIIndexBuildUnreadText = 'whether an update waits or runs could not be read ({0}); the updater identity needs Contributor on the resource group for it, and what is stored stays as it is'
+
 function Get-SIIndexBuildUpdateFirst {
     <#
         PURE. Does an update go first? -Job: the updater job as ARM returns it (its tag si-update-waits = the wait mark the
@@ -525,6 +528,9 @@ function Invoke-SIIndexBuildJob {
         $pf = Get-SIIndexBuildPausedFirst -Row $row -Ops @(if ($allOps) { $allOps.Ops }) -OpsKnown ([bool]($allOps -and $allOps.Known)) -Rows $rows -Shipped $shipped
         $siIxJobCtx.Aborts = @($pf.Aborts)
         if ($pf.Action -eq 'wait') { & $end 'not-now' ('not now -- {0}; the next idle window looks again' -f $pf.Why); return }
+        # 3.1.115 review A-B1: the build on the table is the partition move's own -- the index waits for the move (its row stays
+        # waiting; the runner gives the idle windows to the partition step while the move is underway), never a 'not now' loop
+        if ($pf.Action -eq 'partitions') { & $end 'waiting' $pf.Why; return }
         if ($pf.Action -eq 'resume') {
             & $say $pf.Why
             $row = $pf.Row; $siIxJobCtx.Row = $row
@@ -567,7 +573,7 @@ function Invoke-SIIndexBuildJob {
         # ---- 2. THE UPDATE GOES FIRST: before anything is taken ----
         $siIxJobCtx.Step = 'look for an update'
         $u = ''
-        try { $u = & $updateFirst } catch { $u = ('whether an update waits could not be read ({0})' -f $_.Exception.Message) }
+        try { $u = & $updateFirst } catch { $u = ($script:SIIndexBuildUnreadText -f $_.Exception.Message) }
         if ("$u".Trim()) { & $end 'not-now' ('not now -- {0}; the update goes first, {1} waits for the next idle window' -f $u, $row.Name); return }
         $siIxJobCtx.Step = 'look for another index build'
         $other = ''; try { $o = & $seam 'OtherRunning'; if ($o) { $other = [string](& $o) } } catch { $other = '' }
@@ -578,7 +584,7 @@ function Invoke-SIIndexBuildJob {
         $g = if ($gs) { & $gs $Holder } else { Invoke-SIUpdaterRunGate -Store $Store -Holder $Holder -What ('the index build of SecurityInsight: {0}' -f $row.Name) -BusyRetries 0 -TakeFrom '' }
         if (-not $g -or -not $g.Go) { & $end 'not-now' ('not now -- {0}; the pipeline runner starts it again at its next idle wake-up' -f $(if ($g) { $g.Reason } else { 'the install''s lock could not be asked for' })); return }
         $siIxJobCtx.LockTaken = [bool]$g.LockTaken
-        $u = ''; try { $u = & $updateFirst } catch { $u = ('whether an update waits could not be read ({0})' -f $_.Exception.Message) }
+        $u = ''; try { $u = & $updateFirst } catch { $u = ($script:SIIndexBuildUnreadText -f $_.Exception.Message) }
         if ("$u".Trim()) { & $end 'not-now' ('not now -- {0}; the update goes first, {1} waits for the next idle window' -f $u, $row.Name); return }
         # ---- 3a. 3.1.85 the ORPHANED paused builds (Get-SIIndexBuildPausedFirst: not an index SecurityInsight ships) are ABORTED
         # first -- the clear run's own statement, row reset and audit row (Invoke-SIResumableOrphanClear), one WARN line each.
@@ -894,6 +900,46 @@ function Invoke-SIIndexBuildJob {
                        Index = $(if ($siIxJobCtx.Row) { $siIxJobCtx.Row.Name } else { '' }) }
 }
 
+function Get-SIIndexBuildQueuedRunSql {
+    <# PURE. 3.1.121: how many runs wait in the pipeline's queue (0 without the table). #>
+    "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.PipelineQueue') IS NULL SELECT 0; ELSE SELECT COUNT(*) FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND State = N'Queued';"
+}
+
+function Get-SIIndexBuildRunWaits {
+    <#
+        3.1.121: why a rebuild that cannot pause makes way for a run ('' = none waits): a run in the pipeline's queue or -- on an
+        install whose jobs run on their own schedules, which has no queue -- a collection that has started (the rule its start is
+        decided by: Get-SIPartitionInPlaceRunWindowSql). NOT READ IS NOT "NONE WAITS": while the rebuild runs it is asked again, and
+        after UnreadSeconds of failed reads in a row the answer is UnreadText -- the rebuild stops itself; before its start (-Start)
+        three tries. -Context: the run's (Store, Seams, Log, AskEvery, UnreadSince). Never throws.
+    #>
+    param([Parameter(Mandatory)]$Context, [bool]$Start)
+    $P = $script:SIPartitionInPlace
+    $limit = if ($Context.Seams['UnreadSeconds']) { [int]$Context.Seams['UnreadSeconds'] } else { [int]$P.UnreadSeconds }
+    for ($try = 1; ; $try++) {
+        try {
+            $why = ''
+            if ($Context.Seams['RunWaits']) { $why = [string](& $Context.Seams['RunWaits']) }
+            elseif ([int](& $Context.Store.Invoke (Get-SIIndexBuildQueuedRunSql) @{} 'scalar') -gt 0) { $why = 'a run waits in the queue' }
+            else {
+                $rw = ConvertTo-SIPartitionMoveRows (& $Context.Store.Invoke (Get-SIPartitionInPlaceRunWindowSql) @{ Stale = [string]$P.StaleMinutes; LoadHours = [string]$P.LoadHours } 'reader') | Select-Object -First 1
+                if ($null -eq $rw) { throw 'the run record gave no answer' }
+                if ([int](Get-SIPartitionMoveValue $rw 'Schedules') -eq 1 -and [int](Get-SIPartitionMoveValue $rw 'Running') -gt 0) { $why = 'a collection has started' }
+            }
+            $Context.UnreadSince = $null
+            return $why
+        } catch {
+            if ($null -eq $Context.UnreadSince) {
+                $Context.UnreadSince = [datetime]::UtcNow
+                try { $null = & $Context.Log ('index build: {0} ({1}) -- asked again' -f $P.UnreadText, $_.Exception.Message) } catch { }
+            }
+        }
+        if (-not $Start) { return $(if (([datetime]::UtcNow - $Context.UnreadSince).TotalSeconds -ge $limit) { $P.UnreadText } else { '' }) }
+        if ($try -ge 3) { $Context.UnreadSince = $null; return $P.UnreadText }
+        Start-Sleep -Seconds ([Math]::Min(5, [int]$Context.AskEvery))
+    }
+}
+
 function Invoke-SIIndexBuildPartitionRun {
     <#
         #1317 ONE run of the job for THE COLLECTION PARTITIONS (engine\pro-settings\SI-ProPartitionMove.ps1
@@ -905,13 +951,14 @@ function Invoke-SIIndexBuildPartitionRun {
             INDEX-BUILD outcome=<built|paused|nothing|not-now|failed|stopped> index=collection-partitions
         built = everything that waited is done; paused = it goes on in the next idle window; nothing = nothing waited.
         -Seams as Invoke-SIIndexBuildJob's (UpdateFirst, OtherRunning, Gate, Beat, ExitGate) plus
+          UpdaterCron { } -> the updater job's timer (5 fields, UTC; '' = not known);
           Partitions { param($DeadlineUtc, $ShouldStop, $Keep) } -> Invoke-SIPartitionHousekeeping's result (tests); AskSeconds (int)
         Returns @{ ExitCode; Outcome; Line; Index }.
     #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Holder, $Request, [hashtable]$Seams = @{}, [scriptblock]$Log = { param($m) Write-Host $m },
           [datetime]$NowUtc = [datetime]::UtcNow)
     $siPtCtx = [pscustomobject]@{ Store = $Store; Holder = $Holder; Seams = $Seams; C = (Get-SIIndexBuildContract); Log = $Log
-                                  Outcome = ''; Line = ''; Step = 'start'; LockTaken = $false; LastAsk = [datetime]::MinValue; LastWhy = ''; AskEvery = 15 }
+                                  Outcome = ''; Line = ''; Step = 'start'; LockTaken = $false; LastAsk = [datetime]::MinValue; LastWhy = ''; AskEvery = 15; UnreadSince = $null }
     # how often the update / the lock is read while it works: CheckSeconds (a test seam AskSeconds may shorten it)
     $siPtCtx.AskEvery = [Math]::Max(1, $(if ($Seams.ContainsKey('AskSeconds') -and $Seams['AskSeconds']) { [int]$Seams['AskSeconds'] } else { [int]$siPtCtx.C.CheckSeconds }))
     $say = { param([string]$m) try { $null = & $siPtCtx.Log ('index build: ' + $m) } catch { } }
@@ -952,8 +999,20 @@ function Invoke-SIIndexBuildPartitionRun {
         $siPtCtx.Step = 'collection partitions'
         & $say ('the collection partitions -- in an idle window, up to {0}' -f (Format-SIIndexDuration $minutes))
         $ps = & $seam 'Partitions'
+        # 3.1.121: a rebuild that cannot pause runs on its own connection and is stopped for an update (the stop question) and for a
+        # run that waits in the queue: neither ever waits for it
+        $siPtOneGo = $null
+        if ($Store.PSObject.Properties['Open'] -and $Store.Open) {
+            $siPtOneGo = @{ Open = $Store.Open; BeatSeconds = [Math]::Min(15, $siPtCtx.AskEvery); RunWaits = { param([bool]$Start) Get-SIIndexBuildRunWaits -Context $siPtCtx -Start $Start }
+                            # 3.1.130 (#1912): the updater's own timer ('' = not known): a rebuild starts only where it fits between two of its starts
+                            UpdaterCron = { $siPtCron = ''; try { if ($siPtCtx.Seams['UpdaterCron']) { $siPtCron = [string](& $siPtCtx.Seams['UpdaterCron']) } } catch { $siPtCron = '' }; $siPtCron }
+                            # 3.1.129: the table still answers others (a time limit of its own: a question that waits is the answer)
+                            Answers = { $null = & $siPtCtx.Store.Invoke (Get-SIPartitionOthersProbeSql) @{} 'scalar' ([int]$script:SIPartitionInPlace.ProbeSeconds); $true } }
+        }
+        # (3.1.121: names of its own only -- the step has a $say too, and a handed-over { & $say } called itself there: no line came out)
+        $siPtLog = { param($m) $null = & $siPtCtx.Log ('index build: ' + $m) }
         $r = if ($ps) { & $ps $deadline $shouldStop ([int]$Request.Keep) }
-             else { Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $deadline -ShouldStop $shouldStop -Keep ([int]$Request.Keep) -Log { param($m) & $say $m } -Holder $Holder -Compress $true }
+             else { Invoke-SIPartitionHousekeeping -Invoke $Store.Invoke -DeadlineUtc $deadline -ShouldStop $shouldStop -Keep ([int]$Request.Keep) -Log $siPtLog -Holder $Holder -Compress $true -OneGo $siPtOneGo }
         $removed = @($r.Removed).Count; $left = @($r.Left).Count
         $sum = '{0} retired collection(s) left by their partition, {1} left to the paced removal' -f $removed, $left
         switch ([string]$r.Status) {
@@ -1086,8 +1145,11 @@ function Invoke-SIIndexBuildJobEnsure {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Lists, [Parameter(Mandatory)][string]$SubscriptionId,
           [Parameter(Mandatory)][string]$ResourceGroup, [string]$Server, [string]$Database, [string]$UpdaterJob = 'caj-si-updater',
-          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 30)
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Polls = 30,
+          # #1864: SETUP moves this job to the engine jobs' image too (the roll does it in an update); a run going on is not stopped
+          [switch]$EngineImage)
     $n = Get-SIIndexBuildJobNames
+    $imgOf = { param($j) [string](Get-SIIndexBuildJobProp (@(Get-SIIndexBuildJobProp $j @('properties', 'template', 'containers'))[0]) @('image')) }
     $res = { param($ok, $a, $why) [pscustomobject]@{ Ok = $ok; Action = $a; Reason = $why } }
     try {
         if (-not "$Server".Trim() -or -not "$Database".Trim()) { return (& $res $true 'not-ready' 'the index build job: this install has no Pro database -- nothing to build') }
@@ -1104,12 +1166,13 @@ function Invoke-SIIndexBuildJobEnsure {
                     -IdentityId $mi.Id -IdentityClientId $mi.ClientId -Server $Server -Database $Database -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $UpdaterJob
         $path = '{0}/{1}?api-version={2}' -f $base, $n.Job, $n.AppApi
         $cur = & $Arm 'GET' $path $null
-        if ($cur -and (Test-SIIndexBuildJobReadBack -Job $cur -Body $body).Ok) { return (& $res $true 'kept' ('the index build job {0} is there as it must be (read back)' -f $n.Job)) }
+        $moveImage = [bool]($EngineImage -and $cur -and (& $imgOf $cur) -cne [string]$tpl.Image)
+        if ($cur -and -not $moveImage -and (Test-SIIndexBuildJobReadBack -Job $cur -Body $body).Ok) { return (& $res $true 'kept' ('the index build job {0} is there as it must be (read back)' -f $n.Job)) }
         # an existing job keeps the image the roll gave it (the fingerprint leaves the image out)
-        if ($cur) { $img = [string](Get-SIIndexBuildJobProp (@(Get-SIIndexBuildJobProp $cur @('properties', 'template', 'containers'))[0]) @('image')); if ($img -match '/si-orchestrator[:@]') { $body.properties.template.containers[0].image = $img } }
+        if ($cur -and -not $moveImage) { $img = [string](Get-SIIndexBuildJobProp (@(Get-SIIndexBuildJobProp $cur @('properties', 'template', 'containers'))[0]) @('image')); if ($img -match '/si-orchestrator[:@]') { $body.properties.template.containers[0].image = $img } }
         # the marks of that image stay with it (the version it was built from, its digest)
         if (Get-Command -Name Set-SIBodyImageMarks -ErrorAction SilentlyContinue) {
-            $from = if ($cur) { $cur } else { @($jobs | Where-Object { [string](Get-SIIndexBuildJobProp $_ @('name')) -eq $tpl.Name })[0] }
+            $from = if ($cur -and -not $moveImage) { $cur } else { @($jobs | Where-Object { [string](Get-SIIndexBuildJobProp $_ @('name')) -eq $tpl.Name })[0] }
             Set-SIBodyImageMarks -Body $body -CodeVersion (Get-SIResourceTag -Resource $from -Name (Get-SIImageMarkNames).Code)
         }
         $null = & $Arm 'PUT' $path $body
@@ -1117,6 +1180,7 @@ function Invoke-SIIndexBuildJobEnsure {
         for ($i = 0; $i -lt [Math]::Max(1, $Polls); $i++) {
             $job = & $Arm 'GET' $path $null
             $rb = Test-SIIndexBuildJobReadBack -Job $job -Body $body
+            if ($rb.Ok -and $moveImage -and (& $imgOf $job) -cne [string]$tpl.Image) { $rb = [pscustomobject]@{ Ok = $false; Problem = 'it still names the older image' } }
             $ps = [string](Get-SIIndexBuildJobProp $job @('properties', 'provisioningState'))
             if ($rb.Ok -or $ps -in 'Failed', 'Canceled') { break }
             & $Sleep 10

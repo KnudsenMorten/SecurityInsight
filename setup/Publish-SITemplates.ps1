@@ -206,7 +206,10 @@ $splitShipped = $fullShipped -and ($split -or $InstallCurrent)
 $result = [ordered]@{ Mode = 'plan'; Source = $source; Version = ''; PackVersion = ''; Fingerprint = ''; Baseline = ''; Recorded = ''; Moved = $false; Initial = $false
     Allowed = $false; Changes = @(); Written = 0; Verified = $false; Reason = ''; SelectionFingerprint = ''; Methods = @(); Selected = @(); Affected = 0; Staged = ''
     PackName = ''; Decision = ''; InstalledPack = ''; PackStatus = ''; Migration = $null; CommitId = ''
-    Split = [bool]$split; Auto = $false; CodeVersion = $codeVersion; KeptMicrosoft = $false; Direct = [bool]$InstallCurrent; Class = @($Class | Where-Object { $_ }) }
+    Split = [bool]$split; Auto = $false; CodeVersion = $codeVersion; KeptMicrosoft = $false; Direct = [bool]$InstallCurrent; Class = @($Class | Where-Object { $_ })
+    # (3.1.116) the names of the release's OWN items that do not validate -- in the plan too: the updater holds the update on them
+    # BEFORE the roll (a customer's own change is an override beside the templates and is never in this list)
+    Refused = @() }
 $finish = {
     param($mode, $reason)
     $result.Mode = $mode; $result.Reason = $reason
@@ -333,6 +336,7 @@ switch ($source) {
         Write-Host ("[INFO] roll back to {0}{1}: {2} item(s) found in the template revisions" -f $RollbackToVersion, $(if ($Class) { ' (' + (@($Class) -join ', ') + ' content only)' } else { '' }), $rows.Count)
     }
 }
+$result.Refused = @($refused | Where-Object { $_ } | ForEach-Object { [string]$_.Name })
 # ---- risk factor model v2: the customer's overrides keyed the pre-v2 way follow the new keys (CONVERGE-DEFAULTS) ---------
 # A risk index override under a 2.2 key, a factor override with 'stage' and without the v2 fields, an override of a removed
 # factor: translated through the shipped translation table, the customer's values kept (engine\pro-settings\
@@ -342,7 +346,7 @@ if ($Apply -and $fullShipped -and $Store) {
         $ovm = Invoke-SIProOverrideMigration -Store $Store -SIRoot $siRoot -Templates (@($existing) + @($rows))
         $result['OverrideMigration'] = [pscustomobject]@{ Applied = @($ovm.Applied).Count; Refused = @($ovm.Refused).Count }
         foreach ($a in @($ovm.Applied)) { Write-Host ("[OK]   your override {0}/{1}: {2}" -f $a.Kind, $a.OldKey, $a.Reason) }
-        foreach ($x in @($ovm.Refused)) { Write-Host ("[WARN] your override {0}/{1} was left as it was -- it does not validate after translation: {2}" -f $x.Action.Kind, $x.Action.OldKey, $x.Reason) -ForegroundColor Yellow }
+        foreach ($x in @($ovm.Refused)) { Write-Host ("[WARN] your override {0}/{1} was left as it was: {2}" -f $x.Action.Kind, $x.Action.OldKey, $x.Reason) -ForegroundColor Yellow }
     } catch { Write-Host ("[WARN] your overrides could not be checked for the risk factor model v2 ({0}) -- they are unchanged; the next update tries again" -f $_.Exception.Message) -ForegroundColor Yellow }
 }
 # #405 + owner decision 2026-10-11: what THIS code does with a template pack -- every pack installs automatically (also

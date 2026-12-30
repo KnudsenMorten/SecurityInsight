@@ -79,7 +79,7 @@ BeforeAll {
 
 AfterAll { foreach ($g in @($script:Globals) + @('BuildSummaryByAI', 'OpenAI_apiKey', 'OpenAI_endpoint', 'OpenAI_deployment', 'OpenAI_apiVersion', 'OpenAI_MaxTokensPerRequest', 'SIv3OpenAIWorld')) { Remove-Variable -Name $g -Scope Global -ErrorAction SilentlyContinue } }
 
-Describe '#1102 a PRIVATE install gets no Azure OpenAI account with public access' {
+Describe '#1102 a PRIVATE install gets no Azure OpenAI account with public access' -Tag 'none' {
     It 'its database server reads public access Disabled, no account: REFUSED in one line, no create / patch call, AI stays off' {
         New-World -Pna 'Disabled' -Account $null
         $out = Invoke-OpenAIScript

@@ -33,7 +33,7 @@ BeforeAll {
     }
 }
 
-Describe 'the beat itself (Start-SIWaitBeat / Stop-SIWaitBeat)' {
+Describe 'the beat itself (Start-SIWaitBeat / Stop-SIWaitBeat)' -Tag 'database' {
     AfterEach { $global:SI_WaitBeatOff = $null }
     It 'beats while the call runs, and each line names what it waits on and since when' {
         $b = Start-SIWaitBeat -What 'the database sqldb-si-pro (nonquery): UPDATE sidata.Finding SET' -FirstMs 100 -EveryMs 100 -Quiet
@@ -216,7 +216,7 @@ Describe '#1670 (b) (c) the mark for every real seam, and a call that is no wait
         $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\pro-data\_shared\SI-DataRemediationTask.ps1'))
         $src | Should -Match ([regex]::Escape("`$null = & `$Invoke `$null @{ SIWaitBeat = 'off' } 'session' `$onSession"))
         $say = $src.IndexOf("the findings'' inputs are read and staged now")
-        $run = $src.IndexOf('$inp = @(@(& $Invoke (Get-SIRemediationTaskInputSql')
+        $run = $src.IndexOf('$inp = & $readInp $narrow')
         $say | Should -BeGreaterThan 0; $run | Should -BeGreaterThan $say
     }
 }

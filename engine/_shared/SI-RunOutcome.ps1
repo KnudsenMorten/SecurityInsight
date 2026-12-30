@@ -132,6 +132,9 @@ function Get-SIRunOutcome {
                 $reason = Merge-SIExitReason $reason 'success-partial'
                 [void]$msgs.Add(('{0}: {1}' -f $n, [string]$r.Summary))
             }
+            # evidence one rule could not read (a refused right, a query too big): SAID on the END record, the run stays
+            # whole -- held for one rule, the install would stay on old data for as long as the cause stands (review 3.1.124)
+            if ($r.PSObject.Properties['NotRead'] -and @($r.NotRead).Count) { [void]$msgs.Add(('not-read: {0}' -f ((@($r.NotRead) -join ' / ') -replace '\s+\|\s+', ' / '))) }
         }
     }
     foreach ($note in @($IngestNotes)) {
@@ -335,9 +338,10 @@ function Add-SIEntraRolesPartialNote {
 }
 
 function Test-SIRolesOnlyPartialMessage {
-    <# PURE. Is a run's END message made ONLY of role-read notes (each ' | ' part starts 'entra-roles-partial:')? '' = no. #>
+    <# PURE. Is a run partial ONLY for its role read: every ' | ' part of its END message an 'entra-roles-partial:' note (parts that
+       never make a run partial, 'not-read:', do not count)? '' = no. #>
     param([AllowNull()][AllowEmptyString()][string]$Message)
-    $parts = @(([string]$Message) -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $parts = @(([string]$Message) -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^not-read:' })
     if ($parts.Count -eq 0) { return $false }
     foreach ($p in $parts) { if ($p -notmatch '^entra-roles-partial:') { return $false } }
     $true

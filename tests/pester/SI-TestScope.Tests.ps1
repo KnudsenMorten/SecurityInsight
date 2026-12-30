@@ -26,7 +26,7 @@ BeforeAll {
     }
 }
 
-Describe 'the gate knows which tree it is in' {
+Describe 'the gate knows which tree it is in' -Tag 'none' {
 
     It 'THIS tree reads as what it is -- a tree with a publish manifest is never taken for a public copy' {
         $scope = Get-SITestScope -SIRoot $script:SIRoot

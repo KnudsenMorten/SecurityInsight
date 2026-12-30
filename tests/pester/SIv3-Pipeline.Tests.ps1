@@ -60,7 +60,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_Pipeline_StartTime = $script:SavedStart; $global:SI_Pipeline_TimeZone = $script:SavedTz }
 
-Describe 'the Daily pipeline (the default)' {
+Describe 'the Daily pipeline (the default)' -Tag 'none' {
     It 'is Collect -> Correlate -> Deliver, in the dependency order, each stage one step after the other (azure + endpoint together)' {
         $d = New-SIDefaultJobFlow -Installed $script:All -Map $script:Map
         $d.Schema | Should -Be 2; $d.Name | Should -Be 'Daily pipeline'

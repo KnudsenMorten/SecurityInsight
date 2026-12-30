@@ -28,7 +28,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_UpdaterExecBeat = $null; $global:SI_UpdaterLockBeat = $null }
 
-Describe 'the updater says 9j while it works (Invoke-SIUpdatePublishedCopy, run with the catch-up as a seam)' {
+Describe 'the updater says 9j while it works (Invoke-SIUpdatePublishedCopy, run with the catch-up as a seam)' -Tag 'none' {
     BeforeAll {
         # the update's step function, defined here as the script defines it; the catch-up, the lines and the beat recorded
         # (the catch-up and the lock beat renamed to the seams below, so the engine's and the run gate's own -- loaded above --

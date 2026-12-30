@@ -1,13 +1,27 @@
 @* The remediation tasks of ONE asset (the asset page, the CI page) or of ONE finding (the finding page): open first, the
    total always said, every page reachable (paged in SQL). Pages/Remediations/AssetTasks.cs reads them. *@
 @model SI.Management.Web.Pages.Remediations.AssetTasksView
+@using SI.Management.Core.ProData
 @using SI.Management.Web.Pages.Remediations
+@inject ICollectionViews TaskViews
 @{
     var v = Model;
+    // which run the tasks are from, when it is not the one shown (TasksRun.cs); not read = nothing is said
+    var of = new TasksRunOf(null, null, v.CollectionId);
+    if (v.Note is null && v.CollectionId is { Length: > 0 } cid)
+    {
+        try
+        {
+            var st = (await TaskViews.GridAsync(new GridQuery(RemediationTaskReports.State, new Dictionary<string, object?> { ["CollectionId"] = cid }, cid + "|remtaskstate", new GridRequest { Size = 25 }), Context.RequestAborted)).Data.Rows.FirstOrDefault();
+            if (st is not null) { of = new TasksRunOf(AssetTasksView.Text(st, "MarkedId"), st.TryGetValue("MarkedTime", out var mt) ? mt as DateTime? : null, cid); }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
+    }
     string T(IReadOnlyDictionary<string, object?> r, string k) => AssetTasksView.Text(r, k);
 }
 <section class="card" aria-labelledby="h-tasks-@v.For" data-remediation-tasks="@v.For" data-tasks-total="@v.Total">
     <h2 id="h-tasks-@v.For">@(v.Finding ? "Remediation task" + (v.Total == 1 ? "" : "s") + " of this finding" : "Remediation tasks") (@(v.Finding ? Fmt.Int(v.Total) : Found.AtLeast(v.Total)))</h2>
+    <partial name="~/Pages/Remediations/_TasksRun.cshtml" model="of" />
     @if (v.Note is not null)
     {
         <p class="hint" data-tasks-note>@v.Note</p>

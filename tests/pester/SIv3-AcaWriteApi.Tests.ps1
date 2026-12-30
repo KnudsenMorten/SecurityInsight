@@ -21,7 +21,7 @@ BeforeAll {
     $script:App = 'https://management.azure.com/subscriptions/s/resourceGroups/r/providers/Microsoft.App/containerApps/ca-si-management'
 }
 
-Describe 'ACA-WRITE-API-1: the source' {
+Describe 'ACA-WRITE-API-1: the source' -Tag 'none' {
     It 'ACA-WRITE-API-1: no .ps1 or .cs of SecurityInsight writes a Container Apps job or app with a literal api-version below 2025-01-01' {
         $bad = New-Object System.Collections.Generic.List[string]
         $seen = New-Object System.Collections.Generic.List[string]

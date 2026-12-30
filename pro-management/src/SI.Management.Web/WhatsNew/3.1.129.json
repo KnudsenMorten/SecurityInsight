@@ -1,0 +1,29 @@
+{
+  "version": "3.1.129",
+  "date": "2026-12-28",
+  "type": "fix-only",
+  "summary": "The rebuild of the findings table makes way for everything else, and every update checks that all jobs are there.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The findings table stays available",
+      "text": "While the table with your findings is rebuilt, a run or a page may need it. If they wait for about a minute, the rebuild stops, nothing is lost, and it tries again another day."
+    },
+    {
+      "title": "Every job is there",
+      "text": "An update now checks every job and adds the daily backup of your settings where it was missing. It names a job it cannot add."
+    },
+    {
+      "title": "The settings backup is checked",
+      "text": "The daily backup of your settings is read back before it counts as taken."
+    },
+    {
+      "title": "A failed read closes no ticket",
+      "text": "When SecurityInsight cannot read which findings were joined with another one, it counts none of them as fixed. Tickets stay open until a run that can read it."
+    },
+    {
+      "title": "Support can read the settings",
+      "text": "Where you allow support, its read-only access now includes your settings, so a question is answered sooner. Secrets are not part of it: a setting holds only the name of the secret."
+    }
+  ]
+}

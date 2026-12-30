@@ -45,6 +45,8 @@
     PS 5.1 compatible -- this folder is shared with the VM launchers, which run
     on Windows PowerShell 5.1. No ?. / ?? / ternary.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../engine/_shared/SI-AzRest.ps1') }
@@ -121,7 +123,7 @@ function New-SIRunLogStorageContext {
             . $StorageContextScript
         }
 
-        $account = [Environment]::GetEnvironmentVariable('SI_STORAGE_ACCOUNT')
+        $account = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key storageAccount })
         if ([string]::IsNullOrWhiteSpace($account)) { $account = [string]$global:SI_StorageAccount }
         if ([string]::IsNullOrWhiteSpace($account)) { return $null }
 

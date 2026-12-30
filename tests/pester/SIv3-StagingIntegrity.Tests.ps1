@@ -29,7 +29,7 @@ BeforeAll {
     $script:StagesDir = Join-Path $ap 'stages'
 }
 
-Describe 'single-process staging behaves like blob staging' {
+Describe 'single-process staging behaves like blob staging' -Tag 'none' {
     BeforeEach {
         $global:SI_SingleProcess = $true
         $script:SIStageCache = @{}

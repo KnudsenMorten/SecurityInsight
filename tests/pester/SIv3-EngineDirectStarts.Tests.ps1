@@ -116,7 +116,7 @@ BeforeAll {
     $script:Files = Get-DSFiles
 }
 
-Describe 'the engine starts, stops and writes no job of another identity outside the named fallbacks' {
+Describe 'the engine starts, stops and writes no job of another identity outside the named fallbacks' -Tag 'none' {
     It 'every place in the engine''s code is in the list, exactly once, with its guard' -ForEach @(@{ Places = $script:Places }) {
         $script:Files.Count | Should -BeGreaterThan 100
         $r = Compare-DSPlaces $script:Files $Places

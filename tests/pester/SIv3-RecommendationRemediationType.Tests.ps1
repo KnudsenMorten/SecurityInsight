@@ -25,7 +25,7 @@ BeforeAll {
     function script:Rec([string]$Type, [string]$Title) { $h = @{ si_finding_type = 'recommendation'; si_finding_key = 'k-' + $Title; si_title = $Title }; if ($Type) { $h['si_recommendation_remediation_type'] = $Type; $h['si_recommendation_product'] = 'openssl'; $h['si_recommendation_vendor'] = 'openssl' }; $h }
 }
 
-Describe 'the Defender read: the remediation type of a recommendation, by title' {
+Describe 'the Defender read: the remediation type of a recommendation, by title' -Tag 'none' {
     BeforeAll {
         $global:RA_DefenderRecIndex = $null
         $api = @(

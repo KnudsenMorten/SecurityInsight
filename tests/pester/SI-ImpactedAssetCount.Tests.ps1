@@ -32,7 +32,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #25 -- the KQL half: the count is derived from the list' {
+Describe 'audit #25 -- the KQL half: the count is derived from the list' -Tag 'none' {
 # ============================================================================
 
     It 'no report computes ImpactedAssetCount with dcount while it also builds a list' {

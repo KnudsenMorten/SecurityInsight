@@ -51,7 +51,7 @@ BeforeAll {
     }
 }
 
-Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Skip:(-not $script:HasSql) {
+Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Tag 'database' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:SetupError = $null
         try {
@@ -600,8 +600,8 @@ Describe 'REAL SQL: the Invardia Support app''s just-in-time grant (#1021)' -Ski
     # after the off-switch: it makes the user and the consent again, and hands both over
     It 'the SQL the script hands to someone else (-Remove without the rights) does its work when it is run exactly as it is printed' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'setup/Grant-SISupportAccess.ps1'), [ref]$null, [ref]$null)
-        # every handed-over text that carries SQL; the support grant step's own text only points to this script
-        $adds = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($x.Expression)" -eq '$tasks' -and "$($x.Arguments[0])" -match 'as the SQL Entra admin' -and "$($x.Arguments[0])" -notmatch 'run setup' }, $true))
+        # every handed-over text that carries SQL (it begins with an SQL comment, an instruction with #); the support grant step's own text only points to this script
+        $adds = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($x.Expression)" -eq '$tasks' -and "$($x.Arguments[0])" -match '-- as the SQL Entra admin' -and "$($x.Arguments[0])" -notmatch 'run setup' }, $true))
         $adds.Count | Should -Be 3 -Because 'the user, the consent, the read-only role with its consent'
         $as = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($x.Left)" -eq '$sql' -and "$($x.Right)" -match 'DROP USER' }, $true))
         $AppId = $script:App; $sid = '0x' + ((([guid]$AppId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join ''); $db = 'db1'

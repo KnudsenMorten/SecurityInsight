@@ -43,7 +43,7 @@ BeforeAll {
     function script:Bag { @{ ComputerDnsName='dc7'; OsPlatform='WindowsServer'; MachineTags=@('a'); RiskScore=5; SecretExtra='x'; AnotherExtra='y' } }
 }
 
-Describe 'the profile selector -- the default must not move' {
+Describe 'the profile selector -- the default must not move' -Tag 'none' {
 
     # Inside the Describe, not at the root: Pester 5 refuses a teardown in the block container.
     AfterEach { $global:SI_PayloadProfile = $null }

@@ -195,8 +195,8 @@ function Remove-SISupportGroupStanding {
         try {
             switch ($s.Kind) {
                 'owner' { $null = & $Graph 'DELETE' ("$g/groups/{0}/owners/{1}/`$ref" -f $gid, $sp) $null }
-                'pending-assignment' { $null = & $Graph 'POST' ("$g/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/{0}/cancel" -f $s.Id) $null }
-                'pending-eligibility' { $null = & $Graph 'POST' ("$g/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/{0}/cancel" -f $s.Id) $null }
+                'pending-assignment' { $null = & $Graph 'POST' ("$g/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/{0}/cancel" -f $s.Id) @{} }   # #1849: an empty JSON body -- a POST without a body goes with a form's content type and Graph answers 415
+                'pending-eligibility' { $null = & $Graph 'POST' ("$g/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests/{0}/cancel" -f $s.Id) @{} }
                 'eligibility' { $null = & $Graph 'POST' "$g/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests" ([ordered]@{ accessId = $s.AccessId; principalId = $sp; groupId = $gid; action = 'adminRemove'; justification = $Reason }) }
                 default {
                     # PIM's form (_PimSupportSqlAccess.ps1 Remove-PimSupportSqlGroupSchedules): adminRemove; refused -> selfDeactivate

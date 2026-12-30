@@ -36,7 +36,7 @@ BeforeAll {
     function script:Az([string]$Type) { Get-SIProfileAssetClassification -Item (ConvertTo-SIAzureClassificationItem -ResourceType $Type) -Index $script:Index }
 }
 
-Describe 'endpoints: a real type wherever the source allows it (#562)' {
+Describe 'endpoints: a real type wherever the source allows it (#562)' -Tag 'none' {
     It 'Defender device type <dt> / <sub> (<os>) -> <type> / <subtype>' -ForEach @(
         @{ dt = 'Workstation'; cat = 'Endpoint'; sub = 'Workstation'; os = 'Windows11'; type = 'Workstation'; subtype = 'Windows' }
         @{ dt = 'Workstation'; cat = 'Endpoint'; sub = 'Workstation'; os = 'MacOs'; type = 'Workstation'; subtype = 'macOS' }

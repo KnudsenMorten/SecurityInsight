@@ -216,7 +216,7 @@ function Invoke-SIOutputMap {
     $hashCols = @($Map.columns)
     # extra.<field> columns (the finding field map): the item's carrier is worked out ONCE per item, only the fields the map
     # reads, and only when the map has such a column -- a map without one runs exactly as before
-    $xFields = @(Get-SIOutputExtraFields -Map $Map)
+    $xFields = (Get-SIOutputExtraFields -Map $Map)   # parentheses, not @( ): the function hands its list on in one piece
     $xMap = $null; $xPlan = $null
     if ($xFields.Count) {
         if ($Context.ContainsKey('FindingFields')) { $xMap = $Context.FindingFields } else { $xMap = Get-SIFindingFieldMap }

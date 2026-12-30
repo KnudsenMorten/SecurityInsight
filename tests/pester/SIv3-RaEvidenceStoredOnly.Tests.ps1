@@ -86,7 +86,7 @@ AfterAll {
     $global:SI_RA_ScoringThreads = $script:SavedThreads; $global:SI_RA_ParallelMinRows = $script:SavedMin
 }
 
-Describe 'the evidence fields are on the stored finding, and kept on the outputs (owner 2026-11-29)' {
+Describe 'the evidence fields are on the stored finding, and kept on the outputs (owner 2026-11-29)' -Tag 'none' {
     BeforeAll {
         $script:Before = New-RaRows -Count 240
         $script:After = New-RaRows -Count 240

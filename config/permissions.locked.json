@@ -50,14 +50,14 @@
           "resource": "Microsoft Graph",
           "resourceAppId": "00000003-0000-0000-c000-000000000000",
           "audience": "https://graph.microsoft.com/",
-          "roles": [ "ThreatHunting.Read.All", "User.Read.All", "Application.Read.All" ],
+          "roles": [ "ThreatHunting.Read.All", "User.Read.All", "Application.Read.All", "CustomSecAttributeAssignment.Read.All" ],
           "conditionalRoles": [ { "role": "CustomSecAttributeAssignment.ReadWrite.All", "when": "SI_Pro_AssetTagging_Apply" } ]
         },
         {
           "resource": "WindowsDefenderATP",
           "resourceAppId": "fc780465-2017-40d4-a0c5-307022471b92",
           "audience": "https://api.securitycenter.microsoft.com/",
-          "roles": [],
+          "roles": [ "Machine.Read.All" ],
           "conditionalRoles": [ { "role": "Machine.ReadWrite.All", "when": "SI_Pro_AssetTagging_Apply" } ]
         }
       ],

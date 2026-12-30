@@ -19,7 +19,7 @@ BeforeAll {
 }
 AfterAll { Remove-Item -LiteralPath $script:Tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
-Describe 'no storage account configured -- behaviour unchanged' {
+Describe 'no storage account configured -- behaviour unchanged' -Tag 'none' {
     It 'publish does nothing and returns $false; refresh reports the local copy and touches no storage' {
         Mock New-SIAzStorageContext { throw 'must not be called' }
         Set-Content -LiteralPath $script:Local -Value '{"Metadata":{}}'

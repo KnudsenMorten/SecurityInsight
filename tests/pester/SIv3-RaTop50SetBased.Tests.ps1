@@ -102,7 +102,7 @@ AfterAll {
     foreach ($g in $script:SavedGlobals.Keys) { Set-Variable -Name $g -Scope Global -Value $script:SavedGlobals[$g] }
 }
 
-Describe '#1212: what the database form reads, and when it declines (pure)' {
+Describe '#1212: what the database form reads, and when it declines (pure)' -Tag 'database' {
     It 'the AI-only values are read ONLY with the AI summary on: links, cmdb id, data sensitivity' {
         $off = Get-RATopReadNames -WithAi $false; $on = Get-RATopReadNames -WithAi $true
         foreach ($n in 'MoreDetails', 'cmdbId', 'CmdbId', 'cmdbDataSensitivity', 'CmdbDataSensitivity') {

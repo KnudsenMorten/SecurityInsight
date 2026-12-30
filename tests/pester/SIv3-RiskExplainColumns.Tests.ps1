@@ -119,7 +119,7 @@ BeforeAll {
 
 AfterAll { $global:SI_RA_ScoringThreads = $null; $global:SI_RA_ParallelMinRows = $null }
 
-Describe '1. Measure-RARowFactors: each factor''s impact beside its name' {
+Describe '1. Measure-RARowFactors: each factor''s impact beside its name' -Tag 'none' {
     It 'catalog factors: "ShortName=impact" on their own side, in the order of the names; the sums are unchanged' {
         $r = Measure-RARowFactors -AssetTokens @('Internet-Exposed', 'ExploitSignals') -VulnerabilityTokens @('PortOpenInternet') -Map $script:Map
         $r.AssetTokens | Should -Be @('InternetExposed', 'PortOpenInternet')

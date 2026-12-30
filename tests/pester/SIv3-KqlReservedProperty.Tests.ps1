@@ -13,7 +13,7 @@ BeforeAll {
     $script:Words = @('of', 'to', 'on', 'by', 'in', 'as', 'and', 'or', 'not', 'with', 'let', 'where', 'project', 'extend', 'summarize', 'join', 'typeof', 'between', 'has', 'contains', 'step', 'from', 'set', 'range')
 }
 
-Describe 'no KQL keyword is read as a property with dot notation' {
+Describe 'no KQL keyword is read as a property with dot notation' -Tag 'none' {
     It 'every query line outside a comment reads a keyword-named property as x["name"], never x.name' {
         $rx = '(?<![A-Za-z0-9_"''])[A-Za-z_][A-Za-z0-9_]*\.(' + ($script:Words -join '|') + ')\b(?!\s*\()'
         $bad = foreach ($line in ($script:Yaml -split "`r?`n")) {

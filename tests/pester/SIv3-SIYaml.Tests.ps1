@@ -54,7 +54,7 @@ BeforeAll {
     function script:L { param([object[]]$Items) $l = New-Object 'System.Collections.Generic.List[object]'; foreach ($x in $Items) { $l.Add($x) }; , $l }
 }
 
-Describe 'parity with powershell-yaml on every shipped YAML file' {
+Describe 'parity with powershell-yaml on every shipped YAML file' -Tag 'none' {
     BeforeAll {
         $script:HasRef = [bool](Get-Module -ListAvailable -Name powershell-yaml)
         if ($script:HasRef) { Import-Module powershell-yaml -ErrorAction Stop }

@@ -63,7 +63,7 @@ foreach (`$x in `$p) {
     }
 }
 
-Describe '🔬 The fixture is real, and it is the input -- not an artefact of the decision' {
+Describe '🔬 The fixture is real, and it is the input -- not an artefact of the decision' -Tag 'none' {
 
     It 'the captured input exists and is the query, not an inlined datatable' {
         Test-Path $script:Fixture | Should -BeTrue

@@ -19,16 +19,13 @@
     step WOULD do. Nothing is changed. The SQL server, the database and the engine user are found from the install's OWN
     jobs (SI_ProSqlServer / SI_ProSqlDatabase and SI_UAMI_ClientId -> the identity's name), never by a name pattern;
     -Server / -Database / -EngineUser override them and the user is still confirmed by its client id when one is known.
-      -Apply -Steps <list>   (string names, in this order; ADD before REMOVE):
+      -Apply -Steps <list>   (string names, in this order; no step takes a right away):
         proof                the role's real grants against every statement the engine runs (the inventory of THIS
                              release's code): every one allowed, no procedure still letting only db_datawriter in. Read-only.
         grants               the role si_engine and its grants (engine\pro-settings\SI-EngineGrants.ps1, idempotent).
         membership           the engine user into si_engine, with the in-database rollback record (its roles before, kept
                              in cfg.InstallState 'EngineSqlAccessBefore', written once) -- one transaction. The broad
                              roles STAY. Nothing to do when the user is already in si_engine.
-        remove-broad-roles   a SEPARATE, LATER run -- after the pipeline ran green on the role: the proof again, and only
-                             when it is green, db_datareader + db_datawriter removed (one transaction that also refuses
-                             when the user is not in si_engine or there is no in-database record).
       -Rollback <record> -Apply   the user's roles back as the in-database record says (db_datareader / db_datawriter
                              re-added, si_engine left when it was not there before) and that record cleared.
     Every change is read back (the user's roles after are printed). ONE rollback record per run: a JSON file here (the
@@ -42,7 +39,6 @@
     .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg>
     .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg> -Apply -Steps grants,membership
 .EXAMPLE
-    .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg> -Apply -Steps remove-broad-roles
     .\setup\Move-SIEngineToLeastPrivilege.ps1 -ResourceGroup <rg> -Rollback <record.json> -Apply
 
 .LINK
@@ -80,7 +76,7 @@ $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-EngineGrants.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
-$known = @('proof', 'grants', 'membership', 'remove-broad-roles')
+$known = @('proof', 'grants', 'membership')
 $role = $script:SIEngineRole
 
 # refused without the audited SQL call (the Support session) unless a test passes its own seams
@@ -202,7 +198,6 @@ $broad = @($rolesBefore | Where-Object { $_ -in 'db_datareader', 'db_datawriter'
 $plan = [ordered]@{
     'grants'             = ('the role {0} and its grants as this release ships them (idempotent: run again changes nothing that is already there)' -f $role)
     'membership'         = $(if ($inRole) { ('nothing to do: {0} is already in {1}' -f $EngineUser, $role) } else { ('add {0} to {1} (the broad roles stay)' -f $EngineUser, $role) })
-    'remove-broad-roles' = $(if (-not $broad.Count) { 'nothing to do: no broad role left' } elseif (-not $inRole) { ('BLOCKED: {0} is not in {1} yet (membership first)' -f $EngineUser, $role) } elseif (-not $p.Ready.Ok) { 'BLOCKED: the proof is not green' } else { ('remove {0} (a later run, after a green pipeline on the role)' -f ($broad -join ', ')) })
 }
 Write-Host ('  roles now   : {0}' -f $(if ($rolesBefore.Count) { $rolesBefore -join ', ' } else { '(none)' }))
 Write-Host ('  proof       : {0}' -f $(if ($p.Ready.Ok) { (Format-ProofGreen $p) } else { 'NOT green: ' + (@($p.Ready.Lines) -join '; ') })) -ForegroundColor $(if ($p.Ready.Ok) { 'Green' } else { 'Yellow' })
@@ -231,7 +226,7 @@ foreach ($k in $want) {
             $lines.Add(('grants: the role {0} and its grants are as this release ships them' -f $role))
             # #881 the role's read right on the database's own load: a batch of its own; refused = said, never a stop
             try {
-                $dg = @(Invoke-Step -Purpose ('grants -- the role {0}''s read right on the database''s own load (its own batch)' -f $role) -Query (Get-SIEngineDatabaseGrantSql)) | Select-Object -First 1
+                $dg = (Invoke-Step -Purpose ('grants -- the role {0}''s read right on the database''s own load (its own batch)' -f $role) -Query (Get-SIEngineDatabaseGrantSql)) | Select-Object -First 1
                 $dgl = Format-SIEngineDatabaseGrantLine -Granted (Get-RowValue $dg 'Granted') -Reason (Get-RowValue $dg 'Reason')
                 if ($dgl) { $lines.Add($dgl) }
             } catch { $lines.Add(('WARNING: grants: the read right on the database''s own load was not granted ({0})' -f $_.Exception.Message)) }
@@ -259,32 +254,7 @@ SELECT @before AS RolesBefore, (SELECT Value FROM cfg.InstallState WHERE Name = 
             if (@($rows).Count) { $result.RolesBefore = Get-RowValue @($rows)[0] 'RolesBefore' }
             $now = @(Get-RolesNow)
             if ($now -notcontains $role) { $ok = $false }
-            $lines.Add(('membership: the engine user now has {0} (read back); the broad roles STAY until a later run with -Steps remove-broad-roles' -f ($now -join ', ')))
-        }
-        'remove-broad-roles' {
-            $p2 = Invoke-Proof
-            $result.Notes = @(Get-ProofNotes $p2)
-            if (-not $p2.Ready.Ok) { $ok = $false; $lines.Add('Refused: the broad roles stay -- the proof is not green:'); foreach ($x in @($p2.Ready.Lines)) { $lines.Add($x) }; break }
-            $now0 = @(Get-RolesNow)
-            if (-not @($now0 | Where-Object { $_ -in 'db_datareader', 'db_datawriter' }).Count) { $lines.Add('remove-broad-roles: nothing to do -- no broad role left'); break }
-            $record.before[$k] = [ordered]@{ user = $EngineUser; roles = ($now0 -join ',') }; $record.applied = @($record.applied) + @($k)
-            $null = Save-SICutoverRecord -Record $record -Path $recPath
-            $removeSql = @"
-SET XACT_ABORT ON;
-DECLARE @u sysname = $u, @s nvarchar(400);
-IF ISNULL(IS_ROLEMEMBER(N'$role', @u), 0) <> 1 THROW 51672, N'the engine user is not in $role -- the broad roles stay', 1;
-IF NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'EngineSqlAccessBefore') THROW 51672, N'there is no rollback record -- run the step membership first; the broad roles stay', 1;
-BEGIN TRANSACTION;
-IF ISNULL(IS_ROLEMEMBER(N'db_datareader', @u), 0) = 1 BEGIN SET @s = N'ALTER ROLE db_datareader DROP MEMBER ' + QUOTENAME(@u); EXEC (@s); END
-IF ISNULL(IS_ROLEMEMBER(N'db_datawriter', @u), 0) = 1 BEGIN SET @s = N'ALTER ROLE db_datawriter DROP MEMBER ' + QUOTENAME(@u); EXEC (@s); END
-UPDATE cfg.InstallState SET UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'Move-SIEngineToLeastPrivilege remove-broad-roles' WHERE Name = N'EngineSqlAccessBefore';
-COMMIT TRANSACTION;
-SELECT r.name AS RoleName FROM sys.database_role_members AS m JOIN sys.database_principals AS r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@u);
-"@
-            $rows = Invoke-Step -Purpose 'remove-broad-roles -- db_datareader + db_datawriter off the engine user (the proof was green)' -Query $removeSql
-            $now = @(@($rows) | ForEach-Object { Get-RowValue $_ 'RoleName' })
-            if (-not (($now -contains $role) -and -not @($now | Where-Object { $_ -in 'db_datareader', 'db_datawriter' }).Count)) { $ok = $false }
-            $lines.Add(('remove-broad-roles: the engine user now has {0} (read back)' -f ($now -join ', ')))
+            $lines.Add(('membership: the engine user now has {0} (read back); the broad roles stay' -f ($now -join ', ')))
         }
     }
 }

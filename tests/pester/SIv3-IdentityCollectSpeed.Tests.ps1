@@ -62,7 +62,7 @@ BeforeAll {
     $script:Entry = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\Start-SIInContainer.ps1'))
 }
 
-Describe 'records: one run published by several processes at once, closed once' {
+Describe 'records: one run published by several processes at once, closed once' -Tag 'none' {
     It 'how many processes: one per CPU, as many as the free memory holds, never more than the buckets, at least one' {
         Get-SIRecordsProcessCount -Buckets 506 -Processors 4 -FreeBytes (5GB) | Should -Be 4
         Get-SIRecordsProcessCount -Buckets 506 -Processors 4 -FreeBytes (2.5GB) | Should -Be 2 -Because 'the memory decides when it holds fewer'

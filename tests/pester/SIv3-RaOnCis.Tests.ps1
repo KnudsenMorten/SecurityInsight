@@ -48,7 +48,7 @@ BeforeAll {
 
 AfterAll { $global:RA_FactorCatalog = $null; $global:SI_DataModel = $null }
 
-Describe 'the data model and the stale days' {
+Describe 'the data model and the stale days' -Tag 'none' {
     It 'is legacy unless SI_DataModel = ci' {
         Get-RADataModelMode -Setting $null | Should -Be 'legacy'
         Get-RADataModelMode -Setting 'legacy' | Should -Be 'legacy'

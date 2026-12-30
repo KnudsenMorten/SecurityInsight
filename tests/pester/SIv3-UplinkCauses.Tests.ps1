@@ -47,7 +47,7 @@ AfterAll {
     $global:SI_UplinkRetryAnswers = $null; $global:SI_UplinkCurrentReport = $null; $global:SI_UplinkCausesWarned = $null
 }
 
-Describe 'the catalogue (data-model/errors.locked.json)' {
+Describe 'the catalogue (data-model/errors.locked.json)' -Tag 'none' {
     It 'every entry has the same shape, a stable code and a CauseClass of the closed list' {
         $keys = @('code', 'title', 'causeClass', 'appliesTo', 'customerText', 'internalNote', 'whoActs', 'priority', 'opensTicket', 'action', 'fixedIn', 'waitForFix', 'steps', 'lesson', 'since')
         $c = Get-SIUplinkCausesContract

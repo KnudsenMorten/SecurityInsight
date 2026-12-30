@@ -59,7 +59,7 @@ BeforeAll {
     }
 }
 
-Describe 'a merged-away id is never used again (the identity ledger)' {
+Describe 'a merged-away id is never used again (the identity ledger)' -Tag 'database' {
     It 'sql-host-05: the old Exposure Graph node still points at the merged twin -> it resolves to the SURVIVOR, never the twin' {
         $led = Ledger @((Anchor 'ExposureGraphNodeId' 'd12c5e6e867546e7ad25c1b1fff1f04e' $script:Twin), (Anchor 'ExposureGraphNodeId' '859bdb00000000000000000000000001' $script:Twin),
                         (Anchor 'MdeDeviceId' '2a15057f00000000000000000000000000000001' $script:Surv), (Anchor 'AzureResourceId' $script:Arm $script:Surv))

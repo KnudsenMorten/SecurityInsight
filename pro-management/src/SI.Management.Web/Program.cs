@@ -510,6 +510,8 @@ builder.Services.AddSingleton<ILicenceUsageSource, LicenceUsageReader>();
 builder.Services.AddSingleton<UpdateStateReader>();
 // CR3 (#657): the components of the installed code, Testing / Stable (cfg.ReleaseScope; Settings > Updates)
 builder.Services.AddSingleton<ReleaseComponentsReader>();
+// 3.1.121: why the clean-up's rebuild of the findings table waits (sidata.PartitionMove, read only; Settings > Updates)
+builder.Services.AddSingleton<CleanupWaitReader>();
 builder.Services.AddSingleton<DimensionMappingPreview>();   // #772 the sub-CI / OS family mapping page's preview
 builder.Services.AddSingleton<SI.Management.Web.Settings.PatchCycleSettings>();   // #772 the patch cycle's threshold in words (a view's scope line)
 // Settings > Updates: claim the install key again (one request row, written through cfg.InstallKeyClaimAgainRequest)
@@ -631,9 +633,15 @@ builder.Services.AddSingleton<SI.Management.Web.Outputs.DataOutSwitch>();
 builder.Services.AddSingleton<ChangeService>();
 builder.Services.Configure<SI.Management.Web.Timing.PageTimingOptions>(builder.Configuration.GetSection(SI.Management.Web.Timing.PageTimingOptions.Section));
 builder.Services.Configure<JobsOptions>(builder.Configuration.GetSection(JobsOptions.Section));
+// DATA-SI3-043: where the jobs are (SubscriptionId / ResourceGroup) is the install record's, read when the options are first
+// built -- never the app setting; the section's other keys stay code configuration
+builder.Services.AddSingleton<IPostConfigureOptions<JobsOptions>>(sp => new JobsTopologyPostConfigure(
+    () => sp.GetService<AzureSqlExecutor>() is null ? null : sp.GetRequiredService<ISqlExecutor>(), sp.GetService<ILogger<JobsTopologyPostConfigure>>()));
 var jobs = builder.Configuration.GetSection(JobsOptions.Section).Get<JobsOptions>() ?? new JobsOptions();
 // #302: every job the web app starts for a person carries who started it (SI_AUDIT_CID + the attribution row)
-if (jobs.IsConfigured)
+// DATA-SI3-043: the jobs client is the ARM one wherever the install has its database (the record names the jobs' place;
+// a record that names none makes it say "not configured", as NotConfiguredJobsClient did)
+if (AzureSqlExecutor.IsConfigured(estate))
 {
     builder.Services.AddHttpClient<ArmJobsClient>();
     // CR8 (framework 12.11f item 1): with start-only rights on the jobs (Jobs:ChangeMode = request) a trigger change is a

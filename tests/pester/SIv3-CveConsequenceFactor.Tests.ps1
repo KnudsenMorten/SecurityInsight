@@ -68,7 +68,7 @@ BeforeAll {
     }
 }
 
-Describe 'the catalog has CVE reports to check' {
+Describe 'the catalog has CVE reports to check' -Tag 'none' {
     It 'finds the CVE reports by their exploit signals' {
         $names = @([regex]::Matches($script:Yaml, '(?s)    - ReportName: (\S+)\r?\n(.*?)(?=\r?\n    - ReportName: |\z)') | Where-Object { $_.Groups[2].Value -match 'FindingHasExploit' } | ForEach-Object { $_.Groups[1].Value })
         $names | Should -Contain 'Device_Missing_CVEs_Summary'

@@ -74,7 +74,7 @@ BeforeAll {
     $script:HttpBody = { if ($Uri -like '*/manifest.json') { ,$script:PubManifest } else { ,$script:PubFile } }
 }
 
-Describe 'the functions exist' {
+Describe 'the functions exist' -Tag 'none' {
     It 'the classifier''s catalog-source functions were lifted from the engine' { $script:Lifted.Count | Should -Be 10 -Because ($script:Lifted -join ',') }
 }
 

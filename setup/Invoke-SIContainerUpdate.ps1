@@ -27,11 +27,12 @@
      DATABASE STATEMENTS -- every statement of the steps below runs under a background beat (setup/_shared/SI-UpdateSqlBeat.ps1):
                      while it runs, the updater's own lock row is beaten every 5 minutes on a connection of its own, with one
                      log line "<step>: SQL statement running <N> min". The summary views' statements (9f) stop after 2 hours.
-      6. TEMPLATES -- SecurityInsight Pro (the Pro database is configured): once the jobs run this tree, the default
-                     templates are installed or kept current as template pack 1.0 (#250, setup\Publish-SITemplates.ps1
-                     -InstallDefault: the schema, names and CMDB ownership as configuration, the pack staged and
-                     recorded). A template change that needs a review is never written here -- it waits on the Template
-                     releases page. Never fails the update: a problem is reported, and the next run tries again.
+      6. TEMPLATES -- when a PERSON runs this script (the updater job publishes the templates itself, after its roll): once the
+                     jobs run this tree, the default templates are installed or kept current in the install's database (#250,
+                     setup\Publish-SITemplates.ps1 -InstallDefault, as the sign-in of this run: the schema, names and CMDB
+                     ownership as configuration, the pack staged and recorded). A template change that needs a review is
+                     never written here -- it waits on the Template releases page. Never fails the update: a problem is
+                     reported, and the next run tries again.
       7. SQL SIZE -- (#507, setup/_shared/SI-SqlTier.ps1) the install's SI databases are raised to the size the rule gives
                      (never Basic: the Pro database S3, the identity ledger S1 -- #509) by one online ARM PATCH of the sku. Never
                      lowers by itself, never touches a database above S3 / Premium / vCore / in an elastic pool, never
@@ -393,7 +394,7 @@ $script:SIUpdateGlobalNames = @('SI_Bootstrap_ResourceGroupName', 'SI_Bootstrap_
                    # #742: the Risk Analysis workers -- on unless the customer switched them off -- and their cap (step 9b)
                    'SI_Bootstrap_RaScaleOut', 'SI_Bootstrap_RaMaxWorkers',
                    # #685: the timer a job this update creates gets in schedules mode (step 9a)
-                   'SI_Bootstrap_ScheduleVerification',
+                   'SI_Bootstrap_ScheduleVerification', 'SI_Bootstrap_ScheduleConfigBackup', 'SI_Bootstrap_Engines',
                    # #714: the mail job's timer in schedules mode (its own setting, else the customer's send time)
                    'SI_Bootstrap_ScheduleCloseLoopMail', 'Mail_CloseLoop_Daily_SendTimeUtc',
                    # #715: whether ServiceNow is used (the settings Bootstrap reads) and the ServiceNow vulnerability job's timer
@@ -610,6 +611,149 @@ if ($rest) {
         exit 1
     }
 }
+function Stop-SIUpdateDataMoveHold {
+    <# S3 (review 3.1.112): the update is HELD -- nothing built or rolled; the failure report carries -Code / -Text. #>
+    param([string]$Code, [string]$Text)
+    $global:SI_UpdateFirstWarn = $Text
+    Write-Host ("    {0}" -f $Text) -ForegroundColor Yellow
+    if ($null -eq $global:SI_UpdateFailures) { $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object] }
+    $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = $Code; Text = $Text })
+    exit 1
+}
+# 3.1.116 (review SF1): THE REGISTRY, BEFORE ANYTHING CHANGES. From this release on the updater builds and pulls only from the
+# registry the install record names (topology key 'acr'), and only when it is in the install's own resource group
+# (Start-SIUpdater.ps1 Get-SIUpdaterRegistry). An update that went on without that would build and roll -- and then EVERY later
+# update would stop with si-upd-0831. So it is asked here, by the same rule, for the updater's run and for a person's.
+$script:SIUpdateRegistryFill = ''   # the registry name the install record is given before the build (Set-SIUpdateRecordedRegistry); '' = none
+$script:SIUpdateRegistryOld = ''    # ... and the one it names now, which was not found (3.1.121); '' = it names none
+function Get-SIUpdateRecordStore {
+    <# The database that holds the install record; $null = none configured. #>
+    $ts = Get-SIUpdateTestSettings
+    if ($ts) { $ts['(installstore)'] } else { Get-SIUpdateDataMoveStore }   # (tests, gated on Pester: a store of their own)
+}
+function Sync-SIUpdateInstallRecord {
+    <# 3.1.121: the process holds the install record as the updater read it at its start (the FIRST update that records the install's
+       place: without it). Read again after step 1d and after the registry was filled, so every later step of THIS run finds the build
+       pool, the workspace ... that were just recorded. '' = done (or no database); else why the update is held. #>
+    try {
+        $st = Get-SIUpdateRecordStore; if (-not $st) { return '' }
+        $rec = Get-SIDataMoveInstallRecord -Store $st
+        if ($null -ne $rec) { $global:SI_InstallNames = $rec }
+        ''
+    } catch { 'the update is held: the install record could not be read again after the settings move ({0}); nothing was built or rolled -- the next nightly update tries again' -f $_.Exception.Message }
+}
+function Set-SIUpdateRecordedRegistry {
+    <# The install record names no registry and Get-SIUpdateRegistryHold proved this run's own one: written with the settings move's
+       one-key merge and READ BACK. Called once nothing before the build can hold any more. '' = done; else why the update is held. #>
+    param([Parameter(Mandatory)][string]$Name)
+    try {
+        $st = Get-SIUpdateRecordStore
+        $have = Get-SIDataMoveRecordProp -Record (Get-SIDataMoveInstallRecord -Store $st) -Key 'acr'
+        $old = [string]$have
+        if (-not $have -or ("$script:SIUpdateRegistryOld" -and $have -ieq $script:SIUpdateRegistryOld)) {
+            $null = & $st.Invoke (Get-SIDataMoveRecordMergeSql) ([ordered]@{ Key = '$.acr'; KeyValue = $Name; By = 'update' }) 'nonquery'
+            $have = Get-SIDataMoveRecordProp -Record (Get-SIDataMoveInstallRecord -Store $st) -Key 'acr'
+        }
+        if ($have -ine $Name) { throw ("the install record reads back '{0}'" -f $have) }
+        Info ("the install record names the container registry now: {0} ({1}; this install's jobs run their images from it)" -f $have, $(if ($old) { 'it named {0}, which was not found or cannot be read' -f $old } else { 'it named none' }))
+        ''
+    } catch { 'the update is held: the container registry could not be recorded in the install record ({0}); nothing was built or rolled -- the next nightly update tries again' -f $_.Exception.Message }
+}
+function Get-SIUpdateRegistryHold {
+    <#
+        $null = go on; else why this update is held: @{ Code; Text; Place ($true = case 1) }. Reads only.
+          1. the registry given is not in the install's own resource group (every run) -- 3.1.121: nor anywhere else in the
+             subscription with exactly the address every job pulls its image from
+          2. an install with an updater job (a job on the si-updater image): the registry name that updater will read -- the record's,
+             or what step 1d imports from the jobs -- is no registry name, is no registry of that group, or the jobs disagree about
+             it. -PlaceOnly leaves this part out (-Save alone, an image-only update). -AfterMove: step 1d is over.
+             A record that names NONE is no hold when this run's own registry is proven: found in the install's own group (1.), a
+             valid name, no job names another, and every SecurityInsight job runs its image from it. Then $script:SIUpdateRegistryFill
+             = its name, and the record gets it right before the build (Set-SIUpdateRecordedRegistry) -- never in a held update.
+        What cannot be read here (the registry, the job list) is no answer: the step that needs it says so and stops.
+    #>
+    param([switch]$PlaceOnly, [switch]$AfterMove)
+    $script:SIUpdateRegistryFill = ''; $script:SIUpdateRegistryOld = ''
+    # 3.1.122: the first call proves the registry anew and keeps it for every step of the update (Set-SIInstallRegistry); the one after
+    # the settings move asks Azure for that same one once more (never the answer read before the move) and never forgets it
+    if ($AfterMove) { $script:SIAcrRegistryCache = @{} } else { Set-SIInstallRegistry }
+    $rg = $target.ResourceGroupName
+    $hostsOf = { param($Jobs) @($Jobs | ForEach-Object { $_.properties.template.containers } | ForEach-Object { if ([string]$_.image -match '^([^/]+)/si-[a-z0-9-]+[:@]') { $Matches[1] } } | Select-Object -Unique) }
+    $held = { param($code, $why, [bool]$place) [pscustomobject]@{ Code = $code; Place = $place; Text = ('the update is held: {0} -- nothing was built or rolled; the install keeps the version it runs. SecurityInsight support puts it right; nothing is needed from you' -f $why) } }
+    try { $own = Get-SIAcrRegistry -Rest $rest -SubscriptionId $sub -AcrName $target.AcrName -ResourceGroup $rg -AllowNotFound } catch { return $null }
+    # (3.1.121: the held text goes on the report -- the names are said here, in the update log only)
+    if (-not $own) {
+        # 3.1.121: elsewhere in the subscription, when every job pulls from exactly that address
+        $jobs0 = @()
+        try { $jobs0 = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $rg); $hosts0 = @(& $hostsOf $jobs0) }
+        catch { Info ("registry: the jobs could not be read ({0})" -f $_.Exception.Message); return (& $held 'si-upd-0831' 'the container registry this update uses is not in the install''s own resource group, and the jobs that would name it could not be read' $true) }
+        if ($hosts0.Count -gt 1) { Info ("registry: the jobs run their images from {0}" -f ($hosts0 -join ', ')); return (& $held 'si-upd-0831' 'the container registry this update uses is not in the install''s own resource group, and the jobs pull their images from more than one' $true) }
+        # 3.1.124 (#1842): the updater's own job must be one of them, as in the updater's check (Get-SIUpdaterRegistry)
+        # (an install without an updater job is updated by hand: nothing to compare)
+        if ($hosts0.Count -eq 1 -and @($jobs0 | Where-Object { [string]$_.name -match '-updater$' }).Count -and -not @($jobs0 | ForEach-Object { $_.properties.template.containers } | Where-Object { [string]$_.image -match '/si-updater[:@]' }).Count) {
+            Info 'registry: the updater job''s own image does not name a registry'
+            return (& $held 'si-upd-0831' 'the container registry this update uses is not in the install''s own resource group, and the updater job''s own image does not name a registry' $true)
+        }
+        if ($hosts0.Count -eq 1) {
+            try {
+                $else0 = Find-SIAcrRegistryByServer -Rest $rest -SubscriptionId $sub -AcrName $target.AcrName -LoginServer ([string]$hosts0[0])
+                if ($else0) { Set-SIInstallRegistry -SubscriptionId $sub -InstallGroup $rg -Registry $else0; $own = Get-SIAcrRegistry -Rest $rest -SubscriptionId $sub -AcrName $target.AcrName -ResourceGroup $rg -AllowNotFound }
+            }
+            catch { Info ("registry: {0}" -f $_.Exception.Message); return (& $held 'si-upd-0831' 'the container registry this update uses is not in the install''s own resource group, and the registries of the subscription could not be read' $true) }
+            if ($own) { Info ("registry: '{0}' is in the resource group '{1}'; every job of this install pulls its image from it" -f $own.Name, $own.ResourceGroup) }
+        }
+    }
+    if (-not $own) { Info ("registry: '{0}' is not in the resource group '{1}'" -f $target.AcrName, $rg); return (& $held 'si-upd-0831' 'the container registry this update uses is not in the install''s own resource group' $true) }
+    Set-SIInstallRegistry -SubscriptionId $sub -InstallGroup $rg -Registry $own
+    if ($PlaceOnly -or -not $script:SIDataMoveOn) { return $null }
+    try { $jl = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $rg) } catch { return $null }
+    # no updater job here: nothing reads the record's registry (setup records it when it creates the job)
+    if (-not @($jl | Where-Object { @($_.properties.template.containers | Where-Object { [string]$_.image -match '/si-updater[:@]' }).Count }).Count) { return $null }
+    $recStore = $null; $rec = $null
+    try { $recStore = Get-SIUpdateRecordStore; if ($recStore) { $rec = Get-SIDataMoveInstallRecord -Store $recStore } }
+    catch { return [pscustomobject]@{ Code = 'si-upd-0829'; Place = $false; Text = ('the update is held: the install record could not be read ({0}); nothing was built or rolled -- the next nightly update tries again' -f $_.Exception.Message) } }
+    if (-not $recStore) { return (& $held 'si-upd-0831' 'no database is configured that names the install''s container registry') }
+    $name = Get-SIDataMoveRecordProp -Record $rec -Key 'acr'
+    if (-not $name) {
+        # what the jobs name (step 1d imports one valid name while the move is open)
+        $carried = Get-SIDataMoveTopologyValues -Jobs $jl
+        $all = @(if ($carried.Contains('acr')) { $carried['acr'] }); $v = @($all | Where-Object { Test-SIInstallTopologyValue -Key acr -Value $_ })
+        if ($v.Count -gt 1) { return (& $held 'si-upd-0831' 'the install record names no container registry and the jobs name different ones') }
+        if ($all.Count -and -not $v.Count) { return (& $held 'si-upd-0831' 'the install record names no container registry and the one the jobs name is not a registry name') }
+        if ($v.Count -and [string]$v[0] -ine $target.AcrName) { Info ("registry: the jobs name '{0}', this update uses '{1}'" -f $v[0], $target.AcrName); return (& $held 'si-upd-0831' 'the install record names no container registry and the jobs name another one than this update uses') }
+        if ($v.Count -and -not $AfterMove -and -not (Get-SIDataMoveRecordProp -Record $rec -Key 'topologyMovedRelease')) { return $null }   # step 1d imports it
+        # nothing to import: this run's own registry, when the running jobs prove it
+        $hosts = @(& $hostsOf $jl)
+        if (@($hosts | Where-Object { $_ -ine $own.LoginServer }).Count) { return (& $held 'si-upd-0831' 'the install record names no container registry and the jobs run their images from another one than this update uses') }
+        if (-not (Test-SIInstallTopologyValue -Key acr -Value $own.Name)) { return (& $held 'si-upd-0831' 'the install record names no container registry and the one this update uses is not a registry name') }
+        $script:SIUpdateRegistryFill = [string]$own.Name
+        return $null
+    }
+    if (-not (Test-SIInstallTopologyValue -Key acr -Value $name)) { return (& $held 'si-upd-0831' 'the container registry the install record names is not a registry name') }
+    if ($name -ine $target.AcrName) {
+        try { $named = Get-SIAcrRegistry -Rest $rest -SubscriptionId $sub -AcrName $name -ResourceGroup $rg -AllowNotFound } catch { return $null }
+        if (-not $named) {
+            # 3.1.121: nowhere in the subscription either, and every job pulls from this run's own registry: the record gets that one
+            $else = $true; try { $else = [bool](Get-SIAcrRegistry -Rest $rest -SubscriptionId $sub -AcrName $name -AllowNotFound) } catch { $else = $true }
+            $hosts = @(& $hostsOf $jl)
+            if (-not $else -and $hosts.Count -eq 1 -and $hosts[0] -ieq $own.LoginServer -and (Test-SIInstallTopologyValue -Key acr -Value $own.Name)) {
+                $script:SIUpdateRegistryFill = [string]$own.Name; $script:SIUpdateRegistryOld = $name; return $null
+            }
+        }
+        if (-not $named) { Info ("registry: the install record names '{0}', not in the resource group '{1}'" -f $name, $rg); return (& $held 'si-upd-0831' 'the container registry the install record names is not in the install''s own resource group') }
+    }
+    $null
+}
+# (not on -SizingOnly and not where the updater job owns the roll and this run ends without one: neither builds nor rolls)
+if ($rest -and -not $SizingOnly -and ($Save -or $Force -or -not (Get-SIUpdaterManagedJob -Globals $globals))) {
+    $regRolls = [bool]($Apply -and -not $DetectOnly)
+    $regHold = Get-SIUpdateRegistryHold -PlaceOnly:($ImageOnly -or ($Save -and -not $regRolls))
+    if ($regHold -and ($regRolls -or $Save)) { Stop-SIUpdateDataMoveHold -Code $regHold.Code -Text $regHold.Text }
+    if ($regHold) {
+        Info ("the plan only -- on -Apply {0}" -f $regHold.Text)
+        if ($regHold.Place) { exit 0 }   # without its registry there is nothing more to plan
+    }
+}
 if ($Save -and (Get-Module -Name Pester) -and $global:SI_UpdateTestSaved -is [System.Collections.IList]) {
     # (tests, gated on Pester: what would be saved in the install's database)
     $null = $global:SI_UpdateTestSaved.Add([pscustomobject]@{ SubscriptionId = $sub; ResourceGroupName = $target.ResourceGroupName; AcrName = $target.AcrName })
@@ -674,18 +818,23 @@ if ($rest -and $Apply -and -not $DetectOnly -and -not $SizingOnly -and (Get-Comm
 # and the customer's own items from the settings database.
 # Pro: once Upgrade-SIToPro.ps1 has installed the updater job, the JOB rolls these containers -- to what this
 # customer's ring approves. A roll from here would put them on whatever this folder holds instead.
-# #250: Pro -- the default templates (template pack 1.0), installed or kept current once the jobs run this tree.
-$proTemplates = $ovPro -and (Test-Path -LiteralPath (Join-Path $solRoot 'setup/Publish-SITemplates.ps1'))
+# #250: the default templates (template pack 1.0), installed or kept current once the jobs run this tree -- in a PERSON's run (its
+# database pointer was given or found by this script). The updater job brings its own pointer and publishes the templates itself
+# after its roll (Start-SIUpdater.ps1), so they are never published twice. (3.1.116: the condition read a variable an earlier
+# change had removed -- the step never ran.)
+$proTemplates = $script:SIUpdatePointerSet -and -not $ImageOnly -and (Test-Path -LiteralPath (Join-Path $solRoot 'setup/Publish-SITemplates.ps1'))
 function Install-SIUpdateDefaultTemplates {
     if (-not $proTemplates) { return 0 }
-    if (-not $Apply -or $DetectOnly) { Info 'Pro: the default templates (template pack 1.0) are installed or kept current on -Apply.'; return 0 }
-    Step '6. TEMPLATES (Pro)'
+    if (-not $Apply -or $DetectOnly) { Info 'the default templates (template pack 1.0) are installed or kept current on -Apply.'; return 0 }
+    Step '6. TEMPLATES'
     try {
+        $tplStore = Get-SIUpdateDataMoveStore   # the install's database, as this run's sign-in
+        if (-not $tplStore) { throw 'the install''s database is not known' }
         if ($InstallTemplatesDirect) {
             # #405: ring 1 -- every template of this tree, directly (no pack, no gate)
-            $r = & (Join-Path $solRoot 'setup/Publish-SITemplates.ps1') -InstallCurrent -PassThru | Where-Object { $_ -and $_.PSObject.Properties['Mode'] } | Select-Object -Last 1
+            $r = & (Join-Path $solRoot 'setup/Publish-SITemplates.ps1') -InstallCurrent -PassThru -InstallPath $solRoot -Store $tplStore | Where-Object { $_ -and $_.PSObject.Properties['Mode'] } | Select-Object -Last 1
         } else {
-        $r = & (Join-Path $solRoot 'setup/Publish-SITemplates.ps1') -InstallDefault -PassThru | Where-Object { $_ -and $_.PSObject.Properties['Mode'] } | Select-Object -Last 1
+        $r = & (Join-Path $solRoot 'setup/Publish-SITemplates.ps1') -InstallDefault -PassThru -InstallPath $solRoot -Store $tplStore | Where-Object { $_ -and $_.PSObject.Properties['Mode'] } | Select-Object -Last 1
         }
         if ($r -and $r.Mode -eq 'blocked') { Info ("default templates: waiting for a review on the Template releases page -- {0}" -f $r.Reason) }
         else { Info ("default templates: {0}" -f $(if ($r) { $r.Reason } else { 'done' })) }
@@ -1104,7 +1253,7 @@ function Invoke-SIUpdateWebAppSize {
         # today's name (engine/_shared/SI-InstallNames.ps1); a release without that file: the variable, then today's name
         $namesLib = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-InstallNames.ps1')
         if (Test-Path -LiteralPath $namesLib) { . $namesLib; $name = Get-SIInstallName -Role web }
-        else { $name = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_WEB_APP'))".Trim(); if (-not $name) { $name = 'ca-si-management' } }
+        else { $name = 'ca-si-management' }   # DATA-SI3-043: never the job's variable
         Step '8d. WEB APP SIZE (1 CPU / 2 GiB; 24 x 7 or on demand by WebAppAlwaysOn)'
         $webCpu = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppCpu'; $webMem = Get-SIUpdateSetting -Name 'SI_Bootstrap_WebAppMemory'
         # WEBAPP-ONDEMAND-1: the setting WebAppAlwaysOn (the Settings page / the support script), recorded as the app's tag
@@ -1243,7 +1392,7 @@ function Invoke-SIUpdatePermissionNote {
     if (-not (Test-Path -LiteralPath $lib) -or -not $rest) { return }
     try {
         . $lib
-        $ws = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_WORKSPACE_RESOURCE_ID'))".Trim()
+        $ws = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))".Trim()   # DATA-SI3-043: the install record
         $n = Invoke-SIPermissionNote -Rest $rest -Jobs @($script:SISqlTierJobs) -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Globals $globals -WorkspaceResourceId $ws
         if (-not @($n.Lines).Count) { return }
         Step '10. PERMISSIONS (read only)'
@@ -1277,8 +1426,12 @@ function Invoke-SIUpdateMissingJobs {
     $lib = Join-Path $PSScriptRoot '_shared/SI-MissingJobs.ps1'
     if (-not (Test-Path -LiteralPath $lib) -or -not $rest) { return }
     try {
+        # 3.1.129: the pipeline's map is read from THIS script's scope -- its functions may be there from a caller while its folder is not
+        # (every update said "not checked"); so it is loaded here, as step 9b does
+        . (Join-Path $solRoot 'engine/_shared/SI-JobFlow.ps1')
         . $lib
         $all = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
+        if (-not $all.Count) { throw 'Azure answered with no job at all' }
         if (-not @($all | Where-Object { [string]$_.name -like 'caj-si-*' }).Count) { return }
         Step '9a. MISSING JOBS'
         # #715: the ServiceNow connectors the Pro database holds (cfg.Connector: what the web app's Connectors / Get Started
@@ -1310,6 +1463,13 @@ function Invoke-SIUpdateMissingJobs {
         $conditions = Get-SIMissingJobConditions -Globals $globals -Connectors $connectors
         $mj = Invoke-SIMissingJobs -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Root $solRoot -Jobs $all -Globals $globals -WhatIf:(-not $Apply -or $DetectOnly) -Conditions $conditions
         foreach ($l in @($mj.Lines)) { if ($l -match 'NOT created|NOT moved|not checked') { Warn $l } else { Info $l } }
+        # 3.1.129: how many of the jobs this install should have are there; a check that looked at none is a fault, never a quiet pass
+        $mjAll = @($mj.Results | Where-Object { $_.Action -ne 'none' })
+        if (-not $mjAll.Count) { throw ('no job was looked at' + $(if (@($mj.Lines).Count) { ': ' + [string]@($mj.Lines)[-1] })) }
+        $mjOther = @(Get-SIMissingJobCoreGap -Jobs $all -Map (Get-SIJobFlowMap) -Engines $globals['SI_Bootstrap_Engines'] -Mode (Get-SIMissingJobMode -Jobs $all))
+        foreach ($n in $mjOther) { Warn ('missing jobs: {0} is not there and an update can not create it -- run the container setup to create it; the update goes on' -f $n) }
+        $mjThere = @($mjAll | Where-Object { $_.Action -in 'present', 'created', 'retimed' }).Count
+        Info ('missing jobs: {0} of {1} jobs an update can add are there; {2} other job(s) missing' -f $mjThere, $mjAll.Count, $mjOther.Count)
         # review B1 (2026-10-22): an existing job gets the secret only another kind of job carries -- the data sync sends the
         # Risk Analysis Detailed mail, so it needs the SMTP relay password as the mail jobs have it (a new install: Bootstrap)
         $jb = Invoke-SIJobSecretBorrow -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $all -WhatIf:(-not $Apply -or $DetectOnly)
@@ -1317,7 +1477,11 @@ function Invoke-SIUpdateMissingJobs {
         if (@($mj.Results | Where-Object { $_.Action -eq 'created' }).Count) {
             try { $v = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName); if ($v.Count) { $script:SISqlTierJobs = $v } } catch { }
         }
-    } catch { Warn ("missing jobs: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
+    } catch {
+        $mjWhy = "missing jobs: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message
+        Warn $mjWhy
+        if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'settings' -Text $mjWhy }
+    }
 }
 # #1413: A DELETED USER-ASSIGNED IDENTITY IS TAKEN OFF SI'S JOBS AND APPS (setup/_shared/SI-LiveIdentities.ps1, Invoke-SIDeadIdentityCleanup).
 # ARM keeps a deleted identity listed on an existing job / app, but the next full write of it is refused ("FailedIdentityOperation
@@ -1762,8 +1926,8 @@ function Invoke-SIUpdateOwnSqlConnector {
 # #1021 THE SUPPORT GRANT (setup/_shared/SI-SupportGrantUpdate.ps1; rule: existing installs reach the new-install state): the
 # queue si-support-requests the Invardia Support session puts its request on (made, read back); no consent is derived here
 # (2026-11-27: the level comes only from Invardia's GET /api/support/consent, applied by the updater). The job itself comes from the
-# missing-jobs step; #1154: the job started by its queue (read back), then the Support app's rights on the jobs removed (read
-# back). Signing the procedures, the Support app's read-only user and its queue role need rights the updater does not have --
+# missing-jobs step; #1154: the job started by its queue (read back); #1832: no right of the Support app is taken
+# away. Signing the procedures, the Support app's read-only user and its queue role need rights the updater does not have --
 # the one Support-session step per install (setup\Install-SISupportGrantProcedure.ps1). Pro only. Silent when there is
 # nothing to do. Never fails the update. -DetectOnly: the plan.
 function Invoke-SIUpdateSupportGrant {
@@ -1784,14 +1948,13 @@ function Invoke-SIUpdateSupportGrant {
         $sqlStep = '9p. SUPPORT ACCESS'; $sql = $script:SIUpdateProSql   # dynamic scope: $proSrv, $proDb, $sqlStep come from this function
         # 2026-11-27 (Invardia, ROOT-RIGHTS-1 review): NO consent is derived from the Support app's Key Vault role any more --
         # the level comes only from Invardia's GET /api/support/consent, which the updater applies (SI-SupportPortalConsent.ps1)
-        # #1154 (framework §5.5): the support grant job started by its queue (read back), THEN the Support app's rights on the
-        # jobs removed (read back) -- the same step the updater runs on every run
+        # #1154 (framework §5.5): the support grant job started by its queue (read back) -- the same step the updater runs on
+        # every run. #1832: the Support app's rights are never taken away here
         if (Get-Command -Name Invoke-SISupportGrantQueueTrigger -ErrorAction SilentlyContinue) {
             $sgArm = { param([string]$Method, [string]$Path, $Body)
                 $b = if ($null -ne $Body -and -not ($Body -is [string])) { ConvertTo-Json -InputObject $Body -Depth 30 -Compress } else { $Body }
                 Invoke-SIRestJson -Rest $rest -Method $Method -Uri ('https://management.azure.com' + $Path) -Body $b -Headers @{ 'Content-Type' = 'application/json' } -AllowNotFound:($Method -eq 'GET') }
-            $sgSp = Resolve-SISupportGrantPrincipal -Rest $rest -AppId (Get-SISupportGrantRecordedApp -Sql $sql)
-            $tr = Invoke-SISupportGrantQueueTrigger -Arm $sgArm -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -StorageAccount (& $gv 'SI_StorageAccount') -SupportPrincipalId $sgSp -WhatIf:$wi
+            $tr = Invoke-SISupportGrantQueueTrigger -Arm $sgArm -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -StorageAccount (& $gv 'SI_StorageAccount') -WhatIf:$wi
             foreach ($l in @($tr.Lines)) { $lines.Add(@($(if ($l.Level -eq 'warn') { 'failed' } else { 'done' }), $l.Text)) }
         }
         if ($lines.Count) { Step '9p. SUPPORT ACCESS (just in time)' }
@@ -2266,15 +2429,6 @@ Info "image for this tree: $newImage"
 # install keeps the version it runs, the failure report carries si-upd-0828 / 0829 (the count and up to five names, never a
 # value), and the next nightly update tries again (container\updater\_shared\SI-UpdaterDataMove.ps1). -DetectOnly: the plan.
 $dm = $null
-function Stop-SIUpdateDataMoveHold {
-    <# S3 (review 3.1.112): the update is HELD at step 1d -- nothing built or rolled; the failure report carries -Code / -Text. #>
-    param([string]$Code, [string]$Text)
-    $global:SI_UpdateFirstWarn = $Text
-    Write-Host ("    {0}" -f $Text) -ForegroundColor Yellow
-    if ($null -eq $global:SI_UpdateFailures) { $global:SI_UpdateFailures = New-Object System.Collections.Generic.List[object] }
-    $global:SI_UpdateFailures.Add([pscustomobject]@{ Step = 'roll'; Code = $Code; Text = $Text })
-    exit 1
-}
 if ($script:SIDataMoveLoadError -and -not $ImageOnly) {
     Step '1d. SETTINGS MOVE (the jobs'' settings into the database, compared row by row)'
     $dmLine = ('the update is held: the settings move could not be loaded ({0}); nothing was changed -- the next nightly update tries again' -f $script:SIDataMoveLoadError)
@@ -2298,8 +2452,10 @@ if ($script:SIDataMoveOn -and -not $ImageOnly) {
     $dmEngine = @()
     try { $dmEngine = @($dmJobs | Where-Object { @($_.properties.template.containers | Where-Object { ([string]$_.image).ToLowerInvariant().StartsWith(($acr.LoginServer + '/si-orchestrator').ToLowerInvariant()) }).Count } | ForEach-Object { [string]$_.name }) } catch { $dmEngine = @() }
     $dmCatalog = @(); try { $dmCatalog = @(Get-SISettingsCatalog -SIRoot $solRoot) } catch { $dmCatalog = @() }
+    # (review 2 B-N2) the place this update itself runs in, compared with what the jobs and the record name
+    $dmPlace = @{}; if ((Get-Command -Name Invoke-SIDataMovePreRoll).Parameters.ContainsKey('Place')) { $dmPlace.Place = [ordered]@{ jobsSubscriptionId = $sub; jobsResourceGroup = $target.ResourceGroupName; acr = [string]$acr.Name } }
     $dm = Invoke-SIDataMovePreRoll -Seams $dmSeams -Store $dmStore -Catalog $dmCatalog -Retired @(try { Get-SISettingsRetiredNames -SIRoot $solRoot } catch { }) -Root $solRoot `
-              -Release $version -JobList $dmJobs -EngineJobs $dmEngine -Default (Get-SIUpdateDataMoveDefaultPointer) -Reads $script:SIDataMoveReads -Apply:$dmApply
+              -Release $version -JobList $dmJobs -EngineJobs $dmEngine -Default (Get-SIUpdateDataMoveDefaultPointer) -Reads $script:SIDataMoveReads -Apply:$dmApply @dmPlace
     if ($dm.Hold -and $dmApply) {
         $global:SI_UpdateFirstWarn = [string]$dm.Text
         Write-Host ("    {0}" -f $dm.Text) -ForegroundColor Yellow
@@ -2314,6 +2470,13 @@ if ($script:SIDataMoveOn -and -not $ImageOnly) {
         if ($dmStore -and -not $script:SIUpdateSettingsError) { Add-SIUpdateHeldSettings -Store $dmStore }
         if ($script:SIUpdateSettingsError) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text ('the update is held: the settings could not be read again after the settings move ({0}); nothing was built or rolled -- the next nightly update tries again' -f $script:SIUpdateSettingsError) }
         Info 'the settings were read again after the move -- every step of this run uses what the database holds now'
+    }
+    # 3.1.116 (review SF1): the move is over -- the record must name the registry now, else the update is held before the build
+    if ($dmApply -and -not $dm.Hold) {
+        $syncWhy = Sync-SIUpdateInstallRecord
+        if ($syncWhy) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text $syncWhy }
+        $regHold = Get-SIUpdateRegistryHold -AfterMove
+        if ($regHold) { Stop-SIUpdateDataMoveHold -Code $regHold.Code -Text $regHold.Text }
     }
 }
 $jobsRaw = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
@@ -2334,7 +2497,7 @@ $toUpdate = @($plan | Where-Object { $_.Action -eq 'update' })
 # (only where the move had a database to point the jobs at: an install with no database named and no setting on its jobs moves
 # nothing and needs no pointer -- the move said so, State none)
 if ($script:SIDataMoveOn -and -not $ImageOnly -and $Apply -and -not $DetectOnly -and $dm -and [string]$dm.State -ne 'none') {
-    $noPtr = @(foreach ($u in $toUpdate) { $rj = @($jobsRaw | Where-Object { [string]$_.name -eq [string]$u.Name })[0]; if ($rj -and -not (Get-SIDataMoveCurrentPointer -Job $rj)) { [string]$u.Name } })
+    $noPtr = @(foreach ($u in $toUpdate) { $rj = @($jobsRaw | Where-Object { [string]$_.name -eq [string]$u.Name })[0]; if ($rj -and -not (Test-SIDataMoveOwnSettingsJob -Name $u.Name) -and -not (Get-SIDataMoveCurrentPointer -Job $rj)) { [string]$u.Name } })
     if ($noPtr.Count) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text ('the update is held: {0} job(s) carry no database pointer ({1}) -- this release reads its settings from the database only; nothing was built or rolled, the next nightly update tries again' -f $noPtr.Count, ($noPtr -join ', ')) }
 }
 # THE VERSION MARK (invardia-code-version): the release being rolled -- the build the updater names when it is a build of this
@@ -2375,6 +2538,49 @@ function Invoke-SIUpdateSelfMove {
     Step '4b. THE UPDATER ITSELF (right after the engine jobs read back healthy)'
     try { $null = Invoke-SIUpdaterSelfMoveAfterEngine }
     catch { Warn ("the updater itself: not moved now ({0}) -- the update goes on; its next run tries again." -f $_.Exception.Message) }
+}
+# ---- 1e. RIGHTS BEFORE CODE (#1862, setup/_shared/SI-RightsGive.ps1) ---------------------------------------------------------
+# The NEW release's approved list against what the install's identities really hold, before anything is built or rolled: what this
+# sign-in may give is given and read back. A right that is still missing keeps the old version ONLY when a job that works today
+# would stop without it (the row's stopsJob, si-upd-0835); any other is said once and the release goes in. A read that did not
+# come never holds. Nothing is ever taken away.
+function Invoke-SIUpdateRightsFirst {
+    $sh = Join-Path $PSScriptRoot '_shared'
+    if ($ImageOnly -or -not $rest -or -not (Test-Path -LiteralPath (Join-Path $sh 'SI-RightsGive.ps1')) -or -not (Test-Path -LiteralPath (Join-Path $sh 'SI-LiveRights.ps1'))) { return }
+    try {
+        . (Join-Path $sh 'SI-LiveRights.ps1'); . (Join-Path $sh 'SI-RightsGive.ps1'); . (Join-Path $sh 'SI-RightRemoval.ps1')
+        $list = Read-SIRightsList
+        if (-not $list) { return }   # the Community edition ships no list
+        $get = { param([string]$Path) Invoke-SIRestJson -Rest $rest -Uri ('https://management.azure.com' + $Path) -AllowNotFound }
+        $put = { param([string]$Path, $Body) Invoke-SIRestJson -Rest $rest -Method PUT -Uri ('https://management.azure.com' + $Path) -Body (ConvertTo-Json -InputObject $Body -Depth 10 -Compress) -Headers @{ 'Content-Type' = 'application/json' } }
+        $graph = { param([string]$Uri) Invoke-SIRestJson -Rest $rest -Uri $Uri -Resource 'https://graph.microsoft.com/' }
+        $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $sub, $target.ResourceGroupName
+        $fs = @{}
+        $factsLib = [IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdaterLiveRights.ps1')
+        if (Test-Path -LiteralPath $factsLib) {
+            . $factsLib
+            $store = $null; try { $store = Get-SIUpdateRecordStore } catch { $store = $null }
+            $sql = if ($store -and $store.Invoke) { { param($Query, $Params, $Mode) & $store.Invoke $Query $Params $Mode | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } }.GetNewClosure() } else { $null }
+            $facts = Get-SIUpdaterLiveRightsFacts -Arm $get -Sql $sql -RgId $rgId; $fs = Get-SILiveRightsFeatureState @facts
+        }
+        # the oldest version the jobs of this roll run (their code mark, else their image tag)
+        $have = @(foreach ($u in $toUpdate) { $m = "$($codeBefore[[string]$u.Name])"; if (-not $m -and "$($u.Image)" -match ':v(\d+\.\d+\.\d+)') { $m = $Matches[1] }; if ($m -match '^v?(\d+\.\d+\.\d+)') { [version]$Matches[1] } })
+        $old = if ($have.Count) { "$(@($have | Sort-Object)[0])" } else { '' }
+        $plan1 = [bool](-not $Apply -or $DetectOnly)
+        $r = Invoke-SIRightsBeforeCode -List $list -Get $get -Graph $graph -Put $put -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -FeatureState $fs -RegistryName ([string]$target.AcrName) -Installed $old -PlanOnly:$plan1
+        Step '1e. RIGHTS (what this version needs, before anything is built)'
+        foreach ($l in @($r.Lines)) { Info $l }
+        $script:SIUpdateRightsHold = [string]$r.Hold
+    } catch { Info ("rights: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
+}
+$script:SIUpdateRightsHold = ''
+$null = Invoke-SIUpdateRightsFirst
+if ($script:SIUpdateRightsHold -and $toUpdate.Count) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0835' -Text $script:SIUpdateRightsHold }
+# 3.1.116 (review SF1): nothing before the build holds any more -- the registry an install record without one is given now
+if ($script:SIUpdateRegistryFill -and $script:SIDataMoveOn -and -not $ImageOnly -and $Apply -and -not $DetectOnly) {
+    $fillWhy = Set-SIUpdateRecordedRegistry -Name $script:SIUpdateRegistryFill
+    if (-not $fillWhy) { $fillWhy = Sync-SIUpdateInstallRecord }
+    if ($fillWhy) { Stop-SIUpdateDataMoveHold -Code 'si-upd-0829' -Text $fillWhy }
 }
 # SEC-LANE-1 -ImageOnly: nothing after the roll (and the updater moves itself last, in the updater's short path)
 if ($toUpdate.Count -eq 0 -and $ImageOnly) { Info 'image-only update: every engine job runs this image already -- nothing to roll'; exit 0 }

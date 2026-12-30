@@ -66,7 +66,7 @@ AfterAll {
     foreach ($g in 'SI_UpdaterRingSource', 'SI_UpdaterResolvedRing', 'SI_UpdaterForce', 'SI_ImageCheckIdle', 'SI_UpdaterFailures') { Set-Variable -Scope Global -Name $g -Value $null }
 }
 
-Describe 'Resolve-SIInvardiaRingAuthority -- the ring is Invardia''s record (RING-AUTHORITY-1)' {
+Describe 'Resolve-SIInvardiaRingAuthority -- the ring is Invardia''s record (RING-AUTHORITY-1)' -Tag 'none' {
     It 'asks /head WITHOUT a ring (kind code + the licence) and takes the record''s ring over the own ring' {
         $h = New-RAHead @((& $script:Ans 200 @{ version = '3.1.83'; sequence = 9; ring = 1; ringSource = 'record' }))
         $r = Invoke-RA $h -Own 2

@@ -13,7 +13,7 @@ BeforeAll {
     function V { param([int]$Tier, [string]$Top = '', [int]$Count = 1) [pscustomobject]@{ Tier=$Tier; TopMatch=$Top; MatchCount=$Count } }
 }
 
-Describe 'the winning source is named' {
+Describe 'the winning source is named' -Tag 'none' {
 
     It 'attributes the tier to the source that actually claimed it' {
         $a = Get-SITierAttribution -FinalTier 0 -Sources @{

@@ -57,7 +57,7 @@ BeforeAll {
     }
 }
 
-Describe 'distinct targets stay distinct findings; true duplicates are still kept once' {
+Describe 'distinct targets stay distinct findings; true duplicates are still kept once' -Tag 'none' {
     It 'one service principal with a role on 19 exposed resources is 19 findings, not 1 (the 3-of-20 defect)' {
         $rows = New-SpRows -N 19
         (Score -Rows $rows).Count | Should -Be 19

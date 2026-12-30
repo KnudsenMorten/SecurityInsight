@@ -13,7 +13,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ColumnTypeAlign.ps1')
 }
 
-Describe 'a value converts to the column type, culture-independent' {
+Describe 'a value converts to the column type, culture-independent' -Tag 'none' {
     BeforeAll { $script:savedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
                 [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('da-DK') }
     AfterAll  { [System.Threading.Thread]::CurrentThread.CurrentCulture = $script:savedCulture }

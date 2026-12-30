@@ -108,7 +108,7 @@ BeforeAll {
     function Get-RowSet { param($Rows) @($Rows | ForEach-Object { '{0}|{1}' -f $_.DeviceKey, $_.Finding } | Sort-Object) }
 }
 
-Describe 'a too-large answer splits at once' {
+Describe 'a too-large answer splits at once' -Tag 'none' {
     It 'the first too-large answer is a split with no pause (default)' {
         $s = Get-RABucketOverflowStep -OverflowAttempt 1
         $s.Action | Should -Be 'Split'

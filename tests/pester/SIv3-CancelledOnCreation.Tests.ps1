@@ -73,7 +73,7 @@ BeforeAll {
     }
 }
 
-Describe 'the cancelled-on-creation classification -- audit #99' {
+Describe 'the cancelled-on-creation classification -- audit #99' -Tag 'none' {
 
     It 'extracted both shipped predicates, or the tests below prove nothing' {
         # 🪤 A source-scraping test that silently matches nothing passes vacuously. Fail loudly here

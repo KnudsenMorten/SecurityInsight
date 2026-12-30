@@ -35,7 +35,7 @@ BeforeAll {
     }
 }
 
-Describe 'Invoke-SIPagedRest -- transient failures are retried' {
+Describe 'Invoke-SIPagedRest -- transient failures are retried' -Tag 'none' {
 
     It 'retries a 429 and then succeeds, returning all rows' {
         $script:calls = 0

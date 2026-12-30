@@ -45,7 +45,7 @@ AfterAll {
     if (-not $script:hadGlobalToken) { Remove-Item -Path 'function:global:Get-SIAzureToken' -ErrorAction SilentlyContinue }
 }
 
-Describe 'PKCE, state, the authorize URL and the redirect' {
+Describe 'PKCE, state, the authorize URL and the redirect' -Tag 'none' {
     It 'a verifier is 43 unreserved characters and fresh every time; the challenge is S256 of it' {
         $a = New-SIPkcePair; $b = New-SIPkcePair
         $a.Verifier | Should -Match '^[A-Za-z0-9\-_]{43}$'

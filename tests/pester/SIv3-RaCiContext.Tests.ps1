@@ -30,7 +30,7 @@ BeforeAll {
     $script:Index = New-RACiIndex -Cis $script:Cis
 }
 
-Describe 'Finding the CI of a finding row' {
+Describe 'Finding the CI of a finding row' -Tag 'none' {
     It 'finds it by <col>' -TestCases @(
         @{ col = 'MdeDeviceId'; val = 'ABC123' }
         @{ col = 'SI_AssetId'; val = 'eg:az:EGNODE9' }
@@ -172,6 +172,19 @@ Describe '#639 the keyed CI index: a slice at a time, every CI a page at a time'
         $ids.Count | Should -Be 12
         @($ids | Select-Object -Unique).Count | Should -Be 12
         $script:Held | Should -Be 5 -Because 'one page of 5 is the most ever read at once'
+    }
+    It '#1826: without the compiled table the same CIs come back, in the same order, and a slice is looked up as before' {
+        $global:SI_RA_CiIndexPageRows = 5
+        $want = @((Get-RACiIndex -Invoke $script:Inv).ById.Values | ForEach-Object { [string]$_.si_ci_id })
+        $global:RA_CiIndex = $null; $global:SI_RaCiTableOff = $true
+        try {
+            $ix = Get-RACiIndex -Invoke $script:Inv
+            $ix.ById.GetType().FullName | Should -Be 'System.Collections.Hashtable' -Because 'the fallback is what is tested here'
+            @($ix.ById.Values | ForEach-Object { [string]$_.si_ci_id }) | Should -Be $want
+            $ix.ById.Count | Should -Be 0 -Because 'a walk holds nothing in the index'
+            $r = Add-RACiContext -Rows @([pscustomobject]@{ MdeDeviceId = 'M3' }) -Index $ix -Mode legacy -Catalog @{ AssetKeys = @{}; Display = @{} }
+            $r[0].si_ci_id | Should -Be 'ci-03'
+        } finally { Remove-Variable -Name SI_RaCiTableOff -Scope Global -ErrorAction SilentlyContinue }
     }
     # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the per-report unknown
     # count (RA-UnknownCount.ps1) is removed; the keyed index is still proven equal to the whole one (the Its around this one)

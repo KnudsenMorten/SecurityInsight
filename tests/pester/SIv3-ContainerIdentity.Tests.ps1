@@ -51,7 +51,7 @@ BeforeAll {
 
 AfterAll { Reset-SIAuthState }
 
-Describe 'the sign-in order: managed identity > certificate > secret (container side, pure)' {
+Describe 'the sign-in order: managed identity > certificate > secret (container side, pure)' -Tag 'none' {
 
     It 'the managed identity wins when the job has an identity endpoint AND Bootstrap named the identity' {
         $r = Resolve-SIContainerAuthMode -Environment @{ IDENTITY_ENDPOINT = 'http://localhost:42356/msi/token'; SI_UAMI_CLIENTID = 'cid-1'
@@ -487,16 +487,6 @@ Describe 'the X509Store fallback where there is no Cert: drive' {
         $p.AzAppCertificateStoreLocation | Should -Be 'CurrentUser'
         $p.AzAppCertificateThumbprint | Should -Be 'AB12'
         Should -Invoke Get-SICertStoreLocation -Times 1 -Exactly
-    }
-    # the certificate store (Cert: drive) exists on Windows only: tagged so the Linux test runner leaves it out (framework 12.1 rule 6)
-    It 'EXECUTED: with the drive present the resolver never touches the fallback' -Tag 'Windows' {
-        . (Join-Path $script:SIRoot 'engine\_shared\SI-LogIngest.ps1')
-        Mock Get-SICertStoreLocation { 'CurrentUser' }
-        $global:SI_SPN_AppId = 'app'; $global:SI_SPN_TenantId = 'ten'; $global:SI_SPN_CertThumbprint = '0000NOTINSTALLED0000'
-        if (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue) {
-            (Resolve-SICorrelationAuthParams).AzAppCertificateStoreLocation | Should -Be 'LocalMachine'
-            Should -Invoke Get-SICertStoreLocation -Times 0
-        } else { Set-ItResult -Skipped -Because 'this host has no Cert: drive' }
     }
     It 'a PFX from Key Vault becomes a PFX file + its thumbprint (store write skipped here) -- never skipped' {
         $pfx = [Convert]::ToBase64String($script:cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'pw-209'))

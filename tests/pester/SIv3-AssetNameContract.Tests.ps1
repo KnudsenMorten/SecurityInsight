@@ -79,7 +79,7 @@ if (`$null -eq `$v) { '<NULL>' } else { [string]`$v }
     }
 }
 
-Describe 'AssetId -- measured 0%, and DELIBERATELY NOT CHANGED HERE' {
+Describe 'AssetId -- measured 0%, and DELIBERATELY NOT CHANGED HERE' -Tag 'none' {
 
     # 🔒 The unprefixed AssetId is 100% blank on all three profile tables, and it STAYS that way in this
     # change. SIv3-ExposureGraphNodeId.Tests.ps1 records why: "RA already populates its own AssetId

@@ -15,7 +15,7 @@ BeforeAll {
     }
 }
 
-Describe 'SI container images: no Azure CLI, no Azure / Graph PowerShell modules' {
+Describe 'SI container images: no Azure CLI, no Azure / Graph PowerShell modules' -Tag 'none' {
     It '<_> installs neither' -ForEach @('container\Dockerfile', 'container\updater\Dockerfile') {
         $code = Get-DockerCode $_
         $code | Should -Not -Match '(?i)azure-cli|aka\.ms/InstallAzureCLI|pip3? install\s+azure-cli'

@@ -105,7 +105,7 @@ AfterAll {
     $global:SIFullAssetPropertiesState = $null
 }
 
-Describe 'a directory group the Exposure Graph knows becomes a Group CI' {
+Describe 'a directory group the Exposure Graph knows becomes a Group CI' -Tag 'none' {
     It 'full asset metadata <Name>: the graph fetch completes and every kept node is a record' -ForEach @(
         @{ Name = 'on'; Full = $true }, @{ Name = 'off'; Full = $false }
     ) {

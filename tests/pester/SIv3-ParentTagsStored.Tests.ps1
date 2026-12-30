@@ -92,7 +92,7 @@ AfterAll {
     $global:SIRecordCaptureState = $null
 }
 
-Describe '1. the azure engine always builds the parent chain' {
+Describe '1. the azure engine always builds the parent chain' -Tag 'none' {
     BeforeEach { Reset-Arg }
     It 'with a rule set that has NO tag rule -- and without the resources read' {
         $stats = Build-SIRuleIndexes -Engine 'azure' -Rules (NonTagRules)

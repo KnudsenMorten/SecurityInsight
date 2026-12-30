@@ -12,16 +12,19 @@
       1. checked AGAIN from the stored bytes (Test-SISupportAccessAddRequest: signature, schema, install, the receipt time --
          the queue's insertion time, and the database's own time of the hand-over row at most 15 minutes after it -- body
          hash, target, an open session with the same ticket, consent 'setup' read from the customer's own consent row);
-      2. CLAIMED once: one row in cfg.SupportChangeJournal (request id + nonce unique; a second claim = replay, nothing
-         applied). The claim comes BEFORE the write and is its own statement (coordinator 2026-12-16, design Q3): the
-         Access page's statement commits by itself, so the two cannot share one transaction; a stop between them uses the
-         request up -- Invardia signs a new one, and the write is idempotent;
+      2. looked up in cfg.SupportChangeJournal BEFORE its session and time are judged (3.1.123): the SAME hand-over (request id,
+         nonce and receipt time) that was carried out already -- a run stopped before it could answer -- is answered with what the
+         journal says, nothing applied again; a row an older version left without an outcome is answered from the access itself
+         (done, already there, or interrupted and not done); any other second use of the id or the nonce = replay, nothing applied;
       3. the person looked up in the install's OWN tenant (the updater's Graph token is that tenant's): a user that exists
          and is enabled (a guest from another tenant is refused), or a security group;
-      4. written through the Access page's OWN statement (setup\_shared\SI-AccessWrite.ps1, SqlAccessStore.WriteSql
-         character for character): ADD OR RAISE ONLY -- the same role = nothing written (said), a higher one = refused,
-         never a removal; a row changed meanwhile = read again once, then refused 'busy';
-      5. READ BACK (the row and its change-history id) into the journal; one mail to every SuperAdmin; the outcome kept in
+      4. CLAIMED AND WRITTEN IN ONE TRANSACTION (3.1.123): the journal row (request id + nonce unique), the Access page's OWN
+         statement (setup\_shared\SI-AccessWrite.ps1, SqlAccessStore.WriteSql character for character) and the outcome with its
+         change-history id and the row as stored -- all of it or nothing, wherever a run is stopped. ADD OR RAISE ONLY -- the
+         same role = nothing written (said), a higher one = refused, never a removal; a row changed meanwhile = all rolled back,
+         read again once, then refused 'busy'. A request not carried out is one journal row with its outcome;
+      5. one mail to every SuperAdmin, after the transaction: its result is recorded, and a run stopped before that sends it on
+         the next run (it can arrive twice, never not at all without a record); the outcome kept in
          cfg.InstallState 'SupportChanges' (the heartbeat's SupportChanges, sent only behind its switch);
       6. the hand-over row removed (answered once, whatever the outcome).
     ONE line per request:  SUPPORT-CHANGE stage=apply action=access requestId=<id> result=<added|raised|already|code> ...
@@ -37,7 +40,7 @@ if (-not (Get-Command -Name Get-SIAccessWriteSql -ErrorAction SilentlyContinue))
 
 function Get-SISupportAccessAddApplySql {
     <# PURE. The updater's statements (parameters only; never a value in the text). #>
-    param([Parameter(Mandatory)][ValidateSet('Exists', 'Pending', 'RemoveHandover', 'Consent', 'Claim', 'Done', 'ReportRead', 'ReportSave', 'SuperAdmins')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Exists', 'Pending', 'RemoveHandover', 'Consent', 'Claim', 'Done', 'Record', 'Journal', 'OwnChange', 'Mailed', 'ReportRead', 'ReportSave', 'SuperAdmins')][string]$Name)
     $px = (Get-SISupportAccessAddContract).HandoverPrefix
     $rs = (Get-SISupportAccessAddContract).ReportState
     switch ($Name) {
@@ -48,7 +51,13 @@ function Get-SISupportAccessAddApplySql {
         # 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): the row names the Support app (its appId) -- the app Invardia names for this
         # install, else the app the customer consented to; read in the same statement, never from the request
         'Claim'          { "DECLARE @AppId nvarchar(64) = COALESCE((SELECT NULLIF(LTRIM(RTRIM(SupportAppId)), N'') FROM cfg.SupportQueryInstall WHERE Id = 1), (SELECT LOWER(CONVERT(nvarchar(64), AppId)) FROM cfg.SupportConsent WHERE Id = 1));`nINSERT cfg.SupportChangeJournal (RequestId, Nonce, KeyId, Action, TargetJson, Ticket, RequestedBy, Reason, IssuedUtc, ExpiresUtc, ReceivedUtc, AppId)`nVALUES (@RequestId, @Nonce, @KeyId, @Action, @TargetJson, @Ticket, @RequestedBy, @Reason, @IssuedUtc, @ExpiresUtc, @ReceivedUtc, @AppId);" }
-        'Done'           { "UPDATE cfg.SupportChangeJournal SET Outcome = @Outcome, PrincipalId = @PrincipalId, ChangeId = @ChangeId, RowAfterJson = @RowAfterJson, MailSent = @MailSent, Detail = LEFT(@Detail, 400), DoneUtc = SYSUTCDATETIME() WHERE RequestId = @RequestId;" }
+        'Done'           { "UPDATE cfg.SupportChangeJournal SET Outcome = @Outcome, PrincipalId = @PrincipalId, ChangeId = @ChangeId, RowAfterJson = @RowAfterJson, MailSent = @MailSent, Detail = LEFT(@Detail, 400), DoneUtc = SYSUTCDATETIME() WHERE RequestId = @RequestId AND DoneUtc IS NULL;" }
+        # 3.1.123: a request NOT carried out: its row and its outcome, both or neither
+        'Record'         { "SET XACT_ABORT ON;`nBEGIN TRAN;`n$(Get-SISupportAccessAddApplySql -Name Claim)`n$(Get-SISupportAccessAddApplySql -Name Done)`nCOMMIT;" }
+        'Journal'        { "SELECT RequestId, Nonce, Action, TargetJson, Outcome, PrincipalId, ChangeId, RowAfterJson, MailSent, Detail, CONVERT(nvarchar(19), ReceivedUtc, 126) + N'Z' AS ReceivedUtc, CONVERT(nvarchar(19), DoneUtc, 126) + N'Z' AS DoneUtc FROM cfg.SupportChangeJournal WHERE RequestId = @RequestId OR Nonce = @Nonce;" }
+        # the change-history row this very request made (its -By names the request), made since the request was claimed
+        'OwnChange'      { "SELECT TOP (1) c.ChangeId, c.Name, c.OldValue, CONVERT(nvarchar(19), c.ChangedAt, 126) + N'Z' AS ChangedAt FROM cfg.ChangeLog AS c INNER JOIN cfg.SupportChangeJournal AS j ON j.RequestId = @RequestId WHERE c.Scope = N'access' AND c.Name LIKE N'access/%' AND c.ChangedBy = @By AND c.ChangedAt >= j.ClaimedUtc ORDER BY c.ChangeId DESC;" }
+        'Mailed'         { "UPDATE cfg.SupportChangeJournal SET MailSent = @MailSent WHERE RequestId = @RequestId;" }
         'ReportRead'     { "SELECT ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$rs'), N'') AS Value;" }
         'ReportSave'     { "IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'$rs')`n    UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'$rs';`nELSE`n    INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$rs', @Value, N'caj-si-updater');" }
         'SuperAdmins'    { "IF OBJECT_ID(N'cfg.AccessAssignment') IS NULL OR COL_LENGTH(N'cfg.AccessAssignment', N'AccountMail') IS NULL`n    SELECT DisplayName AS Mail FROM cfg.AccessAssignment WHERE 1 = 0;`nELSE`n    EXEC sp_executesql N'SELECT COALESCE(NULLIF(AccountMail, N''''), DisplayName) AS Mail FROM cfg.AccessAssignment WHERE Role = N''SuperAdmin'' AND PrincipalType = N''User'';';" }
@@ -66,6 +75,56 @@ EXEC sys.sp_set_session_context @key = N'si.cfg.source', @value = N'api';
 EXEC sys.sp_set_session_context @key = N'si.cfg.initiatedBy', @value = @By;
 EXEC sys.sp_set_session_context @key = N'si.cfg.reason', @value = @CfgReason;
 '@
+}
+
+function Get-SISupportAccessAddWriteSql {
+    <# PURE. 3.1.123: the claim, the Access page's own write and the outcome in ONE transaction. The page's statement is run as it
+       is, in a batch of its own (its RETURN ends that batch only; its COMMIT leaves this transaction open). It tells what it did
+       only as a result set, so what it DID is read from the change history: no row of this request there = nothing was written
+       (the access changed meanwhile) and everything is rolled back, the claim too. Send it as 'nonquery': an error anywhere in it
+       reaches the caller. The write's reason is @CfgReason (@Reason is the claim's). #>
+    $write = (Get-SIAccessWriteSql) -replace "'", "''"
+    (Get-SISupportAccessAddContextSql) + @"
+
+SET XACT_ABORT ON;
+BEGIN TRAN;
+$(Get-SISupportAccessAddApplySql -Name Claim)
+DECLARE @before bigint = ISNULL((SELECT MAX(ChangeId) FROM cfg.ChangeLog WHERE Name = LEFT(N'access/' + @PrincipalId, 128)), 0);
+EXEC sp_executesql N'$write',
+    N'@PrincipalId nvarchar(64), @PrincipalType nvarchar(8), @DisplayName nvarchar(256), @Role nvarchar(16), @ScopeJson nvarchar(max), @AccountMail nvarchar(320), @ForwardTo nvarchar(320), @Expected bigint, @By nvarchar(256), @Reason nvarchar(400)',
+    @PrincipalId = @PrincipalId, @PrincipalType = @PrincipalType, @DisplayName = @DisplayName, @Role = @Role, @ScopeJson = @ScopeJson, @AccountMail = @AccountMail, @ForwardTo = @ForwardTo, @Expected = @Expected, @By = @By, @Reason = @CfgReason;
+IF @@TRANCOUNT = 0
+BEGIN
+    ;THROW 51202, N'support change: the write was taken back, one SuperAdmin must stay', 1;
+END;
+DECLARE @change bigint = (SELECT MAX(ChangeId) FROM cfg.ChangeLog WHERE Name = LEFT(N'access/' + @PrincipalId, 128) AND ChangedBy = @By AND ChangeId > @before);
+IF @change IS NULL
+BEGIN
+    ;THROW 51201, N'support change: the access changed meanwhile, nothing written', 1;
+END;
+DECLARE @after nvarchar(4000) = (SELECT PrincipalId AS principalId, PrincipalType AS principalType, DisplayName AS displayName, Role AS role, N'$((Get-SISupportAccessAddContract).Scope)' AS scope,
+        CONVERT(nvarchar(19), UpdatedAt, 126) + N'Z' AS updatedAt, UpdatedBy AS updatedBy, NULLIF(@Was, N'') AS was
+    FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId AND Role = @Role FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES);
+IF @after IS NULL
+BEGIN
+    ;THROW 51203, N'support change: the access does not read back as written, nothing written', 1;
+END;
+UPDATE cfg.SupportChangeJournal SET Outcome = @Outcome, PrincipalId = @PrincipalId, ChangeId = @change, RowAfterJson = @after, DoneUtc = SYSUTCDATETIME() WHERE RequestId = @RequestId;
+COMMIT;
+"@
+}
+
+function Get-SISupportAccessAddJournalState {
+    <# PURE. 3.1.123: what the journal's -Rows say of this request (-RequestId, -Nonce, -ReceivedUtc as handed over):
+       new (no row) | done (this very hand-over, with its outcome) | open (this very hand-over, left without an outcome by an
+       older version) | replay (any other use of the id or the nonce). #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [Parameter(Mandatory)][string]$RequestId, [Parameter(Mandatory)][string]$Nonce, [Parameter(Mandatory)][datetime]$ReceivedUtc)
+    if (-not $Rows.Count) { return 'new' }
+    if ($Rows.Count -gt 1) { return 'replay' }
+    $j = $Rows[0]; $at = $ReceivedUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    if ([string](Get-SISupportAccessAddValue $j 'RequestId') -ne $RequestId -or [string](Get-SISupportAccessAddValue $j 'Nonce') -cne $Nonce -or
+        [string](Get-SISupportAccessAddValue $j 'Action') -cne (Get-SISupportAccessAddContract).Action -or [string](Get-SISupportAccessAddValue $j 'ReceivedUtc') -cne $at) { return 'replay' }
+    if ([string](Get-SISupportAccessAddValue $j 'DoneUtc')) { 'done' } else { 'open' }
 }
 
 function Test-SISupportAccessAddGuest {
@@ -91,7 +150,7 @@ function Find-SISupportAccessAddPrincipal {
     $p = [string]$Body.Principal
     try {
         if ($Body.PrincipalType -ceq 'Group') {
-            $g = & $Graph ('https://graph.microsoft.com/v1.0/groups/{0}?$select=id,displayName,securityEnabled,mail' -f [uri]::EscapeDataString($p))
+            $g = & $Graph ('https://graph.microsoft.com/beta/groups/{0}?$select=id,displayName,securityEnabled,mail' -f [uri]::EscapeDataString($p))
             if ($null -eq $g) { return (& $no 'not-found' 'no group with this object id in this install''s tenant') }
             if (-not [bool](Get-SISupportAccessAddValue $g 'securityEnabled')) { return (& $no 'not-security-group' 'the group is not a security group -- only a security group can carry access') }
             $id = ([string](Get-SISupportAccessAddValue $g 'id')).ToLowerInvariant()
@@ -100,7 +159,7 @@ function Find-SISupportAccessAddPrincipal {
         }
         # a guest's sign-in name is refused before Entra is even asked
         if ($p -match '#EXT#') { return (& $no 'guest' 'the account is a guest from another tenant (#EXT#) -- only an account of this install''s own tenant can be added') }
-        $u = & $Graph ('https://graph.microsoft.com/v1.0/users/{0}?$select=id,displayName,userPrincipalName,mail,accountEnabled,userType,creationType,externalUserState' -f [uri]::EscapeDataString($p))
+        $u = & $Graph ('https://graph.microsoft.com/beta/users/{0}?$select=id,displayName,userPrincipalName,mail,accountEnabled,userType,creationType,externalUserState' -f [uri]::EscapeDataString($p))
         if ($null -eq $u) { return (& $no 'not-found' 'no user with this object id or sign-in name in this install''s tenant') }
         if ((Get-SISupportAccessAddValue $u 'accountEnabled') -eq $false) { return (& $no 'disabled' 'the account is disabled in Entra') }
         if (Test-SISupportAccessAddGuest -User $u) { return (& $no 'guest' 'the account is a guest from another tenant -- only an account of this install''s own tenant can be added') }
@@ -196,8 +255,10 @@ function Invoke-SISupportAccessAddApply {
     foreach ($row in $pending) {
         $name = [string](Get-SISupportAccessAddValue $row 'Name')
         $rid = $name.Substring($c.HandoverPrefix.Length)
-        $res = [ordered]@{ RequestId = $rid; Result = 'failed'; ChangeId = $null; PrincipalId = ''; Role = ''; Why = '' }
-        $claimed = $false; $envObj = $null; $body = $null
+        $res = [ordered]@{ RequestId = $rid; Result = 'failed'; ChangeId = $null; PrincipalId = ''; Role = ''; Why = ''; Was = ''; Who = $null; MailDue = $false }
+        # $claim: the journal row's values, once the request passed its checks; $claimed: the journal holds its outcome;
+        # $later: nothing said or removed, the next run answers it
+        $claim = $null; $claimed = $false; $later = $false; $state = 'new'; $envObj = $null; $body = $null; $mailAt = $NowUtc
         try {
             # ---- 1. the request as handed over, checked again
             $hv = ConvertFrom-SISupportAccessAddHandoverValue -Value ([string](Get-SISupportAccessAddValue $row 'Value'))
@@ -213,22 +274,70 @@ function Invoke-SISupportAccessAddApply {
             $v = Test-SISupportAccessAddRequest @tp
             if ($v.RequestId) { $res.RequestId = [string]$v.RequestId }
             if ($v.Body) { $res.Role = $v.Body.Role }
-            if (-not $v.Ok) { $res.Result = $v.Code; $res.Why = $v.Why; continue }
-            if ($v.RequestId -ne $rid) { $res.Result = 'schema'; $res.Why = 'the hand-over row names another request'; continue }
-            $envObj = $v.Envelope; $body = $v.Body
+            if ($v.Envelope) { $envObj = $v.Envelope }
 
-            # ---- 2. the claim: the request id and its nonce ONCE (a second claim is a replay; nothing applied)
-            $tj = ConvertTo-Json -Compress -InputObject ([ordered]@{ principal = $body.Principal; principalType = $body.PrincipalType; role = $body.Role; scope = $body.Scope })
-            try {
-                $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Claim) ([ordered]@{ RequestId = $rid; Nonce = $v.Nonce; KeyId = $v.KeyId; Action = $c.Action; TargetJson = $tj; Ticket = [string]$envObj['ticket']
-                    RequestedBy = [string]$envObj['requestedBy']; Reason = [string]$envObj['reason']; IssuedUtc = $v.IssuedUtc; ExpiresUtc = $v.ExpiresUtc; ReceivedUtc = $hv.InsertedUtc }) 'nonquery'
-                $claimed = $true
-            } catch {
-                $m = & $err $_
-                if ($m -match '(?i)duplicate key|PRIMARY KEY|UNIQUE KEY|2627|2601') { $res.Result = 'replay'; $res.Why = 'this request (or its nonce) was carried out before -- nothing applied' }
-                else { $res.Result = 'failed'; $res.Why = 'the request could not be recorded: ' + $m }
+            # ---- 2. seen before? Asked before the session and the time are judged: a run stopped before it could answer is
+            # answered on a later run, when the support session may be over (3.1.123)
+            $jr = @()
+            if ($v.Trusted -and $v.Nonce -and $v.Envelope -and $v.RequestId -eq $rid) {
+                try { $jr = @(Get-SISupportAccessAddRows (& $Store.Invoke (Get-SISupportAccessAddApplySql -Name Journal) @{ RequestId = $rid; Nonce = $v.Nonce } 'reader')) }
+                catch { $later = $true; & $say ('support change {0}: the support change journal could not be read ({1}) -- the next run tries again' -f $rid, (& $err $_)); continue }
+                $state = Get-SISupportAccessAddJournalState -Rows $jr -RequestId $rid -Nonce $v.Nonce -ReceivedUtc $hv.InsertedUtc
+            }
+            if ($state -eq 'replay') { $res.Result = 'replay'; $res.Why = 'this request (or its nonce) was carried out before -- nothing applied'; continue }
+            $by = $(if ($envObj) { Get-SISupportAccessAddBy -RequestedBy ([string]$envObj['requestedBy']) -Ticket ([string]$envObj['ticket']) -RequestId $rid } else { '' })
+            if ($state -in 'done', 'open') {
+                $j = $jr[0]; $claimed = $true
+                $want = $null; try { $want = [string](Get-SISupportAccessAddValue $j 'TargetJson') | ConvertFrom-Json } catch { }
+                $res.Role = [string](Get-SISupportAccessAddValue $want 'role')
+                if ($state -eq 'done') {
+                    $res.Result = [string](Get-SISupportAccessAddValue $j 'Outcome'); $res.Why = [string](Get-SISupportAccessAddValue $j 'Detail')
+                    $res.PrincipalId = [string](Get-SISupportAccessAddValue $j 'PrincipalId')
+                    $cid = Get-SISupportAccessAddValue $j 'ChangeId'; if ($null -ne $cid) { $res.ChangeId = [long]$cid }
+                    $ra = [string](Get-SISupportAccessAddValue $j 'RowAfterJson'); if ($ra) { $res.RowAfter = $ra; try { $res.Was = [string](Get-SISupportAccessAddValue ($ra | ConvertFrom-Json) 'was') } catch { } }
+                    $da = ConvertFrom-SISupportAccessAddUtc (Get-SISupportAccessAddValue $j 'DoneUtc'); if ($da) { $mailAt = $da }
+                    $res.MailDue = ($null -eq (Get-SISupportAccessAddValue $j 'MailSent'))
+                    & $say ('support change {0}: carried out by an earlier run that stopped before it could answer -- answered now, nothing applied again' -f $rid)
+                } else {
+                    # a row an older version left without an outcome: the change history says whether this request was written
+                    $own = & $one (Get-SISupportAccessAddApplySql -Name OwnChange) @{ RequestId = $rid; By = $by }
+                    if ($own) {
+                        $old = [string](Get-SISupportAccessAddValue $own 'OldValue')
+                        $res.Result = $(if ($old) { 'raised' } else { 'added' }); $res.Was = ($old -split ' ')[0]
+                        $res.PrincipalId = ([string](Get-SISupportAccessAddValue $own 'Name')).Substring('access/'.Length); $res.ChangeId = [long](Get-SISupportAccessAddValue $own 'ChangeId')
+                        $da = ConvertFrom-SISupportAccessAddUtc (Get-SISupportAccessAddValue $own 'ChangedAt'); if ($da) { $mailAt = $da }
+                        $res.MailDue = $true
+                    } else {
+                        $res.Result = 'failed'; $res.Why = 'interrupted, not done -- send a new request'
+                        $id = [string](Get-SISupportAccessAddValue $want 'principal')
+                        if ($id -notmatch '^[0-9a-fA-F-]{36}$') {
+                            $id = ''
+                            if ($Graph -and $want) { $fw = Find-SISupportAccessAddPrincipal -Body ([pscustomobject]@{ Principal = [string]$want.principal; PrincipalType = [string]$want.principalType }) -Graph $Graph; if ($fw.Ok) { $id = $fw.Id } }
+                        }
+                        $res.PrincipalId = $id.ToLowerInvariant()
+                    }
+                    $now = $(if ($res.PrincipalId) { & $one (Get-SIAccessReadOneSql) @{ PrincipalId = $res.PrincipalId } } else { $null })
+                    if ($now) {
+                        if (-not $own -and (Get-SISupportAccessAddPlan -Role $res.Role -Current $now).Action -eq 'already') { $res.Result = 'already'; $res.Why = 'the access is there already' }
+                        if ($res.Result -ne 'failed') { $res.RowAfter = ConvertTo-SISupportAccessAddRowJson -Row $now -Was ([string]$res.Was) }
+                    }
+                    $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Done) ([ordered]@{ RequestId = $rid; Outcome = $res.Result; PrincipalId = $(if ($res.PrincipalId) { $res.PrincipalId } else { $null }); ChangeId = $res.ChangeId
+                        RowAfterJson = $(if ($res.Contains('RowAfter')) { $res.RowAfter } else { $null }); MailSent = $null; Detail = $(if ($res.Why) { $res.Why } else { $null }) }) 'nonquery'
+                }
+                if ($res.MailDue -and $res.Result -in 'added', 'raised') {
+                    $nr = & $one (Get-SIAccessReadOneSql) @{ PrincipalId = $res.PrincipalId }
+                    $dn = [string](Get-SISupportAccessAddValue $nr 'DisplayName')
+                    $res.Who = [pscustomobject]@{ DisplayName = $(if ($dn) { $dn } else { $res.PrincipalId }); Mail = [string](Get-SISupportAccessAddValue $nr 'AccountMail'); Type = [string](Get-SISupportAccessAddValue $nr 'PrincipalType') }
+                }
                 continue
             }
+
+            if (-not $v.Ok) { $res.Result = $v.Code; $res.Why = $v.Why; continue }
+            if ($v.RequestId -ne $rid) { $res.Result = 'schema'; $res.Why = 'the hand-over row names another request'; continue }
+            $body = $v.Body
+            $tj = ConvertTo-Json -Compress -InputObject ([ordered]@{ principal = $body.Principal; principalType = $body.PrincipalType; role = $body.Role; scope = $body.Scope })
+            $claim = [ordered]@{ RequestId = $rid; Nonce = $v.Nonce; KeyId = $v.KeyId; Action = $c.Action; TargetJson = $tj; Ticket = [string]$envObj['ticket']
+                RequestedBy = [string]$envObj['requestedBy']; Reason = [string]$envObj['reason']; IssuedUtc = $v.IssuedUtc; ExpiresUtc = $v.ExpiresUtc; ReceivedUtc = $hv.InsertedUtc }
 
             # ---- 3. the person or group in this install's own tenant
             if (-not $Graph) { $res.Result = 'failed'; $res.Why = 'Entra cannot be asked from this run'; continue }
@@ -236,8 +345,7 @@ function Invoke-SISupportAccessAddApply {
             if (-not $who.Ok) { $res.Result = $who.Code; $res.Why = $who.Why; continue }
             $res.PrincipalId = $who.Id
 
-            # ---- 4. add or raise only, through the Access page's own statement
-            $by = Get-SISupportAccessAddBy -RequestedBy ([string]$envObj['requestedBy']) -Ticket ([string]$envObj['ticket']) -RequestId $rid
+            # ---- 4. add or raise only, through the Access page's own statement, with the claim and the outcome in one transaction
             $reason = '{0}: {1}' -f $envObj['ticket'], $envObj['reason']; if ($reason.Length -gt 400) { $reason = $reason.Substring(0, 400) }
             $was = ''
             for ($try = 1; $try -le 2; $try++) {
@@ -255,41 +363,51 @@ function Invoke-SISupportAccessAddApply {
                     AccountMail = $(if ($who.Mail) { $who.Mail } else { $null }); ForwardTo = $plan.ForwardTo; Expected = $plan.Expected; By = $by; Reason = $reason
                     AuditCid = ($rid -replace '-', ''); CfgReason = $reason
                 }
-                $o = [string](Get-SISupportAccessAddValue (& $one ((Get-SISupportAccessAddContextSql) + (Get-SIAccessWriteSql)) $p) 'Outcome')
-                if ($o -eq 'Saved') { $res.Result = $(if ($plan.Action -eq 'add') { 'added' } else { 'raised' }); break }
-                if ($o -eq 'Stale') { if ($try -lt 2) { continue }; $res.Result = 'busy'; $res.Why = 'the person''s access changed twice while it was written -- nothing written; ask again'; break }
-                if ($o -eq 'Missing') { $res.Result = 'not-prepared'; $res.Why = 'this database has no access table yet'; break }
-                if ($o -eq 'LastSuperAdmin') { $res.Result = 'would-lower'; $res.Why = 'SecurityInsight always keeps at least one SuperAdmin'; break }
-                $res.Result = 'failed'; $res.Why = 'the access write answered no outcome'; break
+                foreach ($k in $claim.Keys) { $p[$k] = $claim[$k] }   # (Reason becomes the claim's; the write's is CfgReason)
+                $p['Was'] = $was; $p['Outcome'] = $(if ($plan.Action -eq 'add') { 'added' } else { 'raised' })
+                $wrong = ''
+                try { $null = & $Store.Invoke (Get-SISupportAccessAddWriteSql) $p 'nonquery' } catch { $wrong = [string]$_.Exception.Message }
+                if ($wrong -match 'support change: the access changed meanwhile') { if ($try -lt 2) { continue }; $res.Result = 'busy'; $res.Why = 'the person''s access changed twice while it was written -- nothing written; ask again'; break }
+                if ($wrong -match 'support change: the write was taken back') { $res.Result = 'would-lower'; $res.Why = 'SecurityInsight always keeps at least one SuperAdmin'; break }
+                # ---- 5. what the journal holds now is the outcome (also when the answer to the write was lost on its way)
+                $jr = @()
+                try { $jr = @(Get-SISupportAccessAddRows (& $Store.Invoke (Get-SISupportAccessAddApplySql -Name Journal) @{ RequestId = $rid; Nonce = $v.Nonce } 'reader')) }
+                catch { $later = $true; & $say ('support change {0}: its outcome could not be read ({1}) -- the next run answers it' -f $rid, (& $err $_)); break }
+                $state = Get-SISupportAccessAddJournalState -Rows $jr -RequestId $rid -Nonce $v.Nonce -ReceivedUtc $hv.InsertedUtc
+                if ($state -eq 'done') {
+                    $j = $jr[0]; $claimed = $true
+                    $res.Result = [string](Get-SISupportAccessAddValue $j 'Outcome'); $res.ChangeId = [long](Get-SISupportAccessAddValue $j 'ChangeId'); $res.RowAfter = [string](Get-SISupportAccessAddValue $j 'RowAfterJson')
+                    $res.Was = $was; $res.Who = $who; $res.MailDue = $true
+                } elseif ($state -ne 'new') { $claimed = $true; $res.Result = 'replay'; $res.Why = 'this request (or its nonce) was carried out before -- nothing applied' }
+                else { $res.Result = 'failed'; $res.Why = 'the access could not be written: ' + $(if ($wrong) { ($wrong -split "`n")[0] } else { 'no outcome recorded' }) }
+                break
             }
-            if ($res.Result -notin 'added', 'raised') { continue }
-
-            # ---- 5. read back: the row and its change-history row
-            $after = & $one (Get-SIAccessReadOneSql) @{ PrincipalId = $who.Id }
-            if (-not $after -or [string](Get-SISupportAccessAddValue $after 'Role') -cne $body.Role) { $res.Result = 'failed'; $res.Why = 'the access does not read back as written'; continue }
-            $cl = & $one (Get-SIAccessChangeIdSql) @{ PrincipalId = $who.Id; By = $by }
-            $cid = Get-SISupportAccessAddValue $cl 'ChangeId'; if ($null -ne $cid) { $res.ChangeId = [long]$cid }
-            $res.RowAfter = ConvertTo-SISupportAccessAddRowJson -Row $after -Was $was
-            $res.Was = $was; $res.Who = $who; $res.Envelope = $envObj
         } catch {
+            # (a row an older version left open is answered from what the database holds: not readable now = the next run)
+            if ($state -eq 'open') { $later = $true; & $say ('support change {0}: what became of it could not be read ({1}) -- the next run tries again' -f $rid, (& $err $_)) }
             $res.Result = 'failed'; $res.Why = & $err $_
-        } finally {
-            # ---- 6. the outcome recorded, the SuperAdmins told, the hand-over row removed (answered once)
-            $sent = $null
-            if ($res.Result -in 'added', 'raised' -and $Mail) {
-                try { $sent = [bool](& $Mail (Get-SISupportAccessAddMailNotice -Who $res.Who -Role $res.Role -Was $res.Was -Envelope $res.Envelope -AtUtc $NowUtc)) } catch { $sent = $false }
-                if (-not $sent) { & $say ('support change {0}: the mail to the SuperAdmins was not sent -- the access stands; the Access page and the change history show it' -f $res.RequestId) }
+        } finally { if (-not $later) {
+            # ---- 6. a request not carried out recorded, the SuperAdmins told, the hand-over row removed (answered once)
+            if ($claim -and -not $claimed) {
+                try {
+                    $rec = [ordered]@{}; foreach ($k in $claim.Keys) { $rec[$k] = $claim[$k] }
+                    $rec.Outcome = $res.Result; $rec.PrincipalId = $(if ($res.PrincipalId) { $res.PrincipalId } else { $null }); $rec.ChangeId = $null
+                    $rec.RowAfterJson = $(if ($res.Contains('RowAfter')) { $res.RowAfter } else { $null }); $rec.MailSent = $null; $rec.Detail = $(if ($res.Why) { $res.Why } else { $null })
+                    $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Record) $rec 'nonquery'; $claimed = $true
+                } catch { & $say ('support change {0}: its outcome could not be recorded ({1})' -f $res.RequestId, (& $err $_)) }
             }
-            if ($claimed) {
-                try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Done) ([ordered]@{ RequestId = $rid; Outcome = $res.Result; PrincipalId = $(if ($res.PrincipalId) { $res.PrincipalId } else { $null }); ChangeId = $res.ChangeId
-                    RowAfterJson = $(if ($res.Contains('RowAfter')) { $res.RowAfter } else { $null }); MailSent = $sent; Detail = $(if ($res.Why) { $res.Why } else { $null }) }) 'nonquery' }
-                catch { & $say ('support change {0}: the journal row could not be completed ({1})' -f $res.RequestId, (& $err $_)) }
+            if ($res.Result -in 'added', 'raised' -and $res.MailDue -and $Mail) {
+                $sent = $false
+                try { $sent = [bool](& $Mail (Get-SISupportAccessAddMailNotice -Who $res.Who -Role $res.Role -Was $res.Was -Envelope $envObj -AtUtc $mailAt)) } catch { $sent = $false }
+                if (-not $sent) { & $say ('support change {0}: the mail to the SuperAdmins was not sent -- the access stands; the Access page and the change history show it' -f $res.RequestId) }
+                try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Mailed) @{ RequestId = $rid; MailSent = $sent } 'nonquery' }
+                catch { & $say ('support change {0}: whether the mail was sent could not be recorded ({1})' -f $res.RequestId, (& $err $_)) }
             }
             Add-SISupportAccessAddReport -Store $Store -Entry ([ordered]@{ requestId = $res.RequestId; action = 'access'; result = $res.Result; changeId = $res.ChangeId
                 atUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
                 ticket = $(if ($envObj) { [string]$envObj['ticket'] } else { '' }); principal = $res.PrincipalId; role = $res.Role })
             try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name RemoveHandover) @{ Name = $name } 'nonquery' }
-            catch { & $say ('support change {0}: the hand-over row could not be removed ({1}) -- read again, it is refused as a replay' -f $res.RequestId, (& $err $_)) }
+            catch { & $say ('support change {0}: the hand-over row could not be removed ({1}) -- read again on the next run and answered the same' -f $res.RequestId, (& $err $_)) }
             # Invardia security ruling 2026-12-18: a request NOT carried out is on the audit trail too (support.change.refuse) --
             # also one refused before its claim (schema / expired / session / consent / ...), which has no journal row; a write
             # that fails is said, never a reason to stop
@@ -308,7 +426,7 @@ function Invoke-SISupportAccessAddApply {
             elseif ($res.Result -in 'added', 'raised') { & $say ('support change {0}: {1} {2} as {3}, read back (change {4})' -f $res.RequestId, $res.Result, $res.PrincipalId, $res.Role, $res.ChangeId) }
             & $say (Get-SISupportAccessAddLine -Stage apply -RequestId $res.RequestId -Result $res.Result -Principal $res.PrincipalId -Role $res.Role -ChangeId $res.ChangeId -Row $(if ($res.Contains('RowAfter')) { [string]$res.RowAfter } else { '' }))
             $results.Add([pscustomobject]@{ RequestId = $res.RequestId; Result = $res.Result; ChangeId = $res.ChangeId; PrincipalId = $res.PrincipalId; Role = $res.Role })
-        }
+        } }
     }
     [pscustomobject]@{ Lines = $lines.ToArray(); Results = $results.ToArray() }
 }

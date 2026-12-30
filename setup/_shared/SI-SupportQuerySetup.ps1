@@ -27,7 +27,7 @@
     the resource group -- can change the job; this is how such a change is seen.
     THE UPDATER'S OWN RIGHTS (Get-SISupportQueryUpdaterConditions): role assignments it may write only under a condition
     naming exactly these role / scope / principal-type combinations; until Invardia gives them (a one-time Support-app step
-    with the release) a refused grant is ONE clear line and the job is STILL converged (it refuses every request safely).
+    with the release) a refused grant is ONE clear line; without its AcrPull the job is not written (3.1.123: it could not fetch its image).
     Seams: -Arm { param([string]$Method, [string]$Path, $Body) } (a path WITH its api-version; the parsed answer; $null for a
     GET that is 404; throws otherwise), -Sleep. PS 5.1 safe; NEVER throws.
 #>
@@ -631,6 +631,31 @@ function Find-SISupportQueryRegistry {
     @(@(Get-SISupportQueryProp $page @('value')) | Where-Object { $_ -and [string](Get-SISupportQueryProp $_ @('properties', 'loginServer')) -ieq $LoginServer.Trim() })[0]
 }
 
+function Get-SISupportQueryAzureReason {
+    <#
+        PURE. 3.1.123: what Azure said when it refused the WRITE of the job: "HTTP <code>: <Azure's error code>: <its message>", or ''
+        when -Text is no HTTP answer. Only Azure's own error is used, never a raw body (an answer that is not Azure's error gives the
+        status alone). A URL query, a value after token / key / secret / password / sig, a resource path (its name stays), an id, a
+        sign-in token and a long opaque text are taken out; the whole reason is at most 300 characters.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $m = [regex]::Match(("$Text" -replace '\s+', ' '), '\bHTTP (\d{3})\b(?:: ?(.*))?$')
+    if (-not $m.Success) { return '' }
+    $http = 'HTTP ' + $m.Groups[1].Value
+    $e = [regex]::Match($m.Groups[2].Value.Trim(), '^([A-Za-z][A-Za-z0-9_.]{2,79})(?:: ?(.*))?$')
+    if (-not $e.Success) { return $http }
+    $code = $e.Groups[1].Value; $t = $e.Groups[2].Value.Trim()
+    $t = $t -replace '(https?://[^\s?"'']+)\?[^\s"'']*', '$1'
+    $t = $t -replace '(?i)\b(bearer\s+|(?:[a-z_\-]*(?:token|key|secret|password|signature)|sig)["'']?\s*[=:]\s*["'']?)[^\s"'',;&]+', '$1(hidden)'
+    $t = $t -replace '\beyJ[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]*)*', '(hidden)'
+    $t = $t -replace '(?i)/?\b(?:subscriptions|resourceGroups|providers)/(?:[^\s"'',;/]+/)*([^\s"'',;/]+)', '$1'
+    $t = $t -replace '(?i)(sha256:[0-9a-f]{12})[0-9a-f]+', '$1...'
+    $t = $t -replace '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\b[0-9a-fA-F]{32}\b', '(id)'
+    $t = $t -replace '[A-Za-z0-9+/=_\-]{40,}', '(hidden)'
+    $o = if ($t.Trim()) { '{0}: {1}: {2}' -f $http, $code, $t.Trim() } else { '{0}: {1}' -f $http, $code }
+    if ($o.Length -gt 300) { $o.Substring(0, 297) + '...' } else { $o }
+}
+
 function Invoke-SISupportQueryConverge {
     <#
         THE CONVERGE (see the header). -Image: the RELEASE'S OWN si-orchestrator image (never another job's), on -RegistryServer.
@@ -648,7 +673,7 @@ function Invoke-SISupportQueryConverge {
           [Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$EnvironmentId, [Parameter(Mandatory)][string]$Image,
           [Parameter(Mandatory)][string]$RegistryServer, [AllowEmptyString()][string]$StorageAccount = '',
           [Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database,
-          [AllowEmptyString()][string]$Level = '', [AllowEmptyString()][string]$SupportPrincipalId = '',
+          [AllowEmptyString()][string]$Level = '', [AllowEmptyString()][string]$SupportPrincipalId = '', [bool]$SupportPrincipalUnread = $false,
           [AllowEmptyString()][string]$InvardiaSupportAppId = '', [AllowEmptyString()][string]$RecordedSupportAppId = '',
           [AllowEmptyString()][string]$RecordedSupportPrincipalId = '', [AllowEmptyString()][string]$WorkloadProfileName = '',
           [AllowEmptyString()][string]$LastExecutionName = '', [AllowEmptyString()][string]$LastExecutionUtc = '',
@@ -662,7 +687,8 @@ function Invoke-SISupportQueryConverge {
     if ($null -eq $TrustLayer) { $TrustLayer = @{ Accept = $false; Unknown = $true; Sha256 = '' } }
     $tlAccept = [bool]($TrustLayer.Accept -or $TrustLayer.Unknown)
     # what is said about an error: its HTTP status only, else its type -- never its text or a body (Invardia 2026-12-11)
-    # (SI's own messages -- 'the ...', no HTTP answer in them -- are said as they are)
+    # (SI's own messages -- 'the ...', no HTTP answer in them -- are said as they are; the refused WRITE of the job carries Azure's own
+    # error, cleaned: Get-SISupportQueryAzureReason)
     $safe = { param($er) $em = "$($er.Exception.Message)"; if ($em -match 'HTTP (\d{3})|\b(4\d\d|5\d\d)\b') { 'HTTP ' + $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] }) } elseif ($em -cmatch '^the [a-z]' -and $em.Length -le 300 -and $em -notmatch '(?i)response|body|value') { ($em -replace '\s+', ' ').Trim() } else { 'an unexpected error ({0})' -f $er.Exception.GetType().Name } }
     $c = $script:SISupportQuery
     if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
@@ -683,7 +709,8 @@ function Invoke-SISupportQueryConverge {
         param([string]$scope, [string]$principal, [string]$roleId, [string]$what)
         # #1749 (b) review: "refused" only after the assignments were READ (the answer: not there) and the grant was then refused;
         # a read that failed (a transient 5xx, or a 403 on the read itself) is "error" -- not known, never "missing"
-        $listed = $false
+        # $res.NotHeld: the assignments were read, the principal does not hold the role here or above, and it was not given
+        $listed = $false; $res.NotHeld = $false; $wide = $false
         try {
             $name = Get-SISupportQueryAssignmentName -Scope $scope -PrincipalId $principal -RoleId $roleId
             $aPath = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $scope, $name, $c.AuthApi
@@ -691,9 +718,13 @@ function Invoke-SISupportQueryConverge {
             $listed = $true
             $have = @(@(Get-SISupportQueryProp $list @('value')) | Where-Object { $_ -and ([string](Get-SISupportQueryProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $roleId) -and ([string](Get-SISupportQueryProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope.TrimEnd('/') })
             if ($have.Count) { return 'present' }
+            # held at a wider scope (the resource group, the subscription): not the approved row, but the role is there
+            $wide = [bool]@(@(Get-SISupportQueryProp $list @('value')) | Where-Object { $_ -and ([string](Get-SISupportQueryProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $roleId) -and ([string](Get-SISupportQueryProp $_ @('properties', 'scope'))) -and ($scope.TrimEnd('/') + '/').StartsWith((([string](Get-SISupportQueryProp $_ @('properties', 'scope'))).TrimEnd('/') + '/'), [StringComparison]::OrdinalIgnoreCase) }).Count
+            $res.NotHeld = -not $wide
             $roleDef = '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $roleId
             try { $null = & $Arm 'PUT' $aPath ([ordered]@{ properties = [ordered]@{ roleDefinitionId = $roleDef; principalId = $principal; principalType = 'ServicePrincipal' } }) }
-            catch { if ("$($_.Exception.Message)" -match 'RoleAssignmentExists') { return 'present' }; throw }
+            catch { if ("$($_.Exception.Message)" -match 'RoleAssignmentExists') { $res.NotHeld = $false; return 'present' }; throw }
+            $res.NotHeld = $false
             if (-not (& $readBack $aPath)) { & $say 'warn' ('support query: {0} was given but does not read back yet -- the next update checks again' -f $what); $res.Soft = $true; return 'pending' }
             & $say 'info' ('support query: {0}, read back' -f $what)
             'granted'
@@ -701,7 +732,7 @@ function Invoke-SISupportQueryConverge {
             $res.Soft = $true
             $m = "$($_.Exception.Message)" -replace '\s+', ' '
             if ($listed -and $m -match '(?i)AuthorizationFailed|403|does not have authorization|condition') {
-                & $say 'warn' ('support query: {0} -- NOT given: the updater''s role-assignment condition does not cover it yet (Invardia gives that once through the Support app with this release). The job is still made and refuses every request until then.' -f $what)
+                & $say 'warn' ('support query: {0} -- NOT given: the updater''s role-assignment condition does not cover it yet (Invardia gives that once through the Support app with this release). {1}' -f $what, $(if ($wide) { 'The role is held at a wider scope, so it works meanwhile.' } elseif ($roleId -eq $c.Roles.AcrPull) { 'The job is not written until then: it could not fetch its image.' } elseif ($roleId -eq $c.Roles.Sender) { 'Until then the Support app can send no request.' } else { 'Until then no request is answered.' }))
                 return 'refused'
             }
             & $say 'warn' ('support query: {0} -- NOT given ({1}); the next update tries again' -f $what, (& $safe $_))
@@ -747,10 +778,13 @@ function Invoke-SISupportQueryConverge {
         }
         $qScope = Get-SISupportQueryQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount
 
-        # ---- 3. the read identity's three rights (soft: a refusal is a line, the job still follows) ----
+        # ---- 3. the read identity's three rights (soft: a refusal is a line; without AcrPull the job is not
+        #      written -- 3.1.123: it could not fetch its image, and Azure refuses such a job) ----
+        $noPull = $false
         $reg = Find-SISupportQueryRegistry -Arm $Arm -SubscriptionId $SubscriptionId -LoginServer $RegistryServer
         if (-not $reg) { & $say 'warn' ('support query: the registry {0} was not found in the subscription -- the read identity''s AcrPull is not given' -f $RegistryServer); $res.Soft = $true }
-        else { $null = & $ensureRole ([string](Get-SISupportQueryProp $reg @('id'))) $mi.PrincipalId $c.Roles.AcrPull ('the read identity {0} holds "AcrPull" on the registry {1}' -f $c.Identity, $RegistryServer) }
+        else { $null = & $ensureRole ([string](Get-SISupportQueryProp $reg @('id'))) $mi.PrincipalId $c.Roles.AcrPull ('the read identity {0} holds "AcrPull" on the registry {1}' -f $c.Identity, $RegistryServer); $noPull = [bool]$res.NotHeld }
+        if ($noPull) { $SkipJob = $true }
         $null = & $ensureRole $qScope $mi.PrincipalId $c.Roles.Processor ('the read identity {0} holds "Storage Queue Data Message Processor" on the queue {1} only' -f $c.Identity, $c.Queue)
         $null = & $ensureRole $qScope $mi.PrincipalId $c.Roles.Reader ('the read identity {0} holds "Storage Queue Data Reader" on the queue {1} only' -f $c.Identity, $c.Queue)
 
@@ -768,7 +802,8 @@ function Invoke-SISupportQueryConverge {
             # a GRANT is pinned to the app Invardia names this run
             if (-not $known) { & $say 'info' 'support query: Invardia named no Support app in its answer this run -- no right is given on the queue'; $res.Sender = 'no-app' }
             elseif ($rec -and $rec -ne $known) { & $say 'warn' ('support query: the Support app recorded at this install ({0}) is not the one Invardia names ({1}) -- NO right is given on the queue; Invardia support checks the recorded app' -f $rec, $known); $res.Soft = $true; $res.Sender = 'app-mismatch' }
-            elseif (-not $sp) { & $say 'info' ('support query: Invardia''s Support app {0} has no service principal in this tenant (or it could not be read) -- treated as no Support app; nothing is given' -f $known); $res.Sender = 'no-principal' }
+            elseif (-not $sp -and $SupportPrincipalUnread) { & $say 'warn' ('support query: whether Invardia''s Support app {0} is in this tenant could not be read (the updater needs Microsoft Graph Application.Read.All) -- nothing is given this run; the next update tries again' -f $known); $res.Sender = 'unknown' }
+            elseif (-not $sp) { & $say 'info' ('support query: Invardia''s Support app {0} is not in this tenant yet (it comes when support access is approved in the Invardia portal) -- nothing is given' -f $known); $res.Sender = 'no-principal' }
             else { $res.Sender = [string](& $ensureRole $qScope $sp $c.Roles.Sender ('the Invardia Support app holds "Storage Queue Data Message Sender" on the queue {0} only (support level {1})' -f $c.Queue, $lv)) }
         }
 
@@ -785,7 +820,7 @@ function Invoke-SISupportQueryConverge {
         if ($existing -and $SharedImage -and "$CodeVersion".Trim()) {
             $sw = $null; try { $sw = & $SharedImage $existing $RegistryServer.Trim().ToLowerInvariant() $c.Repo "$CodeVersion".Trim() } catch { $sw = $null }
             if ($sw -and $sw.Ok -and [string]$sw.Image -cne $Image) {
-                $Image = [string]$sw.Image; $SkipJob = $false
+                $Image = [string]$sw.Image; $SkipJob = $noPull
                 $body = Get-SISupportQueryJobBody -Location $Location -EnvironmentId $EnvironmentId -Image $Image -RegistryServer $RegistryServer -IdentityId $mi.Id -StorageAccount $StorageAccount.Trim() -Env $envList -WorkloadProfileName $WorkloadProfileName
                 & $say 'info' ('support query: {0} runs {1} on the newer Microsoft base the security image update put in -- kept' -f $c.Job, "$CodeVersion".Trim())
             } elseif ($sw -and -not $sw.Known) { $SkipJob = $true; & $say 'info' ('support query: the image {0} runs could not be checked ({1}) -- the job is not written this run' -f $c.Job, $sw.Why) }
@@ -836,6 +871,7 @@ function Invoke-SISupportQueryConverge {
             $res.Compared = $true
             & $say 'warn' ('support query: {0} was removed outside SecurityInsight (a jobs/write right such as the engine identity''s){1}' -f $c.Job, $(if ($SkipJob) { '' } else { ' -- made again now' }))
         }
+        if ($noPull) { & $say 'warn' ('support query: {0} is not written this run: its identity {1} does not hold "AcrPull" on the registry {2}, so it could not fetch its image -- the next update tries again' -f $c.Job, $c.Identity, $RegistryServer); return (& $done 'partial') }
         if ($SkipJob) { & $say 'info' ('support query: {0} waits for the release''s image -- written by the next run' -f $c.Job); return (& $done $(if ($res.Soft -or $drift.Count) { 'partial' } else { 'ok' })) }
         # #1639: the job's whole PUT keeps the customer CA layer -- an accepted one whose value is the vault's bundle, or (state
         # not known this run) the one there as it is. Its value not read back = the job is NOT written this run (a whole PUT
@@ -848,7 +884,13 @@ function Invoke-SISupportQueryConverge {
         if ($tlAccept -and $existing -and -not @($drift | Where-Object { $_ -match 'customer CA certificate' }).Count) {
             $sqCarried = [bool](Copy-SICustomerTrustLayer -From $existing -To $body -SecretValues $sqVals).Carried
         }
-        $null = & $Arm 'PUT' $jPath $body
+        try { $null = & $Arm 'PUT' $jPath $body }
+        catch {
+            # 3.1.123: which call, and Azure's own reason ("HTTP 400" alone told nobody what to do)
+            $az = Get-SISupportQueryAzureReason -Text "$($_.Exception.Message)"
+            if (-not $az) { throw }
+            return (& $fail ('the job {0} was not written: Azure answered {1}' -f $c.Job, $az))
+        }
         $why = @()
         for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {
             $j = $null; try { $j = & $Arm 'GET' $jPath $null } catch { $j = $null }

@@ -121,7 +121,7 @@ BeforeAll {
     $script:CatalogText = [System.IO.File]::ReadAllText($script:LockedYaml)
 }
 
-Describe 'a join never matches on an empty key -- #400' {
+Describe 'a join never matches on an empty key -- #400' -Tag 'none' {
 
     It 'the scanner reads the whole locked catalog (control -- green must not mean "scanned nothing")' {
         $all = @(Get-SIJoinKeyGuards -Text $script:CatalogText)

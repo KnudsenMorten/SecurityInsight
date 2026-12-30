@@ -15,7 +15,7 @@ BeforeAll {
     $script:Files  = @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'engine') -Recurse -File -Include '*.ps1', '*.psm1')
 }
 
-Describe 'unreachable Risk Analysis code' {
+Describe 'unreachable Risk Analysis code' -Tag 'none' {
     It 'the engine tree was actually read' { $script:Files.Count | Should -BeGreaterThan 50 }
 
     It '<_> appears nowhere in the engine' -ForEach @('Apply-ScopeFilter', '_AutoBucketSkipRemainingBuckets') {

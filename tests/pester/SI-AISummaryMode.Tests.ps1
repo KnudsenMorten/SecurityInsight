@@ -31,7 +31,7 @@ BeforeAll {
     $script:NextMorning = [datetime]::new(2026, 9, 8,  6,  0, 0, [DateTimeKind]::Utc)
 }
 
-Describe 'AI summary mode -- resolving the customer setting' {
+Describe 'AI summary mode -- resolving the customer setting' -Tag 'none' {
 
     It 'defaults to Consistent when unset, because that is what every install already does' {
         # Changing this default would silently move the headline score on ~30 customers

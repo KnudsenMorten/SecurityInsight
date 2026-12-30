@@ -40,7 +40,7 @@ BeforeAll {
     }
 }
 
-Describe '(1) the check: the index build''s values are bounded, asset tagging''s stop names its own execution' {
+Describe '(1) the check: the index build''s values are bounded, asset tagging''s stop names its own execution' -Tag 'none' {
     It 'part B: the allow-list takes the index build''s values and refuses any other' {
         # exactly what the runner and the data sync send (Invoke-SIJobFlowRun.ps1, Get-SIDataPausedBuildStartEnv)
         foreach ($v in @(

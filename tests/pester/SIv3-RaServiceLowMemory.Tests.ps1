@@ -20,7 +20,7 @@ BeforeAll {
     function script:New-Rec([string]$m) { New-Object System.Management.Automation.ErrorRecord((New-Object System.Exception($m)), 'x', 'NotSpecified', $null) }
 }
 
-Describe 'advanced hunting out of memory on Microsoft''s side (80DA0007) is a service failure, never a query defect' {
+Describe 'advanced hunting out of memory on Microsoft''s side (80DA0007) is a service failure, never a query defect' -Tag 'none' {
     It 'REPRODUCED -> FIXED: the bucket loop asks it again in smaller parts (Split), not "Defect"' {
         Get-RABucketFailureAction -Err (New-Rec $script:Live) | Should -Be 'Split'
     }

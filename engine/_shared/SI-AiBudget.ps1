@@ -19,6 +19,8 @@
     Seams (tests): $global:SI_AiBudgetLedger = @{ Read = { param($Day) <tokens so far> }; Add = { param($Day, $Tokens) } },
     $global:SI_AiBudgetAlert = { param($Event) }, $global:SI_AiBudgetNow = { [datetime] UTC }.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 function Get-SIAiBudgetDefault {
     <# PURE. The shipped daily token budget per install: 200,000 tokens (about 70 batched classification requests). #>
@@ -83,9 +85,9 @@ function New-SIAiBudgetBlobLedger {
 }
 
 function Get-SIAiBudgetLedger {
-    <# The ledger in force: the seam, else the storage account's (SI_STORAGE_ACCOUNT, when the blob functions are loaded), else this process. #>
+    <# The ledger in force: the seam, else the storage account's (the install record's storageAccount, DATA-SI3-043, when the blob functions are loaded), else this process. #>
     if ($global:SI_AiBudgetLedger -is [hashtable] -and $global:SI_AiBudgetLedger.Read -and $global:SI_AiBudgetLedger.Add) { return $global:SI_AiBudgetLedger }
-    $acct = [Environment]::GetEnvironmentVariable('SI_STORAGE_ACCOUNT')
+    $acct = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key storageAccount })
     if (-not $acct) { $acct = [string](Get-Variable -Scope Global -Name SI_StorageAccount -ValueOnly -ErrorAction Ignore) }
     if ($acct -and (Get-Command -Name Get-SIBlobList -ErrorAction SilentlyContinue) -and (Get-Command -Name Set-SIBlobContent -ErrorAction SilentlyContinue)) {
         $global:SI_AiBudgetLedger = New-SIAiBudgetBlobLedger -Account $acct

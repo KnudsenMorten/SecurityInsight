@@ -225,7 +225,7 @@ BeforeAll {
 
 AfterAll { foreach ($d in $script:Dbs) { try { $null = Invoke-CaseSql 'master' "ALTER DATABASE [$d] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$d];" } catch { } } }
 
-Describe 'the frozen list of names an earlier release refuses (pure)' {
+Describe 'the frozen list of names an earlier release refuses (pure)' -Tag 'database' {
     It 'is exactly what this release''s catalogue has and 3.1.111''s has not -- a setting added later goes into a NEW row of the list' {
         $old = Get-OldReader '3.1.111'
         $known = @($old.Settings | ForEach-Object { $_.name }) + @($old.Retired)
@@ -260,8 +260,9 @@ Describe 'the frozen list of names an earlier release refuses (pure)' {
         Get-SIDataMoveJobVersion -Job (& $job '3.1.115' 'r.azurecr.io/si-orchestrator:v3.1.111-abc') | Should -Be '3.1.111'
         Get-SIDataMoveJobVersion -Job (& $job '3.1.115.2' 'r.azurecr.io/si-orchestrator@sha256:00') | Should -Be '3.1.115'
         Get-SIDataMoveJobVersion -Job (& $job '' 'r.azurecr.io/si-orchestrator@sha256:00') | Should -Be ''
-        @(Get-SIDataMoveRefusedNames -Versions @('3.1.115', '')).Count | Should -Be 111
-        @(Get-SIDataMoveRefusedNames -Versions @('3.1.112', '3.1.115')).Count | Should -Be 0
+        @(Get-SIDataMoveRefusedNames -Versions @('3.1.115', '')).Count | Should -Be 120
+        @(Get-SIDataMoveRefusedNames -Versions @('3.1.112', '3.1.115')).Count | Should -Be 9 -Because 'the four names of 3.1.122 and the five of 3.1.128 came after them'
+        @(Get-SIDataMoveRefusedNames -Versions @('3.1.128')).Count | Should -Be 0 -Because 'it knows every name'
         @(Get-SIDataMoveRefusedNames -Versions @()).Count | Should -Be 0 -Because 'no engine job: nobody refuses anything'
         @(Get-SIDataMoveRefusedNames -Versions @('3.1.115', '3.1.111')) | Should -Contain 'SI_RunHealth_DcrName'
     }
@@ -741,7 +742,7 @@ Describe 'the update from 3.1.111, case by case' -Skip:(-not $script:HasSql) {
         $case.At = @{ Sql = "EXEC cfg\.SettingSet.*N'Reset'" }; $case.Event = 'fails'
         $r = Invoke-SIDataMoveTakeBackForRollback -Store (Get-CaseStore $case) -TargetVersion '3.1.111'
         $r.Ok | Should -BeFalse; $r.Line | Should -Match '3\.1\.111'
-        (Invoke-SIDataMoveTakeBackForRollback -Store ([pscustomobject]@{ Invoke = { throw 'never asked' } }) -TargetVersion '3.1.116').Ok | Should -BeTrue
+        (Invoke-SIDataMoveTakeBackForRollback -Store ([pscustomobject]@{ Invoke = { throw 'never asked' } }) -TargetVersion '3.1.128').Ok | Should -BeTrue -Because 'the first release that knows every setting named so far'
     }
     It 'the late rows wait for a second chance: the post-roll run writes what the update could not' {
         $case = New-Case

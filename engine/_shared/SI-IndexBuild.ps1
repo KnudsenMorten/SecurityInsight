@@ -687,10 +687,20 @@ SET NOCOUNT ON;
 IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL OR COL_LENGTH('sidata.Collection', 'RetiredAt') IS NULL BEGIN SELECT 0; RETURN; END
 DECLARE @lw int = TRY_CONVERT(int, @Low); IF @lw IS NULL OR @lw < 1 SET @lw = 4;
 DECLARE @skip nvarchar(1000) = ISNULL((SELECT TOP (1) Note FROM sidata.PartitionMove WHERE TableName = N'(removal)'), N'');
+-- 3.1.115 review 2 A-S1: only Finding's move in place is left and it can do nothing before the recorded time (a run ended a
+-- moment ago, no room, a window too short, a rebuild that was aborted): the move is no work until then. The boundaries and the
+-- retired collections stay reasons of their own -- the boundaries not while its own build is paused (SQL Server refuses a new
+-- boundary beside it)
+DECLARE @wait int = CASE WHEN (SELECT TOP (1) SwappedAt FROM sidata.PartitionMove WHERE TableName = N'(inplace-state)') > SYSUTCDATETIME()
+         AND EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = N'Finding' AND State IN (N'gave-up', N'waiting-space', N'rebuilding'))
+         AND (SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName IN (N'Recommendation', N'IssueContext') AND State = N'done') = 2 THEN 1 ELSE 0 END;
+DECLARE @own int = CASE WHEN @wait = 1 AND EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName = N'(inplace)' AND NULLIF(Note, N'') IS NOT NULL) THEN 1 ELSE 0 END;
 SELECT CASE
-    WHEN (SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State = N'done') < 3
-         AND NOT EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State IN (N'blocked', N'gave-up', N'check-differs', N'waiting-space')) THEN 1
-    WHEN ISNULL((SELECT TOP (1) ScopeRows FROM sidata.PartitionMove WHERE TableName = N'(boundaries)'), 0) < ISNULL((SELECT MAX(CollectionId) FROM sidata.Collection), 0) + @lw THEN 1
+    WHEN @wait = 0 AND (SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State = N'done') < 3
+         AND NOT EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State IN (N'blocked', N'gave-up', N'check-differs', N'waiting-space')
+                         -- #1777 Finding's copy giving up is not the end: the next window moves it in place -- nor is no room
+                         AND NOT (TableName = N'Finding' AND State IN (N'gave-up', N'waiting-space'))) THEN 1
+    WHEN @own = 0 AND ISNULL((SELECT TOP (1) ScopeRows FROM sidata.PartitionMove WHERE TableName = N'(boundaries)'), 0) < ISNULL((SELECT MAX(CollectionId) FROM sidata.Collection), 0) + @lw THEN 1
     WHEN EXISTS (SELECT 1 FROM sidata.Collection AS m WHERE m.Kind = N'Detailed' AND m.RetiredAt IS NOT NULL
                  AND CHARINDEX(CONCAT(N',', m.CollectionId, N','), @skip) = 0
                  AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = m.CollectionId)) THEN 1
@@ -862,10 +872,22 @@ function Get-SIResumableOpsSql {
        the same clock; NULL = never paused). Catalog only: an identity sees the operations of the tables it may read. #>
     @'
 SET NOCOUNT ON;
-DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, A int NULL);
+DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, A int NULL, O bit NOT NULL DEFAULT 0);
 IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
   INSERT @b (T, I, S, P, A) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), CASE WHEN r.last_pause_time IS NULL THEN NULL ELSE DATEDIFF(MINUTE, r.last_pause_time, SYSDATETIME()) END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
-SELECT T, I, S, P, A AS AgeMin FROM @b;
+-- #1777 the partition move in place's OWN build (sidata.PartitionMove '(inplace)') is the partition step's work: it reads as
+-- RUNNING here, so nobody else resumes it or aborts it as an orphan (only a PAUSED build is ever one), and no new index of the
+-- table starts beside it (the job's paused-first rule waits for a running build of its table)
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') = 1
+  UPDATE b SET S = N'RUNNING', O = 1 FROM @b AS b WHERE b.T = N'sidata.Finding' AND EXISTS (SELECT 1 FROM sidata.PartitionMove AS m WHERE m.TableName = N'(inplace)' AND m.Note = b.I)
+    -- one-statement-ok: @b holds the open index builds, a few rows
+    -- 3.1.115 review 2: only as long as the move goes on (started or got further in the last 7 days); after that it reads as what it
+    -- is -- PAUSED, still its own (Own) -- and the index build job aborts it before it builds another index of the table
+    AND EXISTS (SELECT 1 FROM sidata.PartitionMove AS g WHERE (g.TableName = N'(inplace)' AND g.UpdatedAt > DATEADD(day, -7, SYSUTCDATETIME())) OR (g.TableName = N'(inplace-state)' AND g.CheckedAt > DATEADD(day, -7, SYSUTCDATETIME())));
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') = 1
+  UPDATE b SET O = 1 FROM @b AS b WHERE b.T = N'sidata.Finding' AND EXISTS (SELECT 1 FROM sidata.PartitionMove AS m WHERE m.TableName = N'(inplace)' AND m.Note = b.I) /* one-statement-ok: as above */;
+-- 3.1.115 review A-B1: Own = 1 names the move's own build, so the index build job leaves the window to the partition step
+SELECT T, I, S, P, A AS AgeMin, O AS Own FROM @b;
 '@
 }
 
@@ -878,9 +900,10 @@ function Read-SIResumableOps {
             $r = $_
             $t = [string](Get-SIIndexRowValue $r 'T'); $i = [string](Get-SIIndexRowValue $r 'I')
             if (-not $t.Trim() -or -not $i.Trim()) { return }
-            $a = Get-SIIndexRowValue $r 'AgeMin'
+            $a = Get-SIIndexRowValue $r 'AgeMin'; $ow = Get-SIIndexRowValue $r 'Own'
             [pscustomobject]@{ Table = $t.Trim(); Index = $i.Trim(); State = ([string](Get-SIIndexRowValue $r 'S')).Trim().ToUpperInvariant()
-                               Percent = [Math]::Round([double](Get-SIIndexRowValue $r 'P'), 2); AgeMinutes = $(if ($null -eq $a -or $a -is [DBNull]) { $null } else { [int]$a }) }
+                               Percent = [Math]::Round([double](Get-SIIndexRowValue $r 'P'), 2); AgeMinutes = $(if ($null -eq $a -or $a -is [DBNull]) { $null } else { [int]$a })
+                               Own = [bool]($null -ne $ow -and $ow -isnot [DBNull] -and "$ow" -in @('1', 'True', 'true')) }
         })
         [pscustomobject]@{ Known = $true; Ops = $ops; Why = '' }
     } catch { [pscustomobject]@{ Known = $false; Ops = @(); Why = [string]$_.Exception.Message } }
@@ -999,20 +1022,25 @@ function Read-SIIndexBuildLockOwner {
 # before it resumes or builds until it ends; the clear run takes it with no wait and does nothing when it is held. A build that
 # starts between the clear run's check and its ABORT therefore can not be aborted under it.
 $script:SIIndexBuildAppLock = 'SecurityInsight.IndexBuild'
+# 3.1.121: the second name -- held by the session that rebuilds an index of a large table in ONE GO (it cannot pause). SQL Server
+# keeps it until that session's statement has ended and is undone, also when the job is gone: the update's run gate and the
+# pipeline runner's lock ask for it and never start beside such a build (the same text in SI-Pipeline.ps1 and SI-UpdaterRunGate.ps1)
+$script:SIPartitionBuildAppLock = 'SecurityInsight.PartitionBuild'
 function Get-SIIndexBuildAppLockSql {
     <# PURE. sp_getapplock on the session (released when the connection closes). @T = wait (ms). Answers R (>= 0 = held). #>
-    "SET NOCOUNT ON; DECLARE @r int; EXEC @r = sp_getapplock @Resource = N'$($script:SIIndexBuildAppLock)', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = @T, @DbPrincipal = N'public'; SELECT @r AS R;"
+    param([string]$Resource = $script:SIIndexBuildAppLock)
+    "SET NOCOUNT ON; DECLARE @r int; EXEC @r = sp_getapplock @Resource = N'$Resource', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = @T, @DbPrincipal = N'public'; SELECT @r AS R;"
 }
 
 function Enter-SIIndexBuildAppLock {
     <# Opens -Open's connection and takes the lock (waiting at most -WaitMs). Returns the open connection (keep it open to keep the
        lock; Exit-SIIndexBuildAppLock releases it and closes the connection), or $null when it is held elsewhere or cannot be
        taken. Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Open, [int]$WaitMs = 0)
+    param([Parameter(Mandatory)][scriptblock]$Open, [int]$WaitMs = 0, [string]$Resource = $script:SIIndexBuildAppLock)
     $cn = $null
     try {
         $cn = & $Open
-        $cmd = $cn.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppLockSql); $cmd.CommandTimeout = [Math]::Max(30, [int][Math]::Ceiling($WaitMs / 1000) + 30)
+        $cmd = $cn.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppLockSql -Resource $Resource); $cmd.CommandTimeout = [Math]::Max(30, [int][Math]::Ceiling($WaitMs / 1000) + 30)
         [void]$cmd.Parameters.AddWithValue('@T', [Math]::Max(0, $WaitMs))
         $r = $cmd.ExecuteScalar()
         if ($null -ne $r -and -not ($r -is [DBNull]) -and [int]$r -ge 0) { return $cn }
@@ -1024,16 +1052,17 @@ function Enter-SIIndexBuildAppLock {
 function Get-SIIndexBuildAppUnlockSql {
     <# PURE. Round 2 review: sp_releaseapplock of the session's lock (Enter-SIIndexBuildAppLock) -- released at once, not left to
        the connection's close (a pooled connection keeps its session, and with it the lock, until it is reused or dropped). #>
-    "SET NOCOUNT ON; IF APPLOCK_MODE(N'public', N'$($script:SIIndexBuildAppLock)', N'Session') <> N'NoLock' EXEC sp_releaseapplock @Resource = N'$($script:SIIndexBuildAppLock)', @LockOwner = N'Session', @DbPrincipal = N'public';"
+    param([string]$Resource = $script:SIIndexBuildAppLock)
+    "SET NOCOUNT ON; IF APPLOCK_MODE(N'public', N'$Resource', N'Session') <> N'NoLock' EXEC sp_releaseapplock @Resource = N'$Resource', @LockOwner = N'Session', @DbPrincipal = N'public';"
 }
 
 function Exit-SIIndexBuildAppLock {
     <# Releases the lock held on -Connection (Get-SIIndexBuildAppUnlockSql), then disposes it; a release that fails clears the
        connection's pool first, so the session (and the lock) ends with it. Never throws. #>
-    param($Connection)
+    param($Connection, [string]$Resource = $script:SIIndexBuildAppLock)
     if (-not $Connection) { return }
     $released = $false
-    try { $cmd = $Connection.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppUnlockSql); $cmd.CommandTimeout = 30; $null = $cmd.ExecuteNonQuery(); $released = $true } catch { }   # limit-ok: the release of the session's own lock -- a failed one ends the session below
+    try { $cmd = $Connection.CreateCommand(); $cmd.CommandText = (Get-SIIndexBuildAppUnlockSql -Resource $Resource); $cmd.CommandTimeout = 30; $null = $cmd.ExecuteNonQuery(); $released = $true } catch { }   # limit-ok: the release of the session's own lock -- a failed one ends the session below
     # (scoped review) a release that failed: the connection's POOL is cleared, so its session -- and the lock with it -- ends on the
     # close instead of staying in the pool (the connection's own type's static ClearPool: System.Data or Microsoft.Data SqlClient)
     if (-not $released) {
@@ -1081,9 +1110,12 @@ function Invoke-SIIndexBuildCommand {
                 if ($OnInterrupt) { try { $null = & $OnInterrupt $cmd $why } catch { } } else { try { $cmd.Cancel() } catch { } }
                 # (a stop: the drain at most 20 s -- the platform ends the process after its grace period; the row is recorded first)
                 $drain = if ($stopped) { [Math]::Min([Math]::Max(1, $DrainSeconds), 20) } else { [Math]::Max(1, $DrainSeconds) }
+                $askedAt = $sw.Elapsed.TotalSeconds
                 try { $null = $task.Wait($drain * 1000) } catch { }
                 $x = New-Object System.OperationCanceledException ('the index build was interrupted: {0}' -f $why)
                 $x.Data['SIInterrupted'] = "$why"
+                # 3.1.121: has the statement really ended (what it had done undone), and how long did that take
+                $x.Data['SIEnded'] = [bool]$task.IsCompleted; $x.Data['SIUndoSeconds'] = [double]($sw.Elapsed.TotalSeconds - $askedAt)
                 if ($stopped) { $x.Data['SIStopped'] = $true }
                 throw $x
             }
@@ -1296,10 +1328,30 @@ function Get-SIColumnstoreDropSql {
 #       new table after the swap. Never blocked, never a run held.
 #  On the scheme = the catalog says so (the clustered index on PS_SICollection), or -- for a reader that may not see the
 #  scheme in the catalog -- sidata.PartitionMove says the table was swapped / checked / done.
-function Get-SIColumnstorePartitionSql {
-    <# ONE row about a #1317 table (@T = 'Finding'): Live, OnScheme (catalog), Scheme (seen), MoveTable, MoveState. Catalog +
-       sidata.PartitionMove only; readable by the engine's identity (data only) and the updater's. #>
+#    3. BESIDE THE MOVE IN PLACE (3.1.115 review 2, ONE rule for every index of sidata.Finding: Get-SIPartitionInPlaceHeldSql):
+#       an index waits only while that move has STARTED and GOES ON -- its own build exists, or an index is on the scheme, with
+#       progress in the last 7 days. Not started (a run gate, no room, a window too short) or stopped going on = nothing waits
+#       for it: the normal window, the gap before a run and the 7-day rule apply as on any install.
+function Get-SIPartitionInPlaceHeldSql {
+    <# PURE. The T-SQL that sets @ih (declared here): 1 = the move in place of sidata.Finding has started and goes on (rule 3).
+       Data and catalog of a table this identity reads; a record it cannot read = 0 (the callers say what that means). #>
     @'
+DECLARE @ih int = 0;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') = 1
+    EXEC sp_executesql N'DECLARE @d datetime2(0) = DATEADD(day, -7, SYSUTCDATETIME()), @s nvarchar(32) = NULL, @p datetime2(0) = NULL, @mk nvarchar(1000) = NULL, @mu datetime2(0) = NULL;
+SELECT @s = State, @p = CheckedAt FROM sidata.PartitionMove WHERE TableName = N''(inplace-state)'';
+SELECT @mk = NULLIF(Note, N''''), @mu = UpdatedAt FROM sidata.PartitionMove WHERE TableName = N''(inplace)'';
+IF @s = N''started'' AND @p > @d SET @h = 1;
+IF @h = 0 AND @mk IS NOT NULL AND (@mu > @d OR @p > @d) AND OBJECT_ID(N''sys.index_resumable_operations'') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N''sidata.Finding'') AND name = @mk) SET @h = 1;', N'@h int OUTPUT', @h = @ih OUTPUT;
+'@
+}
+function Get-SIColumnstorePartitionSql {
+    <# ONE row about a #1317 table (@T = 'Finding'): Live, OnScheme (catalog), Scheme (seen), MoveTable, MoveState, InPlaceHeld
+       (rule 3: its move in place has started and goes on). Catalog + sidata.PartitionMove only; readable by the engine's
+       identity (data only) and the updater's. #>
+    (Get-SIPartitionInPlaceHeldSql) + @'
+
 SET NOCOUNT ON;
 DECLARE @f int = OBJECT_ID(N'sidata.' + @T, N'U');
 DECLARE @ps int = (SELECT data_space_id FROM sys.data_spaces WHERE name = N'PS_SICollection' AND type = 'PS');
@@ -1308,21 +1360,22 @@ DECLARE @mv nvarchar(32) = NULL;
 IF @mt = 1 EXEC sp_executesql N'SELECT TOP (1) @s = State FROM sidata.PartitionMove WHERE TableName = @n', N'@s nvarchar(32) OUTPUT, @n nvarchar(128)', @s = @mv OUTPUT, @n = @T;
 SELECT CASE WHEN @f IS NULL THEN 0 ELSE 1 END AS Live,
        CASE WHEN @f IS NOT NULL AND @ps IS NOT NULL AND EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @f AND index_id IN (0, 1) AND data_space_id = @ps) THEN 1 ELSE 0 END AS OnScheme,
-       CASE WHEN @ps IS NULL THEN 0 ELSE 1 END AS Scheme, @mt AS MoveTable, @mv AS MoveState;
+       CASE WHEN @ps IS NULL THEN 0 ELSE 1 END AS Scheme, @mt AS MoveTable, @mv AS MoveState, CASE WHEN @T = N'Finding' THEN @ih ELSE 0 END AS InPlaceHeld;
 '@
 }
 
 function Read-SIColumnstorePartitionState {
     <# The partition state of one table of the list (-Table 'sidata.Finding'): @{ Live; OnScheme; Scheme; MoveTable;
-       MoveState }, or $null when it cannot be read. Never throws. #>
+       MoveState; InPlaceHeld }, or $null when it cannot be read. Never throws. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$Table = 'sidata.Finding')
     try {
         $r = @(Get-SIIndexReaderRows (& $Invoke (Get-SIColumnstorePartitionSql) ([ordered]@{ T = ($Table -replace '^sidata\.', '') }) 'reader'))
         if (-not $r.Count) { return $null }
-        $ms = Get-SIIndexRowValue $r[0] 'MoveState'
+        $ms = Get-SIIndexRowValue $r[0] 'MoveState'; $ih = Get-SIIndexRowValue $r[0] 'InPlaceHeld'
         [pscustomobject]@{ Live = ([int](Get-SIIndexRowValue $r[0] 'Live') -eq 1); OnScheme = ([int](Get-SIIndexRowValue $r[0] 'OnScheme') -eq 1)
                            Scheme = ([int](Get-SIIndexRowValue $r[0] 'Scheme') -eq 1); MoveTable = ([int](Get-SIIndexRowValue $r[0] 'MoveTable') -eq 1)
-                           MoveState = $(if ($null -eq $ms -or $ms -is [DBNull]) { '' } else { ([string]$ms).Trim().ToLowerInvariant() }) }
+                           MoveState = $(if ($null -eq $ms -or $ms -is [DBNull]) { '' } else { ([string]$ms).Trim().ToLowerInvariant() })
+                           InPlaceHeld = [bool]($null -ne $ih -and $ih -isnot [DBNull] -and [int]$ih -eq 1) }
     } catch { $null }
 }
 
@@ -1340,11 +1393,17 @@ function Get-SIColumnstorePartitionHold {
     if ($null -eq $State) {
         return [pscustomobject]@{ Hold = $true; Aligned = $false; Why = ('whether {0} is on the collection partitions could not be read -- it waits; the next wake-up looks again' -f $entry.Table) }
     }
-    $moved = $State.OnScheme -or ($State.MoveState -in @('swapped', 'checked', 'done'))
+    # 3.1.115 review A-B1: the move IN PLACE ('rebuilding') puts the clustered key on the scheme FIRST and the other indexes after
+    # it -- the table is on the partitions only once its state says so; until then the index keeps waiting (never built beside
+    # the move's own build, never winning the idle window from the partition step) -- review 2 B1: only while that move has
+    # started and GOES ON (InPlaceHeld, rule 3 above); one that did not start, or stopped going on, holds nothing
+    $held = $State.PSObject.Properties['InPlaceHeld'] -and [bool]$State.InPlaceHeld
+    $moved = ($State.OnScheme -and $State.MoveState -ne 'rebuilding' -and -not $held) -or ($State.MoveState -in @('swapped', 'checked', 'done'))
     if ($moved) { return (& $ok $State.OnScheme ('{0} is on the collection partitions -- built aligned on them' -f $entry.Table)) }
     if (-not $SwitchOn) { return (& $ok $false 'SI_Data_RetireByPartition is off -- built on the table as it is') }
     if (-not $State.MoveTable) { return (& $ok $false 'the database does not carry the collection partitions yet -- built on the table as it is (the move takes it along later)') }
-    if ($State.MoveState -in 'blocked', 'gave-up', 'waiting-space') { return (& $ok $false ('the move of {0} onto the collection partitions is blocked for another reason -- built on the table as it is' -f $entry.Table)) }
+    if (-not $held -and $State.MoveState -eq 'rebuilding') { return (& $ok $State.OnScheme ('the move of {0} onto the collection partitions has not gone on for a week -- built on the table as it is now' -f $entry.Table)) }
+    if (-not $held -and $State.MoveState -in 'blocked', 'gave-up', 'waiting-space') { return (& $ok $false ('the move of {0} onto the collection partitions is blocked for another reason -- built on the table as it is' -f $entry.Table)) }
     [pscustomobject]@{ Hold = $true; Aligned = $false
                        Why = ('waits until {0} is on the collection partitions (SI_Data_RetireByPartition: the move goes first) -- it is then built aligned on them' -f $entry.Table) }
 }
@@ -1366,6 +1425,47 @@ function Select-SIColumnstoreRowsNotHeld {
         if (-not $read) { $read = $true; $st = if ($State -is [string] -and $State -eq 'read') { if ($Invoke) { Read-SIColumnstorePartitionState -Invoke $Invoke -Table $e.Table } else { $null } } else { $State } }
         $h = Get-SIColumnstorePartitionHold -Index $e -SwitchOn $SwitchOn -State $st
         if ($h.Hold) { $held.Add([pscustomobject]@{ Row = $r; Why = $h.Why }) } else { $keep.Add($r) }
+    }
+    [pscustomobject]@{ Rows = $keep.ToArray(); Held = $held.ToArray() }
+}
+
+function Get-SIPartitionInPlaceUnderwaySql {
+    <# ONE value (3.1.115 review A-B1; review 2 B1): 1 = the partition move IN PLACE of sidata.Finding has started and goes on
+       (rule 3 above, Get-SIPartitionInPlaceHeldSql); 0 = not -- also when it only waits to start, or did not go on for 7 days;
+       -1 = this identity cannot read the record. Data only (the engine's read right), never a write. #>
+    (Get-SIPartitionInPlaceHeldSql) + @'
+
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL BEGIN SELECT 0; RETURN; END
+IF HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') <> 1 BEGIN SELECT -1; RETURN; END
+SELECT @ih;
+'@
+}
+
+function Select-SIIndexRowsBesideMove {
+    <#
+        3.1.115 review A-B1 -- THE RUNNER's side: while the partition move IN PLACE of sidata.Finding is underway, the waiting
+        rows of sidata.Finding are set aside (built after the move, aligned on the partitions), so the idle wake-up starts the
+        partition run -- which resumes the move's own paused build -- instead of an index job that could only answer "not now".
+        A row recorded 'paused' is KEPT: that is another build on the table, and the move waits for it to finish first.
+        -Underway: a seam (tests) -- $true / $false / $null (not readable). Not readable = the Finding rows are set aside
+        (nothing on a guess; the partition step reads the state itself). -SwitchOn: SI_Data_RetireByPartition -- off = nothing is
+        set aside (no partition step runs then). Returns @{ Rows; Held (each @{ Row; Why }) }.
+    #>
+    param([object[]]$Rows = @(), [scriptblock]$Invoke, $Underway = 'read', [bool]$SwitchOn = $true)
+    $keep = New-Object System.Collections.Generic.List[object]; $held = New-Object System.Collections.Generic.List[object]
+    $fin = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq 'sidata.Finding' -and [string]$_.State -ne 'paused' })
+    if (-not $fin.Count -or -not $SwitchOn) { return [pscustomobject]@{ Rows = @($Rows | Where-Object { $_ }); Held = @() } }
+    $u = $Underway
+    if ($u -is [string] -and $u -eq 'read') {
+        $u = $null
+        if ($Invoke) { try { $v = [int](& $Invoke (Get-SIPartitionInPlaceUnderwaySql) @{} 'scalar'); $u = if ($v -lt 0) { $null } else { $v -eq 1 } } catch { $u = $null } }
+    }
+    $why = if ($null -eq $u) { 'whether the collection partitions'' move in place of sidata.Finding is underway could not be read -- it waits; the partition step goes first' }
+           else { 'the collection partitions'' move in place of sidata.Finding is underway -- the partition step goes first; it is built aligned after it' }
+    foreach ($r in @($Rows)) {
+        if (-not $r) { continue }
+        if (($null -eq $u -or $u) -and [string]$r.Table -ieq 'sidata.Finding' -and [string]$r.State -ne 'paused') { $held.Add([pscustomobject]@{ Row = $r; Why = $why }) } else { $keep.Add($r) }
     }
     [pscustomobject]@{ Rows = $keep.ToArray(); Held = $held.ToArray() }
 }
@@ -1921,6 +2021,9 @@ function Get-SIIndexBuildPausedFirst {
           build  -- nothing paused stands in the way: build -Row (its OWN paused build is resumed by the build itself)
           resume -- a paused build is finished first: Row = its row (cfg.IndexBuild's, or one made from the shipped list)
           wait   -- not now: one is RUNNING on -Row's table, or one is paused that is neither shipped nor known to be an orphan
+          partitions -- 3.1.115 review A-B1: the build on -Row's table is the partition move's OWN (an op with Own, marked
+                    '(inplace)'): only the partition step finishes it, so this window is not the index's (the runner sets such
+                    rows aside while the move in place is underway -- Select-SIIndexRowsBesideMove; this is the job's own guard)
         (-OpsKnown $false = build as asked: SQL Server refuses a new index beside a paused one, and the job logs why)
         Aborts = the ORPHANS (@{ Table; Index; Percent; AgeMinutes; RowState; Reason }), aborted before anything else runs.
     #>
@@ -1934,11 +2037,21 @@ function Get-SIIndexBuildPausedFirst {
     $others = @($Ops | Where-Object { $_ -and $_.Table -and $_.Index -and -not (Test-SIResumableTableIn -Table ([string]$_.Table) -Tables $KeepTables) -and
                                      -not ([string]$_.Table -ieq [string]$Row.Table -and [string]$_.Index -ieq [string]$Row.Name) })
     $run = @($others | Where-Object { [string]$_.State -eq 'RUNNING' -and [string]$_.Table -ieq [string]$Row.Table })[0]
+    if ($run -and $run.PSObject.Properties['Own'] -and [bool]$run.Own) {
+        return (& $out 'partitions' $Row @() ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is the collection partitions'' own rebuild ({2:0.##} %) -- the partition step finishes it first; {3} waits until the move in place is done', $run.Index, $run.Table, [double]$run.Percent, $Row.Name)))
+    }
     if ($run) { return (& $out 'wait' $Row @() ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} on {1} is being built now ({2:0.##} %) -- {3} is never started beside it', $run.Index, $run.Table, [double]$run.Percent, $Row.Name))) }
     $shipKnown = [bool]($Shipped -and $Shipped.Known)
     $resume = $null; $aborts = New-Object System.Collections.Generic.List[object]; $unknown = $null
     $paused = @($others | Where-Object { [string]$_.State -eq 'PAUSED' } | Sort-Object @{ Expression = { [double]$_.Percent }; Descending = $true }, @{ Expression = { if ($null -eq $_.AgeMinutes) { 0 } else { [int]$_.AgeMinutes } }; Descending = $true })
     foreach ($p in $paused) {
+        # 3.1.115 review 2: the partition move's OWN build that did not go on for a week (while it does it reads RUNNING, above):
+        # aborted, whatever the shipped list says -- never resumed here (only the partition step can finish it), never waited for
+        if ($p.PSObject.Properties['Own'] -and [bool]$p.Own) {
+            $aborts.Add([pscustomobject]@{ Table = [string]$p.Table; Index = [string]$p.Index; Percent = [double]$p.Percent; AgeMinutes = $p.AgeMinutes; RowState = ''
+                                           Reason = 'it is the collection partitions'' own rebuild and no window got it further for 7 days -- the other indexes of the table go first; the move starts it again later' })
+            continue
+        }
         $r = @($Rows | Where-Object { $_ -and [string]$_.Table -ieq [string]$p.Table -and [string]$_.Name -ieq [string]$p.Index })[0]
         $k = ('{0}|{1}' -f $p.Table, $p.Index).ToLowerInvariant()
         $ship = if ($Shipped -and $Shipped.Keys -and $Shipped.Keys.ContainsKey($k)) { [string]$Shipped.Keys[$k] } else { $null }

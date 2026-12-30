@@ -59,7 +59,7 @@ BeforeAll {
     }
 }
 
-Describe 'the proposals (Get-SIContextProposals, PURE)' {
+Describe 'the proposals (Get-SIContextProposals, PURE)' -Tag 'none' {
     BeforeAll { $script:P = (Get-SIContextProposals -Model $script:Small -Fill $script:Fill -SourceGaps $script:Gaps -EdgeTriples $script:Edges) }
     It 'CARRY -- a filled CI field no output carries, with a free column name; a carried, a finding-level or an empty field is not proposed' {
         $c = @($script:P.Proposals | Where-Object Kind -eq 'CARRY')

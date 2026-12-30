@@ -1,0 +1,13 @@
+@* The one line that says which run the tasks on a page are from, when that is not the run whose findings are shown (TasksRun.cs). *@
+@using SI.Management.Web.Collection
+@using SI.Management.Web.Pages.Remediations
+@model TasksRunOf
+@inject IPublishedRunNotices PublishedRunNotices
+@{
+    var line = string.IsNullOrEmpty(Model.MarkedId) || Model.MarkedId == Model.ShownId ? null
+        : TasksRun.Of(Model.MarkedId, Model.MarkedTime, Model.ShownId, await PublishedRunNotices.CurrentAsync(Context.RequestAborted));
+}
+@if (line is not null)
+{
+    <div class="notice@(line.Old ? " warn" : "")" role="status" data-utc data-tasks-run="@line.MarkedId" data-tasks-old="@(line.Old ? "1" : "0")">@(TasksRun.Lead)@(line.MarkedTime is { } at ? Fmt.When(at) : "an earlier day")@line.Tail</div>
+}

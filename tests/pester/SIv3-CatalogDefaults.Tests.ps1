@@ -42,7 +42,7 @@ AfterAll {
     foreach ($k in @($script:Saved.Keys)) { Set-Variable -Name $k -Scope Global -Value $script:Saved[$k] }
 }
 
-Describe 'every catalog setting with a default: the container''s value with no stored row is the catalog default' {
+Describe 'every catalog setting with a default: the container''s value with no stored row is the catalog default' -Tag 'none' {
     It '<Name> (<Type>)' -ForEach $script:WithDefault {
         $s = @($script:Catalog.settings | Where-Object { $_.name -eq $Name })[0]
         $why = $null

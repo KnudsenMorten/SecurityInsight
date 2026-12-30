@@ -58,7 +58,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_GuardSeenThisRun = $null; $global:SI_GuardRunId = $null; $global:SI_TelemetryHalted = $false; $global:SI_GuardOffSaid = $null }
 
-Describe 'what is said (pure)' {
+Describe 'what is said (pure)' -Tag 'none' {
     It 'a wait of <Hours> h is <Outcome>, <Severity>' -ForEach @(
         @{ Hours = 0; Outcome = 'warning'; Severity = 'warning' }, @{ Hours = 23.9; Outcome = 'warning'; Severity = 'warning' }, @{ Hours = 24; Outcome = 'held'; Severity = 'warning' }, @{ Hours = 60; Outcome = 'held'; Severity = 'warning' }) {
         $s = State1 (KeyWait) $Hours

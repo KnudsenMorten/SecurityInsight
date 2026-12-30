@@ -46,7 +46,7 @@ BeforeAll {
     }
 }
 
-Describe 'the plan, the numbering and the names' {
+Describe 'the plan, the numbering and the names' -Tag 'none' {
     It 'one item per report WITH a definition, numbered as the single job numbers them' {
         $p = @(New-Plan)
         $p.Count | Should -Be 3

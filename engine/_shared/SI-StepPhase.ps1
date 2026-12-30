@@ -188,8 +188,8 @@ function Read-SIStepPhaseDbPeak {
         if (-not $st.ArmOff -and -not $script:SIStepPhasePeakArmOff) {
             if (-not $Arm -and -not (Get-Module -Name Pester)) { $Arm = New-SIStepPhasePeakArm }
             $tgt = if ($Invoke.PSObject.Properties['SISqlTarget']) { $Invoke.SISqlTarget } else { $null }
-            $sub = @([string]$env:SI_FLOW_SUBSCRIPTIONID, [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
-            $rg = @([string]$env:SI_FLOW_RESOURCEGROUP, [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+            $sub = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+            $rg = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
             if (-not $Arm -or -not $tgt -or -not "$($tgt.Server)".Trim() -or -not "$($tgt.Database)".Trim() -or -not "$sub".Trim() -or -not "$rg".Trim()) { $st.ArmOff = $true }
             else {
                 try {
@@ -505,3 +505,6 @@ function Get-SIStepProgressLast {
         $d.ToUniversalTime()
     } catch { $null }
 }
+
+# DATA-SI3-043: the install's subscription and resource group come from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }

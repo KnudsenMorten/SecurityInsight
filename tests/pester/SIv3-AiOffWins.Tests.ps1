@@ -24,7 +24,7 @@ BeforeAll {
 }
 AfterAll { Reset-AiGlobals }
 
-Describe 'Test-SIAIMasterSwitchOff: what counts as AI switched off for the whole install' {
+Describe 'Test-SIAIMasterSwitchOff: what counts as AI switched off for the whole install' -Tag 'none' {
     It 'false (bool or text) is off; not set is NOT off; true is not off' {
         Test-SIAIMasterSwitchOff -Value $false | Should -BeTrue
         Test-SIAIMasterSwitchOff -Value 'false' | Should -BeTrue

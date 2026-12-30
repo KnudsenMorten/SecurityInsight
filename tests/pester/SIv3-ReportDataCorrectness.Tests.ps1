@@ -37,7 +37,7 @@ BeforeAll {
                         'Azure_Recommendations_Summary', 'Azure_Recommendations_Detailed', 'Azure_DefenderRecommendations_Summary', 'Azure_DefenderRecommendations_Detailed')
 }
 
-Describe '(12) Device_Recommendations -- the latest assessment decides, then the applicable filter' {
+Describe '(12) Device_Recommendations -- the latest assessment decides, then the applicable filter' -Tag 'none' {
     It '<_>: arg_max by device and setting comes BEFORE the applicable filter' -ForEach @('Device_Recommendations_Summary', 'Device_Recommendations_Detailed') {
         $q = QueryOf $_
         $base = [regex]::Match($q, '(?s)let TVM_Base =.*?;\s*\n').Value

@@ -29,7 +29,7 @@ BeforeAll {
     $script:Schema = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'sql\si-data-schema.sql'))
 }
 
-Describe 'the guard: every statement that writes a read column of the lifecycle carries its mark' {
+Describe 'the guard: every statement that writes a read column of the lifecycle carries its mark' -Tag 'database' {
     BeforeAll {
         $script:LcText = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\pro-data\_shared\SI-DataCiLifecycle.ps1'))
         $script:ReadCols = 'OwnerKey', 'FindingKey', 'CiId', 'State', 'FirstDetected', 'ClosedAt', 'CloseReason'

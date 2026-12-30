@@ -318,11 +318,17 @@ switch ($PSCmdlet.ParameterSetName) {
     }
 }
 
-$tableName     = Initialize-SIFingerprintTable -Context $ctx
-$containerName = Initialize-SIStagingContainer -Context $ctx
-foreach ($q in @('discover','collect','enrich','classify')) {
-    Initialize-SIQueue -Context $ctx -QueueName "si-$Engine-$q" | Out-Null
+# The fingerprint table only when that cache is on; refused = this run goes on without the cache (it only saves work).
+$tableName = 'sifingerprint'
+if ($global:SI_FingerprintCache_Enabled -eq $true) {
+    try { $tableName = Initialize-SIFingerprintTable -Context $ctx }
+    catch {
+        $global:SI_FingerprintCache_Enabled = $false
+        Write-Warning ('the asset fingerprint cache could not be opened ({0}) -- this run goes on without it; the identity SecurityInsight runs as needs Storage Table Data Contributor on the storage account' -f $_.Exception.Message)
+    }
 }
+# the stages hand over through this container: made inside the run's try, so a refusal is on the run's own record
+$containerName = 'pending'
 
 # ForceFullRun resolution: CLI switch > the setting (DATA-SI3-B004: never a job variable).
 $forceFullRun = [bool]$ForceFullRun
@@ -440,6 +446,9 @@ $assetCount   = -1
 if ($Engine -ne 'schema-discovery') { $null = Start-SIEngineProgress -Engine $Engine } else { $global:SI_EngineProgressTicker = $null }
 $global:SI_LicenceLimitNote = $null
 try {
+    $s = 'Prepare'
+    $containerName = Initialize-SIStagingContainer -Context $ctx
+    $runContext.StagingContainer = $containerName
     $stageIdx = 0
     foreach ($s in $stages) {
         $stageStart = [datetime]::UtcNow

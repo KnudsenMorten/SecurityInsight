@@ -105,9 +105,11 @@ if (-not ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase
 if (-not $proStore) { & $say 'ERROR' 'the settings database could not be opened (engine/pro-settings/SI-ProSettings.ps1 is missing) -- NOTHING is run'; exit 1 }
 
 # ---- the seams: ARM ----
-$sub = if ($env:SI_FLOW_SUBSCRIPTIONID) { $env:SI_FLOW_SUBSCRIPTIONID } else { [string]$global:SI_AzSubscriptionId }
-$rg  = if ($env:SI_FLOW_RESOURCEGROUP) { $env:SI_FLOW_RESOURCEGROUP } else { [string]$global:SI_Bootstrap_ResourceGroupName }
-if (-not $sub -or -not $rg) { throw 'the pipeline does not know where its jobs are: SI_FLOW_SUBSCRIPTIONID / SI_FLOW_RESOURCEGROUP (Bootstrap sets them on caj-si-flow)' }
+# DATA-SI3-043: where the jobs are comes from the install record (cfg.InstallState 'InstallNames'), read over the store
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallNames.ps1') }
+$sub = Get-SIInstallTopology -Key jobsSubscriptionId -Store $proStore; if (-not $sub) { $sub = [string]$global:SI_AzSubscriptionId }
+$rg  = Get-SIInstallTopology -Key jobsResourceGroup -Store $proStore; if (-not $rg) { $rg = [string]$global:SI_Bootstrap_ResourceGroupName }
+if (-not $sub -or -not $rg) { throw 'the pipeline does not know where its jobs are: the install record names no subscription / resource group (the update records them)' }
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-AzRest.ps1') }
 $seams = New-SIJobFlowArmSeams -SubscriptionId $sub -ResourceGroup $rg
 # the plain ARM seams, kept: collecting in parts wraps $seams below, and the wrapper has no Arm / Base of its own
@@ -279,6 +281,7 @@ $publishSql = $null
 if ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase -and -not $housekeepingOnly) {
     try {
         . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataPublishedRun.ps1')
+        . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataFindingsFirst.ps1')
         . (Join-Path $siRoot 'engine/_shared/data-sql/SI-DataStatistics.ps1')
         if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/data-model/SI-RecordSql.ps1') }
         $pubSrv = if ([string]$global:SI_Pro_DataSqlServer) { [string]$global:SI_Pro_DataSqlServer } else { [string]$global:SI_ProSqlServer }
@@ -501,8 +504,13 @@ $imageOnlyWake = {
         if (-not (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallRing.ps1') }
         if (-not (Get-Command -Name New-SIUpdateNowStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
         $iwRing = $null; try { $iwRow = Read-SIInstallRing -Store $proStore; if ($iwRow -and $null -ne $iwRow.Ring) { $iwRing = [int]$iwRow.Ring } } catch { $iwRing = $null }
+        if (-not (Get-Command -Name Get-SILicenceHere -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallEdition.ps1') }
+        if (-not (Get-Command -Name Get-SIInvardiaConnectSetting -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InvardiaConnect.ps1') }
+        if (-not (Get-Command -Name Get-SILicense -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/SI-FeatureCatalog.ps1') }
         $iwJob = "$UpdaterJob".Trim()
+        # 3.1.123: the ask carries the install key and the licence -- a Community installation without its yes and without a licence that counts sends neither
         $iw = Invoke-SIImageOnlyWakeCheck -Installed $siVersion -Ring $iwRing `
+            -MayAsk { Test-SIImageOnlyWakeMayAsk -Edition { Read-SIRecordedEditionRow -Store $proStore } -Connect $global:SI_Invardia_Connect -LicenceCounts { (Get-SILicenceHere -License (Get-SILicense 3>$null) -TenantId ([string](Get-SIRunTenantId))).Counts } } `
             -Ask { $rs = { param($n) if (Get-Command -Name Get-SITelemetryInstallKey -ErrorAction SilentlyContinue) { [string](Get-SITelemetryInstallKey -Name $n) } else { '' } }
                    # -MaxAttempts 1: a 503 / 429 is never waited for here (the wake-up holds its lock before the run; the next one asks again)
                    Request-SIInvardiaManifest -Kind code -Seams @{ ReadSecret = $rs } -RunningVersion $siVersion -Ring $iwRing -InstallId '' -MaxAttempts 1 } `
@@ -745,6 +753,29 @@ $siEdgeStartLate = {
     $siEdgeTick = $(if ($proStore) { Get-SIHeartbeatTickSentUtc -Invoke $proStore.Invoke } else { $null })
     if (Test-SIHeartbeatEdgeDue -Edge 'run-start' -State $SiEdgeState -NowUtc ([datetime]::UtcNow) -TickSentUtc $siEdgeTick) { & $siRunEdge 'run-start' ([string]$SiEdgeState.FlowRunId) }
 }
+# SI_Data_ShowFindingsFirst: THE RUN IS SHOWN WHEN ITS DATA SYNC SAYS ITS FINDINGS ARE STORED, while that step goes on with the
+# tasks -- asked at every poll of the run (one read of a mark, only while the data sync runs). The same publisher and checks as
+# below; the hook at the step's end stays for a run that was not shown here (SI-DataFindingsFirst.ps1). $siReadyPub.On: the
+# setting, read once per process when a data sync first runs. Never fails a poll.
+$siReadyPub = @{ On = $null; Done = @{} }
+$siShowReady = {
+    param($SiRdState)
+    if (-not $publishSql -or -not $SiRdState -or -not "$($SiRdState.FlowRunId)".Trim() -or $siReadyPub.On -eq $false) { return }
+    if ($siEarlyPub.Done.Contains([string]$SiRdState.FlowRunId) -or -not (Get-Command -Name Invoke-SIDataFindingsReadyPublish -ErrorAction SilentlyContinue)) { return }
+    if ($null -eq $siReadyPub.On) {
+        if (-not @(@($SiRdState.Steps) | Where-Object { $_ -and (Get-SIJobFlowKey ([string]$_.Job)) -eq 'asset-datasync' -and [string]$_.State -eq 'Running' }).Count) { return }
+        $siReadyPub.On = [bool](Read-SIDataFindingsFirstMode -Invoke $(if ($proStore) { $proStore.Invoke } else { $publishSql })).On
+        if (-not $siReadyPub.On) { return }
+    }
+    if (-not $siStepStats.Map) { try { $siStepStats.Map = Get-SIJobFlowMap } catch { $siStepStats.Map = $null } }
+    $siRdOut = Invoke-SIDataFindingsReadyPublish -Invoke $publishSql -State $SiRdState -Map $siStepStats.Map -Done $siReadyPub.Done -Publish {
+        param($SiRdRun)
+        $siRdBeat = $null
+        if ($siStepStats.Control -and "$($siStepStats.Holder)".Trim()) { $siRdBeat = New-SIPipelineLockBeat -Control $siStepStats.Control -Holder ([string]$siStepStats.Holder) -FlowRunId ([string]$SiRdRun.FlowRunId) -What ('run {0}: showing its findings (its tasks are being built)' -f $SiRdRun.FlowRunId) -Log $say -RunStore $siStepStats.RunStore -RunState $SiRdRun; $null = & $siRdBeat }
+        Invoke-SIDataPublishRun -Invoke $publishSql -State $SiRdRun -Map $siStepStats.Map -Early -FindingsReady -SolutionVersion $siVersion -Log $say -Beat $siRdBeat -SkipCopyCatchUp @upkeepPhaseArgs
+    }
+    if ($siRdOut -eq 'shown') { $siEarlyPub.Done[[string]$SiRdState.FlowRunId] = $true }
+}
 $onStep = {
     param($State, $StepRec, $Phase)
     # 3.1.85 HB-EDGE-1 (Invardia's release gate RELEASE-KPI-GATE-1 reads "Findings intact" from the heartbeat): the Detailed
@@ -905,7 +936,7 @@ $pipeRunOne = {
                 History = $(if ($runStore.PSObject.Methods['Recent']) { { $runStore.Recent() } } else { $null })
                 # si-flow-1204: a step far past its last time is asked for its newest sign of progress (cfg.StepProgress / cfg.StepPhaseTime)
                 StepProgress = $(if ($proStore -and (Get-Command -Name Get-SIStepProgressLast -ErrorAction SilentlyContinue)) { { param($j, $e, $s) Get-SIStepProgressLast -Invoke $proStore.Invoke -Job $j -Execution $e -SinceUtc $s } } else { $null })
-                Heartbeat = { param($s) $null = $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)); & $releaseTick; try { & $siEdgeStartLate $s } catch { } } }
+                Heartbeat = { param($s) try { & $siShowReady $s } catch { }; $null = $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)); & $releaseTick; try { & $siEdgeStartLate $s } catch { } } }
     foreach ($k in $retry.Keys) { $pArgs[$k] = $retry[$k] }
     if ($PipeReq) {
         $pArgs.FlowRunId = $PipeRunId; $pArgs.Trigger = [string]$PipeReq.Trigger; $pArgs.RequestedBy = [string]$PipeReq.RequestedBy; $pArgs.RequestId = [long]$PipeReq.Id; $pArgs.Note = [string]$PipeReq.Note
@@ -1081,6 +1112,9 @@ $pipeRunOne = {
                 Send-SIRunHealthRow -RunContext $pipeCtx -Phase Guard -ExitReason 'warning' -ErrorMessage ([string]$cpOut.Reason) -NoTelemetry
             }
         } catch { & $say 'WARN' ('the CI and asset pages were not updated at the run''s end ({0}) -- the next wake-up does it' -f $_.Exception.Message) }
+        # SI_Data_ShowFindingsFirst, the proof: what was shown before the tasks is what is shown now (one log line; nothing to
+        # compare = nothing is read)
+        if (Get-Command -Name Write-SIDataShownChecksum -ErrorAction SilentlyContinue) { $null = Write-SIDataShownChecksum -Invoke $publishSql -Run ([string]$pipeResult.FlowRunId) -When 'end' -Log $say }
     }
     $pipeResult
 }
@@ -1146,8 +1180,11 @@ $updateRunning = . {
 # SI_UPDATER_MODE = pending-update -- the same start body as the heartbeat's "update now") and what waits in the queue
 # starts after it, on the new build. Reading the mark fails = nothing is held back. This identity starts the pipeline's
 # jobs already ("Container Apps Jobs Contributor" on the jobs' resource group, Bootstrap-ContainerAppJob.ps1) -- no new right.
-$updateWaits = $null; $startUpdate = $null
+$updateWaits = $null; $startUpdate = $null; $updateLetGo = $null
 if ($updaterJobName) {
+    # when this install's runner let go of it after its last run: an update that waits is counted from there (the copies the pages
+    # read are written after the run's own end and can take hours). No Pro database = counted from the run's end, as before
+    if ($proStore) { $updateLetGo = { param($RunId, $EndedUtc, $NowUtc) Get-SIPipelineUpdateLetGo -Invoke $proStore.Invoke -FlowRunId ([string]$RunId) -EndedUtc $EndedUtc -NowUtc $NowUtc } }
     if (-not (Get-Command -Name New-SIUpdateNowStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
     $updateWaits = {
         $j = $null
@@ -1221,6 +1258,9 @@ if ($updaterJobName -and $proStore -and $runStore -and $updateRunning) {
         # #1316 x #1317: a columnstore index of sidata.Finding waits while the table's move onto the collection partitions is
         # pending -- never started for it now (the next index or the partitions go instead); it is built aligned after the move
         $ixRows = @((Select-SIColumnstoreRowsNotHeld -Rows $ixRows -Invoke $proStore.Invoke -SwitchOn $ptSwitch).Rows)
+        # 3.1.115 review A-B1: while the move IN PLACE of sidata.Finding is underway its waiting rows are set aside -- the window
+        # goes to the partition step below, which resumes the move's own paused build (never an index job that can only wait)
+        $ixRows = @((Select-SIIndexRowsBesideMove -Rows $ixRows -Invoke $proStore.Invoke -SwitchOn $ptSwitch).Rows)
         # #1317 (SI_Data_RetireByPartition, on by default): the collection partitions in the same idle window -- the job is
         # started for them only when no index starts and partition work waits (read with the engine's own read rights)
         $ptWork = $false
@@ -1468,7 +1508,7 @@ try {
     # would take the install before the job does); held like a busy install, the next wake-up starts the run
     if ($ixHoldsRun) { $drain = [pscustomobject]@{ Outcome = 'Blocked'; Runs = @(); Lock = [pscustomobject]@{ What = $ixHoldsRun } } }
     else {
-    $drain = Invoke-SIPipelineDrain -Definition $pipeDefinition -Control $control -LoadLast { $runStore.Load() } -RunOne $pipeRunOne -Request $pipeRequest -Holder $lockHolder -Log $say -UpdateRunning $updateRunning -CodeCurrent $codeCurrent -CloseCancelled $closeCancelled -UpdateWaits $updateWaits -StartUpdate $startUpdate -StartHold $startHold
+    $drain = Invoke-SIPipelineDrain -Definition $pipeDefinition -Control $control -LoadLast { $runStore.Load() } -RunOne $pipeRunOne -Request $pipeRequest -Holder $lockHolder -Log $say -UpdateRunning $updateRunning -CodeCurrent $codeCurrent -CloseCancelled $closeCancelled -UpdateWaits $updateWaits -StartUpdate $startUpdate -UpdateLetGo $updateLetGo -StartHold $startHold
     }
 } catch {
     # #913: the pipeline lock could not be reached because Azure SQL answered a transient error for about a minute (the lock

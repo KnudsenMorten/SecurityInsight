@@ -142,7 +142,7 @@ BeforeAll {
     }
 }
 
-Describe 'is anything going? (Get-SIDataHousekeepingBusy)' {
+Describe 'is anything going? (Get-SIDataHousekeepingBusy)' -Tag 'database' {
     It 'a pipeline run, an open step or a run holding the lock, a data sync, a data out: busy, and says which' {
         $b = Get-SIDataHousekeepingBusy -SettingsInvoke (New-Settings -Runs 1).Invoke
         $b.Busy | Should -BeTrue; $b.Run | Should -BeTrue; $b.Known | Should -BeTrue
@@ -157,6 +157,22 @@ Describe 'is anything going? (Get-SIDataHousekeepingBusy)' {
         (Get-SIDataHousekeepingBusy -SettingsInvoke (New-Settings).Invoke -JobRunning $none -Jobs @('asset-datasync', 'data-out')).Busy | Should -BeFalse
         $nf = { param($j) if ($j -eq 'data-out') { throw 'ResourceNotFound: the job caj-si-data-out was not found' }; $null }
         (Get-SIDataHousekeepingBusy -SettingsInvoke (New-Settings).Invoke -JobRunning $nf -Jobs @('asset-datasync', 'data-out')).Busy | Should -BeFalse
+    }
+    It '3.1.130 a rebuild of the findings table in one go: the clean-up pauses, before it starts and between two ranges; the others that ask are not held back; unreadable = as before' {
+        $mk = { param([int]$After) $b = (New-Settings); $n = @{ Asked = 0 }; $inner = $b.Invoke
+            [pscustomobject]@{ N = $n; Recorded = $b.Recorded; Invoke = { param([string]$sql, $p, [string]$mode) if ($sql -match 'SecurityInsight\.PartitionBuild') { $n.Asked++; if ($After -lt 0) { throw 'no such lock' }; return [int]($n.Asked -gt $After) }; & $inner $sql $p $mode }.GetNewClosure() } }
+        $s = & $mk 0
+        $b = Get-SIDataHousekeepingBusy -SettingsInvoke $s.Invoke -Rebuild; $b.Busy | Should -BeTrue; $b.Known | Should -BeTrue; $b.Run | Should -BeFalse; $b.Why | Should -Be 'the findings table is being rebuilt'
+        (Get-SIDataHousekeepingBusy -SettingsInvoke $s.Invoke).Busy | Should -BeFalse
+        (Get-SIDataHousekeepingBusy -SettingsInvoke (& $mk -1).Invoke -Rebuild).Busy | Should -BeFalse
+        # the clean-up itself: nothing removed while it goes on; one that begins part way stops the removal before the next range
+        $st = @((Row 1 (T 1) 'Complete' -Retired), (Row 2 (T 2) 'Complete'), (Row 3 (T 3) 'Complete' -Published))
+        $d = New-HkData $st @{ 1 = 9; 2 = 3; 3 = 3 }
+        $null = Invoke-SIDataStoppedRunCleanup -Invoke $d.Invoke -SettingsInvoke $s.Invoke -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log $script:Quiet
+        @(Removals $d.Sent).Count | Should -Be 0; $s.Recorded[-1] | Should -Match 'the findings table is being rebuilt'
+        $s2 = & $mk 6; $d2 = New-HkData $st @{ 1 = 29; 2 = 3; 3 = 3 }
+        $null = Invoke-SIDataStoppedRunCleanup -Invoke $d2.Invoke -SettingsInvoke $s2.Invoke -JobRunning { param($j) $null } -NowUtc (T 7 8) -TimeBudgetSeconds 60 -Log $script:Quiet
+        $s2.N.Asked | Should -BeGreaterThan 6; $d2.Left['1'].Count | Should -BeGreaterThan 0; $d2.Left['1'].Count | Should -BeLessThan 29 -Because 'ranges ran before the rebuild began'
     }
     It 'FAIL SAFE: run records or a job''s executions that cannot be read = busy, not known' {
         $x = Get-SIDataHousekeepingBusy -SettingsInvoke (New-Settings -Throw).Invoke
@@ -448,7 +464,7 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
         $script:EnvNames = @('CONTAINER_APP_JOB_NAME', 'CONTAINER_APP_JOB_EXECUTION_NAME', 'SI_JOBS_SUBSCRIPTIONID', 'SI_JOBS_RESOURCEGROUP', 'SI_TRIGGER_FROM_QUEUE',
                              'SI_COLLECT_PHASE', 'SI_FLOW_FORCE', 'SI_FLOW_STAGE', 'SI_FLOW_STEP', 'SI_FLOW_FROM_STEP', 'SI_FLOW_CANCEL', 'SI_FLOW_DRAIN',
                              'SI_FLOW_HOUSEKEEPING_ONLY', 'SI_FLOW_SUBSCRIPTIONID', 'SI_FLOW_RESOURCEGROUP', 'SI_FLOW_TRIGGER')
-        $script:GlobalNames = @('SI_ProSqlServer', 'SI_ProSqlDatabase', 'SI_Pro_DataSqlServer', 'SI_Pro_DataSqlDatabase', 'SI_StorageAccount', 'SI_SPN_AppId', 'SI_SPN_TenantId', 'SI_SPN_CertThumbprint')
+        $script:GlobalNames = @('SI_ProSqlServer', 'SI_ProSqlDatabase', 'SI_Pro_DataSqlServer', 'SI_Pro_DataSqlDatabase', 'SI_StorageAccount', 'SI_SPN_AppId', 'SI_SPN_TenantId', 'SI_SPN_CertThumbprint', 'SI_InstallNames')
         # the seams: Azure Resource Manager (the guard's execution list, the runner's job list and running executions), the
         # settings store, the data database -- dot-sourced INTO the test itself (the nearest scope: no other definition of
         # these names, loaded anywhere else in the test process, can shadow them; never global)
@@ -491,14 +507,18 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
             [Environment]::GetEnvironmentVariable('SI_FLOW_HOUSEKEEPING_ONLY') | Should -Be '1'
             $SIv3WakeHealth.Count | Should -Be 0 -Because 'normal operation: no run-health row, no guard event'
             # 2. the runner, as the entry dispatches it, with the settings the Pro layer loaded
-            [Environment]::SetEnvironmentVariable('SI_FLOW_SUBSCRIPTIONID', 'sub'); [Environment]::SetEnvironmentVariable('SI_FLOW_RESOURCEGROUP', 'rg')
+            # DATA-SI3-043: where the jobs are is read from the install record over the store, never from the job's environment
+            [Environment]::SetEnvironmentVariable('SI_FLOW_SUBSCRIPTIONID', 'sub-from-env'); [Environment]::SetEnvironmentVariable('SI_FLOW_RESOURCEGROUP', 'rg-from-env')
+            $names = '{"jobsSubscriptionId":"00000000-0000-0000-0000-0000000000a1","jobsResourceGroup":"rg-record"}'
             $global:SI_ProSqlServer = 'sql.example'; $global:SI_ProSqlDatabase = 'sidb'
             # a run is going (started 25 Oct); collections 1 and 2 were marked on 20 Oct, before it; 3 and 4 are the newest two
             $state = @((Row 1 (T 1) Complete -Retired), (Row 2 (T 2) Complete -Retired), (Row 3 (T 3) Complete), (Row 4 (T 4) Complete))
             $SIv3WakeData = New-HkData -State $state -Rows @{ 1 = 5; 2 = 5; 3 = 4; 4 = 4 }
             $set = New-Settings -Runs 1 -RunStart (T 25)
             $settingsSql = New-Object System.Collections.ArrayList
-            $SIv3WakeSettings = { param([string]$sql, $p, [string]$mode) [void]$settingsSql.Add($sql); & $set.Invoke $sql $p $mode }.GetNewClosure()
+            $SIv3WakeSettings = { param([string]$sql, $p, [string]$mode) [void]$settingsSql.Add($sql)
+                if ($sql -match "Name = N'InstallNames'") { return , @([pscustomobject]@{ Value = $names }) }
+                & $set.Invoke $sql $p $mode }.GetNewClosure()
             # dot-sourced: in a container the runner loads the data layer into ITS OWN script scope, and that layer's tables are
             # $script: variables; here the test loaded it, so the runner runs in the test's scope chain to see the same tables
             $eap = $ErrorActionPreference
@@ -516,6 +536,8 @@ Describe '#1063 (3.0.30): a flow wake-up DURING a run (FlowBusy) reaches the cle
             # the running run's executions were asked (the data out gives way; Risk Analysis owns its collection)
             @($SIv3WakeArm | Where-Object { $_ -match 'caj-si-data-out/executions$' }).Count | Should -BeGreaterThan 0
             @($SIv3WakeArm | Where-Object { $_ -match 'caj-si-risk-analysis-detailed/executions$' }).Count | Should -BeGreaterThan 0
+            @($SIv3WakeArm | Where-Object { $_ -match '/subscriptions/00000000-0000-0000-0000-0000000000a1/resourceGroups/rg-record/' }).Count | Should -BeGreaterThan 0 -Because 'the runner asks for its jobs where the install record says they are'
+            @($SIv3WakeArm | Where-Object { $_ -match 'sub-from-env|rg-from-env' }).Count | Should -Be 0
             # and it started nothing: no lock, no queue, no run, no start
             $text | Should -Match 'a wake-up during a run: the housekeeping is done for this wake-up; it starts nothing'
             @($settingsSql | Where-Object { $_ -match 'PipelineQueue|INSERT\s+(INTO\s+)?cfg\.FlowRun\b' }).Count | Should -Be 0

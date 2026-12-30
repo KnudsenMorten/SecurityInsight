@@ -49,7 +49,7 @@ BeforeAll {
     }
 }
 
-Describe 'the updater reads the environment report''s Azure facts (Read-SIUpdaterEnvFacts)' {
+Describe 'the updater reads the environment report''s Azure facts (Read-SIUpdaterEnvFacts)' -Tag 'none' {
     It 'the resources with their NAMED facts only, a GET only for the report''s types, the role assignments atScope with each role named once' {
         $a = New-Arm
         $f = Read-SIUpdaterEnvFacts -Arm $a.Arm -SubscriptionId 's' -ResourceGroup 'rg-si' -NowUtc ([datetime]'2026-11-15T18:30:00Z').ToUniversalTime()

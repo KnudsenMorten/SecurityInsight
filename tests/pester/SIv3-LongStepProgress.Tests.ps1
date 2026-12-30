@@ -39,7 +39,7 @@ AfterAll {
     $global:SI_StepProgressTickerNow = $null
 }
 
-Describe 'the progress ticker' {
+Describe 'the progress ticker' -Tag 'none' {
     BeforeEach { $env:CONTAINER_APP_JOB_EXECUTION_NAME = 'caj-si-risk-analysis-detailed-t1'; $script:now = $script:T0 }
     It 'words done / total plainly, with thousands separators whatever the host culture' {
         $old = [System.Threading.Thread]::CurrentThread.CurrentCulture

@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'what ships' {
+Describe 'what ships' -Tag 'none' {
     It 'the shipped index is riskscore.index.locked.csv and a sample shows the customer''s own rows; the custom name is never shipped' {
         Test-Path -LiteralPath $script:LockedFile | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $script:SIRoot 'risk-analysis-detection\riskscore.index.custom.sample.csv') | Should -BeTrue
@@ -207,5 +207,46 @@ Describe 'WIRING' {
         $res | Should -BeLessThan $script:Ra.IndexOf('$global:RiskIndex = New-RiskIndex')
         $script:Ra | Should -Match ([regex]::Escape('-OverlayRows             $global:RiskDefinitionsOverlay'))
         $script:Ra | Should -Match ([regex]::Escape('if (-not $__riPro) {'))
+    }
+}
+
+Describe 'THE CONTAINER JOBS TAKE NO CUSTOMISATION FILE FROM THE STORAGE ACCOUNT (the copy of the files is gone; the settings database is the only source)' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerRunState.ps1')
+        # a storage account that ALSO holds files nobody asked for: a customer's own index, a path that leaves the folder
+        # plain functions of this block: they stand in front of the ones the file above loaded
+        function Get-SIRunStateContext { param([string]$AccountName) 'ctx' }
+        $script:Held = @{}
+        $script:AskedFor = New-Object System.Collections.Generic.List[string]
+        function Get-SIAzStorageBlob { param($Container, $Blob, $Prefix, $Context, $ErrorAction)
+            if (-not $Blob) { throw 'the container was listed: every file in it could arrive' }
+            $script:AskedFor.Add("$Container/$Blob"); if ($script:Held.ContainsKey("$Container/$Blob")) { [pscustomobject]@{ Name = $Blob } } }
+        function Get-SIAzStorageBlobContent { param($Container, $Blob, $Destination, $Context, [switch]$Force, $ErrorAction) [IO.File]::WriteAllText($Destination, $script:Held["$Container/$Blob"]) }
+    }
+    It 'only the run state arrives, by name, at its own three places -- never a listed file, a customer''s own file or a path outside the folder' {
+        $box = Join-Path $TestDrive 'box'; $set = Join-Path $box 'app\risk-analysis-detection'; $null = New-Item -ItemType Directory -Force -Path $set
+        $t = 'RiskAnalysis_Detailed'
+        foreach ($b in 'AutoBucketCache', 'RowCountHistory', 'ColumnFillHistory') { $script:Held["sistate/risk-analysis/$b.$t.json"] = '{"a":1}' }
+        foreach ($x in 'riskscore.index.custom.csv', '../riskscore.index.locked.csv', '../../evil.custom.json') { $script:Held["sioverlay/$x"] = 'x'; $script:Held["sistate/$x"] = 'x' }
+        Restore-SIRaAutoBucketCache -AccountName 'acct' -LocalPath (Get-SIRaAutoBucketCacheLocalPath -SettingsPath $set) -Template $t | Should -Be 'storage'
+        Restore-SIRaGuardHistory -AccountName 'acct' -SettingsPath $set -Template $t | Should -Be 2
+        @(Get-ChildItem -LiteralPath $box -Recurse -File | ForEach-Object Name | Sort-Object) | Should -Be @('AutoBucketCache.json', 'ColumnFillHistory.json', 'RowCountHistory.json')
+        @(Get-ChildItem -LiteralPath $box -Recurse -File | ForEach-Object { Split-Path -Leaf (Split-Path -Parent $_.FullName) } | Sort-Object -Unique) | Should -Be @('OUTPUT')
+        # a template name is part of a blob's name only: it never makes a path
+        $script:AskedFor.Clear()
+        Restore-SIRaGuardHistory -AccountName 'acct' -SettingsPath $set -Template '..\..\x/../y' | Should -Be 0
+        @($script:AskedFor | ForEach-Object { ($_ -split '/').Count } | Sort-Object -Unique) | Should -Be @(3)
+        @($script:AskedFor | Where-Object { $_ -match '\\' -or $_ -match '/\.\.(/|$)' }).Count | Should -Be 0
+    }
+    It 'neither the shared file nor an entry point of a job carries a copy of the customisation files' {
+        foreach ($f in 'container\_shared\SI-ContainerRunState.ps1', 'container\Start-SIInContainer.ps1', 'container\Start-RiskAnalysisInContainer.ps1') {
+            $err = $null; $tok = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot $f), [ref]$tok, [ref]$err)
+            # the code, not its comments
+            $names = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { [string]$_.GetCommandName() }) + @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object Name)
+            @($names | Where-Object { $_ -match 'Overlay' }) | Should -BeNullOrEmpty -Because $f
+            $text = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object Value)
+            @($text | Where-Object { $_ -match 'sioverlay' }) | Should -BeNullOrEmpty -Because $f
+        }
     }
 }

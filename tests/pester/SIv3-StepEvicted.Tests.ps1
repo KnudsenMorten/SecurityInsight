@@ -70,7 +70,7 @@ BeforeAll {
     function script:Get-Step($State, [string]$Job) { @($State.Steps | Where-Object { $_.Job -eq $Job })[0] }
 }
 
-Describe 'the platform''s events: evicted, not evicted, not known yet (pure)' {
+Describe 'the platform''s events: evicted, not evicted, not known yet (pure)' -Tag 'none' {
     BeforeAll { $script:Now = [datetime]::SpecifyKind([datetime]'2026-12-16T02:20:00', 'Utc') }
     It 'the query asks for this execution''s eviction and its own pod''s end' {
         $q = Get-SIJobFlowContainerStartQuery -Execution 'caj-si-asset-datasync-124qyki' -StartedUtc $script:T0 -EndedUtc $script:T0.AddHours(5)

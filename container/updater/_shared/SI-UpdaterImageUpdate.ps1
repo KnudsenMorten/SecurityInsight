@@ -172,7 +172,12 @@ function Clear-SIUpdaterStaleImageMark {
 }
 
 # ---- the image a job or app runs: one the shared image update put there? -----------------------------------------------------
-$script:SIUpdaterSignedBaseReader = {
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIUpdaterSignedBaseReader {
+    <# The read of the signed list, run on its own (a script block). #>
+    if ($null -eq $script:SIUpdaterSignedBaseReader) {
+        $script:SIUpdaterSignedBaseReader = {
     # runs in a runspace of its own: the vendored tool's functions only (-Library), its own signature check, its own reads
     param([string]$Tool, [hashtable]$IuEnv, [string]$Image)
     $was = @{}
@@ -188,6 +193,10 @@ $script:SIUpdaterSignedBaseReader = {
     } catch { [pscustomobject]@{ Known = $false; Ok = $false; Why = (("$($_.Exception.Message)") -split "`n")[0] } }
     finally { foreach ($k in @($was.Keys)) { [Environment]::SetEnvironmentVariable($k, $was[$k]) } }
 }
+    }
+    $script:SIUpdaterSignedBaseReader
+}
+$null = Get-SIUpdaterSignedBaseReader
 
 function Get-SIUpdaterSignedBase {
     <#
@@ -216,12 +225,12 @@ function Get-SIUpdaterSignedBase {
         } else { $stage = 'ring0' }
         $n = Get-SIImageUpdateJobNames
         $iu = @{ IU_IMAGE_MAP = (ConvertTo-SIImageMapEnvValue -Json (Get-SIImageMapText)); IU_CHANNEL = $(if ((Get-Command -Name Get-SIUpdaterInstallEdition -ErrorAction SilentlyContinue) -and (Get-SIUpdaterInstallEdition) -eq 'community') { 'community' } else { 'pro' }); IU_STAGE = $stage
-                 IU_SUBSCRIPTION = (& $g 'SI_UPDATER_SUBSCRIPTION_ID'); IU_RESOURCE_GROUP = (& $g 'SI_UPDATER_RESOURCE_GROUP'); IU_REGISTRY = (& $g 'SI_UPDATER_ACR'); IU_SELF_JOB = $n.Job
+                 IU_SUBSCRIPTION = (& $g 'SI_UPDATER_SUBSCRIPTION_ID'); IU_RESOURCE_GROUP = (& $g 'SI_UPDATER_RESOURCE_GROUP'); IU_REGISTRY = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key acr }); IU_SELF_JOB = $n.Job
                  IU_CLIENT_ID = (& $g 'SI_UPDATER_CLIENT_ID'); IU_INSTALL_KEY_SECRET = ('https://{0}.vault.azure.net/secrets/{1}' -f (& $g 'SI_UPDATER_KEY_VAULT').ToLowerInvariant(), $n.KeySecret) }
         if ($Reader) { $ans = & $Reader $Tool $iu $Image }
         else {
             $ps = [powershell]::Create()
-            $null = $ps.AddScript($script:SIUpdaterSignedBaseReader.ToString()).AddArgument($Tool).AddArgument($iu).AddArgument($Image)
+            $null = $ps.AddScript((Get-SIUpdaterSignedBaseReader).ToString()).AddArgument($Tool).AddArgument($iu).AddArgument($Image)
             $h = $ps.BeginInvoke()
             if (-not $h.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) { $ans = & $no ('no answer in {0} s' -f $TimeoutSeconds) }
             else { $ans = @($ps.EndInvoke($h) | Where-Object { $_ -and $_.PSObject.Properties['Known'] })[-1] }
@@ -255,7 +264,7 @@ function Invoke-SIUpdaterPostRollImageJob {
     param([hashtable]$Env = @{}, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, $SettingsStore)
     if (-not $Arm -and (Get-Module -Name Pester)) { return $null }
     $get = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
-    $acr = & $get 'SI_UPDATER_ACR'; if (-not $acr) { return $null }
+    $acr = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key acr }); if (-not $acr) { return $null }   # DATA-SI3-043: the install record
     $upd = 'caj-si-updater'; try { $upd = [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } catch { }
     $a = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; AcrName = $acr; UpdaterJob = $upd; Channel = ''; HasInstallKey = $null; Quiet = $true; SettingsStore = $SettingsStore }; if ($Arm) { $a.Arm = $Arm }
     Invoke-SIUpdaterImageUpdateJob @a
@@ -605,8 +614,6 @@ function Invoke-SIUpdaterImageUpdateJob {
         if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) {
             if (@($r.Changed).Count) { Add-SIUpdaterFailureIf 'settings' ('SECURITY: the image update job caj-si-image-update was changed outside SecurityInsight ({0}): {1}' -f $(if ($r.Action -eq 'updated') { 'put back' } else { $r.Action }), (@($r.Changed) -join '; ')) }
             foreach ($l in @($r.Lines | Where-Object { $_ -match 'image update tags of' })) { Add-SIUpdaterFailureIf 'settings' ($l -replace '^WARNING: ', '') }
-            # owner 2026-12-18: the engine's job right on the resource group only WARNS -- the job was made all the same (si-upd-0821, a warning record)
-            foreach ($l in @($r.Lines | Where-Object { $_ -match '^WARNING: the image update job .*\(si-upd-0821\)' })) { Add-SIUpdaterFailureIf 'engine-job-rights' ($l -replace '^WARNING: ', '') 'si-upd-0821' }
             # an install whose updater signs in with a certificate gets no image update job (it runs only as the managed identity): never silent
             if ($r.Action -eq 'not-ready' -and $r.Reason -match 'signs in with a certificate') { Add-SIUpdaterFailureIf 'settings' ('{0} -- Microsoft''s newest images reach this install only with a SecurityInsight release (si-upd-0825)' -f $r.Reason) 'si-upd-0825' }
         }

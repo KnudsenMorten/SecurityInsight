@@ -72,7 +72,7 @@ AfterAll {
     if ($script:SavedGlobalLa) { Set-Item -LiteralPath 'function:global:Invoke-LogAnalyticsKqlQuery' -Value $script:SavedGlobalLa }
 }
 
-Describe 'the snapshot check reads Log Analytics through the engine''s own reader (no -Read, files dot-sourced in a script scope)' {
+Describe 'the snapshot check reads Log Analytics through the engine''s own reader (no -Read, files dot-sourced in a script scope)' -Tag 'none' {
     It 'a whole snapshot: the engine''s reader is found and asked once, on the run''s workspace; nothing ends, no warning' {
         $r = Invoke-RaSnapshotHarness -Mode 'whole'
         $r.ReaderIsGlobal | Should -BeFalse -Because 'the reader lives in the engine''s script scope, as in a live run'

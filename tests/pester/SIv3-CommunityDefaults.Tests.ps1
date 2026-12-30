@@ -31,7 +31,7 @@ BeforeAll {
 AfterAll { foreach ($r in $script:Roots) { Remove-Item -Recurse -Force -LiteralPath $r -ErrorAction SilentlyContinue } }
 
 # ======================================================================================================================
-Describe 'asset tagging: the run mode (pure)' {
+Describe 'asset tagging: the run mode (pure)' -Tag 'none' {
     It 'nothing asked for = REPORT ONLY (the default)' {
         $m = Resolve-SIAssetTaggingRunMode
         $m.Apply | Should -BeFalse; $m.WhatIfMode | Should -BeTrue; $m.Source | Should -Be 'default'

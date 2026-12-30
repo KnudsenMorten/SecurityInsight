@@ -114,7 +114,7 @@ BeforeAll {
     }
 }
 
-Describe 'the guard sees what it guards (controls)' {
+Describe 'the guard sees what it guards (controls)' -Tag 'none' {
     It 'finds the cut lookup joins of the catalog -- green must not mean "scanned nothing"' {
         $yaml = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml')) -replace "`r", ''
         $n = 0

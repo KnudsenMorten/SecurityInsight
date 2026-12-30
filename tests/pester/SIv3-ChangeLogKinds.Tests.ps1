@@ -117,7 +117,7 @@ BeforeAll {
     $script:Width = [int][regex]::Match($script:SettingsSql, "(?m)^IF COL_LENGTH\('cfg\.ChangeLog', 'Kind'\) IS NULL\r?\nALTER TABLE cfg\.ChangeLog ADD Kind NVARCHAR\((\d+)\) NULL;").Groups[1].Value
 }
 
-Describe 'every kind written to the change log fits in its column' {
+Describe 'every kind written to the change log fits in its column' -Tag 'database' {
     It 'the scan sees the writers (control: it cannot pass by reading nothing)' {
         $script:Writers.Count | Should -BeGreaterThan 80
         @($script:Kinds.Kind | Select-Object -Unique).Count | Should -BeGreaterThan 30

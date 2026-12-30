@@ -88,7 +88,7 @@ BeforeAll {
 
 AfterAll { $null = Reset-SIRecordCapture -Clear }
 
-Describe '1+2. one method at every size, and the stream hands over exactly the in-memory records' {
+Describe '1+2. one method at every size, and the stream hands over exactly the in-memory records' -Tag 'none' {
     It 'a <Name> set: the same records, parts, engines, resource types and pulls -- nothing was held' -TestCases @(
         @{ Name = 'tiny (13 calls)'; N = 3; Buckets = 1 }
         @{ Name = 'small'; N = 40; Buckets = 3 }

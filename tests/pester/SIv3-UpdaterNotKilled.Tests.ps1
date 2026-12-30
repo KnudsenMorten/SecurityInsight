@@ -61,7 +61,7 @@ $false
 }
 AfterAll { $global:SI_UpdateRunBeat = $null; $global:SI_UpdaterExecBeat = $null; $global:SI_UpdaterLockBeat = $null }
 
-Describe '(1)(3) a long statement keeps its sign of life' {
+Describe '(1)(3) a long statement keeps its sign of life' -Tag 'database' {
     It 'a beat that fails is tried again at once on a new connection -- the row is written every time, nothing is said as failed' {
         $t = New-Target; $log = New-Object IO.StringWriter
         Invoke-SIUpdateSqlBeat -What '9i. KEY FIGURES' -Target $t -IntervalSeconds 0.25 -Log $log -BeatScript $script:FlakyBeat -Action { Invoke-Blocked 1200 }
@@ -271,7 +271,7 @@ Describe '(5) an update stopped part-way is finished by the next update' {
         $inv | Should -Match ([regex]::Escape("if (`$pro.PostRollFailed) { `$rc = 1; `$state.lastError = `"code: `$(`$post.Text)`"; & `$fail 'post-roll' ([string]`$post.Text) }"))
         $inv | Should -Match ('(?s)' + [regex]::Escape("& `$fail 'post-roll' ([string]`$post.Text) }") + '\s+# the updater moved onto this release[^\n]*\n\s+' + [regex]::Escape('elseif ($pro.SecondPass) { $gate.SecondPass = $true }'))
         # (the behaviour is proven on the real update path: SIv3-UpdaterPostRollRun, '#1406 a RESUMED update')
-        @([regex]::Matches($inv, [regex]::Escape("& `$fail 'resume'"))).Count | Should -Be 2 -Because 'the post-roll failure and the roll failure -- never at the start'
+        @([regex]::Matches($inv, [regex]::Escape("& `$fail 'resume'"))).Count | Should -Be 3 -Because 'the post-roll failure, the same with the parts named (3.1.122), and the roll failure -- never at the start'
         $inv.IndexOf("& `$fail 'resume'") | Should -BeGreaterThan $inv.IndexOf('$roll = Invoke-SIUpdaterRoll')
     }
     It '(review) an image-only patch of the recorded release (3.1.52 -> 3.1.52.1) is never finished by a full update' {

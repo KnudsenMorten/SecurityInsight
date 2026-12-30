@@ -18,8 +18,9 @@
 #>
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
-$script:SIFigureNotKnown = 'not known'
 $script:SIFigureScope = $null
+
+function Get-SIFigureNotKnownText { <# PURE. The words for a figure nobody can know. A function, not a variable: a script started by another one has the functions, never the variables. #> 'not known' }
 
 function New-SIFigureCompleteness {
     <# PURE. What the figures are made without. -Missing: report names (template ids); each is named once, as a person reads it.
@@ -202,7 +203,7 @@ function Format-SIFigureScore {
     <# PURE. A 0-100 score. -OnlyFalls: more findings can never raise it (Test-SIFigureOnlyFalls). #>
     param($Of, [string]$Shown, [bool]$OnlyFalls = $true)
     if (Test-SIFigureComplete $Of) { return $Shown }
-    if ($OnlyFalls) { 'at most ' + $Shown } else { $script:SIFigureNotKnown }
+    if ($OnlyFalls) { 'at most ' + $Shown } else { (Get-SIFigureNotKnownText) }
 }
 
 function Test-SIFigureOnlyFalls {
@@ -219,23 +220,23 @@ function Format-SIFigureCount {
     <# PURE. A count of findings, or of what has one; also a sum of scores or a highest score. -Shown: the number as the mail prints it. #>
     param($Of, $Value, [string]$Shown)
     if ($null -eq $Value -or (Test-SIFigureComplete $Of)) { return $Shown }
-    if ([double]$Value -eq 0) { $script:SIFigureNotKnown } else { 'at least ' + $Shown }
+    if ([double]$Value -eq 0) { (Get-SIFigureNotKnownText) } else { 'at least ' + $Shown }
 }
 
 function Format-SIFigureCell {
     <# PURE. A count in a list whose mail says the line once: only a 0 changes. #>
     param($Of, $Value, [string]$Shown)
-    if ($null -ne $Value -and -not (Test-SIFigureComplete $Of) -and [double]$Value -eq 0) { $script:SIFigureNotKnown } else { $Shown }
+    if ($null -ne $Value -and -not (Test-SIFigureComplete $Of) -and [double]$Value -eq 0) { (Get-SIFigureNotKnownText) } else { $Shown }
 }
 
 function Format-SIFigureCounted {
     <# PURE. The count with its noun: "12 findings", "at least 12 findings", "findings: not known". #>
     param($Of, [long]$Value, [string]$Shown, [string]$One, [string]$Many)
-    if ($Value -eq 0 -and -not (Test-SIFigureComplete $Of)) { return $Many + ': ' + $script:SIFigureNotKnown }
+    if ($Value -eq 0 -and -not (Test-SIFigureComplete $Of)) { return $Many + ': ' + (Get-SIFigureNotKnownText) }
     (Format-SIFigureCount -Of $Of -Value $Value -Shown $Shown) + ' ' + $(if ($Value -eq 1) { $One } else { $Many })
 }
 
-function Format-SIFigureOther { <# PURE. An average or a share. #> param($Of, [string]$Shown) if (Test-SIFigureComplete $Of) { $Shown } else { $script:SIFigureNotKnown } }
+function Format-SIFigureOther { <# PURE. An average or a share. #> param($Of, [string]$Shown) if (Test-SIFigureComplete $Of) { $Shown } else { (Get-SIFigureNotKnownText) } }
 
 function Format-SIFigureNothing {
     <# PURE. A sentence that says nothing was found, or that all is well. #>

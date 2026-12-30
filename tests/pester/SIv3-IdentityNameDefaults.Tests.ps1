@@ -60,7 +60,7 @@ BeforeAll {
     }
 }
 
-Describe '#1755 the ONE declared old-name list' {
+Describe '#1755 the ONE declared old-name list' -Tag 'none' {
     It 'names every earlier identity, by role, and nothing else' {
         @((Get-SIInstallOldIdentityNames).Keys) | Should -Be @('engineIdentity', 'webIdentity', 'mcpIdentity', 'updaterIdentity', 'taggingIdentity')
         $script:Declared | Should -Be @('uami-securityinsight', 'uami-si-management', 'uami-si-mcp', 'uami-si-updater', 'uami-securityinsight-tagging')

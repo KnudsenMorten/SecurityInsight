@@ -63,8 +63,11 @@ if (-not (Get-Command -Name Get-SIDataRetiredAssetApplySql -ErrorAction Silently
 # in THAT scope -- the trap of #961)
 
 function Get-SIRemediationTaskColumns {
-    <# PURE. The SI fields the grouping rule may read -> their stored column over a finding row f (k = the key parts). #>
-    [ordered]@{
+    <# PURE. The SI fields the grouping rule may read -> their stored column over a finding row f (k = the key parts).
+       #1821 -Narrow: the same VALUES over a row f of this run's narrow findings (sidata.FindingNarrow), for a finding that does not
+       need its document (Get-SIRemediationTaskNeedsDocSql): its lists are whole in their columns. #>
+    param([switch]$Narrow)
+    $c = [ordered]@{
         si_finding_type              = 'k.Typ'
         si_finding_key               = 'k.FKey'
         si_cve                       = 'f.Cve'
@@ -91,6 +94,20 @@ function Get-SIRemediationTaskColumns {
         si_recommendation_product          = "CASE WHEN k.Typ = N'recommendation' AND ISJSON(f.DetailJson) = 1 THEN JSON_VALUE(f.DetailJson, '`$.si_recommendation_product') END"
         si_recommendation_vendor           = "CASE WHEN k.Typ = N'recommendation' AND ISJSON(f.DetailJson) = 1 THEN JSON_VALUE(f.DetailJson, '`$.si_recommendation_vendor') END"
     }
+    if ($Narrow) {
+        $c['si_affected_product'] = 'f.AffectedProduct'; $c['si_affected_vendor'] = 'f.AffectedVendor'; $c['si_affected_version'] = 'f.AffectedVersion'
+        $c['si_affected_software'] = "CASE WHEN f.AffectedProduct LIKE N'%;%' THEN f.AffectedSoftware END"
+        foreach ($x in 'si_recommendation_remediation_type', 'si_recommendation_product', 'si_recommendation_vendor') { $c[$x] = "CASE WHEN k.Typ = N'recommendation' AND f.DjIsJson = 1 THEN f.[Dj_$x] END" }
+    }
+    $c
+}
+
+function Get-SIRemediationTaskNeedsDocSql {
+    <# PURE. #1821 the condition (over a row -Alias of the narrow findings) under which a finding's lists must be read from its
+       DOCUMENT: exactly the rows for which Get-SIDataFullListSql (Get-SIRemediationTaskColumns) opens it -- a product, vendor or
+       version list that fills its column, or several products whose software list is missing or fills its column. #>
+    param([string]$Alias = 'f')
+    "(DATALENGTH({0}.AffectedProduct) >= 800 OR DATALENGTH({0}.AffectedVendor) >= 800 OR DATALENGTH({0}.AffectedVersion) >= 800 OR ({0}.AffectedProduct LIKE N'%;%' AND ({0}.AffectedSoftware IS NULL OR DATALENGTH({0}.AffectedSoftware) >= 4000)))" -f $Alias
 }
 
 function Get-SIRemediationTaskRuleFields {
@@ -142,9 +159,9 @@ CROSS APPLY (SELECT k0.FKey, CASE WHEN k0.FKey LIKE N'CVE-[0-9][0-9][0-9][0-9]-%
 }
 
 function Get-SIRemediationTaskSigExpr {
-    <# PURE. The finding's SIGNATURE: SHA-256 over the finding type and every field the rule reads (in -Fields' order). #>
-    param([Parameter(Mandatory)][string[]]$Fields)
-    $cols = Get-SIRemediationTaskColumns
+    <# PURE. The finding's SIGNATURE: SHA-256 over the finding type and every field the rule reads (in -Fields' order). -Narrow: see Get-SIRemediationTaskColumns. #>
+    param([Parameter(Mandatory)][string[]]$Fields, [switch]$Narrow)
+    $cols = Get-SIRemediationTaskColumns -Narrow:$Narrow
     $parts = New-Object 'System.Collections.Generic.List[string]'
     foreach ($f in $Fields) { $parts.Add(("ISNULL(CONVERT(nvarchar(max), {0}), N'')" -f $cols[$f])) }
     "HASHBYTES('SHA2_256', CONCAT(N'', " + ($parts -join ", NCHAR(31), ") + "))"
@@ -1015,6 +1032,24 @@ SELECT @nTasks AS Tasks, @nOpen AS [Open], @nClosed AS Closed, @nNewlyClosed AS 
     $text.Replace('{COMBO_P}', (& $combo 'p.OwnerKey' 'p.Vendor' "ISNULL(p.Product, N'')" 'p.Version'))
 }
 
+function Get-SIRemediationTaskKeptIdsSql {
+    <# #1884: the tasks of a collection kept open while their findings are not known -- id and CI, @Take rows at most. The build's own count
+       has just read the same rows, so this reads memory. Ids only: no name, no text. #>
+    'SET NOCOUNT ON; SELECT TOP (CONVERT(int, @Take)) CONVERT(varchar(64), t.TaskId, 2) AS TaskId, t.CiId FROM sidata.RemediationTask AS t WHERE t.CollectionId = CONVERT(int, @CollectionId) AND t.State = N''open'' AND t.InThisCollection = 0 ORDER BY t.TaskId;'
+}
+
+function Write-SIRemediationTaskKeptIds {
+    <# #1884: the ids of the kept tasks on log lines of 10, -Most at most ('and N more'). A read that fails is said and never fails the build. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$CollectionId, [long]$Kept = 0, [int]$Most = 200, [Parameter(Mandatory)][scriptblock]$Log)
+    try {
+        $kiClock = [Diagnostics.Stopwatch]::StartNew()
+        $kiRows = & $Invoke (Get-SIRemediationTaskKeptIdsSql) @{ CollectionId = [string]$CollectionId; Take = [string]$Most } 'reader'
+        $kiIds = @(@($kiRows) | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { $kiCi = $_['CiId']; '{0} (CI {1})' -f [string]$_['TaskId'], $(if ($null -eq $kiCi -or $kiCi -is [System.DBNull] -or -not "$kiCi") { 'none' } else { [string]$kiCi }) })
+        for ($kiI = 0; $kiI -lt $kiIds.Count; $kiI += 10) { & $Log 'INFO' ('remediation tasks: kept as they were: ' + (@($kiIds[$kiI..([Math]::Min($kiI + 9, $kiIds.Count - 1))]) -join '; ')) }
+        & $Log 'INFO' ('remediation tasks: {0} of {1} kept task id(s) listed{2} ({3:N1} s)' -f $kiIds.Count, $Kept, $(if ($Kept -gt $kiIds.Count) { ', {0} more not listed' -f ($Kept - $kiIds.Count) } else { '' }), $kiClock.Elapsed.TotalSeconds)
+    } catch { & $Log 'WARN' ('remediation tasks: the ids of the {0} kept task(s) could not be read ({1}) -- the tasks themselves are built' -f $Kept, $_.Exception.Message) }
+}
+
 function Get-SIRemediationTaskSchemaCheckSql {
     <# 1 when the database carries what the tasks are built from and written to; else 0. #>
     $need = @(
@@ -1412,7 +1447,10 @@ function Get-SIRemediationTaskDirtySql {
 
 function Get-SIRemediationTaskListsCutSql {
     <# PURE. #1403 a finding's lists are NOT complete: the report says so (si_affected_software_complete false), or its product
-       list fills its column and NO document could be read to read it in full -- never merely because the list is long. #>
+       list fills its column and NO document could be read to read it in full -- never merely because the list is long. #1821 -Narrow: over a finding that needs no document (its product
+       list does not fill its column), so only what the report says counts. #>
+    param([switch]$Narrow)
+    if ($Narrow) { return "CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(f.AffectedSoftwareComplete, N'')))) = N'false' THEN 1 ELSE 0 END" }
     "CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(f.AffectedSoftwareComplete, N'')))) = N'false' THEN 1 WHEN DATALENGTH(f.AffectedProduct) >= 800 AND (SELECT TOP (1) COALESCE(NULLIF(jx.[a], N''), NULLIF(jx.[b], N'')) FROM OPENJSON(CASE WHEN $(Get-SIDataJsonObjectTestSql 'f.DetailJson') THEN f.DetailJson END) WITH ([a] nvarchar(max) N'$.si_affected_product', [b] nvarchar(max) N'$.SI_AffectedProduct') AS jx) IS NULL THEN 1 ELSE 0 END"
 }
 
@@ -1481,8 +1519,10 @@ function Get-SIRemediationTaskRowHashSql {
        sg.SigHash -- its signature, worked out once -- #rep, @c and @life in scope): every column of #f and of the task's context,
        whether its report is complete this run (Own), its lifecycle-risk mark and the evidence folded onto it. Each text value is
        hashed on its own (never one long text that could be cut), NULL kept apart from ''. A guard test requires every finding
-       column the build and its context read to be here. #>
-    param([Parameter(Mandatory)][string[]]$Fields)
+       column the build and its context read to be here.
+       #1821 -Narrow: the SAME hash over a row f of the narrow findings that needs no document -- the whole remediation text's hash
+       is the one the narrow findings keep. #>
+    param([Parameter(Mandatory)][string[]]$Fields, [switch]$Narrow)
     $h = { param($e) "ISNULL(CONVERT(varchar(64), HASHBYTES('SHA2_256', $e), 2), '-')" }
     # the text columns in GROUPS whose longest possible text stays under 4,000 characters (a CONCAT without a MAX value is cut
     # there -- never reached), each group hashed once; the long ones (FixRemediation 4,000, FixRemediationFull MAX) on their own
@@ -1495,14 +1535,15 @@ function Get-SIRemediationTaskRowHashSql {
     $parts.Add((& $grp @('f.Title', 'f.RiskRating', 'f.Category', 'f.Subcategory', 'f.FixRecommendedUpdate', 'f.AffectedSoftwareComplete')))
     # (400 + 400 = 800)
     $parts.Add((& $grp @('f.EosStatus', 'f.AffectedProduct')))
-    foreach ($c in 'f.FixRemediation', 'f.FixRemediationFull') { $parts.Add((& $h $c)) }
+    $parts.Add((& $h 'f.FixRemediation'))
+    $parts.Add($(if ($Narrow) { "ISNULL(CONVERT(varchar(64), f.FixRemediationFullHash, 2), '-')" } else { & $h 'f.FixRemediationFull' }))
     # the signature: the grouping rule's fields (Get-SIRemediationTaskSigExpr, worked out once into sg.SigHash)
     $parts.Add("CONVERT(varchar(64), sg.SigHash, 2)")
     foreach ($c in 'f.RiskScore', 'f.RiskScoreWeighted') { $parts.Add(("ISNULL(CONVERT(varchar(20), CONVERT(varbinary(8), {0}), 2), '-')" -f $c)) }
     foreach ($c in 'f.Tier', 'f.DepartmentId', 'f.HasExploit', 'f.ExemptionId') { $parts.Add(("ISNULL(CONVERT(varchar(30), {0}), '-')" -f $c)) }
     foreach ($c in 'f.CarriedFrom', 'f.EosDate', 'f.FixDueDate', 'f.SourceFirstDetected') { $parts.Add(("ISNULL(CONVERT(varchar(40), {0}, 126), '-')" -f $c)) }
     $parts.Add("CASE WHEN f.CarriedFrom IS NULL AND EXISTS (SELECT 1 FROM #rep AS r WHERE r.ReportName = f.ReportName) THEN 'own' ELSE '-' END")
-    $parts.Add(("CONVERT(varchar(1), {0})" -f (Get-SIRemediationTaskListsCutSql)))
+    $parts.Add(("CONVERT(varchar(1), {0})" -f (Get-SIRemediationTaskListsCutSql -Narrow:$Narrow)))
     $parts.Add("CASE WHEN @life = 1 AND EXISTS (SELECT 1 FROM sidata.FindingLifecycleRisk AS lr WHERE lr.CollectionId = @c AND lr.FindingId = f.FindingId) THEN 'life' ELSE '-' END")
     # the evidence folded onto the finding: its key's hash, worked out ONCE per key of the collection (#feh,
     # Get-SIRemediationTaskEvidenceHashSql) -- the same value the per-row read gave before (speed lane D2), never a read per row
@@ -1536,12 +1577,14 @@ function Get-SIRemediationTaskCtxHashSql {
        build only when its finding hash AND this context are the base's.
        3.1.66 review B (M2): -Fields given -- also every column the row hash and the signature read that the finding hash leaves
        out (the PREPARED view columns: due date, end of support, CMDB name, ... -- Get-SIRemediationTaskPreparedColumns), each
-       NULL-marked, length-prefixed, as bytes: a release that fills one of them otherwise hashes the finding again. #>
-    param([string[]]$Fields)
+       NULL-marked, length-prefixed, as bytes: a release that fills one of them otherwise hashes the finding again.
+       #1821 the whole remediation text goes in as its SHA-256 (never its bytes): the narrow findings keep that hash, so both give
+       the same context (-Narrow: over a row f of the narrow findings). #>
+    param([string[]]$Fields, [switch]$Narrow)
     $prep = ''
     if ($Fields) {
         $pc = [string[]](Get-SIRemediationTaskPreparedColumns -Fields $Fields)
-        if ($pc.Count) { $prep = ", '|', CONVERT(varchar(64), HASHBYTES('SHA2_256', " + ((@($pc | ForEach-Object { 'CASE WHEN f.[{0}] IS NULL THEN 0x00 ELSE 0x01 + CAST(DATALENGTH(f.[{0}]) AS binary(4)) + CAST(f.[{0}] AS varbinary(max)) END' -f $_ })) -join ' + ') + '), 2)' }
+        if ($pc.Count) { $prep = ", '|', CONVERT(varchar(64), HASHBYTES('SHA2_256', " + ((@($pc | ForEach-Object { if ($_ -eq 'FixRemediationFull') { "ISNULL(0x01 + {0}, 0x00)" -f $(if ($Narrow) { 'f.FixRemediationFullHash' } else { "HASHBYTES('SHA2_256', f.FixRemediationFull)" }); return }; 'CASE WHEN f.[{0}] IS NULL THEN 0x00 ELSE 0x01 + CAST(DATALENGTH(f.[{0}]) AS binary(4)) + CAST(f.[{0}] AS varbinary(max)) END' -f $_ })) -join ' + ') + '), 2)' }
     }
     "HASHBYTES('SHA2_256', CONCAT(CASE WHEN f.CarriedFrom IS NULL AND EXISTS (SELECT 1 FROM #rep AS r WHERE r.ReportName = f.ReportName) THEN 'own' ELSE '-' END, '|', " +
     "CASE WHEN @life = 1 AND EXISTS (SELECT 1 FROM sidata.FindingLifecycleRisk AS lr WHERE lr.CollectionId = @c AND lr.FindingId = f.FindingId) THEN 'life' ELSE '-' END, '|', " +
@@ -1587,8 +1630,12 @@ function Get-SIRemediationTaskInputSql {
         changes with the same @Fingerprint and lifecycle marker and no difference in its check, the CI's InputHash equals the
         base's, the base's build of it changed nothing (Stable) and every link of the base finds its finding row again.
         @Force = 1: every CI built. Answers Owners, Carry, Sampled, Why (why every CI is built; NULL = from changes), Life.
+        #1821 -Narrow: the finding rows are read from this run's narrow findings (sidata.FindingNarrow, filled whole for this
+        collection: the caller checks) -- read in one pass over about 2 KB a row. Reading each finding's document was 80-90 % of
+        this statement at the large installs: about 11 KB a row kept apart from it, fetched one page at a time. Only the findings
+        whose lists do not fit their column (Get-SIRemediationTaskNeedsDocSql) still read it (DocRows). THE SAME ROWS and hashes.
     #>
-    param([Parameter(Mandatory)][string[]]$Fields)
+    param([Parameter(Mandatory)][string[]]$Fields, [switch]$Narrow)
     $s = { param($e) Get-SIRemediationTaskValueSql -Expr $e -Type 's' }
     $text = @'
 SET NOCOUNT ON;
@@ -1604,7 +1651,7 @@ IF @runOk = 1 AND OBJECT_ID('sidata.RaReportStatus') IS NOT NULL
 DECLARE @life BIT = 0;
 IF EXISTS (SELECT 1 FROM sidata.KeyFigure AS kf WHERE kf.CollectionId = @c AND kf.Block = N'meta' AND kf.Figure = N'lifecycle_rows') SET @life = 1;
 -- every finding row's content, once
-DECLARE @ph NVARCHAR(400) = N'', @pt DATETIME2(3) = SYSUTCDATETIME(), @nRows BIGINT = 0;
+DECLARE @ph NVARCHAR(400) = N'', @pt DATETIME2(3) = SYSUTCDATETIME(), @nRows BIGINT = 0, @nDocRows BIGINT = -1;
 DELETE FROM sidata.RemediationTaskRowStage WHERE BuildId = @bid;
 -- (speed lane D2) the evidence folded onto each finding key, once per key -- the row hash reads it by key (the same value)
 IF OBJECT_ID('tempdb..#feh') IS NOT NULL DROP TABLE #feh;
@@ -1632,15 +1679,15 @@ BEGIN
     SET @nCarriedRows = @@ROWCOUNT;
 END
 -- (and its signature, worked out ONCE here -- the build, the signatures and the software units read it from here)
-INSERT sidata.RemediationTaskRowStage (BuildId, FindingId, OwnerKey, FindingKey, AssetKey, SigHash, RowHash, CtxHash)
+{HASHNARROW}INSERT sidata.RemediationTaskRowStage (BuildId, FindingId, OwnerKey, FindingKey, AssetKey, SigHash, RowHash, CtxHash)
 SELECT @bid, f.FindingId, LEFT(o.OwnerKey, 450), k.FKey, f.AssetKey, sg.SigHash, {ROWHASH}, {CTXHASH}
-FROM sidata.Finding AS f
+FROM sidata.Finding AS f{DOCJOIN}
 {APPLY}
 CROSS APPLY (SELECT CONVERT(binary(32), {SIG}) AS SigHash) AS sg
 LEFT JOIN #feh AS feh ON feh.CanonicalKey = f.RaFindingKey
 WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1
   AND (@nCarriedRows = 0 OR NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskRowStage AS rx WHERE rx.BuildId = @bid AND rx.FindingId = f.FindingId));
-SET @nRows = @@ROWCOUNT + @nCarriedRows;
+{DOCCOUNT}
 DROP TABLE #feh;
 SET @ph = @ph + CONCAT(N'rows=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
 -- the CIs: the build's own list (this collection's findings, the base's tasks, what this collection already has)
@@ -1790,11 +1837,30 @@ DELETE FROM sidata.RemediationTaskCiInput WHERE CollectionId = @c;
 INSERT sidata.RemediationTaskCiInput (CollectionId, OwnerKey, InputHash, Dirty, Sample)
 SELECT @c, OwnerKey, H, CASE WHEN Ok = 1 AND Smp = 0 THEN 0 ELSE 1 END, Smp FROM #ow;
 SET @ph = @ph + CONCAT(N'decide=', CASE WHEN DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) < 0 THEN 0 ELSE DATEDIFF(millisecond, @pt, SYSUTCDATETIME()) END, N';'); SET @pt = SYSUTCDATETIME();
-SELECT COUNT(*) AS Owners, ISNULL(SUM(CASE WHEN Ok = 1 AND Smp = 0 THEN 1 ELSE 0 END), 0) AS Carry, ISNULL(SUM(CONVERT(int, Smp)), 0) AS Sampled, @why AS Why, @life AS Life, @ph AS Phases, @nRows AS FindingRows, @nCarriedRows AS CarriedRows FROM #ow;
+SELECT COUNT(*) AS Owners, ISNULL(SUM(CASE WHEN Ok = 1 AND Smp = 0 THEN 1 ELSE 0 END), 0) AS Carry, ISNULL(SUM(CONVERT(int, Smp)), 0) AS Sampled, @why AS Why, @life AS Life, @ph AS Phases, @nRows AS FindingRows, @nCarriedRows AS CarriedRows, @nDocRows AS DocRows FROM #ow;
 DROP TABLE #pc; DROP TABLE #ow; DROP TABLE #rep;
 IF OBJECT_ID('tempdb..#lz') IS NOT NULL DROP TABLE #lz;
 IF OBJECT_ID('tempdb..#dd') IS NOT NULL DROP TABLE #dd;
 '@
+    if ($Narrow) {
+        $text = $text.Replace('{HASHNARROW}', @'
+-- (#1821) every finding that needs no document: from the narrow findings
+INSERT sidata.RemediationTaskRowStage (BuildId, FindingId, OwnerKey, FindingKey, AssetKey, SigHash, RowHash, CtxHash)
+SELECT @bid, f.FindingId, LEFT(o.OwnerKey, 450), k.FKey, f.AssetKey, sg.SigHash, {ROWHASH_N}, {CTXHASH_N}
+FROM sidata.FindingNarrow AS f
+{APPLY}
+CROSS APPLY (SELECT CONVERT(binary(32), {SIG_N}) AS SigHash) AS sg
+LEFT JOIN #feh AS feh ON feh.CanonicalKey = f.RaFindingKey
+WHERE f.CollectionId = @c AND f.RaFindingKey IS NOT NULL AND sp.P > 1 AND CASE WHEN {NEEDSDOC_F} THEN 1 ELSE 0 END = 0
+  AND (@nCarriedRows = 0 OR NOT EXISTS (SELECT 1 FROM sidata.RemediationTaskRowStage AS rx WHERE rx.BuildId = @bid AND rx.FindingId = f.FindingId));
+SET @nRows = @@ROWCOUNT;
+-- (#1821) and the ones whose lists do not fit their column: from the finding itself, as without the narrow findings
+
+'@)
+        $text = $text.Replace('{DOCJOIN}', "`nJOIN sidata.FindingNarrow AS nd ON nd.CollectionId = f.CollectionId AND nd.FindingId = f.FindingId AND " + (Get-SIRemediationTaskNeedsDocSql -Alias 'nd'))
+        $text = $text.Replace('{DOCCOUNT}', 'SET @nDocRows = @@ROWCOUNT; SET @nRows = @nRows + @nDocRows + @nCarriedRows;')
+        $text = $text.Replace('{ROWHASH_N}', (Get-SIRemediationTaskRowHashSql -Fields $Fields -Narrow)).Replace('{CTXHASH_N}', (Get-SIRemediationTaskCtxHashSql -Fields $Fields -Narrow)).Replace('{SIG_N}', (Get-SIRemediationTaskSigExpr -Fields $Fields -Narrow)).Replace('{NEEDSDOC_F}', (Get-SIRemediationTaskNeedsDocSql))
+    } else { $text = $text.Replace('{HASHNARROW}', '').Replace('{DOCJOIN}', '').Replace('{DOCCOUNT}', 'SET @nRows = @@ROWCOUNT + @nCarriedRows;') }
     $ciCols = New-Object System.Collections.Generic.List[string]
     foreach ($c in 'CiId', 'Lifecycle', 'Owner', 'Department', 'CmdbId', 'AssetType', 'OsName', 'OsVersion', 'IpAddress', 'Environment', 'CmdbEnvironment', 'ServiceEnvironment') { $ciCols.Add((& $s ('c.' + $c))) }
     $ciCols.Add((Get-SIRemediationTaskValueSql -Expr 'c.InternetExposed' -Type 'i'))
@@ -1808,6 +1874,21 @@ IF OBJECT_ID('tempdb..#dd') IS NOT NULL DROP TABLE #dd;
     $text = $text.Replace('{FEH}', (Get-SIRemediationTaskEvidenceHashSql))
     $text = $text.Replace('{CTXHASH}', (Get-SIRemediationTaskCtxHashSql -Fields $Fields))
     $text.Replace('{ROWHASH}', (Get-SIRemediationTaskRowHashSql -Fields $Fields)).Replace('{APPLY}', (Get-SIRemediationTaskKeyApplySql)).Replace('{SIG}', (Get-SIRemediationTaskSigExpr -Fields $Fields))
+}
+
+function Test-SIRemediationTaskNarrow {
+    <# #1821 $true when the inputs may read this run's narrow findings of collection -CollectionId: this run filled them whole
+       (Test-SIDataFindingNarrowReady -- never a fill of its own) AND they still have exactly the collection's rows (the fold of
+       this step can move a finding out after the fill). Anything else, or a read that fails = $false: the findings themselves,
+       as before. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [scriptblock]$Log = { param($l, $m) })
+    try {
+        if (-not (Get-Command -Name Test-SIDataFindingNarrowReady -ErrorAction SilentlyContinue) -or -not (Test-SIDataFindingNarrowReady -CollectionId $CollectionId)) { return $false }
+        $same = [string](& $Invoke 'SET NOCOUNT ON; SELECT CASE WHEN (SELECT COUNT_BIG(*) FROM sidata.FindingNarrow WHERE CollectionId = CONVERT(int, @CollectionId)) = (SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId)) THEN 1 ELSE 0 END;' @{ CollectionId = [string]$CollectionId } 'scalar')
+        if ($same -eq '1') { return $true }
+        & $Log 'INFO' 'remediation tasks: findings were moved after this run''s narrow findings were made -- the findings themselves are read'
+    } catch { & $Log 'INFO' ('remediation tasks: whether the narrow findings can be read is not known ({0}) -- the findings themselves are read' -f $_.Exception.Message) }
+    $false
 }
 
 function Get-SIRemediationTaskChangeParts {
@@ -2248,13 +2329,23 @@ function Invoke-SIDataRemediationTasks {
                 # #1670 (c): the step names what runs now -- ONE statement that can take an hour on a large install; its wait beat
                 # moves the step's time every 5 minutes while it runs
                 & $siRtTell ('the findings'' inputs are read and staged now ({0:N0} s so far; one statement -- it says it is still running every 5 min)' -f $clock.Elapsed.TotalSeconds)
-                $inp = @(@(& $Invoke (Get-SIRemediationTaskInputSql -Fields $fields) @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId
-                                                                                         Fingerprint = $fp; Force = $(if ($full) { '1' } else { '0' }); CheckAll = $(if ($CheckAll) { '1' } else { '0' }); RowCarry = $rowCarry } 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $narrow = Test-SIRemediationTaskNarrow -Invoke $Invoke -CollectionId $cid -Log $Log
+                $inpP = @{ CollectionId = [string]$cid; BaseId = $(if ($null -ne $base) { [string]$base } else { '' }); BuildId = $buildId
+                                                                                         Fingerprint = $fp; Force = $(if ($full) { '1' } else { '0' }); CheckAll = $(if ($CheckAll) { '1' } else { '0' }); RowCarry = $rowCarry }
+                $readInp = { param([bool]$n) @(@(& $Invoke (Get-SIRemediationTaskInputSql -Fields $fields -Narrow:$n) $inpP 'reader') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1 }
+                try { $inp = & $readInp $narrow }
+                catch {
+                    # (a name the narrow findings do not have on this database: the findings themselves, once; any other failure as before)
+                    if (-not $narrow -or $_.Exception.Message -notmatch "Invalid column name|Invalid object name 'sidata\.FindingNarrow'") { throw }
+                    & $Log 'INFO' ('remediation tasks: the narrow findings could not be read ({0}) -- the findings themselves are read' -f $_.Exception.Message)
+                    $narrow = $false; $inp = & $readInp $false
+                }
                 $laps.Add(('inputs={0:N0} [ms: {1}]' -f $lap.Elapsed.TotalSeconds, $(if ($inp -and -not ($inp['Phases'] -is [System.DBNull])) { [string]$inp['Phases'] } else { '' }))); $lap.Restart()
                 if ($inp) {
                     $iv = { param($n) $x = $inp[$n]; if ($null -eq $x -or $x -is [System.DBNull]) { 0L } else { [long]$x } }
                     $own = & $iv 'Owners'; $car = & $iv 'Carry'
                     & $siRtTell ('{0:N0} finding(s) of {1:N0} CI(s) read ({2:N0} s; {5:N0} unchanged finding(s) kept their hashes, the rest hashed); {3:N0} CI(s) to build, {4:N0} carried as they were' -f (& $iv 'FindingRows'), $own, $clock.Elapsed.TotalSeconds, ($own - $car), $car, (& $iv 'CarriedRows')) ($own - $car) $own
+                    if ($narrow) { & $Log 'INFO' ('remediation tasks: the findings were read from this run''s narrow findings; {0:N0} with a list too long for its column were read in full' -f (& $iv 'DocRows')) }
                 }
             }
             $sig = Invoke-SIRemediationTaskSignatures -Invoke $Invoke -CollectionId $cid -BuildId $buildId -Fields $fields -Map $map -Plan $plan -ValueMaps $vmaps -Changes:$chg
@@ -2338,6 +2429,8 @@ function Invoke-SIDataRemediationTasks {
         }
         & $Log 'OK' ('remediation tasks: the collection of {0:yyyy-MM-dd HH:mm} UTC -- {1} task(s) ({2} open, {3} closed, {4} closed this run, {5} kept as they were while their findings are not known), {6} finding(s) without a known fix get no task ({7} s: {8}){9}' -f `
             $ct, $res.Tasks, $res.Open, $res.Closed, $res.NewlyClosed, $res.Kept, $res.NoTask, $res.Seconds, $res.Phases, $how)
+        # #1884 the tasks that were kept as they were: WHICH ones (ids only), so a kept task can be looked up from the log
+        if ([long]$res.Kept -gt 0) { Write-SIRemediationTaskKeptIds -Invoke $Invoke -CollectionId $cid -Kept ([long]$res.Kept) -Log $Log }
         # #1403 one line per run: the software tasks held because their findings' affected software lists are not complete
         if ($res.HeldLists -gt 0) { & $Log 'INFO' ('remediation tasks: {0} software task(s) kept open as they were -- their findings name more affected software than SecurityInsight keeps (or a list could not be read in full): never closed on a product the list may only have left out' -f $res.HeldLists) }
         return $res

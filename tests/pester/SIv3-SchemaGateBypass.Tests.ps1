@@ -15,7 +15,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\_shared\SI-SchemaGate.ps1')
 }
 
-Describe 'destructive SQL is refused however it is formatted' {
+Describe 'destructive SQL is refused however it is formatted' -Tag 'none' {
     It '<Name> is NOT additive' -ForEach @(
         @{ Name = 'UPDATE split across lines';      Sql = "UPDATE dbo.Assets`r`nSET Tier = 0" }
         @{ Name = 'DELETE without FROM';            Sql = 'DELETE dbo.Assets WHERE 1 = 1' }
@@ -59,12 +59,13 @@ Describe 'what the additive check cannot see: a statement inside a text the sche
         until somebody read it. Read: every string literal, also one that is run through a variable or put together. Not read: the text
         that makes a trigger, a procedure, a function or a view (its body runs later, not at the update); statements on a table variable
         or a temp table. A keyword that is itself put together from pieces is not found.
-        Start: the beginning of the text as written (an UPDATE / INSERT / DELETE in full, so a change of its limits is red too).
+        Start: the text as written, in full (Whole), so a change of its limits, or a statement put behind it, is red too. A named procedure
+        called inside a text counts: what it does is not seen either.
     #>
     BeforeAll {
         function script:Get-HiddenStatement([string]$Sql) {
             $tokens = "(?s)/\*.*?\*/|--[^\r\n]*|'(?<text>(?:[^']|'')*)'"
-            $verbs = '(?i)\bUPDATE\b(?!\s+STATISTICS\b)[^;]*?\bSET\b|\bDELETE\s+(TOP\b|FROM\b|[\w\[])|\bINSERT\s+(INTO\s+)?[\w\[]|\bMERGE\s+(INTO\s+)?[\w\[]|\bTRUNCATE\s+TABLE\b|\bDROP\s+[A-Z]|\bALTER\s+TABLE\b'
+            $verbs = '(?i)\bUPDATE\b(?!\s+STATISTICS\b)[^;]*?\bSET\b|\bDELETE\s+(TOP\b|FROM\b|[\w\[])|\bINSERT\s+(INTO\s+)?[\w\[]|\bMERGE\s+(INTO\s+)?[\w\[]|\bTRUNCATE\s+TABLE\b|\bDROP\s+[A-Z]|\bALTER\s+TABLE\b|\bEXEC(UTE)?\s+(@\w+\s*=\s*)?(?!AS\b)[\[A-Z]'
             foreach ($m in [regex]::Matches($Sql, $tokens)) {
                 if (-not $m.Groups['text'].Success) { continue }
                 $text = $m.Groups['text'].Value.Replace("''", "'")
@@ -103,17 +104,17 @@ Describe 'what the additive check cannot see: a statement inside a text the sche
             @{ File = $data; Whole = $true; Reason = 'bookkeeping of a collection that is gone'
                Start = 'DELETE b FROM sidata.CollectionBuildInputs AS b WHERE NOT EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionId = b.CollectionId);' }
             # ---- in the files before 3.1.115: change a table's shape
-            @{ File = $data; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD' }
-            @{ File = $data; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_fix_release_date NVARCHAR(4000) NULL;' }
-            @{ File = $data; Reason = 'adds an empty probe column: is the table free of a paused build'; Start = 'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_fix_release_date NVARCHAR(4000) NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds an empty probe column: is the table free of a paused build'; Start = 'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;' }
             @{ File = $data; Whole = $true; Reason = 'takes that empty probe column off again'; Start = 'ALTER TABLE [sidata].[FindingStateMember] DROP COLUMN [SiCleanupProbe];' }
-            @{ File = $data; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingState ADD HomeCollectionId INT NULL' }
-            @{ File = $data; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingState ADD' }
-            @{ File = $data; Reason = 'adds a column (the member keys)'; Start = 'ALTER TABLE sidata.FindingStateMember ADD' }
-            @{ File = $data; Reason = 'adds a column (the member columns)'; Start = 'ALTER TABLE sidata.FindingStateMember ADD' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingState ADD HomeCollectionId INT NULL' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingState ADD' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column (the member keys)'; Start = 'ALTER TABLE sidata.FindingStateMember ADD' }
+            @{ File = $data; Whole = $true; Reason = 'adds a column (the member columns)'; Start = 'ALTER TABLE sidata.FindingStateMember ADD' }
             foreach ($tb in 'Setting', 'Document', 'ItemOverride', 'Connector', 'InstallState') {
-                @{ File = $set; Reason = 'the history of the settings: the period columns'; Start = "ALTER TABLE cfg.$tb ADD ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL" }
-                if ($tb -ne 'InstallState') { @{ File = $set; Reason = 'the history of the settings: switched on'; Start = "ALTER TABLE cfg.$tb SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.${tb}History" } }
+                @{ File = $set; Whole = $true; Reason = 'the history of the settings: the period columns'; Start = "ALTER TABLE cfg.$tb ADD ValidFrom DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL CONSTRAINT DF_${tb}_ValidFrom DEFAULT SYSUTCDATETIME(), ValidTo DATETIME2(7) GENERATED ALWAYS AS ROW END HIDDEN NOT NULL CONSTRAINT DF_${tb}_ValidTo DEFAULT CONVERT(DATETIME2(7), '9999-12-31 23:59:59.9999999'), PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo);" }
+                if ($tb -ne 'InstallState') { @{ File = $set; Whole = $true; Reason = 'the history of the settings: switched on'; Start = "ALTER TABLE cfg.$tb SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = cfg.${tb}History, DATA_CONSISTENCY_CHECK = ON));" } }
             })
         # (the longest start first: a general start never takes the place of a full one)
         $script:Known = @($script:Known | Sort-Object { -([string]$_.Start).Length })
@@ -133,6 +134,8 @@ Describe 'what the additive check cannot see: a statement inside a text the sche
         @{ Name = 'a text put together';                     Sql = "SELECT @s = N'TRUNCATE TABLE ' + QUOTENAME(@t); EXEC (@s);" }
         @{ Name = 'INSERT';                                  Sql = "EXEC (N'INSERT INTO cfg.Setting (Name) VALUES (1)');" }
         @{ Name = 'MERGE';                                   Sql = "EXEC (N'MERGE cfg.Setting AS t USING s ON 1 = 1 WHEN MATCHED THEN DELETE;');" }
+        @{ Name = 'a procedure called inside a text';       Sql = "EXEC (N'EXEC cfg.SettingSet @Name = N''x'';');" }
+        @{ Name = 'a procedure called for its answer';      Sql = "EXEC (N'EXECUTE @rc = [cfg].[SettingSet];');" }
         @{ Name = 'ALTER TABLE ... ALTER COLUMN';            Sql = "EXEC (N'ALTER TABLE cfg.Setting ALTER COLUMN ValueJson nvarchar(10)');" }
     ) {
         (Test-SISchemaIsAdditive -Sql $Sql).IsAdditive | Should -BeTrue -Because 'this is what the additive check does not see'
@@ -146,6 +149,12 @@ Describe 'what the additive check cannot see: a statement inside a text the sche
         $sql = [IO.File]::ReadAllText($file.FullName); $wide = $sql.Replace("WHERE Name = N''DataMove'' AND Value <> N''{}'' AND @mine = 0'", "WHERE Value <> N''{}'' AND @mine = 0'")
         $wide | Should -Not -BeExactly $sql
         @(Get-UnknownStatement $file.Name $wide $script:Known).Count | Should -Be 2 -Because 'the changed one is unknown, the listed one is gone'
+    }
+    It 'a second statement put behind a listed ALTER TABLE is red' {
+        $file = @($script:SchemaFiles | Where-Object { $_.Name -eq 'si-data-schema.sql' })[0]
+        $sql = [IO.File]::ReadAllText($file.FullName); $more = $sql.Replace('ADD Dj_si_fix_release_date NVARCHAR(4000) NULL;', 'ADD Dj_si_fix_release_date NVARCHAR(4000) NULL; ALTER TABLE sidata.FindingNarrow DROP COLUMN Dj_x;')
+        $more | Should -Not -BeExactly $sql
+        @(Get-UnknownStatement $file.Name $more $script:Known).Count | Should -Be 2 -Because 'the changed one is unknown, the listed one is gone'
     }
     It 'not counted: a comment, a message, a trigger''s own body, a table variable' {
         @(Get-HiddenStatement "-- EXEC (N'DELETE cfg.Setting')`nTHROW 51000, N'the row is written by the updater only', 1;`nEXEC (N'CREATE OR ALTER TRIGGER cfg.T ON cfg.Setting AFTER INSERT AS DELETE cfg.Setting;');`nEXEC (N'INSERT @t (N) SELECT 1');").Count | Should -Be 0

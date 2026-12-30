@@ -21,6 +21,8 @@
                 Pipeline WITHOUT them (Send-SIHeartbeatTick), so they never cost the rest of the record.
                 + housekeepingRowsLeft (the LAST key when known, agreed with Invardia 2026-10-24): the rows of retired
                 collections still waiting to be removed, index reads only (Get-SIHeartbeatHousekeepingSql); unknown = absent.
+                + schedule { kind daily | interval | weekdays | weekly [, everyMinutes] } (#1823, framework PIPELINE-SCHEDULE-1):
+                from the stored pipeline, else the default the runner takes; absent when the pipeline has no timer.
       Jobs      [<= 30] { name, lastStartUtc, lastEndUtc, lastResult?, durationMin, prevDurationMin, cpu, memoryGi, timeoutHours }
                 lastResult succeeded | failed | stopped | running -- the pipeline's steps from the last 10 run records; the jobs
                 that are never a step (updater, heartbeat, config backup) from their Container Apps executions; cpu / memory /
@@ -149,10 +151,13 @@
 
     PS 5.1 and 7. No PowerShell modules. A test session never reads a database, ARM or Log Analytics (every reader is a seam).
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 if (-not (Get-Command -Name Get-SIErrorClass -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-ErrorClass.ps1')) }
 if (-not (Get-Command -Name Get-SIErrorCatalogue -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-UplinkCauses.ps1')) }
 if (-not (Get-Command -Name Get-SIJobFlowDue -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-JobFlow.ps1')) }
+if (-not (Get-Command -Name Get-SIHeartbeatCronNext -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-CronNext.ps1')) }
 # framework 8.4: UplinkBacklog -- the run reports kept unsent in the outbox
 if (-not (Get-Command -Name Get-SIRunPlannedReports -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-RunPlannedReports.ps1')) }
 if (-not (Get-Command -Name ConvertTo-SIUplinkBacklog -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-UplinkOutbox.ps1')) }
@@ -387,6 +392,14 @@ $script:SIHeartbeatFields = @{
     # is known; its switch is gone. Whole minutes 1..PipelineNormalRunMax; a value outside that is never sent (left out = not known).
     PipelineNormalRunField = 'normalRunMinutes'
     PipelineNormalRunMax   = 10080
+    # #1823 (framework PIPELINE-SCHEDULE-1, HEARTBEAT-FIELDS v22, live at Invardia 2026-12-25; a SOFT field): schedule
+    # { kind[, everyMinutes] } -- when the next full run starts; after normalRunMinutes, left out when the pipeline has no timer
+    PipelineScheduleField  = 'schedule'
+    PipelineScheduleKinds  = @('daily', 'interval', 'weekdays', 'weekly')
+    PipelineScheduleMaxMin = 10080
+    # a start owed because the run before was still going at its time: that run's end + this many minutes (agreed with
+    # Invardia 2026-12-25) -- a FIXED time, still to come right after a run ended, so its missed-start alarm is never false
+    PipelineOwedAfterRunMinutes = 180
     # 2026-10-29 (owner): the running steps far past their last run's time with no progress -- an optional key of Pipeline after
     # the progress keys and before housekeepingRowsLeft, present only when there is one; a refusal resends Pipeline without it
     PipelineStalledField = 'stalledSteps'
@@ -681,6 +694,11 @@ $script:SIHeartbeatFields = @{
     DatabaseHealthFields        = @('pausedIndexOps', 'statsRefreshFailed')
     DatabaseSendHealth          = $true
     DatabasePausedFields        = @('count', 'oldestPausedSinceUtc', 'table', 'index', 'percent')
+    # #1777 (agreed with Invardia 2026-12-23, a SOFT field of its receiver): the named build carries reason = 'partition-move' as its
+    # LAST key when it is the partition move's own rebuild (sidata.PartitionMove '(inplace)', the marker the index build job and the
+    # data sync's guard read); any other build carries no reason
+    DatabasePausedReasonField   = 'reason'
+    DatabasePausedReasonMove    = 'partition-move'
     DatabaseStatsFailFields     = @('count24h', 'lastUtc')
     DatabaseStatsFailState      = 'StatisticsRefreshFailed'
     DatabasePausedRunningMinutes = 1455
@@ -1029,7 +1047,9 @@ function Test-SIHeartbeatField {
             # #1753 (HEARTBEAT-QUEUED-REQUESTS-1): queuedRequests after stalledSteps, before housekeepingRowsLeft
             $qrName = [string]$c.PipelineQueueField
             $withQr = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$qrName])
-            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSt) { $names += $snName }; if ($withQr) { $names += $qrName }; if ($withHk) { $names += $hkName }
+            $scName = [string]$c.PipelineScheduleField
+            $withSc = [bool]($Value -and -not ($Value -is [string]) -and $Value.PSObject.Properties[$scName])
+            $names = @($c.Fields.Pipeline); if ($withEta) { $names += @($c.PipelineEtaFields) }; if ($withNr) { $names += $nrName }; if ($withSc) { $names += $scName }; if ($withSt) { $names += $snName }; if ($withQr) { $names += $qrName }; if ($withHk) { $names += $hkName }
             $w = & $exact $Value $names 'Pipeline'; if ($w) { return $w }
             if ($withQr) {
                 $w = & $array $Value.$qrName $c.MaxQueuedRequests 'Pipeline.queuedRequests'; if ($w) { return $w }
@@ -1043,6 +1063,12 @@ function Test-SIHeartbeatField {
                     if (-not ($q.requester -is [string] -and $c.QueuedRequestRequesters -ccontains $q.requester)) { return ("Pipeline.queuedRequests.requester '{0}' is not in the list" -f $q.requester) }
                     if ($null -eq $q.queuedUtc -or -not (& $isTime $q.queuedUtc)) { return 'Pipeline.queuedRequests.queuedUtc is not ISO-8601 UTC' }
                 }
+            }
+            if ($withSc) {
+                $sc = $Value.$scName
+                $w = & $exact $sc @(@('kind') + @(if ($sc -and $sc.PSObject.Properties['everyMinutes']) { 'everyMinutes' })) 'Pipeline.schedule'; if ($w) { return $w }
+                if (-not ($sc.kind -is [string] -and @($c.PipelineScheduleKinds) -ccontains $sc.kind)) { return ("Pipeline.schedule.kind '{0}' is not in the list" -f $sc.kind) }
+                if ($sc.PSObject.Properties['everyMinutes'] -and -not ($sc.kind -ceq 'interval' -and ($sc.everyMinutes -is [int] -or $sc.everyMinutes -is [long]) -and $sc.everyMinutes -ge 1 -and $sc.everyMinutes -le [int]$c.PipelineScheduleMaxMin)) { return ('Pipeline.schedule.everyMinutes is not a whole number 1..{0} of an interval' -f [int]$c.PipelineScheduleMaxMin) }
             }
             if ($withNr) {
                 $nr = $Value.$nrName
@@ -1139,7 +1165,9 @@ function Test-SIHeartbeatField {
             # 3.1.85: the paused index builds and the failed statistics refreshes -- exactly their agreed shapes
             if ($Value.PSObject.Properties['pausedIndexOps']) {
                 $pz = $Value.pausedIndexOps
-                $w = & $exact $pz $c.DatabasePausedFields 'Database.pausedIndexOps'; if ($w) { return $w }
+                $pzNames = @($c.DatabasePausedFields); if ($pz.PSObject.Properties[$c.DatabasePausedReasonField]) { $pzNames += [string]$c.DatabasePausedReasonField }
+                $w = & $exact $pz $pzNames 'Database.pausedIndexOps'; if ($w) { return $w }
+                if ($pz.PSObject.Properties[$c.DatabasePausedReasonField] -and [string]$pz.($c.DatabasePausedReasonField) -cne [string]$c.DatabasePausedReasonMove) { return 'Database.pausedIndexOps.reason is not a known reason' }
                 if ($null -eq $pz.count -or -not (& $isInt $pz.count)) { return 'Database.pausedIndexOps.count is not a whole number >= 0' }
                 if ([long]$pz.count -eq 0 -and ($null -ne $pz.oldestPausedSinceUtc -or $null -ne $pz.table -or $null -ne $pz.index -or $null -ne $pz.percent)) { return 'Database.pausedIndexOps names a build while its count is 0' }
                 if ([long]$pz.count -gt 0 -and ($null -eq $pz.table -or $null -eq $pz.index)) { return 'Database.pausedIndexOps counts a build it does not name' }
@@ -2545,6 +2573,60 @@ function ConvertTo-SIHeartbeatJobResult {
     }
 }
 
+function Get-SIHeartbeatPipelineTiming {
+    <#
+        PURE. #1823: how the pipeline is started at this install -- @{ Definition; On }. The stored pipeline (cfg.JobFlow, row K
+        'def'); none stored = the shipped default, exactly what the runner takes (New-SIDefaultJobFlow: the same start time
+        settings), but only when the runner's own job is KNOWN to be on its timer (-ArmJobs, the jobs as ARM lists them). On is
+        $false when the pipeline does not start by itself: mode 'schedules', or a runner without a timer. A stored
+        definition that does not read = Definition $null (never the default instead of it).
+    #>
+    param([object[]]$Rows, [AllowNull()][object[]]$ArmJobs)
+    $state = ''
+    if ($null -ne $ArmJobs) {
+        try {
+            $trig = @(@($ArmJobs) | Where-Object { $_ -and $_.Name } | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; TriggerType = [string]$_.Trigger; Cron = [string]$_.Cron; RememberedCron = '' } })
+            $state = [string](Get-SIFlowRunnerScheduleState -Jobs $trig).State
+        } catch { $state = '' }
+    }
+    $def = @(Get-SIHeartbeatRowsOf $Rows 'def')[0]
+    $on = $state -notin @('not-scheduled', 'schedules-mode')
+    if ($def) {
+        if ([string](Get-SIHeartbeatRowValue $def 'Name') -eq 'schedules') { $on = $false }
+        $d = $null; try { $d = ConvertFrom-SIJobFlowJson -Json ([string](Get-SIHeartbeatRowValue $def 'Txt')) } catch { $d = $null }
+        return [pscustomobject]@{ Definition = $d; On = $on }
+    }
+    $d = $null
+    if ($state -eq 'scheduled') { try { $d = New-SIDefaultJobFlow -Installed @($ArmJobs | Where-Object { $_ -and $_.Name } | ForEach-Object { [string]$_.Name }) } catch { $d = $null } }
+    [pscustomobject]@{ Definition = $d; On = ($on -and $null -ne $d) }
+}
+
+function Get-SIHeartbeatPipelineSchedule {
+    <# PURE. #1823 (PIPELINE-SCHEDULE-1): Pipeline.schedule { kind[, everyMinutes] } of -Timing (Get-SIHeartbeatPipelineTiming) -- the
+       kind EXACTLY (never daily for weekdays / weekly), everyMinutes for an interval only; $null = not known or not started by itself. #>
+    param([AllowNull()]$Timing)
+    if ($null -eq $Timing -or -not $Timing.On -or $null -eq $Timing.Definition) { return $null }
+    $kind = ([string]$Timing.Definition.Cadence).ToLowerInvariant()
+    if (@($script:SIHeartbeatFields.PipelineScheduleKinds) -cnotcontains $kind) { return $null }
+    $o = [ordered]@{ kind = $kind }
+    if ($kind -eq 'interval') {
+        $iv = [int]$Timing.Definition.IntervalMinutes; if ($iv -lt 1) { $iv = 1440 }
+        if ($iv -gt [int]$script:SIHeartbeatFields.PipelineScheduleMaxMin) { return $null }
+        $o['everyMinutes'] = $iv
+    }
+    [pscustomobject]$o
+}
+
+function Add-SIPipelineSchedule {
+    <# PURE. #1823: -Pipeline with schedule = -Schedule as its last key so far (every other key as it was). #>
+    param([Parameter(Mandatory)]$Pipeline, [Parameter(Mandatory)]$Schedule)
+    $n = [string]$script:SIHeartbeatFields.PipelineScheduleField
+    $o = [ordered]@{}
+    foreach ($pr in $Pipeline.PSObject.Properties) { if ($pr.Name -ne $n) { $o[$pr.Name] = $pr.Value } }
+    $o[$n] = $Schedule
+    [pscustomobject]$o
+}
+
 function Get-SIHeartbeatPipeline {
     <#
         PURE. Pipeline from the cfg rows: state running (the newest run is Running), succeeded / failed (it ended so; a run
@@ -2561,7 +2643,9 @@ function Get-SIHeartbeatPipeline {
         whose record is Succeeded / Failed / Stopped / Cancelled is never 'running': what holds the install after it (an
         update, the copies of the pages) is said by its own job (Jobs: the updater's newest execution, lastResult 'running').
     #>
-    param([object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc, [switch]$Eta, [switch]$Stopped)
+    param([object[]]$Rows, [Parameter(Mandatory)][datetime]$NowUtc, [switch]$Eta, [switch]$Stopped,
+          # #1823: how the pipeline is started (Get-SIHeartbeatPipelineTiming); not given = from the stored pipeline alone
+          [AllowNull()]$Timing)
     $runs = @(Get-SIHeartbeatRowsOf $Rows 'run' | Sort-Object { ConvertTo-SIHeartbeatTime (Get-SIHeartbeatRowValue $_ 'T1') } -Descending)
     $def = @(Get-SIHeartbeatRowsOf $Rows 'def')[0]
     if (-not $runs.Count -and -not $def) { return $null }
@@ -2613,17 +2697,18 @@ function Get-SIHeartbeatPipeline {
     # (Get-SIJobFlowNextSlot); a run that has ended (its publish copy may still be written) takes the runner's own rule.
     # A pipeline on its own schedules (mode 'schedules') or a value that cannot be made (no definition, a definition that
     # does not read, an interval cadence while running, a runner that must resume a run that stopped) stays null.
+    # #1823: none stored = the shipped default the runner takes; a pipeline without a timer has no next start.
+    if ($null -eq $Timing) { $Timing = Get-SIHeartbeatPipelineTiming -Rows $Rows }
+    $d = if ($Timing.On) { $Timing.Definition } else { $null }
     $topRunning = $top -and [string](Get-SIHeartbeatRowValue $top 'S') -in @('Running', 'Starting') -and $null -eq $killedAt
-    if ($def -and [string](Get-SIHeartbeatRowValue $def 'Name') -ne 'schedules' -and $topRunning) {
+    if ($d -and $topRunning) {
         try {
-            $d = ConvertFrom-SIJobFlowJson -Json ([string](Get-SIHeartbeatRowValue $def 'Txt'))
             $nx = Get-SIJobFlowNextSlot -Definition $d -AfterUtc $NowUtc
             if ($nx) { $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $nx }
         } catch { }
     }
-    elseif ($def -and [string](Get-SIHeartbeatRowValue $def 'Name') -ne 'schedules') {
+    elseif ($d) {
         try {
-            $d = ConvertFrom-SIJobFlowJson -Json ([string](Get-SIHeartbeatRowValue $def 'Txt'))
             $prev = $null
             if ($top) {
                 $prev = [pscustomobject]@{ FlowRunId = [string](Get-SIHeartbeatRowValue $top 'Name'); State = [string](Get-SIHeartbeatRowValue $top 'S')
@@ -2640,13 +2725,16 @@ function Get-SIHeartbeatPipeline {
             # long a start had been owed and never counted as a start still to come.
             elseif ($due.Action -eq 'Start') {
                 $owed = $null
-                if ($due.SlotUtc) { $owed = $due.SlotUtc }
+                # #1823: blocked by a run that was still going at its time: that run's end + 3 h, fixed -- the slot itself is
+                # already past when a long run ends, and Invardia would call a start missed that is only waiting its turn
+                if ($due.Trigger -eq 'catch-up' -and $prev -and $prev.EndedUtc) { $owed = ([datetime]$prev.EndedUtc).ToUniversalTime().AddMinutes([int]$script:SIHeartbeatFields.PipelineOwedAfterRunMinutes) }
+                elseif ($due.SlotUtc) { $owed = $due.SlotUtc }
                 elseif ([string]$d.Cadence -eq 'interval' -and $prev -and $prev.EndedUtc) {
                     $iv = [int]$d.IntervalMinutes; if ($iv -lt 1) { $iv = 1440 }
                     $owed = ([datetime]$prev.EndedUtc).ToUniversalTime().AddMinutes($iv)
                 }
-                if ($null -eq $owed) { $owed = $NowUtc }
-                $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $owed
+                # (an interval without an earlier run has no known time: left null, never "now")
+                if ($null -ne $owed) { $v.nextStartUtc = ConvertTo-SIHeartbeatUtc $owed }
             }
         } catch { }
     }
@@ -2938,7 +3026,7 @@ function Test-SIPipelineHasExtras {
     <# PURE. Does a Pipeline value carry any key beyond the agreed seven (the progress / estimated end, housekeepingRowsLeft)
        -- or a state not yet agreed (#1035 'stopped')? #>
     param($Pipeline)
-    [bool]((Test-SIPipelineHasEta $Pipeline) -or ($Pipeline -and -not ($Pipeline -is [string]) -and ($Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineHousekeepingField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineStalledField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineQueueField] -or ($Pipeline.PSObject.Properties['state'] -and [string]$Pipeline.state -ceq [string]$script:SIHeartbeatFields.PipelineStoppedState))))
+    [bool]((Test-SIPipelineHasEta $Pipeline) -or ($Pipeline -and -not ($Pipeline -is [string]) -and ($Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineHousekeepingField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineScheduleField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineStalledField] -or $Pipeline.PSObject.Properties[[string]$script:SIHeartbeatFields.PipelineQueueField] -or ($Pipeline.PSObject.Properties['state'] -and [string]$Pipeline.state -ceq [string]$script:SIHeartbeatFields.PipelineStoppedState))))
 }
 
 function Remove-SIPipelineEta {
@@ -3471,7 +3559,11 @@ SET NOCOUNT ON;
 DECLARE @b TABLE (T nvarchar(300) NOT NULL, I nvarchar(300) NOT NULL, S nvarchar(60) NOT NULL, P float NOT NULL, SinceUtc datetime2(0) NULL, [Over] int NOT NULL);
 IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
   INSERT @b (T, I, S, P, SinceUtc, [Over]) EXEC (N'SELECT OBJECT_SCHEMA_NAME(r.object_id) COLLATE DATABASE_DEFAULT + N''.'' + OBJECT_NAME(r.object_id) COLLATE DATABASE_DEFAULT, r.name COLLATE DATABASE_DEFAULT, r.state_desc COLLATE DATABASE_DEFAULT, CONVERT(float, ISNULL(r.percent_complete, 0)), DATEADD(MINUTE, DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()), CASE WHEN r.state_desc = N''PAUSED'' THEN ISNULL(r.last_pause_time, r.start_time) ELSE r.start_time END), CASE WHEN r.state_desc = N''RUNNING'' AND r.last_pause_time IS NULL AND DATEDIFF(MINUTE, r.start_time, SYSDATETIME()) > $m THEN 1 ELSE 0 END FROM sys.index_resumable_operations AS r WHERE OBJECT_SCHEMA_NAME(r.object_id) IS NOT NULL');
-SELECT T, I, S, P, SinceUtc, [Over] FROM @b;
+-- #1777 the partition move's own rebuild (its marker sidata.PartitionMove '(inplace)'; read only where this identity may read it)
+DECLARE @mk nvarchar(1000) = NULL;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') = 1
+  SELECT TOP (1) @mk = Note FROM sidata.PartitionMove WHERE TableName = N'(inplace)';
+SELECT T, I, S, P, SinceUtc, [Over], CASE WHEN T = N'sidata.Finding' AND I = @mk THEN 1 ELSE 0 END AS Own FROM @b;
 "@
 }
 
@@ -3493,6 +3585,8 @@ function ConvertFrom-SIHeartbeatPausedIndex {
         $o.table = $(if ($t) { $t } else { $null }); $o.index = $(if ($i) { $i } else { $null })
         $p = Get-SIHeartbeatRowValue $first 'P'
         $o.percent = $(if ($null -eq $p -or $p -is [DBNull]) { $null } else { [double][Math]::Round([Math]::Min(100.0, [Math]::Max(0.0, [double]$p)), 1, [MidpointRounding]::AwayFromZero) })
+        # #1777 the partition move's own rebuild says so (LAST key); any other build: no reason
+        if ([string](Get-SIHeartbeatRowValue $first 'Own') -in @('1', 'True', 'true')) { $o[[string]$script:SIHeartbeatFields.DatabasePausedReasonField] = [string]$script:SIHeartbeatFields.DatabasePausedReasonMove }
     }
     [pscustomobject]$o
 }
@@ -3532,43 +3626,6 @@ function Add-SIHeartbeatDatabaseHealth {
     if ($null -ne $Paused) { $o['pausedIndexOps'] = $Paused }
     if ($null -ne $StatsFailed) { $o['statsRefreshFailed'] = $StatsFailed }
     [pscustomobject]$o
-}
-
-function Get-SIHeartbeatCronNext {
-    <#
-        PURE. The next time a 5-field cron (UTC: minute hour day-of-month month day-of-week; * , - / supported) fires after
-        -NowUtc, within 8 days; $null when it cannot be read.
-    #>
-    param([AllowEmptyString()][string]$Cron, [Parameter(Mandatory)][datetime]$NowUtc)
-    try {
-        $f = @("$Cron".Trim() -split '\s+')
-        if ($f.Count -ne 5) { return $null }
-        $expand = { param([string]$spec, [int]$lo, [int]$hi)
-            $set = New-Object System.Collections.Generic.HashSet[int]
-            foreach ($part in $spec.Split(',')) {
-                $step = 1; $range = $part
-                if ($part -match '^(.+)/(\d+)$') { $range = $Matches[1]; $step = [int]$Matches[2]; if ($step -lt 1) { throw 'step' } }
-                if ($range -eq '*') { $a = $lo; $b = $hi } elseif ($range -match '^(\d+)-(\d+)$') { $a = [int]$Matches[1]; $b = [int]$Matches[2] } elseif ($range -match '^\d+$') { $a = [int]$range; $b = $(if ($part -match '/') { $hi } else { $a }) } else { throw 'field' }
-                for ($v = $a; $v -le $b; $v += $step) { if ($v -ge $lo -and $v -le $hi) { [void]$set.Add($v) } }
-            }
-            , @($set | Sort-Object) }
-        $min = & $expand $f[0] 0 59; $hr = & $expand $f[1] 0 23; $dom = & $expand $f[2] 1 31; $mon = & $expand $f[3] 1 12; $dow = @((& $expand $f[4] 0 7) | ForEach-Object { $_ % 7 } | Select-Object -Unique)
-        $domAny = ($f[2] -eq '*'); $dowAny = ($f[4] -eq '*')
-        $n = [datetime]::SpecifyKind($NowUtc.ToUniversalTime(), 'Utc')
-        $start = $n.AddSeconds(-$n.Second).AddMilliseconds(-$n.Millisecond).AddMinutes(1)
-        for ($d = 0; $d -le 8; $d++) {
-            $day = $start.Date.AddDays($d)
-            if ($mon -notcontains $day.Month) { continue }
-            $domOk = $dom -contains $day.Day; $dowOk = $dow -contains [int]$day.DayOfWeek
-            $ok = if ($domAny -and $dowAny) { $true } elseif ($domAny) { $dowOk } elseif ($dowAny) { $domOk } else { $domOk -or $dowOk }
-            if (-not $ok) { continue }
-            foreach ($h in $hr) { foreach ($m in $min) {
-                $t = $day.AddHours($h).AddMinutes($m)
-                if ($t -ge $start) { return [datetime]::SpecifyKind($t, 'Utc') }
-            } }
-        }
-        $null
-    } catch { $null }
 }
 
 function Get-SIHeartbeatUpdate {
@@ -4597,8 +4654,8 @@ function Get-SIHeartbeatWarnings {
         $wfSince = ConvertTo-SIHeartbeatTime $(if ($wkf.PSObject.Properties['sinceUtc']) { $wkf.sinceUtc } else { $null })
         if ($wfAt -and ($NowUtc - $wfAt).TotalDays -le 3) { & $add $c.WarningCodes.WakeStartsOff $(if ($wfSince -and $wfSince -le $NowUtc) { $wfSince } else { $wfAt }) }
     }
-    # framework RIGHTS-1 7b (si-upd-0821): the updater KEPT the engine's resource-group job right because a per-job right did not
-    # read back (or the removal did not read back) -- its record 'EngineJobGrants'.rgRight (checked within 3 days), since it began
+    # framework RIGHTS-1 7b (si-upd-0821): a right of the engine identity on one of its own jobs did not read back -- the updater's
+    # record 'EngineJobGrants'.rgRight (checked within 3 days), since it began
     $ejg = & $json (& $stateRow 'UpdaterWake.EngineJobGrants')
     if ($ejg -and $ejg.PSObject.Properties['rgRight'] -and $ejg.rgRight -and "$($ejg.rgRight.code)" -eq $c.WarningCodes.EngineRgRightKept) {
         $egAt = ConvertTo-SIHeartbeatTime $(if ($ejg.PSObject.Properties['checkedUtc']) { $ejg.checkedUtc } else { $null })
@@ -5667,10 +5724,10 @@ function Test-SIHeartbeatResourceGroupName {
 }
 
 function Get-SIHeartbeatArmScope {
-    <# The install's subscription and resource group (the jobs, the Pro database): SI_FLOW_* (the runner's), else the run's
+    <# The install's subscription and resource group (the jobs, the Pro database): the install record (DATA-SI3-043), else the run's
        settings. @{ Sub; Rg } -- '' when not known. #>
-    $sub = @([string]$env:SI_FLOW_SUBSCRIPTIONID, [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
-    $rg = @([string]$env:SI_FLOW_RESOURCEGROUP, [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    $sub = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    $rg = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
     [pscustomobject]@{ Sub = "$sub".Trim(); Rg = "$rg".Trim() }
 }
 
@@ -6000,16 +6057,17 @@ function New-SIHeartbeatFields {
                 # #1035: 'stopped' for a run stopped / cancelled before its end -- its own switch, off until Invardia agrees
                 $stoppedOn = $false
                 try { $stoppedOn = $(if ($Switch.ContainsKey('PipelineStopped')) { [bool]$Switch['PipelineStopped'] } else { [bool](Resolve-SIUplinkPipelineStoppedSwitch -Ring $Ring -RingUnknownOn).On }) } catch { $stoppedOn = $false }
+                $timing = Get-SIHeartbeatPipelineTiming -Rows $CfgRows -ArmJobs $armJobs
                 $pv = $null
                 if ($etaOn) {
                     try {
-                        $pe = Get-SIHeartbeatPipeline -Rows $CfgRows -NowUtc $NowUtc -Eta -Stopped:$stoppedOn
+                        $pe = Get-SIHeartbeatPipeline -Rows $CfgRows -NowUtc $NowUtc -Eta -Stopped:$stoppedOn -Timing $timing
                         $why = Test-SIHeartbeatField -Name 'Pipeline' -Value $pe
                         if (-not $why) { $pv = $pe }
                         else { $problems.Add(('the pipeline estimate was left out: {0}' -f $why)) }
                     } catch { $problems.Add(('the pipeline estimate could not be made ({0})' -f $_.Exception.Message)) }
                 }
-                if ($null -eq $pv) { $pv = Get-SIHeartbeatPipeline -Rows $CfgRows -NowUtc $NowUtc -Stopped:$stoppedOn }
+                if ($null -eq $pv) { $pv = Get-SIHeartbeatPipeline -Rows $CfgRows -NowUtc $NowUtc -Stopped:$stoppedOn -Timing $timing }
                 # framework UPDATE-NOW point 8: what RUNS, however the run was started (a person's start, an ARM start with
                 # SI_FLOW_FORCE, a forced update's full run) -- the record says not running but the runner and a step execute
                 # (a run the record does not name): 'running'. ONE read of the runner's executions, the steps' only then. In its
@@ -6035,6 +6093,17 @@ function New-SIHeartbeatFields {
                             }
                         }
                     } catch { $problems.Add(('whether the pipeline runs was not read from the job executions ({0}) -- Pipeline as its record says' -f $_.Exception.Message)) }
+                }
+                # #1823 (PIPELINE-SCHEDULE-1): when the next full run starts -- in its own try, never the rest of Pipeline
+                if ($null -ne $pv) {
+                    try {
+                        $sch = Get-SIHeartbeatPipelineSchedule -Timing $timing
+                        if ($null -ne $sch) {
+                            $px = Add-SIPipelineSchedule -Pipeline $pv -Schedule $sch
+                            $why = Test-SIHeartbeatField -Name 'Pipeline' -Value $px
+                            if (-not $why) { $pv = $px } else { $problems.Add(('the pipeline schedule was left out: {0}' -f $why)) }
+                        }
+                    } catch { $problems.Add(('the pipeline schedule could not be told ({0})' -f $_.Exception.Message)) }
                 }
                 # the running steps far past their last run's time with no progress (si-flow-1204), named -- in their own try:
                 # a problem there never costs the rest of Pipeline; none = the key is left out

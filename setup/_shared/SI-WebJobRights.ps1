@@ -8,23 +8,17 @@
     command as the job's identity" (the engine's or the updater's, which hold far more). The rule: such an identity holds only
     its own data rights -- never a job right, Owner / Contributor, a role-assignment right, AcrPush, or a vault-wide secret role.
 
-    Invoke-SIWebJobRightsConverge -- run by the updater on every update (it holds Role Based Access Control Administrator on
-    the install's resource group): every identity of every container app in the install's resource group is read; any
-    assignment of a FORBIDDEN role (by built-in role definition GUID) at the resource group or below is DELETED and READ BACK.
-    One above the resource group (subscription / management group) cannot be removed by the updater: it is said as a support
-    step, never a customer action. NEVER throws; a read that fails is said ("not checked"), never "clean".
+    Read-SIWebJobRights -- run by the updater on every update: every identity of every container app in the install's resource
+    group is read; each FORBIDDEN role it holds (by built-in role definition GUID) is a SECURITY line and a finding on the run
+    report at once, so Invardia looks at it. NOTHING is removed here (the owner, 2026-12-27: SecurityInsight takes no right away
+    from its own identities), and no setup or update ever GIVES one of these roles to such an identity. NEVER throws; a read that
+    fails is said ("not checked"), never "clean".
 
     Seam: -Arm { param([string]$Method, [string]$Path, [string]$ApiVersion) } -> the parsed answer (GET of a list: the object
-    with .value; a 404 on GET: $null); anything else that is not a success THROWS. -Sleep { param([int]$Seconds) } for tests.
+    with .value; a 404 on GET: $null); anything else that is not a success THROWS. GET only.
 #>
 
 $script:SIWebJobRightsApi = @{ Apps = '2024-03-01'; Roles = '2022-04-01' }
-# framework UPDATER-LEAST-PRIV-1: a role-assignment DELETE the updater's conditioned right refuses (it allows no delete) -- the
-# same one line at every such site ({0} role, {1} identity, {2} scope); the removal moves to the installer in 3.2.5
-$script:SIWebJobRightsRefusedRx = '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden'
-$script:SIWebJobRightsRefusedLine = 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.'
-# (401 = the updater could not sign in -- not its condition; review 3.1.113 S2)
-$script:SIWebJobRightsRefusedLine401 = 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.'
 
 # The built-in role definitions (GUIDs are the same in every tenant; read back against Azure's names 2026-11-14).
 $script:SIWebForbiddenRoleGuids = [ordered]@{
@@ -84,40 +78,37 @@ function Test-SIScopeInResourceGroup {
     ($s -eq $rg) -or $s.StartsWith($rg + '/')
 }
 
-function Get-SIWebJobRightsPlan {
-    <# PURE. Of -Assignments (ARM roleAssignment objects) the forbidden ones held by -Principals:
-       @{ Remove (in the resource group: the updater removes them); Above (above it: a support step);
-          Shared (the identity is ALSO on a job -- -JobPrincipals: @{ principalId = 'job, job' } -- never removed here: the job
-          may need the right mid-run; a SECURITY support step: the identity is detached from the app instead) }. #>
+function Get-SIWebJobRightsFound {
+    <# PURE. Of -Assignments (ARM roleAssignment objects) the forbidden ones held by -Principals: one row each @{ Id; Role;
+       Scope; Above (given above the install's resource group); App; Identity; PrincipalId; Jobs (the jobs that use the same
+       identity, -JobPrincipals: @{ principalId = 'job, job' }) }. #>
     param([object[]]$Assignments = @(), [object[]]$Principals = @(), [Parameter(Mandatory)][string]$ResourceGroupId, [hashtable]$JobPrincipals = @{})
     $byPid = @{}; foreach ($p in @($Principals)) { $byPid[[string]$p.PrincipalId] = $p }
-    $remove = New-Object System.Collections.Generic.List[object]; $above = New-Object System.Collections.Generic.List[object]; $shared = New-Object System.Collections.Generic.List[object]; $seen = @{}
+    $found = New-Object System.Collections.Generic.List[object]; $seen = @{}
     foreach ($a in @($Assignments | Where-Object { $_ })) {
         $pid_ = ([string]$a.properties.principalId).ToLowerInvariant()
         if (-not $byPid.ContainsKey($pid_)) { continue }
         $name = Get-SIWebForbiddenRoleName -RoleDefinitionId ([string]$a.properties.roleDefinitionId)
         if (-not $name) { continue }
         $aid = ([string]$a.id); if ($seen.ContainsKey($aid.ToLowerInvariant())) { continue }; $seen[$aid.ToLowerInvariant()] = $true
-        $jobs = if ($JobPrincipals.ContainsKey($pid_)) { [string]$JobPrincipals[$pid_] } else { '' }
-        $row = [pscustomobject]@{ Id = $aid; Role = $name; Scope = [string]$a.properties.scope; App = $byPid[$pid_].App; Identity = $byPid[$pid_].Identity; PrincipalId = $pid_; Jobs = $jobs }
-        if ($jobs) { $shared.Add($row) }
-        elseif (Test-SIScopeInResourceGroup -Scope $row.Scope -ResourceGroupId $ResourceGroupId) { $remove.Add($row) } else { $above.Add($row) }
+        $sc = [string]$a.properties.scope
+        $found.Add([pscustomobject]@{ Id = $aid; Role = $name; Scope = $sc; Above = (-not (Test-SIScopeInResourceGroup -Scope $sc -ResourceGroupId $ResourceGroupId))
+            App = $byPid[$pid_].App; Identity = $byPid[$pid_].Identity; PrincipalId = $pid_; Jobs = $(if ($JobPrincipals.ContainsKey($pid_)) { [string]$JobPrincipals[$pid_] } else { '' }) })
     }
-    [pscustomobject]@{ Remove = $remove.ToArray(); Above = $above.ToArray(); Shared = $shared.ToArray() }
+    $found.ToArray()   # enumerated: wrap the call in @( )
 }
 
-function Invoke-SIWebJobRightsConverge {
-    <# Reads, removes, reads back. @{ Ok; State (clean | removed | partial | not-checked); Lines; Removed; Failed; Above }. NEVER throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [scriptblock]$Sleep, [int]$ReadBackTries = 6)
+function Read-SIWebJobRights {
+    <# READS ONLY. @{ Ok; State (clean | found | not-checked); Lines; Found }. NEVER throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
     $lines = New-Object System.Collections.Generic.List[string]
-    $res = [pscustomobject]@{ Ok = $false; State = 'not-checked'; Lines = $lines; Removed = @(); Failed = @(); Above = @() }
+    $res = [pscustomobject]@{ Ok = $false; State = 'not-checked'; Lines = $lines; Found = @() }
     $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
     try {
         $apps = @((& $Arm 'GET' ($rgId + '/providers/Microsoft.App/containerApps') $script:SIWebJobRightsApi.Apps).value)
         $principals = @(Get-SIWebAppPrincipals -Apps $apps)
         if (-not $principals.Count) { $res.Ok = $true; $res.State = 'clean'; $lines.Add('internet-facing identities: no container app identity in the resource group -- nothing to check'); return $res }
-        # an identity that is ALSO on a job is never stripped here (the job may need the right mid-run)
+        # an identity that is ALSO on a job is named with the job (the job may need the right)
         $jobPids = @{}
         foreach ($jp in @(Get-SIWebAppPrincipals -Apps @((& $Arm 'GET' ($rgId + '/providers/Microsoft.App/jobs') $script:SIWebJobRightsApi.Apps).value))) {
             $jobPids[$jp.PrincipalId] = (@(@($jobPids[$jp.PrincipalId]) + $jp.App | Where-Object { $_ }) -join ', ')
@@ -127,41 +118,17 @@ function Invoke-SIWebJobRightsConverge {
             $f = [uri]::EscapeDataString("principalId eq '$($p.PrincipalId)'")
             foreach ($a in @((& $Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?$filter={1}' -f $rgId, $f) $script:SIWebJobRightsApi.Roles).value)) { $assign.Add($a) }
         }
-        $plan = Get-SIWebJobRightsPlan -Assignments $assign.ToArray() -Principals $principals -ResourceGroupId $rgId -JobPrincipals $jobPids
+        $res.Found = @(Get-SIWebJobRightsFound -Assignments $assign.ToArray() -Principals $principals -ResourceGroupId $rgId -JobPrincipals $jobPids)
     } catch {
         $lines.Add(('internet-facing identities: NOT CHECKED ({0}) -- the next update tries again' -f ($_.Exception.Message -replace '\s+', ' ')))
         return $res
     }
-    $who = ($principals | ForEach-Object { '{0} ({1})' -f $_.Identity, $_.App }) -join ', '
-    $removed = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[object]
-    foreach ($r in @($plan.Remove)) {
-        $gone = $false; $why = ''; $refused = $false
-        try {
-            $null = & $Arm 'DELETE' $r.Id $script:SIWebJobRightsApi.Roles
-            for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
-                if ($null -eq (& $Arm 'GET' $r.Id $script:SIWebJobRightsApi.Roles)) { $gone = $true; break }
-                if ($Sleep) { & $Sleep 5 } else { Start-Sleep -Seconds 5 }
-            }
-            if (-not $gone) { $why = 'still there after the removal' }
-        } catch { $why = ($_.Exception.Message -replace '\s+', ' '); $refused = ("$why" -match $script:SIWebJobRightsRefusedRx) }
-        if ($gone) { $removed.Add($r); $lines.Add(('internet-facing identity {0} ({1}): "{2}" on {3} REMOVED (read back)' -f $r.Identity, $r.App, $r.Role, $r.Scope)) }
-        elseif ($refused) {
-            # UPDATER-LEAST-PRIV-1: the updater's role-assignment right allows no delete -- ONE warning naming it (cleanup pending)
-            $failed.Add($r); $lines.Add(($(if ("$why" -match '\b401\b') { $script:SIWebJobRightsRefusedLine401 } else { $script:SIWebJobRightsRefusedLine }) -f $r.Role, $r.Identity, $r.Scope))
-        }
-        else { $failed.Add($r); $lines.Add(('internet-facing identity {0} ({1}): "{2}" on {3} NOT removed: {4} -- the next update tries again' -f $r.Identity, $r.App, $r.Role, $r.Scope, $why)) }
+    foreach ($r in $res.Found) {
+        $lines.Add(('SECURITY: internet-facing identity {0} ({1}) holds "{2}" on {3}{4}{5} -- not removed here; Invardia looks at it' -f $r.Identity, $r.App, $r.Role, $r.Scope,
+            $(if ($r.Above) { ', above the install''s resource group' } else { '' }), $(if ($r.Jobs) { ('; the job(s) {0} use the same identity' -f $r.Jobs) } else { '' })))
     }
-    foreach ($r in @($plan.Above)) {
-        $lines.Add(('support step: internet-facing identity {0} ({1}) holds "{2}" on {3}, above the install''s resource group -- the updater may not remove it there; the Support app removes it' -f $r.Identity, $r.App, $r.Role, $r.Scope))
-    }
-    foreach ($r in @($plan.Shared)) {
-        $lines.Add(('SECURITY support step: identity {0} is shared by the internet-facing app {1} and the job(s) {2}; it holds "{3}" on {4} -- NOT removed here (the job may need it); detach the identity from the app' -f $r.Identity, $r.App, $r.Jobs, $r.Role, $r.Scope))
-    }
-    $res.Removed = $removed.ToArray(); $res.Failed = $failed.ToArray(); $res.Above = @($plan.Above)
-    $res | Add-Member -NotePropertyName Shared -NotePropertyValue @($plan.Shared) -Force
-    if (-not @($plan.Remove).Count -and -not @($plan.Above).Count -and -not @($plan.Shared).Count) { $res.State = 'clean'; $lines.Add(('internet-facing identities: none holds a job, owner, contributor, role-assignment, registry-push or vault-admin right ({0})' -f $who)) }
-    elseif ($failed.Count -or @($plan.Above).Count -or @($plan.Shared).Count) { $res.State = 'partial' }
-    else { $res.State = 'removed' }
-    $res.Ok = ($failed.Count -eq 0 -and -not @($plan.Above).Count -and -not @($plan.Shared).Count)
+    if ($res.Found.Count) { $res.State = 'found'; return $res }
+    $res.Ok = $true; $res.State = 'clean'
+    $lines.Add(('internet-facing identities: none holds a job, owner, contributor, role-assignment, registry-push or vault-admin right ({0})' -f (($principals | ForEach-Object { '{0} ({1})' -f $_.Identity, $_.App }) -join ', ')))
     $res
 }

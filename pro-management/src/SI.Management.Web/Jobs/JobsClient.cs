@@ -16,8 +16,16 @@ namespace SI.Management.Web.Jobs;
 public sealed class JobsOptions
 {
     public const string Section = "Jobs";
-    public string SubscriptionId { get; set; } = "";
-    public string ResourceGroup { get; set; } = "";
+    private string _subscriptionId = "", _resourceGroup = "";
+    /// DATA-SI3-043: the install record's (JobsTopologyPostConfigure). 3.1.115 review A-S5: while the place is still not known,
+    /// reading it asks the record again (Refresh, with a short back-off) -- a database that was waking at start-up no longer
+    /// leaves the jobs "not configured" until the next restart.
+    public string SubscriptionId { get { Refresh?.Invoke(this); return _subscriptionId; } set => _subscriptionId = value ?? ""; }
+    public string ResourceGroup { get { Refresh?.Invoke(this); return _resourceGroup; } set => _resourceGroup = value ?? ""; }
+    /// The place is known (read WITHOUT asking the record again).
+    internal bool HasPlace => !string.IsNullOrWhiteSpace(_subscriptionId) && !string.IsNullOrWhiteSpace(_resourceGroup);
+    /// Set by JobsTopologyPostConfigure: asks the record again while HasPlace is false (it never runs once the place is known).
+    internal Action<JobsOptions>? Refresh { get; set; }
     /// Only jobs whose name starts with this are shown and can be acted on (empty = every job in the group).
     public string NamePrefix { get; set; } = "";
     /// Framework ACA-WRITE-API-1: the GET whose body a PATCH changes and the PATCH itself use 2025-01-01 or newer (older
@@ -252,6 +260,8 @@ public sealed class ArmJobsClient : IJobsClient
 
     private async Task<JsonNode?> SendAsync(HttpMethod m, string url, JsonNode? body, CancellationToken ct)
     {
+        // DATA-SI3-043: the install record names no place for the jobs -- nothing is sent, the one line says so
+        if (!_o.IsConfigured) throw new InvalidOperationException(NotConfiguredJobsClient.Why);
         // ACA-WRITE-API-1: a write of a job below 2025-01-01 is refused BEFORE the call (no token, nothing sent)
         if ((m == HttpMethod.Patch || m == HttpMethod.Put) && !JobRules.WriteApiVersionOk(_o.ApiVersion))
             throw new InvalidOperationException($"A change of a Container Apps job with api-version {_o.ApiVersion} is refused: every write uses {JobRules.MinWriteApiVersion} or newer (older versions drop a scale rule's identity).");
@@ -283,12 +293,14 @@ public sealed class ArmJobsClient : IJobsClient
     /// An action is allowed only on a job the list shows (the prefix filter applies to writes too).
     private async Task EnsureListedAsync(string job, CancellationToken ct)
     {
+        if (!_o.IsConfigured) throw new InvalidOperationException(NotConfiguredJobsClient.Why);   // DATA-SI3-043: the record names no place
         JobRules.Name(job);
         if (!(await ListAsync(ct)).Any(j => j.Name == job)) throw new ArgumentException($"'{job}' is not one of this installation's jobs");
     }
 
     public async Task<IReadOnlyList<JobInfo>> ListAsync(CancellationToken ct)
     {
+        if (!_o.IsConfigured) return Array.Empty<JobInfo>();   // as NotConfiguredJobsClient (DATA-SI3-043)
         var list = new List<JobInfo>();
         string? url = $"{Base}?{V}";
         for (var page = 0; url is not null && page < 20; page++)
@@ -304,6 +316,7 @@ public sealed class ArmJobsClient : IJobsClient
 
     public async Task<IReadOnlyList<JobExecution>> ExecutionsAsync(string job, int top, CancellationToken ct)
     {
+        if (!_o.IsConfigured) return Array.Empty<JobExecution>();
         await EnsureListedAsync(job, ct);
         var node = await SendAsync(HttpMethod.Get, $"{Base}/{JobRules.Name(job)}/executions?{V}", null, ct);
         return (node?["value"]?.AsArray() ?? new JsonArray()).OfType<JsonObject>().Select(e => new JobExecution(
@@ -343,7 +356,7 @@ public sealed class ArmJobsClient : IJobsClient
 
 public sealed class NotConfiguredJobsClient : IJobsClient
 {
-    public const string Why = "The jobs view is not configured for this installation (Jobs:SubscriptionId / Jobs:ResourceGroup).";
+    public const string Why = "The jobs view is not configured for this installation (the install record names no subscription / resource group for its jobs).";
     public bool IsConfigured => false;
     public Task<IReadOnlyList<JobInfo>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<JobInfo>>(Array.Empty<JobInfo>());
     public Task<IReadOnlyList<JobExecution>> ExecutionsAsync(string job, int top, CancellationToken ct) => Task.FromResult<IReadOnlyList<JobExecution>>(Array.Empty<JobExecution>());

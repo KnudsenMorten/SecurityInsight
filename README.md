@@ -298,7 +298,8 @@ Invoke-WebRequest https://github.com/KnudsenMorten/SecurityInsight/releases/late
 ```
 
 Every sample below is the same line 2; you only add what you want to change. You sign in as yourself: in Cloud Shell
-there is no prompt; on your own PC (PowerShell 7 or Windows PowerShell 5.1) a browser window asks you to sign in. No
+there is no prompt; on your own PC (PowerShell 7 or Windows PowerShell 5.1) a browser window asks you to sign in, and
+again when the installer starts. When the install sets up a shared mailbox, you sign in a third time, for Exchange Online. No
 PowerShell modules, no Azure CLI and no client secret are needed. Everything you leave out has a sensible default.
 
 ### 1. The quickest install (most people start here)

@@ -31,7 +31,7 @@ BeforeAll {
 
 AfterAll { Remove-Variable -Scope Global -Name SI_PermissionCheck, SI_ProDatabaseAccess -ErrorAction SilentlyContinue }
 
-Describe 'the catalog is the one list' {
+Describe 'the catalog is the one list' -Tag 'none' {
     BeforeAll { . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1') }
     It 'every engine names a known identity and only known areas; there is a default' {
         $script:Cat.engines.default | Should -Not -BeNullOrEmpty
@@ -192,7 +192,7 @@ Describe 'what the run-health END record carries' {
         $o.identity | Should -Be 'cccccccc-0000-0000-0000-000000000001'
     }
     It 'Pro: the database area comes from the settings layer''s record -- a refused sign-in is the gap, with the script that fixes it' {
-        $c = Invoke-SIPermissionSelfCheck -Engine 'asset-tagging' -Catalog $script:Cat -GetToken { param($r) New-Jwt -Roles @('ThreatHunting.Read.All', 'User.Read.All', 'Application.Read.All') } -GetArmPermissions $script:Reader -Globals $script:Globals -Quiet
+        $c = Invoke-SIPermissionSelfCheck -Engine 'asset-tagging' -Catalog $script:Cat -GetToken { param($r) New-Jwt -Roles @('ThreatHunting.Read.All', 'User.Read.All', 'Application.Read.All', 'CustomSecAttributeAssignment.Read.All', 'Machine.Read.All') } -GetArmPermissions $script:Reader -Globals $script:Globals -Quiet
         $g = @{ SI_ProSqlServer = 'sql.example.test'; SI_ProSqlDatabase = 'sqldb-si-pro' }
         $done = Complete-SIPermissionCheck -Check $c -Globals $g -DatabaseAccess @{ SignIn = 'failed'; Error = 'Login failed for user' }
         $gap = @($done.Checked | Where-Object { $_.State -eq 'missing' })

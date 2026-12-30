@@ -61,7 +61,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_Pipeline_StartTime = $script:SavedStart; $global:SI_Pipeline_TimeZone = $script:SavedTz }
 
-Describe 'a retried replica of the same execution never starts a second run' {
+Describe 'a retried replica of the same execution never starts a second run' -Tag 'database' {
     BeforeEach {
         $script:Dir = New-RetryTempDir
         $script:QClock = $script:T0.AddHours(5)   # away from the 01:00 slot, which has run: only the Run now is in play

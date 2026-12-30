@@ -28,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'ScopedDirectory: the agreed shape (Invardia 2026-12-05)' {
+Describe 'ScopedDirectory: the agreed shape (Invardia 2026-12-05)' -Tag 'none' {
     It 'the product''s key list IS Invardia''s shape, key for key and in order (appState, never app)' {
         @((Get-SIHeartbeatFieldsContract).Fields.ScopedDirectory) | Should -Be $script:Shape
         @((Get-SIHeartbeatFieldsContract).Names) | Should -Contain 'ScopedDirectory'

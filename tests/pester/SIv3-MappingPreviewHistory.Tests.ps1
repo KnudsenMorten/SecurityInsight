@@ -82,7 +82,7 @@ ORDER BY N DESC;
     }
 }
 
-Describe 'the statement' {
+Describe 'the statement' -Tag 'database' {
     It 'names the finding''s document once in its values: one OPENJSON with the paths, no JSON_VALUE' {
         ([regex]::Matches($script:NewSql, 'JSON_VALUE\s*\(')).Count | Should -Be 0
         ([regex]::Matches($script:NewSql, 'OPENJSON\s*\(')).Count | Should -Be 1

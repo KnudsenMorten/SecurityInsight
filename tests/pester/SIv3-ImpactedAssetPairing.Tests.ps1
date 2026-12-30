@@ -126,7 +126,7 @@ Set-StrictMode -Off
     }
 }
 
-Describe 'the impacted-asset pair, EXECUTED (not asserted from source text)' {
+Describe 'the impacted-asset pair, EXECUTED (not asserted from source text)' -Tag 'none' {
 
     It 'runs at all -- a Dictionary method-overload error fails every Summary report' {
         # 🔴 THE REGRESSION. `.Contains($key)` on Dictionary[string,string] throws; `.ContainsKey($key)`

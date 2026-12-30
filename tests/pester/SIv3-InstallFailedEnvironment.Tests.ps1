@@ -57,7 +57,7 @@ BeforeAll {
     function script:Invoke-Step { Initialize-SIManagedEnvironment -ResourceGroupName 'rg-x' -Name 'cae-x' -Location 'westeurope' -Sleep $script:NoSleep 6>$null }
 }
 
-Describe 'the Container Apps environment step looks at the state of an environment that exists' {
+Describe 'the Container Apps environment step looks at the state of an environment that exists' -Tag 'none' {
     It 'exists and is ready: returned as it is -- nothing is removed, nothing is created, nothing else is read' {
         Reset-FakeAzure -EnvReads @((New-Env 'Succeeded'))
         $cae = Invoke-Step

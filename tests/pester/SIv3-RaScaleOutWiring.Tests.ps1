@@ -66,7 +66,7 @@ BeforeAll {
     }
 }
 
-Describe 'container scope -- every new entry point loads what it calls in ITS scope (2105)' {
+Describe 'container scope -- every new entry point loads what it calls in ITS scope (2105)' -Tag 'none' {
     It 'RA-ScaleOut.ps1 alone, in a fresh runspace (the queue, the store, the markers, the hand-over, the lock)' {
         $f = Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ScaleOut.ps1'
         @(Get-Unresolved -Load @($f) -From $f) | Should -BeNullOrEmpty
@@ -150,7 +150,9 @@ Describe 'the engine: a worker and a producer' {
         $end = $script:Eng.IndexOf('try { $null = Complete-RADefenderFilterRun }')
         ($done, $stop, $end) | ForEach-Object { $_ | Should -BeGreaterThan 0 }
         $done | Should -BeLessThan $stop; $stop | Should -BeLessThan $end
-        $script:Eng.Substring($stop, 200) | Should -Match 'return'
+        # the whole block, to its closing brace: its last statement ends the worker
+        $blk = [regex]::Match($script:Eng.Substring($stop), '(?s)\A.*?\n\}'); $blk.Success | Should -BeTrue
+        $blk.Value | Should -Match '\n\s+return\s*\r?\n\}\z'; ($stop + $blk.Length) | Should -BeLessThan $end
     }
     It 'the cross-report steps stay with the producer: #674 is decided over the whole run there, never by a worker' {
         $script:Eng | Should -Match ([regex]::Escape("if (`$script:RAScaleRole -ne 'worker' -and `$script:_RAHandoffEmptyGivers -and `$script:_RAHandoffEmptyGivers.Count -gt 0) {"))

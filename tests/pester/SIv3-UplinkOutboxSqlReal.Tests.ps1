@@ -51,7 +51,7 @@ BeforeAll {
     }
 }
 
-Describe 'REAL SQL: the uplink outbox (framework 8.4)' -Skip:(-not $script:HasSql) {
+Describe 'REAL SQL: the uplink outbox (framework 8.4)' -Tag 'database' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
         $script:DbName = 'si_test_outbox_' + $tag

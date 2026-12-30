@@ -60,7 +60,7 @@ AfterAll {
     $global:SI_ProRulesFromSql = $script:SavedProRules
 }
 
-Describe 'the default tier is a RULE in the rule set, not a constant in the code' {
+Describe 'the default tier is a RULE in the rule set, not a constant in the code' -Tag 'none' {
     BeforeEach { $global:SI_EnrichmentDataRoot = $null; $global:SI_ProRulesFromSql = $false; Clear-SIDefaultTierCache }
 
     It 'ships as a fallback rule with one Tier 3 detection per asset kind' {

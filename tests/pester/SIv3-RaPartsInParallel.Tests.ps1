@@ -212,7 +212,7 @@ AfterAll {
     $script:SIHuntingPrefetch = $null
 }
 
-Describe 'how many parts at a time (pure)' {
+Describe 'how many parts at a time (pure)' -Tag 'database' {
     It 'SI_RA_PartsInParallel_Max: not set = no fixed number (the process bound; the adaptive rule and the run''s measured budget decide), 1 / 0 / off = one at a time, never more than 4 per processor core' {
         Get-RAPartsInParallelMax -Setting $null -Cores 4 | Should -Be 16 -Because '2026-11-23: no fixed number -- only the bound of the process'
         Get-RAPartsInParallelMax -Setting '' -Cores 4 | Should -Be 16

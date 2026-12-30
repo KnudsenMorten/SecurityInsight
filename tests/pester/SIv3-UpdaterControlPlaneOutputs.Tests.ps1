@@ -100,7 +100,7 @@ BeforeAll {
     $script:Who = 'Owner: new ServiceNow columns approved'
 }
 
-Describe 'the allow-list is derived from what the release ships' {
+Describe 'the allow-list is derived from what the release ships' -Tag 'none' {
     It 'the vulnerable items: exactly the columns its map ships switched off; a contract column is never on it' {
         $script:ShippedOff.Count | Should -BeGreaterThan 0
         @($script:Allow.Outputs[$script:VI].Columns.Keys) | Should -Be $script:ShippedOff

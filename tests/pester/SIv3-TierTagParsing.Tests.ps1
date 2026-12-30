@@ -27,7 +27,7 @@ BeforeAll {
     function script:TierOf([string]$Pattern, [string]$Text) { $m = [regex]::Match($Text, $Pattern); if ($m.Success) { $m.Groups[1].Value } else { '' } }
 }
 
-Describe 'the tier a tag claims' {
+Describe 'the tier a tag claims' -Tag 'none' {
     It 'accepts tier0 / Tier 0 / tier-0 / tier_0 / TIER0 / Tier=0 (any case) in <_>' -ForEach @('Endpoint_ConflictingTierTags_Detailed', 'Endpoint_ConflictingTierTags_Summary') {
         $p = TierPattern $_
         foreach ($case in @(

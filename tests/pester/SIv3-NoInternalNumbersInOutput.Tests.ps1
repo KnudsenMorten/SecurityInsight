@@ -55,7 +55,7 @@ BeforeAll {
     }
 }
 
-Describe 'customer-facing strings carry no internal task or audit numbers' {
+Describe 'customer-facing strings carry no internal task or audit numbers' -Tag 'none' {
     It 'no shipped string names an audit or task number (every hit is listed as file:line)' {
         $hits = @(Get-SIInternalNumberHits -Root $script:SIRoot)
         $hits | Should -BeNullOrEmpty -Because ("internal numbers reach customer logs, mails and tables:`n" + ($hits -join "`n"))

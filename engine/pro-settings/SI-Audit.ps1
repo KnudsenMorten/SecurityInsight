@@ -16,20 +16,19 @@
     at least 13 months), and it records itself on the trail.
 #>
 
-$script:SIAuditRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script:SIAuditHealth = @{ Written = 0; Failed = 0; LastError = '' }
 $script:SIAuditMinRetentionMonths = 13
 
 function Get-SIAuditActionCatalog {
     <# PURE (reads one shipped file). The closed list as shipped: actions, change categories / verbs, sources, outcomes. #>
-    param([string]$SIRoot = $script:SIAuditRoot)
+    param([string]$SIRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
     $p = [System.IO.Path]::Combine($SIRoot, 'config', 'audit-actions.locked.json')
     ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($p))
 }
 
 function Get-SIAuditActionList {
     <# Every action a row may carry, sorted ordinally: the listed actions + <category>.change.<verb> of the change rows. #>
-    param([string]$SIRoot = $script:SIAuditRoot)
+    param([string]$SIRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
     $c = Get-SIAuditActionCatalog -SIRoot $SIRoot
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($a in @($c.actions)) { $all.Add([string]$a.action) }
@@ -41,7 +40,7 @@ function Get-SIAuditActionList {
 
 function Test-SIAuditAction {
     <# $true when the action is on the closed list. #>
-    param([Parameter(Mandatory)][string]$Action, [string]$SIRoot = $script:SIAuditRoot)
+    param([Parameter(Mandatory)][string]$Action, [string]$SIRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
     @(Get-SIAuditActionList -SIRoot $SIRoot) -contains $Action
 }
 
@@ -77,7 +76,12 @@ function Test-SIAuditSecretName {
 # listed, so the row says what the change touched. The keys are those SecurityInsight's own jobs and setup scripts pass
 # (Write-SIAuditEvent -Before / -After, the wrappers that hand theirs on, and the attribution keys this file adds).
 # SIv3-AuditTrail.Tests.ps1 scans the shipped code: a NEW key fails it until it is added here on purpose.
-$script:SIAuditClearFields = @(
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIAuditClearFields {
+    <# The Before / After keys whose value an audit row shows. #>
+    if ($null -eq $script:SIAuditClearFields) {
+        $script:SIAuditClearFields = @(
     'absent', 'acknowledgeAll', 'acknowledged', 'Action', 'AllowClose', 'AllowCreate', 'already', 'app', 'appliedBy',
     'appliedJob', 'approvedBy', 'area', 'asset', 'assets', 'backupId', 'backupIds', 'by', 'CameBack', 'cancelledBy',
     'Category', 'change', 'changedSince', 'claimed', 'Closed', 'collection', 'collectionId', 'collections',
@@ -96,12 +100,16 @@ $script:SIAuditClearFields = @(
     'target', 'telemetry', 'ticket', 'to', 'toName', 'trigger', 'trips', 'TwinSysId', 'undoneRun', 'update', 'Updated',
     'value', 'verified', 'version', 'via', 'why', 'wouldRetire', 'written'
 )
+    }
+    $script:SIAuditClearFields
+}
+$null = Get-SIAuditClearFields
 
 function Test-SIAuditClearName {
     <# PURE. Whether a Before / After key's value is written in clear: on the allow-list and not secret-looking (the shared
        rule, Test-SIRedactClear). #>
     param([AllowEmptyString()][string]$Name)
-    Test-SIRedactClear -Name $Name -AllowList $script:SIAuditClearFields
+    Test-SIRedactClear -Name $Name -AllowList (Get-SIAuditClearFields)
 }
 
 function Get-SIAuditHiddenText {
@@ -256,7 +264,8 @@ function Write-SIAuditEvent {
 # The web app records, AT COMMIT, who initiated each change it hands to a job (and who approved it) in
 # cfg.ChangeAttribution, under the commit's correlation id and keyed by the changed target. The jobs look it up here.
 # ------------------------------------------------------------------------------------------------------------------
-$script:SIAttributionDays = 30
+# how far back a request is matched (a function, never $script:X -- see Get-SIAuditClearFields)
+function Get-SIAttributionDays { 30 }
 $script:SIJobAttribution = $null
 
 function Get-SIChangeAttributionInsertSql {
@@ -323,7 +332,7 @@ function Get-SIChangeAttribution {
         The newest attribution of -CorrelationId and / or -TargetKey (optionally of one -Kind), at most -Days old -- or $null.
         NEVER throws: an unreadable store attributes nothing (the job stays the actor), warned once.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$CorrelationId, [string]$TargetKey, [string]$Kind, [int]$Days = $script:SIAttributionDays, [scriptblock]$Log)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$CorrelationId, [string]$TargetKey, [string]$Kind, [int]$Days = (Get-SIAttributionDays), [scriptblock]$Log)
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Warning $msg } }
     if (-not $CorrelationId -and -not $TargetKey) { return $null }
     try {
@@ -418,7 +427,7 @@ function Invoke-SIChangeAttributionApply {
         as the web event and its change rows). A removal is attributed the same way (the row is keyed by its target, not
         read from the live table). NEVER throws; returns the number recorded.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Job, [string]$JobRun, [int]$Days = $script:SIAttributionDays, [int]$Max = 500, [scriptblock]$Log)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Job, [string]$JobRun, [int]$Days = (Get-SIAttributionDays), [int]$Max = 500, [scriptblock]$Log)
     if (-not $Log) { $Log = { param([string]$level, [string]$msg) Write-Warning $msg } }
     $jobKey = ($Job -replace '[^A-Za-z0-9:._ -]', '').Trim()
     if (-not $jobKey) { return 0 }

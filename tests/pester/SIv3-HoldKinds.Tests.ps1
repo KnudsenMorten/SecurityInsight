@@ -22,7 +22,7 @@ BeforeAll {
     $script:List = Get-SIHoldKinds
 }
 
-Describe 'the list (data-model/hold-kinds.locked.json)' {
+Describe 'the list (data-model/hold-kinds.locked.json)' -Tag 'none' {
     It 'reads: silent-source and role-read, each with its two codes, escalated after 3 Detailed runs' {
         @($script:List.Kinds).Count | Should -BeGreaterOrEqual 2
         $script:List.EscalateAfterDetailedRuns | Should -Be 3

@@ -60,7 +60,7 @@ AfterAll {
     }
 }
 
-Describe 'OPENAI-CAP (a)-(d): Classify asks only about new or changed assets, in batches, with the deciding fields only' {
+Describe 'OPENAI-CAP (a)-(d): Classify asks only about new or changed assets, in batches, with the deciding fields only' -Tag 'none' {
     BeforeEach {
         Reset-SIAiBudgetState; $global:SI_AiBudgetLedger = $null
         $global:SI_EnableAI = $true; $global:OpenAI_endpoint = 'https://x.openai.azure.com'; $global:OpenAI_deployment = 'chat'

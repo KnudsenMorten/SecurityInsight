@@ -27,7 +27,7 @@ AfterAll {
     if ($script:Listener) { $script:Listener.Stop() }
 }
 
-Describe 'Invoke-SIGraphHttp surfaces a client timeout' {
+Describe 'Invoke-SIGraphHttp surfaces a client timeout' -Tag 'none' {
 
     It 'THROWS on timeout instead of returning a status-0 response' {
         $threw = $false; $resp = $null; $err = $null

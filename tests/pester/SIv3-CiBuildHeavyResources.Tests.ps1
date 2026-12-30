@@ -420,7 +420,7 @@ try {
 
 AfterAll { if ($script:Work -and (Test-Path -LiteralPath $script:Work)) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue } }
 
-Describe 'A batch of devices and Azure resources with very large source objects: every step timed' -Skip:(-not $script:IsPwsh) {
+Describe 'A batch of devices and Azure resources with very large source objects: every step timed' -Tag 'none' -Skip:(-not $script:IsPwsh) {
     It 'builds a small batch with large Azure objects and two devices of 1,200 software names well inside its limit (before the correction it stood in the rules for more than 4 minutes)' {
         $env:SI_HEAVY_DIG = ''
         $run = Invoke-HvChild -Heavy 10 -InScope $true -TimeoutSeconds 150

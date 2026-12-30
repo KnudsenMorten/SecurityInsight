@@ -61,8 +61,8 @@ function Invoke-SIUpdaterBuildInContext {
 }
 
 function Get-SIUpdaterLoginServer {
-    param([Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][string]$SubscriptionId)
-    try { [string](Get-SIUpdaterRegistry -AcrName $AcrName -SubscriptionId $SubscriptionId).loginServer } catch { '' }
+    param([Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup)
+    try { [string](Get-SIUpdaterRegistry -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).loginServer } catch { '' }
 }
 
 function Start-SIUpdaterPrebuilds {
@@ -83,8 +83,8 @@ function Start-SIUpdaterPrebuilds {
     try {
         . $lib
         # #521: the run's REST seam -- the release's build functions take it (no az)
-        $bArgs = @{ Rest = (Get-SIUpdaterRest); AcrName = $AcrName; SubscriptionId = $SubscriptionId }
-        $login = Get-SIUpdaterLoginServer -AcrName $AcrName -SubscriptionId $SubscriptionId
+        $bArgs = @{ Rest = (Get-SIUpdaterRest); AcrName = $AcrName; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup }   # the registry is in the install's own group, only there
+        $login = Get-SIUpdaterLoginServer -AcrName $AcrName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
         if (-not $login) { return @() }
         $want = New-Object System.Collections.Generic.List[object]
         # Pro: the web app and the MCP server -- only when THEIR sources changed (container/updater/_shared/SI-UpdaterWebApp.ps1)
@@ -143,7 +143,7 @@ function Invoke-SIUpdaterFastBuild {
     if (-not $lib) { return $false }
     . $lib
     # #521: the run's REST seam -- the release's build functions take it (no az)
-    $bArgs = @{ Rest = (Get-SIUpdaterRest); AcrName = $AcrName; SubscriptionId = $SubscriptionId }
+    $bArgs = @{ Rest = (Get-SIUpdaterRest); AcrName = $AcrName; SubscriptionId = $SubscriptionId; ResourceGroup = [string]$global:SI_UpdaterResourceGroup }   # the run's own group ('' = not known: the subscription)
     $log = { param($m) Write-UpdLog $m }
     if ($q) {
         Write-UpdLog ("{0}: waiting for the build queued at the start of this run" -f $Image)

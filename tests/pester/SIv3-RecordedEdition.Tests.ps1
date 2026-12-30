@@ -20,7 +20,7 @@ BeforeAll {
 
 AfterAll { foreach ($n in $script:Names) { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
 
-Describe 'the seam: Get-SIRecordedEdition' {
+Describe 'the seam: Get-SIRecordedEdition' -Tag 'none' {
     BeforeEach { Clear-EditionGlobals }
     It 'DATA-SI3-030: reads the recorded row only -- SI_InstallEdition (the settings layer''s copy of cfg.InstallState ''Edition''), then -Store; never SI_Edition, never the job''s SI_CFG_SI_Edition' {
         $env1 = { param($n) if ($n -eq 'SI_CFG_SI_Edition') { 'pro' } }

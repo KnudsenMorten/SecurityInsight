@@ -51,6 +51,26 @@ public abstract class RemediationTaskPageModel(ICollectionViews views, ILogger l
 
     public override IEnumerable<(string Key, string Value)> ExtraState() => Dims.Select(kv => ("d." + kv.Key, string.Join("|", kv.Value)));
 
+    /// The collection the tasks on this page are read from: the newest whose tasks are fully built, at or before the one shown
+    /// (null = not read, or none). Not the one shown while a run's tasks are still being worked out -- the page then says so (TasksRun).
+    public string? MarkedId { get; protected set; }
+    public DateTime? MarkedTime { get; protected set; }
+
+    /// Reads it for a page that needs nothing else of it. Never fails the page: not read = nothing is said.
+    protected async Task ReadTasksRunAsync(bool forExport, CancellationToken ct)
+    {
+        if (forExport || Current is null) return;
+        try
+        {
+            var st = (await Views.GridAsync(new GridQuery(RemediationTaskReports.State, new Dictionary<string, object?> { ["CollectionId"] = Current.CollectionId },
+                Current.Version + "|remtaskstate", new GridRequest { Size = 25 }), ct)).Data.Rows.FirstOrDefault();
+            if (st is null) return;
+            MarkedId = Cell(st, "MarkedId");
+            MarkedTime = st.TryGetValue("MarkedTime", out var t) ? t as DateTime? : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "which run the tasks are from could not be read"); }
+    }
+
     /// The slice of the task rows the page reads: the chosen dimensions and the person's visibility.
     protected TaskSlice Slice => new(Dims, Visibility);
     /// A bundled copy's paths are shown, filtered, searched, sorted and exported IN FULL, a person's folder name included
@@ -112,8 +132,9 @@ public sealed class TasksModel(ICollectionViews views, ILogger<TasksModel> log) 
     /// </summary>
     public static readonly IReadOnlyDictionary<string, string> OpenOnly = new Dictionary<string, string> { ["State"] = "open" };
 
-    protected override Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
+    protected override async Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
     {
+        await ReadTasksRunAsync(forExport, ct);
         var options = new Dictionary<string, IReadOnlyList<string>>
         {
             ["Kind"] = RemediationTaskSql.Kinds, ["State"] = RemediationTaskSql.States, ["ClosedWhy"] = RemediationTaskSql.ClosedWhy,
@@ -123,11 +144,11 @@ public sealed class TasksModel(ICollectionViews views, ILogger<TasksModel> log) 
         // #1283 with task dimensions chosen (a report row opens its tasks with them): the same columns over the tasks they reach,
         // counted over the matching findings when a finding-level value is chosen
         CheckDims();
-        if (Dims.Count == 0) return Task.FromResult<GridPlan?>(TaskPlan(RemediationTaskSql.Tasks, "|remtasks", options) with { DefaultFilters = OpenOnly });
+        if (Dims.Count == 0) return TaskPlan(RemediationTaskSql.Tasks, "|remtasks", options) with { DefaultFilters = OpenOnly };
         var s = Slice;
         var p = s.Parameters();
         p["CollectionId"] = Current!.CollectionId;
-        return Task.FromResult<GridPlan?>(new GridPlan(RemediationTaskReports.Tasks(s), p, Current.Version + "|remtasks|" + s.Key, options, DefaultFilters: OpenOnly));
+        return new GridPlan(RemediationTaskReports.Tasks(s), p, Current.Version + "|remtasks|" + s.Key, options, DefaultFilters: OpenOnly);
     }
 
     public override string? CellTitle(GridColumn c, IReadOnlyDictionary<string, object?> row) =>
@@ -140,18 +161,19 @@ public sealed class TaskFindingsModel(ICollectionViews views, ILogger<TaskFindin
     public override string Heading => "Task findings";
     public override string Lede => "The findings each task resolves (one finding can belong to several tasks: one CVE on two versions, or in three applications). For a library bundled in another product, the paths of that copy -- its fix comes from that product's vendor. Open a task's name for the task's page: what to do, where, and only its findings.";
     public override string ExportName => "remediation-task-findings";
-    protected override Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
+    protected override async Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
     {
+        await ReadTasksRunAsync(forExport, ct);
         var options = new Dictionary<string, IReadOnlyList<string>>
         {
             ["Kind"] = RemediationTaskSql.Kinds, ["TaskState"] = RemediationTaskSql.States, ["Severity"] = RemediationTaskSql.Severities, ["Seen"] = RemediationTaskSql.Seen,
         };
         CheckDims();
-        if (Dims.Count == 0) return Task.FromResult<GridPlan?>(TaskPlan(RemediationTaskSql.TaskFindings, "|remtaskfindings", options));
+        if (Dims.Count == 0) return TaskPlan(RemediationTaskSql.TaskFindings, "|remtaskfindings", options);
         // #1283 the findings that match the chosen values only (a task opened from a filtered report lists the findings counted)
         var s = Slice;
         var p = s.Parameters();
         p["CollectionId"] = Current!.CollectionId;
-        return Task.FromResult<GridPlan?>(new GridPlan(RemediationTaskReports.TaskFindings(s), p, Current.Version + "|remtaskfindings|" + s.Key, options));
+        return new GridPlan(RemediationTaskReports.TaskFindings(s), p, Current.Version + "|remtaskfindings|" + s.Key, options);
     }
 }

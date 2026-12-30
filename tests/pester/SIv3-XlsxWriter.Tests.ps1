@@ -99,7 +99,7 @@ AfterAll {
     if ($script:TmpDir -and (Test-Path -LiteralPath $script:TmpDir)) { Remove-Item -LiteralPath $script:TmpDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Describe 'the package is a valid Open XML spreadsheet' {
+Describe 'the package is a valid Open XML spreadsheet' -Tag 'none' {
 
     BeforeAll {
         $script:P1 = script:New-Path 'valid'

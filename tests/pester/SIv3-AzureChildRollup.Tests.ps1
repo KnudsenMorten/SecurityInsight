@@ -65,7 +65,7 @@ BeforeAll {
 
 AfterAll { Set-SIAzureCiScope -Scope $null }
 
-Describe 'the list: Azure CI types and the child types that roll up (data-model collection-scope)' {
+Describe 'the list: Azure CI types and the child types that roll up (data-model collection-scope)' -Tag 'none' {
     It 'reads an ARM id: type after the last provider, the path parent, lower case' {
         $i = Get-SIArmIdInfo "$script:Vm/extensions/MDE.Windows"
         $i.Type | Should -Be 'microsoft.compute/virtualmachines/extensions'

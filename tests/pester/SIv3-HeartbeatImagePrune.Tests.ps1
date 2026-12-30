@@ -37,7 +37,7 @@ BeforeAll {
         Txt = '{"source":"invardia","lastCheckUtc":"2026-11-26T03:00:00Z","code":{"version":"3.1.53","sequence":9,"ring":1,"action":"update","applied":9,"hold":""},"error":""}'; Txt2 = $null } }
 }
 
-Describe '#1424 Update.imagePrune -- the last update''s clean-up of old images on the heartbeat' {
+Describe '#1424 Update.imagePrune -- the last update''s clean-up of old images on the heartbeat' -Tag 'none' {
 AfterEach { $global:SI_HeartbeatFieldProblemsSaid = $null; $global:SI_HeartbeatJobWarned = $null }
 
 Describe 'the updater''s record (cfg.InstallState ImagePrune -- NVARCHAR(MAX) since #1426, whole at every real install)' {

@@ -55,7 +55,7 @@ BeforeAll {
     }
 }
 
-Describe '#809 every report with a scope target expands it to the objects inside (source)' -ForEach @(
+Describe '#809 every report with a scope target expands it to the objects inside (source)' -Tag 'none' -ForEach @(
     @{ Name = 'Attack_Paths_Summary_Github_to_Azure_Resources'; Anchor = 'extend DeviceKey = TargetNodeId' }
     @{ Name = 'Attack_Paths_Detailed_Github_to_Azure_Resources'; Anchor = 'extend DeviceKey = TargetNodeId' }
     @{ Name = 'Attack_Paths_Summary_Credential_Based_Lateral_Movement'; Anchor = 'extend DeviceKey = TargetNodeId' }

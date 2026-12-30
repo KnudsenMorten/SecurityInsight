@@ -120,7 +120,7 @@ AfterAll {
     if ($env:SI_TEST_LOCALSQL -and $script:DbName) { try { Invoke-On 'master' ("ALTER DATABASE [{0}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}];" -f $script:DbName) } catch { } }
 }
 
-Describe 'the shipped statements are found in the schema file (the real-SQL tests run THEM)' {
+Describe 'the shipped statements are found in the schema file (the real-SQL tests run THEM)' -Tag 'database' {
     It 'the journal, the install record and the claim procedure are cut out of sql/si-pro-settings.sql whole' {
         (& $script:SchemaPart 'Journal') | Should -Match 'CONSTRAINT UQ_SupportChangeJournal_Nonce UNIQUE'
         (& $script:SchemaPart 'Install') | Should -Match 'CONSTRAINT PK_SupportQueryInstall PRIMARY KEY'

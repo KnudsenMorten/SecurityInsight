@@ -30,7 +30,12 @@
     reader is a seam).
 #>
 
-$script:SIUplinkOutbox = @{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIUplinkOutboxContract {
+    <# The kept records' table, limits and rounds. #>
+    if ($null -eq $script:SIUplinkOutbox) {
+        $script:SIUplinkOutbox = @{
     Table          = 'cfg.UplinkOutbox'
     StateName      = 'UplinkOutbox'
     MaxDays        = 7
@@ -45,8 +50,10 @@ $script:SIUplinkOutbox = @{
     Kinds          = @('run')
     By             = 'si-engine (uplink outbox)'
 }
-
-function Get-SIUplinkOutboxContract { $script:SIUplinkOutbox }
+    }
+    $script:SIUplinkOutbox
+}
+$null = Get-SIUplinkOutboxContract
 
 function Get-SIUplinkOutboxInvoke {
     <# The Pro database seam the run has open (the Pro settings layer's store), or $null: none open, or a test session. #>
@@ -60,7 +67,7 @@ function Get-SIUplinkOutboxInvoke {
 function ConvertTo-SIUplinkOutboxJson {
     <# PURE. A wire record as the JSON the uplink client sends (the same depth, compressed). #>
     param([Parameter(Mandatory)]$Record)
-    $Record | ConvertTo-Json -Depth ([int]$script:SIUplinkOutbox.JsonDepth) -Compress
+    $Record | ConvertTo-Json -Depth ([int](Get-SIUplinkOutboxContract).JsonDepth) -Compress
 }
 
 function ConvertFrom-SIUplinkOutboxJsonElement {
@@ -105,7 +112,7 @@ function ConvertTo-SIUplinkOutboxAnswer {
     $t = ("$Text" -replace '[\r\n\t]+', ' ').Trim()
     if (-not $t) { $t = 'no answer' }
     try { if (Get-Command -Name ConvertTo-AitUplinkRedacted -ErrorAction SilentlyContinue) { $t = ConvertTo-AitUplinkRedacted -Text $t } } catch { }
-    $max = [int]$script:SIUplinkOutbox.AnswerMax
+    $max = [int](Get-SIUplinkOutboxContract).AnswerMax
     if ($t.Length -gt $max) { $t = $t.Substring(0, $max - 3) + '...' }
     $t
 }
@@ -148,7 +155,7 @@ function Get-SIUplinkOutboxInsertSql {
     $bound = Get-SIUplinkOutboxBoundSql
     @"
 SET NOCOUNT ON;
-SET LOCK_TIMEOUT $([int]$script:SIUplinkOutbox.InsertLockMs);
+SET LOCK_TIMEOUT $([int](Get-SIUplinkOutboxContract).InsertLockMs);
 IF OBJECT_ID(N'cfg.UplinkOutbox') IS NULL
     SELECT CAST(0 AS int) AS Kept;
 ELSE
@@ -260,7 +267,7 @@ function Get-SIUplinkOutboxValue {
 function Get-SIUplinkOutboxParams {
     <# The parameters every statement here shares. #>
     param([Parameter(Mandatory)][datetime]$NowUtc)
-    $c = $script:SIUplinkOutbox
+    $c = (Get-SIUplinkOutboxContract)
     [ordered]@{ NowUtc = $NowUtc.ToUniversalTime(); MaxDays = [int]$c.MaxDays; MaxRows = [int]$c.MaxRows; StateName = [string]$c.StateName; By = [string]$c.By }
 }
 
@@ -277,7 +284,7 @@ function Add-SIUplinkOutboxRecord {
           [string]$Kind = 'run', [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         if (-not $Invoke -or -not "$Job".Trim() -or -not "$Json".Trim()) { return $false }
-        if ($script:SIUplinkOutbox.Kinds -notcontains $Kind) { return $false }
+        if ((Get-SIUplinkOutboxContract).Kinds -notcontains $Kind) { return $false }
         $p = Get-SIUplinkOutboxParams -NowUtc $NowUtc
         $p.Job = ("$Job".Trim()); if ($p.Job.Length -gt 64) { $p.Job = $p.Job.Substring(0, 64) }
         $p.Kind = $Kind; $p.Json = $Json; $p.Answer = (ConvertTo-SIUplinkOutboxAnswer $Answer)
@@ -340,8 +347,8 @@ function Invoke-SIUplinkOutboxDrain {
         Why; Order }. Throws only when the database cannot be read (the tick says it).
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][scriptblock]$Send, [Parameter(Mandatory)][datetime]$NowUtc,
-          [scriptblock]$Sleep, [int]$RoundSize = $script:SIUplinkOutbox.RoundSize, [int]$RoundWaitSec = $script:SIUplinkOutbox.RoundWaitSec,
-          [int]$MaxRounds = $script:SIUplinkOutbox.MaxRounds, [scriptblock]$Clock,
+          [scriptblock]$Sleep, [int]$RoundSize = (Get-SIUplinkOutboxContract).RoundSize, [int]$RoundWaitSec = (Get-SIUplinkOutboxContract).RoundWaitSec,
+          [int]$MaxRounds = (Get-SIUplinkOutboxContract).MaxRounds, [scriptblock]$Clock,
           # no new round -- its wait included -- starts when it could not end before this time (the job's own run limit); what is left stays kept
           [AllowNull()]$UntilUtc)
     if ($RoundWaitSec -lt 65) { $RoundWaitSec = 65 }
@@ -398,7 +405,7 @@ function Invoke-SIUplinkOutboxTick {
     $lines = New-Object System.Collections.Generic.List[string]
     $out = { param($s, $sent, $left, $dropped) [pscustomobject]@{ Status = $s; Sent = [int]$sent; Left = $left; Dropped = [long]$dropped; Lines = $lines.ToArray() } }
     $nowUtc = if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }
-    $leased = $false; $said = $null; $c = $script:SIUplinkOutbox
+    $leased = $false; $said = $null; $c = (Get-SIUplinkOutboxContract)
     try {
         if ((Get-Command -Name Test-SITelemetryEnabled -ErrorAction SilentlyContinue) -and -not (Test-SITelemetryEnabled)) { return (& $out 'disabled' 0 $null 0) }
         if (-not $Invoke) { return (& $out 'skipped' 0 $null 0) }

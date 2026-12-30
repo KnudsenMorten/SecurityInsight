@@ -44,7 +44,7 @@ BeforeAll {
     foreach ($g in @($script:Mig.graphOnly)) { $script:GraphOnly[[string]$g.report] = [string]$g.reason }
 }
 
-Describe 'Every Risk Analysis report reads the CI, not the profile tables (#505)' {
+Describe 'Every Risk Analysis report reads the CI, not the profile tables (#505)' -Tag 'none' {
     It 'the YAML has the 124 reports and the inventory saw all of them' {
         $script:Inv.Count | Should -Be $script:Reports.Count
         $script:Reports.Count | Should -BeGreaterOrEqual 124

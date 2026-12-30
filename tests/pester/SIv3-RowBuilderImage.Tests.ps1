@@ -80,7 +80,7 @@ BeforeAll {
     function script:Test-SIExcludedFromCommunity([string]$Path) { foreach ($e in $script:Exclude) { $x = ([string]$e).TrimEnd('/'); if ($Path -eq $x -or $Path.StartsWith($x + '/')) { return $true } }; $false }
 }
 
-Describe '#1403 the row builders'' helpers reach every engine image' {
+Describe '#1403 the row builders'' helpers reach every engine image' -Tag 'none' {
     It 'the four builders are found and each names its helpers' {
         @($script:Builders.Name) | Should -Be @('Build-AzureProfileRow.ps1', 'Build-EndpointProfileRow.ps1', 'Build-IdentityProfileRow.ps1', 'Build-PublicIpProfileRow.ps1')
         foreach ($b in $script:Builders) {

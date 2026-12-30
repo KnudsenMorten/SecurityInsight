@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     #1273 SCALE BENCH, ON DEMAND ONLY (Tag 'Scale' -- no gate runs it; the owner asked for it: "can you test the chg when

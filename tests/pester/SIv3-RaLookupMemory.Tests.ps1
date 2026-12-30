@@ -70,7 +70,7 @@ BeforeAll {
     $script:LmhText = "a lookup this report needs could not be read from Log Analytics (its lookups) -- the report is not run without it, because it would then list findings twice or without their CI and CMDB values: Exception of type 'System.OutOfMemoryException' was thrown."
 }
 
-Describe 'a lookup is kept for the reports that use it, never for the whole run' {
+Describe 'a lookup is kept for the reports that use it, never for the whole run' -Tag 'none' {
     BeforeEach { Reset-State }
 
     It 'REPRODUCED: without the per-report release every report''s own lookup stays in memory to the end of the run' {

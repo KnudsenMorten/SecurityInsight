@@ -45,7 +45,7 @@ BeforeAll {
     $script:ValueOnes = @('caj-si-updater', 'caj-si-image-check', 'caj-si-support-query', 'ca-si-management', 'ca-si-mcp')
 }
 
-Describe 'the route per app and job: ONE place, ONE switch' {
+Describe 'the route per app and job: ONE place, ONE switch' -Tag 'none' {
     It 'the switch is the rule (KeyVaultRef) by default' {
         (Get-SICustomerTrustConfig).RouteMode | Should -BeExactly 'KeyVaultRef'
     }

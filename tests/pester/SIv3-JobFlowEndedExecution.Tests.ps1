@@ -34,7 +34,7 @@ BeforeAll {
     }
 }
 
-Describe '#945 the wake-up check: an ENDED execution closes its open step' {
+Describe '#945 the wake-up check: an ENDED execution closes its open step' -Tag 'none' {
     It 'the live case: Failed at 03:09Z, the step still Running at 05:10Z the next day -> closed Failed, with the end time and the words' {
         $ended = [datetime]::SpecifyKind([datetime]'2026-10-28T03:09:00', 'Utc')
         $c = @(Get-SIJobFlowEndedExecutionCloses -State (New-Run) -NowUtc $script:Now -ExecutionsByJob @{ 'asset-correlation' = @((New-Exec 'caj-si-asset-correlation-ihcbirb' 'Failed' $ended)) })

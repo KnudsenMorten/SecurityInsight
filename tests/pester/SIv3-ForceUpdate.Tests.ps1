@@ -91,7 +91,7 @@ BeforeAll {
     function script:Pos([string[]]$Log, [string]$Like, [int]$From = 0) { for ($i = $From; $i -lt $Log.Count; $i++) { if ($Log[$i] -like $Like) { return $i } }; -1 }
 }
 
-Describe 'the signal: force only from an environment signal, as the JSON boolean true' {
+Describe 'the signal: force only from an environment signal, as the JSON boolean true' -Tag 'database' {
     It 'force + forceReason at the top level of an environment signal' {
         $s = Sig
         $s.Force | Should -BeTrue
@@ -243,6 +243,8 @@ Describe 'the 15-minute image check reads the force' {
         (& $run @{ InstallKey = { '' }; HasLicence = { $true }; Edition = { 'community' } }) | Should -Be 1 -Because 'a licence is installed: its key must be there'
         (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { 'pro' } }) | Should -Be 1 -Because 'a Pro install without its key warns'
         (& $run @{ InstallKey = { '' }; HasLicence = { $false }; Edition = { '' } }) | Should -Be 1 -Because 'an edition that is not known is not Community'
+        (& $run @{ InstallKey = { '' }; HasLicence = { throw 'HTTP 503' }; Edition = { 'community' } }) | Should -Be 1 -Because '3.1.122: a licence that could not be read is not "no licence"'
+        @($said | Where-Object { $_ -like '*no install key; the licence could not be read either (HTTP 503) -- not known' }).Count | Should -Be 1
     }
     It '3.1.122: the check''s licence rule for the stored key -- recorded Community without a yes and without a licence that counts does not use it; Pro always does' {
         # (the update client is not loaded here: its two answers, as functions of this test)
@@ -253,6 +255,10 @@ Describe 'the 15-minute image check reads the force' {
         (& $ask 'community' $false) | Should -BeFalse
         (& $ask 'community' $true) | Should -BeTrue -Because 'its yes, or a licence that counts here'
         (& $ask 'pro' $false) | Should -BeTrue -Because 'an installation recorded as Pro stays as it is'
+        # 3.1.123: the edition row could not be read -- not known, so no key; read and empty -- as before
+        $x = Get-SIUpdaterForceLicence -Env @{} -Store $null -SubscriptionId 's' -ResourceGroup 'rg' -CommunityOnly -Seams @{ Edition = { '' }; EditionRow = { throw 'HTTP 503' } }
+        $x.UseKey | Should -BeFalse; $x.NotKnown | Should -BeTrue; $x.Why | Should -Match 'edition could not be read: HTTP 503'
+        (Get-SIUpdaterForceLicence -Env @{} -Store $null -SubscriptionId 's' -ResourceGroup 'rg' -CommunityOnly -Seams @{ Edition = { '' }; EditionRow = { '' } }).UseKey | Should -BeTrue
         # ... and the forced RUN applies it to the key it reports with, after both ways of reading that key
         $f = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterForce.ps1'))
         $run = $f.Substring($f.IndexOf('function Invoke-SIUpdaterForceRun'))
@@ -976,6 +982,52 @@ Describe 'security review 3.1.113 S1: a forced update''s hold is bounded whoever
         Mock Read-SIUpdaterForceSignal { [pscustomobject]@{ Signal = $null; Why = 'HTTP 503' } }
         (Invoke-SIUpdaterForceCheck -Store $ok -SubscriptionId 's' -ResourceGroup 'rg' -NowUtc $script:Now -Seams @{ InstallKey = { 'inv-x' }; InstallRing = { '1' }; UpdaterExecutions = { @() } }).Action | Should -Be 'none'
         ($ok.Row | ConvertFrom-Json).phase | Should -Be 'waiting'
+    }
+}
+
+Describe 'an ordered update that meets the page update keeps its order' {
+    BeforeAll {
+        . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterRunGate.ps1')
+        $script:PgRow = { param($Verdict) @{ Verdict = $Verdict; RunId = 'run-8'; RunState = 'Succeeded'; RunStartedUtc = $script:Now; StepJob = $null; StepState = $null; LockHolder = 'caj-si-flow-a1'; LockWhat = 'run run-8: the CI and asset pages are updated to the run shown'; LockHeartbeatUtc = $script:Now; IdlePass = $false } }
+        # -Busy reads that find the runner still holding the install, then free
+        $script:PgPeek = { param($Log, [int]$Busy) $n = @{ C = 0 }
+            { $Log.Add('peek'); $n.C++; if ($n.C -gt $Busy) { return [pscustomobject]@{ Verdict = 'Go'; Reason = ''; RunId = '' } }
+              [pscustomobject]@{ Verdict = 'Wait'; RunId = ''; Reason = 'update waits: the pipeline runner holds the install (caj-si-flow-a1, run run-8: the CI and asset pages are updated to the run shown) -- x' } }.GetNewClosure() }
+    }
+    It 'the pages are updated for two hours after the run: the order waits (its hold renewed), is tried again, and installs right after it' {
+        $st = New-ForceStore
+        $a = Invoke-Force -Store $st -Seams @{ RunPeek = (& $script:PgPeek $st.Log 999) }
+        $a.Rc | Should -Be 0; $a.Row.phase | Should -Be 'waiting'; @($a.Log | Where-Object { $_ -like 'update:*' }).Count | Should -Be 0
+        ([datetime]$a.Row.holdUntilUtc).ToUniversalTime() | Should -Be $a.Clock.AddMinutes(45)
+        @($a.Log | Where-Object { $_ -like 'report:*' })[0] | Should -Match '^report:NOT updated: the pipeline is still running \(the pipeline runner holds the install \(caj-si-flow-a1, run run-8'
+        # the next try: another hour to go, 120 reads of 30 seconds
+        $b = Invoke-Force -Store $st -Seams @{ RunPeek = (& $script:PgPeek $st.Log 119) }
+        $b.Rc | Should -Be 0; $b.Row.phase | Should -Be 'done'; ($b.Clock - $script:Now).TotalMinutes | Should -BeLessOrEqual 60
+        @($b.Log | Where-Object { $_ -like 'report:*' })[-1] | Should -Match '^report:3\.1\.60 installed'
+    }
+    It 'the update client waited for the pages, and they were done before the order looked again: still waiting, never closed' {
+        $st = New-ForceStore; $log = $st.Log
+        $r = Invoke-Force -Store $st -Seams @{ Update = { $log.Add('update:deferred'); $global:SI_UpdaterForce.Waits = [pscustomobject]@{ RunId = ''; Reason = 'update waits: the pipeline runner holds the install (caj-si-flow-a1, the pages) -- x' }; 0 }.GetNewClosure() }
+        $r.Rc | Should -Be 0; $r.Row.phase | Should -Be 'waiting'; @($r.Log | Where-Object { $_ -like 'enqueue:*' -or $_ -eq 'startflow' }).Count | Should -Be 0
+    }
+    It 'NEGATIVE: an update that failed without waiting for anything ends the order, as before' {
+        $st = New-ForceStore; $log = $st.Log
+        $r = Invoke-Force -Store $st -Seams @{ Update = { $log.Add('update:failed'); 1 }.GetNewClosure() }
+        $r.Rc | Should -Be 1; $r.Row.phase | Should -Be 'not-updated'
+    }
+    It 'the order asks the lock itself: a live runner = waits (one read, no wait inside it), an old heartbeat = goes on; its own name holds nothing' {
+        $c = @{ V = 'Busy'; N = 0; P = $null }; $row = $script:PgRow
+        $store = [pscustomobject]@{ Invoke = { param($q, $p, $m) $c.N++; $c.P = $p; , @((& $row $c.V)) }.GetNewClosure() }
+        $w = Wait-SIUpdaterForceRunEnded -Store $store -Minutes 0 -Holder 'caj-si-updater:f1' -Sleep { throw 'no sleep' } -Now { $script:Now } -HungCheck { throw 'not asked' } -RunnerDead { throw 'not asked' }
+        $w.Ended | Should -BeFalse; $w.What | Should -Match 'holds the install'; $c.N | Should -Be 1; $c.P.Holder | Should -Be 'caj-si-updater:f1'
+        $c.V = 'Go'   # (what the statement answers for a heartbeat older than 15 minutes: SIv3-UpdateWaitsRun (e3), on a real SQL Server)
+        (Wait-SIUpdaterForceRunEnded -Store $store -Minutes 0 -Holder 'caj-si-updater:f1' -Now { $script:Now }).Ended | Should -BeTrue
+    }
+    It 'an order that waited for the pages longer than 24 hours ends as today' {
+        $st = New-ForceStore
+        $a = Invoke-Force -Store $st -Seams @{ RunPeek = (& $script:PgPeek $st.Log 999) }
+        Get-SIForceWaitRelease -State $a.Row -Signal (Sig) -NowUtc $script:Now.AddHours(23) | Should -Be ''
+        Get-SIForceWaitRelease -State $a.Row -Signal (Sig) -NowUtc $script:Now.AddHours(25) | Should -Match 'ended after 24 hours'
     }
 }
 

@@ -16,7 +16,7 @@ BeforeAll {
     . (Join-Path $shared 'CmdbSource.ps1')
 }
 
-Describe 'CMDB source precedence -- audit #58.1' {
+Describe 'CMDB source precedence -- audit #58.1' -Tag 'none' {
 
     Context 'the catalog' {
 

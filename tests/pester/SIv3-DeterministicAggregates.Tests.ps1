@@ -32,7 +32,7 @@ BeforeAll {
     }
 }
 
-Describe 'the catalog fills asset columns deterministically' {
+Describe 'the catalog fills asset columns deterministically' -Tag 'none' {
     It 'no report fills an asset-identifying column with any()' {
         $bad = @(Get-AnyAggregateLines $script:Lines)
         $bad.Count | Should -Be 0 -Because ("any() picks an arbitrary member of a Summary group, a different one each run -- use min():`n" + ($bad -join "`n"))

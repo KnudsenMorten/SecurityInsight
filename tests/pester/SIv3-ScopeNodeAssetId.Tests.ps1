@@ -49,7 +49,7 @@ BeforeAll {
     }
 }
 
-Describe 'audit #78 -- EG scope nodes carry an ARM asset id' {
+Describe 'audit #78 -- EG scope nodes carry an ARM asset id' -Tag 'none' {
 
     It 'the catalog exists' {
         Test-Path $script:CatalogPath | Should -BeTrue

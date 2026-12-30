@@ -171,10 +171,13 @@ function Invoke-SIUpdaterIdentityNames {
         try { $mode = Read-SIIdentityMoveMode -Ctx $ctx } catch { $mode = 'plan' }
         $out.Mode = $mode
         $ctx.Apply = ($mode -eq 'apply')
+        # 3.1.124: held -- 'apply' plans only, said once; never a failed step (the install keeps the identities it has)
+        $notNow = Test-SIIdentityMoveHeld -Apply $ctx.Apply -Steps @('switch')
+        if ($notNow) { $ctx.Apply = $false; & $say ('identity names: NOTE: the mode is apply, but ' + $notNow + ' -- planned only') }
         $summaries = New-Object System.Collections.Generic.List[object]
         if ($mode -eq 'off') { & $say 'identity names: the move is off for this install (IdentityMoveMode) -- only the names are checked and reported' }
         else {
-        & $say ('identity names: {0} (the standard names id-si-engine / -web / -mcp / -tagging / -updater; the updater last)' -f $(if ($ctx.Apply) { 'APPLY' } else { 'PLAN -- the per-install plan, nothing is changed (set SI_UPDATER_STATE_IDENTITYMOVEMODE=apply on the updater job to let the update act)' }))
+        & $say ('identity names: {0} (the standard names id-si-engine / -web / -mcp / -tagging / -updater; the updater last)' -f $(if ($ctx.Apply) { 'APPLY' } elseif (Get-SIIdentityMoveApplyHold) { 'PLAN -- nothing is changed; the move is not carried out in this version' } else { 'PLAN -- the per-install plan, nothing is changed (set SI_UPDATER_STATE_IDENTITYMOVEMODE=apply on the updater job to let the update act)' }))
         $out.Ran = $true
         try {
         $tagOn = $false

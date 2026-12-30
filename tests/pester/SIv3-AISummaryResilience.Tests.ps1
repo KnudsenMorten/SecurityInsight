@@ -17,7 +17,7 @@ BeforeAll {
     $script:AiBlock = $script:Src.Substring($a, $b - $a)
 }
 
-Describe 'the Azure OpenAI call' {
+Describe 'the Azure OpenAI call' -Tag 'none' {
     It 'is retried on 408, 429, 5xx and a lost connection, with backoff and Retry-After honoured' {
         $script:AiBlock | Should -Match 'for \(\$__aiAtt = 1; \$__aiAtt -le \$__aiMax; \$__aiAtt\+\+\)'
         $script:AiBlock | Should -Match '\$__aiCode -eq 0 -or \$__aiCode -eq 408 -or \$__aiCode -eq 429 -or \$__aiCode -ge 500'

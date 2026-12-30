@@ -75,7 +75,7 @@ AfterAll {
     $script:_SICache = @{}; $global:SI_EntraRoleReadState = $null
 }
 
-Describe '1. the sign-in methods cache and the people picker''s store reach the database (the broken cache)' {
+Describe '1. the sign-in methods cache and the people picker''s store reach the database (the broken cache)' -Tag 'database' {
     It 'in a fresh process shaped like the identity step, with NO fake Invoke-SIRecordSqlDb: the seam reaches the real Invoke-SIRecordSqlDb' {
         $r = Invoke-Fresh 'cache-scope' @"
 `$ErrorActionPreference = 'Continue'

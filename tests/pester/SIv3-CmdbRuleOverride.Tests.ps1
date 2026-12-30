@@ -141,7 +141,7 @@ AfterAll {
     }
 }
 
-Describe 'PRECEDENCE -- which rule answers, field by field' {
+Describe 'PRECEDENCE -- which rule answers, field by field' -Tag 'none' {
     It 'the rule that supplied cmdbId wins for every field it sets; a field it does not set comes from the first rule that sets it' {
         $m = @(
             [pscustomobject]@{ RuleId = 'NoKey'; cmdbId = $null; cmdbCriticality = 'Low' }

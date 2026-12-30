@@ -45,7 +45,7 @@ BeforeAll {
     )
 }
 
-Describe 'shipped code names only resources that really exist (#110)' {
+Describe 'shipped code names only resources that really exist (#110)' -Tag 'none' {
 
     It 'the tripwire can see the WHOLE solution -- not just the folder it lives in' {
         # 🪤 A bare count is not enough, and this file proved it: with $SIRootDir one level short the

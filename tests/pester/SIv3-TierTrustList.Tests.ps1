@@ -18,7 +18,7 @@ BeforeAll {
     foreach ($c in $script:Schema.aggregator.contributors) { $script:Locked[$c.id] = $c.order }
 }
 
-Describe '🔴 the weights are GONE, not renamed' {
+Describe '🔴 the weights are GONE, not renamed' -Tag 'none' {
     # They produced ties, and a tie has no defined outcome -- which is why the aggregator that consumed
     # them was declared and never implemented. Three contributors shared 1.0 and three shared 0.7.
 

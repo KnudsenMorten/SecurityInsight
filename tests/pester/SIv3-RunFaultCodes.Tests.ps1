@@ -55,7 +55,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null; $global:SI_RunNoteCodes = $null
 }
 
-Describe 'the run-fault rules: each fault text -> its catalogue code' {
+Describe 'the run-fault rules: each fault text -> its catalogue code' -Tag 'none' {
     It '<Key> -> <Code>' -ForEach @(
         @{ Key = 'RaUpstream'; Code = 'si-ra-0915' }
         @{ Key = 'CmdbPartial'; Code = 'si-cmdb-0703' }

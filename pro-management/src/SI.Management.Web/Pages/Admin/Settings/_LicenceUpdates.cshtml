@@ -95,8 +95,6 @@
             <dt>Update source</dt><dd>@us.SourceText</dd>
             <dt>Last check</dt><dd>@Fmt.Time(us.LastCheckUtc ?? us.UpdatedAt)</dd>
             @if (us.Code is not null) { <dt>Code</dt><dd data-kind="code">@us.Code.Summary</dd> }
-            @* 3.1.122: an update that waits says so, with why and since when *@
-            @if (us.WaitsSinceUtc is { } wait) { <dt>Waiting</dt><dd data-update-waits>An update waits since @Fmt.Time(wait)@(us.WaitsWhy is null ? "." : ": " + us.WaitsWhy) <span class="hint">The updater tries again by itself; nobody has to start it.</span></dd> }
             @* CR3 (#657): a pre-release wave -- the version runs here early, with no ring move; never moved back *@
             @if (us.Code?.Wave is { } wave)
             {
@@ -111,13 +109,14 @@
                     @if (ik.State is "refused-again" or "claimed" && us.ClaimAgainUtc is { } tried) { <span class="hint">Last claim again: @Fmt.Time(tried).</span> }
                 </dd>
             }
-            @if (!string.IsNullOrEmpty(us.Error)) { <dt>Last problem</dt><dd>@us.Error</dd> }
+            @if (us.WaitsText is { } waits) { <dt>Waiting</dt><dd data-update-waits="@us.WaitsKind">@waits</dd> }
+            @if (!string.IsNullOrEmpty(us.Error)) { <dt>Last problem</dt><dd data-update-problem="true">@us.ErrorText</dd> }
         </dl>
         @if (Model.InstallKey is { CanClaimAgain: true })
         {
             <form method="post" asp-page-handler="ClaimAgain" class="actions" id="claim-again" data-claim-again="true">
                 <input type="hidden" name="cat" value="@Model.LicenceCategoryId" />
-                <button type="submit">Invardia reset this install's key -- claim it again</button>
+                <button type="submit">Claim the install key again</button>
                 <span class="hint">The updater job claims the key once on its next run. Another refusal (409) holds it again; it is never retried by itself.</span>
             </form>
         }
@@ -149,6 +148,15 @@
             <p class="notice error" role="alert">An update from Invardia was refused -- it did not verify. Nothing was applied.</p>
         }
     }
+    @* 3.1.121: the rebuild of the findings table that waits (or found no room) -- never silently *@
+    @{
+        string? cleanup = null;
+        if (Context.RequestServices.GetService(typeof(SI.Management.Web.Changes.CleanupWaitReader)) is SI.Management.Web.Changes.CleanupWaitReader cwr)
+        {
+            try { cleanup = await cwr.ReadAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { cleanup = null; }
+        }
+    }
+    @if (cleanup is not null) { <p class="set-hint" role="status" data-cleanup-waits="true">Clean-up of older collections: @cleanup</p> }
     @* CR3 (#657): the components of the installed code -- Testing after a release changed them, Stable after 3 good daily runs *@
     @{
         SI.Management.Web.Changes.ReleaseComponents? comps = null;

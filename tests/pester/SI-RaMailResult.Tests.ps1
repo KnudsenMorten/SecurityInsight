@@ -10,7 +10,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-Mail.ps1')
 }
 
-Describe 'the mail result is the truth' {
+Describe 'the mail result is the truth' -Tag 'none' {
     It 'a function that prints lines and returns $false yields FALSE through the RA read (executed)' {
         function script:Fake-Send { Write-Output 'Sending mail ...'; Write-Output '   SMTP send FAILED'; return $false }
         $ok = $false; foreach ($o in @(Fake-Send)) { if ($o -is [bool]) { $ok = $o } }

@@ -42,7 +42,7 @@ BeforeAll {
     }
 }
 
-Describe '1. every shipped row resolves under the SI keys' {
+Describe '1. every shipped row resolves under the SI keys' -Tag 'none' {
     It 'the columns are the SI index columns, in order' {
         @($script:Shipped[0].PSObject.Properties.Name) | Should -Be @('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class', 'si_severity', 'VulnerabilityBase', 'si_tier', 'AssetBase', 'Comments', 'Precedence')
     }
@@ -172,6 +172,28 @@ Describe '5. the asset class family' {
         Get-SIRiskIndexAssetClass -Class device -DeviceCategory 'endpoint' | Should -Be 'device_client'
         Get-SIRiskIndexAssetClass -Class device -OsPlatform 'Linux' | Should -Be 'device'
         Get-SIRiskIndexAssetClass -Class identity | Should -Be 'identity'
+    }
+}
+
+Describe '3.1.116: a customer''s own row is carried over the same from ANOTHER script (a settings import that publishes the templates)' {
+    It 'loaded in one script and translated from another (as Import-SIProSettings.ps1 loads it and Publish-SITemplates.ps1 calls it): the values stay' {
+        $checker = Join-Path $TestDrive 'carry-row.ps1'
+        Set-Content -LiteralPath $checker -Encoding utf8 -Value @'
+param([string]$Table)
+$row = [pscustomobject][ordered]@{ SecurityDomain = 'Endpoint'; Category = 'Security controls'; SubCategory = 'EDR'; ConfigurationId = 'scid-2002'; SecuritySeverity = 'Very High'
+    RiskConsequenceScore_SecuritySeverity = '5'; CriticalityTierLevel = ''; RiskProbablityScore_CriticialityTierLevel = ''; Comments = 'mine'; Precedence = '1' }
+$o = ConvertTo-SIRiskIndexSiRow -Row $row -Translation (Get-SIRiskIndexTranslation -Path $Table)
+[pscustomobject]@{ Columns = @($o.Keys).Count; Key = [string]$o['si_finding_key']; Base = [string]$o['VulnerabilityBase']; Comments = [string]$o['Comments'] } | ConvertTo-Json -Compress
+'@
+        $q = { param($p) $p.Replace("'", "''") }
+        $cmd = ". '{0}'; . '{1}'; & '{2}' -Table '{3}'" -f (& $q (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskIndexOrder.ps1')), (& $q (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskIndexSi.ps1')), (& $q $checker), (& $q (Join-Path $script:SIRoot 'risk-analysis-detection\riskscore.index.translation.locked.json'))
+        $out = @(& pwsh -NoProfile -NonInteractive -Command $cmd 2>&1 | ForEach-Object { [string]$_ })
+        $line = @($out | Where-Object { $_.TrimStart().StartsWith('{') }) | Select-Object -Last 1
+        $line | Should -Not -BeNullOrEmpty -Because ($out -join ' | ')
+        $r = $line | ConvertFrom-Json
+        $r.Columns | Should -Be 12; $r.Key | Should -Be 'scid-2002'; $r.Base | Should -Be '5'; $r.Comments | Should -Be 'mine'
+        $code = @([IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskIndexSi.ps1')) -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match '\$script:SIRiskIndexSi(Columns|Matchers)\b'
     }
 }
 

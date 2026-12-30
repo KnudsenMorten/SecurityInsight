@@ -85,7 +85,7 @@ BeforeAll {
     $script:Reports = script:Get-LockedReports $script:Catalog
 }
 
-Describe 'locked reports read profile columns that exist, in a groupable type' {
+Describe 'locked reports read profile columns that exist, in a groupable type' -Tag 'none' {
 
     It 'the catalog parsed (control -- green must not mean "scanned nothing")' {
         $script:Reports.Count | Should -BeGreaterThan 100

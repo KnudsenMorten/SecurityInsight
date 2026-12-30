@@ -1,5 +1,6 @@
 @page
 @model SI.Management.Web.Pages.Remediations.TaskFindingsModel
 <partial name="~/Pages/Collection/_Header.cshtml" model="Model" />
+<partial name="~/Pages/Remediations/_TasksRun.cshtml" model="new SI.Management.Web.Pages.Remediations.TasksRunOf(Model.MarkedId, Model.MarkedTime, Model.Current?.CollectionId)" />
 @if (Model.Grid is not null) { <partial name="~/Pages/Collection/_Grid.cshtml" model="Model" /> }
 <partial name="~/Pages/Collection/_Queries.cshtml" model="Model" />

@@ -133,7 +133,7 @@ AfterAll {
     }
 }
 
-Describe 'EQUIVALENCE -- the same rows, the same JSON per row, nothing lost or doubled' {
+Describe 'EQUIVALENCE -- the same rows, the same JSON per row, nothing lost or doubled' -Tag 'database' {
     It 'four posts in flight: every row once, byte for byte the synchronous JSON, in the order handed over' {
         $rows = New-Rows -Count 6000
         Reset-Fake -LatencyMs 30

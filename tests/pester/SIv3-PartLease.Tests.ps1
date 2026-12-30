@@ -30,7 +30,7 @@ BeforeAll {
     $script:T0 = [datetime]::new(2026, 10, 13, 8, 0, 0, [DateTimeKind]::Utc)
 }
 
-Describe 'the lease on a part: short, renewed, and given back by a worker that stops renewing' {
+Describe 'the lease on a part: short, renewed, and given back by a worker that stops renewing' -Tag 'none' {
     It 'the lease is 10 minutes and the beat 2 minutes -- five beats per lease' {
         Get-SIWorkItemLeaseSeconds | Should -Be 600
         Get-SIWorkItemBeatSeconds | Should -Be 120

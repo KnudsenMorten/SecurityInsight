@@ -13,7 +13,7 @@ BeforeAll {
     . ([IO.Path]::Combine($script:SIRoot, 'setup', '_shared', 'SI-UpdateRest.ps1'))
 }
 
-Describe 'Get-SIArmUri: the address is whole in every scope' {
+Describe 'Get-SIArmUri: the address is whole in every scope' -Tag 'none' {
     It 'a path gets the host and the api version; a full address is kept' {
         Get-SIArmUri -Path '/subscriptions/x/resourceGroups/y' -ApiVersion '2023-07-01' | Should -Be 'https://management.azure.com/subscriptions/x/resourceGroups/y?api-version=2023-07-01'
         Get-SIArmUri -Path 'https://management.azure.com/subscriptions/x?api-version=2020-01-01' -ApiVersion '2023-07-01' | Should -Be 'https://management.azure.com/subscriptions/x?api-version=2020-01-01'

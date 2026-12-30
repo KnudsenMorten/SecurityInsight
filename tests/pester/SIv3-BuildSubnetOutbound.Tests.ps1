@@ -75,7 +75,7 @@ BeforeAll {
 
 AfterAll { Remove-SIArmStore }
 
-Describe 'the endpoints subnet SI CREATES carries defaultOutboundAccess = true, read back' {
+Describe 'the endpoints subnet SI CREATES carries defaultOutboundAccess = true, read back' -Tag 'none' {
     It 'the create body: defaultOutboundAccess true (the endpoints subnet); the delegated apps subnet does not get it' {
         $b = Get-SISubnetBody -Subnet $null -Prefix '10.20.0.64/26'
         $b.properties.defaultOutboundAccess | Should -BeTrue

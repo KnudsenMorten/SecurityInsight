@@ -242,6 +242,14 @@ WHEN MATCHED AND {NOTOLDER} THEN UPDATE SET Provider = s.Provider, RecordType = 
 WHEN NOT MATCHED THEN INSERT (RecordKey, Provider, RecordType, Class, Name, SourceLastSeen, CollectionTime, Complete, ContentHash, DocJson, ScopeOut, ScopeOutHash)
     VALUES (s.RecordKey, s.Provider, s.RecordType, s.Class, s.Name, s.SourceLastSeen, s.CollectionTime, s.Complete, s.Hash, s.DocJson, {SCOPEOUT}, s.Hash)
 OUTPUT $action, inserted.RecordKey INTO @ins (Act, RecordKey);
+-- 2026-12-28 WHEN THE DOCUMENT WAS WRITTEN (DocAt; a new record gets it by the column's default): in this same transaction, so
+-- nobody sees the document without it. The copy the pages read takes a record by it and the content hash -- the hash alone
+-- misses a content that changed and changed back between two copies.
+IF COL_LENGTH('sidata.CiRecord', 'DocAt') IS NOT NULL AND EXISTS (SELECT 1 FROM @ins WHERE Act = N'UPDATE')
+BEGIN
+    DECLARE @docj NVARCHAR(MAX) = (SELECT RecordKey AS k FROM @ins WHERE Act = N'UPDATE' FOR JSON PATH);
+    EXEC sp_executesql N'UPDATE r SET DocAt = SYSUTCDATETIME() FROM sidata.CiRecord AS r JOIN OPENJSON(@j) WITH (k NVARCHAR(450)) AS x ON x.k = r.RecordKey;', N'@j NVARCHAR(MAX)', @j = @docj;
+END
 -- #1403 when a record was FIRST seen (its first collection): the deletion proof tells a resource MOVED to another resource
 -- group / subscription (a new id first seen after the delete) from a same-named one that was always there
 IF COL_LENGTH('sidata.CiRecord', 'FirstSeen') IS NOT NULL AND EXISTS (SELECT 1 FROM @ins WHERE Act = N'INSERT')

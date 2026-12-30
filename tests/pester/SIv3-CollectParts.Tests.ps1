@@ -26,7 +26,7 @@ BeforeAll {
     $script:T0 = [datetime]'2026-10-08T20:00:00Z'
 }
 
-Describe 'which part an object is in' {
+Describe 'which part an object is in' -Tag 'none' {
     It 'is stable, case-insensitive, and the only part when there is one' {
         $a = Get-SICollectPartIndex -Key 'User-ABC' -Parts 52
         Get-SICollectPartIndex -Key 'user-abc' -Parts 52 | Should -Be $a

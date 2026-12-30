@@ -356,7 +356,7 @@ function Get-SIEvidenceApplicationVersion {
     $p = [string](Get-SIEvValue $Row 'FullPath')
     if ($p -and [string](Get-SIEvValue $Row 'PathType') -ne 'registry') {
         $x = ConvertTo-SIEvSegments $p
-        $folders = @(Get-SIEvFolders $x.Segs)
+        $folders = (Get-SIEvFolders $x.Segs)   # parentheses, not @( ): the function hands its list on in one piece
         if ($x.Style -eq 'windows') {
             $m = [regex]::Match((@($x.Segs) -join '\'), '^packages\\plugins\\[^\\]+\\(?<v>[^\\]+)\\', 'IgnoreCase')
             if ($m.Success) { return $m.Groups['v'].Value }

@@ -28,7 +28,7 @@ BeforeAll {
     $script:Yaml = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'))
 }
 
-Describe '1. the operator tier tag on the CI (low priority)' {
+Describe '1. the operator tier tag on the CI (low priority)' -Tag 'none' {
     BeforeAll {
         $script:TagRules = @(ConvertTo-SICiTagTierRules -TagPattern '(?i)tier[_-]?(?<tier>[0-3])(--SI)?')
         $kind = [pscustomobject]@{ any = @([pscustomobject]@{ kind = 'assetKind'; kinds = @('endpoint') }) }

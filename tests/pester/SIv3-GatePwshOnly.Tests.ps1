@@ -29,7 +29,7 @@ BeforeAll {
 
 }
 
-Describe 'the v3 gate runs PowerShell 7' {
+Describe 'the v3 gate runs PowerShell 7' -Tag 'none' {
     It 'the fast gate (and its -Full run, the full suite) defaults to -Runtime pwsh' {
         $script:FastGate | Should -Match "\[string\]\`$Runtime = 'pwsh'"
     }

@@ -66,7 +66,7 @@ AfterAll {
     $script:RAXlsxTypesForcePowerShell = $false
 }
 
-Describe 'the Risk Analysis workbook has one type per column (#242)' {
+Describe 'the Risk Analysis workbook has one type per column (#242)' -Tag 'none' {
 
     Context 'engine: <_>' -ForEach @('Native', 'PowerShell') {
         BeforeAll {

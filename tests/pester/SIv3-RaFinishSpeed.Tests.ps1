@@ -216,7 +216,7 @@ AfterAll {
     if ($script:RAParallelWorkers) { foreach ($w in $script:RAParallelWorkers) { try { $w.Dispose() } catch { } }; $script:RAParallelWorkers = $null }
 }
 
-Describe 'A. the JSON file: the same bytes as the writer before (several cores, one core, pages)' {
+Describe 'A. the JSON file: the same bytes as the writer before (several cores, one core, pages)' -Tag 'none' {
     It 'rows in memory -- 0, 1, 3 and 600 rows: the file is the writer before''s, byte for byte' {
         foreach ($n in 0, 1, 3, 600) {
             $rows = New-FsRows -Count $n -Seed $n

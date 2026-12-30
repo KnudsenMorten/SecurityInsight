@@ -30,7 +30,7 @@
     request with an option the person CHOSE is bound to, while it cannot be taken (#1696): the answer then says Stop, and the
     container entrypoint ends the run before its engine (it would send the mail they switched off, or run every report). A
     request that only says who started the run never stops it -- nor any run of a job without options of its own: asset tagging
-    signs in as its own identity, which may read this table but not write it, so its claim is always refused.
+    signs in as its own identity; since 3.1.124 that one may take its request too (before, its claim was always refused).
     cfg.JobTriggerRequest HAS A TRIGGER (TR_JobTriggerRequest_Guard, AFTER UPDATE): SQL Server refuses an UPDATE ... OUTPUT on it
     without INTO, so every statement here that answers rows puts them in a table variable first. PS 5.1 safe.
 #>

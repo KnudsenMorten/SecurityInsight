@@ -19,11 +19,15 @@
     (Words / IsOpen / Armed / the confirmation text are kept equal; tests\pester\SIv3-V1Parity.Tests.ps1 compares them).
 #>
 
-$script:SIV1ParityWriteSwitches = @('SI_AssetTagging_Enabled', 'SI_AssetTagging_Apply', 'SI_Pro_AssetTagging_Apply')
-$script:SIV1ParitySource = 'the v2.2 import check: writes off after the import from v2.2'
-$script:SIV1ParitySleep = { param($s) Start-Sleep -Seconds $s }   # tests replace it
+# (3.1.116) read through functions, never $script:X: PowerShell resolves $script: at RUN time, in the script that CALLS the
+# function. Every engine in a container runs under container\Start-SIInContainer.ps1, which loaded this file (through the settings
+# layer) already: the engine's own load is skipped, so the switch list was EMPTY there (the check of a setting write asked
+# nothing) and the pause before the second read of the check was missing (one short database error = a read-only run).
+$script:SIV1ParitySleep = $null   # tests set it: { param($s) } instead of the pause
 
-function Get-SIV1ParityWriteSwitches { <# PURE. The tagging write switches the import turns off. #> @($script:SIV1ParityWriteSwitches) }
+function Get-SIV1ParityWriteSwitches { <# PURE. The tagging write switches the import turns off. #> @('SI_AssetTagging_Enabled', 'SI_AssetTagging_Apply', 'SI_Pro_AssetTagging_Apply') }
+function Get-SIV1ParitySource { <# PURE. What a row the import forced off says about itself. #> 'the v2.2 import check: writes off after the import from v2.2' }
+function Wait-SIV1Parity { <# The pause before the second read of the check. #> param([int]$Seconds) if ($script:SIV1ParitySleep) { & $script:SIV1ParitySleep $Seconds } else { Start-Sleep -Seconds $Seconds } }
 
 function Test-SIV1ParityValueOn {
     <# PURE. Does a stored or imported value switch ON? Only a real true (the catalog's rule; the C# V1Parity.IsOn). #>
@@ -49,7 +53,8 @@ function Test-SIV1ParityApplies {
        asset-tagging rule / config item, or a ServiceNow close-loop connector. No = a fresh install's import: nothing forced,
        no record (the gate stays away from an install that never ran v2.2). #>
     param([object[]]$SettingRows = @(), [object[]]$ItemRows = @(), [object[]]$Connectors = @())
-    if (@($SettingRows | Where-Object { $_ -and $script:SIV1ParityWriteSwitches -contains [string]$_.Name }).Count) { return $true }
+    $switches = @(Get-SIV1ParityWriteSwitches)
+    if (@($SettingRows | Where-Object { $_ -and $switches -contains [string]$_.Name }).Count) { return $true }
     if (@($ItemRows | Where-Object { $_ -and [string]$_.Kind -eq 'assettagging' }).Count) { return $true }
     if (@($Connectors | Where-Object { $_ -and $_.Disarmed }).Count) { return $true }
     $false
@@ -71,20 +76,21 @@ function Get-SIV1ParitySettingRows {
     $out = [System.Collections.Generic.List[object]]::new()
     $forced = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
+    $switches = @(Get-SIV1ParityWriteSwitches); $offSource = Get-SIV1ParitySource
     $off = { param([string]$Name, [string]$Scope, [string]$Was, $Line, [string]$From)
-        $out.Add([pscustomobject]@{ Name = $Name; Scope = $Scope; Value = $false; Line = $Line; Source = $script:SIV1ParitySource })
+        $out.Add([pscustomobject]@{ Name = $Name; Scope = $Scope; Value = $false; Line = $Line; Source = $offSource })
         $forced.Add([pscustomobject]@{ Name = $Name; Scope = $Scope; Was = $Was; From = $From })
         $seen[('{0}|{1}' -f $Name, $Scope).ToLowerInvariant()] = $true }
     foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
-        if ($script:SIV1ParityWriteSwitches -notcontains [string]$r.Name) { $out.Add($r); continue }
+        if ($switches -notcontains [string]$r.Name) { $out.Add($r); continue }
         & $off ([string]$r.Name) ([string]$r.Scope) $(if ($null -eq $r.Value) { '' } else { [string]$r.Value }) $r.Line 'files'
     }
-    foreach ($e in @($Existing | Where-Object { $null -ne $_ -and $script:SIV1ParityWriteSwitches -contains [string]$_.Name })) {
+    foreach ($e in @($Existing | Where-Object { $null -ne $_ -and $switches -contains [string]$_.Name })) {
         if ($seen.ContainsKey(('{0}|{1}' -f $e.Name, $e.Scope).ToLowerInvariant())) { continue }
         if (-not (Test-SIV1ParityValueOn $e.ValueJson)) { continue }
         & $off ([string]$e.Name) ([string]$e.Scope) (([string]$e.ValueJson).Trim()) $null 'database'
     }
-    foreach ($n in $script:SIV1ParityWriteSwitches) {
+    foreach ($n in $switches) {
         if ($seen.ContainsKey(('{0}|solution' -f $n).ToLowerInvariant())) { continue }
         & $off $n 'solution' '' $null 'files'
     }
@@ -283,7 +289,7 @@ function Resolve-SIV1ParityHold {
     try {
         $st = $null
         try { $st = Get-SIV1ParityStatus -Invoke $Invoke }
-        catch { & $script:SIV1ParitySleep 5; $st = Get-SIV1ParityStatus -Invoke $Invoke }   # once more: a transient error decides nothing
+        catch { Wait-SIV1Parity 5; $st = Get-SIV1ParityStatus -Invoke $Invoke }   # once more: a transient error decides nothing
         if (-not $st.Held) { return @{ Held = $false; Line = '' } }
         $line = ('{0}: READ-ONLY this run -- the v2.2 import check is open ({1}) and no admin has confirmed it; writes stay off after a v2.2 import until an admin confirms the open differences where the write is switched on (Settings, or the connector''s page)' -f $What, $st.Words)
     } catch {

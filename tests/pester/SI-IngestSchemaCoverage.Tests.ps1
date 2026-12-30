@@ -61,7 +61,7 @@ BeforeAll {
     }
 }
 
-Describe 'AUDIT #48 -- Get-RASchemaCoverageSample contract' {
+Describe 'AUDIT #48 -- Get-RASchemaCoverageSample contract' -Tag 'none' {
 
     It 'covers a column that appears ONLY on the last row -- the exact shape of the bug' {
         # AttackPath first appeared on row 2215 of 2216 in the real export.

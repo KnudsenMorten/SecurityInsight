@@ -106,7 +106,7 @@ AfterAll {
     foreach ($n in 'SI_SPN_TenantId', 'AzureTenantId', 'TenantId') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
 }
 
-Describe 'the knock: JSON shape and field names' {
+Describe 'the knock: JSON shape and field names' -Tag 'none' {
     BeforeEach { Reset-World }
     It 'a first knock sends exactly product, version, tenantId, installId -- in that order -- and nothing optional that is not set' {
         $r = Run

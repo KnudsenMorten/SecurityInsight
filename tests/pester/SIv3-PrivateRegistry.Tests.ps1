@@ -64,7 +64,7 @@ BeforeAll {
 
 AfterAll { Remove-SIArmStore }
 
-Describe 'the registry of a private install: its create body (rule 11b)' {
+Describe 'the registry of a private install: its create body (rule 11b)' -Tag 'none' {
     It 'Premium, public access Disabled, trusted Azure services allowed, admin user OFF -- from the first create' {
         $b = Get-SIPrivateRegistryBody -Location 'westeurope'
         $b.sku.name | Should -Be 'Premium'

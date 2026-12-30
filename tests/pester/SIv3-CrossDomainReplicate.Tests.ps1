@@ -65,7 +65,7 @@ ExposureGraphNodes
     }
 }
 
-Describe 'EG-side filter off: every bucket carries every row of every CL lookup (#401)' {
+Describe 'EG-side filter off: every bucket carries every row of every CL lookup (#401)' -Tag 'none' {
     BeforeEach {
         Reset-HybridState
         Mock Invoke-LogAnalyticsKqlQuery { if ($Query -match 'Source_AadDeviceId') { $script:SourceRows } else { $script:TargetRows } }

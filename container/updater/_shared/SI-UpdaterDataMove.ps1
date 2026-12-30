@@ -1419,6 +1419,13 @@ function Get-SIDataMoveJobPointer {
     [pscustomobject]@{ Server = (& $pick 'SI_ProSqlServer' $Default.Server); Database = (& $pick 'SI_ProSqlDatabase' $Default.Database); KeyVault = (& $pick 'SI_KeyVaultName' $Default.KeyVault) }
 }
 
+function Test-SIDataMoveOwnSettingsJob {
+    <# PURE. #1853: a job whose WHOLE settings one step of its own writes and compares (the support query job): it reads no
+       install setting, so it needs no pointer -- one put on it was reported on every update as changed outside SecurityInsight. #>
+    param([AllowEmptyString()][string]$Name)
+    "$Name" -ieq 'caj-si-support-query'
+}
+
 function Test-SIDataMoveJobHasPointer {
     <# PURE. Does the job carry the pointer -Pointer names (SI_SQL_SERVER / SI_SQL_DATABASE, SI_KEY_VAULT when given)? #>
     param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)]$Pointer)
@@ -1757,7 +1764,9 @@ function Invoke-SIDataMovePreRoll {
     param([Parameter(Mandatory)][hashtable]$Seams, $Store, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Catalog, [string[]]$Retired = @(), [Parameter(Mandatory)][string]$Root,
           [Parameter(Mandatory)][string]$Release, [string[]]$EngineJobs = @(), $Default, [switch]$Apply, $Reads, [datetime]$NowUtc = [datetime]::UtcNow,
           # S3 (review 3.1.112): the caller's ONE job list (the same list its -EngineJobs come from); not given = read here (named -JobList: PowerShell names ignore case, and $jobs is this function's own)
-          [AllowEmptyCollection()][object[]]$JobList)
+          [AllowEmptyCollection()][object[]]$JobList,
+          # 3.1.115 review 2 B-N2: this run's OWN place @{ jobsSubscriptionId; jobsResourceGroup; acr } (Invoke-SIDataMoveTopology)
+          [System.Collections.IDictionary]$Place)
     $log = if ($Seams['Log']) { $Seams.Log } else { { param($m) Write-Host $m } }
     $say = { param($m) & $log ('settings move: ' + $m) }
     $hold = { param($code, $text, $diffs) [pscustomobject]@{ Hold = $true; Code = $code; Text = $text; Differences = @($diffs); State = 'held' } }
@@ -1784,6 +1793,7 @@ function Invoke-SIDataMovePreRoll {
             $dflt = if ($Default) { $Default } else { [pscustomobject]@{ Server = ''; Database = ''; KeyVault = '' } }
             foreach ($n in @($EngineJobs)) {
                 $j = $byName[$n]; if (-not $j) { continue }
+                if (Test-SIDataMoveOwnSettingsJob -Name $n) { continue }
                 $ptr = Get-SIDataMoveJobPointer -Job $j -Default $dflt
                 if (-not $ptr.Server -or -not $ptr.Database) { return (& $could ('find the database for the job {0}' -f $n)) }
                 $ptrOf[$n] = $ptr
@@ -1821,9 +1831,24 @@ function Invoke-SIDataMovePreRoll {
         # a waiting row that does not pass the check stays in the record, but is no setting of this install: not planned, not written
         $byName = Get-SIWaitingSettingMap -Catalog $Catalog; $passOver = @{}
         foreach ($k in @($heldNow.Keys)) { $bad = Get-SIWaitingSettingProblem -Row $heldNow[$k] -ByName $byName; if ($bad) { $passOver[$k] = $true; & $say ('{0} ({1}) is in the move''s record and is passed over: {2}' -f $heldNow[$k].n, $heldNow[$k].s, $bad) } }
+        # DATA-SI3-043: the install's topology into the install record -- once, compare-or-hold. AFTER the steps above (a held update
+        # leaves the old release running: it must not meet a setting it refuses, and an unreadable record holds) and BEFORE "moved already": the
+        # settings move is done on a 3.1.112 install, the topology still comes in once (nothing below has run when it holds).
+        # (3.1.115, with review 3.1.114 N2) COMPARED here, WRITTEN ($topoWrite) only when the settings move does not hold: a
+        # held update leaves the install record as it was. -Connected $null: the route is not known yet, the text names both cases
+        $topo = Invoke-SIDataMoveTopology -Store $Store -Jobs @($jobs) -Release $Release -TopologyLogger $(if ($Apply) { $null } else { $say }) -By $script:SIDataMoveBy -NowUtc $NowUtc -Connected $null -Place $Place
+        # (review 2 B-N1) -LeaveOpen: the values are written, topologyMovedRelease only by $topoDone -- after the LAST point where
+        # this step can still hold (the pointer, the record with the settings that wait). A held try compares again next time, so a job value corrected meanwhile counts
+        $topoWrite = { Invoke-SIDataMoveTopology -Store $Store -Jobs @($jobs) -Release $Release -Apply -LeaveOpen -TopologyLogger $say -By $script:SIDataMoveBy -NowUtc $NowUtc -Connected $null -Place $Place }
+        $topoDone = { if ($Apply -and $topo.State -eq 'written') { $td = Complete-SIDataMoveTopology -Store $Store -Release $Release -TopologyLogger $say -By $script:SIDataMoveBy; if ($td.Hold) { return (& $hold $td.Code $td.Text $td.Differences) } }; $null }
+        # a difference: logged and kept in cfg.DataMoveResult by the writing call (it writes no record key when it holds)
+        if ($topo.Hold -and $Apply) { if ($topo.Code -eq 'si-upd-0828') { $topo = & $topoWrite } else { & $say $topo.Text } }
+        if ($topo.Hold) { return (& $hold $topo.Code $topo.Text $topo.Differences) }
         if ($prior -and [string]$prior.state -in 'compared', 'done' -and (Test-SIDataMoveVersionAtLeast -Version $Release -Release ([string]$prior.release))) {
             & $say ('moved already (release {0}) -- the database holds the settings; nothing is imported again' -f $prior.release)
+            if ($Apply -and $topo.State -eq 'compared') { $topo = & $topoWrite; if ($topo.Hold) { return (& $hold $topo.Code $topo.Text $topo.Differences) } }
             $ph = & $pointerStep; if ($ph) { return $ph }
+            $th = & $topoDone; if ($th) { return $th }
             return [pscustomobject]@{ Hold = $false; Code = ''; Text = ''; Differences = @(); State = [string]$prior.state }
         }
         # b. the snapshot (append-only; names only for Key Vault references)
@@ -1899,6 +1924,8 @@ function Invoke-SIDataMovePreRoll {
         try { $early = & $extraOf $virtualRows $false $(if ($plan.Ring.Present) { $plan.Ring.Ring } else { $null }) } catch { return (& $could ('keep the install''s wiring ({0})' -f $_.Exception.Message)) }
         $preHeld = @(Get-SIDataMoveCompare -Plan $plan -RowsAfter $virtualRows -Catalog $Catalog -Extra (@($early.Derived) + @($early.Wire)) | Where-Object { -not $_.Same }).Count -gt 0
         if ($preHeld) { & $say 'a value differs -- nothing is imported or written (the update is held below)' }
+        # DATA-SI3-043: nothing holds -- the topology into the install record, before the first setting is imported
+        elseif ($Apply -and $topo.State -eq 'compared') { $topo = & $topoWrite; if ($topo.Hold) { return (& $hold $topo.Code $topo.Text $topo.Differences) } }
         # d. the import (an existing row is never changed)
         $written = 0; $kept = 0; $waiting = 0
         if ($Apply -and -not $preHeld) {
@@ -1990,6 +2017,8 @@ FROM OPENJSON(@Rows) WITH (n NVARCHAR(400) '$.n', s NVARCHAR(200) '$.s', b NVARC
             try { Set-SIDataMoveStateHeld -Store $Store -State $st -Held @($heldNow.Values) } catch { if ($heldNow.Count) { return (& $could ('keep the settings that wait for this release ({0})' -f $_.Exception.Message)) } }
             try { if (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) { $null = Write-SIAuditEvent -Store $Store -Action 'settings.data-move.import' -Actor $script:SIDataMoveBy -ActorSource 'setup' -NoAttribution -Target 'cfg.Setting' -Reason ('DATA-SI3-B004 move {0}' -f $moveId) -After ([ordered]@{ written = $written; kept = $kept; compared = @($result).Count; differences = 0 }) } } catch { }
         }
+        # DATA-SI3-043: the very last -- the save above can hold too (settings that wait); a held try compares the topology again
+        $th = & $topoDone; if ($th) { return $th }
         [pscustomobject]@{ Hold = $false; Code = ''; Text = ''; Differences = @(); State = $(if ($Apply) { 'done' } else { 'compared' }) }
     } catch {
         & $could ('finish ({0})' -f $_.Exception.Message)
@@ -2101,4 +2130,174 @@ function Invoke-SIDataMovePostRoll {
         if ($script:SIDataMoveStripOn) { $out.Strip = Invoke-SIDataMoveStrip -Seams $Seams -Store $Store -Root $Root -Release $Release -JobNames @($UpdaterJob) -Reads $Reads -Apply }   # expand first: OFF in 3.1.112
     } catch { }
     $out
+}
+
+# ===================================================================================================================
+#  DATA-SI3-043 -- THE INSTALL'S TOPOLOGY INTO THE INSTALL RECORD (framework DATA-IN-SQL-1 point 3)
+# ===================================================================================================================
+# Every job carried where the install's parts are (SI_FLOW_* / SI_JOBS_*, SI_STORAGE_ACCOUNT, SI_WORKSPACE_RESOURCEID, SI_DCE_NAME,
+# SI_DCR_RESOURCEGROUP, the updater's SI_UPDATER_*). This release reads them from cfg.InstallState 'InstallNames' only
+# (engine\_shared\SI-InstallNames.ps1 Get-SIInstallTopology). Before a job gets it, the values the jobs carry are imported
+# ONCE (fill only: a key the record already names is never changed) and compared; any difference HOLDS the update exactly
+# like the settings move (si-upd-0828). The values stay on the jobs, unread, for a rollback (expand first, contract later).
+function Get-SIDataMoveTopologyNames {
+    <# PURE. Record key -> the job values that carried it: THE one list (Get-SIInstallTopologyKeys) plus the role names the
+       updater job carried (Get-SIInstallNameVariable: web / mcp / updater). Empty when SI-InstallNames.ps1 is not loaded. #>
+    $m = [ordered]@{}
+    if (Get-Command -Name Get-SIInstallTopologyKeys -ErrorAction SilentlyContinue) { $tk = Get-SIInstallTopologyKeys; foreach ($k in @($tk.Keys)) { $m[[string]$k] = [string[]]@($tk[$k]) } }
+    if (Get-Command -Name Get-SIInstallNameVariable -ErrorAction SilentlyContinue) { foreach ($r in 'web', 'mcp', 'updater') { $v = Get-SIInstallNameVariable -Role $r; if ($v) { $m[$r] = [string[]]@($v) } } }
+    $m
+}
+
+function Get-SIDataMoveTopologyValues {
+    <# PURE. What the jobs (-Jobs, ARM shape) carry per record key: key -> distinct values (case-insensitive; a Key Vault
+       reference is never read). A key no job carries is left out. #>
+    param([AllowEmptyCollection()][object[]]$Jobs = @())
+    $names = Get-SIDataMoveTopologyNames
+    $bag = [ordered]@{}
+    foreach ($j in @($Jobs | Where-Object { $_ })) {
+        $env = @(Get-SIDataMoveJobEnv -Job $j)
+        foreach ($k in @($names.Keys)) {
+            foreach ($e in @($env | Where-Object { -not $_.SecretRef -and @($names[$k]) -contains $_.Name })) {
+                $v = "$($e.Value)".Trim(); if (-not $v) { continue }
+                if (-not $bag.Contains($k)) { $bag[$k] = New-Object System.Collections.Generic.List[string] }
+                if (-not @($bag[$k] | Where-Object { [string]::Equals($_, $v, [StringComparison]::OrdinalIgnoreCase) }).Count) { $bag[$k].Add($v) }
+            }
+        }
+    }
+    ConvertTo-SIDataMoveNameValues -Bag $bag
+}
+
+function Invoke-SIDataMoveTopology {
+    <#
+        The topology step of the pre-roll (Invoke-SIDataMovePreRoll, BEFORE its "moved already" return: the settings move of
+        3.1.112 is done, this one still has to run once). -Store: the Pro database; -Jobs: every job (ARM shape); -Apply: write
+        (without it: the plan and the compare only). Once a clean compare recorded topologyMovedRelease in the record, it does
+        nothing again. Returns @{ Hold; Code; Text; Differences; State (moved | done | compared | held) }. Never throws: a record
+        that cannot be read or written = a hold si-upd-0829 (nothing changed on any job). -Connected: the hold text's
+        (Get-SIDataMoveHoldText).
+        3.1.115 review 2: -LeaveOpen (B-N1) = written and compared, but topologyMovedRelease is NOT recorded (State 'written'): the
+        caller does that last (Complete-SIDataMoveTopology). -Place (B-N2) = the updating run's own subscription / resource group /
+        registry (record key -> value): what the jobs carry, or the record already names, must be the same -- another value holds.
+        Two things are left on purpose: after a ROLLBACK the record keeps topologyMovedRelease, because the jobs' old values are not
+        written any more and may rightly differ from it (Get-SIDataMoveTopologyDrift names a difference that matters, every day); and
+        a topology difference holds BEFORE the settings are compared, so both kinds of difference can take two updates to show --
+        nothing is written in between, and the settings compare needs the place to be right.
+    #>
+    param($Store, [AllowEmptyCollection()][object[]]$Jobs = @(), [Parameter(Mandatory)][string]$Release, [switch]$Apply, [scriptblock]$TopologyLogger,
+          [string]$By = 'data-move', [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()]$Connected = $true, [switch]$LeaveOpen, [System.Collections.IDictionary]$Place)
+    # (named so that a caller's own $log / $say, resolved by dynamic scope inside the block it passes, never finds ours: PowerShell
+    # names ignore case -- a parameter $Log here made the pre-roll's $say call itself until the call depth overflowed)
+    $topoSay = { param($m) if ($TopologyLogger) { & $TopologyLogger ('the install''s topology: ' + $m) } }
+    $res = { param($h, $c, $t, $d, $s) [pscustomobject]@{ Hold = $h; Code = $c; Text = $t; Differences = @($d); State = $s } }
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return (& $res $false '' '' @() 'none') }
+        $rec = Get-SIDataMoveInstallRecord -Store $Store
+        $moved = Get-SIDataMoveRecordProp -Record $rec -Key 'topologyMovedRelease'
+        if ($moved) { & $topoSay ('in the install record since {0}' -f $moved); return (& $res $false '' '' @() 'moved') }
+        $vals = Get-SIDataMoveTopologyValues -Jobs $Jobs
+        # 1. the plan and the compare BEFORE anything is written: a difference holds with nothing changed
+        $rows = New-Object System.Collections.Generic.List[object]
+        $toWrite = [ordered]@{}
+        foreach ($kk in @($vals.Keys)) {
+            $k = [string]$kk; $v = [string[]]@($vals[$k])
+            # 3.1.115 review B-S1: a job value that does not fit its key's format (Get-SIInstallTopology's rule) is never imported
+            # -- named in the log, left out as if no job carried it
+            if ((Get-Command -Name Test-SIInstallTopologyValue -ErrorAction SilentlyContinue) -and (Get-SIInstallTopologyKeys).Contains($k)) {
+                $bad = @($v | Where-Object { -not (Test-SIInstallTopologyValue -Key $k -Value $_) })
+                if ($bad.Count) {
+                    & $topoSay ('not imported: {0} -- the jobs carry {1}, which is not a valid {0} value' -f $k, ($bad -join ' | '))
+                    $v = [string[]]@($v | Where-Object { Test-SIInstallTopologyValue -Key $k -Value $_ })
+                    if (-not $v.Count) { continue }
+                }
+            }
+            $have = Get-SIDataMoveRecordProp -Record $rec -Key $k
+            $src = 'install record ' + $k
+            if ($v.Count -ne 1) {
+                $rows.Add([pscustomobject]@{ Name = $k; Scope = 'install'; Before = ($v -join ' | '); BeforeSource = 'jobs'; After = $have; AfterSource = $src; Same = $false; Why = 'the jobs carry different values -- one install has one'; Where = 'support' })
+                continue
+            }
+            if (-not $have) { $toWrite[$k] = $v[0]; $have = $v[0]; $src += ' (written by the move)' }
+            $same = [string]::Equals($have, $v[0], [StringComparison]::OrdinalIgnoreCase)
+            $rows.Add([pscustomobject]@{ Name = $k; Scope = 'install'; Before = $v[0]; BeforeSource = 'jobs'; After = $have; AfterSource = $src; Same = $same
+                                         Why = $(if ($same) { '' } else { 'the install record already names another value -- it is not changed' }); Where = 'support' })
+        }
+        # (review 2 B-N2) the place this update itself runs in: a value of the jobs, or one the record names, that is another one
+        foreach ($pk in @($(if ($Place) { $Place.Keys }))) {
+            $k = [string]$pk; $own = "$($Place[$pk])".Trim(); if (-not $own) { continue }
+            $row = @($rows | Where-Object { $_.Name -eq $k }) | Select-Object -First 1
+            if ($row) {
+                if ($row.Same -and -not [string]::Equals([string]$row.Before, $own, [StringComparison]::OrdinalIgnoreCase)) { $row.Same = $false; $row.After = $own; $row.AfterSource = 'this update''s own place'; $row.Why = 'the update itself runs with another value' }
+                continue
+            }
+            $have = Get-SIDataMoveRecordProp -Record $rec -Key $k
+            if ($have -and -not [string]::Equals($have, $own, [StringComparison]::OrdinalIgnoreCase)) {
+                $rows.Add([pscustomobject]@{ Name = $k; Scope = 'install'; Before = $have; BeforeSource = 'install record ' + $k; After = $own; AfterSource = 'this update''s own place'; Same = $false; Why = 'the update itself runs with another value'; Where = 'support' })
+            }
+        }
+        $diffs = @($rows | Where-Object { -not $_.Same })
+        # 2. no difference: the keys the record lacks are written (fill only) and READ BACK -- what was read back is compared
+        $written = 0
+        if ($Apply -and -not $diffs.Count -and $toWrite.Count) {
+            foreach ($k in @($toWrite.Keys)) { $null = & $Store.Invoke (Get-SIDataMoveRecordMergeSql) ([ordered]@{ Key = ('$.' + $k); KeyValue = [string]$toWrite[$k]; By = $By }) 'nonquery'; $written++ }
+            $back = Get-SIDataMoveInstallRecord -Store $Store
+            foreach ($r in $rows) {
+                $now = Get-SIDataMoveRecordProp -Record $back -Key $r.Name
+                if (-not [string]::Equals($now, [string]$r.Before, [StringComparison]::OrdinalIgnoreCase)) { $r.After = $now; $r.Same = $false; $r.Why = 'the install record does not read back what was written' }
+            }
+            $diffs = @($rows | Where-Object { -not $_.Same })
+        }
+        foreach ($d in $diffs) { & $topoSay ('differs: {0} -- the jobs {1}, the install record {2}{3}' -f $d.Name, $d.Before, $(if ($d.After) { $d.After } else { '(none)' }), $(if ($d.Why) { ' -- ' + $d.Why } else { '' })) }
+        if ($Apply -and $rows.Count) {
+            $moveId = '{0}-topology-{1}' -f $Release, $NowUtc.ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture)
+            $resJson = ConvertTo-Json -InputObject @($rows | ForEach-Object { [ordered]@{ n = $_.Name; s = $_.Scope; b = (ConvertTo-SIDataMoveCanonicalJson $_.Before); bs = $_.BeforeSource; a = (ConvertTo-SIDataMoveCanonicalJson $_.After); as = $_.AfterSource; same = $(if ($_.Same) { 1 } else { 0 }) } }) -Depth 4 -Compress
+            $null = & $Store.Invoke @'
+INSERT cfg.DataMoveResult (MoveId, Name, Scope, BeforeJson, BeforeSource, AfterJson, AfterSource, Same)
+SELECT @MoveId, LEFT(j.n, 128), LEFT(j.s, 64), j.b, LEFT(j.bs, 64), j.a, LEFT(j.[as], 64), j.same
+FROM OPENJSON(@Rows) WITH (n NVARCHAR(400) '$.n', s NVARCHAR(200) '$.s', b NVARCHAR(MAX) '$.b', bs NVARCHAR(200) '$.bs', a NVARCHAR(MAX) '$.a', [as] NVARCHAR(200) '$.as', same BIT '$.same') AS j;
+'@ ([ordered]@{ MoveId = $moveId; Rows = $resJson }) 'nonquery'
+        }
+        & $topoSay ('{0} value(s) compared, {1} written, {2} differ' -f $rows.Count, $written, $diffs.Count)
+        if ($diffs.Count) { return (& $res $true 'si-upd-0828' (Get-SIDataMoveHoldText -Differences $diffs -Connected $Connected) $diffs 'held') }
+        if (-not $Apply) { return (& $res $false '' '' @() 'compared') }
+        if ($LeaveOpen) { return (& $res $false '' '' @() 'written') }
+        Complete-SIDataMoveTopology -Store $Store -Release $Release -TopologyLogger $TopologyLogger -By $By
+    } catch {
+        & $topoSay ('could not be recorded ({0}) -- nothing was changed; the next nightly update tries again' -f $_.Exception.Message)
+        & $res $true 'si-upd-0829' ('the update is held: the settings move could not record the install''s topology ({0}); nothing was changed -- the next nightly update tries again' -f $_.Exception.Message) @() 'held'
+    }
+}
+
+function Complete-SIDataMoveTopology {
+    <# The topology's import is DONE: topologyMovedRelease = -Release in the install record (3.1.115 review 2 B-N1: the last thing the
+       settings move writes there, once nothing can hold any more). Returns Invoke-SIDataMoveTopology's answer: State 'done', or a
+       hold si-upd-0829 when it cannot be written (the next update compares and records it again). Never throws. #>
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Release, [scriptblock]$TopologyLogger, [string]$By = 'data-move')
+    try {
+        $null = & $Store.Invoke (Get-SIDataMoveRecordMergeSql) ([ordered]@{ Key = '$.topologyMovedRelease'; KeyValue = $Release; By = $By }) 'nonquery'
+        [pscustomobject]@{ Hold = $false; Code = ''; Text = ''; Differences = @(); State = 'done' }
+    } catch {
+        if ($TopologyLogger) { & $TopologyLogger ('the install''s topology: its import could not be recorded as done ({0}) -- the next nightly update tries again' -f $_.Exception.Message) }
+        [pscustomobject]@{ Hold = $true; Code = 'si-upd-0829'; Differences = @(); State = 'held'
+                           Text = ('the update is held: the settings move could not record the install''s topology as moved ({0}); no container was changed to the new version -- the next nightly update tries again' -f $_.Exception.Message) }
+    }
+}
+
+function Get-SIDataMoveTopologyDrift {
+    <# PURE. 3.1.115 review 2 (L2): a job starts with its OWN values for where the data goes (the storage account, the workspace, the
+       data collection endpoint and rule group) before the database is open; everything after reads the install record. Once the
+       import is done (topologyMovedRelease) the two must stay the same: the differences @{ Key; Job; Carries; Record }, none =
+       an empty list. A key the record or the job does not name, and a Key Vault reference, is no difference. #>
+    param([AllowEmptyCollection()][object[]]$Jobs = @(), [AllowNull()]$Record)
+    if (-not (Get-SIDataMoveRecordProp -Record $Record -Key 'topologyMovedRelease')) { return }
+    foreach ($j in @($Jobs | Where-Object { $_ })) {
+        $vals = Get-SIDataMoveTopologyValues -Jobs @($j)
+        foreach ($k in 'storageAccount', 'workspaceResourceId', 'dceName', 'dcrResourceGroup') {
+            $have = Get-SIDataMoveRecordProp -Record $Record -Key $k
+            if (-not $have -or -not $vals.Contains($k)) { continue }
+            foreach ($v in @($vals[$k])) {
+                if (-not [string]::Equals([string]$v, $have, [StringComparison]::OrdinalIgnoreCase)) { [pscustomobject]@{ Key = $k; Job = [string]$j.name; Carries = [string]$v; Record = $have } }
+            }
+        }
+    }
 }

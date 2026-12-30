@@ -103,7 +103,7 @@ BeforeAll {
     function script:Read-Live { Read-SILiveIdentities -Rest $script:Rest -SubscriptionId $script:Sub -ResourceGroup $script:Rg }
 }
 
-Describe 'the resource group''s identity list (Read-SILiveIdentities)' {
+Describe 'the resource group''s identity list (Read-SILiveIdentities)' -Tag 'none' {
     It 'every page is read (nextLink); Ok, every id in the set' {
         $script:World = New-World
         $l = Read-Live

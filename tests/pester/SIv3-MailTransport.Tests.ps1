@@ -40,7 +40,7 @@ BeforeAll {
     $script:Shared = @{ SI_Mail_Mode = 'sharedMailbox'; SI_Mail_From = 'securityinsight@contoso.example'; SI_Mail_ProbeMailbox = 'someone@contoso.example' }
 }
 
-Describe 'the mode' {
+Describe 'the mode' -Tag 'none' {
     It '<V> / SmtpServer <S> -> <Mode> (<Source>)' -ForEach @(
         @{ V = 'sharedMailbox'; S = '';      Mode = 'sharedMailbox'; Source = 'setting' }
         @{ V = 'SHARED';        S = '';      Mode = 'sharedMailbox'; Source = 'setting' }

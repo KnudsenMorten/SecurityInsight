@@ -85,6 +85,7 @@ BeforeAll {
             Resources = $resources
             RoleDefs  = @($roleDefs)
             Assigned  = New-Object System.Collections.Generic.List[object]   # the app role assignments the identity holds
+            RolesGiven = New-Object System.Collections.Generic.List[object]; Lost = $false   # the Azure roles written; Lost = a write that never reads back
             Deny      = @()                                                   # appRoleIds Microsoft Graph refuses (403)
             Override  = $null                                                 # { param($Method, $Uri, $Body) } -> a response, or $null to go on
             Identity  = [pscustomobject]@{
@@ -146,8 +147,8 @@ BeforeAll {
             if ($u.Host -eq 'management.azure.com') {
                 if ($verb -eq 'GET' -and $path -match '/userAssignedIdentities/[^/]+$') { return (& $resp 200 $w.Identity) }
                 if ($verb -eq 'GET' -and $path -match '/providers/Microsoft\.Authorization/roleDefinitions$') { return (& $resp 200 @{ value = @($w.RoleDefs) }) }
-                if ($verb -eq 'GET' -and $path -match '/providers/Microsoft\.Authorization/roleAssignments$') { return (& $resp 200 @{ value = @() }) }
-                if ($verb -eq 'PUT' -and $path -match '/providers/Microsoft\.Authorization/roleAssignments/([^/]+)$') { return (& $resp 201 @{ id = $path; name = $Matches[1]; properties = @{ scope = 'x' } }) }
+                if ($verb -eq 'GET' -and $path -match '/providers/Microsoft\.Authorization/roleAssignments$') { return (& $resp 200 @{ value = @($w.RolesGiven.ToArray()) }) }
+                if ($verb -eq 'PUT' -and $path -match '/providers/Microsoft\.Authorization/roleAssignments/([^/]+)$') { $gn = $Matches[1]; $gp = ($text | ConvertFrom-Json).properties; if (-not $w.Lost) { $w.RolesGiven.Add([pscustomobject]@{ id = $path; name = $gn; properties = [pscustomobject]@{ principalId = [string]$gp.principalId; roleDefinitionId = [string]$gp.roleDefinitionId; scope = ($path -replace '/providers/Microsoft\.Authorization/roleAssignments/.*$', '') } }) }; $null = $path -match '/roleAssignments/([^/]+)$'; return (& $resp 201 @{ id = $path; name = $Matches[1]; properties = @{ scope = 'x' } }) }
             }
             if ($verb -eq 'GET') { return (& $resp 200 '{"value":[]}') }
             return (& $resp 200 '{}')
@@ -183,7 +184,7 @@ AfterAll {
     $env:SI_SCRIPT_RUN_QUIET = $script:QuietBefore
 }
 
-Describe 'setup inside an Invardia Support session: the session is the sign-in and every call is recorded' {
+Describe 'setup inside an Invardia Support session: the session is the sign-in and every call is recorded' -Tag 'none' {
     BeforeEach {
         Remove-FakeSession
         Reset-SIState
@@ -483,6 +484,15 @@ Describe 'setup\Grant-SIIdentity.ps1 inside a Support session, for a user-assign
         $r.ExitCode | Should -Be 0
         $global:SISupportTestWorld.TokenAsks.Count | Should -Be 0
         Should -Invoke Invoke-SIAzRestHttp -Times 0 -Exactly
+    }
+    It '#1862: an Azure role that was written but never reads back is not called granted, and counts as missing' {
+        $global:SISupportTestWorld.Lost = $true
+        $p = $script:Uami.Clone(); $p.WorkspaceResourceId = "/subscriptions/$($script:Sub)/resourceGroups/rg-si/providers/Microsoft.OperationalInsights/workspaces/law-si"; $p.Apply = $true
+        $r = Invoke-Grant $p
+        $r.Text | Should -Match '\[NO-READ\]\s+Log Analytics Reader\s+on '
+        $r.Text | Should -Not -Match '\[granted\]\s+Log Analytics Reader'
+        $r.Text | Should -Match 'permission\(s\) granted now, read back'
+        $r.ExitCode | Should -Be 1
     }
     It 'GRANT-READ-1 (3.0.34): a 403 reading AND making the grant at the tenant root management group is UNKNOWN -- a customer task naming scope, role and identity -- and the script goes on' {
         # live 2026-11-04 (a private install): this one read stopped the whole install

@@ -22,7 +22,7 @@ BeforeAll {
     $script:History = @('RELEASENOTES.md', 'docs/REQUIREMENTS.md', 'docs/V3-HANDOFF.md', 'docs/TESTS.md', 'tests/pester/SIv3-RetiredV2SetupScripts.Tests.ps1')
 }
 
-Describe 'the retired v2 setup scripts stay retired (#755)' {
+Describe 'the retired v2 setup scripts stay retired (#755)' -Tag 'none' {
     It '<_> is not in the tree' -ForEach @('Setup-SecurityInsight.ps1', 'setup\Validate-SIPermissions.ps1', (Join-Path (Get-SIProPartRelative -Name 'release.kit' -Windows) 'script-docs\Validate-SIPermissions.doc.json')) {
         Test-Path -LiteralPath (Join-Path $script:SIRoot $_) | Should -BeFalse -Because 'retired in v3 (#755): v3 installs with the guided install and grants with Grant-SIIdentity'
     }

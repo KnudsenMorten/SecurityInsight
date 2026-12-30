@@ -37,7 +37,7 @@ BeforeAll {
     }
 }
 
-Describe 'the setting SI_Pro_StaleDataWarnHours' {
+Describe 'the setting SI_Pro_StaleDataWarnHours' -Tag 'none' {
     It 'default 36, 0 = off, any whole number >= 0 kept, anything else the default' {
         Get-SIStaleDataWarnHours $null | Should -Be 36
         Get-SIStaleDataWarnHours '' | Should -Be 36

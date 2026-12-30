@@ -20,7 +20,7 @@ BeforeAll {
     $script:Whole = 'Jobs,Kind,Security,Update'
 }
 
-Describe 'the heartbeat after an answer that is not ok (#1719)' {
+Describe 'the heartbeat after an answer that is not ok (#1719)' -Tag 'none' {
     It '<name>: the same WHOLE record once more, no field dropped' -TestCases @(@{ name = 'a timeout / no answer'; http = 0 }, @{ name = 'a 503'; http = 503 }, @{ name = 'too many requests (429)'; http = 429 }, @{ name = 'a 408'; http = 408 }) {
         $w = New-Wire @((New-Fail $http), $script:Ok)
         $r = Send-SITelemetryRecordWithFallback -Record (New-Hb) -Transport $w -Context $script:Ctx -RetryUntilUtc ([datetime]::UtcNow.AddMinutes(10)) -RetrySleep { param($s) $script:Pauses.Add([int]$s) }

@@ -93,7 +93,7 @@ AfterAll {
     if ($script:Sha1) { $script:Sha1.Dispose() }
 }
 
-Describe '#1557 (1) the REAL sub-slice pass: a slice whose key-cut lookups never shrink is ONE named loss, the rest of the report is kept' {
+Describe '#1557 (1) the REAL sub-slice pass: a slice whose key-cut lookups never shrink is ONE named loss, the rest of the report is kept' -Tag 'none' {
     BeforeAll {
         $base = New-Fixture -Devices 2000
         # the live shape: ONE admin account signs in to every device, so its slice carries every device key at any slice count;

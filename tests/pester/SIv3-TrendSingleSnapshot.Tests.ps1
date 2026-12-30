@@ -16,7 +16,7 @@ BeforeAll {
     function script:Dims($rows) { @($rows | ForEach-Object { $_.Dimension }) }
 }
 
-Describe 'opened/closed need two snapshots' {
+Describe 'opened/closed need two snapshots' -Tag 'none' {
     It 'ONE snapshot: the denominators are written, the counts are NOT (they used to be a measured 0/0)' {
         $rows = @(New-SITrendWeeklyRows -CollectionTime ([datetime]'2026-09-28') -RunId 'r' `
                     -Week ([datetime]'2026-09-21') -HasData $true -Snapshots 1 `

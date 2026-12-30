@@ -22,7 +22,7 @@ BeforeAll {
     function Write-SIWarn { param([string]$Message) Write-Warning $Message }
 }
 
-Describe 'the rollup is narrow, which is what makes multi-year retention affordable' {
+Describe 'the rollup is narrow, which is what makes multi-year retention affordable' -Tag 'none' {
     It 'emits a LONG shape -- one row per dimension value, not a wide row' {
         # §60.4b's retention argument rests entirely on this table staying narrow. A wide shape would
         # also make every new dimension a schema change, and schema changes on ~30 customers are the

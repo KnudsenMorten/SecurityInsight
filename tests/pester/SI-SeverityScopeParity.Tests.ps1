@@ -46,7 +46,7 @@ BeforeAll {
     $script:FullTier     = @('Critical - tier 0', 'High - tier 1', 'Medium - tier 2', 'Low - tier 3')
 }
 
-Describe 'every shipped report scopes the FULL severity ladder' {
+Describe 'every shipped report scopes the FULL severity ladder' -Tag 'none' {
 
     It 'the catalog parses and carries the expected number of reports' {
         $script:Reports.Count | Should -BeGreaterThan 100

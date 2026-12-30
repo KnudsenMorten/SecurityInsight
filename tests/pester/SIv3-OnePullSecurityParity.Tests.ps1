@@ -125,7 +125,7 @@ AfterAll {
     $global:SIFullAssetPropertiesState = $null
 }
 
-Describe 'Graph sources: the security level asks exactly what it always asked; full asks ONCE for the same fields plus the rest' {
+Describe 'Graph sources: the security level asks exactly what it always asked; full asks ONCE for the same fields plus the rest' -Tag 'none' {
 
     BeforeEach {
         $script:Calls.Clear()

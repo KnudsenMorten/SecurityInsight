@@ -22,7 +22,7 @@ BeforeAll {
     }
 }
 
-Describe 'Data-model customer text' {
+Describe 'Data-model customer text' -Tag 'none' {
     It 'finds the shipped data-model templates' {
         $script:Files.Count | Should -BeGreaterThan 5
     }

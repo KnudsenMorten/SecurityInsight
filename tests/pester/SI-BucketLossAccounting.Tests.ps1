@@ -51,7 +51,7 @@ BeforeAll {
     function script:Write-Err2 { param([string]$m) [void]$script:Emitted.Add($m) }
 }
 
-Describe 'the accounting helpers' {
+Describe 'the accounting helpers' -Tag 'none' {
 
     BeforeEach {
         $script:Emitted = New-Object System.Collections.Generic.List[string]

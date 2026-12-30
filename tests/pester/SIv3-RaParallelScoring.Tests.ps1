@@ -103,7 +103,7 @@ AfterAll {
     function script:Write-Warn2 { param($m) }
 }
 
-Describe '1. 16,000 rows shaped like Device_Missing_CVEs_Detailed: one core and four cores give the same rows (en-US and da-DK)' {
+Describe '1. 16,000 rows shaped like Device_Missing_CVEs_Detailed: one core and four cores give the same rows (en-US and da-DK)' -Tag 'none' {
     BeforeAll {
         # the slice: the report's columns, the messy shapes (null / empty cells, lists in cells, very long text, no tier,
         # 13,750 / 137.5 weights, no finding key), and a decimal a comma culture could misread (Impact 12.5)

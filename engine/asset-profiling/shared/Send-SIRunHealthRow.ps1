@@ -14,6 +14,8 @@
       AssetCount, PeakWorkingSetMB, DurationSec, ExitReason,
       ErrorMessage, Computer, CollectionTime
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-AzRest.ps1') }
 
@@ -257,10 +259,10 @@ function Resolve-SIRunHealthSubscriptionId {
         its record to "Cannot bind argument to parameter 'SubscriptionId' because it is an empty string".
     #>
     if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_AzSubscriptionId)) { return ([string]$global:SI_AzSubscriptionId).Trim() }
-    foreach ($w in @([string]$global:SI_WorkspaceResourceId, [string]$env:SI_WORKSPACE_RESOURCEID)) {
+    foreach ($w in @([string]$global:SI_WorkspaceResourceId, [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))) {
         if ($w -match '/subscriptions/([^/]+)/') { return $Matches[1] }
     }
-    foreach ($j in @([string]$env:SI_JOBS_SUBSCRIPTIONID, [string]$env:SI_FLOW_SUBSCRIPTIONID)) {
+    foreach ($j in @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }))) {
         if (-not [string]::IsNullOrWhiteSpace($j)) { return $j.Trim() }
     }
     try {

@@ -32,7 +32,7 @@ BeforeAll {
     }
 }
 
-Describe 'the data health check runs on its own when the last report is older than 24 h' {
+Describe 'the data health check runs on its own when the last report is older than 24 h' -Tag 'none' {
     It 'a run stopped before verification: the last report goes over 24 h -> started once, only the check, with why' {
         # the run stopped yesterday before its verification step: the last report (from the run before) is 25 h old
         $x = Ask -LastReport $script:Now.AddHours(-25) -Execs @((Exec 'caj-si-verification-old' 'Succeeded' $script:Now.AddHours(-25.5)))

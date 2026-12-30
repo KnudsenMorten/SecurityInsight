@@ -230,7 +230,7 @@ function Get-SIUpdateSqlBeatTarget {
         _DATABASE (the variables the updater opened it from). -Token: { } -> an access token (default: the run's REST client).
     #>
     param([scriptblock]$Token)
-    $rows = @(Get-SIUpdateSqlBeatRows)
+    $rows = (Get-SIUpdateSqlBeatRows)   # parentheses, not @( ): the function hands its list on in one piece
     if (-not $rows.Count) { return $null }
     $x = $global:SI_UpdaterExecBeat
     $srv = ''; $db = ''

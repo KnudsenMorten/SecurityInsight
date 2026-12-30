@@ -198,11 +198,9 @@ if ($chosen -contains 'roles') {
             $result.Lines.Add(('roles: {0} on {1} was not granted ({2}) -- for the customer''s admin: Azure portal > the resource > Access control (IAM) > Add role assignment > {0} > the Invardia Support app' -f $w.Role, $w.Scope, $_.Exception.Message))
         }
     }
-    # #1154: the support grant job started by its queue (read back), THEN every right the Support app holds on a caj-si-* job
-    # removed (read back) -- the same step the update runs (setup\_shared\SI-SupportGrantUpdate.ps1); PLAN without -Apply
-    $tr = Invoke-SISupportGrantQueueTrigger -Arm $seams.Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount `
-              -SupportPrincipalId $(if ($sp) { [string]$sp.Id } else { '' }) -WhatIf:(-not $Apply) `
-              -RemoveHow 'for the customer''s admin: Azure portal > the job > Access control (IAM) > Role assignments > remove the Invardia Support app'
+    # #1154: the support grant job started by its queue (read back) -- the same step the update runs
+    # (setup\_shared\SI-SupportGrantUpdate.ps1); PLAN without -Apply. #1832: no right of the Support app is taken away
+    $tr = Invoke-SISupportGrantQueueTrigger -Arm $seams.Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -WhatIf:(-not $Apply)
     foreach ($l in @($tr.Lines)) { if ($l.Level -eq 'warn') { $result.Lines.Add(('roles: {0}' -f $l.Text)) } else { & $say $(if ($Apply) { 'Green' } else { 'Cyan' }) $(if ($Apply) { $l.Text } else { 'PLAN ' + $l.Text }) } }
     # SUPPORT-CHANGE-SIGNED-1 point 4 (#1667): read back that only the Support app may put a request on the queue (setup AND update)
     $qs = Test-SISupportGrantQueueSenders -Arm $seams.Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $StorageAccount -SupportPrincipalId $(if ($sp) { [string]$sp.Id } else { '' })

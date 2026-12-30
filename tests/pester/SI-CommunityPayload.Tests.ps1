@@ -61,7 +61,7 @@ BeforeAll {
     }
 }
 
-Describe 'every Pro component is excluded from the public payload' {
+Describe 'every Pro component is excluded from the public payload' -Tag 'none' {
 
     It '<_> is excluded by excludePaths' -ForEach @(
         'engine/asset-cmdb',

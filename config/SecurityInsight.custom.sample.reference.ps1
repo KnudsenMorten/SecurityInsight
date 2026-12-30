@@ -338,6 +338,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # it is unknown -- never "nothing there".
 # $global:SI_MdcArmSubscriptionTimeoutMinutes = 15
 
+# How many subscriptions the Defender for Cloud assessments are read from at the same time. Default 4; 1 = one after the
+# other. When Azure asks to slow down, one is read at a time until Azure answers normally again.
+# $global:SI_AzureReadLanes = 4
+
 
 # ============================================================================
 # 7.  ENGINE: PUBLICIP  --  public-IP scanner (Shodan REST integration)
@@ -721,6 +725,9 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # run: it keeps what it had from its last complete evaluation (a new asset is left out), is named in the run log and is
 # evaluated again in the next run -- one asset never holds the build. 0 = no limit.
 # $global:SI_CiRulesBudgetSeconds = 60
+# How many batches of CIs the CI build (correlation) reads and builds at the same time; they are written one by one, in
+# order. Not set = 3, and at least one CPU of the job stays free; never more than the job has CPUs. 1 = one at a time.
+# $global:SI_CiBuild_Lanes = 3
 
 
 # ============================================================================
@@ -1382,6 +1389,11 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # each is added here.
 # Off is NOT a full build of every collection. The first run after a change works the listed parts out in full once.
 # $global:SI_Data_OneModel = 'on'
+# When the web app moves to the findings of a pipeline run. 'on' (the default) = as soon as the findings per CI are
+# stored, before the remediation tasks of that run are built; the task pages say from which run their tasks are until
+# the new ones are there. 'off' = when the data sync step ends, as in the releases before. Only a run of the whole
+# pipeline is shown early. It works at the next run; what is stored is the same either way.
+# $global:SI_Data_ShowFindingsFirst = 'on'
 # Keep a second copy of the findings as a history of finding states, beside the stored findings. 'off' (the default: no
 # second copy, every page reads the stored findings) | 'on' (support only: the history is kept and checked against the
 # stored findings every run) | 'shadow' (support only: kept and checked, never read by a page).
@@ -1470,6 +1482,11 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # finding and compares; off = only the data sync fills them (the earlier way). Nothing is published before the run ends.
 # Needs SI_Data_ParseAtInsert on: without it every finding is filled by the data sync, as with off.
 # $global:SI_Data_LoadPerReport = 'on'
+# How the copy that the CI and asset pages read is brought up to date after a run. on (the default) = a full record is read
+# only where it was written since the last copy, and once a week every record is compared as well (a repaired one is said in
+# the run log); off = every record is read and compared after every run (the earlier way). The pages show the same rows
+# either way.
+# $global:SI_Data_CopyByMark = 'on'
 # Asset properties, two levels. 'security' (the default) = what SecurityInsight needs for risk: the profilers read their
 # sources exactly as always and nothing extra is stored. 'full' = each profiler reads each source ONCE with every
 # property, builds the same security profile from it, and publishes the whole object (Defender, Entra, Intune, AD, Azure,
@@ -1506,6 +1523,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Pro_CmdbSql_SeenWithinDays = 8
 # Plan the SQL CMDB connector (what it would create, update and retire) without writing to SQL.
 # $global:SI_Pro_CmdbSql_DryRun = $false
+# An asset the newest correlation misses (a source answered in part) keeps the durable id it last had, so it never gets a second
+# CI; a second CI a person tied something to (an exemption, a task, a comment) is listed and never retired. $false = only the
+# newest correlation counts, as before. Default $true.
+# $global:SI_Pro_CmdbSql_LastSeenIds = $true
 # AN ASSET SECURITYINSIGHT NO LONGER SEES (#406): how many days an asset may go unseen before SecurityInsight retires it --
 # its open vulnerabilities then close as AssetRetired (never as fixed), its CI is retired, and ServiceNow gets the state
 # (u_si_state). Seen again = active again. Default for every category; each category below can override it. Default 30.
@@ -2280,12 +2301,13 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #
 # Changes wait to be checked  [SI_Guard_SignedrequestKeysWait_Enabled]
 #   What it is for:   The safety check that protects the changes made in the web app: Changes made in the web app wait
-#                     to be checked, so no new pipeline run starts.
+#                     to be checked. No new pipeline run starts while a change to the configuration, a resend or an
+#                     undo is among them.
 #   Default:          On
-#   If you change it: Off: no event and no mail when changes wait to be checked. The changes still wait and no new
-#                     pipeline run starts until they are checked, exactly as with the check on; the Signed requests
-#                     line on Operations > Guards (safety checks) still says so. On: the check works as described on
-#                     the Guards page.
+#   If you change it: Off: no event and no mail when changes wait to be checked. The changes still wait, and no new
+#                     pipeline run starts while a change to the configuration, a resend or an undo is among them,
+#                     exactly as with the check on; the Signed requests line on Operations > Guards (safety checks)
+#                     still says so. On: the check works as described on the Guards page.
 #   When to change:   Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline
 #                     that waits is seen only in the web app and in the run log.
 #   Risk:             Turning this check off stops only the message: nobody is told by mail and no event is recorded
@@ -4026,6 +4048,19 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only for large Azure estates where the job runs too long.
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_ParallelismAzure/
 #
+# CI build: batches built at the same time  [SI_CiBuild_Lanes]  (advanced, batches)
+#   What it is for:   How many batches of configuration items (CIs) the CI build (correlation) reads and builds at the
+#                     same time. They are always written one by one, in the same order.
+#   Default:          3, with one CPU of the job kept free (a job with 2 CPUs builds one at a time)
+#   If you change it: A higher number shortens the correlation step and uses more CPU and memory of the job, never
+#                     more batches than the job has CPUs; 1 builds one batch at a time. The result is the same.
+#   When to change:   Set 1 when support asks for it; otherwise keep the default.
+#   Risk:             None to the data: the same configuration items are built whatever the number. A higher number
+#                     needs more memory; the build starts fewer batches ahead when memory runs short. Reversible at
+#                     once.
+#   Recommended:      Keep the default.
+#   More info:        https://invardia.com/docs/si/settings/SI_CiBuild_Lanes/
+#
 # CI build: days between full rebuilds  [SI_CiBuild_FullReconcileDays]  (advanced, days)
 #   What it is for:   The CI build (correlation) rebuilds only the CIs whose input changed since their last build: a
 #                     record new, changed, moved or gone, a link state, a time threshold, an identity anchor or a
@@ -4743,6 +4778,20 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     Reversible: change it back; the next run collects again.
 #   Recommended:      Keep the default. Change it when: When a high-volume type adds noise to your Azure inventory.
 #   More info:        https://invardia.com/docs/si/settings/SI_AzureExcludeTypes/
+#
+# Azure subscriptions read at the same time  [SI_AzureReadLanes]  (advanced, subscriptions)
+#   What it is for:   How many subscriptions the Defender for Cloud assessments are read from at the same time in the
+#                     Azure collection.
+#   Default:          4 subscriptions
+#   If you change it: A higher number shortens the Azure collection when there are many subscriptions; 1 reads them
+#                     one after the other. The result is the same. When Azure asks to slow down, one subscription is
+#                     read at a time until Azure answers normally again.
+#   When to change:   Set 1 when support asks for it; otherwise keep the default.
+#   Risk:             None to the data: the same assessments are collected whatever the number, and a subscription
+#                     whose read fails is marked unknown, never empty. A high number makes Azure ask to slow down
+#                     sooner. Reversible at once.
+#   Recommended:      Keep the default (4).
+#   More info:        https://invardia.com/docs/si/settings/SI_AzureReadLanes/
 #
 # Azure types not treated as assets  [SI_AzureEgNonAssetTypes]  (advanced)
 #   What it is for:   Azure resource types from the exposure graph that are settings on other resources, not assets,
@@ -8505,6 +8554,21 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only when support asks for it.
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_HistoryFullCompare/
 #
+# Keep an asset's durable id  [SI_Pro_CmdbSql_LastSeenIds]  (advanced)
+#   What it is for:   An asset that the newest correlation misses, because a source answered only in part, keeps the
+#                     durable id it last had, so it never gets a second CI.
+#   Default:          On
+#   If you change it: On, one asset stays one CI in the CI table and in what ServiceNow receives, and a second CI made
+#                     earlier is retired as soon as the durable id is known again. A second CI that a person tied
+#                     something to (an exemption, a task, a comment) is listed in the job's log and never retired.
+#                     Off, only the newest correlation counts.
+#   When to change:   Turn off only when support asks for it.
+#   Risk:             Changes how long data is kept or how quickly assets are treated as gone. Shortening a retention
+#                     DELETES older data at the next clean-up and that cannot be undone; shortening a grace period
+#                     retires assets (and closes their findings) sooner. Lengthening is safe but uses more storage.
+#   Recommended:      Keep the default. Change it when: Turn off only when support asks for it.
+#   More info:        https://invardia.com/docs/si/settings/SI_Pro_CmdbSql_LastSeenIds/
+#
 # Keep the finding history  [SI_Data_HistoryModel]  (advanced)
 #   What it is for:   Whether the nightly data sync also keeps a second copy of the findings, as a history of finding
 #                     states, for support to diagnose.
@@ -8719,6 +8783,24 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Only when support asks for it.
 #   More info:        https://invardia.com/docs/si/settings/SI_RawData/
 #
+# Refresh the pages from what was written  [SI_Data_CopyByMark]  (advanced)
+#   What it is for:   How the copy that the CI and asset pages read is brought up to date after a run. A CI, its
+#                     source records and its findings each carry a mark that moves when their full record is written;
+#                     the copy reads a full record only where the mark moved, instead of reading every record to find
+#                     it unchanged.
+#   Choices:          'off'; 'on'
+#   Default:          on -- a full record is read only where it was written since the last copy
+#   If you change it: on (the default): the pages follow a run sooner, most of all at a large install. Once a week,
+#                     one table at a time, every record is compared as well and the run log says how many had to be
+#                     repaired (0 is expected). off: every record is read and compared after every run (the earlier
+#                     way). The pages show the same rows either way.
+#   When to change:   Most installs never should. off only when support asks for it.
+#   Risk:             None for what is shown: the copy holds the same rows either way. On also compares every record
+#                     once a week and repairs one that differs, with a line in the run log. Off makes a large
+#                     install's pages follow each run later. Reversible at once: the next copy follows the setting.
+#   Recommended:      Keep on (the default); off only when support asks.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_CopyByMark/
+#
 # Remove old collections by partition  [SI_Data_RetireByPartition]  (advanced)
 #   What it is for:   How the findings of old collections leave the Pro database: each old collection at once from its
 #                     own partition (on, the default), or only a little at a time (off). A large install holds
@@ -8863,6 +8945,27 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     see a missing setting and offer help.
 #   Recommended:      Keep the default (all).
 #   More info:        https://invardia.com/docs/si/settings/SI_Telemetry_SetupControls/
+#
+# Show the findings before the tasks  [SI_Data_ShowFindingsFirst]  (advanced)
+#   What it is for:   Whether the web app shows the findings of a pipeline run as soon as they are stored (the
+#                     default), or only when the data sync step has ended with the remediation tasks built.
+#   Choices:          'on' (On: the findings are shown before the tasks are built); 'off' (Off: shown when the data
+#                     sync ends)
+#   Default:          On -- shown as soon as the findings are stored
+#   If you change it: On: in a run of the whole pipeline the web app moves to the run's findings once the findings per
+#                     CI, their lifecycle and the executive views are stored; the remediation tasks, the close-loop
+#                     figures and the statistics follow in the same run. Until they are done the task pages say from
+#                     which run their tasks are, and if the run ends without them they say that the tasks are old.
+#                     Off: the web app moves to the run when its data sync step ends. A run of one stage or one step,
+#                     a run started from a step and jobs on their own schedules always work as with off. A run that
+#                     cannot read this setting works as with off.
+#   When to change:   Keep on. Off to go back to the order of the releases before: no update is needed, it works at
+#                     the next run.
+#   Risk:             None for the data: the same findings and tasks are stored either way. On, the findings are shown
+#                     hours earlier at a large install and the tasks can be from the run before for that time -- the
+#                     pages say so. Reversible at the next run.
+#   Recommended:      On.
+#   More info:        https://invardia.com/docs/si/settings/SI_Data_ShowFindingsFirst/
 #
 # Slow down large writes when the database is busy  [SI_SqlPacing_Enabled]  (advanced)
 #   What it is for:   Whether the large database writers (Risk Analysis storing its findings, the data sync preparing
@@ -10390,12 +10493,13 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SpnKeyVaultName/
 #
 # Least-privilege database rights  [SI_Updater_SqlLeastPrivilege]  (advanced)
-#   What it is for:   Whether the updater gives the jobs only the database rights they need (apply), only plans it
-#                     (plan), or leaves the rights as they are (off).
+#   What it is for:   Whether the update checks that the jobs have their own database role (apply or plan), or gives
+#                     the older, wider database roles back (off).
 #   Choices:          'plan'; 'apply'; 'off'
 #   Default:          Not set: the rights are left as they are
-#   If you change it: apply: the jobs' broad database roles are replaced by their own narrow role once it reads back.
-#                     This is a control switch: every change is in the audit trail and raises an alert.
+#   If you change it: apply: the own role is checked at every update; a wider role the jobs already have stays. No
+#                     right is taken away. This is a control switch: every change is in the audit trail and raises an
+#                     alert.
 #   When to change:   Keep apply. plan or off only while support looks into a rights problem.
 #   Risk:             A tuning or diagnostic setting: it mostly changes run time, cost or log detail. Leave it at the
 #                     default unless support asks. Reversible at once.

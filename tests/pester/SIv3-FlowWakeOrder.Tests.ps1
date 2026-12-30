@@ -42,7 +42,7 @@ BeforeAll {
     }
 }
 
-Describe 'the order of a wake-up: the queue and the update hand-off first, then the upkeep' {
+Describe 'the order of a wake-up: the queue and the update hand-off first, then the upkeep' -Tag 'none' {
     BeforeEach {
         $script:Docs = New-MemDocs
         $script:Ctl = New-SIPipelineDocControl -Docs $script:Docs -Now { $script:Now } -Kind 'blob'

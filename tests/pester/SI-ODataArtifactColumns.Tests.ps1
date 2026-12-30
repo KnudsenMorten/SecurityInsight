@@ -115,7 +115,7 @@ BeforeAll {
     }
 }
 
-Describe 'the legal-column contract' {
+Describe 'the legal-column contract' -Tag 'none' {
 
     It 'rejects every one of the 17 artefact names observed in production' {
         foreach ($n in $script:RealArtifacts) {

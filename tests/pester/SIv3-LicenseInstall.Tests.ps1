@@ -18,7 +18,7 @@ BeforeAll {
     }
 }
 
-Describe 'Test-SILicenseForInstall -- what may be installed' {
+Describe 'Test-SILicenseForInstall -- what may be installed' -Tag 'none' {
     It 'the catalog is what the check compares against: the paid features Get-SIFeatureCatalog lists (correlation is Community since 2026-10-27)' {
         # read from the catalog itself, never a literal list -- a feature moving between editions changes no test here
         $paid = @(Get-SIFeatureCatalog | Where-Object { Test-SIFeatureIsPaid -Feature $_.Name } | ForEach-Object { $_.Name })

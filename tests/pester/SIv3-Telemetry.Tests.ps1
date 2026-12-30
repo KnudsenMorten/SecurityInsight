@@ -67,7 +67,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null
 }
 
-Describe 'SI''s uplink client is the framework''s, byte for byte' {
+Describe 'SI''s uplink client is the framework''s, byte for byte' -Tag 'none' {
     It 'engine/_shared/AitUplink.ps1 is identical to sync/_AitUplink.ps1 (the checkout''s, or main''s when this branch''s sync/ predates Schema 2)' {
         $copy = Join-Path $script:SIRoot 'engine\_shared\AitUplink.ps1'
         $sync = Join-Path $script:RepoRoot 'sync\_AitUplink.ps1'

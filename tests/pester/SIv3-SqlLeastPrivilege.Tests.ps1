@@ -6,16 +6,15 @@
     _shared\SI-UpdaterDatabase.ps1 (Get-SIUpdaterSqlLpInput, Complete-SIUpdaterSqlLp, Invoke-SIUpdaterDbJob) and the
     heartbeat's setup step sql-least-privilege (engine\_shared\SI-SetupSteps.ps1).
 
-    INVARDIA'S RULES, each one tested:
-      1. ONLY db_datareader / db_datawriter / db_ddladmin of SI's OWN job identities, ONLY after the replacement reads back;
-         never the Support app, never the SQL admin group, never a person, never anything not on the list.
-      2. plan first (the list + the replacement grants in the log and the record); apply only on the SAME planned state;
-         snapshot BEFORE, diff AFTER, RESTORE at once on any loss (a permission or membership that is not a planned removal).
-      3. audited: the run record, the updater's line, the heartbeat's step; read back per identity.
-      4. off = the way back, read back.
+    THE RULES, each one tested (the owner, 2026-12-27: no right is taken away):
+      1. only db_datareader / db_datawriter / db_ddladmin of SI's OWN job identities are named as not needed any more, and only
+         when the own role reads back; never the Support app, the SQL admin group, a person, or anything not on the list.
+      2. plan and apply write the list and the state; NEITHER removes a membership.
+      3. audited: the run record, the updater's line, the heartbeat's step.
+      4. off = the way back for an install an earlier version took broad memberships from, read back.
       + a usable SI_UPDATER_CONTROLPLANE_REASON; never fails the update; GAP 1: an update never adds the broad roles back.
     OFFLINE: SQL / ARM are fakes holding a world (role memberships + permissions). REAL SQL (the runner's SQL Server,
-    SI_TEST_LOCALSQL): the snapshot, the removal transaction, the diff and the restore against real catalog views. The
+    SI_TEST_LOCALSQL): the snapshot, the diff and the way back against real catalog views. The
     runner's SQL Server is NOT the proof for Azure SQL -- the live proof on Azure SQL comes before ring 1 (docs\TESTS.md).
 #>
 
@@ -72,15 +71,7 @@ BeforeAll {
             if ($Mode -eq 'nonquery') {
                 $W.Sent.Add($Query)
                 if ($Query -match "cfg\.InstallState WHERE Name = N'(\w+)'") { $W.Rows[$Matches[1]] = [string]$Params.Value; return }
-                if ($Query -match 'DROP MEMBER') {
-                    if ($W.Opt.RemoveFails) { throw 'The statement was refused (fake): rolled back' }
-                    $cur = ''
-                    foreach ($l in ($Query -split "`n")) {
-                        if ($l -match 'sid = (0x[0-9A-Fa-f]+)') { $cur = $Matches[1] }
-                        if ($l -match 'ALTER ROLE \[(\w+)\] DROP MEMBER') { $r = $Matches[1]; for ($i = $W.Members.Count - 1; $i -ge 0; $i--) { if ($W.Members[$i].Role -eq $r -and $W.Members[$i].Sid -eq $cur) { $W.Members.RemoveAt($i) } } }
-                    }
-                    return
-                }
+                if ($Query -match 'DROP MEMBER') { throw 'a membership is never removed' }
                 if ($Query -match 'ADD MEMBER') {
                     if ($W.Opt.RestoreFails) { throw 'refused (fake)' }
                     foreach ($l in ($Query -split "`n")) {
@@ -121,18 +112,17 @@ BeforeAll {
         foreach ($k in $Extra.Keys) { $o | Add-Member -NotePropertyName $k -NotePropertyValue $Extra[$k] -Force }
         $o
     }
-    function script:Invoke-Lp([string]$Mode, [hashtable]$Extra = @{}, [scriptblock]$AfterChange) {
+    function script:Invoke-Lp([string]$Mode, [hashtable]$Extra = @{}) {
         $a = @{ DbInput = (New-LpInput $Mode $Extra); Sql = $script:W.Sql; Ready = $script:W.Ready; Now = { $script:T0 } }
-        if ($AfterChange) { $a.AfterChange = $AfterChange }
         Invoke-SIDbInitSqlLeastPrivilege @a
     }
     function script:Get-LpRoles([string]$Sid) { @($script:W.Members | Where-Object { $_.Sid -eq $Sid } | ForEach-Object Role | Sort-Object) }
     function script:Get-LpRecord { $script:W.Rows['DbJobSqlLeastPrivilege'] | ConvertFrom-Json }
 }
 
-Describe 'RULE 1 -- the exact list: only the broad roles of SI''s own job identities, only after the replacement reads back' {
+Describe 'RULE 1 -- the exact list of what is not needed any more: only the broad roles of SI''s own job identities, only when the own role reads back' -Tag 'database' {
     BeforeEach { $null = New-LpWorld @{ SupportRecorded = $true } }
-    It 'removes ONLY the engine''s db_datareader / db_datawriter / db_ddladmin -- never db_owner, never the updater, the web app, the Support app, the SQL admin group, a person or a stranger' {
+    It 'names ONLY the engine''s db_datareader / db_datawriter / db_ddladmin -- never db_owner, never the updater, the web app, the Support app, the SQL admin group, a person or a stranger' {
         $before = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
         $p = Get-SISqlLpPlan -Before $before -Principals @(New-LpPrincipals) -NeverSids @($script:SidS, (Get-SISqlLpSid -ClientId $script:Mi)) -Ready @{ engine = [pscustomobject]@{ Ok = $true; Lines = @(); Grants = 1 } }
         @($p.Removals | ForEach-Object { '{0}:{1}' -f $_.Member, $_.Role }) | Should -Be @('id-si-engine:db_datareader', 'id-si-engine:db_datawriter', 'id-si-engine:db_ddladmin')
@@ -146,7 +136,7 @@ Describe 'RULE 1 -- the exact list: only the broad roles of SI''s own job identi
         ($p.Kept -join "`n") | Should -Match 'id-si-web in db_datareader \(web\) -- kept'
         @($p.Removals | Where-Object { $_.Role -notin 'db_datareader', 'db_datawriter', 'db_ddladmin' }).Count | Should -Be 0 -Because 'db_owner is not a broad role of the list (never touched by this path)'
     }
-    It 'NOTHING is removed while the replacement role is not ready (its grants do not read back)' {
+    It 'NOTHING is named while the own role is not ready (its grants do not read back)' {
         $before = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
         $p = Get-SISqlLpPlan -Before $before -Principals @(New-LpPrincipals) -Ready @{ engine = [pscustomobject]@{ Ok = $false; Lines = @('the role si_engine would refuse 3 statement(s)'); Grants = 0 } }
         @($p.Removals).Count | Should -Be 0
@@ -172,25 +162,14 @@ Describe 'RULE 1 -- the exact list: only the broad roles of SI''s own job identi
         $before = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
         (Get-SISqlLpPlan -Before $before -Principals @(New-LpPrincipals) -Ready @{ engine = [pscustomobject]@{ Ok = $true; Lines = @(); Grants = 1 } }).Removals.Count | Should -Be 0
     }
-    It 'the removal SQL checks the replacement role INSIDE its one transaction and drops only the planned memberships, by SID' {
-        $sql = Get-SISqlLpRemoveSql -Removals @([pscustomobject]@{ Component = 'engine'; Member = 'id-si-engine'; Sid = $script:SidE; Role = 'db_datareader'; Replacement = 'si_engine' })
-        $sql | Should -Match 'SET XACT_ABORT ON'
-        $sql | Should -Match 'BEGIN TRANSACTION'
-        $sql | Should -Match ("sid = {0}" -f $script:SidE)
-        $sql.IndexOf('is not in its replacement role si_engine') | Should -BeLessThan $sql.IndexOf('DROP MEMBER')
-        $sql | Should -Match 'ROLLBACK TRANSACTION; THROW'
-        @([regex]::Matches($sql, 'DROP MEMBER')).Count | Should -Be 1
-        { Get-SISqlLpRemoveSql -Removals @([pscustomobject]@{ Sid = $script:SidE; Role = 'db_owner'; Replacement = 'si_engine'; Member = 'x' }) } | Should -Throw '*not a broad role*'
-        { Get-SISqlLpRemoveSql -Removals @([pscustomobject]@{ Sid = "0x01'; DROP TABLE x; --"; Role = 'db_datareader'; Replacement = 'si_engine'; Member = 'x' }) } | Should -Throw '*not a SID*'
-    }
 }
 
-Describe 'RULE 2 -- plan first; apply only on the planned state; snapshot, diff and restore on any loss' {
+Describe 'RULE 2 -- plan and apply say what is not needed any more; no membership is removed' {
     BeforeEach { $null = New-LpWorld @{ SupportRecorded = $true } }
     It 'plan: the exact list and the replacement grants in the log and the record -- NOTHING changes' {
         $r = Invoke-Lp 'plan'
         $r.State | Should -Be 'planned'
-        ($r.Lines -join "`n") | Should -Match 'WOULD REMOVE: id-si-engine \(engine\) in db_datareader -- replaced by si_engine'
+        ($r.Lines -join "`n") | Should -Match 'not needed, kept: id-si-engine \(engine\) in db_datareader -- replaced by si_engine'
         ($r.Lines -join "`n") | Should -Match 'the replacement of engine: ready -- its role holds 120 grant\(s\) / deny\(s\), read back'
         @($script:W.Sent | Where-Object { $_ -match 'DROP MEMBER|ADD MEMBER|^GRANT|^DENY' }).Count | Should -Be 0
         (Get-LpRoles $script:SidE) | Should -Contain 'db_datareader'
@@ -200,42 +179,28 @@ Describe 'RULE 2 -- plan first; apply only on the planned state; snapshot, diff 
         $rec.why | Should -Match 'asked: Owner via Invardia'
         ($script:W.Rows['DbJobSqlLeastPrivilegePlan'] | ConvertFrom-Json).hash | Should -Be $rec.hash
     }
-    It 'apply WITHOUT a plan is refused -- nothing is removed' {
-        $r = Invoke-Lp 'apply'
-        $r.State | Should -Be 'refused'
-        (Get-LpRecord).why | Should -Match 'no plan has run for this install'
-        @($script:W.Sent | Where-Object { $_ -match 'DROP MEMBER' }).Count | Should -Be 0
-        (Get-LpRoles $script:SidE) | Should -Contain 'db_datawriter'
+    It 'apply: the own role is in place, the broad memberships are named and STAY (state kept); with or without a plan before it' {
+        foreach ($planned in $false, $true) {
+            $null = New-LpWorld @{ SupportRecorded = $true }
+            if ($planned) { $null = Invoke-Lp 'plan' }
+            $before = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
+            $r = Invoke-Lp 'apply'
+            $r.State | Should -Be 'kept' -Because ($r.Lines -join ' | ')
+            $after = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
+            $d = Compare-SISqlLpSnapshot -Before $before -After $after
+            $d.Lost.Count | Should -Be 0; @($d.Gained).Count | Should -Be 0
+            @($script:W.Sent | Where-Object { $_ -match 'DROP MEMBER|ADD MEMBER|^GRANT|^DENY' }).Count | Should -Be 0
+            $rec = Get-LpRecord; $rec.state | Should -Be 'kept'; $rec.n | Should -Be 3; $rec.list | Should -Match 'id-si-engine:db_datareader,db_datawriter,db_ddladmin'
+            Get-SISqlLpRecordLine -Record $rec | Should -Match '^SQL least privilege: the own role is in place; 3 broad membership\(s\) are not needed any more .* takes no right away$'
+            $script:W.Rows.ContainsKey('DbJobSqlLeastPrivilegeRemoved') | Should -BeFalse
+        }
     }
-    It 'apply on ANOTHER state than the plan''s is refused -- nothing is removed' {
-        $null = Invoke-Lp 'plan'
-        # the state moves after the plan (someone took the engine's db_ddladmin off): the planned list is no longer the state
-        foreach ($i in ($script:W.Members.Count - 1)..0) { if ($script:W.Members[$i].Role -eq 'db_ddladmin' -and $script:W.Members[$i].Sid -eq $script:SidE) { $script:W.Members.RemoveAt($i) } }
-        $r = Invoke-Lp 'apply'
-        $r.State | Should -Be 'refused'
-        (Get-LpRecord).why | Should -Match 'is not the one planned'
-        @($script:W.Sent | Where-Object { $_ -match 'DROP MEMBER' }).Count | Should -Be 0
-    }
-    It 'apply after the plan: the planned memberships go, NOTHING else changes, each identity read back, the removals recorded' {
-        $null = Invoke-Lp 'plan'
-        $snapBefore = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
-        $r = Invoke-Lp 'apply'
-        $r.State | Should -Be 'applied'
-        (Get-LpRoles $script:SidE) | Should -Be @('db_owner', 'si_engine')
-        (Get-LpRoles $script:SidU) | Should -Be @('db_datareader', 'db_datawriter', 'db_ddladmin')
-        (Get-LpRoles $script:SidS) | Should -Be @('db_datareader', 'db_datawriter')
-        (Get-LpRoles $script:SidA) | Should -Be @('db_datawriter')
-        (Get-LpRoles $script:SidG) | Should -Be @('db_datareader')
-        $after = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
-        $d = Compare-SISqlLpSnapshot -Before $snapBefore -After $after -Planned @('db_datareader', 'db_datawriter', 'db_ddladmin' | ForEach-Object { Get-SISqlLpMemberKey -Role $_ -Sid $script:SidE })
-        $d.Lost.Count | Should -Be 0; $d.Removed.Count | Should -Be 3
-        ($r.Lines -join "`n") | Should -Match 'read back: engine -- db_datareader, db_datawriter, db_ddladmin gone; its role si_engine holds 120 grant'
-        (Get-LpRecord).state | Should -Be 'applied'
-        @(($script:W.Rows['DbJobSqlLeastPrivilegeRemoved'] | ConvertFrom-Json).items | ForEach-Object role | Sort-Object) | Should -Be @('db_datareader', 'db_datawriter', 'db_ddladmin')
-        # the same value on the next update: nothing left to remove -- 'already', no statement
-        $script:W.Sent.Clear()
+    It 'apply while the own role is not complete: not-ready (a warning); no broad membership left: already' {
+        $script:W.NotReady = $true
+        (Invoke-Lp 'apply').State | Should -Be 'not-ready'
+        $script:W.NotReady = $false
+        foreach ($i in ($script:W.Members.Count - 1)..0) { if ($script:W.Members[$i].Sid -eq $script:SidE -and $script:W.Members[$i].Role -in 'db_datareader', 'db_datawriter', 'db_ddladmin') { $script:W.Members.RemoveAt($i) } }
         (Invoke-Lp 'apply').State | Should -Be 'already'
-        @($script:W.Sent | Where-Object { $_ -match 'DROP MEMBER' }).Count | Should -Be 0
     }
     It '#1430 a proof that carries NOTES (tables this database does not have): the notes are said, plan writes BOTH rows and the later apply goes ahead' {
         $note = '3 statement(s) of this release are on tables this database does not have (snowstage.BatchCi, snowstage.BatchCiKeyValue, snowstage.BatchCiRelation) -- not refused: nothing runs on them here; their grants are checked again once they exist'
@@ -248,9 +213,8 @@ Describe 'RULE 2 -- plan first; apply only on the planned state; snapshot, diff 
         @($script:W.Rows.Keys | Where-Object { -not $_ }).Count | Should -Be 0 -Because 'no row is written under an empty name'
         ($script:W.Rows['DbJobSqlLeastPrivilegePlan'] | ConvertFrom-Json).hash | Should -Be (Get-LpRecord).hash
         $a = Invoke-Lp 'apply'
-        $a.State | Should -Be 'applied'
-        (Get-LpRoles $script:SidE) | Should -Be @('db_owner', 'si_engine')
-        @(($script:W.Rows['DbJobSqlLeastPrivilegeRemoved'] | ConvertFrom-Json).items).Count | Should -Be 3
+        $a.State | Should -Be 'kept'
+        (Get-LpRoles $script:SidE) | Should -Be @('db_datareader', 'db_datawriter', 'db_ddladmin', 'db_owner', 'si_engine')
     }
     It 'THE DIFF: a planned removal is not a loss; anything else that disappeared is' {
         $b = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
@@ -263,44 +227,6 @@ Describe 'RULE 2 -- plan first; apply only on the planned state; snapshot, diff 
         @($d.Lost).Count | Should -Be 1
         (Format-SISqlLpItem $d.Lost[0]) | Should -Be 'GRANT SELECT on SCHEMA::sidata to si_engine'
         (Compare-SISqlLpSnapshot -Before $b -After $a).Lost.Count | Should -Be 2 -Because 'without the plan the membership is a loss too'
-    }
-    It 'A LOSS AFTER THE CHANGE (an ownership change elsewhere dropped grants): EVERYTHING is restored at once -- the lost grants and the planned removals -- read back equal to BEFORE' {
-        $null = Invoke-Lp 'plan'
-        $b = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
-        # the side effect: two grants (one WITH GRANT OPTION) and a DENY vanish with the change
-        $r = Invoke-Lp 'apply' -AfterChange { $script:W.Perms.RemoveAt(4); $script:W.Perms.RemoveAt(3); $script:W.Perms.RemoveAt(2) }
-        $r.State | Should -Be 'restored'
-        $a = ConvertFrom-SISqlLpSnapshot -Rows (& $script:W.Sql 'x' (Get-SISqlLpSnapshotSql) @{} 'rows')
-        (Compare-SISqlLpSnapshot -Before $b -After $a).Lost.Count | Should -Be 0 -Because 'nothing is half-applied: every key of BEFORE is there again'
-        (Get-LpRoles $script:SidE) | Should -Contain 'db_datareader'
-        @($script:W.Perms | Where-Object { $_.Grantee -eq 'id-si-web' -and $_.State -eq 'W' }).Count | Should -Be 1 -Because 'WITH GRANT OPTION is restored as it was'
-        @($script:W.Perms | Where-Object { $_.Object -eq 'WebKeyRing' -and $_.State -eq 'D' }).Count | Should -Be 1 -Because 'a DENY is restored as a DENY'
-        (Get-LpRecord).why | Should -Match '3 item\(s\) disappeared that were not planned'
-        ($r.Lines -join "`n") | Should -Match 'read back: every permission and membership is as it was before the change'
-        $script:W.Rows.ContainsKey('DbJobSqlLeastPrivilegeRemoved') | Should -BeFalse -Because 'nothing counts as removed after a restore'
-    }
-    It 'the replacement does not read back AFTER the change: restored' {
-        $null = Invoke-Lp 'plan'
-        $r = Invoke-Lp 'apply' -AfterChange { $script:W.NotReady = $true }
-        $r.State | Should -Be 'restored'
-        (Get-LpRoles $script:SidE) | Should -Contain 'db_datawriter'
-        (Get-LpRecord).why | Should -Match 'the replacement of engine did not read back after the change'
-    }
-    It 'the removal fails (the transaction rolled back): nothing changed, said as restored' {
-        $null = Invoke-Lp 'plan'
-        $script:W.Opt.RemoveFails = $true
-        $r = Invoke-Lp 'apply'
-        $r.State | Should -Be 'restored'
-        (Get-LpRecord).why | Should -Match 'the removal failed \(rolled back\)'
-        (Get-LpRoles $script:SidE) | Should -Contain 'db_datareader'
-    }
-    It 'a restore that does not read back is restore-incomplete, said loudly' {
-        $null = Invoke-Lp 'plan'
-        $script:W.Opt.RestoreFails = $true
-        $r = Invoke-Lp 'apply' -AfterChange { $script:W.Perms.RemoveAt(0) }
-        $r.State | Should -Be 'restore-incomplete'
-        ($r.Lines -join "`n") | Should -Match 'STILL MISSING after the restore'
-        Get-SISqlLpRecordLine -Record (Get-LpRecord) | Should -Match '^WARNING: .*restore did NOT read back complete'
     }
     It 'the restore statements: membership by SID, GRANT / DENY / WITH GRANT OPTION, a column grant' {
         $items = @(
@@ -321,9 +247,11 @@ Describe 'RULE 2 -- plan first; apply only on the planned state; snapshot, diff 
 
 Describe 'RULE 3 + 4 -- audited, read back; off = the way back' {
     BeforeEach { $null = New-LpWorld @{ SupportRecorded = $true } }
-    It 'off puts the broad memberships back -- the ones this path removed (db_ddladmin too) and today''s two -- read back, the removed list cleared' {
-        $null = Invoke-Lp 'plan'; $null = Invoke-Lp 'apply'
-        (Get-LpRoles $script:SidE) | Should -Not -Contain 'db_datareader'
+    It 'off puts the broad memberships back -- the ones an EARLIER version removed (db_ddladmin too) and today''s two -- read back, the removed list cleared' {
+        # an install a version before 3.1.124 took the three broad memberships from (its row says which)
+        foreach ($i in ($script:W.Members.Count - 1)..0) { if ($script:W.Members[$i].Sid -eq $script:SidE -and $script:W.Members[$i].Role -in 'db_datareader', 'db_datawriter', 'db_ddladmin') { $script:W.Members.RemoveAt($i) } }
+        $script:W.Rows['DbJobSqlLeastPrivilegeRemoved'] = ConvertTo-Json -Compress -Depth 4 -InputObject @{ items = @('db_datareader', 'db_datawriter', 'db_ddladmin' | ForEach-Object { @{ member = 'id-si-engine'; sid = $script:SidE; role = $_ } }) }
+        (Get-LpRoles $script:SidE) | Should -Be @('db_owner', 'si_engine')
         $r = Invoke-Lp 'off'
         $r.State | Should -Be 'back'
         (Get-LpRoles $script:SidE) | Should -Be @('db_datareader', 'db_datawriter', 'db_ddladmin', 'db_owner', 'si_engine')
@@ -335,12 +263,12 @@ Describe 'RULE 3 + 4 -- audited, read back; off = the way back' {
     It 'the record and its line for every state; it fits the 400-character row' {
         $v = New-SISqlLpRecordValue -Mode apply -State applied -Run 'r1' -Count 2 -Hash 'abc' -List 'id-si-engine:db_datareader,db_datawriter' -Why ('x' * 900)
         $v.Length | Should -BeLessOrEqual 400
-        foreach ($s in 'planned', 'applied', 'already', 'back') { Get-SISqlLpRecordLine -Record ([pscustomobject]@{ mode = 'apply'; state = $s; n = 1; list = 'a:b' }) | Should -Not -Match '^WARNING' }
+        foreach ($s in 'planned', 'applied', 'kept', 'already', 'back') { Get-SISqlLpRecordLine -Record ([pscustomobject]@{ mode = 'apply'; state = $s; n = 1; list = 'a:b' }) | Should -Not -Match '^WARNING' }
         foreach ($s in 'refused', 'not-ready', 'restored', 'restore-incomplete', 'failed') { Get-SISqlLpRecordLine -Record ([pscustomobject]@{ mode = 'apply'; state = $s; why = 'w' }) | Should -Match '^WARNING' }
     }
-    It 'the heartbeat''s setup step sql-least-privilege (applied / already = ok, planned / restored = missing, off = n/a; no row = left out)' {
+    It 'the heartbeat''s setup step sql-least-privilege (applied / already / kept / planned = ok, restored = missing, off = n/a; no row = left out)' {
         $row = { param($st) @([pscustomobject]@{ Name = 'DbJobSqlLeastPrivilege'; Value = (New-SISqlLpRecordValue -Mode apply -State $st -Count 3 -NowUtc $script:T0) }) }
-        foreach ($c in @(@('applied', 'ok'), @('already', 'ok'), @('planned', 'missing'), @('restored', 'missing'), @('restore-incomplete', 'missing'), @('refused', 'missing'), @('back', 'n/a'), @('failed', 'unknown'))) {
+        foreach ($c in @(@('applied', 'ok'), @('already', 'ok'), @('kept', 'ok'), @('planned', 'ok'), @('restored', 'missing'), @('restore-incomplete', 'missing'), @('refused', 'missing'), @('back', 'n/a'), @('failed', 'unknown'))) {
             $s = @(Get-SISetupSteps -StateRows (& $row $c[0]) -SupportGrant $null | Where-Object key -eq 'sql-least-privilege')[0]
             $s.state | Should -Be $c[1] -Because $c[0]
             $s.checkedAt | Should -Be '2026-11-20T10:00:00Z'
@@ -386,17 +314,64 @@ Describe 'the job''s input and run: the mode is per execution, never a refused r
         $bad.Ok | Should -BeTrue; $bad.SqlLp | Should -Be ''; $bad.SqlLpNote | Should -Match 'is not plan, apply or off'
         (Read-SIDbInitInput -Env (New-JobEnv)).SqlLp | Should -Be ''
     }
-    It 'Invoke-SIDbInit runs the step after its batches and before its read-back; a refused step leaves the verdict ok (exit 0)' {
+    It 'Invoke-SIDbInit runs the step after its batches and before its read-back; its result is never the job''s verdict (exit 0)' {
         $in = Read-SIDbInitInput -Env (New-JobEnv @{ SI_DBINIT_SQLLP = 'apply' })
         $null = New-LpWorld
         $sql = New-JobSql
         $lines = New-Object System.Collections.Generic.List[string]
         $r = Invoke-SIDbInit -DbInput $in -Sql $sql -Log { param($m) $lines.Add($m) } -LoginWaitSeconds 0 -Sleep { param($s) } -SqlLpRequired @() -SqlLpReady $script:W.Ready
-        $r.ExitCode | Should -Be 0 -Because ('a least-privilege refusal is never the job''s verdict. Lines: ' + ($lines -join ' | '))
-        ($lines -join "`n") | Should -Match 'WARNING: SQL least privilege \(apply\) refused, nothing changed: no plan has run'
+        $r.ExitCode | Should -Be 0 -Because ('the least-privilege step is never the job''s verdict. Lines: ' + ($lines -join ' | '))
+        ($lines -join "`n") | Should -Match 'SQL least privilege recorded: .*"state":"kept"'
         $snapAt = $script:JobCalls.FindIndex([Predicate[string]] { param($q) $q -match 'FROM sys\.database_permissions AS p;' })
         $engAt = $script:JobCalls.FindIndex([Predicate[string]] { param($q) $q -match 'CREATE ROLE \[si_engine\]' })
-        $engAt | Should -BeGreaterThan -1; $snapAt | Should -BeGreaterThan $engAt -Because 'the replacement grants are applied first, then proven, then anything is removed'
+        $engAt | Should -BeGreaterThan -1; $snapAt | Should -BeGreaterThan $engAt -Because 'the own role''s grants are applied first, then proven'
+    }
+    It 'the list of what the engine needs reaches the step row by row: <N> row(s); an EMPTY list is "not proven", and nothing is removed' -TestCases @(@{ N = 0 }, @{ N = 1 }, @{ N = 2 }) {
+        $refs = @(@([pscustomobject]@{ File = 'engine/x.ps1'; Line = 1; Function = 'X'; Verb = 'SELECT'; Object = 'sidata.Ci'; Permission = 'SELECT' }, [pscustomobject]@{ File = 'engine/x.ps1'; Line = 2; Function = 'X'; Verb = 'SELECT'; Object = 'sidata.Finding'; Permission = 'SELECT' }) | Select-Object -First $N)
+        function Get-SIEngineSqlReference { param($SIRoot) , @($refs) }
+        $null = New-LpWorld
+        $sql = New-JobSql
+        $lines = New-Object System.Collections.Generic.List[string]
+        if ($N) {
+            # the step as it is called: what it is handed
+            $script:LpHanded = $null
+            function Invoke-SIDbInitSqlLeastPrivilege { param($DbInput, $Sql, $Required, $AllowedTypes, $Now, $Ready, $AfterChange) $script:LpHanded = $Required; [pscustomobject]@{ Lines = @(); Record = '{"mode":"plan","state":"planned","n":0,"list":""}' } }
+        }
+        $before = $script:W.Members.Count
+        $r = Invoke-SIDbInit -DbInput (Read-SIDbInitInput -Env (New-JobEnv @{ SI_DBINIT_SQLLP = 'plan'; SI_DBINIT_SQLLP_REASON = $script:Who })) -Sql $sql -Log { param($m) $lines.Add($m) } -LoginWaitSeconds 0 -Sleep { param($s) } -SIRoot $script:SIRoot
+        $r.ExitCode | Should -Be 0 -Because ($lines -join ' | ')
+        if ($N) {
+            @($script:LpHanded).Count | Should -Be $N
+            (@($script:LpHanded | ForEach-Object { $_.Object }) -join ',') | Should -Be (@(@('sidata.Ci', 'sidata.Finding') | Select-Object -First $N) -join ',')
+        } else {
+            ($lines -join "`n") | Should -Match 'engine code inventory could not be read -- the role cannot be proven to cover it'
+            ($lines -join "`n") | Should -Not -Match 'WOULD REMOVE'
+        }
+        $script:W.Members.Count | Should -Be $before
+    }
+    It 'asked to remove (apply), the job only shows the list: nothing is removed, also right after a plan of the same state' {
+        $null = New-LpWorld
+        $sql = New-JobSql
+        $lines = New-Object System.Collections.Generic.List[string]
+        $before = $script:W.Members.Count
+        foreach ($m in 'plan', 'apply', 'apply') {
+            $r = Invoke-SIDbInit -DbInput (Read-SIDbInitInput -Env (New-JobEnv @{ SI_DBINIT_SQLLP = $m; SI_DBINIT_SQLLP_REASON = $script:Who })) -Sql $sql -Log { param($m) $lines.Add($m) } -LoginWaitSeconds 0 -Sleep { param($s) } -SIRoot $script:SIRoot -SqlLpReady { param($Component, $UserName) [pscustomobject]@{ Ok = $true; Lines = @(); Grants = 1 } }
+            $r.ExitCode | Should -Be 0 -Because ($lines -join ' | ')
+            $script:W.Members.Count | Should -Be $before
+        }
+        # the batch that keeps the built-in guest closed is always planned; nobody else is ever taken out
+        @($script:JobCalls | Where-Object { $_ -match 'DROP MEMBER (?!\[guest\])' }).Count | Should -Be 0
+    }
+    It 'no mode handed on = the step is not run at all: nothing is read for it, nothing is removed' {
+        $null = New-LpWorld
+        $sql = New-JobSql
+        $script:LpRan = 0
+        function Invoke-SIDbInitSqlLeastPrivilege { $script:LpRan++ }
+        $before = $script:W.Members.Count
+        $r = Invoke-SIDbInit -DbInput (Read-SIDbInitInput -Env (New-JobEnv)) -Sql $sql -Log { param($m) } -LoginWaitSeconds 0 -Sleep { param($s) } -SIRoot $script:SIRoot
+        $r.ExitCode | Should -Be 0
+        $script:LpRan | Should -Be 0
+        $script:W.Members.Count | Should -Be $before
     }
     It 'Start-SIDbInitRun passes the least-privilege variables on (and nothing it does not know)' {
         $script:StartBody = $null
@@ -587,7 +562,7 @@ Describe 'the images carry every file' {
     }
 }
 
-Describe 'REAL SQL: the snapshot, the removal transaction, the diff and the restore against the catalog views' -Skip:(-not $script:HasSql) {
+Describe 'REAL SQL: the snapshot, the diff and the way back against the catalog views' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:DbName = 'si_sqllp_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         $m = New-Object System.Data.SqlClient.SqlConnection "Server=$($env:SI_TEST_LOCALSQL);Database=master;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30"
@@ -625,10 +600,9 @@ CREATE USER [alice@contoso.com] WITHOUT LOGIN; ALTER ROLE db_datawriter ADD MEMB
                            [pscustomobject]@{ Component = 'updater'; Name = 'id-si-updater'; ClientId = $script:Upd; Sid = $sids['id-si-updater'] }
                            [pscustomobject]@{ Component = 'web'; Name = 'id-si-web'; ClientId = $script:Web; Sid = $sids['id-si-web'] }) }
         $script:RReq = @([pscustomobject]@{ Object = 'cfg.T'; Permission = 'SELECT'; Sites = @('engine/x.ps1:1') })
-        function script:Invoke-RLp([string]$Mode, [scriptblock]$After) {
+        function script:Invoke-RLp([string]$Mode) {
             $script:RIn.SqlLp = $Mode
             $a = @{ DbInput = $script:RIn; Sql = $script:RSql; Required = $script:RReq; AllowedTypes = @('S'); Now = { [datetime]::UtcNow } }
-            if ($After) { $a.AfterChange = $After }
             Invoke-SIDbInitSqlLeastPrivilege @a
         }
         function script:Get-RRoles([string]$User) { @(& $script:RSql '' ("SELECT r.name AS R FROM sys.database_role_members rm JOIN sys.database_principals r ON r.principal_id = rm.role_principal_id JOIN sys.database_principals m ON m.principal_id = rm.member_principal_id WHERE m.name = N'{0}' ORDER BY r.name" -f $User.Replace("'", "''")) @{} 'rows' | ForEach-Object { $_.R }) }
@@ -641,47 +615,29 @@ CREATE USER [alice@contoso.com] WITHOUT LOGIN; ALTER ROLE db_datawriter ADD MEMB
         $m = New-Object System.Data.SqlClient.SqlConnection "Server=$($env:SI_TEST_LOCALSQL);Database=master;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30"
         $m.Open(); try { $c = $m.CreateCommand(); $c.CommandTimeout = 300; $c.CommandText = "ALTER DATABASE [$($script:DbName)] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$($script:DbName)]"; [void]$c.ExecuteNonQuery() } finally { $m.Dispose() }
     }
-    It 'plan changes nothing; apply removes only the engine''s broad roles in one transaction; every permission is unchanged; the replacement reads back' {
+    It 'plan and apply change nothing: every membership and permission reads back as before; the state is planned, then kept' {
         $b = Get-RSnap
         $p = Invoke-RLp 'plan'
         $p.State | Should -Be 'planned' -Because ($p.Lines -join ' | ')
-        (Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap)).Lost.Count | Should -Be 0
         $a = Invoke-RLp 'apply'
-        $a.State | Should -Be 'applied' -Because ($a.Lines -join ' | ')
-        (Get-RRoles 'id-si-engine') | Should -Be @('si_engine')
-        (Get-RRoles 'id-si-updater') | Should -Be @('db_datareader', 'db_datawriter', 'db_ddladmin')
-        (Get-RRoles 'Invardia Support') | Should -Be @('db_datareader', 'db_datawriter')
-        (Get-RRoles 'alice@contoso.com') | Should -Be @('db_datawriter')
-        $d = Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap) -Planned @('db_datareader', 'db_datawriter' | ForEach-Object { Get-SISqlLpMemberKey -Role $_ -Sid $script:RSids['id-si-engine'] })
-        $d.Lost.Count | Should -Be 0; $d.Removed.Count | Should -Be 2
-        @($d.Gained).Count | Should -Be 0
-        (Get-RRow 'DbJobSqlLeastPrivilege' | ConvertFrom-Json).state | Should -Be 'applied'
+        $a.State | Should -Be 'kept' -Because ($a.Lines -join ' | ')
+        (Get-RRoles 'id-si-engine') | Should -Be @('db_datareader', 'db_datawriter', 'si_engine')
+        $d = Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap)
+        $d.Lost.Count | Should -Be 0; @($d.Gained).Count | Should -Be 0
+        (Get-RRow 'DbJobSqlLeastPrivilege' | ConvertFrom-Json).state | Should -Be 'kept'
     }
-    It 'a REAL loss during the change (grants revoked elsewhere): everything restored at once -- the column grant WITH GRANT OPTION, the DENY and the memberships -- equal to BEFORE' {
-        & $script:RSql '' 'ALTER ROLE db_datareader ADD MEMBER [id-si-engine]; ALTER ROLE db_datawriter ADD MEMBER [id-si-engine];' @{} 'nonquery'
+    It 'a REAL loss is seen by the diff and its restore statements put it back: the column grant WITH GRANT OPTION, the DENY and the memberships' {
         $b = Get-RSnap
-        (Invoke-RLp 'plan').State | Should -Be 'planned'
-        $r = Invoke-RLp 'apply' { & $script:RSql '' 'REVOKE SELECT (Note) ON OBJECT::cfg.T FROM [id-si-web] CASCADE; REVOKE UPDATE ON OBJECT::cfg.InstallState FROM si_engine;' @{} 'nonquery' }
-        $r.State | Should -Be 'restored' -Because ($r.Lines -join ' | ')
+        & $script:RSql '' 'REVOKE SELECT (Note) ON OBJECT::cfg.T FROM [id-si-web] CASCADE; REVOKE UPDATE ON OBJECT::cfg.InstallState FROM si_engine; ALTER ROLE db_datareader DROP MEMBER [id-si-engine];' @{} 'nonquery'
+        $lost = Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap)
+        $lost.Lost.Count | Should -Be 3
+        foreach ($st in (Get-SISqlLpRestoreStatements -Items $lost.Lost).Statements) { & $script:RSql '' $st.Sql @{} 'nonquery' }
         $d = Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap)
         $d.Lost.Count | Should -Be 0 -Because ('still lost: ' + ((@($d.Lost) | ForEach-Object { Format-SISqlLpItem $_ }) -join '; '))
         (Get-RRoles 'id-si-engine') | Should -Be @('db_datareader', 'db_datawriter', 'si_engine')
-        @(& $script:RSql '' "SELECT state FROM sys.database_permissions WHERE grantee_principal_id = USER_ID(N'id-si-web') AND major_id = OBJECT_ID(N'cfg.T') AND permission_name = N'SELECT'" @{} 'rows' | ForEach-Object { $_.state }) | Should -Be @('W')
-        @(& $script:RSql '' "SELECT state FROM sys.database_permissions WHERE grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine') AND major_id = OBJECT_ID(N'cfg.InstallState')" @{} 'rows' | ForEach-Object { $_.state }) | Should -Be @('D')
     }
-    It 'a removal the database refuses inside the transaction leaves NOTHING half-applied (the replacement role missing: THROW before any drop)' {
-        & $script:RSql '' 'ALTER ROLE si_engine DROP MEMBER [id-si-engine];' @{} 'nonquery'
-        $b = Get-RSnap
-        $rm = @([pscustomobject]@{ Component = 'engine'; Member = 'id-si-engine'; Sid = $script:RSids['id-si-engine']; Role = 'db_datareader'; Replacement = 'si_engine' }
-                [pscustomobject]@{ Component = 'engine'; Member = 'id-si-engine'; Sid = $script:RSids['id-si-engine']; Role = 'db_datawriter'; Replacement = 'si_engine' })
-        { & $script:RSql '' (Get-SISqlLpRemoveSql -Removals $rm) @{} 'nonquery' } | Should -Throw '*not in its replacement role si_engine*'
-        (Compare-SISqlLpSnapshot -Before $b -After (Get-RSnap)).Lost.Count | Should -Be 0
-        & $script:RSql '' 'ALTER ROLE si_engine ADD MEMBER [id-si-engine];' @{} 'nonquery'
-    }
-    It 'off puts the broad memberships back, read back' {
-        (Invoke-RLp 'plan').State | Should -Be 'planned'
-        (Invoke-RLp 'apply').State | Should -Be 'applied'
-        (Get-RRoles 'id-si-engine') | Should -Be @('si_engine')
+    It 'off puts the broad memberships an earlier version removed back, read back' {
+        & $script:RSql '' 'ALTER ROLE db_datareader DROP MEMBER [id-si-engine]; ALTER ROLE db_datawriter DROP MEMBER [id-si-engine];' @{} 'nonquery'
         $o = Invoke-RLp 'off'
         $o.State | Should -Be 'back' -Because ($o.Lines -join ' | ')
         (Get-RRoles 'id-si-engine') | Should -Be @('db_datareader', 'db_datawriter', 'si_engine')

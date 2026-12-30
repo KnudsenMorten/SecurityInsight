@@ -44,7 +44,7 @@ AfterAll {
     Remove-Variable -Scope Global -Name SI_MdcArmSubscriptionTimeoutMinutes, SI_AzureReadTimeoutSec, SIHangSaid -ErrorAction SilentlyContinue
 }
 
-Describe 'AZHANG-1: a call that hangs times out and is retried, and the retry is said' {
+Describe 'AZHANG-1: a call that hangs times out and is retried, and the retry is said' -Tag 'none' {
     It 'a server that accepts the connection and never answers: the request times out (no answer), it does not wait forever' {
         $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         $l.Start()

@@ -205,18 +205,53 @@ SELECT @new AS Value;
 '@
 }
 
+function Get-SIInstallTopologyChange {
+    <#
+        3.1.115 review 2 (L3): what -Names (record key -> value) would CHANGE of the install's topology in the install record: @{ Key;
+        Before; After; Held }. A key the record does not name yet is no change. Held = the jobs' subscription or resource group:
+        they say WHICH install this database belongs to, so setup never replaces them (Assert-SIInstallTopologyPlace); storage,
+        workspace, data collection and registry may be corrected by a repeated setup, and it says before and after. Throws when
+        the record cannot be read (nothing is written blind).
+    #>
+    param([Parameter(Mandatory)]$Store, [System.Collections.IDictionary]$Names = @{})
+    if (-not (Get-Command -Name Get-SIInstallTopologyKeys -ErrorAction SilentlyContinue)) { return }
+    $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'InstallNames';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
+    if (-not $row) { return }
+    $rec = ConvertFrom-SIInstallNamesValue -Value ([string]$(if ($row -is [System.Collections.IDictionary]) { $row['Value'] } else { $row.Value }))
+    foreach ($k in @((Get-SIInstallTopologyKeys).Keys)) {
+        $after = "$($Names[[string]$k])".Trim(); $before = [string](Get-SIInstallNameProp -Record $rec -Role ([string]$k))
+        if (-not $after -or -not $before -or [string]::Equals($before, $after, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        [pscustomobject]@{ Key = [string]$k; Before = $before; After = $after; Held = ([string]$k -in 'jobsSubscriptionId', 'jobsResourceGroup') }
+    }
+}
+
+function Assert-SIInstallTopologyPlace {
+    <# Throws BEFORE anything is written when -Names would move the install to another subscription or resource group than its
+       database already names (Get-SIInstallTopologyChange). Returns the other changes, for the caller's before / after lines. #>
+    param([Parameter(Mandatory)]$Store, [System.Collections.IDictionary]$Names = @{})
+    $ch = @(Get-SIInstallTopologyChange -Store $Store -Names $Names)
+    $held = @($ch | Where-Object { $_.Held })
+    if ($held.Count) {
+        throw ('this database already belongs to a SecurityInsight install in another place ({0}) -- nothing was written. Run setup again with the subscription and resource group of that install, or give a new database for a new install.' -f `
+                   (@($held | ForEach-Object { '{0}: recorded {1}, given now {2}' -f $_.Key, $_.Before, $_.After }) -join '; '))
+    }
+    $ch
+}
+
 function Save-SIContainerHostingSql {
     <#
         Records where the containers are -- the catalog keys SI_Bootstrap_SubscriptionId / _ResourceGroupName / _AcrName /
         _EnvName / _Location through the one settings writer (Set-SIProSetting -> cfg.SettingSet), and the identity name / the
-        updater job (and -Names: ledgerDatabase, managementAppId) into cfg.InstallState 'InstallNames'. Only the
-        values given are written; a value already stored is left (Same). -By: who (the script). Returns @{ Changed; Lines }.
-        Throws when a write fails.
+        updater job (and -Names: ledgerDatabase, managementAppId, the topology keys) into cfg.InstallState 'InstallNames'. Only the
+        values given are written; a value given REPLACES the one stored (the line says before and after) -- except the jobs'
+        subscription and resource group: another one than recorded throws before anything is written
+        (Assert-SIInstallTopologyPlace). -By: who (the script). Returns @{ Changed; Lines }. Throws when a write fails.
     #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$By, [string]$SubscriptionId, [string]$ResourceGroupName,
           [string]$AcrName, [string]$EnvName, [string]$Location, [string]$ManagedIdentityName, [string]$UpdaterJob, [System.Collections.IDictionary]$Names = @{}, [object[]]$Catalog)
     if (-not $Catalog) { $Catalog = @(([IO.File]::ReadAllText([IO.Path]::Combine($script:SISetupInstallTargetRoot, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings) }
     $lines = New-Object System.Collections.Generic.List[string]; $changed = $false
+    $was = @{}; foreach ($c in @(Assert-SIInstallTopologyPlace -Store $Store -Names $Names)) { if ($c) { $was[$c.Key] = $c.Before } }
     $given = @{ SubscriptionId = $SubscriptionId; ResourceGroupName = $ResourceGroupName; AcrName = $AcrName; EnvName = $EnvName; Location = $Location }
     foreach ($k in $script:SIContainerHostingSettingNames.Keys) {
         $v = "$($given[$k])".Trim(); if (-not $v) { continue }
@@ -227,10 +262,12 @@ function Save-SIContainerHostingSql {
     $nm = [ordered]@{}
     if ("$ManagedIdentityName".Trim()) { $nm['engineIdentity'] = "$ManagedIdentityName".Trim() }
     if ("$UpdaterJob".Trim()) { $nm['updater'] = "$UpdaterJob".Trim() }
-    foreach ($k in @($Names.Keys)) { if ($script:SIInstallNamesSettingMap.Contains([string]$k) -and "$($Names[$k])".Trim()) { $nm[[string]$k] = "$($Names[$k])".Trim() } }
+    # DATA-SI3-043: the install's topology keys (Get-SIInstallTopologyKeys) are written here too -- setup is one of their two writers
+    $topoKeys = if (Get-Command -Name Get-SIInstallTopologyKeys -ErrorAction SilentlyContinue) { @((Get-SIInstallTopologyKeys).Keys | ForEach-Object { [string]$_ }) } else { @() }
+    foreach ($k in @($Names.Keys)) { if (($script:SIInstallNamesSettingMap.Contains([string]$k) -or $topoKeys -contains [string]$k) -and "$($Names[$k])".Trim()) { $nm[[string]$k] = "$($Names[$k])".Trim() } }
     foreach ($k in @($nm.Keys)) {
         $null = & $Store.Invoke (Get-SIInstallNamesMergeSql) ([ordered]@{ Key = ('$.' + $k); KeyValue = $nm[$k]; By = $By }) 'reader'
-        $lines.Add(('install record: {0} = {1}' -f $k, $nm[$k])); $changed = $true
+        $lines.Add($(if ($was.ContainsKey([string]$k)) { 'install record: {0} changed: {1} -> {2}' -f $k, $was[[string]$k], $nm[$k] } else { 'install record: {0} = {1}' -f $k, $nm[$k] })); $changed = $true
     }
     [pscustomobject]@{ Changed = $changed; Lines = $lines.ToArray() }
 }

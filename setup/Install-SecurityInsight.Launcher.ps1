@@ -12,9 +12,10 @@
     installs SecurityInsight Pro. Both copies take the SAME steps and install the release Invardia has signed for your
     update ring -- never a newer one; only where the package is downloaded from differs:
 
-      1. Signs you in to Azure for -TenantId: in Azure Cloud Shell with no prompt, on a workstation in your browser (the
-         same sign-in the installer uses; no device code). The installer started in step 5 takes this sign-in over, so you
-         sign in ONCE.
+      1. Signs you in to Azure for -TenantId: in Azure Cloud Shell with no prompt, on a workstation in your browser (no
+         device code). On a workstation you sign in twice: here, and again when the installer starts in step 5 (it always
+         signs you in itself). A third sign-in, for Exchange Online, comes when the install sets up a shared mailbox. Step 1
+         says how many sign-ins to expect.
       2. Asks Invardia for the release of your update ring (-UpdateRing given = that ring; without it, Pro: the ring
          Invardia has ON RECORD for your installation -- a re-run keeps its ring; Community: ring 3, the broad Community
          release). Pro: the SecurityInsight Pro
@@ -195,19 +196,11 @@
     install's update ring (-UpdateRing).
 .PARAMETER KeepDownload
     Keep the downloaded release folder after a successful install (it is always kept after a stop, for -Resume).
-.PARAMETER SupportGrantsSubscription
-    Invardia staff only, with -ViaSupportApp: where you gave the Invardia Support app User Access Administrator above the
-    install subscription (a management group or the tenant root) and its access level is setup, the Support app gives
-    itself Contributor on the install subscription only, for this run only. It is removed when the installer ends
-    (succeeded or stopped) and read back; the lines it prints name the grant and its removal. Without that parent right
-    nothing is granted and nothing is installed: the one grant your administrator must make is named.
 
 .OUTPUTS
     Exit code: the installer's -- 0 installed (warnings included), 1 a step failed (fix it and run again with -Resume),
     2 a check failed, 3 the settings are not valid. 3 also when Invardia cannot be read or refuses the release of the
-    ring, or a check of the download fails (nothing was installed). With -SupportGrantsSubscription: 2 when the Support
-    app could not give itself the right (nothing was installed); 4 when its right on the subscription could not be removed
-    after the installer -- the installer's own result is printed, and a "STILL HELD" line names how to remove it now.
+    ring, or a check of the download fails (nothing was installed).
 
 .EXAMPLE
     Invoke-WebRequest https://invardia.com/support/si/Install-SecurityInsight.ps1 -OutFile Install-SecurityInsight.ps1
@@ -325,9 +318,6 @@ param(
     [string]$Version,
     # keep the downloaded release folder after a successful install
     [switch]$KeepDownload,
-    # with -ViaSupportApp: the Support app's just-in-time Contributor on the install subscription, for this run only
-    # (framework SUPPORT-JIT-SUB-GRANT-1, through Invardia's shared Use-InvardiaSupportInstallSubscription)
-    [switch]$SupportGrantsSubscription,
     # Tests only: Download { param($Url, $OutFile) }, RunInstaller { param($Path, $Arguments) } -> exit code, TempRoot,
     # NoteDir, SignIn { param($TenantId, $SubscriptionId) } -> @{ TenantId; Account; Token }, GetPackage { param($Url, $Token) } ->
     # @{ Status; Body; Error }, TrustedKeys { } -> the update-signing keys, CodeRoot (the package root its code is loaded from),
@@ -349,7 +339,7 @@ $__siLauncherVersion = ''
 $__siLauncherFiles = [ordered]@{}
 $ErrorActionPreference = 'Stop'
 
-$siOwn = @('Version', 'KeepDownload', 'SupportGrantsSubscription', 'LauncherSeams')
+$siOwn = @('Version', 'KeepDownload', 'LauncherSeams')
 $seam = @{}; if ($LauncherSeams) { foreach ($k in @($LauncherSeams.Keys)) { $seam[[string]$k] = $LauncherSeams[$k] } }
 
 # ---- the version line: first, before anything else is printed ----
@@ -520,75 +510,10 @@ function Get-SILauncherResumeDecision {
 
 function Get-SILauncherPassThrough {
     <# PURE. The parameters for the full installer: every one given, unchanged, except the launcher's own. #>
-    param([System.Collections.IDictionary]$Bound, [string[]]$Own = @('Version', 'KeepDownload', 'SupportGrantsSubscription', 'LauncherSeams'))
+    param([System.Collections.IDictionary]$Bound, [string[]]$Own = @('Version', 'KeepDownload', 'LauncherSeams'))
     $a = @{}
     foreach ($k in @($Bound.Keys)) { if ([string]$k -notin $Own) { $a[[string]$k] = $Bound[$k] } }
     $a
-}
-
-function Get-SILauncherSupportGrantRefusal {
-    <#
-        PURE apart from Get-Command. framework SUPPORT-JIT-SUB-GRANT-1: why -SupportGrantsSubscription cannot be used ('' = it
-        can), decided BEFORE anything is read or downloaded. -Subscription: the install subscription (-SubscriptionId, else
-        the support session's). Invardia's shared helper must be loaded (a Connect-InvardiaSupport session of 2026-12-05 or
-        newer): SecurityInsight never grants a right of its own.
-    #>
-    param([bool]$ViaSupportApp, [AllowEmptyString()][string]$Subscription)
-    if (-not $ViaSupportApp) { return '-SupportGrantsSubscription is for an install through the Invardia Support app only: add -ViaSupportApp, inside a Connect-InvardiaSupport session.' }
-    if ("$Subscription".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return '-SupportGrantsSubscription needs the install subscription: give -SubscriptionId.' }
-    foreach ($n in 'Use-InvardiaSupportInstallSubscription', 'Get-InvardiaSupportSelfGrantReport') {
-        if (-not (Get-Command -Name $n -ErrorAction SilentlyContinue)) { return ('-SupportGrantsSubscription needs {0} from Invardia''s Connect-InvardiaSupport (2026-12-05 or newer): connect the support session again with the current script.' -f $n) }
-    }
-    ''
-}
-
-function Invoke-SILauncherSupportGrantRun {
-    <#
-        framework SUPPORT-JIT-SUB-GRANT-1. Runs the installer INSIDE Invardia's shared Use-InvardiaSupportInstallSubscription:
-        the Support app's Contributor on -SubscriptionId only, granted before the installer, removed and read back in its
-        finally (succeeded OR stopped). SecurityInsight writes no grant itself. Afterwards, ALWAYS, the deploy report's lines
-        (Get-InvardiaSupportSelfGrantReport, DEPLOY-REPORT-1 part 3) are printed. Returns @{ Code; Ran; Lines }:
-          the installer's exit code; 2 when the grant was refused (nothing installed: the helper names the right the
-          customer's administrator must give); 4 when the grant could not be removed after the installer -- whatever the
-          installer's own result (said on its own line), with a "STILL HELD" line naming the removal step.
-    #>
-    param([Parameter(Mandatory)][scriptblock]$RunInstaller, [Parameter(Mandatory)][string]$Installer,
-          [Parameter(Mandatory)][System.Collections.IDictionary]$Arguments, [Parameter(Mandatory)][string]$SubscriptionId,
-          [Parameter(Mandatory)][string]$Reason)
-    $st = @{ Ran = $false; Code = 1 }
-    $code = 0; $held = $false
-    try {
-        $null = Use-InvardiaSupportInstallSubscription -SubscriptionId $SubscriptionId -Reason $Reason -ArgumentList @($RunInstaller, $Installer, $Arguments, $st) -ScriptBlock {
-            param($ri, $inst, $a, $s)
-            $s.Ran = $true
-            # the installer's own failure is ITS result (exit 1): caught here, so an error the helper throws after this point
-            # can only be the removal's
-            try { $s.Code = [int](@(& $ri $inst $a) | Select-Object -Last 1) }
-            catch { $s.Code = 1; Write-Host ('The installer stopped: {0}' -f $_.Exception.Message) -ForegroundColor Red }
-        }
-        $code = [int]$st.Code
-    } catch {
-        $msg = $_.Exception.Message
-        if (-not $st.Ran) {
-            Write-Host ('The Invardia Support app could not give itself the right to install on subscription {0}: {1} Nothing was installed.' -f $SubscriptionId, $msg) -ForegroundColor Red
-            $code = 2
-        } else {
-            # a Contributor left on the customer's subscription is a security state, never a success: exit 4, whatever the
-            # installer's own result was (that stays visible below)
-            Write-Host ('The Support app''s right on subscription {0} could not be removed after the installer: {1}' -f $SubscriptionId, $msg) -ForegroundColor Red
-            $held = $true
-            $code = 4
-        }
-    }
-    $lines = @()
-    try { $lines = @(Get-InvardiaSupportSelfGrantReport | ForEach-Object { [string]$_ }) } catch { $lines = @(('the rights the Support app granted ITSELF: could not be listed ({0})' -f $_.Exception.Message)) }
-    if ($held) {
-        $lines += @(
-            ('the installer itself ended with exit code {0} ({1})' -f [int]$st.Code, $(if ([int]$st.Code -eq 0) { 'installed' } else { 'stopped' })),
-            ('STILL HELD: Contributor on subscription {0} -- remove it now: in this support session run Remove-InvardiaSupportInstallSubscription (it removes and reads back); if it fails again, remove the Invardia Support app''s Contributor role assignment on /subscriptions/{0} in the portal and read it back.' -f $SubscriptionId))
-    }
-    foreach ($l in $lines) { Write-Host $l -ForegroundColor $(if ($l -like 'STILL HELD:*') { 'Red' } else { 'Gray' }) }
-    [pscustomobject]@{ Code = $code; Ran = [bool]$st.Ran; Held = [bool]$held; InstallerCode = $(if ($st.Ran) { [int]$st.Code } else { $null }); Lines = $lines }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -721,11 +646,13 @@ function Export-SILauncherCode {
 
 function Connect-SILauncherAzure {
     <#
-        The admin's sign-in (both editions: one sign-in that the installer takes over), with SecurityInsight's OWN setup sign-in (setup/_shared/SI-SetupAzure.ps1,
+        The admin's sign-in for step 1 (both editions), with SecurityInsight's OWN setup sign-in (setup/_shared/SI-SetupAzure.ps1,
         loaded beside this): Azure Cloud Shell's token endpoint with no prompt, else the browser (authorization code + PKCE on
         localhost; never device code), or the Invardia Support session's tokens with -ViaSupportApp. The sign-in stays in
-        THIS PowerShell process (memory only): the installer, started from here in the same process, finds it and uses it
-        (it reuses a sign-in of the same tenant) -- the admin signs in once. Returns @{ TenantId; Account; Token } (Token =
+        THIS PowerShell process (memory only). The installer, started from here in the same process, uses it ONLY when it is
+        a hand-over of the installation page; a person's own sign-in is set aside (owner rule 2026-11-03, SI-GuidedInstall.ps1
+        Get-SIInstallIsolatedGlobalNames) and the installer signs the person in again: the browser once more, Azure Cloud Shell
+        with no prompt. How many sign-ins a run asks for: Get-SILauncherSignInPlan. Returns @{ TenantId; Account; Token } (Token =
         an access token for Azure Resource Manager, the one Invardia's Pro package route accepts).
     #>
     param([string]$TenantId, [string]$SubscriptionId, [string]$SupportAppId)
@@ -781,11 +708,11 @@ function Get-SILauncherStoredInstall {
         The saved install -Resume continues, from the state folders' config.json (written by the installer; the same folders
         and the same choice as its Resolve-SIInstallDirectConfig): -StatePath, else ~/clouddrive/invardia/<installId>.<tenant
         id>.<subscription id> and the folder <installId> of an older release. -TenantId / -SubscriptionId: only that one.
-        Returns @{ Found; TenantId; SubscriptionId; SupportAppId } -- the last three only when exactly one fits. Reads only,
+        Returns @{ Found; TenantId; SubscriptionId; SupportAppId; MailMode } -- all but Found only when exactly one fits. Reads only,
         never throws.
     #>
     param([string]$StatePath, [string]$InstallId = 'securityinsight', [string]$TenantId, [string]$SubscriptionId)
-    $o = @{ Found = 0; TenantId = ''; SubscriptionId = ''; SupportAppId = '' }
+    $o = @{ Found = 0; TenantId = ''; SubscriptionId = ''; SupportAppId = ''; MailMode = '' }
     try {
         $id = if ("$InstallId".Trim()) { "$InstallId".Trim() } else { 'securityinsight' }
         $explicit = [bool]"$StatePath".Trim()
@@ -809,10 +736,10 @@ function Get-SILauncherStoredInstall {
             if (-not $explicit -and (-not $ct -or -not $cs)) { continue }
             if (($t -and $ct -and $ct -ne $t) -or ($s -and $cs -and $cs -ne $s)) { continue }
             $k = $ct + '|' + $cs
-            if (-not $found.Contains($k)) { $found[$k] = @{ TenantId = $ct; SubscriptionId = $cs; SupportAppId = (& $get 'supportAppId') } }
+            if (-not $found.Contains($k)) { $found[$k] = @{ TenantId = $ct; SubscriptionId = $cs; SupportAppId = (& $get 'supportAppId'); MailMode = (Get-SILauncherMailAnswer -Config $c) } }
         }
         $o.Found = $found.Count
-        if ($found.Count -eq 1) { $f = @($found.Values)[0]; foreach ($n in 'TenantId', 'SubscriptionId', 'SupportAppId') { $o[$n] = $f[$n] } }
+        if ($found.Count -eq 1) { $f = @($found.Values)[0]; foreach ($n in 'TenantId', 'SubscriptionId', 'SupportAppId', 'MailMode') { $o[$n] = $f[$n] } }
     } catch { }
     $o
 }
@@ -826,6 +753,85 @@ function Get-SILauncherSavedSupportAppId {
     param([string]$StatePath, [string]$InstallId = 'securityinsight', [string]$TenantId, [string]$SubscriptionId)
     $v = [string](Get-SILauncherStoredInstall -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId).SupportAppId
     if ($v -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') { return $v }
+    ''
+}
+
+function Get-SILauncherSignInRoute {
+    <#
+        How this run signs in, read before the sign-in and in the order Connect-SISetupAzure decides it: 'Support' (an open
+        Invardia Support session), 'Handoff' (a sign-in handed over by the installation page), 'CloudShell', 'Session' (a
+        person signed in earlier in this PowerShell window), 'App' (this window is signed in as an application), else 'Browser'.
+        Reads only, never throws.
+    #>
+    param([string]$TenantId)
+    $has = { param($n) [bool](Get-Command -Name $n -CommandType Function -ErrorAction Ignore) }
+    try { if ((& $has 'Get-SISupportSession') -and (Get-SISupportSession)) { return 'Support' } } catch { }
+    try { if ((& $has 'Test-SISetupHandoffPresent') -and (Test-SISetupHandoffPresent)) { return 'Handoff' } } catch { }
+    try { if ((& $has 'Test-SICloudShell') -and (Test-SICloudShell)) { return 'CloudShell' } } catch { }
+    # the state read as it is (Get-SIAzRestState would MAKE an empty one)
+    $st = Get-Variable -Scope Global -Name SI_AzRestState -ValueOnly -ErrorAction Ignore
+    $c = if ($st -is [hashtable]) { $st['Connection'] } else { $null }
+    if ($c -is [hashtable] -and (-not "$TenantId".Trim() -or [string]$c['TenantId'] -eq "$TenantId".Trim() -or [string]$c['Mode'] -eq 'ManagedIdentity')) {
+        if ([string]$c['Mode'] -ne 'User') { return 'App' }
+        try { if ((& $has 'Test-SISetupUserSignedIn') -and (Test-SISetupUserSignedIn)) { return 'Session' } } catch { }
+    }
+    'Browser'
+}
+
+function Get-SILauncherSignInPlan {
+    <#
+        PURE: how many times THIS run asks the person to sign in, and the sentence step 1 says it with. @{ Count; Text }.
+          Browser     now + the installer's own sign-in (a person's sign-in is never reused, owner rule 2026-11-03)
+          Session     signed in already in this window: the installer's own sign-in only
+          CloudShell  none: every token, also the one for Exchange Online, comes from Azure Cloud Shell
+          Handoff     none for Azure (the installer keeps the hand-over)
+          Support     none (the session's tokens; this release refuses the Support app for an install)
+          App         none (the installer then refuses an application)
+        -Mailbox: the install sets up a shared mailbox. Exchange Online accepts only its own sign-in, so the browser, session
+        and hand-over routes get one more.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('Browser', 'Session', 'CloudShell', 'Handoff', 'Support', 'App')][string]$Route, [switch]$Mailbox, [switch]$Resume)
+    if ($Route -eq 'CloudShell') { return @{ Count = 0; Text = 'Azure Cloud Shell signs you in: this run does not ask you to sign in.' } }
+    if ($Route -eq 'Support') { return @{ Count = 0; Text = 'The open Invardia Support session is used: this run does not ask you to sign in.' } }
+    if ($Route -eq 'App') { return @{ Count = 0; Text = 'This PowerShell window is signed in as an application: you are not asked to sign in here.' } }
+    $when = @()
+    if ($Route -eq 'Browser') { $when += 'now' }
+    if ($Route -ne 'Handoff') { $when += 'when the installer starts (it always signs you in itself)' }
+    if ($Mailbox) { $when += ('for Exchange Online, to set up the shared mailbox (only when your tenant has Exchange Online{0})' -f $(if ($Resume) { ' and an earlier run did not finish it' } else { '' })) }
+    $n = $when.Count
+    $list = if ($n -gt 1) { (@(for ($i = 0; $i -lt $n; $i++) { '{0}) {1}' -f ($i + 1), $when[$i] }) -join '; ') } else { [string]($when -join '') }
+    $times = if ($n -eq 1) { 'once' } else { '{0} times' -f $n }
+    $text = switch ($Route) {
+        'Browser' { 'You sign in {0} in this run: {1}.' -f $times, $list }
+        'Session' { 'You are signed in already. You sign in {0} more in this run: {1}.' -f $times, $list }
+        'Handoff' {
+            ('The sign-in from the installation page is used. ' + $(if ($n) { 'You sign in {0} in this run: {1}.' -f $times, $list } else { 'This run does not ask you to sign in.' }) +
+             ' If that sign-in runs out before the install is done, you are asked once more.')
+        }
+    }
+    @{ Count = $n; Text = $text }
+}
+
+function Get-SILauncherMailMode {
+    <#
+        How this install sends its mail, as the installer will read it: -MailMode when given, else the answer in -ConfigPath,
+        else on -Resume the saved install's answer, else the default (sharedMailbox, setup/install-parameters.json). The older
+        answer 'mail' counts as the installer reads it (true = smtp, false = none). Reads only, never throws.
+    #>
+    param([string]$MailMode, [string]$ConfigPath, [switch]$Resume, [string]$StatePath, [string]$InstallId = 'securityinsight', [string]$TenantId, [string]$SubscriptionId)
+    if ("$MailMode".Trim()) { return "$MailMode".Trim() }
+    $m = ''
+    if ("$ConfigPath".Trim()) { try { $m = Get-SILauncherMailAnswer -Config ([IO.File]::ReadAllText("$ConfigPath".Trim()) | ConvertFrom-Json) } catch { } }
+    elseif ($Resume) { $m = [string](Get-SILauncherStoredInstall -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId).MailMode }
+    if ($m) { $m } else { 'sharedMailbox' }
+}
+
+function Get-SILauncherMailAnswer {
+    <# PURE: the mail answer of one config.json object: mailMode, else the older 'mail' (true = smtp, false = none), else ''. #>
+    param($Config)
+    if (-not $Config) { return '' }
+    if ($Config.PSObject.Properties['mailMode'] -and "$($Config.mailMode)".Trim()) { return "$($Config.mailMode)".Trim() }
+    if ($Config.PSObject.Properties['mail']) { return $(if ("$($Config.mail)" -match '^(?i)true|1$') { 'smtp' } else { 'none' }) }
     ''
 }
 
@@ -874,7 +880,7 @@ do {
     # ---- SQLADMIN-SUPPORT-NEVER-1 (3.1.99): never as the Invardia Support app -- refused before anything is read or downloaded ----
     $supOpen = (Get-Module -Name Pester) -and [bool]$seam['SupportAppInstall']   # (the tests of the path that is closed)
     $supNo = 'SecurityInsight cannot be installed as the Invardia Support app, because the database steps need rights the Support app never gets. Run it signed in as a person who has the rights at the customer (Owner of the subscription), without -ViaSupportApp. This opens again when the install does its database steps through its own job. Nothing was downloaded or installed.'
-    if (($ViaSupportApp -or $SupportGrantsSubscription) -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
+    if ($ViaSupportApp -and -not $supOpen) { Write-Host $supNo -ForegroundColor Red; $code = 3; break }
     # ---- -ViaSupportApp needs the support session for THIS tenant: refused before anything is downloaded ----
     if ($ViaSupportApp) {
         $supState = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
@@ -883,14 +889,6 @@ do {
     }
     # ---- -Resume with more than one saved install: which one is asked, never guessed ----
     if ($savedCount -gt 1) { Write-Host ('{0} installs are saved here. Say which one to continue: run the same command with -TenantId ''<tenant id>'' -SubscriptionId ''<subscription id>''. Nothing was downloaded or installed.' -f $savedCount) -ForegroundColor Red; $code = 3; break }
-    # ---- framework SUPPORT-JIT-SUB-GRANT-1: -SupportGrantsSubscription is checked here too, before anything is downloaded ----
-    $grantSub = ''; $grantHeld = $false
-    if ($SupportGrantsSubscription) {
-        $grantSub = "$SubscriptionId".Trim()
-        if (-not $grantSub -and $ViaSupportApp -and $supState) { try { $grantSub = "$($supState.SubscriptionId)".Trim() } catch { $grantSub = '' } }
-        $why = Get-SILauncherSupportGrantRefusal -ViaSupportApp ([bool]$ViaSupportApp) -Subscription $grantSub
-        if ($why) { Write-Host ('{0} Nothing was downloaded or installed.' -f $why) -ForegroundColor Red; $code = 3; break }
-    }
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         # Windows PowerShell 5.1: Invardia and the download need TLS 1.2
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -957,8 +955,11 @@ do {
         # tests only: the REST layer's ONE HTTP call (Invoke-SIAzRestHttp) answered by the test -- the sign-in is still SecurityInsight's own
         if ($seam['RestHttp']) { Set-Item -Path 'function:script:Invoke-SIAzRestHttp' -Value $seam['RestHttp'] }
 
-        # ---- 1. sign in (once: the installer takes this sign-in over) ----
-        Write-Host ('Step 1 of {0}: signing in to Azure{1} -- the installer uses this sign-in, so you sign in once' -f $steps, $(if ("$TenantId".Trim()) { ' (tenant {0})' -f "$TenantId".Trim() } else { '' }))
+        # ---- 1. sign in; how many sign-ins the whole run asks for is said first (3.1.123) ----
+        Write-Host ('Step 1 of {0}: signing in to Azure{1}' -f $steps, $(if ("$TenantId".Trim()) { ' (tenant {0})' -f "$TenantId".Trim() } else { '' }))
+        # a check-only run never reaches the mail step
+        $setsUpMailbox = -not $PreflightOnly -and -not $WhatIfPreference -and (Get-SILauncherMailMode -MailMode $MailMode -ConfigPath $ConfigPath -Resume:$Resume -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId) -eq 'sharedMailbox'
+        Write-Host ('  {0}' -f (Get-SILauncherSignInPlan -Route (Get-SILauncherSignInRoute -TenantId $TenantId) -Mailbox:$setsUpMailbox -Resume:$Resume).Text)
         $signIn = $seam['SignIn']
         if (-not $signIn) { $signIn = { param([string]$T, [string]$S, [string]$A) Connect-SILauncherAzure -TenantId $T -SubscriptionId $S -SupportAppId $A } }
         $who = $null; $signInWhy = ''
@@ -990,7 +991,7 @@ do {
         # one), at most 3 attempts (Invoke-SIInvardiaRetry, engine/_shared/SI-InvardiaRetry.ps1) -- a GET, so asking again changes nothing
         $raWait = { param($st, $s, $n) Write-Host ('  Invardia answered {0} -- asking again in {1} s (attempt {2} of 3)' -f $st, $s, ($n + 1)) -ForegroundColor Yellow }
         try { $ans = Invoke-SIInvardiaRetry -Call { & $getPackage $url $bearer } -Sleep $seam['RetrySleep'] -OnWait $raWait } catch { $ans = [pscustomobject]@{ Status = 0; Body = ''; Error = "$($_.Exception.Message)" } }
-        $who = $null; $bearer = ''   # the token is not kept by the launcher (the sign-in itself stays in the process for the installer)
+        $who = $null; $bearer = ''   # the token is not kept by the launcher (a hand-over stays in the process for the installer)
         if (-not $ans -or [int]$ans.Status -ne 200) {
             $why = Get-SILauncherRouteRefusal -Status $(if ($ans) { [int]$ans.Status } else { 0 }) -Body $(if ($ans) { [string]$ans.Body } else { '' }) -ErrorText $(if ($ans -and $ans.PSObject.Properties['Error']) { [string]$ans.Error } else { '' }) -Edition $edition
             Write-Host ('Invardia did not hand out the {0} release: {1}' -f $editionName, $why) -ForegroundColor Red
@@ -1084,16 +1085,7 @@ do {
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
     # the installer's ready lines name this file, the one the person has: said in memory only, good for this run
     $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim() }
-    if ($SupportGrantsSubscription -and -not $WhatIfPreference) {
-        # framework SUPPORT-JIT-SUB-GRANT-1: the Support app's Contributor on the install subscription for this run only
-        Write-Host ('The Invardia Support app gives itself Contributor on subscription {0} for this run only (removed when the installer ends).' -f $grantSub)
-        $grantRun = Invoke-SILauncherSupportGrantRun -RunInstaller $runInstaller -Installer $installer -Arguments $pass -SubscriptionId $grantSub `
-            -Reason ('SecurityInsight {0} install through the Support app (Install-SecurityInsight -SupportGrantsSubscription)' -f $treeVersion)
-        $code = [int]$grantRun.Code; $grantHeld = [bool]$grantRun.Held
-    } else {
-        if ($SupportGrantsSubscription) { Write-Host 'With -WhatIf the Support app grants itself nothing.' -ForegroundColor Yellow }
-        $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
-    }
+    $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
 
     if ($code -eq 0 -and -not $KeepDownload -and "$dir".Trim()) {
         try { [IO.Directory]::Delete($dir, $true) } catch { }
@@ -1103,7 +1095,7 @@ do {
         Write-Host 'The downloaded release folder is removed (-KeepDownload keeps it).'
     } elseif ("$dir".Trim() -or $tree) {
         Write-Host ('Release files: {0}' -f $tree)
-        if ($code -ne 0 -and -not $grantHeld) { Write-Host '  The same command with -Resume continues from here; when a line above names a change, run that line.' -ForegroundColor Yellow }
+        if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here; when a line above names a change, run that line.' -ForegroundColor Yellow }
     }
 } while ($false)
 } finally {

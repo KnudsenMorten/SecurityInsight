@@ -48,7 +48,7 @@ BeforeAll {
     }
 }
 
-Describe 'the two switches are ON (3.1.78: Invardia''s receiver 1.0.1529 takes both)' {
+Describe 'the two switches are ON (3.1.78: Invardia''s receiver 1.0.1529 takes both)' -Tag 'database' {
     It 'shipped on; the field name and the reason are the agreed ones' {
         $script:C.DataOutSendHeldSince | Should -BeTrue
         $script:C.DataOutSendMissingColumnReason | Should -BeTrue

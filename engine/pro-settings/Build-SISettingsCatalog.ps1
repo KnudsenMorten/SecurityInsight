@@ -109,6 +109,8 @@ $ranges = @{ SI_Pro_DataRetentionDays = @{ min = 1 }; SI_PatchCycle_CatchUpDays 
             SI_CiBuild_FullReconcileDays = @{ min = 0; max = 365 }
             # the seconds the rules of one asset may take in the CI build before it goes on with the next (0 = no limit)
             SI_CiRulesBudgetSeconds = @{ min = 0 }
+            # how much is read and built side by side (1 = one after the other)
+            SI_CiBuild_Lanes = @{ min = 1 }; SI_AzureReadLanes = @{ min = 1 }
             # #308: the install's update ring -- the framework's rings 0 (dev) to 3 (broad)
             SI_UpdateRing = @{ min = 0; max = 3 }
             # owner 2026-10-18: a size support sets per install (empty = the product's) -- kept by every update, also when smaller
@@ -141,6 +143,8 @@ $ranges = @{ SI_Pro_DataRetentionDays = @{ min = 1 }; SI_PatchCycle_CatchUpDays 
             SI_Data_BulkLoad = @{ type = 'enum'; values = @('off', 'shadow', 'on') }
             # #1337: the views' prepared context filled per report as Risk Analysis finishes each one (default on)
             SI_Data_LoadPerReport = @{ type = 'enum'; values = @('off', 'shadow', 'on') }
+            # 2026-12-28: the pages' copy takes a record by its mark (default on)
+            SI_Data_CopyByMark = @{ type = 'enum'; values = @('off', 'on') }
             # the database write pace: the load (percent) above which the large writers slow down, and below which they go back
             SI_SqlPacing_HighPercent = @{ min = 1; max = 100 }; SI_SqlPacing_LowPercent = @{ min = 0; max = 99 }
             # #1321: how Risk Analysis reads advanced hunting answers (default on)

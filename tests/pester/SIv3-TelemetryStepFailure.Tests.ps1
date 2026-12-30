@@ -36,7 +36,7 @@ BeforeAll {
 
 AfterAll { $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null }
 
-Describe 'the failed step of the pipeline' {
+Describe 'the failed step of the pipeline' -Tag 'none' {
     BeforeEach { $global:SI_TelemetryHalted = $false; $global:SI_TelemetryWarned = $false; $global:SI_Telemetry_Enabled = $null }
     It 'the step''s own run log gives its class and first error lines (Get-SIJobFlowStepFailure)' {
         $step = [pscustomobject]@{ Job = 'identity'; State = 'Failed'; ErrorClass = 'job-failed'; Error = 'the execution ended failed' }

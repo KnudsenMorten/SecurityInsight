@@ -20,7 +20,7 @@ BeforeAll {
     ) }
 }
 
-Describe 'the access-edge query targets ARM-typed resources' {
+Describe 'the access-edge query targets ARM-typed resources' -Tag 'none' {
     # The function dot-sources the real token helper into its own scope, which hides a plain stub function; a Mock wins
     # (Pester answers it before any function), so no sign-in is attempted.
     BeforeAll { Mock Get-SIGraphToken { 'tok' } }

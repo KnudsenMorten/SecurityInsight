@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE ATTACK-PATH GRAPH IN REAL SQL (REQUIREMENTS #1275 stage 2, engine\risk-analysis\_shared\RA-GraphPathStage.ps1), on the

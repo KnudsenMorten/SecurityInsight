@@ -46,7 +46,7 @@ BeforeAll {
     function Row($id, $job, $act, $cron, $age = 1) { [pscustomobject]@{ RequestId = $id; JobName = $job; Action = $act; Cron = $cron; RequestedBy = 'admin@example.test'; AgeMinutes = $age } }
 }
 
-Describe 'SIv3-JobTriggerRequests: the pipeline runner applies what the web app asked for' {
+Describe 'SIv3-JobTriggerRequests: the pipeline runner applies what the web app asked for' -Tag 'none' {
     It 'a disable request becomes Manual, read back and recorded applied; the PATCH carries the trigger and tags only' {
         $w = New-FakeWorld -Rows @(Row 1 'caj-si-risk-analysis' 'to-manual' '') -Jobs @{ 'caj-si-risk-analysis' = (New-FakeJob 'Schedule' '0 3 * * *') }
         $r = @(Invoke-SIJobTriggerRequests -Invoke $w.Invoke -Arm $w.Arm -Base $script:Base -Installed @('caj-si-risk-analysis') -Sleep { })

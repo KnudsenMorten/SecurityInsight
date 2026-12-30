@@ -42,7 +42,7 @@ BeforeAll {
     }
 }
 
-Describe 'GUARD: every profile.* mapping source is written (unwritten fields)' {
+Describe 'GUARD: every profile.* mapping source is written (unwritten fields)' -Tag 'none' {
     BeforeAll {
         $script:Schema = @((Get-Content (Join-Path $script:SIRoot 'asset-profiling-schema\identity.schema.locked.json') -Raw | ConvertFrom-Json).fields | ForEach-Object { [string]$_.name })
         $script:RfKeys = @((Get-SIIdentityRiskFactors -Record ([pscustomobject]@{ Upn = 'x@contoso.test' })).Keys | ForEach-Object { [string]$_ })
@@ -164,6 +164,7 @@ Describe 'SHADOW-ADMIN GUARD: true only when the Entra role read is known to hav
         }
         function script:Write-SIInfo { param($Message) }
         function script:Get-SIGraphHttpStatus { param($ErrorRecord) 403 }
+        function script:Test-SIEntraRolesCanBeKept { $false }   # nothing stored to keep
         $script:CritRow = { param($Props) [pscustomobject]@{ ObjectType = 'User'; AdNestedCriticalGroups = '[{"groupName":"Domain Admins"}]'; EntraRoles_Permanent = '[]'; EntraRoles_Eligible = '[]'; Properties = $Props } }
         $script:AllParts = @('Definitions', 'Permanent', 'Eligible', 'GroupTypes', 'GroupMembers', 'PimForGroups')
     }

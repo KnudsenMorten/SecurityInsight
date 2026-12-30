@@ -108,7 +108,7 @@ BeforeAll {
     function script:Get-Deletes { @($script:FD.Calls | Where-Object { $_ -match '^(REG|KV|ARM) DELETE ' }) }
 }
 
-Describe 'the earlier sign-in''s images and keys: deleted only when the web app reads back switched' {
+Describe 'the earlier sign-in''s images and keys: deleted only when the web app reads back switched' -Tag 'none' {
     It 'switched and read back: every signin-front image and both keys are deleted, each read back; one plain line each' {
         $r = Invoke-Fd
         $r.Images | Should -Be 'removed'

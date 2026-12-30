@@ -85,7 +85,7 @@ AfterAll {
     if ($null -ne $script:SavedRoot) { $global:SI_EnrichmentDataRoot = $script:SavedRoot }
 }
 
-Describe 'path -> install kind, drive and product folder (Windows)' {
+Describe 'path -> install kind, drive and product folder (Windows)' -Tag 'database' {
     It '<p> -> <k> / <d> / <a>' -TestCases @(
         @{ p = 'C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe'; k = 'installed'; d = 'C:'; a = 'Adobe Acrobat DC' }
         @{ p = 'C:\Program Files (x86)\Common Files\Adobe\ARM\1.0\AdobeARM.exe'; k = 'installed'; d = 'C:'; a = 'Adobe ARM' }

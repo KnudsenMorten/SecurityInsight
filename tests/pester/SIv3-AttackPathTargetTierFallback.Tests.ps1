@@ -66,7 +66,7 @@ BeforeAll {
     }
 }
 
-Describe 'REPRODUCED -- a target no CI links gave the path no tier' {
+Describe 'REPRODUCED -- a target no CI links gave the path no tier' -Tag 'none' {
     It 'with the CI-only rule three of four real-shaped paths have no tier' {
         @($script:Rows | Where-Object { $null -eq (Get-OldTier $_) }).Count | Should -Be 3
     }

@@ -36,7 +36,7 @@ BeforeAll {
 
 AfterAll { Restore-CiPerfSpeedGlobals }
 
-Describe 'The CI build makes the same CIs as before its speed-up' -Skip:(-not $script:IsPwsh) {
+Describe 'The CI build makes the same CIs as before its speed-up' -Tag 'database' -Skip:(-not $script:IsPwsh) {
     BeforeAll {
         # (both builds of the same CIs, timed: the speed case below reads the two times)
         # first both on a few CIs, so neither pays alone for what runs the first time (compiling, the kept patterns)

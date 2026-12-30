@@ -54,7 +54,7 @@ AfterAll {
     $global:SI_RA_ScoringThreads = $null; $global:SI_RA_ParallelMinRows = $null; $global:RaPerfWarned = $null
 }
 
-Describe '1. the same output as before the change -- every row, column, type, value and order' {
+Describe '1. the same output as before the change -- every row, column, type, value and order' -Tag 'none' {
     BeforeAll {
         # the slice is small enough for the old code (~1 minute) and large enough to be split over the cores
         $global:SI_RA_ParallelMinRows = 500

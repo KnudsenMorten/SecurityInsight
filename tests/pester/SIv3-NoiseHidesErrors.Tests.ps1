@@ -40,7 +40,7 @@ BeforeAll {
     }
 }
 
-Describe 'the capability probe in a workspace without Sentinel' {
+Describe 'the capability probe in a workspace without Sentinel' -Tag 'none' {
     It 'reproduces the live refusal: without the probe''s list the answer is refused as not whole' {
         $v = Test-SILaAnswerWhole -ErrorObject (New-Unresolved @('SecurityIncident', 'SecurityAlert')) -Rows 3
         $v.Whole | Should -BeFalse

@@ -140,7 +140,7 @@ AfterAll {
     $script:RealHttp.Count | Should -Be 0 -Because 'no test may reach the network'
 }
 
-Describe 'the Community edition''s 15-minute image check (one client, the anonymous Community route)' {
+Describe 'the Community edition''s 15-minute image check (one client, the anonymous Community route)' -Tag 'none' {
     BeforeEach {
         Mock Invoke-SIUpdaterRoll { throw 'the full roll never runs in an image check' }
         Mock Invoke-SIUpdaterArm { $null }

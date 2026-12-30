@@ -56,7 +56,7 @@ foreach ($k in $o.Keys) { Set-Variable -Name $k -Scope Global -Value $o[$k] }
 # ======================================================================================================================
 #  ONE ROUTE FOR SETTINGS -- the settings database over the shipped defaults (DATA-SI3-B004)
 # ======================================================================================================================
-Describe 'a container takes every setting from the settings database over the shipped defaults' {
+Describe 'a container takes every setting from the settings database over the shipped defaults' -Tag 'none' {
     It 'the setting-carried switches can all be set by the settings database: none is container-owned or secret-looking' {
         $owned = @(Get-SIContainerSettingsExclusions -PointerKeyVault 'kv')
         foreach ($n in 'WhatIfMode', 'SI_Trend_DryRun', 'SI_Trend_Grain', 'SI_Trend_Weeks', 'AutoBucketCount', 'AutoBucketCache',

@@ -54,7 +54,7 @@ BeforeAll {
 
 AfterAll { Remove-Variable -Name SI_Uplink_SendLastRun -Scope Global -ErrorAction SilentlyContinue; [Environment]::SetEnvironmentVariable('SI_UPLINK_SENDLASTRUN', $null) }
 
-Describe '#1395 LastRun -- the last finished pipeline run on the heartbeat' {
+Describe '#1395 LastRun -- the last finished pipeline run on the heartbeat' -Tag 'database' {
 AfterEach {
     Remove-Variable -Name SI_Uplink_SendLastRun -Scope Global -ErrorAction SilentlyContinue; [Environment]::SetEnvironmentVariable('SI_UPLINK_SENDLASTRUN', $null)
     $global:SI_HeartbeatFieldProblemsSaid = $null; $global:SI_HeartbeatJobWarned = $null; $global:SI_UplinkCausesWarned = $null

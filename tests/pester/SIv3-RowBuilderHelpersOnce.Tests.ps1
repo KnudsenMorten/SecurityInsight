@@ -73,7 +73,7 @@ Remove-Item -Path function:global:Get-Command
     }
 }
 
-Describe 'the four row builders: no command lookup or dot-source inside a function (static)' {
+Describe 'the four row builders: no command lookup or dot-source inside a function (static)' -Tag 'none' {
 
     It '<f>: Get-Command / Get-Module / Import-Module / dot-source only at file level or in the once-cached schema loader' -ForEach @(
         @{ f = 'Build-IdentityProfileRow.ps1' }, @{ f = 'Build-EndpointProfileRow.ps1' }, @{ f = 'Build-AzureProfileRow.ps1' }, @{ f = 'Build-PublicIpProfileRow.ps1' }

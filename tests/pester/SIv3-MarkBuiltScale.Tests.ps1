@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     MARK-BUILT-COST -- THE CI BUILD'S "MARK EVERY RECORD AS BUILT" PASS AT A LARGE INSTALL'S SIZE (live 2026-11-11: a large

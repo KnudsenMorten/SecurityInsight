@@ -96,7 +96,7 @@ BeforeAll {
     $script:Rows = { param([int]$C, [int]$I) @($script:Source | Where-Object { ($_ % $C) -eq $I }) }
 }
 
-Describe '#1200 504s that outlast the budget' {
+Describe '#1200 504s that outlast the budget' -Tag 'none' {
     BeforeEach { $script:Clock = [datetime]'2026-11-11T02:00:00Z' }
     It 'exactly the refused slices close as named losses, the report is partial, and the recovery ends' {
         # slices 9 and 10 of 32 answer 504 on EVERY call at EVERY size (the live case); each call takes 3.3 minutes

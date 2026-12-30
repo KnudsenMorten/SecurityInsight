@@ -34,7 +34,7 @@ BeforeAll {
 
 AfterAll { $env:SI_TELEMETRY_ENDPOINT = $script:SavedEndpointEnv }
 
-Describe 'the one list of SecurityInsight''s alarm kinds' {
+Describe 'the one list of SecurityInsight''s alarm kinds' -Tag 'none' {
     It 'every kind says what it means, its source, what "read again" means, who gets it, what happens while it stays true and what would not send it' {
         $kinds = @($script:List.kinds)
         $kinds.Count | Should -BeGreaterThan 0

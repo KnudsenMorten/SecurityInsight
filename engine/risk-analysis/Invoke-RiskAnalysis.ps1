@@ -7882,7 +7882,7 @@ try {
         }
         if ($script:_RAUpstreamOutcome.ExitReason -ne 'success') { Write-Warn2 ("This run is partial: {0}" -f $script:_RAUpstreamOutcome.Message) }
     }
-} catch { Write-Diag ("profile run-health check skipped: {0}" -f $_.Exception.Message) }
+} catch { Write-Warn2 ("Whether the newest profile runs were complete could not be read ({0}) -- this run does not know it; the data sync checks it again before anything is closed" -f $_.Exception.Message) }
 # #1226 (owner 2026-11-12: "only send in data for the latest collection that completed"): the decision above is kept WITH
 # this run's collection (sidata.CollectionTrust), so the data sync judges THIS collection by its own run -- not by whatever
 # source run is newest when the sync happens to run. Nothing is recorded when the check did not run. Never fails the run.

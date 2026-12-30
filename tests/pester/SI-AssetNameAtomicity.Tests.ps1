@@ -49,7 +49,7 @@ BeforeAll {
     . ([scriptblock]::Create($script:SplitText))
 }
 
-Describe 'the DETAILED single-asset column is atomic -- one row, one asset' {
+Describe 'the DETAILED single-asset column is atomic -- one row, one asset' -Tag 'none' {
 
     It 'keeps <Name> whole' -ForEach @(
         @{ Name = 'SVC-Reporting (Admin, Cloud, ID)' }

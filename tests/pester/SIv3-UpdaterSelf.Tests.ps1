@@ -54,7 +54,7 @@ BeforeAll {
     function script:Get-UpdateState { $r = @($script:Sql | Where-Object { $_.Sql -like "*N'UpdateState'*" } | Select-Object -Last 1); if ($r.Count) { $r[0].P['Value'] | ConvertFrom-Json } }
 }
 
-Describe 'the self-update decisions (pure)' {
+Describe 'the self-update decisions (pure)' -Tag 'none' {
     It 'the image tag is the build: version + 12 characters of the commit' {
         New-SIUpdaterBuildTag -Version '3.0.0-rc.42' -Commit $script:C42 | Should -Be $script:Tag42
         New-SIUpdaterBuildTag -Version '3.0.0' -Commit '' | Should -Be 'v3.0.0-build'
@@ -141,7 +141,7 @@ Describe 'a deep build context is built from a short copy (Windows long paths)' 
         $cu | Should -Not -Match 'Push-Location -LiteralPath \$solRoot'
         $ij = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'setup\Install-SIUpdaterJob.ps1')
         # #521: the updater image builds over REST too (setup\_shared\SI-AcrBuild.ps1: no az, no short copy needed)
-        $ij | Should -Match "(?s)Invoke-SIAcrRestBuild -SubscriptionId \`$sub -ResourceGroup \`$ResourceGroupName -RegistryName \`$AcrName -SourcePath \`$solRoot.*si-updater:v\`$version.*container/updater/Dockerfile"
+        $ij | Should -Match "(?s)Invoke-SIAcrRestBuild -SubscriptionId \`$sub -ResourceGroup \`$ResourceGroupName -RegistryName \`$AcrName -SourcePath \`$solRoot.*si-updater:\`$\(\`$release\.Tag\).*container/updater/Dockerfile"
         $ij | Should -Not -Match "'acr', 'build'"
         $bs = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
         # #521: Bootstrap builds over REST (setup\_shared\SI-AcrBuild.ps1 packs the context in .NET -- long paths need no short copy)

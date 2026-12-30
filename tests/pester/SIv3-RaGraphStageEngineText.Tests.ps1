@@ -70,7 +70,7 @@ BeforeAll {
     }
 }
 
-Describe '#1303 the attack-path port recognises the text the engine sends' {
+Describe '#1303 the attack-path port recognises the text the engine sends' -Tag 'none' {
     It 'the engine runs these preparation steps, in this order, before the bucket loop' {
         $t = Get-Content -Raw -LiteralPath $script:RaEngineFile
         $at = -1

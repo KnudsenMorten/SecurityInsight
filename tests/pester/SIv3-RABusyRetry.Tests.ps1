@@ -42,7 +42,7 @@ BeforeAll {
 
 AfterAll { $global:SettingsPath = $null }
 
-Describe 'a busy answer is retried at the same size, never split' {
+Describe 'a busy answer is retried at the same size, never split' -Tag 'none' {
     It 'the live answer of 2026-10-22 is a Retry -- before every size test, whatever the hunting layer flagged' {
         Test-IsBucketOverflowError -Err $script:Busy | Should -BeTrue -Because 'it carries the overflow wording (why it was split)'
         Get-RABucketFailureAction -Err $script:Busy | Should -Be 'Retry'

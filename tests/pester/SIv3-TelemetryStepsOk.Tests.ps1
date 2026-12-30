@@ -38,7 +38,7 @@ BeforeAll {
 
 AfterAll { $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_Telemetry_Enabled = $null }
 
-Describe 'SIv3-TelemetryStepsOk: which steps a report lists (Get-SITelemetryStepsOk)' {
+Describe 'SIv3-TelemetryStepsOk: which steps a report lists (Get-SITelemetryStepsOk)' -Tag 'none' {
     It 'ok: the listed steps and run; warning: the steps before the failed one, never run; failed: none' {
         $rc = [pscustomobject]@{ StepsOk = @('Collect', 'enrich', 'classify', 'enrich') }
         @(Get-SITelemetryStepsOk -RunContext $rc -ExitReason 'success') | Should -Be @('collect', 'enrich', 'classify', 'run')

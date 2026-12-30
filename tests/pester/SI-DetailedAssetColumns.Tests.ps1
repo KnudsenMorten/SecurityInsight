@@ -50,7 +50,7 @@ BeforeAll {
     }
 }
 
-Describe 'the contract itself -- Detailed declares the asset columns, Summary does not' {
+Describe 'the contract itself -- Detailed declares the asset columns, Summary does not' -Tag 'none' {
 
     It 'every Detailed report declares AssetName, AssetId and AssetType' {
         $bad = @($script:Detailed | Where-Object {

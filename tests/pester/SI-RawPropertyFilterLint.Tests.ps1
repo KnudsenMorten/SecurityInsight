@@ -68,7 +68,7 @@ BeforeAll {
     }
 }
 
-Describe 'raw graph-property filters must be hedged -- audit #57.1(b)' {
+Describe 'raw graph-property filters must be hedged -- audit #57.1(b)' -Tag 'none' {
 
     It 'the locked catalog is present and non-empty (control -- green must not mean "scanned nothing")' {
         Test-Path -LiteralPath $script:LockedYaml | Should -BeTrue

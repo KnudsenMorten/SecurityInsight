@@ -50,7 +50,7 @@ BeforeAll {
 
 AfterAll { Remove-SIArmStore }
 
-Describe 'names, the key, the server key name' {
+Describe 'names, the key, the server key name' -Tag 'none' {
     It 'carries no ring, environment or edition in a name' {
         foreach ($v in @((Get-SICustomerKeyNames).Values)) { $v | Should -Not -Match '(?i)prod|community|\bpro\b|r0|r1|r2|ring' }
     }

@@ -27,7 +27,7 @@ BeforeAll {
     $script:BaseCfg = @{ TenantId = 'ten-1'; SubscriptionId = 'sub-1'; KeyVaultName = 'kv-plat'; BootstrapAppId = 'boot-app'; BootstrapThumbprint = 'BB 00'; BootstrapAuth = 'Certificate' }
 }
 
-Describe 'the platform sign-in, without the platform module' {
+Describe 'the platform sign-in, without the platform module' -Tag 'none' {
     BeforeEach {
         $script:keep = @{}
         foreach ($n in $script:GlobalNames) { $script:keep[$n] = Get-Variable -Scope Global -Name $n -ValueOnly -ErrorAction SilentlyContinue; Remove-Variable -Scope Global -Name $n -ErrorAction SilentlyContinue }

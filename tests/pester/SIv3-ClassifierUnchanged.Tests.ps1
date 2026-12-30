@@ -33,7 +33,7 @@ BeforeAll {
     $script:Now = [datetime]::SpecifyKind([datetime]'2026-10-10T22:00:00', 'Utc')
 }
 
-Describe 'the functions exist' {
+Describe 'the functions exist' -Tag 'none' {
     It 'all were lifted from the engine' { $script:Lifted.Count | Should -Be 7 -Because ($script:Lifted -join ',') }
 }
 
@@ -69,6 +69,12 @@ Describe 'the skip decision' {
         $d.Reason | Should -Match '^skipped: unchanged since 2026-10-09 22:00 UTC'
     }
     It 'rebuilt when the inputs changed' { (Get-PTCUnchangedDecision -Prior (& $script:Prior) -Fingerprint (Fp -Engine 'h9') -NowUtc $script:Now).Skip | Should -BeFalse }
+    It 'the same refused part = unchanged; one that can be read again = rebuilt' {
+        $a = Get-PTCInputFingerprint -EntraRoles @() -APIPermissions @() -AzureRoles @() -ADGroups @() -EngineHash 'h' -RunAI '' -AIDeployment '' -CatalogSource 'd:1:unread=AzureRoles:custom'
+        $b = Get-PTCInputFingerprint -EntraRoles @() -APIPermissions @() -AzureRoles @() -ADGroups @() -EngineHash 'h' -RunAI '' -AIDeployment '' -CatalogSource 'd:1'
+        (Get-PTCUnchangedDecision -Prior (& $script:Prior -Fp $a) -Fingerprint $a -NowUtc $script:Now).Skip | Should -BeTrue
+        (Get-PTCUnchangedDecision -Prior (& $script:Prior -Fp $a) -Fingerprint $b -NowUtc $script:Now).Skip | Should -BeFalse
+    }
     It 'rebuilt at least every N days, whatever the fingerprint says' {
         (Get-PTCUnchangedDecision -Prior (& $script:Prior -AgeDays 7) -Fingerprint $script:Fp1 -NowUtc $script:Now -MaxAgeDays 7).Reason | Should -Match 'days old'
         (Get-PTCUnchangedDecision -Prior (& $script:Prior -AgeDays 6.9) -Fingerprint $script:Fp1 -NowUtc $script:Now -MaxAgeDays 7).Skip | Should -BeTrue

@@ -36,6 +36,7 @@ $script:SIKedaConvertLibRoot = Split-Path -Parent (Split-Path -Parent $PSScriptR
 if (-not (Get-Command Get-SIKedaWorkerCreateArgs -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIKedaConvertLibRoot, 'container', '_shared', 'SI-ContainerConfig.ps1')) }
 if (-not (Get-Command Get-SIRegistryPullArgs -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIKedaConvertLibRoot, 'setup', '_shared', 'SI-ContainerUpdate.ps1')) }
 if (-not (Get-Command ConvertTo-SIArmJobTrigger -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIKedaConvertLibRoot, 'engine', '_shared', 'SI-JobFlow.ps1')) }
+if (-not (Get-Command Get-SIEngineQueueGiveCondition -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIKedaConvertLibRoot, 'setup', '_shared', 'SI-EngineQueueCondition.ps1')) }
 
 # the PATCH of a job's trigger reads and writes in the schema the jobs were listed in (SI-FastRoll.ps1, live 2026-10-06)
 $script:SIKedaConvertArmApi = '2025-07-01'
@@ -465,6 +466,7 @@ function Invoke-SIKedaConvert {
                     $have = @(Get-SIKedaConvertProp (& $parse $r) @('value') | Where-Object { $_ -and ([string](Get-SIKedaConvertProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $rid) })
                     if ($have.Count) { continue }
                     $body = [ordered]@{ properties = [ordered]@{ roleDefinitionId = ('/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $rid); principalId = $principal; principalType = 'ServicePrincipal' } }
+                    $qCond = Get-SIEngineQueueGiveCondition -RoleId $rid; if ($qCond) { $body.properties.condition = $qCond; $body.properties.conditionVersion = '2.0' }
                     $r = & $call 'PUT' ('https://management.azure.com{0}/providers/Microsoft.Authorization/roleAssignments/{1}?api-version={2}' -f $stgId, [guid]::NewGuid().ToString(), $script:SIKedaConvertRoleApi) (& $toJson $body) $arm $null
                     if (-not (& $isOk $r)) { $grantFailed = ('the jobs'' identity lacks {0} on the storage account and it could not be granted here ({1}) -- grant it once to object id {2} on {3}' -f $g.Role, (& $why $r), $principal, $stgId); break }
                 }

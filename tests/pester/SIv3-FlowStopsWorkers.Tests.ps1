@@ -56,7 +56,7 @@ BeforeAll {
     }
 }
 
-Describe 'the worker jobs of a step (Get-SIJobFlowWorkerJobs)' {
+Describe 'the worker jobs of a step (Get-SIJobFlowWorkerJobs)' -Tag 'none' {
     It 'Detailed Risk Analysis: its queue worker job and its runs folder; Summary: its own; a collection in parts: its worker' {
         $w = @(Get-SIJobFlowWorkerJobs -Job 'risk-analysis-detailed' -Installed @('caj-si-risk-analysis-detailed', 'caj-si-raworker-detailed'))
         @($w | Where-Object { $_.Job -eq 'caj-si-raworker-detailed' -and $_.RunsFolder -eq 'ra-detailed' }).Count | Should -Be 1

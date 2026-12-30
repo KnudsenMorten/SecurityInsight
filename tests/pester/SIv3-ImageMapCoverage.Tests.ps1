@@ -32,7 +32,7 @@ BeforeAll {
     $script:NotARepoToMove = @{ 'si-management-probe' = 'the deployment probe (deleted after its run)'; 'signin-front' = 'the retired sign-in front, named only to remove it' }
 }
 
-Describe 'the images: every Dockerfile SecurityInsight ships, and every repository it builds, is one the map moves' {
+Describe 'the images: every Dockerfile SecurityInsight ships, and every repository it builds, is one the map moves' -Tag 'none' {
     It 'every shipped Dockerfile is a map component (the probe excepted, with its reason)' {
         $files = @(Get-ChildItem -Path $script:SIRoot -Recurse -File | Where-Object { $_.Name -like 'Dockerfile*' -and $_.FullName -notmatch '[\\/](node_modules|bin|obj|tests)[\\/]' } |
                 ForEach-Object { $_.FullName.Substring($script:SIRoot.Length).TrimStart('\', '/') -replace '\\', '/' } | Sort-Object)

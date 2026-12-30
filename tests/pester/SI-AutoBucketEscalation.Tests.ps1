@@ -74,7 +74,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #24 -- classification of a 900s ceiling timeout' {
+Describe 'audit #24 -- classification of a 900s ceiling timeout' -Tag 'none' {
 # ============================================================================
 
     It 'a TaskCanceledException is "too large" (the HttpClient ceiling)' {

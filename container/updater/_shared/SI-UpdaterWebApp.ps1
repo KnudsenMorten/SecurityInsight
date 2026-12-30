@@ -505,7 +505,7 @@ function Set-SIUpdaterSignInOpen {
         $a = $App
         if (-not $a) {
             $rec = ''; if (Get-Command -Name Get-SIInstallNameProp -ErrorAction SilentlyContinue) { try { $rec = [string](Get-SIInstallNameProp -Record $global:SI_InstallNames -Role 'web') } catch { $rec = '' } }
-            foreach ($cand in (Get-SIUpdaterWebAppCandidates -WebApp $WebApp -RecordName $rec -EnvName ([string][Environment]::GetEnvironmentVariable('SI_UPDATER_WEB_APP')))) {
+            foreach ($cand in (Get-SIUpdaterWebAppCandidates -WebApp $WebApp -RecordName $rec -EnvName '')) {
                 $a = Get-SIUpdaterContainerApp -App $cand -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId
                 if ($a) { $WebApp = $cand; break }
             }
@@ -794,20 +794,6 @@ function Get-SIUpdaterGraphIdentity {
     } catch { $null }
 }
 
-function Read-SIUpdaterSupportAppId {
-    <# The Invardia Support app's client id the install records (cfg.InstallState 'SupportApp', written by the support setup);
-       '' when none is recorded or it cannot be read. Never throws. #>
-    param($Store)
-    if (-not $Store -or -not $Store.Invoke) { return '' }
-    try {
-        $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'SupportApp';" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
-        if (-not $row) { return '' }
-        $v = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row.PSObject.Properties['Value']) { [string]$row.Value } else { [string]$row }
-        if ("$v".Trim() -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return "$v".Trim() }
-        ''
-    } catch { '' }
-}
-
 function Invoke-SIUpdaterSignInAppOwner {
     <#
         THE WEB SIGN-IN APP OWNED BY THE INSTALL'S UPDATER (framework SECAUDIT-1a item 2). The sign-in app is the application
@@ -819,16 +805,14 @@ function Invoke-SIUpdaterSignInAppOwner {
              Not held = one line, a Support-app step grants it. Not readable = the proof below decides.
              (Who the updater is comes from the same token -- its oid -- else from the directory; a registration the
              updater may not even read is the same Support-app line as in 1.)
-          3. the PROOF, when there is something to change (-ProveWrite: the web app still has to move; or the Support app is an
-             owner): a harmless change of the registration's notes as its owner, read back.
-          4. only after the proof: every owner that is the Invardia Support app (the client id the install records,
-             -SupportAppId) is removed, read back. Never a person, never any other identity, never the updater itself; never
-             an owner whose removal would leave the updater out (the registration is never ownerless).
+          3. the PROOF, when the web app still has to move (-ProveWrite): a harmless change of the registration's notes as its
+             owner, read back.
+        No owner is ever removed: every other owner stays, whoever it is.
         Never throws, never fails the update. Returns @{ State ('' = nothing here: no web app sign-in | owned |
-        owned-support-kept | needs-support-step | needs-permission | proof-failed | unknown); Owned ($true = the updater
+        needs-support-step | needs-permission | proof-failed | unknown); Owned ($true = the updater
         owns it and may change it); Text ('' = nothing to say); Why; ClientId; ObjectId }.
     #>
-    param([string]$WebApp = 'ca-si-web', $App = $null, [string]$UpdaterClientId = '', [string]$SupportAppId = '',
+    param([string]$WebApp = 'ca-si-web', $App = $null, [string]$UpdaterClientId = '',
           [switch]$ProveWrite, [scriptblock]$Graph, [scriptblock]$WhoAmI, [datetime]$NowUtc = [datetime]::UtcNow,
           # the wait between two read-backs of the proof (test seam: no real sleep)
           [scriptblock]$ProofSleep = { param([int]$s) Start-Sleep -Seconds $s })
@@ -900,13 +884,9 @@ function Invoke-SIUpdaterSignInAppOwner {
         if ($right -eq 'none') {
             return (& $res 'needs-permission' $false ("{0}: this install's updater {1} owns its sign-in app ({2}) but does not hold the Microsoft Graph permission Application.ReadWrite.OwnedBy -- a Support-app step grants it; nothing else was changed" -f $WebApp, $who, $clientId))
         }
-        $support = @()
-        if ("$SupportAppId".Trim() -match '^[0-9a-fA-F-]{36}$') {
-            $support = @($owners | Where-Object { [string]$_.appId -ieq "$SupportAppId".Trim() -and [string]$_.id -ne $meId -and [string]$_.'@odata.type' -ne '#microsoft.graph.user' })
-        }
         $ownText = if ($added) { "{0}: its sign-in app ({1}) is owned by this install's updater {2} now (read back)" -f $WebApp, $clientId, $who } else { '' }
-        if (-not $support.Count -and -not $ProveWrite) { return (& $res 'owned' $true $ownText) }
-        # 3. the proof: a harmless change as the owner, read back -- nothing is removed before it
+        if (-not $ProveWrite) { return (& $res 'owned' $true $ownText) }
+        # 3. the proof: a harmless change as the owner, read back
         try {
             $want = New-SIUpdaterOwnerNotes -Notes ([string]$reg.notes) -NowUtc $NowUtc
             $null = & $Graph 'PATCH' ("$g/applications/{0}" -f $objId) @{ notes = $want }
@@ -921,30 +901,10 @@ function Invoke-SIUpdaterSignInAppOwner {
             if (-not $back -or [string]$back.notes -cne $want) { throw 'the change did not read back' }
         } catch {
             $m = [string]$_.Exception.Message
-            $kept = if ($support.Count) { ' -- the Support app stays an owner' } else { '' }
-            return (& $res 'proof-failed' $false ("{0}: this install's updater {1} could not prove it may change its sign-in app ({2}): {3}{4}; the next update tries again" -f $WebApp, $who, $clientId, $m, $kept) $m)
+            return (& $res 'proof-failed' $false ("{0}: this install's updater {1} could not prove it may change its sign-in app ({2}): {3}; the next update tries again" -f $WebApp, $who, $clientId, $m) $m)
         }
-        if (-not $support.Count) {
-            $t = if ($added) { $ownText + ' and proved it may change it' } else { '' }
-            if (-not "$SupportAppId".Trim() -and $t) { $t += ' (no Support app is recorded on this install, so no other owner was touched)' }
-            return (& $res 'owned' $true $t)
-        }
-        # 4. the Support app removed as an owner -- never leaving the updater out, never ownerless
-        $failed = ''
-        foreach ($s in $support) {
-            $left = @($owners | Where-Object { [string]$_.id -ne [string]$s.id })
-            if (-not (& $isOwner $left)) { $failed = 'the updater would not be left as an owner'; break }
-            try { $null = & $Graph 'DELETE' ("$g/applications/{0}/owners/{1}/`$ref" -f $objId, [string]$s.id) $null; $owners = $left }
-            catch { $failed = [string]$_.Exception.Message; break }
-        }
-        $now = @(); $readOk = $true
-        try { $now = @(& $readOwners) } catch { $readOk = $false; if (-not $failed) { $failed = 'the owners could not be read back' } }
-        $still = @($now | Where-Object { [string]$_.appId -ieq "$SupportAppId".Trim() })
-        if ($failed -or -not $readOk -or $still.Count -or -not (& $isOwner $now)) {
-            $why = if ($failed) { $failed } elseif ($still.Count) { 'it still reads back as an owner' } else { 'the updater did not read back as an owner' }
-            return (& $res 'owned-support-kept' $true ("{0}: this install's updater {1} owns its sign-in app ({2}) and proved it may change it; the Support app is still an owner ({3}) -- the next update tries again" -f $WebApp, $who, $clientId, $why) $why)
-        }
-        & $res 'owned' $true ("{0}: its sign-in app ({1}) is owned by this install's updater {2}, which proved it may change it; the Support app is no longer an owner (read back)" -f $WebApp, $clientId, $who)
+        # every other owner stays, whoever it is (owner 2026-12-27: no right is taken away)
+        & $res 'owned' $true $(if ($added) { $ownText + ' and proved it may change it' } else { '' })
     } catch { & $res 'unknown' $false ("{0}: who owns its sign-in app could not be checked ({1}) -- the update goes on; the next update checks again" -f $WebApp, $_.Exception.Message) $_.Exception.Message }
 }
 
@@ -1132,10 +1092,11 @@ function Set-SIUpdaterWebAppName {
             $back = Invoke-SIUpdaterArm -Path $siJobPath
             if ((Get-SIUpdaterWebAppSetting -App $back -Name 'SI_UPDATER_WEB_APP') -cne $siWebNewName) { return [pscustomobject]@{ Ok = $false; Why = ("the updater job's SI_UPDATER_WEB_APP does not read back as {0}" -f $siWebNewName) } }
         }
-        [Environment]::SetEnvironmentVariable('SI_UPDATER_WEB_APP', $siWebNewName)
-        if ($Env.ContainsKey('SI_UPDATER_WEB_APP')) { $Env['SI_UPDATER_WEB_APP'] = $siWebNewName }
+        # DATA-SI3-043: the job's SI_UPDATER_WEB_APP is written (above) for a rollback only; this run and every reader take the
+        # name from the install record below
         if ($Store -and (Get-Command -Name New-SIInstallNamesRecord -ErrorAction SilentlyContinue)) {
-            $cur = Read-SIInstallNamesRecord -Store $Store
+            # 3.1.121: a record that could not be read is never written over
+            try { $cur = Read-SIInstallNamesRecord -Store $Store -Strict } catch { return [pscustomobject]@{ Ok = $false; Why = 'the install record could not be read' } }
             if ((Get-SIInstallNameProp -Record $cur -Role 'web') -cne $siWebNewName) {
                 $rec = New-SIInstallNamesRecord -Names @{ web = $siWebNewName } -Current $cur
                 if (-not (Save-SIInstallNamesRecord -Store $Store -Value $rec.Value)) { return [pscustomobject]@{ Ok = $false; Why = 'the install record could not be written' } }
@@ -1494,15 +1455,15 @@ function Invoke-SIUpdaterWebAppSteps {
         # from ca-si-web's spec in the same environment (= its old address), switched, ca-si-web forwarding there for
         # $forwardDays days, then removed.
         $newName = 'ca-si-management'; $oldName = 'ca-si-web'; $forwardDays = 3
-        $cur = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role web -Env $Env) } else { & $get 'SI_UPDATER_WEB_APP' }
+        $cur = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role web -Env $Env) } else { 'ca-si-management' }
         $prev = Read-SIUpdaterWebAppNameState -Store $Store
         $oldApp = & $GetApp $oldName
         $newApp = & $GetApp $newName
         $app = if ($oldApp) { $oldApp } else { $newApp }
         if (-not $app) { return $none }
-        # (the proof because the web app still has to move only when it may move; the Support app as an owner always asks for it)
+        # (the proof only when the web app still has to move and may move)
         $o = Invoke-SIUpdaterSignInAppOwner -WebApp $(if ($oldApp) { $oldName } else { $newName }) -App $app -UpdaterClientId (& $get 'SI_UPDATER_CLIENT_ID') `
-                 -SupportAppId (Read-SIUpdaterSupportAppId -Store $Store) -ProveWrite:([bool]$oldApp -and $moveOn) -Graph $Graph -WhoAmI $WhoAmI
+                 -ProveWrite:([bool]$oldApp -and $moveOn) -Graph $Graph -WhoAmI $WhoAmI
         if ($o.Text) { & $Log $o.Text }
         if ($o.State) { & $SaveState 'SignInAppOwner' (ConvertTo-SIUpdaterStepStateValue -State $o.State -More @{ app = $o.ClientId } -Why $o.Why) }
         if (-not $moveOn) {

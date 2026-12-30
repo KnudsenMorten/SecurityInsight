@@ -40,7 +40,7 @@ AfterAll {
     }
 }
 
-Describe '#1269 which parameter a 400 refuses' {
+Describe '#1269 which parameter a 400 refuses' -Tag 'none' {
     It 'the live answer names max_tokens' { Get-SIOpenAIUnsupportedParameter -ErrorText $script:RefuseMaxTokens | Should -Be 'max_tokens' }
     It 'a refused temperature value' { Get-SIOpenAIUnsupportedParameter -ErrorText $script:RefuseTemperature | Should -Be 'temperature' }
     It 'an API version that does not know max_completion_tokens' { Get-SIOpenAIUnsupportedParameter -ErrorText $script:RefuseNewName | Should -Be 'max_completion_tokens' }

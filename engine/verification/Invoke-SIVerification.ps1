@@ -85,11 +85,19 @@ if ($server -and $database) { $invoke = New-SIDataSqlInvoke -Server $server -Dat
 else { & $log 'WARN' 'No Pro database (SI_ProSqlServer / SI_ProSqlDatabase) -- the gaps are printed, not stored.' }
 
 # ---- THE READS (each one source; read-only) ----
+# Resource Graph answers a missing Reader role with NO ROWS, never with an error: no subscription = not read (the Azure checks are
+# then "not checked" and their open findings stay), never "nothing wrong".
+$script:SIVerifySubs = $null
+$readSubs = {
+    if ($null -eq $script:SIVerifySubs) { $script:SIVerifySubs = @(Search-SIResourceGraph -Query "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, state = tostring(properties.state)" | Where-Object { $null -ne $_ }) }
+    if ($script:SIVerifySubs.Count -eq 0) { throw 'no Azure subscription can be read -- the identity SecurityInsight runs as needs the Reader role on the subscriptions' }
+    $script:SIVerifySubs
+}
 $sources = @{
-    Subscriptions = { Search-SIResourceGraph -Query "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, state = tostring(properties.state)" }
-    Pricings      = { Search-SIResourceGraph -Query "securityresources | where type =~ 'microsoft.security/pricings' | project subscriptionId, name, tier = tostring(properties.pricingTier)" }
-    Vms           = { Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, vmId = tostring(properties.vmId), powerState = tostring(properties.extended.instanceView.powerState.code)" }
-    Connectors    = { Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.security/securityconnectors' | project id, name, cloud = tostring(properties.environmentName)" }
+    Subscriptions = { & $readSubs }
+    Pricings      = { $null = & $readSubs; Search-SIResourceGraph -Query "securityresources | where type =~ 'microsoft.security/pricings' | project subscriptionId, name, tier = tostring(properties.pricingTier)" }
+    Vms           = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, vmId = tostring(properties.vmId), powerState = tostring(properties.extended.instanceView.powerState.code)" }
+    Connectors    = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.security/securityconnectors' | project id, name, cloud = tostring(properties.environmentName)" }
     Machines      = {
         $r = Invoke-SIPagedRest -Url 'https://api.securitycenter.microsoft.com/api/machines' -Token (Get-SIGraphToken -Resource Defender) -SourceLabel 'MDE /api/machines'
         # a PARTIAL machine list would report every machine it missed as not onboarded -- so partial = not read
@@ -189,7 +197,8 @@ try {
     if (Test-Path -LiteralPath $opCheck) {
         try {
             . $opCheck
-            $opSub = "$([Environment]::GetEnvironmentVariable('SI_JOBS_SUBSCRIPTIONID'))".Trim(); $opRg = "$([Environment]::GetEnvironmentVariable('SI_JOBS_RESOURCEGROUP'))".Trim()
+            if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
+            $opSub = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }))".Trim(); $opRg = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }))".Trim()   # DATA-SI3-043: the install record
             $opInvoke = $null
             $opSrv = "$($global:SI_ProSqlServer)".Trim(); $opDb = "$($global:SI_ProSqlDatabase)".Trim()
             if ($opSrv -and $opDb) { $opInvoke = if ($opSrv -eq $server -and $opDb -eq $database) { $invoke } else { New-SIDataSqlInvoke -Server $opSrv -Database $opDb -AppId $global:SI_SPN_AppId -TenantId $global:SI_SPN_TenantId -CertThumbprint $global:SI_SPN_CertThumbprint } }

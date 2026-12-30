@@ -32,7 +32,7 @@ BeforeAll {
 AfterAll { foreach ($r in $script:Roots) { Remove-Item -Recurse -Force -LiteralPath $r -ErrorAction SilentlyContinue } }
 
 # ======================================================================================================================
-Describe 'detection: fresh install -> no upgrade notice; upgraded -> exactly once; never again' {
+Describe 'detection: fresh install -> no upgrade notice; upgraded -> exactly once; never again' -Tag 'none' {
     It 'Get-SIFirstRunDecision: no state + no evidence = fresh; no state + evidence = upgraded; a state = seen' {
         (Get-SIFirstRunDecision -State $null -Evidence @()).Kind | Should -Be 'fresh'
         (Get-SIFirstRunDecision -State $null -Evidence @('', ' ')).Kind | Should -Be 'fresh'

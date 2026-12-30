@@ -97,7 +97,7 @@ BeforeAll {
     }
 }
 
-Describe 'SI_AssetName -- the declared chain equals the implemented chain' {
+Describe 'SI_AssetName -- the declared chain equals the implemented chain' -Tag 'none' {
 
     It '<Engine>: every key the schema names is one the builder reads' -ForEach $script:Pairs {
         $builderKeys = @(script:Get-BuilderChainKeys -BuilderFile $_.Builder)

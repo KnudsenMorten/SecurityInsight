@@ -58,7 +58,7 @@ BeforeAll {
     }
 }
 
-Describe 'CMDB column naming contract -- audit #59.3 N1' {
+Describe 'CMDB column naming contract -- audit #59.3 N1' -Tag 'none' {
 
     Context 'the value-vs-metadata rule holds in every schema' {
 

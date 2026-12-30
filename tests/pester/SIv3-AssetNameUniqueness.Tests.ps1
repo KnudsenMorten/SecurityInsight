@@ -44,7 +44,7 @@ BeforeAll {
     . $script:ModulePath
 }
 
-Describe 'SI_AssetName uniqueness -- qualify only where it collides' {
+Describe 'SI_AssetName uniqueness -- qualify only where it collides' -Tag 'none' {
 
     It 'leaves an already-unique name completely untouched' {
         $rows = @(

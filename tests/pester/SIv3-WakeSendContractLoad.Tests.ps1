@@ -58,7 +58,7 @@ BeforeAll {
     }
 }
 
-Describe 'the queue start''s contract is the same however SI-WakeSend.ps1 was loaded (3.1.98 live: LimitSeconds 0)' {
+Describe 'the queue start''s contract is the same however SI-WakeSend.ps1 was loaded (3.1.98 live: LimitSeconds 0)' -Tag 'none' {
     It 'the runner''s own lines are found in Invoke-SIJobFlowRun.ps1 (the guarded load, the hand-over limit, the note limit)' {
         $script:FlowLoadLine | Should -Not -BeNullOrEmpty
         $script:FlowWithin | Should -Match 'HandOffSeconds'

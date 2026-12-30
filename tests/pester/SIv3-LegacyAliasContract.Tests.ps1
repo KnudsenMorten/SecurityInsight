@@ -85,7 +85,7 @@ BeforeAll {
     }
 }
 
-Describe 'the profile schemas carry ONE asset-name and ONE asset-id column' {
+Describe 'the profile schemas carry ONE asset-name and ONE asset-id column' -Tag 'none' {
 
     It '<Engine>: declares the SI_ pair and neither legacy spelling' -ForEach $script:AllSchemas {
         $j = Get-Content (Join-Path $script:SchemaDir $_.Schema) -Raw | ConvertFrom-Json

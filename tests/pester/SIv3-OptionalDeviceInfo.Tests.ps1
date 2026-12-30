@@ -16,7 +16,7 @@ BeforeAll {
     $script:Lines = @($script:Yaml -split "`r?`n" | Where-Object { $_ -match '(^|[^A-Za-z_])DeviceInfo([^A-Za-z_]|$)' -and $_ -notmatch '^\s*//' })
 }
 
-Describe 'DeviceInfo is an optional table in the locked report catalog (#1104)' {
+Describe 'DeviceInfo is an optional table in the locked report catalog (#1104)' -Tag 'none' {
     It 'the catalog still reads DeviceInfo (the guard would pass on nothing otherwise)' {
         $script:Lines.Count | Should -BeGreaterThan 0
     }

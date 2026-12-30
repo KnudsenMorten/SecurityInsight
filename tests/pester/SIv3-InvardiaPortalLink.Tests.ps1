@@ -70,7 +70,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null; $global:SI_ProSettingsStore = $null; $global:SI_InstallRingFacts = $null
 }
 
-Describe 'the environment id and the portal link' {
+Describe 'the environment id and the portal link' -Tag 'none' {
     It 'environmentId is read from the answer in any shape, only as a lower-case GUID' {
         Get-SIInvardiaEnvironmentIdFromAnswer ([pscustomobject]@{ environmentId = $script:Env }) | Should -Be $script:Env
         Get-SIInvardiaEnvironmentIdFromAnswer ('{"environmentId":"' + $script:Env.ToUpperInvariant() + '"}') | Should -Be $script:Env

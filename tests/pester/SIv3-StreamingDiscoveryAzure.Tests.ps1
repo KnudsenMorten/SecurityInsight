@@ -55,7 +55,7 @@ BeforeAll {
     }
 }
 
-Describe '12,000 Azure resources from two sources, streamed and merged per part' {
+Describe '12,000 Azure resources from two sources, streamed and merged per part' -Tag 'none' {
     BeforeAll {
         # graph nodes 5,000..12,499: 7,000 of them are Resource Graph resources too, 500 (12,000..12,499) only the graph has
         $script:Rows = @(for ($i = 0; $i -lt 7500; $i++) { EgAsset ($i + 5000) }) + @(for ($i = 0; $i -lt 12000; $i++) { ArgAsset $i })

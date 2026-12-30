@@ -48,7 +48,7 @@ BeforeAll {
     $script:T0 = [datetime]::SpecifyKind([datetime]'2026-11-01T10:00:00', [DateTimeKind]::Utc)
 }
 
-Describe '#1050 the estimate: this database''s own rate, never a size cap' {
+Describe '#1050 the estimate: this database''s own rate, never a size cap' -Tag 'database' {
     It 'measured builds: the median rate; a margin of 1.5 until three are measured, then the measured spread (at least 1.2)' {
         $two = @([pscustomobject]@{ Pps = 2000.0 }, [pscustomobject]@{ Pps = 1000.0 })
         $r = Get-SIIndexBuildRate -Samples $two

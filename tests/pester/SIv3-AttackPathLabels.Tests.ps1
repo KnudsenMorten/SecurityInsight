@@ -52,7 +52,7 @@ BeforeAll {
         'microsoft.compute/virtualmachines', 'device', 'BlobContainer')
 }
 
-Describe 'D1 -- vulnerable device to Azure: the target labels are the graph''s, an unknown tier stays unknown' -ForEach @(
+Describe 'D1 -- vulnerable device to Azure: the target labels are the graph''s, an unknown tier stays unknown' -Tag 'none' -ForEach @(
     @{ Name = 'Attack_Paths_Summary_Device_with_high_severity_vulnerabilities_allows_lateral_movement_Azure' }
     @{ Name = 'Attack_Paths_Detailed_Device_with_high_severity_vulnerabilities_allows_lateral_movement_Azure' }) {
     BeforeAll { $script:C = CodeOf $Name }

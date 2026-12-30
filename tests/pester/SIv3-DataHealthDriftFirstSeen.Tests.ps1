@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe 'drift by first sighting on the device' {
+Describe 'drift by first sighting on the device' -Tag 'none' {
     It 'first seen AFTER the collection = drift, though published before it (the browser batch)' {
         $c = Cmp @(D 'CVE-2026-1001' $script:Coll.AddDays(-2) $script:Coll.AddHours(4))
         $rp = @($c.Reports)[0]

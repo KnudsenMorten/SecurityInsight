@@ -24,7 +24,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'LauncherTopology' {
+Describe 'LauncherTopology' -Tag 'none' {
 # ============================================================================
 
     It 'no server (VM) launcher ships any more (DATA-SI3-B007): the engines run as container jobs only' {

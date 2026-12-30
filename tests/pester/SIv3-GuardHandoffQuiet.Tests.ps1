@@ -20,7 +20,7 @@ BeforeAll {
     $script:HandedOff = @{ Report = 'Azure_Recommendations_Detailed'; Kind = 'HANDED-OFF'; Previous = 720; Current = 106; Successor = 'Azure_DefenderRecommendations_Detailed'; SuccessorCurrent = 1681 }
 }
 
-Describe 'the row-count guard event' {
+Describe 'the row-count guard event' -Tag 'none' {
     It 'a hand-off alone raises no event' {
         @(Get-SIGuardCallsForRowCount -Template 'Detailed' -Findings @($script:HandedOff)).Count | Should -Be 0
     }

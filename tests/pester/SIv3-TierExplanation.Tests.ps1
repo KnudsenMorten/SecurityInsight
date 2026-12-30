@@ -47,7 +47,7 @@ BeforeAll {
     $script:Run = { param($ci) $null = Invoke-SICiRules -Ci $ci -Rules $script:Shipped -Trust $script:Trust -Context $script:Ctx -Now $script:Ctx.Now -RulesByClass $script:ByClass -FieldCache @{}; $ci }
 }
 
-Describe '1. THE DEFECT (internal 2026-10-11): an operator tier tag no longer makes a device a Domain Controller or an AD CS server' {
+Describe '1. THE DEFECT (internal 2026-10-11): an operator tier tag no longer makes a device a Domain Controller or an AD CS server' -Tag 'none' {
     It 'the PAW (paw-pxj70zk58z, tags PAWDevices--tier0--SI + EmployeeWorkstations--tier3--SI) is Tier 0 by the PAW rule, not "Domain Controller"' {
         foreach ($os in 'windows', '') {   # also without an OS: the tag alone must not drag the server rules in
             $ci = & $script:Run ([ordered]@{ si_class = 'device'; si_os_platform = $os; si_asset_name = 'paw-pxj70zk58z'; si_hostname = 'paw-pxj70zk58z'

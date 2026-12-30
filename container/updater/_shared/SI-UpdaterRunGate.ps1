@@ -26,7 +26,12 @@
     It never cancels a run, never changes a grant or a security setting. REST / .NET only, no PowerShell module.
 #>
 
-$script:SIUpdaterRunGate = @{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIUpdaterRunGateRule {
+    <# The lock's and the wait's limits, tags and words. #>
+    if ($null -eq $script:SIUpdaterRunGate) {
+        $script:SIUpdaterRunGate = @{
     # the same as SI-Pipeline.ps1 LockStaleMinutes: a lock whose heartbeat is older is a runner that stopped
     LockStaleMinutes = 15
     # a lock held by a wake-up of the runner that runs nothing: asked again this often, this many times, then WAIT
@@ -37,11 +42,23 @@ $script:SIUpdaterRunGate = @{
     SqlApi           = '2021-11-01'
     # #1111: the lock of the index build job is taken by an update at once (the update never waits for an index build)
     TakeFrom         = 'caj-si-index-build:%'
+    # 3.1.121: ... and then waits this long, holding the lock, until a rebuild of that job that cannot pause has really ended and is
+    # undone (its session's own lock: SI-IndexBuild.ps1 SIPartitionBuildAppLock). Less than LockStaleMinutes.
+    BuildEndSeconds  = 600
+    BuildEndPoll     = 10
+    # 3.1.121: neither that lock nor the move's record readable: this many runs in a row wait, the next one goes on
+    # (counted at most once in BuildUnreadMinutes: wake-ups minutes apart, or a database that fails over, are one)
+    BuildUnreadRuns  = 3
+    BuildUnreadMinutes = 60
     # #1112: while the schema files' transactions run, the lock's What starts with this text -- the web app reads it (one row,
     # NOLOCK, a short timeout: SI.Management.Web UpdateWindow) and answers "SecurityInsight is being updated" meanwhile. The
     # web app's own copy of the text must stay equal (SIv3-WebDuringUpdate.Tests.ps1 checks both).
     WindowWhat       = 'an update of SecurityInsight: database schema'
 }
+    }
+    $script:SIUpdaterRunGate
+}
+$null = Get-SIUpdaterRunGateRule
 
 function Get-SIUpdaterRunGateSql {
     <#
@@ -145,7 +162,7 @@ function Test-SIUpdaterRunGateIdleOnly {
     if ($null -eq $idle -or -not [bool]$idle) { return $false }
     if (& $v 'StepJob') { return $false }
     $run = & $v 'RunId'; $state = & $v 'RunState'
-    -not ($run -and "$state" -notin $script:SIUpdaterRunGate.RunFinished)
+    -not ($run -and "$state" -notin (Get-SIUpdaterRunGateRule).RunFinished)
 }
 
 function Test-SIUpdaterIdlePassRunning {
@@ -186,8 +203,11 @@ function Get-SIUpdaterRunGatePeekSql {
         PURE. #1493 THE PEEK: the gate's question WITHOUT its claim -- the newest pipeline run and its open steps, read only (no
         lock row made or taken, no transaction, no lock hint). Asked BEFORE the update downloads its release: a run that is
         going defers the update at once, so nothing that could fail (the download, the check of the package) runs while it
-        waits. Returns one row: Verdict (Fresh | Wait | Go), RunId, RunState, RunStartedUtc, StepJob, StepState, IdlePass. Go here only
-        means "ask the real gate" (Get-SIUpdaterRunGateSql decides, and takes the install's lock).
+        waits. Returns one row: Verdict (Fresh | Wait | Busy | Go), RunId, RunState, RunStartedUtc, StepJob, StepState, LockHolder,
+        LockWhat, LockHeartbeatUtc, IdlePass. Go here only means "ask the real gate" (Get-SIUpdaterRunGateSql decides, and takes the install's lock).
+        The install's lock is READ too (never taken): a run that has ended but whose runner still works -- it writes the copies the
+        CI and asset pages read, which can take hours -- holds the install with a fresh heartbeat = Busy. The real gate's rule: a heartbeat
+        older than @StaleMinutes, none, this update's own holder (@Holder) or the index build job (@TakeFrom) holds nothing back.
         3.1.66 (release review B, M5): a live idle pass of the data sync that was already asked to stop is waited for here too
         (it ends at its next unit); one not asked yet = Go -- the real gate asks it (the peek writes nothing).
     #>
@@ -197,7 +217,8 @@ SET NOCOUNT ON;
 IF OBJECT_ID(N'cfg.FlowRun') IS NULL
 BEGIN
     SELECT N'Fresh' AS Verdict, CAST(NULL AS nvarchar(64)) AS RunId, CAST(NULL AS nvarchar(16)) AS RunState, CAST(NULL AS datetime2) AS RunStartedUtc,
-           CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState, CAST(0 AS bit) AS IdlePass;
+           CAST(NULL AS nvarchar(64)) AS StepJob, CAST(NULL AS nvarchar(16)) AS StepState, CAST(NULL AS nvarchar(128)) AS LockHolder,
+           CAST(NULL AS nvarchar(200)) AS LockWhat, CAST(NULL AS datetime2) AS LockHeartbeatUtc, CAST(0 AS bit) AS IdlePass;
     RETURN;
 END
 $idle
@@ -209,9 +230,15 @@ SELECT TOP (1) @stepJob = s.Job, @stepState = s.State
  WHERE s.State IN (N'Starting', N'Running')
    AND (s.FlowRunId = @runId OR r.State IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled'))
  ORDER BY CASE WHEN s.FlowRunId = @runId THEN 0 ELSE 1 END, s.StepOrder;
+DECLARE @lockHolder nvarchar(128), @lockWhat nvarchar(200), @lockHb datetime2(0);
+IF OBJECT_ID(N'cfg.PipelineLock') IS NOT NULL
+    SELECT @lockHolder = Holder, @lockWhat = What, @lockHb = HeartbeatUtc FROM cfg.PipelineLock
+     WHERE LockId = N'install' AND Holder IS NOT NULL AND Holder <> @Holder AND HeartbeatUtc >= DATEADD(minute, -@StaleMinutes, SYSUTCDATETIME())
+       AND (@TakeFrom IS NULL OR Holder NOT LIKE @TakeFrom);
 SELECT CASE WHEN @runId IS NOT NULL AND ISNULL(@runState, N'') NOT IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') THEN N'Wait'
-            WHEN @stepJob IS NOT NULL THEN N'Wait' WHEN @idleAsked = 1 THEN N'Wait' ELSE N'Go' END AS Verdict,
-       @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState, @idleAsked AS IdlePass;
+            WHEN @stepJob IS NOT NULL THEN N'Wait' WHEN @idleAsked = 1 THEN N'Wait' WHEN @lockHolder IS NOT NULL THEN N'Busy' ELSE N'Go' END AS Verdict,
+       @runId AS RunId, @runState AS RunState, @runStarted AS RunStartedUtc, @stepJob AS StepJob, @stepState AS StepState,
+       @lockHolder AS LockHolder, @lockWhat AS LockWhat, @lockHb AS LockHeartbeatUtc, @idleAsked AS IdlePass;
 "@
 }
 
@@ -222,17 +249,24 @@ function Invoke-SIUpdaterRunGatePeek {
         Returns the gate's shape @{ Go; Verdict = Go | Fresh | Wait | Unreadable; Kind; Reason; RunId; LockTaken ($false);
         Holder }. No store = Go (the real gate decides). The store cannot be read = Unreadable (the update waits, as the
         real gate would), unless -DatabaseMissing says the database is not made yet (Fresh). Never throws.
+        No run is going but a live runner holds the install (Busy): asked again for a short while (a wake-up holds it for
+        seconds; -BusyRetries / -Sleep, as the real gate), then Wait -- with no RunId, since the run itself has ended.
     #>
-    param($Store, [string]$Holder = '', [scriptblock]$DatabaseMissing)
+    param($Store, [string]$Holder = '', [scriptblock]$DatabaseMissing, [int]$BusyRetries = (Get-SIUpdaterRunGateRule).BusyRetries,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     $res = { param($v, $kind, $why, $row) [pscustomobject]@{ Go = ($v -in @('Go', 'Fresh')); Verdict = $v; Kind = $kind; Reason = $why
                                                             RunId = $(if ($row -and $row.ContainsKey('RunId') -and -not ($row['RunId'] -is [DBNull]) -and $null -ne $row['RunId']) { [string]$row['RunId'] } else { '' })
                                                             LockTaken = $false; Holder = $Holder } }
     if (-not $Store -or -not $Store.Invoke) { return (& $res 'Go' '' 'no state store to look at -- the run gate decides' $null) }
     $row = $null
     try {
-        $rows = @(& $Store.Invoke (Get-SIUpdaterRunGatePeekSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
-        $row = $rows[0]
-        if (-not $row) { throw 'the state store answered no row' }
+        for ($i = 0; $i -le [Math]::Max(0, $BusyRetries); $i++) {
+            if ($i) { & $Sleep ([int](Get-SIUpdaterRunGateRule).BusyRetrySeconds) }
+            $rows = @(& $Store.Invoke (Get-SIUpdaterRunGatePeekSql) ([ordered]@{ Holder = $Holder; StaleMinutes = [int](Get-SIUpdaterRunGateRule).LockStaleMinutes; TakeFrom = [string](Get-SIUpdaterRunGateRule).TakeFrom }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+            $row = $rows[0]
+            if (-not $row) { throw 'the state store answered no row' }
+            if ([string]$row['Verdict'] -ne 'Busy') { break }
+        }
     } catch {
         $msg = $_.Exception.Message
         if ($DatabaseMissing) {
@@ -244,6 +278,7 @@ function Invoke-SIUpdaterRunGatePeek {
     switch ([string]$row['Verdict']) {
         'Fresh' { return (& $res 'Fresh' '' 'a new install: no pipeline run has been recorded yet' $row) }
         'Wait'  { return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $row) }
+        'Busy'  { return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $null) }
         default { return (& $res 'Go' '' 'no pipeline run is going -- the run gate decides before anything is changed' $row) }
     }
 }
@@ -281,7 +316,7 @@ function ConvertTo-SIUpdaterRunGateText {
     $v = { param($n) if ($Row -and $Row.ContainsKey($n) -and $null -ne $Row[$n] -and -not ($Row[$n] -is [DBNull])) { $Row[$n] } else { $null } }
     $run = & $v 'RunId'; $state = & $v 'RunState'; $started = & $v 'RunStartedUtc'; $job = & $v 'StepJob'; $stepState = & $v 'StepState'
     $since = if ($started) { (' since {0:yyyy-MM-dd HH:mm}Z' -f ([datetime]$started)) } else { '' }
-    if ($run -and "$state" -notin $script:SIUpdaterRunGate.RunFinished) {
+    if ($run -and "$state" -notin (Get-SIUpdaterRunGateRule).RunFinished) {
         return ('update waits: run {0} is running{1}{2} -- the update is installed when it has ended, before the next run starts' -f $run, $since, $(if ($job) { (', step {0}' -f $job) } else { '' }))
     }
     if ($job) { return ('update waits: step {0} is still {1} -- the update is installed when it has ended, before the next run starts' -f $job, "$stepState".ToLowerInvariant()) }
@@ -306,7 +341,7 @@ function Test-SIUpdaterDatabaseMissing {
           [string]$ResourceGroup = '')
     if (-not $Arm) {
         $Arm = { param($Method, $Path, [switch]$List, [switch]$AllowNotFound)
-                 if ($List) { Invoke-SIUpdaterArm -Path $Path -ApiVersion $script:SIUpdaterRunGate.SqlApi -List } else { Invoke-SIUpdaterArm -Path $Path -ApiVersion $script:SIUpdaterRunGate.SqlApi -AllowNotFound } }
+                 if ($List) { Invoke-SIUpdaterArm -Path $Path -ApiVersion (Get-SIUpdaterRunGateRule).SqlApi -List } else { Invoke-SIUpdaterArm -Path $Path -ApiVersion (Get-SIUpdaterRunGateRule).SqlApi -AllowNotFound } }
     }
     try {
         $match = { param($list) @($list | Where-Object { $_ -and ([string]$_.properties.fullyQualifiedDomainName -ieq $Server -or [string]$_.name -ieq (($Server -split '\.')[0])) })[0] }
@@ -346,6 +381,93 @@ function Get-SIUpdaterStartingRun {
     $out.ToArray()   # (unrolled: the callers wrap it in @(); none = nothing)
 }
 
+function Get-SIUpdaterPartitionBuildNotedSql {
+    <# PURE. 1 = the move onto the collection partitions noted an index it rebuilds now (the note is made right before the rebuild
+       and cleared when it ended; a paused, resumable one is no build that runs; a note older than 24 hours was left by a job that
+       is gone). '(inplace-state)' does not say it: it is written when a window has ended. #>
+    @"
+SET NOCOUNT ON;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL BEGIN SELECT 0; RETURN; END
+SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.PartitionMove AS m WHERE m.TableName = N'(inplace)' AND m.Note IS NOT NULL AND m.UpdatedAt > DATEADD(hour, -24, SYSUTCDATETIME())
+       AND NOT EXISTS (SELECT 1 FROM sys.index_resumable_operations AS o WHERE o.name = m.Note AND o.state_desc = N'PAUSED')) THEN 1 ELSE 0 END;
+"@
+}
+
+function Wait-SIUpdaterPartitionBuildEnd {
+    <#
+        3.1.121: the index build job's rebuild of a large table in one go cannot pause; the job stops it when an update waits, and the
+        database then undoes it. Nothing of the update starts beside it (a schema change on that table would wait for it without
+        an end): asked every BuildEndPoll seconds, at most BuildEndSeconds. Returns @{ Live ($true = it still lives); Seconds; Note }.
+        Not readable 3 times in a row = the move's own record decides (sidata.PartitionMove '(inplace)': the index is noted right
+        before its rebuild starts and taken away when it ended): one noted in the last 24 hours that is no paused build = wait as
+        above; none = the update goes on and says so (Note, and the log); not readable either = Unreadable $true: the gate counts
+        such runs (Step-SIUpdaterBuildUnread). Never throws.
+    #>
+    param([Parameter(Mandatory)]$Store, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $rule = Get-SIUpdaterRunGateRule
+    $poll = [int]$rule.BuildEndPoll; $n = 0; $bad = 0; $why = ''
+    $say = { param($m) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog ('run gate: ' + $m) } }
+    while ($true) {
+        $live = $true; $a = 0
+        try { $v = & $Store.Invoke "SELECT APPLOCK_TEST(N'public', N'SecurityInsight.PartitionBuild', N'Exclusive', N'Session');" @{} 'scalar'; $live = ([int]::TryParse("$v", [ref]$a) -and $a -eq 0); $bad = 0 }
+        catch { $bad++; $why = ("$($_.Exception.Message)" -split "`n")[0]; & $say ('whether a rebuild of a large table''s index still runs could not be read ({0}) -- asked again' -f $why) }
+        if ($bad -ge 3) {
+            $noted = 0; $unread = $false; $note = 'no such rebuild is recorded as started'
+            try { $noted = [int](& $Store.Invoke (Get-SIUpdaterPartitionBuildNotedSql) @{} 'scalar') } catch { $noted = 0; $unread = $true; $note = 'the move''s own record could not be read either ({0})' -f ("$($_.Exception.Message)" -split "`n")[0] }
+            if ($noted -ne 1) {
+                $note = 'whether a rebuild of a large table''s index still runs could not be read ({0}); {1}{2}' -f $why, $note, $(if ($unread) { '' } else { ' -- the update goes on' })
+                & $say $note
+                return [pscustomobject]@{ Live = $false; Seconds = $n * $poll; Note = $note; Unreadable = $unread }
+            }
+        }
+        if (-not $live -or ($n * $poll) -ge [int]$rule.BuildEndSeconds) { return [pscustomobject]@{ Live = $live; Seconds = $n * $poll; Note = ''; Unreadable = $false } }
+        if ($n -eq 0 -and -not $bad) { & $say 'a rebuild of a large table''s index is being stopped for this update -- waiting until the database has undone it' }
+        $n++; & $Sleep $poll
+    }
+}
+
+function Step-SIUpdaterBuildUnread {
+    <#
+        3.1.121: neither the lock of a large table's rebuild nor the move's record could be read. The runs in a row that found it so are
+        counted where the database is not needed: the updater's own state in the Key Vault (SI-Update-State, buildUnreadRuns). One run
+        counts once, however often it asks, and a run less than BuildUnreadMinutes after the last one counted is not counted (Counted $false;
+        it waits like that one). Runs 1 to 3 wait, run 4 goes on (BuildUnreadRuns): a right that is missing never keeps
+        updates away for good. -Readable: it was read -- back to 0 ($global:SI_UpdaterBuildUnread; the update client saves it).
+        The state not readable or not writable = the count is not known = wait (Error says so). -NowUtc: tests.
+        -Vault @{ Read = { param($Name) }; Write = { param($Name, $Value) } } (default: the updater's Key Vault). Returns @{ Runs; Counted; Error }.
+    #>
+    param([switch]$Readable, [hashtable]$Vault, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Readable) { $global:SI_UpdaterBuildUnread = 0; $global:SI_UpdaterBuildUnreadUtc = $null; return [pscustomobject]@{ Runs = 0; Counted = $false; Error = '' } }
+    if ([int]$global:SI_UpdaterBuildUnread -gt 0) { return [pscustomobject]@{ Runs = [int]$global:SI_UpdaterBuildUnread; Counted = $false; Error = '' } }
+    try {
+        if (-not $Vault) {
+            $kv = "$([Environment]::GetEnvironmentVariable('SI_UPDATER_KEY_VAULT'))".Trim()
+            if (-not $kv) { throw 'the updater job names no Key Vault' }
+            if (-not (Get-Command -Name New-SIInvardiaUpdateSeams -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Find-SIUpdaterInvardiaRoot), 'engine', '_shared', 'SI-InvardiaUpdate.ps1')) }
+            $vs = New-SIInvardiaUpdateSeams -VaultName $kv -Mode Rest
+            $Vault = @{ Read = $vs.ReadSecret; Write = $vs.WriteSecret }
+        }
+        if (-not (Get-Command -Name ConvertFrom-SIInvardiaUpdateState -ErrorAction SilentlyContinue)) {   # (asked before the update client is loaded)
+            . ([IO.Path]::Combine((Find-SIUpdaterInvardiaRoot), 'engine', '_shared', 'SI-InvardiaUpdate.ps1'))
+        }
+        $text = [string](& $Vault.Read 'SI-Update-State')
+        if ($text.Trim()) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }   # (one that is no JSON is never written over)
+        $st = ConvertFrom-SIInvardiaUpdateState -Json $text
+        $had = if ($null -ne $global:SI_UpdaterBuildUnread) { 0 } else { [int]$st.buildUnreadRuns }
+        $at = if ($had -gt 0 -and $st.buildUnreadUtc) { ([datetime]$st.buildUnreadUtc).ToUniversalTime() } else { $null }
+        $age = if ($at) { ($NowUtc.ToUniversalTime() - $at).TotalMinutes } else { -1 }   # (a time in the future = counted now)
+        $counted = -not ($age -ge 0 -and $age -lt [int](Get-SIUpdaterRunGateRule).BuildUnreadMinutes)
+        $runs = $had
+        if ($counted) {
+            $runs = [Math]::Min(99, 1 + $had); $at = $NowUtc.ToUniversalTime()
+            $st.buildUnreadRuns = $runs; $st.buildUnreadUtc = $at
+            $null = & $Vault.Write 'SI-Update-State' (ConvertTo-SIInvardiaUpdateStateJson -State $st)
+        }
+        $global:SI_UpdaterBuildUnreadUtc = $at; $global:SI_UpdaterBuildUnread = $runs
+        [pscustomobject]@{ Runs = $runs; Counted = $counted; Error = '' }
+    } catch { [pscustomobject]@{ Runs = 0; Counted = $false; Error = ("$($_.Exception.Message)" -split "`n")[0] } }
+}
+
 function Invoke-SIUpdaterRunGate {
     <#
         THE GATE. Returns @{ Go; Verdict = Go | Fresh | Wait | Unreadable; Kind ('' | run | store); Reason; RunId; LockTaken;
@@ -353,10 +475,10 @@ function Invoke-SIUpdaterRunGate {
         -Sleep: the test seam for the short wait on a runner's wake-up. Never throws.
     #>
     param($Store, [Parameter(Mandatory)][string]$Holder, [string]$What = 'an update of SecurityInsight', [string]$SubscriptionId = '',
-          [scriptblock]$BusyJobs, [scriptblock]$DatabaseMissing, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$BusyRetries = $script:SIUpdaterRunGate.BusyRetries,
+          [scriptblock]$BusyJobs, [scriptblock]$DatabaseMissing, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$BusyRetries = (Get-SIUpdaterRunGateRule).BusyRetries,
           # #1111: the holders whose lock is TAKEN, never waited for (default: the index build job -- the update goes first);
           # '' = none (the index build job itself)
-          [AllowEmptyString()][string]$TakeFrom = $script:SIUpdaterRunGate.TakeFrom,
+          [AllowEmptyString()][string]$TakeFrom = (Get-SIUpdaterRunGateRule).TakeFrom,
           # #1150: { } -> the pipeline runner's executions that started minutes ago and still run (Get-SIUpdaterStartingRun);
           # given for an "update now" start: such a run may be starting and not be recorded yet -- asked again for a short
           # while (a wake-up that runs nothing ends in seconds), then WAIT. $null = not asked (every other start).
@@ -365,7 +487,9 @@ function Invoke-SIUpdaterRunGate {
           # executions, Test-SIUpdaterIdlePassRunning): $true / $false. A WAIT only for an idle pass whose record says it runs
           # is confirmed with it: none runs (a stop, a kill -- the pass could not say its end) = its end is recorded ('gone') and
           # the gate asks once more; not read (it throws) = WAIT. $null = not asked.
-          [scriptblock]$IdlePassAlive)
+          [scriptblock]$IdlePassAlive,
+          # 3.1.121: the Key Vault seam of the count of unreadable runs (tests; Step-SIUpdaterBuildUnread)
+          [hashtable]$BuildUnreadVault)
     $res = { param($v, $kind, $why, $row, [bool]$lock) [pscustomobject]@{ Go = ($v -in @('Go', 'Fresh')); Verdict = $v; Kind = $kind; Reason = $why
                                                                        RunId = $(if ($row -and $row.ContainsKey('RunId') -and -not ($row['RunId'] -is [DBNull])) { [string]$row['RunId'] } else { '' })
                                                                        LockTaken = $lock; Holder = $Holder } }
@@ -374,7 +498,7 @@ function Invoke-SIUpdaterRunGate {
         for ($i = 0; $i -le $BusyRetries; $i++) {
             $seen = @(); try { $seen = @(& $StartingRun | Where-Object { $_ }) } catch { $seen = @() }
             if (-not $seen.Count) { break }
-            if ($i -lt $BusyRetries) { & $Sleep ([int]$script:SIUpdaterRunGate.BusyRetrySeconds) }
+            if ($i -lt $BusyRetries) { & $Sleep ([int](Get-SIUpdaterRunGateRule).BusyRetrySeconds) }
         }
         if ($seen.Count) {
             return (& $res 'Wait' 'run' ('update waits: a pipeline run is starting (the pipeline runner {0} started minutes ago and still runs) -- the update is installed when it has ended, before the next run starts' -f ($seen -join ', ')) $null $false)
@@ -395,7 +519,7 @@ function Invoke-SIUpdaterRunGate {
         $attempt++
         $row = $null
         try {
-            $rows = @(& $Store.Invoke $sql ([ordered]@{ Holder = $Holder; What2 = $What; StaleMinutes = [int]$script:SIUpdaterRunGate.LockStaleMinutes; TakeFrom = $(if ("$TakeFrom".Trim()) { "$TakeFrom".Trim() } else { $null }) }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+            $rows = @(& $Store.Invoke $sql ([ordered]@{ Holder = $Holder; What2 = $What; StaleMinutes = [int](Get-SIUpdaterRunGateRule).LockStaleMinutes; TakeFrom = $(if ("$TakeFrom".Trim()) { "$TakeFrom".Trim() } else { $null }) }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
             $row = $rows[0]
             if (-not $row) { throw 'the state store answered no row' }
         } catch {
@@ -409,7 +533,34 @@ function Invoke-SIUpdaterRunGate {
         $verdict = [string]$row['Verdict']
         switch ($verdict) {
             'Fresh' { return (& $res 'Fresh' '' 'a new install: no pipeline run has been recorded yet (the state store has no run table yet)' $row $false) }
-            'Go'    { return (& $res 'Go' '' ($goneNote + ('no pipeline run is going -- the install''s lock is held by this update ({0})' -f $Holder)) $row $true) }
+            'Go'    {
+                # 3.1.121: the lock is held now; a rebuild that cannot pause is waited for until it has ended (not by the index build
+                # job itself: it holds that build's own lock)
+                if ("$Holder" -notlike 'caj-si-index-build:*') {
+                    $be = Wait-SIUpdaterPartitionBuildEnd -Store $Store -Sleep $Sleep
+                    if ($be.Live) {
+                        $null = Exit-SIUpdaterRunGate -Store $Store -Holder $Holder
+                        return (& $res 'Wait' 'run' ('update waits: the database still runs or undoes the rebuild of a large table''s index after {0} min -- nothing was changed; the update is installed when that has ended' -f [int][Math]::Round($be.Seconds / 60.0)) $null $false)
+                    }
+                    if ($be.Unreadable) {
+                        $max = [int](Get-SIUpdaterRunGateRule).BuildUnreadRuns
+                        $u = Step-SIUpdaterBuildUnread -Vault $BuildUnreadVault
+                        if ($u.Error -or $u.Runs -le $max) {
+                            $null = Exit-SIUpdaterRunGate -Store $Store -Holder $Holder
+                            $how = if ($u.Error) { 'and how many runs found it so could not be read from the Key Vault ({0}): it waits until one of them can be read' -f $u.Error }
+                                   else { 'run {0} of {1} in a row that could not read it (counted at most once an hour); it is tried again by itself, and the run after the last of them goes on' -f $u.Runs, $max }
+                            return (& $res 'Unreadable' 'store' ('update waits: {0} -- nothing was changed; {1}' -f $be.Note, $how) $null $false)
+                        }
+                        $be.Note += ' -- the update goes on: {0} runs in a row could not read it' -f $u.Runs
+                        if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) {
+                            Add-SIUpdaterFailureIf 'settings' ('whether a rebuild of a large table''s index still runs could not be read in {0} runs in a row (the lock and the move''s own record): the update went on. Support finds out why' -f $u.Runs) 'si-upd-0834'
+                        }
+                    } else { $null = Step-SIUpdaterBuildUnread -Readable }
+                    if ($be.Note) { $goneNote += $be.Note + '; ' }
+                    elseif ($be.Seconds -gt 0) { $goneNote += ('waited {0} s until the rebuild of a large table''s index had ended; ' -f $be.Seconds) }
+                }
+                return (& $res 'Go' '' ($goneNote + ('no pipeline run is going -- the install''s lock is held by this update ({0})' -f $Holder)) $row $true)
+            }
             'Wait'  {
                 # review A delta: a WAIT only for an idle pass whose record says it runs -- confirmed from Azure once: none runs =
                 # its end is recorded ('gone') and the gate asks again; not read = WAIT
@@ -425,8 +576,9 @@ function Invoke-SIUpdaterRunGate {
             }
             default {
                 # Busy: a runner holds the lock and runs nothing (a wake-up, seconds) -- asked again for a short while
-                if ($attempt -le $BusyRetries) { & $Sleep ([int]$script:SIUpdaterRunGate.BusyRetrySeconds); continue }
-                return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $row $false)
+                if ($attempt -le $BusyRetries) { & $Sleep ([int](Get-SIUpdaterRunGateRule).BusyRetrySeconds); continue }
+                # (no RunId: the last run has ended, its runner still holds the install)
+                return (& $res 'Wait' 'run' (ConvertTo-SIUpdaterRunGateText -Row $row) $null $false)
             }
         }
     }
@@ -475,7 +627,7 @@ function Read-SIUpdaterWaitsTag {
     param([Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$JobName)
     $j = Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $JobName)) -AllowNotFound
     if (-not $j) { return [pscustomobject]@{ Value = ''; JobId = '' } }
-    $v = ''; if ($j.tags -and $j.tags.PSObject.Properties[$script:SIUpdaterRunGate.Tag]) { $v = [string]$j.tags.($script:SIUpdaterRunGate.Tag) }
+    $v = ''; if ($j.tags -and $j.tags.PSObject.Properties[(Get-SIUpdaterRunGateRule).Tag]) { $v = [string]$j.tags.((Get-SIUpdaterRunGateRule).Tag) }
     [pscustomobject]@{ Value = $v; JobId = [string]$j.id }
 }
 
@@ -483,8 +635,8 @@ function Write-SIUpdaterWaitsTag {
     <# The tag set ('' = cleared) -- a merge of this one tag, no new job revision. Never throws. #>
     param([Parameter(Mandatory)][string]$JobId, [AllowEmptyString()][string]$Value, [string]$SubscriptionId = '')
     if (-not $JobId) { return $false }
-    try { Update-SIUpdaterTags -ResourceId $JobId -Tags @{ $script:SIUpdaterRunGate.Tag = "$Value" }; $true }
-    catch { Write-UpdLog ("WARNING: the update's wait could not be handed to the pipeline runner (tag {0}): {1}" -f $script:SIUpdaterRunGate.Tag, $_.Exception.Message); $false }
+    try { Update-SIUpdaterTags -ResourceId $JobId -Tags @{ (Get-SIUpdaterRunGateRule).Tag = "$Value" }; $true }
+    catch { Write-UpdLog ("WARNING: the update's wait could not be handed to the pipeline runner (tag {0}): {1}" -f (Get-SIUpdaterRunGateRule).Tag, $_.Exception.Message); $false }
 }
 
 # ---- the second update (the update steps a release brings run on the update AFTER the one that installs it) ------------
@@ -724,7 +876,7 @@ function Get-SIUpdaterLockWhat {
        so a log line's beat during the schema files never ends the web app's notice early. #>
     param([string]$What = 'an update step')
     $w = if ($global:SI_UpdaterDbWindow) {
-        $m = [string]$script:SIUpdaterRunGate.WindowWhat
+        $m = [string](Get-SIUpdaterRunGateRule).WindowWhat
         # UPDATE-NOTICE-1: the release being installed, right after the window's text -- "(to 3.1.74)" -- so the web app's
         # notice can say a feature update or (four parts) a security update of the base images. No version known: as before.
         $tv = "$global:SI_UpdaterDbWindowVersion".Trim()

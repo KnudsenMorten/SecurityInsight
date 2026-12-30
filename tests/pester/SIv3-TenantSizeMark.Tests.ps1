@@ -23,7 +23,7 @@ BeforeAll {
     }
 }
 
-Describe 'the collection records the counts it read -- its own half, never a 0 for a count it did not read' {
+Describe 'the collection records the counts it read -- its own half, never a 0 for a count it did not read' -Tag 'database' {
     It 'identity: users, groups, service principals with their time; the device half is left as it is' {
         $p = ConvertTo-SITenantSizeMarkParams -Counts @{ Users = 153000; ServicePrincipals = 4100; Groups = 21000 } -NowUtc $script:T
         $p.Users | Should -Be '153000'; $p.Groups | Should -Be '21000'; $p.ServicePrincipals | Should -Be '4100'

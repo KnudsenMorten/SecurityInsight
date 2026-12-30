@@ -98,7 +98,7 @@ namespace SITest {
     }
 }
 
-Describe 'a Log Analytics answer read as it arrives: the same rows as the lean read' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core')) {
+Describe 'a Log Analytics answer read as it arrives: the same rows as the lean read' -Tag 'none' -Skip:(-not ($PSVersionTable.PSEdition -eq 'Core')) {
     It 'the reader is compiled in this process' {
         Get-SILaStreamReaderType | Should -Not -BeNullOrEmpty
     }

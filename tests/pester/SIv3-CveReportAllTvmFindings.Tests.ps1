@@ -31,7 +31,7 @@ BeforeAll {
     }
 }
 
-Describe 'report <Name>' -ForEach $script:Reports {
+Describe 'report <Name>' -Tag 'none' -ForEach $script:Reports {
     BeforeAll { $script:B = Get-ReportBlock $Name }
 
     It 'adds the vulnerability-management findings to the graph findings' {

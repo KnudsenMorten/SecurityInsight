@@ -54,7 +54,7 @@ BeforeAll {
     }
 }
 
-Describe 'detect' {
+Describe 'detect' -Tag 'none' {
     It 'caj-si-flow Manual and no job of the pipeline on a timer = neither (the updater, a worker, a producer and the template job do not count)' {
         $r = Test-SIJobOrchestrationNeitherMode -Jobs (ConvertTo-SIJobFlowTriggerList -ArmJobs @(Neither)) -Map $script:Map
         $r.Neither | Should -BeTrue

@@ -3,9 +3,10 @@
     The updater's live-rights step (framework RIGHTS-1.8): on EVERY run, after the steps that grant, each SecurityInsight
     identity's live Azure + Microsoft Graph rights are read against the approved list (setup\_shared\si-identity-rights.json,
     setup\_shared\SI-LiveRights.ps1) and written to cfg.InstallState 'LiveRights' -- the heartbeat's setup steps
-    live-rights-<role>. READ ONLY: nothing is granted or removed. One log line per identity. NEVER throws, never fails or
-    holds the update. An install without the list (Community) has no step.
-    Seams (tests): -Arm { param([string]$Path) } (GET, parsed), -Graph { param([string]$Uri) } (GET, parsed), -Sql
+    live-rights-<role>. #1862: what is missing and the updater may give is GIVEN and read back first (setup\_shared\
+    SI-RightsGive.ps1), so a gap closes by itself; nothing is ever removed. One log line per identity. NEVER throws, never
+    fails or holds the update. An install without the list (Community) has no step.
+    Seams (tests): -Arm { param([string]$Path) } (GET, parsed), -Put { param([string]$Path, $Body) } (none with an own -Arm = nothing given), -Graph { param([string]$Uri) } (GET, parsed), -Sql
     { param([string]$Query, [hashtable]$Params, [string]$Mode) }, -Log { param($m) }, -SIRoot.
 #>
 
@@ -62,10 +63,15 @@ function Get-SIUpdaterLiveRightsFacts {
     try {
         $jobs = @(Get-SILiveRightsProp (& $Arm ('{0}/providers/Microsoft.App/jobs?api-version=2025-07-01' -f $RgId)) 'value')
         $f.WorkerJobs = @(foreach ($j in @($jobs | Where-Object { $_ -and "$(Get-SILiveRightsProp $_ 'name')" -match '^caj-si-.+-worker$' })) {
-            $am = ''
+            # #1833: how the job REALLY signs in, as the container itself decides it (Resolve-SIContainerAuthMode): the identity
+            # named by SI_UAMI_CLIENTID, else the certificate, else the secret. A job never carries
+            # the plain name SI_AuthMethod, so reading only that called every
+            # install with worker jobs "certificate". '' = not known
+            $names = @{}
             foreach ($c in @(Get-SILiveRightsProp (Get-SILiveRightsProp (Get-SILiveRightsProp $j 'properties') 'template') 'containers')) {
-                foreach ($v in @(Get-SILiveRightsProp $c 'env')) { if ($v -and "$(Get-SILiveRightsProp $v 'name')" -eq 'SI_AuthMethod') { $am = "$(Get-SILiveRightsProp $v 'value')" } }
+                foreach ($v in @(Get-SILiveRightsProp $c 'env')) { if ($v -and "$(Get-SILiveRightsProp $v 'name')") { $names["$(Get-SILiveRightsProp $v 'name')"] = "$(Get-SILiveRightsProp $v 'value')$(Get-SILiveRightsProp $v 'secretRef')".Trim() } }
             }
+            $am = if ($names['SI_UAMI_CLIENTID']) { 'ManagedIdentity' } elseif ($names['SI_SPN_CERT_PFX_B64']) { 'Certificate' } elseif ($names['SI_SPN_SECRET']) { 'Secret' } else { "$($names['SI_AuthMethod'])" }
             @{ AuthMethod = $am } })
     } catch { }
     try {
@@ -82,7 +88,8 @@ function Get-SIUpdaterLiveRightsFacts {
 function Invoke-SIUpdaterLiveRightsStep {
     <# See the file's help. Returns the read's result, or $null. #>
     param([hashtable]$Env = @{}, $Store, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [string]$TenantId = '', [scriptblock]$Arm, [scriptblock]$Graph, [scriptblock]$Sql, [scriptblock]$Log, [string]$SIRoot = '')
+          [string]$TenantId = '', [scriptblock]$Arm, [scriptblock]$Graph, [scriptblock]$Sql, [scriptblock]$Log, [string]$SIRoot = '', [scriptblock]$Put,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     if (-not $Log) { $Log = { param($m) if (Get-Command -Name Write-UpdLog -ErrorAction SilentlyContinue) { Write-UpdLog $m } } }
     try {
         $root = if ($SIRoot) { $SIRoot } elseif ($script:siAutoRoot) { $script:siAutoRoot } elseif ($global:siAutoRoot) { $global:siAutoRoot } else { '' }
@@ -96,8 +103,8 @@ function Invoke-SIUpdaterLiveRightsStep {
             if (Test-Path -LiteralPath ([IO.Path]::Combine((Split-Path -Parent $rm), (Get-SIRightsListFileName)))) { throw 'the approved rights list does not parse' }
             return $null
         }
-        $proof = { param($Row) Test-SIRightRemovalProof -Row $Row }
         $global:SI_UpdaterStep = 'live-rights'
+        if (-not $Arm -and -not $Put) { $Put = { param([string]$Path, $Body) Invoke-SIUpdaterArm -Method PUT -Path $Path -Body $Body } }
         if (-not $Arm) { $Arm = { param([string]$Path) Invoke-SIUpdaterArm -Method GET -Path $Path -AllowNotFound } }
         if (-not $Graph) { $Graph = { param([string]$Uri) Invoke-SIRestJson -Rest (Get-SIUpdaterRest) -Method GET -Uri $Uri -Resource 'https://graph.microsoft.com/' } }
         if (-not $Sql -and $Store -and $Store.Invoke) { $st = $Store; $Sql = { param($Query, $Params, $Mode) & $st.Invoke $Query $Params $Mode | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } } }.GetNewClosure() }
@@ -106,9 +113,18 @@ function Invoke-SIUpdaterLiveRightsStep {
         $rgId = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
         $facts = Get-SIUpdaterLiveRightsFacts -Arm $Arm -Sql $Sql -RgId $rgId -WebApp $web
         $fs = Get-SILiveRightsFeatureState @facts
-        # the install's registry (in scope wherever it lives -- the updater setup grants Contributor on it): its name, SI_UPDATER_ACR
-        $acrN = if ($Env.ContainsKey('SI_UPDATER_ACR')) { "$($Env['SI_UPDATER_ACR'])".Trim() } else { "$([Environment]::GetEnvironmentVariable('SI_UPDATER_ACR'))".Trim() }
-        $r = Invoke-SILiveRightsRead -List $list -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId "$TenantId".Trim() -FeatureState $fs -RemovalProof $proof -RegistryName $acrN
+        # the install's registry (in scope wherever it lives -- the updater setup grants Contributor on it): its name from the
+        # install record (DATA-SI3-043, Get-SIInstallTopology -- never the job's environment value)
+        $acrN = try { "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key acr -Store $Store }))".Trim() } catch { '' }
+        $ra = @{ List = $list; Graph = $Graph; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; TenantId = "$TenantId".Trim(); FeatureState = $fs; RegistryName = $acrN }
+        $giveLib = [IO.Path]::Combine($root, 'setup', '_shared', 'SI-RightsGive.ps1')
+        if ($Put -and (Test-Path -LiteralPath $giveLib)) {
+            . $giveLib
+            $gv = Invoke-SIRightsBeforeCode @ra -Get $Arm -Put $Put -Sleep $Sleep
+            if (@($gv.Given).Count) { foreach ($l in @($gv.Lines | Where-Object { $_ -match 'read back\)$' })) { & $Log ('rights: ' + $l) } }
+            foreach ($l in @($gv.Lines | Where-Object { $_ -like 'WARNING:*' })) { & $Log ($l -replace '^WARNING: ', 'WARNING: rights: ') }
+        }
+        $r = Invoke-SILiveRightsRead @ra -Arm $Arm
         foreach ($l in @($r.Lines)) { & $Log $l }
         # a read that did not come is written too (no roles, why): the heartbeat's live-rights step then says 'unknown'
         if ($Sql) {

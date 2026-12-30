@@ -14,7 +14,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\asset-profiling\shared\Send-SIRunHealthRow.ps1')
 }
 
-Describe 'the run-health pre-flight' {
+Describe 'the run-health pre-flight' -Tag 'none' {
     BeforeEach { $global:SI_RunHealthMismatchWarned = $null }
     AfterAll   { $global:SI_RunHealthMismatchWarned = $null }
 

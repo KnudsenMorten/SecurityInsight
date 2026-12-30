@@ -45,7 +45,7 @@ BeforeAll {
     }
 }
 
-Describe 'STATIC: the schema, the grant and the runner' {
+Describe 'STATIC: the schema, the grant and the runner' -Tag 'database' {
     It 'the schema stays additive and makes the gated refresh, granted to public in the product''s pattern' {
         (Test-SISchemaIsAdditive -Sql $script:Schema).IsAdditive | Should -BeTrue
         $script:Schema | Should -Match "EXEC \(N'CREATE OR ALTER PROCEDURE sidata\.StatisticsRefresh @After"

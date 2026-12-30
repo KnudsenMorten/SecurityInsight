@@ -67,7 +67,7 @@ BeforeAll {
     }
 }
 
-Describe 'SI log ingest -- the wrappers and their REST twins' {
+Describe 'SI log ingest -- the wrappers and their REST twins' -Tag 'none' {
 
 BeforeEach {
     $script:keep = @{}

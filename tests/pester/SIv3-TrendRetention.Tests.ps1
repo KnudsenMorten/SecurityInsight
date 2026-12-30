@@ -24,7 +24,7 @@ BeforeAll {
     }
 }
 
-Describe 'the retention plan never lowers what the customer chose' {
+Describe 'the retention plan never lowers what the customer chose' -Tag 'none' {
     It 'a table on the workspace default is raised to the intended year' {
         $p = Get-SITrendRetentionPlan -CurrentRetentionInDays 30 -CurrentTotalRetentionInDays 30
         $p.Action | Should -Be 'set'

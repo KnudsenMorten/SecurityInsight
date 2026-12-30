@@ -10,7 +10,7 @@
 
     Shows what it would do by default; -Apply makes the changes. Idempotent -- re-running updates in place.
 
-      1. builds the updater image (container/updater) in the customer's registry: si-updater:v<VERSION>;
+      1. builds the updater image (container/updater) in the customer's registry: si-updater:v<VERSION>-<build>;
       2. ensures the updater identity (a user-assigned managed identity) that Container Apps uses ONLY to resolve the two
          Key Vault-referenced secrets and to pull the image -- every Azure action the updater takes is done
          as the SPN, by certificate;
@@ -43,8 +43,7 @@
 
     The secret hand-over: the Pro web app never writes a secret -- it hands a pasted secret to the updater encrypted, and the
     updater stores it. -GrantSpnRoles therefore also gives the identity Key Vault Crypto Officer on the vault (its hand-over
-    key is created and used there, never exported), and removes the web app's Key Vault Secrets Officer at exactly the vault
-    (the grant SecurityInsight's Get Started once asked for) -- no other assignment is touched.
+    key is created and used there, never exported). No right of any identity is removed here.
 
 .EXAMPLE
     .\Install-SIUpdaterJob.ps1 -SubscriptionId <sub> -ResourceGroupName <rg> -AcrName <acr> -EnvName <cae> `
@@ -92,7 +91,7 @@ param(
     # the updater identity's name: the guided install passes the name it gave the install; not given = BY ROLE (#1755): the
     # identity this install already has in the resource group (an earlier release's name included), else id-si-updater
     [string]$IdentityName = '',
-    # the Pro web app (its old Key Vault right is removed with -GrantSpnRoles: it hands secrets to the updater now)
+    # the Pro web app (it hands its secrets to the updater)
     [string]$WebAppName = 'ca-si-management',
     # the Pro MCP server (CR5 step 1: recorded on the job with the web app's and the job's own name, SI_UPDATER_MCP_APP)
     [string]$McpAppName = 'ca-si-mcp',
@@ -141,7 +140,11 @@ function Grant-SIUpdaterJobRole {
     try {
         if ($have) { return 'present' }
         $null = New-SIRoleAssignment -ObjectId $ObjectId -Scope $Scope -RoleDefinitionName $Role -PrincipalType ServicePrincipal
-        'granted'
+        # #1862: said to be there only when it reads back (a few tries: Azure takes the write up after a moment)
+        foreach ($pause in 0, 5, 10, 20) { if ($pause) { Start-Sleep -Seconds $pause }; try { if (Test-SIRoleAssignmentPresent -ObjectId $ObjectId -Scope $Scope -RoleDefinitionName $Role) { return 'granted' } } catch { } }
+        Write-Warning ("{0} on {1} for {2} was given, but it does not read back yet." -f $Role, $Scope, $ObjectId)
+        $script:SIUpdaterGrantsFailed.Add(('{0} on {1} (given, does not read back yet)' -f $Role, ($Scope -split '/')[-1]))
+        'NO-READ'
     } catch {
         # granted by someone else in the meantime (or the read missed it): there, not a failure
         if ("$($_.Exception.Message)" -match '(?i)RoleAssignmentExists|already exists') { return 'present' }
@@ -195,35 +198,6 @@ function Invoke-SIUpdaterSigninAppRights {
     } catch { @(('the updater identity''s rights on the sign-in app registration could not be checked ({0}) -- run setup again' -f $_.Exception.Message)) }
 }
 
-function Remove-SIUpdaterJobWebSecretGrant {
-    <#
-        The secret hand-over: the Pro web app never writes a secret any more (it hands it to the updater), so the ONE grant
-        SecurityInsight's own Get Started asked a customer to make -- "Key Vault Secrets Officer" for the web app's identity at
-        EXACTLY the vault -- is removed (container/updater/_shared/SI-UpdaterSecretHandover.ps1 Select-SIWebSecretGrant: no
-        inherited assignment, no other scope, role or identity). A failure is a line, never the end of the run.
-    #>
-    param([Parameter(Mandatory)][string]$VaultId)
-    $ho = [IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdaterSecretHandover.ps1')
-    if (-not (Test-Path -LiteralPath $ho)) { return }
-    try {
-        if (-not (Get-Command -Name Select-SIWebSecretGrant -ErrorAction SilentlyContinue)) { . $ho }
-        $app = Get-SIContainerApp -ResourceGroupName $ResourceGroupName -Name $WebAppName -SubscriptionId $sub
-        if (-not $app -or -not $app.identity) { return }
-        $ids = @()
-        if ($app.identity.PSObject.Properties['principalId'] -and $app.identity.principalId) { $ids += [string]$app.identity.principalId }
-        if ($app.identity.PSObject.Properties['userAssignedIdentities'] -and $app.identity.userAssignedIdentities) {
-            foreach ($p in @($app.identity.userAssignedIdentities.PSObject.Properties)) { if ($p.Value -and $p.Value.principalId) { $ids += [string]$p.Value.principalId } }
-        }
-        foreach ($principal in @($ids | Select-Object -Unique)) {
-            $list = @(Invoke-SIArm -Path ($VaultId.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments?$filter=' + [uri]::EscapeDataString(("principalId eq '{0}'" -f $principal))) -ApiVersion '2022-04-01' -List)
-            foreach ($a in @(Select-SIWebSecretGrant -Assignments $list -PrincipalId $principal -VaultId $VaultId)) {
-                $null = Invoke-SIArm -Method DELETE -Path ([string]$a.id) -ApiVersion '2022-04-01' -AllowNotFound
-                Info ("{0}: Key Vault Secrets Officer on {1} removed -- the web app hands secrets to the updater and needs no Key Vault right" -f $WebAppName, $KeyVaultName)
-            }
-        }
-    } catch { Write-Warning ("the web app's old Key Vault right could not be checked or removed: {0}" -f $_.Exception.Message) }
-}
-
 $version = (Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw).Trim()
 # SI's own update feed is RETIRED (2026-10-06: "one solution: invardia"): Pro updates come only from Invardia.
 if ($Source -eq 'feed' -or "$SourceUrlSecretName".Trim()) {
@@ -251,7 +225,7 @@ Step 'Plan'
 if ($ownSchedule) { Info ("job {0} in {1} (environment {2}), schedule '{3}' UTC (-Schedule: a timer of your own)" -f $JobName, $ResourceGroupName, $EnvName, $Schedule) }
 elseif ($nightly) { Info ("job {0} in {1} (environment {2}), daily at {3} -- '{4}' UTC" -f $JobName, $ResourceGroupName, $EnvName, (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt), $Schedule) }
 else { Info ("job {0} in {1} (environment {2}), daily at 23:00 in the local time of the install's Azure region (read from the environment when applied)" -f $JobName, $ResourceGroupName, $EnvName) }
-Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Image (-Image)" } else { ('a NEW job gets {0}.azurecr.io/si-updater:v{1}; an EXISTING job keeps the image it runs (never moved back to this version)' -f $AcrName, $version) }), $IdentityName)
+Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Image (-Image)" } else { ('a NEW job gets {0}.azurecr.io/si-updater:v{1}-<build>; an EXISTING job keeps the image it runs unless that is an older release (never moved back to this version)' -f $AcrName, $version) }), $IdentityName)
 if ($UseManagedIdentity) { Info ("sign-in: the job's managed identity {0} -- no certificate" -f $IdentityName) }
 else { Info ("secret by Key Vault reference: {0}/{1} (SPN certificate)" -f $KeyVaultName, $CertSecretName) }
 Info ("update source: Invardia -- the same update client for both editions; the install key (SI-Invardia-InstallKey, claimed automatically when missing) and the update state are read from {0} at run time{1}" -f $KeyVaultName, $(if ($Source -eq 'community') { '; without a licence it reads Invardia''s anonymous Community route for its ring (the release zip checked by the signed size and SHA-256)' } else { '' }))
@@ -291,18 +265,23 @@ if ($nightly) {
 Step '1. Build the updater image'
 $acr = Get-SIContainerRegistry -ResourceGroupName $ResourceGroupName -Name $AcrName -SubscriptionId $sub
 if (-not $acr) { throw ("the registry '{0}' was not found in resource group '{1}' (subscription {2})." -f $AcrName, $ResourceGroupName, $sub) }
-$image = '{0}/si-updater:v{1}' -f $acr.loginServer, $version
-# an existing job keeps the image it runs (a re-run for the role grants must never downgrade a self-rolled updater)
 . (Join-Path $PSScriptRoot '_shared/SI-UpdaterJobPlan.ps1')
+# 3.1.122: under the release's own tag (v<version>-<build>), as every update names it -- the queue start's receiver is found by it
+$release = Get-SISetupRelease -SolutionRoot $solRoot
+$image = '{0}/si-updater:{1}' -f $acr.loginServer, $release.Tag
+# an existing job keeps the image it runs (a re-run for the role grants must never downgrade a self-rolled updater); an older one is raised
 $existing = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $JobName -SubscriptionId $sub
-$imgPlan = Resolve-SIUpdaterJobImage -Existing $existing -Default $image -Explicit $explicitImage -LoginServer ([string]$acr.loginServer)
-Info $imgPlan.Why
+$runsVersion = Get-SIUpdaterImageVersion -Job $existing -DigestTags { param($Digest)
+    foreach ($lib in 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1') { if (-not (Get-Command -Name $(if ($lib -eq 'SI-AcrBuild.ps1') { 'Get-SIAcrDigestTags' } else { 'New-SIUpdateRestSeam' }) -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', $lib)) } }
+    @((Get-SIAcrDigestTags -Rest (New-SIUpdateRestSeam) -LoginServer ([string]$acr.loginServer) -Repo 'si-updater' -Digest $Digest).Tags) }
+$imgPlan = Resolve-SIUpdaterJobImage -Existing $existing -Default $image -Explicit $explicitImage -LoginServer ([string]$acr.loginServer) -Version $version -Runs $runsVersion
+if ($imgPlan.Unread) { Write-Warning $imgPlan.Why } else { Info $imgPlan.Why }
 if (-not $imgPlan.Build) { $image = [string]$imgPlan.Image; Info 'no build: the job keeps its image' } else {
 # The SecurityInsight folder is the context: the licence request step (#239) carries its client from engine/ and setup/.
 # The registry builds it (ACR Tasks over ARM REST: pack + upload + scheduleRun + poll; the .dockerignore honoured); .NET reads
 # long paths, so a deep install path needs no short copy any more. The image name is relative to the registry.
 $build = Invoke-SIAcrRestBuild -SubscriptionId $sub -ResourceGroup $ResourceGroupName -RegistryName $AcrName -SourcePath $solRoot `
-            -ImageNames @("si-updater:v$version") -DockerFilePath 'container/updater/Dockerfile' -OnPoll { param($s) Info ("build: {0}" -f $s) }
+            -ImageNames @("si-updater:$($release.Tag)") -DockerFilePath 'container/updater/Dockerfile' -OnPoll { param($s) Info ("build: {0}" -f $s) }
 if (-not $build.Ok) { throw ("the updater image build did not succeed (run {0}: {1})." -f $build.RunId, $build.Status) }
 Info "built $image"
 $image = [string]$imgPlan.Image
@@ -329,7 +308,6 @@ if ($GrantSpnRoles -and $UseManagedIdentity) {
     }
     if (-not $script:SIUpdaterGrantsFailed.Count) { Info "$IdentityName`: Contributor on the registry and the resource group, Key Vault Secrets Officer and Key Vault Crypto Officer on $KeyVaultName" }
     else { Info ("{0}: NOT every right could be given -- missing: {1}" -f $IdentityName, ($script:SIUpdaterGrantsFailed.ToArray() -join '; ')) }
-    Remove-SIUpdaterJobWebSecretGrant -VaultId ([string]$kv.id)
     # Owner 2026-10-17: the updater reads the tenant's size (users, groups, devices, service principals) to size the jobs.
     # Its identity gets READ access to the directory here -- one read-only Microsoft Graph permission, Directory.Read.All,
     # through the same grant step as the jobs' identity (Grant-SIIdentity -Only: nothing outside its plan, read back, only
@@ -344,14 +322,12 @@ if ($GrantSpnRoles -and $UseManagedIdentity) {
     # the SPN is named by its app (client) id: its service principal's object id is what a role assignment names
     $spnOid = Resolve-SIPrincipalObjectId -Id $SpnClientId
     foreach ($scope in @([string]$acr.id, $rgId)) { $null = Grant-SIUpdaterJobRole -ObjectId $spnOid -Role 'Contributor' -Scope $scope }
-    Info "SPN $SpnClientId`: Contributor on the registry and the resource group"
     # #239: the licence request step keeps its pull token and state in the vault and installs SI-License there.
     $null = Grant-SIUpdaterJobRole -ObjectId $spnOid -Role 'Key Vault Secrets Officer' -Scope ([string]$kv.id)
-    Info "SPN $SpnClientId`: Key Vault Secrets Officer on $KeyVaultName (licence requests)"
     # the secret hand-over key: created, read and used (decrypt) inside the vault by the updater
     $null = Grant-SIUpdaterJobRole -ObjectId $spnOid -Role 'Key Vault Crypto Officer' -Scope ([string]$kv.id)
-    Info "SPN $SpnClientId`: Key Vault Crypto Officer on $KeyVaultName (the secret hand-over key)"
-    Remove-SIUpdaterJobWebSecretGrant -VaultId ([string]$kv.id)
+    if (-not $script:SIUpdaterGrantsFailed.Count) { Info "SPN $SpnClientId`: Contributor on the registry and the resource group; Key Vault Secrets Officer (licence requests) and Key Vault Crypto Officer (the secret hand-over key) on $KeyVaultName" }
+    else { Info ('SPN {0}: NOT every right could be given -- missing: {1}' -f $SpnClientId, ($script:SIUpdaterGrantsFailed.ToArray() -join '; ')) }
 }
 
 Step '3. Create or update the job'
@@ -409,6 +385,14 @@ if (-not $existing) {
     $sizeArgs = @{}; if ($size.Change) { $sizeArgs.Cpu = $size.Cpu; $sizeArgs.Memory = $size.Memory }
     # the zone the timer is set for, recorded on the job (the update's one-time step then has nothing to move)
     if ($nightlyTags.Count) { $sizeArgs.Tags = $nightlyTags }
+    if ($imgPlan.Source -eq 'raised') {
+        # what the job says about its image is said of the new one (the shared image update and the next night's retry read these); the
+        # digest of the image it ran before goes
+        $raisedTags = @("si-updater-image=$($release.Tag)", 'invardia-image=updater', "invardia-code-version=$version")
+        if ($existing.PSObject.Properties['tags'] -and $existing.tags -and $existing.tags.PSObject.Properties['si-updater-pending'] -and "$($existing.tags.'si-updater-pending')".Trim()) { $raisedTags += "si-updater-pending=$($release.Tag)" }
+        $sizeArgs.Tags = @($nightlyTags) + $raisedTags
+        if ($haveEnv -contains 'IU_IMAGE_DIGEST') { $dropEnv += 'IU_IMAGE_DIGEST' }
+    }
     $null = Update-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $JobName -SubscriptionId $sub @sizeArgs `
                 -Cron $Schedule -Image $image -SetEnv $envArgs -RemoveEnv $dropEnv -SetSecrets $secretArgs -RemoveSecrets $dropSecrets `
                 -AddIdentity ([string]$uami.Id) -RegistryServer ([string]$acr.loginServer) -RegistryIdentity ([string]$uami.Id)
@@ -429,7 +413,7 @@ $ic = Invoke-SIImageCheckJobEnsure -Arm $icArm -SubscriptionId $sub -ResourceGro
 if ($ic.Ok -and $ic.Reason -notmatch 'WARNING:') { Info $ic.Reason } else { Write-Warning $ic.Reason }
 # d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- caj-si-updater-wake (the updater's own image and command, started by
 # the queues si-wake-updater / si-wake-image-check / si-wake-dbinit as the updater identity), the engine's ONE right on them
-# (Sender), the receiver's Processor + Reader, and the engine's account-wide queue roles narrowed so they never reach a wake
+# (Sender), the receiver's Processor + Reader, and the read of the engine's account-wide queue roles, which are given with a condition that keeps them off every wake
 # queue or si-support-query (setup\_shared\SI-UpdaterWakeSetup.ps1), read back. Every update keeps it so. Needs caj-si-flow
 # (made by Bootstrap): a first install without it gets it from its first update.
 Step '3b. The ring, the edition and the blocks in the install''s database'

@@ -59,7 +59,7 @@ BeforeAll {
     $script:Hits = @(Find-SINameRedactPatterns -Root $script:SIRoot)
 }
 
-Describe 'THE GUARD: no name-based redaction in shipped code (DATA-SI3-040)' {
+Describe 'THE GUARD: no name-based redaction in shipped code (DATA-SI3-040)' -Tag 'none' {
     It 'every name-based secret pattern is the shared one or on the closed list -- one per listed file' {
         $bad = @($script:Hits | Where-Object { -not $script:Allowed.Contains($_.File) } | ForEach-Object { '{0}:{1}' -f $_.File, $_.Line })
         $bad | Should -BeNullOrEmpty -Because 'a value shown or recorded is decided by the allow-list in engine\_shared\SI-Redact.ps1, never by a name pattern of its own'

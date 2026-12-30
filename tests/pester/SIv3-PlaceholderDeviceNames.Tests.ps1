@@ -48,7 +48,7 @@ BeforeAll {
     $script:MdeId = '3f1b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d'
 }
 
-Describe 'the name comes from another linked source when Defender gives the placeholder' {
+Describe 'the name comes from another linked source when Defender gives the placeholder' -Tag 'database' {
     It 'Defender says dummydevicename, Entra knows the device: the CI is named by Entra, the placeholder is recorded, not a conflict' {
         $mde = Rec mde device device $script:MdeId @{ mde_device_id = $script:MdeId; entra_device_id = 'e-1'; si_asset_name = 'dummydevicename' }
         $ent = Rec entra device device 'e-1' @{ entra_device_id = 'e-1'; si_asset_name = 'pc-finance-07' }

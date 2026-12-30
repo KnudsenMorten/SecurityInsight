@@ -26,7 +26,7 @@ BeforeAll {
     function script:Get-OldBytes { param([string]$T) [System.Text.Encoding]::UTF8.GetByteCount($T) + [regex]::Matches($T, '["\\\r\n\t]').Count }
 }
 
-Describe '(1) a property getter that fails gives nothing in PowerShell, a method call throws' {
+Describe '(1) a property getter that fails gives nothing in PowerShell, a method call throws' -Tag 'none' {
     BeforeAll {
         Add-Type -TypeDefinition 'public class SIFailingGetter { public int Count { get { throw new System.OutOfMemoryException("no memory"); } } public int Get() { throw new System.OutOfMemoryException("no memory"); } }'
     }

@@ -27,7 +27,7 @@ BeforeAll {
     $script:SleepRec = { param($s) $script:Waits.Add([int]$s) }
 }
 
-Describe 'the service''s own low memory is waited out, not called too large' {
+Describe 'the service''s own low memory is waited out, not called too large' -Tag 'none' {
     BeforeEach { $script:Waits.Clear(); $script:Calls = 0 }
     It 'a part refused with E_LOW_MEMORY_CONDITION is asked again after 30 s, and its rows count' {
         $read = { param($q) $script:Calls++; if ($script:Calls -eq 1) { throw (Refusal 'Partial query failure: Low memory condition (E_LOW_MEMORY_CONDITION)') }; , @(@{ _peerKey = 'a' }, @{ _peerKey = 'b' }) }

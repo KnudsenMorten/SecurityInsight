@@ -24,10 +24,9 @@
          row deleted and "stored" logged in cfg.ChangeLog -- in ONE transaction. A row that cannot be stored keeps a reason in
          plain words (no commands, no resource ids, no codes) until it is stored or replaced; a row waiting for days, or for
          a key version that no longer exists, is REPORTED (the run's failure report) -- never silently dropped.
-      3. CONVERGE (existing installs): the web app's identity no longer needs "Key Vault Secrets Officer". The one grant
-         SecurityInsight itself told a customer to make (the Get Started refusal before this release: that role, assigned
-         to the web app's identity, at EXACTLY the vault's scope) is removed. Nothing else is touched: not an inherited
-         assignment, not another scope, not another role, not another identity.
+      3. READ (existing installs): the web app's identity no longer needs "Key Vault Secrets Officer". When it still holds the
+         one grant SecurityInsight itself once asked for (that role, at EXACTLY the vault's scope) the run says so. Nothing is
+         removed (the owner, 2026-12-27: no right is taken away).
 
     Every Azure call goes through the run's ONE REST seam (-Rest, setup/_shared/SI-UpdateRest.ps1): pure REST, Key Vault
     api-version 7.4, no az CLI, no PowerShell module. The updater's identity needs "Key Vault Crypto Officer" on the vault
@@ -466,40 +465,23 @@ function Get-SIUpdaterVaultId {
     if ($v) { [string]$v.id } else { '' }
 }
 
-function Remove-SIUpdaterWebSecretGrant {
+function Read-SIUpdaterWebSecretGrant {
     <#
-        Step 3 (CONVERGE-DEFAULTS): the web app's "Key Vault Secrets Officer" at exactly the vault (Select-SIWebSecretGrant)
-        is removed. Returns @{ Removed; Reason }. Never throws; a refusal is said in plain words (and reported).
+        Step 3: does the web app's identity still hold "Key Vault Secrets Officer" at exactly the vault (Select-SIWebSecretGrant)?
+        It hands its secrets to the updater and does not need it. READS ONLY (the owner, 2026-12-27: no right is taken away): a
+        vault in the install's own resource group is read with the web identities' other rights (SI-WebJobRights.ps1), so this
+        looks only at a vault elsewhere. Returns @{ Held; Reason ('' = nothing to say) }. Never throws.
     #>
     param([Parameter(Mandatory)][string]$VaultId, [AllowEmptyCollection()][string[]]$PrincipalIds, [AllowEmptyString()][string]$ResourceGroupId = '')
-    $removed = 0
+    $held = 0
+    $rgL = "$ResourceGroupId".Trim().TrimEnd('/').ToLowerInvariant()
+    if ($rgL -and $VaultId.ToLowerInvariant().StartsWith($rgL + '/')) { return [pscustomobject]@{ Held = 0; Reason = '' } }
     foreach ($principal in @($PrincipalIds | Where-Object { $_ })) {
-        $list = @()
         try { $list = @(Invoke-SIUpdaterArm -Path ($VaultId.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments?$filter=' + [uri]::EscapeDataString(("principalId eq '{0}'" -f $principal))) -ApiVersion '2022-04-01' -List) }
-        catch { return [pscustomobject]@{ Removed = $removed; Reason = 'The web app''s old Key Vault right could not be checked from the updater. It checks again on its next run.' } }
-        foreach ($a in @(Select-SIWebSecretGrant -Assignments $list -PrincipalId $principal -VaultId $VaultId)) {
-            try { $null = Invoke-SIUpdaterArm -Method DELETE -Path ([string]$a.id) -ApiVersion '2022-04-01' -AllowNotFound; $removed++ }
-            catch {
-                $em = "$($_.Exception.Message)"
-                $st = if ($em -match 'HTTP (\d{3})') { [int]$Matches[1] } else { 0 }
-                # framework UPDATER-LEAST-PRIV-1: a refused delete (the updater's role-assignment right allows no delete) -- ONE
-                # warning line naming the assignment; the caller logs it. The report below is unchanged.
-                $warn = ''
-                if ($st -in 401, 403 -or $em -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') {
-                    $sc = ''; try { $sc = "$($a.properties.scope)".Trim() } catch { $sc = '' }; if (-not $sc) { $sc = $VaultId }
-                    # (review 3.1.113 S2) 401 = a sign-in failure; 403 outside the install's resource group = no right there at all;
-                    # 403 inside = the role-assignment right allows no delete
-                    $rgL = "$ResourceGroupId".Trim().TrimEnd('/').ToLowerInvariant(); $scL = $sc.TrimEnd('/').ToLowerInvariant()
-                    $fmt = if ($st -eq 401 -or $em -match '(?i)\b401\b') { 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.' }
-                           elseif ($rgL -and $scL -ne $rgL -and -not $scL.StartsWith($rgL + '/')) { 'WARNING: cleanup pending -- the role assignment "{0}" of {1} at {2} lies outside the install''s resource group, where the updater holds no right; Invardia support removes it.' }
-                           else { 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' }
-                    $warn = $fmt -f 'Key Vault Secrets Officer', $principal, $sc
-                }
-                return [pscustomobject]@{ Removed = $removed; Reason = ('The web app still holds the right to write secrets in your Key Vault: ' + (Get-SIHandoverPlainReason -Status $st -What grant)); Warning = $warn }
-            }
-        }
+        catch { return [pscustomobject]@{ Held = $held; Reason = 'The web app''s old Key Vault right could not be checked from the updater. It checks again on its next run.' } }
+        $held += @(Select-SIWebSecretGrant -Assignments $list -PrincipalId $principal -VaultId $VaultId).Count
     }
-    [pscustomobject]@{ Removed = $removed; Reason = $(if ($removed) { 'the web app''s right to write secrets in your Key Vault was removed (it hands secrets to the updater now)' } else { '' }); Warning = '' }
+    [pscustomobject]@{ Held = $held; Reason = $(if ($held) { 'The web app still holds the right to write secrets in your Key Vault. It no longer needs it: it hands its secrets to the updater. SecurityInsight does not take the right away.' } else { '' }) }
 }
 
 function Get-SIUpdaterSecretVault {
@@ -549,10 +531,9 @@ function Invoke-SIUpdaterSecretHandover {
         if ($SubscriptionId -and $WebApp) {
             $vid = Get-SIUpdaterVaultId -VaultName $KeyVault -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
             if ($vid) {
-                $grant = Remove-SIUpdaterWebSecretGrant -VaultId $vid -PrincipalIds @(Get-SIUpdaterWebPrincipalIds -WebApp $WebApp -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup)
+                $grant = Read-SIUpdaterWebSecretGrant -VaultId $vid -PrincipalIds @(Get-SIUpdaterWebPrincipalIds -WebApp $WebApp -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) -ResourceGroupId ('/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup)
                 if ($grant.Reason) { & $Log ('secret hand-over: {0}' -f $grant.Reason) }
-                if ($grant.PSObject.Properties['Warning'] -and "$($grant.Warning)".Trim()) { & $Log ([string]$grant.Warning) }
-                if ($grant.Reason -and -not $grant.Removed) { $report.Add($grant.Reason) }
+                if ($grant.Reason) { $report.Add($grant.Reason) }
             }
         }
     } catch {

@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     A PER-SERVER EXCEPTION OF A SOFTWARE DETECTION (REQUIREMENTS #1219 (4); owner 2026-11-16: "we cannot make a generic rule

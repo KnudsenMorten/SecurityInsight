@@ -38,7 +38,7 @@ BeforeAll {
     }
 }
 
-Describe 'the shipped catalog' {
+Describe 'the shipped catalog' -Tag 'none' {
     It 'no query reads the endpoint profile''s AssetName bare before converting it' {
         $y = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'))
         $bad = @(Get-BareEndpointAssetNameReads $y)

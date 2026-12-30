@@ -325,6 +325,121 @@ if (-not $DryRun -and (Get-Command -Name Wait-SIDataSyncInsideStep -ErrorAction 
 # the index build job (the updater's identity; this job has no DDL right), on the audit trail -- one WARN line per index, at
 # most a few minutes' wait; never fails the data sync (_shared\SI-DataPausedBuild.ps1). A dry run writes nothing, asks nothing.
 if (-not $DryRun -and (Get-Command -Name Invoke-SIDataPausedBuildGuard -ErrorAction SilentlyContinue)) { $null = Invoke-SIDataPausedBuildGuard -Invoke $invoke -Log $log -Seams @{ WakeInvoke = $guardCommon.Invoke } }
+# ---- SI_Data_ShowFindingsFirst (engine\_shared\data-sql\SI-DataFindingsFirst.ps1): THE FINDINGS ARE SHOWN BEFORE THE TASKS.
+# Two parts of this file (the Summary rows, the executive views) belong before the publish, so each is one block that runs at ONE
+# of two places: in $siShowFindings, or -- in the order of before -- where it always stood, below. Decided once, here.
+$siFf = @{ Run = ''; CollectionId = ''; Summary = $false; ExecView = $false; Outcome = '' }
+if (-not $DryRun) {
+    try {
+        . (Join-Path $siRoot 'engine\_shared\data-sql\SI-DataFindingsFirst.ps1')
+        $siFfSql = $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke })
+        $siFfRun = Get-SIDataFindingsFirstRun -Invoke $siFfSql
+        if ($siFfRun) {
+            $siFfMode = Read-SIDataFindingsFirstMode -Invoke $siFfSql
+            if ($siFfMode.On) { . (Join-Path $siRoot 'engine\_shared\data-sql\SI-DataPublishedRun.ps1'); $siFf.Run = $siFfRun }
+            Write-DataInfo ('shown data: {0} ({1})' -f $(if ($siFfMode.On) { 'the findings of this run are shown before its remediation tasks are built' } else { 'this run is shown when its data sync ends' }), $siFfMode.Source)
+        }
+    } catch { $siFf.Run = ''; Write-DataWarn ('shown data: this run is shown when its data sync ends ({0})' -f $_.Exception.Message) }
+}
+$siLoadSummary = {
+    $__sumLib = Join-Path $here '..\_shared\SI-SummaryStep.ps1'
+    if (-not (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__sumLib)) { . $__sumLib }
+    # not knowable (no reader) = as before: the Summary rows are loaded
+    $__sumStep = if (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyContinue) { Get-SISummaryStepState -Invoke $invoke -StoredOnly } else { 'unknown' }
+    if ($__sumStep -eq 'off') {
+        Write-DataInfo 'summary   : the Risk Analysis Summary step is off -- no Summary rows to load (Security recommendations > Summary shows the groupings of the detailed findings).'
+    } else {
+    # 3.1.68 part 2 (RUN-WEIGHT-1): in the newest-only mode the Summary rows past retention are removed in idle time (-NoPurge),
+    # and only the newest Summary collection's rows get their risk parts here -- earlier rows are the idle mode's backfill
+    $__sumNewest = [bool]((Get-Command -Name Test-SIDataNewestOnlyOff -ErrorAction SilentlyContinue) -and -not (Test-SIDataNewestOnlyOff))
+    try {
+        . (Join-Path $here '..\_shared\data-sql\SI-DataSummary.ps1')
+        $global:SI_DataSummaryResult = Invoke-SIDataSummarySync -Query $query -Invoke $invoke -EditionMajor $edition -Settings $settings -DryRun:$DryRun -Log $log -NoPurge:$__sumNewest
+        # the Summary rows just loaded get the risk score's parts as columns (never fails the step)
+        if (Get-Command -Name Invoke-SIDataSummaryRiskParts -ErrorAction SilentlyContinue) { $null = Invoke-SIDataSummaryRiskParts -Invoke $invoke -DryRun:$DryRun -Log $log -NewestOnly:$__sumNewest }
+        # #881 a part that fails is a WARNING (it opens a fix request), never a failed step: the Summary collection stays out of the
+        # database, so the run is not published (the publisher checks its summary) and the trusted run stays shown
+        if ([string]$global:SI_DataSummaryResult.Problem) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('Risk Analysis Summary: ' + [string]$global:SI_DataSummaryResult.Problem + ' -- this part failed; the next run loads it') }
+        foreach ($sf in @($global:SI_DataSummaryResult.Failed)) {
+            if ($sf) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Summary rows of the collection of {0:yyyy-MM-dd HH:mm} UTC were not loaded ({1}) -- this part failed; they are not in the database and the next run tries again' -f $sf.CollectionTime, [string]$sf.Reason) }
+        }
+    } catch {
+        Write-DataWarn ("summary   : the Summary report rows were not loaded this run -- {0}. The findings load is not affected." -f $_.Exception.Message)
+        Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Summary report rows were not loaded this run ({0}) -- this part failed; the newest Summary collections are not in the database' -f $_.Exception.Message)
+    }
+    }
+}
+$siCarryExecView = {
+    try {
+        . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-AISummaryMode.ps1')
+        . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-ExecView.ps1')
+        . (Join-Path $here '..\_shared\data-sql\SI-DataExecView.ps1')
+        $evAcct = [string]$global:SI_StorageAccount
+        $evContainer = if ($global:SI_RATop50_BlobContainer) { [string]$global:SI_RATop50_BlobContainer } else { 'sistaging' }
+        if ([string]::IsNullOrWhiteSpace($evAcct)) {
+            Write-DataInfo 'exec view : SI_StorageAccount is not set, so the Risk Analysis executive view is not carried into the web app.'
+        } else {
+            $evRead = {
+                param([string]$blobName)
+                $ctx = New-SIAzStorageContext -StorageAccountName $evAcct -UseConnectedAccount -ErrorAction Stop
+                $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), [System.IO.Path]::GetRandomFileName() + '.json')
+                try {
+                    $prev = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+                    try { Get-SIAzStorageBlobContent -Container $evContainer -Blob $blobName -Destination $tmp -Context $ctx -Force -ErrorAction Stop | Out-Null }
+                    catch { if ($_.Exception.Message -match 'BlobNotFound|ResourceNotFound|404') { return $null }; throw }
+                    finally { $ProgressPreference = $prev }
+                    if (Test-Path -LiteralPath $tmp) { [System.IO.File]::ReadAllText($tmp) } else { $null }
+                } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            }
+            $global:SI_ExecViewSyncResult = Invoke-SIDataExecViewSync -ReadView $evRead -Invoke $invoke -Top50BlobName ([string]$global:SI_RATop50_BlobName) -DryRun:$DryRun -Log $log
+            # #639: a WARNING (the view stays whole in the blob Risk Analysis keeps; the Overview shows the one carried before)
+            if ($global:SI_ExecViewSyncResult -and [string]$global:SI_ExecViewSyncResult.Problem) {
+                Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Risk Analysis executive view was not carried into the web app ({0}) -- the Overview shows the one carried before' -f [string]$global:SI_ExecViewSyncResult.Problem)
+            }
+        }
+    } catch {
+        Write-DataWarn ("exec view : not carried this run -- {0}. The findings load is not affected." -f $_.Exception.Message)
+        Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Risk Analysis executive view was not carried into the web app ({0}) -- the Overview shows the one carried before' -f $_.Exception.Message)
+    }
+}
+$siShowFindings = {
+    param($Result, $Phase)
+    # an answer an earlier start of this step left behind is not this one's
+    $null = Clear-SIDataFindingsFirstMark -Invoke $invoke -Name 'findings-ready'
+    . $siLoadSummary; $siFf.Summary = $true
+    & $Phase 'before the findings are shown: summary rows'
+    . $siCarryExecView; $siFf.ExecView = $true
+    # the score the executive views show: stored by the key figures above, put on the view before the publisher takes its copy
+    . (Join-Path $siRoot 'engine\_shared\SI-ProtectionScore.ps1')
+    . (Join-Path $siRoot 'engine\_shared\data-sql\SI-RaMailOutbox.ps1')
+    $null = Update-SIRaExecViewProtection -Invoke $invoke -Log $log
+    & $Phase 'before the findings are shown: executive views'
+    if (-not (Get-Command -Name Invoke-SIDataStatisticsRefreshRewritten -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine\_shared\data-sql\SI-DataStatistics.ps1') }
+    $null = Invoke-SIDataStatisticsRefreshRewritten -Invoke $invoke -SyncSeconds ([datetime]::UtcNow - $runContext.StartedAt).TotalSeconds -Log $log -RecordInvoke $siFfSql
+    & $Phase 'before the findings are shown: statistics'
+    # which collection the stored findings per CI are: the web app reads them from it while their copy is written (it does nothing
+    # until the run is shown)
+    $null = Set-SIDataFindingsFirstMark -Invoke $invoke -Name 'cifinding-shown' -Value ([string]$siFf.CollectionId)
+    $siFfBeat = { param($t) if (Get-Command -Name Write-SIStepProgress -ErrorAction SilentlyContinue) { $null = Write-SIStepProgress -Invoke $siFfSql -Job 'asset-datasync' -Phase $(if ($siFf.Outcome -eq 'shown') { 'the CI and asset pages are updated to the run shown' } else { 'the findings are ready: waiting to be shown' }) } }
+    $siFfWait = Wait-SIDataFindingsShown -Invoke $invoke -Run ([string]$siFf.Run) -CollectionId ([string]$siFf.CollectionId) -Beat $siFfBeat
+    $siFf.Outcome = [string]$siFfWait.Outcome
+    & $Phase 'the findings are shown: the wait for it'
+    if (-not $siFfWait.Shown) {
+        Write-DataInfo ('shown data: this run was not shown before its tasks ({0}) -- it is shown when its data sync ends' -f $(switch ($siFf.Outcome) { 'refused' { 'the check of the run said no; the pipeline''s log says why' } 'no-mark' { 'the database did not take the mark' } default { ('the pipeline did not answer in {0:N0} s' -f $siFfWait.Seconds) } }))
+        return
+    }
+    Write-DataOk ('shown data: the web app shows the findings of this run ({0:N0} s after they were ready); the tasks follow' -f $siFfWait.Seconds)
+    $null = Write-SIDataShownChecksum -Invoke $invoke -Run ([string]$siFf.Run) -When 'shown' -Log $log
+    & $Phase 'the findings are shown: checksum'
+    # the web app has left the copy by now or does within its own 30 s: the copy is not touched before that
+    Start-Sleep -Seconds (Get-SIDataFindingsFirstWebSeconds)
+    # the copies the CI and asset pages read (range by range, claimed only when every range is done). A copy that stops or fails
+    # is caught up at the run's end, as before -- the tasks go on
+    $siFfCopy = Invoke-SIPublishedCopyRunEnd -Invoke $invoke -Beat $siFfBeat -Log $log
+    & $Phase ('the findings are shown: CI and asset pages ({0})' -f [string]$siFfCopy.Action)
+}
+$siFirst = $null
+if ($siFf.Run) { $siFf.OnReady = $siShowFindings; $siFirst = $siFf }
 # 2026-12-01 (3.1.66) owner "i want both": the data sync's load and build work gives way to a busy database only while people
 # use the web app (SI-SqlPacing.ps1, Set-SISqlPacingUserAware); its deletes, the housekeeping and every other job keep the
 # pacing as before. Off again when the data sync's work is done.
@@ -334,7 +449,7 @@ try {
     # #834 -SettingsInvoke: the settings database, where the pipeline records its runs (the rows of the collections this
     # sync marks removed are then removed by the pipeline runner while no run is running)
     $res = Invoke-SIDataSyncCore -Query $query -Invoke $invoke -EditionMajor $edition -Settings $settings -DryRun:$DryRun -Log $log -Responsibility $responsibility -ReleaseStore $releaseStore -SettingsInvoke $(if ($guardCommon.Invoke) { $guardCommon.Invoke } else { $invoke }) `
-        -OnFindingsStored $onFindingsStored
+        -OnFindingsStored $onFindingsStored -FindingsFirst $siFirst
 } catch {
     # #1038 (1): a sync that stopped while it held the data-out lock frees it (only its own hold)
     if ($dataOutHand.Store -and $dataOutHand.Store.Held -and (Get-Command -Name Exit-SIDataOutStore -ErrorAction SilentlyContinue)) { Exit-SIDataOutStore -Invoke $dataOutHand.Invoke -Holder $dataOutHand.Holder }
@@ -452,32 +567,7 @@ if (Get-Command -Name Get-SIDataSyncPartFailures -ErrorAction SilentlyContinue) 
 # is a plan that accounts for fewer collections than Log Analytics lists (_shared\SI-DataSummary.ps1).
 # #636: the Summary step is optional and off by default -- while the stored pipeline has it off there is nothing to load and
 # nothing to warn about (the views read the groupings of the Detailed findings, step 4d (4) of the core).
-$__sumLib = Join-Path $here '..\_shared\SI-SummaryStep.ps1'
-if (-not (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $__sumLib)) { . $__sumLib }
-# not knowable (no reader) = as before: the Summary rows are loaded
-$__sumStep = if (Get-Command -Name Get-SISummaryStepState -ErrorAction SilentlyContinue) { Get-SISummaryStepState -Invoke $invoke -StoredOnly } else { 'unknown' }
-if ($__sumStep -eq 'off') {
-    Write-DataInfo 'summary   : the Risk Analysis Summary step is off -- no Summary rows to load (Security recommendations > Summary shows the groupings of the detailed findings).'
-} else {
-# 3.1.68 part 2 (RUN-WEIGHT-1): in the newest-only mode the Summary rows past retention are removed in idle time (-NoPurge),
-# and only the newest Summary collection's rows get their risk parts here -- earlier rows are the idle mode's backfill
-$__sumNewest = [bool]((Get-Command -Name Test-SIDataNewestOnlyOff -ErrorAction SilentlyContinue) -and -not (Test-SIDataNewestOnlyOff))
-try {
-    . (Join-Path $here '..\_shared\data-sql\SI-DataSummary.ps1')
-    $global:SI_DataSummaryResult = Invoke-SIDataSummarySync -Query $query -Invoke $invoke -EditionMajor $edition -Settings $settings -DryRun:$DryRun -Log $log -NoPurge:$__sumNewest
-    # the Summary rows just loaded get the risk score's parts as columns (never fails the step)
-    if (Get-Command -Name Invoke-SIDataSummaryRiskParts -ErrorAction SilentlyContinue) { $null = Invoke-SIDataSummaryRiskParts -Invoke $invoke -DryRun:$DryRun -Log $log -NewestOnly:$__sumNewest }
-    # #881 a part that fails is a WARNING (it opens a fix request), never a failed step: the Summary collection stays out of the
-    # database, so the run is not published (the publisher checks its summary) and the trusted run stays shown
-    if ([string]$global:SI_DataSummaryResult.Problem) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('Risk Analysis Summary: ' + [string]$global:SI_DataSummaryResult.Problem + ' -- this part failed; the next run loads it') }
-    foreach ($sf in @($global:SI_DataSummaryResult.Failed)) {
-        if ($sf) { Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Summary rows of the collection of {0:yyyy-MM-dd HH:mm} UTC were not loaded ({1}) -- this part failed; they are not in the database and the next run tries again' -f $sf.CollectionTime, [string]$sf.Reason) }
-    }
-} catch {
-    Write-DataWarn ("summary   : the Summary report rows were not loaded this run -- {0}. The findings load is not affected." -f $_.Exception.Message)
-    Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Summary report rows were not loaded this run ({0}) -- this part failed; the newest Summary collections are not in the database' -f $_.Exception.Message)
-}
-}
+if (-not $siFf.Summary) { . $siLoadSummary }
 
 # ---- DATA OUT (V3-DATA-MODEL 2.12, P5): the outputs, from the CIs, findings and records just stored, through each output
 # map in force (the customer's column changes included). Every output is a listed connector (config\data-out.locked.json):
@@ -568,36 +658,13 @@ if (-not $dataOutHanded) {
 
 # ---- #288: the Risk Analysis executive view (what each report's mail showed) for the web app's Overview -----------
 # Read from the blob each Risk Analysis run keeps beside the shared Top-50 snapshot; never fails the data sync.
-try {
-    . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-AISummaryMode.ps1')
-    . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-ExecView.ps1')
-    . (Join-Path $here '..\_shared\data-sql\SI-DataExecView.ps1')
-    $evAcct = [string]$global:SI_StorageAccount
-    $evContainer = if ($global:SI_RATop50_BlobContainer) { [string]$global:SI_RATop50_BlobContainer } else { 'sistaging' }
-    if ([string]::IsNullOrWhiteSpace($evAcct)) {
-        Write-DataInfo 'exec view : SI_StorageAccount is not set, so the Risk Analysis executive view is not carried into the web app.'
-    } else {
-        $evRead = {
-            param([string]$blobName)
-            $ctx = New-SIAzStorageContext -StorageAccountName $evAcct -UseConnectedAccount -ErrorAction Stop
-            $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), [System.IO.Path]::GetRandomFileName() + '.json')
-            try {
-                $prev = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
-                try { Get-SIAzStorageBlobContent -Container $evContainer -Blob $blobName -Destination $tmp -Context $ctx -Force -ErrorAction Stop | Out-Null }
-                catch { if ($_.Exception.Message -match 'BlobNotFound|ResourceNotFound|404') { return $null }; throw }
-                finally { $ProgressPreference = $prev }
-                if (Test-Path -LiteralPath $tmp) { [System.IO.File]::ReadAllText($tmp) } else { $null }
-            } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-        }
-        $global:SI_ExecViewSyncResult = Invoke-SIDataExecViewSync -ReadView $evRead -Invoke $invoke -Top50BlobName ([string]$global:SI_RATop50_BlobName) -DryRun:$DryRun -Log $log
-        # #639: a WARNING (the view stays whole in the blob Risk Analysis keeps; the Overview shows the one carried before)
-        if ($global:SI_ExecViewSyncResult -and [string]$global:SI_ExecViewSyncResult.Problem) {
-            Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Risk Analysis executive view was not carried into the web app ({0}) -- the Overview shows the one carried before' -f [string]$global:SI_ExecViewSyncResult.Problem)
-        }
-    }
-} catch {
-    Write-DataWarn ("exec view : not carried this run -- {0}. The findings load is not affected." -f $_.Exception.Message)
-    Add-SIRunIssue -Issues $runIssues -Level WARNING -Text ('the Risk Analysis executive view was not carried into the web app ({0}) -- the Overview shows the one carried before' -f $_.Exception.Message)
+if (-not $siFf.ExecView) { . $siCarryExecView }
+else {
+    # carried before the findings were shown; what follows still reads the two files
+    try {
+        . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-AISummaryMode.ps1')
+        . (Join-Path $siRoot 'engine\risk-analysis\_shared\RA-ExecView.ps1')
+    } catch { }
 }
 
 # ---- THE DETAILED MAIL WITH ITS STORED PROTECTION SCORE (owner 2026-10-22: "protection score must be a %" / "one computation,

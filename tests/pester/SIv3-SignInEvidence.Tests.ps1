@@ -1,3 +1,4 @@
+# TEST-NEEDS: none
 #Requires -Version 5.1
 <#
     EVIDENCE OF ACTIVITY WINS; UNKNOWN IS NOT A FINDING (owner 2026-12-07).

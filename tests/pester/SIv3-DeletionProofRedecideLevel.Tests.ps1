@@ -10,7 +10,7 @@ BeforeAll {
     . (Join-Path $script:SIRoot 'engine\data-model\SI-DeletionProof.ps1')
 }
 
-Describe 'the one-time re-decide: a failure is a warning, a success is information' {
+Describe 'the one-time re-decide: a failure is a warning, a success is information' -Tag 'none' {
     It 'a failed re-decide logs ONE WARN line, never throws, marks nothing' {
         $lines = New-Object System.Collections.Generic.List[object]
         Invoke-SIDeletionProofRedecide -Sql { param($Sql, $Params, $Mode) throw 'down' } -Log { param($l, $m) $lines.Add(@($l, $m)) }.GetNewClosure() | Should -Be 0

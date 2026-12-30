@@ -39,7 +39,9 @@ builder.Services.AddAuthorization(o =>
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSecurityInsightEstate(builder.Configuration);
 // THE LICENCE GATE (owner 2026-10-27, SI #750 (3)): deployed in every install, answering only with a Pro licence on record
-builder.Services.AddSingleton<McpLicenceGate>(sp => new McpLicenceGate(sp.GetRequiredService<ISqlReader>()));
+builder.Services.AddSingleton<McpLicenceGate>(sp => new McpLicenceGate(sp.GetRequiredService<ISqlReader>(), null, (ex, kept) =>
+    sp.GetRequiredService<ILogger<McpLicenceGate>>().LogWarning(ex, "The installed licence could not be read; {Outcome}", kept == LicenceAnswer.Unknown
+        ? "it was not read since the start either, so nothing is answered until it can be." : "the last one that was read applies, for as long as it is in force.")));
 // WHO the caller is in THIS install: the access table decides (McpCaller.cs), as in the web app
 builder.Services.AddSingleton<McpCallerResolver>(sp => new McpCallerResolver(sp.GetRequiredService<ISqlReader>()));
 // PER-CALLER LIMITS: a caller (object id, else the calling application) gets at most McpLimits:Concurrent calls at once and
@@ -81,15 +83,17 @@ app.UseRateLimiter();
 // THE LICENCE GATE (owner 2026-10-27, SI #750 (3)): the MCP server is Pro. It is deployed in every install (Community edition
 // and Pro) and answers /mcp only while the installed licence (cfg.InstallState 'Licence', the updater's verified record)
 // names a Pro edition in force -- so a licence bought later switches it on, and a removed / ended one switches it off,
-// without a redeploy. DENY BY DEFAULT (no record, unreadable, database down = 403). /healthz and the RFC 9728 discovery
+// without a redeploy. DENY BY DEFAULT (no record or no licence = 403; a database that does not answer = the last record that was
+// read, none read since the start = 503 "try again in a minute"). /healthz and the RFC 9728 discovery
 // document stay open (neither is under /mcp, and neither carries data).
 app.Use(async (ctx, next) =>
 {
-    if (ctx.Request.Path.StartsWithSegments("/mcp") && !await ctx.RequestServices.GetRequiredService<McpLicenceGate>().IsProAsync(ctx.RequestAborted))
+    if (ctx.Request.Path.StartsWithSegments("/mcp") && await ctx.RequestServices.GetRequiredService<McpLicenceGate>().AnswerAsync(ctx.RequestAborted) is var licence and not LicenceAnswer.Pro)
     {
-        ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+        ctx.Response.StatusCode = licence == LicenceAnswer.Unknown ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status403Forbidden;
+        if (licence == LicenceAnswer.Unknown) ctx.Response.Headers.RetryAfter = "60";
         ctx.Response.ContentType = "application/json; charset=utf-8";
-        await ctx.Response.WriteAsync(McpLicenceGate.RefusalBody(), ctx.RequestAborted);
+        await ctx.Response.WriteAsync(McpLicenceGate.RefusalBody(licence), ctx.RequestAborted);
         return;
     }
     await next();

@@ -173,7 +173,7 @@ BeforeAll {
     $script:ListReports = script:Get-AssetListReports
 }
 
-Describe 'SI v3 catalog -- ImpactedAssetsList and ImpactedAssetIds are built as a PAIR' {
+Describe 'SI v3 catalog -- ImpactedAssetsList and ImpactedAssetIds are built as a PAIR' -Tag 'none' {
 
     It 'finds the reports that build an asset list in their own KQL' {
         # Guards the guard: if the extraction breaks, every assertion below passes vacuously.

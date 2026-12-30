@@ -20,9 +20,9 @@
       every update   container\updater\_shared\SI-UpdaterDatabase.ps1 only CHECKS (Get-SIEngineAccessDrift): a warning,
                      never a block, never a grant.
       the product path (Invardia 2026-11-20, framework §12.23): SI_UPDATER_SQL_LEAST_PRIVILEGE = plan | apply | off on the
-                     updater job; the database setup job caj-si-dbinit removes the engine's broad roles ONLY after this
-                     role's grants read back (Test-SIEngineCutoverReady), snapshot / diff / restore on any loss
-                     (setup\_shared\SI-SqlLeastPrivilege.ps1). The switches then stay on for every later update.
+                     updater job; the database setup job caj-si-dbinit reads this role's grants back
+                     (Test-SIEngineCutoverReady) and says which broad roles are not needed; they stay (the owner, 2026-12-27:
+                     no right is taken away; setup\_shared\SI-SqlLeastPrivilege.ps1).
 
     THE INVENTORY (Get-SIEngineSqlReference) reads the engine's own code -- engine\, container\ (not the updater) and
     launcher\ -- for every statement on a product table, view or procedure, with its file and line. What runs under ANOTHER
@@ -323,7 +323,7 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantAdminSteps'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantStateSql'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'ConvertFrom-SISupportGrantState'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
-    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportStandingOffSql'; Why = 'the Support app''s standing db_owner off, run only by the database setup job (caj-si-dbinit) when the updater names the Support app -- never by the engine' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportStandingOffSql'; Why = 'the Support app''s standing db_owner read, run only by the database setup job (caj-si-dbinit) when the updater names the Support app -- never by the engine' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantErrorResult'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     # #1368 (Invardia 2026-11-25, SEC-CHANGE-1 point 1: no right for a log line): the grant job's read of the open grants is NOT
     # granted to si_engine -- where the role refuses it the job says it could not read the other open grants and closes as before
@@ -383,8 +383,8 @@ function Get-SIEngineGrantSql {
     foreach ($g in $script:SIEngineObjectGrants) {
         $sql += "IF OBJECT_ID(N'$($g.Object)') IS NOT NULL EXEC (N'GRANT $($g.Verbs) ON OBJECT::$($g.Object) TO [$r]');`n"
     }
-    foreach ($g in $script:SIEngineDenies) {
-        $sql += "IF OBJECT_ID(N'$($g.Object)') IS NOT NULL EXEC (N'DENY $($g.Verbs) ON OBJECT::$($g.Object) TO [$r]');`n"
+    foreach ($g in @($script:SIEngineDenies) + @($script:SIEngineDdlDenies)) {   # (+ 3.1.115 B-later-1: the DDL denies, at the end of this file)
+        $sql += "IF $(if ($g.Verbs -eq 'ALTER') { "NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'$r')) AND " })OBJECT_ID(N'$($g.Object)') IS NOT NULL EXEC (N'DENY $($g.Verbs) ON OBJECT::$($g.Object) TO [$r]');`n"
     }
     if ($UserName) {
         $n = $UserName.Replace(']', ']]').Replace("'", "''")
@@ -730,6 +730,7 @@ function Test-SIEngineCutoverReady {
     <#
         PURE. THE CUT-OVER'S PROOF (setup\Move-SIEngineToLeastPrivilege.ps1 step 3): with -State read from the database and
         -Required = this release's inventory, would the engine keep working with si_engine ALONE? Every one must hold:
+        that inventory is not empty (an empty one = not proven);
         the user is there and in si_engine; the ROLE's grants (+ public's; the broad roles do NOT count) allow every
         statement; no gated procedure still lets only db_datawriter in. Returns @{ Ok; Lines; Refused }.
     #>
@@ -738,6 +739,8 @@ function Test-SIEngineCutoverReady {
     $refused = @()
     if (-not $State.UserPresent) { $lines.Add("$UserName has no user in this database") }
     elseif (@($State.Roles) -notcontains $script:SIEngineRole) { $lines.Add(('{0} is not in the role {1} yet (step 2)' -f $UserName, $script:SIEngineRole)) }
+    # an EMPTY list of what the engine needs proves nothing: the inventory of the engine's code could not be read (Invardia: not proven)
+    if (-not @($Required | Where-Object { $_ }).Count) { $lines.Add('not proven: the list of the statements the engine runs is empty -- the inventory of the engine''s code could not be read') }
     $cov = Test-SIEngineGrantCoverage -Required $Required -Granted @($State.Granted) -Denied @($State.Denied)
     # #1430: a statement on a table this database does not have ($State.Absent, read with -Objects) never blocks the proof --
     # nothing runs on it here; the same note as the update's check. A missing grant on a table it has still blocks.
@@ -800,3 +803,17 @@ function Test-SIEngineLeastPrivilegeSetup {
     if ($null -eq $v -or "$v".Trim() -eq '') { $v = if ($Env) { if ($Env.Contains($name)) { $Env[$name] } else { $null } } else { [Environment]::GetEnvironmentVariable($name) } }
     "$v".Trim() -match '^(?i)(true|1|yes|on)$'
 }
+
+# 3.1.115 release review B-later-1: the DDL right DENIED to the engine role on the install record's table. cfg.InstallState holds
+# the install record ('InstallNames': the registry, where the jobs are) and the update state, guarded against the engine by
+# TR_InstallState_UpdaterRows -- an engine that still holds db_ddladmin (SQL least privilege not applied) could switch that
+# trigger off (an ALTER TABLE statement) and rewrite them. DENY ALTER beats db_ddladmin. The engine never needs it: it
+# only reads and writes rows (DML); its statistics refresh runs inside the owner-signed procedure (EXECUTE AS the owner); the
+# schema is applied by setup, the updater and the database job -- none of them in si_engine. A list of its OWN: the signed
+# grant procedure's frozen rules take the five data verbs only (SI-GrantProcedure.ps1 -- it would refuse an ALTER row), and the
+# updater changes no engine right (framework 12.23 P8): it is applied with the role by the admin runs (Get-SIEngineGrantSql:
+# the guided install and its upgrade, the cut-over setup\Move-SIEngineToLeastPrivilege.ps1, Bootstrap) -- and only while the role
+# has NO MEMBER yet: an engine in the role keeps what it can do (owner 2026-12-27: only add). The guided install adds the member first.
+$script:SIEngineDdlDenies = @(
+    @{ Object = 'cfg.InstallState'; Verbs = 'ALTER' }
+)

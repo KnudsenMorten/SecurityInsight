@@ -486,6 +486,7 @@ function Invoke-SIMailHttp {
 
 function Get-SIMailGraphToken {
     <# SecurityInsight's own Graph token: the run's identity (managed identity in a container), else Get-SIGraphToken. #>
+    Initialize-SIMailTransportState
     if (-not (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue)) {
         $restFile = [IO.Path]::Combine($script:SIMailTransportRoot, 'engine', '_shared', 'SI-AzRest.ps1')
         $li = [IO.Path]::Combine($script:SIMailTransportRoot, 'engine', '_shared', 'SI-LogIngest.ps1')

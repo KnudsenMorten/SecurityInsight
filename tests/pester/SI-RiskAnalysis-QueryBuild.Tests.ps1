@@ -70,7 +70,7 @@ BeforeAll {
     foreach ($f in $fnAsts) { Invoke-Expression $f.Extent.Text }
 }
 
-Describe 'Add-DynamicGroupKeyCasts (SEM0001 dynamic group-key guard)' {
+Describe 'Add-DynamicGroupKeyCasts (SEM0001 dynamic group-key guard)' -Tag 'none' {
 
     It 'casts a bare cmdbName group key with tostring()' {
         $q = "T | summarize C=count() by SecurityDomain, cmdbName`n| project C"

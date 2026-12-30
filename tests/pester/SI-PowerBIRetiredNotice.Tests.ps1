@@ -42,7 +42,7 @@ BeforeAll {
     }
 }
 
-Describe 'the retired Power BI refresh is reported once when it is still configured (#275 G5)' {
+Describe 'the retired Power BI refresh is reported once when it is still configured (#275 G5)' -Tag 'none' {
 
     It 'SendToPowerBI = $true -> exactly one line, in plain words, naming where to read instead' {
         $lines = Invoke-LoadOutput -SolutionCustom "`$global:SendToPowerBI = `$true`r`n"

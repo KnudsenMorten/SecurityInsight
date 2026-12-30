@@ -109,7 +109,7 @@ BeforeAll {
     }
 }
 
-Describe '(a) keeping once the findings two query slices both returned -- in pages, never one statement' {
+Describe '(a) keeping once the findings two query slices both returned -- in pages, never one statement' -Tag 'database' {
     BeforeEach { $script:RAStreamBatchSize = @{} }
 
     It 'the first written row of every key is kept, every later one removed -- the same rows as the one statement' {

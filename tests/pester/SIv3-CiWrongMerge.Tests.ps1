@@ -78,7 +78,7 @@ BeforeAll {
     }
 }
 
-Describe '#642 the cause: a name never gives an Exposure Graph node id' {
+Describe '#642 the cause: a name never gives an Exposure Graph node id' -Tag 'database' {
     It 'an identity matched by its own object id takes the node id; one matched by display name takes the values but NOT the node id' {
         $node = @{ EG_NodeId = 'n1'; EG_AccountObjectId = 'o1'; ENTRA_IsActive = $true; EG_NodeLabel = 'serviceprincipal' }
         $map = @{ 'o1' = $node; 'sqlvmandarcsqlserversprotection' = $node }

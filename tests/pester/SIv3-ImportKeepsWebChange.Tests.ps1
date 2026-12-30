@@ -55,7 +55,7 @@ BeforeAll {
     }
 }
 
-Describe 'DATA-SI3-019: the guard (Get-SIProImportSettingGuard, pure)' {
+Describe 'DATA-SI3-019: the guard (Get-SIProImportSettingGuard, pure)' -Tag 'database' {
     It 'no row in the database -> written' {
         $g = Get-SIProImportSettingGuard -Rows @((PlanRow 'SI_StorageAccount' 'solution' 'sta')) -Existing @()
         @($g.Write).Count | Should -Be 1; @($g.Kept).Count | Should -Be 0; @($g.Same).Count | Should -Be 0

@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     THE STATE'S DOCUMENT IS STORED OUT OF THE ROW (REQUIREMENTS #1114, SCALE-3 #1475; sql\si-data-schema.sql, the block right after

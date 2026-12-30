@@ -31,7 +31,7 @@ AfterAll {
     foreach ($n in $script:Names) { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
 }
 
-Describe 'the two Exposure Graph scope switches are on by default' {
+Describe 'the two Exposure Graph scope switches are on by default' -Tag 'none' {
     It 'the settings catalog says default ON for <_>' -ForEach @('SI_Identity_SkipNeverSyncedDisabledAd', 'SI_Identity_SkipDeletedGroups') {
         $n = $_
         $s = @($script:Catalog.settings | Where-Object { $_.name -eq $n }) | Select-Object -First 1

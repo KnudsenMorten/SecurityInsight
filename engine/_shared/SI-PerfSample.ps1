@@ -143,6 +143,8 @@ function Get-SIPerfSampleTargets {
     <#
         What this install samples: @{ Sub; Rg; Databases = @(@{ Name = pro | data | identity; Server; Database }); WebApp }.
         From the job's settings (the same the heartbeat reads); -Globals replaces them (tests). '' / empty = not known.
+        Where the jobs are (Sub, Rg): the install record (DATA-SI3-043, Get-SIInstallTopology), else those settings -- never the
+        job's own environment values.
     #>
     param([System.Collections.IDictionary]$Globals)
     $g = {
@@ -150,9 +152,13 @@ function Get-SIPerfSampleTargets {
         if ($Globals) { if ($Globals.Contains($n)) { return "$($Globals[$n])".Trim() } else { return '' } }
         "$(Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue)".Trim()
     }
-    $envOr = { param($e, $n) $v = if ($Globals) { '' } else { "$([Environment]::GetEnvironmentVariable($e))".Trim() }; if ($v) { $v } else { & $g $n } }
-    $sub = & $envOr 'SI_FLOW_SUBSCRIPTIONID' 'SI_AzSubscriptionId'
-    $rg = & $envOr 'SI_FLOW_RESOURCEGROUP' 'SI_Bootstrap_ResourceGroupName'
+    $place = {
+        param($key, $n)
+        $v = if (-not $Globals -and (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { "$(Get-SIInstallTopology -Key $key)".Trim() } else { '' }
+        if ($v) { $v } else { & $g $n }
+    }
+    $sub = & $place 'jobsSubscriptionId' 'SI_AzSubscriptionId'
+    $rg = & $place 'jobsResourceGroup' 'SI_Bootstrap_ResourceGroupName'
     $short = { param($s) ("$s".Trim() -split '\.')[0] }
     $dbs = New-Object System.Collections.Generic.List[object]
     $pS = & $short (& $g 'SI_ProSqlServer'); $pD = & $g 'SI_ProSqlDatabase'

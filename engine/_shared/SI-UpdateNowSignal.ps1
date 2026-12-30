@@ -485,7 +485,10 @@ function Invoke-SIUpdateNowCheck {
           [scriptblock]$HeadHttp, [AllowNull()][AllowEmptyString()][string]$Licence, [AllowNull()][AllowEmptyString()][string]$InstallId,
           [scriptblock]$Sleep,
           # d9d532f5: the queue start's send (tests); the real one puts the request on si-wake-updater as the engine identity
-          [scriptblock]$WakeSend)
+          [scriptblock]$WakeSend,
+          # 3.1.129: a hashtable of the caller's; RunNow = the order of a full run in this tick's answer, not checked yet (SI-RunOrder.ps1)
+          [System.Collections.IDictionary]$Found)
+    $order = { param($b) if ($Found -and (Get-Command -Name Get-SIRunOrderOffered -ErrorAction SilentlyContinue)) { $ro = Get-SIRunOrderOffered -Body $b; if ($ro) { $Found['RunNow'] = $ro } } }
     $out = { param($s, $line, $sig, [bool]$started = $false) [pscustomobject]@{ Status = $s; Line = $line; Started = $started; Signal = $sig } }
     $sig = $null
     try {
@@ -529,6 +532,7 @@ function Invoke-SIUpdateNowCheck {
                 if ($hcode -eq 404) {
                     # an older Invardia without the head call: taken silently -- the signal below decides, as before
                 } elseif ($hcode -eq 200) {
+                    & $order $hans.Body
                     $head = ConvertFrom-SIUpdateNowHead -Body $hans.Body
                     if (-not $head) { return (& $out 'unavailable' $(if ($FullTick) { 'update now: Invardia''s head call answered, but not in the agreed shape -- nothing is done this tick' } else { '' }) $null) }
                     if (-not $head.Expedite) { return (& $out 'none' $(if ($FullTick) { Get-SIUpdateNowLine -Status 'no-mark' -Why $(if ($head.Version) { "Invardia serves $($head.Version) to this ring" } else { 'Invardia serves no release to this ring' }) } else { '' }) $null) }
@@ -565,6 +569,7 @@ function Invoke-SIUpdateNowCheck {
             $sig = [pscustomobject]@{ UpdateNow = $true; Version = [string]$state.version; RaisedAt = (ConvertTo-SIUpdateNowUtc $state.raisedAt); By = $(if ($state.PSObject.Properties['by']) { [string]$state.by } else { '' }); Scope = '' }
             $etagNow = $etag
         } elseif ($code -ge 200 -and $code -lt 300) {
+            & $order $ans.Body
             $sig = ConvertFrom-SIUpdateNowSignal -Body $ans.Body
             if (-not $sig) { return (& $out 'unavailable' $(if ($FullTick) { Get-SIUpdateNowLine -Status 'unavailable' -Why ('HTTP {0}, not the agreed answer' -f $code) } else { '' }) $null) }
             $etagNow = [string]$ans.ETag

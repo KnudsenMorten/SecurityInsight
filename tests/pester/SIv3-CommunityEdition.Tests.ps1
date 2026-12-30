@@ -35,7 +35,7 @@ BeforeAll {
 
 AfterAll { $env:SI_Setup_NewInstallNames = $script:SavedNewNames }
 
-Describe '(1) (2) correlation and asset tagging are Community edition jobs' {
+Describe '(1) (2) correlation and asset tagging are Community edition jobs' -Tag 'none' {
     It 'every install gets the CI build and asset tagging; the Pro package does not add them again' {
         $script:SIInstallCommunityEngines | Should -Contain 'asset-correlation'
         $script:SIInstallCommunityEngines | Should -Contain 'asset-tagging'

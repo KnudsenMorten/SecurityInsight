@@ -64,6 +64,10 @@ function Invoke-SIRecommendations {
         [pscustomobject]@{ Summary = ('INCOMPLETE -- not refreshed: {0}' -f $Why); Published = 0; NotRefreshed = $line }
     }
 
+    # #1862: a REFUSED post never costs the run its profiles, which are published already: in a run that is one process the step is
+    # said as not refreshed and the run goes on; any other fault, and the step of its own in a run of parts, still fails visibly
+    $refusedGoesOn = { param([string]$Text) $phase -ne 'recommendations' -and $Text -match '(?i)HTTP 40[13]\b|\(40[13]\)|\b40[13] \((Forbidden|Unauthorized)\)|AuthorizationFailed|does not have authorization' }
+
     # Azure child resources (a VM extension, a disk, a SQL database ...) roll up into their parent: one row per parent and
     # recommendation, the children listed (data-model collection-scope; never a row -- or a CI -- of their own)
     $azScope = $null; $childParents = @{}
@@ -141,6 +145,7 @@ function Invoke-SIRecommendations {
                 $null = Send-SIObjectMapRows -Rows @(New-SIDefenderSnapshotMarker -Template $tpl -Rows 0 -RunId ([string]$RunContext.RunId)) -TableName $table -DcrName $dcr
             } catch {
                 $nr = & $notRefreshed ('the read found no unhealthy recommendation, but its completion marker could not be posted -- {0}' -f $_.Exception.Message)
+                if (& $refusedGoesOn $_.Exception.Message) { return $nr }
                 throw ('Defender for Cloud ' + $nr.NotRefreshed)
             }
             return [pscustomobject]@{ Summary = ('Defender for Cloud: 0 unhealthy recommendations -> {0}_CL, an empty snapshot marked complete' -f $table); Published = 0 }
@@ -160,6 +165,7 @@ function Invoke-SIRecommendations {
             $null = Send-SIObjectMapRows -Rows @(New-SIDefenderSnapshotMarker -Template $pub.Template -Rows $pub.Keys -RunId ([string]$RunContext.RunId)) -TableName $table -DcrName $dcr
         } catch {
             $nr = & $notRefreshed ('the post broke after {0} of {1} row(s) -- {2}; without its completion marker the readers never use this snapshot' -f $posted, $pub.N, $_.Exception.Message)
+            if (& $refusedGoesOn $_.Exception.Message) { return $nr }
             throw ('Defender for Cloud ' + $nr.NotRefreshed)
         }
 

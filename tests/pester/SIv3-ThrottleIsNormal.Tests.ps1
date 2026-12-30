@@ -41,7 +41,7 @@ BeforeAll {
     function script:Get-RunWire($c) { @($c.List | Where-Object { $_.Kind -eq 'run' })[0] }
 }
 
-Describe 'which runs are throttled (pure)' {
+Describe 'which runs are throttled (pure)' -Tag 'none' {
     It 'a 429-only run that wrote nothing is throttled' {
         Resolve-SIThrottledExitReason -ExitReason 'error' -ErrorMessage $script:M429 | Should -Be 'throttled'
     }
@@ -58,6 +58,7 @@ Describe 'which runs are throttled (pure)' {
         Resolve-SIThrottledExitReason -ExitReason 'error' -ErrorMessage ('{0} | {1}' -f $script:M429, $script:M403) | Should -Be 'error'
         Resolve-SIThrottledExitReason -ExitReason 'error' -ErrorMessage 'Graph answered 429 Too Many Requests, then 403 Forbidden (Authorization_RequestDenied)' | Should -Be 'error'
         @(Get-SIRunFailureClasses -Message 'Graph answered 429 Too Many Requests, then 403 Forbidden') | Should -Contain 'access-refused'
+        @(Get-SIRunFailureClasses -Message ('{0} | not-read: rule x (403 Forbidden)' -f $script:M429)).Count | Should -Be @(Get-SIRunFailureClasses -Message $script:M429).Count -Because 'a rule that could not be read is said, never a failure'
     }
     It 'an unknown failure next to the throttling is a real failure (a bug is never hidden)' {
         Resolve-SIThrottledExitReason -ExitReason 'error' -ErrorMessage ('{0} | You cannot call a method on a null-valued expression.' -f $script:M429) | Should -Be 'error'

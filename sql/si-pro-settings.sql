@@ -683,6 +683,15 @@ IF COL_LENGTH('cfg.DataOutBatch', 'KeptOpenRows') IS NULL ALTER TABLE cfg.DataOu
 IF OBJECT_ID('cfg.CmdbServiceNumber') IS NULL
 CREATE SEQUENCE cfg.CmdbServiceNumber AS INT START WITH 1 INCREMENT BY 1 NO CYCLE;
 
+-- The web app takes the next number through this procedure only: a right on a sequence is none of the rights the grant
+-- procedure gives, so a web app without a wide database role could not make a service. Same owner = no right on the sequence.
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.CmdbServiceNumberTake @Number INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET @Number = NEXT VALUE FOR cfg.CmdbServiceNumber;
+END');
+
 IF OBJECT_ID('cfg.CmdbService') IS NULL
 CREATE TABLE cfg.CmdbService (
     ServiceId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CmdbService PRIMARY KEY,
@@ -2670,6 +2679,8 @@ BEGIN
     DECLARE @lastHash CHAR(64), @lastContent BIGINT, @id BIGINT;
     BEGIN TRAN;
     SELECT TOP (1) @lastHash = b.ContentHash, @lastContent = COALESCE(b.SameAsBackupId, b.BackupId) FROM cfg.ConfigBackup AS b WITH (UPDLOCK, HOLDLOCK) ORDER BY b.BackupId DESC;
+    -- 3.1.129: "no change" points at an older copy -- only while that copy still reads back whole; else a new copy is made
+    IF @lastHash = @hash AND NOT EXISTS (SELECT 1 FROM cfg.ConfigBackup AS c WHERE c.BackupId = @lastContent AND LOWER(CONVERT(CHAR(64), HASHBYTES(''SHA2_256'', DECOMPRESS(c.Content)), 2)) = @hash) SET @lastHash = NULL;
     IF @lastHash = @hash
         INSERT cfg.ConfigBackup (TakenBy, TriggerKind, ContentHash, SameAsBackupId, Content, EntityCountsJson, ProductVersion, Note, CommitId)
         VALUES (LEFT(@TakenBy, 256), @Trigger, @hash, @lastContent, NULL, @counts, @ProductVersion, @Note, @CommitId);
@@ -2677,6 +2688,9 @@ BEGIN
         INSERT cfg.ConfigBackup (TakenBy, TriggerKind, ContentHash, SameAsBackupId, Content, EntityCountsJson, ProductVersion, Note, CommitId)
         VALUES (LEFT(@TakenBy, 256), @Trigger, @hash, NULL, COMPRESS(@json), @counts, @ProductVersion, @Note, @CommitId);
     SET @id = SCOPE_IDENTITY();
+    -- 3.1.129: the copy is read back before it counts
+    IF NOT EXISTS (SELECT 1 FROM cfg.ConfigBackup AS c WHERE c.BackupId = CASE WHEN @lastHash = @hash THEN @lastContent ELSE @id END AND LOWER(CONVERT(CHAR(64), HASHBYTES(''SHA2_256'', DECOMPRESS(c.Content)), 2)) = @hash)
+        THROW 51417, N''the configuration backup could not be read back as it was written -- it was not kept'', 1;
     COMMIT;
     SELECT @id AS BackupId, @hash AS ContentHash, CASE WHEN @lastHash = @hash THEN 1 ELSE 0 END AS NoChange, @counts AS EntityCountsJson;
 END');
@@ -3741,7 +3755,7 @@ END');
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL
 CREATE TABLE cfg.UpdaterWakeState (
     Name      NVARCHAR(64)   NOT NULL CONSTRAINT PK_UpdaterWakeState PRIMARY KEY
-                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff')),
+                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease')),
     Value     NVARCHAR(4000) NOT NULL CONSTRAINT DF_UpdaterWakeState_Value DEFAULT N'',
     UpdatedAt DATETIME2(0)   NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedAt DEFAULT SYSUTCDATETIME(),
     UpdatedBy NVARCHAR(256)  NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedBy DEFAULT N''
@@ -3781,6 +3795,23 @@ ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_List;
 
 IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%UpdaterWakeOff%')
 ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_All CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff'));
+
+-- 3.1.122: what the INSTALLER read back that it installed (InstalledRelease: version, commit, digest of the updater's image), so the
+-- updater's first run can compare it and record the release. The list grows the same additive way (CK_UpdaterWakeState_Every).
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Name' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%InstalledRelease%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Name;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_Names' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%InstalledRelease%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_Names;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_List' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%InstalledRelease%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_List;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_UpdaterWakeState_All' AND parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition NOT LIKE '%InstalledRelease%')
+ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_All;
+
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%InstalledRelease%')
+ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Every CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease'));
 
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 

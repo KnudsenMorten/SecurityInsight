@@ -38,7 +38,7 @@ BeforeAll {
     }
 }
 
-Describe 'the rule' {
+Describe 'the rule' -Tag 'none' {
     It 'one Tier 0 rule over si_is_break_glass: identities only, observed (never a default, never asserted), its own trusted mechanism' {
         $script:BgRules.Count | Should -Be 1
         $r = $script:BgRules[0]

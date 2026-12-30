@@ -41,7 +41,7 @@ BeforeAll {
 
 }
 
-Describe '(23) Identity_PasswordNeverExpires_Privileged -- privileged accounts only' {
+Describe '(23) Identity_PasswordNeverExpires_Privileged -- privileged accounts only' -Tag 'none' {
     It '<_> keeps only a Tier 0/1 Entra role (permanent or eligible) or a critical AD group' -ForEach (Twins 'Identity_PasswordNeverExpires_Privileged') {
         $c = CodeOf $_
         $i = $c.IndexOf('| where coalesce(si_password_never_expires, false) == true')

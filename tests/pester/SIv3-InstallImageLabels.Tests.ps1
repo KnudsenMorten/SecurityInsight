@@ -49,7 +49,7 @@ BeforeAll {
     function script:Get-LbVersion([string]$Name) { [string]$script:Lb.Res[$Name].Tags['invardia-code-version'] }
 }
 
-Describe 'the labels of the images at the end of an install' {
+Describe 'the labels of the images at the end of an install' -Tag 'none' {
     BeforeEach { New-LbInstall }
     It 'a new install: every app and job that runs a SecurityInsight image is labelled and read back; every other tag stays' {
         $r = Invoke-Labels

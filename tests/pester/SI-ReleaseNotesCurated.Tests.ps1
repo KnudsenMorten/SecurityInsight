@@ -14,7 +14,7 @@ BeforeAll {
     $script:Pub = Get-Content -Raw (Join-Path $script:SIRoot 'solution.publish.json') | ConvertFrom-Json
 }
 
-Describe 'the public release notes' {
+Describe 'the public release notes' -Tag 'none' {
     It 'solution.publish.json turns the commit-log prefix OFF (releaseNotesAutoLog = false, a real boolean)' {
         $script:Pub.PSObject.Properties.Name | Should -Contain 'releaseNotesAutoLog'
         $script:Pub.releaseNotesAutoLog | Should -BeOfType [bool]

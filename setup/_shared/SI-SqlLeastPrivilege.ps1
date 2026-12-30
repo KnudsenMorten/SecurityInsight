@@ -11,25 +11,18 @@
     admin, the identity that holds the rights) which does the work in the Pro database (Invoke-SIDbInitSqlLeastPrivilege).
 
     INVARDIA'S RULES (each one has its test: tests\pester\SIv3-SqlLeastPrivilege.Tests.ps1):
-      1. ONLY the broad db_datareader / db_datawriter / db_ddladmin memberships of SI's OWN job identities are removed, and
-         ONLY after their least-privilege role grants are in place and READ BACK in the same run. "SI's own" = a principal of
-         the job's input (SI_DBINIT_PRINCIPALS, by its SID = its client id), named id-si-* or a name the install recorded
-         for it (SI_DBINIT_SQLLP_NAMES), an Entra user (type E) -- never the Invardia Support app (the install's recorded
-         one, the one named to the run), never the job's own identity, never a group (the SQL admin group is one), never a
-         person (a name with '@'), never anything not on the list. Today the list (Get-SISqlLpModel) has ONE entry: the
-         engine identity, replaced by si_engine (engine\pro-settings\SI-EngineGrants.ps1; its grants cover every statement
-         of this release: Test-SIEngineCutoverReady). The updater keeps db_datareader + db_datawriter + db_ddladmin (its
-         schema step, framework section 12.23 P4); web, MCP and asset tagging keep db_datareader (no role replaces it yet).
-      2. PLAN FIRST. 'plan' writes the exact list it WOULD remove, and the grants that replace them, to the job's log and
-         its run record (cfg.InstallState 'DbJobSqlLeastPrivilege', the plan itself in 'DbJobSqlLeastPrivilegePlan' with
-         its hash). 'apply' runs ONLY when a plan for the SAME state (the same hash) ran before. On apply: a snapshot of
-         sys.database_permissions and every role membership BEFORE, the removals in ONE transaction, a snapshot AFTER, the
-         diff -- and anything that disappeared and is not one of the planned removals (a permission or a membership) RESTORES
-         everything at once (the planned removals too), read back. Nothing is half-applied.
-      3. AUDITED: the run record + its line in the updater's log and the heartbeat's setup step sql-least-privilege; per
-         identity read back: the broad role is gone AND its replacement grants are there (else: restored).
-      4. 'off' = the way back: the broad memberships put back (the ones this path removed, recorded in
-         'DbJobSqlLeastPrivilegeRemoved', and today's db_datareader + db_datawriter of the engine), read back; the updater
+      1. NOTHING IS TAKEN AWAY (the owner, 2026-12-27: no right of SecurityInsight's own identities is removed). The broad
+         db_datareader / db_datawriter / db_ddladmin memberships of an own job identity STAY, also with 'apply'. The narrow
+         role of the engine (si_engine, engine\pro-settings\SI-EngineGrants.ps1) is given by the job's own batches.
+      2. 'plan' and 'apply' READ: which broad memberships an own identity still has that its own role makes unnecessary, and
+         whether that role reads back complete. "SI's own" = a principal of the job's input (SI_DBINIT_PRINCIPALS, by its SID =
+         its client id), named id-si-* or a name the install recorded for it (SI_DBINIT_SQLLP_NAMES), an Entra user (type E) --
+         never the Invardia Support app, never the job's own identity, never a group, never a person, never anything not on
+         the list (Get-SISqlLpModel: ONE entry, the engine). 'apply' states: already (none left) | kept (some, they stay) |
+         not-ready (the role is not complete).
+      3. AUDITED: the run record + its line in the updater's log and the heartbeat's setup step sql-least-privilege.
+      4. 'off' = the way back: the broad memberships put back (the ones an earlier
+         release removed, recorded in 'DbJobSqlLeastPrivilegeRemoved', and today's db_datareader + db_datawriter of the engine), read back; the updater
          then hands the switches off again (SI_DBINIT_ENGINE_ROLE_ONLY / SI_DBINIT_SIGNED_GRANTS 0).
       It NEVER fails the update: a refusal or a failure is a warning line and its record; the job's own verdict is unchanged.
 
@@ -163,12 +156,13 @@ function Get-SISqlLpRecordLine {
     $g = { param($k) $p = $Record.PSObject.Properties[$k]; if ($null -ne $p) { "$($p.Value)" } else { '' } }
     $st = & $g 'state'; $mode = & $g 'mode'; $list = & $g 'list'; $why = & $g 'why'; $cnt = & $g 'n'
     $t = switch ($st) {
-        'planned'            { 'SQL least privilege PLAN: {0} broad membership(s) would be removed{1} -- nothing changed; apply runs only on this same state' -f $cnt, $(if ($list) { ' (' + $list + ')' } else { '' }) }
+        'planned'            { 'SQL least privilege: {0} broad membership(s) are not needed{1} -- they stay, nothing changed' -f $cnt, $(if ($list) { ' (' + $list + ')' } else { '' }) }
         'applied'            { 'SQL least privilege APPLIED: {0} broad membership(s) removed ({1}); read back per identity: the broad role is gone and its replacement grants are there' -f $cnt, $list }
-        'already'            { 'SQL least privilege: already in force -- no broad membership is left to remove; the replacement grants read back' }
+        'kept'               { 'SQL least privilege: the own role is in place; {0} broad membership(s) are not needed any more ({1}) -- kept: SecurityInsight takes no right away' -f $cnt, $list }
+        'already'            { 'SQL least privilege: already in force -- no broad membership is left; the replacement grants read back' }
         'back'               { 'SQL least privilege OFF: the broad memberships are back ({0}), read back' -f $list }
         'refused'            { 'WARNING: SQL least privilege ({0}) refused, nothing changed: {1}' -f $mode, $why }
-        'not-ready'          { 'WARNING: SQL least privilege ({0}): nothing removed -- {1}' -f $mode, $why }
+        'not-ready'          { 'WARNING: SQL least privilege ({0}): the own role is not complete -- {1}' -f $mode, $why }
         'restored'           { 'WARNING: SQL least privilege ({0}): a loss was found after the change and EVERYTHING was restored at once, read back -- {1}' -f $mode, $why }
         'restore-incomplete' { 'WARNING: SQL least privilege ({0}): a loss was found and the restore did NOT read back complete -- {1}; Invardia support restores it through the Support app' -f $mode, $why }
         default              { 'WARNING: SQL least privilege ({0}) not done: {1}' -f $mode, $why }
@@ -376,39 +370,6 @@ function Format-SISqlLpList {
     $t
 }
 
-function Get-SISqlLpRemoveSql {
-    <#
-        PURE. THE REMOVAL -- ONE transaction (XACT_ABORT): per identity, its replacement role is checked INSIDE the batch
-        first (not a member = THROW, nothing removed), then each planned membership dropped where it is there. The member is
-        found by its SID, the roles are the fixed names of the list. Any error rolls the whole batch back.
-    #>
-    param([object[]]$Removals = @())
-    $n = Get-SISqlLpNames
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine('SET NOCOUNT ON; SET XACT_ABORT ON;')
-    [void]$sb.AppendLine('DECLARE @m int, @rr int, @r int, @s nvarchar(800);')
-    [void]$sb.AppendLine('BEGIN TRY')
-    [void]$sb.AppendLine('BEGIN TRANSACTION;')
-    foreach ($g in @($Removals | Where-Object { $_ } | Group-Object Sid)) {
-        $first = $g.Group[0]
-        if ($first.Sid -notmatch '^0x[0-9A-Fa-f]{2,170}$') { throw ('not a SID: {0}' -f $first.Sid) }
-        if ($first.Replacement -notmatch '^si_[a-z_]{1,40}$') { throw ('not a component role: {0}' -f $first.Replacement) }
-        [void]$sb.AppendLine(("SET @m = (SELECT principal_id FROM sys.database_principals WHERE sid = {0} AND [type] NOT IN ('R', 'X', 'G') AND principal_id > 4);" -f $first.Sid))
-        [void]$sb.AppendLine(("IF @m IS NULL THROW 51000, N'the identity {0} is not in this database', 1;" -f "$($first.Member)".Replace("'", "''")))
-        [void]$sb.AppendLine(("SET @rr = DATABASE_PRINCIPAL_ID(N'{0}');" -f $first.Replacement))
-        [void]$sb.AppendLine(("IF @rr IS NULL OR NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = @rr AND member_principal_id = @m) THROW 51001, N'the identity {0} is not in its replacement role {1} -- nothing is removed', 1;" -f "$($first.Member)".Replace("'", "''"), $first.Replacement))
-        foreach ($x in $g.Group) {
-            if ($n.BroadRoles -notcontains $x.Role) { throw ('not a broad role: {0}' -f $x.Role) }
-            [void]$sb.AppendLine(("SET @r = DATABASE_PRINCIPAL_ID(N'{0}');" -f $x.Role))
-            [void]$sb.AppendLine(("IF @r IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = @r AND member_principal_id = @m) BEGIN SET @s = N'ALTER ROLE [{0}] DROP MEMBER ' + QUOTENAME(USER_NAME(@m)); EXEC (@s); END" -f $x.Role))
-        }
-    }
-    [void]$sb.AppendLine('COMMIT TRANSACTION;')
-    [void]$sb.AppendLine('END TRY')
-    [void]$sb.AppendLine('BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH')
-    $sb.ToString()
-}
-
 function Get-SISqlLpAddBackSql {
     <# PURE. RULE 4 (off): each membership (@{ Sid; Role; Member }) added where it is not there -- ONE transaction; the roles
        only the broad ones of the list. #>
@@ -452,13 +413,12 @@ function Invoke-SIDbInitSqlLeastPrivilege {
     <#
         THE JOB'S STEP (Invoke-SIDbInit, after its batches -- the replacement grants were just applied -- and before its
         read-back). -DbInput: Read-SIDbInitInput (SqlLp = plan | apply | off; SqlLpNames; SqlLpReason); -Sql: the job's seam;
-        -Required: this release's engine inventory (Get-SIEngineRequiredPermission; empty = the engine cannot be proven
-        ready: nothing removed). -Ready: a test seam { param($Component, $UserName) } -> @{ Ok; Lines; Grants }.
-        -AfterChange: a test seam run right after the change (to simulate a side effect that drops a grant).
+        -Required: this release's engine inventory (Get-SIEngineRequiredPermission; empty = the engine's role cannot be proven).
+        -Ready: a test seam { param($Component, $UserName) } -> @{ Ok; Lines; Grants }. No mode removes a membership.
         Pro database only (the identity ledger has no least-privilege role). NEVER throws; never part of the job's verdict.
         Returns @{ State; Lines; Record }.
     #>
-    param([Parameter(Mandatory)]$DbInput, [Parameter(Mandatory)][scriptblock]$Sql, [object[]]$Required = @(), [scriptblock]$Ready, [scriptblock]$AfterChange,
+    param([Parameter(Mandatory)]$DbInput, [Parameter(Mandatory)][scriptblock]$Sql, [object[]]$Required = @(), [scriptblock]$Ready,
           [string[]]$AllowedTypes = @('E'), [scriptblock]$Now = { [datetime]::UtcNow })
     $n = Get-SISqlLpNames
     $lines = New-Object System.Collections.Generic.List[string]
@@ -499,7 +459,7 @@ function Invoke-SIDbInitSqlLeastPrivilege {
         }
     }
     try {
-        & $say ('SQL least privilege ({0}) in {1} -- only db_datareader / db_datawriter / db_ddladmin of SecurityInsight''s own job identities, only after their replacement role reads back' -f $mode, $pro)
+        & $say ('SQL least privilege ({0}) in {1} -- the broad roles of SecurityInsight''s own job identities; no membership is removed' -f $mode, $pro)
         $before = & $snap
         # who is NEVER touched: the Invardia Support app (recorded on the install, named to this run) and the job itself
         $neverSids = New-Object System.Collections.Generic.List[string]
@@ -521,7 +481,7 @@ function Invoke-SIDbInitSqlLeastPrivilege {
         }
         $plan = Get-SISqlLpPlan -Before $before -Principals $principals -AllowedNames @($DbInput.SqlLpNames) -NeverSids $neverSids.ToArray() -Ready $readyBy -AllowedTypes $AllowedTypes
         $list = Format-SISqlLpList -Items $plan.Removals
-        foreach ($x in $plan.Removals) { & $say ('  {0}: {1} ({2}) in {3} -- replaced by {4}' -f $(if ($mode -eq 'plan') { 'WOULD REMOVE' } elseif ($mode -eq 'apply') { 'to remove' } else { 'removable' }), $x.Member, $x.Component, $x.Role, $x.Replacement) }
+        foreach ($x in $plan.Removals) { & $say ('  {0}: {1} ({2}) in {3} -- replaced by {4}' -f 'not needed, kept', $x.Member, $x.Component, $x.Role, $x.Replacement) }
         foreach ($c in @($readyBy.Keys)) { $r = $readyBy[$c]; & $say ('  the replacement of {0}: {1}{2}' -f $c, $(if ($r.Ok) { 'ready -- its role holds {0} grant(s) / deny(s), read back; every statement of this release allowed' -f $r.Grants } else { 'NOT ready' }), $(if (-not $r.Ok -and @($r.Lines).Count) { ' (' + ((@($r.Lines) | Select-Object -First 2) -join '; ') + ')' } else { '' })) }
         foreach ($l in @($plan.Kept) + @($plan.NotReady) + @($plan.Never)) { & $say ('  ' + $l) }
 
@@ -575,55 +535,7 @@ function Invoke-SIDbInitSqlLeastPrivilege {
             if ($notReadyRole.Count) { return (& $finish 'not-ready' 0 $plan.Hash '' ('the replacement of {0} is not ready' -f ($notReadyRole -join ', '))) }
             return (& $finish 'already' 0 $plan.Hash '' '')
         }
-        $pv = & $readRow $n.PlanRecord
-        $prev = $null; if ($pv) { try { $prev = $pv | ConvertFrom-Json -ErrorAction Stop } catch { $prev = $null } }
-        if (-not $prev -or -not $prev.PSObject.Properties['hash']) { return (& $finish 'refused' 0 $plan.Hash $list ('no plan has run for this install -- set {0}=plan first, read the list, then apply' -f $n.Variable)) }
-        if ([string]$prev.hash -cne $plan.Hash) { return (& $finish 'refused' 0 $plan.Hash $list ('the state is not the one planned at {0} (plan {1}, now {2}) -- set {3}=plan again' -f [string]$prev.at, [string]$prev.hash, $plan.Hash, $n.Variable)) }
-        $keys = @($plan.Removals | ForEach-Object Key)
-        $changeErr = ''
-        try { $null = & $Sql $pro (Get-SISqlLpRemoveSql -Removals $plan.Removals) @{} 'nonquery' } catch { $changeErr = & $err $_ }
-        if ($AfterChange) { try { & $AfterChange } catch { } }
-        $after = & $snap
-        $d = Compare-SISqlLpSnapshot -Before $before -After $after -Planned $keys
-        # per identity: the broad role gone AND its replacement still ready (read back)
-        $readyAfter = @{}
-        foreach ($c in @($plan.Removals | ForEach-Object Component | Select-Object -Unique)) {
-            $x = @($plan.Removals | Where-Object Component -eq $c)[0]
-            $readyAfter[$c] = & $Ready $c $x.Member
-        }
-        $badAfter = @($readyAfter.Keys | Where-Object { -not $readyAfter[$_].Ok })
-        if (-not $changeErr -and -not $d.Lost.Count -and -not $d.NotRemoved.Count -and -not $badAfter.Count) {
-            foreach ($c in @($readyAfter.Keys)) {
-                $gone = @($d.Removed | Where-Object { $k = $_.Key; @($plan.Removals | Where-Object { $_.Component -eq $c -and $_.Key -eq $k }).Count })
-                & $say ('  read back: {0} -- {1} gone; its role {2} holds {3} grant(s) / deny(s), every statement of this release allowed' -f $c, ((@($gone | ForEach-Object Role) -join ', ')), @($plan.Removals | Where-Object Component -eq $c)[0].Replacement, $readyAfter[$c].Grants)
-            }
-            $items = @($plan.Removals | ForEach-Object { [ordered]@{ sid = $_.Sid; role = $_.Role; member = $_.Member } })
-            $prevRemoved = & $readRow $n.RemovedRecord
-            try { if ($prevRemoved) { foreach ($x in @(($prevRemoved | ConvertFrom-Json -ErrorAction Stop).items)) { if (-not @($items | Where-Object { $_.sid -eq [string]$x.sid -and $_.role -eq [string]$x.role }).Count) { $items += [ordered]@{ sid = [string]$x.sid; role = [string]$x.role; member = [string]$x.member } } } } } catch { }
-            & $writeRow $n.RemovedRecord (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ items = @($items); at = (& $Now).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); run = $run }))
-            return (& $finish 'applied' @($plan.Removals).Count $plan.Hash $list '')
-        }
-        # RESTORE AT ONCE: everything that is gone -- the lost items AND the planned removals -- back as it was BEFORE
-        $why = New-Object System.Collections.Generic.List[string]
-        if ($changeErr) { $why.Add('the removal failed (rolled back): ' + $changeErr) }
-        if ($d.Lost.Count) { $why.Add(('{0} item(s) disappeared that were not planned: {1}' -f $d.Lost.Count, ((@($d.Lost) | Select-Object -First 2 | ForEach-Object { Format-SISqlLpItem $_ }) -join '; '))) }
-        if ($d.NotRemoved.Count) { $why.Add(('{0} planned membership(s) still there' -f $d.NotRemoved.Count)) }
-        if ($badAfter.Count) { $why.Add(('the replacement of {0} did not read back after the change' -f ($badAfter -join ', '))) }
-        foreach ($l in $why) { & $say ('  LOSS / FAILURE: ' + $l) }
-        $rs = Get-SISqlLpRestoreStatements -Items (@($d.Lost) + @($d.Removed))
-        foreach ($st in $rs.Statements) {
-            try { $null = & $Sql $pro $st.Sql @{} 'nonquery'; & $say ('  restored: {0}' -f (Format-SISqlLpItem $st.Item)) }
-            catch { & $say ('  restore FAILED: {0}: {1}' -f (Format-SISqlLpItem $st.Item), (& $err $_)) }
-        }
-        foreach ($u in $rs.Unrestorable) { & $say ('  cannot be restored by a statement: {0}' -f (Format-SISqlLpItem $u)) }
-        $after2 = & $snap
-        $d2 = Compare-SISqlLpSnapshot -Before $before -After $after2
-        if ($d2.Lost.Count) {
-            foreach ($x in $d2.Lost) { & $say ('  STILL MISSING after the restore: {0}' -f (Format-SISqlLpItem $x)) }
-            return (& $finish 'restore-incomplete' 0 $plan.Hash $list (($why.ToArray() -join '; ') + ('; still missing: {0}' -f ((@($d2.Lost) | Select-Object -First 2 | ForEach-Object { Format-SISqlLpItem $_ }) -join '; '))))
-        }
-        & $say '  read back: every permission and membership is as it was before the change'
-        & $finish 'restored' 0 $plan.Hash $list ($why.ToArray() -join '; ')
+        & $finish 'kept' @($plan.Removals).Count $plan.Hash $list ''
     } catch {
         & $finish 'failed' 0 '' '' (& $err $_)
     }

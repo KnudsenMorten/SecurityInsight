@@ -64,7 +64,7 @@ BeforeAll {
     }
 }
 
-Describe 'WIRING: the END record is sent once, from a finally that encloses the whole run after the START' {
+Describe 'WIRING: the END record is sent once, from a finally that encloses the whole run after the START' -Tag 'none' {
     It '<Name>' -TestCases @(
         @{ Name = 'asset-datasync (engine/pro-data/Invoke-SIDataSync.ps1)'; Key = 'DataSync' }
         @{ Name = 'asset-trend (engine/asset-trend/Invoke-SITrend.ps1)'; Key = 'Trend' }

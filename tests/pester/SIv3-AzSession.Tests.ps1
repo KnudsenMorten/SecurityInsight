@@ -84,7 +84,7 @@ AfterAll {
     foreach ($n in $script:FnsBefore.Keys) { Set-Item -Path ('function:global:' + $n) -Value $script:FnsBefore[$n] }
 }
 
-Describe 'one connect path: SI''s own REST client, with the Invardia support session as a token source (#524)' {
+Describe 'one connect path: SI''s own REST client, with the Invardia support session as a token source (#524)' -Tag 'none' {
     BeforeEach {
         $script:keep = @{}
         foreach ($n in $script:GlobalNames) { $script:keep[$n] = Get-Variable -Scope Global -Name $n -ValueOnly -ErrorAction SilentlyContinue; Remove-Variable -Scope Global -Name $n -ErrorAction SilentlyContinue }

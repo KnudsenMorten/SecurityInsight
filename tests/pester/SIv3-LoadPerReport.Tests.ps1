@@ -37,7 +37,7 @@ BeforeAll {
     function script:Body([string]$Src, [string]$Name) { [regex]::Match($Src, '(?s)function ' + [regex]::Escape($Name) + ' \{.*?\r?\n\}').Value }
 }
 
-Describe 'the setting, the mark, the wiring' {
+Describe 'the setting, the mark, the wiring' -Tag 'database' {
     It 'the setting: ON by default and for anything unknown; shadow / off' {
         Get-SIDataLoadPerReportMode -Value $null | Should -Be 'on'
         Get-SIDataLoadPerReportMode -Value 'whatever' | Should -Be 'on'

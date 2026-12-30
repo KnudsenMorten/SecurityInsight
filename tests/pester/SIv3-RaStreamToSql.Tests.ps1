@@ -136,7 +136,7 @@ BeforeAll {
     $script:NoLog = { param($l, $m) }
 }
 
-Describe 'whether the result goes to SQL, when a setting is not set at all' {
+Describe 'whether the result goes to SQL, when a setting is not set at all' -Tag 'database' {
     # live 2026-10-13: the internal install's Risk Analysis stopped before its first report -- SI_RA_ResultInSql was not set
     It 'a missing switch neither throws nor turns the stream off; off / false / 0 / no turn it off' {
         { Test-RAStreamWanted -Globals @{ SI_ProSqlServer = 's'; SI_ProSqlDatabase = 'd' } } | Should -Not -Throw

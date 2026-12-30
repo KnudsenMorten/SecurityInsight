@@ -278,6 +278,15 @@ function New-SIInstallEvent {
     $ev
 }
 
+function Join-SIInstallMessageNote {
+    <# PURE. 3.1.123: a step's message with its note (what to do) after it, within the 1,000 characters an event carries: a message too
+       long is cut BEFORE the note, never the note. #>
+    param([AllowEmptyString()][string]$Message = '', [Parameter(Mandatory)][string]$Note)
+    $m = $Message.Trim(); $room = 1000 - $Note.Length - 1
+    if ($m.Length -gt $room -and $room -gt 200) { $m = $m.Substring(0, $room - 3) + '...' }
+    ($m + ' ' + $Note).Trim()
+}
+
 function New-SIInstallResult {
     <# PURE. What a step returns: ok | warning | skipped, a message, optionally an action and detail. #>
     param([ValidateSet('ok', 'warning', 'skipped')][string]$State = 'ok', [string]$Message = '', [AllowNull()]$Action, [AllowNull()]$Detail)
@@ -862,8 +871,13 @@ function Resolve-SIInstallExistingNames {
             $there = @($inRg | Where-Object { [string](Get-SIInstallProp $_ 'ResourceType') -eq $type -or [string](Get-SIInstallProp $_ 'Type') -eq $type } | ForEach-Object { [string](Get-SIInstallProp $_ 'Name') })
             if ($there -contains [string]$n[$k]) { $newOnly[$k] = $true } elseif ([string]$legacy[$k] -and $there -contains [string]$legacy[$k]) { $oldOnly[$k] = $true }
         }
+        # 3.1.121 (U3 / F3): BOTH identities of a role are there -- left by that fault, or a planned identity move that is under way.
+        # Only the install's own record of the move tells: made but not switched = the jobs still sign in as the EARLIER one, which
+        # stays. A record that cannot be read stops the run (the wrong answer would give the jobs an identity without its rights).
+        $moveNames = Get-SIInstallMovingIdentityNames -Ctx $Ctx -InRg $inRg -Keys @($newOnly.Keys)
+        foreach ($k in @($moveNames.Keys)) { $newOnly.Remove($k); $n[$k] = [string]$moveNames[$k]; $kept += [string]$moveNames[$k] }
         $existing = Test-SIInstallHasTodayComponents -InRg $inRg -Legacy $legacy
-        if ($newOnly.Count) {
+        if ($newOnly.Count -or $moveNames.Count) {
             foreach ($k in $keys) { if ($oldOnly[$k]) { $kept += [string]$legacy[$k]; $n[$k] = [string]$legacy[$k] } }
         }
         elseif ($existing -or $readFailed) {
@@ -1154,10 +1168,10 @@ function Read-SIInstallGrantReport {
     foreach ($raw in @($Lines)) {
         $l = "$raw"
         # GRANT-READ-1 (3.0.34): UNKNOWN = a grant outside the resource group whose role assignments setup may not read
-        if ($l -match '^\s*\[(present|granted|FAILED|MISSING|UNKNOWN)\s*\]\s+(.+?)\s+on\s+(/\S+)\s*$') {
+        if ($l -match '^\s*\[(present|granted|FAILED|MISSING|UNKNOWN|NO-READ)\s*\]\s+(.+?)\s+on\s+(/\S+)\s*$') {
             $roles.Add([pscustomobject]@{ State = $Matches[1]; Role = $Matches[2].Trim(); Scope = $Matches[3]
                 Inside = (Test-SIInstallScopeInside -Scope $Matches[3] -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) })
-        } elseif ($l -match '^\s*\[(present|granted|FAILED|MISSING|UNKNOWN|ABSENT)\s*\]\s+(\S+)\s+\(([^)]+)\)(\s+--.*)?\s*$') {
+        } elseif ($l -match '^\s*\[(present|granted|FAILED|MISSING|UNKNOWN|NO-READ|ABSENT)\s*\]\s+(\S+)\s+\(([^)]+)\)(\s+--.*)?\s*$') {
             $perms.Add([pscustomobject]@{ State = $Matches[1]; Permission = $Matches[2]; Resource = $Matches[3].Trim() })
         } elseif ($l -match '^\s*(# Azure role ".+?" on "[^"]+".*)$' -or $l -match '^\s*(az role assignment create .+)$') {
             # #564: the portal-path line (a release before it printed an az command; both are read)
@@ -1166,7 +1180,7 @@ function Read-SIInstallGrantReport {
             $permTasks.Add($Matches[1].Trim())
         }
     }
-    $missing = { param($x) $x.State -in 'FAILED', 'MISSING', 'UNKNOWN' }
+    $missing = { param($x) $x.State -in 'FAILED', 'MISSING', 'UNKNOWN', 'NO-READ' }
     $insideTasks = @(); $outsideTasks = @()
     foreach ($t in $tasks) {
         $scope = if ($t -match '^# Azure role ".+?" on "([^"]+)"') { $Matches[1] } elseif ($t -match '--scope\s+"([^"]+)"') { $Matches[1] } else { '' }
@@ -1287,65 +1301,112 @@ $script:SIInstallKvOfficerMark = 'SecurityInsight setup: the installer''s access
 # #1098: the mark of the installer's temporary Key Vault Crypto Officer (the web app's sign-in key SI-Web-KeyRing is made with it)
 $script:SIInstallKvCryptoOfficerMark = 'SecurityInsight setup: the installer''s access for the web app''s sign-in key -- removed again when the install finishes'
 
-function Complete-SIInstallKvOfficer {
+function Set-SIInstallKvAccess {
+    <# The installing person's temporary rights on the install's own vault (Secrets Officer; Crypto Officer), only what is
+       missing, each with its own mark; removed again at the end (Complete-SIInstallKvOfficer). Also on a run that goes on with
+       the Key Vault step done: another person may be the one who installs now (2026-12-27: that person could read nothing). #>
+    param([Parameter(Mandatory)]$Ctx)
+    $kvId = [string]$Ctx.Facts['keyVaultId']; $oid = [string]$Ctx.Facts['userObjectId']; $n = $Ctx.Names
+    if (-not $kvId -or -not $oid) { return }
+    $have = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Secrets Officer'; ErrorAction = 'SilentlyContinue' }))
+    if (-not $have.Count) {
+        # the grant carries its own mark (the assignment's description), so the end of the install finds it even when
+        # this record (kvOfficerGrantedAt) is lost -- Complete-SIInstallKvOfficer
+        $null = Invoke-SIInstallAz -Ctx $Ctx -Command 'New-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Secrets Officer'; Description = $script:SIInstallKvOfficerMark; ErrorAction = 'Stop' })
+        $Ctx.Facts['kvOfficerGrantedAt'] = (& $Ctx.Seams.Now).ToString('o')
+    }
+    # #1098: and a temporary Key Vault Crypto Officer -- the web app's deploy (Deploy-SIManagement step 4e) makes the web
+    # app's sign-in key SI-Web-KeyRing with it (a key needs Crypto Officer; Secrets Officer got HTTP 403 live). Same
+    # mechanism: its own mark, removed again at the end with the Secrets Officer (Complete-SIInstallKvOfficer, read back).
+    # Never a stop: without it the deploy makes the key through Azure Resource Manager, or the updater makes it.
+    try {
+        $haveC = @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Crypto Officer'; ErrorAction = 'SilentlyContinue' }))
+        if (-not $haveC.Count) {
+            $null = Invoke-SIInstallAz -Ctx $Ctx -Command 'New-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Crypto Officer'; Description = $script:SIInstallKvCryptoOfficerMark; ErrorAction = 'Stop' })
+            $Ctx.Facts['kvCryptoOfficerGrantedAt'] = (& $Ctx.Seams.Now).ToString('o')
+        }
+    } catch {
+        Write-SIInstallConsole -Ctx $Ctx -Text ('Your temporary "Key Vault Crypto Officer" on {0} could not be given ({1}); the web app''s sign-in key is made another way, or by the updater.' -f $n.KeyVault, (Protect-SIInstallText ([string]$_.Exception.Message))) -Color Yellow
+    }
+}
+
+function Get-SIInstallSigninAppBlock {
     <#
-        THE END OF A FINISHED INSTALL: the installer's 'Key Vault Secrets Officer' on the install's own vault is removed
-        again -- but only when THIS install gave it (the key-vault step recorded kvOfficerGrantedAt); a role the person
-        already held is never touched. Read back: the role is checked gone. Returns '' when done or nothing to do, else
-        the reason (a warning with what to remove by hand). The fact is cleared only after a confirmed removal, so the next
-        run tries again. Never throws.
-        #1098: the installer's temporary 'Key Vault Crypto Officer' (kvCryptoOfficerGrantedAt, its own mark) is removed the
-        same way, read back the same way.
+        May the person who installs change the sign-in app registration an EARLIER run made? Reads only, never throws. $null =
+        yes, not needed, or not read; else @{ Name; AppId }. 2026-12-27: another person than the one who made the app stopped
+        there 10 minutes on, with Microsoft Graph's 403. Let in: a role that may change every app, or an owner of BOTH the
+        registration and its enterprise application (setup changes both). A step done already needs neither.
     #>
     param([Parameter(Mandatory)]$Ctx)
-    $whys = @()
-    foreach ($r in @(
+    try {
+        $appId = ([string]$Ctx.Facts['webAppId']).Trim(); $oid = ([string]$Ctx.Facts['userObjectId']).Trim()
+        if (-not $appId -or -not $oid -or -not [bool]$Ctx.Values['webApp'] -or @($Ctx.State['completed']) -contains 'web-app') { return $null }
+        if (Test-SIInstallSignedInAsApp -Ctx $Ctx) { return $null }
+        $roles = @(@(Get-SIInstallProp (Invoke-SIInstallGraph -Ctx $Ctx -Uri 'https://graph.microsoft.com/beta/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId') 'value') | Where-Object { $_ } | ForEach-Object { [string](Get-SIInstallProp $_ 'roleTemplateId') })
+        if (@($roles | Where-Object { $_ -in @($script:SIInstallConsentAdminRoles) + '62e90394-69f5-4237-9190-012177145e10' }).Count) { return $null }
+        $name = ''
+        foreach ($k in 'applications', 'servicePrincipals') {
+            $o = Invoke-SIInstallGraph -Ctx $Ctx -Uri ("https://graph.microsoft.com/beta/{0}(appId='{1}')?`$select=id,displayName&`$expand=owners(`$select=id)" -f $k, $appId)
+            if (-not $o -or -not [string](Get-SIInstallProp $o 'id')) { return $null }
+            if (-not $name) { $name = [string](Get-SIInstallProp $o 'displayName') }
+            if (-not @(Get-SIInstallProp $o 'owners' | Where-Object { $_ -and [string](Get-SIInstallProp $_ 'id') -ieq $oid }).Count) { return @{ Name = $name; AppId = $appId } }
+        }
+        $null
+    } catch { $null }
+}
+
+function Complete-SIInstallKvOfficer {
+    <#
+        THE END OF A FINISHED INSTALL: the temporary access setup gave on the install's own vault ('Key Vault Secrets Officer';
+        #1098: 'Key Vault Crypto Officer') is removed again from the person who finishes this install. Only an assignment
+        that carries setup's own mark (its description), directly on this vault, held by THAT PERSON is ever removed: no right of
+        anybody else is taken away. A role without the mark is somebody's own and stays, whatever this install's record says; one
+        with the mark that somebody else holds (another person may have begun this install) is named and stays. Read back. Returns '' when done or nothing to
+        do, else the reason (a warning with what to remove by hand); the record is cleared only when nothing marked is left,
+        so the next run tries again. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Ctx)
+    $whys = @(foreach ($r in @(
             @{ Role = 'Key Vault Secrets Officer'; Mark = $script:SIInstallKvOfficerMark; Fact = 'kvOfficerGrantedAt'; For = 'the install''s own secrets' },
             @{ Role = 'Key Vault Crypto Officer'; Mark = $script:SIInstallKvCryptoOfficerMark; Fact = 'kvCryptoOfficerGrantedAt'; For = 'the web app''s sign-in key' })) {
-        $w = Complete-SIInstallKvRole -Ctx $Ctx -Role $r.Role -Mark $r.Mark -Fact $r.Fact -For $r.For
-        if ($w) { $whys += $w }
-    }
-    ($whys -join '; ')
+        Complete-SIInstallKvRole -Ctx $Ctx -Role $r.Role -Mark $r.Mark -Fact $r.Fact -For $r.For
+    })
+    (@($whys | Where-Object { $_ }) -join '; ')
 }
 
 function Complete-SIInstallKvRole {
-    <# One temporary role of the installer on the install's vault (Complete-SIInstallKvOfficer). Never throws. #>
-    # 2026-11-01: the grant ALSO carries its own mark on Azure's side (the role assignment's description,
-    # $script:SIInstallKvOfficerMark) -- an install whose own record (kvOfficerGrantedAt) was lost still finds and removes the
-    # assignment it gave. An assignment without the mark and without the record is the person's own, never touched.
+    <# One temporary role on the install's vault (Complete-SIInstallKvOfficer): the finishing person's own assignment with setup's mark; anybody else's is named. Never throws. #>
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][string]$Mark, [Parameter(Mandatory)][string]$Fact, [string]$For = 'the install''s own secrets')
     try {
         $f = $Ctx.Facts
         if (-not ($f -is [System.Collections.IDictionary])) { return '' }
-        $oid = [string]$f['userObjectId']; $kvId = [string]$f['keyVaultId']
-        if (-not $oid -or -not $kvId) { return '' }
-        $role = $Role
-        $atVault = { param($list) @($list | Where-Object { $_ -and ([string](Get-SIInstallProp $_ 'Scope')).TrimEnd('/') -ieq $kvId.TrimEnd('/') }) }
-        $given = [string]$f[$Fact]
-        $marked = @()
-        try {
-            $marked = @(& $atVault (Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = $role; ErrorAction = 'SilentlyContinue' })) |
-                        Where-Object { [string](Get-SIInstallProp $_ 'Description') -eq $Mark })
-        } catch { if (-not $given) { return '' } }
-        if (-not $given -and -not $marked.Count) { return '' }
+        $kvId = [string]$f['keyVaultId']; $me = [string]$f['userObjectId']
+        if (-not $kvId) { return '' }
+        $name = $Role
+        $read = { @(Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ Scope = $kvId; RoleDefinitionName = $name; ErrorAction = 'Stop' }) |
+                    Where-Object { $_ -and ([string](Get-SIInstallProp $_ 'Scope')).TrimEnd('/') -ieq $kvId.TrimEnd('/') -and [string](Get-SIInstallProp $_ 'Description') -eq $Mark }) }
+        try { $marked = @(& $read) }
+        catch {
+            $why = 'whether the temporary "{0}" is still on the vault could not be read ({1})' -f $name, $_.Exception.Message
+            Write-SIInstallConsole -Ctx $Ctx -Text ('{0}. Run the install command again, or look in the Access control (IAM) of {1}.' -f $why, $kvId) -Color Yellow
+            return $why
+        }
+        $isMine = { param($a) $me -and [string](Get-SIInstallProp $a 'ObjectType') -eq 'User' -and [string](Get-SIInstallProp $a 'ObjectId') -ieq $me }
+        $other = @($marked | Where-Object { -not (& $isMine $_) }); $marked = @($marked | Where-Object { & $isMine $_ })
+        if ($other.Count) { Write-SIInstallConsole -Ctx $Ctx -Text ('"{0}" on the install''s Key Vault was given by setup to somebody else too ({1}). It stays; no longer needed after the install.' -f $name, (@($other | ForEach-Object { '{0} {1}' -f (Get-SIInstallProp $_ 'ObjectType'), (Get-SIInstallProp $_ 'ObjectId') }) -join ', ')) -Color Yellow }
+        if (-not $marked.Count) { $f[$Fact] = $null; return '' }
         $why = ''
         try {
-            if ($marked.Count) {
-                foreach ($m in $marked) { $null = Invoke-SIInstallAz -Ctx $Ctx -Command 'Remove-SIRoleAssignment' -Arguments ([ordered]@{ RoleAssignmentId = [string](Get-SIInstallProp $m 'RoleAssignmentId'); ObjectId = $oid; Scope = $kvId; RoleDefinitionName = $role }) }
-            } else {
-                $null = Invoke-SIInstallAz -Ctx $Ctx -Command 'Remove-SIRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = $role })
-            }
-            $left = @(& $atVault (Invoke-SIInstallAz -Ctx $Ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = $role; ErrorAction = 'SilentlyContinue' })))
-            # given by this install: nothing of the role may be left; found by its mark only: the marked ones must be gone
-            if ($given) { if ($left.Count) { $why = 'it is still assigned after the removal' } }
-            elseif (@($left | Where-Object { [string](Get-SIInstallProp $_ 'Description') -eq $Mark }).Count) { $why = 'it is still assigned after the removal' }
+            foreach ($m in $marked) { $null = Invoke-SIInstallAz -Ctx $Ctx -Command 'Remove-SIRoleAssignment' -Arguments ([ordered]@{ RoleAssignmentId = [string](Get-SIInstallProp $m 'RoleAssignmentId'); ObjectId = [string](Get-SIInstallProp $m 'ObjectId'); Scope = $kvId; RoleDefinitionName = $name }) }
+            if (@(& $read | Where-Object { & $isMine $_ }).Count) { $why = 'it is still assigned after the removal' }
         } catch { $why = $_.Exception.Message }
+        $whose = 'Your "{0}"' -f $name
         if (-not $why) {
-            $Ctx.Facts[$Fact] = $null
-            Write-SIInstallConsole -Ctx $Ctx -Text ('Your "{0}" on the install''s Key Vault, given for {1}, was removed again (read back).' -f $role, $For) -Color Green
+            $f[$Fact] = $null
+            Write-SIInstallConsole -Ctx $Ctx -Text ('{0} on the install''s Key Vault, given for {1}, was removed again (read back).' -f $whose, $For) -Color Green
             return ''
         }
-        Write-SIInstallConsole -Ctx $Ctx -Text ('Your "{0}" on the install''s Key Vault ({1}) could not be removed: {2}. Remove it in the vault''s Access control (IAM), or run the install command again.' -f $role, $kvId, $why) -Color Yellow
+        Write-SIInstallConsole -Ctx $Ctx -Text ('{0} on the install''s Key Vault ({1}) could not be removed: {2}. Remove it in the vault''s Access control (IAM), or run the install command again.' -f $whose, $kvId, $why) -Color Yellow
         return $why
     } catch { return [string]$_.Exception.Message }
 }
@@ -2132,7 +2193,7 @@ function Invoke-SIInstallStep {
         $act = $r.Action; $msgOut = [string]$r.Message
         if ($act -and -not ([string](Get-SIInstallProp $act 'command')).Trim()) {
             $note = ([string](Get-SIInstallProp $act 'text')).Trim()
-            if ($note) { $msgOut = (($msgOut.TrimEnd() + ' ' + $note).Trim()) }
+            if ($note) { $msgOut = Join-SIInstallMessageNote -Message $msgOut -Note $note }
             $act = $null
         } elseif ($act -and -not ([string](Get-SIInstallProp $act 'text')).Trim()) {
             $act = [ordered]@{ text = 'For someone with the rights to run:'; command = [string](Get-SIInstallProp $act 'command') }
@@ -2641,10 +2702,14 @@ function Write-SIInstallSettingsToDatabase {
             $applied = Invoke-SIProSchemaApply -SIRoot $root -Invoke $store.Invoke -Names settings -Log { param($m) Write-SIInstallConsole -Ctx $Ctx -Text ('      ' + $m) -Color Gray }
             if ($applied.Action -ne 'applied') { throw ("the cfg schema was not applied: {0}" -f $applied.Reason) }
         }
+        # 3.1.115 review 2 (L3): a database of an install in ANOTHER place stops here, before the first setting is written
+        $hostNames = (Get-SIInstallWiringNamesFrom -Table $tbl) + (Get-SIInstallTopologyNamesFrom -Table $tbl)   # DATA-SI3-043: + the topology
+        $null = Assert-SIInstallTopologyPlace -Store $store -Names $hostNames
         $script:SIInstallImportResult = Invoke-SIProImportWrites -Store $store -Entity setting -Rows @($plan.Rows) -Catalog $cat -By ('{0} (import)' -f $who)
         foreach ($k in @($script:SIInstallImportResult.Kept)) { if ($k.PSObject.Properties['Text'] -and $k.Text) { Write-SIInstallConsole -Ctx $Ctx -Text ('      kept: {0}' -f $k.Text) -Color Gray } }
-        $null = Save-SIContainerHostingSql -Store $store -By ('setup: guided install ({0})' -f $who) -Catalog $cat -ManagedIdentityName ([string]$tbl['SI_Bootstrap_ManagedIdentityName']) -UpdaterJob ([string]$tbl['SI_Bootstrap_UpdaterJob']) `
-                    -Names (Get-SIInstallWiringNamesFrom -Table $tbl)
+        $hosting = Save-SIContainerHostingSql -Store $store -By ('setup: guided install ({0})' -f $who) -Catalog $cat -ManagedIdentityName ([string]$tbl['SI_Bootstrap_ManagedIdentityName']) -UpdaterJob ([string]$tbl['SI_Bootstrap_UpdaterJob']) `
+                    -Names $hostNames
+        foreach ($hl in @($hosting.Lines | Where-Object { $_ -like '* changed: *' })) { Write-SIInstallConsole -Ctx $Ctx -Text ('      ' + $hl) -Color Yellow }
         # DATA-SI3-030: the edition this install IS -- recorded once, one way (community -> pro); never back
         $ed = if ([string]$Ctx.Edition -eq 'pro') { 'pro' } else { 'community' }
         try {
@@ -2694,7 +2759,7 @@ function Get-SIInstallDirectoryHandoff {
     param([Parameter(Mandatory)]$Ctx, [AllowEmptyCollection()][string[]]$DirectoryRoles = @())
     if (($Ctx.Data -or $Ctx.Pro) -and (Get-Command -Name Get-SIInstallSupportAppAdminGroupId -ErrorAction SilentlyContinue)) {
         $there = $true; try { $there = [bool][string](Get-SIInstallSupportAppAdminGroupId -Ctx $Ctx) } catch { }
-        if (-not $there) { 'the group that administers the database (a Privileged Role Administrator or Global Administrator creates it; until then you are the database''s administrator)' }
+        if (-not $there) { 'the group that administers the database (a Privileged Role Administrator or Global Administrator creates it; until then the person who makes the database server is its administrator); with the group, ' + (Get-SIInstallAdminGroupUpdaterText -Names $Ctx.Names -Short) }
     }
     if ([bool]$Ctx.Values['webApp'] -and -not @($DirectoryRoles | Where-Object { $script:SIInstallConsentAdminRoles -contains $_ }).Count) {
         'the web app''s sign-in consent for the whole organisation (a Cloud Application Administrator, Application Administrator, Privileged Role Administrator or Global Administrator gives it; until then the first sign-in can say "Approval required")'
@@ -2707,8 +2772,9 @@ function Get-SIInstallStepTable {
     $t['preflight-signin'] = {
         param($ctx)
         $tid = [string]$ctx.Values['tenantId']; $sub = [string]$ctx.Values['subscriptionId']
-        # An Azure sign-in already in this PowerShell session (same tenant) is reused; otherwise the install signs the
-        # person in itself -- Azure Cloud Shell with no prompt, a workstation in the browser. No PowerShell module.
+        # A hand-over and an Invardia Support session (same tenant) are used as they are. A PERSON's own sign-in left in this
+        # PowerShell session -- also the launcher's -- was set aside before this run (Get-SIInstallIsolatedGlobalNames, owner rule
+        # 2026-11-03), so the install signs the person in itself: Azure Cloud Shell with no prompt, a workstation in the browser.
         $c = $null; try { $c = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SISetupAzureContext' } catch { }
         $cTid = [string](Get-SIInstallProp (Get-SIInstallProp $c 'Tenant') 'Id')
         $signedInNow = $false
@@ -2721,6 +2787,8 @@ function Get-SIInstallStepTable {
             # INSTALL-HANDOFF: the install's Invardia Support app is the ONLY application whose handed-over token is taken
             $supApp = "$($ctx.Values['supportAppId'])".Trim()
             if ($supApp) { $ca['SupportAppId'] = @($supApp) }
+            $again = Get-SIInstallSignInAgainText
+            if ($again) { Write-SIInstallConsole -Ctx $ctx -Text $again -Color 'Yellow' }
             try { $c = Invoke-SIInstallAz -Ctx $ctx -Command 'Connect-SISetupAzure' -Arguments $ca }
             catch {
                 $why = "$($_.Exception.Message)"
@@ -3300,27 +3368,7 @@ function Get-SIInstallStepTable {
         if (-not $kvId) { throw (New-SIInstallFailure -Message ('Key Vault {0} was not found after it was created.' -f $n.KeyVault)) }
         $ctx.Facts['keyVaultId'] = $kvId
         # You (the installer) may write secrets to the install's own vault: the licence and the keys you are asked for.
-        $oid = [string]$ctx.Facts['userObjectId']
-        $have = @(Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Secrets Officer'; ErrorAction = 'SilentlyContinue' }))
-        if (-not $have.Count) {
-            # the grant carries its own mark (the assignment's description), so the end of the install finds it even when
-            # this record (kvOfficerGrantedAt) is lost -- Complete-SIInstallKvOfficer
-            $null = Invoke-SIInstallAz -Ctx $ctx -Command 'New-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Secrets Officer'; Description = $script:SIInstallKvOfficerMark; ErrorAction = 'Stop' })
-            $ctx.Facts['kvOfficerGrantedAt'] = (& $ctx.Seams.Now).ToString('o')
-        }
-        # #1098: and a temporary Key Vault Crypto Officer -- the web app's deploy (Deploy-SIManagement step 4e) makes the web
-        # app's sign-in key SI-Web-KeyRing with it (a key needs Crypto Officer; Secrets Officer got HTTP 403 live). Same
-        # mechanism: its own mark, removed again at the end with the Secrets Officer (Complete-SIInstallKvOfficer, read back).
-        # Never a stop: without it the deploy makes the key through Azure Resource Manager, or the updater makes it.
-        try {
-            $haveC = @(Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Crypto Officer'; ErrorAction = 'SilentlyContinue' }))
-            if (-not $haveC.Count) {
-                $null = Invoke-SIInstallAz -Ctx $ctx -Command 'New-SIAzRoleAssignment' -Arguments ([ordered]@{ ObjectId = $oid; Scope = $kvId; RoleDefinitionName = 'Key Vault Crypto Officer'; Description = $script:SIInstallKvCryptoOfficerMark; ErrorAction = 'Stop' })
-                $ctx.Facts['kvCryptoOfficerGrantedAt'] = (& $ctx.Seams.Now).ToString('o')
-            }
-        } catch {
-            Write-SIInstallConsole -Ctx $ctx -Text ('Your temporary "Key Vault Crypto Officer" on {0} could not be given ({1}); the web app''s sign-in key is made another way, or by the updater.' -f $n.KeyVault, (Protect-SIInstallText ([string]$_.Exception.Message))) -Color Yellow
-        }
+        Set-SIInstallKvAccess -Ctx $ctx
         Update-SIInstallConfigFile -Ctx $ctx
         # The keys -- never wizard answers: asked for here, only when the feature is on, and written straight to the vault.
         $want = @()
@@ -3943,7 +3991,7 @@ function Get-SIInstallOutputs {
 # public globals, and SecurityInsight settings left in the session by an earlier run (live 2026-10-06 on the development machine). The
 # setup sign-in's own state (SI_AzRestState, SI_TokenProvider, ...) is kept: the install reuses its own sign-in.
 $script:SIInstallIsolatedGlobalPatterns = @('SI_*', 'AutomationFramework', 'Context', 'AzureTenantId', 'HighPriv_*', 'KV_HighPriv_*', 'Spn*', 'OpenAI_*', 'SHODAN_*')
-$script:SIInstallKeptGlobals = @('SI_AzRestState', 'SI_TokenProvider', 'SI_LogIngestRunCache', 'SI_AzureAccess_Engine', 'SI_LogIngest_Engine', 'SI_PlatformConnectFile',
+$script:SIInstallKeptGlobals = @('SI_AzRestState', 'SI_TokenProvider', 'SI_LogIngestRunCache', 'SI_AzureAccess_Engine', 'SI_LogIngest_Engine', 'SI_PlatformConnectFile', 'SI_PlatformConfigOff',
     # #427: the session's telemetry switch is honoured by the install's failure reports
     'SI_Telemetry_Enabled')
 # framework INSTALL-HANDOFF (3.1.91 review N1 / M2; owner rule 2026-11-03 kept): ONLY while the session's sign-in is a
@@ -3964,6 +4012,19 @@ function Test-SIInstallHandoffSignIn {
 # has, not this one (Get-SIInstallResumeCommand). Good for one run.
 $script:SIInstallLauncherRun = $null
 
+function Get-SIInstallSignInAgainText {
+    <#
+        3.1.123: why the browser opens again although the launcher signed the person in: said right before that sign-in. '' when
+        no launcher started this run, and when no browser opens (a hand-over, Azure Cloud Shell, an Invardia Support session).
+    #>
+    if (-not $script:SIInstallLauncherRun) { return '' }
+    if ("$([Environment]::GetEnvironmentVariable('SI_HANDOFF_TOKENS'))".Trim() -or (Test-SIInstallHandoffSignIn)) { return '' }
+    $sup = Get-Variable -Scope Global -Name InvardiaSupportState -ValueOnly -ErrorAction Ignore
+    if ($sup -is [hashtable] -and "$($sup['TenantId'])".Trim()) { return '' }
+    if ((Get-Command -Name Test-SICloudShell -ErrorAction Ignore) -and (Test-SICloudShell)) { return '' }
+    'Sign in again: your browser opens once more. The installer always signs you in itself and never uses a sign-in that is already in this PowerShell window, so it is certain who installs.'
+}
+
 function Get-SIInstallIsolatedGlobalNames {
     <# The names of the session's globals the guided install sets aside for its run (the hand-over's kept while it is one). #>
     $keep = @($script:SIInstallKeptGlobals) + $(if (Test-SIInstallHandoffSignIn) { @($script:SIInstallHandoffGlobals) } else { @() })
@@ -3979,7 +4040,7 @@ function Invoke-SIGuidedInstall {
 
         ISOLATED from the machine (live 2026-10-06, run on the development machine): the install uses ONLY its own answers and its own config
         file. For its run the internal AutomateIT platform configuration (bootstrap\platform-config.json) is not discovered
-        (SI_PLATFORM_CONFIG=off), and the session's platform globals and SecurityInsight settings are set aside; both are
+        ($global:SI_PlatformConfigOff, DATA-SI3-043: a flag of this process, never an environment value), and the session's platform globals and SecurityInsight settings are set aside; both are
         put back when the install ends.
     #>
     param(
@@ -3997,7 +4058,7 @@ function Invoke-SIGuidedInstall {
         # framework INSTALL-1: the installer file's edition stamp ('pro' = the copy from invardia.com)
         [AllowEmptyString()][string]$Edition
     )
-    $prevEnv = [Environment]::GetEnvironmentVariable('SI_PLATFORM_CONFIG')
+    $prevPlatformOff = Get-Variable -Name SI_PlatformConfigOff -Scope Global -ValueOnly -ErrorAction Ignore
     $saved = @{}
     $lm = Get-Variable -Scope Global -Name SI_SetupLauncherRun -ValueOnly -ErrorAction Ignore
     $script:SIInstallLauncherRun = if ($lm -is [hashtable]) { @{ StatePathGiven = [bool]$lm['StatePathGiven'] } } else { $null }   # started by the launcher: its own file is the one to run again
@@ -4006,7 +4067,7 @@ function Invoke-SIGuidedInstall {
         $saved[$n] = Get-Variable -Name $n -Scope Global -ValueOnly
         Remove-Variable -Name $n -Scope Global -Force -ErrorAction SilentlyContinue
     }
-    [Environment]::SetEnvironmentVariable('SI_PLATFORM_CONFIG', 'off')
+    $global:SI_PlatformConfigOff = $true
     try {
         # #564 (Invardia, customer I 2026-10-10): the WHOLE run is wrapped -- a terminating error outside a step (after the last
         # step's event: saving the state, the outputs, the final event) still posts a 'failed' event with its error lines,
@@ -4043,8 +4104,8 @@ function Invoke-SIGuidedInstall {
             }
         } catch { }
         if (Get-Command -Name Clear-SISetupHandoff -ErrorAction SilentlyContinue) { Clear-SISetupHandoff }
+        if ($null -eq $prevPlatformOff) { Remove-Variable -Name SI_PlatformConfigOff -Scope Global -ErrorAction SilentlyContinue } else { $global:SI_PlatformConfigOff = $prevPlatformOff }
         $script:SIInstallLauncherRun = $null
-        [Environment]::SetEnvironmentVariable('SI_PLATFORM_CONFIG', $prevEnv)
         foreach ($n in @(Get-SIInstallIsolatedGlobalNames)) { Remove-Variable -Name $n -Scope Global -Force -ErrorAction SilentlyContinue }
         foreach ($n in $saved.Keys) { Set-Variable -Name $n -Scope Global -Value $saved[$n] -Force }
     }
@@ -4960,6 +5021,10 @@ function Invoke-SIGuidedInstallRun {
                 return 1
             }
             if ($vs.Message) { & $say $vs.Message 'Gray' }
+            # the steps still to come use the vault as the person who installs NOW; never a stop (they have their own answer)
+            if (@('web-app', 'updater-job' | Where-Object { @($ctx.State['completed']) -notcontains $_ }).Count) {
+                try { Set-SIInstallKvAccess -Ctx $ctx } catch { & $say ('Your temporary access to the Key Vault could not be given ({0}); the install goes on.' -f (Protect-SIInstallText ([string]$_.Exception.Message))) 'Yellow' }
+            }
         }
     }
     foreach ($s in @($plan | Where-Object { -not $_.Preflight -and $_.Id -ne 'completed' })) {
@@ -4982,15 +5047,16 @@ function Invoke-SIGuidedInstallRun {
         if ($s.Id -eq 'resource-group') { $ctx.State['resourceGroup'] = [string]$ctx.Names.ResourceGroup }
         Save-SIInstallState -Ctx $ctx
     }
+    # 3.1.122: can SecurityInsight start its five jobs of another identity by itself? Read here, while the database is still open to
+    # this run; said below, next to "the automatic updates do not run"
+    $js = $null
+    if (($ctx.Data -or $ctx.Pro) -and -not $WhatIfPreference -and (Get-Command -Name Test-SIInstallJobStarts -ErrorAction SilentlyContinue)) { $js = Test-SIInstallJobStarts -Ctx $ctx }
     # #564: the install's own SQL firewall rule (AllowSetupHost) is closed at the end -- a close that fails is a warning;
     # the database server's administration goes back to the admin group here too (whichever database step ran last)
     $null = Close-SIInstallDatabaseAccess -Ctx $ctx
     # the updater job is started ONCE at the end of a finished install (as the first run is): the licence record the web
     # app reads then exists now, not only after the night's run (Start-SIInstallUpdaterOnce, Pro only; never fails the install)
     try { if (($ctx.Data -or $ctx.Pro) -and (Get-Command -Name Start-SIInstallUpdaterOnce -ErrorAction SilentlyContinue)) { $null = Start-SIInstallUpdaterOnce -Ctx $ctx } } catch { }
-    # the installer's Key Vault Secrets Officer, given by THIS install for its own secrets, is taken back at the end of a
-    # finished install (Complete-SIInstallKvOfficer; read back; a failure is a warning, never a failed install)
-    $null = Complete-SIInstallKvOfficer -Ctx $ctx
     $outputs = Get-SIInstallOutputs -Ctx $ctx
     # 3.1.115: an install never ends well with an updater that cannot run (Test-SIInstallUpdaterStarts). A run that failed while a
     # right still waits for the right person is said as a warning (the grant is what it waits for); a wrong sign-in never is.
@@ -5004,6 +5070,15 @@ function Invoke-SIGuidedInstallRun {
             -Action ([ordered]@{ text = $(if ($waitsForGrant) { 'Make the grants that are waiting (see above), then run the install command again.' } else { 'Run the install command again: it sets the updater up again and checks it again. If the same message comes back, write to support.' }); command = $resumeCmd })
         if (-not $waitsForGrant) { $ctx.State['failedStep'] = 'health-check'; Save-SIInstallState -Ctx $ctx; return 1 }
     }
+    # 3.1.122: an install never ends well with jobs it can't start (Test-SIInstallJobStarts). A grant that waits for the right person is a warning
+    if ($js -and @($js.Jobs).Count) {
+        $waitsForGrant = @($ctx.State['pending'].Keys | Where-Object { $_ -in 'grants-outside-rg', 'api-permissions', 'pro-sql', 'updater-job' }).Count -gt 0
+        $ctx.State['completed'] = @(@($ctx.State['completed']) | Where-Object { $_ -notin 'updater-job', 'health-check' }); $ctx.Facts['updaterStarted'] = ''
+        $null = Send-SIInstallEvent -Ctx $ctx -StepId 'health-check' -State $(if ($waitsForGrant) { 'warning' } else { 'failed' }) `
+            -Message ('SecurityInsight is installed, but not finished: it can''t start {0} by itself ({1}).' -f (@($js.Jobs) -join ', '), $js.Why) `
+            -Action ([ordered]@{ text = $(if ($waitsForGrant) { 'Make the grants that are waiting (see above), then run the install command again.' } else { 'Run the install command again. If this stays, write to support.' }); command = $resumeCmd })
+        if (-not $waitsForGrant) { $ctx.State['failedStep'] = 'health-check'; Save-SIInstallState -Ctx $ctx; return 1 }
+    }
     # the labels the shared image update reads, on everything this run and the updater's run made (a missing one = a warning)
     $marks = Set-SIInstallImageMarks -Ctx $ctx -WhatIf:([bool]$WhatIfPreference)
     if (@($marks.Missing).Count) {
@@ -5011,6 +5086,9 @@ function Invoke-SIGuidedInstallRun {
             -Message ('The version label could not be written or read back on: {0}{1}. Updates of Microsoft''s images leave these out until they have it.' -f (@($marks.Missing) -join ', '), $(if ($marks.Why) { ' (' + (Get-SIInstallRefusalWords -ErrorText ([string]$marks.Why)) + ')' } else { '' })) `
             -Action ([ordered]@{ text = 'Run the install command again: it writes the labels. The next SecurityInsight update writes them too.'; command = $resumeCmd })
     }
+    # the temporary Key Vault access setup gave is taken back LAST, only when nothing above ended this run as failed
+    # (Complete-SIInstallKvOfficer; read back; what stays is one line, never a failed install)
+    $null = Complete-SIInstallKvOfficer -Ctx $ctx
     $pendingCount = @($ctx.State['pending'].Keys).Count
     $null = Send-SIInstallEvent -Ctx $ctx -StepId 'completed' -State 'completed' -Outputs $outputs `
         -Message $(if ($pendingCount) { 'SecurityInsight is installed. Some grants are still waiting for the right person (see above).' } else { 'SecurityInsight is installed.' })

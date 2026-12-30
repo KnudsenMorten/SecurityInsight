@@ -39,7 +39,7 @@ FROM OPENJSON(@rows) WITH (q bigint, g nvarchar(380), c nvarchar(380), n nvarcha
 '@
 }
 
-Describe 'the setting, the statements, the wiring' {
+Describe 'the setting, the statements, the wiring' -Tag 'database' {
     It 'the setting: ON by default and for anything unknown; off / shadow' {
         Get-SIDataBulkLoadMode -Value $null | Should -Be 'on'
         Get-SIDataBulkLoadMode -Value '' | Should -Be 'on'

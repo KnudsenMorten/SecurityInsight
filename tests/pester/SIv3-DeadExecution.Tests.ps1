@@ -35,7 +35,7 @@ BeforeAll {
 }
 AfterAll { Remove-Item -Path Function:\Write-UpdLog -ErrorAction SilentlyContinue; $global:SIv3DeadUpdLines = $null; $global:SI_UpdaterExecBeat = $null; $global:SI_UpdaterLockBeat = $null; $global:SI_ExecutionStopped = $null }
 
-Describe 'the rule: 15 minutes after the last beat, 30 minutes when it never beat' {
+Describe 'the rule: 15 minutes after the last beat, 30 minutes when it never beat' -Tag 'none' {
     It 'the numbers are the agreed ones' {
         $c = Get-SIExecutionLivenessContract
         $c.BeatStaleMinutes | Should -Be 15; $c.NeverBeatGraceMinutes | Should -Be 30; $c.FallbackHours | Should -Be 6

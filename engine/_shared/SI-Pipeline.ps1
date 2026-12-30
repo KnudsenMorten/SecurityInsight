@@ -44,8 +44,13 @@ $script:SIPipeline = @{
     DefaultId       = 'daily'
     DefaultName     = 'Daily pipeline'
     LockStaleMinutes = 15
-    # an update that waits and never starts holds new runs back for this long after the last run ended, then one run goes first
+    # an update that waits and never starts holds new runs back for this long, then one run goes first. Counted from the moment
+    # the runner let go of the install after its last run (Get-SIPipelineUpdateLetGo: after the copies the pages read, which can
+    # take hours), or from the last writing of the wait mark when that is later
     UpdateStartHours = 2
+    # an update that has waited longer than this: only the moment the runner let go counts, a mark written again moves nothing
+    UpdateOldHours   = 24
+    UpdateLetGoName  = 'UpdateHandOff'
     # a RUN that has ended (#700: Cancelled = ended on purpose by a person or by the updater -- never resumed)
     RunFinished     = @('Succeeded', 'Failed', 'Stopped', 'Cancelled')
     # THE SOURCES: the Collect steps that each read one family of sources and write its records. A failed one is a DROPOUT
@@ -1083,19 +1088,24 @@ function ConvertFrom-SIPipelineRequestRow {
 # ---- Pro: cfg.PipelineLock + cfg.PipelineQueue over the (sql, params, mode) -Invoke seam ----------------------------
 function Get-SIPipelineSqlText {
     <# The T-SQL of the Pro lock + queue (one place; the LocalSql test runs it against sql\si-pro-settings.sql). #>
-    param([Parameter(Mandatory)][ValidateSet('Acquire', 'Heartbeat', 'Release', 'Lock', 'ReleaseRun', 'Enqueue', 'EnqueueExecution', 'Next', 'MarkRunning', 'MarkDone', 'Cancel', 'List')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Acquire', 'Heartbeat', 'Release', 'Lock', 'ReleaseRun', 'Enqueue', 'EnqueueExecution', 'Next', 'MarkRunning', 'MarkDone', 'Cancel', 'List', 'Closed')][string]$Name)
     switch ($Name) {
         'Acquire' { @'
 IF OBJECT_ID(N'cfg.PipelineLock') IS NULL BEGIN SELECT CAST(NULL AS nvarchar(128)) AS Holder, CAST(NULL AS nvarchar(200)) AS What, CAST(NULL AS datetime2) AS AcquiredUtc, CAST(NULL AS datetime2) AS HeartbeatUtc, CAST(NULL AS nvarchar(128)) AS PreviousHolder, -1 AS Mine; RETURN; END
 SET XACT_ABORT ON;
+-- 3.1.121: the session that rebuilds an index of a large table in one go lives (it runs, or the database undoes it): the lock is not
+-- taken, however old its heartbeat is (SI-IndexBuild.ps1 SIPartitionBuildAppLock, the same name). Not readable = as before 3.1.121
+DECLARE @build bit = 0;
+BEGIN TRY SET @build = CASE WHEN APPLOCK_TEST(N'public', N'SecurityInsight.PartitionBuild', N'Exclusive', N'Session') = 0 THEN 1 ELSE 0 END; END TRY BEGIN CATCH SET @build = 0; END CATCH;
 BEGIN TRAN;
 IF NOT EXISTS (SELECT 1 FROM cfg.PipelineLock WITH (UPDLOCK, HOLDLOCK) WHERE LockId = N'install') INSERT cfg.PipelineLock (LockId) VALUES (N'install');
 DECLARE @prev nvarchar(128) = (SELECT Holder FROM cfg.PipelineLock WITH (UPDLOCK, HOLDLOCK) WHERE LockId = N'install');
+
 UPDATE cfg.PipelineLock
    SET Holder = @Holder, What = @What, FlowRunId = NULL,
        AcquiredUtc = CASE WHEN Holder = @Holder THEN AcquiredUtc ELSE SYSUTCDATETIME() END, HeartbeatUtc = SYSUTCDATETIME()
- WHERE LockId = N'install' AND (Holder IS NULL OR Holder = @Holder OR HeartbeatUtc IS NULL OR HeartbeatUtc < DATEADD(minute, -@StaleMinutes, SYSUTCDATETIME()));
-SELECT Holder, What, AcquiredUtc, HeartbeatUtc, CASE WHEN @prev = @Holder THEN NULL ELSE @prev END AS PreviousHolder, CASE WHEN Holder = @Holder THEN 1 ELSE 0 END AS Mine
+ WHERE LockId = N'install' AND (Holder = @Holder OR (@build = 0 AND (Holder IS NULL OR HeartbeatUtc IS NULL OR HeartbeatUtc < DATEADD(minute, -@StaleMinutes, SYSUTCDATETIME()))));
+SELECT Holder, CASE WHEN @build = 1 AND ISNULL(Holder, N'') <> @Holder THEN N'the database still runs or undoes the rebuild of a large table''s index' ELSE What END AS What, AcquiredUtc, HeartbeatUtc, CASE WHEN @prev = @Holder THEN NULL ELSE @prev END AS PreviousHolder, CASE WHEN Holder = @Holder THEN 1 ELSE 0 END AS Mine
   FROM cfg.PipelineLock WHERE LockId = N'install';
 COMMIT;
 '@ }
@@ -1164,6 +1174,8 @@ SELECT @id AS Id, N'Queued' AS Outcome;
         # older code that outlived its stop or an update never starts the next queued run
         'MarkRunning' { "EXEC sys.sp_set_session_context @key = N'si.pipeline.holder', @value = @Holder; UPDATE cfg.PipelineQueue SET State = N'Running', FlowRunId = @FlowRunId, StartedUtc = SYSUTCDATETIME() WHERE Id = @Id AND State = N'Queued'; SELECT @@ROWCOUNT AS Taken;" }
         'MarkDone' { "UPDATE cfg.PipelineQueue SET State = N'Done', Outcome = @Outcome, EndedUtc = SYSUTCDATETIME() WHERE Id = @Id AND State IN (N'Queued', N'Running');" }
+        # when the runner of a run was done with it (its request closed: after the run's end AND the end-of-run work)
+        'Closed' { "IF OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL SELECT MAX(EndedUtc) AS ClosedUtc FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND FlowRunId = @FlowRunId AND State = N'Done';" }
         'Cancel' { "UPDATE cfg.PipelineQueue SET State = N'Cancelled', CancelledBy = @By, EndedUtc = SYSUTCDATETIME() WHERE Id = @Id AND State = N'Queued'; SELECT @@ROWCOUNT AS Cancelled;" }
         'List' { "IF OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL SELECT Id, Scope, Target, Trg, RequestedBy, RequestedUtc, SlotUtc, Note, State, FlowRunId, Outcome FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND State IN (N'Queued', N'Running') ORDER BY Id;" }
     }
@@ -1317,6 +1329,7 @@ function New-SIPipelineSqlControl {
         MarkRunning = { param($Id, $FlowRunId, $Holder) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'MarkRunning') @{ Id = [long]$Id; FlowRunId = [string]$FlowRunId; Holder = [string]$Holder } 'reader' | ConvertTo-SIJobFlowSqlRows); ($r.Count -and [int]$r[0].Taken -gt 0) }
         MarkDone = { param($Id, $Outcome) $null = & $this.Invoke (Get-SIPipelineSqlText 'MarkDone') @{ Id = [long]$Id; Outcome = [string]$Outcome } 'nonquery' }
         Cancel = { param($Id, $By) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Cancel') @{ Id = [long]$Id; By = [string]$By } 'reader' | ConvertTo-SIJobFlowSqlRows); ($r.Count -and [int]$r[0].Cancelled -gt 0) }
+        ClosedUtc = { param($FlowRunId) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Closed') @{ FlowRunId = [string]$FlowRunId } 'reader' | ConvertTo-SIJobFlowSqlRows)[0]; if ($r -and $r.ClosedUtc -and $r.ClosedUtc -isnot [System.DBNull]) { [datetime]::SpecifyKind([datetime]$r.ClosedUtc, 'Utc') } else { $null } }
         List = { @(& $this.Invoke (Get-SIPipelineSqlText 'List') @{} 'reader' | ConvertTo-SIJobFlowSqlRows | ForEach-Object { ConvertFrom-SIPipelineRequestRow $_ }) }
     }
 }
@@ -1507,26 +1520,89 @@ function Get-SIPipelineUpdateStart {
         that had nothing to do at its hour or a run that stepped aside installs nothing and must not use the mark up; an execution whose
         template is not in the answer counts, as before. One pending-update start per mark, so never a loop. -Executions: the
         updater job's executions (ARM shape). Returns @{ Start; Running (an execution for it runs now: hold, start nothing); Text }.
+        -Waits may carry LetGoUtc (the drain: when the runner let go of the install after its last run). Then only a start since
+        that moment has used the mark up: one new start per run that ended, also for a mark the updater kept because its last try
+        did not get through -- still never a loop, a run goes in between. A start that found an EARLIER execution of the updater
+        still going only stepped aside for it (container\updater\Start-SIUpdater.ps1): it never uses the mark up.
     #>
     param([Parameter(Mandatory)]$Waits, [AllowEmptyCollection()][object[]]$Executions = @())
     $set = ([datetime]$Waits.SetUtc).ToUniversalTime()
-    foreach ($e in @($Executions | Where-Object { $_ })) {
+    $from = $set
+    if ($Waits.PSObject.Properties['LetGoUtc'] -and $Waits.LetGoUtc) { $lg = ([datetime]$Waits.LetGoUtc).ToUniversalTime(); if ($lg -gt $from) { $from = $lg } }
+    $all = @(foreach ($e in @($Executions | Where-Object { $_ })) {
         $p = if ($e.PSObject.Properties['properties']) { $e.properties } else { $e }
-        $t = $null
+        $t = $null; $end = $null
         if ($p.PSObject.Properties['startTime'] -and "$($p.startTime)".Trim()) { try { $t = ([datetime]$p.startTime).ToUniversalTime() } catch { $t = $null } }
-        if (-not $t -or $t -lt $set) { continue }
-        $st = [string]$p.status
-        if ($st -in @('Running', 'Processing') -and -not ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim())) {
-            return [pscustomobject]@{ Start = $false; Running = $true; Text = ('the updater is already running for it ({0})' -f [string]$e.name) }
-        }
+        if (-not $t) { continue }
+        if ($p.PSObject.Properties['endTime'] -and "$($p.endTime)".Trim()) { try { $end = ([datetime]$p.endTime).ToUniversalTime() } catch { $end = $t } }
+        [pscustomobject]@{ Name = [string]$e.name; P = $p; Start = $t; End = $end; Status = [string]$p.status; Runs = (([string]$p.status -in @('Running', 'Processing')) -and ($null -eq $end)) }
+    })
+    # one that runs now is told first, wherever it stands in the list
+    foreach ($x in $all) {
+        if ($x.Runs -and $x.Start -ge $set) { return [pscustomobject]@{ Start = $false; Running = $true; Text = ('the updater is already running for it ({0})' -f $x.Name) } }
+    }
+    foreach ($x in $all) {
+        if ($x.Start -lt $from -or $x.Runs) { continue }
+        $p = $x.P; $st = $x.Status
+        # (the same second: the lower name is the earlier; one that started more than 6 hours before is a leftover, as the updater judges it)
+        $aside = @($all | Where-Object { ($_.Name -cne $x.Name) -and (($_.Start -lt $x.Start) -or (($_.Start -eq $x.Start) -and ([string]::CompareOrdinal($_.Name, $x.Name) -lt 0))) -and (($x.Start - $_.Start).TotalHours -le 6) -and ($_.Runs -or ($_.End -and ($_.End -gt $x.Start))) })
+        if ($aside.Count) { continue }
         $tpl = if ($p.PSObject.Properties['template']) { $p.template } else { $null }
         if ($tpl -and $tpl.PSObject.Properties['containers'] -and @($tpl.containers | Where-Object { $_ }).Count) {
             $mode = @(@($tpl.containers)[0].env | Where-Object { $_ -and [string]$_.name -ceq 'SI_UPDATER_MODE' } | ForEach-Object { [string]$_.value })[0]
             if ("$mode".Trim() -ine 'pending-update') { continue }
         }
-        return [pscustomobject]@{ Start = $false; Running = $false; Text = ('the updater ran for it ({0}, {1}) and left it -- its log says why' -f [string]$e.name, $(if ($st) { $st.ToLowerInvariant() } else { 'ended' })) }
+        return [pscustomobject]@{ Start = $false; Running = $false; Text = ('the updater ran for it ({0}, {1}) and left it -- its log says why' -f $x.Name, $(if ($st) { $st.ToLowerInvariant() } else { 'ended' })) }
     }
     [pscustomobject]@{ Start = $true; Running = $false; Text = '' }
+}
+
+function Get-SIPipelineUpdateLetGo {
+    <#
+        When did the pipeline runner let go of the install after its last run? The first time it asks for a waiting update after
+        that run -- at the end of the run's last work (the copies the pages read), also when that runner's image had been
+        replaced meanwhile; or at the first wake-up after it when that runner stopped before -- is noted in cfg.InstallState 'UpdateHandOff' as '<flow run id>|<UTC>'; every later
+        wake-up reads the same time until another run has ended. Called under the install's lock (one writer). Returns the time, or
+        $null when it could not be read or noted: the caller then counts from the run's own end, so a run is never held for ever.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [AllowEmptyString()][string]$FlowRunId = '', $EndedUtc, [Parameter(Mandatory)][datetime]$NowUtc)
+    try {
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $now = $NowUtc.ToUniversalTime(); $now = $now.AddTicks(-($now.Ticks % [TimeSpan]::TicksPerSecond))   # (whole seconds, as Azure gives a start)
+        $ended = $null; if ($EndedUtc) { $ended = ConvertTo-SIExecLiveUtc $EndedUtc }
+        $v = [string](& $Invoke "SET NOCOUNT ON; SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN NULL ELSE (SELECT TOP (1) Value FROM cfg.InstallState WHERE Name = N'$($script:SIPipeline.UpdateLetGoName)') END;" @{} 'scalar')
+        $i = $v.LastIndexOf('|')
+        if ($i -ge 0 -and $v.Substring(0, $i) -ceq $FlowRunId) {
+            $at = ConvertTo-SIExecLiveUtc $v.Substring($i + 1)
+            # noted before the run's own end (a run that was taken up again), or ahead of now: noted anew
+            if ($at -and $at -le $now -and -not ($ended -and $ended -le $now -and $at -lt $ended.AddSeconds(-1))) { return $at }
+        }
+        $new = '{0}|{1}' -f $FlowRunId, $now.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)
+        $n = & $Invoke "SET NOCOUNT ON; DECLARE @n int = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL BEGIN UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-flow' WHERE Name = N'$($script:SIPipeline.UpdateLetGoName)'; SET @n = @@ROWCOUNT; IF @n = 0 BEGIN INSERT cfg.InstallState (Name, Value, UpdatedBy) SELECT N'$($script:SIPipeline.UpdateLetGoName)', @Value, N'caj-si-flow' WHERE NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'$($script:SIPipeline.UpdateLetGoName)'); SET @n = @@ROWCOUNT; END END; SELECT @n;" @{ Value = $new } 'scalar'
+        if ([int]$n -ge 1) { return $now }
+        $null
+    } catch { $null }
+}
+
+function Test-SIPipelineUpdateLate {
+    <#
+        PURE. Has a waiting update had its time to start, so that ONE run goes first? -Waits (SinceUtc, SetUtc, Kind), -LetGoUtc (Get-
+        SIPipelineUpdateLetGo), -LastRun, -NowUtc. True UpdateStartHours after the runner let go of the install, or after the mark
+        was last written when that is later; for an update that has waited more than UpdateOldHours only the let-go counts. Without
+        -LetGoUtc: the hours since both the mark and the last run's end (no ended run: the mark alone).
+    #>
+    param([Parameter(Mandatory)]$Waits, $LetGoUtc, $LastRun, [Parameter(Mandatory)][datetime]$NowUtc)
+    if ([string]$Waits.Kind -eq 'store' -or -not $Waits.SetUtc) { return $false }
+    $now = $NowUtc.ToUniversalTime(); $set = ([datetime]$Waits.SetUtc).ToUniversalTime(); $h = [double]$script:SIPipeline.UpdateStartHours
+    if ($LetGoUtc) {
+        $from = ([datetime]$LetGoUtc).ToUniversalTime()
+        $old = [bool]($Waits.SinceUtc -and ($now - ([datetime]$Waits.SinceUtc).ToUniversalTime()).TotalHours -gt [double]$script:SIPipeline.UpdateOldHours)
+        if ((-not $old) -and ($set -gt $from) -and ($set -le $now)) { $from = $set }
+        return [bool]($from.AddHours($h) -le $now)
+    }
+    # no ended run on record (a new installation) = counted from the mark alone: a start that always fails never holds the first run for ever
+    $ended = if ($LastRun -and $LastRun.EndedUtc) { ([datetime]$LastRun.EndedUtc).ToUniversalTime() } else { $null }
+    [bool](($set.AddHours($h) -le $now) -and ((-not $ended) -or ($ended.AddHours($h) -le $now)))
 }
 
 function Get-SIPipelineEndOfRunUpdateFirst {
@@ -1854,9 +1930,10 @@ function Invoke-SIPipelineDrain {
              $BeforeStart right before its start), so the update's run gate finds the install free and installs instead of
              deferring on this runner's lock; a start that fails after that release ends the wake-up (the next one asks for the updater
              again: the wait mark stays until the updater itself holds the lock, so no new run starts in between). NEVER A
-             STANDSTILL: the mark was set and the last run ended more than UpdateStartHours ago, and no updater has been seen since the
-             mark (-StartUpdate's answer without Seen) -- it is asked for once more under the lock, and ONE run goes first whatever
-             the sending said; the update waits for that run, and the hours count anew from its end;
+             STANDSTILL: UpdateStartHours have passed since the runner let go of the install after its last run (-UpdateLetGo) and since the
+             mark was last written (an update that waits more than UpdateOldHours: only the first), and no updater has been seen
+             (-StartUpdate's answer without Seen) -- it is asked for once more under the lock, and ONE run goes first whatever
+             the sending said; the update waits for that run, and the hours count anew when the runner has let go after it;
           then the queued requests run one after the other, oldest first, until the queue is empty; the lock is beaten
              on every save;
           5. the lock is released.
@@ -1865,7 +1942,8 @@ function Invoke-SIPipelineDrain {
         runs, else why; a failing check never stops the pipeline), -CodeCurrent { } ($false once an update has replaced the
         code this runner runs; a failing check counts as current), -UpdateWaits { } ($null = no update waits, else
         @{ Kind run | store; SinceUtc; SetUtc; Reason }; a failing check holds nothing back), -StartUpdate { param($Waits, $BeforeStart) }
-        (@{ Started; Text; Seen = an execution of the updater started since the mark }), -Now, -Log.
+        (@{ Started; Text; Seen = an execution of the updater started since the mark }), -UpdateLetGo { param($FlowRunId, $EndedUtc,
+        $NowUtc) } (when the runner let go of the install after that run, Get-SIPipelineUpdateLetGo; $null / absent = the run's end), -Now, -Log.
         A RUNNER NEVER STARTS A NEW RUN ON REPLACED CODE: one execution drains the queue, and a long run outlives an update
         (the update never stops a running pipeline; since 2026-10-23 it waits for it). Before it takes ANOTHER request after a run it did, it asks -CodeCurrent;
         replaced = it ends here and the next wake-up -- a new execution, on the installed version -- takes the queue (live
@@ -1885,6 +1963,7 @@ function Invoke-SIPipelineDrain {
         # 2026-10-23: the updater waits for the pipeline (its wait mark) / start it (step 4c)
         [scriptblock]$UpdateWaits,
         [scriptblock]$StartUpdate,
+        [scriptblock]$UpdateLetGo,
         # live 2026-10-19: { param($Run) } -- the last run is CANCELLED (final): its steps still open are stopped and closed
         # (Close-SIJobFlowCancelledRun); a failing close never stops the wake-up
         [scriptblock]$CloseCancelled,
@@ -2026,15 +2105,24 @@ function Invoke-SIPipelineDrain {
         # 4c. an update waits for the pipeline (owner 2026-10-23): no NEW run -- the updater is started first; a wait of kind
         # 'store' starts it and holds nothing back; a start that did not happen, or an updater that already ran for this
         # mark and left it, is said and the queue runs (never a block). Returns $true = hold the queue (this wake-up ends).
-        # once per mark in a wake-up: the same mark (its SetUtc) asked again after a run gets the answer it had (no second start)
+        # once per mark in a wake-up: the same mark (its SetUtc) asked again gets the answer it had (no second start) -- unless a run
+        # ended in between (the let-go is another): an update that waits is then asked for again
         $hand = @{ Started = ''; Mark = $null; Hold = $false; Released = $false }
         $handOff = {
             if (-not $UpdateWaits) { return $false }
             $wt = $null
-            try { $wt = & $UpdateWaits } catch { & $Log 'WARN' ('whether an update waits for the pipeline could not be read ({0}) -- the queue runs. An update may be waiting: it is then installed after this run' -f $_.Exception.Message); return $false }
+            try { $wt = & $UpdateWaits } catch { & $Log 'WARN' ('whether an update waits for the pipeline could not be read ({0}) -- {1}' -f $_.Exception.Message, $(if ($runs.Count) { 'this wake-up starts no further run; the next one asks again' } else { 'the queue runs. An update may be waiting: it is then installed after this run' })); return [bool]$runs.Count }
             if (-not $wt) { return $false }
-            if ($null -ne $hand.Mark -and $wt.SetUtc -and ([datetime]$wt.SetUtc).ToUniversalTime() -eq $hand.Mark) { return $hand.Hold }
-            $hand.Mark = $(if ($wt.SetUtc) { ([datetime]$wt.SetUtc).ToUniversalTime() } else { [datetime]::MinValue }); $hand.Hold = $false
+            # when the runner let go of the install after its last run (noted at the first ask after it, under the lock)
+            $nowU = ([datetime](& $Now)).ToUniversalTime(); $lr = $null; $letGo = $null
+            if ([string]$wt.Kind -ne 'store') {
+                try { $lr = & $LoadLast } catch { $lr = $null }
+                if ($UpdateLetGo) { try { $letGo = & $UpdateLetGo $(if ($lr) { [string]$lr.FlowRunId } else { '' }) $(if ($lr) { $lr.EndedUtc } else { $null }) $nowU } catch { $letGo = $null } }
+            }
+            $wt | Add-Member -NotePropertyName LetGoUtc -NotePropertyValue $letGo -Force
+            $markKey = '{0}|{1}' -f $(if ($wt.SetUtc) { ([datetime]$wt.SetUtc).ToUniversalTime().Ticks } else { 0 }), $(if ($letGo) { ([datetime]$letGo).Ticks } else { 0 })
+            if ($null -ne $hand.Mark -and $wt.SetUtc -and $markKey -eq $hand.Mark) { return $hand.Hold }
+            $hand.Mark = $markKey; $hand.Hold = $false
             # #1129 (live 2026-11-05, ring 0): the updater is started only AFTER this runner has released the install's lock.
             # Before, the lock was released in this function's finally -- after the start -- so the updater's run gate could
             # find "the pipeline runner holds the install" and defer again, leaving a new mark that only the NEXT wake-up acts
@@ -2042,11 +2130,13 @@ function Invoke-SIPipelineDrain {
             # of kind 'store' holds no run back, so its lock is kept (the queue may still run under it).
             $relCtl = $Control; $relHolder = $Holder; $relHand = $hand; $relLog = $Log
             $releaseFirst = $null
-            # judged by the outcome: hours after the mark and after the last run's end no updater has started (below) = one run goes first
+            # judged by the outcome: hours after the runner let go of the install no updater has started (below) = one run goes first
             $late = $false
+            # no note of the let-go (no reader for it) = when the last run's request was closed; a runner that just did a run is never late: it
+            # asks for the updater here for the first time
             try {
-                $lr = & $LoadLast; $cut = ([datetime](& $Now)).ToUniversalTime().AddHours(-$script:SIPipeline.UpdateStartHours)
-                $late = [bool]([string]$wt.Kind -ne 'store' -and $wt.SetUtc -and $lr -and $lr.EndedUtc -and ([datetime]$wt.SetUtc).ToUniversalTime() -le $cut -and ([datetime]$lr.EndedUtc).ToUniversalTime() -le $cut)
+                if (-not $letGo -and $lr -and $lr.EndedUtc -and $Control.PSObject.Methods['ClosedUtc']) { try { $letGo = $Control.ClosedUtc([string]$lr.FlowRunId) } catch { $letGo = $null } }
+                $late = [bool]($runs.Count -eq 0 -and (Test-SIPipelineUpdateLate -Waits $wt -LetGoUtc $letGo -LastRun $lr -NowUtc $nowU))
             } catch { $late = $false }
             if ([string]$wt.Kind -ne 'store' -and -not $late) {
                 $releaseFirst = {
@@ -2056,16 +2146,23 @@ function Invoke-SIPipelineDrain {
             }
             $st = $null
             if ($StartUpdate) {
-                try { $st = & $StartUpdate $wt $releaseFirst } catch { $st = [pscustomobject]@{ Started = $false; Text = ('the updater could not be started ({0})' -f $_.Exception.Message) } }
+                try { $st = & $StartUpdate $wt $releaseFirst } catch { $st = [pscustomobject]@{ Started = $false; Failed = $true; Text = ('the updater could not be started ({0})' -f $_.Exception.Message) } }
             } else { $st = [pscustomobject]@{ Started = $false; Text = 'this runner cannot start the updater' } }
             if ($late -and -not ($st -and $st.PSObject.Properties['Seen'] -and $st.Seen)) {
                 & $Log 'WARN' ('an update of SecurityInsight has waited since {0:yyyy-MM-dd HH:mm}Z and did not start ({1}) -- a run goes first, and the update follows it' -f ([datetime]$wt.SinceUtc).ToUniversalTime(), $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))
-                $hand.Mark = $null   # asked again after that run: the hours count anew from its end
+                $hand.Mark = $null   # asked again after that run: the hours count anew once the runner has let go after it
                 return $false
             }
             if ($hand.Released -and -not ($st -and $st.Started)) {
                 # the lock is given up already: this runner takes nothing more -- the next wake-up runs the queue (or starts the updater)
                 & $Log 'WARN' ('an update of SecurityInsight waits for the pipeline, but {0} -- the install''s lock was released for it, so what waits in the queue starts on the next wake-up' -f $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))
+                $hand.Hold = $true
+                return $true
+            }
+            # 3.1.123: ONE failed read or start is no answer of the updater -- no run overtakes the update for it; the next wake-up asks again, and after the
+            # hours above one run goes first (never a standstill)
+            if ([string]$wt.Kind -ne 'store' -and $wt.SetUtc -and -not $late -and $st -and $st.PSObject.Properties['Failed'] -and $st.Failed) {
+                & $Log 'WARN' ('an update of SecurityInsight waits for the pipeline, but {0} -- no new run starts in this wake-up; the next one asks again' -f $st.Text)
                 $hand.Hold = $true
                 return $true
             }
@@ -2081,7 +2178,8 @@ function Invoke-SIPipelineDrain {
                 $hand.Hold = $true
                 return $true
             }
-            & $Log 'WARN' ('an update of SecurityInsight waits for the pipeline{0}, but {1} -- the queue runs on the installed build; the updater waits again for that run' -f $since, $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))
+            # (nothing waits in the queue: no run goes first now, so no warning at every wake-up)
+            & $Log $(if ($nq) { 'WARN' } else { 'INFO' }) ('an update of SecurityInsight waits for the pipeline{0}, but {1} -- the queue runs on the installed build; the updater waits again for that run' -f $since, $(if ($st -and $st.Text) { $st.Text } else { 'the updater was not started' }))
             $false
         }
         if (& $handOff) {
@@ -2092,6 +2190,10 @@ function Invoke-SIPipelineDrain {
         $direct = @($queued | Where-Object { [long]$_.Id -eq 0 })   # an older Pro database: no queue table
         $n = 0
         while ($n -lt $MaxRuns) {
+            # never a NEW run while an update waits: the update that waited for the run this execution just did goes first. ASKED BEFORE THE
+            # CODE CHECK BELOW (3.1.123, live 2026-12-27: a new image had replaced this runner's during a 42-hour run; it ended there,
+            # the updater was not asked for, and the next wake-up started the next long run)
+            if ($runs.Count -gt 0 -and (& $handOff)) { break }
             # never a NEW run on replaced code: after a run this execution did, an update may have replaced its code
             if ($runs.Count -gt 0 -and $CodeCurrent) {
                 $cur = $true
@@ -2101,8 +2203,6 @@ function Invoke-SIPipelineDrain {
                     break
                 }
             }
-            # never a NEW run while an update waits: the update that waited for the run this execution just did goes first
-            if ($runs.Count -gt 0 -and (& $handOff)) { break }
             # OPEN-04: a change without a verified signed request holds every NEW run (never the resume above)
             if ($StartHold) {
                 $hold = ''

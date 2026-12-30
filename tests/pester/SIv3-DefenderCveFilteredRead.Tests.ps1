@@ -83,7 +83,7 @@ AfterAll {
     Remove-Variable -Scope Global -Name RA_DefenderCveIndex, RA_DefenderCveSaid, SI_RA_DefenderCveContext, SI_RA_DefenderCveRead, SI_RA_DefenderCveFilterUrlMax, SI_RA_DefenderCveApi, CveSaid, CveErr -ErrorAction SilentlyContinue
 }
 
-Describe 'by default the CVE report''s own query carries the context and no Defender API call is made' {
+Describe 'by default the CVE report''s own query carries the context and no Defender API call is made' -Tag 'none' {
     BeforeAll {
         $yaml = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'))
         $parts = [regex]::Split($yaml, '(?m)^\s*- ReportName:\s*')

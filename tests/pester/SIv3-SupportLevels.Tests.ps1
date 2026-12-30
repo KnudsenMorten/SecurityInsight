@@ -62,7 +62,7 @@ BeforeAll {
     }
 }
 
-Describe 'SupportLevels on the heartbeat' {
+Describe 'SupportLevels on the heartbeat' -Tag 'none' {
     It 'every identified heartbeat sends SupportLevels = ["none","read","troubleshoot","setup"], top level, exactly that name' {
         $x = Tick -Rows @()
         $x.R.Status | Should -Be 'sent'

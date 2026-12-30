@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe 'ROLL-HUNG-1 (a): a silent step past its bound is stopped and the roll goes on' {
+Describe 'ROLL-HUNG-1 (a): a silent step past its bound is stopped and the roll goes on' -Tag 'none' {
     It 'stops the one execution, reads it back, says it and raises si.pipeline.step-hung' {
         $r = Invoke-Check (New-Rows -AgeMin 333)
         @($r.Stopped).Count | Should -Be 1

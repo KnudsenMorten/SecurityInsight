@@ -67,7 +67,7 @@ BeforeAll {
                              Where-Object { $_.FullName -notmatch '[\\/](OUTPUT|logs|staging)[\\/]' })
 }
 
-Describe 'RuleSchemaCompliance' {
+Describe 'RuleSchemaCompliance' -Tag 'none' {
 
     Context 'the lint runs at all (#29 part 2 -- it did not)' {
 

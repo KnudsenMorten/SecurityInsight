@@ -37,7 +37,7 @@ BeforeAll {
     function script:Set-SecretSignIn { $global:SI_SPN_AppId = 'app-1'; $global:SI_SPN_TenantId = 'ten-1'; $global:SI_SPN_Secret = 's3cret' }
 }
 
-Describe 'SI Azure access -- the wrappers and their REST twins' {
+Describe 'SI Azure access -- the wrappers and their REST twins' -Tag 'none' {
 
 BeforeEach {
     $script:keep = @{}

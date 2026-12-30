@@ -90,7 +90,7 @@ BeforeAll {
     }
 }
 
-Describe '#1096 the install: a producer of a pipeline step is created Manual' {
+Describe '#1096 the install: a producer of a pipeline step is created Manual' -Tag 'none' {
     It 'pipeline mode: the producer is Manual, its cron remembered in si-disabled-cron; schedules mode: its cron' {
         $flowPlan = Get-SIBootstrapTriggerPlan -Engine 'endpoint' -Mode flow -Cron '0 4 * * *' -Map $script:Map
         $p = Get-SIBootstrapProducerTriggerPlan -TriggerPlan $flowPlan -Cron '0 4 * * *'

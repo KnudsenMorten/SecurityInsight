@@ -2,6 +2,7 @@ using System.Net;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Extensions.Caching.Memory;
+using SI.Management.Core.Licensing;
 using SI.Management.Web.Changes;
 using SI.Management.Web.Navigation;
 
@@ -112,10 +113,14 @@ public static class ProFeatures
     /// The "part of SecurityInsight Pro" page for a feature.
     public static string ProOnlyUrl(string feature) => "/ProOnly?feature=" + Uri.EscapeDataString(feature);
 
-    /// The one sentence a refused request carries. -why: an installed licence that does not count (<see cref="IProLicence.WhyNotAsync"/>);
-    /// null = there is none.
+    /// The licence was never read since the start and cannot be read now -- not known, so never "needs Pro".
+    public const string NotReadText = "The licence can't be read just now, try again in a minute. Nothing was done.";
+
+    /// The one sentence a refused request carries. -why: an installed licence that does not count, or one that is not known
+    /// (<see cref="IProLicence.WhyNotAsync"/>); null = there is none.
     public static string RefusalText(string feature, string? why = null) =>
-        (Titles.TryGetValue(feature, out var t) ? t : feature) + " is part of SecurityInsight Pro: "
+        why == NotReadText ? NotReadText
+        : (Titles.TryGetValue(feature, out var t) ? t : feature) + " is part of SecurityInsight Pro: "
         + (string.IsNullOrEmpty(why) ? "this installation has no Pro licence, so nothing was done." + InstalledLicence.LicenceRoute : "nothing was done. " + why);
 }
 
@@ -123,53 +128,65 @@ public static class ProFeatures
 /// Is this installation licensed for the paid features? The installed licence as the updater verified it
 /// (cfg.InstallState 'Licence', <see cref="InstalledLicenceReader"/>) -- the same record and the same rule as the header's
 /// Licence group (<see cref="LicenceDimension.Of"/>: Pro while the licence is valid, ends soon or is in grace, AND its signed
-/// sku names a Pro edition). DENY BY DEFAULT: no record, a record that does not read, a database that does not answer =
-/// not Pro. Kept for a minute (the licence is verified nightly).
+/// sku names a Pro edition). DENY BY DEFAULT: no record or one that is no licence = not Pro; a database that does not answer = the last
+/// record that WAS read, judged against today again (3.1.122), and none read since the start = not known: refused, in its own words.
+/// Kept for a minute (the licence is verified nightly).
 /// </summary>
 public interface IProLicence
 {
     Task<bool> IsProAsync(CancellationToken ct);
+    /// Pro, not Pro, or not known (it could not be read, and was not since the start).
+    async Task<LicenceAnswer> AnswerAsync(CancellationToken ct) => await IsProAsync(ct) ? LicenceAnswer.Pro : LicenceAnswer.NotPro;
+
     /// The Licence card's own sentence (<see cref="InstalledLicence.NextStep"/>) when a licence IS installed and does not count: it has
-    /// ended, does not verify, or is for another tenant. The licence could not be read: <see cref="InstalledProLicence.NotReadText"/>
-    /// (not known is never "no licence"). Null = anything else (none installed, or it counts).
+    /// ended, does not verify, or is for another tenant. Not known: <see cref="ProFeatures.NotReadText"/> (never "no licence").
+    /// Null = anything else (none installed, or it counts).
     Task<string?> WhyNotAsync(CancellationToken ct) => Task.FromResult<string?>(null);
 }
 
-public sealed class InstalledProLicence(InstalledLicenceReader reader, IMemoryCache cache, ILogger<InstalledProLicence> log) : IProLicence
+public sealed class InstalledProLicence(InstalledLicenceReader reader, IMemoryCache cache, ILogger<InstalledProLicence> log, TimeProvider? clock = null) : IProLicence
 {
     public const string CacheKey = "si:licence:pro";
     public static readonly TimeSpan Keep = TimeSpan.FromMinutes(1);
 
-    public async Task<bool> IsProAsync(CancellationToken ct)
+    private sealed record LastRead(InstalledLicence? Licence);
+    private volatile LastRead? _last;
+
+    public async Task<bool> IsProAsync(CancellationToken ct) => await AnswerAsync(ct) == LicenceAnswer.Pro;
+
+    public async Task<LicenceAnswer> AnswerAsync(CancellationToken ct)
     {
-        if (cache.TryGetValue(CacheKey, out bool known)) return known;
-        var pro = false;
-        string? why = null;
+        if (cache.TryGetValue(CacheKey, out LicenceAnswer known)) return known;
+        var today = Today;
+        LicenceAnswer answer;
         try
         {
             var (licence, garbled) = await reader.ReadRecordAsync(ct);
-            pro = Decide(licence, DateTime.UtcNow);
-            why = pro ? null : garbled ? NotReadText : WhyNot(licence, DateTime.UtcNow);
+            // a record that does not read as a licence is not known either, never "none recorded"
+            if (garbled) throw new InvalidDataException("The recorded licence does not read as one.");
+            _last = new LastRead(licence); answer = Of(licence, today);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // could not read = not Pro (deny by default); said in the log, never an error page
-            log.LogWarning(ex, "The installed licence could not be read; the paid features are refused until it can.");
-            pro = false;
-            why = NotReadText;
+            // the last record that WAS read, for as long as that licence itself is in force; never read = not known (refused). Said in
+            // the log, never an error page
+            var last = _last;
+            answer = last is null ? LicenceAnswer.Unknown : Of(last.Licence, today);
+            if (last is null) log.LogWarning(ex, "The installed licence could not be read, and it was not since the start; the paid features are refused until it can.");
+            else log.LogWarning(ex, "The installed licence could not be read; the last one that was read applies (licence {LicenceId}, answer {Answer}), for as long as it is in force.", last.Licence?.LicenceId, answer);
         }
-        cache.Set(WhyKey, why, Keep);
-        cache.Set(CacheKey, pro, Keep);
-        return pro;
+        cache.Set(CacheKey, answer, Keep);
+        return answer;
     }
 
-    private const string WhyKey = CacheKey + ":why";
+    private DateTime Today => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
 
-    /// 3.1.122: the third answer. The paid features stay refused until the licence is read again (asked anew after <see cref="Keep"/>).
-    public const string NotReadText = "The licence cannot be read just now, so it is not known whether Pro is included here. Try again in a few minutes.";
-
-    public async Task<string?> WhyNotAsync(CancellationToken ct) =>
-        await IsProAsync(ct) ? null : cache.TryGetValue(WhyKey, out string? why) ? why : null;
+    public async Task<string?> WhyNotAsync(CancellationToken ct) => await AnswerAsync(ct) switch
+    {
+        LicenceAnswer.Pro => null,
+        LicenceAnswer.Unknown => ProFeatures.NotReadText,
+        _ => WhyNot(_last?.Licence, Today)
+    };
 
     /// PURE. The sentence for Expired, Invalid and WrongTenant; null for every other state (their words stay as they were).
     public static string? WhyNot(InstalledLicence? licence, DateTime todayUtc)
@@ -179,6 +196,8 @@ public sealed class InstalledProLicence(InstalledLicenceReader reader, IMemoryCa
         return state is (LicenceState.Expired or LicenceState.Invalid or LicenceState.WrongTenant) ? licence.NextStep(state) : null;
     }
 
+    private static LicenceAnswer Of(InstalledLicence? licence, DateTime todayUtc) => Decide(licence, todayUtc) ? LicenceAnswer.Pro : LicenceAnswer.NotPro;
+
     /// PURE. Pro = a recorded licence whose dimension is not Community (valid / ends soon / in grace, a Pro sku); else not.
     public static bool Decide(InstalledLicence? licence, DateTime todayUtc) =>
         licence is not null && LicenceDimension.Of(licence, todayUtc) != LicenceDimension.Community;
@@ -187,7 +206,8 @@ public sealed class InstalledProLicence(InstalledLicenceReader reader, IMemoryCa
 /// <summary>
 /// THE SERVER-SIDE REFUSAL of a paid page without a Pro licence -- on every Razor page and every handler of it, GET and
 /// POST alike, before the handler runs. A page view (GET / HEAD) goes to the "part of SecurityInsight Pro" page; anything
-/// else is answered 403 with the reason (JSON for a script, a short page otherwise) and nothing is done.
+/// else is answered 403 with the reason (JSON for a script, a short page otherwise) and nothing is done. A licence that is not known
+/// (<see cref="LicenceAnswer.Unknown"/>) is answered 503 at the page's own address, so asking again after a minute is enough.
 /// </summary>
 public sealed class ProFeaturePageFilter(IProLicence licence) : IAsyncPageFilter
 {
@@ -196,12 +216,34 @@ public sealed class ProFeaturePageFilter(IProLicence licence) : IAsyncPageFilter
     public async Task OnPageHandlerExecutionAsync(PageHandlerExecutingContext context, PageHandlerExecutionDelegate next)
     {
         var feature = ProFeatures.ForPage(context.ActionDescriptor.ViewEnginePath);
-        if (feature is null || await licence.IsProAsync(context.HttpContext.RequestAborted)) { await next(); return; }
-        context.Result = Refuse(context.HttpContext.Request, feature, await licence.WhyNotAsync(context.HttpContext.RequestAborted));
+        if (feature is null) { await next(); return; }
+        var answer = await licence.AnswerAsync(context.HttpContext.RequestAborted);
+        if (answer == LicenceAnswer.Pro) { await next(); return; }
+        context.Result = Refuse(context.HttpContext.Request, feature, answer, await licence.WhyNotAsync(context.HttpContext.RequestAborted));
     }
 
-    public static IActionResult Refuse(HttpRequest request, string feature, string? why = null)
+    /// What the licence says for the refusal's words (the registered <see cref="IProLicence"/>; none registered = not Pro).
+    public static async Task<LicenceAnswer> AnswerAsync(HttpRequest request, CancellationToken ct) =>
+        request.HttpContext.RequestServices.GetService(typeof(IProLicence)) is IProLicence l ? await l.AnswerAsync(ct) : LicenceAnswer.NotPro;
+
+    private static ContentResult NotRead(HttpRequest request)
     {
+        request.HttpContext.Response.Headers.RetryAfter = "60";
+        var html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><title>Try again in a minute</title>"
+                 + "<link rel=\"stylesheet\" href=\"/css/site.css\" /></head><body><main id=\"main\"><h1>Try again in a minute</h1>"
+                 + $"<div class=\"notice warn\" role=\"alert\" data-licence-not-read=\"true\">{WebUtility.HtmlEncode(ProFeatures.NotReadText)}</div>"
+                 + "<p><a href=\"/\">Back to your start page</a></p></main></body></html>";
+        return new ContentResult { StatusCode = StatusCodes.Status503ServiceUnavailable, ContentType = "text/html; charset=utf-8", Content = html };
+    }
+
+    public static IActionResult Refuse(HttpRequest request, string feature, LicenceAnswer answer, string? why = null)
+    {
+        if (answer == LicenceAnswer.Unknown)
+        {
+            if (!request.Headers.Accept.ToString().Contains("application/json", StringComparison.OrdinalIgnoreCase)) return NotRead(request);
+            request.HttpContext.Response.Headers.RetryAfter = "60";
+            return new JsonResult(new { ok = false, retry = true, feature, message = ProFeatures.NotReadText }) { StatusCode = StatusCodes.Status503ServiceUnavailable };
+        }
         if (HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method)) return new RedirectResult(ProFeatures.ProOnlyUrl(feature));
         var message = ProFeatures.RefusalText(feature, why);
         if (request.Headers.Accept.ToString().Contains("application/json", StringComparison.OrdinalIgnoreCase))

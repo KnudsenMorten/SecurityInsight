@@ -1059,13 +1059,13 @@ function Invoke-SIBuiltInAuthFrontDataClean {
             if ($gs -eq 404) { $keys[$k] = 'none'; $lines.Add(('the earlier sign-in''s key {0} in {1}: none left' -f $k, $vault)); continue }
             if ($gs -eq 401 -or $gs -eq 403) { $keys[$k] = 'refused'; $warn.Add(('the earlier sign-in''s key {0} in {1}: not checked -- the Key Vault refused the updater (HTTP {2}); the update goes on' -f $k, $vault, $gs)); $support.Add($step); continue }
             if ($gs -lt 200 -or $gs -ge 300) { $keys[$k] = 'failed'; $warn.Add(('the earlier sign-in''s key {0} in {1}: not checked -- the Key Vault answered HTTP {2}; nothing was deleted, the next update checks again' -f $k, $vault, $gs)); continue }
-            # the web identity must hold no role on the key any more (the key-ring step removes it first)
+            # a key the web identity still holds a role on is kept (no right is taken away)
             if (-not "$VaultId".Trim() -or -not $id) { $lines.Add(('the earlier sign-in''s key {0}: kept -- id-si-web''s rights on it could not be read here' -f $k)); continue }
             $scope = '{0}/keys/{1}' -f $VaultId.Trim().TrimEnd('/'), $k
             $held = $null
             try { $held = @(Select-SIBuiltInAuthWebKeyAssignments -Assignments @(Get-SIBuiltInAuthProp (& $Arm 'GET' ("{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=principalId eq '{2}'" -f $scope, $RoleApiVersion, $id.PrincipalId) $null) @('value')) -PrincipalId $id.PrincipalId -KeyScope $scope) }
             catch { $lines.Add(('the earlier sign-in''s key {0}: kept -- id-si-web''s rights on it could not be read ({1})' -f $k, $_.Exception.Message)); continue }
-            if (@($held).Count) { $lines.Add(('the earlier sign-in''s key {0}: kept -- id-si-web still holds a role on it (the key-ring step takes that away first)' -f $k)); continue }
+            if (@($held).Count) { $lines.Add(('the earlier sign-in''s key {0}: kept -- id-si-web still holds a role on it (no right is taken away)' -f $k)); continue }
             if ($Mode -eq 'plan') { $keys[$k] = 'planned'; $lines.Add(('the earlier sign-in''s key {0} in {1}: would delete it (soft delete) -- nothing was deleted' -f $k, $vault)); continue }
             $d = & $KeyVault 'DELETE' $uri $null
             $ds = [int](0 + (Get-SIBuiltInAuthProp $d @('Status')))

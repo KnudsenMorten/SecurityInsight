@@ -19,7 +19,7 @@ BeforeAll {
     $script:Now = & $script:Utc '2026-12-05T10:00:00'
 }
 
-Describe '#1567 FLEET-STATUS-1 / RUN-HISTORY-1: LastRun.firstOfModel' {
+Describe '#1567 FLEET-STATUS-1 / RUN-HISTORY-1: LastRun.firstOfModel' -Tag 'database' {
     BeforeAll {
         $t0 = & $script:Utc '2026-12-05T01:00:00'
         $script:Run = [pscustomobject]@{ K = 'run'; Id = 'flow-20261205-0100'; S = 'Succeeded'; Trg = 'schedule'; FromStep = $null; Scope = 'pipeline'; T1 = $t0; T2 = $t0.AddHours(3); T3 = $null; N1 = $null; N2 = $null; Job = $null; Txt = $null; Ver = '3.1.83' }

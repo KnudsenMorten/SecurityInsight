@@ -17,7 +17,7 @@ BeforeAll {
     function Rec { param([hashtable]$P) [pscustomobject]$P }
 }
 
-Describe 'which tag sources can exclude an asset' {
+Describe 'which tag sources can exclude an asset' -Tag 'none' {
 
     It '🔴 MDE_MachineTags excludes -- the Defender-portal tag, and the source that was missed' {
         $r = Rec @{ MDE_MachineTags = @('Prod','Auto-CanBeOnboarded--Excluded--SI') }

@@ -26,7 +26,7 @@ BeforeAll {
     $script:SummaryCross = @(@{ ClColumn = 'Source_AadDeviceId'; EgNativeKey = 'AadDeviceId' }, @{ ClColumn = 'Target_AzureResourceId_Guid' })
 }
 
-Describe 'the query shape' {
+Describe 'the query shape' -Tag 'none' {
     It 'pins both locked queries (a change to either needs the port changed with it)' {
         Get-RAGpsShapeHash -Query $script:QD | Should -Be $script:RAGpsShapeHash.Detailed
         Get-RAGpsShapeHash -Query $script:QS | Should -Be $script:RAGpsShapeHash.Summary

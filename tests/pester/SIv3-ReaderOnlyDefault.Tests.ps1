@@ -23,7 +23,7 @@ BeforeAll {
     }
 }
 
-Describe 'the default Azure role set is Reader only' {
+Describe 'the default Azure role set is Reader only' -Tag 'none' {
     It 'Tag Contributor is added only under its switch (New-SISpn is retired in 3.1.112; Bootstrap''s write grants are opt-in)' {
         # 3.1.112 (DATA-IN-SQL-1): the wizard's SPN backend is retired; the one grant of Tag Contributor left is the asset
         # tagging identity's WRITE grant, applied by Bootstrap only with -GrantTaggingRoles (the guided install's opt-in)

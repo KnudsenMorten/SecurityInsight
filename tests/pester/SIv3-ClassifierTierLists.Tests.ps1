@@ -42,7 +42,7 @@ BeforeAll {
     function script:Names([int]$Tier) { @($script:Lists[$Tier] | ForEach-Object { $_.Name }) }
 }
 
-Describe 'the classifier prompt''s tier lists' {
+Describe 'the classifier prompt''s tier lists' -Tag 'none' {
     It 'the prompt and all four application-permission lists are found' {
         $script:Prompt | Should -Match '=== TIER 0 - Immediate full environment compromise ==='
         foreach ($t in 0, 1, 2, 3) { @($script:Lists[$t]).Count | Should -BeGreaterThan 3 -Because "tier $t has an application-permission list" }

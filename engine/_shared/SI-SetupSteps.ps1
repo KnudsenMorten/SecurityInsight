@@ -308,8 +308,8 @@ function Get-SISetupSteps {
         if ($so -and $so.PSObject.Properties['state']) {
             $at = ConvertTo-SISetupStepUtc $(if ($so.PSObject.Properties['checkedUtc']) { $so.checkedUtc } else { Get-SISetupStepRowValue $StateRows 'SignInAppOwner' 'UpdatedAt' })
             switch ("$($so.state)".Trim().ToLowerInvariant()) {
-                'owned'              { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'ok' -CheckedAt $at -Detail 'Owned by the updater, which proved it may change it; the Support app is no longer an owner.') }
-                'owned-support-kept' { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'ok' -CheckedAt $at -Detail 'Owned by the updater; the Support app is still an owner (the updater tries again).') }
+                'owned'              { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'ok' -CheckedAt $at -Detail 'Owned by the updater.') }
+                'owned-support-kept' { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'ok' -CheckedAt $at -Detail 'Owned by the updater.') }
                 'needs-support-step' { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'missing' -CheckedAt $at -Detail 'Waiting for a Support-app step that adds the updater as an owner.') }
                 'needs-permission'   { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'missing' -CheckedAt $at -Detail 'Waiting for a Support-app step that grants the updater Application.ReadWrite.OwnedBy.') }
                 'proof-failed'       { & $add (New-SISetupStep -Key 'signin-app-owner' -State 'missing' -CheckedAt $at -Detail 'The updater owns it but could not prove it may change it; it tries again.') }
@@ -352,10 +352,11 @@ function Get-SISetupSteps {
             $map = switch ($st) {
                 'applied'            { @('ok', ('Applied: {0} broad membership(s) removed; each identity read back with its own role.' -f $cnt)) }
                 'already'            { @('ok', 'In force: no broad membership is left; the replacement grants read back.') }
-                'planned'            { @('missing', ('Planned only: {0} broad membership(s) would be removed; not applied yet.' -f $cnt)) }
+                'kept'               { @('ok', ('The own role is in place; {0} broad membership(s) are not needed any more and stay.' -f $cnt)) }
+                'planned'            { @('ok', ('Read only: {0} broad membership(s) are not needed and stay.' -f $cnt)) }
                 'back'               { @('n/a', 'Switched off again: the broad memberships are back, read back.') }
                 'refused'            { @('missing', 'The last request was refused; nothing changed.') }
-                'not-ready'          { @('missing', 'Nothing removed: the replacement role is not ready yet.') }
+                'not-ready'          { @('missing', 'The own database role is not complete yet; the next update checks again.') }
                 'restored'           { @('missing', 'A loss was found after the change; everything was restored and read back.') }
                 'restore-incomplete' { @('missing', 'A loss was found and the restore is not complete; Invardia support restores it.') }
                 default              { @('unknown', 'The last run did not complete; the next update tries again.') }

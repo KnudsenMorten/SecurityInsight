@@ -29,7 +29,7 @@ BeforeAll {
     $script:Pairs = 'Identity_PrivilegedUser_StalePassword', 'Identity_AdminAccount_OnPremSynced', 'Identity_AdminAccount_NeverUsed'
 }
 
-Describe 'the privileged / admin account reports are scoped to tier 0 and tier 1' {
+Describe 'the privileged / admin account reports are scoped to tier 0 and tier 1' -Tag 'none' {
     It '<_> (Summary and Detailed) covers tier 0 and tier 1 only' -ForEach @('Identity_PrivilegedUser_StalePassword', 'Identity_AdminAccount_OnPremSynced', 'Identity_AdminAccount_NeverUsed') {
         foreach ($g in 'Summary', 'Detailed') {
             $s = Get-ReportTierScope ("{0}_{1}" -f $_, $g)

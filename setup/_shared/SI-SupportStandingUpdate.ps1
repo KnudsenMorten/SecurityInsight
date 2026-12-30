@@ -9,11 +9,10 @@
          (SI_DBINIT_SUPPORT_STANDING_OFF). Never when no Support app is recorded, and never when the cut-over record
          (cfg.InstallState 'SupportStandingAccess') names a ROLLBACK: standing access put back on purpose is not taken again
          by an update.
-      2. THE JOB (setup\_shared\SI-DbInitJob.ps1, Invoke-SIDbInitStandingOff) takes db_owner off the Support app's own user
-         in each product database ONLY where the just-in-time path reads back in the same batch (engine\pro-settings\
-         SI-SupportGrantSql.ps1, Get-SISupportStandingOffSql: read-only role held, the four procedures this release's text and
-         signed, signer in db_owner, the engine may run them, consent recorded, no grant open) and records the outcome in
-         its row 'DbJobSupportStanding'.
+      2. THE JOB (setup\_shared\SI-DbInitJob.ps1, Invoke-SIDbInitStandingOff) READS in each product database whether the Support
+         app's own user holds db_owner and whether the just-in-time path reads back (Get-SISupportStandingOffSql), and records it
+         in its row 'DbJobSupportStanding'. It takes nothing away (3.1.124; the owner, 2026-12-27: no right is taken away by an
+         update): only the Support-app step below does, when Invardia support runs it.
       3. THE UPDATER reads that row (it must carry THIS run's id), reads the Support app's membership of the SQL admin group
          from the MEMBER's side (its read-only Graph rights, framework §4.5 G5), and writes:
            * the state row 'SupportStanding' { state ok | missing | unknown, dbOwner, group, checkedUtc, why } -- what the
@@ -187,9 +186,9 @@ function Resolve-SISupportStandingState {
         $lines.Add(('support standing access: no standing db_owner, no membership and no ownership of {0} -- but its PIM-for-Groups part (assignments, eligibilities) was NOT read by the update (it holds no PIM read); the Support-app step reads it: {1} -ResourceGroup {2}' -f $GroupName, $n.Step, $ResourceGroup))
     }
     switch ($db) {
-        'off'   { $lines.Add('support standing access: the Invardia Support app holds no standing db_owner in any product database (the just-in-time path read back first)') }
-        'kept'  { $lines.Add(('support standing access: db_owner KEPT where the just-in-time path does not read back yet ({0}) -- it is put in place by the database setup job''s support run, or the support grant install step (Install-SISupportGrantProcedure) in a Support session; the next update takes db_owner off once it reads back' -f $(if ($Job.Why) { $Job.Why } else { 'no reason recorded' }))) }
-        default { $lines.Add('support standing access: the database setup job recorded no standing-off result for this run -- checked again at the next update') }
+        'off'   { $lines.Add('support standing access: the Invardia Support app holds no standing db_owner in any product database') }
+        'kept'  { $lines.Add(('support standing access: the Invardia Support app still holds a standing db_owner ({0}). An update takes no right away -- Invardia support removes it in the install''s Support session: {1} -ResourceGroup {2}' -f $(if ($Job -and $Job.Why) { $Job.Why } else { 'no reason recorded' }), $n.Step, $ResourceGroup)) }
+        default { $lines.Add(('support standing access: whether a standing db_owner is still held is not known this time ({0}) -- checked again at the next update' -f $(if ($Job -and $Job.Why) { $Job.Why } else { 'the database setup job recorded no result for this run' }))) }
     }
     if ($Member -eq $true -or $Owner -eq $true) {
         $lines.Add(('support standing access: the Invardia Support app is still a STANDING member of {0}. The update may not remove a member of that role-assignable group (least privilege) -- Invardia support removes it in the install''s Support session: {1} -ResourceGroup {2} (plan first, then -Apply; it refuses unless the group stays the server''s Entra admin with another member){3}' -f $GroupName, $n.Step, $ResourceGroup, $(if ($db -ne 'off') { '. It runs after db_owner is off.' } else { '' })))
@@ -198,8 +197,9 @@ function Resolve-SISupportStandingState {
         'ok'      { 'No standing admin: the read-only role and the just-in-time grant only.' }
         'missing' {
             if ($grp -eq 'member' -and $db -eq 'off') { 'Standing admin remains: still a member of the SQL admin group (one Invardia Support-app step removes it).' }
-            elseif ($grp -eq 'member') { 'Standing admin remains: db_owner and SQL admin group membership (the just-in-time grant must read back first).' }
-            else { 'Standing db_owner remains where the just-in-time grant does not read back yet.' }
+            elseif ($grp -eq 'member' -and $db -eq 'unknown') { 'Standing admin remains: still a member of the SQL admin group; the databases could not be told this time.' }
+            elseif ($grp -eq 'member') { 'Standing admin remains: db_owner and SQL admin group membership; an update takes neither away.' }
+            else { 'Standing db_owner remains; an update does not take it away (one Invardia Support-app step removes it).' }
         }
         default   { if ($hold) { 'No standing db_owner, membership or ownership; the PIM-for-Groups part was not read by the update.' } else { 'The standing access could not be read fully.' } }
     }

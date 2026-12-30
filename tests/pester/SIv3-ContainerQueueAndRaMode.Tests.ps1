@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe 'the resolvers exist' {
+Describe 'the resolvers exist' -Tag 'none' {
     It 'both were lifted' { $script:HaveResolvers | Should -BeTrue }
 }
 

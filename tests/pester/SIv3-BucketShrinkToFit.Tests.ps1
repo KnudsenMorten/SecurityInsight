@@ -40,7 +40,7 @@ BeforeAll {
     }
 }
 
-Describe 'a small result is sized to fit at once (#1378)' {
+Describe 'a small result is sized to fit at once (#1378)' -Tag 'none' {
     It 'a small result at 16 buckets shrinks to 1 in one run' {
         $m = New-FitMeasure -Rows 12 -MaxRows 3 -Slices 16 -Seconds 4
         $r = Get-SIRaBucketFitCount -Measure $m -RanCount 16 -Floor 1

@@ -177,7 +177,7 @@ BeforeAll {
     function Get-BodyEnv { param($Body) $h = @{}; foreach ($e in @($Body.containers[0].env)) { $h[[string]$e.name] = $(if ($e.PSObject.Properties['value']) { [string]$e.value } else { '@' + [string]$e.secretRef }) }; $h }
 }
 
-Describe '0. the plan (the only output without -Apply)' {
+Describe '0. the plan (the only output without -Apply)' -Tag 'none' {
     It 'a running run: its id, trigger, step and age, every running execution, the versions, what will happen -- nothing started' {
         New-TestWorld -Running $true
         $r = Invoke-TestRun

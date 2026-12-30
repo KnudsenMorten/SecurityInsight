@@ -88,7 +88,7 @@ BeforeAll {
     }
 }
 
-Describe 'the filter and the setting body' {
+Describe 'the filter and the setting body' -Tag 'none' {
     It 'a managed identity is "<clientId>@<tenantId>"; terms are <> joined with AND (no IN); anything that is not two GUIDs never enters the filter' {
         Get-SISqlAuditPrincipal -ClientId $script:Cid['id-si-engine'] -TenantId $script:Tid | Should -Be (P 'id-si-engine')
         Get-SISqlAuditPrincipal -ClientId "x' OR 1=1 --" -TenantId $script:Tid | Should -Be ''

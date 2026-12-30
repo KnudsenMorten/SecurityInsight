@@ -340,6 +340,8 @@ function Invoke-SIConfigBackup {
     if ($NoPrune) { return [pscustomobject]$res }
     $ret = Resolve-SIConfigBackupRetentionDays -Value $RetentionDays
     if ($ret.Problem) { & $Log 'WARN' ('backup    : ' + $ret.Problem) }
+    # #1862: the backup is taken and recorded -- an old one that could not be removed is said (and tried again tomorrow), never a failed backup
+    try {
     $gone = @(& $Invoke (Get-SIConfigBackupPruneSql) @{ Days = [int]$ret.Days } 'reader' | ForEach-Object { $_ } | Where-Object { $_ -and [long](Get-SIConfigRowValue $_ 'BackupId') -ge 0 })
     $res.Pruned = $gone.Count
     if ($gone.Count) {
@@ -357,6 +359,10 @@ function Invoke-SIConfigBackup {
             $total += $n
         }
         if ($total -gt 0) { & $audit 'config.journal.prune' 'ok' ('{0} journal row(s) older than {1} days removed' -f $total, $jr.Days) ([ordered]@{ retentionDays = [int]$jr.Days; removed = $total }) }
+    }
+    } catch {
+        & $Log 'WARN' ('backup    : the backup is taken; older backups or journal rows could not be removed ({0}) -- the next run tries again' -f (([string]$_.Exception.Message -split "`n")[0]))
+        & $audit 'config.backup.prune' 'error' ([string]$_.Exception.Message) ([ordered]@{ retentionDays = [int]$ret.Days })
     }
     [pscustomobject]$res
 }

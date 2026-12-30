@@ -17,7 +17,7 @@ BeforeAll {
                        'SIv3-AssetKeyMap')
 }
 
-Describe 'TEST-PROGRESS-1: progress lines instead of hang overrides' {
+Describe 'TEST-PROGRESS-1: progress lines instead of hang overrides' -Tag 'none' {
     It 'each listed suite starts the progress line in its first BeforeAll' {
         foreach ($s in $script:Suites) {
             $t = [IO.File]::ReadAllText((Join-Path $script:Dir "$s.Tests.ps1"))

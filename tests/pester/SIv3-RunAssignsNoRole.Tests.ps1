@@ -91,7 +91,7 @@ BeforeAll {
     function script:Get-Code([string]$Rel) { Get-Content -LiteralPath (Join-Path $script:SIRoot $Rel) -Raw }
 }
 
-Describe 'what a run sends to, from its settings (pure)' {
+Describe 'what a run sends to, from its settings (pure)' -Tag 'none' {
     It 'the subscription, resource group and name of the workspace are read from its resource id' {
         $t = Resolve-SIRunAccessTarget -Values @{ SI_WorkspaceResourceId = $script:WsId; SI_DcrResourceGroup = 'rg-dcr' }
         $t.SubscriptionId | Should -Be $script:Sub

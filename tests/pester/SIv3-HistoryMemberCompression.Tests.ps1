@@ -109,7 +109,7 @@ UPDATE sidata.Collection SET Status = N'Complete', [Rows] = $Rows WHERE Collecti
 
 AfterAll { if ($script:Dbs) { Remove-TestDbs }; $global:SI_Data_HistoryModel = $script:HistModelBefore }
 
-Describe 'the step (offline)' {
+Describe 'the step (offline)' -Tag 'database' {
     It 'runs only in the index build job''s idle window: OFF by default, the job passes -Compress $true, the UPDATER -Compress $false; every partition step first aborts a rebuild left behind' {
         $hk = (Get-Command Invoke-SIPartitionHousekeeping).Definition
         # (3.1.67 HIST-NEWEST-1: -Retire follows it -- the updater passes $false)

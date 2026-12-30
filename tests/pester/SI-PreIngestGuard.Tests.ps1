@@ -44,7 +44,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'audit #17 -- what counts as a populated cell' {
+Describe 'audit #17 -- what counts as a populated cell' -Tag 'none' {
 # ============================================================================
 
     It 'a real value is populated' -ForEach @('x', 'DEVICE-01', 0, 1, 'False') {

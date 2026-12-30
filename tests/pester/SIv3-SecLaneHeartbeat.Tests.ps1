@@ -55,7 +55,7 @@ BeforeAll {
     }
 }
 
-Describe 'the updater keeps the base of each running image as the shared job measured it' {
+Describe 'the updater keeps the base of each running image as the shared job measured it' -Tag 'none' {
     It 'the recorded job result -> the record: image digest -> base digest; an image without a base is left out' {
         $j = ConvertTo-SIUpdaterImageBases -Heartbeat $script:RecordedHeartbeat -NowUtc $script:Now
         $o = $j | ConvertFrom-Json

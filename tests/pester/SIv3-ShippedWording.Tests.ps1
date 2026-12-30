@@ -78,7 +78,7 @@ BeforeAll {
     })
 }
 
-Describe 'SEC-05: no shipped file describes a way around SecurityInsight''s own controls' {
+Describe 'SEC-05: no shipped file describes a way around SecurityInsight''s own controls' -Tag 'none' {
     It 'the shipped set is found (README, release notes, the engine, setup, sql, the web app) and leaves out the internal docs and the Pro paths' {
         $script:Shipped.Count | Should -BeGreaterThan 500 -Because ('the Community payload from {0}' -f $script:Source)
         foreach ($must in 'README.md', 'RELEASENOTES.md', 'docs/DESIGN.md', 'setup/Install-SecurityInsight.Launcher.ps1', 'container/updater/Start-SIUpdater.ps1') { $script:Shipped | Should -Contain $must }

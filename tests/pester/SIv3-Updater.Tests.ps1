@@ -14,9 +14,11 @@
 #>
 
 BeforeAll {
+    $global:SI_InstallNames = [pscustomobject]@{ acr = 'acrsi' }   # DATA-SI3-043: the registry is the install record's (the job's SI_UPDATER_ACR is never read)
     $script:SIRoot   = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:RepoRoot = Split-Path -Parent (Split-Path -Parent $script:SIRoot)
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
+    Mock Get-SIUpdaterRegistryProblem { '' }   # 3.1.115 review B-S1: the run's check of the record's registry in its own resource group (its own test: SIv3-InstallTopology)
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
 
     $script:Tenant   = '11111111-2222-3333-4444-555555555555'   # any tenant -- never a real one (publish sanitization)
@@ -47,7 +49,7 @@ BeforeAll {
         'ConvertFrom-SIFeedContent', 'Get-SIFeedArchiveName')
 }
 
-Describe 'the decisions (pure)' {
+Describe 'the decisions (pure)' -Tag 'none' {
     It 'reads the running version from the jobs'' image tags -- highest wins, foreign images ignored' {
         $jobs = @([pscustomobject]@{ Name = 'a'; Image = 'reg.example.io/si-orchestrator:v2.2.460-0123456789ab' }
                   [pscustomobject]@{ Name = 'b'; Image = 'reg.example.io/si-orchestrator:v3.0.0-abcdefabcdef' }
@@ -338,7 +340,8 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         @(Calls 'Get-SIKeyVaultSecretValue').Count | Should -Be 0
     }
     It 'an existing updater on the image it rolled itself to KEEPS it (no build, no downgrade) and keeps its 4 CPU / 8 GiB (internal ring 1 2026-10-10)' {
-        $rolled = 'reg.example.io/si-updater:v3.0.0.202610102024-2e0582308f82'
+        # (3.1.122: a NEWER image than this setup's; an older one is raised, below)
+        $rolled = 'reg.example.io/si-updater:v99.0.0.202610102024-2e0582308f82'
         $global:SIUJ.HasUami = $true
         $global:SIUJ.Job = [pscustomobject]@{ name = 'caj-si-updater'; id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'; tags = [pscustomobject]@{ 'si-updater-image' = $rolled }
             properties = [pscustomobject]@{ configuration = [pscustomobject]@{ triggerType = 'Schedule' }; template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = $rolled; resources = [pscustomobject]@{ cpu = '4.0'; memory = '8Gi' } }) } } }
@@ -348,6 +351,21 @@ Describe 'Install-SIUpdaterJob (setup), against a recording fake Azure over REST
         $upd[0].Args.Image | Should -Be $rolled
         [string]$upd[0].Args.Cpu | Should -BeNullOrEmpty -Because 'a job at 4 CPU / 8 GiB keeps its size'
         @(Calls 'Invoke-SIAcrRestBuild').Count | Should -Be 0 -Because 'the job keeps its image -- nothing to build'
+    }
+    It '3.1.122: an OLDER updater is raised -- this release''s image is built under its release tag, the job''s labels follow, the old digest goes' {
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-UpdaterJobPlan.ps1')
+        $rel = Get-SISetupRelease -SolutionRoot $script:SIRoot
+        $global:SIUJ.HasUami = $true
+        $global:SIUJ.Job = [pscustomobject]@{ name = 'caj-si-updater'; id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.App/jobs/caj-si-updater'
+            tags = [pscustomobject]@{ 'si-updater-image' = 'v3.0.1-aaaaaaaaaaaa'; 'si-updater-pending' = 'v3.0.2-bbbbbbbbbbbb' }
+            properties = [pscustomobject]@{ configuration = [pscustomobject]@{ triggerType = 'Schedule' }; template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = 'reg.example.io/si-updater:v3.0.1-aaaaaaaaaaaa'
+                env = @([pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = 'sha256:' + ('a' * 64) }); resources = [pscustomobject]@{ cpu = '4.0'; memory = '8Gi' } }) } } }
+        & $script:Installer @script:InstArgs -Apply *> $null
+        @(Calls 'Invoke-SIAcrRestBuild')[0].Args.ImageNames | Should -Be @("si-updater:$($rel.Tag)")
+        $upd = @(Calls 'Update-SIContainerAppJob'); $upd.Count | Should -Be 1
+        $upd[0].Args.Image | Should -Be "reg.example.io/si-updater:$($rel.Tag)"
+        foreach ($t in "si-updater-image=$($rel.Tag)", "si-updater-pending=$($rel.Tag)", "invardia-code-version=$($rel.Version)") { @($upd[0].Args.Tags) | Should -Contain $t }
+        @($upd[0].Args.RemoveEnv) | Should -Contain 'IU_IMAGE_DIGEST'
     }
     It 'a failed image build stops the run before the identity or the job is touched' {
         $global:SIUJ.BuildFails = $true

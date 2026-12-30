@@ -666,7 +666,7 @@ function Get-SIRuleSetSummary {
         [string]$Engine
     )
 
-    Get-SIRuleSet -Engine $Engine | ForEach-Object {
+    (Get-SIRuleSet -Engine $Engine) | ForEach-Object {
         $kindsUsed = New-Object System.Collections.Generic.HashSet[string]
         $tiers     = New-Object System.Collections.Generic.HashSet[int]
         foreach ($d in $_.Detections) {

@@ -59,7 +59,7 @@ BeforeAll {
     function script:Of($R, [string]$T) { @($R.Starts | Where-Object { $_.Target -eq $T })[0] }
 }
 
-Describe 'the receiver''s notes' {
+Describe 'the receiver''s notes' -Tag 'none' {
     It 'a start counts only when the run is read back; a refused or unread one is never noted as worked; a start Azure refused is noted as failed; a failed note changes nothing' {
         $msgs0 = @{ 'si-wake-index-build' = @('{"v":1,"action":"start","job":"index-build"}'); 'si-wake-dbinit' = @('{"v":1,"action":"start","job":"dbinit"}'); 'si-wake-image-check' = @('{"v":1,"action":"start","job":"image-check"}'); 'si-wake-updater' = @('{"v":1,"action":"start","job":"updater","values":{"SI_UPDATER_MODE":"evil"}}') }
         $recv = { param($Queue, $Max) @($msgs0[$Queue] | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Id = "m-$Queue"; PopReceipt = 'p'; Inserted = $script:Now.AddMinutes(-1); Text = $_ } }) }

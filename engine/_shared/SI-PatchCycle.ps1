@@ -163,7 +163,7 @@ function ConvertTo-SIPatchCycleMailHtml {
         $behind = if ($null -eq $top.MonthsBehind) { 'how far behind is not known' } elseif ($top.MonthsBehind -le 1) { '1 month behind' } else { "$($top.MonthsBehind) months behind" }
         [void]$sb.Append((ConvertTo-SIMailLineHtml -Topic 'First: catch-up' -Html ([string]::Format($inv, 'start with KB{0} ({1}, {2}): {3:N0} findings on {4:N0} devices', ([string]$top.Id).TrimStart('K', 'B'), [System.Net.WebUtility]::HtmlEncode([string]$top.Name), $behind, $top.Findings, $top.Devices))))
     }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     [void]$sb.Append(('<p style="{0}font-size:12px;line-height:1.5;color:{1};margin:4px 0 14px 0;" data-mail-patch-scope>Catch-up = the recommended update was released more than {2} days before this run (SI_PatchCycle_CatchUpDays).</p>' -f $L.Font, $L.Muted, [int]$Summary.CatchUpDays))
     $sb.ToString()
 }

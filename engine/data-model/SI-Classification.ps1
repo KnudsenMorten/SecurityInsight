@@ -384,7 +384,7 @@ function Get-SIClassificationValue {
             $view = @{}
             if ($Item -is [System.Collections.IDictionary]) { foreach ($k in @($Item.Keys)) { $view[[string]$k] = $Item[$k] } }
             elseif ($null -ne $Item) { foreach ($pp in $Item.PSObject.Properties) { $view[$pp.Name] = $pp.Value } }
-            $view['$value'] = @(Resolve-SIClassificationPath -Item $Item -Path $r.SourcePath)
+            $view['$value'] = (Resolve-SIClassificationPath -Item $Item -Path $r.SourcePath)   # parentheses, not @( ): several values are each compared
             $subject = $view
         }
         # A ROW WHOSE FIELD THE CI DOES NOT CARRY IS FALSE (2026-10-16, the CI build of a large install: most rows read an Azure

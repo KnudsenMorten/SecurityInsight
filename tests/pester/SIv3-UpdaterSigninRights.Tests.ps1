@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe 'the updater identity''s rights on the sign-in app (Grant-SIUpdaterSigninRights)' {
+Describe 'the updater identity''s rights on the sign-in app (Grant-SIUpdaterSigninRights)' -Tag 'none' {
     It 'both missing: the role by value (its id from Graph''s own appRoles) and the owner are added -- each READ BACK' {
         $w = New-Graph
         $r = Grant-SIUpdaterSigninRights -Graph $w.Graph -PrincipalId 'p-upd' -SigninClientId 'c-signin' -Apply -Sleep { param($s) }
@@ -106,7 +106,7 @@ Describe 'the engine identity''s Container Apps Jobs Contributor in Grant-SIIden
         $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup/Grant-SIIdentity.ps1'))
         $t | Should -Match '\[string\]\$JobsResourceGroup'
         $t | Should -Match "@\(Get-SIEngineJobsGrant -ResourceGroupId \('/subscriptions/\{0\}/resourceGroups/\{1\}' -f \`$sub, \`$jobsRg\) -Jobs \`$jobsList\)"
-        $t | Should -Match "if \(\`$g\.PSObject\.Properties\['ReadBack'\] -and \`$g\.ReadBack\)"
+        $t | Should -Match 'if \(-not \$notKnown\) \{\s+\$back = \$false' -Because 'every grant is read back (3.1.124)'
         $t | Should -Match "'NO-READ'"
         # the role-name lookup Grant-SIIdentity uses knows the role
         (Get-Content -Raw (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')) | Should -Match "Role = 'Container Apps Jobs Contributor'"

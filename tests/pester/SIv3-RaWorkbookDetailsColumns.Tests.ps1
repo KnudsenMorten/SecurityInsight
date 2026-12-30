@@ -129,7 +129,7 @@ AfterAll {
     foreach ($n in 'SI_RA_CiContext', 'RA_RowCountsThisRun', 'RA_ColumnFillThisRun', 'FinalDesiredColumns') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
 }
 
-Describe 'the Details sheet''s header: every report column, the trace columns last (the real code, the database stream on)' {
+Describe 'the Details sheet''s header: every report column, the trace columns last (the real code, the database stream on)' -Tag 'none' {
     It 'a. one report, ONE slice: the workbook is written, with every column' {
         $r = Invoke-Run -Slices @(@{ Report = 'Device_Missing_CVEs_Detailed'; Rows = (New-Rows 120 11) })
         Assert-FullHeader $r

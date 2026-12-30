@@ -108,7 +108,8 @@ BEGIN
     SELECT N'Duplicate' AS Outcome;
     RETURN;
 END;
-DECLARE @seq int = NEXT VALUE FOR cfg.CmdbServiceNumber;
+DECLARE @seq int;
+EXEC cfg.CmdbServiceNumberTake @Number = @seq OUTPUT;
 DECLARE @num nvarchar(64) = N'SVC-' + CASE WHEN @seq < 10000 THEN RIGHT(N'0000' + CONVERT(nvarchar(12), @seq), 4) ELSE CONVERT(nvarchar(12), @seq) END;
 INSERT cfg.CmdbService (Source, ServiceNumber, Name, Description, Owner, OwnerMail, Criticality, DataSensitivity, Environment, Department, CreatedBy, UpdatedBy)
 VALUES (N'SI', @num, @Name, @Description, @Owner, @OwnerMail, @Criticality, @DataSensitivity, @Environment, @Department, @By, @By);

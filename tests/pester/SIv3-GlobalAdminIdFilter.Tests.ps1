@@ -101,7 +101,7 @@ BeforeAll {
     }
 }
 
-Describe 'the line: where it stands, who writes it' {
+Describe 'the line: where it stands, who writes it' -Tag 'none' {
     It 'stands once in both reports of the pair and in no other report' {
         foreach ($n in $script:Two) { ([regex]::Matches($script:Q[$n], $script:LineRx)).Count | Should -Be 1 -Because $n }
         @($script:Q.Keys | Where-Object { $script:Two -notcontains $_ -and $script:Q[$_] -match '_ciWithRole' }) -join ', ' | Should -BeExactly ''

@@ -136,7 +136,7 @@ BeforeAll {
     }
 }
 
-Describe 'SecurityInsight runs with no PowerShell modules (runtime: engine, launcher, container, auth)' {
+Describe 'SecurityInsight runs with no PowerShell modules (runtime: engine, launcher, container, auth)' -Tag 'none' {
 
     It 'scans a real runtime (sanity: the runtime folders hold scripts)' {
         $script:Files.Count | Should -BeGreaterThan 100

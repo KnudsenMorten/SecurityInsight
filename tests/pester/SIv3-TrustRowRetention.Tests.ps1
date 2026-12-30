@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     A COLLECTION'S OWN TRUST VERDICT IS REMOVED WITH ITS COLLECTION (REQUIREMENTS #1228). sidata.CollectionTrust (one row per

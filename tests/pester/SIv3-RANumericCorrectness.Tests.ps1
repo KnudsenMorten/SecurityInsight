@@ -51,7 +51,7 @@ BeforeAll {
     }
 }
 
-Describe 'ConvertTo-RADouble -- invariant on a da-DK host' {
+Describe 'ConvertTo-RADouble -- invariant on a da-DK host' -Tag 'none' {
     It 'reads "12.5" as 12.5, not 125' {
         Invoke-InDanish { ConvertTo-RADouble -Value '12.5' } | Should -Be 12.5
     }

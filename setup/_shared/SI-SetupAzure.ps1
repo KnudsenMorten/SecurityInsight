@@ -772,12 +772,15 @@ function New-SIRoleAssignment {
         [Parameter(Mandatory)][string]$RoleDefinitionName,
         [ValidateSet('ServicePrincipal', 'User', 'Group', 'ForeignGroup', 'Device')][string]$PrincipalType = 'ServicePrincipal',
         # #1672: a STABLE assignment name (a GUID) -- a second run puts the same assignment; none = a new GUID, as before
-        [string]$AssignmentName = ''
+        [string]$AssignmentName = '',
+        # an ABAC condition the NEW assignment has from the start ('' = none); never written to one that is there
+        [string]$Condition = ''
     )
     $subScope = if ($Scope -match '^(/subscriptions/[^/]+)') { $Matches[1] } else { $Scope }
     $def = @(Get-SIAzRestRoleDefinitions -Scope $subScope | Where-Object { [string]$_.properties.roleName -eq $RoleDefinitionName }) | Select-Object -First 1
     if (-not $def) { throw ("The role definition '{0}' was not found at scope '{1}'." -f $RoleDefinitionName, $subScope) }
     $body = @{ properties = @{ roleDefinitionId = [string]$def.id; principalId = $ObjectId; principalType = $PrincipalType } }
+    if ("$Condition".Trim()) { $body.properties.condition = $Condition; $body.properties.conditionVersion = '2.0' }
     $aName = if ("$AssignmentName".Trim() -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$AssignmentName".Trim() } else { [guid]::NewGuid().ToString() }
     $a = Invoke-SIArm -Method PUT -Path ($Scope.TrimEnd('/') + '/providers/Microsoft.Authorization/roleAssignments/' + $aName) -ApiVersion '2022-04-01' -Body $body
     return [pscustomobject]@{ RoleAssignmentId = [string]$a.id; RoleAssignmentName = [string]$a.name; Scope = $Scope; RoleDefinitionName = $RoleDefinitionName; RoleDefinitionId = [string]$def.name; ObjectId = $ObjectId; ObjectType = $PrincipalType }

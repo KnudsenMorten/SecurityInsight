@@ -23,6 +23,8 @@
          'failed' less than FailedRetryMinutes ago = not asked again yet (one WARN line).
     NEVER throws, never fails the data sync, waits at most WaitSeconds. No new right. PS 5.1 and 7. No modules.
 #>
+# DATA-SI3-043: the install's topology (subscription, resource group, storage, workspace) comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
 
 $script:SIDataPausedBuild = @{ WaitSeconds = 300; PollSeconds = 10; Job = 'caj-si-index-build'; UpdaterJob = 'caj-si-updater'; ArmApi = '2025-07-01'
                                Tables = @('sidata.*'); ClearMark = 'SI_IndexBuild.Clear'; IndexJobRunLimit = 604800
@@ -43,11 +45,11 @@ if (-not (Get-Command -Name Send-SIWakeRequest -ErrorAction SilentlyContinue)) {
 function Get-SIDataPausedBuildContract { $script:SIDataPausedBuild }
 
 function Get-SIDataPausedBuildTarget {
-    <# PURE over the environment: where the install's jobs are (SI_JOBS_* as every job has them, else SI_FLOW_*); Base '' when not known. #>
-    param([hashtable]$Environment)
-    $ev = { param($n) if ($Environment) { [string]$Environment[$n] } else { [string][Environment]::GetEnvironmentVariable($n) } }
-    $sub = (& $ev 'SI_JOBS_SUBSCRIPTIONID'); if (-not $sub.Trim()) { $sub = (& $ev 'SI_FLOW_SUBSCRIPTIONID') }
-    $rg = (& $ev 'SI_JOBS_RESOURCEGROUP'); if (-not $rg.Trim()) { $rg = (& $ev 'SI_FLOW_RESOURCEGROUP') }
+    <# Where the install's jobs are: the install record (DATA-SI3-043, Get-SIInstallTopology; -Record = a record a caller holds, else
+       this process's); Base '' when not known. Never an environment value. #>
+    param([AllowNull()]$Record = $null)
+    $sub = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId -Record $Record })
+    $rg = [string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup -Record $Record })
     $base = if ($sub.Trim() -and $rg.Trim()) { '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $sub.Trim(), $rg.Trim() } else { '' }
     [pscustomobject]@{ SubscriptionId = $sub.Trim(); ResourceGroup = $rg.Trim(); Base = $base }
 }
@@ -123,7 +125,7 @@ function Start-SIDataPausedBuildClear {
             $w = Send-SIWakeRequest -Account $wa -Target 'index-build' -By 'caj-si-asset-datasync' -Reason ('clear a paused build for ' + $For) -Values (Get-SIDataPausedBuildStartEnv -Tables $Tables -For $For) -Send $WakeSend
             return [pscustomobject]@{ Started = [bool]$w.Ok; Execution = $(if ($w.Ok) { [string]$w.Line } else { '' }); Why = [string]$w.Why }
         }
-        if (-not $Target -or -not [string]$Target.Base) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)' } }
+        if (-not $Target -or -not [string]$Target.Base) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = 'where the install''s jobs are is not known (the install record: jobsSubscriptionId / jobsResourceGroup)' } }
         if (-not $Arm) {
             if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Started = $false; Execution = ''; Why = 'Azure Resource Manager is not reachable from this run' } }
             $api = $script:SIDataPausedBuild.ArmApi

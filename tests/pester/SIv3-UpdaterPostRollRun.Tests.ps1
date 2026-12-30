@@ -20,6 +20,7 @@
 #>
 
 BeforeAll {
+    $global:SI_InstallNames = [pscustomobject]@{ acr = 'acrsi' }   # DATA-SI3-043: the registry is the install record's (the job's SI_UPDATER_ACR is never read)
     $env:SI_Setup_NewInstallNames = 'false'
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:PrevBase = $env:SI_UPDATER_INVARDIA_BASE_URL
@@ -28,6 +29,7 @@ BeforeAll {
     # DATA-SI3-B011: the address is the setting SI_InvardiaUpdate_BaseUrl (the updater reads settings only) -- the tests' one seam
     $global:SI_InvardiaUpdate_BaseUrl = $script:TestBase; $global:SI_UpdaterSettings = [pscustomobject]@{ Ok = $true; Values = @{ SI_InvardiaUpdate_BaseUrl = $script:TestBase }; Secrets = @{}; Error = '' }
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
+    Mock Get-SIUpdaterRegistryProblem { '' }   # 3.1.115 review B-S1: the run's check of the record's registry in its own resource group (its own test: SIv3-InstallTopology)
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterRunGate.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1')
@@ -81,7 +83,7 @@ BeforeAll {
             TenantId = { $script:Tenant }
             ClaimHttp = { [pscustomobject]@{ Status = 0; Body = ''; RetryAfter = 0; Error = 'no claim' } }
             PreRoll = { [pscustomobject]@{ Go = $true; Reason = ''; Environment = $null } }
-            PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = 0; Text = "post-roll $v"; SelfAction = $script:W.SelfAction } }
+            PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = [int]$script:W['PostCode']; Text = "post-roll $v"; SelfAction = $script:W.SelfAction } }
             SelfRetry = { $null }
             SizingPass = { param($why) $true }
             RunGate = { param($h) [pscustomobject]@{ Go = $true; Verdict = 'Go'; Kind = ''; Reason = 'no pipeline run is going (test)'; RunId = ''; LockTaken = $false; Holder = '' } }
@@ -154,7 +156,7 @@ AfterAll {
     if ($script:Rsa) { $script:Rsa.Dispose() }
 }
 
-Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the real update path, offline' {
+Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the real update path, offline' -Tag 'none' {
     BeforeAll {
         # the resume: the jobs already run 3.0.1, the install records 3.0.0 (an update to 3.0.1 stopped part-way)
         function script:Invoke-Resume($World, [string]$Recorded = '3.0.0') {
@@ -176,6 +178,24 @@ Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the
             $s.code.resumeVersion = '3.0.1'; $s.code.resumeTries = [string]$Tries
             $World.Vault['SI-Update-State'] = ($s | ConvertTo-Json -Depth 6 -Compress)
         }
+    }
+    It '3.1.122: A WEB APP THAT FAILED AFTER THE ENGINE ROLLED is finished by the next run -- though the release''s number is applied already; a record alone that lags still rolls nothing' {
+        $w = New-World -SelfAction 'current'; $w['PostCode'] = 1
+        $u = Invoke-Update $w
+        $u.Code | Should -Be 1 -Because $u.Log
+        $s = ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State'])
+        [long]$s.code.appliedSequence | Should -Be 7; [string]$s.code.resumeVersion | Should -BeExactly '3.0.1'
+        # the next night: still failing = tried, counted, said; then it works = finished, the mark is gone
+        $r = Invoke-Resume $w
+        $r.Log | Should -Match 'the update to it did not finish'; (Test-Path -LiteralPath $script:Marker) | Should -BeFalse -Because 'the engine is on the release: its script does not run again'
+        $r.Code | Should -Be 1; $r.ResumeVersion | Should -BeExactly '3.0.1'; $r.Tries | Should -Be '1'
+        $applied = (ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State'])).code.appliedUtc
+        $w['PostCode'] = 0; $r = Invoke-Resume $w
+        $r.Log | Should -Match 'only the web app, the MCP server and the updater are updated now'; (Test-Path -LiteralPath $script:Marker) | Should -BeFalse; $r.Code | Should -Be 0 -Because $r.Log
+        $r.ResumeVersion | Should -Be ''; $r.Tries | Should -Be ''
+        # finished, and only the record lags: nothing is rolled again
+        $r = Invoke-Resume $w
+        (Test-Path -LiteralPath $script:Marker) | Should -BeFalse; $r.Failures | Should -Contain 'record'
     }
     It 'a resume that succeeds and moved the updater (rolled): the release runs, the post-roll run STARTS, and the count is cleared' {
         $w = New-World -SelfAction 'rolled'
@@ -243,14 +263,15 @@ Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the
         $r.Tries | Should -Be ''
         $r.Log | Should -Match 'the jobs run 3\.0\.1 already'
     }
-    It '(final review) a web app roll that failed: the next run does NOT write the record -- it says the failure record, rolls nothing' {
+    It '(final review) an applied release whose record lags, without the mark of a failed web app (3.1.122: with it, the next run finishes it): the run does NOT write the record -- it says the failure record, rolls nothing' {
         $w = New-World -SelfAction 'current'
         # run 1: the update to 3.0.1 -- the engine rolls (the sequence is applied), the post-roll (the web app) FAILS
         $w.Seams.PostRoll = { param($si, $v, $c) [pscustomobject]@{ Code = 1; Text = "web app ca-si-management: the roll to $v failed (test)"; SelfAction = 'current' } }
         $r1 = Invoke-Update $w
         $r1.Code | Should -Be 1
         (ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State'])).code.appliedSequence | Should -Be 7
-        # run 2: the jobs run 3.0.1, the record is still 3.0.0, the sequence applied -> the record lags
+        # run 2: the jobs run 3.0.1, the record is still 3.0.0, the sequence applied, no mark (the state of an older updater) -> the record lags
+        $s0 = ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State']); $s0.code.resumeVersion = ''; $w.Vault['SI-Update-State'] = ($s0 | ConvertTo-Json -Depth 6 -Compress)
         $script:RecordWrites = New-Object System.Collections.Generic.List[string]
         $w.Seams.SaveRecord = { param($v) $script:RecordWrites.Add($v); $true }
         Mock Save-SIUpdaterInstalledRecord { $script:RecordWrites.Add([string]$Version); $true }
@@ -260,6 +281,43 @@ Describe '#1406 a RESUMED update (the jobs on 3.0.1, the record on 3.0.0) -- the
         $r2.Failures | Should -Contain 'record'
         $r2.Log | Should -Match 'WARNING: code: the jobs run 3\.0\.1 \(sequence 7 applied\) but the install still records 3\.0\.0'
         (Test-Path -LiteralPath $script:Marker) | Should -BeFalse -Because 'nothing is rolled again'
+    }
+    It '3.1.122: ONLY WHAT IS MISSING: the engine roll with its database step is never called again, and a run that is going is never disturbed' {
+        $w = New-World -SelfAction 'current'; $w['PostCode'] = 1; $null = Invoke-Update $w; $w['PostCode'] = 0
+        Mock Invoke-SIUpdaterRoll { throw 'the engine and the database are done' }
+        $go = $w.Seams.RunGate
+        $w.Seams.RunGate = { param($h) [pscustomobject]@{ Go = $false; Verdict = 'Wait'; Kind = 'run'; Reason = 'a run is going (test)'; RunId = 'r'; LockTaken = $false; Holder = '' } }
+        $r = Invoke-Resume $w
+        $r.ResumeVersion | Should -BeExactly '3.0.1'; $r.Tries | Should -Be '' -Because 'an update that waits did not try'
+        $w.Seams.RunGate = $go; $r = Invoke-Resume $w
+        $r.Code | Should -Be 0 -Because $r.Log; $r.ResumeVersion | Should -Be ''
+        Should -Invoke Invoke-SIUpdaterRoll -Times 0 -Exactly
+    }
+    It '3.1.122: AN ENGINE ROLL STOPPED PART-WAY is no failed web app: the next run still does the whole update' {
+        $w = New-World -SelfAction 'current'; Set-Tries $w 1
+        $r = Invoke-Resume $w
+        (Test-Path -LiteralPath $script:Marker) | Should -BeTrue; $r.ResumeVersion | Should -Be ''
+    }
+    It '3.1.122: FROM THE THIRD ATTEMPT ON the report and the page name the part, its version and since when; the second does not yet' {
+        $w = New-World -SelfAction 'current'; $w['PostCode'] = 1; $null = Invoke-Update $w
+        $w.Seams.PartVersions = { $o = { param($v) [pscustomobject]@{ tags = [pscustomobject]@{ 'invardia-code-version' = $v } } }
+            [pscustomobject]@{ Part = 'web'; Resource = (& $o '3.0.0') }; [pscustomobject]@{ Part = 'mcp'; Resource = $null }; [pscustomobject]@{ Part = 'updater'; Resource = (& $o '3.0.1') } }
+        $r = Invoke-Resume $w; $r.Failures | Should -Not -Contain 'resume'
+        $r = Invoke-Resume $w; $r.Failures | Should -Contain 'resume'; $r.Tries | Should -Be '2'
+        $f = @($global:SI_UpdaterFailures | Where-Object { $_.Step -eq 'resume' })[0].Text
+        $f | Should -Match '^the web app is still on 3\.0\.0 since \d{4}-\d\d-\d\d \d\d:\d\dZ: the engine runs 3\.0\.1, and the update was tried 3 times; every update run tries the missing part again'
+        $f | Should -Not -Match 'MCP|the updater is'
+        $e = [string](ConvertFrom-SIInvardiaUpdateState -Json ([string]$w.Vault['SI-Update-State'])).lastError
+        $e | Should -Match '^old since \d{4}-\d\d-\d\d: web 3\.0\.0$'; $e.Length | Should -BeLessOrEqual 90
+        $all = Get-SIUpdaterOldParts -Version '3.10.122' -SinceUtc ([datetime]'2026-12-22') -Parts @('web', 'mcp', 'updater' | ForEach-Object { [pscustomobject]@{ Part = $_; Resource = [pscustomobject]@{ tags = [pscustomobject]@{ 'invardia-code-version' = '3.10.121.12' } } } })
+        $all.Short.Length | Should -BeLessOrEqual 90
+    }
+    It '3.1.122: the mark of a failed web app outlives a night in which no release was named' {
+        $w = New-World -SelfAction 'current'; $w['PostCode'] = 1; $null = Invoke-Update $w
+        $kept = $w.Code; $w.Code = $null; $r = Invoke-Resume $w
+        $r.ResumeVersion | Should -BeExactly '3.0.1' -Because 'nothing was asked for, nothing was finished'; (Test-Path -LiteralPath $script:Marker) | Should -BeFalse
+        $w.Code = $kept; $r = Invoke-Resume $w
+        $r.ResumeVersion | Should -BeExactly '3.0.1'; $r.Tries | Should -Be '1'
     }
     It 'the outcome rule itself (one function, used by the update): the second pass only after a successful post-roll' {
         (Get-SIUpdaterPostRollOutcome -PostCode 0 -SelfAction 'rolled' -ResumeTries 0).SecondPass | Should -BeTrue

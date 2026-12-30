@@ -13,7 +13,7 @@ AfterAll {
     $global:SI_HuntingRequestCapBytes = $null
     if ($script:Sha1) { $script:Sha1.Dispose() }
 }
-Describe '659fb78a: 500,000 lookup rows (the owner''s scale target) -- every request under 1 MB, the whole text never built' {
+Describe '659fb78a: 500,000 lookup rows (the owner''s scale target) -- every request under 1 MB, the whole text never built' -Tag 'none' {
     BeforeAll {
         # the graph: the 4,193-device fixture; the lookup: its rows plus 495,000 rows of devices no account of this graph uses
         $script:F = New-Fixture -Devices 4193

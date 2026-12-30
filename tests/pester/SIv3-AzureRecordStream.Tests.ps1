@@ -146,7 +146,7 @@ BeforeAll {
 
 AfterAll { $null = Reset-SIRecordCapture -Clear; Set-SIAzureCiScope -Scope $null }
 
-Describe '1. EQUIVALENCE: the streamed Azure hand-over is the in-memory one' {
+Describe '1. EQUIVALENCE: the streamed Azure hand-over is the in-memory one' -Tag 'none' {
     It 'a <Name> estate: the same records, every part IN ORDER, the engines -- and nothing held' -TestCases @(
         @{ Name = 'tiny (1 unit)'; U = 1; Buckets = 1 }
         @{ Name = 'small (12 units)'; U = 12; Buckets = 3 }

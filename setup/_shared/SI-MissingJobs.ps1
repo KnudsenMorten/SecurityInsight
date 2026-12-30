@@ -169,6 +169,15 @@ $script:SIMissingJobCatalog = @(
         # licence the container start reads, and the sign-in of an install that signs in with a secret or a certificate)
         Secrets = @('si-license', 'si-spn-secret', 'si-spn-cert')
     }
+    # 3.1.129: the daily copy of the settings -- its own timer in both modes (never a step), the floor size and its own run limit. An
+    # install made without it never had a copy, and no update added it.
+    [pscustomobject]@{
+        Engine = 'config-backup'; Code = @('engine/pro-settings/Invoke-SIConfigBackup.ps1', 'engine/pro-settings/SI-ConfigJournal.ps1')
+        Donors = @('caj-si-verification', 'caj-si-close-loop-mail', 'caj-si-asset-datasync')
+        What   = 'the daily copy of the settings'
+        Cron   = '0 18 * * *'
+        OwnSize = $true
+    }
 )
 
 # 3.1.50 (#1252 follow-up, live 3.1.49 internal 2026-11-25: a donor's Key Vault reference the new job could not resolve --
@@ -195,6 +204,7 @@ $script:SIMissingJobSecrets = @{
     'privilege-tier-classifier'        = @('si-license', 'smtp-password', 'openai-apikey') + $script:SIMissingJobSignInSecrets
     'support-grant'                    = @('si-license') + $script:SIMissingJobSignInSecrets
     'job-requests'                     = @('si-license') + $script:SIMissingJobSignInSecrets
+    'config-backup'                    = @('si-license') + $script:SIMissingJobSignInSecrets
 }
 foreach ($c in @($script:SIMissingJobCatalog)) {
     if ($c.PSObject.Properties['Secrets']) { continue }
@@ -428,6 +438,26 @@ function Get-SIMissingJobPlan {
         $rows.Add([pscustomobject]$row)
     }
     $rows.ToArray()
+}
+
+function Get-SIMissingJobCoreGap {
+    <#
+        PURE (3.1.129). The jobs EVERY install of the pipeline has from its setup and no update can create, that are NOT in -Jobs:
+        the collection and correlation steps of the pipeline's map that are on by default, the data sync and the pipeline job. A
+        step split over a queue is there as <job>-producer. An install that chose its own list of engines (-Engines, SI_Bootstrap_Engines) is
+        asked for those only, and one on its own schedules (-Mode schedules) not for the pipeline job. Returns the names. What the catalog above can create is not named here.
+    #>
+    param([object[]]$Jobs = @(), [Parameter(Mandatory)]$Map, $Engines = $null, [string]$Mode = 'flow')
+    $chosen = @(@($Engines) | ForEach-Object { ([string]$_) -split '[,;\s]+' } | Where-Object { $_ })
+    $have = @{}
+    foreach ($j in @($Jobs)) { if ($j) { $n = [string](Get-SIKedaConvertProp $j @('name')); if ($n) { $have[$n.ToLowerInvariant()] = $true } } }
+    $can = @($script:SIMissingJobCatalog | ForEach-Object { Get-SIBootstrapJobName -Engine $_.Engine })
+    foreach ($k in 'identity', 'azure', 'endpoint', 'publicip', 'asset-correlation', 'risk-analysis-detailed', 'asset-datasync', 'flow') {
+        if (-not $Map.Jobs.Contains($k)) { continue }
+        if ($k -eq 'flow') { if ($Mode -ne 'flow') { continue } } elseif ($chosen.Count -and $chosen -notcontains $k) { continue }
+        $n = 'caj-si-' + $k
+        if ($can -notcontains $n -and -not $have.ContainsKey($n) -and -not $have.ContainsKey($n + '-producer')) { $n }
+    }
 }
 
 function Get-SIMissingJobSpec {

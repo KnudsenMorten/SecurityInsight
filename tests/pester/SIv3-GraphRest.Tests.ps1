@@ -54,7 +54,7 @@ BeforeAll {
 }
 
 
-Describe 'the transport: paging, retries, errors' {
+Describe 'the transport: paging, retries, errors' -Tag 'none' {
     BeforeEach { Reset-Fake }
     It 'paging follows @odata.nextLink verbatim and returns every item of every page' {
         $Fake.Replies.Enqueue((Resp 200 @{ value = @(@{ id = 1 }, @{ id = 2 }); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/things?$skiptoken=A' }))

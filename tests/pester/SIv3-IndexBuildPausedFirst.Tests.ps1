@@ -63,7 +63,7 @@ namespace SIv3Test {
     }
 }
 
-Describe 'ORDER (pure): Get-SIIndexBuildPausedFirst' {
+Describe 'ORDER (pure): Get-SIIndexBuildPausedFirst' -Tag 'none' {
     It 'THE INCIDENT: RaOrderKey picked, RaAsset PAUSED at 100 % with its row -> RaAsset is resumed first' {
         $pick = & $script:Row 'sidata.Finding' 'IX_Finding_RaOrderKey' 'waiting' ([datetime]'2026-12-01') $script:RaOrderStmt
         $rows = @($pick, (& $script:Row 'sidata.Finding' 'IX_Finding_RaAsset' 'paused' ([datetime]'2026-12-05') $script:RaAssetStmt))
@@ -371,6 +371,27 @@ Describe 'HEALTH: the heartbeat''s Database.pausedIndexOps and Database.statsRef
         # order: the two are LAST, pausedIndexOps first
         $o = [ordered]@{}; foreach ($p in $ok.PSObject.Properties) { $o[$p.Name] = $p.Value }; $o.Remove('pausedIndexOps'); $o['pausedIndexOps'] = $ok.pausedIndexOps
         Test-SIHeartbeatField -Name 'Database' -Value ([pscustomobject]$o) | Should -Match 'has the fields'
+    }
+    It '#1777 the partition move''s own paused rebuild carries reason = partition-move (LAST key); any other paused build carries no reason' {
+        $own = [pscustomobject]@{ T = 'sidata.Finding'; I = 'IX_Finding_Asset'; S = 'PAUSED'; P = 42.0; SinceUtc = [datetime]::SpecifyKind([datetime]'2026-12-07T10:00:00', 'Unspecified'); Over = 0; Own = 1 }
+        $p = ConvertFrom-SIHeartbeatPausedIndex -Rows @($script:Paused100, $own)
+        $p.index | Should -Be 'IX_Finding_Asset' -Because 'the oldest is named'
+        $p.reason | Should -Be 'partition-move'
+        @($p.PSObject.Properties | ForEach-Object { $_.Name }) | Should -Be @('count', 'oldestPausedSinceUtc', 'table', 'index', 'percent', 'reason')
+        $d = Get-Db -PausedRows @($script:Paused100, $own) -CfgRows @()
+        Test-SIHeartbeatField -Name 'Database' -Value $d | Should -BeNullOrEmpty -Because 'the shape check takes the agreed soft field'
+        ($d | ConvertTo-Json -Compress -Depth 5) | Should -Match '"pausedIndexOps":\{"count":2,"oldestPausedSinceUtc":"2026-12-07T10:00:00Z","table":"sidata.Finding","index":"IX_Finding_Asset","percent":42(\.0)?,"reason":"partition-move"\}'
+        # another paused build (not the move's own: Own 0, or no Own column at all) -> no reason
+        $other = ConvertFrom-SIHeartbeatPausedIndex -Rows @($script:Paused100, ([pscustomobject]@{ T = 'sidata.Ci'; I = 'IX_Ci_Name'; S = 'PAUSED'; P = 5.0; SinceUtc = [datetime]'2026-12-05T10:00:00'; Over = 0; Own = 0 }))
+        $other.index | Should -Be 'IX_Ci_Name'; $other.PSObject.Properties['reason'] | Should -BeNullOrEmpty
+        (ConvertFrom-SIHeartbeatPausedIndex -Rows @($script:Paused100)).PSObject.Properties['reason'] | Should -BeNullOrEmpty
+        # a reason that is not the agreed one is refused by the shape check
+        $x = $d.PSObject.Copy(); $x.pausedIndexOps = [pscustomobject][ordered]@{ count = [long]1; oldestPausedSinceUtc = '2026-12-07T10:00:00Z'; table = 'sidata.Finding'; index = 'IX_A'; percent = 1.0; reason = 'other' }
+        Test-SIHeartbeatField -Name 'Database' -Value $x | Should -Match 'reason is not a known reason'
+        # the read names the move's own rebuild by its marker, where the heartbeat's identity may read it
+        Get-SIHeartbeatPausedIndexSql | Should -Match "HAS_PERMS_BY_NAME\(N'sidata\.PartitionMove', N'OBJECT', N'SELECT'\) = 1"
+        Get-SIHeartbeatPausedIndexSql | Should -Match "TableName = N'\(inplace\)'"
+        Get-SIHeartbeatPausedIndexSql | Should -Match "CASE WHEN T = N'sidata\.Finding' AND I = @mk THEN 1 ELSE 0 END AS Own"
     }
     It 'the settings read carries the record' {
         Get-SIHeartbeatFieldsCfgSql | Should -Match "WHERE Name = N'StatisticsRefreshFailed'"

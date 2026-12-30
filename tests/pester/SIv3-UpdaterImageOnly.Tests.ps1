@@ -132,7 +132,7 @@ AfterAll {
     Remove-Variable -Name IOOrder -Scope Global -ErrorAction SilentlyContinue
 }
 
-Describe 'the image-only decision (Get-SIUpdaterImageOnlyDecision)' {
+Describe 'the image-only decision (Get-SIUpdaterImageOnlyDecision)' -Tag 'none' {
     BeforeAll { $script:Z = New-IOZip -Version '3.0.1.1'; $script:Root = Join-Path $TestDrive 'rel'
                 $null = Expand-SIUpdaterSolution -ZipPath $script:Z.Zip -Destination $script:Root }
     It 'a fourth part on what runs + the What''s new of type security + the same engine code + the script''s mode = image-only' {

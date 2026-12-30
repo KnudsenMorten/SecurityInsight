@@ -258,6 +258,8 @@ if ($null -ne $pagedSql) {
         if ($jsonWriter) { $jsonWriter.Write(']'); $jsonWriter.Dispose(); Write-CorrOk ("map written to {0}" -f $JsonOutPath) }
         if ($null -ne $ledgerProv) { Close-SIObjectLedgerProvider -Provider $ledgerProv }
     }
+    # where the time of the map goes, part by part
+    if ($pg.Times) { Write-CorrInfo ('  the map: ' + ((@($pg.Times.Keys) | ForEach-Object { '{0} {1} s' -f $_, $pg.Times[$_] }) -join ', ')) }
     foreach ($t in @($pg.Snapshot.Tables)) {
         $age = if ($t.AgeDays -lt 0) { '   n/a' } else { ('{0,4}d' -f $t.AgeDays) }
         $suffix = if ($t.Note) { " -- $($t.Note)" } elseif ($t.NoJoinableId -gt 0) { (" -- {0} row(s) carry NO joinable id" -f $t.NoJoinableId) } else { '' }

@@ -96,7 +96,7 @@ AfterAll {
 }
 
 # ============================================================================
-Describe 'audit #34 -- with NO overlay configured, nothing changes' {
+Describe 'audit #34 -- with NO overlay configured, nothing changes' -Tag 'none' {
 # ============================================================================
 
     It 'loads the shipped tree exactly as before, and tags every rule as tree-sourced' {

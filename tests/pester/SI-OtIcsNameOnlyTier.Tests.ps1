@@ -41,7 +41,7 @@ AfterAll {
     if ($null -ne $script:Saved) { $global:SI_EnrichmentDataRoot = $script:Saved }
 }
 
-Describe '#907 -- the OT / ICS rule: evidence gives Tier 0, a name alone gives Tier 1 (check it)' {
+Describe '#907 -- the OT / ICS rule: evidence gives Tier 0, a name alone gives Tier 1 (check it)' -Tag 'none' {
     It 'the shipped rule loads with the evidence detection FIRST (first match wins inside a rule)' {
         $script:Rule | Should -Not -BeNullOrEmpty
         @($script:Rule.Detections).Count | Should -Be 2

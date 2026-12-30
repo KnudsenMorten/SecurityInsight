@@ -19,7 +19,7 @@ BeforeAll {
     function script:Clear-TransportState { foreach ($n in $script:Names) { Set-Variable -Name $n -Scope Script -Value $null } }
 }
 
-Describe 'the mail transport works with its file-level values empty' {
+Describe 'the mail transport works with its file-level values empty' -Tag 'none' {
     BeforeEach { Clear-TransportState }
 
     It 'builds the environment part of a subject (the live failure)' {

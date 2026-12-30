@@ -2267,6 +2267,12 @@ per CI, in this order: rules → manual overrides → the owning CMDB's record �
   time on two threads at once, it can come back empty and the batch failed ("CI enrichment failed on 1 of 8 chunk(s)").
   `Initialize-SICiSharedObjects` therefore reads every shared object's property list once, on one thread, before the threads
   start.
+- **Batches built ahead, one writer.** On a job with three CPUs or more, up to three batches are read and built at the same
+  time (`SI_CiBuild_Lanes`; 1 = one after the other), each on its own database connection. ONE writer links, writes and
+  sends them, in the order they always had: the identity batches before the device batches that name them. A batch that was
+  read before an earlier batch changed one of its ids is built again on the latest data, and a batch that could not be built
+  ahead is built by the writer -- so the CIs are the ones of building one batch at a time. The log says where the time of
+  the batches went and how many of the rebuilt CIs really changed.
 
 ### Findings and history per CI (v3, #464)
 
@@ -2881,6 +2887,9 @@ inside `Invoke-SIArgPaged` waits 120 s, 2 tries in the REST client, then the pag
 a log line (`Invoke-SIAzRestRequest -OnRetry`), not `Write-Verbose`. One subscription's assessments read times out after
 15 min (`$global:SI_MdcArmSubscriptionTimeoutMinutes`), the Resource Graph assessments read after 30 min (`-TimeoutMinutes`);
 both are checked between pages, so one page can still take its own 4 tries of 120 s first.
+The assessments API is read for up to four subscriptions at a time (`$global:SI_AzureReadLanes`; 1 = one after the other). When
+Azure asks to slow down (HTTP 429, or 503), one page at a time is asked for, not before the time Azure named, and one more at
+a time after every ten pages answered normally. The results are taken in the order of the subscriptions, whichever was read first.
 A repeated next link, a page of only items already read, and a repeated Resource Graph next-page token stop the read with
 a clear error. A read that stops is a FAILED read with the rule it always had: Resource Graph's rows answer for a
 subscription when it has some, otherwise it is UNKNOWN and the pull is recorded incomplete -- never "nothing there". A
@@ -5997,9 +6006,22 @@ sync, no longer hold the pages back. At the run's END a run that is already show
 fails, is stopped or is cancelled after it keeps the pages on its collection and records why (the "refused" row). A run of
 one stage, one step or a re-run from a step publishes only at its end, as before. The header line of every page knows such a
 run (each published row names its run, and the run going now is read with it): while its last steps still run it says the
-run "is finishing its last steps (the daily mail and the checks)" -- not "a newer run is in progress"; when those steps then
-did not complete it says "the last steps of this run (the daily mail and the checks) did not complete", not as a warning --
+run "is finishing its last steps (its remediation tasks, the daily mail and the checks)" -- not "a newer run is in progress"; when those steps then
+did not complete it says "the last steps of this run (its remediation tasks, the daily mail or the checks) did not complete", not as a warning --
 the data shown is that run's. The stale-data warning names the reason only when the data itself is old.
+
+**The findings are shown before the tasks are built (`SI_Data_ShowFindingsFirst`, on by default).** In a run of the whole
+pipeline the data sync first stores the findings, the findings per CI with their lifecycle and summary, the Summary rows and
+the executive views, and then writes a mark that names the run and the collection. The runner looks for the mark at each poll
+and publishes the run through the same publisher and the same checks; the running data sync stands for its success. The data
+sync waits a limited time for that, brings the copies the CI and asset pages read up to date, and then builds the remediation
+tasks, the close-loop figures and the rest. While the copy of the findings per CI is written the pages read the stored set
+itself: it is whole and nothing changes it until the next run, so a page never shows half of one run and half of another.
+Each later part has its own done mark for the run and the collection, so a data sync started again does only what is left and
+never builds the shown findings again. Until the tasks are there every page with tasks says from which run they are; if the
+run ends without them it says that they are old. A checksum of the shown findings is logged when they are shown and at the
+run's end (a log line only). A run started from a step, a run of one stage or step, jobs on their own schedules, and an
+installation with the setting off keep the order described above; the switch works at the next run, without an update.
 
 **The order of a wake-up and of a run's end (live 2026-11-09/10).** A run's end moves only the published run's pointer
 (`Invoke-SIDataPublishRun -SkipCopyCatchUp`, the install lock beaten right before it), then sends the run's report. The
@@ -7227,7 +7249,7 @@ What setup and the updater give each identity. A right marked *(option)* exists 
 | `id-si-web` | AcrPull. Log Analytics Reader on the workspace. Container Apps Jobs Reader on the resource group. With Microsoft's built-in sign-in: Storage Blob Data Contributor on the one blob container of the sign-in token store. *(option)* Cognitive Services OpenAI User on your Azure OpenAI resource (the chat's questions to the model). | None for a new installation. An installation that had the web app's own directory lookup keeps its earlier `User.ReadBasic.All`, `GroupMember.Read.All`, `Application.Read.All` for now, used only as a fallback for an answer the engine has not read yet; a later update removes them. A federated credential on the web app's sign-in registration. | Pro database: read, the listed writes the web app needs, the audit trail, and the sign-in front's own schema. Key Vault Crypto Service Encryption User on two keys only (`SI-Web-KeyRing`, `signin-front-dp`). *(option)* Key Vault Secrets User for magic-link sign-in. No mail right. |
 | `id-si-mcp` | AcrPull. Log Analytics Reader on the workspace. | None. | Pro database: read only, the sign-in key table refused. |
 | `id-si-updater` | Contributor on the install's resource group and the registry. AcrPull. | `Directory.Read.All`, `GroupMember.Read.All` and `Application.Read.All` -- read only; the last two let it check that the database setup job is still a member of the SQL admin group. It holds no PIM-for-Groups permission: an update takes off any it still has. | Key Vault Secrets Officer and Crypto Officer on the install's vault. Pro database: read, write, `db_ddladmin` and the signed grant procedure, or `db_securityadmin` where signed grants are not on. *(option)* `Application Mail.Send` limited to the sender mailbox, for the licence notice. |
-| `id-si-tagging` | AcrPull. Reader at the collection scope. Log Analytics Reader on the workspace. Monitoring Metrics Publisher and Storage Blob Data Contributor for its own activity rows and log. *(option)* Tag Contributor at the tagging scope. | `ThreatHunting.Read.All`, `User.Read.All`, `Application.Read.All`. *(option)* `Machine.ReadWrite.All`, `CustomSecAttributeAssignment.ReadWrite.All`. | Key Vault Secrets User for the licence. Pro database: read, and insert into the audit trail. |
+| `id-si-tagging` | AcrPull. Reader at the collection scope. Log Analytics Reader on the workspace. Monitoring Metrics Publisher and Storage Blob Data Contributor for its own activity rows and log. *(option)* Tag Contributor at the tagging scope. | `ThreatHunting.Read.All`, `User.Read.All`, `Application.Read.All`, `CustomSecAttributeAssignment.Read.All`, Defender `Machine.Read.All`. *(option)* `Machine.ReadWrite.All`, `CustomSecAttributeAssignment.ReadWrite.All`. | Key Vault Secrets User for the licence. Pro database: read, and insert into the audit trail. |
 | `id-si-dbinit` | None of its own; the engine identity pulls its image. | None. | A direct, permanent member of the SQL admin group, made at install. Nothing renews it, because nothing has to. |
 | `id-si-sql` | None. | None. | *(option)* Member of the SQL admin group, on a private install. |
 | `id-si-keys` | None. | None. | *(option)* Key Vault Crypto Service Encryption User on the customer-managed key only. |
@@ -7239,11 +7261,10 @@ your Defender, Entra or Azure estate outside SecurityInsight's own resources.
 public address, so their identities (`id-si-web`, `id-si-mcp`) hold no right to start, stop or change a job, no Owner
 or Contributor role, no right to give rights (User Access Administrator, Role Based Access Control Administrator), no
 right to push images, no right to manage Key Vault or its secrets, no right on another managed identity, and no right
-to send mail. Every update checks the rights these two identities hold on the install's resource group and its parts,
-removes any of those roles and reads the result back (`setup\_shared\SI-WebJobRights.ps1`, from the updater's
-`Invoke-SIUpdaterWebJobRightsStep`). A role granted above the resource group, which the updater may not change, is
-named as a support step; an identity that a job shares with the web app or the MCP server is named as a security
-support step. The web pages' Run now, stop, schedule and template-release actions therefore show a message instead of
+to send mail. Every update reads the rights these two identities hold on the install's resource group, its parts and above it
+(`setup\_shared\SI-WebJobRights.ps1`, from the updater's `Invoke-SIUpdaterWebJobRightsStep`) and reports any of those roles at
+once as a security finding, with the jobs that use the same identity. An update takes no right away.
+The web pages' Run now, stop, schedule and template-release actions therefore show a message instead of
 acting until they come back in a way that needs no such right. The rights list (`setup\_shared\si-identity-rights.json`)
 says it on EVERY identity (framework SECURITY-BASELINE-1 point 4, 3.1.86, #1617): `"internetFacing": true` on `web` and `mcp`,
 `"internetFacing": false` on `engine`, `updater`, `tagging`, `dbinit`, `sql`, `keys`, `image-patch` and `watch` -- the flag
@@ -7582,8 +7603,12 @@ too, so none of them can make the engine act on an unverified change.
 
 Its Support app is an app registration you create in your own tenant, and you choose its level.
 
-- **Its read-only role.** A read-only database role (`si_support_read`: metadata, health and query plans; no table data) in each
-  product database, and the right to put a message on one storage queue. It holds no right on any job.
+- **Support allowed after the installation.** When the support level in the Invardia portal allows support and the database has no
+  user for the Support app yet, the next full update starts the database setup job for it: level read makes the read-only user only;
+  troubleshoot and setup also record the app and sign the support procedures. A failure is a warning, never a held update.
+- **Its read-only role.** A read-only database role (`si_support_read`: metadata, health, query plans and the
+  settings in `cfg.Setting` with the time of the last change, which hold the name of a secret and never the secret but may hold a mail
+  address you entered; no other table data) in each product database, and the right to put a message on one storage queue. It holds no right on any job.
 - **The levels you consent to.** *troubleshoot*: read access to the database while a session is open
   (`db_datareader`), and Key Vault names and metadata without secret values. *setup*: database owner while a session is open
   (`db_owner`), and Key Vault Secrets Officer. Your consent is recorded in the database (`cfg.SupportConsent`), written by
@@ -7629,16 +7654,17 @@ role and never changes a scope (a scoped role is set on the Access page).
   `cfg.InstallState` row `SupportChange:<request id>`, its time set by the database) and the updater is asked for a short
   run. Nothing about access is written by this job.
 - **Carried out by the updater.** On its next run (every run, the short apply-settings run included) the updater checks the
-  same things again from the stored bytes, then CLAIMS the request once in `cfg.SupportChangeJournal` (the request id and its
+  same things again from the stored bytes and records the request once in `cfg.SupportChangeJournal` (the request id and its
   nonce are unique: the same request again is a replay and changes nothing). It looks the person up in your own tenant
   (an enabled user of your own tenant or a security group -- a GUEST from another tenant is refused: a guest user type, a `#EXT#`
   sign-in name, an invited account or one with an invitation state; the name and mail come from Entra, never from the request) and
   writes through the Access page's own statement (the row, its change history and the carried-over marks in one
   transaction, never the last SuperAdmin). The same role already = nothing written, said; a higher role = refused. A row
   changed while it is written is read again once.
-- **Why the claim comes before the write.** The Access page's statement commits by itself, so the claim and the write cannot
-  share one transaction. If the updater stops between the two, the request is used up and Invardia signs a new one; the
-  write is idempotent, so the new request is safe.
+- **All or nothing.** The request's journal row, the access and the outcome are written in one transaction. If the updater
+  stops on the way, nothing of it is there and the next run carries the request out; if it stops after it, the next run
+  answers from the journal and applies nothing again. The mail to the SuperAdmins follows the transaction: its result is
+  recorded, and a mail not yet recorded is sent on the next run (in rare cases it can arrive twice).
 - **What you see.** The person's row on the Access page shows *changed by* "Invardia Support: <who> (<ticket>, request ...)"
   and a **Support** mark with the ticket, the reason, who at Invardia asked and when (from the journal, which only the
   updater writes; a later save on the page takes the mark away). The change is in the change history and the audit trail,
@@ -7648,7 +7674,7 @@ role and never changes a scope (a scoped role is set on the Access page).
   `SUPPORT-CHANGE stage=<intake|apply> action=access-add requestId=<id> result=<queued|added|raised|already|refusal> principal=<id> role=<role> changeId=<n> row=<base64|none>`
   (`row` = the row as stored, base64 of its JSON), and the journal row (the outcome, the change-history id, the row as read
   back). The heartbeat field `SupportChanges { count24h, last: { at, kind, ticket } }` is sent only where
-  `SI_Uplink_SendSupportChanges` is on; it is off until Invardia takes the field.
+  `SI_Uplink_SendSupportChanges` is on: it is on for every ring, and `off` turns it off.
 - **A private-only install** cannot be reached on its queue from outside; there a person is added on the Access page from
   inside your network.
 - **Rights.** None new: the support grant job reads what it already reads and writes `cfg.InstallState`, which it already
@@ -10102,10 +10128,81 @@ rule now.
         is made, its size (the table's bytes x kept rows / rows x 1.25) must fit with 10 % of the database's maximum kept free
         -- else `waiting-space`, one line, nothing made. CONVERGENCE: after 12 windows in a row in which runs changed rows it
         had copied, the move gives up (`gave-up`) and removes its copy and trigger; switching `SI_Data_RetireByPartition` off
-        removes them too (the update's step). TERMINAL states (`gave-up`, `check-differs`, `waiting-space`, `blocked`) are
+        removes them too (the update's step). TERMINAL states (`gave-up`, `check-differs`, `waiting-space`, `blocked`; for
+        Finding only `check-differs` and `blocked`, see the move in place below) are
         skipped by the runner's work read, so a stuck move never restarts the job every wake-up. One range never carries more
         than about 64 MB. The partition truncate and the paced removal empty the tables in the same order (IssueContext,
         Recommendation, Finding).
+      - *THE MOVE IN PLACE -- sidata.Finding* (#1777 CAPACITY-WATCH-1, 2026-12-23). Finding is the worst case for the copy:
+        about 28 KB a row (the documents out of the row), 30+ indexes the copy maintains too, and every run rewrites the kept
+        collections' rows -- at an S2 the copy and its check did not finish in an idle window before the next run changed them,
+        the move gave up, and the clean-up kept deleting each retired collection from Finding row by row (about 41 % of the
+        time the database sat at its IO limit). For Finding the give-up is no longer terminal (`Get-SIPartitionWorkSql` asks for
+        the job again; the copy gives up after 3 windows, not 12): the next window moves the SAME table in place -- every index
+        rebuilt onto the scheme by its own name, `CREATE ... WITH (DROP_EXISTING = ON, ONLINE = ON, RESUMABLE = ON,
+        MAX_DURATION = 5 MINUTES) ON PS_SICollection (CollectionId)`, the clustered key first (its documents move with it; Finding has filtered indexes, so SQL Server refuses RESUMABLE for it -- it is rebuilt ONLINE in one go, started only in a window with time for it, 2 x table MB / 150 MB a minute, at least 10 min), then
+        each nonclustered index (a filtered one or one that includes a MAX column: ONLINE only, SQL Server refuses RESUMABLE).
+        The same when only a rename stands in the copy's way (a trigger, grant or schema-bound object of its own); a foreign key
+        pointing at the table, a unique index without CollectionId or a computed column still blocks. No copy, no trigger, no
+        swap, no rename: the rows never leave the table. Slices of 5 minutes (the stop seam between them), paused at the
+        window's end and resumed by the next. The move's own build is marked (`sidata.PartitionMove` '(inplace)', Note = the
+        index): the partition step's paused-build skip leaves it out, `Get-SIResumableOpsSql` shows it RUNNING (so the index
+        build job never starts a new index of the table beside it, and neither the job nor the data sync's guard resumes or
+        aborts it as an orphan), the boundaries ahead wait while it is paused (SQL Server refuses a split beside it; 16 are kept
+        ahead), switching the setting off aborts it (`Invoke-SIPartitionMoveStop`). Needs online index operations (Azure SQL
+        Database, Managed Instance, Enterprise/Developer); elsewhere `blocked`, the paced removal as before. Room: checked
+        before every start, for the one index that starts or resumes. Until every index is on the scheme the partition removal answers
+        `not-partitioned` and the paced removal goes on; after it a retired collection leaves Finding by TRUNCATE.
+        THE RUN WINDOW (Invardia's condition, 2026-12-23): nothing of the move in place STARTS -- no slice, above all not the one-go clustered rebuild, not even the clean-up of the copy's leftovers -- while a run goes or within 2 hours after one ended, read from SI's own run record `cfg.FlowRun` (the table the run gate reads; a run whose heartbeat is older than 15 minutes is a runner that stopped); the record not readable = no start. A slice already running is never stopped; the next one does not start. The same rule in the index build job's idle window and in the update's bounded step. PROGRESS: one line per slice / index (`partitions: Finding: in place: index n of m (<index>) on the partitions | paused at p % -- <MB> MB, <min> min; k of m indexes on the partitions, x of y MB`), the same summary in the move's note (`sidata.PartitionMove`); a paused slice shows in the heartbeat's existing `pausedIndexOps`, with `reason` = `partition-move` (its marker read by the heartbeat's read where that identity may read it).
+        THE STATES (3.1.115, one rule: `Get-SIPartitionInPlaceNextState`). Finding's state is `gave-up` or `waiting-space` = the
+        move has NOT STARTED: nothing is held, the other new indexes of the table are built as on any install, the columnstore
+        index stays. `rebuilding` = STARTED: an index is on the scheme, or a build of the move's own exists. The columnstore index
+        is dropped only right before the first rebuild really starts. `sidata.PartitionMove` '(inplace-state)' keeps the facts:
+        started or idle, the failed windows in a row, the last progress, when the move can next do something (the runner starts no
+        job for the move before that), and why.
+
+        | What ended the window | Finding's state after it | Its own paused build | Next try |
+        |---|---|---|---|
+        | every index is on the partitions | `done` | none | -- |
+        | the table cannot be moved (edition, a foreign key, ...) | `blocked` | aborted | never by itself |
+        | the window's time is used, or an update waits | `rebuilding` once started, else unchanged | kept | the next idle window |
+        | a run goes, or ended less than 2 h ago, or the run record cannot be read | unchanged | kept | 15 min / when the 2 h are over / 60 min |
+        | the window is too short for the next index | unchanged | none | after this window's length plus 2 h; recorded and shown on Settings > Updates: "waits for about N free hour(s) in a row" (3.1.121) |
+        | the table has more than 40 GB (`MaxTableGb`; read before a copy is made and before the first rebuild, a rebuild that has begun is finished), or its size cannot be read (3.1.123) | `gave-up`; a copy already begun is removed when the table is too large, kept when the size is not read | none | 24 h / 60 min; the size is shown on Settings > Updates, older collections are removed as before |
+        | no room, no build of its own yet | `waiting-space` (`rebuilding` when an index is on the scheme) | none | 6 h |
+        | no room to resume its own build | `gave-up` (`rebuilding` when an index is on the scheme) | aborted | 24 h |
+        | the log has too little free room for a rebuild that cannot pause (3.1.121; not readable = started as before, said) | as "no room" | none | 6 h |
+        | a lock or an error; also the queue of runs not readable for 60 s while a rebuild that cannot pause runs (3.1.121) | unchanged | kept; aborted at the 3rd failed window in a row | 60 min; 24 h after the 3rd and after every further one until something moved |
+        | a rebuild that cannot pause was stopped, because an update or a run waits (3.1.121) | unchanged | none | the next window long enough; after the 3rd stopped or failed window in a row, and after every further one until something moved: the next time between two starts of the updater that is long enough for it (3.1.130; at least 1 h), 24 h when none is known |
+        | a rebuild that cannot pause does not fit before the updater's next start, but after a later one within 24 h (3.1.130) | unchanged | none | that later start; after 24 h of such waiting it starts anyway |
+        | another build on the table, or its own build runs in another session | unchanged | kept | 60 min |
+        | no progress on its own build for 7 days | `gave-up` (`rebuilding` when an index is on the scheme) | aborted | 24 h |
+
+        AFTER A FAILURE THE PAUSE HOLDS WHATEVER STARTED THE JOB (3.1.121): the record's note starts with `failed:` and its time
+        is not over = only the rebuild is skipped, said in the log; the boundaries, the removal and the history go on. A full log
+        (9002, 40552) or database (1105, 1101, 40544) is said in one plain sentence with the time of the next try and what the
+        administrator can do; the server's own error stands in the job's log only.
+
+        A REBUILD THAT CANNOT PAUSE NEVER HOLDS AN UPDATE OR A RUN (3.1.121, `Invoke-SIPartitionOneGoStatement`). It runs on a
+        connection of its own that holds the database lock `SecurityInsight.PartitionBuild`; SQL Server keeps that lock until the
+        statement has ended and is undone, also when the job is gone. While it runs the job beats the install's lock and asks every
+        15 seconds whether an update waits, the install's lock was taken, or a run waits in the queue (`cfg.PipelineQueue`, Queued) or -- jobs on their own schedules, no queue -- a collection has started (`Get-SIIndexBuildRunWaits`; one failed read is asked again, 60 s of them in a row stop it):
+        then it cancels the statement, waits up to 10 minutes until the database has undone it, says how long that took, and gives
+        the install's lock up. The update takes the install's lock at once and waits at its run gate, before its first change, until the
+        rebuild has ended (at most 10 minutes; then it is deferred like behind a run, with the reason in plain words; when the lock cannot be read, a
+        rebuild noted in `sidata.PartitionMove` `(inplace)` in the last 24 hours decides, and without one the update goes on and says so) -- so its schema
+        step does not meet such a rebuild. Neither the lock nor that record readable: runs 1 to 3 in a row wait, run 4 goes on and reports it
+        (si-upd-0834), counted at most once an hour; the count `buildUnreadRuns` is in the updater's state in the Key Vault (SI-Update-State), so the database is not needed for it,
+        and is 0 again at the first readable run; that state not readable = it waits and says so (`Step-SIUpdaterBuildUnread`). An update that goes on
+        in the middle of a rebuild loses no row: SQL Server makes its change of the table wait until the rebuild has ended or is undone. The pipeline runner does not take the install's lock while that database lock is held, however
+        old the heartbeat is; the request stays in the queue. The update's own partition step (4 / 8 minutes) is too short to start one
+        (at least 10 minutes).
+        A SCHEMA CHANGE NEVER WAITS WITHOUT AN END (3.1.122, `Invoke-SIProSchemaFileRun`): it waits 30 s for a table in use, is undone, lets the
+        readers go on for 30 s and tries again, 10 times; then the update stops with nothing of that file changed, and the next one tries again.
+
+        What waits for the move: the other new indexes of Finding and its columnstore index, only while the move has started AND
+        made progress in the last 7 days; after that the normal window, the gap before a run and the 7-day rule apply again. So
+        every wait has an end.
       - *The gap before a run keeps its limit* (review item 6): an index built in the gap before a scheduled run -- the
         one-time forced build too -- stops at the 3-hour late limit (`SI_INDEXBUILD_CAP`: a resumable one pauses, any other is
         cancelled and never counts as the one-time forced build, which stays for a true idle window where it may take as long
@@ -10850,7 +10947,7 @@ Every setup, install, bootstrap, wizard, validation and grant script runs on pla
 | An app | Unattended setup, pipelines | A certificate (from the machine or user certificate store) or a client secret; the sign-in is proven at once, so a wrong secret fails at the start, not three steps later. A managed identity works the same way. |
 
 - **No device code.** Device-code sign-in is blocked by Conditional Access in many tenants and is never offered.
-- **Memory only.** Tokens and the refresh token stay in the PowerShell process; nothing is written to disk. A script started from another script in the same process reuses the sign-in -- you sign in once per session.
+- **Memory only.** Tokens and the refresh token stay in the PowerShell process; nothing is written to disk. A script started from another script in the same process reuses the sign-in. The exception is the guided install: it sets a person's own sign-in aside and signs the person in itself (owner rule 2026-11-03); only a hand-over of the installation page and an Invardia Support session are kept.
 - **One identity for Azure and Microsoft Graph.** The identity that creates the SecurityInsight app is the identity that grants it Azure roles.
 - **What setup does over REST that the engines never needed:** Key Vault vaults (find, create, soft-deleted, name check) and certificates (read, import); resource providers (read, register); removing a role assignment and reading what a person holds through their groups; reading any resource, virtual machines, managed identities, SQL servers and databases, Azure OpenAI accounts, tenants and Log Analytics tables; storage tables, containers and queues, the lifecycle policy and name checks (never an account key) through Resource Manager, so setup needs no storage data role and no account key.
 - **No Azure CLI either (#521).** Setup is not dependent on `az`: the Container Apps steps, the image build, Key Vault, SQL, managed identities, role assignments and storage all go through the same REST client. `setup/_shared/SI-SetupArm.ps1` holds what setup creates and changes (Container Apps jobs, apps and environments, the registry, Key Vault secrets and names, the SQL server, firewall rule and databases, storage, role assignments, Microsoft Graph counts); `setup/_shared/SI-AcrBuild.ps1` builds the engine image in the install's own registry -- it packs the folder itself (the `.dockerignore` honoured, so no customer configuration is uploaded), uploads it to the registry's build upload URL and asks the registry to build it (the four calls `az acr build` made). A Container Apps job is changed **read-modify-write**: the whole job is read with its secret values, the change is applied, and the whole job is written back in one request, so the job's command, probes, other identities and a manual trigger stay as they are.
@@ -10921,11 +11018,21 @@ Invardia, the Community release asset from the public release (framework section
    `downloadUrl` into a NEW empty temp folder and refuses a size or SHA-256 that is not the signed manifest's.
 4. Checks the zip (`securityinsight-src-<version>/SOLUTIONS/SecurityInsight/...`: the installer is there, `VERSION` is the
    release's, or its base for a `<VERSION>.<build>` release), unpacks it, writes `'pro'` into the installer's edition line.
-5. Runs the installer IN THE SAME PROCESS with exactly the given parameters. **One sign-in:** the sign-in of step 1 lives
-   in this process (`$global:SI_SetupSignInState` + the REST layer's connection, memory only, refresh token included); the
-   installer's preflight reuses a sign-in of the same tenant (`Get-SISetupAzureContext`), so the admin is not asked again
-   and its tokens renew as usual. (`SI_HANDOFF_TOKENS` was not used: handed-over tokens cannot be renewed and an install
-   outlives an access token.) A `-Resume` that finds its folder signs nothing in (the installer signs in itself).
+5. Runs the installer IN THE SAME PROCESS with exactly the given parameters. **The installer signs a person in again**
+   (3.1.123 says so; the rule is the owner's, 2026-11-03): it sets the sign-in state of a person aside
+   (`Get-SIInstallIsolatedGlobalNames`) and says why right before its own sign-in (`Get-SIInstallSignInAgainText`). Step 1
+   says how many sign-ins the run asks for (`Get-SILauncherSignInPlan`):
+
+   | Route | Launcher | Installer | Shared mailbox (Exchange Online) | Sum |
+   |---|---|---|---|---|
+   | Browser, a person | 1 | 1 | 1 | 2, or 3 with a shared mailbox |
+   | A person signed in earlier in the same window | 0 | 1 | 1 | 1, or 2 |
+   | Hand-over of the installation page, a person's | 0 | 0 | 1 | 0, or 1; one more when a handed-over token runs out |
+   | Azure Cloud Shell | 0 | 0 | 0 | 0: its token endpoint answers for every service |
+   | Invardia Support session | 0 | 0 | 0 | 0; refused for an install since 3.1.99 |
+
+   Exchange Online takes only a token of its own client, so its sign-in cannot come from the Azure one. A check-only run and
+   an install with SMTP or no mail have no Exchange sign-in. A `-Resume` that finds its folder signs nothing in (the installer signs in itself).
 
 The code steps 1 and 3 need is EMBEDDED by `release/Build-SISupportScripts.ps1` into the Pro copy with the mechanism every
 standalone script uses (`New-SISupportEmbeddedFilesText`: readable, each line prefixed `|`, SHA-256 per file) into
@@ -10996,7 +11103,9 @@ for the release and its zip, reads `setup/Install-SecurityInsight.Launcher.ps1` 
 ships), checks the zip's `VERSION`, stamps the channel line `'community'` and the version line (the same
 `Set-SIInstallLauncherStamp` as the Pro copy) and checks the result stands alone (`Test-SICommunityInstallerText`: it
 parses, names no module, embeds nothing, and its one dot-source is inside `if ($isPro)`). `-Apply` uploads it with
-`gh release upload v<version> Install-SecurityInsight.ps1 --clobber` (not when the same file is there) and downloads
+`gh release upload v<version> Install-SecurityInsight.ps1` ONLY when the release has no such asset -- never replacing
+one: an asset that is there is only read and compared with the build (line ends aside); the same build is left as it is,
+another file is reported as a mismatch (a warning, exit 1) and left untouched -- and downloads
 `releases/download/v<version>/Install-SecurityInsight.ps1` (and `releases/latest/download/...` when it is the latest)
 anonymously to check the SHA-256; the plan uploads nothing. `setup/Publish-SICommunityRelease.ps1 -Apply` runs it before a
 Community version is registered with Invardia; a failure there is a warning with the command to run, and the ring
@@ -11135,8 +11244,10 @@ automatically: when the install has none, it claims one from Invardia with its l
 own sign-in token -- never from a setting -- and keeps it as one secret in the install's Key Vault
 (`SI-Invardia-InstallKey`). The guided install stores the key from your installation page when it has one, and
 claims none then. The key is never printed or logged. (The same key identifies the install's status reports -- see "The Invardia support link (telemetry)"; updates need only the licence and the key.) If a
-claim is refused because a key already exists (for example after it was reset), the install says so and does not
-keep asking: ask Invardia support to reset it.
+claim is refused because a key already exists at Invardia, the install says so and does not keep asking.
+One installation of SecurityInsight per tenant is supported: "Another installation of SecurityInsight in this tenant already
+holds the key. This one will not get updates or support. Use the installation you have, or contact Invardia before you
+remove it." An installation that had a key before and lost it says that instead: contact Invardia support.
 
 **What is checked before anything changes.**
 
@@ -11525,7 +11636,9 @@ program in the same process never fails an engine that ended normally.
 
 **Nothing but a running run holds an update.** The run gate (`_shared/SI-UpdaterRunGate.ps1`) holds an update while a
 pipeline run has not ended, or one of its steps is still going, and the update lands between two runs. It never cancels
-a run. When the run records cannot be read, the update installs nothing until they can.
+a run. When the run records cannot be read, the update installs nothing until they can. A run that has ended but whose runner still
+holds the install (it writes the copies the CI and asset pages read) counts as running while the lock is beaten; a lock without a
+beat for 15 minutes does not. The look before the download reads that lock too, so such an update ends before it downloads anything.
 
 **A hung step no longer holds the update (3.1.41; Invardia's update rule, 2026-11-20, under the owner's standing rule that
 a large install's run that still logs is never stopped).** While the gate waits, the updater looks at each step of that run
@@ -11580,8 +11693,8 @@ with `to = ca-si-management`; removing the forwarder is clean-up, not alignment)
 without a target, and a row of an older release that moved toward `ca-si-web`. Two idempotent steps at the END of every
 update that did not fail (Invardia and Community paths alike, `Invoke-SIUpdaterWebAppStepsAfter` in `Start-SIUpdater.ps1`).
 **The owner step runs on every update; `SI_UPDATER_WEB_APP_MOVE=off` on the updater job switches off ONLY the name
-move** (an app registration's owner is not a URL): with it off, step 1 runs as always (its proof is not asked for just
-because `ca-si-web` exists, since nothing will move; the Support app being an owner still asks for it), then step 2 is
+move** (an app registration's owner is not a URL): with it off, step 1 runs as always (its proof is not asked for,
+since nothing will move), then step 2 is
 not run and the name is recorded as a fresh `WebAppName` row `{state: kept, app, checkedUtc}` -- replacing any older row
 -- with one line "web app name: kept as it is (SI_UPDATER_WEB_APP_MOVE=off) -- not moved". The switch stays (installs
 carry it). Neither step ever throws or fails the update; each says one plain line per outcome and records its state in
@@ -11591,12 +11704,10 @@ carry it). Neither step ever throws or fails the update; each says one plain lin
    when it already holds the right); a refusal is ONE line that a Support-app step adds it -- never a customer action --
    and nothing else happens (a registration it may not even read = the same line). Read back. Who the updater is and
    what it holds come from its own Graph token (`oid`, `roles`), else from the directory: no
-   `Application.ReadWrite.OwnedBy` = one line, a Support-app step grants it (not readable = the proof decides). Then the PROOF, when anything is to change (the web app
-   still has to move, or the Support app is an owner): a harmless change of the registration's `notes` as its owner (one
-   line of its own; the customer's notes are never cut), read back. Only after the proof: every owner that is the
-   Invardia Support app -- the client id the install records in `cfg.InstallState 'SupportApp'` -- is removed and read
-   back. A person or any other identity is never removed, and no removal may leave the updater out (never ownerless).
-   States: `owned`, `owned-support-kept`, `needs-support-step`, `needs-permission`, `proof-failed`, `unknown`.
+   `Application.ReadWrite.OwnedBy` = one line, a Support-app step grants it (not readable = the proof decides). Then the PROOF, when the web app
+   still has to move: a harmless change of the registration's `notes` as its owner (one line of its own; the customer's notes are never
+   cut), read back. No owner is ever removed: every other owner stays, whoever it is.
+   States: `owned`, `needs-support-step`, `needs-permission`, `proof-failed`, `unknown`.
 2. **Name** (`Invoke-SIUpdaterWebAppMove`, generic old -> new; the update calls it with old = `ca-si-web`, new =
    `ca-si-management`; below, "the old app" / "the new app" in that sense) -- resumable, and any failure leaves the old
    app serving for the next update.
@@ -11958,13 +12069,27 @@ setup: a refusal is one line.
 **Existing installs** -- `setup/Set-SISecurityBaseline.ps1` through the Support app (the pattern below), steps `proof`,
 `registry-admin-off`, `keyvault-purge-protection`, `sql-audit`. The proof also REPORTS (never changes) whether the web
 app holds "Container Apps Jobs Contributor" on the resource group.
-**Narrowing the engine's job right (#1672, support step).** SecurityInsight gives the engine identity "Container Apps Jobs
-Contributor" per engine-own job and never removes the old resource-group-wide assignment itself; Invardia support removes it
-once per install. Before removing it, support reads ONLY `cfg.UpdaterWakeState`, name `EngineJobGrants`, and only a row
-with `UpdatedBy = 'caj-si-updater'`; that row must say the per-job grants are done (`readBack` true, every job `present` or
-`granted`) for the engine identity the queue start pinned (`cfg.UpdaterWakeState` `UpdaterWakeRights`.engine = the row's
-`principalId`). `cfg.InstallState` `EngineJobGrants` (the place before 3.1.91) is not a source for this step and is never
-acted on. If Invardia automates the step later, it reads exactly that row.
+**Rights before code (#1862).** Before an update builds or rolls anything, it compares the approved rights list of the NEW version
+with what the install's identities hold (`setup/_shared/SI-RightsGive.ps1`, step 1e of `setup/Invoke-SIContainerUpdate.ps1`). A
+missing Azure role of the engine, web, MCP or tagging identity is given when the updater may give that role and the place is one
+of the install's own resources (its resource group, registry, Key Vault or storage account); it is read back before the update
+goes on. The updater's own live-rights step does the same on every run, so a gap closes by itself. A right the update may not
+give (an application permission, a right of the updater itself) is named for support. The update keeps the old version
+(`si-upd-0835`) only when a job that works today would stop without the right: the list's row says so (`stopsJob`: the first
+release that needs it, and the job). For any other right the release goes in and that part is skipped. A read that did not come
+never holds an update.
+
+One missing permission skips its own part, never the job: asset tagging skips the rule it may not run, names it once, runs the
+other rules and sends its activity log; its run is then recorded as done in part. The identity collection keeps every
+identity's stored roles when the role lists cannot be read, and says that they are; the privilege catalogue keeps the previous
+catalogue's part for what it could not read. A job still stops where going on would show something incomplete as whole, or
+where it has no database or sign-in. Setup reads every permission it gives back
+before it calls it granted. An install that a second person goes on with checks at its start what that person may not change
+(the database server's administrator, the web app's sign-in registration), and names each with its one step before anything is
+changed; that person gets the temporary Key Vault access the first one had.
+
+**The engine's job right (#1672).** SecurityInsight gives the engine identity "Container Apps Jobs Contributor" per engine-own job.
+An older assignment on the whole resource group is read and said by every update and stays: no right is taken away.
 **The updater** converges two of them on every update run: Key Vault purge protection, and SQL auditing (on where it is
   off, the groups and the filter to the state above, read back; a foreign audit target left as it is; a failed read of the
   identities changes no filter that is already set). Neither ever fails or holds the update. The registry's admin user
@@ -11988,7 +12113,7 @@ The database work that needs the SQL server's admin group is done by the install
   (`Get-SISigninStoreSql`) -- once the web app runs Microsoft's own sign-in, the job no longer makes this store and removes
   it instead (its tables, then the schema, only that schema, read back; a refusal is a warning and a Support-app step); asset tagging's user (`Get-SITaggingDatabaseAccessSql`). Only in a run that names the Invardia
   Support app (the install's Support setting, or a support repair): that app's own database user (`Get-SISupportAppDatabaseAccessSql`)
-  and the support grant's tables and signed procedures (`Get-SISupportGrantAdminSteps`) -- an update never touches it. Each
+  and the support grant's tables and signed procedures (`Get-SISupportGrantAdminSteps`) -- an update makes what is missing there and never removes it. Each
   identity's user is found by its client id (SID) first, so a user an earlier install made under another name is kept.
 - **Read back, one result row.** After the statements every identity is read back by its client id with the roles it must
   hold, plus the sign-in schema's owner, the grant procedure's signature and the support grant's state. The job writes ONE
@@ -12119,10 +12244,10 @@ Support app may do.
   re-pointed: environment variables such as `SI_UAMI_ClientId`, `AzureAd__ClientCredentials__0__ManagedIdentityClientId`,
   `SI_UPDATER_CLIENT_ID`, Key Vault secret references and the registry pull identity; never while a pipeline run or an
   execution of that job is going; the old identity stays attached) -> prove (the next real run of each job, a healthy
-  revision of each app) -> clean-up (only when EVERY role at the install is proven: the old rights removed, the old identity
-  detached and deleted) -> the report (`cfg.InstallState 'IdentityNames'`, the heartbeat's setup step `identity-names`).
+  revision of each app) -> clean-up (only when EVERY role at the install is proven: what the old identity still holds is
+  named; nothing is removed, detached or deleted) -> the report (`cfg.InstallState 'IdentityNames'`, the heartbeat's setup step `identity-names`).
   Each run carries every role as far as it can; a step that is not done ends that role for this run, and the old identity
-  keeps every right until its clean-up.
+  keeps every right.
 - **A refused Graph permission is never copied**: copy-rights leaves out every Graph app role whose value is
   in the ONE refused list, `setup/_shared/SI-DbInitJob.ps1` `Get-SIDbInitRefusedGraphRoleNames` (read from that file by
   `Get-SIIdentityMoveRefusedGraphRoleNames`, loaded or not). It holds RoleManagement.ReadWrite.Directory (refused outright)
@@ -12136,7 +12261,7 @@ Support app may do.
 - **The database side is the database setup job's** (it is the SQL admin; the updater's own identity may not make users): one
   grants-only run per role with `SI_DBINIT_MOVES` copies the old user's roles and explicit permissions to the new identity's
   user in EVERY product database (the Pro database, the identity ledger, every other) and reads them back; the job records
-  `cfg.InstallState 'DbJobMoves'`. The clean-up's `SI_DBINIT_DROPS` drops an old user only where a read made just before
+  `cfg.InstallState 'DbJobMoves'`. The update no longer asks for a drop. The job's own `SI_DBINIT_DROPS` would drop an old user only where a read made just before
   shows the new user holding every role and permission of it (`Test-SIIdentityMoveSqlCovered`,
   `setup/_shared/SI-IdentityMoveSql.ps1`), and the job refuses to drop its own identity, the Invardia Support app, or any
   identity an app or job of the install still signs in as. The server's Entra administrator is never touched.
@@ -12182,10 +12307,8 @@ Support app may do.
   which the heartbeat sends as the setup step `identity-names`. Per role -- engine, web, mcp, updater, tagging, the
   database setup job, and the in-network SQL identity where the install has one -- the identity the role's apps / jobs
   SIGN IN AS decides the name (the client id in `AZURE_CLIENT_ID` first, then the one their settings name, then the one
-  attached alone). A role is `ok` ONLY when it runs as `id-si-<role>` AND the old identity holds no rights any more -- the
-  move record's `rightsClearedUtc`, written by a clean-up that could read every right (the bundled Support-app run where the
-  updater cannot); no record = `missing`, note "clean-up pending". An old identity with no rights left that still exists is
-  `ok`, said in the note. An updater that signs in with a certificate is `missing` with that reason (moving it to its managed
+  attached alone). A role is `ok` when it runs as `id-si-<role>`. SecurityInsight takes no right away, so an old identity stays with
+  what it holds; the note says so. An updater that signs in with a certificate is `missing` with that reason (moving it to its managed
   identity is its own step of the plan). The entry `sql-admin-group` is `ok` when the group and the SQL server's admin login
   carry the standard name, and `ok` with the note "customer's own group" when the admin is a group of the customer's own
   choosing (framework DEPLOY-2). A NEW install creates the group under its standard name from the start
@@ -12203,6 +12326,8 @@ Support app may do.
   the update's log and the report row, nothing changed. `apply` (once the install's plan is approved:
   `SI_UPDATER_STATE_IDENTITYMOVEMODE=apply` on the updater job -- the update's control-plane step writes it, read back,
   right before this step; never an ops SQL write, #1270) lets the update act; `off` skips the step.
+  **Held since 3.1.124**: the move does not yet give the new identity everything the old one has, so `apply` plans only and says so, and
+  `Move-SIIdentity -Apply` stops before it opens anything (`Test-SIIdentityMoveHeld`). The way back to the old identity is not held.
 - **Control-plane values (#1270, Invardia ruling 2026-11-15)**: install state is never changed by an ops SQL write, not
   even behind a just-in-time grant. Invardia sets an env on `caj-si-updater`; the update copies it into the Pro store
   (`setup/_shared/SI-ControlPlaneValues.ps1`, `Invoke-SIUpdaterControlPlaneStep`, before the identity-names step):
@@ -12313,7 +12438,7 @@ above (plan by default; `-Apply`; `-Rollback <record> -Apply`), one install at a
   just in time (not a member, the read-only role in every database) and a membership read after it is named "standing
   admin is back". The heartbeat's four fields keep their meaning: `group` = a member (as read), `dbUser` = its own user
   with the state's role in every database.
-#### The update takes the Support app's standing admin away once the just-in-time grant reads back
+#### The update reads the Support app's standing admin and never takes it away
 
 Framework SECAUDIT-1a: db_owner comes just in time through
 the signed support grant procedures (at most the consented level, at most 8 hours). Three parts, one model:
@@ -12325,11 +12450,10 @@ the signed support grant procedures (at most the consented level, at most 8 hour
   model is gone (3.1.99, SQLADMIN-SUPPORT-NEVER-1): `-LegacyStandingAccess` and `Remove-SISupportStandingAccess -Rollback` are
   refused, and the library functions behind them are removed. A group member or app owner changes only with `-Remove`: Privileged Role Administrator (the group is role-assignable), Application Administrator.
 - **The database setup job** (`caj-si-dbinit`, a member of the SQL admin group) -- when the updater names the recorded Support
-  app (`SI_DBINIT_SUPPORT_STANDING_OFF`), per product database ONE batch (`Get-SISupportStandingOffSql`): the read-back
-  (read-only role held, the four procedures this release's text and signed with the key removed, signer in db_owner, the
-  engine may run them, consent recorded, no grant open) and ONLY if every item holds, `ALTER ROLE db_owner DROP MEMBER` of the
-  Support app's own user in one transaction, read back. A database that is not ready keeps db_owner. Its row
-  `DbJobSupportStanding` { state off | kept | unknown, run, dbs, why }; never part of the job's verdict.
+  app (`SI_DBINIT_SUPPORT_STANDING_OFF`), per product database ONE read-only batch (`Get-SISupportStandingOffSql`): whether the
+  Support app's own user holds db_owner, and whether the just-in-time path reads back. An update takes no right away: the
+  role stays until Invardia support runs `setup/Remove-SISupportStandingAccess.ps1`. Its row `DbJobSupportStanding`
+  { state off (none holds it) | kept | unknown, run, dbs, why }; never part of the job's verdict.
 - **The updater** (`setup/_shared/SI-SupportStandingUpdate.ps1`, called from `Invoke-SIUpdaterDbJob`) -- names the Support app
   recorded on the install, never after a ROLLBACK record (standing access put back on purpose stays); after a run that read
   back ok it reads the job's row (this run's only), the Support app's membership of the server's admin group from the
@@ -12374,28 +12498,15 @@ The Support app holds no right on any container job. A support request reaches t
   step -- `Invoke-SIUpdaterSupportTrigger` -- and the person-run update's support step): (a) the job to the event trigger --
   ONE JSON merge PATCH of the trigger only (triggerType, its run and retry limit as they are, `eventTriggerConfig` with its
   rules array whole; no secret, template or identity sent), READ BACK up to 12 times 10 s apart (Event on the queue AND the
-  job's change finished -- provisioningState Succeeded); (b) ONLY when it reads back
-  as Event: every role assignment the Support app (the one recorded in `cfg.InstallState 'SupportApp'`, its service
-  principal from Graph) holds AT a `caj-si-*` job is deleted, whatever its role, and the list read again until they are
-  gone. A right on something broader that also starts jobs (Owner / Contributor / a custom role with a matching action on the
-  resource group, the subscription) is SAID, never changed. The updater holds Contributor, which may not delete a role
-  assignment: the line then names who can (the Support-session step, which runs the same function with its own seams, or
-  the customer's admin), and the next run checks again. `Grant-SISupportAccess` removes Container Apps Jobs Operator on the
-  job only once the job's trigger reads Event (`-Remove` always). Idempotent; a second run sends nothing and says nothing;
-  never a failed update.
-- **The updater removes no right, and judges the rights by the consented level** (agreed with Invardia 2026-11-10) -- the
-  updater's step runs (b) with `-KeepJobRights`: NO delete is sent in a customer tenant. A right an earlier release gave on a
-  `caj-si-*` job (the leftover Container Apps Jobs Operator) is kept and said in ONE plain line ("a right an earlier release
-  gave is still there; it is not needed and is kept"), again only when that set changes (its key in `cfg.InstallState
-  'SupportLeftoverRights'`). **The Support app's rights at the resource group or above are NEITHER listed NOR judged**
-  (#1452, Invardia's ROOT-RIGHTS-1 review 2026-11-27; framework ROOT-RIGHTS-1 point 4: "the Support app's rights are
-  INVARDIA's: products neither list nor change them") -- they stand by owner decision (2026-10-06, confirmed 2026-11-07,
-  ROOT-RIGHTS-1 2026-11-09). The earlier judging against `cfg.SupportConsent` (#1163: one "above the consented level" note
-  per right) is REMOVED, and so is every consent level derived from a Key Vault role (a Key Vault Reader read as
-  troubleshoot while Invardia's record said setup): the level comes only from Invardia's `GET /api/support/consent`, applied
-  by the updater (`SI-SupportPortalConsent.ps1`). The "broader than a job" warning is gone. The Support-session step and the person-run
-  update keep (b) as above. Invardia derives its setup
-  step support-arm itself; SI adds no step key.
+  job's change finished -- provisioningState Succeeded). Idempotent; a second run sends nothing and says nothing; never a
+  failed update.
+- **No SecurityInsight code takes a right of the Support app away** (#1832; the owner, 2026-12-25) -- not the updater, not the
+  person-run update, not the Support-session step. A right an earlier release gave on a `caj-si-*` job stays, and nothing is
+  said about it. **The Support app's rights are neither listed nor judged** (framework ROOT-RIGHTS-1 point 4). Only two things
+  end one: the customer's own choice (support level None: `Grant-SISupportAccess -Remove`, and the queue right SI itself gave)
+  and framework SQLADMIN-SUPPORT-NEVER-1 (the database admin group). `Grant-SISupportAccess` at another level gives what is
+  missing and says what it kept. The consent level comes only from Invardia's `GET /api/support/consent`, applied by the
+  updater (`SI-SupportPortalConsent.ps1`). Invardia derives its setup step support-arm itself; SI adds no step key.
 - **The job** -- reads the queue exactly as before (sweep, every message read and deleted, the newest one not older than 15
   minutes, the request never an instruction, the consent cap, the SUPPORT-GRANT line). One change: an EMPTY queue (the
   scaler may start a second execution while the first reads) is no request -- exit 0 and NO SUPPORT-GRANT line, so the only
@@ -12414,18 +12525,47 @@ job's queue is ready.
   app grants them per install, the installer at a new one; the updater never grants itself a data role), the read-back of every
   assignment that reaches it, one azure-queue rule per ready queue on `caj-si-updater-wake`.
 - **Conditions on role assignments** -- the engine's queue roles on the storage account never apply to these queues or to
-  `si-support-query`. A condition names only actions of the role it sits on, each role its own text; it is written on every update and
-  read back, also when another part of this check cannot be done and after a write that ended in an error; a role that reads back
-  without it is reported, and what cannot be read is reported as a check not completed (`si-upd-0816`). A storage account in another
-  resource group is read at its own place. The text is written only while no pipeline run goes: the step takes the install's lock
-  for the write and its read-back, else it waits for the next update. The wake queues, the rights on them and the receiver are made
-  only after every one of these roles of the recorded engine identity, at the recorded storage account, has read back with its text;
-  queues that are there already are read back in every case. When one such
-  text is corrected, every place with the same text is read the same day.
+  `si-support-query`. A condition names only actions of the role it sits on, each role its own text, and a NEW assignment has it from the
+  start, wherever it is given (`Get-SIEngineQueueGiveCondition`). An update writes no condition on a role that is there already: it reads the
+  role, and one without the text, with another text or given above the storage account is named with its identity, role and place as "wider
+  than the list, stays" -- in the update log, in the record `UpdaterWakeRights` (`wider`) and in the daily read of the rights. That is a note, not
+  a fault (3.1.124). What cannot be read is a check not completed (`si-upd-0816`). A storage account in another resource group is read at its
+  own place. The wake queues, the rights on them and the receiver are made while every one of these roles of the recorded engine
+  identity, at the recorded storage account, is kept off them. Where one is not, they are made only at an install whose engine no longer
+  holds the right to start these jobs itself (read then, `Get-SIEngineJobRgRightState`); elsewhere the engine starts them itself. Queues that are there
+  already are read back in every case. When one such text is corrected, every place with the same text is read the same day.
 - **When a start goes through the queue** -- the switch `cfg.UpdaterWakeState 'UpdaterWakeQueue'` is on when the first three
   queues read back. The index build's and asset tagging's queues are each proven on their own: the read-back record
   `UpdaterWakeRights` names the ready queues in `ready`, and a start of those two goes through its queue only when it is named
   there. Any other start is the direct Azure start, made by the engine with its job right on the resource group.
+- **A new install has the queue start on from the start (3.1.122).** The switch needs the updater's own release record, and only an update
+  wrote one; the receiver is pinned to the image under the release's tag, and the installer built another tag. Now the installer builds the
+  updater's image under the release's tag only (<version>-<build>, Get-SISetupRelease), and writes what it READ BACK that it installed --
+  version, commit, digest -- to its own row InstalledRelease in cfg.UpdaterWakeState (Save-SIInstallReleaseRow; the engine may not write
+  there). The updater's first run compares that row with its own release and with the registry (Get-SIUpdaterInstalledReleaseDecision); all equal =
+  the updater records the release as after an update, else nothing is recorded and the log says why.
+  Who else can write that row: the updater itself and an administrator of the database (the setup job, the Support app only while a write grant is
+  open); the engine is denied, the web app and the MCP server have no right on it. A row by another hand that says anything but what the updater and
+  the registry say themselves is not recorded. The updater stays the only writer of
+  UpdaterRelease; a tag on a job decides nothing.
+- **The end of an install checks it (3.1.122, Test-SIInstallJobStarts).** For each of the five jobs: the switch on, the queue there, the receiver
+  listening to it, and the queue named as ready in the updater's own read-back of the rights; and the updater not older than the install.
+  That read-back counts only from the run this install started: not before that run's start, by the release the updater job runs (`release`), and
+  read then (`kept` = false: a check that could not read keeps the earlier answer under a new time). The run is waited for, at most 30 min.
+  Anything missing or not readable = "installed, but not finished" with the jobs and the reason, exit code 1 (a warning while a grant waits).
+- **A second run of the installer: the newer updater runs (3.1.122, Resolve-SIUpdaterJobImage).** An updater of an older release is raised to this
+  one; the same or a newer one keeps its image; one whose release cannot be read is kept, said, and the install is not "complete".
+- **The registry an update uses (3.1.121).** The one the install record names, in the install's resource group; one that is not there is
+  taken from another resource group of the subscription only when every SecurityInsight job, the updater's own among them, pulls from
+  exactly its address (`Find-SIUpdaterImageRegistry`), never by its name alone. A recorded one that is nowhere is replaced by that one, and the run report says the
+  old and the new one (`Repair-SIUpdaterRecordedRegistry`). Two registries, none, or not readable = held (si-upd-0831); the text says that support puts it right, the catalogue's note what support does.
+  ONE place gives it to every step of the update (3.1.122, `Set-SIInstallRegistry` / `Get-SIInstallRegistry`): proven at the start of the
+  run with name, address and resource group; the engine, the web app, the MCP server and the updater's own build read that one and look for
+  none themselves. Before the first change it is asked for once more for every step (`Get-SIUpdaterRegistryStepsHold`): one step without it =
+  nothing is changed. A web app that still fails after the engine was rolled is finished by the next run (`state.code.resumeVersion`): only the web
+  app, the MCP server and the updater, never the engine or the database step again; from the third attempt on the report and Settings > Updates
+  name the part, its version and since when (`Get-SIUpdaterOldParts`). Until then the older web app works on the newer database: the schema only
+  adds (`Test-SISchemaIsAdditive`), and the write block on the settings table waits for the web app's own version (`SI-SettingWriteDeny.ps1`). The shared image update uses only a registry in the install's own resource group.
 - **What an update could not read changes nothing.** The switch, the ready queues and the recorded engine, account and registry are
   cleared only by what Azure or the database answered. When a read fails, the last proven ones stay, nothing new is recorded, and the
   update's run report says that the check was not completed (`si-upd-0816`). When a queue start is off at an install where the engine
@@ -12457,11 +12597,9 @@ job's queue is ready.
 
 The engine identity holds "Container Apps Jobs Contributor" on each job that runs as the engine, one assignment per job, kept by
 the updater on every run and read back (`setup/_shared/SI-EngineJobGrants.ps1`). A new install also gets the role on its
-resource group: until the updater has proven the five queues, the engine starts those jobs directly. The updater takes that one
-assignment off (`Invoke-SIEngineJobRgRightRemove`, framework RIGHTS-1 7b) only when every per-job one reads back again, the
-five queues are ready, and Invardia's shared image-update job has run green at the install at least once (its own result tag
-`invardia-iu-result` = `applied`, `nothing-new` or `nothing-to-move`; the first green run is kept in the record as
-`rgRight.imageGreenUtc`) -- never before (owner 2026-12-18). Setup never removes it. Setup run
+resource group: until the updater has proven the five queues, the engine starts those jobs directly. Every update reads that
+assignment and says it (`Get-SIEngineJobRgRightReport`, the record's `rgRight`: `held`, `absent`, `not-read`); it stays, because
+an update takes no right away. A per-job right that does not read back is `not-confirmed` with `si-upd-0821`. Setup run
 again (`Bootstrap-ContainerAppJob.ps1`, `Grant-SIIdentity.ps1`) does not put it back (`Get-SIEngineJobRgGrantDecision`); only
 the switch `-RestoreEngineGroupJobRight` gives it on purpose.
 
@@ -12479,8 +12617,14 @@ asks for the updater, through its queue or with the direct start. Everything tha
 after it one call is left, 60 seconds for all its tries together. If it does not go through, the runner ends without starting a run
 and the next wake-up asks again. Until the updater itself holds the lock, its wait mark (`si-update-waits`) keeps new runs back; an
 updater that runs does the same; and the updater takes the same lock before it changes anything. An update that never starts does
-not hold the pipeline back for ever: two hours after the last run ended, when no updater has started since the mark, the runner asks
-once more and one run goes first. The update waits for that run, and the two hours count anew from its end.
+not hold the pipeline back for ever: when no updater has started for two hours, the runner asks once more and one run goes first.
+The update waits for that run, and the two hours count anew after it. The two hours count from the moment the runner let go of the
+install -- after the copies the CI and asset pages read are written, which can take longer than two hours themselves -- or from the
+last writing of the wait mark when that is later. The runner notes that moment at its first ask after a run
+(`cfg.InstallState 'UpdateHandOff'`); when it cannot be noted, the run's own end counts. For an update that has waited more than 24
+hours only the first of the two counts. Each run that ended gives a waiting update one new start; a start that only stepped aside
+for another updater is not counted. When Invardia does not answer, or the download or the check of the package fails, the wait mark
+stays exactly as it was and the update is asked for again after the next run.
 
 **What each install shows** -- the updater writes one line per queue start to its log on every run (`WAKE-REPORT`,
 `setup/_shared/SI-WakeReport.ps1`), read only:
@@ -12592,9 +12736,8 @@ step: the engine keeps db_datareader + db_datawriter there.
   the install's own jobs (`-ResourceGroup`); `-Server` / `-Database` / `-EngineUser` override. PLAN by default (the shape,
   the read-only proof, what each step would do). `-Apply -Steps`: `proof` (read again after the changes), `grants` (the
   grant script), `membership` (the user into `si_engine` + the in-database rollback record, its roles before,
-  `cfg.InstallState 'EngineSqlAccessBefore'`, written once, one transaction; the broad roles stay), `remove-broad-roles`
-  (a separate later run after a green pipeline: the proof again, and only when it is green db_datareader + db_datawriter
-  are removed, one transaction that refuses without the role membership or the record). `-Rollback <record> -Apply` puts
+  `cfg.InstallState 'EngineSqlAccessBefore'`, written once, one transaction). The broad roles stay: no step takes a right
+  away. `-Rollback <record> -Apply` puts
   the recorded roles back and clears the in-database record.
 - **Every update** -- `Invoke-SIUpdaterEngineAccessCheck` (`container/updater/_shared/SI-UpdaterDatabase.ps1`) only
   READS: the engine user(s) (Entra users in `si_engine` or db_datawriter other than the updater, the web app and the MCP
@@ -12609,10 +12752,12 @@ step: the engine keeps db_datareader + db_datawriter there.
 - **Every update: asset tagging's database access, given by the product (no person needs database admin rights).**
   `Invoke-SIUpdaterTaggingDatabaseAccess` (same file) finds asset tagging's identity in the install's resource group (the
   install record's name; none = no asset tagging, nothing said), reads its state with the release's
-  `Get-SITaggingDatabaseStateSql` (read-only: its user by the client id's SID, read access, INSERT on `cfg.AuditEvent`) and
+  `Get-SITaggingDatabaseStateSql` (read-only: its user by the client id's SID, read access, and its writes: INSERT on
+  `cfg.AuditEvent`, its run's record, and what every job writes at its start -- a requested start is taken, a skipped one recorded) and
   acts on `Get-SITaggingDatabaseUpdatePlan`: everything there = nothing written or said; with the signed grant procedure
-  ONE call gives all of it (the user into `si_tagging`, SELECT on the product schemas, the audit INSERT, SELECT on the
-  sign-in key ring denied); on today's grant path only the audit INSERT for an existing user (one GRANT); every change is
+  ONE call gives all of it (the user into `si_tagging`, SELECT on the product schemas, those writes; for a user that
+  reads nothing yet, SELECT on the sign-in key ring denied); on today's grant path only the missing writes for an existing user;
+  the update sends no denial for a user that reads today (one an earlier release put on the role `si_tagging` stays there); every change is
   read back. What this install's updater may not give (no user, or no read access, without the procedure) is ONE warning
   naming `setup\Grant-SITaggingDatabase.ps1 -Apply`, which stays as the fallback. Never a stop, never throws.
 
@@ -12659,7 +12804,7 @@ so every update's schema AND grants are applied by the updater's OWN contained u
   the procedure is there, signed, and whether its OWN identity may EXECUTE it (HAS_PERMS_BY_NAME -- a ddladmin cannot read
   other principals' grants). Yes: step 2 sends the whole shipped list through it (`Get-SIReleaseGrantRows`: the web app's
   and MCP server's members first, the schema files' own GRANT / DENY, `si_engine`'s grants and DENYs from
-  SI-EngineGrants, `si_web`'s from SI-ManagementGrants plus the revokes of what an earlier release gave the web app,
+  SI-EngineGrants, `si_web`'s from SI-ManagementGrants (what an earlier release gave the web app stays),
   `si_mcp`'s DENY on the sign-in key ring); the list is part of the schema fingerprint; a REFUSED row is a WARNING line, a
   FAILED row stops the update before any code is rolled (as today's grant step); the outcome is recorded in
   `cfg.InstallState 'GrantProcedureLastApply'`. No: today's path (direct grants, db_securityadmin) -- nothing changes for an
@@ -12679,9 +12824,7 @@ so every update's schema AND grants are applied by the updater's OWN contained u
   read-only state read; prints every statement); `-Apply` runs `-Steps` (default `record;roles;procedure;sign;rights;updater`,
   one call per step with its purpose line), then the read-back (current, signed, 2099, private key gone, si_updater
   EXECUTE, the updater a member). The rollback record `cfg.InstallState 'GrantProcedureBefore'` = {user, roles before,
-  procedure there before, at}. db_securityadmin STAYS. `-RemoveSecurityAdmin` (a later run) refuses until the read-back is
-  green AND the updater's own `GrantProcedureLastApply` shows an update through the procedure with no failed row; then it
-  removes db_securityadmin in one transaction. `-Rollback` puts db_securityadmin back if the record had it, takes the
+  procedure there before, at}. db_securityadmin STAYS: no switch takes it away. `-Rollback` puts db_securityadmin back if the record had it, takes the
   updater out of si_updater if it was not there before, clears the record (the procedure stays, unused).
 - **Recovery without anyone in any group** (P9 point 4): the SQL admin group is an Entra group -- a Global Administrator or
   Privileged Role Administrator adds a member (no SQL access needed); if the group is gone, an Owner of the SQL server
@@ -13427,13 +13570,9 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
 - **Rights:** the web app identity needs NO Key Vault permission for this (the magic-link key, an opt-in, is still READ
   with Key Vault Secrets User on its own vault). The updater needs *Key Vault Crypto Officer* (keys) + *Key Vault Secrets
   Officer* (already) on the vault -- `setup\Install-SIUpdaterJob.ps1 -GrantSpnRoles`.
-- **Existing installs (CONVERGE-DEFAULTS):** every updater run makes the key pair, and removes the web app's *Key Vault
-  Secrets Officer* -- ONLY the one SecurityInsight's own refusal text asked for: that role, assigned to the web app's
-  identity (from `ca-si-management`), at EXACTLY the vault's scope (`Select-SIWebSecretGrant`); inherited, other-scope,
-  other-role and other-identity assignments are never touched. No setup script ever granted it (checked), so that
-  command is the only way SecurityInsight caused it. The updater's Contributor cannot delete role assignments, so a
-  refusal is reported in plain words and `Install-SIUpdaterJob.ps1 -GrantSpnRoles` (run by an Owner) removes the same
-  assignment with the same matcher.
+- **Existing installs (CONVERGE-DEFAULTS):** every updater run makes the key pair. A *Key Vault Secrets Officer* the web app's
+  identity holds from an earlier version (`Select-SIWebSecretGrant`: that role, that identity, at exactly the vault's scope) is
+  read and said in plain words; it stays, because an update takes no right away.
 - **Captured, not built -- keyless sign-in:** every engine's AI call still sends the key (`api-key` header: profiling
   Classify / Enrich / SchemaPropose, the privilege tier classifier, Risk Analysis summaries), so "no key needed" (the
   managed identity with *Cognitive Services OpenAI User*) cannot be offered until those calls take a managed-identity
@@ -13558,6 +13697,23 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   table), a warning card on Configuration > Connectors > Data-health hold, a *Warnings* line in the daily close-loop mail
   (with *Action*), and the heartbeat Warning `si-snow-1301` (a FAILED newest check; since = its first check that was not
   ok after the last ok one).
+- **The length of the values is noted by the send, not measured again** (2026-12-28). The daily check needs the longest value of
+  each column over every row. It used to build all those rows itself whenever a pipeline run had ended since the last measure,
+  so every night -- hours at a large installation. The contract outputs (the CIs, the vulnerable items) build every row in scope
+  on every send, so the send keeps the longest value per column as it goes (`New-` / `Add-` / `Save-SIDataOutLengthNote`, the
+  same `Add-SISnowLengthMeasure`, one entry per column) and records it when its last item is read. Stored as one more row in
+  `cfg.ServiceNowCheck` under the name `<output>:lengths`, trigger run, outcome ok: the engine identity's existing SELECT and
+  INSERT, no new object, and no reader of the newest check per output (the web app, the heartbeat, the mail) sees it. A row
+  carries the SecurityInsight version, the newest finished pipeline run and whether every row was read; a send that stopped is
+  kept as not complete and never used. A failure to note or record is one warning in the log and changes nothing in the send.
+  The daily check and the check after an update compare the newest complete figures (a send's or an earlier measure's) of the
+  same or an older version, at most 7 days old, with the column lengths ServiceNow has at that moment, and the log says from
+  when they are. They never wait for a send that is still working. Without such figures they measure for at most 10 minutes per
+  output (`-MeasureLimitSec`; each read of the data database gets the time that is left), then check the columns only and say
+  so in the result, without a warning. *Verify* in the web app still measures everything. The figures leave out what the measure
+  always left out: the last rows of records that are no longer in the data. In every case the send itself holds a row whose
+  value is longer than its column. There is no switch back: the send's rows do not depend on it, and *Verify* gives the full
+  measure at any time; its result then counts as the newest figures.
 - **A held push is told at once** (owner 2026-12-03: held pushes were silent for a week). When a ServiceNow output's push
   is held AS A WHOLE -- by the check before the run (a missing column, a mapping by label, no connection, the staging status
   table) or by a page check that holds the rest of the push -- the writer raises the safety check
@@ -15567,7 +15723,7 @@ answered:
 
 | key | shape | what it is |
 |---|---|---|
-| `pausedIndexOps` | `{ count, oldestPausedSinceUtc, table, index, percent }` | the resumable index builds that wait: every one PAUSED, and every one RUNNING that never paused and started more than 1,455 min ago (longer than the longest window a build is given -- the job's 24 h run limit -- and a margin). The OLDEST is named (paused since its last pause; running since its start), percent to one decimal; `count` 0 = the other four null. ONE catalog read of `sys.index_resumable_operations` (`Get-SIHeartbeatPausedIndexSql`, times in UTC) through the heartbeat's own identity -- no new right |
+| `pausedIndexOps` | `{ count, oldestPausedSinceUtc, table, index, percent[, reason] }` -- `reason` = `partition-move` only when the named build is the collection-partition move's own rebuild of the findings table (agreed soft field, 2026-12-23); no reason otherwise | the resumable index builds that wait: every one PAUSED, and every one RUNNING that never paused and started more than 1,455 min ago (longer than the longest window a build is given -- the job's 24 h run limit -- and a margin). The OLDEST is named (paused since its last pause; running since its start), percent to one decimal; `count` 0 = the other four null. ONE catalog read of `sys.index_resumable_operations` (`Get-SIHeartbeatPausedIndexSql`, times in UTC) through the heartbeat's own identity -- no new right |
 | `statsRefreshFailed` | `{ count24h, lastUtc }` | the statistics refreshes that failed in the last 24 hours and the newest one kept: cfg.InstallState `StatisticsRefreshFailed` = `{"at":[<ISO UTC> ...],"last":<ISO UTC>}` (the last 24 h, at most 48), written where the refresh warns -- the data sync's refresh at its end and the pipeline's after the run (`Save-SIDataStatisticsFailure`, `engine/_shared/data-sql/SI-DataStatistics.ps1`; a statistic not refreshed or a pass stopped on an error; never the setting check) -- by the engine's existing INSERT / UPDATE on cfg.InstallState; read in the heartbeat's settings read; none recorded = `{ 0, null }` |
 
 A read that fails (or an answer that is not whole) leaves THAT key out with one line -- never the rest of `Database`, never a
@@ -15866,6 +16022,19 @@ Each change below reads or writes less and leaves every table a page or connecto
   sorting whole rows with their documents, and joined back by the identity; a matched row's document is written only where IT
   differs, its identity and run time apart (they move every run). A copy that holds an identity twice in a range (never made
   by the procedure) is refreshed as before. The rows counted are the rows written, each once.
+* **The copy reads only the records that were written (2026-12-28, setting `SI_Data_CopyByMark`, on by default; `off` = the
+  statements of before, from the next copy).** Until then the record (`DocJson`) of every CI, source record and finding was read
+  on both sides to find it equal: hours at the largest installs. Now each row carries a MARK that moves with every write of its
+  record: a CI's `ContentHash` + `UpdatedAt`, a record's and a finding's `ContentHash` + `DocAt` (new; filled by the column's
+  default for a new row, set by the statement that writes the record; adding it writes no row). `PublishedCopyRefreshRange
+  @Mode = 1` takes a record where the mark differs, compares the other columns as before, and writes the mark only together with
+  the record -- so a record written while the copy runs is taken by the next one. No hash and no `DocAt` = compared as before.
+  RULE FOR A WRITER: whoever writes `DocJson` of these three tables moves the mark in the same statement (`SIv3-CopyByMark` fails
+  otherwise). ONCE A WEEK PER TABLE (`sidata.PublishedCopy.FullAt`, at most one table in one copy) every record is compared too,
+  a differing one repaired and the number said (0 expected, else a warning). The range stands on both sides of every join and the
+  clustered index is named: the plan used to guess from variables and read a whole index per range. One core per range; the first
+  ranges are small and follow `Get-SIDataNextSize -Fit`. A finding without a hash no longer makes its whole range be told by another
+  hash. The data sync's replace uses the same knowledge: equal hash, equal length and no run field named = the same document, not read.
 * **A large parameter is read once** -- the Risk Analysis CI lookups (`Get-RACiSqlKeyedSql`, `Get-RAStreamCiSql`) load the
   slice's ids and names into keyed `#temp` tables (statistics: the plan seeks by the real number of ids; a table variable is
   planned as one row), and the findings per CI insert (`Get-SIDataWriteCiFindingSql`) reads its chunk out of `@j` once into
@@ -16283,7 +16452,8 @@ version (`InstalledRelease.Short`), the full release and the build date in its t
   the run or stops one of its executions. Still running at the end of the budget: "NOT updated: pipeline run <id> still
   running (...)" goes to Invardia in the update report (once per force), the row moves to phase `waiting` (new runs stay held
   for 45 minutes, renewed by every try) and the next 15-minute check starts the forced updater again, until the version
-  reads back. When the run has ended: the update (only the version the force names, from the ring's signed manifest), the
+  reads back. A runner that still holds the install after its run (it writes the copies the pages read) counts as still running,
+  before the install step and after it. When the run has ended: the update (only the version the force names, from the ring's signed manifest), the
   read-back, ONE full run, the hold released, the report. A force that is withdrawn, replaced or older than 24 hours while it
   waits releases the hold at the next check (a signal that cannot be read releases nothing; the 45 minutes end it). A run
   that died or stalled is ended by the product's own rules (the runner's dead-execution rule, the hung-step rule), never by
@@ -16434,7 +16604,7 @@ connected. Reading the ring's signed manifest carries no identity and needs no y
 (`connectToInvardia`, `-ConnectToInvardia` unattended, off by default for Community); on yes it claims the install's key
 with `POST /api/install-keys/claim { product, tenantId, edition: "community" }` -- no licence -- stores it in the install's
 Key Vault and turns the setting on. Invardia's answers never fail the install: `409 tenantKnown` (the tenant belongs to a
-licensed company: connect it with that licence instead), `409 keyExists` (already connected: the stored key is kept),
+licensed company: connect it with that licence instead), `409 keyExists` (already connected: the stored key is kept; none stored = another installation of the tenant holds it),
 `429` (tried again later; the updater claims on a later run). With its key, the install's `Update now` head call asks
 with kind `community` and is used exactly like Pro's. Without the yes no call is made.
 

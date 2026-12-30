@@ -1796,6 +1796,29 @@ function Test-DeviceNameMatchesConfigPatterns {
   return $false
 }
 
+function Test-ATRefusedRead {
+  <# PURE. Is the error a missing permission (401 / 403 and the names the APIs give it)? Anything else is a fault. #>
+  param([AllowNull()][AllowEmptyString()][string]$Text)
+  ([string]$Text) -match '(?i)\((401|403)\)|\b(HTTP|status code|error)\W{0,30}(401|403)\b|\bforbidden\b|unauthorized|AuthorizationFailed|Authorization_RequestDenied|InsufficientAccessError|InsufficientPermissions|insufficient privileges|missing application roles|does not have (authorization|permission|access)'
+}
+
+function Get-ATRuleOutcome {
+  <# PURE. What the rules that could not run mean for the whole job (#1862: one missing permission skips its rule, never the
+     rest). -Failed: @{ Rule; Engine; Error; Refused }. -Ran: how many rules ran to their end. Refused rules = the job did part
+     of its work, named; a fault, or not one rule that ran = the job ends in an error AFTER everything else was done. #>
+  param([object[]]$Failed = @(), [int]$Ran = 0)
+  $f = @($Failed | Where-Object { $_ })
+  if (-not $f.Count) { return [pscustomobject]@{ Why = @(); Throw = '' } }
+  $why = @(foreach ($g in @($f | Group-Object Engine, Refused)) {
+    $names = @($g.Group | ForEach-Object { [string]$_.Rule } | Sort-Object -Unique) -join ', '
+    if ($g.Group[0].Refused) { '{0} rule(s) on {1} skipped, a permission is missing ({2}): {3}' -f $g.Count, $g.Group[0].Engine, $names, $g.Group[0].Error }
+    else { '{0} rule(s) on {1} failed ({2}): {3}' -f $g.Count, $g.Group[0].Engine, $names, $g.Group[0].Error }
+  })
+  $fault = @($f | Where-Object { -not $_.Refused }).Count -gt 0
+  [pscustomobject]@{ Why = $why; Throw = $(if ($fault) { $why -join '; ' } elseif ($Ran -le 0) { 'no tagging rule could run: ' + ($why -join '; ') } else { '' }) }
+}
+
+$atRuleFailed = New-Object System.Collections.Generic.List[object]; $atRuleTried = 0
 foreach ($rule in @($Yaml.AssetTagging)) {
 
   $ruleMode    = Get-RuleMode $rule.Mode
@@ -1831,6 +1854,9 @@ foreach ($rule in @($Yaml.AssetTagging)) {
     $query = [string]$queryItem
     if ([string]::IsNullOrWhiteSpace($query)) { continue }
 
+    # a rule fails alone: what it could not read or write is said, and the next rule runs
+    $atRuleTried++
+    try {
     Write-Sep
     Write-Info ("Processing: {0} (Mode={1}, Engine={2})" -f $rule.AssetTagName, $ruleMode, $queryEngine)
 
@@ -2388,6 +2414,11 @@ foreach ($rule in @($Yaml.AssetTagging)) {
       Write-Warn2 ("Unknown QueryEngine '{0}' for rule '{1}'. Use DefenderGraph, AzureResourceGraph or KustoCL." -f $queryEngine, $rule.AssetTagName)
       continue
     }
+    } catch {
+      $atRuleErr = ([string]$_.Exception.Message -replace '\s+', ' ').Trim(); $atRefused = Test-ATRefusedRead $atRuleErr
+      $atRuleFailed.Add([pscustomobject]@{ Rule = [string]$rule.AssetTagName; Engine = $queryEngine; Error = $atRuleErr; Refused = $atRefused })
+      Write-Warn2 ("rule '{0}' {1} -- the other rules go on: {2}" -f $rule.AssetTagName, $(if ($atRefused) { 'skipped, a permission is missing' } else { 'failed' }), $atRuleErr)
+    }
   }
 }
 
@@ -2413,7 +2444,10 @@ else { Write-Info ("activity log: {0}" -f $atPub.Reason) }
 $rhTagWhy = @()
 if ([int]$atSum.Failed -gt 0) { $rhTagWhy += ('{0} tag write(s) failed' -f [int]$atSum.Failed) }
 if (-not $atPub.Published -and [int]$atPub.Rows -gt 0) { $rhTagWhy += 'the activity log could not be sent' }
+$atOutcome = Get-ATRuleOutcome -Failed $atRuleFailed.ToArray() -Ran ($atRuleTried - $atRuleFailed.Count)
+$rhTagWhy += @($atOutcome.Why)
 if ($rhTagWhy.Count -gt 0) { $rhTagExit = 'success-partial'; $rhTagMsg = ($rhTagWhy -join '; ') }
+if ($atOutcome.Throw) { throw $atOutcome.Throw }
 } catch {
   $rhTagExit = 'error'; $rhTagMsg = $_.Exception.Message
   throw

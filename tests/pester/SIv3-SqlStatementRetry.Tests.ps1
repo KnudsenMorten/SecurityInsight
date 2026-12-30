@@ -63,7 +63,7 @@ BeforeAll {
     }
 }
 
-Describe 'SIv3-SqlStatementRetry: which SQL failures are Azure SQL''s temporary answers' {
+Describe 'SIv3-SqlStatementRetry: which SQL failures are Azure SQL''s temporary answers' -Tag 'none' {
     It 'the platform answers are transient' {
         foreach ($n in 9001, 3314, 40613, 40501, 40197, 49918, 49919, 49920, 4060, 10928, 10929, 1205, 10054, 233) {
             Test-SISqlStatementTransient -ErrorRecord (New-SqlError 'x' @($n)) | Should -BeTrue -Because "SQL $n"

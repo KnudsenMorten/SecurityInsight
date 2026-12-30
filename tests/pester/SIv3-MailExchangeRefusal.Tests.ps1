@@ -26,7 +26,7 @@ BeforeAll {
     }
 }
 
-Describe 'a refusal is never "the mailbox does not exist"' {
+Describe 'a refusal is never "the mailbox does not exist"' -Tag 'none' {
     It 'the plan with an UNKNOWN mailbox and -CreateMailbox $false does not throw and creates no mailbox' {
         $p = @(New-SIMailExoPlan -MailboxExists $false -MailboxKnown $false -CreateMailbox $false -Address 'si@contoso.example' -ScopeName 'S' -Identities $script:Ids)
         @($p | Where-Object Cmdlet -eq 'New-Mailbox').Count | Should -Be 0

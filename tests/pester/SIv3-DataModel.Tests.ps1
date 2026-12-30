@@ -25,7 +25,7 @@ BeforeAll {
     }
 }
 
-Describe 'Shipped data-model templates' {
+Describe 'Shipped data-model templates' -Tag 'none' {
     It 'load and validate against each other with no problems' {
         $problems = Test-SIDataModel -Model $script:Model
         ($problems -join "`n") | Should -BeNullOrEmpty

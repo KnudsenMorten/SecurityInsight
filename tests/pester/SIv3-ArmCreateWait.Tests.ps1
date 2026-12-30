@@ -53,7 +53,7 @@ BeforeAll {
     $script:Tier = [pscustomobject]@{ Name = 'S3'; Tier = 'Standard'; Capacity = 100; MaxSizeBytes = 268435456000 }
 }
 
-Describe 'Get-SIArmReadiness -- the property that says "ready" differs per type' {
+Describe 'Get-SIArmReadiness -- the property that says "ready" differs per type' -Tag 'none' {
     It 'a database is ready when its status is Online' {
         (Get-SIArmReadiness -Path $script:DbPath -Resource (New-ArmThing 'Online' 'status')).Ready | Should -BeTrue
         (Get-SIArmReadiness -Path $script:DbPath -Resource (New-ArmThing 'Creating' 'status')).Ready | Should -BeFalse

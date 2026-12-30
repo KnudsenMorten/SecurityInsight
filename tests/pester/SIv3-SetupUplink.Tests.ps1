@@ -75,7 +75,7 @@ AfterAll {
     $global:SI_Telemetry_SetupControls = $null; $global:SI_InstallRingFacts = $null
 }
 
-Describe 'the ring every report carries: its sources and their order' {
+Describe 'the ring every report carries: its sources and their order' -Tag 'none' {
     It 'the updater''s ring > the updater''s state > the ring recorded for the install > SI_UpdateRing > Community''s file' {
         $r = Resolve-SIReportedRing -UpdaterRing 3 -UpdateStateJson $script:StateCompact -InstallRingJson $script:InstallRow -Setting 1 -CommunityRing 2
         $r.Ring | Should -Be 3; $r.Source | Should -Be 'updater'

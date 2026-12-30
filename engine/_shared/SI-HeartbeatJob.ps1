@@ -98,9 +98,9 @@ $script:SIHeartbeatJob = @{
     # with 'none' (Send-SITelemetryRecordWithFallback)
     LicenceWordsConfirmedRings = @(0, 1, 2, 3)
     # owner 2026-12-16 (the support add-person action): SupportChanges -- the support change requests this install carried out
-    # (cfg.InstallState 'SupportChanges', the updater's record). OFF on every ring until Invardia says its closed wire contract
-    # takes it (coordinator 2026-12-16); SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES 'on' (or a ring list) turns it on
-    SupportChangesConfirmedRings = @()
+    # (cfg.InstallState 'SupportChanges', the updater's record). Live at Invardia 2026-12-26 for every product: on for every ring;
+    # SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES 'off' (or a ring list) turns it off
+    SupportChangesConfirmedRings = @(0, 1, 2, 3)
     # a run record whose runner has not beaten for this long is not "running" -- its runner stopped (the next wake-up resumes it)
     StaleRunMinutes = 30
     ClaimRow       = 'HeartbeatJob'
@@ -177,8 +177,8 @@ function Resolve-SIUplinkSignedRequestsSwitch {
 }
 function Resolve-SIUplinkSupportChangesSwitch {
     <# Owner 2026-12-16: does the heartbeat carry SupportChanges (the support change requests carried out, newest first, at most 20)?
-       SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES; 'auto' = the confirmed rings -- NONE until Invardia's wire
-       contract takes the field (a closed contract drops an unknown key). #>
+       SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES; 'auto' = the confirmed rings (every ring: Invardia
+       takes it since 2026-12-26). #>
     param([AllowNull()]$Value = $global:SI_Uplink_SendSupportChanges, [AllowNull()][AllowEmptyString()][string]$EnvValue = $env:SI_UPLINK_SENDSUPPORTCHANGES, [AllowNull()]$Ring,
           [int[]]$ConfirmedRings = @($script:SIHeartbeatJob.SupportChangesConfirmedRings), [switch]$RingUnknownOn)
     Resolve-SIUplinkFieldSwitch -Name 'SI_Uplink_SendSupportChanges' -Value $Value -EnvValue $EnvValue -Ring $Ring -ConfirmedRings $ConfirmedRings -RingUnknownOn:$RingUnknownOn
@@ -505,6 +505,35 @@ IF OBJECT_ID('sidata.CiBuildState') IS NOT NULL
     INSERT @r (K, Name, T1, Txt) SELECT N'ci', Name, UpdatedAt, LEFT(Value, 400) FROM sidata.CiBuildState WHERE Name IN (N'LastBuildStatus', N'LastBuildStart');
 SELECT K, Name, T1, T2, F1, F2, N1, N2, N3, Txt, N4 FROM @r;
 '@
+}
+
+function Get-SIHeartbeatTableDiffersSql {
+    <# PURE. #1848 (3.1.124) READ ONLY: the large tables that changed over to their copy and whose check afterwards found a
+       difference (sidata.PartitionMove State 'check-differs') -- TableName, SinceUtc. The note is NEVER read: it can hold the
+       database's own error text. No table, or not readable for this identity = no rows. #>
+@'
+SET NOCOUNT ON;
+SET LOCK_TIMEOUT 5000;
+IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.PartitionMove', N'OBJECT', N'SELECT') = 1
+    SELECT TableName, ISNULL(SwappedAt, UpdatedAt) AS SinceUtc FROM sidata.PartitionMove
+     WHERE State = N'check-differs' AND TableName IN (N'Finding', N'Recommendation', N'IssueContext') ORDER BY TableName;
+ELSE
+    SELECT CONVERT(nvarchar(128), NULL) AS TableName, CONVERT(datetime2(0), NULL) AS SinceUtc WHERE 1 = 0;
+'@
+}
+
+function ConvertTo-SIHeartbeatTableDiffersText {
+    <# PURE. #1848: the rows of Get-SIHeartbeatTableDiffersSql -> the heartbeat's ErrorText, a FIXED text with the table's name (one
+       of the three) and the date it changed over; '' = nothing to say. Said on every heartbeat for as long as the state stands. #>
+    param([AllowNull()][object[]]$Rows)
+    $items = @(foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $n = [string](Get-SIHeartbeatRowValue $r 'TableName')
+        if ($n -cnotin 'Finding', 'Recommendation', 'IssueContext') { continue }
+        $u = ConvertTo-SIHeartbeatUtc (Get-SIHeartbeatRowValue $r 'SinceUtc')
+        'sidata.{0}{1}' -f $n, $(if ($u) { ' (since {0})' -f ([string]$u).Substring(0, 10) } else { '' })
+    }) | Sort-Object -Unique
+    if (-not @($items).Count) { return '' }
+    'A large table changed over to its new copy, and the check afterwards found a difference to the original: {0}. The original is kept.' -f (@($items) -join ', ')
 }
 
 function ConvertTo-SIHeartbeatCollections {
@@ -1148,7 +1177,9 @@ function Send-SIHeartbeatTick {
           [scriptblock]$SetupPermissionRuns,
           # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the WebApp block's seams, handed to New-SIHeartbeatFields (tests; default: the
           # containerApps page + ONE system log query)
-          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery)
+          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery,
+          # #1848 (3.1.124): the tables whose check after the change-over found a difference (tests; default: read through -DataInvoke)
+          [AllowNull()][object[]]$TableDiffersRows)
     $out ={ param($s, $why, $rec, $sent) [pscustomobject]@{ Status = $s; Reason = $why; Record = $rec; Sent = [bool]$sent } }
     # LIVE 2026-10-16 (#718): the hour is recorded SENT only after Invardia answered 2xx; every other end of a claimed tick
     # records it FAILED (with why), so the next execution takes the hour again -- never a claimed hour that sent nothing
@@ -1249,6 +1280,19 @@ function Send-SIHeartbeatTick {
         # last report after it was switched off; { enabled: true, changedUtc } while on and the change time is known
         if ($tsw -and $tsw.Wire) { $w | Add-Member -NotePropertyName 'Telemetry' -NotePropertyValue $tsw.Wire -Force }
 
+        # #1848 (3.1.124; Invardia 2026-12-27): a large table that differs from its original after the change-over is said in ErrorText on
+        # EVERY heartbeat while the state stands (an old case too). Identified only; a read that fails says so in the tick's line only
+        $tdLine = ''
+        if ([string]$Context.Mode -eq 'identified') {
+            try {
+                if (-not $PSBoundParameters.ContainsKey('TableDiffersRows') -and $DataInvoke -and -not (Get-Module -Name Pester)) {
+                    $TableDiffersRows = @(& $DataInvoke (Get-SIHeartbeatTableDiffersSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                }
+                $tdText = ConvertTo-SIHeartbeatTableDiffersText -Rows $TableDiffersRows
+                if ($tdText) { $w | Add-Member -NotePropertyName 'ErrorText' -NotePropertyValue $tdText -Force; $tdLine = $tdText }
+            } catch { $tdLine = 'whether a large table differs from its original could not be read' }
+        }
+
         # Invardia 2026-11-20 (OPEN-01): SupportAccess -- what the Support app holds NOW, read from the install (the same read
         # as above). On every heartbeat, every ring, no switch; left out (and said) when it could not be read. Invardia takes
         # it as a SOFT any-product state field (a bad shape drops this field alone, never the heartbeat), so it is not on the
@@ -1281,10 +1325,10 @@ function Send-SIHeartbeatTick {
                 if ($null -eq $ssa2.Wire -and -not $quiet) { if ($saLine) { $saLine = $saLine + '; ' + $ssa2.Line } else { $saLine = $ssa2.Line } }
             }
         } catch { if ($w.PSObject.Properties['SupportSessions']) { $w.PSObject.Properties.Remove('SupportSessions') } }
-        # owner 2026-12-16 (the support add-person action): SupportChanges -- ONLY behind its switch, OFF on every ring until
-        # Invardia's closed wire contract takes the field (coordinator 2026-12-16). Left out when it could not be read.
+        # owner 2026-12-16 (the support add-person action): SupportChanges -- behind its switch, on for every ring since
+        # Invardia takes the field (2026-12-26). Left out when there is no record or it could not be read.
         try {
-            if ((Resolve-SIUplinkSupportChangesSwitch -Ring $ring).On) {
+            if ((Resolve-SIUplinkSupportChangesSwitch -Ring $ring -RingUnknownOn).On) {
                 $scw = if ($PSBoundParameters.ContainsKey('SupportChangesValue')) { Get-SISupportChangesField -Value $SupportChangesValue -NowUtc $nowUtc } else { Get-SISupportChangesField -Invoke $ClaimInvoke -NowUtc $nowUtc }
                 if ($null -ne $scw) { $w | Add-Member -NotePropertyName 'SupportChanges' -NotePropertyValue $scw -Force }
             }
@@ -1416,7 +1460,7 @@ function Send-SIHeartbeatTick {
         $sentFields = @($had | Where-Object { $s.Record.PSObject.Properties[$_] })
         $dropped = @($had | Where-Object { -not $s.Record.PSObject.Properties[$_] })
         $etaNote = if ($etaState.Dropped -and $s.Record.PSObject.Properties['Pipeline']) { 'Invardia did not take the pipeline estimate -- sent again without it' } else { '' }
-        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['RunProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' }), $setupLine) | Where-Object { $_ }
+        $note = @($sizeNote, $etaNote, $(if ($dropped.Count) { 'Invardia did not take ' + ($dropped -join ', ') + ' -- sent again without them' } else { '' }), $(if ($progress -and $s.Record.PSObject.Properties['RunProgress']) { 'pipeline ' + $progress.state } else { '' }), $(if ($ssa) { [string]$ssa.Text } else { '' }), $(if ($sgs) { [string]$sgs.Text } else { '' }), $tdLine, $saLine, $(if ($Extra) { switch ("$ExtraReason") { 'run-start' { 'the extra heartbeat at the run''s start' } 'run-end' { 'the extra heartbeat at the run''s end' } 'findings-stored' { 'the extra heartbeat after Risk Analysis Detailed stored its findings' } default { 'the extra heartbeat after a support access change' } } } else { '' }), $setupLine) | Where-Object { $_ }
         $sentRes = & $out 'sent' (Get-SIHeartbeatTickLine -Status 'sent' -Context $Context -Answer $answer -Fields $sentFields -Note ($note -join '; ')) $s.Record $true
         # #1540: what Invardia's answer said about support (support.state, supportConsent.level) -- the heartbeat script closes
         # an open support grant at once when it went down; '' = not said

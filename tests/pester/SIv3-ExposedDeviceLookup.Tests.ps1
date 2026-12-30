@@ -42,7 +42,7 @@ BeforeAll {
     function script:Ci([string]$Id, [string[]]$Keys, [string[]]$Factors) { [pscustomobject]@{ Id = $Id; Keys = $Keys; Factors = $Factors } }
 }
 
-Describe 'the filter: where it stands, who writes it' {
+Describe 'the filter: where it stands, who writes it' -Tag 'none' {
     It 'stands once in both reports and in no other report' {
         foreach ($n in $script:Two) { ([regex]::Matches($script:Q[$n], $script:LineRx)).Count | Should -Be 1 -Because $n }
         @($script:Q.Keys | Where-Object { $script:Two -notcontains $_ -and (Get-RACiBlockPeerFactor -Block (Peer $script:Q[$_])) }) -join ', ' | Should -BeExactly ''

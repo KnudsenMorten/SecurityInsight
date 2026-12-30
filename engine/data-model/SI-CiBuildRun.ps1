@@ -26,7 +26,10 @@
     next build -- built from the same things -- does only what is left and what changed since, and says so in the run log
     (SI-CiBuildSql.ps1: Test-SICiCarryOn, Get-SICiDirtySql step 6b, Get-SICiMarkBatchBuiltSql).
 
-    Memory = one batch, at any tenant size. Pro: the end of the asset-correlation job. Community (#477 / #480: SQL in every
+    BUILT AHEAD: the next batches are read and built in up to three lanes while this one is written (SI_CiBuild_Lanes,
+    SI-CiBuildLanes.ps1); every write stays here, in batch order, so the result is the one of one lane.
+
+    Memory = the batches in hand (one; with lanes at most one more than the lanes), at any tenant size. Pro: the end of the asset-correlation job. Community (#477 / #480: SQL in every
     v3 install): Risk Analysis builds the CIs at the start of its run (RA-CiContext.ps1) with the same function.
     No database configured -> no CIs, said plainly (never a Log Analytics fallback). Never throws.
 
@@ -60,6 +63,8 @@ if (-not (Get-Command -Name Select-SIDisabledForStage -ErrorAction SilentlyConti
 # the customer's correlation decisions (never-merge, force-merge, pin-id): the CI build reads and applies them itself, in every edition
 if (-not (Get-Command -Name Get-SICorrelationGroups -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-correlation\_shared\SI-CorrelationCore.ps1') }
 if (-not (Get-Command -Name Import-SICorrelationDecisions -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-correlation\_shared\SI-CorrelationDecisions.ps1') }
+# the batches read and built ahead in lanes (SI_CiBuild_Lanes)
+if (-not (Get-Command -Name Start-SICiBuildLanes -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-CiBuildLanes.ps1') }
 # #1180 the step's progress record while the batches run (the progress ticker)
 if (-not (Get-Command -Name New-SIStepProgressTicker -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-StepPhase.ps1')) }
 
@@ -336,7 +341,7 @@ function ConvertFrom-SILogRecordRow {
 }
 
 function Get-SICiRuleSetAll {
-    <# Every enrichment rule of every engine (shipped + custom + the Pro overlay), once per rule id. #>
+    <# Every enrichment rule of every engine (shipped + custom + the Pro overlay), once per rule id and file. #>
     # the rule loader writes with the profilers' console helpers (Write-SIInfo ...), which the correlation job and Risk
     # Analysis do not load -- ring 1, 2026-10-08: "The term 'Write-SIInfo' is not recognized" stopped the CI build
     if (-not (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue)) {
@@ -349,12 +354,15 @@ function Get-SICiRuleSetAll {
     # (plus every turned-off rule, which the conversion skips). Both sets are needed; the CI rules mark fallback itself.
     $seen = @{}
     foreach ($e in 'endpoint', 'identity', 'azure', 'publicip') {
-        foreach ($r in @(@(Get-SIRuleSet -Engine $e 3>$null) + @(Get-SIRuleSet -Engine $e -Fallback 3>$null))) {
+        # each answer is a list handed on in one piece: walked on its own, never through @( ). Once per rule AND file: the shared
+        # default rule comes with every engine, while two engines may each have a rule file of the same id -- both count
+        foreach ($set in (Get-SIRuleSet -Engine $e 3>$null), (Get-SIRuleSet -Engine $e -Fallback 3>$null)) { foreach ($r in $set) {
             if ($null -eq $r) { continue }
-            if ($seen.ContainsKey([string]$r.Id)) { continue }
-            $seen[[string]$r.Id] = $true
+            $k = '{0}|{1}' -f $r.Id, $r.File
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
             $r
-        }
+        } }
     }
 }
 
@@ -909,7 +917,15 @@ function Invoke-SICiBuild {
         # build reads it from sidata.Ci with the batch
         [hashtable]$PreviousLifecycle,
         # #1489 the job the build's phase rows carry in cfg.StepPhaseTime (the correlation step builds the CIs)
-        [string]$PhaseJob = 'asset-correlation'
+        [string]$PhaseJob = 'asset-correlation',
+        # how many batches are read and built at a time (SI-CiBuildLanes.ps1): 0 = SI_CiBuild_Lanes (not set: three, one core
+        # left for the writer); 1 = one after the other
+        [int]$Lanes = 0,
+        # fewer CIs to build than this: one lane (tests set it lower)
+        [int]$LaneMinCis = 1000,
+        # test seam: text that answers a lane's @{ Sql; LedgerSql } in the lane's own runspace. With -SqlInvoke (a test's own
+        # database) and no such text there is one lane: a block of this runspace never runs in another
+        [string]$LaneSeam = ''
     )
     if (-not $Log) { $Log = { param($l, $m) if ($l -eq 'WARN') { Write-Warning $m } else { Write-Host ('[' + $l + '] ' + $m) } } }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -936,6 +952,8 @@ function Invoke-SICiBuild {
     $locked = $false; $lockOwned = $false; $lockLost = $false
     # the watch of the batches (Start-SICiWatch, SI-CiEnrich.ps1): a batch whose CIs take long says which CI it is working on
     $ciWatch = $null
+    # the lanes that build batches ahead ($null = one lane: this loop builds every batch itself)
+    $ciLanes = $null
     # asked before every write of a batch and before the build's own state is written (dot-sourced: it stops the build)
     $holdLock = {
         if ($locked) {
@@ -1381,6 +1399,25 @@ function Invoke-SICiBuild {
         # moving; the batch lines stay the log's word (progress only)
         $ciTick = $null
         if ($null -ne $sql -and (Get-Command -Name New-SIStepProgressTicker -ErrorAction SilentlyContinue)) { $ciTick = New-SIStepProgressTicker -What 'the CI build' -Unit 'batch' -Total ([long]$nBatches) -Invoke $sql -EverySeconds 60 }
+        # BUILT AHEAD (SI-CiBuildLanes.ps1): the batches this build has to do, in batch order. A lane opens its own database
+        # connections, so it needs the install's database (never a caller's own block) and the identity ledger in SQL.
+        $toBuild = [int[]]@(for ($lb = 1; $lb -le $nBatches; $lb++) { if ($buildAll -or ($batchDirty[$lb] -gt 0)) { $lb } })
+        $loopSw = [System.Diagnostics.Stopwatch]::StartNew(); $linkSec = 0.0; $laneCount = 1
+        if ($hasStage -and ([string]$prov.Kind -eq 'sql') -and ($LaneSeam -or (($null -eq $SqlInvoke) -and $ledgerSql -and -not ($global:SI_InstallTokenProvider -is [scriptblock])))) {
+            $toBuildCis = $nGroups; if (-not $buildAll) { $toBuildCis = 0; foreach ($lb in $toBuild) { $toBuildCis += [int]$batchDirty[$lb] } }
+            $laneSetting = $global:SI_CiBuild_Lanes; if ($Lanes -gt 0) { $laneSetting = $Lanes }
+            $laneCount = Get-SICiBuildLanes -Setting $laneSetting -Batches $toBuild.Count -Cis $toBuildCis -MinCis $LaneMinCis
+        }
+        if ($laneCount -gt 1) {
+            $laneBuild = @{ Batches = $nBatches; BuildAll = [bool]$buildAll; Types = $types; Ambiguous = $gr.DecisionAmbiguous; DisabledPolicy = $disabledPolicy; SplitKeys = $splitKeys; Feeds = $feeds; Model = $model
+                Rules = @($Rules); CmdbIndex = $CmdbIndex; CmdbStaged = ($null -ne $cmdbLookup); CmdbExtra = $null; CmdbTotal = [long]0; Now = $now; RunId = $RunId; Overrides = $ovIdx; ServiceIndex = $ServiceIndex
+                SoftwareExceptions = $swxIdx; Lifecycle = $lifeSettings; ScopeChangedAt = $scope.ChangedAt; DeletionProof = $deletionProof; Superseded = $supMap; Pinned = $decs.Plan.Pinned }
+            if ($null -ne $cmdbLookup) { $laneBuild.CmdbExtra = @($cmdbExtra); $laneBuild.CmdbTotal = [long]$cmdbTotal }
+            $laneSrv = ''; $laneDb = ''; if ($ledgerSql) { $laneSrv = ([string]$prov.Server).Trim(); $laneDb = ([string]$prov.Database).Trim() }
+            $ciLanes = Start-SICiBuildLanes -Lanes $laneCount -Batches $toBuild -Build $laneBuild -Seam $LaneSeam -LedgerServer $laneSrv -LedgerDatabase $laneDb -Log $Log -Preference ([string]$ErrorActionPreference)
+            $laneBuild = $null
+            if ($ciLanes) { & $Log 'INFO' ("CIs: {0} batch(es) to build -- {1} are read and built at a time, and written one after the other" -f $toBuild.Count, $ciLanes.Count) }
+        }
         for ($b = 1; $b -le $nBatches; $b++) {
             # an incremental build -- and a build that carries on a stopped rebuild -- reads only the batches that hold a
             # dirty group, and of them only the dirty groups. In batch order: the identity batches first, and the batches a
@@ -1388,7 +1425,19 @@ function Invoke-SICiBuild {
             if (-not $buildAll -and -not ($batchDirty[$b] -gt 0)) { continue }
             $bw.Restart()
             if ($ciTick) { $null = Step-SIStepProgressTicker -Ticker $ciTick -Done ($b - 1) }
-            & $Log 'INFO' ("CIs: batch {0} of {1} started -- reading its records ({2} CI(s) built so far)" -f $b, $nBatches, $t.Cis); $said.At = [datetime]::UtcNow
+            & $Log 'INFO' ("CIs: batch {0} of {1} started -- {3} ({2} CI(s) built so far)" -f $b, $nBatches, $t.Cis, $(if ($ciLanes) { 'taking its CIs, built ahead' } else { 'reading its records' })); $said.At = [datetime]::UtcNow
+            # the batch as its lane built it; $null = one lane, or a batch this loop builds itself (Receive-SICiBuiltBatch)
+            $lane = $null
+            if ($ciLanes) { $lane = Receive-SICiBuiltBatch -Lanes $ciLanes -Batch $b -Batches $nBatches -Log $Log; $bw.Restart() }
+            if ($null -ne $lane) {
+                $core = $lane.Core; $stored = $lane.Stored; $dirtyRec = $lane.DirtyRec
+                $disabledLeftOut += $lane.DisabledLeftOut; $scopeLeftOut += $lane.ScopeLeftOut; $built += $lane.Groups
+                $times.read += $lane.Read; $times.ledger += $lane.Ledger; $times.core += $lane.Build
+                & $Log 'INFO' ("CIs: batch {0} of {1} -- {2} CI(s) from {3} record(s) were built ahead (read {4:N0} s, ids {5:N0} s, built {6:N0} s)" -f $b, $nBatches, $lane.Groups, $lane.Records, $lane.Read, $lane.Ledger, $lane.Build); $said.At = [datetime]::UtcNow
+                if ($ciWatch) { $ciWatch.What = ('batch {0} of {1} -- ' -f $b, $nBatches) }
+                $lane = $null
+            } else {
+            # (Invoke-SICiLaneBatch, SI-CiBuildLanes.ps1, does the same steps in a lane: a change here is a change there)
             $batchRows = @(& $sql (Get-SICiBatchSql) @{ b = [string]$b; only = $(if ($buildAll) { '0' } else { '1' }) } 'rows')
             $dirtyRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
             foreach ($row in $batchRows) { if ($null -ne $row -and [bool](Get-SIItemValue $row 'Dirty')) { [void]$dirtyRec.Add([string](Get-SIItemValue $row 'RecordKey')) } }
@@ -1419,6 +1468,8 @@ function Invoke-SICiBuild {
             if ($ciWatch) { $ciWatch.What = ('batch {0} of {1} -- ' -f $b, $nBatches) }
             $core = Invoke-SICiCore -Groups $bg.Groups -FeedLatest $feeds -Ledger $ledger -Model $model -Rules @($Rules) -CmdbIndex $CmdbIndex -Now $now -RunId $RunId -Overrides $ovIdx -ServiceIndex $ServiceIndex -SoftwareExceptions $swxIdx -Watch $ciWatch `
                 -Lifecycle $lifeSettings -PreviousLifecycle $stored.Lifecycle -ScopeChangedAt $scope.ChangedAt -CmdbLookup $cmdbLookup -DeletionProof $deletionProof -Superseded $supMap -AmbiguousIdKeys $gr.DecisionAmbiguous -PinnedIdKeys $decs.Plan.Pinned
+            $times.core += $bw.Elapsed.TotalSeconds; $bw.Restart()
+            }
             foreach ($pd in @($core.Decisions)) { if ($pd -and $pd.PSObject.Properties['PinConflict'] -and $pd.PinConflict) { & $Log 'WARN' ("CIs: correlation decision not applied -- pin-id: the asset CI {0} carries two different pinned ids; none applied." -f [string]$pd.CorrelationId) } }
             Set-SICiWatchPhase -Watch $ciWatch -Phase 'linking its CIs to their owners and users, and preparing them for the database'
             # KEEP IT OUT UNTIL FULLY EVALUATED (Get-SICiHeld): a CI whose rules took too long got only part of the rules, so
@@ -1479,7 +1530,7 @@ function Invoke-SICiBuild {
             # the CI workbook reads the CIs back from the database a page at a time after the batches)
             if ($ReturnCis) { foreach ($p in $items.Post) { $raCis.Add($p.Row) } }
             Set-SICiWatchPhase -Watch $ciWatch
-            $times.core += $bw.Elapsed.TotalSeconds; $bw.Restart()
+            $linkSec += $bw.Elapsed.TotalSeconds; $times.core += $bw.Elapsed.TotalSeconds; $bw.Restart()
             # the batch is finished when everything of it is written and its rows reached SI_CI_CL
             $batchDone = $true
             if (-not $DryRun -and $core.Docs.Count -gt 0) {
@@ -1648,12 +1699,25 @@ function Invoke-SICiBuild {
                 }
                 $times.write += $bw.Elapsed.TotalSeconds; $bw.Restart()
             }
+            # what this batch wrote: a batch a lane read before this moment is checked against it
+            if ($ciLanes -and -not $DryRun) { Add-SICiLaneCommit -Lanes $ciLanes -Core $core }
             if ($b -eq $nBatches -or ($b % $step) -eq 0) {
                 & $Log 'INFO' ("CIs: batch {0} of {1} -- {2} CI(s) built so far, {3} changed ({4:N0} s)" -f $b, $nBatches, $t.Cis, $t.Changed, ($times.read + $times.ledger + $times.core + $times.write + $times.post))
             }
         }
         # the batches are done: the watch ends here (a build that fails ends it where the failure is caught)
         Stop-SICiWatch -Watch $ciWatch; $ciWatch = $null
+        Stop-SICiBuildLanes -Lanes $ciLanes
+        # where the time of the batches went, part by part, and how many of the rebuilt CIs came out different
+        if ($toBuild.Count -gt 0) {
+            $laneSum = @{ Lanes = 1; Wait = 0.0; Rebuilt = 0; Failed = 0 }
+            if ($ciLanes) { $laneSum = @{ Lanes = $ciLanes.Count; Wait = $ciLanes.Wait; Rebuilt = $ciLanes.Rebuilt; Failed = $ciLanes.Failed } }
+            & $Log 'INFO' (Format-SICiBatchTimesLine -Elapsed $loopSw.Elapsed.TotalSeconds -Batches $toBuild.Count -Read $times.read -Ledger $times.ledger -Build ($times.core - $linkSec) -Link $linkSec -Write $times.write -Post $times.post @laneSum)
+            & $phaseWrite 'batches: link' $linkSec -1 $false
+            if ($ciLanes) { & $phaseWrite 'batches: wait for the lanes' $ciLanes.Wait -1 $false }
+            if (-not $DryRun) { $shareLine = Format-SICiChangedShareLine -Built $t.Cis -Changed $t.Changed; if ($shareLine) { & $Log 'INFO' $shareLine } }
+        }
+        $ciLanes = $null
         if ($disabledLeftOut -gt 0) { & $Log 'INFO' (Format-SIDisabledStageLine -Stage Correlate -Count $disabledLeftOut -Where 'CI correlation') }
         if ($scopeLeftOut -gt 0) { & $Log 'INFO' (Format-SICiScopeLine -Count $scopeLeftOut) }
         if ($t.RetiredDeletedInEntra -gt 0) { & $Log 'INFO' (Format-SICiEntraDeletedLine -Count $t.RetiredDeletedInEntra -DryRun:$DryRun) }
@@ -2007,6 +2071,7 @@ function Invoke-SICiBuild {
             SeenPages = $seenPages; SeenHeldMax = $seenHeldMax; WorkbookRead = $wbRead; Staged = [bool]$hasStage }
     } catch {
         Stop-SICiWatch -Watch $ciWatch
+        Stop-SICiBuildLanes -Lanes $ciLanes
         # an unreachable database lands here too (the first statement is the grouping): a plain failure with its reason --
         # never a Log Analytics fallback
         & $Log 'WARN' ("CIs could not be built this run -- {0}. The correlation map is unaffected; the next build tries again." -f $_.Exception.Message)

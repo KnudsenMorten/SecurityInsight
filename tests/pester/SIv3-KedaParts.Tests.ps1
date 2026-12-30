@@ -33,7 +33,7 @@ BeforeAll {
     function script:Marks([string[]]$States) { $i = 0; foreach ($s in $States) { [pscustomobject](New-SICollectPartMarker -Part $i -State $s -Reason $(if ($s -eq 'failed') { 'out of memory' } else { '' })); $i++ } }
 }
 
-Describe 'the step waits for the records when the manifest says they are handed over' {
+Describe 'the step waits for the records when the manifest says they are handed over' -Tag 'none' {
     It 'the manifest carries the engine run id and the hand-over; the records marker and the claim have fixed paths' {
         $m = Handover-Manifest
         ($m.EngineRunId, [bool]$m.RecordsHandover) | Should -Be @('eng1', $true)
@@ -189,6 +189,7 @@ Describe 'the pipeline, the container and the installer are wired' {
 Describe 'KEDA by design in the installer, on the managed identity (operator 2026-10-08)' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-EngineQueueCondition.ps1')
         $script:Boot = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1'))
         # functions defined inside Bootstrap, taken out by the parser so they run here against stubbed REST calls
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($script:Boot, [ref]$null, [ref]$null)

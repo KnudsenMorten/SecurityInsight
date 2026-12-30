@@ -9,11 +9,13 @@
     var state = S("State");
     var why = S("ClosedWhy");
     var tc = Model.TaskCollection;
+    var tasksOf = new SI.Management.Web.Pages.Remediations.TasksRunOf(S("TaskCollectionId"), tc?.CollectionTime, Model.Current?.CollectionId);
 }
 <p class="split"><a href="@Model.BackHref" data-task-back>&larr; @Model.BackText</a></p>
 <partial name="~/Pages/Collection/_Header.cshtml" model="Model" />
 @if (Model.Row is not null)
 {
+    <partial name="~/Pages/Remediations/_TasksRun.cshtml" model="tasksOf" />
     <div class="grid-2">
         <section class="card" aria-labelledby="h-task" data-task-page="@S("TaskId")" data-kind="@S("Kind")" data-state="@state">
             <h2 id="h-task">The task</h2>

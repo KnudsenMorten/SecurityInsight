@@ -64,7 +64,7 @@ BeforeAll {
     }
 }
 
-Describe 'The readers: the rows read against the source''s own count' {
+Describe 'The readers: the rows read against the source''s own count' -Tag 'none' {
     BeforeEach {
         $global:SIRecordCaptureState = $null; $null = Reset-SIRecordCapture -Engine 'endpoint' -Clear
         Mock Get-SIGraphToken { 't' }

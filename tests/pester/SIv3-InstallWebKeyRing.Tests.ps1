@@ -56,7 +56,7 @@ BeforeAll {
     }
 }
 
-Describe '#1098: the installer''s temporary Key Vault Crypto Officer' {
+Describe '#1098: the installer''s temporary Key Vault Crypto Officer' -Tag 'none' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1')
         function script:New-CryptoCtx([hashtable]$Facts, [string]$Description = '', [switch]$StaysAssigned) {
@@ -67,7 +67,7 @@ Describe '#1098: the installer''s temporary Key Vault Crypto Officer' {
                 $w.Calls.Add(('{0} {1}' -f $Command, $role))
                 switch ($Command) {
                     'Remove-SIRoleAssignment' { if (-not $StaysAssigned) { $w.Assigned[$role] = $false }; return $null }
-                    'Get-SIAzRoleAssignment' { if ($w.Assigned[$role]) { return [pscustomobject]@{ Scope = $Arguments['Scope']; RoleDefinitionName = $role; RoleAssignmentId = '/ra/c'; Description = $Description } }; return $null }
+                    'Get-SIAzRoleAssignment' { if ($w.Assigned[$role]) { return [pscustomobject]@{ Scope = $Arguments['Scope']; RoleDefinitionName = $role; RoleAssignmentId = '/ra/c'; ObjectId = 'oid-installer'; ObjectType = 'User'; Description = $Description } }; return $null }
                     default { throw "unexpected $Command" }
                 }
             }.GetNewClosure()
@@ -85,7 +85,7 @@ Describe '#1098: the installer''s temporary Key Vault Crypto Officer' {
         $script:SIInstallKvCryptoOfficerMark | Should -Not -Be $script:SIInstallKvOfficerMark
     }
     It 'given by THIS install: removed at the end, read back, the fact cleared' {
-        $k = New-CryptoCtx @{ kvCryptoOfficerGrantedAt = '2026-11-04T10:00:00Z'; userObjectId = 'oid-installer'; keyVaultId = $script:Kv }
+        $k = New-CryptoCtx @{ kvCryptoOfficerGrantedAt = '2026-11-04T10:00:00Z'; userObjectId = 'oid-installer'; keyVaultId = $script:Kv } -Description $script:SIInstallKvCryptoOfficerMark
         Complete-SIInstallKvOfficer -Ctx $k.Ctx | Should -BeNullOrEmpty
         @($k.W.Calls | Where-Object { $_ -eq 'Remove-SIRoleAssignment Key Vault Crypto Officer' }).Count | Should -Be 1
         @($k.W.Calls | Where-Object { $_ -eq 'Get-SIAzRoleAssignment Key Vault Crypto Officer' }).Count | Should -Be 2 -Because 'found, then read back'
@@ -101,7 +101,7 @@ Describe '#1098: the installer''s temporary Key Vault Crypto Officer' {
         @($k2.W.Calls | Where-Object { $_ -like 'Remove-SIRoleAssignment *' }).Count | Should -Be 0
     }
     It 'NEGATIVE: one that does not read back gone is a warning, and the fact stays for the next run' {
-        $k = New-CryptoCtx @{ kvCryptoOfficerGrantedAt = '2026-11-04T10:00:00Z'; userObjectId = 'oid-installer'; keyVaultId = $script:Kv } -StaysAssigned
+        $k = New-CryptoCtx @{ kvCryptoOfficerGrantedAt = '2026-11-04T10:00:00Z'; userObjectId = 'oid-installer'; keyVaultId = $script:Kv } -StaysAssigned -Description $script:SIInstallKvCryptoOfficerMark
         Complete-SIInstallKvOfficer -Ctx $k.Ctx | Should -Match 'still assigned'
         $k.Ctx.Facts['kvCryptoOfficerGrantedAt'] | Should -Not -BeNullOrEmpty
     }

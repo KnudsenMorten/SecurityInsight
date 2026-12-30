@@ -33,8 +33,7 @@
                                     request (its trigger changes become requests the pipeline runner applies). Its Jobs
                                     Contributor STAYS. Needs a release that carries the request mode on the web app and the
                                     runner. Reversible (the roles it added removed, the setting put back).
-        web-jobs-contributor-off    the SECOND run, after the pipeline ran green since web-jobs-start-only: the web app's
-                                    "Container Apps Jobs Contributor" removed -- only when start-only is complete. Reversible.
+        (An older install's "Container Apps Jobs Contributor" of the web app is reported and stays: no right is taken away.)
     The proof also REPORTS (never changes) a secret held in plain settings: an environment variable that looks like a
     credential with a plain value, or a Container Apps secret that is not a Key Vault reference.
       -Rollback <record> -Apply   puts back what that record says was there before (newest first).
@@ -93,7 +92,7 @@ try {
 $ErrorActionPreference = 'Stop'
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SecurityBaseline.ps1'))
-$script:SIBaselineSteps = @('proof', 'registry-admin-off', 'keyvault-purge-protection', 'sql-audit', 'web-jobs-start-only', 'web-jobs-contributor-off')
+$script:SIBaselineSteps = @('proof', 'registry-admin-off', 'keyvault-purge-protection', 'sql-audit', 'web-jobs-start-only')
 
 function Write-SIBaselineLine { param([string]$Text, [string]$Color = 'Gray') Write-Host $Text -ForegroundColor $Color }
 
@@ -237,16 +236,10 @@ try {
     $js = Get-SIJobsStartOnlyDecision -Assignments $webAssign -Jobs @($shape.Jobs) -WebPrincipalId $webPid -RoleIds $roleIds -ChangeMode (Get-SIWebChangeMode -WebApp $web) -ResourceGroupId $rgPath
     $ctx['jobs'] = @{ RoleIds = $roleIds; Decision = $js; WebId = [string](Get-SIBaselineProp $web @('id')); WebPid = $webPid; ChangeModeBefore = (Get-SIWebChangeMode -WebApp $web) }
     $plan['web-jobs-start-only'] = @{ Action = $js.Action; Reason = $js.Reason }
-    $plan['web-jobs-contributor-off'] = @{ Action = $(switch ($js.ContributorOff) { 'remove' { 'remove' } 'wait' { 'keep' } default { 'none' } }); Reason = $js.ContributorReason }
-    # #931: never before the release whose web app starts jobs with no override
-    if ($plan['web-jobs-contributor-off'].Action -eq 'remove') {
-        $sr = Test-SIBaselineStartRequestReady -Jobs @($shape.Jobs)
-        if (-not $sr.Ready) { $plan['web-jobs-contributor-off'] = @{ Action = 'keep'; Reason = $sr.Line } }
-    }
 }
 catch {
     $jr = @{ Found = $false; Line = ('the web app''s jobs role was not read: {0}' -f $_.Exception.Message) }
-    $plan['web-jobs-start-only'] = @{ Action = 'skip'; Reason = $jr.Line }; $plan['web-jobs-contributor-off'] = @{ Action = 'skip'; Reason = $jr.Line }
+    $plan['web-jobs-start-only'] = @{ Action = 'skip'; Reason = $jr.Line }
 }
 # reported only (CR8 item 4): a secret in plain settings -- never changed here
 $plainSecrets = @(Get-SIPlainSecretFindings -Resources $all)
@@ -284,7 +277,6 @@ foreach ($k in $want) {
             # fails half-way is rolled back too
             'web-jobs-start-only' { $jx = $ctx['jobs']; $jx.Added = New-Object System.Collections.Generic.List[string]
                                      $record.before[$k] = [ordered]@{ webAppId = $jx.WebId; changeMode = $jx.ChangeModeBefore; added = $jx.Added } }
-            'web-jobs-contributor-off' { $jx = $ctx['jobs']; $record.before[$k] = [ordered]@{ removed = @($jx.Decision.Contributor | ForEach-Object { [ordered]@{ id = [string](Get-SIBaselineProp $_ @('id')); scope = [string](Get-SIBaselineProp $_ @('properties', 'scope')); roleDefinitionId = [string](Get-SIBaselineProp $_ @('properties', 'roleDefinitionId')); principalId = [string](Get-SIBaselineProp $_ @('properties', 'principalId')) } }) } }
         }
         $record.applied = @($record.applied) + @($k)
         $script:SIBaselineSaved = Save-SICutoverRecord -Record $record -Path $recPath -Sql $seams.Sql -StateName 'SecurityBaselineCutover'
@@ -308,11 +300,6 @@ foreach ($k in $want) {
                 }
                 if ($okAll -and ([string]$jx.ChangeModeBefore).Trim().ToLowerInvariant() -ne 'request') { $x = Set-SIWebChangeMode -Arm $A -AppId $jx.WebId -Value 'request' -Sleep $Sleep; $lines.Add($x.Line); if (-not $x.Ok) { $okAll = $false } }
                 elseif (-not $okAll) { $lines.Add('the web app''s mode was NOT changed: a role did not read back (roll back with -Rollback, or run the step again)') }
-                @{ Ok = $okAll; Lines = $lines.ToArray() }
-            }
-            'web-jobs-contributor-off' {
-                $lines = New-Object System.Collections.Generic.List[string]; $okAll = $true
-                foreach ($c in @($ctx['jobs'].Decision.Contributor)) { $x = Remove-SIBaselineRoleAssignment -Arm $A -AssignmentId ([string](Get-SIBaselineProp $c @('id'))) -Label 'Container Apps Jobs Contributor'; $lines.Add($x.Line); if (-not $x.Ok) { $okAll = $false } }
                 @{ Ok = $okAll; Lines = $lines.ToArray() }
             }
         }

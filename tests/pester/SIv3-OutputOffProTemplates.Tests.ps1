@@ -81,7 +81,7 @@ BeforeAll {
     }
 }
 
-Describe 'the template rows carry "off": true' {
+Describe 'the template rows carry "off": true' -Tag 'database' {
     It 'there are columns shipped off or on by default (the proof is not empty), ServiceNow among them' {
         # owner 2026-11-17: the new ServiceNow columns are ON BY DEFAULT ("soft": true) -- none may be shipped off any more
         ($script:OffCols.Count + $script:SoftCols.Count) | Should -BeGreaterThan 0

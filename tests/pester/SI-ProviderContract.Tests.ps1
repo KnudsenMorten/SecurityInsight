@@ -73,7 +73,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'the provider manifest schema itself' {
+Describe 'the provider manifest schema itself' -Tag 'none' {
 # ============================================================================
 
     It 'the locked schema exists where providers reference it' {

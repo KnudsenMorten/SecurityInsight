@@ -24,8 +24,11 @@
                              Support app's read-only user (and its si_support_read membership) and the support read's user from
                              every SI database, read back (Invoke-SIUpdaterSupportLevelDbInit); a change back makes them again.
                              "Never lose access" protects the customer's own admin / break-glass, never the Support app.
-      Invardia unreachable, an answer without supportConsent, or a supportConsent with no / an empty level (SUPPORT-ACCESS-1
-      point 2: doubt): nothing is changed -- the last level stays
+      a Community installation without its yes to "Connect this install to Invardia" and without a licence that counts here (3.1.123):
+                             the install key is NOT sent and nothing is changed: a level that is on stays, and every run says so
+                             (-KeyHeld 'no-yes')
+      Invardia unreachable, an answer without supportConsent, or a supportConsent with no / an empty / an unknown level
+      (SUPPORT-ACCESS-1 point 2: doubt): nothing is changed -- the last level stays
     The consent trigger lets the updater write exactly such a row, or remove the row. The marker cfg.InstallState
     'SupportConsentPortal' records that Invardia answered. This is the ONLY source of the level (2026-11-27, Invardia's
     ROOT-RIGHTS-1 review): nothing derives one from a Key Vault role any more. The signed procedures are unchanged: a session can never
@@ -63,7 +66,7 @@ function Get-SISupportPortalAppliedLevels {
 function ConvertFrom-SISupportPortalAnswer {
     <# PURE. Invardia's answer -> @{ Ok; Level ('troubleshoot' | 'setup' | 'read' | 'none'); AppId (lower-case guid or '');
        Why }. An answer without supportConsent is NOT ok (nothing is changed); nor is an answer that names a product other
-       than SecurityInsight (#1540: the level is per product -- SI applies only its OWN); a level it does not know is 'none'. #>
+       than SecurityInsight (#1540: the level is per product -- SI applies only its OWN); nor is a level it does not know (the last level stays). #>
     param($Answer)
     $bad = { param($w) [pscustomobject]@{ Ok = $false; Level = ''; AppId = ''; Why = $w } }
     if ($null -eq $Answer) { return (& $bad 'no answer') }
@@ -74,9 +77,9 @@ function ConvertFrom-SISupportPortalAnswer {
     if ($prod -and $prod -notin $script:SISupportPortalConsent.Products) { return (& $bad ('the answer is for another product ({0}), not SecurityInsight' -f ($prod -replace '[^a-z0-9._-]', '?'))) }
     $lv = ("" + (& $get $sc 'level')).Trim().ToLowerInvariant()
     # framework SUPPORT-ACCESS-1 point 2 (2026-12-04): a MISSING or EMPTY level is doubt -- nothing changes (one malformed
-    # answer must never strip read access fleet-wide); only an unknown WORD is 'none'
+    # answer must never strip read access fleet-wide). Since 3.1.124 an unknown WORD is doubt too: only 'none' is None (Invardia 2026-12-27)
     if (-not $lv) { return (& $bad 'the answer carries no support level') }
-    if ($lv -notin $script:SISupportPortalConsent.Applies) { $lv = 'none' }
+    if ($lv -notin $script:SISupportPortalConsent.Applies) { return (& $bad ('the answer carries a support level this version does not know ({0})' -f (($lv -replace '[^a-z0-9._-]', '?') -replace '^(.{32}).*$', '$1'))) }
     $app = ("" + (& $get $sc 'appId')).Trim().ToLowerInvariant()
     # #1637: the environment Invardia names in its own answer (the support query keeps it where the engine may not write)
     $envId = ("" + (& $get $Answer 'environmentId')).Trim().ToLowerInvariant(); if ($envId -notmatch $script:SISupportPortalConsent.GuidRx) { $envId = '' }
@@ -137,6 +140,17 @@ SELECT @o AS Outcome, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy,
 '@
 }
 
+function Get-SISupportPortalLevelOnSql {
+    <# PURE. READ ONLY. The support level that is on now: the consent row's, else 'read' when the marker says so; '' = none. #>
+    @'
+DECLARE @l nvarchar(16) = N'';
+IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL SELECT @l = ISNULL((SELECT [Level] FROM cfg.SupportConsent WHERE Id = 1), N'');
+IF @l = N'' AND OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    SELECT @l = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'$.level') = N'read' THEN N'read' ELSE N'' END FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
+SELECT @l AS LevelOn;
+'@
+}
+
 function Invoke-SISupportPortalConsent {
     <#
         The level set in the Invardia portal, applied (see the header). @{ Action (applied | removed | unchanged | no-app |
@@ -144,12 +158,26 @@ function Invoke-SISupportPortalConsent {
         Invardia cannot be read. Every change is READ BACK.
     #>
     param([Parameter(Mandatory)][scriptblock]$Get, [Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyString()][string]$InstallKey,
-          [string]$BaseUrl = '', [switch]$WhatIf)
+          [string]$BaseUrl = '', [switch]$WhatIf,
+          # 3.1.123 (Invardia: "never sent without its yes"): why the stored install key may not be sent for this read. 'no-yes' = a Community
+          # installation that did not say yes to "Connect this install to Invardia" and has no licence that counts here: nothing is asked and
+          # NOTHING IS CHANGED -- an update never takes support access away (the owner's rule); a level that is on is said in the log. 'not-known' =
+          # whether its licence counts could not be read this time: nothing is asked and nothing is changed.
+          [ValidateSet('', 'no-yes', 'not-known')][string]$KeyHeld = '')
     $c = $script:SISupportPortalConsent
     # #1637: AppId = the Support app id INVARDIA named in this answer ('' = none) -- the support query pins its Sender right to it
     $p = $null
     $out = { param($a, $lv, $l, $ch) [pscustomobject]@{ Action = $a; Level = $lv; Line = $l; Change = $ch; AppId = $(if ($p -and $p.Ok) { [string]$p.AppId } else { '' }); EnvironmentId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentId']) { [string]$p.EnvironmentId } else { '' }); AnswerLevel = $(if ($p -and $p.Ok) { [string]$p.Level } else { '' }); AppIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['AppIdCleared'] -and $p.AppIdCleared); EnvironmentIdCleared = [bool]($p -and $p.Ok -and $p.PSObject.Properties['EnvironmentIdCleared'] -and $p.EnvironmentIdCleared); SessionId = $(if ($p -and $p.Ok -and $p.PSObject.Properties['SessionId']) { [string]$p.SessionId } else { '' }) } }
     $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
+    if ($KeyHeld -eq 'not-known') { return (& $out 'skipped' '' 'support consent (Invardia portal): not read -- whether this installation may send its install key (its edition, its yes or its licence) could not be read, so it is not sent; the last level stays' $null) }
+    if ($KeyHeld -eq 'no-yes') {
+        $why = 'this Community installation has not said yes to "Connect this install to Invardia", so its install key is not sent'
+        $on = ''
+        try { $on = & $val (@(& $Sql (Get-SISupportPortalLevelOnSql) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]) 'LevelOn' }
+        catch { return (& $out 'skipped' '' ('support consent (Invardia portal): not read -- {0}; nothing is changed, and the support level that is on here could not be read ({1})' -f $why, (($_.Exception.Message -split "`n")[0])) $null) }
+        if ($on) { return (& $out 'skipped' $on ('WARNING: support consent (Invardia portal): the support level "{0}" is on here without a connection to Invardia: {1}. The level stays as it is, and a change in the portal does not reach this installation. To end it: connect this installation and set the level to None in the portal, or remove the access with setup\Grant-SISupportAccess.ps1 (its help names the switch; it ends support sessions and the Support app''s own database user; the signed read-only support queries end with None in the portal)' -f $on, $why) $null) }
+        return (& $out 'skipped' '' '' $null)
+    }
     if (-not "$InstallKey".Trim()) { return (& $out 'skipped' '' 'support consent (Invardia portal): not read -- this install has no install key yet; the last level stays' $null) }
     $cand = "$BaseUrl".Trim().TrimEnd('/')
     $base = if ($cand -and @($c.AllowedBases) -ccontains $cand) { $cand } else { $c.Base }

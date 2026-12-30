@@ -43,7 +43,7 @@ BeforeAll {
     }
 }
 
-Describe 'every CI field of the field catalog is posted to the CI table, or named as left out with the reason' {
+Describe 'every CI field of the field catalog is posted to the CI table, or named as left out with the reason' -Tag 'none' {
     It 'GUARD: no CI field is unaccounted for (posted, never in a full row, or database only)' {
         $known = @($script:SICiPostFields) + @($script:SICiPostNever) + @($script:SICiPostDatabaseOnly)
         $lost = @($script:CiFields | Where-Object { $known -notcontains $_ })

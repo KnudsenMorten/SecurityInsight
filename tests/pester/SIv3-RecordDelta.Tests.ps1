@@ -71,7 +71,7 @@ BeforeAll {
     }
 }
 
-Describe 'the delta answer is trusted only when it is whole' {
+Describe 'the delta answer is trusted only when it is whole' -Tag 'database' {
     It 'an answer without DeltaAsked, or one that counts fewer keys than asked, means: send everything whole' {
         $recs = @([ordered]@{ RecordKey = 'a'; Hash = 'AA' }, [ordered]@{ RecordKey = 'b'; Hash = 'BB' })
         Get-SIRecordSqlChangedKeys -Records $recs -Invoke { param($s, $p, $m) [pscustomobject]@{ Seen = 2 } } | Should -BeNullOrEmpty

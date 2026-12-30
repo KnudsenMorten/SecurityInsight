@@ -30,7 +30,7 @@ BeforeAll {
     function script:Provs([string]$Id) { @((F $Id).providers.PSObject.Properties | ForEach-Object { $_.Name }) }
 }
 
-Describe 'the catalog''s provider links' {
+Describe 'the catalog''s provider links' -Tag 'none' {
     It 'every catalog factor''s providers block is what the mappings say, its combine matches its condition, it has a description' {
         $p = Test-SIRiskFactorProviders -Model $script:Model
         @($p) | Should -BeNullOrEmpty

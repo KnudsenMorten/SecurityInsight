@@ -22,7 +22,7 @@ BeforeAll {
     function script:Src([string]$rel) { [IO.File]::ReadAllText((Join-Path $script:SIRoot $rel)) }
 }
 
-Describe 'Routing source systems to records' {
+Describe 'Routing source systems to records' -Tag 'none' {
     It 'routes <src>' -TestCases @(
         @{ src = 'mde'; obj = @{ id = 'M1' }; p = 'mde'; rt = 'device'; part = 'machine'; key = 'M1' }
         @{ src = 'entra-device'; obj = @{ deviceId = 'D1'; id = 'OBJ' }; p = 'entra'; rt = 'device'; part = 'device'; key = 'D1' }

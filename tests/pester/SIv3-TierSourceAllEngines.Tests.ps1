@@ -44,7 +44,7 @@ BeforeAll {
     }
 }
 
-Describe 'Get-SIProfileTierSources -- the claims a non-endpoint row can make' {
+Describe 'Get-SIProfileTierSources -- the claims a non-endpoint row can make' -Tag 'none' {
 
     It 'a profile rule that set the tier is the source, with the rule as evidence' {
         $v = [pscustomobject]@{ SI_Tier = 0; SI_RuleTier = 0; SI_RuleMatches = @([pscustomobject]@{ RuleId = 'r-dc'; DetectionId = 'd1'; Tier = 0 }, [pscustomobject]@{ RuleId = 'r-x'; Tier = 2 }) }

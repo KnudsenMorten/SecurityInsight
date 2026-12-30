@@ -40,7 +40,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_TelemetryWarned = $null; $global:SI_UpdaterFailures = $null; $global:SI_UpdaterEngineVersion = $null
 }
 
-Describe 'the Retry object: Invardia''s closed shape' {
+Describe 'the Retry object: Invardia''s closed shape' -Tag 'none' {
     It 'exactly the agreed keys, in order; a key outside them is dropped' {
         $w = ConvertTo-SITelemetryRetryWire ([ordered]@{ transient = $true; priorVersion = '3.1.23'; priorHealthy = $false; willRetry = $true; cause = 'arm-409'; attempt = 2; secret = 'x' })
         @($w.PSObject.Properties.Name) | Should -Be @('transient', 'priorVersion', 'priorHealthy', 'willRetry', 'cause', 'attempt')

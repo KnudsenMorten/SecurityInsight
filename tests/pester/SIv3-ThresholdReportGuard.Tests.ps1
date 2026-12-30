@@ -28,7 +28,7 @@ BeforeAll {
     $script:Ga = 'Identity_TooManyGlobalAdmins_Summary'
 }
 
-Describe 'which reports are threshold reports' {
+Describe 'which reports are threshold reports' -Tag 'none' {
     It 'the explicit list is exactly the reports of that shape in the shipped catalog' {
         $found = @($script:Catalog.Reports | Where-Object { Test-RAThresholdShapedQuery -Query ([string]$_.ReportQuery) } | ForEach-Object { [string]$_.ReportName } | Sort-Object)
         $found | Should -Be @(Get-RAThresholdReportNames | Sort-Object)

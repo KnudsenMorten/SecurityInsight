@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe 'no suite defines a global Write-SI* logger stub (#1415)' {
+Describe 'no suite defines a global Write-SI* logger stub (#1415)' -Tag 'none' {
     It 'the check finds each shape it guards against (control)' {
         @(Find-SIGlobalLoggerStub -Text "function global:Write-SIInfo { param(`$m) }").Count | Should -Be 1
         @(Find-SIGlobalLoggerStub -Text "Set-Item -Path 'function:global:Write-SIWarn' -Value { }").Count | Should -Be 1

@@ -33,7 +33,7 @@ BeforeAll {
     }
 }
 
-Describe 'different faults of one report stay apart' {
+Describe 'different faults of one report stay apart' -Tag 'none' {
     It 'two faults nothing recognises: two texts after Invardia''s comparison, the engine''s own words still in them' {
         $a = Compared (DetailOf 'it failed: the first strange thing happened')
         $b = Compared (DetailOf 'it failed: another thing went wrong')

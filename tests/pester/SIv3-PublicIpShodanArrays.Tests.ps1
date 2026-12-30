@@ -67,7 +67,7 @@ $Body
     }
 }
 
-Describe 'every source=shodan field resolves' {
+Describe 'every source=shodan field resolves' -Tag 'none' {
 
     It 'all of them -- it was 0 of 7' {
         $body = @'

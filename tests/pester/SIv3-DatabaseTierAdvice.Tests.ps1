@@ -30,7 +30,7 @@ BeforeAll {
     }
 }
 
-Describe 'the capacity of a tier' {
+Describe 'the capacity of a tier' -Tag 'none' {
     It 'DTU as it is; a vCore = 100 DTU, Business Critical 125; unknown = none' {
         Get-SIDbTierCapacity -ServiceObjective 'S3' -Edition 'Standard' | Should -Be 100
         Get-SIDbTierCapacity -ServiceObjective 'S3' -Edition 'Standard' -Capacity 100 | Should -Be 100

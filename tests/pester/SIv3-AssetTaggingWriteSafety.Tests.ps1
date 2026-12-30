@@ -36,7 +36,7 @@ BeforeAll {
     }
 }
 
-Describe 'a failed CSA read never becomes an overwrite' {
+Describe 'a failed CSA read never becomes an overwrite' -Tag 'none' {
     It 'a GET failure THROWS (it used to return @(), and the PATCH then erased every existing tag)' {
         Mock Invoke-ATGraphRequest { throw 'Forbidden (403)' }
         { Get-EntraCurrentCSATags -Endpoint 'users' -ObjectId 'u1' -AttributeSet 'SI' } | Should -Throw '*refusing to write over unknown tags*'

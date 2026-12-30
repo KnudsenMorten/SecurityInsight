@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     ONLY TRUSTED COLLECTIONS COUNT TOWARD THE KEPT ONES (REQUIREMENTS #1226; owner 2026-11-13: "we cannot loose a single row of

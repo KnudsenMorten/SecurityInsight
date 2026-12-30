@@ -68,7 +68,7 @@ BeforeAll {
     }
 }
 
-Describe 'the permission: requested, granted, checked' {
+Describe 'the permission: requested, granted, checked' -Tag 'none' {
     BeforeAll {
         . (Join-Path $script:SIRoot 'container\_shared\SI-ContainerConfig.ps1')
         . (Join-Path $script:SIRoot 'engine\_shared\SI-PermissionCheck.ps1')

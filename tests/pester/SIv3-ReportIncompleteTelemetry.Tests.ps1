@@ -40,7 +40,7 @@ AfterAll {
     $global:SI_TelemetryHalted = $null; $global:SI_TelemetryContext = $null; $global:SI_Telemetry_Enabled = $null
 }
 
-Describe 'the values are ones the receiver accepts (the builder''s enum checks)' {
+Describe 'the values are ones the receiver accepts (the builder''s enum checks)' -Tag 'none' {
     It 'report-incomplete is an error class (lower-case a-z0-9-, at most 40) and ra-report a step name' {
         Get-SIErrorClasses | Should -Contain 'report-incomplete'
         'report-incomplete' | Should -MatchExactly '^[a-z0-9-]{1,40}$'

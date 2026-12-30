@@ -68,7 +68,7 @@ BeforeAll {
     }
 }
 
-Describe 'the job''s side: the store is no longer made, and dropped -- by the exact schema name only' {
+Describe 'the job''s side: the store is no longer made, and dropped -- by the exact schema name only' -Tag 'none' {
     It 'SI_DBINIT_SIGNIN_DROP=1 is read; anything else is off' {
         $base = @{ SI_DBINIT_SERVER = 'sqlserver.example'; SI_DBINIT_PRINCIPALS = '[{"component":"engine","name":"id-si-engine","clientId":"11111111-0000-0000-0000-000000000001"}]' }
         (Read-SIDbInitInput -Env ($base + @{ SI_DBINIT_SIGNIN_DROP = '1' })).SigninDrop | Should -BeTrue

@@ -82,7 +82,7 @@ BeforeAll {
 
 AfterAll { $global:SettingsPath = $null; $global:AutoBucketMaxRampDoublings = $null }
 
-Describe 'the counts live in the database only' {
+Describe 'the counts live in the database only' -Tag 'none' {
     BeforeEach { Reset-BucketState }
 
     It 'reads the template''s counts from the database and writes only what changed -- no file is created' {

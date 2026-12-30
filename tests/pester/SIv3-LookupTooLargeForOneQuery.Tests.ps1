@@ -110,7 +110,7 @@ AfterAll {
     $global:SI_HuntingRequestCapBytes = $null
 }
 
-Describe 'the size helpers are exact and never over-estimate' {
+Describe 'the size helpers are exact and never over-estimate' -Tag 'none' {
     It 'a request counts UTF-8 bytes plus one byte per character JSON escapes' {
         Get-RARequestWireBytes -Text 'abc'          | Should -Be 3
         Get-RARequestWireBytes -Text '"h-1",'       | Should -Be 8      # 6 characters + 2 escaped quotes

@@ -113,7 +113,7 @@ AfterAll {
     Remove-Item Function:\global:Send-SIObjectMapRows -ErrorAction SilentlyContinue
 }
 
-Describe 'CONTROL: both outputs written' {
+Describe 'CONTROL: both outputs written' -Tag 'none' {
     BeforeAll { $script:R = Invoke-Stage -La 'ok' }
     It 'the post is made, then the records are written in batches and their collection is closed once, last' {
         @($script:Order) | Should -Be @('la', 'sql')

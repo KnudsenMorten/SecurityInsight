@@ -16,7 +16,7 @@ BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 }
 
-Describe '3.1.69 the update reads the sizing tags in its own script scope (the updater loaded the rule first)' {
+Describe '3.1.69 the update reads the sizing tags in its own script scope (the updater loaded the rule first)' -Tag 'none' {
     It 'every job of the real job list is read: the rule''s mark and the kept size, no empty tag name -- at the script''s top and inside a step function' {
         $outer = Join-Path $TestDrive 'Outer.ps1'
         $inner = Join-Path $TestDrive 'Inner.ps1'

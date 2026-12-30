@@ -323,6 +323,7 @@ if (-not $sa) {
 
 # ----- 6. RBAC for the SPN -----
 $rbacScopes = @()
+. (Join-Path $siRootForTags 'setup\_shared\SI-EngineQueueCondition.ps1')   # the condition of the engine's queue role
 function _GrantRbac {
     param([string]$RoleName, [string]$Scope)
     if (-not $SpnObjectId -or $grantToSupportApp) { _Info ("RBAC '{0}' at {1}: granted by the container setup to the jobs' managed identity" -f $RoleName, $Scope); return }
@@ -333,7 +334,8 @@ function _GrantRbac {
         Where-Object { $_.Scope -ieq $Scope })
     if ($existing.Count) { _Info ("RBAC '{0}' already in place at {1}" -f $RoleName, $Scope); return }
     try {
-        $null = New-SIRoleAssignment -ObjectId $SpnObjectId -RoleDefinitionName $RoleName -Scope $Scope -PrincipalType $SpnPrincipalType
+        $condArg = @{}; $cond = Get-SIEngineQueueGiveCondition -RoleName $RoleName; if ($cond) { $condArg.Condition = $cond }
+        $null = New-SIRoleAssignment -ObjectId $SpnObjectId -RoleDefinitionName $RoleName -Scope $Scope -PrincipalType $SpnPrincipalType @condArg
         _Ok ("RBAC '{0}' granted at {1}" -f $RoleName, $Scope)
         $script:rbacScopes += ("{0}|{1}" -f $Scope, $RoleName)
     } catch {

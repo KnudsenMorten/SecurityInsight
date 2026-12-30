@@ -79,7 +79,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_Pipeline_StartTime = $script:SavedStart; $global:SI_Pipeline_TimeZone = $script:SavedTz }
 
-Describe 'the default layout (level 3)' {
+Describe 'the default layout (level 3)' -Tag 'none' {
     It 'Collect is ptc -> identity -> azure + endpoint together -> publicip; Risk Analysis Summary + Detailed together; nothing else is grouped' {
         $d = New-SIDefaultJobFlow -Installed $script:All -Map $script:Map
         $d.DefaultsLevel | Should -Be 4   # #636: level 4 = the Summary step off by default

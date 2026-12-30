@@ -23,10 +23,11 @@ BeforeAll {
     # 3.1.82 review: -OwnedSide (the ownership seen only from the Support app's ownedObjects), -AdminRefuse (an assignment's
     # adminRemove answers 403 -- selfDeactivate works); pending requests are Pim['assignmentScheduleRequests' | 'eligibilityScheduleRequests']
     function script:New-G([string[]]$Owners = @(), [hashtable]$Pim = @{}, [string]$Fail = '', [switch]$Refuse, [switch]$OwnedSide, [switch]$AdminRefuse) {
-        $w = @{ Owners = [System.Collections.Generic.List[string]]::new([string[]]$Owners); Pim = $Pim; Calls = ([System.Collections.Generic.List[string]]::new()); Fail = $Fail; Refuse = [bool]$Refuse; OwnedSide = [bool]$OwnedSide; AdminRefuse = [bool]$AdminRefuse }
+        $w = @{ Owners = [System.Collections.Generic.List[string]]::new([string[]]$Owners); Pim = $Pim; Calls = ([System.Collections.Generic.List[string]]::new()); PostBodies = ([System.Collections.Generic.List[string]]::new()); Fail = $Fail; Refuse = [bool]$Refuse; OwnedSide = [bool]$OwnedSide; AdminRefuse = [bool]$AdminRefuse }
         $script:GW = $w
         { param([string]$Method, [string]$Uri, $Body)
-            $W = $script:GW; $W.Calls.Add(("{0} {1}{2}" -f $Method, $Uri, $(if ($Body) { ' ' + [string]$Body.action } else { '' })))
+            $W = $script:GW; $W.Calls.Add(("{0} {1}{2}" -f $Method, $Uri, $(if ($Body -and $Body.action) { ' ' + [string]$Body.action } else { '' })))
+            if ($Method -eq 'POST') { $W.PostBodies.Add($(if ($null -eq $Body) { '(none)' } else { $Body | ConvertTo-Json -Depth 5 -Compress })) }
             if ($W.Fail -and $Uri -match $W.Fail) { throw 'Authorization_RequestDenied: Insufficient privileges' }
             if ($Method -eq 'GET' -and $Uri -match '/owners\?') { return [pscustomobject]@{ value = @($W.Owners | Select-Object -First 1 | ForEach-Object { @{ id = $_ } }); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/next-owners' } }
             if ($Method -eq 'GET' -and $Uri -match 'next-owners') { return [pscustomobject]@{ value = @($W.Owners | Select-Object -Skip 1 | ForEach-Object { @{ id = $_ } }) } }
@@ -52,7 +53,7 @@ BeforeAll {
     }
 }
 
-Describe 'reading: owner, eligibility, assignments -- unknown never clean (red on 3.1.81: none of this was read)' {
+Describe 'reading: owner, eligibility, assignments -- unknown never clean (red on 3.1.81: none of this was read)' -Tag 'none' {
     It 'a DIRECT OWNER is found on the second page of owners' {
         $s = Get-SISupportGroupStanding -Graph (New-G -Owners @('bbbbbbbb-0000-0000-0000-000000000001', $script:Sp)) -GroupId $script:Gid -SpId $script:Sp
         $s.Known | Should -BeTrue
@@ -135,6 +136,17 @@ Describe 'removal: each standing item, then READ BACK; a refusal is a Support-ap
         $members.Count | Should -Be 2
         ($r.Lines -join ' ') | Should -Match 'holds nothing standing on the SQL admin group \(read back\)'
         ($r.Lines -join ' ') | Should -Match 'PENDING PIM-for-Groups member request'
+    }
+    It '#1849 (3.1.124) every POST carries a JSON body: the cancel of a pending assignment AND eligibility request sends {} (without a body Graph answers 415)' {
+        $p = { param($id) @{ id = $id; principalId = $script:Sp; groupId = $script:Gid; accessId = 'member'; action = 'selfActivate'; status = 'PendingApproval' } }
+        $r = Remove-SISupportGroupStanding -Graph (New-G -Pim @{ assignmentScheduleRequests = @(& $p 'req-a'); eligibilityScheduleRequests = @(& $p 'req-e') }) -GroupId $script:Gid -SpId $script:Sp
+        $r.Ok | Should -BeTrue
+        @($script:GW.Calls | Where-Object { $_ -match '^POST .*/cancel$' }).Count | Should -Be 2
+        @($script:GW.PostBodies) | Should -Be @('{}', '{}')
+        # each seam handed to the removal adds the content type for ANY body that is not $null (an empty one too)
+        foreach ($f in 'setup\Grant-SISupportAccess.ps1', 'setup\_shared\SI-SupportCutover.ps1') {
+            [IO.File]::ReadAllText((Join-Path $script:SIRoot $f)) | Should -Match 'if \(\$null -ne \$Body\) \{[^\r\n]*application/json' -Because $f
+        }
     }
     It 'an assignment''s adminRemove refused falls back to selfDeactivate (PIM''s form) -- whoever calls' {
         $g = New-G -Pim @{ assignmentSchedules = @(Row 'owner') } -AdminRefuse

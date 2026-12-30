@@ -148,7 +148,7 @@ AfterAll {
     foreach ($n in 'SI_RunNoteCodes', 'SI_EnrichScopedNotes', 'SI_PrivilegedLogonPart') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue }
 }
 
-Describe 'no setting set (a fresh or an updated install): the defaults run' {
+Describe 'no setting set (a fresh or an updated install): the defaults run' -Tag 'none' {
     It 'every setting has its default: privileged logon ON, frequent user ON, 30 days, the six logon types, no filter' {
         $s = Get-SIPrivilegedLogonSettings
         $s.Mode | Should -Be 'on'

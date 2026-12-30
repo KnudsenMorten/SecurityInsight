@@ -25,7 +25,7 @@ BeforeAll {
     }
 }
 
-Describe 'an install as the Invardia Support app is refused' {
+Describe 'an install as the Invardia Support app is refused' -Tag 'none' {
     It 'the Support session''s sign-in and the recorded Support app are refused; a person and another application are not' {
         Get-SIInstallSupportAppRefusal -Ctx (New-RefuseCtx -Method 'Support') | Should -Match '^SecurityInsight cannot be installed as the Invardia Support app'
         Get-SIInstallSupportAppRefusal -Ctx (New-RefuseCtx -Method 'Handoff' -SupportAppId $script:App) | Should -Match 'Nothing was created or changed'

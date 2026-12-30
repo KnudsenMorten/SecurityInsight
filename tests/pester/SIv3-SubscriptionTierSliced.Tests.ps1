@@ -57,7 +57,7 @@ BeforeAll {
     }
 }
 
-Describe 'REPRODUCED -- _subTierG computed from the sliced _ciLink takes the minimum over one slice''s share' {
+Describe 'REPRODUCED -- _subTierG computed from the sliced _ciLink takes the minimum over one slice''s share' -Tag 'none' {
     BeforeEach { Reset-State; Mock Invoke-LogAnalyticsKqlQuery { $script:Ci } }
 
     It 'the whole subscription''s most critical CI is tier 0 (control)' {

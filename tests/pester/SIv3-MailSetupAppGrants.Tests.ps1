@@ -28,7 +28,7 @@ BeforeAll {
     $script:Delegating400 = 'POST https://outlook.office365.com/adminapi/beta/t/InvokeCommand failed. HTTP Status: 400 (BadRequest) Response: {"error":{"message":"|Microsoft.Exchange.Management.Tasks.ManagementRoleAssignmentException|You must be assigned a delegating role assignment to the management role \"Application Mail.Send\" or its parent role in order to create a role assignment."}}'
 }
 
-Describe 'the app''s Exchange rights come from Invardia''s step, never from this script' {
+Describe 'the app''s Exchange rights come from Invardia''s step, never from this script' -Tag 'none' {
     It 'Test-SIMailTokenHasAppRole reads the roles claim' {
         Test-SIMailTokenHasAppRole -Claims ([pscustomobject]@{ roles = @('Exchange.ManageAsApp') }) | Should -BeTrue
         Test-SIMailTokenHasAppRole -Claims ([pscustomobject]@{ roles = @('full_access_as_app') }) | Should -BeFalse

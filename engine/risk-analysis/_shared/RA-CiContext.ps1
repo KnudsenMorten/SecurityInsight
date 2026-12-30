@@ -255,9 +255,42 @@ namespace SecurityInsight.RaCi {
 }
 '@
 function Get-RACiKeyedTableType {
-    <# The keyed index's ById type (compiled once per process; both PowerShell editions). #>
-    if (-not ('SecurityInsight.RaCi.KeyedCiTable' -as [type])) { Add-Type -TypeDefinition $script:RACiKeyedTableSource -Language CSharp }
-    [SecurityInsight.RaCi.KeyedCiTable]
+    <# The keyed index's ById type (compiled once per process; both PowerShell editions); $null where it cannot be compiled. #>
+    if ($global:SI_RaCiTableOff) { return $null }
+    if (-not ('SecurityInsight.RaCi.KeyedCiTable' -as [type])) { try { Add-Type -TypeDefinition $script:RACiKeyedTableSource -Language CSharp -ErrorAction Stop } catch { return $null } }
+    'SecurityInsight.RaCi.KeyedCiTable' -as [type]
+}
+
+function New-RACiKeyedTable {
+    <#
+        ById of a keyed index. #1826 (framework COMPILED-HOT-PATH-1 point 5): without the compiled type, a hashtable with the
+        same Bind and a Values that reads every CI page by page too -- the same CIs in the same order, but handed out as one
+        list (more memory). $global:SI_RaCiTableOff = $true forces it (tests).
+    #>
+    $type = Get-RACiKeyedTableType
+    if ($null -ne $type) { return , (New-Object $type) }
+    $h = New-Object System.Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+    $b = @{ Pages = $null; Owner = $null }
+    Add-Member -InputObject $h -MemberType ScriptMethod -Name Bind -Force -Value ({ param($Pages, $Owner, $Total) $b['Pages'] = $Pages; $b['Owner'] = $Owner }.GetNewClosure())
+    Add-Member -InputObject $h -MemberType ScriptProperty -Name Values -Force -Value ({
+        if ($null -eq $b['Pages']) { return $this.get_Values() }
+        $after = ''
+        while ($true) {
+            $got = @(& $b['Pages'] $b['Owner'] $after)
+            if (-not $got.Count) { break }
+            $last = $null
+            foreach ($o in $got) {
+                if ($null -eq $o) { continue }
+                $p = $o.PSObject.Properties['si_ci_id']
+                if ($p -and $null -ne $p.Value) { $last = [string]$p.Value }
+                $o
+            }
+            # (only "no progress" ends the walk early, as the compiled walk)
+            if ($null -eq $last -or [string]::Equals($last, $after, [StringComparison]::Ordinal)) { break }
+            $after = $last
+        }
+    }.GetNewClosure())
+    , $h
 }
 
 function Get-RACiPageSize {
@@ -412,7 +445,8 @@ function Read-RACiIndexPage {
         return @(ConvertFrom-RACiSqlRows -Rows $rows)
     }
     if (-not (Get-Command -Name Invoke-LogAnalyticsKqlQuery -ErrorAction SilentlyContinue)) { return @() }
-    @(Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query (Get-RACiLaPageKql -After $After -Take (Get-RACiPageSize -Source la) -StaleDays $Index.StaleDays) -TimeoutSec 300)
+    # parentheses, not @( ): the query function hands its rows on in one piece (also in the two reads below)
+    (Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query (Get-RACiLaPageKql -After $After -Take (Get-RACiPageSize -Source la) -StaleDays $Index.StaleDays) -TimeoutSec 300)
 }
 
 function Use-RACiIndexSlice {
@@ -439,7 +473,7 @@ function Use-RACiIndexSlice {
             for ($i = 0; $i -lt $n; $i++) {
                 $iPart = @(); if ($i * $chunk -lt $ids.Count) { $iPart = @($ids[($i * $chunk)..([Math]::Min(($i + 1) * $chunk, $ids.Count) - 1)]) }
                 $nPart = @(); if ($i * $chunk -lt $names.Count) { $nPart = @($names[($i * $chunk)..([Math]::Min(($i + 1) * $chunk, $names.Count) - 1)]) }
-                foreach ($c in @(Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query (Get-RACiLaKeyedKql -Ids $iPart -Names $nPart -StaleDays $Index.StaleDays) -TimeoutSec 300)) {
+                foreach ($c in (Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query (Get-RACiLaKeyedKql -Ids $iPart -Names $nPart -StaleDays $Index.StaleDays) -TimeoutSec 300)) {
                     if ($c -and $c.si_ci_id -and $seen.Add([string]$c.si_ci_id)) { $cis.Add($c) }
                 }
             }
@@ -486,8 +520,7 @@ function Get-RACiIndex {
             }
         } catch { $Invoke = $null }
     }
-    $type = Get-RACiKeyedTableType
-    $byId = New-Object $type
+    $byId = New-RACiKeyedTable
     $idx = @{ Keyed = $true; ById = $byId; ByName = @{}; Count = 0; Source = $(if ($Invoke) { 'sql' } else { 'la' }); Invoke = $Invoke; StaleDays = $staleDays; Said = $false; SliceCis = 0 }
     $n = 0L
     try {
@@ -495,7 +528,7 @@ function Get-RACiIndex {
             $r = @(Get-RACiFlatRows -Answer @(& $Invoke (Get-RACiSqlCountSql) @{} 'reader')) | Select-Object -First 1
             if ($r) { $n = [long](Get-RACiRowValue $r 'N') }
         } elseif ($global:SI_WorkspaceResourceId -and (Get-Command -Name Invoke-LogAnalyticsKqlQuery -ErrorAction SilentlyContinue)) {
-            $c = @(Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query ((Get-RACiIndexKql -Mode (Get-RADataModelMode) -StaleDays (Get-RAStaleDays)) + "`n| count") -TimeoutSec 300) | Select-Object -First 1
+            $c = (Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query ((Get-RACiIndexKql -Mode (Get-RADataModelMode) -StaleDays (Get-RAStaleDays)) + "`n| count") -TimeoutSec 300) | Select-Object -First 1
             if ($c) { $p = $c.PSObject.Properties['Count']; if ($p) { $n = [long]$p.Value } }
         }
     } catch {

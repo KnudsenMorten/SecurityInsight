@@ -133,6 +133,7 @@ function Get-SIProOverrideMigrationPlan {
     $shipped = @{}; foreach ($f in $ShippedFactors) { if ($f -and $f.id) { $shipped[[string]$f.id] = $f } }
     $have = @{}; foreach ($o in $Overrides) { $have[('{0}/{1}' -f (Get-SIProRowValue $o 'Kind'), (Get-SIProRowValue $o 'ItemKey'))] = $true }
     $out = New-Object System.Collections.Generic.List[object]
+    $taken = @{}   # 3.1.121: the new keys this plan already gives to a row (a hashtable: letter case does not count, as in the table)
     foreach ($o in $Overrides) {
         $kind = [string](Get-SIProRowValue $o 'Kind'); $key = [string](Get-SIProRowValue $o 'ItemKey'); $state = [string](Get-SIProRowValue $o 'State')
         $bodyText = [string](Get-SIProRowValue $o 'BodyJson'); $fmt = [string](Get-SIProRowValue $o 'Format'); if (-not $fmt) { $fmt = 'json' }
@@ -154,9 +155,19 @@ function Get-SIProOverrideMigrationPlan {
                 $nk = 'row/' + ((@('si_finding_type', 'si_category', 'si_subcategory', 'si_component', 'si_finding_key', 'asset_class', 'si_severity', 'si_tier') | ForEach-Object { ([string]$si[$_]).Trim() }) -join '|') + $sfx
             }
             if ($nk -ne $key -and $have.ContainsKey('riskindex/' + $nk)) {
-                $out.Add([pscustomobject]@{ Kind = $kind; OldKey = $key; NewKey = $nk; State = 'inherit'; Body = $null; Format = $fmt; BaseHash = $null; BaseVersion = $null; Action = 'remove'
+                $out.Add([pscustomobject]@{ Kind = $kind; OldKey = $key; NewKey = $nk; State = 'inherit'; Body = $null; Format = $fmt; BaseHash = $null; BaseVersion = $null; Action = 'remove'; Already = $true
                         Reason = ("the risk index row {0} is already overridden under its new key {1} -- that one is kept, the old row removed" -f $key, $nk) })
                 continue
+            }
+            # 3.1.121: two old rows (e.g. "Critical" and "Very High") can be ONE row by the new key: the first moves, the second stays
+            # as it is and is named -- never written over the first
+            if ($nk -ne $key) {
+                if ($taken.ContainsKey($nk)) {
+                    $out.Add([pscustomobject]@{ Kind = $kind; OldKey = $key; NewKey = $nk; State = $state; Body = $null; Format = $fmt; BaseHash = $bh; BaseVersion = $bv; Action = 'refuse'
+                            Reason = ("your override {0} gets the same new key ({1}) -- both are kept, this one is not used: remove one of them" -f $taken[$nk], $nk) })
+                    continue
+                }
+                $taken[$nk] = $key
             }
             $nh = $bh; if ($TemplateHashes.ContainsKey('riskindex/' + $nk)) { $nh = [string]$TemplateHashes['riskindex/' + $nk] }
             $out.Add([pscustomobject]@{ Kind = $kind; OldKey = $key; NewKey = $nk; State = $state; Body = $newBody; Format = $fmt; BaseHash = $nh; BaseVersion = $bv
@@ -220,6 +231,7 @@ function Resolve-SIProRunOverrides {
         if (-not $byOld.ContainsKey($k)) { $out.Add($o); continue }
         $a = $byOld[$k]
         if ($a.Action -eq 'remove') { $notes.Add(("{0}: {1} (for this run; the next update stores it)" -f $k, $a.Reason)); continue }
+        if ($a.Action -eq 'refuse') { $notes.Add(("{0}: {1}" -f $k, $a.Reason)); continue }
         $out.Add([pscustomobject]@{ Kind = $a.Kind; ItemKey = $a.NewKey; State = $a.State
                 BodyJson = $(if ($null -ne $a.Body) { [string]$a.Body } else { Get-SIProRowValue $o 'BodyJson' }); Format = $a.Format
                 BaseVersion = $a.BaseVersion; BaseHash = $a.BaseHash })
@@ -246,6 +258,15 @@ function Invoke-SIProOverrideMigration {
     $ctx = Get-SIProConfigContext -SIRoot $SIRoot
     foreach ($a in $plan) {
         try {
+            if ($a.Action -eq 'refuse') { throw $a.Reason }
+            if ($a.PSObject.Properties['Already'] -and $a.Already) {
+                # 3.1.121: the row under the new key was made by an EARLIER update from ANOTHER old row (its last change says from
+                # which): this one was kept then and is kept now. The customer's own row there takes its place, as before.
+                $from = @(& $Store.Invoke "IF OBJECT_ID('cfg.ChangeLog') IS NOT NULL SELECT TOP (1) Reason FROM cfg.ChangeLog WHERE Name = @Key AND Scope = 'item' ORDER BY ChangeId DESC" @{ Key = $a.NewKey } 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
+                if ([string](Get-SIProRowValue $from 'Reason') -match '^risk index row keyed by the SI fields \(was (.+)\)$' -and $Matches[1] -ine $a.OldKey) {
+                    throw ("your override {0} has the same new key ({1}) -- both are kept, this one is not used: remove one of them" -f $Matches[1], $a.NewKey)
+                }
+            }
             if ($a.Action -eq 'remove') {
                 Set-SIProItem -Store $Store -Kind $a.Kind -Key $a.OldKey -State inherit -ChangedBy $ChangedBy -Reason $a.Reason -Context $ctx
             } else {

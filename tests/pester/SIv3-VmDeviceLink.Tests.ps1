@@ -21,7 +21,7 @@ BeforeAll {
     $script:Arm = '/subscriptions/S/resourceGroups/RG-MGMT/providers/Microsoft.Compute/virtualMachines/HOST1'
 }
 
-Describe 'Defender discovery hands over the VM''s ARM id (#204)' {
+Describe 'Defender discovery hands over the VM''s ARM id (#204)' -Tag 'none' {
     It 'MDE_AzureResourceId is read from vmMetadata.resourceId, and is null when Defender has none' {
         $src = Get-Content -Raw (Join-Path $script:SIRoot 'engine\asset-profiling\discovery\Get-DiscoveryFromMDE.ps1')
         $src | Should -Match 'MDE_AzureResourceId\s*=\s*\$\(if \(\$m\.vmMetadata -and \$m\.vmMetadata\.resourceId\) \{ \[string\]\$m\.vmMetadata\.resourceId \} else \{ \$null \}\)'

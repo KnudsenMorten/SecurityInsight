@@ -62,7 +62,7 @@ BeforeAll {
     $script:M = { param([string]$Text, [int]$AgeMinutes = 1, [string]$Id = ([guid]::NewGuid().ToString())) [pscustomobject]@{ Id = $Id; PopReceipt = 'pr'; Inserted = $script:Now.AddMinutes(-$AgeMinutes); Text = $Text } }
 }
 
-Describe 'the request is a REQUEST: every value checked, nothing in it ever run' {
+Describe 'the request is a REQUEST: every value checked, nothing in it ever run' -Tag 'none' {
     It 'a full, valid open request is read' {
         $r = ConvertFrom-SISupportGrantMessage -Text (& $script:Msg) -NowUtc $script:Now
         $r.Ok | Should -BeTrue; $r.Action | Should -Be 'open'; $r.Level | Should -Be 'setup'; $r.Ticket | Should -Be 'SUP-2026-00042'
@@ -417,6 +417,17 @@ Describe '#1356 / #1368 -- several pending requests: each read on its own, a clo
         $kinds = @($pro.State.Calls | ForEach-Object { if ($_.Sql -match 'SupportJitMarker WHERE ClosedUtc IS NULL') { 'Read' } elseif ($_.Sql -match 'SupportGrantClose') { 'Close' } } | Where-Object { $_ })
         $kinds | Should -Be @('Read', 'Close')
         (Get-SISupportGrantOpenGrantsSql) | Should -Not -Match '(?i)\b(INSERT|UPDATE|DELETE|MERGE|EXEC|ALTER|DROP)\b'
+    }
+    It 'LOG ONLY: <N> other session(s) with an open grant = <N> line(s), each its own; none = no line at all, not an empty one' -TestCases @(@{ N = 0 }, @{ N = 1 }, @{ N = 2 }) {
+        $all = @(@{ GrantId = '11111111-1111-1111-1111-111111111111'; StartedBy = 'Invardia Support: operator (session sB)'; Reason = 'b'; LevelGranted = 'troubleshoot'; AtUtc = '2026-11-01T09:50:00Z' },
+                 @{ GrantId = '33333333-3333-3333-3333-333333333333'; StartedBy = 'Invardia Support: operator (session sC)'; Reason = 'c'; LevelGranted = 'troubleshoot'; AtUtc = '2026-11-01T09:51:00Z' })
+        $own = @{ GrantId = '22222222-2222-2222-2222-222222222222'; StartedBy = 'Invardia Support: operator (session sA)'; Reason = 'a'; LevelGranted = 'troubleshoot'; AtUtc = '2026-11-01T09:55:00Z' }
+        $pro = & $script:NewDb 'pro' @{ Sweep = $script:OkSweep; Close = $script:OkClose; OpenGrants = @(@($all | Select-Object -First $N) + @($own)) }
+        $x = & $script:RunNested @($pro) @((& $script:Close 1 'A2' 'sA'))
+        $x.R.Line | Should -Match '^SUPPORT-GRANT action=close .* result=ok$'
+        @($x.Said | Where-Object { $_ -match 'ANOTHER support session' }).Count | Should -Be $N
+        @($x.Said | Where-Object { $_ -match '^\[WARN\]\s*$' }).Count | Should -Be 0
+        foreach ($s in @(@('sB', 'sC') | Select-Object -First $N)) { @($x.Said | Where-Object { $_ -match "session $s\)" }).Count | Should -Be 1 }
     }
     It 'the READ IS REFUSED (si_engine is not granted it, SEC-CHANGE-1 point 1): "could not read the other open grants" is said, the close goes on and reads back, the line is ok' {
         $dbs = @((& $script:NewDb 'pro' @{ Sweep = $script:OkSweep; Close = $script:OkClose; OpenGrants = 'THROW The SELECT permission was denied on the object ''SupportJitMarker'', database ''sqldb-si-pro'', schema ''cfg''.' }),

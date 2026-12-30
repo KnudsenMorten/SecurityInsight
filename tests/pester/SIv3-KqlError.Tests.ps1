@@ -17,7 +17,7 @@ BeforeAll {
     $script:Sem0100 = '{"error":{"code":"BadArgumentError","innererror":{"code":"SemanticError","innererror":{"code":"SEM0100","message":"''take'' operator: Failed to resolve table or column expression named ''SI_PublicIP_Profile_CL''"}}}}'
 }
 
-Describe 'what a failed query said' {
+Describe 'what a failed query said' -Tag 'none' {
     It 'the error text includes the response body, not just the bare message' {
         $t = Get-SIKqlErrorText -ErrorRecord (New-FakeKqlError -Body $script:Sem0100)
         $t | Should -Match 'BadRequest'

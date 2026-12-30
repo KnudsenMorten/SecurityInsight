@@ -35,7 +35,7 @@ BeforeAll {
                            MaxFixedBytes = $Fixed; Slices = $Slices; MaxBucketSeconds = $MaxSeconds } }
 }
 
-Describe 'a transient answer is retried, not escalated' {
+Describe 'a transient answer is retried, not escalated' -Tag 'none' {
     It 'a 504 / 503 / throttle / timeout / token expiry is a retry at the same size, never a split' {
         foreach ($m in '504 Gateway Timeout -- {"error":{"code":"UnknownError","message":"<html><head><title>504 Gateway Time-out</title></head></html>"}}',
                        '504 Gateway Timeout', '503 Service Unavailable', '429 Too Many Requests', 'The operation timed out',

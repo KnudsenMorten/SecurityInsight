@@ -24,7 +24,7 @@ BeforeAll {
     }
 }
 
-Describe 'public text says nothing about script signing' {
+Describe 'public text says nothing about script signing' -Tag 'none' {
 
     It 'finds the public pages it checks' {
         @($script:Public).Count | Should -BeGreaterThan 10

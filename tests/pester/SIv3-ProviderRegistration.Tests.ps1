@@ -24,7 +24,7 @@ BeforeAll {
     }
 }
 
-Describe 'the refusal is told and its provider named (pure)' {
+Describe 'the refusal is told and its provider named (pure)' -Tag 'none' {
     It 'MissingSubscriptionRegistration / SubscriptionNotRegistered / the message text are the refusal; a busy 409 or a conflict is not' {
         Test-SIArmMissingRegistration -Message $script:Refusal | Should -BeTrue
         Test-SIArmMissingRegistration -Message 'SubscriptionNotRegistered: x' | Should -BeTrue

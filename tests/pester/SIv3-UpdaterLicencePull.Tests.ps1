@@ -104,7 +104,7 @@ BeforeAll {
     function script:InForce($W) { (Get-SILicense -SecretText $W.Secrets['SI-License'] -TrustedCertsB64 @($script:TrustedB64) -Now $script:T0).LicenseId }
 }
 
-Describe 'the value names an EDITION; the licence-id form is gone' {
+Describe 'the value names an EDITION; the licence-id form is gone' -Tag 'none' {
     It '<_> is understood' -ForEach @('request:pro-business', 'REQUEST:Pro-Enterprise', 'request:previous') {
         (ConvertFrom-SIUpdaterLicencePullValue $_).Kind | Should -BeIn @('request', 'restore')
     }

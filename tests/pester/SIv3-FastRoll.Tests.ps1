@@ -50,7 +50,7 @@ BeforeAll {
     }
 }
 
-Describe 'two-layer images: the cached base and the thin code layer' {
+Describe 'two-layer images: the cached base and the thin code layer' -Tag 'none' {
     It 'the ENGINE Dockerfile (no modules since #305) splits: only the time zone database in the cached base (2026-10-06), the code in the thin layer' {
         $p = New-SIImageLayerPlan -DockerfileText ([IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\Dockerfile'))) -BaseRepo 'si-base' -LoginServer 'reg.io' -FromDigest 'sha256:abc' -Week '2026-W41'
         $p.HasBase | Should -BeTrue
@@ -278,6 +278,7 @@ Describe 'builds are queued together and waited for together (the registry''s ow
             $script:BuildCalls.Add(('{0} {1}' -f $Method, ($Uri -replace '\?.*$', '')))
             $j = { param($o) [pscustomobject]@{ Status = 200; Body = (ConvertTo-Json -InputObject $o -Depth 10 -Compress) } }
             if ($Uri -like '*/providers/Microsoft.ContainerRegistry/registries?api-version=*') { return (& $j ([pscustomobject]@{ value = @($script:Reg) })) }
+            if ($Method -eq 'GET' -and $Uri -match '/providers/Microsoft\.ContainerRegistry/registries/acr\?api-version=') { return (& $j $script:Reg) }
             if ($Uri -like '*/runs/*/listLogSasUrl*') { return (& $j ([pscustomobject]@{ logLink = 'https://acrlogs.blob.example/log?sig=x' })) }
             if ($Uri -like 'https://acrlogs.blob.example/*') { return [pscustomobject]@{ Status = 200; Body = "Step 1/3`nStep 2/3`nERROR: failed to solve: process did not complete successfully" } }
             if ($Method -eq 'GET' -and $Uri -match '/runs/([A-Za-z0-9]+)\?') {
@@ -327,6 +328,30 @@ Describe 'builds are queued together and waited for together (the registry''s ow
         ((Get-Command Wait-SIAcrBuilds).ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'LineEveryMinutes' }).DefaultValue.Value | Should -Be 5
         # the default beat is the updater's own (main thread), when it is loaded
         (Get-Command Wait-SIAcrBuilds).Definition | Should -Match ([regex]::Escape("if (-not `$Beat -and (Get-Command -Name Invoke-SIUpdaterLockBeat -ErrorAction SilentlyContinue)) { `$Beat = { param(`$w) `$null = Invoke-SIUpdaterLockBeat -What `$w } }"))
+    }
+    It '3.1.123: a registry that is gone while its builds are waited for ends the wait after three polls, never at the time limit' {
+        $gone = @{ Asked = 0 }; $inner = $script:BuildRest
+        $rest = { param([string]$Method, [string]$Uri, $Body, [string]$Resource, [hashtable]$Headers)
+            if ($Uri -like '*/providers/Microsoft.ContainerRegistry/registries?api-version=*') { return (& $inner $Method $Uri $Body $Resource $Headers) }
+            if ($Uri -match '/registries/acr\?api-version=') { $gone.Asked++ }
+            [pscustomobject]@{ Status = 404; Body = '{"error":{"code":"ResourceNotFound","message":"not found"}}' } }.GetNewClosure()
+        $b = @([pscustomobject]@{ Image = 'a:1'; RunId = 'r1'; Status = 'Queued'; Started = [datetime]::UtcNow }, [pscustomobject]@{ Image = 'b:1'; RunId = 'r2'; Status = 'Running'; Started = [datetime]::UtcNow })
+        $log = New-Object System.Collections.Generic.List[string]
+        $r = @(Wait-SIAcrBuilds -Rest $rest -SubscriptionId 's' -AcrName 'acr' -Builds $b -PollSeconds 0 -TimeoutMinutes 1 -Beat { param($w) } -Log { param($m) $log.Add($m) }.GetNewClosure())
+        @($r | ForEach-Object { $_.Status }) | Should -Be @('Error', 'Error')
+        $gone.Asked | Should -Be 3
+        ($log -join "`n") | Should -Match 'the container registry is not there any more'
+    }
+    It '3.1.123: a run that cannot be read for a while, in a registry that is there or does not answer, is still waited for' {
+        $z = @{ Poll = 0 }; $inner = $script:BuildRest
+        $rest = { param([string]$Method, [string]$Uri, $Body, [string]$Resource, [hashtable]$Headers)
+            if ($Uri -match '/runs/r1\?') { $z.Poll++; return [pscustomobject]@{ Status = $(if ($z.Poll -gt 8) { 200 } else { 404 }); Body = '{"properties":{"status":"Succeeded"}}' } }
+            # there, there, then refused, busy, not found twice (never three in a row)
+            if ($Uri -match '/registries/acr\?api-version=' -and $z.Poll -gt 2) { return [pscustomobject]@{ Status = @(403, 503, 404, 404, 429, 404, 404)[($z.Poll - 3) % 7]; Body = '' } }
+            & $inner $Method $Uri $Body $Resource $Headers }.GetNewClosure()
+        $b = @([pscustomobject]@{ Image = 'a:1'; RunId = 'r1'; Status = 'Queued'; Started = [datetime]::UtcNow })
+        @(Wait-SIAcrBuilds -Rest $rest -SubscriptionId 's' -AcrName 'acr' -Builds $b -PollSeconds 0 -TimeoutMinutes 1 -Beat { param($w) })[0].Status | Should -Be 'Succeeded'
+        $z.Poll | Should -Be 9
     }
     It 'a queued build takes its run id from the registry''s answer (root or .properties), else from the newest run naming the image' {
         $ctx = Join-Path ([IO.Path]::GetTempPath()) ('si-fr-ctx-' + [guid]::NewGuid().ToString('N').Substring(0, 8))

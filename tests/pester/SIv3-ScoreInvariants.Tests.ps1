@@ -123,7 +123,7 @@ BeforeAll {
         @{ IsExchangeOnlineMailbox = $true }, @{ cmdbCriticality = 'Critical' }, @{ cmdbDataSensitivity = 'Restricted' }, @{ cmdbDataSensitivity = 'Confidential' })
 }
 
-Describe '1 + 2. tier and severity order the score' {
+Describe '1 + 2. tier and severity order the score' -Tag 'none' {
     It 'the shipped index: for every matcher set, Tier 0 >= Tier 1 >= Tier 2 >= Tier 3 at every severity' {
         $sets = @($script:IndexRows | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.asset_class, $_.si_category, $_.si_subcategory, $_.si_finding_key } | Sort-Object -Unique)
         $sets += 'identity|Sign-in Behaviour||'; $sets += 'cloud_resource|||'; $sets += 'public_ip|External Exposure|Vulnerability|'

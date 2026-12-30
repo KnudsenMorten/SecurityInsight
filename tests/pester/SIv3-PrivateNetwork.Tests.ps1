@@ -62,7 +62,7 @@ BeforeAll {
 
 AfterAll { Remove-SIArmStore }
 
-Describe 'names: what the option creates (framework 12.11c)' {
+Describe 'names: what the option creates (framework 12.11c)' -Tag 'none' {
     It 'carries no ring, environment or edition in a name' {
         $n = Get-SIPrivateNetworkNames
         foreach ($v in @($n.Values)) { $v | Should -Not -Match '(?i)prod|community|\bpro\b|r0|r1|r2|-ca\b|ring' }

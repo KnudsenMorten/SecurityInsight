@@ -10,8 +10,8 @@
     Resolution, per role (the first that answers):
       1. the install record: cfg.InstallState 'InstallNames' (compact JSON, one name per role + recordedUtc), written by the
          updater (Save-SIInstallNamesRecord) from what it runs with -- preloaded per process in $global:SI_InstallNames
-      2. the variables an install's updater job carries (SI_UPDATER_WEB_APP, SI_UPDATER_MCP_APP, SI_UPDATER_JOB_NAME; set by
-         setup\Install-SIUpdaterJob.ps1)
+      2. (DATA-SI3-043: the updater job's variables SI_UPDATER_WEB_APP / _MCP_APP / _JOB_NAME are no longer read -- the
+         settings move imports them into the record once, with its compare-or-hold)
       3. the default (Get-SIInstallNameDefaults): the app / job names every install has; for an IDENTITY the standard
          id-si-<role> (NAMING-PROGRAMME-1, #1755)
     A record that cannot be read is never an error: the next source answers.
@@ -266,11 +266,7 @@ function Get-SIInstallName {
         $v = Get-SIInstallNameProp -Record $rec -Role $Role
         if (Test-SIInstallNameValue $v) { return $v }
     }
-    $var = Get-SIInstallNameVariable -Role $Role
-    if ($var) {
-        $e = if ($Env.ContainsKey($var)) { "$($Env[$var])".Trim() } else { "$([Environment]::GetEnvironmentVariable($var))".Trim() }
-        if (Test-SIInstallNameValue $e) { return $e }
-    }
+    # DATA-SI3-043: the job's variable is no longer read -- the settings move put it into the record (-Env is kept for callers)
     [string]$defaults[$Role]
 }
 
@@ -285,11 +281,7 @@ function Get-SIInstallNameCandidates {
     if (-not $default) { $null = Get-SIInstallName -Role $Role }   # an unknown role throws, as before
     # the name the install itself gives (its record, else the updater job's variable) -- first; the default comes last
     $rec = if ($null -ne $Record) { $Record } else { $global:SI_InstallNames }
-    $own = Get-SIInstallNameProp -Record $rec -Role $Role
-    if (-not (Test-SIInstallNameValue $own)) {
-        $var = Get-SIInstallNameVariable -Role $Role
-        $own = if ($var) { if ($Env.ContainsKey($var)) { "$($Env[$var])".Trim() } else { "$([Environment]::GetEnvironmentVariable($var))".Trim() } } else { '' }
-    }
+    $own = Get-SIInstallNameProp -Record $rec -Role $Role   # DATA-SI3-043: the record only, never the job's variable
     $first = @(); if (Test-SIInstallNameValue $own) { $first = @("$own".Trim()) }   # never via $(if ...): one element would unroll to a string
     foreach ($n in @($first + @(Get-SIInstallOldIdentityNames -Role $Role) + @($default))) {
         if ((Test-SIInstallNameValue $n) -and -not @($out | Where-Object { $_ -ieq $n }).Count) { $out.Add("$n".Trim()) }
@@ -329,8 +321,10 @@ function New-SIInstallNamesRecord {
 
 function Read-SIInstallNamesRecord {
     <# The stored record (cfg.InstallState 'InstallNames') over -Store (the Pro database: $Store.Invoke $sql $params 'reader');
-       $null when there is none, the table is not there, or it cannot be read. Never throws. #>
-    param($Store)
+       $null when there is none, the table is not there, or it cannot be read. Never throws.
+       -Strict (3.1.121): a read that FAILED throws -- whoever writes the record back asks this way, else a record that could not
+       be read is replaced by the few names the writer knows. A record that is there but no JSON is no record (it is made again). #>
+    param($Store, [switch]$Strict)
     if (-not $Store -or -not $Store.Invoke) { return $null }
     $sql = "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'InstallNames';"
     try {
@@ -339,7 +333,7 @@ function Read-SIInstallNamesRecord {
         if (-not $row) { return $null }
         $v = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } elseif ($row.PSObject.Properties['Value']) { [string]$row.Value } else { [string]$row }
         ConvertFrom-SIInstallNamesValue -Value $v
-    } catch { $null }
+    } catch { if ($Strict) { throw }; $null }
 }
 
 function Save-SIInstallNamesRecord {
@@ -369,15 +363,17 @@ END
 #  the settings move from what every engine job carried as SI_CFG_*), and the vulnerability close-loop's database (its
 #  connector row in cfg.Connector). The engines and setup read them as the globals they always read.
 # =====================================================================================================================
-$script:SIInstallWiringKeys = [ordered]@{
-    ledgerSqlServer = 'SI_LedgerSqlServer'
-    ledgerDatabase  = 'SI_LedgerDatabase'
-    managementAppId = 'SI_Management_AppId'
-}
-
+# (3.1.116) THE LISTS OF THIS FILE ARE FUNCTIONS, never $script:X: PowerShell resolves $script: at RUN time, in the script that
+# CALLS the function. container\Start-SIInContainer.ps1 loads this file (with the transcript's upload) before it starts an engine
+# script; the engine finds the functions loaded, skips its own load, and read NO list in its own script scope --
+# Get-SIInstallTopology then failed ("cannot call a method on a null-valued expression") in every engine a container starts.
 function Get-SIInstallWiringKeys {
     <# PURE. Record key -> the global it sets (ledgerSqlServer -> SI_LedgerSqlServer, ...). #>
-    $script:SIInstallWiringKeys
+    [ordered]@{
+        ledgerSqlServer = 'SI_LedgerSqlServer'
+        ledgerDatabase  = 'SI_LedgerDatabase'
+        managementAppId = 'SI_Management_AppId'
+    }
 }
 
 function Get-SIInstallWiring {
@@ -386,7 +382,8 @@ function Get-SIInstallWiring {
        SI_VulnSync_SqlServer; SI_VulnSync_SqlDatabase } -- only the ones with a value. #>
     param([AllowNull()]$Record, [AllowNull()]$ConnectorSettings)
     $out = [ordered]@{}
-    foreach ($k in $script:SIInstallWiringKeys.Keys) { $v = Get-SIInstallNameProp -Record $Record -Role $k; if ($v) { $out[$script:SIInstallWiringKeys[$k]] = $v } }
+    $wk = Get-SIInstallWiringKeys
+    foreach ($k in $wk.Keys) { $v = Get-SIInstallNameProp -Record $Record -Role $k; if ($v) { $out[$wk[$k]] = $v } }
     $cs = $ConnectorSettings
     if ($cs -is [string]) { try { $cs = if ($cs.Trim()) { ConvertFrom-Json -InputObject $cs } else { $null } } catch { $cs = $null } }
     if ($cs) {
@@ -409,6 +406,8 @@ function Set-SIInstallWiringGlobals {
             $row = @(& $Store.Invoke "IF OBJECT_ID('cfg.Connector') IS NOT NULL SELECT TOP (1) SettingsJson FROM cfg.Connector WHERE LOWER(Kind) = N'sql' AND (Direction IS NULL OR LOWER(Direction) IN (N'', N'vulnerability')) AND Enabled = 1 ORDER BY Name;" ([ordered]@{}) 'reader' | ForEach-Object { $_ } | Where-Object { $_ }) | Select-Object -First 1
             if ($row) { $conn = if ($row -is [System.Collections.IDictionary]) { [string]$row['SettingsJson'] } else { [string]$row.SettingsJson } }
         } catch { $conn = $null }
+        # DATA-SI3-043: the record is this process's install record too (Get-SIInstallTopology reads it)
+        if ($null -eq $global:SI_InstallNames -and $null -ne $rec) { $global:SI_InstallNames = $rec }
         $w = Get-SIInstallWiring -Record $rec -ConnectorSettings $conn
         foreach ($n in @($w.Keys)) {
             $cur = Get-Variable -Name $n -Scope Global -ValueOnly -ErrorAction SilentlyContinue
@@ -418,4 +417,104 @@ function Set-SIInstallWiringGlobals {
         }
     } catch { }
     $set.ToArray()
+}
+
+# =====================================================================================================================
+#  THE INSTALL'S TOPOLOGY (DATA-SI3-043; framework DATA-IN-SQL-1 point 1: an environment value holds only a bootstrap
+#  pointer) -- where this install's parts are: the jobs' subscription and resource group, the storage account, the Log
+#  Analytics workspace, the data collection endpoint / rule group, the registry and its build pool, the updater's own place.
+#  Until 3.1.112 every job carried them as its own environment values; they live in the same install record
+#  (cfg.InstallState 'InstallNames'), written only by setup (Save-SIContainerHostingSql) and the updater (the settings move,
+#  container\updater\_shared\SI-UpdaterDataMove.ps1 Invoke-SIDataMoveTopology, and its post-roll fill). EVERY reader asks
+#  Get-SIInstallTopology; the job values stay on the jobs, unread, for a rollback (expand first, contract later).
+# =====================================================================================================================
+function Get-SIInstallTopologyKeys {
+    <# PURE. Topology key -> the job values it replaces (the settings move imports them; nothing else reads those names). #>
+    [ordered]@{
+        jobsSubscriptionId    = @('SI_FLOW_SUBSCRIPTIONID', 'SI_JOBS_SUBSCRIPTIONID')
+        jobsResourceGroup     = @('SI_FLOW_RESOURCEGROUP', 'SI_JOBS_RESOURCEGROUP')
+        storageAccount        = @('SI_STORAGE_ACCOUNT')
+        workspaceResourceId   = @('SI_WORKSPACE_RESOURCEID', 'SI_UPDATER_WORKSPACE_RESOURCE_ID')
+        dceName               = @('SI_DCE_NAME')
+        dcrResourceGroup      = @('SI_DCR_RESOURCEGROUP')
+        acr                   = @('SI_UPDATER_ACR')
+        acrAgentPool          = @('SI_UPDATER_ACR_AGENT_POOL')
+        updaterSubscriptionId = @('SI_UPDATER_SUBSCRIPTION_ID')
+        updaterResourceGroup  = @('SI_UPDATER_RESOURCE_GROUP')
+        updaterTenantId       = @('SI_UPDATER_TENANT_ID')
+    }
+}
+
+# 3.1.115 release review B-S1: THE FORMAT of every topology key (Azure's own naming rules) -- a value that does not fit reads as
+# '' (not known) and is named once in the process's log; it never reaches an ARM path. Case-sensitive (-cmatch).
+function Get-SIInstallTopologyRules {
+    <# PURE. Topology key -> the format its value must have (a regular expression). #>
+    $guid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    $rg = '[-\w.()]{0,89}[-\w()]'
+    [ordered]@{
+        jobsSubscriptionId    = '^' + $guid + '$'
+        jobsResourceGroup     = '^' + $rg + '$'
+        storageAccount        = '^[a-z0-9]{3,24}$'
+        workspaceResourceId   = '(?i)^/subscriptions/' + $guid + '/resourceGroups/' + $rg + '/providers/Microsoft\.OperationalInsights/workspaces/[a-z0-9][a-z0-9-]{2,61}[a-z0-9]$'
+        dceName               = '^[A-Za-z0-9][A-Za-z0-9-]{1,62}[A-Za-z0-9]$'
+        dcrResourceGroup      = '^' + $rg + '$'
+        acr                   = '^[a-zA-Z0-9]{5,50}$'
+        acrAgentPool          = '^[a-zA-Z0-9][a-zA-Z0-9-]{1,49}$'
+        updaterSubscriptionId = '^' + $guid + '$'
+        updaterResourceGroup  = '^' + $rg + '$'
+        updaterTenantId       = '^' + $guid + '$'
+    }
+}
+$script:SIInstallTopologySaid = @{}   # run state: the keys named once in this script's log (made where it is missing)
+
+function Test-SIInstallTopologyValue {
+    <# PURE. Does -Value fit the format of topology key -Key (Azure's naming rule for it; '' = not known, fits)? #>
+    param([Parameter(Mandatory)][string]$Key, [AllowNull()][AllowEmptyString()][string]$Value)
+    $v = "$Value".Trim()
+    if (-not $v) { return $true }
+    $rx = (Get-SIInstallTopologyRules)[$Key]
+    if (-not $rx) { return $false }
+    [bool]($v -cmatch $rx)
+}
+
+
+function Get-SIInstallTopology {
+    <#
+        THE ONE READER of the install's topology (DATA-SI3-043). -Key: a key of Get-SIInstallTopologyKeys (an unknown key
+        throws: a typo must never quietly become "not known"). The record: -Record, else this process's $global:SI_InstallNames
+        (the settings layer and the updater load it), else -- with -Store -- read once over the store and kept for the process.
+        Returns the value trimmed, '' when the record does not name it. NEVER an environment value.
+    #>
+    param([Parameter(Mandatory)][string]$Key, [AllowNull()]$Record = $null, $Store)
+    $topoKeys = Get-SIInstallTopologyKeys
+    if (-not $topoKeys.Contains($Key)) { throw ("Get-SIInstallTopology: unknown key '{0}' (known: {1})" -f $Key, (@($topoKeys.Keys) -join ', ')) }
+    $rec = if ($null -ne $Record) { $Record } else { $global:SI_InstallNames }
+    if ($null -eq $rec -and $Store -and $Store.Invoke) {
+        $rec = Read-SIInstallNamesRecord -Store $Store
+        if ($null -ne $rec) { $global:SI_InstallNames = $rec }
+    }
+    $v = Get-SIInstallNameProp -Record $rec -Role $Key
+    # 3.1.115 review B-S1: a value that does not fit its key's format is not known -- said once per key in this process
+    if (-not (Test-SIInstallTopologyValue -Key $Key -Value $v)) {
+        if ($script:SIInstallTopologySaid -isnot [hashtable]) { $script:SIInstallTopologySaid = @{} }
+        if (-not $script:SIInstallTopologySaid.ContainsKey($Key)) {
+            $script:SIInstallTopologySaid[$Key] = $true
+            Write-Warning ("the install record's '{0}' is not a valid {0} value -- it is not used: read as not known" -f $Key)
+        }
+        return ''
+    }
+    $v
+}
+
+function Get-SIInstallTopologyNamesFrom {
+    <# PURE. The topology keys setup knows from a settings table (-Table: setting name -> value), for Save-SIContainerHostingSql
+       -Names: the container hosting (subscription, resource group, registry) and the install's storage / workspace / data
+       collection. Empty values are left out. #>
+    param([System.Collections.IDictionary]$Table)
+    $o = @{}
+    if (-not $Table) { return $o }
+    $m = [ordered]@{ jobsSubscriptionId = 'SI_Bootstrap_SubscriptionId'; jobsResourceGroup = 'SI_Bootstrap_ResourceGroupName'; acr = 'SI_Bootstrap_AcrName'
+                     storageAccount = 'SI_StorageAccount'; workspaceResourceId = 'SI_WorkspaceResourceId'; dceName = 'SI_DceName'; dcrResourceGroup = 'SI_DcrResourceGroup' }
+    foreach ($k in @($m.Keys)) { $v = "$($Table[[string]$m[$k]])".Trim(); if ($v) { $o[[string]$k] = $v } }
+    $o
 }

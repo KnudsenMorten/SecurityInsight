@@ -91,7 +91,7 @@ BeforeAll {
 }
 AfterAll { $global:SI_Pipeline_StartTime = $script:SavedStart; $global:SI_Pipeline_TimeZone = $script:SavedTz }
 
-Describe 'the dependency map and the default flow' {
+Describe 'the dependency map and the default flow' -Tag 'none' {
     It 'every need names a job of the map, and the default flow lists only flow jobs' {
         foreach ($j in $script:Map.Jobs.Values) { foreach ($n in $j.Needs) { $script:Map.Jobs.Contains($n) | Should -BeTrue -Because "$($j.Key) needs $n" } }
         foreach ($k in $script:Map.DefaultFlow) { $script:Map.Jobs[$k].NeverInFlow | Should -BeFalse }

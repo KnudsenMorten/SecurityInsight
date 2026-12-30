@@ -52,7 +52,7 @@ BeforeAll {
     }
 }
 
-Describe 'WEBAPP-ONDEMAND-1 point 1: the default is on demand; 24 x 7 only where the setting or tag says so' {
+Describe 'WEBAPP-ONDEMAND-1 point 1: the default is on demand; 24 x 7 only where the setting or tag says so' -Tag 'none' {
     It 'point 1: no setting and no tag = on demand (min 0); the tag true keeps 24 x 7; the engine reports the same default' {
         $script:SIWebAppAlwaysOnDefault | Should -BeFalse
         (Resolve-SIWebAppAlwaysOn -Setting '' -Tag '').MinReplicas | Should -Be 0

@@ -27,7 +27,7 @@ BeforeAll {
     $script:_CrossDomainBucketCoalesce = @()
 }
 
-Describe 'sub-bucket partitioning is lossless -- audit #56.3' {
+Describe 'sub-bucket partitioning is lossless -- audit #56.3' -Tag 'none' {
 
     It 'derives modulus T*K and index N + j*T (the documented mapping)' {
         # Parent 1 of 2, child 3 of 4 -> modulus 8, index 1 + 2*2 = 5.

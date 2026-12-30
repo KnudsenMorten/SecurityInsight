@@ -117,7 +117,7 @@ AfterAll {
     Set-SIRunLimitRefused -Value $false
 }
 
-Describe 'a step stopped at its job''s own run limit: the limit is raised and the step is started again, once, in the same run' {
+Describe 'a step stopped at its job''s own run limit: the limit is raised and the step is started again, once, in the same run' -Tag 'none' {
     BeforeEach { Set-SIRunLimitRefused -Value $false; $script:HealGlobals = @{} }
 
     It 'the CI build stopped at 4 h (a job no update has raised yet): ONE raise to the longest run limit Azure takes (7 days), ONE restart, and every step after it runs' {

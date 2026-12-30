@@ -13,8 +13,10 @@
 #>
 
 BeforeAll {
+    $global:SI_InstallNames = [pscustomobject]@{ acr = 'acrsi' }   # DATA-SI3-043: the registry is the install record's (the job's SI_UPDATER_ACR is never read)
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1') -DefineOnly
+    Mock Get-SIUpdaterRegistryProblem { '' }   # 3.1.115 review B-S1: the run's check of the record's registry in its own resource group (its own test: SIv3-InstallTopology)
     . (Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')
     . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaUpdate.ps1')
     if (-not (Get-Command -Name Test-SICommunityChannelEntry -ErrorAction SilentlyContinue)) { . (Join-Path $script:SIRoot 'engine\_shared\SI-CommunityUpdate.ps1') }
@@ -129,7 +131,7 @@ AfterAll {
     $script:RealHttp.Count | Should -Be 0 -Because 'no test may reach the network'
 }
 
-Describe 'ONE update client: a Community install runs the Pro flow, only the manifest address differs' {
+Describe 'ONE update client: a Community install runs the Pro flow, only the manifest address differs' -Tag 'none' {
     BeforeEach {
         $script:Rolls = New-Object System.Collections.Generic.List[object]
         $script:RollCode = 0
@@ -145,6 +147,15 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         $start | Should -Match "_shared/SI-UpdaterInvardia\.ps1"
         [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1')) | Should -Match "'SI-UpdaterCommunity\.ps1'" -Because 'the Community route is a part of the one client'
     }
+    It '#1845: the edition could not be READ -- nothing is asked with an install key; read and empty -- as before; an install on the install route goes on' {
+        $x = Get-SIUpdaterEditionKnown -Seams @{ Edition = { '' }; EditionRow = { throw 'HTTP 503' } }
+        $x.NotKnown | Should -BeTrue; $x.Why | Should -Match 'could not be read: HTTP 503'
+        (Get-SIUpdaterEditionKnown -Seams @{ Edition = { '' }; EditionRow = { '' } }).NotKnown | Should -BeFalse
+        (Get-SIUpdaterEditionKnown -Seams @{ Edition = { '' }; EditionRow = { 'Pro' } }).Edition | Should -Be 'pro'
+        $t = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterInvardia.ps1'))
+        $t | Should -Match 'if \(\$edKnown\.NotKnown -and \[string\]\$state\.channel -ne ''invardia''\) \{ \[pscustomobject\]@\{ Installed = \$false; Refused = \$false; UseKey = \$false; NotKnown = \$true'
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1')) | Should -Match '\$connRoute = if \(\$connEd\.NotKnown\) \{ ''community'' \}'
+    }
     It 'the manifest address follows the licence, then the recorded edition -- never the files the image carries' {
         (Resolve-SIUpdaterUpdateRoute -HasLicence $true -Edition 'community').Route | Should -Be 'invardia' -Because 'a licence decides'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'community').Route | Should -Be 'community'
@@ -152,6 +163,41 @@ Describe 'ONE update client: a Community install runs the Pro flow, only the man
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition '' -Source 'community').Route | Should -Be 'community' -Because 'no record yet: the update source set for this install'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro' -Source 'community').Route | Should -Be 'invardia' -Because 'a Pro install waiting for its licence never takes the Community package'
         (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition '' -Source 'invardia').Route | Should -Be 'invardia'
+    }
+    It '3.1.122: recorded Community, the install route taken before, the licence not readable: not known -- nothing is updated, the state stays; once it is read again the licence decides as before' {
+        (Resolve-SIUpdaterUpdateRoute -LicenceNotKnown -Edition 'community' -Channel 'invardia').Route | Should -BeExactly ''
+        (Resolve-SIUpdaterUpdateRoute -LicenceNotKnown -Edition 'community' -Channel 'community').Route | Should -Be 'community'
+        $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 }
+        $st = ConvertFrom-SIInvardiaUpdateState -Json $null; $st.channel = 'invardia'; $before = ConvertTo-SIInvardiaUpdateStateJson -State $st
+        $w.Vault['SI-Update-State'] = $before; $w.Vault['SI-License'] = 'a licence file'; $w.Down = $true
+        $w.Seams.ReadSecret = { param($n) if ($w.Down -and $n -eq 'SI-License') { throw 'the vault did not answer' }; if ($w.Vault.ContainsKey($n)) { $w.Vault[$n] } else { $null } }.GetNewClosure()
+        $script:Rolls.Clear(); $r = Invoke-Run $w
+        $r.Code | Should -Be 1 -Because $r.Log
+        $r.Log | Should -Match 'the recorded edition \(Community\) does not fit the route this install took before -- nothing is updated in this run'
+        $w.ChannelReads.Count | Should -Be 0; $w.ProPulls.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0
+        $w.Vault['SI-Update-State'] | Should -BeExactly $before
+        # read again, it is a licence that verifies and names this tenant
+        $w.Seams.TenantId = { '11111111-2222-3333-4444-555555555555' }; $w.Seams.CurrentLicence = { [pscustomobject]@{ Status = 'Valid'; TenantIds = @('11111111-2222-3333-4444-555555555555') } }
+        $w.Down = $false; $r = Invoke-Run $w
+        $r.Log | Should -Match 'a licence is installed: Invardia''s install route'
+        $w.ChannelReads.Count | Should -Be 0; $script:Rolls.Count | Should -Be 0 -Because 'never the Community package'
+    }
+    It '3.1.122: a licence that could not be READ is not known, never "no licence": the recorded edition decides; without one nothing is updated and the run says so' {
+        (Resolve-SIUpdaterUpdateRoute -LicenceNotKnown -Edition 'pro' -Source 'community').Route | Should -Be 'invardia'
+        (Resolve-SIUpdaterUpdateRoute -LicenceNotKnown -Edition 'community').Route | Should -Be 'community'
+        (Resolve-SIUpdaterUpdateRoute -LicenceNotKnown -Edition '' -Source 'community').Route | Should -BeExactly '' -Because 'a setting beside a failed read is not the edition'
+        # the whole run, with a newer release waiting on the Community route
+        foreach ($c in @(@{ Edition = ''; Code = 1; Reads = 0 }, @{ Edition = 'pro'; Code = $null; Reads = 0 }, @{ Edition = 'community'; Code = 0; Reads = 1 })) {
+            $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 } -Edition $c.Edition
+            $w.Seams.ReadSecret = { param($n) if ($n -eq 'SI-License') { throw 'the vault did not answer' }; if ($w.Vault.ContainsKey($n)) { $w.Vault[$n] } else { $null } }.GetNewClosure()
+            Mock Get-SIUpdaterSettingText { if ($Name -eq 'SI_Updater_Source') { 'community' } else { '' } }
+            $script:Rolls.Clear(); $r = Invoke-Run $w
+            if ($null -ne $c.Code) { $r.Code | Should -Be $c.Code -Because $r.Log }
+            $w.ChannelReads.Count | Should -Be $c.Reads -Because "recorded edition '$($c.Edition)': $($r.Log)"
+            $r.Log | Should -Match 'WARNING: whether a licence is installed could not be read \(the Key Vault did not give it: the vault did not answer\)'
+            if ($c.Reads) { $script:Rolls.Count | Should -Be 1 } else { $script:Rolls.Count | Should -Be 0; $w.Downloads.Count | Should -Be 0 }
+            if (-not $c.Edition) { $r.Log | Should -Match 'nothing is updated in this run; the next run asks again'; $w.Vault.Count | Should -Be 0 -Because 'the update state is not written over'; $w.ProPulls.Count | Should -Be 0 }
+        }
     }
     It 'ring 3 has a newer release: the anonymous route read, verified, downloaded, size + SHA-256 checked, extracted, ROLLED; post-roll; the sequence recorded in the one state' {
         $w = New-World (New-Channel @{ 3 = (New-Entry $script:Z301 '3.0.1' 3 7) }) @{ (Url '3.0.1') = $script:Z301 }
@@ -602,13 +648,14 @@ Describe 'an installed licence counts for the update''s route only where it coun
         # nothing in this answer can write an edition: the change to Pro needs a licence that counts (Invoke-SIUpdaterEditionFromLicence)
         $r.Log | Should -Not -Match 'edition is now|recorded edition changed'
     }
-    It 'the route says "not known" in its reason, never "no licence"; the route is the one of a run without a licence' {
-        foreach ($a in @(@{ Edition = 'community' }, @{ Edition = ''; Source = 'community' })) {
-            $k = Resolve-SIUpdaterUpdateRoute -HasLicence $false @a -LicenceNotKnown; $k.Route | Should -Be 'community'
+    It 'the route says "not known" in its reason, never "no licence"; a recorded edition decides it' {
+        foreach ($a in @(@{ Edition = 'community'; Route = 'community' }, @{ Edition = ''; Source = 'community'; Route = '' })) {
+            $want = $a.Route; $a.Remove('Route')
+            $k = Resolve-SIUpdaterUpdateRoute -HasLicence $false @a -LicenceNotKnown; $k.Route | Should -BeExactly $want -Because 'without a recorded edition a failed read chooses no route'
             $k.Reason | Should -Match 'the licence could not be read'; $k.Reason | Should -Not -Match 'no licence'
             (Resolve-SIUpdaterUpdateRoute -HasLicence $false @a).Reason | Should -Match 'no licence'
         }
-        $p = Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro' -LicenceNotKnown; $p.Route | Should -Be 'invardia'; $p.Reason | Should -Be (Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro').Reason
+        $p = Resolve-SIUpdaterUpdateRoute -HasLicence $false -Edition 'pro' -LicenceNotKnown; $p.Route | Should -Be 'invardia'; $p.Reason | Should -Match 'the licence could not be read'; $p.Reason | Should -Not -Match 'no licence'
     }
     It 'the forced update''s check: not known at a recorded Community install (said yes: <Yes>) sends no key and says why' -ForEach @(@{ Yes = 'not set' }, @{ Yes = 'yes' }) {
         Set-Cell $Yes 'valid'
@@ -653,6 +700,7 @@ Describe 'the updater runs the same steps for every install' {
         Mock Get-SIUpdaterDeployed { '3.0.0' }
         Mock Get-SIUpdaterAutoSwitches { $null }
         Mock Get-SIUpdaterInstallEdition { 'community' }
+        Mock Get-SIUpdaterEditionKnown { [pscustomobject]@{ Edition = 'community'; NotKnown = $false; Why = '' } }
         Mock Invoke-SIUpdaterFromInvardia { $script:Order.Add('update'); 0 }
         $savedConn = $global:SI_Invardia_Connect; $global:SI_Invardia_Connect = $null
         $savedSet = $global:SI_UpdaterSettings

@@ -55,7 +55,8 @@ function script:Enable-SIUpdaterJobRestWorld {
     function global:Get-SIKeyVaultArm { param([string]$Name, [string]$SubscriptionId)
         Add-SIUJCall 'Get-SIKeyVaultArm' @{ Name = $Name; SubscriptionId = $SubscriptionId } "keyvault show $Name"
         [pscustomobject]@{ id = '/sub/kv'; name = $Name; properties = [pscustomobject]@{ vaultUri = 'https://kv.vault.azure.net/' } } }
-    function global:Test-SIRoleAssignmentPresent { param([string]$ObjectId, [string]$Scope, [string]$RoleDefinitionName) $false }
+    function global:Test-SIRoleAssignmentPresent { param([string]$ObjectId, [string]$Scope, [string]$RoleDefinitionName)
+        [bool]@($global:SIUJ.Calls | Where-Object { $_.Fn -eq 'New-SIRoleAssignment' -and $_.Args.ObjectId -eq $ObjectId -and $_.Args.Scope -eq $Scope -and $_.Args.Role -eq $RoleDefinitionName }).Count }   # what was given reads back
     function global:New-SIRoleAssignment { param([string]$ObjectId, [string]$Scope, [string]$RoleDefinitionName, [string]$PrincipalType)
         Add-SIUJCall 'New-SIRoleAssignment' @{ ObjectId = $ObjectId; Scope = $Scope; Role = $RoleDefinitionName } ('role {0} {1} {2}' -f $RoleDefinitionName, $ObjectId, $Scope) }
     function global:Resolve-SIPrincipalObjectId { param([string]$Id) Add-SIUJCall 'Resolve-SIPrincipalObjectId' @{ Id = $Id } "principal $Id"; "oid-of-$Id" }

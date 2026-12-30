@@ -41,7 +41,7 @@ BeforeAll {
     }
 }
 
-Describe 'the Exposure Graph identity index at customer H''s size' {
+Describe 'the Exposure Graph identity index at customer H''s size' -Tag 'none' {
     It 'indexes ~73,400 identity nodes within a bounded memory, and still finds every node' {
         Mock Invoke-SIEgIdentityQuery {
             param($Query)

@@ -114,7 +114,7 @@ BeforeAll {
     function script:Get-PutBody([string]$Name) { (@($script:World.Req | Where-Object { $_.Method -eq 'PUT' -and $_.Uri -like "*/jobs/$Name`?*" })[0]).Body | ConvertFrom-Json }
 }
 
-Describe 'the decision (pure)' {
+Describe 'the decision (pure)' -Tag 'none' {
     It 'convert: a plain scheduled job SI made, on the managed identity (or the certificate); keep everything else, with the reason' {
         $p = @(Get-SIKedaConvertPlan -Jobs @((New-PlainJob 'identity'), (New-PlainJob 'endpoint' -Auth Cert), (New-PlainJob 'azure' -Auth Secret)))
         ($p | Where-Object Engine -eq 'identity').Action | Should -Be 'convert'
@@ -322,6 +322,7 @@ Describe 'Invoke-SIKedaConvert against a fake Azure (REST)' {
         $g = @($script:World.Req | Where-Object { $_.Method -eq 'PUT' -and $_.Uri -like "https://management.azure.com$($script:Stg)/providers/Microsoft.Authorization/roleAssignments/*" })[0].Body | ConvertFrom-Json
         $g.properties.roleDefinitionId | Should -BeLike '*/roleDefinitions/19e7f393-937e-4f77-808e-94535e297925'
         $g.properties.principalId | Should -Be 'principal-1'
+        $g.properties.condition | Should -Match "StringNotStartsWithIgnoreCase 'si-wake-'" -Because 'a new assignment has its condition from the start'; $g.properties.conditionVersion | Should -Be '2.0'
     }
     It 'the producer cannot take the schedule: the old job gets its schedule back, the new jobs are removed -- never two schedules, never none' {
         $script:World = New-World -Jobs @(New-PlainJob) -Fail @{ 'patch-caj-si-identity-producer-Schedule' = $true }

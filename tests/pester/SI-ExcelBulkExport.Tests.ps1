@@ -57,7 +57,7 @@ BeforeAll {
     }
 }
 
-Describe 'WIRING -- the populated branch writes through SI''s own writer, in bulk' {
+Describe 'WIRING -- the populated branch writes through SI''s own writer, in bulk' -Tag 'none' {
 
     It 'hands the whole grid to the writer in one call' {
         $script:CodeNoComments | Should -Match 'ConvertTo-SIXlsxRows -InputObject \$Data'

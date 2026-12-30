@@ -47,6 +47,10 @@ $script:SIDataMoveUnknownNames = @(
             'SI_Uplink_SendSignedRequests', 'SI_Uplink_SendSupportChanges', 'SI_Uplink_SendSupportSqlAccessJit',
             'SI_Uplink_SizingLiveRead', 'SI_VulnFastOff', 'SI_VulnSetBased', 'SI_VulnSetBasedBatchRows', 'SI_Web_SignInClientId'
     ) }
+    [pscustomobject]@{ Before = '3.1.122'; Names = @('SI_Guard_SignedrequestChangeRefused_Enabled', 'SI_Guard_SignedrequestChangeRefused_Mail',
+            'SI_Guard_SignedrequestKeysWait_Enabled', 'SI_Guard_SignedrequestKeysWait_Mail') }
+    [pscustomobject]@{ Before = '3.1.128'; Names = @('SI_AzureReadLanes', 'SI_CiBuild_Lanes', 'SI_Data_CopyByMark', 'SI_Data_ShowFindingsFirst',
+            'SI_Pro_CmdbSql_LastSeenIds') }
 )
 
 function Get-SIWaitingSettingProblem {

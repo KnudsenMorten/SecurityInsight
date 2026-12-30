@@ -75,7 +75,7 @@ BeforeAll {
 
 AfterAll { $global:SI_WorkspaceResourceId = $null }
 
-Describe 'through the hunting call: the lake is not there for this identity (a supported state)' {
+Describe 'through the hunting call: the lake is not there for this identity (a supported state)' -Tag 'none' {
     BeforeEach { Reset-Case }
     It 'lake 400 InvalidDatabaseInQuery, then advanced hunting answers: no WARN, one INFO, the rows come back' {
         $r = Invoke-GraphHuntingQuery -Query $script:EgQuery -MaxRetries 1

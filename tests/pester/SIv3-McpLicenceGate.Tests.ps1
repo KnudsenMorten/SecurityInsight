@@ -15,12 +15,12 @@ BeforeAll {
     $script:Read = { param([string]$Rel) [IO.File]::ReadAllText((Join-Path $script:SIRoot $Rel)) }
 }
 
-Describe 'the MCP server answers only with a Pro licence (#750 (3))' {
+Describe 'the MCP server answers only with a Pro licence (#750 (3))' -Tag 'none' {
 
     It 'the server registers the licence gate and runs it before the MCP endpoint is mapped' {
         $p = & $script:Read 'pro-management\src\SI.Management.Mcp\Program.cs'
         $p | Should -Match 'AddSingleton<McpLicenceGate>'
-        $use = $p.IndexOf('McpLicenceGate>().IsProAsync')
+        $use = $p.IndexOf('McpLicenceGate>().AnswerAsync')
         $use | Should -BeGreaterThan 0 -Because 'every /mcp request asks the gate'
         $use | Should -BeLessThan $p.IndexOf('app.MapMcp(') -Because 'the gate is middleware that runs before the MCP endpoint'
         $p | Should -Match 'StartsWithSegments\("/mcp"\)' -Because 'only the MCP endpoint is gated; /healthz stays open'
@@ -31,7 +31,8 @@ Describe 'the MCP server answers only with a Pro licence (#750 (3))' {
     It 'the gate reads the updater''s licence record and denies by default' {
         $g = & $script:Read 'pro-management\src\SI.Management.Core\Licensing\McpLicenceGate.cs'
         $g | Should -Match "cfg\.InstallState WHERE Name = N'Licence'"
-        $g | Should -Match 'catch \{ pro = false; \}' -Because 'a database that does not answer is not Pro'
+        $g | Should -Match 'last\.Read \? Of\(last\.Record, now\.UtcDateTime\) : LicenceAnswer\.Unknown' -Because 'a database that does not answer: the last record that was read, else not known (refused)'
+        (& $script:Read 'pro-management\src\SI.Management.Mcp\Program.cs') | Should -Match 'is var licence and not LicenceAnswer\.Pro\)' -Because 'only Pro is answered'
         $g | Should -Match 'FromMinutes\(1\)'
         $g | Should -Match 'part of SecurityInsight Pro'
     }

@@ -22,6 +22,18 @@
       Verdict.SI_RuleTags    = unique flattened set of tags from matched rules
 #>
 
+function Get-SIProfileUnread {
+    <# PURE. What the rule indexes could not read: @{ NotRead; Prefix }. A whole index = the Summary begins with INCOMPLETE (the run
+       is partial, nothing is closed); part of one = said on the run's END record (NotRead), the rest is used. #>
+    param($IndexStats)
+    $whole = New-Object System.Collections.Generic.List[string]; $part = New-Object System.Collections.Generic.List[string]
+    if ($IndexStats) { foreach ($k in $IndexStats.Keys) { $s = $IndexStats[$k]; if ($s.Unread) { if ($s.UnreadWhole) { $whole.Add([string]$s.Unread) } else { $part.Add([string]$s.Unread) } } } }
+    $prefix = ''
+    if ($whole.Count) { $prefix += 'INCOMPLETE: {0} could not be read -- what depends on it is unknown for this run, not absent. ' -f ($whole -join '; ') }
+    if ($part.Count)  { $prefix += 'NOT READ: {0} -- what those rules find is unknown for this run, not absent. ' -f ($part -join '; ') }
+    [pscustomobject]@{ Prefix = $prefix; NotRead = [string[]]@($part | ForEach-Object { '{0} could not be read -- what those rules find is unknown for this run, not absent' -f $_ }) }
+}
+
 function Get-SIProfileExceptionStop {
     <# PURE. The line a run's endpoint profile stops with when the per-server software exceptions could not be read. #>
     param([string]$Reason)
@@ -60,6 +72,7 @@ function Invoke-SIProfile {
     Write-SIInfo ("{0} records read from Classify staging" -f $records.Count)
 
     if ($rules.Count -eq 0 -or $records.Count -eq 0) {
+        $indexStats = $null
         # the azure engine's records still carry the tags they inherit (resource group / subscription / management
         # groups) without a single rule: the parent-chain index is data on the CI (Build-SIRuleIndexes)
         if ($engine -eq 'azure' -and $records.Count -gt 0) {
@@ -70,6 +83,7 @@ function Invoke-SIProfile {
                 else          { Write-SIInfo ("index '{0}' NOT built ({1})" -f $k, $s.Error) }
             }
         }
+        $unread = Get-SIProfileUnread -IndexStats $indexStats
         return [pscustomobject]@{
             Stage         = 'Profile'
             Engine        = $engine
@@ -77,7 +91,8 @@ function Invoke-SIProfile {
             AssetsScanned = $records.Count
             Matched       = 0
             NoMatch       = $records.Count
-            Summary       = ('{0} rules x {1} assets -> 0 matched (skipped)' -f $rules.Count, $records.Count)
+            NotRead       = $unread.NotRead
+            Summary       = $unread.Prefix + ('{0} rules x {1} assets -> 0 matched (skipped)' -f $rules.Count, $records.Count)
         }
     }
 
@@ -340,6 +355,8 @@ function Invoke-SIProfile {
         }
     }
 
+    $unread = Get-SIProfileUnread -IndexStats $indexStats
+
     # Re-write enriched records back to Classify staging
     Write-SIStageShard -Context $RunContext.StorageContext `
                        -ContainerName $RunContext.StagingContainer `
@@ -359,6 +376,7 @@ function Invoke-SIProfile {
         TotalMatches  = $totalMatches
         IndexStats    = $indexStats
         ScopeSkipped  = $skipScope
-        Summary       = ('{0} rules x {1} assets -> {2} assets matched ({3} total rule-matches, {4} rule-evals skipped via osPlatformScope)' -f $rules.Count, $records.Count, $matchedAssets, $totalMatches, $skipScope)
+        NotRead       = $unread.NotRead
+        Summary       = $unread.Prefix + ('{0} rules x {1} assets -> {2} assets matched ({3} total rule-matches, {4} rule-evals skipped via osPlatformScope)' -f $rules.Count, $records.Count, $matchedAssets, $totalMatches, $skipScope)
     }
 }

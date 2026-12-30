@@ -18,7 +18,7 @@ BeforeAll {
     $script:Engine = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'))
 }
 
-Describe 'when the run ends failed -- one case each' {
+Describe 'when the run ends failed -- one case each' -Tag 'none' {
     It '1. rows that cannot be recorded as held back fail the run' {
         $v = Get-RARunEndVerdict -StreamWanted $true -StreamOn $true -Broken 'the rows of report X could not be removed, and not recorded as held'
         $v.Fail | Should -BeTrue

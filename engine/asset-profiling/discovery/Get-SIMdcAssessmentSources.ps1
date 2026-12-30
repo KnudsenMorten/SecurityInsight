@@ -42,6 +42,9 @@
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-AzRest.ps1') }
 if (-not (Get-Command -Name Invoke-SIArgPaged -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Invoke-SIArgPaged.ps1') }
 
+# several subscriptions read at a time (SI_AzureReadLanes)
+if (-not (Get-Command -Name Invoke-SIAzureReadLanes -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-AzureReadLanes.ps1') }
+
 $script:SIMdcAssessmentApiVersion = '2021-06-01'
 # one read serves both captures of a run (the exposure and the summary read the same assessments)
 $script:SIMdcAssessmentReadCache = $null
@@ -178,7 +181,9 @@ function Read-SIMdcArmPages {
     # AZHANG-1: -TimeoutMinutes stops the read (throws) once it has taken that long (0 = none); -OnPage { param($Pages, $Items) }
     # is told after every page (the caller's progress line). A page that hands back only items already read (a next link
     # that changes but returns the same page again) stops the read, as a repeated next link does.
-    param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][scriptblock]$Get, [double]$TimeoutMinutes = 0, [scriptblock]$OnPage)
+    param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][scriptblock]$Get, [double]$TimeoutMinutes = 0, [scriptblock]$OnPage,
+          # { } -> the seconds this read waited for its turn (SI-AzureReadLanes.ps1): not part of its own time
+          [scriptblock]$PausedSeconds)
     $items = New-Object System.Collections.Generic.List[object]
     $next = $Uri; $pages = 0
     $readStart = [datetime]::UtcNow
@@ -186,7 +191,8 @@ function Read-SIMdcArmPages {
     $seenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     while ($next) {
         if (-not $seen.Add([string]$next)) { throw ('the same next page was handed back twice ({0}) -- the read cannot be finished' -f (([string]$next) -replace '\?.*$', '')) }
-        if ($TimeoutMinutes -gt 0 -and ([datetime]::UtcNow - $readStart).TotalMinutes -ge $TimeoutMinutes) {
+        $paused = 0.0; if ($PausedSeconds) { $paused = [double](& $PausedSeconds) / 60 }
+        if ($TimeoutMinutes -gt 0 -and (([datetime]::UtcNow - $readStart).TotalMinutes - $paused) -ge $TimeoutMinutes) {
             throw ('the read did not finish within {0} minute(s) ({1} page(s), {2} item(s) read) -- stopped' -f $TimeoutMinutes, $pages, $items.Count)
         }
         $page = & $Get ([string]$next)
@@ -398,8 +404,11 @@ function Read-SIMdcArmAssessments {
                error); PerSubscription (subscription -> rows read); Subscriptions; Error }. Never throws: a subscription
                whose read fails (4xx / 5xx after the retries) is named in Failed and makes Complete $false.
     .PARAMETER Get  test seam: { param([string]$Uri) } -> the parsed page; throws on an HTTP failure.
+    .PARAMETER LaneFetch  test seam of the reads side by side (Invoke-SIAzureReadLanes -Fetch).
     #>
-    param([string[]]$SubscriptionIds = @(), [scriptblock]$Get, [double]$ProgressSeconds = 60)
+    param([string[]]$SubscriptionIds = @(), [scriptblock]$Get, [double]$ProgressSeconds = 60, [string]$LaneFetch = '')
+    # (a caller's own block belongs to this runspace: one subscription after the other)
+    $ownGet = [bool]$Get
     if (-not $Get) { $Get = Get-SIMdcArmGetDefault }
     $rows = New-Object System.Collections.Generic.List[object]
     $failed = [ordered]@{}; $per = @{}
@@ -416,6 +425,24 @@ function Read-SIMdcArmAssessments {
     $clock = @{ Last = [datetime]::UtcNow }
     if ($ProgressSeconds -gt 0 -and $subs.Count -gt 1) { Write-SIReadProgress ('Defender for Cloud assessments API: reading {0} subscription(s) ...' -f $subs.Count) }
     $tmo = Get-SIMdcReadTimeoutMinutes
+    # SEVERAL SUBSCRIPTIONS AT A TIME (SI-AzureReadLanes.ps1): read ahead, then taken below in the order of the list, so the
+    # answer is the one of reading them one after the other. One it did not read is read by the loop itself.
+    $ahead = @{}
+    $laneCount = 1
+    if ($LaneFetch -or (-not $ownGet -and (Test-SIAzureReadLanesAllowed))) { $laneCount = Get-SIAzureReadLanes -Items $subs.Count }
+    if ($laneCount -gt 1) {
+        $todo = @(foreach ($s in $subs) { @{ Key = [string]$s; Uri = ('https://management.azure.com/subscriptions/{0}/providers/Microsoft.Security/assessments?api-version={1}' -f $s, $script:SIMdcAssessmentApiVersion) } })
+        $told = {
+            param($Done, $Total, $N, $Sec)
+            Write-SIReadProgress ('Defender for Cloud assessments: {0} of {1} subscription(s) read ({2} assessment(s) so far; {3:n0}s)' -f $Done, $Total, $N, $Sec)
+            if (Test-Path -LiteralPath 'Function:\Step-SIEngineProgress') { $null = Step-SIEngineProgress -Unit 'read subscriptions' -Done ([long]$Done) -Total ([long]$Total) }
+        }
+        $read = Invoke-SIAzureReadLanes -Items $todo -Lanes $laneCount -TimeoutMinutes $tmo -OnProgress $told -ProgressSeconds $ProgressSeconds -Fetch $LaneFetch
+        $ahead = $read.Results
+        Write-SIReadProgress (Format-SIAzureReadLanesLine -What 'Defender for Cloud assessments' -Read $read -Total $subs.Count)
+        if ($ahead.Count -lt $subs.Count) { Write-SIReadProgress ('Defender for Cloud assessments: {0} subscription(s) were not read side by side ({1}) -- they are read one after the other now' -f ($subs.Count - $ahead.Count), $(if (@($read.Errors).Count -gt 0) { @($read.Errors)[0] } else { 'the lanes ended' })) }
+        $read = $null
+    }
     $i = 0
     foreach ($s in $subs) {
         $i++
@@ -427,13 +454,22 @@ function Read-SIMdcArmAssessments {
                 $clock.Last = [datetime]::UtcNow
             }
         }
+        $aheadResponse = $null
         try {
+            $x = $ahead[[string]$s]
+            if ($null -ne $x) {
+                if ($x.Failed) { $aheadResponse = $x.Response; throw ([string]$x.Message) }
+                foreach ($row in @($x.Rows)) { $rows.Add($row) }
+                $per[$s] = @($x.Rows).Count
+                $ahead.Remove([string]$s)
+                continue
+            }
             $r = Read-SIMdcArmPages -Uri $uri -Get $Get -TimeoutMinutes $tmo -OnPage $say
             $n = 0
             foreach ($it in @($r.Items)) { $row = ConvertFrom-SIMdcArmAssessment -Item $it -SubscriptionId $s; if ($row) { $rows.Add($row); $n++ } }
             $per[$s] = $n
         } catch {
-            $exr = $null; if ($_.Exception.PSObject.Properties['Response']) { $exr = $_.Exception.Response }
+            $exr = $aheadResponse; if ($_.Exception.PSObject.Properties['Response']) { $exr = $_.Exception.Response }
             # 3.1.85: Defender for Cloud is not there on this subscription (the provider not allowed / not registered) -- it
             # holds no assessment: a complete answer with none (counted once by the caller), never a failed read
             if (Test-SIMdcNotUsed -Message ([string]$_.Exception.Message) -Response $exr -Uri $uri) { $per[$s] = 0; $notUsed.Add([string]$s); continue }
@@ -467,10 +503,20 @@ function Read-SIMdcGraphAssessments {
     }
 }
 
+function ConvertTo-SIMdcSeverityPair {
+    <# PURE. One entry of the assessment catalogue -> @{ Name (lower case); Severity }; $null without either. #>
+    param($Item)
+    $n = ([string](Get-SIMdcItemValue $Item 'name')).Trim().ToLowerInvariant()
+    $v = [string](Get-SIMdcItemValue (Get-SIMdcItemValue $Item 'properties') 'severity')
+    if ($n -and $v) { [pscustomobject]@{ Name = $n; Severity = $v } }
+}
+
 function Add-SIMdcMissingSeverity {
     <# Rows without a severity take it from Defender for Cloud's assessment catalogue (read once, only when a row lacks one).
-       Returns '' or what could not be read (said by the caller; the rows are kept either way). -Get: the page seam. #>
-    param([AllowEmptyCollection()][object[]]$Rows = @(), [scriptblock]$Get, [string[]]$SubscriptionIds = @())
+       Returns '' or what could not be read (said by the caller; the rows are kept either way). -Get: the page seam;
+       -LaneFetch: the seam of the reads side by side. #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [scriptblock]$Get, [string[]]$SubscriptionIds = @(), [string]$LaneFetch = '')
+    $ownGet = [bool]$Get
     $need = @($Rows | Where-Object { $null -ne $_ -and -not [string]$_.Severity })
     if ($need.Count -eq 0) { return '' }
     if (-not $Get) { $Get = Get-SIMdcArmGetDefault }
@@ -480,12 +526,26 @@ function Add-SIMdcMissingSeverity {
     $uris.Add(('https://management.azure.com/providers/Microsoft.Security/assessmentMetadata?api-version={0}' -f $script:SIMdcAssessmentApiVersion))
     # custom assessments are described per subscription
     foreach ($s in @($need | ForEach-Object { [string]$_.SubscriptionId } | Where-Object { $_ } | Select-Object -Unique)) { $uris.Add(('https://management.azure.com/subscriptions/{0}/providers/Microsoft.Security/assessmentMetadata?api-version={1}' -f $s, $script:SIMdcAssessmentApiVersion)) }
+    # several at a time, taken in the order of the list: the first answer for a name wins, as when they are read one by one
+    $ahead = @{}; $laneCount = 1
+    if ($LaneFetch -or (-not $ownGet -and (Test-SIAzureReadLanesAllowed))) { $laneCount = Get-SIAzureReadLanes -Items $uris.Count }
+    if ($laneCount -gt 1) {
+        $read = Invoke-SIAzureReadLanes -Items @(foreach ($u in $uris) { @{ Key = [string]$u; Uri = [string]$u } }) -Lanes $laneCount -TimeoutMinutes (Get-SIMdcReadTimeoutMinutes) -Shape 'severity' -Fetch $LaneFetch
+        $ahead = $read.Results
+        Write-SIReadProgress ('Defender for Cloud assessment catalogue: {0} list(s) read in {1:n0} s, up to {2} at a time' -f $ahead.Count, $read.Seconds, [Math]::Max(1, $read.Peak))
+        $read = $null
+    }
     foreach ($u in $uris) {
         try {
-            foreach ($m in @((Read-SIMdcArmPages -Uri $u -Get $Get -TimeoutMinutes (Get-SIMdcReadTimeoutMinutes)).Items)) {
-                $n = ([string](Get-SIMdcItemValue $m 'name')).Trim().ToLowerInvariant()
-                $v = [string](Get-SIMdcItemValue (Get-SIMdcItemValue $m 'properties') 'severity')
-                if ($n -and $v -and -not $sev.ContainsKey($n)) { $sev[$n] = $v }
+            $x = $ahead[[string]$u]
+            if ($null -ne $x) {
+                if ($x.Failed) { throw ([string]$x.Message) }
+                foreach ($m in @($x.Rows)) { if (-not $sev.ContainsKey($m.Name)) { $sev[$m.Name] = $m.Severity } }
+                continue
+            }
+            foreach ($i in @((Read-SIMdcArmPages -Uri $u -Get $Get -TimeoutMinutes (Get-SIMdcReadTimeoutMinutes)).Items)) {
+                $m = ConvertTo-SIMdcSeverityPair -Item $i
+                if (($null -ne $m) -and -not $sev.ContainsKey($m.Name)) { $sev[$m.Name] = $m.Severity }
             }
         } catch { if (-not $why) { $why = (([string]$_.Exception.Message) -split "`n")[0].Trim() } }
     }

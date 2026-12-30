@@ -95,7 +95,7 @@ BeforeAll {
     }
 }
 
-Describe 'the catalog is read whole' {
+Describe 'the catalog is read whole' -Tag 'none' {
     It 'every report of the query file is checked' {
         # read again here, the same way the cases above are made (the discovery's list is not visible at run time)
         $yaml = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'risk-analysis-detection\RiskAnalysis_Queries_Locked.yaml'))

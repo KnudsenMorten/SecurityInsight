@@ -54,7 +54,7 @@ BeforeAll {
     }
 }
 
-Describe '🔬 THE RULE IS REAL -- PowerShell is run, not quoted' {
+Describe '🔬 THE RULE IS REAL -- PowerShell is run, not quoted' -Tag 'none' {
 
     It 'a comment between continued argument lines DROPS every argument after it' {
         # Not asserted from documentation: the shipped runtime is asked directly, and the failure it

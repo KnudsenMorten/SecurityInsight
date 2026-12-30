@@ -63,7 +63,7 @@ BeforeAll {
     }
 }
 
-Describe 'the severity model' {
+Describe 'the severity model' -Tag 'none' {
     It 'is shipped, has the kind severity-model, and is valid' {
         $script:Model | Should -Not -BeNullOrEmpty
         [string]$script:Model.kind | Should -Be 'severity-model'

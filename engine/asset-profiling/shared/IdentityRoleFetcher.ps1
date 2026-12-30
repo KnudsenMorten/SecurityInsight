@@ -528,6 +528,14 @@ function Invoke-SIGraphPaged {
     return $all.ToArray()
 }
 
+function Test-SIEntraRolesCanBeKept {
+    <# May this run go on with the STORED roles when a role list could not be read at all (#1862: a permission refused, or the
+       service down)? Only when the stored records were read and at least one identity in them holds a role: an install that
+       never read the roles has nothing to keep, and "nobody holds a role" would be false -- then the discovery fails, as before. #>
+    $st = Get-SIEntraStoredRoles
+    [bool]($st -and $st.Known -and $st.ByPrincipal -and $st.ByPrincipal.Count -gt 0)
+}
+
 function Get-SIEntraRoleDefinitionMap {
     # Returns @{ <roleDefinitionId GUID> = <displayName> } -- needed because
     # roleAssignments come back keyed by roleDefinitionId, but the catalog
@@ -536,7 +544,14 @@ function Get-SIEntraRoleDefinitionMap {
     if ($script:_SICache.ContainsKey('RoleDefMap')) { Write-SIInfo '[perms] role definitions (cache hit)'; return $script:_SICache['RoleDefMap'] }
     # LIST KEPT: a name look-up -- role id + name
     try { $rows = Invoke-SIGraphPaged -RelativeUrl '/roleManagement/directory/roleDefinitions?$select=id,displayName' -Token $Token }
-    catch { Set-SIEntraRoleReadPart -Part 'Definitions' -Complete $false -ErrorText $_.Exception.Message; throw }
+    catch {
+        Set-SIEntraRoleReadPart -Part 'Definitions' -Complete $false -ErrorText $_.Exception.Message
+        if (-not (Test-SIEntraRolesCanBeKept)) { throw }
+        # the identities are still collected: both role lists then keep every identity's stored roles, and the run is partial for them
+        $script:_SICache['RoleDefUnread'] = 'the role definitions could not be read: ' + $_.Exception.Message
+        $script:_SICache['RoleDefMap'] = @{}
+        return $script:_SICache['RoleDefMap']
+    }
     $map = @{}
     foreach ($r in $rows) {
         if ($r.id -and $r.displayName) { $map[[string]$r.id] = [string]$r.displayName }
@@ -615,9 +630,24 @@ function Get-SIEntraRoleAssignmentsByPrincipal {
         [Parameter(Mandatory)][hashtable]$RoleDefinitionMap
     )
     if ($script:_SICache.ContainsKey('PermRolesMap')) { Write-SIInfo '[perms] role assignments permanent (cache hit)'; return $script:_SICache['PermRolesMap'] }
-    # #899: read until two reads agree (Read-SIEntraRoleSetChecked); a read that throws fails the discovery, as before
+    # #899: read until two reads agree (Read-SIEntraRoleSetChecked). #1862: a read that is refused or fails keeps every identity's
+    # stored roles (the run is partial for them); nothing stored to keep = the discovery fails, as before
+    $unread = [string]$script:_SICache['RoleDefUnread']
+    if (-not $unread) {
     try { $read = Read-SIEntraRoleSetChecked -RelativeUrl '/roleManagement/directory/roleAssignments' -Token $Token -Label 'role assignments (permanent)' -RoleDefinitionIds @($RoleDefinitionMap.Keys) }
-    catch { Set-SIEntraRoleReadPart -Part 'Permanent' -Complete $false -ErrorText $_.Exception.Message; throw }
+    catch {
+        Set-SIEntraRoleReadPart -Part 'Permanent' -Complete $false -ErrorText $_.Exception.Message
+        if (-not (Test-SIEntraRolesCanBeKept)) { throw }
+        $unread = [string]$_.Exception.Message
+    }
+    }
+    if ($unread) {
+        $kept = @{}
+        Resolve-SIEntraRoleReadIncomplete -Kind 'Permanent' -Map $kept -Why $unread
+        $script:_SICache['ActivatedRolesMap'] = @{}
+        $script:_SICache['PermRolesMap'] = $kept
+        return $kept
+    }
     if ($read.Complete) { Write-SIInfo $read.Line } elseif (Get-Command -Name Write-SIWarn -ErrorAction SilentlyContinue) { Write-SIWarn $read.Line } else { Write-Warning $read.Line }
     $rows = @($read.Rows)
     $byPrincipal = @{}
@@ -815,6 +845,12 @@ function Get-SIEntraPIMEligibleByPrincipal {
     )
     if ($script:_SICache.ContainsKey('EligRolesMap')) { Write-SIInfo '[perms] role assignments PIM eligible (cache hit)'; return $script:_SICache['EligRolesMap'] }
     $byPrincipal = @{}
+    if ([string]$script:_SICache['RoleDefUnread']) {
+        # without the role definitions no assignment can be named: the stored eligible roles are kept (never "none")
+        Resolve-SIEntraRoleReadIncomplete -Kind 'Eligible' -Map $byPrincipal -Why ([string]$script:_SICache['RoleDefUnread'])
+        $script:_SICache['EligRolesMap'] = $byPrincipal
+        return $byPrincipal
+    }
     try {
         # #899: read until two reads agree, as the permanent assignments
         $read = Read-SIEntraRoleSetChecked -RelativeUrl '/roleManagement/directory/roleEligibilitySchedules' -Token $Token -Label 'role assignments (PIM eligible)' -RoleDefinitionIds @($RoleDefinitionMap.Keys)
@@ -2271,7 +2307,7 @@ BehaviorAnalytics
             elseif ([string]::IsNullOrWhiteSpace([string]$prop.Value)) { $prop.Value = $pair[1] }
         }
         # an on-disk lookup hands out a COPY of its row: the changed row is put back under the same key
-        if ($ByOid.GetType().FullName -eq 'SecurityInsight.DiskTextLookup') { $null = $ByOid.Put([string]$k, (ConvertTo-Json -InputObject $row -Depth 6 -Compress)) }
+        if ($ByOid.PSObject.Methods['Put']) { $null = $ByOid.Put([string]$k, (ConvertTo-Json -InputObject $row -Depth 6 -Compress)) }
         $set++
     }
     Write-SIInfo ('[perms] BehaviorAnalytics: investigation priority for {0} of {1} scored users' -f $set, $max.Count)

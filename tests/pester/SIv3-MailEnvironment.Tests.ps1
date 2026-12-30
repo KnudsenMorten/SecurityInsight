@@ -62,7 +62,7 @@ BeforeAll {
 
 AfterAll { Remove-Variable -Name SI_MailForwardMap -Scope Global -ErrorAction SilentlyContinue }
 
-Describe 'the subject and the first line name the environment by handle' {
+Describe 'the subject and the first line name the environment by handle' -Tag 'none' {
     It 'the kind tag: Production -> PROD, Test -> TEST, Development -> DEV; an unknown kind is no tag' {
         ConvertTo-SIMailKindTag 'Production' | Should -Be 'PROD'
         ConvertTo-SIMailKindTag 'Test' | Should -Be 'TEST'

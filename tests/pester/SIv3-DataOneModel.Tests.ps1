@@ -23,7 +23,7 @@ BeforeAll {
     }
 }
 
-Describe 'SI_Data_OneModel: on by default, off only when said' {
+Describe 'SI_Data_OneModel: on by default, off only when said' -Tag 'none' {
     It 'reads <V> as <Want>' -ForEach @(
         @{ V = $null; Want = 'on' }, @{ V = ''; Want = 'on' }, @{ V = 'on'; Want = 'on' }, @{ V = '"on"'; Want = 'on' }, @{ V = 'typo'; Want = 'on' },
         @{ V = 'off'; Want = 'off' }, @{ V = '"off"'; Want = 'off' }, @{ V = ' OFF '; Want = 'off' }, @{ V = 'false'; Want = 'off' }, @{ V = '0'; Want = 'off' }

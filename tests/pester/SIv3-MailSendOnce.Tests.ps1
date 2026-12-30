@@ -112,7 +112,7 @@ BeforeAll {
     }
 }
 
-Describe 'THE SCHEMA: additive, guarded, in the shipped files the code already uses' {
+Describe 'THE SCHEMA: additive, guarded, in the shipped files the code already uses' -Tag 'database' {
     It 'sidata.MailSendRecord: the SAME guarded statement in sql\si-data-schema.sql and in the engine' {
         $schema = [IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-data-schema.sql')).Replace("`r`n", "`n")
         $sql = (Get-SIMailSendRecordTableSql).Trim().Replace("`r`n", "`n")

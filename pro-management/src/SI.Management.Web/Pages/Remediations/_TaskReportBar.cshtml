@@ -75,10 +75,7 @@
         </form>
     </details>
 }
-@if (report is not null && report.MarkedId is not null && Model.Current is not null && report.MarkedId != Model.Current.CollectionId)
-{
-    <div class="notice" role="status" data-utc>The tasks shown are those of the newest collection whose tasks are fully built: @(report.MarkedTime is { } mt ? Fmt.When(mt) : report.MarkedId).</div>
-}
+<partial name="~/Pages/Remediations/_TasksRun.cshtml" model="new SI.Management.Web.Pages.Remediations.TasksRunOf(Model.MarkedId, Model.MarkedTime, Model.Current?.CollectionId)" />
 @if (report is not null && report.MarkedId is not null && (report is SI.Management.Web.Pages.Remediations.TaskActionsModel || report is SI.Management.Web.Pages.Remediations.TaskSinglesModel))
 {
     <p class="hint" data-mass-minimum>A task open on at least @report.MinAssets assets is a candidate for one fleet-wide deployment (an Admin setting: Fewest assets for a fleet-wide deployment). The minimum only marks rows: every task is listed and counted.</p>

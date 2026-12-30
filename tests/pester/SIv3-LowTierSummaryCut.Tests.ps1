@@ -203,7 +203,7 @@ AfterAll {
     $global:SI_HuntingRequestCapBytes = $null
 }
 
-Describe '#751 the report as the engine loads it' {
+Describe '#751 the report as the engine loads it' -Tag 'none' {
     BeforeEach { Reset-State }
 
     It 'the Summary declares _ciPeer and _deviceTierOwn with the same device-key lines, and both apply to its query' {

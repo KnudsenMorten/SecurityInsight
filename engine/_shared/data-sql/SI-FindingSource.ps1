@@ -22,7 +22,12 @@
 # way (a parameter compared to something else, a collection worked out inside the statement) is NOT checked -- it must read
 # only the working set, or go through the history-aware view, or say what it does not show (the web app's cross-collection
 # reads are listed and held by FindingSourceCrossCollectionTests).
-$script:SIFindingSource = [ordered]@{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIFindingSourceContract {
+    <# Which name a reader of findings is served from, and the limits of the source lists. #>
+    if ($null -eq $script:SIFindingSource) {
+        $script:SIFindingSource = [ordered]@{
     # name read -> name served (the views of sql\si-data-schema.sql)
     Routes      = [ordered]@{ 'sidata.Finding' = 'sidata.vFinding'; 'sidata.vExemptedFinding' = 'sidata.vExemptedFindingServed'; 'sidata.vCurrentFinding' = 'sidata.vCurrentFindingServed' }
     # #1485 the findings list's statement of ONE older served collection (one model on): the history branch alone, no union
@@ -37,8 +42,10 @@ $script:SIFindingSource = [ordered]@{
     # the ids a collection made AFTER the answer can take within its cache time: read from their stored rows
     AheadIds     = 20
 }
-
-function Get-SIFindingSourceContract { $script:SIFindingSource }
+    }
+    $script:SIFindingSource
+}
+$null = Get-SIFindingSourceContract
 
 function Test-SIFindingSourceWrites {
     <# PURE. Does -Sql WRITE sidata.Finding (then it is never routed)? A write target, an index ON it, or an UPDATE / DELETE
@@ -69,8 +76,8 @@ function ConvertTo-SIFindingSourceSql {
     if (Test-SIFindingSourceWrites -Sql $Sql) { return $Sql }
     # #1485 the one model ON (SI_Data_OneModel): the stored marker keeps nothing on the stored rows; OFF: as before.
     # -HistoryOnly: the findings list's statement of one older served collection -> the history branch alone
-    if (-not $OneModel -and -not $HistoryOnly -and $Sql.Contains([string]$script:SIFindingSource.StoredMarker)) { return $Sql }
-    $map = if ($HistoryOnly) { $script:SIFindingSource.HistoryRoutes } else { $script:SIFindingSource.Routes }
+    if (-not $OneModel -and -not $HistoryOnly -and $Sql.Contains([string](Get-SIFindingSourceContract).StoredMarker)) { return $Sql }
+    $map = if ($HistoryOnly) { (Get-SIFindingSourceContract).HistoryRoutes } else { (Get-SIFindingSourceContract).Routes }
     $out = $Sql
     foreach ($k in $map.Keys) {
         $out = [regex]::Replace($out, '(?i)(?<![A-Za-z0-9_.''\[\]])' + [regex]::Escape($k) + '(?![A-Za-z0-9_])', [string]$map[$k])
@@ -99,7 +106,7 @@ function Get-SIFindingSourceDecision {
     param([AllowEmptyString()][string]$Sql, $Lists, $Params = $null, [switch]$FindingsList)
     if (-not $Sql -or $Sql -notmatch '(?i)sidata\.(Finding|vExemptedFinding|vCurrentFinding)(?![A-Za-z0-9_])') { return 'as-written' }
     if (Test-SIFindingSourceWrites -Sql $Sql) { return 'as-written' }
-    $fl = [bool]$FindingsList -or $Sql.Contains([string]$script:SIFindingSource.StoredMarker)
+    $fl = [bool]$FindingsList -or $Sql.Contains([string](Get-SIFindingSourceContract).StoredMarker)
     $p = { param($o, $n) if ($null -eq $o) { return $null }; if ($o.PSObject.Properties[$n]) { $o.$n } elseif ($o -is [System.Collections.IDictionary] -and $o.Contains($n)) { $o[$n] } else { $null } }
     $active = [bool](& $p $Lists 'Active'); $one = [bool](& $p $Lists 'OneModel')
     if (-not $one) { if ($fl -or -not $active) { return 'as-written' }; return 'served' }
@@ -151,9 +158,9 @@ function ConvertTo-SIFindingSourceLists {
         }
     }
     $mxl = if ($null -eq $mx) { 0L } else { [long]$mx }
-    if ($st -cmatch '^\[(\d+(,\d+)*)?\]$') { $ahead = (1..$script:SIFindingSource.AheadIds | ForEach-Object { [string]($mxl + $_) }) -join ','; $st = if ($st -eq '[]') { "[$ahead]" } else { $st.TrimEnd(']') + ",$ahead]" } }
+    if ($st -cmatch '^\[(\d+(,\d+)*)?\]$') { $ahead = (1..(Get-SIFindingSourceContract).AheadIds | ForEach-Object { [string]($mxl + $_) }) -join ','; $st = if ($st -eq '[]') { "[$ahead]" } else { $st.TrimEnd(']') + ",$ahead]" } }
     if (-not $sv) { $sv = '[]' }; if (-not $st) { $st = '[]' }
-    $ok = ($sv -cmatch '^\[(\d+(,\d+)*)?\]$') -and ($st -cmatch '^\[(\d+(,\d+)*)?\]$') -and $sv -ne '[]' -and $sv.Length -le $script:SIFindingSource.MaxListChars -and $st.Length -le $script:SIFindingSource.MaxListChars
+    $ok = ($sv -cmatch '^\[(\d+(,\d+)*)?\]$') -and ($st -cmatch '^\[(\d+(,\d+)*)?\]$') -and $sv -ne '[]' -and $sv.Length -le (Get-SIFindingSourceContract).MaxListChars -and $st.Length -le (Get-SIFindingSourceContract).MaxListChars
     [pscustomobject]@{ Active = [bool]$ok; Served = $sv; Stored = $st; MaxId = $(if ($null -eq $mx) { 0L } else { [long]$mx }); OneModel = [bool]$one; WorkingSet = $ws }
 }
 
@@ -285,7 +292,7 @@ function New-SIFindingSourceInvoke {
         -OnlyOneModel (#1485): a reader that read the tables directly before the one model routes ONLY while the one model is
         ON (SI_Data_OneModel, as the database answers it); OFF = every statement exactly as written, as before.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, $Lists = $null, [int]$CacheSeconds = $script:SIFindingSource.CacheSeconds, [switch]$OnlyOneModel)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Lists = $null, [int]$CacheSeconds = (Get-SIFindingSourceContract).CacheSeconds, [switch]$OnlyOneModel)
     $inner = $Invoke
     $route = ${function:ConvertTo-SIFindingSourceSql}
     $ctx = ${function:Get-SIFindingSourceContextSql}

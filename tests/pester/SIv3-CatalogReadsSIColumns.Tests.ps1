@@ -65,7 +65,7 @@ BeforeAll {
     }
 }
 
-Describe 'the report catalog reads the surviving asset columns' {
+Describe 'the report catalog reads the surviving asset columns' -Tag 'none' {
 
     It 'no site reads a DELETED profile column inside a profile-table block' {
         $bad = script:Get-ProfileTableLegacyReads

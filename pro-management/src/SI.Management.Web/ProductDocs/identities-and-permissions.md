@@ -145,7 +145,8 @@ Asset tagging is the one SecurityInsight job that writes to your tenant, so it n
 
 | Where | Right | When | Why |
 |---|---|---|---|
-| Microsoft Graph | ThreatHunting.Read.All, User.Read.All, Application.Read.All | Always | Evaluate the tagging rules |
+| Microsoft Graph | ThreatHunting.Read.All, User.Read.All, Application.Read.All, CustomSecAttributeAssignment.Read.All | Always | Evaluate the tagging rules and read the values that are set |
+| Microsoft Defender for Endpoint | Machine.Read.All | Always | Check that a device exists before a tag is planned |
 | Microsoft Graph | CustomSecAttributeAssignment.ReadWrite.All | Only when writing is on | Set Entra custom security attributes |
 | Microsoft Defender for Endpoint | Machine.ReadWrite.All | Only when writing is on | Set machine tags |
 | Azure | Reader at the tagging scope; Tag Contributor there only when writing is on | | Evaluate the Resource Graph rules; set Azure resource tags |

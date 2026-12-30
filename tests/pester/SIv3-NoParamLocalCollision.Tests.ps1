@@ -163,7 +163,7 @@ BeforeAll {
     })
 }
 
-Describe 'SIv3-NoParamLocalCollision -- no parameter is reused as a local of another kind (#394)' {
+Describe 'SIv3-NoParamLocalCollision -- no parameter is reused as a local of another kind (#394)' -Tag 'none' {
     It 'scans the runtime (engine, launcher, container, auth)' {
         $script:Files.Count | Should -BeGreaterThan 100
         @($script:Files | Where-Object { $_.FullName -match '[\\/]engine[\\/]asset-trend[\\/]Invoke-SITrend\.ps1$' }).Count | Should -Be 1

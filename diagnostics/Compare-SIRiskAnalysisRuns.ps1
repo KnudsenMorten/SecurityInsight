@@ -75,12 +75,12 @@ function Head([string]$Text) { Write-Host ''; Write-Host ('==== {0} ' -f $Text).
 function SqlTime([datetime]$t) { $t.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff', $inv) }
 
 if (-not $SqlConnectionString -and (-not $SqlServer -or -not $SqlDatabase -or -not $SqlAccessToken)) { throw 'give -SqlServer, -SqlDatabase and -SqlAccessToken (or -SqlConnectionString)' }
-$hasNew = @(Invoke-CmpSql "SELECT CASE WHEN COL_LENGTH('sidata.Collection','Source') IS NOT NULL AND OBJECT_ID('sidata.RaReportStatus') IS NOT NULL THEN 1 ELSE 0 END AS ok")[0].ok -eq 1
+$hasNew = (Invoke-CmpSql "SELECT CASE WHEN COL_LENGTH('sidata.Collection','Source') IS NOT NULL AND OBJECT_ID('sidata.RaReportStatus') IS NOT NULL THEN 1 ELSE 0 END AS ok")[0].ok -eq 1
 if (-not $hasNew) { throw 'this database does not have the tables of the new path yet (the updater adds them) -- nothing to compare' }
 $result = [ordered]@{ Detailed = $null; Summary = $null; ExecView = $null; Trend = $null; LogAnalytics = $null; Status = $null; Differences = 0 }
 
 # ---- the exec view snapshot (KPI + top 50), saved BEFORE the new run ------------------------------------------------
-$execNow = @(Invoke-CmpSql 'SELECT Grain, GeneratedAt, CollectionTime, PayloadJson FROM sidata.RiskExecView')
+$execNow = (Invoke-CmpSql 'SELECT Grain, GeneratedAt, CollectionTime, PayloadJson FROM sidata.RiskExecView')
 if ($SaveBefore) {
     # one value per column (a reader can hand a column back as a one-element list)
     $one = { param($v) @($v | Where-Object { $null -ne $_ -and $_ -isnot [System.DBNull] })[0] }
@@ -102,7 +102,7 @@ foreach ($g in $grains) {
         $o = $oldC[0]; $n = $newC[0]
         Say ("old: collection {0} of {1:u} ({2}, {3} rows)" -f $o.CollectionId, $o.CollectionTime, $o.Status, $o.Rows)
         Say ("new: collection {0} of {1:u} ({2}, {3} rows, result in: {4}{5})" -f $n.CollectionId, $n.CollectionTime, $n.Status, $n.Rows, $(if ($n.RaCompletedAt) { 'yes' } else { 'NO' }), $(if ($n.RaPartialReason) { '; partial: ' + $n.RaPartialReason } else { '' }))
-        $per = @(Invoke-CmpSql @'
+        $per = (Invoke-CmpSql @'
 SELECT COALESCE(o.R, n.R) AS Report, ISNULL(o.N, 0) AS OldRows, ISNULL(n.N, 0) AS NewRows FROM
  (SELECT ISNULL(ReportName, '') AS R, COUNT(*) AS N FROM sidata.Finding WHERE CollectionId = @o GROUP BY ReportName) o
  FULL JOIN (SELECT ISNULL(ReportName, '') AS R, COUNT(*) AS N FROM sidata.Finding WHERE CollectionId = @n GROUP BY ReportName) n ON o.R = n.R
@@ -122,12 +122,12 @@ WITH o AS (SELECT ISNULL(ReportName,'') AS R, LOWER(COALESCE(JSON_VALUE(DetailJs
            FROM o FULL JOIN n ON o.R = n.R AND o.A = n.A AND o.C = n.C
            WHERE o.R IS NULL OR n.R IS NULL OR ISNULL(o.S, -1) <> ISNULL(n.S, -1) OR ISNULL(o.V, '') <> ISNULL(n.V, '') OR ISNULL(o.T, 255) <> ISNULL(n.T, 255) OR ISNULL(o.I, '') <> ISNULL(n.I, ''))
 '@
-        $kinds = @(Invoke-CmpSql ($keyCte + 'SELECT Kind, COUNT(*) AS Rows FROM d GROUP BY Kind') @{ o = [int]$o.CollectionId; n = [int]$n.CollectionId })
+        $kinds = (Invoke-CmpSql ($keyCte + 'SELECT Kind, COUNT(*) AS Rows FROM d GROUP BY Kind') @{ o = [int]$o.CollectionId; n = [int]$n.CollectionId })
         Head 'DETAILED: row-level diff (key: report, asset id, configuration id)'
         if ($kinds.Count -eq 0) { Say 'EQUAL: every row of the old run is in the new run with the same score, severity, tier and trace id, and nothing else.' }
         else {
             $kinds | Format-Table -AutoSize | Out-String | Write-Host
-            $rows = @(Invoke-CmpSql ($keyCte + ('SELECT TOP ({0}) * FROM d ORDER BY Kind, Report, Asset, Config' -f [int]$MaxDiffs)) @{ o = [int]$o.CollectionId; n = [int]$n.CollectionId })
+            $rows = (Invoke-CmpSql ($keyCte + ('SELECT TOP ({0}) * FROM d ORDER BY Kind, Report, Asset, Config' -f [int]$MaxDiffs)) @{ o = [int]$o.CollectionId; n = [int]$n.CollectionId })
             $rows | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
             $result.Differences += [long](($kinds | Measure-Object -Property Rows -Sum).Sum)
         }
@@ -136,8 +136,8 @@ WITH o AS (SELECT ISNULL(ReportName,'') AS R, LOWER(COALESCE(JSON_VALUE(DetailJs
         $laTable = 'SI_RiskAnalysis_Detailed_CL'
     } else {
         Head 'SUMMARY: groups per report (old path vs new path)'
-        $oldT = if ($OldCollectionTime) { $OldCollectionTime } else { (@(Invoke-CmpSql "SELECT TOP 1 CollectionTime FROM sidata.SummaryLoad WHERE Status='Complete' AND ISNULL(Source,'') <> 'risk-analysis' ORDER BY CollectionTime DESC") | Select-Object -First 1).CollectionTime }
-        $newT = if ($NewCollectionTime) { $NewCollectionTime } else { (@(Invoke-CmpSql "SELECT TOP 1 CollectionTime FROM sidata.SummaryLoad WHERE Source = 'risk-analysis' ORDER BY CollectionTime DESC") | Select-Object -First 1).CollectionTime }
+        $oldT = if ($OldCollectionTime) { $OldCollectionTime } else { ((Invoke-CmpSql "SELECT TOP 1 CollectionTime FROM sidata.SummaryLoad WHERE Status='Complete' AND ISNULL(Source,'') <> 'risk-analysis' ORDER BY CollectionTime DESC") | Select-Object -First 1).CollectionTime }
+        $newT = if ($NewCollectionTime) { $NewCollectionTime } else { ((Invoke-CmpSql "SELECT TOP 1 CollectionTime FROM sidata.SummaryLoad WHERE Source = 'risk-analysis' ORDER BY CollectionTime DESC") | Select-Object -First 1).CollectionTime }
         if (-not $oldT -or -not $newT) { Say 'one of the two Summary collections is not there -- nothing to compare'; continue }
         Say ("old: {0:u}   new: {1:u}" -f $oldT, $newT)
         $p = @{ o = (SqlTime $oldT); n = (SqlTime $newT) }
@@ -152,18 +152,18 @@ WITH o AS (SELECT ISNULL(ReportName,'') AS R, ISNULL(ConfigurationId,'') AS C, I
            FROM o FULL JOIN n ON o.R = n.R AND o.C = n.C AND o.T = n.T AND o.V = n.V AND o.CI = n.CI AND o.CN = n.CN
            WHERE o.R IS NULL OR n.R IS NULL OR ISNULL(o.IA, -1) <> ISNULL(n.IA, -1) OR ISNULL(o.S, -1) <> ISNULL(n.S, -1) OR ISNULL(o.W, -1) <> ISNULL(n.W, -1))
 '@
-        $per = @(Invoke-CmpSql @'
+        $per = (Invoke-CmpSql @'
 SELECT COALESCE(o.R, n.R) AS Report, ISNULL(o.N, 0) AS OldGroups, ISNULL(n.N, 0) AS NewGroups FROM
  (SELECT ISNULL(ReportName,'') AS R, COUNT(*) AS N FROM sidata.SummaryRow WHERE CollectionTime = CONVERT(datetime2(3), @o, 126) GROUP BY ReportName) o
  FULL JOIN (SELECT ISNULL(ReportName,'') AS R, COUNT(*) AS N FROM sidata.SummaryRow WHERE CollectionTime = CONVERT(datetime2(3), @n, 126) GROUP BY ReportName) n ON o.R = n.R
 ORDER BY 1
 '@ $p)
         $per | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-        $kinds = @(Invoke-CmpSql ($cte + 'SELECT Kind, COUNT(*) AS Groups FROM d GROUP BY Kind') $p)
+        $kinds = (Invoke-CmpSql ($cte + 'SELECT Kind, COUNT(*) AS Groups FROM d GROUP BY Kind') $p)
         if ($kinds.Count -eq 0) { Say 'EQUAL: every Summary group of the old run is in the new run with the same impacted asset count and scores, and nothing else.' }
         else {
             $kinds | Format-Table -AutoSize | Out-String | Write-Host
-            @(Invoke-CmpSql ($cte + ('SELECT TOP ({0}) * FROM d ORDER BY Kind, Report, Config' -f [int]$MaxDiffs)) $p) | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+            (Invoke-CmpSql ($cte + ('SELECT TOP ({0}) * FROM d ORDER BY Kind, Report, Config' -f [int]$MaxDiffs)) $p) | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
             $result.Differences += [long](($kinds | Measure-Object -Property Groups -Sum).Sum)
         }
         $result.Summary = [pscustomobject]@{ Old = $oldT; New = $newT; PerReport = $per; Kinds = $kinds }
@@ -173,7 +173,7 @@ ORDER BY 1
 
     # ---- #641 the new run's verdict per report ---------------------------------------------------------------------
     Head ("{0}: completeness per report in the new run" -f $g.ToUpperInvariant())
-    $st = @(Invoke-CmpSql "SELECT ReportName, ExpectedRows, RetrievedRows, StoredRows, State, Reason FROM sidata.RaReportStatus WHERE Grain = @g AND CollectionTime = CONVERT(datetime2(3), @t, 126) ORDER BY State, ReportName" @{ g = $g; t = (SqlTime ([datetime]$statusTime)) })
+    $st = (Invoke-CmpSql "SELECT ReportName, ExpectedRows, RetrievedRows, StoredRows, State, Reason FROM sidata.RaReportStatus WHERE Grain = @g AND CollectionTime = CONVERT(datetime2(3), @t, 126) ORDER BY State, ReportName" @{ g = $g; t = (SqlTime ([datetime]$statusTime)) })
     if ($st.Count -eq 0) { Say 'no verdicts stored for this run' } else { $st | Format-Table -AutoSize -Wrap | Out-String -Width 300 | Write-Host }
     $nc = @($st | Where-Object { $_.State -eq 'NotComplete' }); if ($nc.Count) { Say ("{0} report(s) are NOT COMPLETE in the new run: {1}" -f $nc.Count, (($nc | ForEach-Object { $_.ReportName }) -join ', ')) }
     $proofDiff = @($st | Where-Object { [string]$_.Reason -match 'bucket proof: DIFFERENT' }); if ($proofDiff.Count) { Say ("BUCKET PROOF: {0} report(s) returned different rows bucketed vs whole: {1}" -f $proofDiff.Count, (($proofDiff | ForEach-Object { $_.ReportName }) -join ', ')) }

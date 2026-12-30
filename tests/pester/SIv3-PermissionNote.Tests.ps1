@@ -121,7 +121,7 @@ BeforeAll {
     }
 }
 
-Describe 'the permission list (config/permissions.locked.json)' {
+Describe 'the permission list (config/permissions.locked.json)' -Tag 'none' {
     It 'the collection identity carries the three read-only permissions, each on its own API' {
         $graph = @($script:Cat.Apis | Where-Object { $_.ResourceAppId -eq '00000003-0000-0000-c000-000000000000' })[0]
         $mde = @($script:Cat.Apis | Where-Object { $_.ResourceAppId -eq 'fc780465-2017-40d4-a0c5-307022471b92' })[0]

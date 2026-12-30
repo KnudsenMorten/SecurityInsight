@@ -251,6 +251,28 @@ function Invoke-SIUpdaterInvardiaSelfRetry {
     } catch { Write-UpdLog ("NOTE: updater: the pending self-update could not be retried ({0}) -- next run" -f $_.Exception.Message); $null }
 }
 
+function Save-SIUpdaterHeldState {
+    <# 3.1.121: a run that ends on purpose before the update state is read (si-upd-0831: no usable registry): the web app's copy of the
+       state says it is held -- only its error and the time of this check are changed, and only while the row stays within its 400
+       characters; the next normal run writes the whole row again. Never throws. #>
+    param($Store, [Parameter(Mandatory)][string]$Text)
+    if (-not $Store -or -not $Store.Invoke) { return $false }
+    $sql = @'
+IF OBJECT_ID('cfg.InstallState') IS NOT NULL
+BEGIN
+    SET XACT_ABORT ON;
+    BEGIN TRAN;
+    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'UpdateState' AND ISJSON(Value) = 1)
+        UPDATE cfg.InstallState SET Value = JSON_MODIFY(JSON_MODIFY(Value, '$.error', @E), '$.lastCheckUtc', @T), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By
+         WHERE Name = N'UpdateState' AND LEN(JSON_MODIFY(JSON_MODIFY(Value, '$.error', @E), '$.lastCheckUtc', @T)) <= 400;
+    ELSE IF NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'UpdateState')
+        INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'UpdateState', JSON_MODIFY(JSON_MODIFY(N'{}', '$.lastCheckUtc', @T), '$.error', @E), NULL, @By);
+    COMMIT;
+END
+'@
+    try { $null = & $Store.Invoke $sql ([ordered]@{ E = $Text; T = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); By = 'caj-si-updater' }) 'nonquery'; $true } catch { $false }
+}
+
 function Save-SIUpdaterInvardiaStateRow {
     <# The compact update state into cfg.InstallState 'UpdateState' (the web app's Settings page reads it). #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][string]$Json)

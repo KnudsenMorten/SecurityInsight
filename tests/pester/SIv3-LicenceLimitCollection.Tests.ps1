@@ -20,7 +20,7 @@ BeforeAll {
     }
 }
 
-Describe '#474 the device limit, in plain words' {
+Describe '#474 the device limit, in plain words' -Tag 'none' {
     It 'under 90 %: ok, no warning words' {
         $s = Get-SILicenceLimitState -Limit 250 -Devices 200
         $s.State | Should -Be 'ok'

@@ -28,8 +28,8 @@
                                                                    while a support session is open (just in time).
       Just-in-time support grant                     both levels:  Storage Queue Data Message Sender on the queue
                                                                    si-support-requests ONLY -- the queue starts the support
-                                                                   grant job; the app holds no right on any job (a right an
-                                                                   earlier release gave on caj-si-support-grant is removed)
+                                                                   grant job; no right on a job is given (one an earlier
+                                                                   release gave is kept)
 
     An install that still gives the Support app STANDING admin (db_owner, a member of the SQL admin group) from an earlier
     release: the update takes db_owner away once the just-in-time grant reads back, and Invardia support removes the group
@@ -40,7 +40,8 @@
     registrations) is gone from this script: the Support app never administers the database. -LegacyStandingAccess is refused.
 
     -Remove takes every one of these away again (the group membership, its own database users, the consent and the
-    ownership): the CUSTOMER's off-switch for the Support app (framework section 4.1a).
+    ownership): the CUSTOMER's off-switch for the Support app (framework section 4.1a). Only -Remove takes a right away: a
+    run at another level gives what is missing and says what it kept.
     -WhatIf shows the plan and changes nothing. A grant this account cannot make is printed as a ready-to-run task for
     someone who can, and the script exits 1; nothing is half-done silently.
 
@@ -127,12 +128,17 @@ function Invoke-Graph([string]$Method, [string]$Url, $Body) {
 
 # ---- the support app's service principal ----
 $sp = @((Invoke-Graph Get "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$AppId'&`$select=id,appId,displayName").value)[0]
+# 3.1.121: -Remove when the app is already deleted from Entra: its roles and memberships went with it; its database users did not
+# (they are found by the client id) -- the database part runs
+$spGone = $false
+if (-not $sp -and $Remove) { $spGone = $true; $sp = [pscustomobject]@{ id = ''; appId = $AppId; displayName = 'Invardia Support app (already deleted in Entra)' } }
 if (-not $sp) { throw "No service principal for app $AppId in this tenant -- create the Invardia Support app first (New-InvardiaSupportApp.ps1)." }
 Write-Host ('SecurityInsight -- {0} support access for "{1}" ({2}){3}' -f $(if ($Remove) { 'REMOVING' } else { $Level }), $sp.displayName, $AppId, $(if ($WhatIfPreference) { ' -- plan only (-WhatIf)' } else { '' }))
 
 # ---- 1. Key Vault ----
 $kvName = [string]$global:SI_KeyVaultName
-if ($kvName) {
+if ($spGone) { Show 'gone' 'the app is deleted in Entra: its Azure roles, group membership and ownerships are gone with it -- its users in the databases are removed here' }
+elseif ($kvName) {
     $kv = Get-SIKeyVault -VaultName $kvName -ErrorAction SilentlyContinue
     if (-not $kv) { Show 'MISSING' "Key Vault $kvName not found"; $failed++ }
     else {
@@ -146,12 +152,14 @@ if ($kvName) {
                     # #564: the write's own error is kept; the hand-over is a portal path (a customer has no az CLI)
                     catch { $failed++; Show 'FAILED' ("$role on $kvName -- " + $_.Exception.Message); $tasks.Add(('# Azure role "{1}" on "{2}" for the Invardia support app ({0}) -- Azure portal: Key vaults > {3} > Access control (IAM) > Add > Add role assignment > {1}' -f $sp.id, $role, $kv.ResourceId, $kvName)) }
                 } else { Show 'plan' "grant $role on $kvName" }
-            } elseif (-not $should -and $have.Count) {
+            } elseif ($Remove -and $have.Count) {
                 if ($PSCmdlet.ShouldProcess("$role on $kvName", 'remove')) {
                     try { Remove-SIRoleAssignment -ObjectId $sp.id -Scope $kv.ResourceId -RoleDefinitionName $role | Out-Null; Show 'removed' "$role on $kvName" }
                     catch { $failed++; Show 'FAILED' ("remove $role on $kvName -- " + $_.Exception.Message); $tasks.Add(('# remove Azure role "{1}" on "{2}" from the Invardia support app ({0}) -- Azure portal: Key vaults > {3} > Access control (IAM) > Role assignments > {1} > Remove' -f $sp.id, $role, $kv.ResourceId, $kvName)) }
                 } else { Show 'plan' "remove $role on $kvName" }
             } elseif ($should) { Show 'present' "$role on $kvName" }
+            # #1832: another level never takes a right away -- said, with how the customer ends it
+            elseif ($have.Count) { Show 'kept' "$role on $kvName (from another level; to end it: run this with -Remove, then again at the level you want)" }
         }
     }
 } else { Show 'skipped' 'no Key Vault in this install (SI_KeyVaultName)' }
@@ -159,6 +167,11 @@ if ($kvName) {
 # ---- 2. Pro database(s) ----
 $sqlServer = [string]$inst.Server   # DATA-SI3-B004: the install's database as resolved above
 $dbs = @(@([string]$inst.Database, [string]$global:SI_LedgerDatabase, [string]$global:SI_Pro_DataSqlDatabase) | Where-Object { $_ } | Select-Object -Unique)
+# 3.1.121: -Remove names what it could not look at: an install record that is not readable, or names no identity database
+if ($Remove -and -not ([string]$inst.Settings['SI_LedgerDatabase']).Trim()) {
+    $failed++; Show 'UNKNOWN' 'the identity database: the install record could not be read or does not name it -- the support user in it was not looked for'
+    $tasks.Add(('# SQL server {0}: run this again when the install record names the identity database, or drop the user of the application {1} in that database as the SQL Entra admin' -f $sqlServer, $AppId))
+}
 if ($sqlServer -and $dbs.Count) {
     $short = $sqlServer.Split('.')[0]
     $srv = @(Get-SIArmResource -ResourceType 'Microsoft.Sql/servers' -Name $short -ErrorAction SilentlyContinue)[0]
@@ -193,7 +206,7 @@ if ($sqlServer -and $dbs.Count) {
     # away ONLY by -Remove. Without it, it is only READ: a standing membership still there is said, with who
     # removes it (the update never adds it; Invardia support's Remove-SISupportStandingAccess takes it away). The server's
     # own Entra admin (the group) is never changed here.
-    if ($admin -and $admin.properties) {
+    if ($admin -and $admin.properties -and -not $spGone) {
         $isGroup = ([string]$admin.properties.administratorType -eq 'ActiveDirectory') -and $admin.properties.sid
         $grpId = [string]$admin.properties.sid
         $grp = $null; if ($isGroup) { try { $grp = Invoke-Graph Get "https://graph.microsoft.com/v1.0/groups/${grpId}?`$select=id,displayName" $null } catch { } }
@@ -240,8 +253,8 @@ if ($sqlServer -and $dbs.Count) {
 # This script IS the customer's consent: its level is recorded in each product database (cfg.SupportConsent, Source
 # customer), with the Support app's standing READ-ONLY role and the signed procedures the support grant job opens and closes
 # its access through -- at most at this level, for at most 8 hours. Plus its ONE Azure role for the support grant: Storage
-# Queue Data Message Sender on the queue si-support-requests (#1154: the queue starts the job; no right on the job -- one an
-# earlier release gave is removed). Nothing of the access above is changed here. -Remove takes the consent and the role away.
+# Queue Data Message Sender on the queue si-support-requests (#1154: the queue starts the job; no right on the job is given
+# -- one an earlier release gave is kept, #1832). Nothing of the access above is changed here. -Remove takes the consent and the role away.
 # #1151 SEC-01: the tables, the signed procedures and the Support app's read-only user are put in place HERE first, by the
 # support grant's own admin steps (engine\pro-settings\SI-SupportGrantSql.ps1 -- shipped in both editions, the release's own
 # procedure text), then the consent, then the read-back.
@@ -311,23 +324,16 @@ if ($sqlServer -and $dbs.Count) {
     $sgRg = [string]$global:SI_Bootstrap_ResourceGroupName
     $sgAcct = [string]$global:SI_StorageAccount
     $sgScopes = @()
-    if ($sgAcct) { $a = @(Get-SIArmResource -ResourceType 'Microsoft.Storage/storageAccounts' -Name $sgAcct -ErrorAction SilentlyContinue)[0]; if ($a) { $sgScopes += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Scope = ($a.ResourceId + '/queueServices/default/queues/si-support-requests'); Keep = $true } } }
-    # #1154 (framework §5.5): the job is STARTED BY ITS QUEUE -- the Support app holds NO right on it. A start right an earlier
-    # release gave (Container Apps Jobs Operator) is REMOVED here at both levels, never granted (a start right alone accepts a
-    # container override, i.e. a command of its own as the engine identity). The update moves the job to its queue first.
+    if ($sgAcct -and -not $spGone) { $a = @(Get-SIArmResource -ResourceType 'Microsoft.Storage/storageAccounts' -Name $sgAcct -ErrorAction SilentlyContinue)[0]; if ($a) { $sgScopes += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Scope = ($a.ResourceId + '/queueServices/default/queues/si-support-requests'); Keep = $true } } }
+    # #1154 (framework §5.5): the job is STARTED BY ITS QUEUE -- no right on it is ever given. #1832: a start right an earlier
+    # release gave (Container Apps Jobs Operator) is KEPT; only -Remove, the customer's off-switch, takes it away.
     $j = @(Get-SIArmResource -ResourceType 'Microsoft.App/jobs' -Name 'caj-si-support-grant' -ErrorAction SilentlyContinue)[0]
-    $jTrigger = ''
-    if ($j) {
-        $sgScopes += [pscustomobject]@{ Role = 'Container Apps Jobs Operator'; Scope = [string]$j.ResourceId; Keep = $false }
-        try { $jTrigger = [string](@(Get-SIArmResource -ResourceId ([string]$j.ResourceId) -ApiVersion '2025-07-01' -ErrorAction Stop)[0].Properties.configuration.triggerType) } catch { $jTrigger = '' }
-    }
+    if ($j -and -not $spGone) { $sgScopes += [pscustomobject]@{ Role = 'Container Apps Jobs Operator'; Scope = [string]$j.ResourceId; Keep = $false } }
     foreach ($s in $sgScopes) {
         $have = @(Get-SIAzRoleAssignment -ObjectId $sp.id -Scope $s.Scope -RoleDefinitionName $s.Role -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Scope).TrimEnd('/') -ieq $s.Scope.TrimEnd('/') })
         if (-not $s.Keep) {
             if (-not $have.Count) { Show 'ok' ("no {0} on {1} -- support asks through its queue only" -f $s.Role, ($s.Scope -split '/')[-1]); continue }
-            # support never loses its way in: the start right goes only once the queue starts the job (-Remove, the customer's
-            # off-switch, takes it away whatever the trigger)
-            if (-not $Remove -and $jTrigger -ne 'Event') { Show 'kept' ("{0} on {1} -- until the update moves the job to its queue (its trigger is {2} today); run this again after the update" -f $s.Role, ($s.Scope -split '/')[-1], $(if ($jTrigger) { $jTrigger } else { 'not readable' })); continue }
+            if (-not $Remove) { Show 'kept' ("{0} on {1} (an earlier release gave it; -Remove takes it away)" -f $s.Role, ($s.Scope -split '/')[-1]); continue }
             if ($PSCmdlet.ShouldProcess("$($s.Role) on $(($s.Scope -split '/')[-1])", 'remove (support asks through its queue only)')) {
                 try { Remove-SIRoleAssignment -ObjectId $sp.id -Scope $s.Scope -RoleDefinitionName $s.Role | Out-Null; Show 'removed' ("{0} on {1} -- support asks through its queue only" -f $s.Role, ($s.Scope -split '/')[-1]) }
                 catch { $failed++; Show 'FAILED' ("remove {0} -- {1}" -f $s.Role, $_.Exception.Message); $tasks.Add(('# remove Azure role "{0}" on "{1}" from the Invardia support app ({2}) -- Azure portal: the job > Access control (IAM) > Role assignments > {0} > Remove' -f $s.Role, $s.Scope, $sp.id)) }
@@ -349,8 +355,8 @@ if ($sqlServer -and $dbs.Count) {
 }
 
 # ---- 3. owner of SI's app registrations ----
-$apps = @(@([string]$global:SI_SPN_AppId, $ManagementAppId) | Where-Object { $_ } | Select-Object -Unique)
-if (-not $apps.Count) { Show 'skipped' 'no SI app registration in this install (managed identity, no web app id given)' }
+$apps = @(@([string]$global:SI_SPN_AppId, $ManagementAppId) | Where-Object { $_ -and -not $spGone } | Select-Object -Unique)
+if (-not $apps.Count -and -not $spGone) { Show 'skipped' 'no SI app registration in this install (managed identity, no web app id given)' }
 foreach ($a in $apps) {
     $app = $null; try { $app = Invoke-Graph Get "https://graph.microsoft.com/v1.0/applications(appId='$a')?`$select=id,displayName" $null } catch { }
     if (-not $app) {

@@ -230,6 +230,9 @@ function Wait-SIAcrBuilds {
         (-Beat { param($What) }; default Invoke-SIUpdaterLockBeat when it is loaded -- on this thread, never a runspace), and
         -Log gets one plain line at most every -LineEveryMinutes (5): "<What>: waiting for the image build, <N> min".
         -What: what is built (default: the images). A beat that fails never fails the wait.
+        3.1.123: a registry that is not there any more ends the wait: when no build can be read, the registry itself is asked, and
+        Azure answering "not found" at three polls in a row = every open build is Error (before: the whole -TimeoutMinutes
+        was waited, per image, for builds that could never be read). A read that fails in another way is no such answer.
     #>
     param([scriptblock]$Rest, [scriptblock]$Az, [Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Builds,
           [int]$TimeoutMinutes = 30, [int]$PollSeconds = 15, [scriptblock]$Log, [string]$SubscriptionId, [string]$ResourceGroup,
@@ -242,15 +245,16 @@ function Wait-SIAcrBuilds {
     $reg = $null
     try { $Rest = Resolve-SIFastRollRest -Rest $Rest -SubscriptionId $SubscriptionId; $reg = Get-SIAcrRegistry -Rest $Rest -SubscriptionId $SubscriptionId -AcrName $AcrName -ResourceGroup $ResourceGroup }
     catch { if ($Log) { & $Log ("the registry {0} could not be read ({1}) -- the builds are not known" -f $AcrName, $_.Exception.Message) }; foreach ($b in @($Builds | Where-Object { $_.Status -notin $script:SIAcrDone })) { $b.Status = 'Error' }; return $Builds }
-    $deadline = [datetime]::UtcNow.AddMinutes($TimeoutMinutes)
+    $deadline = [datetime]::UtcNow.AddMinutes($TimeoutMinutes); $gone = 0
     while ($true) {
+        $read = $false
         foreach ($b in @($Builds | Where-Object { $_.Status -notin $script:SIAcrDone })) {
             if (-not $b.RunId) {
                 $b.RunId = Find-SIAcrRunId -Rest $Rest -Registry $reg -Image $b.Image
                 if (-not $b.RunId) { continue }
             }
             $s = Get-SIAcrRunStatus -Rest $Rest -Registry $reg -RunId $b.RunId
-            if ($s) { $b.Status = $s }
+            if ($s) { $b.Status = $s; $read = $true }
             if ($b.Status -in $script:SIAcrDone) {
                 if ($Log) { & $Log ("build {0}: {1} after {2:N0}s" -f $b.Image, $b.Status, ([datetime]::UtcNow - $b.Started).TotalSeconds) }
                 if ($b.Status -ne 'Succeeded') {
@@ -261,6 +265,15 @@ function Wait-SIAcrBuilds {
             }
         }
         if (-not @($Builds | Where-Object { $_.Status -notin $script:SIAcrDone }).Count) { break }
+        if ($read) { $gone = 0 }
+        else {
+            try { if (Invoke-SIRestJson -Rest $Rest -Uri (Get-SIArmUri -Path $reg.Id -ApiVersion (Get-SIAcrRegistryApi)) -AllowNotFound -What 'the container registry') { $gone = 0 } else { $gone++ } } catch { $gone = 0 }
+            if ($gone -ge 3) {
+                if ($Log) { & $Log ('{0}: the container registry is not there any more (asked three times) -- its builds are not waited for' -f $waitWhat) }
+                foreach ($b in @($Builds | Where-Object { $_.Status -notin $script:SIAcrDone })) { $b.Status = 'Error' }
+                break
+            }
+        }
         if ([datetime]::UtcNow -ge $deadline) {
             foreach ($b in @($Builds | Where-Object { $_.Status -notin $script:SIAcrDone })) { $b.Status = 'Timeout' }
             break

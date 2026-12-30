@@ -88,7 +88,9 @@ DeviceTvmSoftwareInventory
 | project DeviceId, SoftwareVendor, SoftwareName
 | summarize Pairs = make_set(strcat(tolower(SoftwareVendor), '/', tolower(SoftwareName))) by DeviceId
 '@
-        $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine 'DefenderGraph' -ErrorAction Stop)
+        $o = @{}
+        $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine 'DefenderGraph' -Outcome $o -ErrorAction Stop)
+        if (Test-SIHuntingUnread -Message ([string]$o['Error'])) { throw [string]$o['Error'] }
         foreach ($r in $rows) {
             $key = ([string]$r.DeviceId).ToLower()
             $idx[$key] = @($r.Pairs)
@@ -98,7 +100,7 @@ DeviceTvmSoftwareInventory
         Write-Verbose ('Build-SITvmSoftwareIndex: {0} devices in {1} ms' -f $idx.Count, $sw.ElapsedMilliseconds)
     } catch {
         Write-Warning ('Build-SITvmSoftwareIndex failed: {0}' -f $_.Exception.Message)
-        $script:SIRuleIndexes.BuildStats['tvmSoftware'] = @{ Built=$false; Error=$_.Exception.Message }
+        $script:SIRuleIndexes.BuildStats['tvmSoftware'] = @{ Built=$false; Error=$_.Exception.Message; Unread='the installed software (every software rule)'; UnreadWhole=$true }
     }
 }
 
@@ -417,7 +419,7 @@ Resources
 | project id, tags, subscriptionId, resourceGroup
 | order by id asc
 "@
-        $resCount = 0
+        $resCount = 0; $resUnread = $false
         if ($IncludeResources) {
             try {
                 $resPage = @(Get-SIArgPaged -Query $resKql)
@@ -443,6 +445,7 @@ Resources
                     }
                 }
             } catch {
+                $resUnread = $true
                 Write-Warning ('resource tags could not be read (the resource group, subscription and management group tags are still indexed): {0}' -f $_.Exception.Message)
             }
         }
@@ -453,13 +456,16 @@ Resources
         $subRead = @($subs | Where-Object { $null -ne $_ }).Count; $rgRead = @($rgs | Where-Object { $null -ne $_ }).Count
         $script:SIRuleIndexes.BuildStats['parentChain'] = @{ Built=$true; Rows=$idx.Count; Ms=$sw.ElapsedMilliseconds; Levels=$levels
                                                               ManagementGroups=$mgCount; Subscriptions=$subRead; ResourceGroups=$rgRead }
+        # the subscription, resource group or resource tags refused: said on the run (management groups need their own right and stay a warning)
+        $tagUnread = @(@($levels.Keys | Where-Object { $_ -in 'subscription', 'resourceGroup' -and -not $levels[$_] }) + @(if ($resUnread) { 'resource' }))
+        if ($tagUnread.Count) { $script:SIRuleIndexes.BuildStats['parentChain']['Unread'] = ('the Azure tags of: {0}' -f ($tagUnread -join ', ')); $script:SIRuleIndexes.BuildStats['parentChain']['UnreadWhole'] = ($tagUnread.Count -ge 2 + [int][bool]$IncludeResources) }
         # ONE line per collection, so a live run proves the read without a database read
         $line = 'inherited tags: {0} management group(s), {1} subscription(s), {2} resource group(s) read (tenant-wide)' -f $mgCount, $subRead, $rgRead
         if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $line } else { Write-Host ('[INFO] ' + $line) }
         Write-Verbose ('Build-SIParentResourceChainIndex: subs={0} rgs={1} resources={2} total={3} mg-read={4} in {5} ms' -f $subCount, $rgCount, $resCount, $idx.Count, $levels['managementGroup'], $sw.ElapsedMilliseconds)
     } catch {
         Write-Warning ('Build-SIParentResourceChainIndex failed: {0}' -f $_.Exception.Message)
-        $script:SIRuleIndexes.BuildStats['parentChain'] = @{ Built=$false; Error=$_.Exception.Message }
+        $script:SIRuleIndexes.BuildStats['parentChain'] = @{ Built=$false; Error=$_.Exception.Message; Unread='the Azure tags'; UnreadWhole=$true }
     }
 }
 
@@ -523,6 +529,7 @@ function Build-SIEgKustoQuerySets {
     $sets = @{}
     $count = 0
     $skipped = 0
+    $unreadRules = 0
     try {
         $siRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
         . (Join-Path $siRoot 'engine\asset-profiling\shared\HuntingQuery.ps1')
@@ -550,7 +557,9 @@ function Build-SIEgKustoQuerySets {
                     $kql = [string]$spec.query
                     if ([string]::IsNullOrWhiteSpace($kql)) { continue }
                     try {
-                        $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine 'DefenderGraph' -ErrorAction Stop)
+                        $o = @{}
+                        $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine 'DefenderGraph' -Outcome $o -ErrorAction Stop)
+                        if (Test-SIHuntingUnread -Message ([string]$o['Error'])) { $unreadRules++; throw [string]$o['Error'] }
                         $set = New-Object System.Collections.Generic.HashSet[string]
                         foreach ($r in $rows) {
                             # Try common id fields the query might project
@@ -570,12 +579,13 @@ function Build-SIEgKustoQuerySets {
         }
         $script:SIRuleIndexes.kustoSets = $sets
         $stats = @{ Built=$true; Rows=$count; Ms=$sw.ElapsedMilliseconds }
+        if ($unreadRules -gt 0) { $stats['Unread'] = ('{0} Exposure Graph rule(s)' -f $unreadRules); $stats['UnreadWhole'] = ($count -eq 0 -and $unreadRules -gt 1) }   # one rule alone never makes the run partial
         if ($skipped -gt 0) { $stats['SkippedByOsClass'] = $skipped }
         $script:SIRuleIndexes.BuildStats['kustoSets'] = $stats
         Write-Verbose ('Build-SIEgKustoQuerySets: {0} per-rule sets in {1} ms (skipped {2} via osPlatformScope)' -f $count, $sw.ElapsedMilliseconds, $skipped)
     } catch {
         Write-Warning ('Build-SIEgKustoQuerySets failed: {0}' -f $_.Exception.Message)
-        $script:SIRuleIndexes.BuildStats['kustoSets'] = @{ Built=$false; Error=$_.Exception.Message }
+        $script:SIRuleIndexes.BuildStats['kustoSets'] = @{ Built=$false; Error=$_.Exception.Message; Unread='the Exposure Graph rules'; UnreadWhole=$true }
     }
 }
 

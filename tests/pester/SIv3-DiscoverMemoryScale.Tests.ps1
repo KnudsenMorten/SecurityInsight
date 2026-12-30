@@ -21,7 +21,7 @@ BeforeAll {
     }
 }
 
-Describe 'a tiny tenant goes through the same streaming path as the large one' {
+Describe 'a tiny tenant goes through the same streaming path as the large one' -Tag 'none' {
     It '<Engine>: nothing held at the end of discovery, every record handed over, the parts written' -TestCases @(
         @{ Engine = 'identity'; Scale = 0.0005 }
         @{ Engine = 'endpoint'; Scale = 0.001 }

@@ -25,13 +25,11 @@
 
 if (-not (Get-Command -Name Get-SIItemValue -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-Conditions.ps1') }
 
-$script:SIAzureTypePattern = '(microsoft\.[a-z0-9]+/[a-z0-9/]+)'
-
 function ConvertTo-SIArmTypeName {
     <# PURE. A resource type or an Exposure Graph node label ('microsoft.web/sites_webapp') -> the lower-case ARM type; ''. #>
     param([AllowNull()][AllowEmptyString()][string]$Type)
     if ([string]::IsNullOrWhiteSpace($Type)) { return '' }
-    $m = [regex]::Match($Type.Trim().ToLowerInvariant(), $script:SIAzureTypePattern)
+    $m = [regex]::Match($Type.Trim().ToLowerInvariant(), '(microsoft\.[a-z0-9]+/[a-z0-9/]+)')
     if ($m.Success) { return $m.Groups[1].Value.TrimEnd('/') }
     return ''
 }

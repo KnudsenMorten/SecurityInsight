@@ -34,7 +34,7 @@ BeforeAll {
     }
 }
 
-Describe '<Rel>' -ForEach $script:Files {
+Describe '<Rel>' -Tag 'none' -ForEach $script:Files {
     It 'every Resource Graph query sorts' {
         $qs = Get-ArgQueries (Join-Path $script:SIRoot $Rel)
         $qs.Count | Should -BeGreaterOrEqual $Min

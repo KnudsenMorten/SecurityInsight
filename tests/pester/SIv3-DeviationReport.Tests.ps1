@@ -35,7 +35,7 @@ BeforeAll {
     }
 }
 
-Describe 'the shared fixture: the PowerShell report and the web app read the same rows the same way' {
+Describe 'the shared fixture: the PowerShell report and the web app read the same rows the same way' -Tag 'none' {
     It 'gives exactly the expected rows, in order, column for column' {
         $f = $script:Fixture
         $rows = @(Get-SIDeviationReport -Settings @($f.settings) -Catalog @($f.catalog) -Documents @($f.documents) -Templates @($f.templates) `

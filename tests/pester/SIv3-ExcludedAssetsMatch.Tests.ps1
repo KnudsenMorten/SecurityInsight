@@ -31,7 +31,7 @@ BeforeAll {
     function script:Active([string[]]$Assets) { @{ IncludeDisabled = $true; Tiers = @(0, 1, 2, 3); ExcludedAssets = @($Assets); ExcludedAssetTags = @(); ExcludedIpRanges = @(); Apply = @{ excludedAssets = $true } } }
 }
 
-Describe 'the excluded-assets test of a CI (pure)' {
+Describe 'the excluded-assets test of a CI (pure)' -Tag 'database' {
     It 'an exact entry: the CI id and the asset name as before, first; then display name, application id and every provider id' {
         $p = Get-RAScopeCiPredicate -Active (Active @('SkyKick Cloud Backup', '2ad54b9f-0000-0000-0000-000000000001'))
         $d = 'dynamic(["skykick cloud backup", "2ad54b9f-0000-0000-0000-000000000001"])'

@@ -53,7 +53,7 @@ BeforeAll {
     $script:InB = "/subscriptions/$($script:SubB)/resourceGroups/rg-b/providers/Microsoft.Compute/virtualMachines/vm1"
 }
 
-Describe '#430 hasAzureTagDirectOrParent -- the subscription tag reaches every resource below it' {
+Describe '#430 hasAzureTagDirectOrParent -- the subscription tag reaches every resource below it' -Tag 'none' {
     It 'the index was built from the three Resource Graph queries' {
         (Get-SIRuleIndex -Name 'BuildStats')['parentChain'].Built | Should -BeTrue
     }

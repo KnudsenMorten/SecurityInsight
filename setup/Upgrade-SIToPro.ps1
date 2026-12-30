@@ -77,6 +77,7 @@ $solRoot = Split-Path -Parent $PSScriptRoot
 
 # DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's hosting and settings from its DATABASE -- never a settings file
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SettingStoreCurrent.ps1'))
 if (-not (Get-Command -Name Get-SISetupAzureContext -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
 if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure -SubscriptionId $SubscriptionId }
 $inst = Get-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $(if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }) -ResourceGroupName $ResourceGroupName -Script 'Upgrade-SIToPro'
@@ -102,6 +103,7 @@ if (-not $Apply) {
     return
 }
 
+Assert-SISettingStoreCurrent -Store $inst.Store   # 3.1.121: an install not updated yet -- one plain line, before the updater job is touched
 $install = @{} + $plan.Args
 $install['JobName'] = $JobName
 # the updater job reads the install's database (its ring, its switches, the recorded edition)

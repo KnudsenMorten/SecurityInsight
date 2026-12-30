@@ -73,7 +73,7 @@ AfterAll {
 }
 
 # ======================================================================================================================
-Describe 'the asset-tagging ENGINE started directly is report only unless told to write (real engine, child process)' {
+Describe 'the asset-tagging ENGINE started directly is report only unless told to write (real engine, child process)' -Tag 'none' {
     BeforeAll { $script:Eng = New-EngineInstall }
     It 'nothing asked for = REPORT ONLY, and it says how to write' {
         $r = Invoke-Engine -Root $script:Eng

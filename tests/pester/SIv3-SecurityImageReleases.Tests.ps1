@@ -40,7 +40,7 @@ BeforeAll {
     }
 }
 
-Describe 'SEC-RELEASE-TIMELINE-1: the updater records the security image release overview' {
+Describe 'SEC-RELEASE-TIMELINE-1: the updater records the security image release overview' -Tag 'none' {
     It 'keeps only SecurityInsight''s released rows, never the four-part number, newest first, unreadable times left out' {
         $p = ConvertFrom-SISecurityImageReleaseAnswer -Answer (& $script:Answer) -NowUtc $script:Now
         $p.Ok | Should -BeTrue

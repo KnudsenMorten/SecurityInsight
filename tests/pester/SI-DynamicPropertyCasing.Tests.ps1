@@ -32,7 +32,7 @@ BeforeAll {
     $script:LockedYaml = Get-Content -Raw -LiteralPath (Join-Path (Join-Path $script:SIRoot 'risk-analysis-detection') 'RiskAnalysis_Queries_Locked.yaml')
 }
 
-Describe 'the role-scope property is spelled the way the data spells it' {
+Describe 'the role-scope property is spelled the way the data spells it' -Tag 'none' {
 
     # 🪤 -CMatch, NOT -Match. `Should -Match` is CASE-INSENSITIVE, so a guard against a lowercase
     # spelling written with -Match also matches the corrected uppercase one -- a case-sensitivity

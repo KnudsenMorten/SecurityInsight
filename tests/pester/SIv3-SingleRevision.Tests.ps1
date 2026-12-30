@@ -95,7 +95,7 @@ BeforeAll {
     $script:RunWait = { param($W) Invoke-SISingleRevision -Arm (New-WorldArm $W) -SubscriptionId 'sub' -ResourceGroup 'rg' -PollSeconds 1 -WaitSeconds 20 -ReadyWaitSeconds 20 -Sleep { } }
 }
 
-Describe 'Invoke-SISingleRevision (setup/_shared/SI-SingleRevision.ps1)' {
+Describe 'Invoke-SISingleRevision (setup/_shared/SI-SingleRevision.ps1)' -Tag 'none' {
     It 'Multiple mode with 2 active revisions -> Single, ONE PATCH, the old revision deactivated, read back' {
         $w = New-World
         $w.Apps['ca-si-management'] = New-App 'ca-si-management' -Mode 'Multiple' -Traffic @([pscustomobject]@{ latestRevision = $true; weight = 100 })

@@ -63,7 +63,8 @@ function Invoke-SITagging {
         # its audit rows at once -- the raw answer is never held as one list beside them. A read that fails adds nothing
         # (as before: the rows of a failed read are dropped).
         $ruleActivity = New-Object System.Collections.Generic.List[object]
-        $ruleOk = Invoke-SIHuntingQuery -Query $rule.Query -QueryEngine $rule.QueryEngine -OnRestart { $ruleActivity.Clear() } -OnRows {
+        $ruleOut = @{}
+        $ruleOk = Invoke-SIHuntingQuery -Query $rule.Query -QueryEngine $rule.QueryEngine -Outcome $ruleOut -OnRestart { $ruleActivity.Clear() } -OnRows {
             param($part)
             foreach ($row in @($part)) {
                 if ($null -eq $row) { continue }
@@ -89,7 +90,11 @@ function Invoke-SITagging {
                 })
             }
         }
-        if (-not $ruleOk) { $ruleActivity.Clear() }
+        if (-not $ruleOk) {
+            $ruleActivity.Clear(); $stats.QueryFailed++
+            Write-Warning ('     the rule could not be read ({0}) -- its candidates are not known this run' -f [string]$ruleOut['Error'])
+            continue
+        }
         if ($ruleActivity.Count -eq 0) {
             Write-SIInfo '     -> 0 rows (no candidates / all already tagged via leftanti)'
             continue
@@ -217,6 +222,6 @@ function Invoke-SITagging {
         Rules         = $rules.Count
         WouldApply    = $stats.WouldApply
         Rejected      = $stats.Rejected
-        Summary       = ('{0} rule(s) -- {1} would-apply rows logged to SI_AssetTagActivity_CL ({2} rejected for non-Test mode -- v2.2 is read-only)' -f $rules.Count, $stats.WouldApply, $stats.Rejected)
+        Summary       = ('{0} rule(s) -- {1} would-apply rows logged to SI_AssetTagActivity_CL ({2} rejected for non-Test mode -- v2.2 is read-only)' -f $rules.Count, $stats.WouldApply, $stats.Rejected) + $(if ($stats.QueryFailed) { '; {0} rule(s) could not be read' -f $stats.QueryFailed } else { '' })
     }
 }

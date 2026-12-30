@@ -38,7 +38,7 @@ BeforeAll {
     $script:AwsId = '/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-mc/providers/microsoft.security/securityconnectors/aws-prod/securityentitydata/aws-ec2-instance-i-0abc-eu-west-1'
 }
 
-Describe 'the data model stays valid with the new sources' {
+Describe 'the data model stays valid with the new sources' -Tag 'none' {
     It 'Test-SIDataModel finds no problem; the two field catalogs stay identical' {
         (Test-SIDataModel -Model $script:Model) -join "`n" | Should -BeNullOrEmpty
         # the web app's copy is compared only where Test-Path finds it (the Community payload has no web app)

@@ -34,15 +34,16 @@ $__siCertFile = Join-Path $PSScriptRoot 'Find-SICertificate.ps1'
 if ((Test-Path -LiteralPath $__siCertFile) -and -not (Get-Command -Name Get-SICertificateFromStore -ErrorAction SilentlyContinue)) { . $__siCertFile }
 
 function Test-SIPlatformConfigDisabled {
-    <# True when this process must not use the machine's internal platform configuration: SI_PLATFORM_CONFIG = off
-       (the guided install sets it for its run -- live 2026-10-06 on the development machine the platform's subscription was used). #>
-    [string]([Environment]::GetEnvironmentVariable('SI_PLATFORM_CONFIG')) -match '^(?i)(off|0|false|no|disabled)$'
+    <# True when this process must not use the machine's internal platform configuration: $global:SI_PlatformConfigOff
+       (the guided install sets it for its run -- live 2026-10-06 on the development machine the platform's subscription was used).
+       DATA-SI3-043: a flag of the run in this process, never an environment value (it was SI_PLATFORM_CONFIG = off). #>
+    [bool](Get-Variable -Name SI_PlatformConfigOff -Scope Global -ValueOnly -ErrorAction Ignore)
 }
 
 function Find-SIPlatformConfigPath {
     <# bootstrap\platform-config.json, walking up from -Start (the framework's own rule). $null when there is none. #>
     param([string]$Start = $PSScriptRoot)
-    # SI_PLATFORM_CONFIG=off: this run must not use the machine's platform (the guided install sets it for its run)
+    # $global:SI_PlatformConfigOff: this run must not use the machine's platform (the guided install sets it for its run)
     if (Test-SIPlatformConfigDisabled) { return $null }
     $cur = $Start
     while ($cur) {

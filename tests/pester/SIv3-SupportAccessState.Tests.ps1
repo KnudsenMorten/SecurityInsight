@@ -58,7 +58,7 @@ BeforeAll {
     }
 }
 
-Describe 'the state: what the Support app holds NOW, read from the install' {
+Describe 'the state: what the Support app holds NOW, read from the install' -Tag 'none' {
     It 'read: no grant open, the read-only user present and in its role in every database' {
         $s = ConvertTo-SISupportAccessState -Status (Status @((Row 'pro'), (Row 'ledger')))
         $s.Wire.level | Should -Be 'read'; $s.Wire.readUser | Should -BeTrue
@@ -151,7 +151,7 @@ Describe 'the extra heartbeat: started from the grant job the way the pipeline r
         $old = @{}; foreach ($n in 'SI_JOBS_SUBSCRIPTIONID', 'SI_JOBS_RESOURCEGROUP', 'SI_FLOW_SUBSCRIPTIONID', 'SI_FLOW_RESOURCEGROUP') { $old[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
         try {
             $a = Start-SISupportAccessHeartbeat -Arm { param($m, $p, $b) throw 'not called' }
-            $a.Started | Should -BeFalse; $a.Why | Should -Match 'SI_JOBS_SUBSCRIPTIONID'
+            $a.Started | Should -BeFalse; $a.Why | Should -Match 'jobsSubscriptionId|names no subscription'
         } finally { foreach ($n in $old.Keys) { [Environment]::SetEnvironmentVariable($n, $old[$n]) } }
         (Start-SISupportAccessHeartbeat -Arm { param($m, $p, $b) $null } -SubscriptionId 's' -ResourceGroup 'r').Why | Should -Match 'is not a job of this install'
         (Start-SISupportAccessHeartbeat -Arm { param($m, $p, $b) throw '403 Forbidden' } -SubscriptionId 's' -ResourceGroup 'r').Why | Should -Match '403'

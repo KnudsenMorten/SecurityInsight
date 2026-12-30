@@ -63,7 +63,7 @@ BeforeAll {
 }
 
 # ============================================================================
-Describe 'output integrity -- audit #25 on a REAL export' {
+Describe 'output integrity -- audit #25 on a REAL export' -Tag 'none' {
 # ============================================================================
 
     It 'RiskAnalysis_Summary.json: ImpactedAssetCount equals the length of ImpactedAssetsList' {

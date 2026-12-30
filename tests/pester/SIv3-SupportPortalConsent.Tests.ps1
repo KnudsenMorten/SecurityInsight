@@ -34,7 +34,7 @@ BeforeAll {
     function script:Answer($Level, $AppId) { $sc = [ordered]@{ level = $Level }; if ($AppId) { $sc.appId = $AppId }; { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]$sc } }.GetNewClosure() }
 }
 
-Describe 'the call to Invardia' {
+Describe 'the call to Invardia' -Tag 'none' {
     It 'GET <base>/api/support/consent with the install key in its header; the base defaults to invardia.com' {
         $seen = @{}
         $get = { param($Uri, $Headers) $seen.Uri = $Uri; $seen.H = $Headers; [pscustomobject]@{ supportConsent = [pscustomobject]@{ level = 'setup' } } }.GetNewClosure()
@@ -85,7 +85,7 @@ Describe 'the call to Invardia' {
         $db.Box.Calls | Should -Be 0 -Because 'the database is not touched when Invardia did not answer'
         $db.Box.Level | Should -Be 'setup'
     }
-    It 'SUPPORT-ACCESS-1 point 2: a missing or empty level changes NOTHING (the database is not touched); only an unknown word is none' {
+    It 'SUPPORT-ACCESS-1 point 2: a missing, empty or UNKNOWN level changes NOTHING (the database is not touched); only the word none is None' {
         $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
         $answers = @(
             { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ appId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301' } } }
@@ -93,18 +93,18 @@ Describe 'the call to Invardia' {
             { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = '' } } }
             { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = '   ' } } }
             { @{ environmentId = 'e'; product = 'securityinsight'; supportConsent = @{ level = '' } } }
+            { [pscustomobject]@{ environmentId = 'e'; product = 'securityinsight'; supportConsent = [pscustomobject]@{ level = 'admin' } } }
         )
         foreach ($a in $answers) {
             $r = Invoke-SISupportPortalConsent -Get $a -Sql $db.Invoke -InstallKey 'k'
             $r.Action | Should -Be 'skipped'
-            $r.Line | Should -Match 'no support level -- the last level stays'
+            $r.Line | Should -Match '(no support level|does not know \(admin\)) -- the last level stays'
             (ConvertFrom-SISupportPortalAnswer -Answer (& $a)).Ok | Should -BeFalse
         }
         $db.Box.Calls | Should -Be 0 -Because 'doubt never strips access'
         $db.Box.Level | Should -Be 'setup'
-        # an unknown WORD is still none (the row is removed)
-        (ConvertFrom-SISupportPortalAnswer -Answer ([pscustomobject]@{ supportConsent = [pscustomobject]@{ level = 'admin' } })).Level | Should -Be 'none'
-        (Invoke-SISupportPortalConsent -Get (Answer 'admin') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'removed'
+        # the word none, the customer's own choice, removes the row
+        (Invoke-SISupportPortalConsent -Get (Answer 'none') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'removed'
     }
 }
 
@@ -152,10 +152,12 @@ Describe 'applying the level, read back' {
         $db.Box.Marker | Should -Be 'setup'
         @($db.Box.Modes) | Should -Be @('reader') -Because 'the updater store answers rows only in reader mode'
     }
-    It 'none removes the consent (read back as removed); unknown values are none; the same level again changes nothing' {
+    It 'none removes the consent (read back as removed); a level SI does not know keeps the one there is; the same level again changes nothing' {
         $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
         (Invoke-SISupportPortalConsent -Get (Answer 'setup') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'unchanged'
-        $r = Invoke-SISupportPortalConsent -Get (Answer 'admin') -Sql $db.Invoke -InstallKey 'k'
+        (Invoke-SISupportPortalConsent -Get (Answer 'admin') -Sql $db.Invoke -InstallKey 'k').Action | Should -Be 'skipped'
+        $db.Box.Level | Should -Be 'setup'
+        $r = Invoke-SISupportPortalConsent -Get (Answer 'none') -Sql $db.Invoke -InstallKey 'k'
         $r.Action | Should -Be 'removed'; $r.Change.To | Should -Be 'none'
         $db.Box.Level | Should -Be ''
         $db.Box.Marker | Should -Be 'none'
@@ -203,6 +205,32 @@ Describe 'applying the level, read back' {
     }
 }
 
+Describe '3.1.123: the install key is never sent without the yes of a Community installation' {
+    It 'a level on, no yes, no licence that counts: nothing sent AND nothing removed; the log names the level, every run (<_>)' -ForEach @('read', 'troubleshoot', 'setup') {
+        $lv = $_; $st = @{ Asked = 0; Sql = (New-Object System.Collections.Generic.List[string]) }
+        $sql = { param($Q, $P, $M) $st.Sql.Add([string]$Q); , @(@{ LevelOn = $lv }) }.GetNewClosure()
+        foreach ($run in 1, 2) {
+            $r = Invoke-SISupportPortalConsent -Get { param($u, $h) $st.Asked++; throw 'never asked' }.GetNewClosure() -Sql $sql -InstallKey '' -KeyHeld 'no-yes'
+            $r.Action | Should -Be 'skipped'; $r.Change | Should -BeNullOrEmpty; $r.AnswerLevel | Should -BeNullOrEmpty -Because 'no later step may take it for Invardia''s answer'
+            $r.Line | Should -Match ('^WARNING: .*support level "{0}" is on here without a connection to Invardia' -f $lv); $r.Line | Should -Match 'The level stays as it is'
+        }
+        $st.Asked | Should -Be 0; $st.Sql.Count | Should -Be 2
+        foreach ($q in $st.Sql) { $q | Should -Not -Match '(?i)\b(DELETE|UPDATE|INSERT|MERGE)\b' -Because 'only read' }
+    }
+    It 'no yes and no level on: quiet; the level cannot be read: said, nothing changed' {
+        $r = Invoke-SISupportPortalConsent -Get { throw 'never asked' } -Sql { , @(@{ LevelOn = '' }) } -KeyHeld 'no-yes'
+        $r.Action | Should -Be 'skipped'; $r.Line | Should -BeNullOrEmpty
+        $r = Invoke-SISupportPortalConsent -Get { throw 'never asked' } -Sql { throw 'no database' } -KeyHeld 'no-yes'
+        $r.Action | Should -Be 'skipped'; $r.Line | Should -Match 'nothing is changed, and the support level that is on here could not be read \(no database\)'
+    }
+    It 'not known this time (the licence could not be read): nothing is asked and nothing is changed' {
+        $db = New-FakePro -Level 'setup' -By 'Invardia portal' -AppId $script:App
+        $r = Invoke-SISupportPortalConsent -Get { throw 'never asked' } -Sql $db.Invoke -InstallKey 'k' -KeyHeld 'not-known'
+        $r.Action | Should -Be 'skipped'; $r.Line | Should -Match 'the last level stays'
+        $db.Box.Calls | Should -Be 0; $db.Box.Level | Should -Be 'setup'
+    }
+}
+
 Describe 'the statement and the wiring' {
     It 'writes only row 1 as customer / Invardia portal, removes only row 1, marks SupportConsentPortal; nothing destructive beyond the row' {
         $s = Get-SISupportPortalConsentSql
@@ -214,7 +242,10 @@ Describe 'the statement and the wiring' {
     }
     It 'the UPDATER applies it on every run (Pro store, its own install key), audits a change; the engine never does' {
         $u = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'container', 'updater', 'Start-SIUpdater.ps1'))
-        $u | Should -Match "Invoke-SISupportPortalConsent -Get \`$pcGet -Sql \`$proStore\.Invoke -InstallKey \`$pcKey"
+        $u | Should -Match "Invoke-SISupportPortalConsent -Get \`$pcGet -Sql \`$proStore\.Invoke -InstallKey \`$sirKey -KeyHeld \`$pcHeld"
+        # one rule decides the key for the overview and for the level: recorded Community, no yes, no licence that counts here = not sent
+        $u.IndexOf('$sirKey = $pcKey') | Should -BeLessThan $u.IndexOf('$pcHeld = if')
+        $u | Should -Match ([regex]::Escape("if (`$sirLic.NotKnown -or (`$global:SI_UpdaterSettings -and -not `$global:SI_UpdaterSettings.Ok)) { 'not-known' } else { 'no-yes' }"))
         $u | Should -Match "-Name 'SI-Invardia-InstallKey'"
         $u | Should -Match "-Action 'support\.consent\.applied'"
         foreach ($f in Get-ChildItem -LiteralPath ([IO.Path]::Combine($script:SIRoot, 'engine')) -Recurse -Filter '*.ps1') {

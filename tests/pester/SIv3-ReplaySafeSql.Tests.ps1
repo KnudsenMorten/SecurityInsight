@@ -130,7 +130,7 @@ BeforeAll {
     $script:Allow = @((Get-Content -Raw $script:AllowPath | ConvertFrom-Json).entries)
 }
 
-Describe 'the guard itself (#1538): it flags what is not safe to run twice and passes what is' {
+Describe 'the guard itself (#1538): it flags what is not safe to run twice and passes what is' -Tag 'none' {
     It 'flags the 3.1.80 scoped delta (Assets = Assets + delta) and a plain INSERT into a keyed table; #temp and @table are never flagged' {
         $k = New-Object 'System.Collections.Generic.HashSet[string]'; [void]$k.Add('sidata.findingfacet'); [void]$k.Add('sidata.run')
         $old = "UPDATE t SET Assets = t.Assets + x.Delta`nFROM sidata.FindingFacet AS t JOIN #fd AS x ON x.Facet = t.Facet`nWHERE t.CollectionId = @CollectionId;"

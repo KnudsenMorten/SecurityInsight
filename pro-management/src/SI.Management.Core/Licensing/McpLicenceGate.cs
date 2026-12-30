@@ -18,6 +18,8 @@ namespace SI.Management.Core.Licensing;
 /// </summary>
 public static class McpLicenceRule
 {
+    /// What an answer says while the licence was never read since the start and cannot be read now: not known, so never "needs Pro".
+    public const string NotReadText = "The licence can't be read just now, try again in a minute. Nothing was answered.";
     /// The one sentence a refused MCP call carries.
     public const string RefusalText = "The SecurityInsight MCP server (AI tools over your data) is part of SecurityInsight Pro: this installation has no valid Pro licence, so nothing was answered. Licences: https://portal.invardia.com/ > Licences, or info@invardia.com.";
 
@@ -63,36 +65,62 @@ SELECT Value FROM cfg.InstallState WHERE Name = N'Licence';
 }
 
 /// <summary>
+/// What an installation's licence says: Pro, not Pro, or NOT KNOWN (never read since the start, and it cannot be read now). Only Pro
+/// opens a paid feature; not known is refused too, with its own words.
+/// </summary>
+public enum LicenceAnswer { NotPro, Pro, Unknown }
+
+/// <summary>
 /// The MCP server's licence check over the Pro database (<see cref="ISqlReader"/>). Kept for one minute (the licence is
 /// verified nightly; a removed licence stops the MCP server within a minute of the record changing). Never throws:
-/// what cannot be read is not Pro.
+/// what was never read is not known (refused). 3.1.122: a read that fails later keeps the last record that WAS read, judged against
+/// today again each time (its own validTo / graceUntil); a record that was read and says no licence or ended counts at once.
 /// </summary>
-public sealed class McpLicenceGate(ISqlReader sql, TimeProvider? clock = null)
+public sealed class McpLicenceGate(ISqlReader sql, TimeProvider? clock = null, Action<Exception, LicenceAnswer>? readFailed = null)
 {
     public static readonly TimeSpan Keep = TimeSpan.FromMinutes(1);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private (bool Pro, DateTimeOffset At)? _known;
+    private (LicenceAnswer Answer, DateTimeOffset At)? _known;
+    private (bool Read, string? Record) _last;
     private readonly object _lock = new();
 
-    public async Task<bool> IsProAsync(CancellationToken ct)
+    public async Task<bool> IsProAsync(CancellationToken ct) => await AnswerAsync(ct) == LicenceAnswer.Pro;
+
+    public async Task<LicenceAnswer> AnswerAsync(CancellationToken ct)
     {
         var now = _clock.GetUtcNow();
-        lock (_lock) { if (_known is { } k && now - k.At < Keep) return k.Pro; }
-        var pro = false;
+        lock (_lock) { if (_known is { } k && now - k.At < Keep) return k.Answer; }
+        LicenceAnswer answer;
         try
         {
             var rows = await sql.QueryAsync(McpLicenceRule.Sql, new Dictionary<string, object?>(), ct);
             var row = rows.FirstOrDefault(r => r.ContainsKey("Value"));
-            pro = row is not null && McpLicenceRule.IsPro(Cell.Str(row, "Value"), now.UtcDateTime);
+            var record = row is null ? null : Cell.Str(row, "Value");
+            lock (_lock) { _last = (true, record); }
+            answer = Of(record, now.UtcDateTime);
         }
         catch (OperationCanceledException) { throw; }
-        catch { pro = false; }   // deny by default: a database that does not answer is not Pro
-        lock (_lock) { _known = (pro, now); }
-        return pro;
+        catch (Exception ex)
+        {
+            (bool Read, string? Record) last;
+            lock (_lock) { last = _last; }
+            answer = last.Read ? Of(last.Record, now.UtcDateTime) : LicenceAnswer.Unknown;
+            readFailed?.Invoke(ex, answer);
+        }
+        lock (_lock) { _known = (answer, now); }
+        return answer;
     }
 
+    private static LicenceAnswer Of(string? record, DateTime nowUtc) => McpLicenceRule.IsPro(record, nowUtc) ? LicenceAnswer.Pro : LicenceAnswer.NotPro;
+
     /// The JSON-RPC error body a refused MCP call gets (HTTP 403): a client shows the message as the tool error.
-    public static string RefusalBody() => JsonSerializer.Serialize(new
+    /// Not known (HTTP 503, Retry-After): it says so and never that Pro is needed.
+    public static string RefusalBody(LicenceAnswer answer = LicenceAnswer.NotPro) => answer == LicenceAnswer.Unknown ? JsonSerializer.Serialize(new
+    {
+        jsonrpc = "2.0",
+        id = (object?)null,
+        error = new { code = -32002, message = McpLicenceRule.NotReadText, data = new { retry = true, feature = "mcp" } },
+    }) : JsonSerializer.Serialize(new
     {
         jsonrpc = "2.0",
         id = (object?)null,

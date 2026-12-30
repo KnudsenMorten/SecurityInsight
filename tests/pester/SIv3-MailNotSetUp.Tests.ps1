@@ -27,7 +27,7 @@ BeforeAll {
 
 AfterAll { $global:SI_RunNoteCodes = $null }
 
-Describe 'Resolve-SIReportMailPreflight: a mail setup that is missing skips the mail, never the report' {
+Describe 'Resolve-SIReportMailPreflight: a mail setup that is missing skips the mail, never the report' -Tag 'none' {
     BeforeEach { $global:SI_RunNoteCodes = $null }
     It 'the live case: shared mailbox mode, no shared mailbox -- skipped, one plain warning naming what is missing and where to set it' {
         $s = Get-SIMailSettings -Globals @{ SI_Mail_Mode = 'sharedMailbox' }

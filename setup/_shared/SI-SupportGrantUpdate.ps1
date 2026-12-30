@@ -16,21 +16,14 @@
     Message Sender on the queue (needs role assignment rights). Every line says what was done or why not; nothing here fails
     the update.
 
-      3. #1154 (framework §5.5, 2026-11-08) THE JOB IS STARTED BY ITS QUEUE, AND THE SUPPORT APP HOLDS NO RIGHT ON ANY JOB
-         (Invoke-SISupportGrantQueueTrigger): Microsoft.App/jobs/start/action ALONE accepts a container override, so a start
-         right on caj-si-support-grant let the Support app run its own command as the engine identity. In this order:
-           a. caj-si-support-grant -> triggerType Event with the azure-queue scale rule on si-support-requests in the install's
-              own storage account, the scaler signed in as the ENGINE identity (no key: shared-key access is off) -- one
-              merge PATCH of the trigger only, READ BACK with retries (ARM reads are eventually consistent);
-           b. ONLY when the trigger reads back as Event: every role assignment the Support app holds AT a caj-si-* job is
-              removed (whatever its role -- no ARM right on any job), READ BACK -- by the Support-session step and the
-              person-run update; THE UPDATER (-KeepJobRights, #1163) sends no delete: a right an earlier release gave is
-              kept and said once. The Support app's rights at the resource group or above are NEITHER listed NOR judged
-              (framework ROOT-RIGHTS-1 point 4, Invardia 2026-11-27: "the Support app's rights are INVARDIA's: products
-              neither list nor change them") -- they stand by owner decision (2026-10-06 / 2026-11-07 / 2026-11-09).
-         So support never loses its way in: the queue starts the job before the start right goes. The updater holds
-         Contributor, which may not remove a role assignment: then the line says who can (the Support-session step or the
-         customer's admin) and the next update checks again. Idempotent; never throws; a second run changes nothing.
+      3. #1154 (framework §5.5, 2026-11-08) THE JOB IS STARTED BY ITS QUEUE (Invoke-SISupportGrantQueueTrigger):
+         caj-si-support-grant -> triggerType Event with the azure-queue scale rule on si-support-requests in the install's own
+         storage account, the scaler signed in as the ENGINE identity (no key: shared-key access is off) -- one merge PATCH of
+         the trigger only, READ BACK with retries (ARM reads are eventually consistent). Idempotent; never throws.
+         #1832 (owner, relayed by Invardia 2026-12-25: "support app must always have the permissions, newer take away"): NO
+         RIGHT OF THE SUPPORT APP IS TAKEN AWAY, LISTED OR JUDGED HERE any more -- at a job, at the resource group or above.
+         Only the customer's own choice (support level None: Grant-SISupportAccess -Remove, the support query's queue role) and
+         framework SQLADMIN-SUPPORT-NEVER-1 (the database admin group) end one.
 
     Seams: -Rest (setup\_shared\SI-UpdateRest.ps1: Invoke-SIRestJson / ARM + Graph), -Sql { param([string]$Query, $Params,
     [string]$Mode) } on the Pro database, -Arm { param([string]$Method, [string]$Path, $Body) } (a path with its api-version;
@@ -49,15 +42,6 @@ $script:SISupportGrantUpdate = [ordered]@{
     RuleName      = 'si-support-requests'
     MaxExecutions = 1
     PollingInterval = 10
-    # the role names said in a line (a role assignment names its role only by id)
-    RoleNames     = [ordered]@{ 'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b' = 'Container Apps Jobs Operator'; '4e3d2b60-56ae-4dc6-a233-09c8e5a82e68' = 'Container Apps Jobs Contributor'
-                                'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'; '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner'; 'acdd72a7-3385-48ef-bd42-f606fba81ae7' = 'Reader'
-                                '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9' = 'User Access Administrator'; '43d0d8ad-25c7-4714-9337-8ba259a9fe05' = 'Monitoring Reader'
-                                '73c42c96-874c-492b-b04d-ab87d138a893' = 'Log Analytics Reader'; '39bc4728-0917-49c7-9d2c-d95423bc2eb4' = 'Security Reader'
-                                '21090545-7ca7-4776-b22c-e363652d74d2' = 'Key Vault Reader' }
-    # (2026-11-27, framework ROOT-RIGHTS-1 point 4: the Support app's rights at the resource group or above are Invardia's
-    # -- no role list here judges them, and no Key Vault role is read as a consent level)
-    LeftoverRow   = 'SupportLeftoverRights'
 }
 
 function Get-SISupportGrantConsentReadSql {
@@ -197,38 +181,6 @@ function Get-SISupportGrantTriggerPatch {
     [ordered]@{ properties = [ordered]@{ configuration = $c } }
 }
 
-function Get-SISupportGrantLeftoverKey {
-    <# PURE. One short key for a set of role assignment ids (order and case do not matter): each assignment's NAME (the last
-       part of its id, a GUID), sorted, joined by ','; '' for none. #>
-    param([AllowEmptyCollection()][string[]]$Ids = @())
-    $s = @($Ids | Where-Object { "$_".Trim() } | ForEach-Object { ("$_".Trim().TrimEnd('/') -split '/')[-1].ToLowerInvariant() } | Sort-Object -Unique)
-    if (-not $s.Count) { return '' }
-    [string]($s -join ',')
-}
-
-function Get-SISupportGrantLeftoverSql {
-    <# PURE. -Read: the said-before key (column Value, '' none); else ONE row written or replaced (@Value) -- the key only. #>
-    param([switch]$Read)
-    $n = $script:SISupportGrantUpdate.LeftoverRow
-    if ($Read) { return "SELECT CASE WHEN OBJECT_ID(N'cfg.InstallState') IS NULL THEN N'' ELSE ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$n'), N'') END AS Value;" }
-    @"
-IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
-BEGIN
-    IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'$n')
-        UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'caj-si-updater' WHERE Name = N'$n';
-    ELSE INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'$n', @Value, N'caj-si-updater');
-END
-"@
-}
-
-function Get-SISupportGrantRoleName {
-    <# PURE. A role assignment's role in words: the built-in name where known, else 'the role <guid>'. #>
-    param([AllowEmptyString()][string]$RoleDefinitionId)
-    $g = ("$RoleDefinitionId" -split '/')[-1].ToLowerInvariant()
-    if ($script:SISupportGrantUpdate.RoleNames.Contains($g)) { return [string]$script:SISupportGrantUpdate.RoleNames[$g] }
-    'the role {0}' -f $g
-}
-
 function Get-SISupportGrantRecordedApp {
     <# READ ONLY. The Invardia Support app's client id recorded on the install (cfg.InstallState 'SupportApp'); '' when none.
        -Sql { param($Query, $Params, $Mode) } ('rows'). Never throws. #>
@@ -245,57 +197,47 @@ function Get-SISupportGrantRecordedApp {
 function Resolve-SISupportGrantPrincipal {
     <# The service principal (object id) of the Support app -AppId in this tenant, through Graph (-Rest). '' when none or
        not readable. Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Rest, [AllowEmptyString()][string]$AppId)
+    param([Parameter(Mandatory)][scriptblock]$Rest, [AllowEmptyString()][string]$AppId, [ref]$Unread)   # -Unread: $true = could not be read
+    if ($Unread) { $Unread.Value = $false }
     if ("$AppId".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return '' }
     try {
         $sp = Invoke-SIRestJson -Rest $Rest -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $AppId.Trim()) -Resource 'https://graph.microsoft.com/' -What 'the Support app in this tenant'
         return [string](@($sp.value)[0].id)
-    } catch { return '' }
+    } catch { if ($Unread) { $Unread.Value = $true }; return '' }
 }
 
 function Invoke-SISupportGrantQueueTrigger {
     <#
-        THE #1154 STEP (see the header, point 3). -Arm: the ARM seam (a path with its api-version). -SupportPrincipalId: the
-        Invardia Support app's service principal (object id) in this tenant ('' = no Support app here: the trigger is still
-        converted, nothing is removed). -RemoveHow: who can remove a right this identity may not (said in the line).
-        -Tries / -WaitSeconds / -Sleep: the read-backs. -WhatIf: reads only, the plan said.
-        The Support app's rights at the resource group or above are NEITHER listed NOR judged (framework ROOT-RIGHTS-1 point 4;
-        Invardia 2026-11-27): only its rights AT a caj-si-* job are this step's. -KeepJobRights (THE UPDATER: it may not, and does not, remove
-        a right in a customer tenant): a right an earlier release gave on a caj-si-* job is KEPT, no DELETE is sent -- ONE
-        plain line, only when that set differs from -LeftoverSaid (the key said before; Get-SISupportGrantLeftoverKey).
-        Returns @{ Trigger (none | present | converted | planned | failed | cannot); Removal (none | removed | planned | failed |
-        held | skipped | kept); Removed = @(ids); Kept = @(ids); Notes = @() (always empty: no right is judged); LeftoverKey; Lines = @(@{ Level (info |
-        warn); Text }) }. NEVER throws.
+        THE #1154 STEP (see the header, point 3). -Arm: the ARM seam (a path with its api-version). -Tries / -WaitSeconds /
+        -Sleep: the read-backs. -WhatIf: reads only, the plan said. It touches the job's TRIGGER and nothing else (#1832).
+        Returns @{ Trigger (none | present | converted | planned | failed | cannot); Lines = @(@{ Level (info | warn); Text }) }.
+        NEVER throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [AllowEmptyString()][string]$StorageAccount = '', [AllowEmptyString()][string]$SupportPrincipalId = '',
-          [string]$RemoveHow = 'Invardia support removes it in its Support session (its support grant install step, roles), or the customer''s admin: Azure portal > the job > Access control (IAM) > Role assignments > remove the Invardia Support app',
-          [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep, [switch]$WhatIf,
-          [switch]$KeepJobRights, [AllowEmptyString()][string]$LeftoverSaid = '')
+          [AllowEmptyString()][string]$StorageAccount = '', [int]$Tries = 12, [int]$WaitSeconds = 10, [scriptblock]$Sleep, [switch]$WhatIf)
     $c = $script:SISupportGrantUpdate
-    $res = [ordered]@{ Trigger = 'none'; Removal = 'none'; Removed = @(); Kept = @(); Notes = @(); LeftoverKey = ''; Lines = (New-Object System.Collections.Generic.List[object]) }
+    $res = [ordered]@{ Trigger = 'none'; Lines = (New-Object System.Collections.Generic.List[object]) }
     $say = { param($lv, $t) $res.Lines.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $done = { [pscustomobject]@{ Trigger = $res.Trigger; Removal = $res.Removal; Removed = @($res.Removed); Kept = @($res.Kept); Notes = @($res.Notes); LeftoverKey = [string]$res.LeftoverKey; Lines = $res.Lines.ToArray() } }
+    $done = { [pscustomobject]@{ Trigger = $res.Trigger; Lines = $res.Lines.ToArray() } }
     if (-not $Sleep) { $Sleep = { param($s) if ($s -gt 0) { Start-Sleep -Seconds $s } } }
     $rg = '/subscriptions/{0}/resourceGroups/{1}' -f $SubscriptionId, $ResourceGroup
     $jobPath = '{0}/providers/Microsoft.App/jobs/{1}?api-version={2}' -f $rg, $c.Job, $c.JobsApi
     try {
-        # ---- a. THE TRIGGER ----
         $job = $null
-        try { $job = & $Arm 'GET' $jobPath $null } catch { & $say 'warn' ('support requests: the support grant job could not be read ({0}) -- the next update tries again' -f $_.Exception.Message); $res.Trigger = 'failed'; $res.Removal = 'held'; return (& $done) }
+        try { $job = & $Arm 'GET' $jobPath $null } catch { & $say 'warn' ('support requests: the support grant job could not be read ({0}) -- the next update tries again' -f $_.Exception.Message); $res.Trigger = 'failed'; return (& $done) }
         if (-not $job) { return (& $done) }   # no support grant job at this install: nothing to do, nothing said
         $st = Get-SISupportGrantTriggerState -Job $job -StorageAccount $StorageAccount
         if ($st.State -eq 'cannot') {
             & $say 'warn' ('support requests: {0} cannot be started by its queue yet -- {1}; the Invardia Support app keeps its way in until it can' -f $c.Job, $st.Why)
-            $res.Trigger = 'cannot'; $res.Removal = 'held'; return (& $done)
+            $res.Trigger = 'cannot'; return (& $done)
         }
         if ($st.State -eq 'event') { $res.Trigger = 'present' }
         elseif ($WhatIf) {
-            & $say 'info' ('support requests: {0} would be started by its queue {1} (event trigger, the queue read as the engine identity); once that reads back, the Invardia Support app''s rights on the jobs would be removed' -f $c.Job, $c.Queue)
-            $res.Trigger = 'planned'; $res.Removal = 'held'; return (& $done)
+            & $say 'info' ('support requests: {0} would be started by its queue {1} (event trigger, the queue read as the engine identity)' -f $c.Job, $c.Queue)
+            $res.Trigger = 'planned'; return (& $done)
         } else {
             try { $null = & $Arm 'PATCH' $jobPath (Get-SISupportGrantTriggerPatch -Job $job -StorageAccount $st.Account -IdentityResourceId $st.Identity) }
-            catch { & $say 'warn' ('support requests: {0} was not moved to its queue ({1}) -- the Invardia Support app keeps its way in; the next update tries again' -f $c.Job, $_.Exception.Message); $res.Trigger = 'failed'; $res.Removal = 'held'; return (& $done) }
+            catch { & $say 'warn' ('support requests: {0} was not moved to its queue ({1}) -- the Invardia Support app keeps its way in; the next update tries again' -f $c.Job, $_.Exception.Message); $res.Trigger = 'failed'; return (& $done) }
             $back = $false
             for ($i = 1; $i -le [Math]::Max(1, $Tries); $i++) {
                 $j = $null; try { $j = & $Arm 'GET' $jobPath $null } catch { $j = $null }
@@ -307,68 +249,16 @@ function Invoke-SISupportGrantQueueTrigger {
             }
             if (-not $back) {
                 & $say 'warn' ('support requests: {0} was moved to its queue trigger but does not read back that way yet -- the Invardia Support app keeps its way in; the next update checks again' -f $c.Job)
-                $res.Trigger = 'failed'; $res.Removal = 'held'; return (& $done)
+                $res.Trigger = 'failed'; return (& $done)
             }
             & $say 'info' ('support requests: {0} is now started by its queue {1} (event trigger, the queue read as the engine identity), and read back' -f $c.Job, $c.Queue)
             $res.Trigger = 'converted'
         }
 
-        # ---- b. NO RIGHT ON ANY JOB -- only now that the queue starts the job ----
-        $spId = "$SupportPrincipalId".Trim()
-        if (-not $spId) { $res.Removal = 'skipped'; return (& $done) }
-        $listPath = '{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&$filter={2}' -f $rg, $c.AuthApi, [uri]::EscapeDataString("principalId eq '$spId'")
-        $list = {
-            $page = & $Arm 'GET' $listPath $null
-            @(@(Get-SISupportGrantProp $page @('value')) | Where-Object { $_ -and [string](Get-SISupportGrantProp $_ @('properties', 'principalId')) -ieq $spId })
-        }
-        $all = @()
-        try { $all = @(& $list) } catch { & $say 'warn' ('support access: the Invardia Support app''s rights could not be read ({0}) -- the next update checks again' -f $_.Exception.Message); $res.Removal = 'failed'; return (& $done) }
-        $jobRx = '(?i)^' + [regex]::Escape($rg) + '/providers/Microsoft\.App/jobs/caj-si-[^/]+$'
-        $onJob = @($all | Where-Object { [string](Get-SISupportGrantProp $_ @('properties', 'scope')) -match $jobRx })
-        # framework ROOT-RIGHTS-1 point 4 (Invardia 2026-11-27): the Support app's rights at the resource group or above
-        # (Contributor + User Access Administrator at the subscription, User Access Administrator / Reader at the tenant root,
-        # ...) are Invardia's -- not listed, not judged, no note; only its rights AT a job are this step's
-        if (-not $onJob.Count) { return (& $done) }
-        $what = { param($a) '{0} on {1}' -f (Get-SISupportGrantRoleName ([string](Get-SISupportGrantProp $a @('properties', 'roleDefinitionId')))), ([string](Get-SISupportGrantProp $a @('properties', 'scope')) -split '/')[-1] }
-        if ($KeepJobRights) {
-            # #1163: the updater sends NO delete -- a right an earlier release gave on a job is kept, said once per set
-            [string[]]$keptIds = @($onJob | ForEach-Object { [string](Get-SISupportGrantProp $_ @('id')) })
-            [string]$key = Get-SISupportGrantLeftoverKey -Ids $keptIds
-            $res['Kept'] = $keptIds; $res['LeftoverKey'] = $key; $res['Removal'] = 'kept'
-            if ($key -ne ([string]$LeftoverSaid).Trim()) {
-                [string]$names = (@($onJob | ForEach-Object { [string](& $what $_) }) -join ', ')
-                & $say 'info' ('support access: a right an earlier release gave is still there ({0}); it is not needed and is kept' -f $names)
-            }
-            return (& $done)
-        }
-        if ($WhatIf) {
-            foreach ($a in $onJob) { & $say 'info' ('support access: the Invardia Support app''s {0} would be removed -- support asks through its queue only' -f (& $what $a)) }
-            $res.Removal = 'planned'; return (& $done)
-        }
-        $sent = New-Object System.Collections.Generic.List[object]; $failed = 0
-        foreach ($a in $onJob) {
-            $aid = [string](Get-SISupportGrantProp $a @('id'))
-            try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $aid, $c.AuthApi) $null; $sent.Add($a) }
-            catch { $failed++; & $say 'warn' ('support access: the Invardia Support app''s {0} could not be removed ({1}) -- {2}; the next update checks again' -f (& $what $a), $_.Exception.Message, $RemoveHow) }
-        }
-        # THE READ-BACK: what was removed must be gone from the list (role assignments are eventually consistent: read again)
-        $left = @($sent.ToArray())
-        for ($i = 1; $left.Count -and $i -le [Math]::Max(1, $Tries); $i++) {
-            $now = $null; try { $now = @(& $list) } catch { $now = $null }
-            if ($null -ne $now) { $ids = @($now | ForEach-Object { [string](Get-SISupportGrantProp $_ @('id')) }); $left = @($left | Where-Object { $ids -icontains [string](Get-SISupportGrantProp $_ @('id')) }) }
-            if ($left.Count -and $i -lt $Tries) { & $Sleep $WaitSeconds }
-        }
-        foreach ($a in $sent) {
-            $aid = [string](Get-SISupportGrantProp $a @('id'))
-            if (@($left | Where-Object { [string](Get-SISupportGrantProp $_ @('id')) -ieq $aid }).Count) { $failed++; & $say 'warn' ('support access: the Invardia Support app''s {0} was removed but still reads back -- the next update checks again' -f (& $what $a)) }
-            else { $res.Removed += $aid; & $say 'info' ('support access: the Invardia Support app''s {0} was removed, and read back -- support asks through its queue only' -f (& $what $a)) }
-        }
-        $res.Removal = if ($failed) { 'failed' } else { 'removed' }
         & $done
     } catch {
         & $say 'warn' ('support requests: the queue trigger was not checked ({0}) -- the next update tries again' -f $_.Exception.Message)
         if ($res.Trigger -eq 'none') { $res.Trigger = 'failed' }
-        if ($res.Removal -eq 'none') { $res.Removal = 'held' }
         & $done
     }
 }

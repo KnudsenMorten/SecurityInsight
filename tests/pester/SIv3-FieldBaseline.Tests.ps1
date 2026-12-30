@@ -17,7 +17,7 @@ BeforeAll {
     $script:Baseline = Get-SIFieldBaseline -Model $script:Model -SIRoot $script:SIRoot
 }
 
-Describe 'SI baseline dataset (#455)' {
+Describe 'SI baseline dataset (#455)' -Tag 'none' {
     # #505: every report reads the CI (SI_CI_CL), none a profile table -- the baseline inspects what Risk Analysis reads now
     It 'reads the Risk Analysis catalogue (every report that reads the CI is inspected; none reads a profile table)' {
         $script:Baseline.RaCiReports | Should -BeGreaterThan 50

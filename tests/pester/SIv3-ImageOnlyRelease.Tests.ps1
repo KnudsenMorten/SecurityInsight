@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe 'the image patch rule (Test-SIImageOnlyVersion, Test-SIImageOnlyRelease, Get-SIImageOnlyMarker)' {
+Describe 'the image patch rule (Test-SIImageOnlyVersion, Test-SIImageOnlyRelease, Get-SIImageOnlyMarker)' -Tag 'none' {
     It '<V> on <R> -> <Ok>' -ForEach @(
         @{ V = '3.1.17.1'; R = '3.1.17'; Ok = $true }
         @{ V = '3.1.17.2'; R = '3.1.17.1'; Ok = $true }

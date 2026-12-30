@@ -2,9 +2,9 @@
 <#
     #1637 (framework PRIVATE-SUPPORT-READ-1 v2; owner decisions 15f4b90b + 48ae1150) -- THE DATABASE SIDE OF THE SUPPORT READ
     (setup\_shared\SI-SupportReadSql.ps1, run by caj-si-dbinit):
-      * the twelve views (the nine support views, the two of #1749 (3.1.109) + the job's own install values, framework point 10): one base schema's tables each, explicit columns, no JSON / free-text / person column, non-identity CIs
+      * the thirteen views (the nine support views, the two of #1749 (3.1.109), table_copystate (#1848) + the job's own install values, framework point 10): one base schema's tables each, explicit columns, no JSON / free-text / person column, non-identity CIs
         only, the last-N limit inside the view; the signed pack names exactly these views with their SHA-256;
-      * the rights: exactly SELECT on the twelve views, EXECUTE on the journal procedure, VIEW DEFINITION; DENY on SI's schemas;
+      * the rights: exactly SELECT on the thirteen views, EXECUTE on the journal procedure, VIEW DEFINITION; DENY on SI's schemas;
         nothing else -- and the read-back refuses anything more;
       * the job's step (Invoke-SIDbInitSupportRead) in order, a view whose base table is missing left out (partial), never a
         throw; the database setup job's input and its step outside the verdict;
@@ -43,9 +43,9 @@ BeforeAll {
     }
 }
 
-Describe 'the twelve views of sisupportread' {
-    It 'are the nine the owner approved, the two of #1749 (3.1.109) and the install view, in the read schema, each one CREATE OR ALTER VIEW batch' {
-        @($script:Views | ForEach-Object Name) | Should -Be @('asset_byname', 'asset_sourcecounts', 'vuln_byasset', 'vuln_bycve', 'collection_lastruns', 'datahealth_current', 'run_last', 'finding_byasset', 'vuln_bycve_export', 'finding_endpoint_pair', 'collection_detailed', 'v_support_query_install')
+Describe 'the thirteen views of sisupportread' -Tag 'database' {
+    It 'are the nine the owner approved, the two of #1749 (3.1.109), table_copystate (#1848) and the install view, in the read schema, each one CREATE OR ALTER VIEW batch' {
+        @($script:Views | ForEach-Object Name) | Should -Be @('asset_byname', 'asset_sourcecounts', 'vuln_byasset', 'vuln_bycve', 'collection_lastruns', 'datahealth_current', 'run_last', 'finding_byasset', 'vuln_bycve_export', 'finding_endpoint_pair', 'collection_detailed', 'table_copystate', 'v_support_query_install')
         foreach ($v in $script:Views) { $v.Text | Should -Match ('\ACREATE OR ALTER VIEW \[sisupportread\]\.\[{0}\]\nAS\n' -f $v.Name) -Because $v.Name }
     }
     It 'read ONE base schema''s TABLES only (each named in Sources), never a view, function or another schema' {
@@ -63,7 +63,17 @@ Describe 'the twelve views of sisupportread' {
         $never = 'DocJson', 'SummaryJson', 'DetailJson', 'Owner', 'OwnerSource', 'PrimaryUser', 'Manager', 'Upn', 'DisplayName', 'IpAddress', 'Hostname',
                  'ExemptionReason', 'RequestedBy', 'CancelledBy', 'StopReason', 'Note', 'Error', 'RetryReason', 'Reason', 'Detail', 'Title', 'DetectedBy',
                  'RiskFactors', 'TierReason', 'AssetId', 'CmdbName', 'TicketCloseReason'
-        foreach ($v in $script:Views) { foreach ($n in $never) { $v.Text | Should -Not -Match ('\.\b{0}\b' -f $n) -Because "$($v.Name) never reads $n" } }
+        # table_copystate's reason is a fixed text the view itself makes (x.reason), never a stored one
+        foreach ($v in $script:Views) { $vt = $(if ($v.Name -eq 'table_copystate') { $v.Text.Replace('x.reason', '') } else { $v.Text }); foreach ($n in $never) { $vt | Should -Not -Match ('\.\b{0}\b' -f $n) -Because "$($v.Name) never reads $n" } }
+    }
+    It '#1848 table_copystate: one row per table, a known word and a fixed reason, never the record''s note' {
+        $t = ($script:Views | Where-Object Name -eq 'table_copystate').Text
+        $t | Should -Not -Match '(?i)\bnote\b'
+        $t | Should -Match "\(VALUES \(N'Finding'\), \(N'Recommendation'\), \(N'IssueContext'\)\)"
+        $t | Should -Match "ELSE N'other' END AS moveState"
+        $q = @($script:Pack.queries | Where-Object { $_.name -eq 'table.copyState' })[0]
+        $q.consent | Should -Be 'metadata'
+        @($q.columns) | Should -Contain 'reason'
     }
     It 'show non-identity CIs only (device, cloud_resource, public_ip -- point (a): device and asset names stay)' {
         foreach ($v in @($script:Views | Where-Object { $_.Sources -contains 'sidata.CiPub' })) {
@@ -87,7 +97,7 @@ Describe 'the twelve views of sisupportread' {
             foreach ($c in @($q.columns | Where-Object { $_ })) { $cols | Should -Contain $c -Because "$($q.name): $c" }
             foreach ($w in @($q.where | Where-Object { $_ })) { $cols | Should -Contain $w.column -Because "$($q.name) filters on $($w.column)" }
         }
-        @($script:Pack.queries | ForEach-Object name) | Should -Be @('asset.byName', 'asset.sourceCounts', 'vuln.byAsset', 'vuln.byCve', 'collection.lastRuns', 'datahealth.current', 'run.last', 'finding.byAsset', 'vuln.byCveExport', 'finding.endpointPair', 'collection.list', 'install.current')
+        @($script:Pack.queries | ForEach-Object name) | Should -Be @('asset.byName', 'asset.sourceCounts', 'vuln.byAsset', 'vuln.byCve', 'collection.lastRuns', 'datahealth.current', 'run.last', 'finding.byAsset', 'vuln.byCveExport', 'finding.endpointPair', 'collection.list', 'table.copyState', 'install.current')
         @($script:Pack.queries | Where-Object { $_.export -eq $true } | ForEach-Object view) | Should -Be @('vuln_bycve_export')
     }
 }
@@ -224,7 +234,7 @@ Describe 'the database setup job''s step' {
         $db = New-FakeDb
         $r = Invoke-SIDbInitSupportRead -Sql $db.Seam -Database 'sqldb-si-pro' -ClientId $script:Cid -EngineClientId $script:EngCid
         $r.State | Should -Be 'ok' -Because ($r.Lines -join ' | ')
-        $r.Views | Should -Be 12 -Because '#1749 a (3.1.109): finding_endpoint_pair and collection_detailed joined the ten'
+        $r.Views | Should -Be 13 -Because 'finding_endpoint_pair, collection_detailed (#1749) and table_copystate (#1848) joined the ten'
         $sent = @($db.Sent)
         $iUser = [array]::IndexOf($sent, ("SET LOCK_TIMEOUT 30000;`n" + (Get-SISupportReadUserSql -ClientId $script:Cid)))
         $batches = @(Split-SISupportReadBatches -Script (Get-SupportQueryJournalSql -Product 'si' -BaseSchema 'cfg' -ReaderPrincipal 'id-si-support-read'))
@@ -239,7 +249,7 @@ Describe 'the database setup job''s step' {
         $db = New-FakeDb -MissingTables @('sidata.CollectionLeftOut')
         $r = Invoke-SIDbInitSupportRead -Sql $db.Seam -Database 'sqldb-si-pro' -ClientId $script:Cid -EngineClientId $script:EngCid
         $r.State | Should -Be 'partial'
-        $r.Views | Should -Be 11
+        $r.Views | Should -Be 12
         @($r.Lines) -join "`n" | Should -Match 'collection_lastruns is left out for now'
         @($db.Sent) | Should -Not -Contain ($script:Views | Where-Object Name -eq 'collection_lastruns').Text
         @($db.Sent | Where-Object { $_ -match 'collection_lastruns\] TO' }).Count | Should -Be 0
@@ -403,14 +413,19 @@ Describe 'on real SQL: the deploy, then the read identity' {
     }
     It 'ON REAL SQL (3.1.92): the post-roll dbinit mark DbJobPostRoll is the updater''s own row -- every table shape takes it after the schema runs again, and the ENGINE identity cannot write it' -Skip:(-not $script:HasSql) {
         $all = Split-SIProSchemaBatches -Sql ([IO.File]::ReadAllText((Join-Path $script:Root 'sql\si-pro-settings.sql'))) -Split 'blank'
-        $mig = @($all | Where-Object { $_ -match "CK_UpdaterWakeState_(Name|Names|List|All)\b" -and $_ -match '(NOCHECK|ADD) CONSTRAINT' })
-        $mig.Count | Should -Be 9 -Because 'L-a (2), the DbJobPostRoll growth (3) and the UpdaterWakeLimit / UpdaterWakeOff growth (4)'
+        $mig = @($all | Where-Object { $_ -match "CK_UpdaterWakeState_(Name|Names|List|All|Every)\b" -and $_ -match '(NOCHECK|ADD) CONSTRAINT' })
+        $mig.Count | Should -Be 14 -Because 'L-a (2), the DbJobPostRoll growth (3), the UpdaterWakeLimit / UpdaterWakeOff growth (4) and the InstalledRelease growth (5)'
         # every earlier shape: the short 3.1.91 list, the 3.1.91 full list -- then the schema twice (repeatable)
         foreach ($shape in @("N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease'", "N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll'")) {
             Invoke-On $script:DbName ("DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'UpdaterRelease', N'EngineJobGrants', N'DbJobPostRoll'); DECLARE @s nvarchar(400); WHILE EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState')) BEGIN SELECT TOP (1) @s = N'ALTER TABLE cfg.UpdaterWakeState DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState'); EXEC (@s); END; ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN ({0}));" -f $shape)
             { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'UpdaterWakeLimit', N'x', N'probe')" } | Should -Throw
             foreach ($round in 1, 2) { foreach ($b in $mig) { Invoke-On $script:DbName $b } }
             Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'DbJobPostRoll', N'x', N'probe'), (N'UpdaterWakeLimit', N'x', N'probe'), (N'UpdaterWakeOff', N'x', N'probe'); DELETE FROM cfg.UpdaterWakeState WHERE Name IN (N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff');"
+            # 3.1.122: the installer's own row, by its own statements: written, written again, read back; a row of anybody else's name is not read
+            . (Join-Path $script:Root 'setup\_shared\SI-UpdaterWakeSetup.ps1')
+            foreach ($v in '{"version":"3.1.122","by":"it''s"}', '{"version":"3.1.123"}') { Invoke-On $script:DbName (Get-SIInstalledReleaseRowSql -Value $v); [string](@(Invoke-On $script:DbName (Get-SIInstalledReleaseRowSql -Read) -Rows)[0].Value) | Should -Be $v }
+            Invoke-On $script:DbName "UPDATE cfg.UpdaterWakeState SET UpdatedBy = N'probe' WHERE Name = N'InstalledRelease'"; [string](@(Invoke-On $script:DbName (Get-SIInstalledReleaseRowSql -Read) -Rows)[0].Value) | Should -Be ''
+            Invoke-On $script:DbName "DELETE FROM cfg.UpdaterWakeState WHERE Name = N'InstalledRelease'"
             { Invoke-On $script:DbName "INSERT cfg.UpdaterWakeState (Name, Value, UpdatedBy) VALUES (N'SomethingElse', N'x', N'probe')" } | Should -Throw -Because 'the full list still holds'
         }
         # the updater writes the mark (its own write SQL); the ENGINE identity may read it, never write, change or remove it
@@ -429,9 +444,9 @@ Describe 'on real SQL: the deploy, then the read identity' {
     It 'the runner''s SQL Server takes ledger tables (2022 or later)' -Skip:(-not $script:HasSql) {
         $script:Ver | Should -BeGreaterOrEqual 16 -Because 'append-only ledger tables need SQL Server 2022 -- else the proof runs on the test VM'
     }
-    It 'the whole deploy on SI''s own schema reads back ok: twelve views, exactly the approved rights' -Skip:(-not $script:HasSql) {
+    It 'the whole deploy on SI''s own schema reads back ok: thirteen views, exactly the approved rights' -Skip:(-not $script:HasSql) {
         $script:First.State | Should -Be 'ok' -Because ($script:First.Lines -join ' | ')
-        $script:First.Views | Should -Be 12
+        $script:First.Views | Should -Be 13
     }
     It 'AS THE READ IDENTITY: the helper''s job-start re-check passes and every pack view hashes to its viewSha256' -Skip:(-not $script:HasSql) {
         $c = [System.Data.SqlClient.SqlConnection]::new("Server=$($env:SI_TEST_LOCALSQL);Database=$($script:DbName);User ID=id-si-support-read;Password=$($script:Pw);TrustServerCertificate=True;Pooling=false")

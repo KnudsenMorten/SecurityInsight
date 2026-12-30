@@ -26,7 +26,7 @@ BeforeAll {
     $script:Ok = @{ ImmutableId = 'dcr-0123456789abcdef'; State = 'Succeeded' }
 }
 
-Describe 'Wait-SIDcrReady: until ready, never a fixed give-up' {
+Describe 'Wait-SIDcrReady: until ready, never a fixed give-up' -Tag 'none' {
     BeforeEach { $script:Pauses.Clear(); $script:Lines.Clear() }
 
     It 'a rule that is already there is read at once -- no wait' {

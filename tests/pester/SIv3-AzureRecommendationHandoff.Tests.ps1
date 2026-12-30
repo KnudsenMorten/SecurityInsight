@@ -29,7 +29,7 @@ BeforeAll {
     }
 }
 
-Describe 'the Defender recommendation reports read the count columns whatever type the table has' {
+Describe 'the Defender recommendation reports read the count columns whatever type the table has' -Tag 'none' {
     It 'the union stub declares neither count column (a typed stub that disagrees with the table fails the report)' {
         foreach ($g in 'Summary', 'Detailed') {
             $b = Get-ReportBlock "Azure_DefenderRecommendations_$g"

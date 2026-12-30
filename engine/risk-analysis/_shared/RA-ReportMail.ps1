@@ -63,7 +63,7 @@ function ConvertTo-RAReportMailProtectionHtml {
     param($Protection, [string]$Reason, $Completeness)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $dot = [string][char]0x00B7
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     if (-not (Get-Command -Name Get-SIProtectionBand -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-ProtectionScore.ps1')) }
     if ($null -eq $Protection -or $null -eq (Get-RAReportMailValue $Protection 'Lifecycle')) {
         $t = [System.Net.WebUtility]::HtmlEncode((Get-SIProtectionNoScoreText -Score $Protection -Reason $Reason))
@@ -205,7 +205,7 @@ function ConvertTo-RAReportMailHtml {
     # its counts, also when the pages still show its last result
     $of = New-SIFigureCompleteness -OfThisRun -Missing @(@($FailedReports) + @($HeldReports) | Where-Object { $_ } | ForEach-Object { [string](Get-RAReportMailValue $_ 'Report') }) -Partial ([bool]$NotComplete -and @($FailedReports | Where-Object { $_ }).Count -eq 0)
     $cnt = { param($x) Format-SIFigureCount -Of $of -Value $x -Shown "$x" }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $e = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
     $dot = [string][char]0x00B7
     $sev = $Kpi.SevCount
@@ -281,7 +281,7 @@ function ConvertTo-RAReportMailGroupingsHtml {
     param([AllowEmptyCollection()][object[]]$Result = @(), [bool]$Counted = $false, [int]$Top = 10)
     if (-not @($Result).Count) { return '' }
     if (-not (Get-Command -Name Select-SISummaryGroupingRows -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '_shared', 'SI-SummaryGroupings.ps1')) }
-    $L = $script:SIMailLayout
+    $L = Get-SIMailLayoutStyle
     $e = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
     $dash = [string][char]0x2014
     $line = { param($r) '<strong>{0}</strong> finding(s) on <strong>{1}</strong> asset(s)' -f [long]$r.Findings, [long]$r.Assets }

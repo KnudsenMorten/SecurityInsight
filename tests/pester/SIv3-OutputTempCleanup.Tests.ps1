@@ -51,7 +51,7 @@ AfterAll {
     Remove-Variable -Name SIRecordCaptureState -Scope Global -ErrorAction SilentlyContinue
 }
 
-Describe 'DATA-SI3-041 (review): the Output stage writes NO JSON / Excel files' {
+Describe 'DATA-SI3-041 (review): the Output stage writes NO JSON / Excel files' -Tag 'none' {
     It 'a run that lists JSON and Excel: nothing is written anywhere, each says so in plain words, and the run is a success' {
         $r = Invoke-Stage -Sinks @('JSON', 'Excel', 'LA')
         @($script:SeenDuring).Count | Should -Be 0

@@ -33,7 +33,7 @@ BeforeAll {
     }
 }
 
-Describe 'the run-health scope helper' {
+Describe 'the run-health scope helper' -Tag 'none' {
     BeforeAll {
         $global:SITestSent = New-Object System.Collections.ArrayList
         # the stub FIRST, so the helper does not load the real record writer

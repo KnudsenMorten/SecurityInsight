@@ -28,7 +28,7 @@ BeforeAll {
     }
 }
 
-Describe 'Invoke-SIImageOnlyWakeCheck' {
+Describe 'Invoke-SIImageOnlyWakeCheck' -Tag 'none' {
     It 'an image patch of what runs, no updater running: the updater is started ONCE, one line, the mark recorded' {
         $w = New-Wake
         $a = $w.Args
@@ -77,6 +77,30 @@ Describe 'Invoke-SIImageOnlyWakeCheck' {
     }
     It 'the mark fits cfg.InstallState (400 characters)' {
         (ConvertTo-SIImageOnlyWakeMark -Mark ([pscustomobject]@{ AskedUtc = $script:Now; Version = '3.1.17.1'; StartedUtc = $script:Now; Execution = ('e' * 500) })).Length | Should -BeLessOrEqual 400
+    }
+}
+
+Describe '3.1.123: the ask carries the install key, so a Community installation without its yes does not ask' {
+    BeforeAll { . (Join-Path $script:SIRoot 'engine\_shared\SI-ImageOnlyWake.ps1'); . (Join-Path $script:SIRoot 'engine\_shared\SI-InvardiaConnect.ps1') }
+    It '<Case>' -ForEach @(
+        @{ Case = 'Pro asks, whatever the setting says'; Ed = 'pro'; Yes = $false; Lic = $false; May = $true }
+        @{ Case = 'no edition recorded: as before'; Ed = ''; Yes = $null; Lic = $false; May = $true }
+        @{ Case = 'Community with its yes asks'; Ed = 'community'; Yes = $true; Lic = $false; May = $true }
+        @{ Case = 'Community with a licence that counts asks'; Ed = 'community'; Yes = $false; Lic = $true; May = $true }
+        @{ Case = 'Community without both does not ask'; Ed = 'community'; Yes = $false; Lic = $false; May = $false }
+        @{ Case = 'the setting not known, no licence: does not ask'; Ed = 'community'; Yes = $null; Lic = $false; May = $false }
+        @{ Case = 'the edition cannot be read: does not ask'; Ed = 'throw'; Yes = $true; Lic = $true; May = $false }
+        @{ Case = 'the licence cannot be read: does not ask'; Ed = 'community'; Yes = $false; Lic = 'throw'; May = $false }
+    ) {
+        $got = Test-SIImageOnlyWakeMayAsk -Edition { if ($Ed -eq 'throw') { throw 'HTTP 503' }; $Ed } -Connect $Yes -LicenceCounts { if ("$Lic" -eq 'throw') { throw 'HTTP 503' }; $Lic }
+        $got | Should -Be $May
+        $script:IwAsked = 0; $script:IwSaved = 0
+        $r = Invoke-SIImageOnlyWakeCheck -Installed '3.1.122' -Ring 1 -MayAsk { $got } -Ask { $script:IwAsked++; $null } -ReadMark { '' } -SaveMark { param($j) $script:IwSaved++ } -Executions { } -Start { throw 'never' }
+        $script:IwAsked | Should -Be $(if ($May) { 1 } else { 0 }); $script:IwSaved | Should -Be 1 -Because 'the next look comes when it is due'
+        if (-not $May) { $r.Status | Should -Be 'not-connected'; $r.Line | Should -BeNullOrEmpty }
+    }
+    It 'the runner hands the rule over' {
+        [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\flow\Invoke-SIJobFlowRun.ps1')) | Should -Match '-MayAsk \{ Test-SIImageOnlyWakeMayAsk -Edition \{ Read-SIRecordedEditionRow'
     }
 }
 

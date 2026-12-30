@@ -32,7 +32,7 @@ BeforeAll {
     function script:Both([string]$Base) { @("$($Base)_Detailed", "$($Base)_Summary") }
 }
 
-Describe '#690 (8) RoleManagementWrite and AppRoleAssignmentWrite: own list, CI tier, Very High' {
+Describe '#690 (8) RoleManagementWrite and AppRoleAssignmentWrite: own list, CI tier, Very High' -Tag 'none' {
     It 'each reads only its own list and the two lists do not overlap (one finding, one report)' {
         foreach ($n in (script:Both 'Identity_SPN_RoleManagementWrite')) {
             $b = script:BodyOf $n

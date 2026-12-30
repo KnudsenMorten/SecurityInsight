@@ -10,7 +10,7 @@ public sealed record InstallKeyStatus(string State, string Text, string Tone, bo
 
 /// <summary>
 /// CLAIM THE INSTALL KEY AGAIN (Settings &gt; Updates). The updater claims the install key from Invardia once; a claim
-/// Invardia answers 409 is HELD and never repeated by itself (no loop). After Invardia support reset this install's key,
+/// Invardia answers 409 is HELD and never repeated by itself (no loop). After Invardia support said so,
 /// an Admin asks for ONE more claim here: the web app writes the request row cfg.InstallState 'InstallKeyClaimAgain'
 /// through cfg.InstallKeyClaimAgainRequest (it holds no write right on the table), and the updater takes the request
 /// away before it claims -- claimed, or held again on another 409. The outcome comes back in the update state
@@ -25,6 +25,25 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT UpdatedBy, UpdatedAt FROM c
 
     private readonly ISqlExecutor _sql;
     public InstallKeyClaimAgain(ISqlExecutor sql) => _sql = sql;
+
+    /// Invardia's own words (2026-12-25), word for word as the updater says them (engine\_shared\SI-InvardiaUpdate.ps1).
+    public const string ElsewhereText = "Another installation of SecurityInsight in this tenant already holds the key. This one will not get updates or support. Use the installation you have, or contact Invardia before you remove it.";
+    public const string LostText = "This installation was connected to Invardia before, and its key is no longer in its Key Vault. Contact Invardia support, then claim the key again.";
+
+    /// What a held claim means, from the updater's one word for it ('claimWhy', Get-SIInvardiaClaimWhy); none (a row an earlier
+    /// version wrote) or an unknown one = only what is certain.
+    private static string HeldText(string? why, bool again)
+    {
+        var head = "Held -- Invardia refused the key" + (again ? " again" : "") + " (409). ";
+        return head + why switch
+        {
+            "elsewhere" => ElsewhereText,
+            "lost" => LostText,
+            "company" => "This tenant belongs to another company at Invardia. Contact Invardia support.",
+            "busy" => "Invardia has a key for this installation, but it did not arrive here. Ask Invardia support to send it again, then claim the key again.",
+            _ => "Contact Invardia support, then claim the key again.",
+        };
+    }
 
     /// The request the updater has not taken yet; null = none.
     public async Task<ClaimAgainRequest?> PendingAsync(CancellationToken ct)
@@ -49,9 +68,9 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT UpdatedBy, UpdatedAt FROM c
             return new("requested", "Claim again requested" + (string.IsNullOrWhiteSpace(pending.RequestedBy) ? "" : " by " + pending.RequestedBy)
                 + " -- the updater job claims the key once on its next run (every night, or start the job now).", "warn", false);
         if (held && s!.ClaimAgain == "conflict")
-            return new("refused-again", "Held -- Invardia refused the claim again (409). Ask Invardia support to reset this install's key, then claim it again.", "bad", true);
+            return new("refused-again", HeldText(s.ClaimWhy, true), "bad", true);
         if (held)
-            return new("held", "Held -- Invardia refused the claim (409): this install's key exists or was reset. Once Invardia support has reset it, claim it again.", "bad", true);
+            return new("held", HeldText(s!.ClaimWhy, false), "bad", true);
         if (!string.IsNullOrEmpty(s?.Claim))
             return new("problem", s!.Claim + " -- ask Invardia support", "warn", false);
         if (s?.ClaimAgain == "claimed")

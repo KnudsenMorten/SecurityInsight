@@ -38,7 +38,7 @@ BeforeAll {
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
 }
 
-Describe 'the fold, pure: the rule''s own functions over distinct values' {
+Describe 'the fold, pure: the rule''s own functions over distinct values' -Tag 'database' {
     It 'the shipped fold rule is live and reads fields the stored findings carry' {
         $r = @($script:Eq.Folds | Where-Object { $_.Group -eq 'mdc-update-software-on-mde-cve' })
         $r.Count | Should -Be 1

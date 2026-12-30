@@ -69,7 +69,7 @@ BeforeAll {
     function script:RowIds($rec) { (@($rec.Raw | ForEach-Object { [string]$_.AssetId }) | Sort-Object) -join ',' }
 }
 
-Describe '6,000 devices from three sources, streamed and merged per part' {
+Describe '6,000 devices from three sources, streamed and merged per part' -Tag 'none' {
     BeforeAll {
         $all = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt 6000; $i++) { foreach ($r in (DeviceRows $i)) { $all.Add($r) } }

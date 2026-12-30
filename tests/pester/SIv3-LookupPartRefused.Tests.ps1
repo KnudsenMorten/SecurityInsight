@@ -61,7 +61,7 @@ BeforeAll {
     $script:Refusal = '400 BadRequest: Fix syntax errors in your query. SyntaxError: a recognition error occurred.'
 }
 
-Describe 'Defender refuses the parts of a query slice' {
+Describe 'Defender refuses the parts of a query slice' -Tag 'none' {
     BeforeEach {
         $script:Log = New-Object System.Collections.Generic.List[string]; $script:PartAsks = New-Object System.Collections.Generic.List[string]
         $script:_RABucketLoss = New-Object System.Collections.Generic.List[string]; $script:Slept = 0

@@ -26,7 +26,12 @@
 $siWaitFile = Join-Path $PSScriptRoot 'SI-WaitingSettings.ps1'
 if (Test-Path -LiteralPath $siWaitFile) { . $siWaitFile }
 
-$script:SIProAuto = @{
+# ($script: is read in the script that CALLS a function, not in this file: a job started from another script finds the function
+# there already, so this file is not loaded again and its variables are empty. The state is therefore made where it is missing.)
+function Get-SIProAutoRule {
+    <# The two automatic steps' switches, words and mail rule. #>
+    if ($null -eq $script:SIProAuto) {
+        $script:SIProAuto = @{
     # DATA-SI3-B011: both switches are settings in the database ONLY -- a job environment value is never read (the move
     # imported any that existed into cfg.Setting before this release rolled)
     Switches = [ordered]@{
@@ -42,6 +47,10 @@ $script:SIProAuto = @{
     RemailDays   = 7
     NoticeSecret = 'SI-LicenceRequest-Notice'
 }
+    }
+    $script:SIProAuto
+}
+$null = Get-SIProAutoRule
 
 function ConvertTo-SIProAutoFlag {
     <# PURE. $true / 'true' / '1' / 'on' / 'yes' -> $true; $false / 'false' / '0' / 'off' / 'no' / 'disabled' -> $false; anything else -> $null. #>
@@ -54,7 +63,7 @@ function ConvertTo-SIProAutoFlag {
     $null
 }
 
-function Get-SIProAutoSwitchNames { @($script:SIProAuto.Switches.Keys) }
+function Get-SIProAutoSwitchNames { @((Get-SIProAutoRule).Switches.Keys) }
 
 function Resolve-SIProAutoSwitch {
     <#
@@ -63,7 +72,7 @@ function Resolve-SIProAutoSwitch {
     #>
     param([Parameter(Mandatory)][ValidateSet('SI_LicenseRequest_Auto', 'SI_InvardiaUpdate_Enabled')][string]$Name,
           [AllowNull()]$SettingValue)
-    $def = $script:SIProAuto.Switches[$Name]
+    $def = (Get-SIProAutoRule).Switches[$Name]
     $on = $true; $src = 'default'
     $v = ConvertTo-SIProAutoFlag $SettingValue
     if ($null -ne $v) { $on = $v; $src = 'setting' }
@@ -74,7 +83,7 @@ function Resolve-SIProAutoSwitch {
 
 function Test-SIProSecurityPassesSwitch {
     <# PURE. #1722: does a security release install although updates are switched off ($script:SIProAuto.SecurityPassesSwitch)? #>
-    [bool]$script:SIProAuto.SecurityPassesSwitch
+    [bool](Get-SIProAutoRule).SecurityPassesSwitch
 }
 
 function Read-SIProSolutionSettings {
@@ -127,7 +136,7 @@ function Get-SIProAutoSwitches {
     foreach ($n in (Get-SIProAutoSwitchNames)) {
         if ($Settings -and -not $Settings.Ok) {
             $out[$n] = [pscustomobject]@{ Name = $n; On = $false; Source = 'unreadable'
-                                          Text = ('{0}: skipped this run -- the Pro settings database could not be read, so a switch set to off there cannot be seen ({1})' -f $script:SIProAuto.Switches[$n].Label, $Settings.Error) }
+                                          Text = ('{0}: skipped this run -- the Pro settings database could not be read, so a switch set to off there cannot be seen ({1})' -f (Get-SIProAutoRule).Switches[$n].Label, $Settings.Error) }
             continue
         }
         $sv = if ($Settings -and $Settings.Values.ContainsKey($n)) { $Settings.Values[$n] } else { $null }
@@ -175,6 +184,7 @@ function Get-SIUpdaterSetting {
         if ($Settings -and $Settings.Ok) { return $null }
         $s = Get-SIUpdaterSettingCatalogEntry -Name $Name -CatalogPath $CatalogPath
         if ($s -and $s.PSObject.Properties['control'] -and [bool]$s.control -and $s.PSObject.Properties['failSafe']) {
+            if ($null -eq $script:SIUpdaterFailSafeSaid) { $script:SIUpdaterFailSafeSaid = @{} }   # the calling script's own
             if (-not $script:SIUpdaterFailSafeSaid.ContainsKey($Name)) {
                 $script:SIUpdaterFailSafeSaid[$Name] = $true
                 $why = if ($Settings -and $Settings.Error) { [string]$Settings.Error } else { 'the database was not read' }
@@ -247,7 +257,7 @@ function Get-SILicenceRequestNotice {
             $key = 'failure|' + $a
             $mail = $true
             if ($Previous -and [string]$Previous.key -eq $key -and $Previous.mailedUtc) {
-                try { if ($NowUtc -lt ([datetime]$Previous.mailedUtc).ToUniversalTime().AddDays($script:SIProAuto.RemailDays)) { $mail = $false } } catch { }
+                try { if ($NowUtc -lt ([datetime]$Previous.mailedUtc).ToUniversalTime().AddDays((Get-SIProAutoRule).RemailDays)) { $mail = $false } } catch { }
             }
             $what = switch ($a) {
                 'rejected' { 'Invardia rejected the licence request.' }

@@ -159,15 +159,15 @@ BeforeAll {
             -SetPublicAddress { param($from, $to) $script:Calls.Add("SETADDR $from -> $to"); if ($script:Fail -eq 'address') { return [pscustomobject]@{ Ok = $false; Why = 'the public address setting does not read back' } }; $script:PublicAddress = $to; [pscustomobject]@{ Ok = $true; Why = '' } }
     }
     function script:Invoke-Owner {
-        param([switch]$ProveWrite, [string]$Support = $script:S)
-        Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -SupportAppId $Support -ProveWrite:$ProveWrite -Graph $script:GraphFn -WhoAmI $script:WhoAmI
+        param([switch]$ProveWrite)
+        Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -ProveWrite:$ProveWrite -Graph $script:GraphFn -WhoAmI $script:WhoAmI
     }
     $script:WhoAmI = { if ($script:GS.NoToken) { $null } else { [pscustomobject]@{ ObjectId = 'sp-upd'; AppId = $script:U; Roles = @($script:GS.Roles) } } }
     function script:Writes { @($script:Calls | Where-Object { $_ -match '^(GRAPH|ARM) (POST|PATCH|PUT|DELETE) ' -and $_ -notlike '*listSecrets' }) }
     function script:OwnerIds { @($script:GS.Owners.ToArray() | ForEach-Object { [string]$_.id }) }
 }
 
-Describe 'step 1: the web sign-in app owned by the install''s updater' {
+Describe 'step 1: the web sign-in app owned by the install''s updater' -Tag 'none' {
     BeforeEach { $script:Calls = New-Object System.Collections.Generic.List[string]; $script:Fail = '' }
     It 'already an owner, nothing to prove or remove: owned, nothing written, nothing said' {
         New-GraphState -Owners @($script:OwnerUpd)
@@ -175,17 +175,17 @@ Describe 'step 1: the web sign-in app owned by the install''s updater' {
         $r.State | Should -Be 'owned'; $r.Owned | Should -BeTrue; $r.Text | Should -BeNullOrEmpty
         @(Writes).Count | Should -Be 0
     }
-    It 'not an owner: the updater adds itself, reads it back, proves it may change the app, then removes the Support app (read back)' {
+    It 'not an owner: the updater adds itself, reads it back, proves it may change the app; the Support app stays an owner' {
         New-GraphState -Owners @($script:OwnerSup)
-        $r = Invoke-Owner
+        $r = Invoke-Owner -ProveWrite
         $r.State | Should -Be 'owned'; $r.Owned | Should -BeTrue
         $r.Text | Should -Match 'owned by this install''s updater id-si-updater'
-        $r.Text | Should -Match 'Support app is no longer an owner \(read back\)'
-        @(OwnerIds) | Should -Be @('sp-upd')
+        $r.Text | Should -Match 'and proved it may change it$'
+        @(OwnerIds) | Should -Contain 'sp-upd'; @(OwnerIds) | Should -Contain 'sp-sup' -Because 'no right is taken away'
         $w = @(Writes)
         $w[0] | Should -Be 'GRAPH POST /applications/obj-1/owners/$ref'
         $w[1] | Should -Be 'GRAPH PATCH /applications/obj-1'
-        $w[2] | Should -Be 'GRAPH DELETE /applications/obj-1/owners/sp-sup/$ref'
+        $w.Count | Should -Be 2
         $script:GS.Notes | Should -Match '^a line the customer wrote\nSecurityInsight updater: may change this registration as its owner \(checked '
     }
     It 'no right to add itself: ONE plain line naming a Support-app step -- never a customer action -- and nothing else done' {
@@ -236,52 +236,41 @@ Describe 'step 1: the web sign-in app owned by the install''s updater' {
         @(Writes).Count | Should -Be 0
         @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
     }
-    It 'the proof fails (the notes change is refused): the Support app is NOT removed' {
+    It 'the proof fails (the notes change is refused): said, every owner stays' {
         New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup); $script:GS.DenyPatch = $true
-        $r = Invoke-Owner
+        $r = Invoke-Owner -ProveWrite
         $r.State | Should -Be 'proof-failed'; $r.Owned | Should -BeFalse
         $r.Text | Should -Match 'could not prove it may change its sign-in app'
-        $r.Text | Should -Match 'the Support app stays an owner'
         @(Writes | Where-Object { $_ -like '*DELETE*' }).Count | Should -Be 0
         @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
     }
-    It 'the proof''s read-back lags (Entra eventually consistent, live 2026-11-07): read again after a wait, then owned and the Support app removed' {
+    It 'the proof''s read-back lags (Entra eventually consistent, live 2026-11-07): read again after a wait, then owned; every owner stays' {
         New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup); $script:GS.LagReads = 2
         $slept = New-Object System.Collections.Generic.List[int]
-        $r = Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -SupportAppId $script:S -Graph $script:GraphFn -WhoAmI $script:WhoAmI -ProofSleep { param($s) $slept.Add($s) }
+        $r = Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -ProveWrite -Graph $script:GraphFn -WhoAmI $script:WhoAmI -ProofSleep { param($s) $slept.Add($s) }
         $r.State | Should -Be 'owned'; $r.Owned | Should -BeTrue
         @($slept) | Should -Be @(3, 5) -Because 'two stale reads, then the change reads back'
-        @(OwnerIds) | Should -Be @('sp-upd')
+        @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
     }
     It 'the proof''s read-back never shows the change: proof-failed after the last wait, the Support app stays' {
         New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup); $script:GS.LagReads = 99
-        $r = Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -SupportAppId $script:S -Graph $script:GraphFn -WhoAmI $script:WhoAmI -ProofSleep { param($s) }
+        $r = Invoke-SIUpdaterSignInAppOwner -WebApp 'ca-si-management' -App (New-WebApp 'ca-si-management') -UpdaterClientId $script:U -ProveWrite -Graph $script:GraphFn -WhoAmI $script:WhoAmI -ProofSleep { param($s) }
         $r.State | Should -Be 'proof-failed'
         @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
     }
     It 'the app role assignments cannot be read: the proof decides (it passes -> owned)' {
         New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup); $script:GS.RolesRefused = $true; $script:GS.NoToken = $true
-        (Invoke-Owner).State | Should -Be 'owned'
-        @(OwnerIds) | Should -Be @('sp-upd')
+        (Invoke-Owner -ProveWrite).State | Should -Be 'owned'
+        @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
     }
-    It 'only the Support app is removed: a person and any other identity stay owners' {
+    It 'no owner is ever removed: a person, the Support app and any other identity stay; nothing to move = nothing written' {
         New-GraphState -Owners @($script:OwnerPerson, $script:OwnerT0, $script:OwnerUpd, $script:OwnerSup)
-        (Invoke-Owner).State | Should -Be 'owned'
-        @(OwnerIds) | Should -Be @('user-1', 'sp-t0', 'sp-upd')
-    }
-    It 'the removal is refused: still owned and proven (the move may go on), the Support app stays, said once' {
-        New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup); $script:GS.DenyDelete = $true
         $r = Invoke-Owner
-        $r.State | Should -Be 'owned-support-kept'; $r.Owned | Should -BeTrue
-        $r.Text | Should -Match 'the Support app is still an owner'
-        @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
-    }
-    It 'no Support app recorded: no owner is removed; the proof still runs when the web app has to move' {
-        New-GraphState -Owners @($script:OwnerUpd, $script:OwnerSup)
-        $r = Invoke-Owner -ProveWrite -Support ''
-        $r.State | Should -Be 'owned'; $r.Owned | Should -BeTrue
-        @(OwnerIds) | Should -Be @('sp-upd', 'sp-sup')
+        $r.State | Should -Be 'owned'; $r.Owned | Should -BeTrue; $r.Text | Should -BeNullOrEmpty
+        @(Writes).Count | Should -Be 0
+        (Invoke-Owner -ProveWrite).State | Should -Be 'owned'
         @(Writes) | Should -Be @('GRAPH PATCH /applications/obj-1')
+        @(OwnerIds) | Should -Be @('user-1', 'sp-t0', 'sp-upd', 'sp-sup')
     }
     It 'the notes are never cut: a line that does not fit leaves them as they are (the write is the proof)' {
         $long = 'x' * 1000
@@ -584,7 +573,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         # the shape of an install fully moved to ca-si-web: ca-si-web only, the install names it
         $script:Apps = @{ 'ca-si-web' = (New-WebApp 'ca-si-web') }
         New-GraphState -Owners @($script:OwnerSup)
-        $script:KeepNames = $global:SI_InstallNames; $global:SI_InstallNames = $null
+        $script:KeepNames = $global:SI_InstallNames; $global:SI_InstallNames = [pscustomobject]@{ web = 'ca-si-web' }   # DATA-SI3-043: the name is the install record's, never the job's variable
         # the step's last state row is read back from what it saved (the forwarding clock)
         $script:Store = [pscustomobject]@{ Invoke = { param($sql, $p, $mode)
             if ($sql -match "N'SupportApp'") { return , @([pscustomobject]@{ Value = $script:S }) }
@@ -599,7 +588,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
             MoveSeams = @{ Arm = $script:ArmFake; Probe = $script:ProbeFake; PollSeconds = 0; TimeoutMinutes = 0
                 SignedInProof = { param($n) [pscustomobject]@{ Ok = $true; Why = '' } }
                 # the switch names the app on the updater job too (what Set-SIUpdaterWebAppName writes), so the next update reads it
-                SwitchName = { param($n) $script:Calls.Add('SWITCH ' + $n); $script:Cur = $n; $script:StepArgs.Env['SI_UPDATER_WEB_APP'] = $n; [pscustomobject]@{ Ok = $true; Why = '' } }
+                SwitchName = { param($n) $script:Calls.Add('SWITCH ' + $n); $script:Cur = $n; $global:SI_InstallNames = [pscustomobject]@{ web = $n }; [pscustomobject]@{ Ok = $true; Why = '' } }
                 ReadPublicAddress = { '' } }
         }
     }
@@ -607,7 +596,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     It 'BACK TO ca-si-management (framework 5.5, 2026-11-09): made again from ca-si-web''s spec, switched; ca-si-web forwards and is NOT removed yet; the clock recorded' {
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'owned'
-        @(OwnerIds) | Should -Be @('sp-upd')
+        @(OwnerIds) | Should -Be @('sp-sup', 'sp-upd') -Because 'every other owner stays: an update takes no right away'
         ($script:Saved['SignInAppOwner'] | ConvertFrom-Json).app | Should -Be $script:C
         $r.Move.State | Should -Be 'forwarding'
         $r.Move.Text | Should -Match '^ca-si-management serves and the install names it; ca-si-web sends every page request there until \d{4}-\d\d-\d\d \d\d:\d\d UTC, then it is removed'
@@ -652,7 +641,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     }
     It 'the half-done install (both apps, the install still names ca-si-management): nothing made; ca-si-web forwards, then goes' {
         $script:Apps['ca-si-management'] = (New-FrontWebApp 'ca-si-management'); $script:Apps['ca-si-web'] = (New-FrontWebApp 'ca-si-web')
-        $script:Cur = 'ca-si-management'; $script:StepArgs.Env['SI_UPDATER_WEB_APP'] = 'ca-si-management'
+        $script:Cur = 'ca-si-management'; $global:SI_InstallNames = [pscustomobject]@{ web = 'ca-si-management' }
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Move.State | Should -Be 'forwarding'
         @($script:Calls | Where-Object { $_ -like 'ARM PUT *' -or $_ -like 'SWITCH *' }).Count | Should -Be 0
@@ -660,7 +649,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     }
     It 'an install that never moved (ca-si-management only): moved = ok -- nothing made, switched or removed' {
         $script:Apps = @{ 'ca-si-management' = (New-WebApp 'ca-si-management') }
-        $script:Cur = 'ca-si-management'; $script:StepArgs.Env['SI_UPDATER_WEB_APP'] = 'ca-si-management'
+        $script:Cur = 'ca-si-management'; $global:SI_InstallNames = [pscustomobject]@{ web = 'ca-si-management' }
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Move.State | Should -Be 'moved'
         @($script:Calls | Where-Object { $_ -like 'ARM PUT *' -or $_ -like 'ARM DELETE *' -or $_ -like 'SWITCH *' }).Count | Should -Be 0
@@ -678,7 +667,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         $script:Saved['WebAppName'] = '{"state":"waiting-owner","from":"ca-si-management","to":"ca-si-web","checkedUtc":"2026-11-01T10:00:00Z"}'
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
         $r.Owner.State | Should -Be 'owned' -Because 'the owner of an app registration is not a URL: the switch does not govern it'
-        @(OwnerIds) | Should -Be @('sp-upd') -Because 'after the proof the Support app is removed, the updater left as the owner -- unchanged'
+        @(OwnerIds) | Should -Be @('sp-sup', 'sp-upd') -Because 'the updater is an owner and every other owner stays: an update takes no right away'
         ($script:Saved['SignInAppOwner'] | ConvertFrom-Json).app | Should -Be $script:C
         $r.Move | Should -BeNullOrEmpty
         @($script:Calls | Where-Object { $_ -like 'ARM *' -or $_ -like 'SWITCH *' }).Count | Should -Be 0 -Because 'no name move: nothing made, switched or removed'
@@ -702,7 +691,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     }
     It 'SI_UPDATER_WEB_APP_MOVE=off on ca-si-management: owner checked, kept; the setup step reads n/a, never missing' {
         $script:Apps = @{ 'ca-si-management' = (New-WebApp 'ca-si-management') }
-        $script:Cur = 'ca-si-management'; $script:StepArgs.Env['SI_UPDATER_WEB_APP'] = 'ca-si-management'
+        $script:Cur = 'ca-si-management'; $global:SI_InstallNames = [pscustomobject]@{ web = 'ca-si-management' }
         # DATA-SI3-B011: the switch is the setting SI_Updater_WebAppMove in the database (Get-SIUpdaterSettingText), never the job's env
         function global:Get-SIUpdaterSettingText { param([string]$Name) if ($Name -eq 'SI_Updater_WebAppMove') { 'off' } else { '' } }
         $r = Invoke-SIUpdaterWebAppSteps @script:StepArgs
@@ -750,7 +739,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
         $u = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\Start-SIUpdater.ps1'))
         $u | Should -Not -Match 'Invoke-SIUpdaterFromCommunity' -Because 'one update client for both editions (PRO-COMMUNITY-SAME)'
         $u | Should -Match '(?s)\$rcInvardia = \(Invoke-SIUpdaterFromInvardia .*?Invoke-SIUpdaterWebAppStepsAfter -Rc \$rcInvardia .*?return \$rcInvardia'
-        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'(, 'Sizing')?(, 'WebSignInClientId', 'WebGraphLookup')?(, 'TrustLayer', 'TrustLayerMail')?(, 'ImageBases')?(, 'SecurityReleaseStart')?\)" -Because 'the sizing rule''s record (#1510), the web app''s sign-in client id (3.1.82), the customer CA layer''s records (#1639) and the measured image bases (3.1.99) may follow them'
+        $u | Should -Match "ValidateSet\([^)]*'SignInAppOwner', 'WebAppName'(, 'Sizing')?(, 'WebSignInClientId', 'WebGraphLookup')?(, 'TrustLayer', 'TrustLayerMail')?(, 'ImageBases')?(, 'SecurityReleaseStart')?(, 'SecretDates')?\)" -Because 'the sizing rule''s record (#1510), the web app''s sign-in client id (3.1.82), the customer CA layer''s records (#1639) and the measured image bases (3.1.99) may follow them'
         Mock Invoke-SIUpdaterWebAppSteps { $script:Calls.Add('STEPS') }
         # 3.1.82: the built-in sign-in runs on every update (no opt-out) and the web identity's Graph roles are checked --
         # both reach Azure, so they are stood in for here (their own suites test them)
@@ -771,7 +760,7 @@ Describe 'both steps together, the switch, the state rows and the wiring' {
     }
     It 'every function the steps call by default is defined (a missing one is caught here, not at an install)' {
         foreach ($n in 'Read-SIUpdaterPublicAddress', 'Set-SIUpdaterPublicAddress', 'Get-SIUpdaterPublicAddressPlan', 'Read-SIUpdaterWebSignedInProof', 'Set-SIUpdaterWebAppName',
-                       'Read-SIUpdaterSupportAppId', 'Get-SIUpdaterGraphIdentity', 'Invoke-SIUpdaterAnonymousProbe', 'New-SIUpdaterWebAppCopyBody', 'Test-SIUpdaterSignInStart') {
+                       'Get-SIUpdaterGraphIdentity', 'Invoke-SIUpdaterAnonymousProbe', 'New-SIUpdaterWebAppCopyBody', 'Test-SIUpdaterSignInStart') {
             Get-Command -Name $n -CommandType Function -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty -Because $n
         }
     }

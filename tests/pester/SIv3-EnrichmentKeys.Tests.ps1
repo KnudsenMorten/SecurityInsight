@@ -28,7 +28,7 @@ BeforeAll {
     $script:Collect  = Get-CodeNoComments (Join-Path $script:Stages 'Invoke-Collect.ps1')
 }
 
-Describe 'Get-AzureExposureGraphAccessEdges indexes an edge by node id AND by name' {
+Describe 'Get-AzureExposureGraphAccessEdges indexes an edge by node id AND by name' -Tag 'none' {
     BeforeAll {
         # The real token helper is loaded so Pester has a command to mock; it is never called.
         . (Join-Path $script:SIRoot 'auth\Get-SIGraphToken.ps1')

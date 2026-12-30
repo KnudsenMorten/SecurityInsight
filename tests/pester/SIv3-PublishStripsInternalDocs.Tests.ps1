@@ -19,7 +19,7 @@ BeforeAll {
     $script:Excluded = @($script:Manifest.excludePaths | ForEach-Object { ("$_" -replace '\\', '/').Trim('/') })
 }
 
-Describe 'SI internal design docs are excluded at publish' {
+Describe 'SI internal design docs are excluded at publish' -Tag 'none' {
     It 'every docs/V3-*.md and docs/SERVICENOW-*.md present is listed in excludePaths' {
         $docs = @(Get-ChildItem -LiteralPath (Join-Path $script:SIRoot 'docs') -File |
             Where-Object { $_.Name -like 'V3-*.md' -or $_.Name -like 'SERVICENOW-*.md' })

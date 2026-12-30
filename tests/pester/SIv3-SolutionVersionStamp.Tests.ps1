@@ -60,7 +60,7 @@ BeforeAll {
     }
 }
 
-Describe 'the version stamp is declared on every profile table' {
+Describe 'the version stamp is declared on every profile table' -Tag 'none' {
 
     It '<Engine>: schema declares SolutionVersion' -ForEach $script:Schemas {
         $j = Get-Content (Join-Path $script:SchemaDir $_.Schema) -Raw | ConvertFrom-Json

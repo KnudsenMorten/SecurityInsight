@@ -47,7 +47,7 @@ BeforeAll {
     $script:Specs = Join-Path (Join-SIProPartPath -Root $script:SIRoot -Name 'ops.reportcert') 'specs'
 }
 
-Describe 'the four new routes are registered everywhere a report is' {
+Describe 'the four new routes are registered everywhere a report is' -Tag 'none' {
     It '<_> is in the catalog with the report fields' -ForEach @(
         'Attack_Paths_Summary_ServicePrincipal_Impersonates_Users', 'Attack_Paths_Detailed_ServicePrincipal_Impersonates_Users',
         'Attack_Paths_Summary_Workload_ManagedIdentity_to_Azure_Resources', 'Attack_Paths_Detailed_Workload_ManagedIdentity_to_Azure_Resources',

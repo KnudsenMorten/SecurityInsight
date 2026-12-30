@@ -58,7 +58,7 @@ BeforeAll {
     function script:Texts($List) { @(@($List) | ForEach-Object { ConvertTo-SITagEntryText $_ }) }
 }
 
-Describe '1. capture: every inherited tag with the container it came from' {
+Describe '1. capture: every inherited tag with the container it came from' -Tag 'none' {
     It 'the resource group wins over the subscription (by level, not by the order of the index entry), names compared case-insensitively' {
         $s = Get-SIParentTagScopes -Key "$($script:RgKey)/providers/microsoft.hybridcompute/machines/arc1" -ParentChain $script:Chain
         @($s | Where-Object { $_.effective }).Count | Should -Be 3 -Because "'used for' and 'Used for' are ONE Azure tag name"

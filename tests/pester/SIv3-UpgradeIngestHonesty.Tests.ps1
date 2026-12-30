@@ -47,7 +47,7 @@ BeforeAll {
     }
 }
 
-Describe 'the 2.2 -> 3.0 upgrade: honest publishing' {
+Describe 'the 2.2 -> 3.0 upgrade: honest publishing' -Tag 'none' {
 
 BeforeEach {
     $script:keep = @{}

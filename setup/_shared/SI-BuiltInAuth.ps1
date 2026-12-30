@@ -20,9 +20,8 @@
                     Entra. A failed read-back or probe PUTS BACK the web app exactly as it was (ingress, the front
                     container) without the setting, then the sign-in that ran before, and says so.
                     AFTER a switch that read back (Invoke-SIBuiltInAuthKeyRingMove): the web app keeps its sign-in keys in
-                    the token-store container (DataProtection__BlobUri, read back), and once it runs on that, id-si-web's
-                    Key Vault key roles (signin-front-dp, SI-Web-KeyRing) are removed and read back -- a refusal is a
-                    Support-app step.
+                    the token-store container (DataProtection__BlobUri, read back). id-si-web's earlier Key Vault key
+                    roles (signin-front-dp, SI-Web-KeyRing) stay (the owner, 2026-12-27: no right is taken away).
     Nothing is written to Microsoft Entra except the redirect URIs of the sign-in app registration the updater owns. A
     missing federated credential, a missing data right and shared-key access left on are said as Support-app steps.
 
@@ -36,9 +35,6 @@
 #>
 
 # NO Set-StrictMode here -- it leaks into the caller's scope.
-
-# framework SEC-CHANGE-1 point 3: a right of the list is removed only with its unused proof recorded (SI-RightRemoval.ps1)
-if (-not (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'SI-RightRemoval.ps1') }
 
 # Microsoft.App/containerApps/authConfigs: the token store kept in blob storage WITH A MANAGED IDENTITY (azureBlobStorage.
 # blobContainerUri + managedIdentityResourceId) is in the preview api-versions only (2024-10-02-preview on); the GA
@@ -1100,34 +1096,26 @@ function Test-SIBuiltInAuthRevisionRuns {
 
 function Invoke-SIBuiltInAuthKeyRingMove {
     <#
-        AFTER A SUCCESSFUL SWITCH (Invoke-SIBuiltInAuthConverge: applied / in-place, read back) the web identity gives up its
-        Key Vault rights (framework SECURE-WEB-1: the internet-facing identity holds no Key Vault role):
+        AFTER A SUCCESSFUL SWITCH (Invoke-SIBuiltInAuthConverge: applied / in-place, read back) the web app keeps its sign-in
+        keys outside Key Vault:
           1. DataProtection__BlobUri on the web container = <token-store container>/dataprotection/keys.xml (the web identity
              already holds Storage Blob Data Contributor on that container): ONE PATCH, every secret kept, read back. The web
              app then keeps its sign-in keys in that blob with no Key Vault, and moves the keys from before in once at start
              (pro-management/src/SI.Management.Web/Auth/BlobKeyRing.cs).
-          2. ONLY once the web app runs on it -- its latest revision ready, Healthy, running, with that setting -- and its
-             address answers (/healthz: the page, or the built-in sign-in's refusal):
-          3. id-si-web's "Key Vault Crypto Service Encryption User" AT the keys signin-front-dp and SI-Web-KeyRing is removed
-             and read back gone. ONLY that identity, ONLY that role, ONLY at those two key scopes -- nothing else is touched.
-             The updater's role right may be conditioned and refuse: a 401 / 403 is a SUPPORT STEP ("the Support app
-             removes ..."), never a failure of the update.
-        -Arm / -Probe / -Sleep: the converge's seams. -VaultId: the install's Key Vault (its ARM id; '' = the rights are not
-        checked, said). NEVER THROWS. Returns @{ Ok; State; Lines; Support } (+ Transient 'arm-409' when the PATCH of step 1
-        still answered 409 after every try: nothing was changed -- #1266):
-          State  waiting (the web app does not run on the blob yet: the rights stay) | removed | in-place | needs-support |
-                 failed
+          2. the web app is read until it runs on it -- its latest revision ready, Healthy, running, with that setting -- and its
+             address answers (/healthz: the page, or the built-in sign-in's refusal).
+        No right is taken away: an older install's Key Vault key roles of the web identity stay (the owner, 2026-12-27).
+        -Arm / -Probe / -Sleep: the converge's seams. NEVER THROWS. Returns @{ Ok; State; Lines } (+ Transient 'arm-409' when the
+        PATCH of step 1 still answered 409 after every try: nothing was changed -- #1266):
+          State  waiting (the web app does not run on the blob yet) | in-place | failed
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$AppId, [Parameter(Mandatory)][string]$ContainerUri,
-          [Parameter(Mandatory)][string]$PrincipalId, [string]$IdentityName = 'id-si-web', [AllowEmptyString()][string]$VaultId = '',
+          [string]$IdentityName = 'id-si-web',
           [scriptblock]$Probe, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           [int]$Tries = 6, [int]$PauseSeconds = 10, [int]$RevisionTries = 18,
-          [string]$AppApiVersion = $script:SIBuiltInAuthAppApi, [string]$RoleApiVersion = $script:SIBuiltInAuthRoleApi,
-          # the approved list to decide the removal by (framework SEC-CHANGE-1 point 3; default the shipped one; a test seam)
-          $RightsList = '__shipped__')
+          [string]$AppApiVersion = $script:SIBuiltInAuthAppApi)
     $lines = New-Object System.Collections.Generic.List[string]
-    $support = New-Object System.Collections.Generic.List[string]
-    $res = { param([bool]$Ok, [string]$State) [pscustomobject]@{ Ok = $Ok; State = $State; Lines = $lines.ToArray(); Support = $support.ToArray() } }
+    $res = { param([bool]$Ok, [string]$State) [pscustomobject]@{ Ok = $Ok; State = $State; Lines = $lines.ToArray() } }
     $web = ($AppId.TrimEnd('/') -split '/')[-1]
     $appPath = '{0}?api-version={1}' -f $AppId.TrimEnd('/'), $AppApiVersion
     $listPath = '{0}/listSecrets?api-version={1}' -f $AppId.TrimEnd('/'), $AppApiVersion
@@ -1157,10 +1145,10 @@ function Invoke-SIBuiltInAuthKeyRingMove {
                     $busy = "$($_.Exception.Message)" -match '(?i)\b409\b|OperationInProgress'
                     if ($i -lt $RevisionTries -and $busy) { & $Sleep $PauseSeconds; continue }
                     # #1266 / framework TRANSIENT-RETRY-1: still 409 after every try -- Azure refused the PATCH, so NOTHING was
-                    # changed (the setting is not written, the Key Vault rights stay); a transient failure the next update
+                    # changed (the setting is not written); a transient failure the next update
                     # tries again (Transient arm-409), never a fix request on its own
                     if ($busy) {
-                        $lines.Add(('{0}: its sign-in keys were NOT moved -- the web app stayed busy with another operation (409 ContainerAppOperationInProgress) through {1} tries; nothing was changed, the Key Vault rights stay; the next update tries again' -f $web, $RevisionTries))
+                        $lines.Add(('{0}: its sign-in keys were NOT moved -- the web app stayed busy with another operation (409 ContainerAppOperationInProgress) through {1} tries; nothing was changed; the next update tries again' -f $web, $RevisionTries))
                         $r409 = & $res $false 'failed'
                         $r409 | Add-Member -NotePropertyName Transient -NotePropertyValue 'arm-409' -Force
                         return $r409
@@ -1178,7 +1166,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
                 } catch { }
                 if ($i -lt $Tries) { & $Sleep $PauseSeconds }
             }
-            if (-not $ok) { $lines.Add(('{0}: its sign-in keys were NOT moved -- {1} does not read back; the Key Vault rights stay, the next update checks again' -f $web, $name)); return (& $res $false 'failed') }
+            if (-not $ok) { $lines.Add(('{0}: its sign-in keys were NOT moved -- {1} does not read back; the next update checks again' -f $web, $name)); return (& $res $false 'failed') }
             $lines.Add(('{0}: keeps its sign-in keys in its own key store {1} from now on, without Key Vault (read back; every secret kept)' -f $web, $blob))
         }
         # ---- 2. the web app runs on it ----
@@ -1193,7 +1181,7 @@ function Invoke-SIBuiltInAuthKeyRingMove {
             if ($run.Ok) { break }
             if ($i -lt $RevisionTries) { & $Sleep $PauseSeconds }
         }
-        if (-not $run.Ok) { $lines.Add(('{0}: the web app does not run on its own key store yet ({1}) -- its Key Vault rights stay; the next update checks again' -f $web, $run.Why)); return (& $res $true 'waiting') }
+        if (-not $run.Ok) { $lines.Add(('{0}: the web app does not run on its own key store yet ({1}) -- the next update checks again' -f $web, $run.Why)); return (& $res $true 'waiting') }
         $fqdn = [string](Get-SIBuiltInAuthProp $app @('properties', 'configuration', 'ingress', 'fqdn'))
         if ($Probe -and $fqdn) {
             $p = $null; $answers = $false
@@ -1202,64 +1190,12 @@ function Invoke-SIBuiltInAuthKeyRingMove {
                 if ($p -and ([int]$p.Status -eq 200 -or (Test-SIBuiltInAuthAnonymousRefused -Probe $p))) { $answers = $true; break }
                 if ($i -lt $Tries) { & $Sleep $PauseSeconds }
             }
-            if (-not $answers) { $lines.Add(('{0}: the web app runs on its own key store, but its address answered HTTP {1} -- its Key Vault rights stay; the next update checks again' -f $web, $(if ($p) { [int]$p.Status } else { 0 }))); return (& $res $true 'waiting') }
+            if (-not $answers) { $lines.Add(('{0}: the web app runs on its own key store, but its address answered HTTP {1} -- the next update checks again' -f $web, $(if ($p) { [int]$p.Status } else { 0 }))); return (& $res $true 'waiting') }
         }
-        # ---- 3. the Key Vault rights go ----
-        if (-not "$VaultId".Trim()) { $lines.Add(('{0}: runs on its own key store; the install''s Key Vault is not known here, so {1}''s Key Vault rights were not checked' -f $web, $IdentityName)); return (& $res $true 'waiting') }
-        $removed = 0; $failed = 0; $kept = 0; $refusedSteps = New-Object System.Collections.Generic.List[string]
-        foreach ($k in $script:SIBuiltInAuthWebKeyNames) {
-            $scope = '{0}/keys/{1}' -f $VaultId.Trim().TrimEnd('/'), $k
-            $step = 'the Support app removes {0}''s role "Key Vault Crypto Service Encryption User" on the key {1} ({2}) -- the web app no longer uses it' -f $IdentityName, $k, $scope
-            $lp = "{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=principalId eq '{2}'" -f $scope, $RoleApiVersion, $PrincipalId
-            $have = $null
-            try { $have = @(Select-SIBuiltInAuthWebKeyAssignments -Assignments @(Get-SIBuiltInAuthProp (& $Arm 'GET' $lp $null) @('value')) -PrincipalId $PrincipalId -KeyScope $scope) }
-            catch {
-                if ("$($_.Exception.Message)" -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') { $support.Add($step); continue }
-                $lines.Add(('{0}: {1}''s rights on the key {2} could not be read ({3}) -- the next update checks again' -f $web, $IdentityName, $k, $_.Exception.Message)); $failed++; continue
-            }
-            foreach ($as in $have) {
-                $aid = [string](Get-SIBuiltInAuthProp $as @('id'))
-                # framework SEC-CHANGE-1 point 3: the role is a row of the approved list (web.keyvault.*) -- removed only with its
-                # unused proof recorded (SI-RightRemoval.ps1); else KEPT, one line, reported by the live-rights read
-                $dec = if (Get-Command -Name Get-SIRightRemovalSafeDecision -ErrorAction SilentlyContinue) { Get-SIRightRemovalSafeDecision -List $RightsList -Role 'web' -Value 'Key Vault Crypto Service Encryption User' -Identity $IdentityName }
-                       else { [pscustomobject]@{ Allowed = $false; Line = ('kept: {0} still holds Key Vault Crypto Service Encryption User -- the removal check (SI-RightRemoval.ps1) is not loaded, so it is not removed (framework SEC-CHANGE-1)' -f $IdentityName) } }
-                if (-not $dec.Allowed) { $kept++; $lines.Add(('{0}: {1} (the key {2})' -f $web, [string]$dec.Line, $k)); continue }
-                if ("$($dec.Line)".Trim()) { $lines.Add(('{0}: {1} (the key {2})' -f $web, [string]$dec.Line, $k)) }
-                try { $null = & $Arm 'DELETE' ('{0}?api-version={1}' -f $aid, $RoleApiVersion) $null }
-                catch {
-                    # framework UPDATER-LEAST-PRIV-1: refused = the updater's role-assignment right allows no delete -- ONE warning
-                    # line naming the assignment (instead of the plain support-step line); the support step itself stays
-                    if ("$($_.Exception.Message)" -match '(?i)\b(401|403)\b|AuthorizationFailed|Forbidden') {
-                        $support.Add($step); $refusedSteps.Add($step)
-                        # (review 3.1.113 S2) 401 = a sign-in failure; 403 outside the install's resource group = no right there at
-                        # all; 403 inside = the role-assignment right allows no delete
-                        $emK = "$($_.Exception.Message)"; $rgK = (("$AppId".Trim() -split '(?i)/providers/', 2)[0]).TrimEnd('/').ToLowerInvariant(); $scK = $scope.TrimEnd('/').ToLowerInvariant()
-                        $fmtK = if ($emK -match '(?i)\b401\b') { 'WARNING: cleanup pending -- the updater could not sign in to delete the role assignment "{0}" of {1} at {2} (401); the next update tries again.' }
-                                elseif ($rgK -match '/resourcegroups/' -and $scK -ne $rgK -and -not $scK.StartsWith($rgK + '/')) { 'WARNING: cleanup pending -- the role assignment "{0}" of {1} at {2} lies outside the install''s resource group, where the updater holds no right; Invardia support removes it.' }
-                                else { 'WARNING: cleanup pending -- the updater may not delete the role assignment "{0}" of {1} at {2}: its role-assignment right allows no delete. A later release moves this removal to the installer; until then it stays.' }
-                        $lines.Add(($fmtK -f 'Key Vault Crypto Service Encryption User', $IdentityName, $scope))
-                        continue
-                    }
-                    $lines.Add(('{0}: {1}''s role on the key {2} could NOT be removed ({3}) -- the next update tries again' -f $web, $IdentityName, $k, $_.Exception.Message)); $failed++; continue
-                }
-                $gone = $false
-                for ($i = 1; $i -le $Tries; $i++) {
-                    try { if (-not (& $Arm 'GET' ('{0}?api-version={1}' -f $aid, $RoleApiVersion) $null)) { $gone = $true; break } } catch { }
-                    if ($i -lt $Tries) { & $Sleep $PauseSeconds }
-                }
-                if ($gone) { $removed++; $lines.Add(('{0}: {1} no longer holds "Key Vault Crypto Service Encryption User" on the key {2} (removed; read back)' -f $web, $IdentityName, $k)) }
-                else { $failed++; $lines.Add(('{0}: {1}''s role on the key {2} was removed but still reads back -- the next update checks again' -f $web, $IdentityName, $k)) }
-            }
-        }
-        foreach ($s in $support) { if ($refusedSteps.Contains($s)) { continue }; $lines.Add(('{0}: Support-app step: {1}' -f $web, $s)) }
-        if ($failed) { return (& $res $false 'failed') }
-        if ($support.Count) { return (& $res $true 'needs-support') }
-        if ($removed) { return (& $res $true 'removed') }
-        if ($kept) { return (& $res $true 'kept') }
-        $lines.Add(('{0}: runs on its own key store; {1} holds no Key Vault right on its keys' -f $web, $IdentityName))
+        $lines.Add(('{0}: runs on its own key store' -f $web))
         return (& $res $true 'in-place')
     } catch {
-        $lines.Add(('{0}: its sign-in keys could not be checked ({1}) -- the Key Vault rights stay; the next update tries again' -f $web, $_.Exception.Message))
+        $lines.Add(('{0}: its sign-in keys could not be checked ({1}) -- the next update tries again' -f $web, $_.Exception.Message))
         return (& $res $false 'failed')
     }
 }

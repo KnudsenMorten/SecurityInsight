@@ -162,6 +162,7 @@ function New-SIIdentityMoveCustomerStep {
         # before the updater switches anything, ONE clean-up run for every role after the proof
         $How = if ($Kind -eq 'sql-admin-group') { 'Invardia support, through the Support app: Move-SIIdentity -Step sql-admin-group -Apply (renames the group in place and the SQL server''s admin login, read back); the next update reads it.' }
                elseif ($Kind -like '*cleanup*' -or $Kind -like 'cleanup*') { 'Invardia support, through the Support app: Move-SIIdentity -Step clean-up -AllRoles -Apply (one recorded run for every role, after the proof); the next update carries on.' }
+               elseif (Get-SIIdentityMoveApplyHold) { 'No step is needed now: the move is not carried out in this version; the identities in use keep their rights.' }
                else { 'Invardia support, through the Support app: Move-SIIdentity -Step copy-rights -AllRoles -Apply (one recorded run for every role, before the update switches anything); the next update carries on.' }
     }
     [pscustomobject]@{ Role = $Role; Kind = $Kind; Key = $(if ($Key) { $Key } else { $Kind }); What = $What; How = $How; Support = [bool]$script:SIMoveHandsOff }
@@ -635,10 +636,15 @@ function Get-SIIdentityMoveRoleText {
 }
 
 function Get-SIIdentityMoveAzureAssignmentBody {
-    <# PURE. The PUT body that gives -PrincipalId the role of -Like (an old assignment), condition and description kept. #>
-    param([Parameter(Mandatory)]$Like, [Parameter(Mandatory)][string]$PrincipalId)
+    <# PURE. The PUT body that gives -PrincipalId the role of -Like (an old assignment), condition and description kept. -Role engine:
+       its account-wide queue role without a condition gets SecurityInsight's own, like every new assignment of it. #>
+    param([Parameter(Mandatory)]$Like, [Parameter(Mandatory)][string]$PrincipalId, [string]$Role = '')
     $p = [ordered]@{ roleDefinitionId = [string]$Like.RoleDefinitionId; principalId = $PrincipalId; principalType = 'ServicePrincipal' }
     if ("$($Like.Condition)".Trim()) { $p.condition = [string]$Like.Condition; $p.conditionVersion = $(if ("$($Like.ConditionVersion)".Trim()) { [string]$Like.ConditionVersion } else { '2.0' }) }
+    elseif ($Role -eq 'engine') {
+        if (-not (Get-Command -Name Get-SIEngineQueueGiveCondition -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-EngineQueueCondition.ps1') }
+        $qc = Get-SIEngineQueueGiveCondition -RoleId (("$($Like.RoleDefinitionId)" -split '/')[-1]); if ($qc) { $p.condition = $qc; $p.conditionVersion = '2.0' }
+    }
     if ("$($Like.Description)".Trim()) { $p.description = [string]$Like.Description }
     [ordered]@{ properties = $p }
 }
@@ -950,7 +956,8 @@ function Get-SIIdentityNamesReport {
     <#
         PURE. Step 7: the identity-names record (cfg.InstallState 'IdentityNames') from each role's selection and use.
         -Roles: role -> @{ Selection; InUse (the identity its apps / jobs point at: @{ Name; PrincipalId }); Unknown [bool] }.
-        Per role: ok (its apps / jobs use id-si-<role> and no old identity is left), missing (an old name is in use or left),
+        Per role: ok (its apps / jobs use id-si-<role>; an old identity that is kept with its rights is named in the note),
+        missing (an old name is in use),
         unknown (could not be read). A role not at the install is left out. -MaxLength: the characters the install's
         cfg.InstallState.Value holds (Get-SIMoveInstallStateLimit; 0 = no limit). Returns @{ Record (ordered); Value (JSON);
         TooLong (still over -MaxLength with only state and name left) }.
@@ -970,15 +977,13 @@ function Get-SIIdentityNamesReport {
         $use = $x.InUse
         $name = if ($use) { [string]$use.Name } elseif ($sel.Old) { [string]$sel.Old.Name } else { [string]$sel.Standard }
         $oid = if ($use) { [string]$use.PrincipalId } elseif ($sel.Old) { [string]$sel.Old.PrincipalId } elseif ($sel.New) { [string]$sel.New.PrincipalId } else { '' }
-        # Invardia's rule (framework 12.11c / NAM-03, 2026-11-07): a role is ok ONLY when its apps / jobs sign in as
-        # id-si-<role> AND the old identity holds no rights any more. In use but the old one still holding rights (or not known
-        # to hold none: -RightsLeft $null, no recorded clean-up) = missing, "clean-up pending". An old identity with no rights
-        # left that still exists = ok, said in the note.
+        # Invardia's rule (framework 12.11c, 2026-12-27): a role is ok when its apps / jobs sign in as id-si-<role>. SecurityInsight
+        # takes no right away, so an old identity stays with what it holds: ok, said in the note.
         $std = $name -ieq $sel.Standard -and ($use -or $sel.State -eq 'done')
         $left = if ($sel.Old -and $x.Contains('RightsLeft')) { $x.RightsLeft } elseif ($sel.Old) { $null } else { $false }
-        $state = if ($sel.State -eq 'ambiguous' -and -not $use) { 'unknown' } elseif ($std -and $left -eq $false) { 'ok' } else { 'missing' }
+        $state = if ($sel.State -eq 'ambiguous' -and -not $use) { 'unknown' } elseif ($std) { 'ok' } else { 'missing' }
         $e = [ordered]@{ state = $state; name = $name; kind = 'user-assigned'; objectId = $oid; standard = $sel.Standard }
-        if ($std -and $sel.Old -and $left -ne $false) { $e.note = ('clean-up pending: the old identity {0} may still hold rights' -f $sel.Old.Name) }
+        if ($std -and $sel.Old -and $left -ne $false) { $e.note = ('the old identity {0} is kept with its rights' -f $sel.Old.Name) }
         elseif ($state -eq 'ok' -and $sel.Old) { $e.note = ('the old identity {0} has no rights left (it still exists)' -f $sel.Old.Name) }
         if ($x.Contains('Note') -and $x.Note) { $e.state = 'missing'; $e.note = [string]$x.Note }
         $out[$r] = $e
@@ -1480,6 +1485,13 @@ function Invoke-SIMoveEnsure {
         if ($g.Status -eq 200) { $made = ConvertTo-SIIdentityMoveIdentity $g.Body; if ($made.ClientId -and $made.PrincipalId) { break } }
         Invoke-SIMoveSleep -Seconds $script:SIMove.Waits.Seconds
     }
+    # 3.1.121 (U3): recorded at once -- from here on both identities are there, and a run of the install command must see that a move
+    # is under way (it reads this record), also while the rights still wait
+    if ($made -and $made.ClientId -and $Ctx.StateDatabase) {
+        $nowM = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $okM = $false; try { $okM = [bool](Save-SIMoveRoleState -Ctx $Ctx -State (Read-SIMoveState -Ctx $Ctx) -Role $sel.Role -Values @{ madeUtc = $nowM }) } catch { $okM = $false }
+        if (-not $okM) { return New-SIIdentityMoveStepResult -Step ensure -State stop -Lines @($line, 'READ BACK FAILED: the move record (identity made)') }
+    }
     if (-not $made -or -not $made.ClientId -or -not $made.PrincipalId) { return New-SIIdentityMoveStepResult -Step ensure -State stop -Lines @($line, 'created, but it does not read back with its client id and object id yet -- run the same step again') }
     $sp = $false
     for ($i = 0; $i -lt $script:SIMove.Waits.Tries -and -not $sp; $i++) {
@@ -1626,7 +1638,7 @@ function Invoke-SIMoveCopyRights {
         if (-not $Ctx.Apply) { $lines.Add("plan: $line"); continue }
         $ok = $false; $st = 0; $txt = ''
         for ($i = 0; $i -lt $script:SIMove.Waits.Tries -and -not $ok; $i++) {
-            $w = Invoke-SIMoveArm -Method PUT -Path (Get-SIIdentityMoveAzureAssignmentPath -Scope $a.Scope -Name ([guid]::NewGuid().ToString())) -Body (Get-SIIdentityMoveAzureAssignmentBody -Like $a -PrincipalId $newPid) -Reason $Ctx.Reason
+            $w = Invoke-SIMoveArm -Method PUT -Path (Get-SIIdentityMoveAzureAssignmentPath -Scope $a.Scope -Name ([guid]::NewGuid().ToString())) -Body (Get-SIIdentityMoveAzureAssignmentBody -Like $a -PrincipalId $newPid -Role $role) -Reason $Ctx.Reason
             $st = $w.Status; $txt = $w.Text
             if ($st -in 200, 201 -or ($st -eq 409 -and $txt -match 'RoleAssignmentExists')) { $ok = $true; break }
             if ($st -eq 400 -and $txt -match 'PrincipalNotFound') { Invoke-SIMoveSleep -Seconds $script:SIMove.Waits.Seconds; continue }
@@ -1954,7 +1966,8 @@ function Save-SIMoveInstallNames {
     <# The install's names record (cfg.InstallState 'InstallNames', engine\_shared\SI-InstallNames.ps1) with -Key = -Name, read back. #>
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Name)
     $store = New-SIMoveSqlStore -Server $Ctx.SqlServer -Database $Ctx.StateDatabase -Reason $Ctx.Reason
-    $cur = Read-SIInstallNamesRecord -Store $store
+    # 3.1.121: a record that could not be read is never written over ($false: the step says it does not read back)
+    try { $cur = Read-SIInstallNamesRecord -Store $store -Strict } catch { return $false }
     $rec = New-SIInstallNamesRecord -Names @{ $Key = $Name } -Current $cur
     if (-not (Save-SIInstallNamesRecord -Store $store -Value $rec.Value -By $script:SIMove.ChangedBy)) { return $false }
     (Get-SIInstallNameProp -Record (Read-SIInstallNamesRecord -Store $store) -Role $Key) -ieq $Name
@@ -2041,8 +2054,8 @@ function Invoke-SIMoveProve {
 }
 
 function Invoke-SIMoveCleanup {
-    <# Step 6: ONLY after every role at the install is proven -- the old identity's rights removed (each removal read back),
-       it is detached from every app / job, and the old user-assigned identity is deleted. #>
+    <# Step 6: after every role at the install is proven, what the OLD identity still holds is SAID. Nothing is removed, detached
+       or deleted, with or without -Apply (owner 2026-12-27: no right is taken away): the step only ever plans. #>
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)]$Inventory)
     $sel = $Inventory.Selection; $role = $sel.Role; $old = $sel.Old
     $st = Read-SIMoveState -Ctx $Ctx
@@ -2050,9 +2063,10 @@ function Invoke-SIMoveCleanup {
     $gate = Test-SIIdentityMoveCleanupAllowed -Selections $sels -State $st
     if (-not $gate.Allowed) { return New-SIIdentityMoveStepResult -Step clean-up -State waits -Lines @($gate.Why) }
     if ($role -eq 'updater' -and "$($Ctx.Mode)" -eq 'updater' -and "$($Ctx.SelfAuth)" -ne 'Certificate' -and "$($Ctx.SelfClientId)".Trim() -ine [string]$sel.New.ClientId) {
-        return New-SIIdentityMoveStepResult -Step clean-up -State waits -Lines @(('the updater''s old identity {0} is removed only by an update that runs as {1} -- this one signs in as {2}' -f $old.Name, $sel.New.Name, $(if ("$($Ctx.SelfClientId)".Trim()) { "$($Ctx.SelfClientId)".Trim() } else { 'an unknown identity' })))
+        return New-SIIdentityMoveStepResult -Step clean-up -State waits -Lines @(('what the updater''s old identity {0} still holds is listed by an update that runs as {1} -- this one signs in as {2}' -f $old.Name, $sel.New.Name, $(if ("$($Ctx.SelfClientId)".Trim()) { "$($Ctx.SelfClientId)".Trim() } else { 'an unknown identity' })))
     }
     $lines = New-Object System.Collections.Generic.List[string]; $cust = New-Object System.Collections.Generic.List[object]; $stop = $false
+    if ($Ctx.Apply) { $Ctx = $Ctx.Clone(); $Ctx.Apply = $false; $lines.Add(('kept: {0} and everything it holds -- SecurityInsight takes no right away; the lines below only name it' -f $old.Name)) }
     # 1. nothing may still point at the old identity
     foreach ($u in @($Inventory.Users)) {
         $r = Invoke-SIMoveArm -Path ($u.Id + '?api-version=' + $script:SIMove.AppApi) -Reason $Ctx.Reason
@@ -2124,19 +2138,8 @@ function Invoke-SIMoveCleanup {
             } else { $stop = $true; $lines.Add(('KEPT: the SQL users of {0} -- the database setup job did not drop them ({1})' -f $old.Name, $(if ($dj) { $dj.Why } else { 'no answer' }))) }
         }
     }
-    if ($Inventory.Mail.SharedMailbox -and (Get-SIIdentityMoveRoleTable)[$role].MailSender) {
-        $cust.Add((New-SIIdentityMoveCustomerStep -Role $role -Kind exchange-cleanup `
-            -What ('SecurityInsight''s old identity {0} (app id {1}) no longer sends mail: its Application Mail.Send role assignment for {2} can be removed.' -f $old.Name, $old.ClientId, $Inventory.Mail.From) `
-            -How ('An Exchange administrator removes the Exchange management role assignment ''Application Mail.Send'' of app id {0} (Exchange Online: Get-ManagementRoleAssignment -Role ''Application Mail.Send'', then Remove-ManagementRoleAssignment on that one).' -f $old.ClientId)))
-    }
     foreach ($w in @($script:SIMoveCleanupCustomer)) {
         $cust.Add((New-SIIdentityMoveCustomerStep -Role $role -Kind cleanup -Key ("cleanup:$w") -What ('The old SecurityInsight identity {0} still holds: {1}.' -f $old.Name, $w) -How 'An administrator of that scope removes this assignment (Access control (IAM) > Role assignments, or the Entra admin center).'))
-    }
-    # updater mode: rights the update may not even READ (a scope above its resource group, Entra roles) may still be held by
-    # the old identity -- it is not deleted until a Support-app run has removed them (its clean-up reads everything)
-    if ("$($Ctx.Mode)" -eq 'updater' -and @($Inventory.Unknown | Where-Object { $_ }).Count) {
-        $cust.Add((New-SIIdentityMoveCustomerStep -Role $role -Kind cleanup -Key 'cleanup:unread' -What ('The old SecurityInsight identity {0} may still hold rights this update may not read ({1}).' -f $old.Name, (@($Inventory.Unknown) -join '; ')) -How 'x'))
-        $lines.Add(('support step: the old identity''s rights this update may not read are removed by the Support app before {0} is deleted' -f $old.Name))
     }
     # every right of the old identity is gone (removed now, read by a run that could read them all, nothing left for support):
     # recorded -- the names report's "no rights left" (Invardia, 2026-11-07); the identity itself may still be deleted below
@@ -2306,7 +2309,7 @@ function Invoke-SIMoveReport {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $roles = @{}
     # whether an old identity still holds rights: the move record's clean-up result (rightsClearedUtc: every right of it removed
-    # by a run that could read them all). No record = not known = "clean-up pending" (Invardia, 2026-11-07)
+    # by a run that could read them all). No record = it is kept with its rights: said in the note, the role is ok
     $mst = $null; if ($Ctx.StateDatabase) { try { $mst = Read-SIMoveState -Ctx $Ctx } catch { $mst = $null } }
     foreach ($r in @((Get-SIIdentityMoveRoleTable).Keys)) {
         $sel = Select-SIIdentityMoveIdentities -Identities $Ctx.Identities -Role $r -OldName $(if ($r -eq $Ctx.Role) { $Ctx.OldName } else { '' })
@@ -2354,6 +2357,24 @@ function Invoke-SIMoveReport {
     New-SIIdentityMoveStepResult -Step report -State stop -Lines (@($lines) + 'READ BACK FAILED: cfg.InstallState IdentityNames') -Data $rep
 }
 
+# 3.1.124 (Invardia ruling 2026-12-27, owner: rights are only added): the move does not give the new identity everything the old
+# one has (a right outside the resource group, Owner, some roles and Graph permissions, a right held through a group or as an app
+# owner), so NOBODY can carry it out until it does (#1872). '' = no longer held. Defined only when it is not there yet: the tests
+# of the move itself define it as '' before they load this file; nothing at an install does.
+if (-not (Get-Command -Name Get-SIIdentityMoveApplyHold -CommandType Function -ErrorAction SilentlyContinue)) {
+    function Get-SIIdentityMoveApplyHold {
+        'the move to the standard identities is not carried out in this version, not until everything the old identity has is copied; every identity keeps its rights and stays in use'
+    }
+}
+
+function Test-SIIdentityMoveHeld {
+    <# PURE. Why this run may not carry out the move; '' = it may. A plan, the read-only steps, the clean-up (it only says what is
+       left) and the way BACK to the old identity are never held. #>
+    param([bool]$Apply, [string[]]$Steps = @(), [bool]$Rollback)
+    if (-not $Apply -or $Rollback -or -not @($Steps | Where-Object { $_ -in 'ensure', 'copy-rights', 'switch' }).Count) { return '' }
+    [string](Get-SIIdentityMoveApplyHold)
+}
+
 function Invoke-SIIdentityMove {
     <#
         THE ORCHESTRATION of one role at one install: the steps of -Steps in the framework's order. A step that does not end
@@ -2366,6 +2387,8 @@ function Invoke-SIIdentityMove {
     $results = New-Object System.Collections.Generic.List[object]
     # updater mode: what it may not do is a SUPPORT step, never a customer action (New-SIIdentityMoveCustomerStep)
     $script:SIMoveHandsOff = ("$($Ctx.Mode)" -eq 'updater')
+    $notNow = Test-SIIdentityMoveHeld -Apply ([bool]$Ctx.Apply) -Steps $Steps -Rollback ([bool]$Rollback)
+    if ($notNow) { return [pscustomobject]@{ Results = @(New-SIIdentityMoveStepResult -Step (@($Steps)[0]) -State stop -Lines @($notNow + '. Nothing was changed.')); CustomerSteps = @() } }
     # -Initialized: the caller read the install once already (the updater moves every role in one run)
     $init = if ($Initialized) { $null } else { Initialize-SIMoveInstall -Ctx $Ctx }
     if ($init) { $results.Add((New-SIIdentityMoveStepResult -Step inventory -State stop -Lines @($init))); return [pscustomobject]@{ Results = $results.ToArray(); CustomerSteps = @() } }

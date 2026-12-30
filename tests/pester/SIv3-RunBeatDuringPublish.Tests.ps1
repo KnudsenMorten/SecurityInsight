@@ -62,7 +62,7 @@ BeforeAll {
     }
 }
 
-Describe '3 NEVER THROWS: a run store that fails' {
+Describe '3 NEVER THROWS: a run store that fails' -Tag 'database' {
     It 'the lock is still beaten and its answer kept; the failure is said once; no run store = the beat of before' {
         $lines = New-Object System.Collections.Generic.List[string]
         $ctl = New-Lock

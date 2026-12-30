@@ -119,6 +119,8 @@ if (-not (Get-Command -Name Invoke-SIGraphRequest -ErrorAction SilentlyContinue)
 # ALWAYS loaded (its API versions are script values of THIS script's scope): Invoke-SIRetryNotThereYet, used for a grant
 # to an identity that is minutes old
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupArm.ps1'))
+# the condition of the engine's account-wide queue role (a new assignment has it from the start)
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-EngineQueueCondition.ps1'))
 # Inside an Invardia Support session this signs in to nothing: the session is the sign-in and every change is recorded
 # there (setup\_shared\SI-SetupAzure.ps1). A subscription the session does not name is refused before anything is read.
 if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
@@ -268,11 +270,14 @@ foreach ($g in @($plan | Where-Object { $_.Kind -eq 'AzureRole' })) {
     # #1672: a row with a stable AssignmentName is put under that name (a second run puts the same one)
     $raArgs = @{ ObjectId = $principal; Scope = $g.Scope; RoleDefinitionName = $g.Role; PrincipalType = 'ServicePrincipal' }
     if ($g.PSObject.Properties['AssignmentName'] -and "$($g.AssignmentName)".Trim()) { $raArgs.AssignmentName = "$($g.AssignmentName)".Trim() }
+    $gCond = if ($Tagging) { '' } else { Get-SIEngineQueueGiveCondition -RoleName $g.Role }
+    if ($gCond) { $raArgs.Condition = $gCond }
     $state = if ($have.Count) { 'present' } elseif ($Apply) {
         try {
             New-SIRoleAssignment @raArgs -ErrorAction Stop | Out-Null
-            # SI #1268: a grant marked ReadBack is read back from the scope (a few tries: ARM takes a write up async)
-            if ($g.PSObject.Properties['ReadBack'] -and $g.ReadBack) {
+            # SI #1268, #1862: every grant is read back from the scope (a few tries: ARM takes a write up async); only where this
+            # account may not read the assignments at all the write's own answer is what there is
+            if (-not $notKnown) {
                 $back = $false
                 foreach ($w in 0, 5, 10, 20) { if ($w) { Start-Sleep -Seconds $w }; try { if (@(Get-SIAzRoleAssignment -ObjectId $principal -Scope $g.Scope -RoleDefinitionName $g.Role -ErrorAction Stop | Where-Object { $_.Scope -eq $g.Scope }).Count) { $back = $true; break } } catch { } }
                 if ($back) { 'granted' } else { $missing++; 'NO-READ' }
@@ -289,6 +294,7 @@ foreach ($g in @($plan | Where-Object { $_.Kind -eq 'AzureRole' })) {
     if ($state -eq 'UNKNOWN') {
         Write-Host ('            not known: this account may not read the role assignments there ({0}) -- a customer task, the run goes on' -f $notKnown) -ForegroundColor Yellow
     }
+    if ($state -eq 'granted' -and $notKnown) { Write-Host '            Azure accepted it; it was not read back, because this account may not read the role assignments there' -ForegroundColor Yellow }
     if ($state -eq 'NO-READ') { Write-Host '            granted, but it does not read back yet -- run this again in a few minutes' -ForegroundColor Yellow }
     if ($state -in 'FAILED', 'MISSING', 'UNKNOWN', 'NO-READ') {
         $tasks.Add($(if ($state -eq 'UNKNOWN') { '# {0} -- NOT KNOWN: the account that ran setup may not read the role assignments at this scope; check it there and grant it when it is missing' -f $g.Why } else { '# {0}' -f $g.Why }))
@@ -361,6 +367,22 @@ if ($appRoles.Count) {
         if ($state -in 'FAILED', 'MISSING', 'UNKNOWN') {
             $tasks.Add(('# API permission {0} on {1} (an Entra admin: Enterprise applications -> the identity -> Permissions, or AppRoleAssignment.ReadWrite.All)' -f $g.Role, $g.Resource))
         }
+        elseif ($state -eq 'granted') { $r | Add-Member -NotePropertyName Given -NotePropertyValue $true -Force }
+    }
+    # 3. what was granted now is read back, all together (#1862): "granted" is said to be there only when it is
+    $given = @($rows | Where-Object { $_.PSObject.Properties['Given'] })
+    if ($given.Count) {
+        $left = $given
+        foreach ($w in 0, 5, 10, 20) {
+            if ($w) { Start-Sleep -Seconds $w }
+            try { $now = @(Get-SIGraphAppRoleAssignments -ServicePrincipalId $principal); $left = @($given | Where-Object { $x = $_; -not @($now | Where-Object { $_.appRoleId -eq $x.Role.id -and $_.resourceId -eq $x.Resource.id }).Count }) } catch { }
+            if (-not $left.Count) { break }
+        }
+        foreach ($r in $left) {
+            $missing++
+            Write-Host ('  [{0,-7}] {1,-40} ({2}){3}' -f 'NO-READ', $r.Grant.Role, $r.Grant.Resource, ' -- granted, but it does not read back yet: run this again in a few minutes')
+        }
+        if (-not $left.Count) { Write-Host ('  {0} permission(s) granted now, read back.' -f $given.Count) }
     }
 }
 

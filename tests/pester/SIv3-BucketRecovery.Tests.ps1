@@ -46,7 +46,7 @@ BeforeAll {
     $script:MsgDefect = "400 Bad Request -- [BadRequest] : Fix semantic errors in your query. 'case' operator: the return types are not compatible"
 }
 
-Describe 'Get-RABucketFailureAction routes a failure to the recovery that matches its cause' {
+Describe 'Get-RABucketFailureAction routes a failure to the recovery that matches its cause' -Tag 'none' {
 
     It 'the #99 platform cancellation is SPLIT, not lost and not called a defect' {
         Get-RABucketFailureAction -Err $script:Msg99 | Should -Be 'Split'

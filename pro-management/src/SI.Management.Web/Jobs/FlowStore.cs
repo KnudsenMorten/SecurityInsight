@@ -25,6 +25,8 @@ public interface IFlowStore
     Task<bool> CancelAsync(long id, string by, CancellationToken ct);
     /// #306: the requests waiting or running (oldest first), and who holds the lock now.
     Task<(IReadOnlyList<PipelineRequest> Queue, PipelineLock? Lock)> QueueAsync(CancellationToken ct);
+    /// #1885: the stored state of a forced update (cfg.InstallState 'UpdateForce', JSON), null when there is none.
+    Task<string?> ForcedUpdateAsync(CancellationToken ct) => Task.FromResult<string?>(null);
     /// #700: the RUNNING run cancelled -- marked Cancelled with who and why (never resumed), its queue request ended and the
     /// install's lock released at once, in one transaction. Its job executions are stopped by the runner (started next).
     Task<RunCancel> CancelRunAsync(string flowRunId, string by, string reason, CancellationToken ct);
@@ -100,12 +102,15 @@ SELECT @@ROWCOUNT AS Cancelled;
 
     public const string QueueSql = """
 IF OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL
-SELECT N'q' AS Kind, Id, Scope, Target, Trg, RequestedBy, RequestedUtc, State, Note, CAST(NULL AS nvarchar(128)) AS Holder, CAST(NULL AS nvarchar(200)) AS What, CAST(NULL AS datetime2) AS HeartbeatUtc
+SELECT N'q' AS Kind, Id, Scope, Target, Trg, RequestedBy, RequestedUtc, State, Note, CAST(NULL AS nvarchar(128)) AS Holder, CAST(NULL AS nvarchar(200)) AS What, CAST(NULL AS datetime2) AS HeartbeatUtc, CAST(NULL AS datetime2) AS AcquiredUtc
 FROM cfg.PipelineQueue WHERE PipelineId = N'daily' AND State IN (N'Queued', N'Running')
 UNION ALL
-SELECT N'l', 0, N'', N'', N'', NULL, NULL, N'', NULL, Holder, What, HeartbeatUtc FROM cfg.PipelineLock WHERE LockId = N'install' AND Holder IS NOT NULL
+SELECT N'l', 0, N'', N'', N'', NULL, NULL, N'', NULL, Holder, What, HeartbeatUtc, AcquiredUtc FROM cfg.PipelineLock WHERE LockId = N'install' AND Holder IS NOT NULL
 ORDER BY Kind, Id;
 """;
+
+    /// #1885: the forced update's own row (written by the updater): read only, to say what a waiting run waits for.
+    public const string ForcedUpdateSql = "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'UpdateForce';";
 
     /// #700: cancel the RUNNING run in one transaction -- the run (Cancelled, who, why, the end), its queue request (Done,
     /// Outcome Cancelled) and the lock held for it (released). A run that has ended is left as it is. The web identity writes
@@ -219,7 +224,9 @@ IF OBJECT_ID(N'cfg.StepProgress') IS NOT NULL
         var rows = await _sql.QueryAsync(QueueSql, None, ct);
         var q = rows.Where(r => r.Str("Kind") == "q").Select(r => new PipelineRequest(r.Long("Id") ?? 0, r.Str("Scope") ?? "", r.Str("Target") ?? "", r.Str("Trg") ?? "",
             r.Str("RequestedBy"), Utc(r, "RequestedUtc"), r.Str("State") ?? "", r.Str("Note"))).ToList();
-        var l = rows.FirstOrDefault(r => r.Str("Kind") == "l") is { } lr ? new PipelineLock(lr.Str("Holder") ?? "", lr.Str("What"), Utc(lr, "HeartbeatUtc")) : null;
+        var l = rows.FirstOrDefault(r => r.Str("Kind") == "l") is { } lr ? new PipelineLock(lr.Str("Holder") ?? "", lr.Str("What"), Utc(lr, "HeartbeatUtc"), Utc(lr, "AcquiredUtc")) : null;
         return (q, l);
     }
+
+    public async Task<string?> ForcedUpdateAsync(CancellationToken ct) => (await _sql.QueryAsync(ForcedUpdateSql, None, ct)).FirstOrDefault()?.Str("Value");
 }

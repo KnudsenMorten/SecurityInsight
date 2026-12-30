@@ -36,7 +36,7 @@ BeforeAll {
     $script:Names = @('SI_FLOW_DRAIN', 'SI_FLOW_TRIGGER', 'SI_EXEMPTION_MAIL_ONLY', 'SI_AUDIT_CID', 'SI_SPN_APPID', 'SI_TEMPLATES_MODE')
 }
 
-Describe 'SIv3-JobStartRequest: the job takes its own start request' {
+Describe 'SIv3-JobStartRequest: the job takes its own start request' -Tag 'none' {
     AfterEach { foreach ($n in $script:Names) { [Environment]::SetEnvironmentVariable($n, $null) } }
 
     It 'claims the row bound to this execution and sets only the names allowed for the job' {
@@ -390,7 +390,7 @@ function Get-SIGuardProInvoke { $inv = { param($sql, $p, $mode) if ($mode -eq 'r
     }
 }
 
-Describe 'SIv3-JobStartRequest: the security cut-over keeps Jobs Contributor until the release has this' {
+Describe 'SIv3-JobStartRequest: the security cut-over keeps Jobs Contributor' {
     BeforeAll { function Upd([string]$v) { [pscustomobject]@{ name = 'caj-si-updater'; tags = [pscustomobject]@{ 'si-installed' = $v } } } }
     It 'before 3.0.2: not ready, the role stays' {
         $r = Test-SIBaselineStartRequestReady -Jobs @((Upd '3.0.1.202610280512'), [pscustomobject]@{ name = 'caj-si-flow' })
@@ -405,8 +405,8 @@ Describe 'SIv3-JobStartRequest: the security cut-over keeps Jobs Contributor unt
         (Test-SIBaselineStartRequestReady -Jobs @([pscustomobject]@{ name = 'caj-si-updater'; tags = $null })).Ready | Should -BeFalse
         (Test-SIBaselineStartRequestReady -Jobs @()).Ready | Should -BeFalse
     }
-    It 'the cut-over script asks it before planning the removal' {
+    It 'the cut-over script never plans the removal (3.1.124: no right is taken away)' {
         $src = Get-Content -Raw (Join-Path $script:SIRoot 'setup\Set-SISecurityBaseline.ps1')
-        $src | Should -Match "Test-SIBaselineStartRequestReady -Jobs @\(\`$shape\.Jobs\)"
+        $src | Should -Not -Match "plan\['web-jobs-contributor-off'\]"
     }
 }

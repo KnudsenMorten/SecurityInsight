@@ -22,7 +22,7 @@ BeforeAll {
     $script:Widen = @($script:SqlText -split '(\r?\n){2,}' | Where-Object { $_ -match 'ALTER TABLE cfg\.InstallState ALTER COLUMN' })[0]
 }
 
-Describe '#1426 the schema: NVARCHAR(MAX) for a new install, the same for an existing one, idempotent' {
+Describe '#1426 the schema: NVARCHAR(MAX) for a new install, the same for an existing one, idempotent' -Tag 'database' {
     It 'a new install creates Value NVARCHAR(MAX)' {
         $script:SqlText | Should -Match '(?s)CREATE TABLE cfg\.InstallState \(\s+Name\s+NVARCHAR\(64\)[^\r\n]*\r?\n\s+Value\s+NVARCHAR\(MAX\)\s+NOT NULL'
         $script:SqlText | Should -Not -Match '(?m)^\s+Value\s+NVARCHAR\(400\)\s+NOT NULL,\s*$' -Because 'no copy of the old column definition is left'

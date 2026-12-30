@@ -1,0 +1,15 @@
+{
+  "$comment": "The calls that read a function's one-piece list through @( ) or a pipe and are RIGHT that way, looked at one by one (tests\\pester\\SIv3-ListInOnePiece.Tests.ps1, the search is _SIListOnePiece.ps1). key = file|function|how|called function ('-' = the script itself; how = list for @( ), pipe for a pipe), count = how many such calls, reason = why it is right. A new call raises a count and fails the guard: write (F ...) in parentheses instead, or name it here with its reason. An entry without a place fails too.",
+  "entries": [
+    { "key": "diagnostics/Compare-SIRiskAnalysisRuns.ps1|-|list|Invoke-CmpSql", "count": 6, "reason": "each stands in a branch of 'x = if (...) { @( ) } else { @( ) }': leaving the branch takes the outer list off, so x is the list of rows, one row included" },
+    { "key": "engine/_shared/SI-HeartbeatFields.ps1|New-SIHeartbeatFields|list|Get-SIHeartbeatDataOut", "count": 1, "reason": "the field's value is taken apart again before it is sent (Jobs, Sources, Warnings and DataOut are read to their end)" },
+    { "key": "engine/asset-cmdb/_shared/SI-SnowVerify.ps1|Invoke-SISnowChecks|list|Get-SISnowOutputSoft", "count": 1, "reason": "the function hands its names on one by one; only its EMPTY answer is in one piece, and an empty name is skipped by the reader" },
+    { "key": "engine/asset-profiling/discovery/Get-SIMulticloudResources.ps1|ConvertTo-SIMulticloudObjects|list|ConvertTo-SIMdcAssessmentObjects", "count": 1, "reason": "called with one row, so the list has at most one element, and its Assessments are read through the list" },
+    { "key": "engine/asset-profiling/shared/Resolve-SIDefaultTier.ps1|Get-SIDefaultTierRules|list|Get-SIRuleSet", "count": 3, "reason": "taken apart on the next line with ForEach-Object { $_ }" },
+    { "key": "engine/asset-profiling/shared/Resolve-SIDefaultTier.ps1|Get-SINameOnlyRules|list|Get-SIRuleSet", "count": 1, "reason": "taken apart where it is read with ForEach-Object { $_ }" },
+    { "key": "engine/asset-profiling/shared/SI-EgRawTrim.ps1|Get-SIEgIdentityKeepKeys|list|Get-SIRuleSet", "count": 2, "reason": "only the detections are read, and .Detections of a list of rules is every rule's detections" },
+    { "key": "engine/data-model/SI-CiBuild.ps1|Test-SIRecordAdAccountAsDevice|pipe|Get-SIValueList", "count": 2, "reason": "it only asks whether there is any value: the text of the whole list is empty exactly when there is none" },
+    { "key": "engine/data-model/SI-CiRules.ps1|Get-SICiNativeRules|list|Get-SIValueList", "count": 1, "reason": "wanted: the block hands one rule file's rules on as ONE layer, and the @( ) is what is taken off on the way out" },
+    { "key": "engine/pro-data/_shared/SI-DataSync.ps1|Invoke-SIDataSyncCore|pipe|Get-SIDataServiceSources", "count": 1, "reason": "only the names are read for a log line, and .Name of the list is every source's name" }
+  ]
+}

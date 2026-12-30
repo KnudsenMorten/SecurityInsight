@@ -76,7 +76,7 @@ BeforeAll {
 
 AfterAll { $global:SI_RA_DefenderFilterInEngine = $null; $global:SI_RA_DefenderFilterCompare = $null }
 
-Describe 'the verdict of a partial answer comes from its leaves' {
+Describe 'the verdict of a partial answer comes from its leaves' -Tag 'none' {
     It 'a fuzzy union over an SI table this workspace does not have: Unresolved -- the whole result' {
         $v = Get-RALaPartialVerdict -ErrorObject (ErrObj $script:FuzzyJson)
         $v.Kind | Should -Be 'Unresolved'

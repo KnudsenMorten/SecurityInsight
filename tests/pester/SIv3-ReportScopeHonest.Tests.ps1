@@ -50,7 +50,7 @@ BeforeAll {
     }
 }
 
-Describe 'the Detailed CVE report follows its declared scope (tiers 0-3)' {
+Describe 'the Detailed CVE report follows its declared scope (tiers 0-3)' -Tag 'none' {
     It 'the shipped YAML, loaded as the engine loads it, has no hidden tier default on Device_Missing_CVEs_Detailed' {
         $r = Report 'Device_Missing_CVEs_Detailed'
         $r | Should -Not -BeNullOrEmpty

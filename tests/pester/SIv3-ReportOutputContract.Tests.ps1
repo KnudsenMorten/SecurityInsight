@@ -37,7 +37,7 @@ BeforeAll {
     }
 }
 
-Describe 'the output contract of every Risk Analysis report (#692)' {
+Describe 'the output contract of every Risk Analysis report (#692)' -Tag 'none' {
     It 'the contract still finds the catalog (control)' {
         @($script:Contract.PSObject.Properties).Count | Should -BeGreaterThan 100
         $script:Now.Count | Should -BeGreaterThan 100

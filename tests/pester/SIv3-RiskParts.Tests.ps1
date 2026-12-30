@@ -66,7 +66,7 @@ BeforeAll {
     }
 }
 
-Describe 'the fill reads each finding once' {
+Describe 'the fill reads each finding once' -Tag 'database' {
     It 'parses the row once (OPENJSON ... WITH), never one JSON_VALUE per field, and reads every part Risk Analysis writes' {
         ([regex]::Matches($script:Fill, 'OPENJSON\(CASE WHEN ISJSON\(f\.DetailJson\) = 1 THEN f\.DetailJson END\) WITH')).Count | Should -Be 1
         $script:Fill | Should -Not -Match 'JSON_VALUE'

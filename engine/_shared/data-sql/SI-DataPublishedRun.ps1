@@ -138,8 +138,10 @@ function Get-SIDataPublishEarlyEligibility {
         Steps after the data sync (the daily mail, the verification service) are not asked. Returns the same shape as
         Get-SIDataPublishEligibility: @{ Eligible; Why; Grains; NeedCiBuild; StartedUtc ($null); ContinuesRunId (''); Later }
         -- Later = $true when it may become eligible later in this run (an earlier step still runs, the data sync not ended).
+        -FindingsReady (SI_Data_ShowFindingsFirst): the data sync step still RUNS and has said its findings are stored
+        (SI-DataFindingsFirst.ps1) -- that stands for its success; every other rule is the same.
     #>
-    param([Parameter(Mandatory)]$State, $Map)
+    param([Parameter(Mandatory)]$State, $Map, [switch]$FindingsReady)
     $no = { param($why, $later) [pscustomobject]@{ Eligible = $false; Why = $why; Grains = ''; NeedCiBuild = $false; StartedUtc = $null; ContinuesRunId = ''; Later = [bool]$later } }
     $scope = if ($State.PSObject.Properties['Scope'] -and $State.Scope) { [string]$State.Scope } else { 'pipeline' }
     if ($scope -ne 'pipeline') { return (& $no 'not a run of the whole pipeline' $false) }
@@ -150,7 +152,8 @@ function Get-SIDataPublishEarlyEligibility {
     $steps = @($State.Steps | Where-Object { $_ } | Sort-Object { [int]$_.Order })
     $ds = @($steps | Where-Object { (Get-SIJobFlowKey ([string]$_.Job)) -eq 'asset-datasync' } | Select-Object -First 1)
     if (-not $ds.Count) { return (& $no 'the run has no data sync step' $false) }
-    if ([string]$ds[0].State -ne 'Success') { return (& $no 'the data sync step has not succeeded' ([string]$ds[0].State -in @('', 'Waiting', 'Pending', 'Starting', 'Running'))) }
+    $dsReady = $FindingsReady -and [string]$ds[0].State -eq 'Running'
+    if (-not $dsReady -and [string]$ds[0].State -ne 'Success') { return (& $no 'the data sync step has not succeeded' ([string]$ds[0].State -in @('', 'Waiting', 'Pending', 'Starting', 'Running'))) }
     $dsOrder = [int]$ds[0].Order
     $before = @($steps | Where-Object { [int]$_.Order -lt $dsOrder })
     $open = @($before | Where-Object { [string]$_.State -in @('', 'Waiting', 'Pending', 'Starting', 'Running') })
@@ -256,7 +259,19 @@ $script:SIPublishedCopyTables = @('Ci', 'CiLink', 'CiFinding', 'CiService', 'CiR
 
 function Get-SIPublishedCopyRangeSql {
     <# #881 One key range of one copy (sidata.PublishedCopyRefreshRange): parameters Table, HasFrom, From, Size, HasTo, To.
-       One row: Rows (NULL = the copy or its source is not there), Next (the range's upper bound as text), Done. #>
+       One row: Rows (NULL = the copy or its source is not there), Next (the range's upper bound as text), Done.
+       -ByMark (2026-12-28): also parameter Mode (1 = a record is read only where its mark says it was written; 2 = and every
+       record compared too) and column Repaired (Mode 2: rows whose mark said equal and whose record was not). #>
+    param([switch]$ByMark)
+    if ($ByMark) {
+        return @'
+SET NOCOUNT ON;
+DECLARE @n nvarchar(max), @d bit, @r bigint, @x bigint;
+EXEC sidata.PublishedCopyRefreshRange @Table = @Table, @HasFrom = @HasFrom, @From = @From, @Size = @Size, @HasTo = @HasTo, @To = @To,
+     @Next = @n OUTPUT, @Done = @d OUTPUT, @Rows = @r OUTPUT, @Mode = @Mode, @Repaired = @x OUTPUT;
+SELECT @r AS [Rows], @n AS [Next], CONVERT(int, @d) AS Done, @x AS Repaired;
+'@
+    }
     @'
 SET NOCOUNT ON;
 DECLARE @n nvarchar(max), @d bit, @r bigint;
@@ -264,6 +279,30 @@ EXEC sidata.PublishedCopyRefreshRange @Table = @Table, @HasFrom = @HasFrom, @Fro
      @Next = @n OUTPUT, @Done = @d OUTPUT, @Rows = @r OUTPUT;
 SELECT @r AS [Rows], @n AS [Next], CONVERT(int, @d) AS Done;
 '@
+}
+
+function Get-SIPublishedCopyByMark {
+    <# The setting SI_Data_CopyByMark: $true = on (the default, and anything unknown), $false = off (every record read and
+       compared on every copy, as before). Read when a copy begins -- a change holds from the next one. #>
+    $v = Get-Variable -Name SI_Data_CopyByMark -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    # "$v", not [string]$v: with the setting not set, Get-Variable answers nothing, and [string] of nothing stays null
+    "$v".Trim() -notmatch '^(?i)(off|false|0|no)$'
+}
+
+function Get-SIPublishedCopyFullCheckSql {
+    <# READS ONLY. The three copies whose records are taken by the mark, with the hours since each one's last full check (-1 =
+       never). No row = a database whose procedure does not know the mark yet: the copies are made as before. #>
+    @'
+SET NOCOUNT ON;
+IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'sidata.PublishedCopyRefreshRange') AND name = N'@Mode') AND COL_LENGTH(N'sidata.PublishedCopy', N'FullAt') IS NOT NULL
+    EXEC (N'SELECT t.Name AS TableName, CASE WHEN c.FullAt IS NULL THEN -1 ELSE DATEDIFF(HOUR, c.FullAt, SYSUTCDATETIME()) END AS FullHours
+FROM (VALUES (1, N''Ci''), (2, N''CiRecord''), (3, N''CiFinding'')) AS t(N, Name) LEFT JOIN sidata.PublishedCopy AS c ON c.TableName = t.Name ORDER BY t.N;');
+'@
+}
+
+function Get-SIPublishedCopyFullDoneSql {
+    <# One copy's full check is done (written after its last range). #>
+    'SET NOCOUNT ON; UPDATE sidata.PublishedCopy SET FullAt = SYSUTCDATETIME() WHERE TableName = CONVERT(nvarchar(64), @Table);'
 }
 
 function Get-SIPublishedCopyBoundsSql {
@@ -314,7 +353,7 @@ function Invoke-SIPublishedCopyRangeWave {
           # #1741: -TimeoutSeconds = the stall time (0 = no limit, as before): a range that writes nothing for that long is ended
           # by the database's own command timeout. -Tick: called every -TickSeconds while the wave waits (the caller's lock beat).
           [int]$TimeoutSeconds = 0, [scriptblock]$Tick, [int]$TickSeconds = 30)
-    $sql = Get-SIPublishedCopyRangeSql
+    $sql = Get-SIPublishedCopyRangeSql -ByMark:(@($Ranges).Count -gt 0 -and ($Ranges[0] -is [System.Collections.IDictionary]) -and $Ranges[0].Contains('Mode'))
     $work = {
         param([string]$Cs, [string]$Token, [string]$Text, [hashtable]$R, [int]$Timeout)
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -329,9 +368,10 @@ function Invoke-SIPublishedCopyRangeWave {
                 $cn.Open()
                 $c = $cn.CreateCommand(); $c.CommandText = $Text; $c.CommandTimeout = [Math]::Max(0, $Timeout)
                 foreach ($k in 'Table', 'HasFrom', 'From', 'Size', 'HasTo', 'To') { $v = $R[$k]; if ($null -eq $v) { $v = [System.DBNull]::Value }; [void]$c.Parameters.AddWithValue('@' + $k, $v) }
-                $rd = $c.ExecuteReader(); $rows = $null
-                try { if ($rd.Read()) { $rows = $(if ($rd.IsDBNull(0)) { $null } else { [long]$rd.GetValue(0) }) } } finally { $rd.Close() }
-                [pscustomobject]@{ Failed = $false; Rows = $rows; Ms = $sw.ElapsedMilliseconds; Numbers = @(); Message = '' }
+                if ($R.ContainsKey('Mode')) { [void]$c.Parameters.AddWithValue('@Mode', [int]$R['Mode']) }
+                $rd = $c.ExecuteReader(); $rows = $null; $fixed = 0L
+                try { if ($rd.Read()) { $rows = $(if ($rd.IsDBNull(0)) { $null } else { [long]$rd.GetValue(0) }); if ($rd.FieldCount -gt 3 -and -not $rd.IsDBNull(3)) { $fixed = [long]$rd.GetValue(3) } } } finally { $rd.Close() }
+                [pscustomobject]@{ Failed = $false; Rows = $rows; Repaired = $fixed; Ms = $sw.ElapsedMilliseconds; Numbers = @(); Message = '' }
             } finally { $cn.Dispose() }
         } catch {
             $nums = New-Object System.Collections.Generic.List[int]
@@ -403,7 +443,7 @@ function Invoke-SIPublishedCopyRangesParallel {
         for ($i = 0; $i -lt $pending.Count; $i++) {
             $idx = $pending[$i]; $o = $(if ($i -lt $outs.Count) { $outs[$i] } else { $null })
             if ($null -eq $o) { $o = [pscustomobject]@{ Failed = $true; Rows = $null; Ms = 0L; Numbers = @(); Message = 'the range answered nothing' } }
-            if (-not [bool]$o.Failed) { $results[$idx] = [pscustomobject]@{ Rows = $o.Rows; Ms = [long]$o.Ms }; continue }
+            if (-not [bool]$o.Failed) { $results[$idx] = [pscustomobject]@{ Rows = $o.Rows; Ms = [long]$o.Ms; Repaired = $(if ($o.PSObject.Properties['Repaired']) { [long]$o.Repaired } else { 0L }) }; continue }
             # #1741 the stall time was reached: never run again, the refresh stops
             if ($StallSeconds -gt 0 -and [long]$o.Ms -ge ([long]$StallSeconds * 1000L - 2000L)) {
                 if ($null -eq $err) { $err = ("published copies: nothing was written to {0}Pub for {1} minute(s) -- the copy writing is stopped (the stall rule of the run's steps); the pages keep the copies as they are and they are written again later ({2})" -f $Ranges[$idx].Table, [Math]::Round($StallSeconds / 60.0, 1), [string]$o.Message) }
@@ -434,6 +474,19 @@ function Invoke-SIPublishedCopyRangesParallel {
     , $results
 }
 
+function Get-SIPublishedCopyComparedSql {
+    <# The rows of one copy's SOURCE table (what a refresh walks and compares), from the database's own row count -- no scan. #>
+    "SELECT SUM(p.rows) AS N FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'sidata.' + @Table) AND p.index_id IN (0, 1);"
+}
+
+function Format-SIPublishedCopyTimeText {
+    <# PURE. Where one copy's time went, as one line's text. -Lap: one item of Invoke-SIPublishedCopyRefresh's Copies. #>
+    param([Parameter(Mandatory)]$Lap)
+    $cmp = $(if ($null -eq $Lap.Compared) { 'the rows compared are not known' } else { '{0:N0} row(s) compared' -f [long]$Lap.Compared })
+    ('{0}Pub -- where the time went: {1:N0} s comparing and writing ({2:N0} wave(s), the longest {3:N1} s; all ranges added up {4:N0} s), {5:N0} s finding the next keys, {6:N0} s waiting on purpose ({7:N0} pause(s)), {8:N0} s waiting to try again, {9:N0} s other; {10}, {11:N0} written' -f
+        $Lap.Table, $Lap.WorkSeconds, $Lap.Waves, $Lap.LongestSeconds, $Lap.RangeSeconds, $Lap.KeySeconds, $Lap.PausedSeconds, $Lap.Pauses, $Lap.RetrySeconds, $Lap.OtherSeconds, $cmp, $Lap.Rows)
+}
+
 function Invoke-SIPublishedCopyRefresh {
     <#
         #881 THE PUBLISHED COPIES MADE EQUAL TO THEIR SOURCES, RANGE BY RANGE (the engine's driver: the pipeline runner and the
@@ -444,13 +497,23 @@ function Invoke-SIPublishedCopyRefresh {
         a connection to hand out (a test's fake) runs the ranges one after another. ONE REFRESHER at a time: the session lock
         si-published-copy-refresh on a connection of its own for the whole refresh (another one running = Held, nothing
         done). A progress line every -ProgressSeconds and one line per copy that changed. No time limit.
-        Returns @{ Ok (every copy refreshed); Held; Tables; Rows; Ranges; Seconds; Missing (copies not there) }. Throws on a
+        Returns @{ Ok (every copy refreshed); Held; Tables; Rows; Ranges; Seconds; Missing (copies not there); Copies }. Throws on a
         failure (the caller says it): the copies stay stale, CopiedAt is not moved, the next catch-up refreshes.
         -Beat (2026-10-24): called while the refresh makes progress -- when it starts and then at most every -BeatSeconds,
         after a range or a wave has ended -- so the pipeline runner can keep ITS lock alive while the run's copy is written
         (a 15-50 minute copy outlived the lock's 15 minutes and the next wake-up could start a run beside it). Only progress
         beats: a refresh that hangs or dies stops beating, and the lock lapses as before. A beat that fails never stops it.
         -RangeWave: how one wave runs (Invoke-SIPublishedCopyRangesParallel's seam; default its own) -- the update's runs under its beat.
+        2026-12-28 WHERE THE TIME GOES (measurement only -- the same ranges, sizes and pauses): Copies holds one item per copy
+        (Table, Rows, Compared, Ranges, Waves, Seconds and its parts: WorkSeconds, LongestSeconds, RangeSeconds, KeySeconds,
+        PausedSeconds + Pauses, RetrySeconds, OtherSeconds), said as a second line under the copy's own.
+        2026-12-28 BY THE MARK (setting SI_Data_CopyByMark, on by default; off = everything below as before): the records of the
+        CIs, their records and their findings are read only where the source says they were written since the copy took them
+        (sidata.PublishedCopyRefreshRange @Mode). ONCE A WEEK PER TABLE every record is compared as well, at most one table in
+        one refresh, and the rows it had to repair are said (Copies: Repaired; 0 expected, more = a warning -- except a table's
+        first check, which also takes what the older comparison left). The first ranges are small (1,000) and their size follows
+        the measured times as a fixed part and a part per row. A seam without a connection of its own, or a database whose
+        procedure does not know the mark: as before.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [scriptblock]$Log = { param($l, $m) }, [int]$Workers = 0, [long]$FirstSize = 10000,
           [long]$TargetMs = 2000, [double]$ProgressSeconds = 60, [scriptblock]$Beat, [double]$BeatSeconds = 60, [scriptblock]$RangeWave,
@@ -459,7 +522,7 @@ function Invoke-SIPublishedCopyRefresh {
           # #1741 THE STALL RULE of the run's steps: nothing written for -StallSeconds = the refresh is stopped (thrown, said by the
           # caller); 0 = no limit, as before. While a wave waits, -Beat goes on (bounded by this time).
           [int]$StallSeconds = 0)
-    $res = [pscustomobject]@{ Ok = $false; Held = $false; Tables = 0; Rows = 0L; Ranges = 0L; Seconds = 0.0; Missing = @() }
+    $res = [pscustomobject]@{ Ok = $false; Held = $false; Tables = 0; Rows = 0L; Ranges = 0L; Seconds = 0.0; Missing = @(); Copies = @() }
     $ci = $null; if ($Invoke.PSObject.Properties['SIConnectionInfo'] -and $Invoke.SIConnectionInfo) { $ci = $Invoke.SIConnectionInfo }
     $maxWorkers = 1
     if ($ci -and $Workers -ne 1) { $maxWorkers = $(if ($Workers -gt 1) { $Workers } else { Get-SIPublishedCopyWorkers -Invoke $Invoke }) }
@@ -500,12 +563,38 @@ function Invoke-SIPublishedCopyRefresh {
         & $beatNow
         if ($maxWorkers -gt 1) { & $Log 'INFO' ("published copies: the merged assets' copies are refreshed {0} range(s) at a time (the database's cores)" -f $maxWorkers) }
         $missing = New-Object System.Collections.Generic.List[string]
+        $copies = New-Object System.Collections.Generic.List[object]
+        # by the mark: asked once per refresh; a question that fails or is not answered = as before
+        $byMark = $false; $fullTable = ''; $fullFirst = $false
+        if ($ci -and (Get-SIPublishedCopyByMark)) {
+            try {
+                $marks = @(@(& $Invoke (Get-SIPublishedCopyFullCheckSql) @{} 'rows') | ForEach-Object { $_ } | Where-Object { $null -ne $_ -and [string](& $val $_ 'TableName') -and $null -ne (& $val $_ 'FullHours') })
+                $byMark = ($marks.Count -eq 3)
+                # the longest without a full check, once a week has passed (never checked = first, in this order)
+                $oldest = -2
+                foreach ($k in $marks) {
+                    $h = [int](& $val $k 'FullHours')
+                    if ($h -lt 0) { $fullTable = [string](& $val $k 'TableName'); $fullFirst = $true; break }
+                    if ($h -ge 168 -and $h -gt $oldest) { $oldest = $h; $fullTable = [string](& $val $k 'TableName') }
+                }
+            } catch { $byMark = $false }
+            if (-not $byMark) { $fullTable = ''; $fullFirst = $false }
+        }
+        $startSize = $(if ($byMark -and -not $PSBoundParameters.ContainsKey('FirstSize')) { 1000L } else { $FirstSize })
+        $canFit = $byMark -and (Get-Command -Name New-SIDataSizeFit -ErrorAction SilentlyContinue) -and (Get-Command -Name Get-SIDataNextSize -ErrorAction SilentlyContinue)
         foreach ($t in $script:SIPublishedCopyTables) {
-            $tw = [Diagnostics.Stopwatch]::StartNew(); $rows = 0L; $ranges = 0L; $size = [Math]::Max(1L, $FirstSize); $workersNow = $maxWorkers; $lastMs = 0L
+            $mode = $(if (-not $byMark) { 0 } elseif ($t -eq $fullTable) { 2 } else { 1 })
+            $repaired = 0L
+            $fit = $(if ($canFit) { New-SIDataSizeFit } else { $null })
+            # where this copy's time goes, in milliseconds (measurement only)
+            $lap = @{ Work = 0L; Longest = 0L; Ranges = 0L; Keys = 0L; Paused = 0L; Pauses = 0; Retry = 0L; Waves = 0L }
+            $retrySleep = { param($s) $rz = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Seconds $s; $lap.Retry += $rz.ElapsedMilliseconds }
+            $tw = [Diagnostics.Stopwatch]::StartNew(); $rows = 0L; $ranges = 0L; $size = [Math]::Max(1L, $startSize); $workersNow = $maxWorkers; $lastMs = 0L
             $hasFrom = 0; $from = $null; $done = $false; $gone = $false
             while (-not $done) {
                 if ($paced) {
                     $pace = Invoke-SISqlPacing -Invoke $Invoke -LastBatchMs $lastMs -Log $Log
+                    if ([long]$pace.WaitedMs -gt 0) { $lap.Paused += [long]$pace.WaitedMs; $lap.Pauses++ }
                     if ($pace.Shrink) { $size = [Math]::Max(1L, [long][Math]::Floor($size / 2)); $workersNow = [Math]::Max(1, $workersNow - 1) }
                     elseif ($workersNow -lt $maxWorkers -and [string]$pace.State -eq 'normal') { $workersNow++ }
                 }
@@ -514,36 +603,46 @@ function Invoke-SIPublishedCopyRefresh {
                 # #1741: with the stall rule on a real connection even ONE range goes through the wave (its command timeout)
                 if ($workersNow -le 1 -and -not ($ci -and $StallSeconds -gt 0)) {
                     # one range: its upper bound worked out by the procedure (the @Size-th value after the last one)
-                    $row = @(& $Invoke (Get-SIPublishedCopyRangeSql) @{ Table = $t; HasFrom = $hasFrom; From = $from; Size = $sz; HasTo = 0; To = $null } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                    $rp1 = @{ Table = $t; HasFrom = $hasFrom; From = $from; Size = $sz; HasTo = 0; To = $null }; if ($byMark) { $rp1['Mode'] = $mode }
+                    $row = @(& $Invoke (Get-SIPublishedCopyRangeSql -ByMark:$byMark) $rp1 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
                     $n = & $val $row 'Rows'
                     if ($null -eq $n) { $gone = $true; break }
                     $rows += [long]$n; $ranges++
+                    if ($byMark) { $repaired += [long](& $val $row 'Repaired') }
                     $next = & $val $row 'Next'
                     $done = ([int](& $val $row 'Done')) -eq 1 -or $null -eq $next
                     $from = $next; $hasFrom = 1
                     $ms = $sw.ElapsedMilliseconds
+                    $lap.Work += $ms; $lap.Ranges += $ms; $lap.Waves++; if ($ms -gt $lap.Longest) { $lap.Longest = $ms }
                 } else {
                     # a wave: the next bounds first (a read), then every range of the wave at once. Fewer bounds than ranges
                     # wanted = the column ends inside this wave: its last range is open upwards (worked out by the procedure)
                     $bounds = @(@(& $Invoke (Get-SIPublishedCopyBoundsSql) @{ Table = $t; HasFrom = $hasFrom; From = $from; Size = $sz; Count = $workersNow } 'rows') | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { [string](& $val $_ 'K') })
+                    $lap.Keys += $sw.ElapsedMilliseconds
                     $wave = New-Object System.Collections.Generic.List[object]
                     $pf = $hasFrom; $pv = $from
                     foreach ($k in $bounds) { $wave.Add(@{ Table = $t; HasFrom = $pf; From = $pv; Size = $sz; HasTo = 1; To = $k }); $pf = 1; $pv = $k }
                     # (the open range is asked for every row that is left: its own TOP takes them all, so nothing past it is left out)
                     if ($bounds.Count -lt $workersNow) { $wave.Add(@{ Table = $t; HasFrom = $pf; From = $pv; Size = [int]::MaxValue; HasTo = 0; To = $null }); $done = $true }
+                    if ($byMark) { foreach ($w1 in $wave) { $w1['Mode'] = $mode } }
                     $rpWave = @{}; if ($RangeWave) { $rpWave['Wave'] = $RangeWave }
+                    $rpWave['Sleep'] = $retrySleep   # the same pause between retries, timed
                     $rpTick = [int][Math]::Max(1, [Math]::Min(30, $BeatSeconds))
+                    $ww = [Diagnostics.Stopwatch]::StartNew(); $retryWas = $lap.Retry
                     foreach ($r in (Invoke-SIPublishedCopyRangesParallel -ConnectionInfo $ci -Ranges $wave.ToArray() -Log $Log -StallSeconds $StallSeconds -Tick $beatNow -TickSeconds $rpTick @rpWave)) {
-                        if ($null -eq $r.Rows) { $gone = $true } else { $rows += [long]$r.Rows }
+                        $lap.Ranges += [long]$r.Ms
+                        if ($null -eq $r.Rows) { $gone = $true } else { $rows += [long]$r.Rows; if ($byMark) { $repaired += [long]$r.Repaired } }
                         if ([long]$r.Ms -gt $ms) { $ms = [long]$r.Ms }
                     }
+                    $wms = [Math]::Max(0L, $ww.ElapsedMilliseconds - ($lap.Retry - $retryWas))
+                    $lap.Work += $wms; $lap.Waves++; if ($wms -gt $lap.Longest) { $lap.Longest = $wms }
                     if ($gone) { break }
                     $ranges += $wave.Count; $hasFrom = $pf; $from = $pv
                 }
                 $lastMs = $ms
                 # a range / a wave has ended: progress -- the caller's lock is kept alive
                 & $beatNow
-                $size = & $nextSize $size $ms
+                $size = $(if ($null -ne $fit) { Get-SIDataNextSize -Current $size -ElapsedMs $ms -TargetMs $tgt -Minimum 1 -Fit $fit } else { & $nextSize $size $ms })
                 $now = $clock.Elapsed.TotalSeconds
                 if (-not $done -and ($now - $said) -ge $ProgressSeconds) {
                     $said = $now
@@ -552,13 +651,30 @@ function Invoke-SIPublishedCopyRefresh {
             }
             if ($gone) { $missing.Add($t); continue }
             $null = & $Invoke (Get-SIPublishedCopyFigureSql) @{ Table = $t; Rows = [string]$rows; Ms = [string][Math]::Min([long][int]::MaxValue, $tw.ElapsedMilliseconds) } 'nonquery'
+            if ($mode -eq 2) {
+                $null = & $Invoke (Get-SIPublishedCopyFullDoneSql) @{ Table = $t } 'nonquery'
+                $msg = ("published copies: {0}Pub -- the weekly full check: every record compared, {1:N0} had to be repaired{2}" -f $t, $repaired, $(if ($repaired -eq 0) { '' } elseif ($fullFirst) { " (this table's first check: it also takes what the earlier comparison left)" } else { ' (0 expected)' }))
+                & $Log $(if ($repaired -gt 0 -and -not $fullFirst) { 'WARN' } else { 'INFO' }) $msg
+            }
             $res.Tables++; $res.Rows += $rows; $res.Ranges += $ranges
+            $tMs = $tw.ElapsedMilliseconds
+            $item = [pscustomobject]@{ Table = $t; Rows = $rows; Mode = $mode; Repaired = $repaired; Compared = $null; Ranges = $ranges; Waves = $lap.Waves; Seconds = $tMs / 1000.0
+                WorkSeconds = $lap.Work / 1000.0; LongestSeconds = $lap.Longest / 1000.0; RangeSeconds = $lap.Ranges / 1000.0; KeySeconds = $lap.Keys / 1000.0
+                PausedSeconds = $lap.Paused / 1000.0; Pauses = $lap.Pauses; RetrySeconds = $lap.Retry / 1000.0
+                OtherSeconds = [Math]::Max(0L, $tMs - $lap.Work - $lap.Keys - $lap.Paused - $lap.Retry) / 1000.0 }
+            $copies.Add($item)
             if ($rows -gt 0 -or $tw.Elapsed.TotalSeconds -ge $ProgressSeconds) {
                 & $Log 'INFO' ("published copies: {0}Pub -- {1:N0} row(s) written in {2:N0} range(s), {3:N0} s" -f $t, $rows, $ranges, $tw.Elapsed.TotalSeconds)
+                # measurement only: a count that cannot be read, or a line that cannot be made, never stops the refresh
+                try {
+                    $cn = & $val (@(@(& $Invoke (Get-SIPublishedCopyComparedSql) @{ Table = $t } 'rows') | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1) 'N'
+                    if ($null -ne $cn) { $item.Compared = [long]$cn }
+                } catch { }
+                try { & $Log 'INFO' ('published copies: ' + (Format-SIPublishedCopyTimeText -Lap $item)) } catch { }
             }
             if ($Phase) { try { $null = & $Phase ('close-out: copy {0}Pub' -f $t) $tw.Elapsed.TotalSeconds $rows } catch { } }
         }
-        $res.Missing = $missing.ToArray()
+        $res.Missing = $missing.ToArray(); $res.Copies = $copies.ToArray()
         $res.Ok = ($res.Tables -eq $script:SIPublishedCopyTables.Count)
         $res.Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
         $res
@@ -827,6 +943,8 @@ function Invoke-SIDataPublishRun {    <#
           # decides instead of Get-SIDataPublishEligibility; its end time is now; a run not eligible (yet) is skipped quietly
           # and keeps no 'refused' row (its end decides that)
           [switch]$Early,
+          # SI_Data_ShowFindingsFirst: with -Early, the data sync step still runs and its findings are ready
+          [switch]$FindingsReady,
           # #1489 each copy's time and rows when the copies are caught up here (Invoke-SIPublishedCopyCatchUp -Phase)
           [scriptblock]$Phase)
     $res = [pscustomobject]@{ Published = $false; Skipped = $false; Reason = ''; CollectionId = $null; CollectionTime = $null; Partial = $false; Text = '' }
@@ -846,7 +964,7 @@ function Invoke-SIDataPublishRun {    <#
         if ($Source -eq 'run') {
             if (-not $State) { throw 'no run record' }
             if ($Early) {
-                $el = Get-SIDataPublishEarlyEligibility -State $State -Map $Map
+                $el = Get-SIDataPublishEarlyEligibility -State $State -Map $Map -FindingsReady:$FindingsReady
                 if (-not $el.Eligible) { $res.Skipped = $true; $res.Reason = $el.Why; $res.Text = ''; return $res }
             } else {
             $el = Get-SIDataPublishEligibility -State $State -Map $Map -Previous $Previous
@@ -898,7 +1016,8 @@ function Invoke-SIDataPublishRun {    <#
         if (($Source -in @('schedules', 'update')) -and -not $res.Published) { $res.Skipped = $true; $res.Text = ''; return $res }
         $res.Text = Get-SIDataPublishText -Result $res
         # 3.1.88 (#1650): published while the run goes on -- said so
-        if ($Early -and $res.Published) { $res.Text += ' -- as soon as its data sync finished; the steps after it no longer hold the pages back' }
+        if ($Early -and $FindingsReady -and $res.Published) { $res.Text += ' -- as soon as its findings were stored; the remediation tasks of this run follow' }
+        elseif ($Early -and $res.Published) { $res.Text += ' -- as soon as its data sync finished; the steps after it no longer hold the pages back' }
         # #901 / #1746 published with reports not complete in this run (shown at their last complete result, or with no result
         # yet): said as a WARNING, by name (never a silent publish)
         & $Log $(if ($res.Published -and [string]$res.Reason -notmatch 'report\(s\) not complete in this run') { 'INFO' } else { 'WARN' }) $res.Text

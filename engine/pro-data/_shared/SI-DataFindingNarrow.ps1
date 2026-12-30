@@ -20,9 +20,15 @@ $script:SIDataNarrowColumns = @('AssetKey', 'AssetName', 'ReportName', 'Security
     # the summary groupings' fields (data-model\summary-groupings.locked.json)
     'Category', 'Subcategory', 'ComplianceTags', 'Cvss', 'MitreTactics', 'MitreTechniques', 'SourceFirstDetected',
     # #1213 B4 (SCALE-3): the key figures' fields (SI-DataKeyFigures.ps1 reads its findings from here)
-    'EosStatus', 'FixDueDate', 'AffectedVersion', 'AffectedSoftware')
+    'EosStatus', 'FixDueDate', 'AffectedVersion', 'AffectedSoftware',
+    # #1821 the remediation tasks' fingerprint of every finding row (SI-DataRemediationTask.ps1 Get-SIRemediationTaskInputSql -Narrow)
+    'Component', 'CmdbName', 'ContextCmdbName', 'CarriedFrom', 'AffectedSoftwareComplete', 'EosDate')
 $script:SIDataNarrowJsonFields = @('si_remediation_type', 'RiskScoreTotal_Weighted', 'si_component', 'RiskFactor_Probability_Detailed', 'RiskFactor_Consequence_Detailed',
-    'si_servicenow_subci', 'si_patch_cycle', 'si_cve_published', 'si_category', 'Category', 'si_subcategory', 'Subcategory', 'si_fix_release_date')
+    'si_servicenow_subci', 'si_patch_cycle', 'si_cve_published', 'si_category', 'Category', 'si_subcategory', 'Subcategory', 'si_fix_release_date',
+    # #1821 (the same fingerprint) Defender's remediation type of a recommendation and its software
+    'si_recommendation_remediation_type', 'si_recommendation_product', 'si_recommendation_vendor')
+# #1821 the columns that hold the SHA-256 of a long text in place of the text: narrow column -> the column of sidata.Finding
+$script:SIDataNarrowHashFields = [ordered]@{ FixRemediationFullHash = 'FixRemediationFull' }
 # the collections filled in THIS process (run): CollectionId -> $true
 $script:SIDataNarrowReady = @{}
 # #904: the collections whose fill FAILED in this process (run): CollectionId -> the error. A fill that failed is a part of the
@@ -41,7 +47,7 @@ function Get-SIDataFindingNarrowState {
 function Get-SIDataNarrowCheckSql {
     <# 1 when the database has sidata.FindingNarrow with every column this code fills (a table the schema apply has not
        extended yet: 0 -- the steps read sidata.Finding as before, never a fill that fails part way), else 0. #>
-    $cols = @(@($script:SIDataNarrowColumns) + @($script:SIDataNarrowJsonFields | ForEach-Object { 'Dj_' + $_ }) | ForEach-Object { "COL_LENGTH('sidata.FindingNarrow', '$_') IS NOT NULL" })
+    $cols = @(@($script:SIDataNarrowColumns) + @($script:SIDataNarrowJsonFields | ForEach-Object { 'Dj_' + $_ }) + @($script:SIDataNarrowHashFields.Keys) | ForEach-Object { "COL_LENGTH('sidata.FindingNarrow', '$_') IS NOT NULL" })
     "SELECT CASE WHEN OBJECT_ID('sidata.FindingNarrow') IS NOT NULL AND " + ($cols -join ' AND ') + " THEN 1 ELSE 0 END"
 }
 
@@ -58,10 +64,12 @@ function Get-SIDataNarrowFillSql {
     $fcols = (@($script:SIDataNarrowColumns | ForEach-Object { 'f.[{0}]' -f $_ })) -join ', '
     $dj = (@($script:SIDataNarrowJsonFields | ForEach-Object { '[Dj_{0}]' -f $_ })) -join ', '
     $djv = (@($script:SIDataNarrowJsonFields | ForEach-Object { "CASE WHEN j.J = 1 THEN JSON_VALUE(f.DetailJson, '`$.{0}') END" -f $_ })) -join ', '
+    $hc = (@($script:SIDataNarrowHashFields.Keys | ForEach-Object { '[{0}]' -f $_ })) -join ', '
+    $hv = (@($script:SIDataNarrowHashFields.Values | ForEach-Object { "HASHBYTES('SHA2_256', f.[{0}])" -f $_ })) -join ', '
     @"
 SET NOCOUNT ON;
-INSERT sidata.FindingNarrow (CollectionId, FindingId, $cols, DjIsJson, $dj)
-SELECT f.CollectionId, f.FindingId, $fcols, j.J, $djv
+INSERT sidata.FindingNarrow (CollectionId, FindingId, $cols, DjIsJson, $dj, $hc)
+SELECT f.CollectionId, f.FindingId, $fcols, j.J, $djv, $hv
 FROM sidata.Finding AS f
 CROSS APPLY (SELECT CASE WHEN f.DetailJson IS NULL THEN CAST(NULL AS bit) ELSE CONVERT(bit, ISJSON(f.DetailJson)) END AS J) AS j
 WHERE f.CollectionId = CONVERT(int, @CollectionId) AND f.FindingId > CONVERT(bigint, @After) AND f.FindingId <= CONVERT(bigint, @Upto);
@@ -94,7 +102,7 @@ function ConvertTo-SIDataNarrowSql {
     # is reached, so an unknown column would fail mid-batch). The string literals and comments are blanked first (a ';' inside
     # one is not a statement's end).
     $held = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($c in @('CollectionId', 'FindingId', 'DjIsJson') + @($script:SIDataNarrowColumns) + @($script:SIDataNarrowJsonFields | ForEach-Object { 'Dj_' + $_ })) { [void]$held.Add($c) }
+    foreach ($c in @('CollectionId', 'FindingId', 'DjIsJson') + @($script:SIDataNarrowColumns) + @($script:SIDataNarrowJsonFields | ForEach-Object { 'Dj_' + $_ }) + @($script:SIDataNarrowHashFields.Keys)) { [void]$held.Add($c) }
     $plain = [regex]::Replace($out, "N?'(?:[^']|'')*'", "''")
     $plain = [regex]::Replace($plain, '(?m)--[^\r\n]*', '')
     $plain = [regex]::Replace($plain, '(?s)/\*.*?\*/', '')

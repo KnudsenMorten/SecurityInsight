@@ -28,7 +28,7 @@ BeforeAll {
     $script:CodeNC = (($raw -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
 }
 
-Describe 'Get-RARowCountRegressions -- attempted but no result' {
+Describe 'Get-RARowCountRegressions -- attempted but no result' -Tag 'none' {
 
     It 'flags MISSING when an attempted report produced no count and had findings last run' {
         $f = @(Get-RARowCountRegressions -Previous @{ A = 40; B = 7 } -Current @{ A = 40 } -Attempted @('A','B'))

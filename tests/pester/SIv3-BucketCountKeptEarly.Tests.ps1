@@ -53,7 +53,7 @@ BeforeAll {
 
 AfterAll { $global:SettingsPath = $null }
 
-Describe 'the count is kept as soon as a slice succeeded at it' {
+Describe 'the count is kept as soon as a slice succeeded at it' -Tag 'none' {
     BeforeEach { Reset-BucketState }
 
     It 'a run stopped part-way leaves the count; the next run takes it without probing' {

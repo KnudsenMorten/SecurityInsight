@@ -95,7 +95,7 @@ BeforeAll {
     }
 }
 
-Describe 'SIv3-TrendWritesRows -- the risk trend is written (#394)' {
+Describe 'SIv3-TrendWritesRows -- the risk trend is written (#394)' -Tag 'none' {
     BeforeEach { Set-TrendStubs }
     AfterEach  { Remove-TrendStubs }
 

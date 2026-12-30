@@ -44,7 +44,7 @@ BeforeAll {
     $script:Drop = { [pscustomobject]@{ Moves = @(); Drops = @([pscustomobject]@{ Component = 'updater'; ClientId = $script:Old; KeepClientId = $script:New; KeepName = 'id-si-updater' }) } }
 }
 
-Describe 'the module batch: re-made as the new user, read back, nothing else' {
+Describe 'the module batch: re-made as the new user, read back, nothing else' -Tag 'none' {
     BeforeAll { $script:Q = Get-SIIdentityMoveSqlModuleSql -OldSid (ConvertTo-SIMoveSid $script:Old) -NewSid (ConvertTo-SIMoveSid $script:New) }
     It 'finds every module whose execution context is the old user' {
         $script:Q | Should -Match 'FROM sys\.sql_modules AS m WHERE m\.execute_as_principal_id = @old'

@@ -44,7 +44,7 @@ BeforeAll {
     }
 }
 
-Describe '55.1(a) the container entrypoints start a transcript' {
+Describe '55.1(a) the container entrypoints start a transcript' -Tag 'none' {
 
     # These three assertions are the whole of 55.1. If any container entrypoint loses its
     # Start-SILauncherTranscript call, that host silently goes back to keeping no record -- which is

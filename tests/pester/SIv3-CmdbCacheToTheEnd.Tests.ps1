@@ -35,7 +35,7 @@ BeforeAll {
     }
 }
 
-Describe 'READ TO THE END -- no page limit' {
+Describe 'READ TO THE END -- no page limit' -Tag 'none' {
     It '250 pages (well past the old 100-page stop) are all read, in order, each with the previous page''s continuation' {
         $t = New-FakeTable -Pages 250 -PerPage 10
         $got = New-Object System.Collections.Generic.List[object]

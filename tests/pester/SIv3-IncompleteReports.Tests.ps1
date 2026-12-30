@@ -37,7 +37,7 @@ BeforeAll {
     }
 }
 
-Describe 'Get-RAIncompleteReports -- which reports did not deliver a whole result' {
+Describe 'Get-RAIncompleteReports -- which reports did not deliver a whole result' -Tag 'none' {
 
     It 'names the report whose query failed, with the reason' {
         $r = @(Get-RAIncompleteReports -Failures @(@{ Report = 'Azure_DefenderRecommendations_Detailed'; Why = 'its query failed: BadRequest' }) -Attempted @('Azure_DefenderRecommendations_Detailed') -Counts @{})

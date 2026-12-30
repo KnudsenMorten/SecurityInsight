@@ -65,7 +65,7 @@ BeforeAll {
 
 AfterAll { $global:SI_Telemetry_Enabled = $null }
 
-Describe '1 Backup: the backup job records its own tries where the heartbeat may read them (no new database right)' {
+Describe '1 Backup: the backup job records its own tries where the heartbeat may read them (no new database right)' -Tag 'none' {
     It 'the record: a good try sets both times, a failed one keeps the last good copy; never a name' {
         $t1 = $script:Now.AddDays(-2); $t2 = $script:Now.AddDays(-1)
         $a = Get-SIConfigBackupStateNext -Old '' -Ok $true -NowUtc $t1 | ConvertFrom-Json

@@ -160,7 +160,9 @@ function Get-AzureExposureGraphAccessEdges {
     [CmdletBinding()]
     # -Keys: the part's target keys (Get-SIAzureEgAccessEdgeKeys -- node ids and resource names); none = no read.
     # -Ask { param($Query) } -> @{ Ok; Rows; Error }: the test seam of one hunting request (default: Graph, retried); -Store / -RunId: the run's export
-    param([AllowNull()][AllowEmptyCollection()][string[]]$Keys = @(), [scriptblock]$Ask, $Store, [string]$RunId = '')
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Keys = @(), [scriptblock]$Ask, $Store, [string]$RunId = '',
+          [hashtable]$Outcome)   # .Error = why the read failed ('' = read): the empty map alone does not say it
+    if ($Outcome) { $Outcome['Error'] = '' }
 
     # Map: lowercased TargetNodeName -> ArrayList of @{ SourceName; SourceLabel; EdgeLabel }
     $byTargetName = @{}
@@ -193,6 +195,7 @@ function Get-AzureExposureGraphAccessEdges {
     if (-not $rd.Ok) {
         $kind = if ($rd.Defect) { 'the query was refused and must be fixed (running it again gives the same answer)' } else { 'the read failed after it was asked again' }
         Write-Warning ('AzureExposureGraph edges: query failed -- {0} -- {1}. Which identities can reach which Azure resources is not known this run (not "none").' -f $kind, $rd.Error)
+        if ($Outcome) { $Outcome['Error'] = [string]$rd.Error }
         return @{}
     }
     return $byTargetName

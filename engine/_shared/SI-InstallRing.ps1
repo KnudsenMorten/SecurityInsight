@@ -28,7 +28,9 @@
     Windows PowerShell 5.1 and PowerShell 7.
 #>
 
-$script:SIInstallRingStateName = 'Ring'
+# the row's name is a function, never $script:X: $script: is read in the script that CALLS a function, and a job started from another
+# script does not load this file again (its variables are empty there)
+function Get-SIInstallRingStateName { 'Ring' }
 $script:SIUpdateRingSettingName = 'SI_UpdateRing'
 # DATA-SI3-B011 (3.1.112): 'move' -- the settings move recorded the ring the updater job carried (SI_UPDATER_RING) once, before
 # the release whose updater no longer reads that job value (container\updater\_shared\SI-UpdaterDataMove.ps1)
@@ -149,7 +151,7 @@ function Save-SIInstallRing {
           [string]$Source = '', [switch]$Weak, [datetime]$NowUtc = [datetime]::UtcNow)
     if ($Ring -lt 0 -or $Ring -gt 3) { throw ("{0} is not an update ring (0, 1, 2 or 3)" -f $Ring) }
     $json = ConvertTo-SIInstallRingJson -Ring $Ring -Channel $Channel -SetBy $SetBy -Source $Source -NowUtc $NowUtc
-    $rows = @(& $Store.Invoke (Get-SIInstallRingSql) ([ordered]@{ Name = $script:SIInstallRingStateName; Value = $json; By = $SetBy; Weak = $(if ($Weak) { 1 } else { 0 }) }) 'reader' | ForEach-Object { $_ })
+    $rows = @(& $Store.Invoke (Get-SIInstallRingSql) ([ordered]@{ Name = (Get-SIInstallRingStateName); Value = $json; By = $SetBy; Weak = $(if ($Weak) { 1 } else { 0 }) }) 'reader' | ForEach-Object { $_ })
     $row = $rows | Select-Object -First 1
     $get = { param($n) if ($row -is [System.Collections.IDictionary]) { $row[$n] } elseif ($row) { $row.$n } else { $null } }
     if ($row -and [int](& $get 'NoTable') -eq 1) { return [pscustomobject]@{ Written = $false; Ring = $Ring; Reason = 'the Pro database has no cfg.InstallState yet (run setup first) -- nothing recorded' } }
@@ -160,7 +162,7 @@ function Save-SIInstallRing {
 function Read-SIInstallRing {
     <# The recorded row (ConvertFrom-SIInstallRingJson), or $null. #>
     param([Parameter(Mandatory)]$Store)
-    $rows = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = @Name" ([ordered]@{ Name = $script:SIInstallRingStateName }) 'reader' | ForEach-Object { $_ })
+    $rows = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = @Name" ([ordered]@{ Name = (Get-SIInstallRingStateName) }) 'reader' | ForEach-Object { $_ })
     $row = $rows | Select-Object -First 1
     if (-not $row) { return $null }
     ConvertFrom-SIInstallRingJson ([string]$(if ($row -is [System.Collections.IDictionary]) { $row['Value'] } else { $row.Value }))
@@ -225,7 +227,7 @@ function Read-SIInstallRingFacts {
             $get = { param($n) if ($row -is [System.Collections.IDictionary]) { if ($row.Contains($n)) { $row[$n] } else { $null } } elseif ($row.PSObject.Properties[$n]) { $row.$n } else { $null } }
             $n = [string](& $get 'Name'); $v = & $get 'Value'
             if ($null -eq $v -or $v -is [System.DBNull]) { continue }
-            if ($n -eq 'UpdateState') { $out.UpdateState = [string]$v } elseif ($n -eq 'PipelineSchedule') { $out.PipelineSchedule = [string]$v } elseif ($n -eq 'SecretHandover') { $out.SecretHandover = [string]$v } elseif ($n -eq 'Endpoints') { $out.Endpoints = [string]$v } elseif ($n -eq 'InvardiaEnvironment') { $out.InvardiaEnvironment = [string]$v } elseif ($n -eq $script:SIInstallRingStateName) { $out.Ring = [string]$v }
+            if ($n -eq 'UpdateState') { $out.UpdateState = [string]$v } elseif ($n -eq 'PipelineSchedule') { $out.PipelineSchedule = [string]$v } elseif ($n -eq 'SecretHandover') { $out.SecretHandover = [string]$v } elseif ($n -eq 'Endpoints') { $out.Endpoints = [string]$v } elseif ($n -eq 'InvardiaEnvironment') { $out.InvardiaEnvironment = [string]$v } elseif ($n -eq (Get-SIInstallRingStateName)) { $out.Ring = [string]$v }
         }
     } catch { }
     $out

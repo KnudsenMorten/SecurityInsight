@@ -30,7 +30,7 @@ BeforeAll {
     }
 }
 
-Describe 'SUPPORT-ACCESS-1 point 3: the support session id' {
+Describe 'SUPPORT-ACCESS-1 point 3: the support session id' -Tag 'none' {
     It 'SUPPORT-ACCESS-1 point 3: a closed session carries the sessionId it was opened for (lowercase guid); a malformed id is left off' {
         # the answers: supportConsent.sessionId read as a lower-case GUID, else ''
         $a = Get-SISupportFromAnswer ([pscustomobject]@{ supportConsent = [pscustomobject]@{ level = 'troubleshoot'; sessionId = $script:Sid.ToUpperInvariant(); openedUtc = '2026-12-11T10:00:00Z' } })

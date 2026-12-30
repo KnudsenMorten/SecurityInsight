@@ -427,6 +427,22 @@ function Get-SISignedRequestKeyWaitText {
     ('Microsoft''s sign-in keys cannot be read right now, so {0} change(s) made in the web app cannot be checked yet{1}. No new pipeline run starts while a change to the configuration, a resend or an undo is among them. Nothing is refused; it is tried again by itself at every wake-up, and nobody has to make the change again.' -f $Wait.Count, $since)
 }
 
+function Get-SISignedRequestAskWaitText {
+    <# PURE. #1839: why ONE request of the Signed requests page (an adoption, a switch back) is not decided yet, in its own words:
+       nothing holds a run there, so it says nothing about runs. '' = it does not wait for the check itself. #>
+    param($Wait)
+    if ($null -eq $Wait -or [int]$Wait.Count -le 0) { return '' }
+    if ($Wait.NoTenant) { return 'the pipeline job does not know the tenant ID of this installation, so this request cannot be checked. This does not go away by itself: run the SecurityInsight setup again (it writes the tenant ID), or contact Invardia support.' }
+    'Microsoft''s sign-in keys cannot be read right now, so this request cannot be checked yet. It is tried again by itself at every wake-up, and nobody has to ask again.'
+}
+
+function Get-SISignedRequestCloseOpenSql {
+    <# PURE. #1839: every adoption request still open at an installation that IS adopted is closed (never a switch back): left open, it
+       would be decided after a later switch back to observe only, and the installation would enforce again without anybody asking. #>
+    $u = { param($q) ('UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N{0}closed{0}, Reason = N{0}this installation was adopted already; ask again if it is ever needed{0} WHERE DecidedUtc IS NULL' -f $q) }
+    "IF COL_LENGTH('cfg.SignedRequestAdoption', 'Kind') IS NULL " + (& $u "'") + "; ELSE EXEC (N'" + (& $u "''") + " AND ISNULL(Kind, N''adopt'') = N''adopt''');"
+}
+
 function Get-SISignedRequestGuardStates {
     <#
         PURE. What the two guards say now, one entry per guard: @{ GuardId; State; Outcome; Severity; Count; Detail; Action; Over }.
@@ -1003,6 +1019,11 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
         }
     }
     if (-not $cut) { return [pscustomobject]$res }
+    # #1839: why a request that waits is not decided yet, on its own row: the page shows it beside the request ('' = no longer so)
+    $sayWait = { param($id)
+        try { $null = & $Invoke "UPDATE cfg.SignedRequestAdoption SET Reason = NULLIF(@Wait, N'') WHERE AdoptionId = @Id AND DecidedUtc IS NULL AND ISNULL(Reason, N'') <> @Wait" @{ Wait = (Get-SISignedRequestAskWaitText -Wait $script:SISignedKeyWait); Id = $id } 'nonquery' }
+        catch { & $Log 'WARN' ('signed requests: why a request waits could not be recorded ({0})' -f (& $first $_)) }
+    }
     # 3. the adoption
     if (-not $adopted) {
         try {
@@ -1012,7 +1033,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                 if (-not $verdict) {
                     $age = $NowUtc.ToUniversalTime() - (ConvertTo-SISignedUtc (& $get $a 'RequestedUtc'))
                     # 3.1.122: the keys cannot be read now: nobody could verify it, so it waits longer than a day too
-                    if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the adoption asked by {0} waits for its signed request to be verified' -f $by); continue }
+                    if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the adoption asked by {0} waits for its signed request to be verified' -f $by); & $sayWait $aid; continue }
                     $why = 'no signed request was verified for it within a day'
                 }
                 elseif ($verdict -ne 'verified') { $why = ('its signed request did not verify: {0}' -f $detail) }
@@ -1024,13 +1045,18 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                     & $Log 'WARN' ('signed requests: the adoption asked by {0} is refused -- {1}. The install stays observe only.' -f $by, $why)
                     continue
                 }
-                $null = & $Invoke "UPDATE cfg.SignedRequestEnforcement SET AdoptedUtc = SYSUTCDATETIME(), AdoptedBy = LEFT(@By, 256), AdoptionId = @Id WHERE Id = 1 AND AdoptedUtc IS NULL; UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'adopted' WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ By = $by; Id = $aid } 'nonquery'
+                $null = & $Invoke "UPDATE cfg.SignedRequestEnforcement SET AdoptedUtc = SYSUTCDATETIME(), AdoptedBy = LEFT(@By, 256), AdoptionId = @Id WHERE Id = 1 AND AdoptedUtc IS NULL; UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'adopted', Reason = NULL WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ By = $by; Id = $aid } 'nonquery'
                 & $writeAudit @{ Action = 'signedrequest.adoption.adopt'; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = [string](& $get $a 'CorrelationId'); Target = 'the recorded configuration'; Reason = ('adopted by {0}' -f $by); After = [ordered]@{ adoptedBy = $by; adoptionId = $aid; recordedHash = [string](& $get $cut 'RecordedHash') } } -Once
                 & $Log 'INFO' ('signed requests: {0} adopted the recorded configuration (verified) -- ENFORCED at this install from now on' -f $by)
                 $res.Adoption = 'adopted'; $adopted = $true
                 break
             }
         } catch { & $Log 'WARN' ('signed requests: the adoption requests could not be decided in this wake-up ({0})' -f (& $first $_)) }
+    }
+    # #1839: adopted (now or before, by a person or by itself) = no other adoption request stays open, before a switch back is read
+    if ($adopted) {
+        try { $null = & $Invoke (Get-SISignedRequestCloseOpenSql) @{} 'nonquery' }
+        catch { & $Log 'WARN' ('signed requests: the adoption requests still open could not be closed ({0}); the next wake-up tries again' -f (& $first $_)) }
     }
     # 3a. #1375 SWITCH BACK (owner 2026-11-25 ~19:35Z, "Yes, SuperAdmin + reason"): a SuperAdmin's SIGNED request, with a
     # reason, makes an adopted install observe only again -- decided like an adoption (the token verified, the person a
@@ -1045,7 +1071,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
             elseif (-not $reason) { $why = 'a switch back to observe only needs a reason' }
             elseif (-not $verdict) {
                 $age = $NowUtc.ToUniversalTime() - (ConvertTo-SISignedUtc (& $get $rv 'RequestedUtc'))
-                if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the switch back asked by {0} waits for its signed request to be verified' -f $by); continue }
+                if ($age.TotalHours -lt 24 -or ($script:SISignedKeyWait -and [int]$script:SISignedKeyWait.Count -gt 0)) { & $Log 'INFO' ('signed requests: the switch back asked by {0} waits for its signed request to be verified' -f $by); & $sayWait $rid; continue }
                 $why = 'no signed request was verified for it within a day'
             }
             elseif ($verdict -ne 'verified') { $why = ('its signed request did not verify: {0}' -f $detail) }
@@ -1057,7 +1083,7 @@ SELECT 1, ISNULL((SELECT MAX(JournalId) FROM cfg.ConfigJournal), 0), ISNULL((SEL
                 continue
             }
             $basis = ('switched back to observe only by {0} at {1:yyyy-MM-dd HH:mm}Z: {2}' -f $by, $NowUtc.ToUniversalTime(), $reason)
-            $null = & $Invoke "UPDATE cfg.SignedRequestEnforcement SET AdoptedUtc = NULL, AdoptedBy = NULL, AdoptionId = NULL, StartedUtc = SYSUTCDATETIME(), Basis = LEFT(@Basis, 1000) WHERE Id = 1 AND AdoptedUtc IS NOT NULL; UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'reverted' WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ Basis = $basis; Id = $rid } 'nonquery'
+            $null = & $Invoke "UPDATE cfg.SignedRequestEnforcement SET AdoptedUtc = NULL, AdoptedBy = NULL, AdoptionId = NULL, StartedUtc = SYSUTCDATETIME(), Basis = LEFT(@Basis, 1000) WHERE Id = 1 AND AdoptedUtc IS NOT NULL; UPDATE cfg.SignedRequestAdoption SET DecidedUtc = SYSUTCDATETIME(), Decision = N'reverted', Reason = NULL WHERE AdoptionId = @Id AND DecidedUtc IS NULL" @{ Basis = $basis; Id = $rid } 'nonquery'
             $back = & $readCut
             if ($back -and "$(& $get $back 'AdoptedUtc')" -eq '') {
                 & $writeAudit @{ Action = 'signedrequest.adoption.revert'; ActorSource = 'engine'; Outcome = 'ok'; CorrelationId = [string](& $get $rv 'CorrelationId'); Target = 'the recorded configuration'

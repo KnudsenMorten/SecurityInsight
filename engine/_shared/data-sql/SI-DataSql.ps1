@@ -5114,6 +5114,12 @@ SELECT @n;
 '@
 }
 
+function Get-SIDataHousekeepingRebuildSql {
+    <# 3.1.130: 1 = the database rebuilds an index of a large table in one go, or undoes it (its session holds the lock of
+       SI-IndexBuild.ps1 SIPartitionBuildAppLock, the same name); 0 = not, or not readable. Nothing is taken, no right is needed. #>
+    "SET NOCOUNT ON; DECLARE @b int = 0; BEGIN TRY SET @b = CASE WHEN APPLOCK_TEST(N'public', N'SecurityInsight.PartitionBuild', N'Exclusive', N'Session') = 0 THEN 1 ELSE 0 END; END TRY BEGIN CATCH SET @b = 0; END CATCH; SELECT @b;"
+}
+
 function Get-SIDataHousekeepingBusy {
     <#
         Is anything going that the clean-up must give way to? -SettingsInvoke: the settings database (run records).
@@ -5121,8 +5127,10 @@ function Get-SIDataHousekeepingBusy {
         installed = not running); -Jobs: the job keys asked (asset-datasync, data-out). Returns @{ Busy; Known; Run (a pipeline
         run is going); Why }. NEVER throws. FAIL SAFE: anything that cannot be read = Known $false, Busy $true -- nothing is
         removed. No -JobRunning (a host that cannot list executions): the jobs are not asked, said in Why.
+        3.1.130 -Rebuild (the clean-up asks it): a rebuild of a large table in one go is busy too -- a delete beside it is slow and
+        makes the rebuild believe that somebody waits for the table. A lock that cannot be read = as before 3.1.130.
     #>
-    param([scriptblock]$SettingsInvoke, [scriptblock]$JobRunning, [string[]]$Jobs = @())
+    param([scriptblock]$SettingsInvoke, [scriptblock]$JobRunning, [string[]]$Jobs = @(), [switch]$Rebuild)
     $o = { param([bool]$busy, [bool]$known, [bool]$run, [string]$why) [pscustomobject]@{ Busy = $busy; Known = $known; Run = $run; Why = $why } }
     if (-not $SettingsInvoke) { return (& $o $true $false $false 'the run records cannot be read here') }
     $runs = $null
@@ -5133,6 +5141,10 @@ function Get-SIDataHousekeepingBusy {
     try { $open = [int](& $SettingsInvoke (Get-SIDataHousekeepingOpenWorkSql) @{} 'scalar') } catch { $open = $null }
     if ($null -eq $open -or $open -lt 0) { return (& $o $true $false $false 'the run records could not be read') }
     if ($open -gt 0) { return (& $o $true $true $true 'a pipeline step is still running') }
+    if ($Rebuild) {
+        $going = 0; try { $going = [int](& $SettingsInvoke (Get-SIDataHousekeepingRebuildSql) @{} 'scalar') } catch { $going = 0 }
+        if ($going -eq 1) { return (& $o $true $true $false 'the findings table is being rebuilt') }
+    }
     $notAsked = ''
     if (-not $JobRunning) { if (@($Jobs).Count) { $notAsked = ' (the jobs'' executions cannot be read on this host -- not asked)' } }
     else {
@@ -5693,7 +5705,7 @@ function Invoke-SIDataStoppedRunCleanup {
             $TimeBudgetSeconds = [int]$win.BudgetSeconds
             $out['Window'] = $win
         }
-        $busy = Get-SIDataHousekeepingBusy -SettingsInvoke $SettingsInvoke -JobRunning $JobRunning -Jobs $Jobs
+        $busy = Get-SIDataHousekeepingBusy -SettingsInvoke $SettingsInvoke -JobRunning $JobRunning -Jobs $Jobs -Rebuild
         $out['Busy'] = $busy
         if (-not $busy.Known) {
             $out.Why = ('{0} -- nothing removed' -f $busy.Why)
@@ -5830,7 +5842,7 @@ function Invoke-SIDataStoppedRunCleanup {
         # (no GetNewClosure: a closure's own module scope cannot see functions dot-sourced into a script; the names are this
         # function's own, so the ranges' callers never shadow them)
         $hkSettings = $SettingsInvoke; $hkJobRunning = $JobRunning; $hkJobs = @($Jobs); $hkBeat = $Beat
-        $stop = { if ($hkBeat) { try { $null = & $hkBeat } catch { } }; $hkB = Get-SIDataHousekeepingBusy -SettingsInvoke $hkSettings -JobRunning $hkJobRunning -Jobs $hkJobs; if ($hkB.Busy) { [string]$hkB.Why } else { '' } }
+        $stop = { if ($hkBeat) { try { $null = & $hkBeat } catch { } }; $hkB = Get-SIDataHousekeepingBusy -SettingsInvoke $hkSettings -JobRunning $hkJobRunning -Jobs $hkJobs -Rebuild; if ($hkB.Busy) { [string]$hkB.Why } else { '' } }
         # 2026-11-10 THE DEADLINE AND THE WIDTH (a wake-up with nothing going): the next scheduled run, the rows left now, the
         # pace that finishes before it -- and the key ranges at once that pace asks for, never more than the database's cores
         $pace = $null; $plan = @{ Next = $null; Need = $null; Rows = $null; Aim = $null; Share = 1.0 }

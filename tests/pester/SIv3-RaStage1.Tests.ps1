@@ -131,7 +131,7 @@ BeforeAll {
     $script:HeavyKey = { param($C, $I) if (@(& $script:Slice $C $I).Count -gt 100) { throw 'Response status code does not indicate success: 504 (Gateway Timeout).' } }
 }
 
-Describe '#1275 (1) a 504 on the slice''s KEY query counts towards the split' {
+Describe '#1275 (1) a 504 on the slice''s KEY query counts towards the split' -Tag 'database' {
     It 'Invoke-RAKeyQueryCounted: a 504 is counted (the call''s 504s so far + 1) and thrown unchanged; anything else is not counted' {
         $script:_LastGraphHuntingGatewayTimeouts = 0
         { Invoke-RAKeyQueryCounted -Counted 0 -Ask { throw '504 (Gateway Timeout)' } } | Should -Throw '504 (Gateway Timeout)'

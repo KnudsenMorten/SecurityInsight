@@ -60,7 +60,7 @@ BeforeAll {
     $script:Map = ConvertTo-SIEgAdComputerDomainMap -Rows $script:DomainRows
 }
 
-Describe '#1052 the safe match (Resolve-SIEgAdComputerMatch)' {
+Describe '#1052 the safe match (Resolve-SIEgAdComputerMatch)' -Tag 'database' {
     It 'the pilot''s domain controller: one Defender device with its name, onboarded, domain-joined, in its SID''s proven domain -> matched' {
         $row = & $script:Node 'n-dc7' 'azvm-dc01' @((& $script:Cand $script:Dc1Dev 'azvm-dc01.corp.example')) -raw (& $script:DcRaw 1001)
         $m = Resolve-SIEgAdComputerMatch -Row $row -DomainMap $script:Map

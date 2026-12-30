@@ -99,7 +99,7 @@ BeforeAll {
     $script:S2 = 'Attack_Paths_Detailed_Device_with_high_severity_vulnerabilities_allows_lateral_movement_Azure'
 }
 
-Describe 'S1 REPRODUCED -- a user''s row loses its DEVICE''s CI: the device''s _ciLink row is in another slice' {
+Describe 'S1 REPRODUCED -- a user''s row loses its DEVICE''s CI: the device''s _ciLink row is in another slice' -Tag 'none' {
     BeforeEach { Reset-State; Mock Invoke-LogAnalyticsKqlQuery { $script:LinkRows } }
 
     It 'unsliced, every user''s device has its CI (control)' {

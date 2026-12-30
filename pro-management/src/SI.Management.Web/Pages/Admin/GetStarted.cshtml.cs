@@ -217,6 +217,7 @@ public sealed class GetStartedModel : PageModel
         // never quietly mapped to another step
         if (GetStartedGuide.Steps.FirstOrDefault(s => s.Id.Equals(Step, StringComparison.OrdinalIgnoreCase)) is { } paidStep && GetStartedGuide.IsProStep(paidStep) && Result.Steps.All(x => x.Step.Id != paidStep.Id))
             return SI.Management.Web.Licensing.ProFeaturePageFilter.Refuse(Request, SI.Management.Web.Licensing.ProFeatures.ForPage(paidStep.Href.Split('?', '#')[0]) ?? SI.Management.Web.Licensing.ProFeatures.Licence,
+                await SI.Management.Web.Licensing.ProFeaturePageFilter.AnswerAsync(Request, ct),
                 await HttpContext.RequestServices.GetRequiredService<SI.Management.Web.Licensing.IProLicence>().WhyNotAsync(ct));
         Index = Result.IndexOf(Step);
         var step = Current.Step;

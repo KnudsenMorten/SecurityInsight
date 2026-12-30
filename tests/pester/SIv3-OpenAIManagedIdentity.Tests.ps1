@@ -33,7 +33,7 @@ AfterAll {
     }
 }
 
-Describe '#1257 the engine''s identity first' {
+Describe '#1257 the engine''s identity first' -Tag 'none' {
     BeforeEach {
         Reset-SIOpenAIAuthState
         $global:SIv3OaiCalls.Clear()

@@ -21,7 +21,7 @@ BeforeAll {
 
 
 
-Describe 'no internal names in published files' {
+Describe 'no internal names in published files' -Tag 'none' {
     It 'the diagnostics example and the wizard help text use placeholders' {
         # The CMDB diagnostic is a Pro file: absent from the Community edition, checked where it exists.
         . (Join-Path $script:SIRoot 'engine\_shared\SI-ProParts.ps1'); $cmdbDiag = Join-SIProPartPath -Root $script:SIRoot -Name 'cmdb.matchrate'   # PUB-6: the ONE seam

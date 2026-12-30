@@ -31,7 +31,7 @@ BeforeAll {
     }
 }
 
-Describe 'Azure profile rows carry the SI asset type and subtype (#562)' {
+Describe 'Azure profile rows carry the SI asset type and subtype (#562)' -Tag 'none' {
 
     It 'the schema declares AssetType and AssetSubtype as derived from the classification' {
         $json = Get-Content -Raw -Encoding UTF8 $script:Schema | ConvertFrom-Json

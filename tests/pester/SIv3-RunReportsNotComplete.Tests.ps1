@@ -46,7 +46,7 @@ BeforeAll {
         (RepRow 'now' 'PublicIP_OpenPorts_Detailed' 'Complete' 'not applicable in this tenant (no data source)' 1), (RepRow 'now' 'Device_BrowserExtensions_Detailed' 'Complete' 'not applicable in this tenant (no licence)' 1))
 }
 
-Describe 'the engine: a report without a stored verdict is not complete' {
+Describe 'the engine: a report without a stored verdict is not complete' -Tag 'database' {
     It 'a write that failed is made again: the verdict stands, nothing is counted as failed' {
         $db = New-VerdictDb @{ A = 1 }; $s = New-VerdictStream $db
         { Set-RAStreamReportStatus -Stream $s -ReportName 'A' -State Complete } | Should -Throw

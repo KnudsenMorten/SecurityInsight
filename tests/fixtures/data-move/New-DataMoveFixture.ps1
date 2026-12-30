@@ -44,7 +44,9 @@ function Get-SyntheticValueNew([string]$Name, [string]$Shape) {
                 SI_LedgerDatabase = 'sqldb-si-identity'; SI_VulnSync_SqlServer = 'server.database.windows.net'; SI_VulnSync_SqlDatabase = 'sqldb-si-pro'
                 SI_VulnSync_Target = 'Sql'; SI_KeyVaultName = 'kv-si-example'; SI_UPDATER_PRO_SQL_SERVER = 'server.database.windows.net'
                 SI_UPDATER_PRO_SQL_DATABASE = 'sqldb-si-pro'; SI_UPDATER_KEY_VAULT = 'kv-si-example'; SI_UPDATER_RESOURCE_GROUP = 'rg-si-example'; SI_UPDATER_ACR = 'acrsiexample'
-                SI_UPDATER_RING = '0'; SI_UPDATER_WEB_APP = 'ca-si-management'; SI_UPDATER_AUTH = 'ManagedIdentity'; SI_Updater_BuiltInAuth = 'false' }
+                SI_UPDATER_RING = '0'; SI_UPDATER_WEB_APP = 'ca-si-management'; SI_UPDATER_AUTH = 'ManagedIdentity'; SI_Updater_BuiltInAuth = 'false'
+                # DATA-SI3-043: one install, one place -- Bootstrap sets SI_FLOW_* and SI_JOBS_* from the same subscription
+                SI_FLOW_SUBSCRIPTIONID = '00000000-0000-0000-0000-000000000106'; SI_JOBS_SUBSCRIPTIONID = '00000000-0000-0000-0000-000000000106' }
     if ($known.ContainsKey($k)) { return $known[$k] }
     if ($Name -like 'SI_CFG_*' -and $cat.ContainsKey($k) -and $null -ne $cat[$k].default -and $Shape -notin 'empty', 'null') {
         $d = $cat[$k].default

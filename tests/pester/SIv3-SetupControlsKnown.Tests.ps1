@@ -55,7 +55,7 @@ BeforeAll {
     $script:Map = { param($Wire, $Facts) Get-SISetupControlStatesFromHeartbeat -Wire $Wire -Facts $Facts -NowUtc $script:Now }
 }
 
-Describe '#1618 the ten controls from the heartbeat: a healthy install reports every one known' {
+Describe '#1618 the ten controls from the heartbeat: a healthy install reports every one known' -Tag 'none' {
     It 'all ten ok, none unknown; every state is one of the closed list' {
         $s = & $script:Map (New-Wire) (New-Facts)
         foreach ($id in $script:Ten) { $s[$id].State | Should -Be 'ok' -Because "$id on a healthy install ($($s[$id].Note))" }
@@ -273,9 +273,9 @@ Describe '#1618 one setup report per UTC day -- the heartbeat sends it, the run-
         $hf | Should -Match "\`$Facts\['CfgRead'\] = \`$cfgRead"
     }
     It 'New-SIHeartbeatFields fills Facts from its own reads: the settings read ok / failed, the ONE ARM job list' {
-        $saved = @($env:SI_FLOW_SUBSCRIPTIONID, $env:SI_FLOW_RESOURCEGROUP)
+        $saved = @($global:SI_InstallNames)   # DATA-SI3-043: the install record names the jobs' place
         try {
-            $env:SI_FLOW_SUBSCRIPTIONID = '00000000-0000-0000-0000-000000000001'; $env:SI_FLOW_RESOURCEGROUP = 'rg-si'
+            $global:SI_InstallNames = [pscustomobject]@{ jobsSubscriptionId = '00000000-0000-0000-0000-000000000001'; jobsResourceGroup = 'rg-si' }
             $calls = New-Object System.Collections.Generic.List[string]
             $arm = { param($Path) $calls.Add($Path); if ($Path -match '/Microsoft\.App/jobs\?') { [pscustomobject]@{ value = @([pscustomobject]@{ name = 'caj-si-identity'; properties = [pscustomobject]@{ configuration = [pscustomobject]@{ replicaTimeout = 604800; triggerType = 'Manual' } } }) } } }.GetNewClosure()
             $f = @{}
@@ -286,7 +286,7 @@ Describe '#1618 one setup report per UTC day -- the heartbeat sends it, the run-
             $f2 = @{}
             $null = New-SIHeartbeatFields -Ring 1 -NowUtc $script:Now -Switch @{ Mail = $true } -CfgInvoke { param($s, $p, $m) throw 'database down' } -Facts $f2 -Log { param($l) }
             $f2['CfgRead'] | Should -Be 'failed'
-        } finally { $env:SI_FLOW_SUBSCRIPTIONID = $saved[0]; $env:SI_FLOW_RESOURCEGROUP = $saved[1] }
+        } finally { $global:SI_InstallNames = $saved[0] }
     }
 }
 
@@ -345,9 +345,9 @@ Describe '#1618 Invardia 2026-12-08: run-limits by JOB-RUN-LIMIT with the timer 
         } finally { $st.SendReasonClass = $true }
     }
     It 'the timer jobs still report a stopped run: the heartbeat reads each one''s executions (image check too, no job of the map) and Jobs says stopped' {
-        $saved = @($env:SI_FLOW_SUBSCRIPTIONID, $env:SI_FLOW_RESOURCEGROUP)
+        $saved = @($global:SI_InstallNames)   # DATA-SI3-043: the install record names the jobs' place
         try {
-            $env:SI_FLOW_SUBSCRIPTIONID = '00000000-0000-0000-0000-000000000001'; $env:SI_FLOW_RESOURCEGROUP = 'rg-si'
+            $global:SI_InstallNames = [pscustomobject]@{ jobsSubscriptionId = '00000000-0000-0000-0000-000000000001'; jobsResourceGroup = 'rg-si' }
             $t0 = $script:Now.AddMinutes(-20)
             $ex = [pscustomobject]@{ value = @([pscustomobject]@{ name = 'x-1'; properties = [pscustomobject]@{ status = 'Stopped'; startTime = $t0.ToString('o'); endTime = $t0.AddMinutes(14).ToString('o') } }) }
             $arm = { param($Path)
@@ -362,7 +362,7 @@ Describe '#1618 Invardia 2026-12-08: run-limits by JOB-RUN-LIMIT with the timer 
             foreach ($k in 'heartbeat', 'signin-methods', 'image-check') {
                 (@($jobs | Where-Object { $_.name -eq $k })[0]).lastResult | Should -Be 'stopped' -Because "$k is a timer job: its stopped run must show"
             }
-        } finally { $env:SI_FLOW_SUBSCRIPTIONID = $saved[0]; $env:SI_FLOW_RESOURCEGROUP = $saved[1] }
+        } finally { $global:SI_InstallNames = $saved[0] }
     }
 }
 

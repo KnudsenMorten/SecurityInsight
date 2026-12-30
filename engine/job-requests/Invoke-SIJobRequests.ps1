@@ -34,9 +34,11 @@ try {
 }
 
 $contract = Get-SIJobRequestsContract
-$account = "$([string]$global:SI_StorageAccount)".Trim(); if (-not $account) { $account = "$([Environment]::GetEnvironmentVariable('SI_STORAGE_ACCOUNT'))".Trim() }
-$sub = "$([Environment]::GetEnvironmentVariable('SI_JOBS_SUBSCRIPTIONID'))".Trim(); if (-not $sub) { $sub = "$([Environment]::GetEnvironmentVariable('SI_FLOW_SUBSCRIPTIONID'))".Trim() }
-$rg = "$([Environment]::GetEnvironmentVariable('SI_JOBS_RESOURCEGROUP'))".Trim(); if (-not $rg) { $rg = "$([Environment]::GetEnvironmentVariable('SI_FLOW_RESOURCEGROUP'))".Trim() }
+# DATA-SI3-043: where the install's parts are comes from the install record only
+if (-not (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue)) { $siTopoLib = [IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-InstallNames.ps1'); if (Test-Path -LiteralPath $siTopoLib) { . $siTopoLib } }
+$account = "$([string]$global:SI_StorageAccount)".Trim(); if (-not $account) { $account = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key storageAccount }))".Trim() }
+$sub = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }))".Trim()
+$rg = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }))".Trim()
 $armApi = '2025-07-01'
 $queue = $contract.Queue
 
@@ -56,7 +58,7 @@ $receive = {
 $remove = { param($m) Remove-SIQueueMessage -Account $account -Queue $queue -MessageId ([string]$m.Id) -PopReceipt ([string]$m.PopReceipt) }
 $jobsPath = { '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $sub, $rg }
 $installed = {
-    if (-not $sub -or -not $rg) { throw 'where the install''s jobs are is not known (SI_JOBS_SUBSCRIPTIONID / SI_JOBS_RESOURCEGROUP)' }
+    if (-not $sub -or -not $rg) { throw 'where the install''s jobs are is not known (the install record names no subscription / resource group)' }
     @(Invoke-SIArm -Method GET -Path (& $jobsPath) -ApiVersion $armApi -List | ForEach-Object { [string]$_.name } | Where-Object { $_ -like 'caj-si-*' })
 }
 # d9d532f5 (framework RIGHTS-1 7b): THE QUEUE START -- a request for the updater, the image check or dbinit is forwarded as ONE

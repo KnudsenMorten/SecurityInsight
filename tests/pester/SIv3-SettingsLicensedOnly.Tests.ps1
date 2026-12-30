@@ -25,7 +25,7 @@ BeforeAll {
     function script:Get-Feature($S) { if ($S.PSObject.Properties['licensedFeature']) { [string]$S.licensedFeature } else { '' } }
 }
 
-Describe 'the edition mark follows the licence' {
+Describe 'the edition mark follows the licence' -Tag 'none' {
     It 'every Pro setting carries a licensed feature from the fixed list' {
         $pro = @($script:Settings | Where-Object { $_.edition -eq 'pro' })
         $pro.Count | Should -BeGreaterThan 0

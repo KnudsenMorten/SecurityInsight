@@ -28,7 +28,7 @@ BeforeAll {
     $script:BadInDefault = '(?i)(^|[^a-z])(ait|automateit)([^a-z]|$)|-com(-|$)|securityinsight-|-securityinsight'
 }
 
-Describe 'the pattern: <type>-si-<ring>-<edition>-<hosting>' {
+Describe 'the pattern: <type>-si-<ring>-<edition>-<hosting>' -Tag 'none' {
     It 'names every environment-level resource from ring, edition and hosting' {
         $n = Get-SISetupResourceNames -Ring prod -Edition community -Hosting ca
         $n.ResourceGroup   | Should -BeExactly 'rg-si-prod-community-ca'

@@ -34,7 +34,7 @@ BeforeAll {
 }
 AfterAll { foreach ($n in 'SI_LogIngestRunCache', 'SI_LogIngestNotes', 'SI_LogIngestNewColumns') { Remove-Variable -Name $n -Scope Global -ErrorAction Ignore } }
 
-Describe 'column-lag: a new column Azure did not store yet never makes the collection untrusted' {
+Describe 'column-lag: a new column Azure did not store yet never makes the collection untrusted' -Tag 'none' {
     It '(b) the measured case: OwnerTag + Computer, ComputerFqdn, UserLoggedOn not stored -> the run is success, the columns are said, the collection trusted' {
         $end = Invoke-AzureRun -Missing @('OwnerTag', 'Computer', 'ComputerFqdn', 'UserLoggedOn')
         $end.ExitReason | Should -Be 'success' -Because 'every row arrived and every key column holds its value'

@@ -34,7 +34,7 @@ BeforeAll {
                       @('caj-si-updater', 'caj-si-updater-wake', 'caj-si-support-query', 'caj-si-image-check', 'caj-si-dbinit' | ForEach-Object { & $script:Job $_ $script:Upd })
 }
 
-Describe 'a new install: per job only, never the resource group' {
+Describe 'a new install: per job only, never the resource group' -Tag 'none' {
     It 'the grant set: one row per engine-own job at that job; no resource-group row; none on a job of another identity' {
         $plan = Get-SIEngineJobGrantPlan -Jobs $script:NewJobs -PrincipalId $script:Engine
         $rows = @($plan.Rows)
@@ -119,6 +119,37 @@ Describe 'a new install: the queue start is ON before the first pipeline run (th
         $ctx2 = & $script:NewCtx
         (Wait-SIInstallQueueStartOn -Ctx $ctx2 -ReadSwitch { '' } -Start { $false } -State { '' } -Sleep { param($s) }).Why | Should -Match 'could not be started'
         { Wait-SIInstallQueueStartOn -Ctx $ctx2 -ReadSwitch { throw 'db down' } -Start { throw 'arm down' } -State { '' } -Sleep { param($s) } } | Should -Not -Throw
+    }
+    It '3.1.122: the switch has THREE answers, and what was installed is written before the updater starts' {
+        $ctx = & $script:NewCtx; $o = [System.Collections.Generic.List[string]]::new()
+        $r = Wait-SIInstallQueueStartOn -Ctx $ctx -SaveRelease { $o.Add('row'); [pscustomobject]@{ Saved = $true; Why = '' } }.GetNewClosure() -ReadSwitch { throw 'the database did not answer' } -Start { $o.Add('start'); $true }.GetNewClosure() -State { 'Succeeded' } -Sleep { param($s) }
+        $o -join ',' | Should -Be 'row,start'
+        $r.State | Should -Be 'unread'; $r.On | Should -BeFalse; $r.Why | Should -Match 'could not be read'; $r.Why | Should -Not -Match 'has not switched on'
+        # an answer that is no storage account's name is no answer; an empty one is "off"; one failed read is read again
+        (Wait-SIInstallQueueStartOn -Ctx (& $script:NewCtx) -ReadSwitch { 0 } -Start { $true } -State { 'Succeeded' } -Sleep { param($s) }).State | Should -Be 'unread'
+        (Wait-SIInstallQueueStartOn -Ctx (& $script:NewCtx) -ReadSwitch { '' } -Start { $true } -State { 'Succeeded' } -Sleep { param($s) }).State | Should -Be 'off'
+        $n = @{ I = 0 }
+        $on = Wait-SIInstallQueueStartOn -Ctx (& $script:NewCtx) -ReadSwitch { $n.I++; if ($n.I -eq 1) { throw 'once' }; 'stsiinstall' }.GetNewClosure() -Start { throw 'not started' } -State { '' } -Sleep { param($s) }
+        $on.State | Should -Be 'on'; $on.Account | Should -Be 'stsiinstall'
+    }
+    It '3.1.122: what is not on this release is never written as installed: <Name>' -TestCases @(
+        @{ Name = 'an engine job on another release'; Engine = 'v3.1.90-aaaaaaaaaaaa'; Web = '3.1.91'; Digest = 'sha256:' + ('b' * 64); Why = 'not on release 3\.1\.91: caj-si-flow \(3\.1\.90\)' }
+        @{ Name = 'a web app whose release is not read'; Engine = 'v3.1.91-abcdef123456'; Web = ''; Digest = 'sha256:' + ('b' * 64); Why = 'ca-si-management \(release not read\)' }
+        @{ Name = 'no digest of the updater''s image'; Engine = 'v3.1.91-abcdef123456'; Web = '3.1.91'; Digest = ''; Why = 'could not be read from the registry' }
+    ) {
+        param($Name, $Engine, $Web, $Digest, $Why)
+        foreach ($l in 'SI-UpdaterJobPlan.ps1', 'SI-ImageUpdateJob.ps1', 'SI-UpdaterWakeSetup.ps1', 'SI-AcrBuild.ps1') { . (Join-Path $script:SIRoot "setup\_shared\$l") }
+        $sql = [System.Collections.Generic.List[string]]::new()
+        function Invoke-SIInstallSql { param($Ctx, $Server, $Database, $Query, $Mode) $sql.Add($Query) }
+        $pkg = Join-Path $TestDrive 'pkg'; $null = [IO.Directory]::CreateDirectory($pkg); [IO.File]::WriteAllText((Join-Path $pkg 'VERSION'), '3.1.91'); [IO.File]::WriteAllText((Join-Path $pkg 'SOURCE-COMMIT.txt'), 'abcdef1234567890aa')
+        $res = { param($n, $i, $t = @{}) [pscustomobject]@{ name = $n; id = "/x/$n"; tags = [pscustomobject]$t; properties = [pscustomobject]@{ template = [pscustomobject]@{ containers = @([pscustomobject]@{ image = "crsi.azurecr.io/$i" }) } } } }
+        $az = { param([string]$Command, $Arguments)
+            if ($Command -eq 'Get-SIContainerAppJobList') { return @((& $res 'caj-si-flow' "si-orchestrator:$Engine"), (& $res 'caj-si-updater' 'si-updater:v3.1.91-abcdef123456')) }
+            if ($Command -eq 'Invoke-SIArm' -and $Arguments.Path -match 'containerApps') { return @((& $res 'ca-si-management' 'si-management:src-1' $(if ($Web) { @{ 'invardia-code-version' = $Web } } else { @{} }))) }
+            if ($Command -eq 'Invoke-SIArm' -and $Arguments.Path -match '/runs\?') { return [pscustomobject]@{ value = @([pscustomobject]@{ properties = [pscustomobject]@{ status = 'Succeeded'; outputImages = @([pscustomobject]@{ repository = 'si-updater'; tag = 'v3.1.91-abcdef123456'; digest = $Digest }) } }) } }
+        }.GetNewClosure()
+        $r = Save-SIInstallReleaseRow -Ctx @{ SIRoot = $pkg; Version = '3.1.91'; Facts = @{}; Values = @{ subscriptionId = $script:Sub }; Names = [pscustomobject]@{ ResourceGroup = $script:RgName; Acr = 'crsi' }; Seams = @{ Az = $az } }
+        $r.Saved | Should -BeFalse; $r.Why | Should -Match $Why; $sql.Count | Should -Be 0
     }
     It 'the first-run step waits for it BEFORE it starts the pipeline' {
         $gi = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\_shared\SI-GuidedInstall.ps1'))

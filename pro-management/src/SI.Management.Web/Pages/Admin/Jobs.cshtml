@@ -73,7 +73,11 @@
         @if (Model.Lock is not null || Model.Queue.Count > 0)
         {
             <h3 id="h-queue">Queue</h3>
-            @if (Model.Lock is { } lk) { <p class="hint" data-flow-lock>Running now: <strong>@(lk.What ?? "a run")</strong>@if (lk.HeartbeatUtc is { } hb) { <span class="muted small"> · alive @Fmt.Time(hb)</span> }. Anything else waits below and starts when it has finished.</p> }
+            @if (Model.Wait is { } wait)
+            {
+                <p class="notice" role="status" data-flow-wait>@PipelineWait.Line(Model.Waiting.Count, wait)@if (wait.Since is { } ws) { <span class="muted small"> · since @Fmt.Time(ws)</span> }@if (Model.Waiting[0].RequestedUtc is { } wq) { <span class="muted small"> · asked for @Fmt.Time(wq)</span> }. @(Model.Waiting.Count == 1 ? "It starts" : "They start") by @(Model.Waiting.Count == 1 ? "itself" : "themselves"); no action needed.</p>
+            }
+            @if (Model.Lock is { } lk) { <p class="hint" data-flow-lock>Running now: <strong>@(lk.What ?? "a run")</strong>@if (lk.AcquiredUtc is { } la) { <span class="muted small"> · since @Fmt.Time(la)</span> }@if (lk.HeartbeatUtc is { } hb) { <span class="muted small"> · alive @Fmt.Time(hb)</span> }. Anything else waits below and starts when it has finished.</p> }
             @if (Model.Queue.Count > 0)
             {
                 <div class="table-wrap">
@@ -87,7 +91,7 @@
                                     <td>@JobFlow.RequestText(q.Scope, q.Target)@if (q.Trigger is "schedule" or "catch-up") { <br /><span class="muted small">the schedule</span> }</td>
                                     <td>@(q.RequestedBy ?? "")</td>
                                     <td>@if (q.RequestedUtc is { } qt) { @Fmt.Time(qt) }</td>
-                                    <td><span class="state @(q.State == "Running" ? "run" : "")">@(q.State == "Running" ? "running" : "waiting")</span></td>
+                                    <td><span class="state @(q.State == "Running" ? "run" : "")">@(q.State == "Running" ? "running" : "waiting")</span>@if (q.State == "Queued" && Model.Wait is { } qw) { <br /><span class="muted small" data-wait-reason>@PipelineWait.RowText(q, Model.Waiting, qw)</span> }</td>
                                     <td>@if (canEdit && q.State == "Queued") { <form method="post" asp-page-handler="QueueCancel" class="inline-form" data-confirm-title="Take this request out of the queue?" data-confirm="@JobFlow.RequestText(q.Scope, q.Target) does not run."><input type="hidden" name="RequestId" value="@q.Id" /><button type="submit" class="small secondary">Cancel</button></form> }</td>
                                 </tr>
                             }

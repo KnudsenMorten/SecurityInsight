@@ -29,7 +29,7 @@ BeforeAll {
     }
 }
 
-Describe 'no Azure OpenAI configured (the Community default)' {
+Describe 'no Azure OpenAI configured (the Community default)' -Tag 'none' {
     BeforeEach {
         $script:Log.Clear()
         $script:PtcAINotConfiguredSaid = $null

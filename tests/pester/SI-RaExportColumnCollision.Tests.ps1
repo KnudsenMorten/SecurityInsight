@@ -45,7 +45,7 @@ BeforeAll {
     )
 }
 
-Describe 'the platform behaviour the fix defends against' {
+Describe 'the platform behaviour the fix defends against' -Tag 'none' {
 
     It 'Select-Object REFUSES a property list holding two case-variants of one name' {
         # Pinning this because the whole defect rests on it: the list looked fine as strings, and

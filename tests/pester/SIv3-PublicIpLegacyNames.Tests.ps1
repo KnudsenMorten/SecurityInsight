@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe 'the legacy public-IP names are reported, not silently ignored (#186)' {
+Describe 'the legacy public-IP names are reported, not silently ignored (#186)' -Tag 'none' {
     It 'the engine carries the check (lifted from its AST)' { $script:Block | Should -Not -BeNullOrEmpty }
 
     It 'a legacy DCR name produces ONE clear line naming the new table and DCR and where the history is' {

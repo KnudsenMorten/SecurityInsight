@@ -13,7 +13,7 @@ BeforeAll {
     $script:Old = @('2022-03-01', '2022-10-01', '2023-05-01', '2023-08-01-preview', '2023-11-02-preview', '2024-02-02-preview', '2024-03-01', '2024-08-02-preview')
 }
 
-Describe 'Microsoft.App jobs and the API version' {
+Describe 'Microsoft.App jobs and the API version' -Tag 'none' {
     It 'no setup, updater or pipeline file names a Microsoft.App version older than the one that keeps the trigger''s identity' {
         $bad = New-Object System.Collections.Generic.List[string]
         $files = @(Get-ChildItem -LiteralPath $script:SIRoot -Recurse -File -Include '*.ps1' | Where-Object { $_.FullName -notmatch '[\\/](tests|bin|obj|logs|output|staging)[\\/]' })

@@ -30,7 +30,7 @@ BeforeAll {
     }
 }
 
-Describe 'no Risk Analysis report writes "Unknown" as a value' {
+Describe 'no Risk Analysis report writes "Unknown" as a value' -Tag 'none' {
     It 'no string literal of any report holds the word unknown' {
         $hits = foreach ($r in @($script:Catalog.Reports)) {
             foreach ($l in (LiteralsOf ((@($r.ReportQuery) | ForEach-Object { [string]$_ }) -join "`n"))) {

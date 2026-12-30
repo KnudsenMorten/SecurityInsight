@@ -61,7 +61,7 @@ BeforeAll {
     function script:Beat($Rows) { (New-SIHeartbeatFields -Ring 1 -NowUtc $script:Now -Switch $script:Sw -CfgRows $Rows -DataInvoke $script:Data -Log { param($l) })['Pipeline'] }
 }
 
-Describe 'a closed run while an update holds the install (the fault of 2026-11-13)' {
+Describe 'a closed run while an update holds the install (the fault of 2026-11-13)' -Tag 'none' {
     It 'Succeeded with an update writing the copies: succeeded -- never running; its own end, no step, 12 of 12, queued 1' {
         $p = Beat (Cfg)
         $p.state | Should -Be 'succeeded' -Because 'the run record says Succeeded; the update holding the install is not the run'

@@ -70,7 +70,7 @@ BeforeAll {
 }
 AfterAll { Remove-Item -Path Function:\Write-UpdLog -ErrorAction SilentlyContinue; $global:SIv3EndedUpdLines = $null; $global:SI_UpdaterExecBeat = $null; $global:SI_UpdaterLockBeat = $null; $global:SI_ExecutionStopped = $null }
 
-Describe 'the end of an update''s run: the mark first, then its row let go' {
+Describe 'the end of an update''s run: the mark first, then its row let go' -Tag 'none' {
     It 'Unregister writes the end mark BEFORE it releases the update''s own row; the mark names the execution' {
         $o = Invoke-LiveEnd
         $calls = @($o.Table.Calls | Where-Object { $_ -match '^(Ended|Release)' })

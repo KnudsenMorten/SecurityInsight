@@ -27,7 +27,7 @@ BeforeAll {
     }
 }
 
-Describe '#913 which errors of a lock call are transient' {
+Describe '#913 which errors of a lock call are transient' -Tag 'none' {
     It 'the Azure SQL transients are, a refusal or a defect is not' {
         foreach ($t in $script:E9001, 'Database ''d'' on server ''s'' is not currently available. Please retry the connection later. (40613)', 'The service is currently busy. (40501)',
                        'A transport-level error has occurred when receiving results from the server. (provider: TCP Provider, error: 0 - An existing connection was forcibly closed by the remote host.)',

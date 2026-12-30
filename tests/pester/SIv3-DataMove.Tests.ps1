@@ -1,3 +1,4 @@
+# TEST-NEEDS: database
 #Requires -Version 7.0
 <#
     DATA-SI3-B004 / 030 / B011 -- THE SETTINGS MOVE (container\updater\_shared\SI-UpdaterDataMove.ps1; framework DATA-IN-SQL-1 point 3):
@@ -743,6 +744,14 @@ Describe 'W wiring: where the steps sit' {
         $fn | Should -Match ([regex]::Escape('if ($Again) { $script:SIUpdateProSettings = $null; $script:SIUpdateProSettingsRaw = @{}'))
         $script:Upd.Substring($iAgain - 200, 700) | Should -Match ([regex]::Escape("Stop-SIUpdateDataMoveHold -Code 'si-upd-0829'")) -Because 'settings that cannot be read again hold the update, never old values'
     }
+    It '#1853: the support query job gets no pointer (its own step writes its whole settings) and the update is never held for it' {
+        Test-SIDataMoveOwnSettingsJob -Name 'caj-si-support-query' | Should -BeTrue
+        Test-SIDataMoveOwnSettingsJob -Name 'caj-si-asset-profile-identity' | Should -BeFalse
+        Test-SIDataMoveOwnSettingsJob -Name '' | Should -BeFalse
+        $script:Upd | Should -Match ([regex]::Escape('-not (Test-SIDataMoveOwnSettingsJob -Name $u.Name) -and -not (Get-SIDataMoveCurrentPointer -Job $rj)'))
+        $mv = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'container\updater\_shared\SI-UpdaterDataMove.ps1'))
+        $mv | Should -Match '(?s)foreach \(\$n in @\(\$EngineJobs\)\) \{.{0,120}if \(Test-SIDataMoveOwnSettingsJob -Name \$n\) \{ continue \}'
+    }
     It 'S3: the pre-roll works on the caller''s one list (-JobList) and never reads the jobs a second time for the plan' {
         $arm = New-FakeArm (Get-Fixture 'pro-jobs') -ListThrows
         $r = Invoke-SIDataMovePreRoll -Seams $arm.Seams -Store $null -Catalog $script:Catalog -Root $script:SIRoot -Release '3.1.112' -JobList @() -Default $null
@@ -1021,6 +1030,7 @@ Describe 'the move on the database (TEST_SQL)' -Skip:(-not $script:HasSql) {
         $r.Text | Should -Match 'nothing for you to do'
         $arm.Patches.Count | Should -Be 0 -Because 'a hold changes no job'
         (Count $db "SELECT COUNT(*) AS N FROM cfg.Setting WHERE UpdatedBy = N'data-move (import)'") | Should -Be 0 -Because 'review 3.1.114 N2: a move that holds imports nothing -- the old jobs read exactly what they read'
+        (Count $db "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames'") | Should -Be 0 -Because '3.1.115: a move that holds writes no topology into the install record either'
         (Count $db "SELECT COUNT(*) AS N FROM cfg.DataMoveResult WHERE Same = 0 AND Name = N'SI_AssetLimit_Endpoint'") | Should -Be 1
         (@(Invoke-MoveDb $db "SELECT Value FROM cfg.InstallState WHERE Name = N'DataMove'")[0].Value | ConvertFrom-Json).state | Should -Be 'held'
         (Count $db "SELECT COUNT(*) AS N FROM cfg.AuditEvent WHERE Action = N'settings.data-move.import' AND Outcome = N'held'") | Should -Be 1
@@ -1028,7 +1038,18 @@ Describe 'the move on the database (TEST_SQL)' -Skip:(-not $script:HasSql) {
         Set-JobEnv $arm.Jobs['caj-si-endpoint-worker'] 'SI_ASSET_LIMIT' '500'
         $r2 = & $script:Run $db $arm
         $r2.Hold | Should -BeFalse
+        (Count $db "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames' AND JSON_VALUE(Value, '`$.topologyMovedRelease') IS NOT NULL") | Should -Be 1 -Because 'nothing holds: the topology comes in once'
         $arm.Patches.Count | Should -BeGreaterThan 0
+    }
+    It '3.1.115 review 2 B-N1: the pointer cannot be put on the jobs = held, and the topology is NOT recorded as moved; the next update records it' {
+        $db = New-MoveDb; $script:Dbs.Add($db)
+        $r = & $script:Run $db (New-FakeArm (Get-Fixture 'pro-jobs') -PatchStatus 409)
+        $r.Hold | Should -BeTrue; $r.Code | Should -Be 'si-upd-0829'
+        (Count $db "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames' AND JSON_VALUE(Value, '`$.storageAccount') IS NOT NULL") | Should -Be 1 -Because 'the values were compared and written'
+        (Count $db "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames' AND JSON_VALUE(Value, '`$.topologyMovedRelease') IS NOT NULL") | Should -Be 0 -Because 'the update held: the next one compares the topology again'
+        $r2 = & $script:Run $db (New-FakeArm (Get-Fixture 'pro-jobs'))
+        $r2.Hold | Should -BeFalse
+        (Count $db "SELECT COUNT(*) AS N FROM cfg.InstallState WHERE Name = N'InstallNames' AND JSON_VALUE(Value, '`$.topologyMovedRelease') IS NOT NULL") | Should -Be 1
     }
     It 'T6 / T7 recorded: the edition only after a clean compare; the conflict alert is sent once by the post-roll run' {
         $db = New-MoveDb; $script:Dbs.Add($db)

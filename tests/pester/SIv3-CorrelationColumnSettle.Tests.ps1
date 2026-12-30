@@ -39,7 +39,7 @@ BeforeAll {
     }
 }
 
-Describe 'The correlation query names every profile column only through column_ifexists' {
+Describe 'The correlation query names every profile column only through column_ifexists' -Tag 'none' {
     It 'the snapshot query (whole and a part), and the count query: no bare and no ["..."] column reference' {
         $schemaCols = @($script:Columns | Where-Object { $_ -ne 'CollectionTime' })
         $schemaCols.Count | Should -BeGreaterThan 50 -Because 'the four profile schemas were read'

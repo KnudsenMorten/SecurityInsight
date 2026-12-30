@@ -43,7 +43,7 @@ BeforeAll {
     $script:Quiet = { param($l, $m) }
 }
 
-Describe 'the setting: OFF by default (3.1.69), on and shadow only when said' {
+Describe 'the setting: OFF by default (3.1.69), on and shadow only when said' -Tag 'database' {
     It 'reads <V> as <Want>' -ForEach @(
         @{ V = $null; Want = 'off' }, @{ V = ''; Want = 'off' }, @{ V = 'typo'; Want = 'off' }, @{ V = '"off"'; Want = 'off' }, @{ V = 'false'; Want = 'off' }
         @{ V = 'on'; Want = 'on' }, @{ V = '"on"'; Want = 'on' }, @{ V = 'true'; Want = 'on' }, @{ V = '1'; Want = 'on' }, @{ V = 'shadow'; Want = 'shadow' }

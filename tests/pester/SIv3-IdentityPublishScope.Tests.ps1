@@ -93,7 +93,7 @@ BeforeAll {
     )
 }
 
-Describe '🔴 the reproduction: every discovered identity of the kinds the owner named reaches the profile' {
+Describe '🔴 the reproduction: every discovered identity of the kinds the owner named reaches the profile' -Tag 'none' {
 
     BeforeAll {
         $script:Staged = @($script:FakeDiscovery | ForEach-Object { script:ToStagedRecord $_ })

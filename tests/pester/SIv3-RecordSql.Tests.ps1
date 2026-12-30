@@ -36,7 +36,7 @@ BeforeAll {
     function script:WriteSeam { { param($Sql, $Params, $Mode) if (-not $Params.ContainsKey('r')) { return [pscustomobject]@{ Properties = 0; Added = 0; NewContext = 0 } }; $script:Calls.Add(@{ Sql = $Sql; Params = $Params; Mode = $Mode }); $c = JCount $Params.r; [pscustomobject]@{ Seen = $c; Changed = $c; Identifiers = (JCount $Params.i) } } }
 }
 
-Describe 'Record rows -> database items' {
+Describe 'Record rows -> database items' -Tag 'none' {
     It 'makes one record item per row and the strong identifiers the CI build groups on' {
         $seen = [datetime]::SpecifyKind([datetime]'2026-10-07T10:00:00', [DateTimeKind]::Utc)
         $rows = @(

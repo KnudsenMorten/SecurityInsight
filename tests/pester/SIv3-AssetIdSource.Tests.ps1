@@ -26,7 +26,7 @@ BeforeAll {
     . (Join-Path $shared 'RA-AssetIdentityMap.ps1')
 }
 
-Describe 'Get-SIAssetIdSource -- audit #98' {
+Describe 'Get-SIAssetIdSource -- audit #98' -Tag 'none' {
 
     Context 'the four namespaces measured on the live snapshot' {
 

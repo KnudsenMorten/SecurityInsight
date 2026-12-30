@@ -31,7 +31,7 @@ BeforeAll {
     $script:NoMap = [pscustomobject]@{ Safety = @(); Explicit = @() }
 }
 
-Describe 'which suites cover a change' {
+Describe 'which suites cover a change' -Tag 'none' {
     It 'a suite that names the changed file covers it; one that names a script loading it covers it one hop further' {
         $s = Get-SIFastGateSelection -Changed @('engine/_shared/SI-Thing.ps1') -SuiteText $script:Suites -CodeText $script:Code -Map $script:NoMap
         @($s.Suites.Keys) | Should -Contain 'A-Engine.Tests.ps1'

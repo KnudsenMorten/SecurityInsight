@@ -110,7 +110,7 @@ BeforeAll {
     $script:Opens = { param($Db) @($Db.State.Calls | Where-Object { $_.Sql -match 'SupportGrantOpen' }).Count }
 }
 
-Describe 'the gate: a support-session open runs only on Invardia''s signature (point 5 order)' {
+Describe 'the gate: a support-session open runs only on Invardia''s signature (point 5 order)' -Tag 'none' {
     It 'good: a signed open passes -- the request, the nonce, the request id, the ticket, who asked and the key come back' {
         $g = & $script:Gate (& $script:Signed)
         $g.Ok | Should -BeTrue -Because $g.Why

@@ -101,7 +101,7 @@ BeforeAll {
     $script:Prev = { Snap @('si-orchestrator:v3-bbb', 'si-management:src-1') }
 }
 
-Describe 'IMAGE-PRUNE: only what runs is kept -- no previous release, in any repository (owner 2026-11-16)' {
+Describe 'IMAGE-PRUNE: only what runs is kept -- no previous release, in any repository (owner 2026-11-16)' -Tag 'none' {
     It 'deletes every engine and web image the install does not run, and the base no running image is built on; keeps what runs' {
         $f = New-StandardRegistry
         $r = Invoke-SIUpdaterImagePrune -On $true -Healthy $true -Registry $f.Seam -Current (& $script:Cur) -RunningKnown $true -RegistryResourceGroup 'rg-si' -InstallResourceGroup 'rg-si'

@@ -50,7 +50,7 @@ BeforeAll {
 
 AfterAll { Remove-SIArmStore }
 
-Describe '#1095 the create body: one route per range -> VirtualAppliance, the next hop given, BGP route propagation off' {
+Describe '#1095 the create body: one route per range -> VirtualAppliance, the next hop given, BGP route propagation off' -Tag 'none' {
     It 'a new table: rt-si, the install''s region, tagged as SecurityInsight''s, the routes named si-return-(range)' {
         $b = Get-SIReturnRouteTableBody -Existing $null -Ranges @('10.0.0.0/16', '10.2.0.0/16') -NextHop $script:Fw -Location 'westeurope'
         $b.Changed | Should -BeTrue

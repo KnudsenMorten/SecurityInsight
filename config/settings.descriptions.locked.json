@@ -1122,9 +1122,9 @@
     },
     "SI_Updater_SqlLeastPrivilege": {
       "label": "Least-privilege database rights",
-      "purpose": "Whether the updater gives the jobs only the database rights they need (apply), only plans it (plan), or leaves the rights as they are (off).",
+      "purpose": "Whether the update checks that the jobs have their own database role (apply or plan), or gives the older, wider database roles back (off).",
       "defaultText": "Not set: the rights are left as they are",
-      "effect": "apply: the jobs' broad database roles are replaced by their own narrow role once it reads back. This is a control switch: every change is in the audit trail and raises an alert.",
+      "effect": "apply: the own role is checked at every update; a wider role the jobs already have stays. No right is taken away. This is a control switch: every change is in the audit trail and raises an alert.",
       "whenToChange": "Keep apply. plan or off only while support looks into a rights problem.",
       "type": "enum",
       "values": [
@@ -2240,6 +2240,16 @@
       "effect": "A lower value rebuilds every CI more often (a longer correlation run on those days); 0 rebuilds every CI on every run, as before. A full reconcile that finds a CI the daily builds should have changed says so in the run log.",
       "whenToChange": "Set 0 while support investigates a CI that looks out of date; otherwise keep the default.",
       "unit": "days",
+      "advanced": true,
+      "group": "Schedules & what runs"
+    },
+    "SI_CiBuild_Lanes": {
+      "label": "CI build: batches built at the same time",
+      "purpose": "How many batches of configuration items (CIs) the CI build (correlation) reads and builds at the same time. They are always written one by one, in the same order.",
+      "defaultText": "3, with one CPU of the job kept free (a job with 2 CPUs builds one at a time)",
+      "effect": "A higher number shortens the correlation step and uses more CPU and memory of the job, never more batches than the job has CPUs; 1 builds one batch at a time. The result is the same.",
+      "whenToChange": "Set 1 when support asks for it; otherwise keep the default.",
+      "unit": "batches",
       "advanced": true,
       "group": "Schedules & what runs"
     },
@@ -3545,6 +3555,15 @@
       "advanced": true,
       "group": "Data & retention"
     },
+    "SI_Data_CopyByMark": {
+      "label": "Refresh the pages from what was written",
+      "purpose": "How the copy that the CI and asset pages read is brought up to date after a run. A CI, its source records and its findings each carry a mark that moves when their full record is written; the copy reads a full record only where the mark moved, instead of reading every record to find it unchanged.",
+      "defaultText": "on -- a full record is read only where it was written since the last copy",
+      "effect": "on (the default): the pages follow a run sooner, most of all at a large install. Once a week, one table at a time, every record is compared as well and the run log says how many had to be repaired (0 is expected). off: every record is read and compared after every run (the earlier way). The pages show the same rows either way.",
+      "whenToChange": "Most installs never should. off only when support asks for it.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
     "SI_Pro_DataRetentionDays": {
       "label": "Pro data retention",
       "purpose": "How many days of run data (findings, assets, daily aggregates) the Pro database keeps before older collections are removed.",
@@ -3651,6 +3670,25 @@
         "on": "On: only the CIs that changed are worked out again",
         "shadow": "Shadow: compare the Summary groupings with a full build (troubleshooting)",
         "off": "Off: always work everything out in full"
+      }
+    },
+    "SI_Data_ShowFindingsFirst": {
+      "label": "Show the findings before the tasks",
+      "purpose": "Whether the web app shows the findings of a pipeline run as soon as they are stored (the default), or only when the data sync step has ended with the remediation tasks built.",
+      "defaultText": "On -- shown as soon as the findings are stored",
+      "effect": "On: in a run of the whole pipeline the web app moves to the run's findings once the findings per CI, their lifecycle and the executive views are stored; the remediation tasks, the close-loop figures and the statistics follow in the same run. Until they are done the task pages say from which run their tasks are, and if the run ends without them they say that the tasks are old. Off: the web app moves to the run when its data sync step ends. A run of one stage or one step, a run started from a step and jobs on their own schedules always work as with off. A run that cannot read this setting works as with off.",
+      "whenToChange": "Keep on. Off to go back to the order of the releases before: no update is needed, it works at the next run.",
+      "advanced": true,
+      "group": "Data & retention",
+      "hint": "On = the findings of a run are shown as soon as they are stored. Off = when the data sync ends.",
+      "type": "enum",
+      "values": [
+        "on",
+        "off"
+      ],
+      "valueLabels": {
+        "on": "On: the findings are shown before the tasks are built",
+        "off": "Off: shown when the data sync ends"
       }
     },
     "SI_Data_OneModel": {
@@ -4016,6 +4054,15 @@
       "defaultText": "Off: the connector writes the CI table",
       "effect": "On, the CI table is not changed and no run is recorded there; the plan is in the job's log and on the audit trail as a plan.",
       "whenToChange": "Turn on briefly to check a new setup; turn off again afterwards.",
+      "advanced": true,
+      "group": "Data & retention"
+    },
+    "SI_Pro_CmdbSql_LastSeenIds": {
+      "label": "Keep an asset's durable id",
+      "purpose": "An asset that the newest correlation misses, because a source answered only in part, keeps the durable id it last had, so it never gets a second CI.",
+      "defaultText": "On",
+      "effect": "On, one asset stays one CI in the CI table and in what ServiceNow receives, and a second CI made earlier is retired as soon as the durable id is known again. A second CI that a person tied something to (an exemption, a task, a comment) is listed in the job's log and never retired. Off, only the newest correlation counts.",
+      "whenToChange": "Turn off only when support asks for it.",
       "advanced": true,
       "group": "Data & retention"
     },
@@ -4859,6 +4906,16 @@
       "effect": "Longer timeouts tolerate a slow service at the cost of longer runs; shorter ones fail faster, leaving that address without Shodan data for the run.",
       "whenToChange": "Only if lookups time out on a slow network.",
       "unit": "seconds",
+      "advanced": true,
+      "group": "Collection scope & limits"
+    },
+    "SI_AzureReadLanes": {
+      "label": "Azure subscriptions read at the same time",
+      "purpose": "How many subscriptions the Defender for Cloud assessments are read from at the same time in the Azure collection.",
+      "defaultText": "4 subscriptions",
+      "effect": "A higher number shortens the Azure collection when there are many subscriptions; 1 reads them one after the other. The result is the same. When Azure asks to slow down, one subscription is read at a time until Azure answers normally again.",
+      "whenToChange": "Set 1 when support asks for it; otherwise keep the default.",
+      "unit": "subscriptions",
       "advanced": true,
       "group": "Collection scope & limits"
     },
@@ -6209,9 +6266,9 @@
     },
     "SI_Guard_SignedrequestKeysWait_Enabled": {
       "label": "Changes wait to be checked",
-      "purpose": "The safety check that protects the changes made in the web app: Changes made in the web app wait to be checked, so no new pipeline run starts.",
+      "purpose": "The safety check that protects the changes made in the web app: Changes made in the web app wait to be checked. No new pipeline run starts while a change to the configuration, a resend or an undo is among them.",
       "defaultText": "On",
-      "effect": "Off: no event and no mail when changes wait to be checked. The changes still wait and no new pipeline run starts until they are checked, exactly as with the check on; the Signed requests line on Operations > Guards (safety checks) still says so. On: the check works as described on the Guards page.",
+      "effect": "Off: no event and no mail when changes wait to be checked. The changes still wait, and no new pipeline run starts while a change to the configuration, a resend or an undo is among them, exactly as with the check on; the Signed requests line on Operations > Guards (safety checks) still says so. On: the check works as described on the Guards page.",
       "whenToChange": "Leave it on: it only tells you, and it never decides whether a run starts. Without it a pipeline that waits is seen only in the web app and in the run log.",
       "advanced": false,
       "group": "Guards (safety checks)",
@@ -7090,7 +7147,8 @@
         "SI_Pipeline_StartTime",
         "SI_Pipeline_TimeZone",
         "SI_CiBuild_FullReconcileDays",
-        "SI_CiRulesBudgetSeconds"
+        "SI_CiRulesBudgetSeconds",
+        "SI_CiBuild_Lanes"
       ]
     },
     {
@@ -7114,7 +7172,8 @@
         "SI_Pipeline_StartTime",
         "SI_Pipeline_TimeZone",
         "SI_CiBuild_FullReconcileDays",
-        "SI_CiRulesBudgetSeconds"
+        "SI_CiRulesBudgetSeconds",
+        "SI_CiBuild_Lanes"
       ]
     },
     {
@@ -7410,7 +7469,8 @@
         "SI_SqlPacing_LowPercent",
         "SI_Data_ParseAtInsert",
         "SI_Data_BulkLoad",
-        "SI_Data_LoadPerReport"
+        "SI_Data_LoadPerReport",
+        "SI_Data_CopyByMark"
       ]
     },
     {

@@ -25,7 +25,7 @@ BeforeAll {
     }
 }
 
-Describe 'SCRIPT-PARSE-1: the parse step' {
+Describe 'SCRIPT-PARSE-1: the parse step' -Tag 'none' {
     It 'every tracked script parses -> green; the line says "parsed N scripts, 0 errors" with N = the tracked count' {
         $d = & $script:NewTree @{ 'a.ps1' = 'Write-Output 1'; 'sub/b.ps1' = 'function F { 2 }' }
         $r = Invoke-SIGateScriptParse -SIRoot $d -Tracked @('a.ps1', 'sub/b.ps1')

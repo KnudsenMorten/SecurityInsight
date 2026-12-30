@@ -157,7 +157,7 @@ public sealed class IndexModel : PageModel
     }
 
     /// <summary>
-    /// "Invardia reset this install's key -- claim it again" (Settings &gt; Updates, Admin). Offered only while the install
+    /// "Claim the install key again" (Settings &gt; Updates, Admin). Offered only while the install
     /// key claim is HELD (Invardia answered 409). Writes the one-shot request the updater job takes away before it claims
     /// once -- claimed, or held again on another 409; never a loop. Audited.
     /// </summary>
@@ -165,7 +165,7 @@ public sealed class IndexModel : PageModel
     public async Task<IActionResult> OnPostClaimAgainAsync(CancellationToken ct)
     {
         var audit = AuditScope.Current;
-        if (audit is not null) { audit.Target = "/Admin/Settings?handler=ClaimAgain|install-key"; audit.Reason = "Invardia reset this install's key -- claim it again"; }
+        if (audit is not null) { audit.Target = "/Admin/Settings?handler=ClaimAgain|install-key"; audit.Reason = "Claim the install key again"; }
         string message; var ok = false;
         try
         {

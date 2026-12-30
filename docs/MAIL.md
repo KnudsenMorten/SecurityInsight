@@ -56,7 +56,8 @@ You can set it up in either of two ways:
 - **In the web app (Pro):** go to **Settings > E-mail > Set up mail**. This is SuperAdmin only, and every step is on the
   audit trail. Choose *Create a new shared mailbox* or *Use an existing one*, then press the button. It creates the
   mailbox, registers the identities, creates the scope and the role assignment, verifies the restriction, saves the
-  settings and sends a test mail. If your account lacks the Exchange role, it shows the commands for your Exchange
+  settings and sends a test mail. Where the web app cannot sign in to Exchange for you, or your account lacks the
+  Exchange role, it shows the filled-in commands for your Exchange
   administrator.
 - **With the script:** `setup\Set-SIMail.ps1` is one file with no PowerShell modules, and it can be downloaded on its
   own. It shows the plan by default and changes nothing until you add `-Apply` (run it once without `-Apply` to see the

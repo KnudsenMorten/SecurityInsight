@@ -177,7 +177,7 @@ Describe '(5) the parts of one slice by lookup key' {
         function script:Get-CellValue { param([string]$Col, $Row)
             switch -Regex ($Col) {
                 '^(AssetId|UserDisplayName|UserEntraId|AssetName)$' { return "$Col-$($Row.Asset)" }
-                '^(DeviceName|MdeDeviceId)$' { return "$Col-$($Row.Device)" }
+                '^(DeviceName|DeviceShown|MdeDeviceId)$' { return "$Col-$($Row.Device)" }
                 '^RiskFactor_Probability$' { return $Row.N }
                 '^(RiskFactor_Probability_Detailed|RiskFactorIds)$' { return "$Col-$($Row.N)" }
                 '^RiskFactor_Consequence$' { return 3 }

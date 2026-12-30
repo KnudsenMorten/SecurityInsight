@@ -169,9 +169,9 @@ function Invoke-SICiLaneBatch {
     if ($a.SplitKeys.Count -gt 0) { $null = Remove-SICiSplitLedgerKeys -Ledger $ledger -Split $a.SplitKeys }
     $ids = $w.Elapsed.TotalSeconds; $w.Restart()
     # looked up here, from the block Invoke-SICiCore calls: this function's own values are found where it runs
-    $laneSql = $Sql; $laneExtra = $a.CmdbExtra; $laneTotal = [long]$a.CmdbTotal
+    $laneSql = $Sql; $laneExtra = $a.CmdbExtra; $laneTotal = [long]$a.CmdbTotal; $laneKept = [bool]$a.CmdbKept
     $lookup = $null
-    if ($a.CmdbStaged) { $lookup = { param($Docs) Get-SICiCmdbBatchIndex -Sql $laneSql -Docs $Docs -ExtraIds $laneExtra -Total $laneTotal } }
+    if ($a.CmdbStaged) { $lookup = { param($Docs) Get-SICiCmdbBatchIndex -Sql $laneSql -Docs $Docs -ExtraIds $laneExtra -Total $laneTotal -Kept:$laneKept } }
     $core = Invoke-SICiCore -Groups $groups -FeedLatest $a.Feeds -Ledger $ledger -Model $a.Model -Rules @($a.Rules) -CmdbIndex $a.CmdbIndex -Now $a.Now -RunId $a.RunId -Overrides $a.Overrides -ServiceIndex $a.ServiceIndex -SoftwareExceptions $a.SoftwareExceptions -Watch $Watch `
         -Lifecycle $a.Lifecycle -PreviousLifecycle $stored.Lifecycle -ScopeChangedAt $a.ScopeChangedAt -CmdbLookup $lookup -DeletionProof $a.DeletionProof -Superseded $a.Superseded -AmbiguousIdKeys $a.Ambiguous -PinnedIdKeys $a.Pinned
     foreach ($d in @($core.Docs)) { if ($null -ne $d) { [void]$used.CiIds.Add([string]$d['si_ci_id']) } }

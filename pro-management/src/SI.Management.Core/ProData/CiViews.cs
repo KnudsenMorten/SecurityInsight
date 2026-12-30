@@ -263,12 +263,27 @@ WHERE l.CiId = @CiId
 ORDER BY l.IsPrimary DESC, l.Provider, l.RecordType, l.NativeId;
 """;
 
+    /// The source record (r) of a link (l): by the link's id, or by the fingerprint a too long id is stored under.
+    internal const string LinkRecord = """
+OUTER APPLY (SELECT TOP (1) r0.SourceLastSeen, r0.Name, r0.DocJson FROM sidata.CiRecord AS r0
+             WHERE r0.RecordKey IN (l.Provider + N':' + l.NativeId,
+                                    CASE WHEN LEN(l.NativeId) > 128 THEN l.Provider + N':sha256:' + LOWER(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(l.NativeId))) AS nvarchar(4000))), 2)) END)
+             ORDER BY r0.SourceLastSeen DESC) AS r
+""";
+
+    /// The id of a link (l) as its source has it, with <see cref="LinkRecord"/> beside it.
+    internal const string LinkId = """
+CASE WHEN l.NativeId LIKE N'sha256:%' AND ISJSON(r.DocJson) = 1 THEN COALESCE(STUFF(JSON_VALUE(r.DocJson, '$.si_record_key'), 1, CHARINDEX(N':', JSON_VALUE(r.DocJson, '$.si_record_key')), N''), l.NativeId) ELSE l.NativeId END
+""";
+
     /// The same with each source's own last-seen date (#1736): the link's is the date the CI was last rewritten, the source
-    /// record's (key "provider:native id", a seek on its primary key) is moved by every collection.
-    public const string LinksWithRecords = """
-SELECT l.Provider, l.RecordType, l.NativeId, l.IsPrimary, l.State, COALESCE(r.SourceLastSeen, l.LastSeen) AS LastSeen
+    /// record's (key "provider:native id", a seek on its primary key) is moved by every collection. A record whose id is too
+    /// long for that key is stored under the fingerprint of the id (engine/data-model/SI-RecordSql.ps1 Get-SIRecordStoredKey),
+    /// so both forms are asked for (<see cref="LinkRecord"/>); a link that holds such a fingerprint shows the record's whole id.
+    public const string LinksWithRecords = $"""
+SELECT l.Provider, l.RecordType, {LinkId} AS NativeId, l.IsPrimary, l.State, COALESCE(r.SourceLastSeen, l.LastSeen) AS LastSeen
 FROM sidata.CiLink AS l
-LEFT JOIN sidata.CiRecord AS r ON r.RecordKey = l.Provider + N':' + l.NativeId
+{LinkRecord}
 WHERE l.CiId = @CiId
 ORDER BY l.IsPrimary DESC, l.Provider, l.RecordType, l.NativeId;
 """;
@@ -459,6 +474,7 @@ FROM sidata.CiRecord AS r
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, GridSpec> LifecycleSpecs = new(StringComparer.Ordinal);
 
+    /// A finding's record (s) stands under its asset id when Risk Analysis left it there, also when the data sync found its CI since.
     private static GridSpec FindingGrid(bool component, bool subci = false, bool osFamily = false, LifecycleFilter? lifecycle = null) => GridSql.Check(new GridSpec("cifindings", "", $"""
 SELECT CONCAT(COALESCE(f.CiId, N'asset:' + f.AssetId), N'|', f.FindingKey) AS [RowKey], f.CiId AS [CiId], c.Name AS [Name], c.Class AS [Class],
        f.Tier AS [Tier], f.SecurityDomain AS [Domain], f.FindingKey AS [FindingKey], f.Title AS [Title], f.Severity AS [Severity],
@@ -468,7 +484,7 @@ SELECT CONCAT(COALESCE(f.CiId, N'asset:' + f.AssetId), N'|', f.FindingKey) AS [R
        c.AssetType AS [AssetType]{(component ? ", f.Component AS [Component]" : "")}{(subci ? ", f.SubCi AS [SubCi], f.PatchCycle AS [PatchCycle], f.CvePublished AS [CvePublished], DATEDIFF(day, f.CvePublished, f.CollectionTime) AS [CveAgeDays]" : "")}{(osFamily ? ", c.OsFamily AS [OsFamily]" : "")}
 FROM sidata.CiFinding AS f
 LEFT JOIN sidata.Ci AS c ON c.CiId = f.CiId
-LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = COALESCE(f.CiId, N'asset:' + f.AssetId) AND s.FindingKey = f.FindingKey{(lifecycle is null || lifecycle.IsAll ? "" : "\nWHERE " + lifecycle.Sql("c.Lifecycle"))}
+LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = CASE WHEN f.AssetId > N'' THEN N'asset:' + f.AssetId ELSE f.CiId END AND s.FindingKey = f.FindingKey{(lifecycle is null || lifecycle.IsAll ? "" : "\nWHERE " + lifecycle.Sql("c.Lifecycle"))}
 """, FindingColumns(component, subci, osFamily), "WeightedRiskScore", true, "RowKey", Array.Empty<string>(), Immutable: false));
 
     private static GridColumn[] FindingColumns(bool component, bool subci, bool osFamily) =>
@@ -482,7 +498,7 @@ LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = COALESCE(f.CiId, N'asset:' 
         new("Severity", "Severity", Filter: GridFilter.Values, SortSql: SeverityOrder.SqlRank("g.[Severity]")),
         new("RiskScore", "Asset risk score", GridType.Number, GridFilter.Range),
         new("WeightedRiskScore", "Weighted asset risk score", GridType.Number, GridFilter.Range),
-        new("RiskRating", "Risk rating", Filter: GridFilter.Values),
+        new("RiskRating", "Risk rating", Filter: GridFilter.Values, SortSql: CollectionViewSql.RatingRank("g.[RiskRating]")),
         new("RiskFactors", "Risk factors", Filter: GridFilter.Tokens),
         new("State", "State", Filter: GridFilter.Values),
         new("FirstDetected", "First detected", GridType.Date, GridFilter.Dates),
@@ -582,7 +598,7 @@ GROUP BY f.FindingKey, f.Tier, f.Severity, c.CmdbId
         new("CiCount", "CIs", GridType.Number, GridFilter.Range),
         new("MaxRiskScore", "Highest risk score", GridType.Number, GridFilter.Range),
         new("WeightedTotal", "Weighted total", GridType.Number, GridFilter.Range),
-        new("RiskRating", "Risk rating", Filter: GridFilter.Values),
+        new("RiskRating", "Risk rating", Filter: GridFilter.Values, SortSql: CollectionViewSql.RatingRank("g.[RiskRating]")),
         new("CmdbId", "CMDB id", Filter: GridFilter.Contains, Hidden: true),
         new("RowKey", "Row", Hidden: true),
     ];

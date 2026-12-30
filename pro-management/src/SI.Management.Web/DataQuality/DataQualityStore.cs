@@ -40,6 +40,13 @@ public sealed record DataQualityAnomaly(string MetricKey, string Kind, string La
     /// Whether this is a correlation-suspects warning.
     public bool IsCorrelation => string.Equals(Rule, CorrelationRule, StringComparison.OrdinalIgnoreCase);
 
+    /// The rule of the warning that the permissions of many apps could not be read (engine\pro-data\_shared\SI-DataQuality.ps1
+    /// Get-SIDataQualityPermissionWarning): how many apps, and why; never compared with earlier runs.
+    public const string PermissionsRule = "permissions-not-read";
+
+    /// Whether this is that warning.
+    public bool IsPermissions => string.Equals(Rule, PermissionsRule, StringComparison.OrdinalIgnoreCase);
+
     /// A warning whose groups (not a value per run) are listed inside it: classification incomplete, correlation suspects.
     public bool HasGroups => IsClassification || IsCorrelation;
 }
@@ -496,6 +503,7 @@ public static class DataQualityText
             "tier" or "retire" or "class" => sign + x.ToString("N0", c) + " % of all active CIs",
             "classgap" => x.ToString("N0", c) + " to classify",
             "corr" => x.ToString("N0", c) + " to look at",
+            "notread" => x.ToString("N0", c) + " not known",
             _ => sign + x.ToString("N0", c) + " %",
         };
     }
@@ -521,6 +529,7 @@ public static class DataQualityText
         DataQualityAnomaly.SourceRule => "the source fills fewer fields",
         DataQualityAnomaly.ClassificationRule => "something is not classified",
         DataQualityAnomaly.CorrelationRule => "CIs are probably one machine",
+        DataQualityAnomaly.PermissionsRule => "their permissions could not be read",
         _ => rule,
     };
 
@@ -530,6 +539,8 @@ public static class DataQualityText
         ? $"{a.Label}: {Number(a.Now, a.Kind, c)}. The automatic correlation rules could not decide these -- each group below names its CIs, why they are suspected and, where their tiers differ, which CI carries the most critical one. This is never compared with earlier runs: it clears itself when the CIs are merged, or when an Admin decides about them on {SI.Management.Web.Navigation.NavModel.PathOf("/Admin/CorrelationSuspects")}."
         : a.IsClassification
         ? $"{a.Label}: {Number(a.Now, a.Kind, c)}. Every finding must carry a risk rating, a tier 0-3 and an asset, and every active CI a tier 0-3 -- this is never compared with earlier runs: any count above 0 is a warning, and it clears itself on the first run where it is 0. The groups below say which reports or asset types and why."
+        : a.IsPermissions
+        ? $"{a.Label}: {Number(a.Now, a.Kind, c)}. What these apps may do is not known. This is never compared with earlier runs: it clears itself when they are read again."
         : a.IsSource
         ? $"{a.Label} at once. On average they are filled on {Number(a.Now, a.Kind, c)} of the source's records. The 3 runs before had {Expected(a, c)} (expected about {Number(a.Expected, a.Kind, c)}), so this run is {Change(a, c)} off -- {Rule(a.Rule)}."
         : $"{a.Label} is {Number(a.Now, a.Kind, c)}. The 3 runs before had {Expected(a, c)} (expected about {Number(a.Expected, a.Kind, c)}), so this run is {Change(a, c)} off -- {Rule(a.Rule)}.";
@@ -590,7 +601,8 @@ public static class DataQualityText
         "retire-rise" => "Many assets were not seen in this run. Check that every collection ran and its source answered -- an asset that stays unseen retires after its grace period.",
         "class-shift" => "Many assets changed asset type. Check the asset type mapping and the classification rows changed recently. Correct them, then re-run from the step.",
         DataQualityAnomaly.CorrelationRule => "Open " + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/CorrelationSuspects") + ": check each group's CIs in their sources. When they are one machine, an Admin decides \"The same machine\" and the next CI build merges them (the oldest CI keeps its id and the most critical tier follows the findings); when they are different machines, \"Not the same machine\" stops the warning. A placeholder name is fixed at the source. Nothing was blocked.",
-        DataQualityAnomaly.ClassificationRule => "A report that gives a finding no tier means its asset (for an attack path: the target it reaches) has no CI with a tier; a CI without a tier means no tier rule matched it. Add or correct the tier rule (Configuration), or report the report to support when it emits no risk rating, then re-run from the step.",
+        DataQualityAnomaly.ClassificationRule => "A report that gives a finding no tier means its asset (for an attack path: the one it starts at) has no CI with a tier; a CI without a tier means no tier rule matched it. Add or correct the tier rule (Configuration), or report the report to support when it emits no risk rating, then re-run from the step.",
+        DataQualityAnomaly.PermissionsRule => "Nothing, when it is gone after the next collection: the permissions are read again each time. When it stays, check in " + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/RunHealth") + " what the collection of the identities says.",
         DataQualityAnomaly.SourceRule => "Many fields of one source going empty at once points at the source, not at one field: check that the source's collection ran completely and still has its permissions (" + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/RunHealth") + "), and whether the source's field mapping was changed. Correct it, then re-run from the step that collects the source.",
         _ => "Check the settings changed recently, correct the one that caused this, then re-run from the step.",
     };

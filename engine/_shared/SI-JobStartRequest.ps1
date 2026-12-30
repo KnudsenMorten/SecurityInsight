@@ -64,8 +64,10 @@ $script:SIJobStartRequestAllowed = @{
 # these: a scheduled run is never switched off Log Analytics or mail, or moved to another report, by a row in the table.
 # #1292: the ServiceNow check's values too -- a check handed back must never turn the pipeline's own mail step into an
 # outbox-only check (the day's mail would not go out); a handed-back check is simply not run, the next one is asked again.
+# The pipeline's and the templates' values too: a left-over request made the planned run of the night do one stage or one step
+# only, and nothing said so. A person's "Run now" loses nothing: it waits in the queue (cfg.PipelineQueue), which every wake-up reads.
 $script:SIJobStartRequestBoundOnly = @('SI_RA_REPORT_TEMPLATE', 'SI_RA_MODE', 'SI_RA_SEND_TO_LOG_ANALYTICS', 'SI_RA_SEND_MAIL',
-    'SI_SNOW_VERIFY', 'SI_SNOW_VERIFY_BY', 'SI_EXEMPTION_MAIL_ONLY')
+    'SI_SNOW_VERIFY', 'SI_SNOW_VERIFY_BY', 'SI_EXEMPTION_MAIL_ONLY') + @($script:SIJobStartRequestAllowed['flow']) + @($script:SIJobStartRequestAllowed['templates'])
     }
 # #1292: the jobs the pipeline runner starts for a person, and the value such a request MUST carry (anything else is refused)
     if ($null -eq $script:SIJobRunnerStartAllowed) { $script:SIJobRunnerStartAllowed = @{ 'caj-si-close-loop-mail' = 'SI_SNOW_VERIFY' } }
@@ -155,7 +157,7 @@ function Get-SIJobRunnerStartPendingSql {
     # #1292: one the runner took but never bound (it died between) or nobody started in time is closed; then the waiting ones
     "UPDATE cfg.JobTriggerRequest SET AppliedUtc = SYSUTCDATETIME(), Outcome = N'expired', Detail = N'the pipeline job did not start it within ' + CAST(@MaxAge AS nvarchar(10)) + N' minutes -- ask again' " +
     "WHERE Action = N'start-env' AND AppliedUtc IS NULL AND ExecutionName IS NULL AND Outcome IN (N'runner-start', N'runner-starting') AND RequestedUtc < DATEADD(MINUTE, -@MaxAge, SYSUTCDATETIME()); " +
-    "SELECT TOP (5) RequestId, JobName, EnvJson, RequestedBy FROM cfg.JobTriggerRequest WHERE Action = N'start-env' AND AppliedUtc IS NULL AND ExecutionName IS NULL AND Outcome = N'runner-start' ORDER BY RequestId"
+    "SELECT TOP (5) RequestId, JobName, EnvJson, RequestedBy, RequestedUtc FROM cfg.JobTriggerRequest WHERE Action = N'start-env' AND AppliedUtc IS NULL AND ExecutionName IS NULL AND Outcome = N'runner-start' ORDER BY RequestId"
 }
 
 function Get-SIJobRunnerStartTakeSql {
@@ -211,8 +213,22 @@ function Invoke-SIJobRunnerStarts {
     $close = { param($id, $outcome, $detail) try { $null = & $Invoke (Get-SIJobRunnerStartCloseSql) @{ Id = $id; Outcome = $outcome; Detail = $(if ($detail.Length -gt 1000) { $detail.Substring(0, 1000) } else { $detail }) } 'nonquery' } catch { & $Log 'WARN' ('start request {0}: the outcome could not be recorded ({1})' -f $id, $_.Exception.Message) } }
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
-        $req = [pscustomobject]@{ RequestId = & $get 'RequestId'; JobName = [string](& $get 'JobName'); EnvJson = [string](& $get 'EnvJson'); RequestedBy = [string](& $get 'RequestedBy') }
+        $req = [pscustomobject]@{ RequestId = & $get 'RequestId'; JobName = [string](& $get 'JobName'); EnvJson = [string](& $get 'EnvJson'); RequestedBy = [string](& $get 'RequestedBy'); RequestedUtc = & $get 'RequestedUtc' }
         $d = Get-SIJobRunnerStartDecision -Request $req -Installed $Installed
+        # such a start is an Admin's: the person who asked is looked up again now. Can't be read = it waits for the next wake-up
+        # (and expires as every other)
+        if ($d.Ok) {
+            try {
+                if (-not (Get-Command -Name Get-SIPersonRight -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-PersonRight.ps1') }
+                $pr = Get-SIPersonRight -Invoke $Invoke -Person $req.RequestedBy -Role 'Admin' -AskedAt $req.RequestedUtc
+            } catch {
+                $why = 'the Access page''s table could not be read ({0}), so it is not known whether they still have the right' -f (([string]$_.Exception.Message) -split "`n")[0]
+                & $Log 'WARN' ('start request {0} by {1}: not started in this wake-up -- {2}; it waits for the next one' -f $req.RequestId, $req.RequestedBy, $why)
+                $out.Add([pscustomobject]@{ RequestId = $req.RequestId; Job = $req.JobName; Outcome = 'waiting'; Detail = $why }); continue
+            }
+            if ($pr.Answer -eq 'no') { $d = @{ Ok = $false; Why = ('not started: {0}. An Admin can ask for it again' -f $pr.Why) } }
+            elseif ($pr.Answer -eq 'unknown') { & $Log 'INFO' ('start request {0} by {1}: goes on as it was asked for -- whether they still have the right is not known here ({2})' -f $req.RequestId, $req.RequestedBy, $pr.Why) }
+        }
         if (-not $d.Ok) {
             & $close $req.RequestId 'refused' $d.Why
             & $Log 'WARN' ('start request {0} by {1}: refused -- {2}' -f $req.RequestId, $req.RequestedBy, $d.Why)
@@ -322,7 +338,7 @@ function Invoke-SIJobStartRequestClaim {
     $line = '[start-request] started by {0}: {1}' -f [string](& $get 'RequestedBy'), $(if ($c.Env.Count) { (@($c.Env.Keys) -join ', ') } else { 'no values' })
     if (@($c.Dropped).Count) { $line += (' (not allowed for this job, not set: {0})' -f (@($c.Dropped) -join ', ')) }
     if ($handedBack -and @($c.Dropped | Where-Object { $script:SIJobStartRequestBoundOnly -ccontains $_ }).Count) {
-        $line += ' -- the request was handed back by another execution: it never changes this run''s report, Log Analytics or mail'
+        $line += ' -- the request was handed back by another execution: it never changes what this run does (its steps, its report, Log Analytics, its mail or the templates); start it again if it is still wanted'
     }
     @{ Claimed = $true; RequestId = (& $get 'RequestId'); Names = @($c.Env.Keys); Line = $line; Stop = $false }
 }

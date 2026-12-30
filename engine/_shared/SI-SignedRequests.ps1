@@ -509,7 +509,7 @@ function Send-SISignedRequestGuards {
     #>
     param([object[]]$States = @(), [scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Log, [string]$Version = '', [System.Collections.IDictionary]$Seams = @{})
     if (-not $Log) { $Log = { param($l, $m) } }
-    if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Send-SIGuardClearReport -ErrorAction SilentlyContinue)) { return }
+    if (-not (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Send-SIGuardClearReport -ErrorAction SilentlyContinue)) { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.'; return }
     # a report that fails here must not switch off the reports of the run that follows in this process
     $haltBefore = $global:SI_TelemetryHalted; $runBefore = $global:SI_GuardRunId
     try {

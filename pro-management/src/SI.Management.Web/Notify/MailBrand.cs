@@ -64,10 +64,13 @@ public static class MailBrand
     /// Owner 2026-10-28: a mail of the Community edition carries the Community edition's name in its brand bar (a mail client
     /// loads no logo image -- the wordmark is text). Swaps exactly the two marked spans of <see cref="Wrap"/>; any other text
     /// of the mail is untouched. -pro: the licence check's verdict (Licensing/EditionBrand.cs).
-    public static string ForEdition(string html, bool pro)
+    public static string ForEdition(string html, bool pro) => ForEdition(html, SI.Management.Web.Licensing.EditionBrand.For(pro));
+
+    /// The same with the brand itself: a licence that can't be read names no edition.
+    public static string ForEdition(string html, SI.Management.Web.Licensing.EditionBrand brand)
     {
-        if (pro || string.IsNullOrEmpty(html)) return html;
-        var c = SI.Management.Web.Licensing.EditionBrand.CommunityProduct;
+        if (brand.Pro || string.IsNullOrEmpty(html)) return html;
+        var c = brand.Product;
         return html.Replace($"data-mail-product>{ProProductName}</span>", $"data-mail-product>{c}</span>", StringComparison.Ordinal)
                    .Replace($"<span data-mail-product-home>{ProProductName}</span>", $"<span data-mail-product-home>{c}</span>", StringComparison.Ordinal);
     }

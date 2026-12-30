@@ -311,6 +311,9 @@ function Invoke-SISupportHttp {
         $target.AbsolutePath -match '(?i)^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/|$)') {
         Assert-SISupportSubscription -SubscriptionId $Matches[1] -Session $sess
     }
+    # the wrapper signs for the host it is given: never one that is not the named service's own
+    $hostRes = switch ($Audience) { 'Arm' { 'https://management.azure.com/' } 'Graph' { 'https://graph.microsoft.com/' } 'LaQuery' { 'https://api.loganalytics.io/' } 'KeyVault' { 'https://vault.azure.net/' } default { '' } }
+    if ($hostRes) { $hostWhy = Test-SITokenHost -Resource $hostRes -Uri $Uri; if ($hostWhy) { throw $hostWhy } }
     $h = @{}
     if ($Headers) { foreach ($k in @($Headers.Keys)) { if ([string]$k -ine 'Authorization' -and [string]$k -ine 'Content-Type') { $h[[string]$k] = $Headers[$k] } elseif ([string]$k -ieq 'Content-Type' -and -not $ContentType) { $ContentType = [string]$Headers[$k] } } }
     $p = @{ Method = $Method.ToUpperInvariant(); Uri = $Uri }
@@ -356,6 +359,8 @@ function Invoke-SISupportHttp {
 
 # ACA-WRITE-API-1: THE check of every SI ARM chokepoint lives in its own file, loaded here unconditionally
 . (Join-Path $PSScriptRoot 'SI-AcaWriteApi.ps1')
+# where a sign-in may go (Test-SITokenHost, Test-SINextPage): asked before every token, so loaded unconditionally too
+. (Join-Path $PSScriptRoot 'SI-OutboundTrust.ps1')
 
 function Invoke-SIRestMethod {
     <#
@@ -397,6 +402,9 @@ function Invoke-SIRestMethod {
 Set-Item -Path 'function:global:Invoke-SIRestMethod' -Value ${function:Invoke-SIRestMethod}
 # ... and so is its ACA-WRITE-API-1 check (the global Invoke-SIRestMethod must find it wherever it is called from)
 Set-Item -Path 'function:global:Test-SIAcaWriteApiVersion' -Value ${function:Test-SIAcaWriteApiVersion}
+# ... and the two host checks, for the same reason (a script that loaded only part of the layer still asks them)
+Set-Item -Path 'function:global:Test-SITokenHost' -Value ${function:Test-SITokenHost}
+Set-Item -Path 'function:global:Test-SINextPage' -Value ${function:Test-SINextPage}
 
 # =====================================================================================================================
 #  The wrapper map, shared state
@@ -693,6 +701,8 @@ function Invoke-SIAzRestRequest {
     <#
         One authenticated REST call with the retry rule:
           429 / 408 / 5xx / no response -> PLATFORM: wait (Retry-After when sent) and retry in-run
+          a job's start, a message on a queue -> sent again only after a refusal (429, a busy storage service): after no answer
+                                           or a 5xx it may have been done already, and a second one would do it twice
           401 once                      -> refresh the token, repeat once
           404 with -AllowNotFound       -> $null
           any other 4xx                 -> FAIL FAST with the body
@@ -720,8 +730,11 @@ function Invoke-SIAzRestRequest {
         [scriptblock]$OnRetry
     )
     $refreshed = $false; $force = $false; $regTried = $false; $regNote = ''
+    $onceOnly = $Method -ieq 'POST' -and ($Uri -match '(?i)/jobs/[^/?]+/start(\?|$)' -or ($Audience -eq 'Storage' -and $Uri -match '(?i)\.queue\.[^/]+/[^/]+/messages(\?|$)'))
     # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call (no retry, no token)
     if ($Audience -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
+    # the token of a service goes only to that service's own host, over https (a next page's address comes out of an answer)
+    $hostWhy = Test-SITokenHost -Resource (Get-SIAzureAudience -Audience $Audience) -Uri $Uri; if ($hostWhy) { throw ('{0} {1}' -f $What, $hostWhy) }
     # #548: inside an Invardia support session every call SecurityInsight makes as the support app goes through Invardia's
     # RECORDING wrapper (Invoke-InvardiaSupportRequest: the customer's audit log, fail-closed) -- never a raw token + HTTP.
     # Every body and every answer goes through the wrapper: a binary body is sent unchanged, a binary answer (a download)
@@ -780,9 +793,10 @@ function Invoke-SIAzRestRequest {
         }
         if ($AllowStatus -contains $code) { return $r }
         if ($code -eq 404 -and $AllowNotFound) { return $null }
-        if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $force = $true; continue }
+        if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $force = $true; $attempt--; continue }   # the one repeat with a new token is no attempt of its own (-MaxAttempts 1)
         $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
-        if ($transient -and $attempt -lt $MaxAttempts) {
+        $unknown = $onceOnly -and $transient -and $code -ne 429 -and -not ($code -eq 503 -and $r.Headers -and [string]$r.Headers['x-ms-error-code'] -eq 'ServerBusy')
+        if ($transient -and -not $unknown -and $attempt -lt $MaxAttempts) {
             Initialize-SIAzRestHelpers
             $wait = Get-SILogIngestRetryDelay -RetryAfter ([string]$r.RetryAfter) -Attempt $attempt
             Write-Verbose ("{0}: HTTP {1}, retrying in {2}s (attempt {3}/{4})" -f $What, $code, $wait, $attempt, $MaxAttempts)
@@ -796,6 +810,7 @@ function Invoke-SIAzRestRequest {
         if ($r.Headers -and $r.Headers['x-ms-error-code']) { $errCode = ' ' + [string]$r.Headers['x-ms-error-code'] }
         $resp = [pscustomobject]@{ StatusCode = $code; Content = $body; Headers = $r.Headers }
         if ($regText) { $body = $regText }
+        if ($unknown) { $What = '{0}: it is not known whether it was done, so it is not sent again. It' -f $What }
         throw (New-SIAzRestError -Message ("{0} failed. HTTP Status: {1} ({2}){3} Response: {4}" -f $What, $code, (Get-SIAzRestStatusName $code), $errCode, $body) -Response $resp)
     }
     throw ("{0} failed after {1} attempts." -f $What, $MaxAttempts)
@@ -930,7 +945,7 @@ function Invoke-SIArmWriteBusyRetry {
         NOT a closure (a GetNewClosure() block cannot see the functions this file defines). $global:SI_ArmBusySleep
         { param($Seconds) } is the test seam for the waits. Returns the response (Invoke-SIAzRestRequest's shape).
     #>
-    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, $Json, [switch]$AllowNotFound, [string]$What = 'Azure Resource Manager write')
+    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, $Json, [switch]$AllowNotFound, [string]$What = 'Azure Resource Manager write', [int]$MaxAttempts = 6)
     $waits = @(20, 20, 20, 20, 20, 20)
     $gw = Get-Variable -Scope Global -Name SI_ArmBusyWaits -ValueOnly -ErrorAction Ignore
     if ($null -ne $gw) { $waits = @($gw | ForEach-Object { [int]$_ }) }
@@ -939,7 +954,7 @@ function Invoke-SIArmWriteBusyRetry {
     $resourceUri = if ($verb -in 'PUT', 'PATCH', 'DELETE') { $Uri } else { $null }
     $try = 0; $waited = $false
     while ($true) {
-        try { $r = Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Body $Json -AllowNotFound:$AllowNotFound -What $What; break }
+        try { $r = Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Body $Json -AllowNotFound:$AllowNotFound -What $What -MaxAttempts $MaxAttempts; break }
         catch {
             if (-not (Test-SIArmBusyError -Message ([string]$_.Exception.Message)) -or $try -ge $waits.Count) { throw }
             $w = [int]$waits[$try]; $try++; $waited = $true
@@ -967,7 +982,9 @@ function Invoke-SIArm {
     <#
         Azure Resource Manager. -Path is '/subscriptions/...' (or a full https:// URL, e.g. a nextLink); -ApiVersion is
         appended when the path has none. Returns the parsed body ($null for a 404 with -AllowNotFound).
-        -List returns every item of a list, following nextLink.
+        -List returns every item of a list, following nextLink; a part without a list in it, or a later part that is not found,
+        is an error, never a shorter list. -MaxAttempts 1: a write that must never be sent twice by itself
+        (the start of a job: a lost answer does not say that nothing started).
     #>
     param(
         [string]$Method = 'GET',
@@ -975,7 +992,8 @@ function Invoke-SIArm {
         [string]$ApiVersion,
         $Body,
         [switch]$AllowNotFound,
-        [switch]$List
+        [switch]$List,
+        [int]$MaxAttempts = 6
     )
     $uri = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }
     if ($ApiVersion -and $uri -notmatch '[?&]api-version=') { $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + 'api-version=' + $ApiVersion }
@@ -987,25 +1005,32 @@ function Invoke-SIArm {
     $what = 'Azure Resource Manager {0} {1}' -f $Method, ($uri -replace '\?.*$', '')
     if (-not $List) {
         if ($Method.ToUpperInvariant() -eq 'GET') { $r = Invoke-SIAzRestRequest -Method $Method -Uri $uri -Body $json -AllowNotFound:$AllowNotFound -What $what }
-        else { $r = Invoke-SIArmWriteBusyRetry -Method $Method -Uri $uri -Json $json -AllowNotFound:$AllowNotFound -What $what }
+        else { $r = Invoke-SIArmWriteBusyRetry -Method $Method -Uri $uri -Json $json -AllowNotFound:$AllowNotFound -What $what -MaxAttempts $MaxAttempts }
         if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
         return ($r.Content | ConvertFrom-Json)
     }
     $items = [System.Collections.Generic.List[object]]::new()
     $next = $uri
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($next) {
+        if (-not $asked.Add($next)) { throw ('{0}: the same next page was given twice -- the list could not be read whole' -f $what) }
         $r = Invoke-SIAzRestRequest -Method 'GET' -Uri $next -AllowNotFound:$AllowNotFound -What $what
-        if (-not $r) { break }
+        if (-not $r) {
+            if ($asked.Count -gt 1) { throw ('{0}: a later page was not found (404) -- the list could not be read whole' -f $what) }
+            break
+        }
         $page = $r.Content | ConvertFrom-Json
+        if ($null -eq $page -or -not $page.PSObject.Properties['value']) { throw ('{0}: the answer has no list in it -- not read' -f $what) }
         foreach ($v in @($page.value)) { if ($null -ne $v) { [void]$items.Add($v) } }
-        $next = [string]$page.nextLink
+        $next = [string]$page.nextLink   # (another host is refused in Invoke-SIAzRestRequest: the list is then not read, never half of it)
     }
     return $items.ToArray()
 }
 
 function Search-SIResourceGraph {
     <# Resource Graph: EVERY row of -Query, following $skipToken. -Subscription / -ManagementGroup scope it; neither =
-       every subscription the identity can read (as Search-AzGraph without them). #>
+       every subscription the identity can read (as Search-AzGraph without them). Throws when Azure cut the answer off and
+       gives no next page: what is missing is not known, so half a list is never handed on as the list. #>
     param(
         [Parameter(Mandatory)][string]$Query,
         [string[]]$Subscription,
@@ -1014,16 +1039,20 @@ function Search-SIResourceGraph {
     )
     $rows = [System.Collections.Generic.List[object]]::new()
     $skip = $null
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     do {
+        if ($skip -and -not $asked.Add($skip)) { throw 'Azure Resource Graph: the same next page was given twice -- the list could not be read whole' }
         $page = Invoke-SIResourceGraphPage -Query $Query -Subscription $Subscription -ManagementGroup $ManagementGroup -First $PageSize -SkipToken $skip
         foreach ($d in @($page.Data)) { if ($null -ne $d) { [void]$rows.Add($d) } }
         $skip = [string]$page.SkipToken
+        if ($page.Truncated -and -not $skip) { throw ('Resource Graph cut the answer off after {0} row(s) and gave no next page -- the list is not whole' -f $rows.Count) }
     } while ($skip)
     return $rows.ToArray()
 }
 
 function Invoke-SIResourceGraphPage {
-    <# ONE Resource Graph page: @{ Data; SkipToken; TotalRecords }. #>
+    <# ONE Resource Graph page: @{ Data; SkipToken; TotalRecords; Truncated }. Truncated = Azure itself says that there is more
+       than this; without a SkipToken the rest cannot be read. #>
     param([string]$Query, [string[]]$Subscription, [string[]]$ManagementGroup, [int]$First = 1000, [int]$Skip = 0, [string]$SkipToken,
           # AZHANG-1: a shorter wait + fewer attempts + a retry line, for a pager that retries the page itself (Invoke-SIArgPaged)
           [int]$TimeoutSec = 300, [int]$MaxAttempts = 6, [scriptblock]$OnRetry)
@@ -1048,7 +1077,7 @@ function Invoke-SIResourceGraphPage {
     $j = $r.Content | ConvertFrom-Json
     $tok = $null
     if ($j.PSObject.Properties['$skipToken']) { $tok = [string]$j.'$skipToken' }
-    return [pscustomobject]@{ Data = @($j.data); SkipToken = $tok; TotalRecords = $j.totalRecords }
+    return [pscustomobject]@{ Data = @($j.data); SkipToken = $tok; TotalRecords = $j.totalRecords; Truncated = ([string]$j.resultTruncated -eq 'true') }
 }
 
 function Get-SIKeyVaultSecretValue {
@@ -1696,11 +1725,11 @@ function Get-SIStorageUri {
 }
 
 function Invoke-SIStorageRequest {
-    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, $Body, [string]$ContentType, [hashtable]$Headers, [switch]$AllowNotFound, [int[]]$AllowStatus = @(), [switch]$AsBytes, [string]$What = 'Azure Storage request')
+    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, $Body, [string]$ContentType, [hashtable]$Headers, [switch]$AllowNotFound, [int[]]$AllowStatus = @(), [switch]$AsBytes, [string]$What = 'Azure Storage request', [int]$MaxAttempts = 6)
     $h = @{ 'x-ms-version' = (Get-SIStorageApiVersion); 'x-ms-date' = [datetime]::UtcNow.ToString('R') }
     if ($Headers) { foreach ($k in $Headers.Keys) { $h[$k] = $Headers[$k] } }
     if (-not $ContentType) { $ContentType = 'application/octet-stream' }
-    return (Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Audience Storage -Body $Body -ContentType $ContentType -Headers $h -AllowNotFound:$AllowNotFound -AllowStatus $AllowStatus -AsBytes:$AsBytes -What $What)
+    return (Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Audience Storage -Body $Body -ContentType $ContentType -Headers $h -AllowNotFound:$AllowNotFound -AllowStatus $AllowStatus -AsBytes:$AsBytes -What $What -MaxAttempts $MaxAttempts)
 }
 
 function ConvertTo-SIStorageDate {
@@ -1815,11 +1844,32 @@ function New-SIQueue {
 
 function Send-SIQueueMessage {
     <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. -TtlSeconds: the
-       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). #>
+       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). Put ONCE: a busy
+       service (it took nothing) is asked again; when the answer was lost the queue is looked at, and a message that lies there
+       was put. Not seen, or no right to look = the error: a second message would do the work twice. #>
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [int]$TtlSeconds = 0)
     $sa = @{}; if ($TtlSeconds -gt 0) { $sa.Query = 'messagettl={0}' -f $TtlSeconds }
     $body = '<QueueMessage><MessageText>{0}</MessageText></QueueMessage>' -f [System.Security.SecurityElement]::Escape($Text)
-    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
+    for ($try = 1; ; $try++) {
+        try { $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue) -MaxAttempts 1; break }
+        catch {
+            $sendErr = $_; $said = if ($sendErr.Exception.PSObject.Properties['Response']) { $sendErr.Exception.Response } else { $null }
+            if (-not $said) { throw }
+            $code = [int]$said.StatusCode; $name = if ($said.Headers) { [string]$said.Headers['x-ms-error-code'] } else { '' }
+            if ($code -eq 429 -or ($code -eq 503 -and $name -eq 'ServerBusy')) {
+                if ($try -ge 6) { throw }
+                Start-Sleep -Seconds ([int][Math]::Min(60, [Math]::Pow(2, $try))); continue
+            }
+            if ($code -ne 0 -and $code -ne 408 -and $code -lt 500) { throw }
+            $seen = $null
+            try {
+                $look = Invoke-SIStorageRequest -Method GET -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") -Query 'peekonly=true&numofmessages=32') -Headers @{ Accept = 'application/xml' } -What ("Look at queue '{0}'" -f $Queue) -MaxAttempts 2
+                $seen = @(([xml]($look.Content -replace '^\uFEFF', '')).QueueMessagesList.QueueMessage | Where-Object { $_ -and [string]$_.MessageText -ceq $Text })[0]
+            } catch { $seen = $null }
+            if (-not $seen) { throw $sendErr }
+            return [pscustomobject]@{ MessageId = [string]$seen.MessageId; PopReceipt = '' }
+        }
+    }
     $x = [xml]($r.Content -replace '^\uFEFF', '')
     return [pscustomobject]@{ MessageId = [string]$x.QueueMessagesList.QueueMessage.MessageId; PopReceipt = [string]$x.QueueMessagesList.QueueMessage.PopReceipt }
 }
@@ -2238,6 +2288,7 @@ function Invoke-SIAzRestMethodRest {
     # ACA-WRITE-API-1: never throws on an HTTP status, so a refused write answers like ARM's own refusal (400) -- not sent
     $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $uri
     if ($acaWhy) { return [pscustomobject]@{ StatusCode = 400; Content = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'ApiVersionTooOld'; message = $acaWhy } }); Headers = @{}; Method = $Method.ToUpperInvariant() } }
+    $hostWhy = Test-SITokenHost -Resource 'https://management.azure.com/' -Uri $uri; if ($hostWhy) { throw ('Azure Resource Manager {0}' -f $hostWhy) }
     # #548: inside an Invardia support session through the recording wrapper, never a raw token
     if (Test-SISupportRequestRoute -Audience Arm) { $r = Invoke-SISupportHttp -Method $Method -Uri $uri -Body $body -ContentType 'application/json' -Audience Arm }
     else {
@@ -2309,11 +2360,15 @@ function New-SIAzOperationalInsightsWorkspaceRest {
 
 function New-SIAzGraphPage {
     <# A page shaped like Search-AzGraph's response: enumerates as the rows, with .Data and .SkipToken. #>
-    param([object[]]$Rows, [string]$SkipToken)
+    param([object[]]$Rows, [string]$SkipToken, $TotalRecords, [bool]$Truncated = $false)
     $list = [System.Collections.Generic.List[object]]::new()
     foreach ($r in @($Rows)) { if ($null -ne $r) { [void]$list.Add($r) } }
     Add-Member -InputObject $list -NotePropertyName Data -NotePropertyValue $list.ToArray() -Force
     Add-Member -InputObject $list -NotePropertyName SkipToken -NotePropertyValue $(if ($SkipToken) { $SkipToken } else { $null }) -Force
+    # Resource Graph's own number of rows of the whole question ($null = it did not say)
+    Add-Member -InputObject $list -NotePropertyName TotalRecords -NotePropertyValue $TotalRecords -Force
+    # Azure's own word that the answer was cut
+    Add-Member -InputObject $list -NotePropertyName Truncated -NotePropertyValue $Truncated -Force
     return ,$list
 }
 
@@ -2321,7 +2376,7 @@ function Search-SIAzGraphRest {
     [CmdletBinding()] param([string]$Query, [int]$First = 100, [int]$Skip, [string[]]$Subscription, [string[]]$ManagementGroup, [string]$SkipToken)
     if (-not $PSBoundParameters.ContainsKey('First') -or $First -le 0) { $First = 100 }
     $page = Invoke-SIResourceGraphPage -Query $Query -Subscription $Subscription -ManagementGroup $ManagementGroup -First $First -Skip $Skip -SkipToken $SkipToken
-    $p = New-SIAzGraphPage -Rows $page.Data -SkipToken $page.SkipToken
+    $p = New-SIAzGraphPage -Rows $page.Data -SkipToken $page.SkipToken -TotalRecords $page.TotalRecords -Truncated ([bool]$page.Truncated)
     return ,$p
 }
 

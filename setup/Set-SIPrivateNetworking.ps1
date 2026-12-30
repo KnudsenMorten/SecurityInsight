@@ -195,6 +195,35 @@ if ($Rollback.Trim()) {
         return [pscustomobject]@{ Mode = 'rollback-refused'; Results = @([pscustomobject]@{ Step = 'rollback'; Ok = $false; Lines = @('refused: the record closed public endpoints; -ReopenPublicAccess is the customer''s decision to leave private networking') }) }
     }
     if ($closedIn.Count) { Write-SIPnLine ('-ReopenPublicAccess: the customer leaves private networking -- the public endpoints closed by this record ({0}) are OPENED again.' -f ($closedIn -join ', ')) 'Yellow' }
+    # the rights of a job or app that goes back: the ones on it now, and the ones it had before the move that are not on it (a move
+    # that stopped half-way lost them: removed with the job, not given again yet). Each of those is named: somebody may have taken it
+    # away on purpose after the move
+    $rightsBack = {
+        param($Moved, $Now)
+        $roles = @(); if ($Now) { $roles = @(Get-SIScopedRoleAssignments -Arm $A -Scope ([string]$Moved.id)) }
+        $key = { param($Def, $Who) ('{0}|{1}' -f ([string]$Def -split '/')[-1], [string]$Who).ToLowerInvariant() }
+        $on = @($roles | ForEach-Object { & $key (Get-SIPnProp $_ @('properties', 'roleDefinitionId')) (Get-SIPnProp $_ @('properties', 'principalId')) })
+        $said = @(); $name = ([string]$Moved.id -split '/')[-1]
+        foreach ($r in @($Moved.roles | Where-Object { $_ -and [string]$_.roleDefinitionId -and [string]$_.principalId })) {
+            if ($on -contains (& $key $r.roleDefinitionId $r.principalId)) { continue }
+            $roles += [pscustomobject]@{ properties = $r }
+            # by name where it can be read, else by id
+            $role = ''; try { $role = [string](Get-SIPnProp (& $A 'GET' ('{0}?api-version={1}' -f [string]$r.roleDefinitionId, $script:SIPnAuthApi) $null) @('properties', 'roleName')) } catch { $role = '' }
+            $who = ''; try { $who = [string](Get-SIPnProp (& $seams.Graph 'GET' ('https://graph.microsoft.com/beta/directoryObjects/{0}' -f [string]$r.principalId) $null) @('displayName')) } catch { $who = '' }
+            if (-not $role) { $role = ([string]$r.roleDefinitionId -split '/')[-1] }
+            $who = if ($who) { '{0} ({1})' -f $who, [string]$r.principalId } else { [string]$r.principalId }
+            $said += ('{0}: the right "{1}" of {2} was on it before the move and is not on it now. It is given again. If it was taken away on purpose, remove it again afterwards: in the Azure portal, {0}, Access control (IAM).' -f $name, $role, $who)
+        }
+        @{ Roles = $roles; Lines = $said }
+    }
+    if (-not $Apply) {
+        foreach ($s in @($rb.applied | Where-Object { [string]$_ -in 'move-jobs', 'move-apps' })) {
+            foreach ($m in @($rb.before.$s.moved | Where-Object { $_ -and [string]$_.id })) {
+                try { foreach ($l in (& $rightsBack $m (& $A 'GET' ('{0}?api-version={1}' -f [string]$m.id, $script:SIPnAppApi) $null)).Lines) { Write-SIPnLine $l 'Yellow' } }
+                catch { Write-SIPnLine ('{0}: its rights could not be read, so a right that is given again is not named here ({1})' -f ([string]$m.id -split '/')[-1], $_.Exception.Message) 'Yellow' }
+            }
+        }
+    }
     if (-not $Apply) { Write-SIPnLine 'PLAN ONLY -- nothing was changed. Add -Apply to put the recorded values back.' 'Yellow'; return [pscustomobject]@{ Mode = 'rollback-plan'; Results = @() } }
     $results = New-Object System.Collections.Generic.List[object]
     $order = @($rb.applied); [array]::Reverse($order)
@@ -218,8 +247,10 @@ if ($Rollback.Trim()) {
                 { $_ -in 'move-jobs', 'move-apps' } {
                     foreach ($m in @($b.moved)) {
                         $cur = & $A 'GET' ('{0}?api-version={1}' -f [string]$m.id, $script:SIPnAppApi) $null
+                        $rights = & $rightsBack $m $cur; $roles = @($rights.Roles)
+                        foreach ($l in $rights.Lines) { Write-SIPnLine $l 'Yellow' }   # said before it is given
                         if (-not $cur) { $cur = $m.definition }
-                        $x = Move-SIContainerResource -Arm $A -Resource $cur -EnvironmentId ([string]$m.environmentId) -Kind ([string]$m.kind) -External $m.external -Sleep $Sleep
+                        $x = Move-SIContainerResource -Arm $A -Resource $cur -EnvironmentId ([string]$m.environmentId) -Kind ([string]$m.kind) -External $m.external -RoleAssignments $roles -Sleep $Sleep
                         foreach ($l in $x.Lines) { $lines.Add($l) }; if (-not $x.Ok) { $okAll = $false }
                     }
                     if ($b.signIn -and [string]$b.signIn.objectId) {
@@ -371,14 +402,32 @@ $plan['return-route'] = if ($noVnet) { @{ Action = 'skip'; Reason = $noVnet } }
     }
 $plan['registry-premium'] = Get-SIRegistrySkuDecision -Registry $registry
 if ($plan['registry-premium'].Action -eq 'upgrade') { $plan['registry-premium'].Action = 'change' }
+# A job or app that an earlier move removed and did not make again (it stopped in between) is not in what Azure lists: it is
+# read from the records of those moves (the newest word about each one counts). One whose move finished, or that is there, is not.
+$lost = [ordered]@{}
+foreach ($f in @(Get-ChildItem -LiteralPath $RecordDirectory -Filter 'Set-SIPrivateNetworking-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc)) {
+    try { $old = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { Write-SIPnLine ('the record {0} of an earlier move could not be read ({1}) -- what that move did not finish is not named here' -f $f.FullName, $_.Exception.Message) 'Yellow'; continue }
+    if ([string]$old.subscriptionId -ne $SubscriptionId -or [string]$old.resourceGroup -ne $ResourceGroup) { continue }
+    foreach ($s in 'move-jobs', 'move-apps') {
+        foreach ($m in @(Get-SIPnProp $old @('before', $s, 'moved') | Where-Object { $_ -and [string]$_.id })) {
+            $key = ([string]$m.id).ToLowerInvariant(); $lost.Remove($key)
+            if ($m.finished -eq $false -and -not @($all | Where-Object { Test-SIPnSameId ([string]$_.id) ([string]$m.id) }).Count) {
+                # asked by its own name too: only Azure's word that it is not there counts, never a list that came back short
+                try { if (& $A 'GET' ('{0}?api-version={1}' -f [string]$m.id, $script:SIPnAppApi) $null) { continue } } catch { Write-SIPnLine ('{0}: whether it is there could not be read ({1})' -f $m.name, $_.Exception.Message) 'Yellow'; continue }
+                $lost[$key] = @{ Kind = [string]$m.kind; Resource = $m.definition; Roles = @($m.roles | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ properties = $_ } }); File = $f.FullName }
+            }
+        }
+    }
+}
 foreach ($kind in 'job', 'app') {
     $step = if ($kind -eq 'job') { 'move-jobs' } else { 'move-apps' }
     $list = if ($kind -eq 'job') { @($shape.Jobs) } else { @($shape.Apps) }
     $prop = if ($kind -eq 'app') { 'managedEnvironmentId' } else { 'environmentId' }
-    $todo = @($list | Where-Object { -not (Test-SIPnSameId ([string](Get-SIPnProp $_ @('properties', $prop))) $privEnvId) })
+    $todo = @($list | Where-Object { -not (Test-SIPnSameId ([string](Get-SIPnProp $_ @('properties', $prop))) $privEnvId) }) + @($lost.Values | Where-Object { $_.Kind -eq $kind } | ForEach-Object { $_.Resource })
     $probs = @($todo | ForEach-Object { Get-SIContainerMoveProblem -Resource $_ } | Where-Object { $_ })
     $plan[$step] = @{ Action = $(if ($todo.Count) { 'change' } else { 'none' }); Reason = $(if ($todo.Count) { ('{0} moved to {1} (removed and created again under the same name): {2}{3}' -f $todo.Count, $names.PrivateEnvironment, ((@($todo | ForEach-Object { [string]$_.name })) -join ', '), $(if ($probs.Count) { ' -- NOT moved: ' + ($probs -join '; ') } else { '' })) } else { 'every {0} runs in {1}' -f $kind, $names.PrivateEnvironment }) }
 }
+foreach ($l in $lost.Values) { Write-SIPnLine ('{0} is not there: an earlier move removed it and stopped before it was made again. Run -Apply -Steps {1}: it is created again, with its rights, from the record {2}' -f $l.Resource.name, $(if ($l.Kind -eq 'app') { 'move-apps' } else { 'move-jobs' }), $l.File) 'Yellow' }
 $openNow = @(foreach ($rid in @($ids.SqlServerId, $ids.StorageAccountId, $ids.KeyVaultId) | Where-Object { $_ }) { $k = Get-SIPublicAccessKind $rid; $r = & $A 'GET' ('{0}?api-version={1}' -f $rid, (Get-SIPublicAccessApi $k)) $null; if (-not (Test-SIPublicAccessClosed -Kind $k -Resource $r)) { ($rid -split '/')[-1] } })
 $plan['public-access-off'] = @{ Action = $(if ($openNow.Count) { 'change' } else { 'none' }); Reason = $(if ($openNow.Count) { 'closed: ' + ($openNow -join ', ') + ' -- only once every private endpoint reads back' } else { 'the public endpoints are closed' }) }
 $regClosed = if ($registry) { Test-SIPublicAccessClosed -Kind 'registry' -Resource $registry } else { $true }
@@ -578,12 +627,15 @@ foreach ($k in $want) {
                 if (-not (Test-SIEnvironmentPrivate -Environment $penv) -or -not (Test-SIPnSucceeded $penv)) { throw ('the private environment {0} is not ready -- run private-environment first. Nothing was moved.' -f $names.PrivateEnvironment) }
                 $bf['moved'] = @()
                 $list = if ($kind -eq 'job') { @($shape.Jobs) } else { @($shape.Apps) }
-                foreach ($r in @($list | Where-Object { -not (Test-SIPnSameId ([string](Get-SIPnProp $_ @('properties', $prop))) $privEnvId) })) {
+                foreach ($r in @($list | Where-Object { -not (Test-SIPnSameId ([string](Get-SIPnProp $_ @('properties', $prop))) $privEnvId) }) + @($lost.Values | Where-Object { $_.Kind -eq $kind } | ForEach-Object { $_.Resource })) {
                     $isWeb = ($kind -eq 'app' -and [string]$r.name -notmatch '(?i)mcp' -and [string]$r.name -match '(?i)management|web')
-                    $roles = @(Get-SIScopedRoleAssignments -Arm $A -Scope ([string]$r.id))
-                    $bf['moved'] = @($bf['moved']) + @(Get-SIMoveRecord -Resource $r -Kind $kind -RoleAssignments $roles); & $save
+                    $was = $lost[([string]$r.id).ToLowerInvariant()]
+                    $roles = @(if ($was) { $was.Roles } else { Get-SIScopedRoleAssignments -Arm $A -Scope ([string]$r.id) })
+                    # finished: false until the move of this one is whole -- a move that stops here is known by it the next time
+                    $mr = Get-SIMoveRecord -Resource $r -Kind $kind -RoleAssignments $roles; $mr['finished'] = $false
+                    $bf['moved'] = @($bf['moved']) + @($mr); & $save
                     $x = Move-SIContainerResource -Arm $A -Resource $r -EnvironmentId $privEnvId -Kind $kind -External $(if ($isWeb) { $true } else { $null }) -RoleAssignments $roles -Sleep $Sleep
-                    foreach ($l in $x.Lines) { $lines.Add($l) }; if (-not $x.Ok) { $okAll = $false }
+                    foreach ($l in $x.Lines) { $lines.Add($l) }; if (-not $x.Ok) { $okAll = $false } else { $mr['finished'] = $true; & $save }
                     if ($x.Ok -and $isWeb -and $x.Fqdn) {
                         $cid = Get-SICutoverEnv -Resources @($r) -Name 'AzureAd__ClientId'
                         if ($cid) {
@@ -609,9 +661,17 @@ foreach ($k in $want) {
                 # framework SECAUDIT-1a (#1374), made while the public endpoint is still there: its own user in the READ-ONLY
                 # role si_support_read in every database, read back -- NEVER db_owner, NEVER the admin group (admin comes only
                 # just in time, through the signed support grant procedures). Nothing is removed here.
-                $sp = & $seams.Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $SupportAppId) $null
-                $spId = [string](Get-SIPnProp @(Get-SIPnProp $sp @('value') | Where-Object { $_ })[0] @('id'))
-                if (-not $spId) { throw ('the Support app {0} is not in this tenant' -f $SupportAppId) }
+                # Whose app it is: Get-SISupportAppOwnership (only Invardia's own; a user that is there is left as it is).
+                $sp = Get-SISupportAppServicePrincipal -Graph $seams.Graph -ClientId $SupportAppId
+                if (-not $sp) { throw ('the Support app {0} is not in this tenant' -f $SupportAppId) }
+                $spTid = Get-SISupportInstallTenantId -SessionTenantId $(if ($sess) { [string]$sess.TenantId } else { '' }) -Arm $seams.Arm -SubscriptionId $SubscriptionId
+                $spOwn = Get-SISupportAppOwnership -App $sp -ClientId $SupportAppId -TenantId $spTid -RecordedAppId $(if ($sess) { [string]$sess.AppId } else { '' })
+                if ($spOwn.State -eq 'no-tag') {
+                    $spRec = ''; try { $spRec = ([string](& $sqlScalarRead @($dbNames)[0] (Get-SISupportAppRecordReadSql))).Trim() } catch { $spRec = '' }
+                    $spOwn = Get-SISupportAppOwnership -App $sp -ClientId $SupportAppId -TenantId $spTid -RecordedAppId $spRec
+                }
+                if (-not $spOwn.Ok) { throw ('no Support app access was made: {0}' -f $spOwn.Text) }
+                if ($spOwn.Text) { $lines.Add(('the Support app: {0}' -f $spOwn.Text)) }
                 foreach ($row in @(Invoke-SISupportAppReadOnlyAccess -Sql $sqlScalar -Databases $dbNames -ClientId $SupportAppId -UserName $SupportDbUserName -Apply)) {
                     $lines.Add(('{0}: {1}' -f $row.Database, $row.Detail)); if ($row.State -notin 'present', 'granted') { $okAll = $false }
                 }

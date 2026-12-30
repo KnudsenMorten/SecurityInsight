@@ -284,7 +284,7 @@ function New-SIUpdaterRegistrySeam {
             $lk = $null; try { if ($r.Headers) { $lk = $r.Headers['Link'] } } catch { $lk = $null }
             $lt = (@($lk) | Where-Object { $_ }) -join ','
             if ($lt -match '<([^>]+)>\s*;\s*rel="?next"?') { $nx = $Matches[1]; $url = if ($nx -match '^https://') { $nx } else { 'https://{0}{1}' -f $login, $nx } }
-            if ($url -and -not $url.StartsWith(('https://{0}/' -f $login), [StringComparison]::OrdinalIgnoreCase)) { $url = '' }
+            if ($url) { $nu = $null; if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$nu) -or $nu.Scheme -ne 'https' -or $nu.UserInfo -or $nu.Host -ne $login) { throw 'the registry''s repositories could not be read whole: the next part is at another address' } }   # only this registry gets its token
             if ($url -and $p -eq 49) { throw 'the registry''s repository list did not end' }
         }
         $names.ToArray()
@@ -309,7 +309,7 @@ function New-SIUpdaterRegistrySeam {
             $lk = $null; try { if ($r.Headers) { $lk = $r.Headers['Link'] } } catch { $lk = $null }
             $lt = (@($lk) | Where-Object { $_ }) -join ','
             if ($lt -match '<([^>]+)>\s*;\s*rel="?next"?') { $nx = $Matches[1]; $url = if ($nx -match '^https://') { $nx } else { 'https://{0}{1}' -f $login, $nx } }
-            if ($url -and -not $url.StartsWith(('https://{0}/' -f $login), [StringComparison]::OrdinalIgnoreCase)) { $url = '' }
+            if ($url) { $nu = $null; if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$nu) -or $nu.Scheme -ne 'https' -or $nu.UserInfo -or $nu.Host -ne $login) { throw ('the images of {0} could not be read whole: the next part is at another address' -f $Repo) } }   # only this registry gets its token
         }
         [pscustomobject]@{ Found = $true; Manifests = $all.ToArray() }
     }.GetNewClosure()

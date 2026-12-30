@@ -70,6 +70,7 @@ else if (st is not null && !isAdmin)
         </fieldset>
         <form method="post" enctype="multipart/form-data" data-riskindex="@(edit ? "edit" : "read")" id="ri-form">
             <input type="hidden" name="Draft" value="@Model.DraftJson()" data-draft />
+            <input type="hidden" name="OpenedOn" value="@Model.OpenedOn" />
             <input type="hidden" value="@Model.TemplatesJson()" data-templates />
             @if (edit)
             {

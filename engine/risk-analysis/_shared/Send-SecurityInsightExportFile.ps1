@@ -26,6 +26,29 @@
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-AzRest.ps1') }
 
+# the files of this run that could not be stored where the customer wants them (File, Why): the run says so in its end record
+$script:SIExportNotStored = New-Object System.Collections.Generic.List[object]
+
+function Add-SIExportNotStored {
+    param([string]$FileName, [string]$Why)
+    if ($null -eq $script:SIExportNotStored) { $script:SIExportNotStored = New-Object System.Collections.Generic.List[object] }
+    $script:SIExportNotStored.Add([pscustomobject]@{ File = $FileName; Why = $Why })
+}
+
+function Get-SIExportNotStoredText {
+    <#
+        PURE. The sentence of the run's end record about the files that could not be stored ('' when all were). -OnlyThis:
+        nothing else was wrong with the run -- the sentence then starts with the words that the completeness readers know
+        (Get-SIVulnRunHealthKql, Get-SIDataRunHealthKql): a file that is not stored takes nothing away from the result in the
+        database, so what is solved still closes.
+    #>
+    param([AllowEmptyCollection()][object[]]$Files = @(), [switch]$OnlyThis)
+    $f = @($Files | Where-Object { $_ })
+    if ($f.Count -eq 0) { return '' }
+    $lead = if ($OnlyThis) { 'The result of this run is complete, only a result file was not stored. ' } else { '' }
+    '{0}Not stored in the place you chose: {1}. The place still has the file of an earlier run, or none. Check that SecurityInsight may write there; the next run stores the new files. The web app has the new result.' -f $lead, (@($f | ForEach-Object { '{0} ({1})' -f $_.File, $_.Why }) -join '; ')
+}
+
 function Send-ExportFile {
     param(
         [Parameter(Mandatory)][string]$LocalPath,
@@ -38,6 +61,7 @@ function Send-ExportFile {
     )
     if (-not (Test-Path -LiteralPath $LocalPath)) {
         Write-Warn "  export source not found: $LocalPath -- skipping"
+        Add-SIExportNotStored -FileName (Split-Path -Leaf $LocalPath) -Why 'the run did not make this file'
         return
     }
     $fileName = Split-Path -Leaf $LocalPath
@@ -57,6 +81,7 @@ function Send-ExportFile {
     }
     else {
         Write-Warn ("  unrecognized ExportDestination scheme: '{0}' (expected '\\server\share\path\' or 'https://<acct>.blob.core.windows.net/<container>/[<prefix>/]')" -f $Destination)
+        Add-SIExportNotStored -FileName $fileName -Why 'the place is not a file share or an Azure storage container'
     }
 }
 
@@ -137,6 +162,7 @@ function Send-ExportFile-Unc {
         Write-Ok ("  uploaded -> {0}" -f $destPath)
     } catch {
         Write-Warn ("  UNC upload of '{0}' failed: {1}" -f $FileName, $_.Exception.Message)
+        Add-SIExportNotStored -FileName $FileName -Why $_.Exception.Message
     }
 }
 
@@ -558,7 +584,7 @@ function Send-ExportFile-AzStorage {
 
         # Ensure container exists (creates + best-effort RBAC grant if missing)
         $ok = Ensure-SecurityInsightStorageContainer -StorageContext $ctx -StorageAccount $StorageAccount -Container $Container -IngestionSpnObjectId $IngestionSpnObjectId
-        if (-not $ok) { return }
+        if (-not $ok) { Add-SIExportNotStored -FileName $FileName -Why ('the container {0} is not there and could not be made' -f $Container); return }
 
         $blobName = if ($Prefix) { ($Prefix.Trim('/') + '/' + $FileName) } else { $FileName }
 
@@ -590,5 +616,6 @@ function Send-ExportFile-AzStorage {
         Write-Ok ("  uploaded -> https://{0}.blob.core.windows.net/{1}/{2}" -f $StorageAccount, $Container, $blobName)
     } catch {
         Write-Warn ("  Azure Storage upload of '{0}' failed: {1} (Storage Blob Data Contributor on the container required for the SecurityInsight SPN)" -f $FileName, $_.Exception.Message)
+        Add-SIExportNotStored -FileName $FileName -Why $_.Exception.Message
     }
 }

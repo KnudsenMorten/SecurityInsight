@@ -89,15 +89,15 @@ else { & $log 'WARN' 'No Pro database (SI_ProSqlServer / SI_ProSqlDatabase) -- t
 # then "not checked" and their open findings stay), never "nothing wrong".
 $script:SIVerifySubs = $null
 $readSubs = {
-    if ($null -eq $script:SIVerifySubs) { $script:SIVerifySubs = @(Search-SIResourceGraph -Query "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, state = tostring(properties.state)" | Where-Object { $null -ne $_ }) }
+    if ($null -eq $script:SIVerifySubs) { $script:SIVerifySubs = @(Search-SIResourceGraph -Query "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, state = tostring(properties.state) | order by subscriptionId asc" | Where-Object { $null -ne $_ }) }
     if ($script:SIVerifySubs.Count -eq 0) { throw 'no Azure subscription can be read -- the identity SecurityInsight runs as needs the Reader role on the subscriptions' }
     $script:SIVerifySubs
 }
 $sources = @{
     Subscriptions = { & $readSubs }
-    Pricings      = { $null = & $readSubs; Search-SIResourceGraph -Query "securityresources | where type =~ 'microsoft.security/pricings' | project subscriptionId, name, tier = tostring(properties.pricingTier)" }
-    Vms           = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, vmId = tostring(properties.vmId), powerState = tostring(properties.extended.instanceView.powerState.code)" }
-    Connectors    = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.security/securityconnectors' | project id, name, cloud = tostring(properties.environmentName)" }
+    Pricings      = { $null = & $readSubs; Search-SIResourceGraph -Query "securityresources | where type =~ 'microsoft.security/pricings' | project subscriptionId, name, tier = tostring(properties.pricingTier) | order by subscriptionId asc, name asc" }
+    Vms           = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.compute/virtualmachines' | project id, name, vmId = tostring(properties.vmId), powerState = tostring(properties.extended.instanceView.powerState.code) | order by id asc" }
+    Connectors    = { $null = & $readSubs; Search-SIResourceGraph -Query "resources | where type =~ 'microsoft.security/securityconnectors' | project id, name, cloud = tostring(properties.environmentName) | order by id asc" }
     Machines      = {
         $r = Invoke-SIPagedRest -Url 'https://api.securitycenter.microsoft.com/api/machines' -Token (Get-SIGraphToken -Resource Defender) -SourceLabel 'MDE /api/machines'
         # a PARTIAL machine list would report every machine it missed as not onboarded -- so partial = not read
@@ -112,7 +112,7 @@ $sources = @{
     HuntingCount  = {
         param([string]$table)
         # one row on success ('count' always answers); nothing = the read failed (or the table does not exist): unknown
-        $rows = @(Invoke-SIHuntingQuery -Query ('{0} | take 1 | count' -f $table) -QueryEngine DefenderGraph)
+        $rows = @(); try { $rows = @(Invoke-SIHuntingQuery -Query ('{0} | take 1 | count' -f $table) -QueryEngine DefenderGraph) } catch { return $null }
         if ($rows.Count -eq 0) { return $null }
         $v = $rows[0].Count; if ($null -eq $v) { $v = $rows[0].count }
         [long]$v

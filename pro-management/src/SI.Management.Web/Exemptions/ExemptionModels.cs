@@ -90,12 +90,19 @@ public sealed record RequestItem(string Scope, string? ReportName, string? Confi
 /// Routing = the department page it was requested on and who it was routed to (<see cref="ExemptionRouting"/>);
 /// RoutingNote = the same in words, for the change log. All null for a request made anywhere else.
 public sealed record NewRequest(string Domain, string Reason, DateTime? ExpiresAt, string? Approver, string Source, IReadOnlyList<RequestItem> Items,
-    string? Category = null, int? DepartmentId = null, string? Routing = null, string? RoutingNote = null);
+    string? Category = null, int? DepartmentId = null, string? Routing = null, string? RoutingNote = null)
+{
+    /// The object id of the account that asks: kept with the request, so a new sign-in name never makes them "another person".
+    public string? RequestedByObjectId { get; init; }
+}
 
 public sealed record RequestRow(long RequestId, string Domain, string Reason, DateTime? ExpiresAt, string? Approver, string State, string RequestedBy,
     DateTime RequestedAt, string? DecidedBy, DateTime? DecidedAt, string? DecisionComment, int ItemCount, string? Source, string? Category = null,
     int? DepartmentId = null, string? Routing = null)
 {
+    /// The object id of the account that asked (null = a request made before it was kept, and its name is of no known account).
+    public string? RequestedByObjectId { get; init; }
+
     /// "Identity" or "Identity / Authentication": the node whose owners decide it.
     public string ScopeLabel => DomainRoles.Label(Domain, DomainRoles.NormalizeCategory(Category));
 
@@ -138,6 +145,9 @@ public sealed record ExemptionInfo(long ExemptionId, string Scope, string? Repor
     DateTime? ExpiresAt, string CreatedBy, DateTime CreatedAt, DateTime? RevokedAt, string? RevokedBy, long? RequestId, string? Domain,
     string? ApprovedBy, DateTime? ApprovedAt, string? ReviewedBy, DateTime? ReviewedAt, string? AssetName = null, string? Category = null)
 {
+    /// The object id of the account that asked for it, from its request (null = not known).
+    public string? CreatedByObjectId { get; init; }
+
     /// active | expired | ended
     public string State(DateTime now) => RevokedAt is not null ? ExemptionStates.Ended : ExpiresAt is { } e && e <= now ? ExemptionStates.Expired : ExemptionStates.Active;
 

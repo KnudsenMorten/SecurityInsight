@@ -429,5 +429,5 @@ function Read-SIHuntingAnswerStream {
     }
     $global:SI_HuntingStreamLast = [pscustomobject]@{ BytesRead = [long]$a.BytesRead; Rows = [long]$a.Rows; Chunks = [int]$a.Chunks; LargestBuffer = [int]$a.LargestBuffer; LargestChunkBytes = [long]$a.LargestChunkBytes }
     [pscustomobject]@{ Failed = $null; ParseError = $null; Schema = $schema; Rows = $__hsRows; BytesRead = [long]$a.BytesRead; Chunks = [int]$a.Chunks
-                       LargestBuffer = [int]$a.LargestBuffer; LargestChunkBytes = [long]$a.LargestChunkBytes; Empty = [bool]$a.Empty }
+                       LargestBuffer = [int]$a.LargestBuffer; LargestChunkBytes = [long]$a.LargestChunkBytes; Empty = [bool]$a.Empty; HasResults = [bool]$a.HasResults }
 }

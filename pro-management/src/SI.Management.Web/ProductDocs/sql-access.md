@@ -21,7 +21,11 @@ asset). This page describes who can reach them and with which rights. The model 
    support step, which keeps the group as the server's administrator with your own members. The updater is not a member. People get in just in
    time, for example through Privileged Identity Management for Groups with approval and a time limit. The person who
    installs is a member only for the length of the install.
-6. **SQL auditing** on the server, to the install's own Log Analytics workspace, kept 90 days.
+6. **SQL auditing** on the server, to the install's own Log Analytics workspace, kept 90 days. Every update makes sure
+   that auditing is on for the installation's own database server. It records every sign-in and every change made by
+   people and other identities. SecurityInsight's own routine traffic is left out only where each part has its own
+   identity; its changes to rights and database objects are still recorded. If your server already sends its audit
+   somewhere else, SecurityInsight leaves it as it is and says so.
 7. **A static test per release** fails when the product's code touches a table outside its role's grant list.
 
 ## The roles
@@ -79,8 +83,8 @@ Most installs run for years with no Support app and no contact with Invardia. Th
   contained users and SQL auditing.
 - **Existing installs** move by a scripted cut-over per environment, run by Invardia support through the Invardia
   Support app with the customer told beforehand: every SQL statement goes through Invardia's audited SQL call, a
-  rollback record is kept, the new role is added first and the broad roles are removed only in a second run, after a
-  complete pipeline run proved the new role. The scripts are `Move-SIEngineToLeastPrivilege` and
+  rollback record is kept, and the new role is added next to the roles that are there. A role that is already there is not
+  removed. The scripts are `Move-SIEngineToLeastPrivilege` and
   `Install-SIGrantProcedure` (pages at https://invardia.com/docs/si/scripts/).
 - **The updater never changes security on its own.** On every update it checks the components' rights against the
   release's list and warns on drift; it never grants beyond the shipped list.

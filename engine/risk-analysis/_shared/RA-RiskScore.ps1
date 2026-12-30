@@ -527,6 +527,8 @@ function Calculate-RiskScore {
     # the RiskRating bands, read as Get-SIRiskRating reads them when it is given none
     $__bands = @(50.0, 30.0, 15.0)
     if (Get-Command -Name Get-RARiskRatingBands -ErrorAction SilentlyContinue) { try { $__bands = [double[]]@(Get-RARiskRatingBands) } catch { $__bands = @(50.0, 30.0, 15.0) } }
+    # the findings no line of the score table fits, by name (said once, after the loop)
+    $__noLine = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase); $__noLineRows = 0
     $__numericCols = @('Impact','CvssScore','MaxImpact','AvgImpact','ConfigurationImpact','CredentialExpiryDays','LastSignInDays','DaysInactive')
     $__rxUrl = [regex]::new('https?://[^\s,;<>"`)\]]+')
     $__rxHasUrl = [regex]::new('https?://', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -606,6 +608,12 @@ function Calculate-RiskScore {
             $__vk = $ixVals.Vulnerability -join [char]31
             $probBase = $null
             if (-not $__baseMemoV.TryGetValue($__vk, [ref]$probBase)) { $probBase = Get-SIRiskIndexSiScore -Index $RiskIndex -Kind 'Vulnerability' -Values $ixVals.Vulnerability; $__baseMemoV[$__vk] = $probBase }
+        }
+        # no line of the score table fits: the score is zero for want of a line, not because there is no risk -- said below, by name
+        if (($consBase -and [int]$consBase.Position -eq 0) -or ($probBase -and [int]$probBase.Position -eq 0)) {
+            $__noLineRows++
+            $__nl = ([string](_get $r $cnInName)).Trim(); if (-not $__nl) { $__nl = 'a finding without an id' }
+            if ($__noLine.Count -lt 1000) { [void]$__noLine.Add($__nl) }
         }
 
         # Layer 3 -- business-criticality multiplier in BASIS-100.
@@ -1957,6 +1965,10 @@ function Calculate-RiskScore {
             }
         }
         $out = $reordered
+    }
+
+    if ($__noLineRows -gt 0) {
+        Write-Warning ('{0}: {1} finding(s) score zero because no line of the score table fits them. Add a line for: {2}{3}' -f $(if ($ReportName) { $ReportName } else { 'Risk score' }), $__noLineRows, (@($__noLine | Select-Object -First 10) -join ', '), $(if ($__noLine.Count -gt 10) { ' and {0} more' -f ($__noLine.Count - 10) } else { '' }))
     }
 
     $finalOut = $null

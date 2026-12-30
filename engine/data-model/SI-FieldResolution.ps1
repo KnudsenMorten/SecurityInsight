@@ -10,6 +10,7 @@
     This file adds what 2.6 asks for beyond the winner: CONFLICTS. When other FRESH providers hold a different value for a
     single-value (authority) field, they are recorded beside the winner (si_field_sources.<field>.conflicts), so a
     disagreement is visible on the CI page instead of silently lost -- "AD still says 10.0.0.5, Defender says 10.0.4.17".
+    A risk boolean (any_true) that ONE source calls true keeps, the same way, the fresh sources that say no.
     It never changes the value.
 
     Each provider's "last updated" field (the mapping object's timestamp; a missing value = the collection time):
@@ -63,16 +64,18 @@ function ConvertTo-SIFieldCompareText {
 
 function Get-SICiFieldConflicts {
     <#
-    .SYNOPSIS  PURE. The fresh candidates of a single-value (authority) field that disagree with the resolved value.
+    .SYNOPSIS  PURE. The fresh candidates of a single-value (authority) field, or of a risk boolean (any_true) that is
+               true, that disagree with the resolved value.
     .PARAMETER Candidates  as Resolve-SICiField takes them: @{ Record; Provider; Key; State }
     .PARAMETER Resolved    Resolve-SICiField's result (@{ Value; Provider; Record; Stale })
     .OUTPUTS   [ [ordered]@{ provider; record; value; observed_at } ] -- at most 5, freshest first; empty when the field
-               is not an authority field, the value is stale (nothing fresh to disagree with) or every source agrees.
+               is of another policy, the value is stale (nothing fresh to disagree with) or every source agrees.
     #>
     param([Parameter(Mandatory)]$Field, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Candidates, $Resolved, [datetime]$Now = [datetime]::UtcNow)
     $out = New-Object System.Collections.Generic.List[object]
     if ($null -eq $Resolved -or [bool]$Resolved.Stale) { return , $out.ToArray() }
-    if ([string]$Field.resolution.policy -ne 'authority') { return , $out.ToArray() }
+    $policy = [string]$Field.resolution.policy
+    if ($policy -notin 'authority', 'any_true') { return , $out.ToArray() }
     $staleDays = 30
     if ($null -ne $Field.resolution.staleDays) { $staleDays = [double]$Field.resolution.staleDays }
     # (2026-10-16: the winner's text is made only when another candidate has to be compared with it -- most CIs have one
@@ -90,6 +93,7 @@ function Get-SICiFieldConflicts {
         $seen = ConvertTo-SIUtcOrNull (Get-SIItemValue $c.Record 'si_source_last_seen')
         $fresh = ($c.State -in 'active', 'frozen') -and ($null -ne $seen) -and ((($Now - $seen).TotalDays) -le $staleDays)
         if (-not $fresh) { continue }
+        if ($policy -eq 'any_true') { $b = ConvertTo-SIBoolOrNull $v; if ($null -eq $b) { continue }; $v = $b }   # yes / no, however the record writes it
         $t = ConvertTo-SIFieldCompareText $v
         if ($t -eq $win) { continue }
         $rows.Add([pscustomobject]@{ Seen = $seen; Text = $t; Entry = [ordered]@{ provider = [string]$c.Provider; record = [string]$c.Key; value = $v; observed_at = $seen } })

@@ -286,7 +286,7 @@ function Get-SIOpenAIProbeStatus {
     param([Parameter(Mandatory)][string]$Uri, [hashtable]$Headers = @{}, $Body = '{}', [int]$TimeoutSec = 60)
     if (-not (Get-Command -Name Test-SIOpenAIEndpoint -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-profiling/shared/Test-SIAIEnabled.ps1') }
     if (Test-SIOpenAIEndpoint -Endpoint $Uri) { return 0 }
-    try { [int](Invoke-WebRequest -Method Post -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop).StatusCode }
+    try { [int](Invoke-WebRequest -Method Post -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop).StatusCode }
     catch { $c = 0; try { $c = [int]$_.Exception.Response.StatusCode } catch { }; $c }
 }
 
@@ -317,12 +317,13 @@ function Invoke-SIOpenAIChat {
     for ($try = 1; $try -le 3; $try++) {
         $h = @{ 'Content-Type' = $ContentType }
         foreach ($k in @($auth.Headers.Keys)) { $h[$k] = $auth.Headers[$k] }
-        $p = @{ Method = 'Post'; Uri = $Uri; Headers = $h; Body = $send; ErrorAction = 'Stop' }
+        $p = @{ Method = 'Post'; Uri = $Uri; Headers = $h; Body = $send; MaximumRedirection = 0; ErrorAction = 'Stop' }   # not sent on: the key or the sign-in would go to that server too
         if ($TimeoutSec -gt 0) { $p['TimeoutSec'] = $TimeoutSec }
         $resp = $null
         try { $resp = Invoke-RestMethod @p }
         catch {
             $code = Get-SIOpenAIErrorStatus $_
+            if ($code -in 301, 302, 303, 307, 308) { throw ('Azure OpenAI is not called: {0} sends the request on to another address (HTTP {1}), and nothing was sent there. Check the endpoint of Azure OpenAI in the settings' -f ([Uri]$Uri).Authority, $code) }
             if ($auth.Mode -eq 'ManagedIdentity' -and (Test-SIOpenAIAuthRefused -StatusCode $code)) {
                 $auth = Switch-SIOpenAIToKey -Reason ('Azure OpenAI refused the engine''s identity (HTTP {0})' -f $code)
                 if ($auth.Mode -eq 'None') { throw $auth.Reason }
@@ -339,6 +340,7 @@ function Invoke-SIOpenAIChat {
                     if ($now -cne $was) { $send = $next; continue }
                 }
             }
+            Add-SIAiBudgetLostAnswer -ErrorRecord $_ -Body $send
             throw
         }
         # OPENAI-CAP: what this answer cost counts against today's budget

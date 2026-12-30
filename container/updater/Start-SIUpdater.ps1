@@ -231,6 +231,9 @@ function Invoke-SIUpdaterInstallNames {
         foreach ($role in 'web', 'mcp', 'updater') {
             $have = Get-SIInstallNameProp -Record $cur -Role $role
             $given = if ($role -eq 'updater' -and -not (Test-SIInstallNameValue $have)) { & $read 'CONTAINER_APP_JOB_NAME' } else { '' }
+            # the 15-minute check runs this too, in a job of its own: it never writes itself, or a guess, down as the updater --
+            # the updater's own next run records its name (until then every lookup takes today's name)
+            if ($role -eq 'updater' -and (Test-SIInstallNotUpdaterJob $given)) { continue }
             $names[$role] = if (Test-SIInstallNameValue $have) { $have }
                             elseif (Test-SIInstallNameValue $given) { $given }
                             else { Get-SIInstallName -Role $role -NoRecord -Env $Env }
@@ -238,7 +241,7 @@ function Invoke-SIUpdaterInstallNames {
         $rec = New-SIInstallNamesRecord -Names $names -Current $cur
         $global:SI_InstallNames = [pscustomobject]$rec.Record
         if ($Store -and $rec.Changed -and -not $readBad) {
-            if (Save-SIInstallNamesRecord -Store $Store -Value $rec.Value) { Write-UpdLog ("install names recorded: web app {0}, MCP server {1}, updater {2}" -f $names.web, $names.mcp, $names.updater) }
+            if (Save-SIInstallNamesRecord -Store $Store -Value $rec.Value) { Write-UpdLog ("install names recorded: web app {0}, MCP server {1}, updater {2}" -f $names.web, $names.mcp, $(if ($names['updater']) { $names['updater'] } else { '(its next run records it)' })) }
             else { Write-UpdLog 'WARNING: the install names could not be recorded in the Pro database -- this run uses them, the next run tries again' }
         }
         $global:SI_InstallNames
@@ -1027,7 +1030,9 @@ function Invoke-SIUpdaterWakeStep {
         $wkWas = [bool]($wkPrev -and "$($wkPrev.state)" -eq 'off')
         $wkNow = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
         $wkGone = ''
-        if ($wkOff.Count -and [string]$r.State -ne 'no-job') {
+        # (which queues are ready could not be read = not known: nobody is told that the jobs cannot start, si-upd-0816 above says it)
+        if ($r.PSObject.Properties['ReadyUnread'] -and $r.ReadyUnread) { $wkGone = 'unknown' }
+        elseif ($wkOff.Count -and [string]$r.State -ne 'no-job') {
             $gf = [IO.Path]::Combine((Split-Path -Parent $file), 'SI-EngineJobGrants.ps1')
             if (-not (Get-Command -Name Get-SIEngineJobRgRightState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $gf)) { . $gf }
             $wkGone = 'unknown'
@@ -1534,6 +1539,50 @@ function Invoke-SIUpdaterSupportChangeStep {
     } catch { Write-UpdLog ('WARNING: support change: not carried out ({0}) -- the request stays and the next run tries again' -f $_.Exception.Message); $null }
 }
 
+function Invoke-SIUpdaterSupportRepairStep {
+    <#
+        THE SIZE OF THE DATABASE ON A SIGNED SUPPORT REQUEST (owner 2026-12-28; framework STANDING-REPAIRS-1): each request the support
+        grant job checked and handed over (cfg.InstallState 'SupportRepair:<id>') is checked again here, claimed once and carried out
+        as THIS job's identity, only between two runs and holding the install's own lock; then what this identity can do with the
+        database is recorded for the heartbeat (setup\_shared\SI-SupportRepairApply.ps1). Every run, the apply-settings run the grant
+        job asks for included; the lock is let go of before this step ends. NEVER throws, never fails the update. -Lib: test seam.
+    #>
+    param($Store, [hashtable]$Env = @{}, [string]$SubscriptionId, [string]$ResourceGroup, [string]$Server, [string]$Database, [string]$Lib = '')
+    try {
+        if (-not $Store) { return $null }
+        $file = if ($Lib) { $Lib } elseif ($siAutoRoot) { [IO.Path]::Combine($siAutoRoot, 'setup', '_shared', 'SI-SupportRepairApply.ps1') } else { '' }
+        if (-not $file -or -not (Test-Path -LiteralPath $file)) { return $null }
+        $global:SI_UpdaterStep = 'settings'
+        . $file
+        $read = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])".Trim() } else { "$([Environment]::GetEnvironmentVariable($k))".Trim() } }
+        $srHolder = Get-SIUpdaterRunGateHolder -Env $Env
+        $srWhat = 'the size of the database, asked for by support'
+        $a = @{
+            Store = $Store; Holder = $srHolder; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Server = $Server; Database = $Database
+            Execution = (& $read 'CONTAINER_APP_JOB_EXECUTION_NAME'); Log = { param($m) Write-UpdLog $m }
+            Arm = {
+                param($Method, $Path, $ApiVersion, $Body)
+                switch ($Method) {
+                    'LIST'  { Invoke-SIUpdaterArm -Path $Path -ApiVersion $ApiVersion -List }
+                    'GET'   { Invoke-SIUpdaterArm -Path $Path -ApiVersion $ApiVersion -AllowNotFound }
+                    default { Invoke-SIUpdaterArm -Method $Method -Path $Path -ApiVersion $ApiVersion -Body $Body }
+                }
+            }
+            # the lock every run and every update takes. A rebuild is asked for first (the gate itself would wait for its end, holding
+            # the lock); a rebuild that holds the lock is never taken over here (-TakeFrom '')
+            Gate = {
+                $srFree = "$(@(& $Store.Invoke "SELECT APPLOCK_TEST(N'public', N'SecurityInsight.PartitionBuild', N'Exclusive', N'Session');" @{} 'scalar' | ForEach-Object { $_ })[0])"
+                if ($srFree -ne '1' -or "$(@(& $Store.Invoke (Get-SIUpdaterPartitionBuildNotedSql) @{} 'scalar' | ForEach-Object { $_ })[0])" -ne '0') { return $false }
+                $srGate = Invoke-SIUpdaterRunGate -Store $Store -Holder $srHolder -What $srWhat -SubscriptionId $SubscriptionId -TakeFrom '' -BusyRetries 1
+                [bool]($srGate.Go -and $srGate.LockTaken)
+            }
+            Beat = { $null = Invoke-SIUpdaterLockBeat -What 'settings'; $null = Update-SIUpdaterRunGateBeat -Store $Store -Holder $srHolder -What $srWhat }
+            Release = { Exit-SIUpdaterRunGate -Store $Store -Holder $srHolder }
+        }
+        Invoke-SISupportRepairApply @a
+    } catch { Write-UpdLog ('WARNING: support repair: not carried out ({0}) -- the request stays and the next run tries again, inside its time' -f $_.Exception.Message); $null }
+}
+
 function Invoke-SIUpdaterVulnViewStep {
     <#
         THE VULNERABLE-ITEM VIEW (snowstage.vImportVulnerableItem) as the output map in force wants it: today's columns + the
@@ -1755,7 +1804,8 @@ function Get-SIUpdaterAuthMode {
 }
 
 function Expand-SIUpdaterSolution {
-    <# Extract ONLY SOLUTIONS/SecurityInsight/ from a GitHub zipball into -Destination (clean). Returns the file count. #>
+    <# Extract ONLY SOLUTIONS/SecurityInsight/ from a GitHub zipball into -Destination (clean). Returns the file count.
+       A path that leads out of its folder: the whole package is refused, before one file is unpacked, and the path is named. #>
     param([Parameter(Mandatory)][string]$ZipPath, [Parameter(Mandatory)][string]$Destination)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
@@ -1764,13 +1814,15 @@ function Expand-SIUpdaterSolution {
     $n = 0
     try {
         foreach ($e in $zip.Entries) {
+            if ($e.FullName -match '(^|[\\/])\.\.([\\/]|$)|:|^[\\/]') { throw ("the archive holds an unsafe path '{0}' -- refused" -f $e.FullName) }
+        }
+        foreach ($e in $zip.Entries) {
             # GitHub zipballs use '/'; .NET Framework's own zip writer uses '\' -- accept both.
             $name = $e.FullName -replace '\\', '/'
             $i = $name.IndexOf('/'); if ($i -lt 0) { continue }
             $rel = $name.Substring($i + 1)
             if (-not $rel.StartsWith('SOLUTIONS/SecurityInsight/') -or $rel.EndsWith('/')) { continue }
             $sub = $rel.Substring('SOLUTIONS/SecurityInsight/'.Length)
-            if ($sub.Contains('..')) { continue }
             $dst = Join-Path $Destination $sub
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
@@ -2018,7 +2070,7 @@ function ConvertTo-SIUpdaterPipelineScheduleValue {
 
 function Save-SIUpdaterInstallStateValue {
     <# One cfg.InstallState row (-Name, -Value) written by the updater. Never throws: $true written, $false not. #>
-    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart', 'SecretDates')][string]$Name, [AllowEmptyString()][string]$Value)
+    param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][ValidateSet('UpdaterReport', 'UpdaterTried', 'PipelineSchedule', 'SecretHandover', 'EngineFingerprint', 'CommunityUpdateState', 'UpdateState', 'ImagePrune', 'ImageUpdateJob', 'ImageOnlyUpdate', 'ImageOnlyPrunePending', 'SignInAppOwner', 'WebAppName', 'Sizing', 'WebSignInClientId', 'WebGraphLookup', 'TrustLayer', 'TrustLayerMail', 'ImageBases', 'SecurityReleaseStart', 'SecretDates', 'WakeFailuresSaid', 'SizingUnreadSaid')][string]$Name, [AllowEmptyString()][string]$Value)
     if (-not "$Value".Trim()) { return $false }
     $sql = @'
 IF OBJECT_ID('cfg.InstallState') IS NOT NULL
@@ -2301,12 +2353,15 @@ function Invoke-SIUpdaterRoll {
         }
     }
     $global:SI_UpdaterStep = 'post-roll'
+    # The jobs run the new version already: templates that could not be written don't undo that and don't stop the rest of the update (the web
+    # app would stay old, and the whole update would be done again every night). The caller writes the version down and tries only them again.
+    $tplFailed = { param([string]$What) $e = @(@(Get-SIUpdaterFailures) | Where-Object { "$($_.Step)" -eq 'templates' })[-1]; [pscustomobject]@{ Code = 0; Held = $false; Reason = ''; TemplatesFailed = $(if ($e) { [string]$e.Text } else { $What }) } }
     if ($code -eq 0 -and $direct) {
         try {
             $pub = & $publishScript -InstallPath $SIRoot -Store $Store -InstallCurrent -PassThru | Where-Object { $_ -and $_.PSObject.Properties['Mode'] } | Select-Object -Last 1
-            if (-not $pub -or $pub.Mode -ne 'applied') { Write-UpdLog ("configuration templates NOT installed: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT installed: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); return [pscustomobject]@{ Code = 1; Held = $false; Reason = 'templates not installed' } }
+            if (-not $pub -or $pub.Mode -ne 'applied') { Write-UpdLog ("configuration templates NOT installed: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT installed: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); return (& $tplFailed 'configuration templates NOT installed') }
             Write-UpdLog ("configuration templates installed directly ({0} change(s))" -f $pub.Written)
-        } catch { Write-UpdLog ("configuration templates NOT installed: {0}" -f $_.Exception.Message); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT installed: {0}" -f $_.Exception.Message); return [pscustomobject]@{ Code = 1; Held = $false; Reason = 'templates not installed' } }
+        } catch { Write-UpdLog ("configuration templates NOT installed: {0}" -f $_.Exception.Message); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT installed: {0}" -f $_.Exception.Message); return (& $tplFailed 'configuration templates NOT installed') }
     }
     if ($code -ne 0 -or -not $tplGate) {
         $pendText = ''; $pendFp = ''
@@ -2320,9 +2375,9 @@ function Invoke-SIUpdaterRoll {
 
     try {
         $pub = Publish-SIUpdaterTemplates -SIRoot $SIRoot -Store $Store -AcceptFingerprint $AcceptFingerprint -Accept:$tplGate.Accept
-        if (-not $pub -or $pub.Mode -ne 'applied') { Write-UpdLog ("configuration templates NOT published: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT published: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); return [pscustomobject]@{ Code = 1; Held = $false; Reason = 'templates not published' } }
+        if (-not $pub -or $pub.Mode -ne 'applied') { Write-UpdLog ("configuration templates NOT published: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT published: {0}" -f $(if ($pub) { $pub.Reason } else { 'no result' })); return (& $tplFailed 'configuration templates NOT published') }
         Write-UpdLog ("configuration templates published and verified ({0} change(s)); fingerprint {1} recorded" -f $pub.Written, $pub.Fingerprint.Substring(0, [Math]::Min(12, $pub.Fingerprint.Length)))
-    } catch { Write-UpdLog ("configuration templates NOT published: {0}" -f $_.Exception.Message); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT published: {0}" -f $_.Exception.Message); return [pscustomobject]@{ Code = 1; Held = $false; Reason = 'templates not published' } }
+    } catch { Write-UpdLog ("configuration templates NOT published: {0}" -f $_.Exception.Message); Add-SIUpdaterFailureIf 'templates' ("configuration templates NOT published: {0}" -f $_.Exception.Message); return (& $tplFailed 'configuration templates NOT published') }
     [pscustomobject]@{ Code = 0; Held = $false; Reason = '' }
 }
 
@@ -2414,14 +2469,23 @@ function Get-SIUpdaterAutoSwitches {
 
 function Save-SIUpdaterInstallRing {
     <#
-        #308: records the ring this run resolved (cfg.InstallState 'Ring'), so the web app shows the install's ring. -Ring
-        $null (nothing resolved, e.g. no ring assigned) falls back to SI_UpdateRing, then to the resource-group name. A
-        no-op without the Pro database or without SI-InstallRing.ps1 in the image; never fails the run.
+        Records the ring INVARDIA gave this install (cfg.InstallState 'Ring', source 'record'): the one row every part that asks
+        Invardia reads. Written only when it changes. -NoRecord: Invardia has no ring on record -- the ring stays in the row, but no
+        longer as Invardia's. A no-op without the Pro database; never fails the run.
     #>
-    param($Store, [AllowNull()]$Ring, [string]$Channel = '', [string]$ResourceGroup = '')
+    param($Store, [AllowNull()]$Ring, [switch]$NoRecord, [string]$Channel = '')
     if (-not $Store -or -not (Get-Command -Name Invoke-SIRecordInstallRing -ErrorAction SilentlyContinue)) { return $null }
-    $r = Invoke-SIRecordInstallRing -Store $Store -Ring $Ring -RingSource updater -ResourceGroupName $ResourceGroup -Channel $Channel -SetBy 'caj-si-updater'
-    if ($r.Written -or $null -eq $r.Ring -or $r.Reason -like 'the update ring could not be recorded*') { Write-UpdLog ("update ring: {0}" -f $r.Reason) }
+    $row = $null; try { $row = Read-SIInstallRing -Store $Store } catch { $row = $null }
+    $isRecord = [bool]($row -and $row.Source -ceq 'record')
+    if ($NoRecord) {
+        if (-not $isRecord) { return $null }
+        $a = @{ Ring = $row.Ring; RingSource = 'updater'; OverRecord = $true; Channel = [string]$row.Channel }
+    } else {
+        if ($null -eq $Ring -or ($isRecord -and [int]$row.Ring -eq [int]$Ring)) { return $null }
+        $a = @{ Ring = $Ring; RingSource = 'record'; Channel = $Channel }
+    }
+    $r = Invoke-SIRecordInstallRing -Store $Store -SetBy 'caj-si-updater' @a
+    if ($r.Written -or $r.Reason -like 'the update ring could not be recorded*') { Write-UpdLog ("update ring: {0}" -f $r.Reason) }
     $r
 }
 
@@ -2505,7 +2569,10 @@ function Invoke-SIUpdater {
     # (the mark that keeps Invardia's shared image update away is let go at the very end of the run, on every way out)
     $global:SI_UpdaterImageUpdateRunsNow = ''; $global:SI_UpdaterImageWritesRefused = ''
     try { Invoke-SIUpdaterCore -Env $Env }
-    finally { if (Get-Command -Name Exit-SIUpdaterImageWrites -ErrorAction SilentlyContinue) { Exit-SIUpdaterImageWrites } }
+    finally {
+        if (Get-Command -Name Exit-SIDeployMark -ErrorAction SilentlyContinue) { Exit-SIDeployMark -Say { param($t) Write-UpdLog $t } }
+        if (Get-Command -Name Exit-SIUpdaterImageWrites -ErrorAction SilentlyContinue) { Exit-SIUpdaterImageWrites }
+    }
 }
 
 function Get-SIUpdaterFeedRetiredReason {
@@ -2560,7 +2627,7 @@ function Invoke-SIUpdaterCore {
     # #1344: an image check holds its lines from the start (one line when it finds nothing)
     if ((& $get 'SI_UPDATER_MODE') -ieq 'image-check' -and (Get-Command -Name Start-SIUpdaterQuiet -ErrorAction SilentlyContinue)) { Start-SIUpdaterQuiet }
     $hook = Join-Path $PSScriptRoot '_shared/SI-UpdaterInvardia.ps1'
-    if (-not (Test-Path -LiteralPath $hook)) { throw 'this updater image carries no update client -- re-run setup/Install-SIUpdaterJob.ps1 to rebuild it.' }
+    if (-not (Test-Path -LiteralPath $hook)) { throw 'this updater image carries no update client -- run the install command of SecurityInsight again, or ask Invardia support.' }
     . $hook
     Write-UpdLog 'update client: Invardia (signed manifests)'
 
@@ -2897,6 +2964,8 @@ function Invoke-SIUpdaterCore {
     # and carried out through the Access page's own statement (add or raise only), read back. Every run, the apply-settings
     # run the grant job asks for included. Never fails or holds the update.
     $null = Invoke-SIUpdaterSupportChangeStep -Store $proStore -Env $Env
+    # owner 2026-12-28: the size of the install's own database on a signed support request, and the record the heartbeat lists it from
+    $null = Invoke-SIUpdaterSupportRepairStep -Store $proStore -Env $Env -SubscriptionId $sub -ResourceGroup $rg -Server $proSql -Database $proDb
     if ($updMode -eq 'apply-settings') {
         if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }
         Write-UpdLog 'apply-settings run: the settings handed over in the web app were applied -- nothing else runs'
@@ -3014,7 +3083,11 @@ function Invoke-SIUpdaterCore {
     # releases install anyway"; Test-SIProSecurityPassesSwitch, on): a release whose SIGNED manifest says lane "security", or the signed
     # rollback from one this install took. A switch that could not be read: nothing
     $secOnly = [bool]($updSwitch -and -not $updSwitch.On)
-    if ($secOnly -and ("$($updSwitch.Source)" -eq 'unreadable' -or -not (Test-SIProSecurityPassesSwitch))) { return 0 }
+    # A switch that could not be read is no "off": nothing is installed, and the run ends as failed so that somebody is told
+    if ($secOnly -and "$($updSwitch.Source)" -eq 'unreadable') {
+        throw ("the settings database could not be read, so this update does not know whether updates are switched on, and nothing was updated. The next update tries again. ({0}{1})" -f $updSwitch.Text, $(if ("$proStoreError".Trim()) { '; ' + $proStoreError } else { '' }))
+    }
+    if ($secOnly -and -not (Test-SIProSecurityPassesSwitch)) { return 0 }
     $acrHold = Get-SIUpdaterRegistryHold -AcrName $acrName -StoreError $proStoreError -Problem $acrProblem
     if ($acrHold) { return (Stop-SIUpdaterForRegistry -Hold $acrHold -Store $proStore) }
     if ($proSql -and $proDb -and -not $proStore) { throw "the Pro settings database could not be opened: $proStoreError" }

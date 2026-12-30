@@ -47,6 +47,9 @@ public sealed class PrepareModel : PageModel
         Bar = BarOf(Selection);
         Resolved = await _resolver.ResolveAsync(User, Selection, action, ct);
         Error = Resolved.Error;
+        // what is left out is told as a number, and does not travel on to Apply
+        var left = Resolved.Missing.Select(m => m.FindingId).ToHashSet(StringComparer.Ordinal);
+        Carry.RemoveAll(c => c.Key == "sel" && left.Contains(c.Value));
         return Page();
     }
 

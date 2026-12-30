@@ -234,7 +234,8 @@ function Send-AitUplink {
         $headers = if ("$AccessToken".Trim()) { @{ Authorization = "Bearer $AccessToken"; 'Content-Type' = 'application/json; charset=utf-8' } }
                    else                       { @{ 'X-Ait-Uplink-Code' = $AccessCode;     'Content-Type' = 'application/json; charset=utf-8' } }
         $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($body)
-        $null = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $bytes -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+        # an answer that sends it on is not followed: the code would go to that server too
+        $null = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers $headers -Body $bytes -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop
         return [pscustomobject]@{ Status = 'ok'; Reason = 'uplink accepted'; Sent = $true }
     } catch {
         # Never rethrow: see the header. The sync must survive a broken uplink.

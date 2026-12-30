@@ -106,6 +106,48 @@ function Request-SIDataOutLock {
     }
 }
 
+function Get-SIDataOutKeepLockSql {
+    <# PURE. Renews the hold of -Holder again and again, in the database itself, until the call is ended, its connection is gone
+       (the job died) or somebody else holds the lock. -LeaseSeconds: how long each renewal holds. #>
+    param([Parameter(Mandatory)][string]$Holder, [Parameter(Mandatory)][int]$LeaseSeconds, [int]$RenewSeconds = 0)
+    $each = [Math]::Max(200, [int]($LeaseSeconds * 1000 / 4))
+    if ($RenewSeconds -gt 0) { $each = [Math]::Min($each, $RenewSeconds * 1000) }
+    @'
+SET NOCOUNT OFF;
+DECLARE @on INT = 1;
+WHILE @on = 1
+BEGIN
+    UPDATE sidata.DataOutLock SET UntilUtc = DATEADD(second, {1}, SYSUTCDATETIME()) WHERE LockId = 1 AND Holder = N'{0}';
+    IF @@ROWCOUNT = 0 SET @on = 0;
+    ELSE WAITFOR DELAY '{2}';
+END;
+'@ -f $Holder.Replace("'", "''"), $LeaseSeconds, [timespan]::FromMilliseconds($each).ToString('hh\:mm\:ss\.fff')
+}
+
+function Invoke-SIDataOutHeld {
+    <#
+        Runs -Work while the hold on the lock is renewed beside it, however long the work takes: one sending can last longer
+        than its hold, and a second start would then send the same rows again. The renewal runs in the database on a
+        connection of its own (Get-SIDataOutKeepLockSql), so it goes on while this job waits for the other system. When that
+        connection can't be had, the work runs as before. -Work runs ONCE, whatever the connection does; what it throws is thrown.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Holder, [Parameter(Mandatory)][scriptblock]$Work,
+          [int]$LeaseSeconds = $script:SIDataOutJob.LeaseSeconds, [int]$RenewSeconds = $script:SIDataOutJob.RenewSeconds)
+    $held = @{ Ran = $false; Out = @(); Error = $null }
+    $beside = {
+        param($Run)
+        if ($held.Ran) { return }
+        $held.Ran = $true; $keep = $null
+        try { $keep = & $Run (Get-SIDataOutKeepLockSql -Holder $Holder -LeaseSeconds $LeaseSeconds -RenewSeconds $RenewSeconds) 'beside' } catch { $keep = $null }
+        try { $held.Out = @(& $Work) } catch { $held.Error = $_ }
+        finally { if ($keep) { try { $keep.Command.Cancel() } catch { }; try { [void]$keep.Task.Wait(10000) } catch { } } }
+    }
+    if ($Invoke.PSObject.Properties['SISqlSession'] -and $Invoke.SISqlSession) { try { $null = & $Invoke '' @{ SIWaitBeat = 'off' } 'session' $beside } catch { } }
+    if (-not $held.Ran) { return (& $Work) }
+    if ($held.Error) { throw $held.Error }
+    $held.Out
+}
+
 function Unlock-SIDataOut {
     <# Free the lock -Holder holds. Never throws. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Holder)
@@ -144,7 +186,7 @@ FROM sidata.DataOutReady WHERE State <> N'superseded' ORDER BY MarkedUtc DESC, R
 }
 
 function Get-SIDataOutStateSql {
-    <# PURE. One mark's state: sending (one attempt more) | sent (by @By, now) | failed (why). #>
+    <# PURE. One mark's state: sending (one attempt more) | sent (by @By, now) | failed (why) | ready (everything was held: it still waits, why). #>
     @'
 UPDATE sidata.DataOutReady SET State = @State, Why = NULLIF(@Why, N''), Attempts = Attempts + CONVERT(int, @AddAttempt),
        SentBy = CASE WHEN @State = N'sent' THEN NULLIF(@By, N'') ELSE SentBy END,
@@ -174,7 +216,7 @@ function Get-SIDataOutNewestReady {
 
 function Set-SIDataOutReadyState {
     <# One mark's state. Never throws; $false when it could not be recorded. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$ReadyId, [Parameter(Mandatory)][ValidateSet('sending', 'sent', 'failed')][string]$State,
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$ReadyId, [Parameter(Mandatory)][ValidateSet('ready', 'sending', 'sent', 'failed')][string]$State,
           [string]$Why = '', [string]$By = '', [switch]$Attempt)
     try {
         $w = [string]$Why; if ($w.Length -gt 1000) { $w = $w.Substring(0, 997) + '...' }
@@ -365,6 +407,17 @@ function Test-SIDataOutSendFailed {
     @(@($Results) | Where-Object { $_ -and [string]$_.Outcome -in @('failed', 'partial') }).Count -gt 0
 }
 
+function Get-SIDataOutHeldWhy {
+    <# PURE. '' unless EVERY output that was to go was held, so nothing was sent; then one line: the outputs and why. An output
+       that is switched off, or that has no data yet, sends nothing either; one that was held in part, or halfway, did send. #>
+    param([AllowEmptyCollection()][object[]]$Results = @())
+    $rows = @(@($Results) | Where-Object { $_ })
+    $part = { param($r) [bool](($r.PSObject.Properties['HeldInPart'] -and $r.HeldInPart) -or ($r.PSObject.Properties['SentSome'] -and $r.SentSome)) }
+    $held = @($rows | Where-Object { [string]$_.Outcome -eq 'held' -and -not (& $part $_) })
+    if (-not $held.Count -or @($rows | Where-Object { [string]$_.Outcome -notin @('held', 'off', 'source-empty') -or (& $part $_) }).Count) { return '' }
+    (@($held | ForEach-Object { '{0}: {1}' -f [string]$_.Output, $(if ([string]$_.Why) { [string]$_.Why } else { 'no reason given' }) }) -join '; ')
+}
+
 function Format-SIDataOutSendWhy {
     <# PURE. One line: the outputs that failed and why. #>
     param([AllowEmptyCollection()][object[]]$Results = @())
@@ -380,9 +433,10 @@ function Invoke-SIDataOutJobCore {
                                                   start does nothing
         3. the NEWEST mark (only that one):    none -> 'nothing'; held -> 'held' (nothing is sent); else it is SENT (a mark
                                                   already sent is sent again: a resend -- the outputs send what changed)
-        4. a send whose outputs failed is tried again (-Attempts, waiting -RetrySeconds between) -- then sent | failed
+        4. a send whose outputs failed is tried again (-Attempts, waiting -RetrySeconds between) -- then sent | failed;
+           every output held -> 'held' (Rounds > 0): nothing went out, the mark stays 'ready' for the next start
         5. after a send, once more: a NEWER mark that arrived meanwhile is sent too (at most -MaxRounds)
-        The lock is renewed while it works (-Renew, given to -Send) and freed at the end. Returns @{ Outcome = no-tables |
+        The lock is renewed while it works (Invoke-SIDataOutHeld) and freed at the end. Returns @{ Outcome = no-tables |
         busy | nothing | held | sent | failed; Sent (ReadyIds); Results (the last send's); Why; Rounds }. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][scriptblock]$Send,
@@ -437,7 +491,7 @@ function Invoke-SIDataOutJobCore {
             for ($a = 1; $a -le [Math]::Max(1, $Attempts); $a++) {
                 $null = Set-SIDataOutReadyState -Invoke $Invoke -ReadyId $ready.ReadyId -State sending -By $Execution -Attempt
                 & $renew
-                try { $last = @(& $Send $ready); $ok = -not (Test-SIDataOutSendFailed -Results $last); $why = Format-SIDataOutSendWhy -Results $last }
+                try { $last = @(Invoke-SIDataOutHeld -Invoke $Invoke -Holder $Execution -LeaseSeconds $LeaseSeconds -RenewSeconds $RenewSeconds -Work { & $Send $ready }); $ok = -not (Test-SIDataOutSendFailed -Results $last); $why = Format-SIDataOutSendWhy -Results $last }
                 catch { $last = @(); $ok = $false; $why = [string]$_.Exception.Message }
                 if ($ok) { break }
                 if ($a -lt $Attempts) {
@@ -448,9 +502,16 @@ function Invoke-SIDataOutJobCore {
                 }
             }
             $res.Results = $last
-            if ($ok) {
+            $heldWhy = $(if ($ok) { Get-SIDataOutHeldWhy -Results $last } else { '' })
+            if ($heldWhy) {
+                # nothing went out: the mark waits on, and the next start sends it (another try now changes nothing)
+                $null = Set-SIDataOutReadyState -Invoke $Invoke -ReadyId $ready.ReadyId -State ready -Why $heldWhy -By $Execution
+                $done.Add([long]$ready.ReadyId); $res.Outcome = 'held'
+                $res.Why = ('the collection of {0} is held, nothing was sent -- {1}; the next start sends it when nothing holds it any more' -f $ready.CollectionTime, $heldWhy)
+                & $Log 'WARN' ('data out  : ' + $res.Why)
+            } elseif ($ok) {
                 $null = Set-SIDataOutReadyState -Invoke $Invoke -ReadyId $ready.ReadyId -State sent -By $Execution
-                $done.Add([long]$ready.ReadyId); $res.Sent = @($done.ToArray()); $res.Outcome = 'sent'; $res.Why = ''
+                $done.Add([long]$ready.ReadyId); $res.Sent = @(@($res.Sent) + [long]$ready.ReadyId); $res.Outcome = 'sent'; $res.Why = ''
                 & $Log 'OK' ('data out  : the collection of {0} was sent' -f $ready.CollectionTime)
             } else {
                 $null = Set-SIDataOutReadyState -Invoke $Invoke -ReadyId $ready.ReadyId -State failed -Why $why -By $Execution

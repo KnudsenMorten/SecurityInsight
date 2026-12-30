@@ -64,6 +64,28 @@ public static class CsvExport
     public static async Task<string?> AgeHeadingAsync(string? collectionId, CancellationToken ct) =>
         await SI.Management.Web.Collection.ReportAgeView.ExportAsync(collectionId, ct) is { } age ? SI.Management.Core.ProData.FigureCompleteness.Sentence(age) : null;
 
+    /// <summary>
+    /// PURE. A CSV has no Export sheet, so its NAME says what it is limited to: the run, the own departments of the person, and
+    /// the words of the filters ("-run-12-own-departments-high-named"). Letters and digits only; too long ends with "and-more".
+    /// </summary>
+    public static string LimitPart(string? collectionId, bool ownDepartments, IEnumerable<string?> filters)
+    {
+        static string Word(string v) => System.Text.RegularExpressions.Regex.Replace(v, @"[^\p{L}\p{N}]+", "-").Trim('-');
+        var said = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(collectionId)) said.Append("-run-").Append(Word(collectionId));
+        if (ownDepartments) said.Append("-own-departments");
+        var most = said.Length + 80;
+        foreach (var w in filters.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => Word(f!)).Where(w => w.Length > 0))
+        {
+            if (said.Length + w.Length > most) { said.Append("-and-more"); break; }
+            said.Append('-').Append(w);
+        }
+        return said.ToString();
+    }
+
+    /// What a file of a person who sees only some departments says of itself.
+    public const string OwnDepartmentsNote = "Only the findings of your own departments are in this file.";
+
     public static async Task<IActionResult> FileAsync(string name, IReadOnlyList<string> headers, Func<CsvSink, Task> write, CancellationToken ct, string? collectionId = null)
     {
         var ageHeading = await AgeHeadingAsync(collectionId, ct);

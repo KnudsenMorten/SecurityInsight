@@ -167,6 +167,9 @@ WHERE Scope = N'solution' AND Name IN (@SqlKey, @WebCpuKey, @WebMemoryKey, N'SI_
         IReadOnlyList<SqlRow> collections = [];
         try { collections = await _sql.QueryAsync(CollectionsSql, None, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { /* an older data schema: no collection state -- the page says so */ }
+        if (collections.Count > 0)
+            try { collections = [.. collections, .. await _sql.QueryAsync(SI.Management.Web.Collection.SourceReads.Sql, None, ct)]; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { /* the states stand without it */ }
 
         var hasSamples = false;
         var series = new Dictionary<(string, string, string), List<PerfPoint>>();

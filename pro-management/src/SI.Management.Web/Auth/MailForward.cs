@@ -47,30 +47,30 @@ public static partial class MailForward
     /// A stored forward, as the transport reads it: a real address, else nothing (a bad value is never used).
     public static string? Usable(string? stored) => IsAddress(stored) && !Sentinels.Contains(stored!.Trim()) ? stored!.Trim().ToLowerInvariant() : null;
 
-    /// The keys a recipient address may name a person by: their object id, their own mail / sign-in name, and the name
-    /// shown when it is a mail address. Lower-case.
+    /// The keys a recipient address may name a person by: their object id and their own mail / sign-in name; the name shown
+    /// only when it is a mail address and no mail of the person is known. Lower-case.
     public static IEnumerable<string> KeysOf(AccessAssignment a)
     {
         if (a.PrincipalType != AccessAssignment.User) yield break;
         yield return a.PrincipalId.Trim().ToLowerInvariant();
         if (IsAddress(a.AccountMail)) yield return a.AccountMail!.Trim().ToLowerInvariant();
-        if (IsAddress(a.DisplayName)) yield return a.DisplayName.Trim().ToLowerInvariant();
+        else if (IsAddress(a.DisplayName)) yield return a.DisplayName.Trim().ToLowerInvariant();
     }
 
     /// Where a mail to this person goes: the forward when one is set, else their own mail (null when none is known).
     public static string? Destination(AccessAssignment a) => Usable(a.ForwardTo) ?? (IsAddress(a.AccountMail) ? a.AccountMail!.Trim() : IsAddress(a.DisplayName) ? a.DisplayName.Trim() : null);
 
-    /// The forward of one recipient address, or null when it goes where it says.
+    /// The forward of one recipient address, or null when it goes where it says. An address that several people have (a
+    /// colleague got the address of somebody who left) follows a forward only when they all have that same one; a name shown
+    /// never takes the address that is somebody's own mail.
     public static string? TargetOf(string address, IEnumerable<AccessAssignment> people)
     {
         var k = (address ?? "").Trim().ToLowerInvariant();
         if (k.Length == 0) return null;
-        foreach (var a in people)
-        {
-            if (Usable(a.ForwardTo) is not { } f) continue;
-            if (KeysOf(a).Contains(k, StringComparer.Ordinal)) return string.Equals(f, k, StringComparison.Ordinal) ? null : f;
-        }
-        return null;
+        var named = people.Where(a => KeysOf(a).Contains(k, StringComparer.Ordinal)).ToList();
+        var own = named.Where(a => a.PrincipalId.Trim().Equals(k, StringComparison.OrdinalIgnoreCase) || (IsAddress(a.AccountMail) && a.AccountMail!.Trim().Equals(k, StringComparison.OrdinalIgnoreCase))).ToList();
+        var targets = (own.Count > 0 ? own : named).Select(a => Usable(a.ForwardTo)).Distinct(StringComparer.Ordinal).ToList();
+        return targets is [{ } f] && !string.Equals(f, k, StringComparison.Ordinal) ? f : null;
     }
 
     /// The recipient list as the transport sends it: each address that names a person with a forward is replaced by the

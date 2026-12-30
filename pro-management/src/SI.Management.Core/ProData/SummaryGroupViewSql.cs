@@ -40,10 +40,16 @@ WHERE g.CollectionId = TRY_CONVERT(int, @CollectionId) AND g.GroupingId = @Group
 
     private static readonly string TierSort = "CASE WHEN g.[Tier] = N'Unclassified' THEN 9 ELSE TRY_CONVERT(int, g.[Tier]) END";
 
+    /// A rating or a CVSS band sorts by what it means, never by the alphabet; the other keys are names.
+    private static string? KeySort(View v) => v.GroupingId switch
+    {
+        "risk-rating" => CollectionViewSql.RatingRank("g.[Key]"), "cvss-band" => CollectionViewSql.CvssBandRank("g.[Key]"), _ => null,
+    };
+
     /// The grid of one named view (most findings first).
     public static GridSpec Spec(View v) => GridSql.Check(new GridSpec(v.Grid, "", Source, new GridColumn[]
     {
-        new("Key", v.KeyLabel, Filter: GridFilter.Contains, Search: true),
+        new("Key", v.KeyLabel, Filter: GridFilter.Contains, Search: true, SortSql: KeySort(v)),
         new("Findings", "Findings", GridType.Number, GridFilter.Range),
         new("Assets", "Assets", GridType.Number, GridFilter.Range),
         new("Recommendations", "Recommendations / CVEs", GridType.Number, GridFilter.Range),

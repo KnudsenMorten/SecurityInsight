@@ -892,6 +892,11 @@ function ConvertTo-HashtableDeep {
 
   if ($null -eq $InputObject) { return $null }
 
+  # Text, numbers and dates FIRST: a value that came through a pipe answers $true to -is [pscustomobject] as well, and was
+  # then turned into a table with only its length.
+  if ($InputObject -is [string]) { return [string]$InputObject }
+  if ($InputObject -is [System.ValueType]) { return $InputObject.PSObject.BaseObject }
+
   # Hashtable / IDictionary
   if ($InputObject -is [System.Collections.IDictionary]) {
     $out = @{}
@@ -901,8 +906,8 @@ function ConvertTo-HashtableDeep {
     return $out
   }
 
-  # PSCustomObject
-  if ($InputObject -is [pscustomobject]) {
+  # PSCustomObject (a list that came through a pipe is a list, below)
+  if (($InputObject -is [pscustomobject]) -and ($InputObject -isnot [System.Collections.IEnumerable])) {
     $out = @{}
     foreach ($p in $InputObject.PSObject.Properties) {
       $out[[string]$p.Name] = ConvertTo-HashtableDeep -InputObject $p.Value

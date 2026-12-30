@@ -613,8 +613,12 @@ WHERE v.Day >= @Since AND v.Day <= ISNULL(CONVERT(date, {PublishedRun.DetailedTi
 ORDER BY v.Day;
 """;
 
-    public static SqlQuery LifecycleSince(int days, DateTime todayUtc, bool byReason = true) =>
-        new(byReason ? LifecycleByReason : Lifecycle, new Dictionary<string, object?> { ["Since"] = todayUtc.Date.AddDays(-ProDataFilters.Days(days)) });
+    /// The same days with, of the other reasons, the closes because a report changed. A database without the column reads
+    /// <see cref="LifecycleByReason"/>.
+    public static readonly string LifecycleWithReportChanged = LifecycleByReason.Replace("v.ClosedOther", "v.ClosedOther, v.ClosedReportChanged", StringComparison.Ordinal);
+
+    public static SqlQuery LifecycleSince(int days, DateTime todayUtc, bool byReason = true, bool reportChanged = true) =>
+        new(!byReason ? Lifecycle : reportChanged ? LifecycleWithReportChanged : LifecycleByReason, new Dictionary<string, object?> { ["Since"] = todayUtc.Date.AddDays(-ProDataFilters.Days(days)) });
 
     /// Open vulnerabilities (vuln current state) by severity and the asset's tier from sidata.Asset (matched on the
     /// asset key, or on an identifier carrying the close-loop's id while vuln is not yet re-keyed to the CI).
@@ -763,6 +767,40 @@ SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM c) OR EXISTS (SELECT 1 FROM c JOIN si
 """;
 
     public static SqlQuery Tier0State() => new(Tier0StateText, new Dictionary<string, object?> { ["CollectionId"] = null });
+
+    /// <summary>
+    /// The estate's ranking of its assets with findings: one row per asset of the shown run as the data sync wrote it
+    /// (sidata.AssetRiskSummary; the counted twin when exempted findings are left out), the most critical tier first (no tier
+    /// last), then the weighted risk, highest first; active assets only, as every other list. The domains are read for tier 0
+    /// and for a short list only: a long ranking is asked for its tier 0 assets.
+    /// </summary>
+    public static readonly string RankedAssetsText = $"""
+{CollectionCte}, r AS (
+    SELECT TOP (@Top) a.CollectionId, a.AssetKey, COALESCE(n.AssetName, a.AssetName, a.AssetKey) AS AssetName, a.Tier, a.Findings,
+           COALESCE(a.TotalWeighted, a.TotalRisk, 0) AS WeightedRiskScore, CASE WHEN a.Tier BETWEEN 0 AND 3 THEN a.Tier ELSE 99 END AS TierSort
+    FROM c
+    JOIN sidata.AssetRiskSummary AS a ON a.CollectionId = c.CollectionId
+    LEFT JOIN sidata.Asset AS n ON n.AssetKey = a.AssetKey
+    WHERE a.Findings > 0 AND {Life(null).Sql("a.CiLifecycle")}
+    ORDER BY TierSort, WeightedRiskScore DESC, a.AssetKey
+)
+SELECT r.AssetKey, r.AssetName, {TierExpr("r.Tier")} AS Tier, r.Findings, r.WeightedRiskScore, d.Domains
+FROM r
+OUTER APPLY (SELECT STRING_AGG(x.SecurityDomain, N'|') WITHIN GROUP (ORDER BY x.SecurityDomain) AS Domains
+             FROM (SELECT DISTINCT f.SecurityDomain FROM sidata.Finding AS f
+                   WHERE f.CollectionId = r.CollectionId AND f.AssetKey = r.AssetKey AND f.SecurityDomain IS NOT NULL AND (r.Tier = 0 OR @Top <= 100)) AS x) AS d
+ORDER BY r.TierSort, r.WeightedRiskScore DESC, r.AssetKey;
+""";
+
+    public static SqlQuery RankedAssets(int top) => new(RankedAssetsText, new Dictionary<string, object?> { ["CollectionId"] = null, ["Top"] = QueryParameters.Ranked(top) });
+
+    /// Whether the shown run has its per-asset rows (0 also when no run is shown yet): what an empty ranking means.
+    public static readonly string RankedStateText = $"""
+{CollectionCte}
+SELECT CASE WHEN EXISTS (SELECT 1 FROM c JOIN sidata.AssetRiskSummaryState AS s ON s.CollectionId = c.CollectionId) THEN 1 ELSE 0 END AS Ready;
+""";
+
+    public static SqlQuery RankedState() => new(RankedStateText, new Dictionary<string, object?> { ["CollectionId"] = null });
 
     public static SqlQuery WallboardKpis(bool withScoreMax = true, LifecycleFilter? lifecycle = null) => new(KpisText(withScoreMax, lifecycle), new Dictionary<string, object?> { ["CollectionId"] = null });
 

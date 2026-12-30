@@ -184,6 +184,34 @@ public static class CmdbCsv
     }
 
     /// The import the procedure cfg.CmdbImportSnapshot takes (the PowerShell import builds the same JSON).
+    /// The file's services with every value the file leaves empty and SecurityInsight has filled kept as it is, and per service
+    /// what was kept. An empty cell says nothing about why: it is made empty only when the person asked for that.
+    public static (CmdbCsvResult Result, IReadOnlyList<(string Number, string Name, string Fields)> Kept) KeepFilled(CmdbCsvResult r, IReadOnlyList<CmdbService> stored)
+    {
+        var have = stored.GroupBy(s => s.Number, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var kept = new List<(string, string, string)>();
+        var services = r.Services.Select(s =>
+        {
+            if (!have.TryGetValue(s.Number, out var h)) return s;
+            var fields = new List<string>();
+            string? Keep(string? now, string? was, string label)
+            {
+                if (!string.IsNullOrWhiteSpace(now) || string.IsNullOrWhiteSpace(was)) return now;
+                fields.Add(label);
+                return was;
+            }
+            var n = s with
+            {
+                Owner = Keep(s.Owner, h.Owner, "Owner"), OwnerMail = Keep(s.OwnerMail, h.OwnerMail, "Owner e-mail"), Criticality = Keep(s.Criticality, h.Criticality, "Criticality"),
+                DataSensitivity = Keep(s.DataSensitivity, h.DataSensitivity, "Data sensitivity"), Environment = Keep(s.Environment, h.Environment, "Environment"),
+                Description = Keep(s.Description, h.Description, "Description"), Department = Keep(s.Department, h.Department, "Department"),
+            };
+            if (fields.Count > 0) kept.Add((s.Number, s.Name, string.Join(", ", fields)));
+            return n;
+        }).ToList();
+        return (r with { Services = services }, kept);
+    }
+
     public static string ToPayload(CmdbCsvResult r, bool linksIncluded) => JsonSerializer.Serialize(new
     {
         services = r.Services.Select(s => new

@@ -192,13 +192,13 @@ $siRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # run: the load reports loudly and the computed tiers stand. The one thing it must not do is fail
 # silently, which is what "no decisions" looked like before.
 #
-# Assign ONLY when a file was actually read. A launcher or test that set the global by hand is then
+# Assign ONLY when a file was actually read, or what was last read from one that can't be read now is known. A launcher or test that set the global by hand is then
 # never silently emptied by a run that simply has no file on disk.
 try {
     . (Join-Path $siRoot 'engine\asset-profiling\shared\Import-SIAssetDecisions.ps1')
     $_decReport = Import-SIAssetDecisions -SolutionRoot $siRoot
     Write-SIAssetDecisionLoadReport -Report $_decReport -Info { param($m) Write-SIInfo $m }
-    if (@($_decReport.Sources).Count -gt 0) {
+    if ((@($_decReport.Sources).Count + @($_decReport.Kept).Count) -gt 0) {
         $global:SI_AssetDecisions = $_decReport.Decisions
     }
 } catch {
@@ -511,8 +511,10 @@ try {
     # #1399 the recommendations phase that did not refresh them: a failed step of the Azure job's run (its report says which)
     if ($Phase -eq 'recommendations' -and $exitReason -eq 'success-partial') { $runContext | Add-Member -NotePropertyName 'FailedStep' -NotePropertyValue 'recommendations' -Force }
     $exitErrorMsg = $__outcome.Message
+    # a source held for bringing far fewer assets, and nothing else: a hold, which waits for the customer -- no fault to report
+    if ($exitReason -eq 'success-partial' -and (Test-SIDropOnlyPartialMessage -Message $exitErrorMsg)) { $runContext | Add-Member -NotePropertyName 'Held' -NotePropertyValue $true -Force }
     # #474: the licence's device limit reached -- said on the END record too (the run's outcome is unchanged)
-    if ($Engine -eq 'endpoint' -and $global:SI_LicenceLimitNote) { $exitErrorMsg = (@(@($exitErrorMsg, [string]$global:SI_LicenceLimitNote) | Where-Object { $_ }) -join ' | ') }
+    if ($Engine -eq 'endpoint' -and $global:SI_LicenceLimitNote) { $exitErrorMsg = (@(@($exitErrorMsg, [string]$global:SI_LicenceLimitNote) | Where-Object { $_ }) -join $(if ($runContext.PSObject.Properties['Held']) { ' / ' } else { ' | ' })) }   # (held for a drop: one part, so the record still reads as that only)
     $runContext | Add-Member -NotePropertyName 'ExitReason' -NotePropertyValue $exitReason -Force
     # the stages this run finished, in their order (the run report's StepsOk: a later ok closes their tickets)
     $runContext | Add-Member -NotePropertyName 'StepsOk' -NotePropertyValue ([string[]]@($stages | Where-Object { $runContext.StageResults.ContainsKey($_) } | ForEach-Object { ([string]$_).ToLowerInvariant() })) -Force
@@ -571,6 +573,8 @@ finally {
             [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers(); [System.GC]::Collect()
         } catch { }
     }
+    # the parts still have to say how they ended: this step's own record says how many follow (Get-SIRunHealthPart)
+    if ($Phase -eq 'discover') { $runContext | Add-Member -NotePropertyName PartsFollow -NotePropertyValue ([Math]::Max(1, [int]$global:SI_CollectRunInfo.Parts)) -Force }
     Invoke-SIQuietBlock {
         Send-SIRunHealthRow -RunContext $runContext `
                             -Phase 'End' `

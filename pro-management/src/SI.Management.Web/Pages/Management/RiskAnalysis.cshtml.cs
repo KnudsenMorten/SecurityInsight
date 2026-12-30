@@ -47,6 +47,7 @@ public sealed class RiskAnalysisModel(IRiskExecViews views, SI.Management.Web.Ch
             log.LogWarning(ex, "risk analysis executive view");
             Error = "The executive view could not be read from the Pro database right now. The reason is in the application log.";
             All = [];
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
         // the "Risk factors" appendix of the printed report: the same rows Risk Analysis writes as <name>.riskfactors.json,
         // built from the factor catalog in force (the web app does not read the engine's output folder)
@@ -60,7 +61,7 @@ public sealed class RiskAnalysisModel(IRiskExecViews views, SI.Management.Web.Ch
         if (View.Figures is { } f && f.TopAssets.Any(a => a.AssetId is not null))
         {
             try { AssetKeys = await views.AssetKeysAsync(f.TopAssets.Where(a => a.AssetId is not null).Select(a => a.AssetId!), ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "executive view asset keys"); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "executive view asset keys"); SI.Management.Web.Data.ExportSession.CouldNotRead("The CIs of the assets could not be read from the Pro database: " + ViewerError.Text(ex)); }
         }
     }
 

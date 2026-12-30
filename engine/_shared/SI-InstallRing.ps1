@@ -12,13 +12,18 @@
     written by every path that knows the ring:
       setup\Set-SIInstallRing.ps1   the command an admin (or a build script) runs -- also what the guided install and
                                     Bootstrap-ContainerAppJob.ps1 call
-      the updater job               whenever it resolves a ring (Invardia's manifest; the release map on the feed path)
+      the updater job               the ring Invardia has on record for this install (source 'record'), whenever Invardia names it
+
+    ONE RING, INVARDIA'S (framework RING-AUTHORITY-1): once the row says source 'record', no other writer replaces it -- not setup, not
+    the settings move, not the 'Update ring' setting. Only the Community route (its own choice) and Invardia's next answer do.
+    Every part that asks Invardia something by itself asks with that ring (Read-SIInvardiaGivenRing); an install that never got one
+    asks nothing by itself.
 
     WHICH RING a writer records -- Resolve-SIInstallRing:
       1. the ring the writer was GIVEN (-Ring on the command line; the ring the updater resolved)   source 'parameter' / 'updater'
       2. the admin's setting SI_UpdateRing (0-3) in the Pro database, else in the configuration       source 'setting'
       3. the ring in the install's resource-group name (rg-si-r1-pro-ca = 1; rg-si-prod-... = 3)     source 'resource-group'
-    Source 3 is derived, so it never replaces a row that is already there; 1 and 2 always write.
+    Source 3 is derived, so it never replaces a row that is already there; 1 and 2 write, but never over a row from Invardia's record.
 
     The web app's header reads, in order: the updater's state (UpdateState) > this row > the setting.
 
@@ -34,7 +39,8 @@ function Get-SIInstallRingStateName { 'Ring' }
 $script:SIUpdateRingSettingName = 'SI_UpdateRing'
 # DATA-SI3-B011 (3.1.112): 'move' -- the settings move recorded the ring the updater job carried (SI_UPDATER_RING) once, before
 # the release whose updater no longer reads that job value (container\updater\_shared\SI-UpdaterDataMove.ps1)
-$script:SIInstallRingSources = @('parameter', 'updater', 'move', 'setting', 'resource-group')
+# 'record' -- from Invardia's record, written by the updater
+$script:SIInstallRingSources = @('record', 'parameter', 'updater', 'move', 'setting', 'resource-group')
 
 function ConvertTo-SIUpdateRing {
     <#
@@ -67,7 +73,7 @@ function Resolve-SIInstallRing {
         updater resolved; -RingSource says which); -Setting = SI_UpdateRing; -ResourceGroupName = the install's resource
         group. Returns @{ Ring; Source; Weak; Problems } -- Ring $null = nothing known (write nothing).
     #>
-    param([AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move')][string]$RingSource = 'parameter', [AllowNull()]$Setting,
+    param([AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move', 'record')][string]$RingSource = 'parameter', [AllowNull()]$Setting,
           [AllowNull()][AllowEmptyString()][string]$ResourceGroupName)
     $problems = New-Object System.Collections.Generic.List[string]
     $given = ConvertTo-SIUpdateRing $Ring
@@ -111,21 +117,25 @@ function ConvertFrom-SIInstallRingJson {
 
 function Get-SIInstallRingSql {
     <#
-        The upsert. @Weak = 1 (a ring derived from a name) never replaces a row that is already there. Returns one row:
-        Written 1 / 0. Without cfg.InstallState (a database setup has not created yet) nothing is written (Written 0, NoTable 1).
+        The upsert. @Weak = 1 (a ring derived from a name) never replaces a row that is already there; @OverRecord = 0 never one
+        that comes from Invardia's record. Returns one row: Written 1 / 0, and Kept = the row's value when Invardia's record stayed.
+        Without cfg.InstallState (a database setup has not created yet) nothing is written (Written 0, NoTable 1).
     #>
     @'
 SET NOCOUNT ON;
 IF OBJECT_ID('cfg.InstallState') IS NULL
-    SELECT CAST(0 AS int) AS Written, CAST(1 AS int) AS NoTable;
+    SELECT CAST(0 AS int) AS Written, CAST(1 AS int) AS NoTable, CAST(NULL AS nvarchar(max)) AS Kept;
 ELSE
 BEGIN
     SET XACT_ABORT ON;
     BEGIN TRAN;
-    DECLARE @written int = 0;
-    IF EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name)
+    DECLARE @written int = 0, @have nvarchar(max), @kept nvarchar(max);
+    SELECT @have = Value FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name;
+    IF @@ROWCOUNT > 0
     BEGIN
-        IF @Weak = 0
+        IF @OverRecord = 0 AND (CASE WHEN ISJSON(@have) = 1 THEN JSON_VALUE(@have, '$.source') END) = N'record'
+            SET @kept = @have;
+        ELSE IF @Weak = 0
         BEGIN
             UPDATE cfg.InstallState SET Value = @Value, [Version] = NULL, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Name;
             SET @written = 1;
@@ -137,26 +147,29 @@ BEGIN
         SET @written = 1;
     END
     COMMIT;
-    SELECT @written AS Written, CAST(0 AS int) AS NoTable;
+    SELECT @written AS Written, CAST(0 AS int) AS NoTable, @kept AS Kept;
 END
 '@
 }
 
 function Save-SIInstallRing {
     <#
-        Writes the row. Returns @{ Written; Ring; Reason }. Throws only on a database error (the callers decide whether that
-        stops them -- every caller in the product treats it as a warning).
+        Writes the row. Returns @{ Written; Ring; Reason; Kept }. Throws only on a database error (the callers decide whether that
+        stops them -- every caller in the product treats it as a warning). A row from Invardia's record stays (Kept $true, Ring =
+        that ring) unless -Source is 'record' itself or -OverRecord is given.
     #>
     param([Parameter(Mandatory)]$Store, [Parameter(Mandatory)][int]$Ring, [string]$Channel = '', [Parameter(Mandatory)][string]$SetBy,
-          [string]$Source = '', [switch]$Weak, [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$Source = '', [switch]$Weak, [switch]$OverRecord, [datetime]$NowUtc = [datetime]::UtcNow)
     if ($Ring -lt 0 -or $Ring -gt 3) { throw ("{0} is not an update ring (0, 1, 2 or 3)" -f $Ring) }
     $json = ConvertTo-SIInstallRingJson -Ring $Ring -Channel $Channel -SetBy $SetBy -Source $Source -NowUtc $NowUtc
-    $rows = @(& $Store.Invoke (Get-SIInstallRingSql) ([ordered]@{ Name = (Get-SIInstallRingStateName); Value = $json; By = $SetBy; Weak = $(if ($Weak) { 1 } else { 0 }) }) 'reader' | ForEach-Object { $_ })
+    $rows = @(& $Store.Invoke (Get-SIInstallRingSql) ([ordered]@{ Name = (Get-SIInstallRingStateName); Value = $json; By = $SetBy; Weak = $(if ($Weak) { 1 } else { 0 }); OverRecord = $(if ($OverRecord -or $Source -ceq 'record') { 1 } else { 0 }) }) 'reader' | ForEach-Object { $_ })
     $row = $rows | Select-Object -First 1
     $get = { param($n) if ($row -is [System.Collections.IDictionary]) { $row[$n] } elseif ($row) { $row.$n } else { $null } }
-    if ($row -and [int](& $get 'NoTable') -eq 1) { return [pscustomobject]@{ Written = $false; Ring = $Ring; Reason = 'the Pro database has no cfg.InstallState yet (run setup first) -- nothing recorded' } }
-    if ($row -and [int](& $get 'Written') -eq 1) { return [pscustomobject]@{ Written = $true; Ring = $Ring; Reason = ('ring {0} recorded for this install ({1})' -f $Ring, $(if ($Source) { $Source } else { $SetBy })) } }
-    [pscustomobject]@{ Written = $false; Ring = $Ring; Reason = ('a ring is recorded already -- ring {0} from the resource-group name does not replace it' -f $Ring) }
+    if ($row -and [int](& $get 'NoTable') -eq 1) { return [pscustomobject]@{ Written = $false; Kept = $false; Ring = $Ring; Reason = 'the Pro database has no cfg.InstallState yet (run setup first) -- nothing recorded' } }
+    if ($row -and [int](& $get 'Written') -eq 1) { return [pscustomobject]@{ Written = $true; Kept = $false; Ring = $Ring; Reason = ('ring {0} recorded for this install ({1})' -f $Ring, $(if ($Source -ceq 'record') { 'from Invardia''s record' } elseif ($Source) { $Source } else { $SetBy })) } }
+    $stays = ConvertFrom-SIInstallRingJson ([string](& $get 'Kept'))
+    if ($stays) { return [pscustomobject]@{ Written = $false; Kept = $true; Ring = $stays.Ring; Reason = ('this install stays on ring {0}, the ring Invardia has on record for it{1} -- ask Invardia to change it' -f $stays.Ring, $(if ($stays.Ring -ne $Ring) { "; ring $Ring was not recorded" } else { '' })) } }
+    [pscustomobject]@{ Written = $false; Kept = $false; Ring = $Ring; Reason = ('a ring is recorded already -- ring {0} from the resource-group name does not replace it' -f $Ring) }
 }
 
 function Read-SIInstallRing {
@@ -168,10 +181,39 @@ function Read-SIInstallRing {
     ConvertFrom-SIInstallRingJson ([string]$(if ($row -is [System.Collections.IDictionary]) { $row['Value'] } else { $row.Value }))
 }
 
+function Read-SIInvardiaGivenRing {
+    <#
+        THE RING INVARDIA GAVE THIS INSTALL (0-3), the only ring a Pro install asks Invardia anything with by itself: the recorded row
+        when it comes from Invardia's record, else -- an install whose last update was made before the row held it -- the updater's own
+        state, when Invardia's record was the source of its last check. $null = Invardia never gave one, or has none on record.
+        -OwnForCommunity: an install recorded as Community keeps its own choice: the row as it is, else the 'Update ring' setting.
+        Throws when the database can not be read (never read as "none"; each caller then asks nothing and says so).
+    #>
+    param([Parameter(Mandatory)]$Store, [switch]$OwnForCommunity)
+    $val = @{}
+    $rows = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Name, Value FROM cfg.InstallState WHERE Name IN (N'Ring', N'UpdateState', N'Edition')" @{} 'reader' | ForEach-Object { $_ })
+    foreach ($row in $rows) {
+        if (-not $row) { continue }
+        if ($row -is [System.Collections.IDictionary]) { $val["$($row['Name'])"] = [string]$row['Value'] } else { $val["$($row.Name)"] = [string]$row.Value }
+    }
+    $own = ConvertFrom-SIInstallRingJson ([string]$val['Ring'])
+    if ($own -and $own.Source -ceq 'record') { return [int]$own.Ring }
+    $us = $null; if ("$($val['UpdateState'])".Trim()) { try { $us = $val['UpdateState'] | ConvertFrom-Json -ErrorAction Stop } catch { $us = $null } }
+    if ($us -and $us.PSObject.Properties['ringSource'] -and "$($us.ringSource)" -ceq 'record' -and $us.PSObject.Properties['code'] -and $us.code -and $us.code.PSObject.Properties['ring']) {
+        $r = ConvertTo-SIUpdateRing $us.code.ring
+        if ($null -ne $r) { return [int]$r }
+    }
+    if ($OwnForCommunity -and "$($val['Edition'])".Trim().Trim('"') -ieq 'community') {
+        if ($own) { return [int]$own.Ring }
+        return (Read-SIUpdateRingSetting -Store $Store)
+    }
+    $null
+}
+
 function Read-SIUpdateRingSetting {
     <# The admin's SI_UpdateRing at solution scope in the Pro database (0..3), or $null (not set, not a ring, or no table). #>
     param([Parameter(Mandatory)]$Store)
-    $rows = @(& $Store.Invoke "IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT ValueJson FROM cfg.Setting WHERE Name = @Name AND Scope = N'solution'" ([ordered]@{ Name = $script:SIUpdateRingSettingName }) 'reader' | ForEach-Object { $_ })
+    $rows = @(& $Store.Invoke "IF OBJECT_ID('cfg.Setting') IS NOT NULL SELECT ValueJson FROM cfg.Setting WHERE Name = @Name AND Scope = N'solution'" ([ordered]@{ Name = $(if ($script:SIUpdateRingSettingName) { $script:SIUpdateRingSettingName } else { 'SI_UpdateRing' }) }) 'reader' | ForEach-Object { $_ })
     $row = $rows | Select-Object -First 1
     if (-not $row) { return $null }
     $j = [string]$(if ($row -is [System.Collections.IDictionary]) { $row['ValueJson'] } else { $row.ValueJson })
@@ -184,9 +226,10 @@ function Invoke-SIRecordInstallRing {
     <#
         The one entry every writer calls: resolve the ring (Resolve-SIInstallRing; the database setting first, else
         -ConfigSetting = $global:SI_UpdateRing from the configuration), record it, say what happened. NEVER throws:
-        returns @{ Written; Ring; Source; Reason; Problems }.
+        returns @{ Written; Ring; Source; Reason; Problems }. A row from Invardia's record stays (Ring and Source then say that row);
+        -OverRecord: the Community route, whose own choice counts.
     #>
-    param([Parameter(Mandatory)]$Store, [AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move')][string]$RingSource = 'parameter',
+    param([Parameter(Mandatory)]$Store, [AllowNull()]$Ring, [ValidateSet('parameter', 'updater', 'move', 'record')][string]$RingSource = 'parameter', [switch]$OverRecord,
           [AllowNull()]$ConfigSetting, [AllowNull()][AllowEmptyString()][string]$ResourceGroupName, [string]$Channel = '',
           [Parameter(Mandatory)][string]$SetBy, [datetime]$NowUtc = [datetime]::UtcNow)
     $out = [pscustomobject]@{ Written = $false; Ring = $null; Source = ''; Reason = ''; Problems = @() }
@@ -200,8 +243,9 @@ function Invoke-SIRecordInstallRing {
             $out.Reason = ("no update ring is known here -- set {0} (0-3) on the Settings page, or run setup\Set-SIInstallRing.ps1 -Ring <0-3>" -f $script:SIUpdateRingSettingName)
             return $out
         }
-        $s = Save-SIInstallRing -Store $Store -Ring $r.Ring -Channel $Channel -SetBy $SetBy -Source $r.Source -Weak:([bool]$r.Weak) -NowUtc $NowUtc
+        $s = Save-SIInstallRing -Store $Store -Ring $r.Ring -Channel $Channel -SetBy $SetBy -Source $r.Source -Weak:([bool]$r.Weak) -OverRecord:$OverRecord -NowUtc $NowUtc
         $out.Written = $s.Written; $out.Reason = $s.Reason
+        if ($s.Kept) { $out.Ring = $s.Ring; $out.Source = 'record' }
     } catch {
         $out.Reason = ('the update ring could not be recorded: {0}' -f $_.Exception.Message)
     }

@@ -12,6 +12,7 @@
     missing-column text maps to 'missing-column' only with its switch on. Offline (seams) + one REAL SQL block (SI_TEST_LOCALSQL).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }

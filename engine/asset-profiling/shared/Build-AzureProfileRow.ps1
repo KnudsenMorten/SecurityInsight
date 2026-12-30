@@ -142,6 +142,8 @@ function Get-SIAzureSchema {
             $_
         }
     )
+    # the columns with a default (a customer's own column can have one)
+    $script:_SISchemaCache['AzureDefaultFields'] = @($script:_SISchemaCache['AzureEmitFields'] | Where-Object { $_.PSObject.Properties['default'] -and $null -ne $_.default -and "$($_.default)" -ne '' })
     return $schema
 }
 
@@ -584,6 +586,8 @@ function Build-SIAzureProfileRow {
         $val = Resolve-SIAzureSourceValue -Field $f -Meta $meta
         $row[$fname] = $val
     }
+    # no source gave a value: the default of the column
+    foreach ($f in $script:_SISchemaCache['AzureDefaultFields']) { if ($null -eq $row[[string]$f.name]) { $row[[string]$f.name] = $f.default } }
 
     # ---- Properties JSON envelope ----
     # properties bucket reorg. Was: {meta, collect:{azure, cmdb}}
@@ -609,11 +613,14 @@ function Build-SIAzureProfileRow {
     $parentTags  = @{}
     $parentNames = @{}
     $mgChain     = @()
+    $subTagsUnread = $false   # its subscription is not in what was read: its tags are not known, which is not the same as none
     $subIdForLookup = [string]$row['AzSubscriptionId']
     if (-not $subIdForLookup -and $resId -match '/subscriptions/([^/]+)') { $subIdForLookup = $matches[1] }
     if ($subIdForLookup) {
         try {
+            $subTagsUnread = $true
             $subScope = Get-SIAzureSubscriptionScope -SubscriptionId $subIdForLookup
+            $subTagsUnread = (-not $subScope)
             if ($subScope) {
                 if ($subScope.Tags -and $subScope.Tags.Count -gt 0) { $parentTags['subscription'] = $subScope.Tags }
                 if ($subScope.Name) { $parentNames['subscription'] = [string]$subScope.Name }
@@ -646,6 +653,11 @@ function Build-SIAzureProfileRow {
                 if ($parentNames.Count -gt 0) { Add-Member -InputObject $argBlob -MemberType NoteProperty -Name 'parentNames' -Value $parentNames -Force }
             } catch {}
         }
+    }
+
+    if ($subTagsUnread) {
+        if ($argBlob -is [System.Collections.IDictionary]) { $argBlob['subscriptionTagsNotRead'] = $true }
+        else { Add-Member -InputObject $argBlob -MemberType NoteProperty -Name 'subscriptionTagsNotRead' -Value $true -Force }
     }
 
     # ---- ParentMG_Structure flat column ----
@@ -743,6 +755,7 @@ function Build-SIAzureProfileRow {
     $rfHash = @{} + $row
     $rfHash['Verdict']  = $verdict
     $rfHash['Metadata'] = $meta
+    $rfHash['CmdbNeverRead'] = if ($Record.PSObject.Properties['CmdbNeverRead']) { $Record.CmdbNeverRead } else { $null }   # for Test-SICmdbOrphan only: never a column of the row
     $rf = Get-SIAzureRiskFactors -Record ([pscustomobject]$rfHash)
     foreach ($k in $rf.Keys) { $row[$k] = $rf[$k] }
 

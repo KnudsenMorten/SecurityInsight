@@ -109,10 +109,11 @@ public static class ServiceNowTeamBrief
             (map == false ? " Missing today: the mapping cannot be read." : "")));
         lines.Add(new(R, "role-import-result", null, "Read on sys_import_set_row (import_admin gives it on a standard instance) -- to read your import's result for each batch. Without it every run warns that the import result cannot be read."));
         var all = outputs.Select(o => o.Table).Append(statusTable).Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t!.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        const string NoRead = " Without read access to a table with rows, the rows are still sent, but every run says that SecurityInsight could not check whether they arrived. Without read access to the staging status table a sending can stop before its first row.";
         var scoped = all.Where(t => t.StartsWith("x_", StringComparison.OrdinalIgnoreCase)).ToList();
         lines.Add(new(R, "role-tables", null, scoped.Count > 0
-            ? "The role of your scoped application that its access controls (ACLs) use for read and create on " + string.Join(", ", scoped) + ". These tables belong to a scoped application, so the import roles alone do not open them."
-            : "Read and create on every staging table" + (all.Count > 0 ? " (" + string.Join(", ", all) + ")" : "") + " -- SecurityInsight writes the rows and reads one back after each page and each status row."));
+            ? "The role of your scoped application that its access controls (ACLs) use for read and create on " + string.Join(", ", scoped) + ". These tables belong to a scoped application, so the import roles alone do not open them." + NoRead
+            : "Read and create on every staging table" + (all.Count > 0 ? " (" + string.Join(", ", all) + ")" : "") + " -- SecurityInsight writes the rows and reads one back after each page and each status row." + NoRead));
 
         // ---- per staging table
         foreach (var o in outputs)

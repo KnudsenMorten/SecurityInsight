@@ -124,7 +124,35 @@ public static partial class JobRules
     public static string CronOf(string cron)
     {
         var c = Regex.Replace((cron ?? "").Trim(), @"\s+", " ");
-        return Cron().IsMatch(c) ? c : throw new ArgumentException("the schedule must be a 5-field cron expression (minute hour day month weekday), e.g. '0 3 * * *'");
+        if (!Cron().IsMatch(c)) throw new ArgumentException("the schedule must be a 5-field cron expression (minute hour day month weekday), e.g. '0 3 * * *'");
+        // the values too: Azure refuses a minute 61, but only later, in a job where nobody sees it
+        var parts = c.Split(' ');
+        for (var i = 0; i < 5; i++)
+        {
+            var (name, min, max) = CronFields[i];
+            if (!parts[i].Split(',').All(p => CronPartOk(p, min, max)))
+                throw new ArgumentException($"the {name} of the schedule must be {min} to {max} ('{parts[i]}' is not) -- the order is minute hour day month weekday, e.g. '0 3 * * *'");
+        }
+        return c;
+    }
+
+    private static readonly (string Name, int Min, int Max)[] CronFields = [("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12), ("weekday", 0, 7)];
+
+    /// PURE. One part of a cron field: * | n | a-b, each with an optional /step of 1 or more.
+    private static bool CronPartOk(string part, int min, int max)
+    {
+        var step = part.Split('/');
+        if (step.Length > 2 || (step.Length == 2 && !(int.TryParse(step[1], NumberStyles.None, CultureInfo.InvariantCulture, out var s) && s >= 1))) return false;
+        if (step[0] == "*") return true;
+        var ends = step[0].Split('-');
+        if (ends.Length > 2) return false;
+        var last = min;
+        foreach (var e in ends)
+        {
+            if (!int.TryParse(e, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n < last || n > max) return false;
+            last = n;
+        }
+        return true;
     }
 
     // Every trigger change below returns an ARM PATCH body with ONLY what changes -- { tags?, properties: { configuration:
@@ -144,25 +172,25 @@ public static partial class JobRules
         return Patch(cfg, tags, "Manual", new JsonObject { ["parallelism"] = sched["parallelism"]?.DeepClone() ?? 1, ["replicaCompletionCount"] = sched["replicaCompletionCount"]?.DeepClone() ?? 1 });
     }
 
-    /// The reverse: back to Schedule with the remembered cron (the tag is removed).
+    /// The reverse: back to Schedule with the remembered cron (the tag is emptied: Azure keeps a tag that is left out of a PATCH).
     public static JsonObject Enabled(JsonObject job)
     {
         var cfg = ConfigOf(job);
         var tags = TagsOf(job);
-        var cron = (string?)tags[DisabledCronTag] ?? throw new InvalidOperationException("this job was not disabled here: it has no remembered schedule -- set one with 'Change schedule'");
-        tags.Remove(DisabledCronTag);
-        return Patch(cfg, tags, "Schedule", ScheduleFrom(cfg["manualTriggerConfig"] as JsonObject, cron));
+        var cron = Remembered(tags) ?? throw new InvalidOperationException("this job was not disabled here: it has no remembered schedule -- set one with 'Change schedule'");
+        tags[DisabledCronTag] = "";
+        return Patch(cfg, tags, "Schedule", ScheduleFrom(cfg["manualTriggerConfig"] as JsonObject, cron));      // what stood in the job itself, as it was
     }
 
-    /// #269: Manual -> Schedule with the given cron (the remembered one is not needed and is removed).
+    /// #269: Manual -> Schedule with the given cron (the remembered one is not needed and is emptied).
     public static JsonObject Scheduled(JsonObject job, string cron)
     {
         var cfg = ConfigOf(job);
         if (string.Equals((string?)cfg["triggerType"], "Schedule", StringComparison.OrdinalIgnoreCase)) return WithCron(job, cron);
         if (string.Equals((string?)cfg["triggerType"], "Event", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("an event-triggered job is started by its queue -- it has no schedule");
         var tags = TagsOf(job);
-        tags.Remove(DisabledCronTag);
-        return Patch(cfg, tags, "Schedule", ScheduleFrom(cfg["manualTriggerConfig"] as JsonObject, cron));
+        if (tags.ContainsKey(DisabledCronTag)) tags[DisabledCronTag] = "";
+        return Patch(cfg, tags, "Schedule", ScheduleFrom(cfg["manualTriggerConfig"] as JsonObject, CronOf(cron)));
     }
 
     /// A scheduled job's new cron (its tags are not touched, so they are not in the body).
@@ -170,18 +198,21 @@ public static partial class JobRules
     {
         var cfg = ConfigOf(job);
         if (!string.Equals((string?)cfg["triggerType"], "Schedule", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("only a scheduled job has a schedule -- enable it first");
-        return Patch(cfg, null, "Schedule", ScheduleFrom(cfg["scheduleTriggerConfig"] as JsonObject, cron));
+        return Patch(cfg, null, "Schedule", ScheduleFrom(cfg["scheduleTriggerConfig"] as JsonObject, CronOf(cron)));
     }
 
     private static JsonObject ConfigOf(JsonObject job) =>
         job["properties"]?["configuration"] as JsonObject ?? throw new InvalidOperationException("the job has no configuration");
 
-    /// A copy of the job's tags (a PATCH replaces the tag set, so every existing tag is carried).
+    /// The remembered schedule; null when there is none (an empty tag is none).
+    private static string? Remembered(JsonNode? tags) => (string?)tags?[DisabledCronTag] is { } c && !string.IsNullOrWhiteSpace(c) ? c : null;
+
+    /// A copy of the job's tags, all of them carried. A PATCH merges: a tag goes by its value, never by leaving it out.
     private static JsonObject TagsOf(JsonObject job) => (job["tags"] as JsonObject)?.DeepClone() as JsonObject ?? new JsonObject();
 
     private static JsonObject ScheduleFrom(JsonObject? from, string cron) => new()
     {
-        ["cronExpression"] = CronOf(cron),
+        ["cronExpression"] = Cron().IsMatch(cron) ? cron : throw new ArgumentException("the schedule must be a 5-field cron expression (minute hour day month weekday), e.g. '0 3 * * *'"),
         ["parallelism"] = from?["parallelism"]?.DeepClone() ?? 1,
         ["replicaCompletionCount"] = from?["replicaCompletionCount"]?.DeepClone() ?? 1,
     };
@@ -236,7 +267,7 @@ public static partial class JobRules
         var cfg = j["properties"]?["configuration"];
         var image = j["properties"]?["template"]?["containers"] is JsonArray a && a.Count > 0 ? (string?)a[0]?["image"] : null;
         return new JobInfo((string?)j["name"] ?? "", (string?)cfg?["triggerType"] ?? "", (string?)cfg?["scheduleTriggerConfig"]?["cronExpression"],
-            (string?)j["tags"]?[DisabledCronTag], image, (string?)j["properties"]?["provisioningState"])
+            Remembered(j["tags"]), image, (string?)j["properties"]?["provisioningState"])
         {
             NightlySchedule = (string?)j["tags"]?[JobFlow.NightlyScheduleTag], NightlyRegion = (string?)j["tags"]?[JobFlow.NightlyRegionTag],
         };
@@ -247,6 +278,7 @@ public static partial class JobRules
 public sealed class ArmJobsClient : IJobsClient
 {
     private static readonly string[] Scopes = ["https://management.azure.com/.default"];
+    private const int MaxListPages = 200;
     private readonly HttpClient _http;
     private readonly TokenCredential _cred;
     private readonly JobsOptions _o;
@@ -266,15 +298,34 @@ public sealed class ArmJobsClient : IJobsClient
         if ((m == HttpMethod.Patch || m == HttpMethod.Put) && !JobRules.WriteApiVersionOk(_o.ApiVersion))
             throw new InvalidOperationException($"A change of a Container Apps job with api-version {_o.ApiVersion} is refused: every write uses {JobRules.MinWriteApiVersion} or newer (older versions drop a scale rule's identity).");
         var token = await _cred.GetTokenAsync(new TokenRequestContext(Scopes), ct);
-        using var req = new HttpRequestMessage(m, url);
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
-        if (body is not null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-        using var resp = await _http.SendAsync(req, ct);
+        HttpRequestMessage Request()
+        {
+            var r = new HttpRequestMessage(m, url);
+            r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
+            if (body is not null) r.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+            return r;
+        }
+        using var req = Request();
+        using var first = await SentAsync(req, m, ct);
+        HttpResponseMessage? second = null;
+        if (m == HttpMethod.Get && Busy(first.StatusCode))
+        {
+            // busy for a moment: a READ is asked once more, after the time Azure names (never longer than a person waits). A start or a
+            // change is never sent twice.
+            var wait = first.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(1);
+            await Task.Delay(wait < TimeSpan.Zero ? TimeSpan.Zero : wait > MaxBusyWait ? MaxBusyWait : wait, ct);
+            using var again = Request();
+            second = await SentAsync(again, m, ct);
+        }
+        using var asked = second;
+        var resp = second ?? first;
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
         {
             // #1252 (Invardia 2026-11-25): a start / change the web app may not make -- the one line that says what is missing
             if (resp.StatusCode == System.Net.HttpStatusCode.Forbidden && m != HttpMethod.Get) throw new InvalidOperationException(JobRules.NeedsQueueRight);
+            if (m == HttpMethod.Get && Busy(resp.StatusCode))
+                throw new InvalidOperationException($"the jobs and their runs could not be read: Azure is busy or not available just now (HTTP {(int)resp.StatusCode}) -- try again in a few minutes");
             var hint = resp.StatusCode == System.Net.HttpStatusCode.Forbidden
                 ? " -- the web app's identity needs Container Apps Jobs Reader on the resource group to list the jobs (the update gives it)"
                 : "";
@@ -282,6 +333,27 @@ public sealed class ArmJobsClient : IJobsClient
             throw new InvalidOperationException($"ARM {m} returned {(int)resp.StatusCode}{why}{hint}");
         }
         return string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
+    }
+
+    private static readonly TimeSpan MaxBusyWait = TimeSpan.FromSeconds(5);
+    private static bool Busy(System.Net.HttpStatusCode s) => s is System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.ServiceUnavailable
+        or System.Net.HttpStatusCode.BadGateway or System.Net.HttpStatusCode.GatewayTimeout;
+
+    /// A call Azure did not answer in time is said in words (every page that shows the jobs catches them); a change may have
+    /// arrived all the same, and that is said too. The person's own page that went away stays a cancel.
+    private async Task<HttpResponseMessage> SentAsync(HttpRequestMessage req, HttpMethod m, CancellationToken ct)
+    {
+        try { return await _http.SendAsync(req, ct); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            if (m == HttpMethod.Get) throw new InvalidOperationException("Azure did not answer in time -- try again in a few minutes");
+            throw new StartInDoubtException("Azure did not answer in time, so it is not known whether this was done -- look at the job before you try again");
+        }
+        catch (Exception ex) when (m != HttpMethod.Get && (ex is IOException || (ex is HttpRequestException h && !JobRequestQueue.NeverSent(h))))
+        {
+            ViewerError.Log?.LogWarning(ex, "Azure took a {Method} and gave no answer", m);
+            throw new StartInDoubtException("Azure's answer was lost, so it is not known whether this was done -- look at the job before you try again");
+        }
     }
 
     private async Task<JsonObject> GetJobAsync(string job, CancellationToken ct)
@@ -303,12 +375,21 @@ public sealed class ArmJobsClient : IJobsClient
         if (!_o.IsConfigured) return Array.Empty<JobInfo>();   // as NotConfiguredJobsClient (DATA-SI3-043)
         var list = new List<JobInfo>();
         string? url = $"{Base}?{V}";
-        for (var page = 0; url is not null && page < 20; page++)
+        var asked = new HashSet<string>(StringComparer.Ordinal);
+        for (var page = 0; url is not null; page++)
         {
+            // a part that was read already: the list goes round and has no end
+            // far more than an install can have, and half a list is never shown as the list
+            if (!asked.Add(url) || page >= MaxListPages) throw new InvalidOperationException("The list of jobs could not be read to its end: Azure keeps naming a next part. Not all jobs are known, so none are shown -- try again in a few minutes.");
             var node = await SendAsync(HttpMethod.Get, url, null, ct);
-            foreach (var j in node?["value"]?.AsArray() ?? new JsonArray()) if (j is JsonObject o) list.Add(JobRules.Map(o));
+            if (node?["value"] is not JsonArray part) throw new InvalidOperationException("The list of jobs could not be read: Azure's answer has no list in it.");
+            foreach (var j in part) if (j is JsonObject o) list.Add(JobRules.Map(o));
             url = (string?)node?["nextLink"];
-            if (url is not null && !url.StartsWith("https://management.azure.com/", StringComparison.OrdinalIgnoreCase)) url = null;
+            // the sign-in goes only to Azure's own host or one of its regions' over https (any port), and half a list is never shown as the list
+            if (!string.IsNullOrEmpty(url) && !(Uri.TryCreate(url, UriKind.Absolute, out var next) && next.Scheme == Uri.UriSchemeHttps && next.UserInfo.Length == 0
+                && (next.Host.Equals("management.azure.com", StringComparison.OrdinalIgnoreCase) || next.Host.EndsWith(".management.azure.com", StringComparison.OrdinalIgnoreCase))))
+                throw new InvalidOperationException("The list of jobs could not be read: Azure named a next part at another address.");
+            if (string.IsNullOrEmpty(url)) url = null;
         }
         return list.Where(j => string.IsNullOrEmpty(_o.NamePrefix) || j.Name.StartsWith(_o.NamePrefix, StringComparison.OrdinalIgnoreCase))
                    .OrderBy(j => j.Name, StringComparer.Ordinal).ToList();

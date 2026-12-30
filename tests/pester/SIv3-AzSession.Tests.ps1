@@ -348,6 +348,20 @@ Describe 'an expected not-found in a create-if-missing probe is one info line, n
         $lines[1] | Should -Match '^\s*\[INFO\] The database ''db-x'' was not found'
         ($lines -join "`n") | Should -Not -Match 'stack|error    :|context  :'
     }
+    It 'a resource group that is not there yet, asked for with -ErrorAction Stop: the caller gets the error, no error block is printed; a refusal is still shown in full' {
+        . (Join-Path $script:SIRoot 'setup\_shared\SI-SetupNaming.ps1')
+        $global:Error.Clear()
+        $lines = New-Object System.Collections.Generic.List[string]
+        $seams = Get-SIInstallDefaultSeams
+        $seams['Print'] = { param($t, $c) $lines.Add([string]$t) }.GetNewClosure()
+        $ctx = @{ Seams = $seams; StateDirectory = $null }
+        $seams['Az'] = { param($Command, $Arguments) throw "Provided resource group 'rg-new' does not exist." }
+        (Get-SIInstallGroupState -Ctx $ctx -Name 'rg-new').State | Should -Be 'missing'
+        ($lines -join "`n") | Should -Not -Match 'stack|error    :|context  :'
+        $seams['Az'] = { param($Command, $Arguments) throw 'HTTP 403 AuthorizationFailed' }
+        (Get-SIInstallGroupState -Ctx $ctx -Name 'rg-new').State | Should -Be 'unknown'
+        ($lines -join "`n") | Should -Match 'error    : .*AuthorizationFailed'
+    }
     It 'any other swallowed error is still shown in full' {
         $global:Error.Clear()   # $Error holds at most 256: the count is taken from empty
         $lines = New-Object System.Collections.Generic.List[string]

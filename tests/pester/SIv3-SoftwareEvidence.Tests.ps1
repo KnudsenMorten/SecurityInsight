@@ -24,6 +24,7 @@
     PS 5.1 / 7. SQL part on the test runner's SQL Server (skipped without SI_TEST_LOCALSQL). Nothing is sent anywhere.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -720,7 +721,7 @@ Describe 'the schema: additive, and on a real SQL Server' {
                 try { [void](& $master "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
             }
         }
-        It 'the evidence read at a large install''s size: every device''s whole inventory, read 100 devices at a time -- each read a seek by device, the time and calls measured' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
+        if ($env:SI_TEST_SCALE -eq '1') { It 'the evidence read at a large install''s size: every device''s whole inventory, read 100 devices at a time -- each read a seek by device, the time and calls measured' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
             # SI_BENCH_EV_DEVICES devices (default 1,000) x SI_BENCH_EV_ROWS evidence rows each (default 600: 300 software x 2 paths),
             # read as Risk Analysis reads them (Add-RASoftwareEvidence: groups of 100 devices)
             $devs = 1000; $per = 600
@@ -792,6 +793,6 @@ END
             } finally {
                 try { [void](& $master "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
             }
-        }
+        } }
     }
 }

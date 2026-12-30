@@ -57,13 +57,16 @@ function Get-SIJobTriggerRecordSql {
 # #1672: the engine acts only on its own jobs (engine\_shared\SI-EngineJobScope.ps1) -- loaded at this file's scope
 if (-not (Get-Command -Name Test-SIEngineJobInScope -ErrorAction SilentlyContinue)) { $__sijs = Join-Path $PSScriptRoot 'SI-EngineJobScope.ps1'; if (Test-Path -LiteralPath $__sijs) { . $__sijs } }
 
+# the person who asked must still have the right when it is carried out (cfg.AccessAssignment) -- loaded at this file's scope
+if (-not (Get-Command -Name Get-SIPersonRight -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-PersonRight.ps1') }
+
 function Get-SIJobTriggerDecision {
     <#
         PURE. Is request -Request (RequestId, JobName, Action, Cron, AgeMinutes) one this runner may apply? -Installed: the
         install's job names (ARM, the runner's resource group). @{ Ok; Outcome = '' | refused | expired; Why }.
     #>
     param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @(), [int]$MaxAgeHours = $script:SIJobTriggerMaxAgeHours,
-          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = as before
+          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = not asked
           $Scope = $null)
     $job = [string]$Request.JobName; $act = [string]$Request.Action; $cron = [string]$Request.Cron
     $age = 0; [void][int]::TryParse([string]$Request.AgeMinutes, [ref]$age)
@@ -114,26 +117,46 @@ function Invoke-SIJobTriggerRequests {
         return @()
     }
     # #1672: the engine's job scope, read ONCE and only when a request would be applied (a refused or expired request makes no
-    # ARM call at all) -- a list that cannot be read in full refuses nothing (as before)
+    # ARM call at all) -- with a list that cannot be read in full a job that can't be judged is refused, and the person reads why
     $scope = $null; $scopeRead = [bool]@($OnlyJobs).Count
     foreach ($r in $rows) {
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } else { $r.$n } }
         $req = [pscustomobject]@{ RequestId = & $get 'RequestId'; JobName = [string](& $get 'JobName'); Action = [string](& $get 'Action'); Cron = [string](& $get 'Cron')
-                                  RequestedBy = [string](& $get 'RequestedBy'); AgeMinutes = & $get 'AgeMinutes' }
+                                  RequestedBy = [string](& $get 'RequestedBy'); AgeMinutes = & $get 'AgeMinutes'; RequestedUtc = & $get 'RequestedUtc' }
         # (the statement filters already; checked again here -- a left row is never applied nor recorded by this caller)
         if (@($ExceptJobs) -contains $req.JobName) { continue }
         if (@($OnlyJobs).Count -and @($OnlyJobs) -notcontains $req.JobName) { continue }
         $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope
         if ($d.Ok -and -not $scopeRead) {
-            $scopeRead = $true
+            $scopeRead = $true; $scopeWhy = 'the list of jobs is not whole'
             try {
-                $lst = & $Arm 'GET' $Base.TrimEnd('/') $null
-                if ($lst -and -not "$(Get-SIEngineJobField $lst 'nextLink')".Trim() -and (Get-Command -Name Get-SIEngineJobScope -ErrorAction SilentlyContinue)) {
-                    $scope = Get-SIEngineJobScope -Jobs @(Get-SIEngineJobField $lst 'value') -OwnJob $OwnJob
-                    if (-not $scope.Ok) { & $Log 'INFO' ('job trigger requests: the engine''s own jobs are not known ({0}) -- every install job is taken as before' -f $scope.Why); $scope = $null }
+                # EVERY page: Azure gives 20 jobs a page, and -Arm takes a nextLink as its path (Invoke-SIArm), as List in SI-JobFlow.ps1 does.
+                # A page that does not come, or no end after 50 pages = the list is not whole
+                $all = New-Object System.Collections.Generic.List[object]; $next = $Base.TrimEnd('/'); $pages = 0
+                while ($next -and $pages -lt 50) {
+                    $lst = & $Arm 'GET' $next $null; $pages++
+                    if (-not $lst) { break }
+                    foreach ($v in @(Get-SIEngineJobField $lst 'value')) { if ($null -ne $v) { $all.Add($v) } }
+                    $next = "$(Get-SIEngineJobField $lst 'nextLink')".Trim()
                 }
-            } catch { $scope = $null }
-            if ($null -ne $scope) { $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope }
+                if (-not $next -and (Get-Command -Name Get-SIEngineJobScope -ErrorAction SilentlyContinue)) {
+                    $scope = Get-SIEngineJobScope -Jobs $all.ToArray() -OwnJob $OwnJob
+                }
+            } catch { $scope = $null; $scopeWhy = 'the list of jobs could not be read: {0}' -f (([string]$_.Exception.Message) -split "`n")[0] }
+            if ($null -eq $scope) { $scope = [pscustomobject]@{ Ok = $false; PrincipalId = ''; Own = @(); Kept = @(); Why = $scopeWhy } }
+            if (-not $scope.Ok) { & $Log 'WARN' ('job trigger requests: SecurityInsight''s own jobs are not known ({0}) -- a change of a job that could not be checked is refused' -f $scope.Why) }
+            $d = Get-SIJobTriggerDecision -Request $req -Installed $Installed -Scope $scope
+        }
+        # the times of a job are an Admin's (Operations > Jobs): the person who asked is looked up again now. Can't be read = the
+        # request waits for the next run (and expires after a day, as every other)
+        if ($d.Ok) {
+            try { $pr = Get-SIPersonRight -Invoke $Invoke -Person $req.RequestedBy -Role 'Admin' -AskedAt $req.RequestedUtc }
+            catch {
+                & $Log 'WARN' ('job trigger request {0} by {1}: not carried out in this run -- the Access page''s table could not be read ({2}), so it is not known whether they still have the right; it waits for the next run' -f $req.RequestId, $req.RequestedBy, (([string]$_.Exception.Message) -split "`n")[0])
+                continue
+            }
+            if ($pr.Answer -eq 'no') { $d = @{ Ok = $false; Outcome = 'refused'; Why = ('not changed: {0}. An Admin can ask for it again on Operations > Jobs' -f $pr.Why) } }
+            elseif ($pr.Answer -eq 'unknown') { & $Log 'INFO' ('job trigger request {0} by {1}: carried out as it was asked for -- whether they still have the right is not known here ({2})' -f $req.RequestId, $req.RequestedBy, $pr.Why) }
         }
         $outcome = $d.Outcome; $detail = $d.Why
         if ($d.Ok) {

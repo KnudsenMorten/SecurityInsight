@@ -8,6 +8,7 @@
       * nothing is left behind: it runs twice on one connection.
     3.1.122's text is tests\fixtures\task-links\carry-check.3.1.122.sql.txt. The large one is SIv3-TaskLinksOnePassScale (tag Scale). NO EMOJI IN THIS FILE.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:HasSql = [bool]$env:SI_TEST_LOCALSQL; $script:Sorts = @(@{ Sort = '' }, @{ Sort = 'Danish_Norwegian_CI_AS' }) }
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

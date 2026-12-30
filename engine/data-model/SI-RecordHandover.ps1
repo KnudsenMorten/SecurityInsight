@@ -413,6 +413,8 @@ function Publish-SIRecordHandover {
         # before the others have written their part -- the asset-drop guard does not judge it (never a false hold).
         # #874: a slice whose close is deferred is closed with the others by its starter, which judges the whole collection.
         if ($Slices -gt 1 -and -not $DeferClose) { $runClose | Add-Member -NotePropertyName Judge -NotePropertyValue $false -Force }
+        # one process publishes every part's records: this close is the whole collection, also in a job that was given several parts
+        elseif ($Slices -le 1) { $runClose | Add-Member -NotePropertyName Judge -NotePropertyValue $true -Force }
     } catch { $runClose = $null }
     # #1089: THE TAGS EVERY AZURE RECORD INHERITS -- the producer read them once for the collection and handed them over
     # beside the records (SI-CollectParts.ps1); attached here to every merged azure record (Publish-SIRecords ->
@@ -493,11 +495,12 @@ function Publish-SIRecordHandover {
     # #1602: a close whose feeds were all read short (no pin at all) still runs -- it reports the short reads
     $shortOnly = $false
     if ($runClose -and (Get-Command -Name Get-SIRecordShortReads -ErrorAction SilentlyContinue)) { $shortOnly = (@(Get-SIRecordShortReads -Close $runClose).Count -gt 0) }
-    if ($runClose -and ($runClose.Pins.Count -gt 0 -or [int]$runClose.Failed -gt 0 -or $shortOnly)) {
+    # (a run that brought nothing at all has no pin either: it is closed too, so that it says which source gave nothing)
+    if ($runClose) {
         $closeSql = $SqlInvoke
         if (-not $closeSql -and (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { $closeSql = New-SIRecordSqlInvoke }
         $ct = [datetime]::UtcNow; if ($RunContext -and $RunContext.CollectionTime) { $ct = [datetime]$RunContext.CollectionTime }
-        if ($closeSql) { $closeRes = Complete-SIRecordFeeds -Close $runClose -Invoke $closeSql -CollectionTime $ct; $closed = -not [bool]$closeRes.Held }
+        if ($closeSql) { $closeRes = Complete-SIRecordFeeds -Close $runClose -Invoke $closeSql -CollectionTime $ct; $closed = $(if ($runClose.Pins.Count -gt 0 -or [int]$runClose.Failed -gt 0 -or $shortOnly) { -not [bool]$closeRes.Held } else { $null }) }
     }
     Write-SIRecordHandoverExportWarning -ExportFailed $exportFailed -RunId $RunId
     [pscustomobject]@{ Buckets = $byBucket.Count; Records = $total; Failed = $failed; SqlFailed = $sqlFailed; ExportFailed = $exportFailed; Closed = $closed }
@@ -530,7 +533,8 @@ function ConvertTo-SIRecordFeedCloseData {
     $ex = [ordered]@{}
     if ($Close.PSObject.Properties['Expected'] -and $null -ne $Close.Expected) { $ex = ConvertTo-SIRecordExpectedData -Expected $Close.Expected }
     [ordered]@{ Engine = [string]$Close.Engine; Pins = @($Close.Pins | ForEach-Object { [string]$_ }); Feeds = @(@($Close.Feeds.Keys) | ForEach-Object { [string]$_ })
-                Incomplete = @(@($Close.Incomplete.Keys) | ForEach-Object { [string]$_ }); Failed = [int]$Close.Failed; PinFeed = $pf; Expected = $ex }
+                Incomplete = @(@($Close.Incomplete.Keys) | ForEach-Object { [string]$_ }); Failed = [int]$Close.Failed; PinFeed = $pf; Expected = $ex
+                Asked = @($(if ($Close.PSObject.Properties['Asked'] -and $null -ne $Close.Asked) { $Close.Asked.Keys } else { @() }) | ForEach-Object { [string]$_ }) }
 }
 
 function Merge-SIRecordFeedCloses {
@@ -541,12 +545,14 @@ function Merge-SIRecordFeedCloses {
     #>
     param([string]$Engine = '', [AllowEmptyCollection()][object[]]$Closes = @(), [int]$Missing = 0)
     $c = [pscustomobject]@{ Engine = ([string]$Engine).Trim().ToLowerInvariant(); Pins = (New-Object System.Collections.Generic.List[string])
-                            Feeds = @{}; Incomplete = @{}; Failed = [Math]::Max(0, $Missing); PinFeed = @{}; Expected = @{} }
+                            Feeds = @{}; Incomplete = @{}; Failed = [Math]::Max(0, $Missing); PinFeed = @{}; Expected = @{}; Asked = @{}
+                            Judge = $true }   # the whole collection, whatever number of parts the job was given (SI_SHARD_COUNT)
     foreach ($x in @($Closes)) {
         if ($null -eq $x) { continue }
         foreach ($p in @($x.Pins)) { if ($p) { $c.Pins.Add([string]$p) } }
         foreach ($f in @($x.Feeds)) { if ($f) { $c.Feeds[[string]$f] = $true } }
         foreach ($f in @($x.Incomplete)) { if ($f) { $c.Incomplete[[string]$f] = $true } }
+        foreach ($a in @(if ($x -is [System.Collections.IDictionary]) { $x['Asked'] } elseif ($x.PSObject.Properties['Asked']) { $x.Asked })) { if ($a) { $c.Asked[[string]$a] = $true } }
         $c.Failed = [int]$c.Failed + [int]$x.Failed
         # #1602: the sources' own count per feed (every process carries the same discovery's counts)
         $xe = if ($x -is [System.Collections.IDictionary]) { $x['Expected'] } elseif ($x.PSObject.Properties['Expected']) { $x.Expected } else { $null }
@@ -662,6 +668,12 @@ function Invoke-SIRecordsInProcesses {
                 else { Write-Warning '[parts] the run''s records could not be closed: no database is configured here.' }
             }
             if ($cr) { $closed = -not [bool]$cr.Held }
+        }
+        elseif (-not $Complete) {
+            # nothing came at all: say which source gave nothing
+            if (-not (Get-Command -Name Write-SIRecordMissingFeeds -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-RecordSql.ps1') }
+            $sql = New-SIRecordSqlInvoke
+            if ($sql) { Write-SIRecordMissingFeeds -Close $close -Invoke $sql -CollectionTime $CollectionTime }
         }
     } catch { Write-Warning ('[parts] the run''s records could not be closed -- {0}. The collection counts as not complete.' -f $_.Exception.Message); $closed = $false }
     [pscustomobject]@{ Processes = $Processes; Buckets = $buckets; Records = $records; Failed = ($failed + $missing); ExportFailed = $exportFailed; Closed = $closed; ExitCode = $exit }

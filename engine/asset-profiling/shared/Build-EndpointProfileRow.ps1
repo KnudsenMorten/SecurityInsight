@@ -110,6 +110,8 @@ function Get-SIEndpointSchema {
             $_
         }
     )
+    # the columns with a default (a customer's own column can have one)
+    $script:_SISchemaCache['EndpointDefaultFields'] = @($script:_SISchemaCache['EndpointEmitFields'] | Where-Object { $_.PSObject.Properties['default'] -and $null -ne $_.default -and "$($_.default)" -ne '' })
     return $schema
 }
 
@@ -1168,6 +1170,8 @@ function Build-SIEndpointProfileRow {
         }
         $row[$fname] = $val
     }
+    # no source gave a value: the default of the column
+    foreach ($f in $script:_SISchemaCache['EndpointDefaultFields']) { if ($null -eq $row[[string]$f.name]) { $row[[string]$f.name] = $f.default } }
 
     $row['Properties'] = $properties
 
@@ -1242,6 +1246,7 @@ function Build-SIEndpointProfileRow {
     $rfHash = @{} + $row
     $rfHash['Verdict']  = $verdict
     $rfHash['Metadata'] = $meta
+    $rfHash['CmdbNeverRead'] = if ($Record.PSObject.Properties['CmdbNeverRead']) { $Record.CmdbNeverRead } else { $null }   # for Test-SICmdbOrphan only: never a column of the row
     $rf = Get-SIEndpointRiskFactors -Record ([pscustomobject]$rfHash)
     foreach ($k in $rf.Keys) { $row[$k] = $rf[$k] }
 

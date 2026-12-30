@@ -17,7 +17,11 @@ public sealed record TierChip(string Value, string Label, long Count, bool On, s
 /// for it (not committed yet) and the rules moved to it.
 /// </summary>
 public sealed record TierTile(string Tier, string Label, long Count, bool On, string Href, IReadOnlyList<TierChip> SetBy, IReadOnlyList<TierChip> Classes,
-    long NotRecorded, int StagedIn, int StagedOut, int StagedExclusions, IReadOnlyList<string> MovedRules);
+    long NotRecorded, int StagedIn, int StagedOut, int StagedExclusions, IReadOnlyList<string> MovedRules)
+{
+    /// False = the counts could not be read: the tile says "not known", never 0.
+    public bool Known { get; init; } = true;
+}
 
 /// <summary>
 /// What a row's drawer shows (Pages/Tiers/_TierPanel.cshtml) -- as a fragment beside the grid, or on the plain page under
@@ -386,7 +390,7 @@ public sealed class IndexModel : SI.Management.Web.Pages.Cis.IndexModel
                 Chips(CiTierCount.SetByFacet, "tiersetby", setBy, v => CiColumns.TierSetByText(v)),
                 Chips(CiTierCount.ClassFacet, "class", classes, ClassLabel),
                 mine.Where(c => c.Facet == CiTierCount.SetByFacet && c.Value.Length == 0).Sum(c => c.N),
-                StagedInto(tier), StagedOutOf(tier), StagedExclusionsIn(tier), MovedRulesIn(tier).ToList()));
+                StagedInto(tier), StagedOutOf(tier), StagedExclusionsIn(tier), MovedRulesIn(tier).ToList()) { Known = TilesError is null });
         }
         return tiles;
     }

@@ -209,7 +209,7 @@ public sealed class BackupsModel : PageModel
                     }).ToArray()),
                 };
                 var title = $"Restore {chosen.Count} record(s) from backup #{BackupId} ({b.TakenUtc:yyyy-MM-dd HH:mm} UTC)";
-                var id = await _approvals.RequestAsync(ConfigApproval.Restore, title, payload.ToJsonString(), why, Me, AuditScope.Current?.CorrelationId, ct);
+                var id = await _approvals.RequestAsync(ConfigApproval.Restore, title, payload.ToJsonString(), why, User, AuditScope.Current?.CorrelationId, ct);
                 return Back($"Sent for approval (request #{id}): another SuperAdmin approves or rejects it on this page. Nothing has changed yet.", true);
             }
             foreach (var x in items)
@@ -235,8 +235,8 @@ public sealed class BackupsModel : PageModel
         var req = await _approvals.FindAsync(ApprovalId, ct);
         if (AuditScope.Current is { } a) { a.Target = "/Admin/Backups/approval/" + ApprovalId.ToString(CultureInfo.InvariantCulture); a.Reason = Note; a.AfterJson = JsonSerializer.Serialize(new { approve = Approve, kind = req?.Kind, requestedBy = req?.RequestedBy }); }
         if (req is null || req.Kind != ConfigApproval.Restore) return Refused("that request does not exist");
-        if (!req.MayDecide(Me, DateTime.UtcNow)) return Refused(string.Equals(req.RequestedBy, Me, StringComparison.OrdinalIgnoreCase) ? "you asked for it -- another SuperAdmin decides" : "it is no longer waiting (decided or expired)");
-        if (!await _approvals.DecideAsync(req.Id, Approve, Me, string.IsNullOrWhiteSpace(Note) ? null : Note.Trim(), ct)) return Refused("it was decided or expired in the meantime");
+        if (req.WhyNot(User, Approve, DateTime.UtcNow) is { } whyNot) return Refused(whyNot);
+        if (!await _approvals.DecideAsync(req.Id, Approve, User, string.IsNullOrWhiteSpace(Note) ? null : Note.Trim(), ct)) return Refused("it was decided or expired in the meantime");
         if (!Approve) { await _approvals.SetOutcomeAsync(req.Id, "rejected", "rejected by " + Me, ct); return Back($"Rejected: request #{req.Id} of {req.RequestedBy}. Nothing was restored.", true); }
         var payload = JsonNode.Parse(req.PayloadJson) as JsonObject;
         var backupId = payload?["backupId"]?.GetValue<long>();

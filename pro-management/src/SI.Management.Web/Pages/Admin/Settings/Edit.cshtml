@@ -107,6 +107,7 @@
             <input type="hidden" name="KeyVaultSecretName" value="@Model.KeyVaultSecretName" />
             <input type="hidden" name="Reason" value="@Model.Reason" />
             <input type="hidden" name="ReadVersions" value="@Model.ReadVersions" />
+            @if (risky) { <input type="hidden" name="SecondYes" value="@SI.Management.Web.Guards.GuardSwitches.SecondYes" /> }
             <button type="submit">@(risky ? "Save anyway" : "Save")</button>
             <a class="button secondary" href="@Url.Page("Edit", new { name = s.Name, scope = Model.Scope })">Back to the form</a>
         </form>
@@ -152,6 +153,7 @@ else
                 {
                     case "bool":
                         <select id="val" name="ValueText">
+                            @if (Model.ValueText is not ("true" or "false")) { <option value="" selected="selected" disabled="disabled">not set</option> }
                             <option value="true" selected="@(Model.ValueText == "true")">true</option>
                             <option value="false" selected="@(Model.ValueText == "false")">false</option>
                         </select>

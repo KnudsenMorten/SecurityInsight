@@ -285,7 +285,7 @@ function Get-SIContainerUpdateGuidance {
         return @(("Updates: the updater job '{0}' rolls these containers to the version your update ring approves -- nothing to run." -f $UpdaterJob.Trim()))
     }
     @(
-        'Updates: this install has no updater job yet -- run .\setup\Install-SIUpdaterJob.ps1 once; the job then keeps the containers on your update ring by itself (Pro and Community alike).'
+        'Updates: this install has no updater job yet -- run the install command of SecurityInsight again (its two lines; what is there is kept) and it is made; the job then keeps the containers on your update ring by itself (Pro and Community alike).'
     )
 }
 

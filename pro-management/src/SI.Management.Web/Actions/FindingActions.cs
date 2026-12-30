@@ -108,6 +108,12 @@ public sealed class ActionForm
 /// The result of one finding: done, or refused and why.
 public sealed record FindingActionResult(string FindingId, string? AssetName, string? Title, bool Done, string? Why)
 {
+    /// The finding is not there any more (read without the person's limit): it is left out, and stops nothing for the others.
+    public bool Gone { get; init; }
+
+    /// One of the choice that the person may not see: only that there is one, never which.
+    public static FindingActionResult NotNamed() => new("", "One of your choice", "not named", false, "it could not be used");
+
     public static FindingActionResult Ok(GovernanceTarget t, string? note = null) => new(t.Finding.FindingId, t.Finding.AssetName, t.Finding.Title, true, note);
     public static FindingActionResult No(GovernanceTarget t, string why) => new(t.Finding.FindingId, t.Finding.AssetName, t.Finding.Title, false, why);
 }

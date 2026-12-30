@@ -24,6 +24,10 @@
         daily job flow (no timer of its own) stays that way: the producer joins the flow in its place.
       * NEVER TWO SCHEDULES: the old job loses its timer before the producer gets one. Any failure: the jobs this run
         created are removed again, the old job runs on as before, one line says why, and the next update tries again.
+      * STOPPED HALFWAY (Azure answered nothing any more after the old job lost its timer): the producer carries the mark
+        si-queue-switch=open from its creation until it gets the timer. The next update sees the mark and finishes the switch, or
+        gives the old job its timer back. Without the mark nobody is switched on: a person may have switched the producer off.
+        The mark is taken away by sending it EMPTY: Azure keeps a tag that is left out of a PATCH. Only the value "open" counts.
       * Never throws; -WhatIf: the plan only, no Azure call at all.
 
     NO az CLI, no PowerShell module: every call is ARM REST through ONE seam (the queue too -- SI #1268),
@@ -41,6 +45,7 @@ if (-not (Get-Command Get-SIEngineQueueGiveCondition -ErrorAction SilentlyContin
 # the PATCH of a job's trigger reads and writes in the schema the jobs were listed in (SI-FastRoll.ps1, live 2026-10-06)
 $script:SIKedaConvertArmApi = '2025-07-01'
 $script:SIKedaConvertDefaultMaxReplicas = 30   # Bootstrap's -KedaMaxReplicas default
+$script:SIKedaConvertOpenTag = 'si-queue-switch'
 
 function Get-SIKedaConvertProp {
     <# PURE. A property of a parsed ARM object, $null when absent (never throws on a missing level). #>
@@ -52,6 +57,17 @@ function Get-SIKedaConvertProp {
         $pp = $o.PSObject.Properties[$p]; if (-not $pp) { return $null }; $o = $pp.Value
     }
     $o
+}
+
+function Get-SINewJobSecretsWithoutValue {
+    <#
+        PURE. The names of the secrets a job about to be made (-Body, its ARM body) would get EMPTY: no Key Vault reference and
+        no value. Azure can answer the list of secrets with 200 and leave a value out; a job made from that fails later, and
+        nobody knows why. None = @().
+    #>
+    param([Parameter(Mandatory)][AllowNull()]$Body)
+    @(Get-SIKedaConvertProp $Body @('properties', 'configuration', 'secrets') | Where-Object { $_ -and -not [string](Get-SIKedaConvertProp $_ @('keyVaultUrl')) -and -not [string](Get-SIKedaConvertProp $_ @('value')) } |
+        ForEach-Object { [string](Get-SIKedaConvertProp $_ @('name')) } | Select-Object -Unique)
 }
 
 function ConvertTo-SIKedaConvertEnvArgs {
@@ -109,8 +125,10 @@ function Get-SIKedaConvertPlan {
         PURE. What the update does per parts engine, from the job list (ARM shape) and the customer's settings:
           convert -- caj-si-<engine> runs as one job; it moves to producer + workers
           keep    -- it stays as it is (Reason says why, in plain words)
+          finish  -- a switch of an update before stopped halfway (the producer's mark): it is finished now
+          back    -- the same, but it can't be finished (no worker, or queue scaling is switched off): the old job gets its timer back
         An engine with no job of its own, or already on producer + worker, gives a 'keda' row (nothing to do).
-        Returns @(@{ Engine; Action = convert | keep | keda; Job; Reason; AuthMode; Identity; StorageAccount; Cron; Trigger }).
+        Returns @(@{ Engine; Action = convert | keep | keda | finish | back; Job; Reason; AuthMode; Identity; StorageAccount; Cron; Trigger; HalfSeen (half a move without our mark is there: it is reported, nothing is changed) }).
     #>
     param([object[]]$Jobs = @(), [hashtable]$Globals = @{}, [string]$UpdaterUseKeda)
     $byName = @{}
@@ -120,13 +138,28 @@ function Get-SIKedaConvertPlan {
     foreach ($e in @($script:SIKedaPartsEngines)) {
         $plainName = "caj-si-$e"; $plain = $byName[$plainName]
         $hasP = $byName.ContainsKey("caj-si-$e-producer"); $hasW = $byName.ContainsKey("caj-si-$e-worker")
-        $row = [ordered]@{ Engine = $e; Action = 'keep'; Job = $plainName; Reason = ''; AuthMode = ''; Identity = $null; StorageAccount = ''; Cron = ''; Trigger = '' }
+        $row = [ordered]@{ Engine = $e; Action = 'keep'; Job = $plainName; Reason = ''; AuthMode = ''; Identity = $null; StorageAccount = ''; Cron = ''; Trigger = ''; HalfSeen = $false }
         if (-not $plain) {
             $row.Action = 'keda'
             $row.Reason = $(if ($hasP -and $hasW) { 'already runs as a producer and queue-scaled workers' } elseif ($hasP -or $hasW) { 'has only half of the producer and worker -- run the container setup again to complete it' } else { 'not installed' })
             $rows.Add([pscustomobject]$row); continue
         }
-        if ($hasP -or $hasW) { $row.Reason = 'runs as a scheduled job and has a producer or worker beside it -- left as it is; run the container setup again to settle it'; $rows.Add([pscustomobject]$row); continue }
+        $prod = $byName["caj-si-$e-producer"]
+        if ($hasP -and [string](Get-SIKedaConvertProp $prod @('tags', $script:SIKedaConvertOpenTag)) -eq 'open' -and (Test-SIBootstrapJobIsSI -Job $plain)) {
+            $row.Trigger = [string](Get-SIKedaConvertProp $plain @('properties', 'configuration', 'triggerType'))
+            $row.Cron = @([string](Get-SIKedaConvertProp $plain @('properties', 'configuration', 'scheduleTriggerConfig', 'cronExpression')), [string](Get-SIKedaConvertProp $plain @('tags', 'si-disabled-cron')), [string](Get-SIKedaConvertProp $prod @('tags', 'si-disabled-cron')) | Where-Object { $_ })[0]
+            if ($row.Cron -and $row.Trigger -in 'Schedule', 'Manual') {
+                $off = ($null -ne $configured -and "$configured".Trim() -notmatch '^(?i)(1|true|on|yes)$')
+                $row.Action = $(if ($hasW -and -not $off) { 'finish' } else { 'back' })
+                $row.Reason = 'an update before stopped in the middle of its move to a producer and workers'
+                $rows.Add([pscustomobject]$row); continue
+            }
+        }
+        # half a move without our mark: told, never touched. Whole = the old job without a timer, the producer with one, and workers
+        if ($hasP -or $hasW) {
+            $row.HalfSeen = -not ($hasP -and $hasW -and [string](Get-SIKedaConvertProp $plain @('properties', 'configuration', 'triggerType')) -ne 'Schedule' -and [string](Get-SIKedaConvertProp $prod @('properties', 'configuration', 'triggerType')) -eq 'Schedule')
+            $row.Reason = 'runs as a scheduled job and has a producer or worker beside it -- left as it is; run the container setup again to settle it'; $rows.Add([pscustomobject]$row); continue
+        }
         $env = @(ConvertTo-SIKedaConvertEnvArgs -Env @(Get-SIKedaConvertProp $plain @('properties', 'template', 'containers') | Select-Object -First 1 | ForEach-Object { Get-SIKedaConvertProp $_ @('env') }))
         $ident = Get-SIKedaConvertJobIdentity -Job $plain -ClientId (Get-SIKedaConvertEnvValue -EnvArgs $env -Name 'SI_UAMI_CLIENTID')
         $authEnv = @{}; foreach ($a in $env) { $kv = ([string]$a) -split '=', 2; if ($kv.Count -eq 2) { $authEnv[$kv[0]] = $kv[1] } }
@@ -324,7 +357,7 @@ function Get-SIKedaConvertJobSpec {
             -Cpu ([string]$cpu) -Memory ([string]$mem) -ReplicaTimeout ([int]$timeout))
     # assigned as it comes (it returns its array with a leading comma: @( ) around it would nest it)
     $p = ConvertTo-SIManualCreateArgs -CreateArgs $p -RememberCron ''   # no timer yet; the tag is set below, with si-build, in ONE --tags
-    $p += @(& $tail $producerEnv @($(if ($build) { "si-build=$build" }), $(if ($Plan.Cron) { "si-disabled-cron=$($Plan.Cron)" })))
+    $p += @(& $tail $producerEnv @($(if ($build) { "si-build=$build" }), $(if ($Plan.Cron) { "si-disabled-cron=$($Plan.Cron)" }), $(if ($Plan.Trigger -eq 'Schedule') { "$($script:SIKedaConvertOpenTag)=open" })))
     [pscustomobject]@{ Worker = $workerName; Producer = $producerName; WorkerArgs = $w; ProducerArgs = $p
                        WorkerBody = (ConvertFrom-SIJobCreateArgs -CreateArgs $w -Location $location).Body
                        ProducerBody = (ConvertFrom-SIJobCreateArgs -CreateArgs $p -Location $location).Body
@@ -402,10 +435,50 @@ function Invoke-SIKedaConvert {
             $j
         }
         $stgIds = @{}
+        # the producer with the timer, and without the mark of a switch that is still open
+        $giveTimer = { param($Producer, [string]$Cron) $b = ConvertTo-SIArmJobTrigger -Job $Producer -Action 'to-schedule' -Cron $Cron; if ($b.tags -and $b.tags.PSObject.Properties[$script:SIKedaConvertOpenTag]) { $b.tags.($script:SIKedaConvertOpenTag) = '' }; & $toJson $b }
 
         foreach ($row in $plan) {
             $e = $row.Engine
+            if ($row.Action -in 'finish', 'back') {
+                $pn = "caj-si-$e-producer"; $wn = "caj-si-$e-worker"; $old = $byName[$row.Job]; $prod = $byName[$pn]
+                if ($WhatIf) { & $add $e 'would-convert' ('queue scaling: {0}: {1}; it would be put right (re-run with -Apply)' -f $e, $row.Reason); continue }
+                $pTrig = [string](Get-SIKedaConvertProp $prod @('properties', 'configuration', 'triggerType'))
+                $bad = ''; $gave = $null
+                if ($row.Action -eq 'finish') {
+                    if ($pTrig -eq 'Schedule') {
+                        # somebody gave the producer its timer meanwhile: only the mark goes, and the old job never keeps a second timer
+                        if ($row.Trigger -eq 'Schedule') { $gave = & $call 'PATCH' (& $jobUri $row.Job) (& $toJson (ConvertTo-SIArmJobTrigger -Job $old -Action 'to-manual')) $arm $null }
+                        if (-not $gave -or (& $isOk $gave)) { $gave = & $call 'PATCH' (& $jobUri $pn) (& $giveTimer $prod ([string](Get-SIKedaConvertProp $prod @('properties', 'configuration', 'scheduleTriggerConfig', 'cronExpression')))) $arm $null }
+                        if (& $isOk $gave) { & $add $e 'converted' ('queue scaling: {0} runs as a producer ({1}) and workers ({2}); the move an update before began is finished' -f $e, $pn, $wn) }
+                        else { & $add $e 'failed' ('queue scaling: {0}: the move an update before began could not be closed ({1}); the next update tries again' -f $e, (& $why $gave)) }
+                        continue
+                    }
+                    $wb = & $readBack $wn; $pb = & $readBack $pn
+                    $bad = Test-SIKedaConvertReadBack -Worker $wb -Producer $pb -QueueName (Get-SIKedaQueueName -Engine $e) -Image ([string](Get-SIKedaConvertProp @(Get-SIKedaConvertProp $old @('properties', 'template', 'containers'))[0] @('image')))
+                    if (-not $bad -and $row.Trigger -eq 'Schedule') {
+                        $r = & $call 'PATCH' (& $jobUri $row.Job) (& $toJson (ConvertTo-SIArmJobTrigger -Job $old -Action 'to-manual')) $arm $null
+                        if (-not (& $isOk $r)) { & $add $e 'failed' ('queue scaling: {0} was NOT moved (the old job''s schedule could not be switched off: {1}) -- it keeps running as the scheduled job {2}; the next update tries again' -f $e, (& $why $r), $row.Job); continue }
+                    }
+                    if (-not $bad) {
+                        $gave = & $call 'PATCH' (& $jobUri $pn) (& $giveTimer $pb $row.Cron) $arm $null
+                        if (& $isOk $gave) { & $add $e 'converted' ('queue scaling: {0} now runs as a producer ({1}, on its schedule ''{2}'') and workers ({3}): {4}, and this one finished it. The old scheduled job {5} is switched off and kept' -f $e, $pn, $row.Cron, $wn, $row.Reason, $row.Job); continue }
+                        $bad = 'the producer could not be given the schedule ({0})' -f (& $why $gave)
+                    }
+                } elseif ($pTrig -eq 'Schedule') { & $add $e 'keep' ('queue scaling: {0}: {1}; its producer {2} has the schedule -- left as it is; run the container setup again to settle it' -f $e, $row.Reason, $pn); continue }
+                # not to be finished: the old job starts the night again. A move that is given up (no worker, or switched off) loses its mark
+                $giveUp = { $t = [ordered]@{}; $pt = Get-SIKedaConvertProp $prod @('tags'); if ($pt) { foreach ($x in $pt.PSObject.Properties) { $t[$x.Name] = $(if ($x.Name -eq $script:SIKedaConvertOpenTag) { '' } else { [string]$x.Value }) } }; $null = & $call 'PATCH' (& $jobUri $pn) (& $toJson ([ordered]@{ tags = $t })) $arm $null }
+                if ($row.Action -eq 'back' -and $row.Trigger -eq 'Schedule') { & $giveUp; & $add $e 'keep' ('queue scaling: {0} stays one scheduled job ({1}) -- {2}, and it is not finished here' -f $e, $row.Job, $row.Reason); continue }
+                $r = & $call 'PATCH' (& $jobUri $row.Job) (& $toJson (ConvertTo-SIArmJobTrigger -Job $old -Action 'to-schedule' -Cron $row.Cron)) $arm $null
+                if ((& $isOk $r) -and $row.Action -eq 'back') { & $giveUp }
+                if (& $isOk $r) { & $add $e 'failed' ('queue scaling: {0} was NOT moved ({1}) -- it runs as the scheduled job {2} again, on ''{3}''; the next update looks again' -f $e, $(if ($bad) { $bad } else { $row.Reason }), $row.Job, $row.Cron) }
+                else { & $add $e 'failed' ('queue scaling: {0} was NOT moved, and its scheduled job {1} could not be given its schedule back ({2}) -- {0} does NOT run on a timer now. The next update tries again; or press Enable on the web app''s Jobs page' -f $e, $row.Job, (& $why $r)) }
+                continue
+            }
             if ($row.Action -eq 'keda') { if ($row.Reason -ne 'not installed') { & $add $e 'keda' ('queue scaling: {0} {1}' -f $e, $row.Reason) } else { & $add $e 'keda' '' }; continue }
+            if ($row.HalfSeen -and -not $WhatIf -and (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue)) {
+                Add-SIUpdaterFailure -Step 'post-roll' -Text ('queue scaling: {0}: a move to a producer and workers was seen half done, without the mark of an update, so nothing was changed (it may be on purpose). Check that {0} still runs every night; does it not, run the container setup again' -f $e)
+            }
             if ($row.Action -eq 'keep') { & $add $e 'keep' ('queue scaling: {0} stays one scheduled job ({1}) -- {2}' -f $e, $row.Job, $row.Reason); continue }
             $old = $byName[$row.Job]
             $when = if ($row.Trigger -eq 'Schedule') { "on its schedule '$($row.Cron)'" } else { 'in the daily job flow, as the old job was' }
@@ -489,6 +562,8 @@ function Invoke-SIKedaConvert {
                 }
                 if ($regPwRef -and -not $regPassword -and -not [string](Get-SIKedaConvertProp $reg @('identity'))) { & $fail 'the registry password of the old job could not be read'; continue }
                 $spec = Get-SIKedaConvertJobSpec -Job $old -Plan $row -ResourceGroup $ResourceGroup -SecretArgs $secretArgs -RegistryPassword $regPassword -MaxExecutions $max
+                $empty = @(@(Get-SINewJobSecretsWithoutValue -Body $spec.WorkerBody) + @(Get-SINewJobSecretsWithoutValue -Body $spec.ProducerBody) | Select-Object -Unique)
+                if ($empty.Count) { & $fail ('Azure gave no value for the secret {0} of {1} -- a job is never made with an empty secret; check that the secret has a value on that job and that the updater may read it' -f ($empty -join ', '), $row.Job); continue }
                 # (3) the shard queue, through ARM (SI #1268: the resource group's Contributor covers it -- the updater holds no
                 #     storage data-plane role), READ BACK -- the producer creates it on its first run as well, so a refusal here
                 #     changes nothing
@@ -510,14 +585,14 @@ function Invoke-SIKedaConvert {
                 if ($row.Trigger -eq 'Schedule') {
                     $r = & $call 'PATCH' (& $jobUri $row.Job) (& $toJson (ConvertTo-SIArmJobTrigger -Job $old -Action 'to-manual')) $arm $null
                     if (-not (& $isOk $r)) { & $fail ('the old job''s schedule could not be switched off ({0})' -f (& $why $r)); continue }
-                    $r = & $call 'PATCH' (& $jobUri $spec.Producer) (& $toJson (ConvertTo-SIArmJobTrigger -Job $pb -Action 'to-schedule' -Cron $row.Cron)) $arm $null
+                    $r = & $call 'PATCH' (& $jobUri $spec.Producer) (& $giveTimer $pb $row.Cron) $arm $null
                     if (-not (& $isOk $r)) {
                         $pwhy = & $why $r
                         $back = & $call 'PATCH' (& $jobUri $row.Job) (& $toJson (ConvertTo-SIArmJobTrigger -Job $old -Action 'to-schedule' -Cron $row.Cron)) $arm $null
                         if (& $isOk $back) { & $fail ('the producer could not be given the schedule ({0})' -f $pwhy) }
                         else {
                             foreach ($n in @($created)) { $null = & $call 'DELETE' (& $jobUri $n) $null $arm $null }
-                            & $add $e 'failed' ('queue scaling: {0} was NOT moved, and its scheduled job {1} could not be given its schedule back -- {0} does NOT run on a timer now. Switch it back on: Enable on the web app''s Jobs page (its schedule ''{2}'' is remembered on the job)' -f $e, $row.Job, $row.Cron)
+                            & $add $e 'failed' ('queue scaling: {0} was NOT moved, and its scheduled job {1} could not be given its schedule back -- {0} does NOT run on a timer now. The next update puts that right; to do it now, press Enable for this job on the web app''s Jobs page (its schedule ''{2}'' is remembered on the job)' -f $e, $row.Job, $row.Cron)
                         }
                         continue
                     }

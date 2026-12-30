@@ -1,12 +1,13 @@
 @* THE filter of every view (MultiFilter.cs): a disclosure with one checkbox per value and its count. Nothing ticked = All;
    ticked values of one filter are OR-ed, filters AND-ed. "All" unticks every value (js/app/multi-filter.js); without
    script it is the plain list. The choices list (.colfilter-list) holds only value checkboxes -- the counts script and
-   the browser tests read exactly those. *@
+   the browser tests read exactly those. data-mf-fill = the form of the choices: a value the counts name that is not drawn here
+   (a report of the run before) is added as a choice of that form, or its tick would never be sent. *@
 @model SI.Management.Web.Pages.MultiFilter
 @{
     var f = Model;
 }
-<details class="colfilter multifilter@(f.Compact ? " compact" : "")" id="@f.Id" data-multifilter data-filter="@f.Name" data-counts-url="@f.CountsUrl" data-mf-fill="@(f.Fill ? f.Form ?? "" : null)" data-mf-mirror="@f.Mirror">
+<details class="colfilter multifilter@(f.Compact ? " compact" : "")" id="@f.Id" data-multifilter data-filter="@f.Name" data-counts-url="@f.CountsUrl" data-mf-fill="@(f.Form ?? "")" data-mf-mirror="@f.Mirror">
     <summary aria-label="Filter @f.Label: @f.Summary">@if (!f.Compact) { <span class="mf-name">@f.Label</span> }<span class="mf-summary" data-mf-summary>@f.Summary</span></summary>
     <div class="mf-panel">
         @* autocomplete="off": the ticks are what the server drew -- a browser restoring old ticks on a reload put "All" and

@@ -129,7 +129,9 @@ function Test-SIPatternMatch {
         try {
             if ([System.Text.RegularExpressions.Regex]::IsMatch($Value, $p)) { return $true }
         } catch {
-            Write-Verbose ('Test-SIPatternMatch: invalid regex {0} -- {1}' -f $p, $_.Exception.Message)
+            # said once, not per asset: a pattern that can't be read finds nothing, the rule's other patterns go on
+            if ($null -eq $script:SIBadPatterns) { $script:SIBadPatterns = @{} }
+            if (-not $script:SIBadPatterns.ContainsKey($p)) { $script:SIBadPatterns[$p] = $true; Write-Warning ("A detection rule has a pattern that can not be read, so it finds nothing: '{0}' -- {1}. Correct it in the rule." -f $p, $_.Exception.Message) }
         }
     }
     return $false
@@ -212,13 +214,23 @@ function Test-SIKind_nameMatches {
           namePatterns:
             - '(?i)^dc\d'
             - '(?i)domain.controller'
+          exceptDeviceCategories: ['IoT', 'NetworkDevice']      # optional
         Reads asset Name / Hostname / DisplayName fields and tests each
         regex pattern. Hits any -> true.
+        exceptDeviceCategories: the name does not count on a device that Defender places in one of these categories. A
+        category that is missing or 'Unknown', two sources that do not agree, and a Windows Server never take the match away.
+        The CI build reads it the same way (SI-CiEnrich.ps1, ConvertTo-SICiKindCondition).
     #>
     param([Parameter(Mandatory)]$Asset, [Parameter(Mandatory)]$Args)
     $patterns = @($Args.namePatterns)
     if (-not $patterns) { $patterns = @($Args.patterns) }   # accept either spelling
     if (-not $patterns -or $patterns.Count -eq 0) { return $false }
+
+    $except = @(@($Args.exceptDeviceCategories) | Where-Object { $_ } | ForEach-Object { ([string]$_) -replace '\s', '' })
+    if ($except.Count -gt 0 -and (Get-SIAssetOsClass -Asset $Asset) -ne 'WindowsServer') {
+        $said = @(foreach ($field in 'MDE_DeviceCategory', 'EG_DeviceCategory') { $c = ([string](Get-SIAssetField -Asset $Asset -Name $field)) -replace '\s', ''; if ($c -and $c -ne 'Unknown') { $c } })
+        if ($said.Count -gt 0 -and @($said | Where-Object { $except -notcontains $_ }).Count -eq 0) { return $false }
+    }
 
     foreach ($field in @('Name','Hostname','DisplayName','Fqdn','MDE_DeviceName','ENTRA_DisplayName','AZ_Name')) {
         $val = [string](Get-SIAssetField -Asset $Asset -Name $field)
@@ -561,6 +573,8 @@ function Test-SIKind_hasAzureTagDirectOrParent {
             # No value supplied -> presence-only check (any non-empty value matches)
             if ($null -eq $tagVal -or ($tagVal -is [string] -and [string]::IsNullOrEmpty([string]$tagVal))) { return $true }
             if (Test-SIMatchOperator -Actual ([string]$t.value) -Expected $tagVal -Op $op) { return $true }
+            # the nearest one decides (the resource itself, its group, the subscription, ...): a value further up is not inherited
+            if (-not [string]::IsNullOrWhiteSpace([string]$t.value)) { return $false }
         }
     }
     return $false
@@ -801,7 +815,13 @@ function Get-SIAssetTagPairs {
                 $subKey = $matches[1].ToLower()
                 if ($idx.ContainsKey($subKey)) { $chain += $idx[$subKey] }
             }
-            foreach ($t in $chain) { [void]$pairs.Add(@{ Key=[string]$t.tag; Value=[string]$t.value; Source=('arm:' + $t.level) }) }
+            # the nearest one decides: a name the resource sets itself, or a nearer container, is not inherited from further up
+            $near = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $pairs) { if ($p.Source -eq 'arm' -and $p.Key -and -not [string]::IsNullOrWhiteSpace($p.Value)) { [void]$near.Add([string]$p.Key) } }
+            foreach ($t in $chain) {
+                [void]$pairs.Add(@{ Key=[string]$t.tag; Value=[string]$t.value; Source=('arm:' + $t.level); Shadowed=$near.Contains([string]$t.tag) })
+                if (-not [string]::IsNullOrWhiteSpace([string]$t.value)) { [void]$near.Add([string]$t.tag) }
+            }
         }
     }
 
@@ -879,6 +899,8 @@ function Test-SIKind_hasTag {
             ($src -in $allow) -or ($base -in $allow)
         })
     }
+    # a tag that a nearer one hides counts only for a rule that names its level outright (sources: 'arm:subscription')
+    $pairs = @($pairs | Where-Object { -not $_.Shadowed -or ($Args.sources -and (([string]$_.Source).ToLowerInvariant() -in $allow)) })
 
     foreach ($p in $pairs) {
         $pKey = [string]$p.Key

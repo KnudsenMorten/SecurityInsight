@@ -777,7 +777,7 @@ $ErrorActionPreference = 'Stop'
 # =====================================================================================================================
 #  The run
 # =====================================================================================================================
-$result = [ordered]@{ ok = $false; mode = $Mode; apply = [bool]$Apply; tenantId = ''; mailbox = ''; scope = $ScopeName; identities = @(); steps = @(); commands = @(); settings = $null; reason = '' }
+$result = [ordered]@{ ok = $false; mode = $Mode; apply = [bool]$Apply; tenantId = ''; mailbox = ''; scope = $ScopeName; identities = @(); steps = @(); commands = @(); settings = $null; reason = ''; mailboxMissing = $false }
 function Note([string]$m, [string]$c = 'Gray') { Write-Host ('    ' + $m) -ForegroundColor $c }
 function Step([string]$m) { Write-Host ''; Write-Host ('--- {0} ---' -f $m) -ForegroundColor Cyan }
 function Add-Step([string]$name, [string]$state, [string]$detail) { $result.steps += [ordered]@{ step = $name; state = $state; detail = $detail } }
@@ -788,6 +788,7 @@ function Save-Result {
 function Stop-SIMail([string]$reason) { $result.reason = $reason; Save-Result; Write-Host ''; Write-Host ('RESULT: STOPPED -- ' + $reason) -ForegroundColor Red; exit 1 }
 
 # #521: setup's own REST sign-in, never the az CLI (an existing sign-in in this process is reused).
+. ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-OutboundTrust.ps1'))   # Test-SINextPage
 if (-not (Get-Command -Name Connect-SISetupAzure -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupAzure.ps1')) }
 if (-not (Get-Command -Name Get-SISetupAccessToken -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupArm.ps1')) }
 function Get-SIMailToken {
@@ -820,12 +821,13 @@ function Get-SIMailErrorText($er) { ("{0} {1}" -f $er.Exception.Message, $er.Err
 function Get-SIMailArmAll {
     <# Every page of an ARM list. A read that fails throws. #>
     param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$Token)
-    $u = $Uri; $items = @(); $n = 0
+    $u = $Uri; $asked = $Uri; $items = @(); $n = 0
     while ($u) {
         if (++$n -gt 50) { throw ('more than 50 pages reading {0}' -f $Uri) }
         $r = Invoke-SIMailRest -Uri $u -Token $Token
         $items += @(@($r.value) | Where-Object { $null -ne $_ })
         $u = if ($r.PSObject.Properties['nextLink']) { [string]$r.nextLink } else { $null }
+        if ($u) { $pageWhy = Test-SINextPage -Next $u -Asked $asked; if ($pageWhy) { throw ('reading {0}: {1}' -f $asked, $pageWhy) } }
     }
     $items
 }
@@ -833,12 +835,13 @@ function Get-SIMailArmAll {
 function Get-SIMailGraphAll {
     param([Parameter(Mandatory)][string]$Path)
     $u = if ($Path -like 'http*') { $Path } else { 'https://graph.microsoft.com/v1.0/' + $Path }
-    $items = @(); $n = 0
+    $asked = $u; $items = @(); $n = 0
     while ($u) {
         if (++$n -gt 50) { throw ('more than 50 pages reading {0}' -f $Path) }
         $r = Invoke-SIMailRest -Uri $u -Token $script:GraphToken
         $items += @($r.value)
         $u = if ($r.PSObject.Properties['@odata.nextLink']) { [string]$r.'@odata.nextLink' } else { $null }
+        if ($u) { $pageWhy = Test-SINextPage -Next $u -Asked $asked; if ($pageWhy) { throw ('reading {0}: {1}' -f $asked, $pageWhy) } }
     }
     $items
 }
@@ -1093,6 +1096,11 @@ if ($exoRead) {
             Note $l 'Yellow'; Add-Step ('excess-grant:' + $x.Identity) 'kept' $l
         }
     }
+}
+# Exchange really said that the mailbox is not there, and nobody may make it here: said as what it is, before any plan
+if ($exoRead -and -not $mailboxExists -and -not $CreateMailbox) {
+    $result.mailboxMissing = $true
+    Stop-SIMail ('the mailbox {0} does not exist, and it was not made because making it is switched off (-CreateMailbox $false)' -f $address)
 }
 $plan = @(New-SIMailExoPlan -MailboxExists $mailboxExists -MailboxKnown $exoRead -CreateMailbox $CreateMailbox -Address $address -MailboxName $MailboxName -DisplayName $DisplayName -ScopeName $ScopeName `
             -Identities $identities -ExoServicePrincipals @($reads['Get-ServicePrincipal']) -Scopes @($reads['Get-ManagementScope']) -Assignments @($reads['Get-ManagementRoleAssignment']) `

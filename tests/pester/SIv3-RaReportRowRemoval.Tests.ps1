@@ -15,6 +15,7 @@
     sidecar). The 2 M-row measurement is tagged Scale (on demand: Invoke-FastGate.ps1 -Scale). NO EMOJI IN THIS FILE.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -526,7 +527,7 @@ Describe '#1397 on a real SQL Server: the removal and the trace pages' {
     }
 }
 
-Describe '#1397 MEASURED on a real SQL Server: 2 M rows of one report removed, before and after; the trace check''s memory' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe '#1397 MEASURED on a real SQL Server: 2 M rows of one report removed, before and after; the trace check''s memory' -Tag 'Scale' {
     It 'the old DELETE TOP batches vs the forward walk over 2,000,000 rows; the trace check at bounded memory' -Skip:(-not $script:LocalSql) {
         $rows = 2000000; if ($env:SI_RA_RM_ROWS) { $rows = [int]$env:SI_RA_RM_ROWS }
         $db = 'sirmx_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -609,4 +610,4 @@ Describe '#1397 MEASURED on a real SQL Server: 2 M rows of one report removed, b
             try { [void](& $master "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
         }
     }
-}
+} }

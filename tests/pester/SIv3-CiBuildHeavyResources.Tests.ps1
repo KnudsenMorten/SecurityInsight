@@ -433,7 +433,7 @@ Describe 'A batch of devices and Azure resources with very large source objects:
         foreach ($p in $run.Result.Steps.PSObject.Properties) { [double]$p.Value | Should -BeLessThan 30 -Because ("step '{0}' must not be the one that stands" -f $p.Name) }
     }
 
-    It 'builds a batch shaped like the install that stood still -- 1,100 Defender devices with 60 to 1,000 software names each, on 4 threads -- in minutes' -Tag 'Scale' {
+    if ($env:SI_TEST_SCALE -eq '1') { It 'builds a batch shaped like the install that stood still -- 1,100 Defender devices with 60 to 1,000 software names each, on 4 threads -- in minutes' -Tag 'Scale' {
         $env:SI_HEAVY_DIG = ''
         $run = Invoke-HvChild -Heavy 5 -InScope $true -Devices 1100 -TimeoutSeconds 900
         Write-Host ('    ' + (Format-HvLine $run))
@@ -441,7 +441,7 @@ Describe 'A batch of devices and Azure resources with very large source objects:
         $run.Result.PSObject.Properties['Error'] | Should -BeNullOrEmpty -Because ([string]$run.Result.Error)
         [int]$run.Result.Stats.Cis | Should -BeGreaterThan 1100
         [double]$run.Result.Total | Should -BeLessThan 420
-    }
+    } }
 }
 
 Describe 'A long list is matched once per pattern -- with the same answers as value by value' {

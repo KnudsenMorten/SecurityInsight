@@ -36,6 +36,8 @@ function Get-DiscoveryFromEntraUsers {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
         Write-Warning ('EntraUsers: token failed -- {0}' -f $_.Exception.Message)
+        # not read is never "nothing there": the caller marks this source not complete
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message) }
         return @()
     }
 
@@ -132,9 +134,17 @@ function Get-DiscoveryFromEntraUsers {
     $roleReadComplete = $false
     if (Get-Command -Name Test-SIEntraRoleReadComplete -ErrorAction SilentlyContinue) { $roleReadComplete = [bool](Test-SIEntraRoleReadComplete) }
     if (-not $roleReadComplete) { Write-SIInfo '[perms] the Entra role read did not complete -- "no role" is unknown this run (shadow admin stays unknown)' }
+    # ... but who was one at the last whole read stays one: what can't be read takes nothing back
+    $hiddenKept = @{}
+    if (-not $roleReadComplete -and (Get-Command -Name Get-SIEntraStoredRoles -ErrorAction SilentlyContinue)) {
+        $storedRoles = Get-SIEntraStoredRoles
+        foreach ($k in @($storedRoles.ByPrincipal.Keys)) { if ($storedRoles.ByPrincipal[$k].Hidden) { $hiddenKept[[string]$k] = $true } }
+    }
     # #899: why the role facts are partial this run ('' = they are not) -- stamped on every user, so a worker of a run
     # collected in parts knows it too (Properties.collect.entra.RoleReadPartial)
     $rolePartial = ''; if (Get-Command -Name Get-SIEntraRoleReadPartialText -ErrorAction SilentlyContinue) { $rolePartial = [string](Get-SIEntraRoleReadPartialText) }
+    # is it a right that was never given? Then it is said once a week
+    $roleRight = ''; if (-not $roleReadComplete -and (Get-Command -Name Get-SIEntraRoleRightNotice -ErrorAction SilentlyContinue)) { $roleRight = [string](Get-SIEntraRoleRightNotice) }
     $userDupWatch = New-SIIdDuplicateWatch -Label 'EntraUsers /users'
 
     # privileged for the sign-in methods' background read (read first; the only users read under 'privileged'): the role and
@@ -202,7 +212,7 @@ function Get-DiscoveryFromEntraUsers {
             if ($bgName -eq 'onPremisesExtensionAttributes') { $bgKeep.Add($bgName); continue }
             try {
                 # LIST KEPT: a probe -- one user, its id and the one property, only to learn whether Graph knows the name; nothing is kept
-                $null = Invoke-RestMethod -Method Get -Uri ('https://graph.microsoft.com/v1.0/users?$select=id,{0}&$top=1' -f $bgName) -Headers @{ Authorization = ('Bearer ' + $token) } -ErrorAction Stop
+                $null = Invoke-RestMethod -TimeoutSec 300 -Method Get -Uri ('https://graph.microsoft.com/v1.0/users?$select=id,{0}&$top=1' -f $bgName) -Headers @{ Authorization = ('Bearer ' + $token) } -ErrorAction Stop
                 $bgKeep.Add($bgName)
             } catch {
                 Write-Warning ('EntraUsers: the break-glass attribute {0} is not a property Microsoft Graph returns for users ({1}) -- no account is classified by it this run. Check the name in the break-glass attribute setting.' -f $bgName, $_.Exception.Message)
@@ -388,6 +398,8 @@ function Get-DiscoveryFromEntraUsers {
         }
         # #899: the role lists above were kept from the stored record this run (only then is it said)
         if ($rolePartial) { $userRec['ENTRA_RoleReadPartial'] = $rolePartial }
+        if ($roleRight) { $userRec['ENTRA_RoleRightMissing'] = $roleRight }
+        if ($hiddenKept.ContainsKey([string]$u.id)) { $userRec['ENTRA_HiddenAdminKept'] = $true }
         $userRec
     }
 
@@ -419,6 +431,7 @@ function Get-DiscoveryFromEntraUsers {
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'EntraUsers /users' -OnPage $onUsers
         $null = Write-SIIdDuplicateWarning $userDupWatch
         if (-not $page.Complete) {
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} user(s): {1}' -f $page.Count, $page.Error) }
             Write-Warning ('EntraUsers: {0} -- continuing with {1} user(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages)
         }
         $streamState.Deleted = $true
@@ -460,6 +473,7 @@ function Get-DiscoveryFromEntraUsers {
         [void]$rows.Add($u)
     }
     if (-not $page.Complete) {
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} user(s): {1}' -f $page.Count, $page.Error) }
         Write-Warning ('EntraUsers: {0} -- continuing with {1} user(s) from {2} page(s); the run is NOT blocked.' -f `
             $page.Error, $rows.Count, $page.Pages)
     }

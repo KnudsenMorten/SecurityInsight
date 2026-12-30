@@ -115,6 +115,16 @@ public sealed class VerificationModel : PageModel
     public VerificationCheck? CheckOf(string id) => Catalog.Find(id);
     public string TitleOf(string id) => Catalog.Find(id)?.Title ?? id;
 
+    /// The run's own words for a product the tenant has no licence for (engine\verification\_shared\SI-VerificationRun.ps1).
+    public static bool NotInTenant(string? state, string? reason) => state == "not-checked" && reason is not null && reason.StartsWith("not in this tenant", StringComparison.OrdinalIgnoreCase);
+
+    /// What to do: the check's own advice is for a gap it found. A check that could not be done, or whose product is not here, has another answer.
+    public static string FixText(string fix, string? state, string? reason) =>
+        NotInTenant(state, reason) ? "Nothing to do: this tenant has no licence for the product. When it gets one, the check is done by itself at the next run."
+        : state == "not-checked" ? "First make the check possible: the reason is in the column Last run. A missing permission is given under Get Started, Permissions."
+        : fix;
+
+    public static string StateLabel(string state, string? reason) => NotInTenant(state, reason) ? "Not in this tenant" : StateLabel(state);
     public static string StateLabel(string state) => state switch
     {
         "ok" => "No gaps",

@@ -265,7 +265,7 @@
       "$default": "active"
     },
     "servicenow_close_reason": {
-      "$comment": "#914 one set of values: the close reason every route sends (u_close_reason). The finding lifecycle's own values map to the hand-off database's; only Remediated is a fix.",
+      "$comment": "#914 one set of values: the close reason every route sends (u_close_reason). The finding lifecycle's own values map to the hand-off database's; only Remediated is a fix. Left out by a list, a rule or a setting is no fix: 'left out by <which one>' goes out as it is ($default $self).",
       "remediated": "Remediated",
       "asset_retired": "AssetRetired",
       "asset deleted in entra id": "Asset deleted in Entra ID",
@@ -283,7 +283,8 @@
       "rekeyed": "Rekeyed",
       "closed_by_engineer": "ClosedByEngineer",
       "closedbyengineer": "ClosedByEngineer",
-      "no longer reported by securityinsight": "No longer reported by SecurityInsight"
+      "no longer reported by securityinsight": "No longer reported by SecurityInsight",
+      "$default": "$self"
     },
     "mde_configuration_impact": {
       "10": "critical",

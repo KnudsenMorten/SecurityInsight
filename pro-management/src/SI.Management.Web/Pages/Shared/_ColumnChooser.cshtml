@@ -26,7 +26,7 @@
     <summary class="tool-button colchooser-button" aria-label="Columns: @Fmt.Int(shownCount) of @Fmt.Int(total) shown. Choose and order the columns"><span aria-hidden="true">⚙</span> Columns · <span data-colchooser-count>@Fmt.Int(shownCount)</span> shown</summary>
     <div class="tool-panel colchooser-panel">
     <p class="hint" data-colchooser-source>Showing @Model.Words: @Fmt.Int(shownCount) of @Fmt.Int(total) columns.</p>
-    @if (Model.ExtrasPending) { <p class="hint" data-colchooser-pending>@SI.Management.Web.Cis.ColumnChooser.PendingText</p> }
+    @if (Model.ExtrasPending) { <p class="hint" data-colchooser-pending>@SI.Management.Web.Collection.HeldRun.OrShort(SI.Management.Web.Cis.ColumnChooser.PendingText)</p> }
     @if (!Model.StoreReady) { <p class="hint" data-layout-missing>Column choices cannot be saved yet: the Pro database does not have the column layouts table. The next settings update adds it.</p> }
     <form method="post" asp-page="/Columns" asp-page-handler="Save" class="stack">
         <input type="hidden" name="View" value="@Model.View" />

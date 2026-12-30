@@ -366,7 +366,8 @@ ELSE
 function Save-SIMdcNotUsedState {
     <# The collection keeps its answer (Get-SIMdcAssessmentSummary, after the read): -NotUsed (Azure refused the provider
        there, Test-SIMdcNotUsed) and -Answered (the API answered). -Invoke: the install database's seam ($Sql, $Params,
-       $Mode). Nothing when neither list has a subscription. Never throws: $true = kept. #>
+       $Mode). Nothing when neither list has a subscription. Never throws: $true = kept; the caller marks a read that could
+       not be kept as not complete (what is not known never closes). #>
     param([scriptblock]$Invoke, [AllowEmptyCollection()][string[]]$NotUsed = @(), [AllowEmptyCollection()][string[]]$Answered = @(), [datetime]$NowUtc = [datetime]::UtcNow)
     if (-not $Invoke) { return $false }
     $nu = @(@($NotUsed) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Select-Object -Unique)
@@ -377,12 +378,13 @@ function Save-SIMdcNotUsedState {
                 now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
         $null = & $Invoke (Get-SIMdcNotUsedStateWriteSql) $p 'nonquery'
         $true
-    } catch { Write-Warning ('Defender for Cloud: which subscriptions do not use it could not be kept ({0}) -- its earlier findings there close by the usual rules until it is kept' -f $_.Exception.Message); $false }
+    } catch { Write-Warning ('Defender for Cloud: which subscriptions do not use it could not be kept ({0}) -- its earlier findings there are not known, and stay open until it is kept' -f $_.Exception.Message); $false }
 }
 
 function Read-SIMdcNotUsedState {
     <# The subscriptions the newest collection found "not used" -> @{ <subscription> = <the last complete answer before,
-       datetime or $null> }. One read of the install database (no Azure call). Never throws: a read that fails = @{}. #>
+       datetime or $null> }. One read of the install database (no Azure call). Never throws: @{} = it was read and there is
+       none (or there is no install database); $null = IT COULD NOT BE READ -- not known, and the caller closes nothing on it. #>
     param([scriptblock]$Invoke)
     $out = @{}
     if (-not $Invoke) { return $out }
@@ -394,7 +396,7 @@ function Read-SIMdcNotUsedState {
             if ($v -and [datetime]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$d)) { $since = $d }
             $out[$Matches[1].ToLowerInvariant()] = $since
         }
-    } catch { $out = @{} }
+    } catch { return $null }
     $out
 }
 

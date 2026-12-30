@@ -85,7 +85,7 @@ public class OutputsModel : ReportsPage
         if (HttpContext?.RequestServices.GetService<ConnectorRepository>() is { } repo)
         {
             try { if (await repo.TableExistsAsync(ct)) rows = await repo.ListAsync(ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "the connectors could not be read"); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "the connectors could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The connectors could not be read from the Pro database, so it is not known whether this one sends: " + ViewerError.Text(ex)); }
         }
         foreach (var d in Destinations.Where(d => d.Key.StartsWith("vuln-", StringComparison.Ordinal)))
             Modes[d.Key] = ScopeExport.Mode(d.Key, rows);

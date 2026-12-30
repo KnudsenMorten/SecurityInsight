@@ -456,6 +456,11 @@ function Read-SISupportReadLogLines {
     if (-not $q -or $WorkspaceId -notmatch '^[0-9a-fA-F-]{36}$') { return @() }
     $r = & $Arm 'POST' ('https://api.loganalytics.io/v1/workspaces/{0}/query' -f $WorkspaceId) ([ordered]@{ query = $q; timespan = 'P1D' })
     $t = @(Get-SIPnProp $r @('tables'))[0]
+    # an answer Log Analytics cut is refused (the caller asks again and says it); the workspace has one of the two log tables
+    if (-not (Get-Command -Name Test-SILaAnswerWhole -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-AzRest.ps1')) }
+    $cutBy = Get-SIPnProp $r @('error')
+    $v = Test-SILaAnswerWhole -ErrorObject $cutBy -Rows @(Get-SIPnProp $t @('rows')).Count -MayBeMissing 'ContainerAppConsoleLogs', 'ContainerAppConsoleLogs_CL'
+    if (-not $v.Whole) { throw (New-SILaCutAnswerError -Verdict $v -ErrorObject $cutBy) }
     @(@(Get-SIPnProp $t @('rows')) | Where-Object { $null -ne $_ } | ForEach-Object { [string]@($_)[0] })
 }
 

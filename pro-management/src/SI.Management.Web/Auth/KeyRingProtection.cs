@@ -139,6 +139,8 @@ public sealed class WrappedKeyXmlDecryptor : IXmlDecryptor
 /// still holds a key stored WITHOUT encryption (written before the protection was on) is rotated -- every key revoked and a
 /// new, encrypted one made. Everyone signs in again once; a stolen copy of the old table forges nothing after it. Tried at
 /// start and every 10 minutes until it has run (a fresh grant can take minutes to reach Key Vault); never stops the app.
+/// EVERY COPY OF THE APP: the copy that comes second finds nothing left to end, but it may hold the old keys in memory from
+/// its own start (up to a day) -- so it reads the ring again. A ring that could not be read is never "nothing to end".
 /// </summary>
 public sealed class KeyRingRotation(IKeyManager keys, IKeyRingKeyWrapper wrapper, Microsoft.AspNetCore.DataProtection.Repositories.IXmlRepository? repository,
     ILogger<KeyRingRotation> log) : BackgroundService
@@ -183,11 +185,27 @@ public sealed class KeyRingRotation(IKeyManager keys, IKeyRingKeyWrapper wrapper
             log.LogWarning("The Key Vault key for the sign-in keys cannot be used yet ({Message}); the stored keys are rotated once it can.", ex.Message);
             return false;
         }
-        if (repository is null || !HasPlainKeyInForce(repository.GetAllElements())) return true;
+        if (repository is null) return true;
+        if (Stored() is not { } stored) return NotRead();
+        if (!HasPlainKeyInForce(stored))
+        {
+            (keys as RereadingKeyManager)?.ReadAgain();
+            return true;
+        }
         keys.RevokeAllKeys(now, Reason);
         keys.CreateNewKey(now, now.AddDays(90));
+        if (Stored() is not { } after) return NotRead();
+        if (HasPlainKeyInForce(after)) { log.LogWarning("The end of the old sign-in keys could not be saved in the database; it is tried again in 10 minutes."); return false; }
         log.LogWarning("The sign-in keys stored without encryption were revoked and a Key Vault-protected key made: everyone signs in again once.");
         return true;
+    }
+
+    private IReadOnlyCollection<XElement>? Stored() => repository is SqlKeyRing sql ? sql.InDatabase() : repository!.GetAllElements();
+
+    private bool NotRead()
+    {
+        log.LogWarning("The stored sign-in keys could not be read, so it is not known whether an old key is still in force; it is tried again in 10 minutes.");
+        return false;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -200,4 +218,32 @@ public sealed class KeyRingRotation(IKeyManager keys, IKeyRingKeyWrapper wrapper
             try { await Task.Delay(TimeSpan.FromMinutes(10), stoppingToken); } catch (OperationCanceledException) { return; }
         }
     }
+}
+
+/// <summary>
+/// The framework's key manager, plus one thing it does not offer: read the stored keys AGAIN now. The framework keeps the
+/// keys it read for up to a day and only this process's own change ends that; the end of a key that ANOTHER copy of the app
+/// wrote is otherwise not seen before then.
+/// </summary>
+public sealed class RereadingKeyManager(IKeyManager inner) : IKeyManager
+{
+    private readonly object _gate = new();
+    private CancellationTokenSource _again = new();
+
+    public void ReadAgain()
+    {
+        CancellationTokenSource old;
+        lock (_gate) { old = _again; _again = new CancellationTokenSource(); }
+        old.Cancel();
+    }
+
+    public CancellationToken GetCacheExpirationToken()
+    {
+        lock (_gate) return CancellationTokenSource.CreateLinkedTokenSource(inner.GetCacheExpirationToken(), _again.Token).Token;
+    }
+
+    public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) => inner.CreateNewKey(activationDate, expirationDate);
+    public IReadOnlyCollection<IKey> GetAllKeys() => inner.GetAllKeys();
+    public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+    public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
 }

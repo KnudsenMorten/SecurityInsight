@@ -98,7 +98,7 @@ CROSS APPLY (SELECT CASE WHEN o.Owner LIKE N'asset:%' THEN NULL ELSE NULLIF(LEFT
 OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.Ci c WHERE k.OwnerCi IS NULL AND LEN(k.AssetIdK) BETWEEN 1 AND 64 AND c.CiId = k.AssetIdK) ci
 OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.Ci c WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND LEN(f1.AssetKey) BETWEEN 1 AND 64 AND c.CiId = f1.AssetKey) ck
 OUTER APPLY (SELECT TOP (1) l.CiId FROM sidata.CiLink l
-             WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND ck.CiId IS NULL AND LEN(k.AssetIdK) BETWEEN 1 AND 450 AND l.NativeId = LOWER(k.AssetIdK)
+             WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND ck.CiId IS NULL AND k.AssetIdK <> N'' AND l.NativeId = CASE WHEN LEN(SUBSTRING(o.Owner, 7, 900)) > 450 THEN N'sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(SUBSTRING(o.Owner, 7, 900)))) AS NVARCHAR(4000))), 2)) ELSE LOWER(SUBSTRING(o.Owner, 7, 900)) END
              ORDER BY l.IsPrimary DESC, CASE WHEN l.State IN (N'active', N'frozen') THEN 0 ELSE 1 END, l.LastSeen DESC) lk
 CROSS APPLY (SELECT COALESCE(k.OwnerCi, ci.CiId, ck.CiId, lk.CiId) AS CiId) rc
 CROSS APPLY (SELECT CASE WHEN rc.CiId IS NOT NULL THEN N'c' + rc.CiId ELSE N'a' + LEFT(ISNULL(k.AssetIdK, N''), 400) END AS Part) p
@@ -185,13 +185,14 @@ function Start-SIDataCiFindingDelta {
     <#
         After the work table holds the collection (-CollectionId), before the staging: the key inputs into this run's slot and
         the decision. Returns @{ Delta; Filled; Why; Slot; Old; CollectionId; Fingerprint; Keys; TouchedKeys; Parts; Keep;
-        CollectionTime } -- Delta = stage only the touched keys (-DeltaSlot) and swap only the touched parts; Filled = the
+        CollectionTime; Damaged } -- Damaged = the stored rows are not what was
+        recorded: their stored content hash is not trusted either (the swap works it out again); Delta = stage only the touched keys (-DeltaSlot) and swap only the touched parts; Filled = the
         key inputs are whole (the mark may be set after the swap). Never throws: anything that goes wrong = a full build.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][long]$CollectionId, [Parameter(Mandatory)][string]$StageSql,
           [hashtable]$Params = @{}, [string]$ChangedSet = 'off', [int]$RangeTake = 100000, $ConnectionInfo = $null, [int]$Workers = 1,
           [scriptblock]$Log = { param($l, $m) })
-    $st = [ordered]@{ Delta = $false; Filled = $false; Why = ''; Slot = 0; Old = -1; CollectionId = $CollectionId; Fingerprint = ''; Keys = 0L; TouchedKeys = 0L; Parts = 0L; Keep = 0L; CollectionTime = $null; FillSec = 0.0; DecideSec = 0.0 }
+    $st = [ordered]@{ Delta = $false; Filled = $false; Why = ''; Slot = 0; Old = -1; CollectionId = $CollectionId; Fingerprint = ''; Keys = 0L; TouchedKeys = 0L; Parts = 0L; Keep = 0L; CollectionTime = $null; FillSec = 0.0; DecideSec = 0.0; Damaged = $false }
     if ($ChangedSet -ne 'on') { $st.Why = 'the setting SI_Data_ChangedSet is not on'; return [pscustomobject]$st }
     try {
         $ok = $false; try { $ok = ([string](& $Invoke (Get-SIDataCiDeltaSchemaCheckSql) @{} 'scalar') -eq '1') } catch { $ok = $false }
@@ -239,7 +240,7 @@ function Start-SIDataCiFindingDelta {
         else {
             $oldKeys = [long](& $Invoke 'SELECT COUNT_BIG(*) FROM sidata.CiFindingKeyInput WHERE Slot = CONVERT(tinyint, @Slot);' @{ Slot = [string]$st.Old } 'scalar')
             $stored = [long](& $Invoke 'SELECT COUNT_BIG(*) FROM sidata.CiFinding;' @{} 'scalar')
-            if ($oldKeys -ne $mk.Keys -or $stored -ne $mk.Keys) { $why = ('the stored findings per CI are not the recorded keys ({0:N0} stored, {1:N0} keys, {2:N0} recorded)' -f $stored, $oldKeys, $mk.Keys) }
+            if ($oldKeys -ne $mk.Keys -or $stored -ne $mk.Keys) { $st.Damaged = $true; $why = ('the stored findings per CI are not the recorded keys ({0:N0} stored, {1:N0} keys, {2:N0} recorded)' -f $stored, $oldKeys, $mk.Keys) }
         }
         if ($why) { $st.Why = $why; & $Log 'INFO' ('v3 model    : the findings per CI -- built in full: {0}' -f $why); return [pscustomobject]$st }
         $swD = [Diagnostics.Stopwatch]::StartNew()
@@ -248,6 +249,7 @@ function Start-SIDataCiFindingDelta {
         $g = { param($n) if ($d -is [System.Collections.IDictionary]) { $d[$n] } else { $d.$n } }
         $nk = [long](& $g 'NewKeep'); $ok2 = [long](& $g 'OldKeep'); $sk = [long](& $g 'StoredKeep')
         if ($nk -ne $ok2 -or $sk -ne $nk) {
+            $st.Damaged = $true
             $st.Why = ('the kept CIs do not hold the recorded rows ({0:N0} keys now, {1:N0} recorded, {2:N0} stored)' -f $nk, $ok2, $sk)
             & $Log 'INFO' ('v3 model    : the findings per CI -- built in full: {0}' -f $st.Why)
             return [pscustomobject]$st

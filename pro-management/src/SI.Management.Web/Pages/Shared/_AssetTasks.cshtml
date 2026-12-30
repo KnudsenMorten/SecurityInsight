@@ -20,7 +20,7 @@
     string T(IReadOnlyDictionary<string, object?> r, string k) => AssetTasksView.Text(r, k);
 }
 <section class="card" aria-labelledby="h-tasks-@v.For" data-remediation-tasks="@v.For" data-tasks-total="@v.Total">
-    <h2 id="h-tasks-@v.For">@(v.Finding ? "Remediation task" + (v.Total == 1 ? "" : "s") + " of this finding" : "Remediation tasks") (@(v.Finding ? Fmt.Int(v.Total) : Found.AtLeast(v.Total)))</h2>
+    <h2 id="h-tasks-@v.For">@(v.Finding ? "Remediation task" + (v.Total == 1 ? "" : "s") + " of this finding" : "Remediation tasks") (@(v.Finding ? Fmt.Int(v.Total) : Found.AtLeast(v.Total, v.NotKnown is not null && v.Total == 0 ? new FigureCompleteness(false, false, []) : null)))</h2>
     <partial name="~/Pages/Remediations/_TasksRun.cshtml" model="of" />
     @if (v.Note is not null)
     {
@@ -28,7 +28,7 @@
     }
     else if (v.Total == 0)
     {
-        <p class="hint" data-tasks-none>@(v.Finding ? "This finding is not part of a remediation task." : Found.Nothing("This asset has no remediation task."))</p>
+        <p class="hint" data-tasks-none>@(v.Finding ? "This finding is not part of a remediation task." : v.NotKnown ?? Found.Nothing("This asset has no remediation task."))</p>
     }
     else
     {
@@ -45,7 +45,7 @@
                         var state = T(r, "State");
                         var name = T(r, "TaskName");
                         var kind = T(r, "Kind").Replace('-', ' ');
-                        var why = T(r, "ClosedWhy");
+                        var why = T(r, "LeftOutBy") is { Length: > 0 } leftOut ? leftOut : T(r, "ClosedWhy");
                         var sev = T(r, "HighestSeverity");
                         var riskText = T(r, "MaxRiskScore");
                         double? risk = double.TryParse(riskText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var rv) ? rv : null;

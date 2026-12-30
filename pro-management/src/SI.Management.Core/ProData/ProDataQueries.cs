@@ -342,9 +342,11 @@ public sealed class ProDataQueries : IProDataQueries
         catch (Exception ex) when (ex.Message.Contains("ClosedFixed", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("ClosedRetired", StringComparison.OrdinalIgnoreCase)
                                    || ex.Message.Contains("ClosedOther", StringComparison.OrdinalIgnoreCase))
         { (rows, text) = await Run(ProDataSql.LifecycleSince(days, Today, byReason: false), ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex.Message.Contains("ClosedReportChanged", StringComparison.OrdinalIgnoreCase))
+        { (rows, text) = await Run(ProDataSql.LifecycleSince(days, Today, reportChanged: false), ct).ConfigureAwait(false); }
         return R<IReadOnlyList<LifecycleDay>>(rows.Select(r => new LifecycleDay(Day(r, "Day"), L(r, "Opened"), L(r, "Closed"), L(r, "Reopened"), LN(r, "OpenAtEndOfDay"))
         {
-            ClosedFixed = LN(r, "ClosedFixed"), ClosedRetired = LN(r, "ClosedRetired"), ClosedOther = LN(r, "ClosedOther"),
+            ClosedFixed = LN(r, "ClosedFixed"), ClosedRetired = LN(r, "ClosedRetired"), ClosedOther = LN(r, "ClosedOther"), ClosedReportChanged = LN(r, "ClosedReportChanged"),
         }).ToList(), text);
     }
 
@@ -427,6 +429,20 @@ public sealed class ProDataQueries : IProDataQueries
         var (rows, text) = await Run(ProDataSql.Tier0TopStored(top, lifecycle), ct).ConfigureAwait(false);
         return R<IReadOnlyList<Tier0Asset>>(rows.Select(r => new Tier0Asset(S(r, "AssetKey"), S(r, "AssetName"), S(r, "AssetKind"),
             L(r, "VeryHigh"), L(r, "High"), D(r, "RiskTotal"))).ToList(), text);
+    }
+
+    /// <summary>
+    /// The estate's assets with findings in rank order (<see cref="ProDataSql.RankedAssets"/>). An empty answer says what it means:
+    /// Known = the shown run has no such asset; not Known = there is no shown run, or its assets are not worked out yet.
+    /// </summary>
+    public async Task<QueryResult<IReadOnlyList<TopRisk>>> RankedAssetsAsync(int top, CancellationToken ct)
+    {
+        var (rows, text) = await Run(ProDataSql.RankedAssets(top), ct).ConfigureAwait(false);
+        var data = rows.Select((r, i) => new TopRisk(i + 1, S(r, "AssetName"), S(r, "AssetKey"), S(r, "Tier"), D(r, "WeightedRiskScore"),
+            (int)Math.Min(int.MaxValue, L(r, "Findings")), S(r, "Domains").Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))).ToList();
+        var known = data.Count > 0;
+        if (!known) known = (await Run(ProDataSql.RankedState(), ct).ConfigureAwait(false)).Rows.FirstOrDefault() is { } s && L(s, "Ready") == 1;
+        return R<IReadOnlyList<TopRisk>>(data, text) with { Known = known };
     }
 
     public async Task<bool?> Tier0PreparedAsync(CancellationToken ct)
@@ -544,6 +560,7 @@ public sealed class ProDataQueries : IProDataQueries
                 ClosedFixed = known ? g.Sum(x => x.ClosedFixed ?? 0) : null,
                 ClosedRetired = known ? g.Sum(x => x.ClosedRetired ?? 0) : null,
                 ClosedOther = known ? g.Sum(x => x.ClosedOther ?? 0) : null,
+                ClosedReportChanged = g.Sum(x => x.ClosedReportChanged ?? 0),
             };
         }).ToList();
     }

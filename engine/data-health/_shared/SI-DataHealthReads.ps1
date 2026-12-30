@@ -110,7 +110,7 @@ function Send-SIDataHealthGraphBatch {
     $body = ConvertTo-Json -InputObject @{ requests = @($Requests) } -Depth 5 -Compress
     $h = @{ Authorization = ('Bearer ' + $Token) }
     for ($a = 1; $a -le 3; $a++) {
-        try { return (Invoke-RestMethod -Uri ('https://graph.microsoft.com/{0}/$batch' -f $ApiVersion) -Method Post -Headers $h -Body $body -ContentType 'application/json' -ErrorAction Stop) }
+        try { return (Invoke-RestMethod -TimeoutSec 300 -Uri ('https://graph.microsoft.com/{0}/$batch' -f $ApiVersion) -Method Post -Headers $h -Body $body -ContentType 'application/json' -ErrorAction Stop) }
         catch {
             $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
             if ($a -lt 3 -and ($code -eq 429 -or $code -ge 500)) {
@@ -128,7 +128,7 @@ function Get-SIDataHealthGetWorker {
     {
         param([string]$Url, [hashtable]$Headers, $State, [int]$MaxAttempts)
         for ($a = 1; $a -le $MaxAttempts; $a++) {
-            try { return @{ Status = 'ok'; Body = (Invoke-RestMethod -Uri $Url -Headers $Headers -ErrorAction Stop); Error = '' } }
+            try { return @{ Status = 'ok'; Body = (Invoke-RestMethod -TimeoutSec 300 -Uri $Url -Headers $Headers -ErrorAction Stop); Error = '' } }
             catch {
                 $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
                 if ($code -eq 404) { return @{ Status = 'gone'; Body = $null; Error = '' } }
@@ -181,6 +181,13 @@ function Get-SIDataHealthArmPagesWorker {
             if ($null -eq $page) { return @{ Status = 'failed'; Body = $null; Error = 'no answer' } }
             foreach ($v in @($page.value)) { if ($null -ne $v) { $items.Add($v) } }
             $next = [string]$page.nextLink
+            if ($next) {
+                # only https at the host that was asked gets the sign-in (written out: this runs in its own runspace, without Test-SINextPage)
+                $nu = $null; $azure = '(?i)\A([a-z0-9-]+\.)*management\.azure\.com\z'   # a region of Azure is Azure
+                if (-not [Uri]::TryCreate($next, [UriKind]::Absolute, [ref]$nu) -or $nu.Scheme -ne 'https' -or $nu.UserInfo -or ($nu.Host -ne ([Uri]$Url).Host -and -not ($nu.Host -match $azure -and ([Uri]$Url).Host -match $azure))) {
+                    return @{ Status = 'failed'; Body = $null; Error = 'the list could not be read whole: its next part is at another address, and the sign-in goes only to the one that was asked' }
+                }
+            }
         }
         @{ Status = 'ok'; Body = $items.ToArray(); Error = '' }
     }

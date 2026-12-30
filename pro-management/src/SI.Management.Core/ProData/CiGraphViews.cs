@@ -27,7 +27,7 @@ public sealed record CiRelationRow(string Direction, string Kind, string? OtherC
 /// One finding of the CI with its lifecycle (sidata.vCiFindingModel).
 public sealed record CiFindingStateRow(string FindingKey, string? Title, string? FindingType, string? Severity, string State, string Status, DateTime? FirstDetected,
     DateTime? LastSeen, DateTime? ClosedAt, string? CloseReason, long ReopenCount, string? Owner, string? OwnerSource, long? SlaDays, DateTime? DueAt, bool Overdue,
-    string? ExemptionReason, DateTime? ExemptedUntil, string? TicketState, bool Excluded);
+    string? ExemptionReason, DateTime? ExemptedUntil, string? TicketState, bool Excluded, string? LeftOutBy = null);
 
 /// One change of the CI (sidata.CiChange).
 public sealed record CiChangeRow(DateTime? ChangedAt, string Field, string? OldValue, string? NewValue, string? Source, string? Reason);
@@ -97,8 +97,10 @@ ORDER BY CASE WHEN v.State = N'active' THEN 0 ELSE 1 END, v.Direction DESC, v.Ki
 
     /// One page of the CI's findings with their lifecycle (@Skip, @Take): reopened and open first, the overdue first.
     public const string Findings = """
-SELECT m.FindingKey, m.Title, m.FindingType, m.Severity, m.State, m.Status, m.FirstDetected, m.LastSeen, m.ClosedAt, m.CloseReason, m.ReopenCount,
-       m.Owner, m.OwnerSource, m.SlaDays, m.DueAt, m.Overdue, m.ExemptionReason, m.ExemptedUntil, m.TicketState, m.Excluded
+SELECT m.FindingKey, m.Title, m.FindingType, m.Severity, m.State, m.Status, m.FirstDetected, m.LastSeen, m.ClosedAt,
+       CASE WHEN m.CloseReason LIKE N'left out by%' THEN COALESCE((SELECT lo.LeftOutBy FROM sidata.CiFindingState AS lo WHERE lo.OwnerKey = m.OwnerKey AND lo.FindingKey = m.FindingKey), m.CloseReason) ELSE m.CloseReason END AS CloseReason, m.ReopenCount,
+       m.Owner, m.OwnerSource, m.SlaDays, m.DueAt, m.Overdue, m.ExemptionReason, m.ExemptedUntil, m.TicketState, m.Excluded,
+       CASE WHEN m.Excluded = 1 THEN (SELECT lx.LeftOutBy FROM sidata.CiFindingState AS lx WHERE lx.OwnerKey = m.OwnerKey AND lx.FindingKey = m.FindingKey) END AS LeftOutBy
 FROM sidata.vCiFindingModel AS m
 WHERE m.CiId = @CiId
 ORDER BY CASE m.Status WHEN N'reopened' THEN 0 WHEN N'open' THEN 1 WHEN N'exempted' THEN 2 ELSE 3 END, m.Overdue DESC, m.DueAt, m.FindingKey
@@ -216,7 +218,7 @@ public sealed class CiGraphViews : ICiGraphViews
                 ProDataQueries.SN(r, "Severity"), ProDataQueries.S(r, "State"), ProDataQueries.S(r, "Status"), ProDataQueries.T(r, "FirstDetected"),
                 ProDataQueries.T(r, "LastSeen"), ProDataQueries.T(r, "ClosedAt"), ProDataQueries.SN(r, "CloseReason"), ProDataQueries.L(r, "ReopenCount"),
                 ProDataQueries.SN(r, "Owner"), ProDataQueries.SN(r, "OwnerSource"), ProDataQueries.LN(r, "SlaDays"), ProDataQueries.T(r, "DueAt"), CiViews.Flag(r, "Overdue"),
-                ProDataQueries.SN(r, "ExemptionReason"), ProDataQueries.T(r, "ExemptedUntil"), ProDataQueries.SN(r, "TicketState"), CiViews.Flag(r, "Excluded"))).ToList();
+                ProDataQueries.SN(r, "ExemptionReason"), ProDataQueries.T(r, "ExemptedUntil"), ProDataQueries.SN(r, "TicketState"), CiViews.Flag(r, "Excluded"), ProDataQueries.SN(r, "LeftOutBy"))).ToList();
             texts.Add(text);
         }
         IReadOnlyList<CiChangeRow> changes = [];

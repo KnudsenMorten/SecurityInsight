@@ -91,6 +91,7 @@ public sealed class IndexModel : PageModel
         {
             _log.LogError(ex, "the template conformance view could not be read");
             Error = "The templates could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

@@ -557,7 +557,17 @@ function Publish-RAScaleOutItems {
                       ShardIndex = [int]$it.Item; ShardCount = [int]$Manifest.Parts; CollectionTime = [string]$Manifest.TimeText }
         # #831 B: one part of a split report -- which slices it runs
         if ($null -ne $it['Parts'] -and [int]$it['Parts'] -gt 1) { foreach ($k in 'Part', 'Parts', 'Buckets', 'From', 'To') { $payload[$k] = [int]$it[$k] } }
-        if ($Enqueue) { & $Enqueue $payload } else { Add-SIWorkItem -Context $Context -QueueName $QueueName -Payload $payload }
+        # a report whose message was not seen in the queue after a lost answer is queued again: a run without that report is
+        # worse than a second message, which a worker removes when the report is finished
+        for ($put = 1; ; $put++) {
+            try { if ($Enqueue) { & $Enqueue $payload } else { Add-SIWorkItem -Context $Context -QueueName $QueueName -Payload $payload }; break }
+            catch {
+                $said = if ($_.Exception.PSObject.Properties['Response']) { $_.Exception.Response } else { $null }
+                $code = if ($said) { [int]$said.StatusCode } else { -1 }
+                if ($put -ge 6 -or ($code -notin 0, 408 -and $code -lt 500)) { throw }
+                Start-Sleep -Seconds ([int][Math]::Min(60, [Math]::Pow(2, $put)))
+            }
+        }
         $n++
     }
     $n

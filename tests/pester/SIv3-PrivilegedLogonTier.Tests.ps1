@@ -749,7 +749,7 @@ Describe 'THE TIER 0-2 IDENTITIES READ (#1415): in parts, and a failed read is n
     }
 }
 
-Describe 'SCALE (on demand only): 200,000 devices, tens of thousands of Tier 0-2 accounts, tens of millions of logons' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'SCALE (on demand only): 200,000 devices, tens of thousands of Tier 0-2 accounts, tens of millions of logons' -Tag 'Scale' {
     It 'the query count follows the account lists and the rows the privileged accounts x the devices they touched -- never the devices' {
         $devices = 200000; $priv = 30000; $logons = 40000000
         $rows = @(1..$priv | ForEach-Object { [pscustomobject]@{ ObjectId = ('{0:x8}-0000-4000-8000-{1:x12}' -f $_, $_); Sid = ('S-1-5-21-7-7-7-{0}' -f (100000 + $_)); Upn = "p$_@contoso.test"; Tier = [string]($_ % 3) } })
@@ -776,4 +776,4 @@ Describe 'SCALE (on demand only): 200,000 devices, tens of thousands of Tier 0-2
         $script:ScaleRows | Should -Be ($priv * 3)
         $r.ByDevice.Count | Should -Be $devices
     }
-}
+} }

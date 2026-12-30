@@ -126,7 +126,7 @@ Describe 'the mode switch keeps (and gives back) the updater''s own timer' {
         $b = ConvertTo-SIArmJobTrigger -Job $job -Action 'to-schedule'
         $b.properties.configuration.triggerType | Should -Be 'Schedule'
         $b.properties.configuration.scheduleTriggerConfig.cronExpression | Should -Be '0 3 * * *'
-        $b.tags.PSObject.Properties['si-disabled-cron'] | Should -BeNullOrEmpty
+        $b.tags.'si-disabled-cron' | Should -BeExactly ''
         $b.tags.'si-installed' | Should -Be '3.0.0-rc.343' -Because 'what runs (the updater''s record) is kept'
     }
 }

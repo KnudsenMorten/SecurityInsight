@@ -18,15 +18,15 @@ Permissions* and on the run's health record with the command that fixes it; the 
 
 ![Who signs in to what: people through Entra sign-in to the web app only; the engine jobs, the web app, the MCP server, the updater and asset tagging each with their own managed identity and only the rights of their job; the optional Invardia Support app with its own read-only database user, more just in time, and the Key Vault role of its level](images/identities-access.png)
 
-| Identity (name on a new install) | Kind | What it is for | Lifetime |
+| Identity (names: see [Naming](naming)) | Kind | What it is for | Lifetime |
 |---|---|---|---|
-| `id-si-engine` | User-assigned managed identity | Every engine job: collection, correlation, Risk Analysis, data sync, connectors, verification, data health, the pipeline | As long as the install |
-| `id-si-web` | User-assigned managed identity | The web app: reads the database, writes the decisions people make, and asks for a job to start by putting a request on the job-request queue (it cannot start a job itself) | As long as the install |
-| `id-si-mcp` | User-assigned managed identity | The MCP server: read-only answers to MCP clients. On a new installation the MCP server is closed to the internet and answers only inside the installation. | As long as the install |
-| `id-si-updater` | User-assigned managed identity | The updater: licence, signed releases, image build, database schema, rolling the jobs | As long as the install |
-| `id-si-tagging` | User-assigned managed identity | Asset tagging, only when you opt in | Until you remove asset tagging |
+| The engine identity | User-assigned managed identity | Every engine job: collection, correlation, Risk Analysis, data sync, connectors, verification, data health, the pipeline | As long as the install |
+| The web app's identity | User-assigned managed identity | The web app: reads the database, writes the decisions people make, and asks for a job to start by putting a request on the job-request queue (it cannot start a job itself) | As long as the install |
+| The MCP server's identity | User-assigned managed identity | The MCP server: read-only answers to MCP clients. On a new installation the MCP server is closed to the internet and answers only inside the installation. | As long as the install |
+| The updater's identity | User-assigned managed identity | The updater: licence, signed releases, image build, database schema, rolling the jobs | As long as the install |
+| The asset tagging identity | User-assigned managed identity | Asset tagging, only when you opt in | Until you remove asset tagging |
 | *SecurityInsight* | Entra app registration (sign-in) | Users' sign-in to the web app and bearer tokens for the MCP server. No secret, no certificate: the web app's identity is its federated credential. No assignment required: SecurityInsight decides who has access, on its *Access* page. | As long as the install |
-| `grp-si-sql-admins` (where an earlier update renamed it to *SecurityInsight SQL admins*, it gets this name back: from the update where it may change the group, otherwise from Invardia support) | Role-assignable Entra security group | The SQL server's Entra administrator. Holds the database setup job's identity (`id-si-dbinit`), and on a private network install the identity of the one-time support jobs. Your own people join it just in time. The Invardia Support app is never a standing member. | As long as the install |
+| The SQL admin group | Role-assignable Entra security group | The SQL server's Entra administrator. Holds the database setup job's identity, and on a private network install the identity of the one-time support jobs. Your own people join it just in time. The Invardia Support app is never a standing member. | As long as the install |
 | *Invardia Support* | Entra app registration in your tenant | Optional. Created by you, at a level you choose. See [Support access](support-access). | Until you remove it |
 | The person who installs | Your own account | Runs the guided install; a member of the SQL admin group only for the length of the install | The install |
 

@@ -1,8 +1,10 @@
 # SecurityInsight — delivered feature catalog
 
+- **Choose how many rows a page shows.** ✅ 2026-10-22 (3.0) -- every list in the web app offers more rows per page, remembered with the view's other choices.
+- **The installed software of every device.** ✅ 2026-10-19 (3.0) -- each device's software list, with the number of products past their end of support, is part of the asset on every run.
 This is the delivered feature set of **SecurityInsight**, written in plain language for IT
 admins, security teams and decision-makers. Everything listed here is built and in production
-use. It is grouped by area and is safe to share publicly. (Status as of 2026-12-09, SecurityInsight 3.1.87.)
+use. It is grouped by area and is safe to share publicly. (Status as of 2026-12-23, SecurityInsight 3.1.111.)
 
 SecurityInsight turns your Microsoft security telemetry into a **risk-based, prioritized** view
 of what to fix first. It profiles every asset (endpoint, identity, Azure resource, public IP),
@@ -83,6 +85,9 @@ feature here working normally.
 
 - **Actual Risks or Within Accepted Lifecycle.** ✅ 2026-11-24 (3.1.45) -- Security recommendations Summary and Detailed, and the wall board, let you choose: Actual Risks shows every open finding, Within Accepted Lifecycle only the findings past their accepted time to fix. The choice follows into the drill-down and the exports.
 - **A protection score that gives credit for every fix.** ✅ 2026-11-25 (3.1.46) -- Each asset has a health from 0 to 100 that every open fix lowers by its severity, and each tier counts with a fixed share of the score (Tier 0 the most). The formula, with your own settings, is shown next to every protection score, and each executive tile says what it counts (3.1.51).
+- **Every risk factor has its own weight.** ✅ 2026-10-10 (3.0) -- every condition that raises a finding's risk is a risk factor with an impact from 1 to 5, built-in or optional, on or off; the base values come from the risk index.
+- **Findings and assets carry a component.** ✅ 2026-10-10 (3.0) -- each finding and asset is classed as OS, SQL, Network, Hardware, Browser, Office, Application or Other, so you can report on everything related to SQL in one column.
+- **One severity scale, never green.** ✅ 2026-10-20 (3.0) -- a severity is never shown in green, and the Protection Score is shown in the words and colour of its band.
 
 ## 2. Asset profiling — four engines
 
@@ -119,7 +124,7 @@ feature here working normally.
   each one, instead of the asset silently splitting in two.
 - **Reading an exclusion tag can no longer cost you a profiling run.** ✅ 2026-08-12
 - **Container runs keep a log.** ✅ 2026-08-13 — runs in containers now write a transcript and upload
-  it alongside the VM runs, with the same 30-day retention.
+  it to your storage account, kept for 30 days.
 - **One machine is one endpoint row.** ✅ 2026-10-05 — the duplicate device records Exposure Graph and
   Defender keep for the same machine are merged into one profile row, so a machine is no longer counted,
   tiered and reported twice.
@@ -313,20 +318,17 @@ feature here working normally.
   a managed identity; storage uses OAuth/RBAC by default (no shared key), and customer secrets
   never live in shipped files.
 
-- **Every change is checked against the signed sign-in of the person who made it.** ✅ 2026-11-20 (3.1.40) -- The engine checks the signed sign-in behind every web app change before it acts; once a SuperAdmin adopts this on Configuration > Signed requests, an unverified change is held and explained. Configuration > Access and Configuration > History are part of both editions.
+- **Every change is checked against the signed sign-in of the person who made it.** ✅ 2026-11-20 (3.1.40) -- The engine checks the signed sign-in behind every web app change before it acts; after 14 days in which nothing would have been held, the protection switches on by itself, and an unverified change is held and explained. Configuration > Access and Configuration > History are part of both editions.
 - **People in many groups get their group's role.** ✅ 2026-12-05 (3.1.82) -- When a person belongs to more groups than a sign-in can carry, SecurityInsight reads the members of the groups named on the Access page itself, so the person still gets the group's role; a read older than two hours is never used.
 
 ## 10. Setup & onboarding
 
-- **Browser-based Setup Wizard.** A local wizard walks you through tenant identity, workspace +
-  ingestion, optional mail/CMDB/OpenAI/Shodan, and output sinks, then provisions the service
-  principal, permissions, Log Analytics + DCE + DCRs and storage, and writes your config file —
-  no copy/paste.
-- **Unattended, JSON-driven setup.** The same provisioning runs headless from a JSON config for
-  repeatable, scripted onboarding (Internal and Community flavours).
+- **One guided install.** Two lines in Azure Cloud Shell install SecurityInsight: line 1 downloads the installer,
+  line 2 runs it with your tenant and subscription. It checks your rights and the region first, then creates
+  everything SecurityInsight needs. The former setup wizard and the unattended setup ended with 3.1.112.
 - **Idempotent and re-runnable.** Every setup phase is safe to re-run; partial completion is fine
   and you can re-run just the failed phase.
-- **Least-privilege footprint.** The wizard grants exactly the read scopes the engines need
+- **Least-privilege footprint.** The install grants exactly the read scopes the engines need
   (Reader at the management-group root + Contributor on the target subscription, never Owner),
   and soft-fails optional Defender API grants when a tenant isn't licensed for them.
 - **An upgrade from 2.2 that arrives unprepared keeps working.** ✅ 2026-10-05 — a 2.2 install that receives 3.0
@@ -341,8 +343,8 @@ feature here working normally.
 
 ## 11. Hosting & scheduling
 
-- **Run on a VM or in containers.** The same engines run on a plain Windows VM (Task Scheduler) or
-  as Azure Container Apps Jobs — pick what fits your environment.
+- **Runs in containers in your own Azure.** Every engine runs as an Azure Container Apps job in your own
+  subscription, created by the guided install. An installation on a Windows server ended with 3.1.112.
 - **Built for large enterprises.** Container Apps Jobs with KEDA queue auto-scaling, plus
   performance machinery (row bucketing to beat the Advanced Hunting row ceiling, fingerprint
   caching, hash caching, per-tier scheduling) keep very large tenants tractable.
@@ -418,7 +420,7 @@ feature here working normally.
 - **Rights are checked at every update.** ✅ 2026-12-13 (3.1.92) -- Every update compares the rights of SecurityInsight's own identities with the approved list and reports any extra right; nothing is removed silently.
 - **Database setup runs from the new version.** ✅ 2026-12-13 (3.1.92) -- At the end of every update the database setup runs again with the new version's code; if it cannot run then, the updater keeps trying until it has, and the status report shows it until then.
 - **The MCP server answers only at its own address.** ✅ 2026-12-13 (3.1.92) -- The MCP server accepts requests only for its own address and records every tool call with who made it.
-- **SecurityInsight sizes itself to what it uses.** ✅ 2026-11-30 (3.1.60) -- Jobs are sized to your tenant, grow one step by themselves after a run that came close to its memory limit and shrink only after seven quiet runs; at a small installation a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
+- **SecurityInsight sizes itself to what it uses.** ✅ 2026-11-30 (3.1.60) -- Jobs are sized to your tenant, grow one step by themselves after a run that came close to its memory limit and never shrink by themselves; at a small installation a database that stayed quiet for a full week is lowered one tier. A size you set yourself always stays.
 
 ## 12. Performance & scale
 
@@ -631,6 +633,9 @@ These run only with a Pro licence ([invardia.com/pricing](https://invardia.com/p
 - **System Documentation lists only SecurityInsight's own identities.** ✅ 2026-12-13 (3.1.92) -- The identities shown are the ones SecurityInsight itself uses, nothing else of your tenant.
 - **Support rights on your subscription only while the install needs them.** ✅ 2026-12-13 (3.1.92) -- Support can be given rights on the installation's subscription just in time for the install, and they are removed when the install ends.
 - **The MCP server works with a Pro licence again.** ✅ 2026-12-13 (3.1.92) -- A Pro installation's MCP server recognises its Pro licence again.
+- **Keys and passwords stay in your Key Vault.** ✅ 2026-12-23 (3.1.111) -- The mail password and the Azure OpenAI and Shodan keys are kept only in your Key Vault, never written into the configuration file or shown on screen; every backup of the configuration file leaves them out.
+- **Nothing private is written to disk.** ✅ 2026-12-23 (3.1.111) -- AI requests are never saved, and the asset collections write no JSON or Excel files; collected records go to the database and Log Analytics as before.
+- **The audit trail shows a value only for fields known to be safe.** ✅ 2026-12-23 (3.1.111) -- Every other value is hidden and shows only its length; who changed what, and when, is recorded as before.
 
 ---
 

@@ -71,6 +71,20 @@ public sealed partial class ExportSession : IAsyncDisposable
 
     public void Note(string text) { lock (_notes) if (!_notes.Contains(text)) _notes.Add(text); }
 
+    /// What this export needs and could not read, in the page's own words (null = everything was read).
+    public string? NotRead { get; private set; }
+
+    /// <summary>
+    /// Said by whatever catches a failed read and goes on without it: a page shows its notice then, but a file has no notice --
+    /// an empty list in it reads as "there is nothing". So the export that runs now makes no file and the person reads why
+    /// (<see cref="ExportSessionPageFilter"/>). Outside an export this does nothing.
+    /// </summary>
+    public static void CouldNotRead(string what)
+    {
+        if (Current is not { } s) return;
+        lock (s._notes) s.NotRead ??= what;
+    }
+
     /// A statement that must read the database AS IT IS NOW, never the export's snapshot (the published run's stamp).
     public const string LiveTag = "/* si-export-live */";
 
@@ -192,6 +206,10 @@ public sealed partial class ExportSession : IAsyncDisposable
 /// </summary>
 public sealed class ExportIncompleteException(string message) : Exception(message);
 
+/// An export that could not read all it needs (<see cref="ExportSession.CouldNotRead"/>): there is no file, the page an unhandled
+/// error lands on (Pages/Error) says what could not be read and what to do. The message is written for the person.
+public sealed class ExportNotReadException(string message) : Exception(message);
+
 /// <summary>
 /// #1400 the page filter that gives every export handler (<see cref="AuditedAttribute"/> data.export.download / *.export) its
 /// <see cref="ExportSession"/>: started before the handler, ended after it (the file is written by then). Registered after
@@ -220,11 +238,20 @@ public sealed class ExportSessionPageFilter(ILogger<ExportSessionPageFilter> log
         var sql = context.HttpContext.RequestServices.GetService<ISqlExecutor>();
         var before = await ExportStamp.ReadAsync(sql, log, context.HttpContext.RequestAborted);
         PageHandlerExecutedContext done;
+        string? notRead;
         await using (var session = ExportSession.Begin(log, sql))
         {
             done = await next();
+            notRead = session.NotRead;
             foreach (var n in session.Notes) log.LogWarning("export {Page}: {Note}", context.ActionDescriptor.ViewEnginePath, n);
             if (session.Notes.Count > 0 && AuditScope.Current is { } a) a.Note = string.Join(" ", session.Notes);
+        }
+        // a read the page went on without: no file, whatever the handler made of it (a handler that failed says its own error)
+        if (notRead is not null && done.Exception is null)
+        {
+            if (done.Result is FileStreamResult half) await half.FileStream.DisposeAsync();
+            if (AuditScope.Current is { } row) { row.Note = notRead; row.Rows = 0; }
+            throw new ExportNotReadException(notRead);
         }
         string? why = null;
         if (done.Exception is ExportIncompleteException incomplete) { why = incomplete.Message; done.ExceptionHandled = true; }

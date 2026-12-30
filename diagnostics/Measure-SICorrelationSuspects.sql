@@ -1,10 +1,10 @@
 /*
-    SecurityInsight #1053 -- THE CORRELATION GATEKEEPER: READ-ONLY PRECISION COUNTS for an install (the pilot first).
+    SecurityInsight -- HOW WELL ASSETS ARE LINKED: read-only counts for an installation.
     Run against the install's Pro DATA database (sidata) through the Invardia Support app, each block on its own.
     Nothing here writes a user table: Q4 is the gatekeeper's own statement with @Write = 0 (temp tables only).
     The cases to confirm: the same short name / FQDN label on a server pair (name rule, tier conflict), one hard id on two CIs,
     Exposure Graph node churn (a leftover CI), the computer-account device CIs, devices named "dummydevicename".
-    Hand back the result grids as they come (counts; Q4 and Q5 list device names -- they stay with the owner, never in a doc).
+    Hand back the result grids as they come (counts; Q4 and Q5 list device names -- keep them private).
 */
 
 -- Q1. The base: active CIs by class, asset type and OS family (the denominators of every rate below)
@@ -118,7 +118,7 @@ GROUP BY j.[key]
 ORDER BY Records DESC, DocKey;
 
 -- Q4. THE GATEKEEPER ITSELF, read only (@Write = 0, temp tables only; the decision tables do not exist yet at the pilot):
---     every suspect group with its CIs. The owner marks each group TRUE (one machine / a placeholder) or FALSE -> the precision.
+--     every suspect group with its CIs. Mark each group TRUE (one machine / a placeholder) or FALSE -> the precision.
 --     The lists are the shipped ones (data-model\lists.locked.json); the pilot has no override.
 DECLARE @Generic NVARCHAR(MAX) = N'["iphone","iphone %","ipad","ipad %","android","android%","galaxy%","samsung%","pixel%","localhost","unknown","default","desktop","laptop","pc","computer","macbook%","imac%","surface%"]';
 DECLARE @Placeholder NVARCHAR(MAX) = N'["dummydevicename","unknown","localhost","(none)","n/a"]';

@@ -5578,7 +5578,7 @@
       "purpose": "audit",
       "source": "derived",
       "derivation": {
-        "algorithm": "CmdbMatchPhase == 'orphan' AND Tier <= 1"
+        "algorithm": "CmdbMatchPhase == 'orphan' (a CMDB that was never read: only Tier <= 1)"
       },
       "stage": {
         "writtenBy": "profile",

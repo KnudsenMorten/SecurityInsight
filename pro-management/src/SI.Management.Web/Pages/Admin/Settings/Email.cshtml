@@ -48,6 +48,10 @@
     {
         <div class="notice error" role="alert" data-mail-test-failed data-utc>The last test mail failed: @mo.LastTest.Summary</div>
     }
+    @if (health.Failing is { } fail)
+    {
+        <div class="notice error" role="alert" data-mail-failing data-utc><strong>@MailHealth.FailTitle</strong> @fail.Words.@if (Model.NotSent.NewestFailed is { Length: > 0 } nf) { <br /><span>The newest mail that failed: "@nf".</span> }<br /><span>Why: @(fail.Error ?? "no reason was kept").</span></div>
+    }
     <dl class="kv">
         <dt>Mail mode</dt><dd data-mail-mode-label><strong>@MailMode.Label(mo.Mode.Mode)</strong> <code>@mo.Mode.Mode</code> <span class="muted">(@MailMode.SourceLabel(mo.Mode.Source))</span></dd>
         <dt>@(mo.Mode.IsSharedMailbox ? "Shared mailbox (From)" : "From")</dt><dd>@(mo.From ?? "not set") <a href="/Admin/Settings/Edit?name=@Uri.EscapeDataString(MailMode.FromSetting)">Edit</a></dd>
@@ -62,7 +66,7 @@
         <dt>Last test mail</dt>
         <dd data-mail-last-test data-utc>@(mo.LastTest is null ? "none sent yet" : mo.LastTest.Summary)</dd>
         <dt>Status</dt>
-        <dd data-utc><span class="badge @(health.IsRed ? "bad" : health.IsAmber ? "warn" : "good")">@(health.IsOk ? "set up" : health.IsAmber ? "works -- see the hint" : "not set up")</span> @health.Detail</dd>
+        <dd data-utc><span class="badge @(health.IsRed ? "bad" : health.IsAmber ? "warn" : "good")">@(health.IsOk ? "set up" : health.IsAmber ? "works -- see the hint" : health.Failing is not null ? "mail fails" : "not set up")</span> @health.Detail</dd>
     </dl>
 
     @if (mo.Mode.IsSmtp && mo.SmtpKept)
@@ -84,6 +88,39 @@
                 <li>Step 2 below: validate it -- it becomes the sender, the restriction is checked and a test mail is sent.</li>
             </ol>
             <a href="/Admin/Settings/Email?hint=dismiss#mail" data-mail-move-hint-dismiss>Do not show this again</a>
+        </div>
+    }
+
+    @if (Model.NotSentError is not null) { <div class="notice warn" role="status">@Model.NotSentError</div> }
+    @if (Model.NotSent.Mails.Count > 0)
+    {
+        <h3 id="not-sent">Mails that were not sent</h3>
+        <p class="hint">These mails of the last 30 days are not sent any more by themselves. Correct the reason first, then press Try again. The people who should get a mail are read again when it is sent. A mail without that button is not sent again: correct the address, and the next one goes there.@(Model.NotSent.More ? $" The newest {MailNotSentStore.Shown} are shown." : "")</p>
+        <div class="table-wrap">
+            <table data-static="a short list of mails, not a grid" data-mail-not-sent>
+                <thead><tr><th>Made</th><th>Mail</th><th>To</th><th>What happened</th><th></th></tr></thead>
+                <tbody>
+                    @foreach (var m in Model.NotSent.Mails)
+                    {
+                        <tr data-mail-id="@m.Id" data-mail-queue="@m.Queue">
+                            <td data-utc>@Fmt.When(m.QueuedAt)</td>
+                            <td>@m.Subject</td>
+                            <td class="wrap">@m.To</td>
+                            <td class="wrap">@m.Why@(m.MayComeTwice ? " If you send it again, it may come twice." : "")</td>
+                            <td>
+                                @if (m.CanTryAgain && User.IsAdmin())
+                                {
+                                    <form method="post" asp-page-handler="MailAgain" class="inline-form">
+                                        <input type="hidden" name="MailQueue" value="@m.Queue" />
+                                        <input type="hidden" name="MailId" value="@m.Id" />
+                                        <button type="submit" class="small secondary" data-mail-again>Try again</button>
+                                    </form>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
         </div>
     }
 

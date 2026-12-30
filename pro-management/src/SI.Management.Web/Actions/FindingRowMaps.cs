@@ -58,6 +58,9 @@ public sealed record FindingRowMap(string Grid, RowMapKind Kind, string Describe
     public Func<string, FindingMatch?>? FromKey { get; init; }
     /// The grid itself, to read its rows back: by key (FromRow), or every row matching the page's filter ("all matching").
     public GridSpec? Spec { get; init; }
+    /// The same rows read from the findings, for a person limited to departments: the prepared rows of <see cref="Spec"/> are of
+    /// every department (null = there is no such read: Spec itself is limited, or refused when it can't be).
+    public GridSpec? Live { get; init; }
     /// The grid's parameters for the collection (and the selection's page state, e.g. the service drilled into).
     public Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? Parameters { get; init; }
     public Func<IReadOnlyDictionary<string, object?>, FindingMatch?>? FromRow { get; init; }
@@ -80,9 +83,9 @@ public static class FindingRowMaps
 
     private static IReadOnlyDictionary<string, object?> InCollection(ViewCollection c, FindingSelection _) => new Dictionary<string, object?> { ["CollectionId"] = c.CollectionId };
 
-    private static FindingRowMap ByAsset(string grid, string noun, GridSpec spec, Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? p = null, bool all = true) =>
+    private static FindingRowMap ByAsset(string grid, string noun, GridSpec spec, Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? p = null, bool all = true, GridSpec? live = null) =>
         new(grid, RowMapKind.FromKey, $"a {noun} = every finding on that asset in this collection", noun)
-        { FromKey = k => new FindingMatch(AssetKey: k), Spec = spec, Parameters = p ?? InCollection, AllMatching = all };
+        { FromKey = k => new FindingMatch(AssetKey: k), Spec = spec, Parameters = p ?? InCollection, AllMatching = all, Live = live };
 
     /// Every grid of the collection and department views, by spec name (a department-restricted spec is "name@dept").
     public static readonly IReadOnlyDictionary<string, FindingRowMap> All = new Dictionary<string, FindingRowMap>(StringComparer.OrdinalIgnoreCase)
@@ -93,7 +96,7 @@ public static class FindingRowMaps
         ["rowsofissue"] = new("rowsofissue", RowMapKind.Findings, "a row = one finding", "finding"),
         ["rowsoffix"] = new("rowsoffix", RowMapKind.Findings, "a row = one finding", "finding"),
         ["vulns"] = new("vulns", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the assets in this collection", "CVE")
-        { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.Vulnerabilities, Parameters = InCollection, AllMatching = true },
+        { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.Vulnerabilities, Live = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
         // the same rows grouped live, for an account limited to departments (the header search only)
         ["vulnslive"] = new("vulnslive", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the assets in this collection", "CVE")
         { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
@@ -104,8 +107,8 @@ public static class FindingRowMaps
         { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.IssueKeys, Parameters = InCollection, AllMatching = false },
         ["issuekeys"] = new("issuekeys", RowMapKind.FromKey, "an issue row = every finding of that CVE / configuration in this collection", "issue")
         { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.IssueKeys, Parameters = InCollection, AllMatching = true },
-        ["assets"] = ByAsset("assets", "CI", CollectionViewSql.Assets),
-        ["assetrisk"] = ByAsset("assetrisk", "CI", CollectionViewSql.AssetRisk),
+        ["assets"] = ByAsset("assets", "CI", CollectionViewSql.Assets, live: CollectionViewSql.AssetsLive),
+        ["assetrisk"] = ByAsset("assetrisk", "CI", CollectionViewSql.AssetRisk, live: CollectionViewSql.AssetRiskLive),
         // the Correlation quality drill-down: one row per CI of the collection (its correlation evidence)
         ["correlation"] = ByAsset("correlation", "CI", CorrelationViewSql.Grid),
         ["serviceassets"] = ByAsset("serviceassets", "asset", CollectionViewSql.ServiceAssets, (c, s) => new Dictionary<string, object?> { ["CollectionId"] = c.CollectionId, ["Service"] = s.Get("svc") }),

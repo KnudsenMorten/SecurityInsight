@@ -35,18 +35,17 @@ public interface IDepartmentScopeResolver
 /// they see (a department scope) sees only those rows, and may open the departments their scopes name; (2) any other
 /// role on the ladder (Reader, Admin, SuperAdmin; a Delegated user scoped only to security domains) sees everything;
 /// (3) a signed-in user with NO role who is a person of a department (cfg.DepartmentMember: their object id, or a group in
-/// their token) -- a business owner opening the link in their monthly report -- sees only those departments.
+/// their token) -- a business owner opening the link in their monthly report -- sees only those departments. Asked of the
+/// database on every read, never kept: a person taken off a department sees nothing of it from their next page on.
 /// </summary>
 public sealed class MembershipDepartmentScope : IDepartmentScopeResolver
 {
-    private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(2);
     private readonly DepartmentRepository _repo;
-    private readonly IMemoryCache _cache;
     private readonly ILogger<MembershipDepartmentScope> _log;
     private readonly IAccessScope? _access;
 
-    public MembershipDepartmentScope(DepartmentRepository repo, IMemoryCache cache, ILogger<MembershipDepartmentScope> log, IAccessScope? access = null)
-    { _repo = repo; _cache = cache; _log = log; _access = access; }
+    public MembershipDepartmentScope(DepartmentRepository repo, IMemoryCache _, ILogger<MembershipDepartmentScope> log, IAccessScope? access = null)
+    { _repo = repo; _log = log; _access = access; }
 
     /// The object ids a user stands for: their own (oid) and every group in the token.
     public static IReadOnlyList<string> ObjectIds(ClaimsPrincipal user) =>
@@ -63,21 +62,18 @@ public sealed class MembershipDepartmentScope : IDepartmentScopeResolver
     {
         if (user.Identity?.IsAuthenticated != true) return DepartmentAccess.Nothing;
         if (_access?.Visibility(user) is { } vis) return new DepartmentAccess(false, ScopedDepartments(user), RowVisibility.From(vis, ScopedDepartments(user)));
+        // the access table could not be read for this request: nobody gets in another way (a removed person may be listed here)
+        if (AccessClaims.IsUnreadable(user)) return DepartmentAccess.Nothing;
         if (user.IsReader()) return DepartmentAccess.Everything;
         var ids = ObjectIds(user);
         if (ids.Count == 0) return DepartmentAccess.Nothing;
-        var key = "si-dept-scope|" + string.Join(",", ids.OrderBy(i => i, StringComparer.Ordinal));
-        if (_cache.TryGetValue(key, out DepartmentAccess? hit) && hit is not null) return hit;
-        DepartmentAccess a;
-        try { a = new DepartmentAccess(false, (await _repo.MembershipAsync(ids, ct)).Select(m => m.DepartmentId).Distinct().OrderBy(d => d).ToList()); }
+        try { return new DepartmentAccess(false, (await _repo.MembershipAsync(ids, ct)).Select(m => m.DepartmentId).Distinct().OrderBy(d => d).ToList()); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // fail CLOSED: a user whose departments cannot be read sees none
             _log.LogWarning(ex, "department membership could not be read");
             return DepartmentAccess.Nothing;
         }
-        _cache.Set(key, a, Ttl);
-        return a;
     }
 }
 

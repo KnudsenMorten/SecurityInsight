@@ -477,7 +477,7 @@ function Invoke-SICorrelationPaged {
     & $Log 'INFO' ("  staged {0:N0} row(s) in {1} statement(s); grouped into {2:N0} component(s) in {3} round(s) ({4} s); {5} batch(es) of about {6:N0} row(s)" -f $nRows, $stageState.Statements, $nComp, $rounds, $times['group'], $nBatches, $BatchRows)
 
     # ---- 3. PER BATCH: the pure core, the ledger, the map rows ----
-    $rep = [ordered]@{ Rows = 0L; Objects = 0L; CrossEngine = 0L; LargestGroup = 0; Unseeded = 0; SingleSource = 0L; Deterministic = 0L; GraphInferred = 0L; Unexplained = 0L }
+    $rep = [ordered]@{ Rows = 0L; Objects = 0L; CrossEngine = 0L; LargestGroup = 0; Unseeded = 0; SingleSource = 0L; Deterministic = 0L; GraphInferred = 0L; DecidedByPerson = 0L; Unexplained = 0L }
     $pub = [ordered]@{ Objects = 0L; Rows = 0L }
     $tot = [ordered]@{ MapRows = 0L; Posted = 0L; PostFailed = 0; Minted = 0L; Reused = 0L; Merged = 0L; Unkeyable = 0L; Split = 0L; WrongMergeSplit = 0L; Anchors = 0L; Superseded = 0L; Shrunk = 0L; WouldAnchors = 0L; MaxBatchRows = 0; Batches = 0 }
     $refused = New-Object System.Collections.Generic.List[object]; $pinned = 0L
@@ -508,13 +508,14 @@ function Invoke-SICorrelationPaged {
         $groups = @(Get-SICorrelationGroups -Inputs $inputs -Plan $Plan)
         $inputs = $null
         $br = Get-SICorrelationReport -Groups $groups
-        foreach ($k in 'Rows', 'Objects', 'CrossEngine', 'Unseeded', 'SingleSource', 'Deterministic', 'GraphInferred', 'Unexplained') { $rep[$k] += [long]$br.$k }
+        foreach ($k in 'Rows', 'Objects', 'CrossEngine', 'Unseeded', 'SingleSource', 'Deterministic', 'GraphInferred', 'DecidedByPerson', 'Unexplained') { $rep[$k] += [long]$br.$k }
         if ([int]$br.LargestGroup -gt $rep.LargestGroup) {
             $rep.LargestGroup = [int]$br.LargestGroup
             $bg = @($groups | Sort-Object { @($_.Members).Count } -Descending | Select-Object -First 1)[0]
             $biggest = [pscustomobject]@{ SICorrelationId = [string]$bg.SICorrelationId; JoinBasis = @($bg.JoinBasis); Engines = @($bg.Engines) }
         }
         if ($groups.Count -gt 0 -and $groups[0].PSObject.Properties['RefusedJoins']) { foreach ($rj in @($groups[0].RefusedJoins)) { $refused.Add($rj) } }
+        if ($groups.Count -gt 0 -and $groups[0].PSObject.Properties['Unexplained']) { foreach ($ux in @($groups[0].Unexplained)) { $issues.Add([pscustomobject]@{ Level = 'WARNING'; Text = (Get-SICorrelationUnexplainedText -Members $ux) }) } }
         $pinned += @($groups | Where-Object { $_.PinnedBy }).Count
         $unseeded = @($groups | Where-Object { -not $_.SICorrelationId })
         $keep = @($groups | Where-Object { $_.SICorrelationId })

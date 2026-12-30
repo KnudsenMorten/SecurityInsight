@@ -12,6 +12,7 @@
     shipped statement against the shipped cfg.InstallState -- both collections at once keep both halves.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     . (Join-Path $script:SIRoot 'engine\_shared\SI-TenantSizeMark.ps1')

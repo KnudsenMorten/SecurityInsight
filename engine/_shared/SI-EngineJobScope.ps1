@@ -74,6 +74,15 @@ function Get-SIJobIdentityPrincipals {
     @($out.ToArray())
 }
 
+function Test-SIJobWithoutIdentity {
+    <# PURE. Does Azure say that job -Job (ARM shape) carries no managed identity at all? An identity whose principal id is not
+       there is not "none": that is not known. #>
+    param($Job)
+    $id = Get-SIEngineJobField $Job 'identity'
+    if ($null -eq $id) { return $true }
+    ("$(Get-SIEngineJobField $id 'type')".Trim() -in '', 'None') -and -not (Get-SIEngineJobField $id 'userAssignedIdentities') -and -not "$(Get-SIEngineJobField $id 'principalId')".Trim()
+}
+
 function Get-SIEngineOwnJobs {
     <# PURE. The engine-own jobs among -Jobs (ARM shape) for the engine principal -PrincipalId (see the header): caj-si-*, not
        a NEVER name, carrying exactly that one identity. Returns the job objects. #>
@@ -90,14 +99,20 @@ function Get-SIEngineJobScope {
     <#
         PURE. The engine's job scope as a job of the engine sees it: -OwnJob is a job that runs as the engine (caj-si-flow for the
         runner, caj-si-job-requests for job requests); its ONE identity is the engine principal. Returns @{ Ok; PrincipalId; Own
-        (names); Kept (the KEPT names the install has); Why } -- Ok = $false (and nothing refused by the callers) when the own job
-        is not in -Jobs or does not carry exactly one identity.
+        (names); Kept (the KEPT names the install has); Why } -- Ok = $false (the callers then refuse what they can't judge) when the
+        own job is not in -Jobs or does not carry exactly one identity.
+        ByApp: an install whose jobs sign in with their own app (a certificate or a secret, Resolve-SIBootstrapAuthChoice) has no managed
+        identity on any of the engine's jobs. When the own job carries none, the caj-si-* jobs that carry none either are the
+        engine's; a job of another identity carries that identity and is not among them. Ok stays $false: there is no engine
+        principal to give rights to.
     #>
     param([AllowEmptyCollection()][object[]]$Jobs = @(), [Parameter(Mandatory)][string]$OwnJob)
     $me = @(@($Jobs) | Where-Object { "$(Get-SIEngineJobField $_ 'name')" -eq $OwnJob })[0]
     if (-not $me) { return [pscustomobject]@{ Ok = $false; PrincipalId = ''; Own = @(); Kept = @(); Why = ('{0} is not in the job list' -f $OwnJob) } }
     $ps = @(Get-SIJobIdentityPrincipals -Job $me)
-    if ($ps.Count -ne 1) { return [pscustomobject]@{ Ok = $false; PrincipalId = ''; Own = @(); Kept = @(); Why = ('{0} carries {1} identities, not one -- the engine identity is not known' -f $OwnJob, $ps.Count) } }
+    $byApp = @(if ($ps.Count -eq 0 -and (Test-SIJobWithoutIdentity -Job $me)) {
+        @($Jobs) | Where-Object { $n = "$(Get-SIEngineJobField $_ 'name')"; $n -like 'caj-si-*' -and $script:SIEngineJobScope.Never -notcontains $n.ToLowerInvariant() -and (Test-SIJobWithoutIdentity -Job $_) } | ForEach-Object { "$(Get-SIEngineJobField $_ 'name')" } })
+    if ($ps.Count -ne 1) { return [pscustomobject]@{ Ok = $false; PrincipalId = ''; Own = @(); Kept = @(); ByApp = $byApp; Why = ('{0} carries {1} identities, not one -- the engine identity is not known' -f $OwnJob, $ps.Count) } }
     $names = @(@($Jobs) | ForEach-Object { "$(Get-SIEngineJobField $_ 'name')" })
     [pscustomobject]@{ Ok = $true; PrincipalId = $ps[0]
                        Own = @(Get-SIEngineOwnJobs -Jobs $Jobs -PrincipalId $ps[0] | ForEach-Object { "$(Get-SIEngineJobField $_ 'name')" })
@@ -106,11 +121,15 @@ function Get-SIEngineJobScope {
 
 function Test-SIEngineJobInScope {
     <# PURE. May a person's request act on job -Job through the engine? Engine-own = yes; KEPT FOR NOW = yes (said why); any other
-       job = no. -Scope: Get-SIEngineJobScope's answer; a scope that is not Ok refuses nothing (the paths work as before). #>
+       job = no. -Scope: Get-SIEngineJobScope's answer; with one that is not Ok nobody knows which jobs are the engine's, so only the
+       jobs of the fixed lists below are taken. No scope given = not asked (a caller without the job list). #>
     param([Parameter(Mandatory)][string]$Job, $Scope)
-    if (-not $Scope -or -not $Scope.Ok) { return @{ Ok = $true; Why = '' } }
-    if (@($Scope.Own) -contains $Job) { return @{ Ok = $true; Why = '' } }
+    if (-not $Scope) { return @{ Ok = $true; Why = '' } }
+    if ($Scope.Ok -and @($Scope.Own) -contains $Job) { return @{ Ok = $true; Why = '' } }
+    # an install that signs in with its own app: its jobs carry no identity, and that is read, not guessed
+    if (-not $Scope.Ok -and @(Get-SIEngineJobField $Scope 'ByApp') -contains $Job) { return @{ Ok = $true; Why = '' } }
     if (@($script:SIEngineJobScope.Kept) -contains $Job) { return @{ Ok = $true; Why = ('{0} runs as another identity; it is still started here until the owner decides its design (#1672)' -f $Job) } }
     if (@($script:SIEngineJobScope.QueueStart) -contains $Job) { return @{ Ok = $true; Why = ('{0} runs as another identity; it is started through its queue and its schedule is changed by the updater (RIGHTS-1 7b)' -f $Job) } }
+    if (-not $Scope.Ok) { return @{ Ok = $false; Why = ('it could not be checked whether {0} is one of SecurityInsight''s own jobs ({1}) -- nothing was started or changed; try again in a few minutes, and if it stays so ask SecurityInsight support' -f $Job, $Scope.Why) } }
     @{ Ok = $false; Why = ('{0} does not run as the engine identity -- the engine acts only on its own jobs (#1672)' -f $Job) }
 }

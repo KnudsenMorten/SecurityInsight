@@ -206,7 +206,7 @@ public static class RemediationTaskReports
         var state = openOnly ? "t.State = N'open'" : "1 = 1";
         var head = $"""
 SELECT {group}t.CollectionId, t.TaskId, ISNULL(t.TaskKeyHash, HASHBYTES('SHA2_256', t.TaskKey)) AS TaskKeyHash, t.OwnerKey, t.CiId, t.AssetKey, t.AssetName, t.TaskName, t.Kind,
-       {ChannelOf("t")} AS Channel, t.Product, t.Version, t.Application, t.ApplicationVersion, t.ApplicationPaths, t.State, t.ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ReopenCount,
+       {ChannelOf("t")} AS Channel, t.Product, t.Version, t.Application, t.ApplicationVersion, t.ApplicationPaths, t.State, t.ClosedWhy, t.LeftOutBy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ReopenCount,
        t.InThisCollection, t.CiOwner, t.CiDepartment, t.DepartmentId,
 """;
         if (!links)
@@ -388,13 +388,22 @@ LEFT JOIN cv ON cv.G = a.G
         return GridSql.Check(new GridSpec(Name(perVersion ? "productversions" : "products", s, null), ctes, source, cols, "SumWeightedRisk", true, "GroupKey", Params(s), Immutable: false));
     }
 
+    /// A severity, a rating or an age sorts by what it means, never by the alphabet; the other values are names.
+    private static string? GroupSort(TaskDimension by) => by.Key switch
+    {
+        "Severity" => SeverityOrder.SqlRank("g.[Group]"),
+        "RiskRating" => CollectionViewSql.RatingRank("g.[Group]"),
+        "Age" => "CASE g.[Group] WHEN N'0-30 days' THEN 0 WHEN N'31-90 days' THEN 1 WHEN N'91-180 days' THEN 2 WHEN N'Over 180 days' THEN 3 ELSE 4 END",
+        _ => null,
+    };
+
     // ---- (c, d, e) by any dimension ---------------------------------------------------------------------------------------
 
     /// One row per value of <paramref name="by"/> over the open tasks: a task counts under every value it has (a CI in two
     /// services, a task with findings of two categories -- counted over that value's findings), so rows can overlap.
     public static GridSpec Groups(TaskSlice s, TaskDimension by)
     {
-        var cols = new List<GridColumn> { new("Group", by.Label, Filter: GridFilter.Contains, Search: true) };
+        var cols = new List<GridColumn> { new("Group", by.Label, Filter: GridFilter.Contains, Search: true, SortSql: GroupSort(by)) };
         cols.AddRange(Measures(actions: false));
         var ctes = $"st AS (\n{Slice(s, by, openOnly: true)}\n),\n{CveCte(s, by)}";
         var source = $"""
@@ -411,7 +420,7 @@ LEFT JOIN cv ON cv.G = a.G
 
     private static string TaskCols(string from) => $"""
 SELECT LOWER(CONVERT(varchar(64), {from}.TaskId, 2)) AS TaskId, {from}.AssetKey, {from}.OwnerKey, COALESCE({from}.AssetName, {from}.AssetKey, {from}.OwnerKey) AS AssetName,
-       {ProDataSql.TierExpr(from + ".Tier")} AS Tier, {from}.TaskName, {from}.Kind, {from}.State, {from}.ClosedWhy, {from}.Findings, {from}.Cves,
+       {ProDataSql.TierExpr(from + ".Tier")} AS Tier, {from}.TaskName, {from}.Kind, {from}.State, {from}.ClosedWhy, {from}.LeftOutBy, {from}.Findings, {from}.Cves,
        {SevText(from + ".SevRank")} AS HighestSeverity, {from}.MaxRiskScore, {from}.MaxWeightedRisk,
        {from}.Product, {from}.Version, {from}.Application, {from}.ApplicationVersion, {from}.ApplicationPaths, {from}.FirstSeen, {from}.LastSeen, {from}.ClosedAt, {from}.ReopenCount,
        CASE WHEN {from}.InThisCollection = 1 THEN N'{RemediationTaskSql.SeenNow}' ELSE N'{RemediationTaskSql.SeenKept}' END AS Seen,

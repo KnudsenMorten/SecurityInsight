@@ -2,7 +2,12 @@ using System.Text.Json;
 namespace SI.Management.Core;
 
 /// Every answer carries the query that produced it (curated, traceable, read-only).
-public sealed record QueryResult<T>(T Data, string Query, string Source, DateTimeOffset AsOf);
+public sealed record QueryResult<T>(T Data, string Query, string Source, DateTimeOffset AsOf)
+{
+    /// False = the source has nothing for this question yet (no run, or not worked out): an empty answer is then "not known yet",
+    /// never "none".
+    public bool Known { get; init; } = true;
+}
 
 public sealed record TopRisk(int Rank, string AssetName, string AssetId, string Tier, double WeightedRiskScore, int Findings, IReadOnlyList<string> Domains);
 public sealed record FindingSummary(string Report, string Title, string Severity, double RiskScore);
@@ -34,7 +39,7 @@ public sealed record RunHealthRow(DateTimeOffset CollectionTime, string Engine, 
 public interface IEstateQueries
 {
     Task<QueryResult<IReadOnlyList<TopRisk>>> TopRisksAsync(int top, CancellationToken ct);
-    /// The SAME ranking as TopRisksAsync (one asset, one row; estate-wide rank), but up to QueryParameters.MaxRanked
+    /// The SAME ranking as TopRisksAsync (one asset, one row; estate-wide rank), but up to QueryParameters.MaxRankedTier0
     /// assets -- so a page can list every asset of a tier with its estate rank, not only those in the top 100.
     Task<QueryResult<IReadOnlyList<TopRisk>>> RankedAssetsAsync(int max, CancellationToken ct);
     Task<QueryResult<AssetDetail?>> AssetLookupAsync(string nameOrId, CancellationToken ct);

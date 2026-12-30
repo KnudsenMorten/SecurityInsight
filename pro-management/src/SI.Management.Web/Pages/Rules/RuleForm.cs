@@ -11,29 +11,36 @@ namespace SI.Management.Web.Pages.Rules;
 /// One value of a rule: a name and its value(s). <see cref="List"/> = a YAML list (one item per line in the form);
 /// <see cref="Text"/> = written as quoted text (false = a plain value: a number, true / false, or empty). A value the
 /// engine reads as text stays text, a number stays a number -- so a form round trip loads exactly as the YAML did.
+/// A field sent empty arrives as null (the framework's form binding): every text of the form keeps it as "", never null.
 /// </summary>
 public sealed class RuleParam
 {
-    public string Name { get; set; } = "";
-    public string Value { get; set; } = "";
+    private string _name = "";
+    public string Name { get => _name; set => _name = value ?? ""; }
+    private string _value = "";
+    public string Value { get => _value; set => _value = value ?? ""; }
     public bool List { get; set; }
     public bool Text { get; set; } = true;
 }
 
 public sealed class RuleCondition
 {
-    public string Kind { get; set; } = "";
+    private string _kind = "";
+    public string Kind { get => _kind; set => _kind = value ?? ""; }
     public List<RuleParam> Params { get; set; } = new();
 }
 
 public sealed class RuleDetection
 {
-    public string Id { get; set; } = "";
+    private string _id = "";
+    public string Id { get => _id; set => _id = value ?? ""; }
     /// any (one condition is enough) | all (every condition).
-    public string Combine { get; set; } = "any";
+    public string Combine { get => _combine; set => _combine = value ?? ""; }
+    private string _combine = "any";
     public List<RuleCondition> Conditions { get; set; } = new();
     /// The tier this detection sets: "" (none), 0..3.
-    public string Tier { get; set; } = "";
+    public string Tier { get => _tier; set => _tier = value ?? ""; }
+    private string _tier = "";
     /// Everything else the detection sets (Purpose, Category, Tags, cmdbId, ...).
     public List<RuleParam> Set { get; set; } = new();
     /// Other keys of the detection (excludeAssets, ...).
@@ -49,7 +56,8 @@ public sealed class RuleDetection
 /// </summary>
 public sealed partial class RuleFormModel
 {
-    public string Id { get; set; } = "";
+    private string _id = "";
+    public string Id { get => _id; set => _id = value ?? ""; }
     public List<RuleParam> Fields { get; set; } = new();
     public List<RuleDetection> Detections { get; set; } = new();
 
@@ -342,6 +350,61 @@ public sealed partial class RuleFormModel
         }
         if (!p.Text && v.Length == 0) { sb.Append(pad).Append(p.Name).Append(":\n"); return; }
         sb.Append(pad).Append(p.Name).Append(": ").Append(Scalar(p, v)).Append('\n');
+    }
+
+    // ------------------------------------------------------------------------------------------------ conditions without a value
+
+    /// The names that only say how or where a condition looks; alone they give it nothing to look for.
+    private static readonly string[] NotAValue = ["kind", "match", "sources", "fields"];
+
+    /// The conditions of a rule text that hold no value to look for, each as a sentence (empty = every condition has one, the
+    /// rule is off, or the text is not a rule -- which the rule check says). Such a condition never matches anything.
+    public static IReadOnlyList<string> EmptyConditions(string yaml)
+    {
+        var why = new List<string>();
+        YamlMappingNode root;
+        try
+        {
+            var s = new YamlStream();
+            s.Load(new StringReader(yaml.TrimStart('\uFEFF')));
+            if (s.Documents.Count != 1 || s.Documents[0].RootNode is not YamlMappingNode m) return why;
+            root = m;
+        }
+        catch (YamlException) { return why; }
+        if (string.Equals((Child(root, "mode") as YamlScalarNode)?.Value, "disable", StringComparison.OrdinalIgnoreCase)) return why;
+        if (Child(root, "detections") is not YamlSequenceNode detections) return why;
+        for (var i = 0; i < detections.Children.Count; i++)
+        {
+            if (detections.Children[i] is not YamlMappingNode d || Child(d, "detect") is not YamlMappingNode detect) continue;
+            foreach (var list in detect.Children.Select(c => c.Value).OfType<YamlSequenceNode>())
+                for (var j = 0; j < list.Children.Count; j++)
+                    if (list.Children[j] is YamlMappingNode c && !c.Children.Any(p => !NotAValue.Contains((p.Key as YamlScalarNode)?.Value ?? "", StringComparer.OrdinalIgnoreCase) && HasValue(p.Value)))
+                        why.Add($"Detection {i + 1}, condition {j + 1} has no value. Fill in what it must look for, or remove the condition.");
+        }
+        return why;
+    }
+
+    private static YamlNode? Child(YamlMappingNode m, string name) =>
+        m.Children.Where(c => string.Equals((c.Key as YamlScalarNode)?.Value, name, StringComparison.OrdinalIgnoreCase)).Select(c => c.Value).FirstOrDefault();
+
+    private static bool HasValue(YamlNode n) => n switch
+    {
+        YamlScalarNode s => !string.IsNullOrWhiteSpace(s.Value) && !(s.Style == ScalarStyle.Plain && IsNullWord(s.Value)),
+        YamlSequenceNode q => q.Children.Any(HasValue),
+        YamlMappingNode m => m.Children.Any(c => HasValue(c.Value)),
+        _ => false,
+    };
+
+    /// The id a rule text gives itself; null when it gives none or is not readable.
+    public static string? IdOf(string yaml)
+    {
+        try
+        {
+            var s = new YamlStream();
+            s.Load(new StringReader(yaml.TrimStart('\uFEFF')));
+            return s.Documents.Count == 1 && s.Documents[0].RootNode is YamlMappingNode m ? (Child(m, "id") as YamlScalarNode)?.Value : null;
+        }
+        catch (YamlException) { return null; }
     }
 
     // ------------------------------------------------------------------------------------------------ meaning

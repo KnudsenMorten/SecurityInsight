@@ -13,9 +13,12 @@ namespace SI.Management.Web.Changes;
 public sealed record ChangePreview(StagedChange Change, string Old, string New, IReadOnlyList<string> Problems, IReadOnlyList<string> Warnings)
 {
     public bool CanCommit => Problems.Count == 0;
+    /// It takes protection away: written only with the second yes given on the page (null = nothing to ask). The question.
+    public string? AsksSecondYes { get; init; }
 }
 
-public sealed record CommitOutcome(StagedChange Change, WriteStatus Status, string Message);
+/// Asked = stored as a request another person decides; nothing is in force yet.
+public sealed record CommitOutcome(StagedChange Change, WriteStatus Status, string Message, bool Asked = false);
 
 /// <summary>
 /// Builds staged changes (validated up front so a bad drop is refused at once, not at commit), previews them for the
@@ -42,9 +45,12 @@ public sealed class ChangeService
     private readonly SI.Management.Web.Audit.IChangeAttributionWriter? _attribution;
     /// #903: switches the ServiceNow outputs on (SI_DataOut_Outputs) when a staged "Switch on" of the data-out connector commits.
     private readonly SI.Management.Web.Outputs.DataOutSwitch? _dataOut;
+    /// #996: where a person can't make an exemption alone, its commit becomes a request in the exemption flow.
+    private readonly SI.Management.Web.Exemptions.ExemptionWorkflow? _exemptionFlow;
 
-    public ChangeService(IStagingStore store, ExemptionRepository exemptions, DocumentRepository documents, ItemOverrideRepository overrides, TemplateConformance conformance, ConnectorRepository connectors, TemplateReleases releases, IProDataQueries data, IMemoryCache cache, ILogger<ChangeService> log, IAccessScope? access = null, IEnumerable<IStagedChangeHandler>? handlers = null, SI.Management.Web.Audit.IChangeAttributionWriter? attribution = null, SI.Management.Web.Outputs.DataOutSwitch? dataOut = null)
-    { _store = store; _exemptions = exemptions; _documents = documents; _overrides = overrides; _conformance = conformance; _connectors = connectors; _releases = releases; _data = data; _cache = cache; _log = log; _access = access ?? new AccessScopeService(); _handlers = handlers?.ToList() ?? new List<IStagedChangeHandler>(); _attribution = attribution; _dataOut = dataOut; }
+    public ChangeService(IStagingStore store, ExemptionRepository exemptions, DocumentRepository documents, ItemOverrideRepository overrides, TemplateConformance conformance, ConnectorRepository connectors, TemplateReleases releases, IProDataQueries data, IMemoryCache cache, ILogger<ChangeService> log, IAccessScope? access = null, IEnumerable<IStagedChangeHandler>? handlers = null, SI.Management.Web.Audit.IChangeAttributionWriter? attribution = null, SI.Management.Web.Outputs.DataOutSwitch? dataOut = null,
+        SI.Management.Web.Exemptions.ExemptionWorkflow? exemptionFlow = null)
+    { _exemptionFlow = exemptionFlow; _store = store; _exemptions = exemptions; _documents = documents; _overrides = overrides; _conformance = conformance; _connectors = connectors; _releases = releases; _data = data; _cache = cache; _log = log; _access = access ?? new AccessScopeService(); _handlers = handlers?.ToList() ?? new List<IStagedChangeHandler>(); _attribution = attribution; _dataOut = dataOut; }
 
     // ---------------------------------------------------------------- template releases (nothing is written)
 
@@ -70,7 +76,7 @@ public sealed class ChangeService
         var what = all ? $"every detection method ({count})" : $"{count} detection method(s): {string.Join(", ", sel.Take(3))}{(sel.Count > 3 ? ", ..." : "")}";
         var data = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
-            ["mode"] = mode, ["version"] = version, ["methods"] = string.Join(";", sel), ["fingerprint"] = fp, ["reason"] = N(reason),
+            ["mode"] = mode, ["version"] = version, ["methods"] = string.Join(";", sel), ["fingerprint"] = fp, ["inForce"] = diff.InForceFingerprint(sel), ["reason"] = N(reason),
         };
         if (cls is not null) data["class"] = cls;
         return (new StagedChange
@@ -93,6 +99,7 @@ public sealed class ChangeService
         try { (diff, _) = await _releases.DiffAsync(mode, version, ct, c.Get("class")); }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or JsonException) { return new ChangePreview(c, "", "", new[] { ViewerError.Text(ex) }, warnings); }
         if (diff.Fingerprint(methods) != fp) why.Add("the pack, the selection or your templates changed since this was staged -- discard it and stage it again");
+        else if (c.Get("inForce") is { Length: > 0 } was && was != diff.InForceFingerprint(methods)) why.Add(TemplateReleases.ReleasedMeanwhile);
         var all = methods.Contains(TemplateReleases.AllMethods);
         var affected = diff.Items.Count(i => i.Affected && (all || methods.Contains(i.MethodId)));
         if (affected > 0) warnings.Add($"{affected} item(s) you overrode or switched off change in this {mode}. Your versions stay; afterwards they read \"upgrade available\" on Template conformance.");
@@ -225,7 +232,28 @@ public sealed class ChangeService
         c.Get("scope") ?? "", N(c.Get("reportName")), N(c.Get("configurationId")), N(c.Get("cve")), N(c.Get("assetKey")), N(c.Get("assetName")),
         c.Get("reason") ?? "",
         DateTime.TryParse(c.Get("expiresAt"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var e) ? e : null,
-        N(c.Get("domain")));
+        N(c.Get("domain"))) { FindingId = N(c.Get("findingId")) };
+
+    /// <summary>
+    /// The commit of an exemption (from a finding's page, the findings list or the tiers page). Where the setting lets a
+    /// person approve their own, it is written at once. Else it is ASKED FOR: the exemption flow stores a request and another
+    /// owner or approver (or an Admin) decides it -- the same rule as every other request.
+    /// </summary>
+    private async Task<WriteResult> CommitExemptionAsync(ClaimsPrincipal user, StagedChange c, string by, CancellationToken ct)
+    {
+        var r = ExemptionOf(c);
+        if (_exemptionFlow is null || !await _exemptions.NeedsSecondPersonAsync(ct)) return await _exemptions.CreateAsync(r, by, ct);
+        var why = _exemptions.Validate(r);
+        if (why.Count > 0) return new WriteResult(WriteStatus.Refused, string.Join("; ", why));
+        var period = r.ExpiresAt is not null ? SI.Management.Web.Exemptions.ExemptionPeriods.Custom
+            : (await _exemptionFlow.SettingsAsync(ct)).AllowOpenEnded ? SI.Management.Web.Exemptions.ExemptionPeriods.NoEnd : null;
+        var asked = await _exemptionFlow.RequestAsync(user, new SI.Management.Web.Exemptions.RequestForm(r.Scope, r.Reason, period, r.ExpiresAt?.Date, null, false),
+            new[] { new SI.Management.Web.Exemptions.FindingRef(r.FindingId ?? "", r.AssetKey ?? "", r.AssetName, r.ReportName, r.Cve, r.ConfigurationId, r.Domain, null) }, "direct", ct);
+        if (!asked.Ok) return new WriteResult(WriteStatus.Refused, "the exemption was not asked for: " + (asked.Problems.Count > 0 ? string.Join("; ", asked.Problems) : "nothing was written"));
+        return new WriteResult(WriteStatus.Saved, $"request #{string.Join(", #", asked.Requests.Select(q => q.RequestId.ToString(CultureInfo.InvariantCulture)))} waits for another person: one of the owners or approvers, or an Admin, approves it on the Exemptions page. "
+            + "The finding is not exempted until then. If you work alone here, a SuperAdmin can switch on the setting \"Requester may approve their own exemption\"."
+            + (asked.Notes.Count > 0 ? " Note: " + string.Join("; ", asked.Notes) + "." : "")) { Asked = true };
+    }
 
     private static string? N(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
@@ -242,6 +270,7 @@ public sealed class ChangeService
                 ["scope"] = r.Scope, ["reportName"] = r.ReportName, ["configurationId"] = r.ConfigurationId, ["cve"] = r.Cve,
                 ["assetKey"] = r.AssetKey, ["assetName"] = r.AssetName, ["reason"] = r.Reason.Trim(),
                 ["expiresAt"] = r.ExpiresAt?.ToString("o", CultureInfo.InvariantCulture), ["domain"] = r.Domain,
+                ["findingId"] = r.FindingId,
             },
         }, why);
     }
@@ -371,14 +400,16 @@ public sealed class ChangeService
 
     public static string Label(string tier) => tier == ProDataFilters.Unclassified ? "unclassified" : "Tier " + tier;
 
-    /// The Risk Analysis report names an exclusions document may name: those in the newest collection, plus the keys
-    /// already stored. Empty (and so refusing every report key) when the data backend cannot be read.
+    /// The Risk Analysis report names an exclusions document may name: the ones we ship, those in the newest collection, plus
+    /// the keys already stored. Empty (and so refusing every report key) when the data backend cannot be read.
     public async Task<IReadOnlyCollection<string>> KnownReportsAsync(CancellationToken ct)
     {
         if (_cache.TryGetValue("si-known-reports", out IReadOnlyCollection<string>? hit) && hit is not null) return hit;
         var set = new HashSet<string>(StringComparer.Ordinal);
         try { foreach (var r in (await _data.ReportNamesAsync(ct)).Data) set.Add(r); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "report names could not be read from sidata"); }
+        try { foreach (var r in await _documents.ShippedReportsAsync(ct)) set.Add(r); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the shipped report names could not be read"); }
         try { foreach (var d in await _documents.ListAsync("exclusions", ct)) if (d.Key != "global") set.Add(d.Key); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "exclusions documents could not be read"); }
         _cache.Set("si-known-reports", (IReadOnlyCollection<string>)set, TimeSpan.FromMinutes(10));
@@ -408,6 +439,9 @@ public sealed class ChangeService
             _ => null,
         };
     }
+
+    /// May this person still make this pending change (role + scope, as it is now)?
+    public bool Allowed(ClaimsPrincipal user, StagedChange change) => ChangeAccess.Check(_access, user, change).Allowed;
 
     public async Task<IReadOnlyList<ChangePreview>> PreviewAsync(ClaimsPrincipal user, CancellationToken ct)
     {
@@ -455,6 +489,8 @@ public sealed class ChangeService
                     }
                     var why = _exemptions.Validate(r).ToList();
                     if (!await _exemptions.TableExistsAsync(ct)) why.Add("this database has no cfg.Exemption table yet -- nothing can be exempted until the Pro settings schema is updated");
+                    if (_exemptionFlow is not null && await _exemptions.NeedsSecondPersonAsync(ct))
+                        warnings.Add("Committing this ASKS for the exemption: another owner or approver (or an Admin) approves it on the Exemptions page. Until then the finding is not exempted.");
                     return new ChangePreview(c, "(no exemption)", "Exemption: " + ExemptionRepository.Describe(r) + "\nReason: " + r.Reason, why, warnings);
                 }
                 case ChangeKinds.ExemptionRevoke:
@@ -549,7 +585,9 @@ public sealed class ChangeService
     public static SI.Management.Web.Audit.AttributionEntry AttributionOf(StagedChange c, string by) =>
         new(AttributionKey(c), by, SI.Management.Web.Audit.AttributionKinds.Change, AttributionOp(c)) { Title = c.Title };
 
-    public async Task<IReadOnlyList<CommitOutcome>> CommitAsync(ClaimsPrincipal user, IReadOnlyCollection<string> ids, CancellationToken ct)
+    public const string SecondYesText = "this switches every safety check off, so it needs a second yes: tick it at the change below and commit again. Nothing of it is written yet";
+
+    public async Task<IReadOnlyList<CommitOutcome>> CommitAsync(ClaimsPrincipal user, IReadOnlyCollection<string> ids, CancellationToken ct, bool secondYes = false)
     {
         var by = user.ChangeName();
         var pending = await _store.ListAsync(user, ct);
@@ -567,17 +605,32 @@ public sealed class ChangeService
         foreach (var c in selected.Where(x => x.Kind == ChangeKinds.Connector))
             if (await ConnectorSuperAdminWhyAsync(user, c, ct) is { } sw)
                 return selected.Select(x => new CommitOutcome(x, WriteStatus.Refused, $"nothing was committed. {c.Title}: {sw}")).ToList();
+        // a restore (also of an imported backup) and an undo are written as a whole or not at all: every record of it is looked at
+        // before ANY of it is written. One that can not be written, or not be read = that restore writes nothing; the other changes go on.
+        // looked at in what WAITS, not in what was sent: the page can't tick a part that is refused at review, so it is never among the sent ones
+        var whole = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var g in pending.Where(c => c.Kind == ChangeKinds.ConfigRevert).GroupBy(c => c.Get("source") + "|" + c.Get("undoOf") + "|" + c.Get("backupId")).Where(g => g.Count() > 1 && g.Any(selected.Contains)))
+            foreach (var c in g)
+                if ((await PreviewAsync(c, ct)).Problems is { Count: > 0 } p)
+                {
+                    foreach (var x in g) whole[x.Id] = $"nothing of this {(c.Get("source") == ChangeJournal.ConfigRevertHandler.SourceRestore ? "restore" : "undo")} was written, because one part of it can not be: {c.Title}: {p[0]}. Discard that part to write the others, or start it again";
+                    break;
+                }
         // #903: a change that switches a ServiceNow data-out connector OFF is written before one that switches one ON, so
         // "Test off, Prod on" in one commit never meets the one-on rule half way (the order is stable otherwise)
         foreach (var c in selected.OrderBy(x => x.Kind == ChangeKinds.Connector ? ServiceNowDataOut.CommitOrder(ConnectorOf(x)) : 0).ToList())
         {
+            if (whole.TryGetValue(c.Id, out var not)) { outcomes.Add(new CommitOutcome(c, WriteStatus.Refused, not)); continue; }
             WriteResult r;
             try
             {
                 var handler = _handlers.FirstOrDefault(h => h.Handles(c.Kind));
-                r = handler is not null ? await handler.CommitAsync(c, by, ct) : c.Kind switch
+                // what takes protection away waits for the second yes, whatever sent the form; the other changes are written
+                r = handler is not null && !secondYes && await handler.AsksSecondYesAsync(c, ct) is not null
+                    ? new WriteResult(WriteStatus.Refused, SecondYesText)
+                    : handler is not null ? await handler.CommitAsync(c, by, ct) : c.Kind switch
                 {
-                    ChangeKinds.Exemption => await _exemptions.CreateAsync(ExemptionOf(c), by, ct),
+                    ChangeKinds.Exemption => await CommitExemptionAsync(user, c, by, ct),
                     ChangeKinds.ExemptionRevoke => await _exemptions.RevokeAsync(c.Get("exemptionId") ?? "", c.Get("reason") ?? "", by, ct),
                     ChangeKinds.RuleTier or ChangeKinds.RuleTierReset or ChangeKinds.DataModelItem => await _overrides.WriteAsync(AsItemOverride(c)!, by, ct),
                     // the actor is the signed-in identity (by), never a value carried in the staged change
@@ -585,7 +638,7 @@ public sealed class ChangeService
                     ChangeKinds.TemplateKeep => await _conformance.KeepAsync(c.Get("itemKind") ?? "", c.Get("itemKey") ?? "", c.Get("expectedContentHash") ?? "", c.Get("reason") ?? c.Title, by, ct),
                     ChangeKinds.Connector => await CommitConnectorAsync(c, by, ct),
                     // the job is started with the fingerprint the Admin accepted; the actor is the signed-in identity (by)
-                    ChangeKinds.TemplateRelease or ChangeKinds.TemplateRollback => await _releases.StartAsync(c.Get("mode") ?? "", c.Get("version") ?? "", MethodsOf(c), c.Get("fingerprint") ?? "", by, c.Get("reason") ?? c.Title, ct, c.Get("class")),
+                    ChangeKinds.TemplateRelease or ChangeKinds.TemplateRollback => await _releases.StartAsync(c.Get("mode") ?? "", c.Get("version") ?? "", MethodsOf(c), c.Get("fingerprint") ?? "", by, c.Get("reason") ?? c.Title, ct, c.Get("class"), c.Get("inForce")),
                     _ => await _documents.WriteAsync(AsDocument(c) ?? throw new InvalidOperationException($"unknown change kind '{c.Kind}'"), await KnownReportsAsync(ct), by, ct),
                 };
             }
@@ -594,14 +647,14 @@ public sealed class ChangeService
                 _log.LogError(ex, "committing change {Id} ({Kind}) failed", c.Id, c.Kind);
                 r = new WriteResult(WriteStatus.Refused, "the write failed: " + ViewerError.Text(ex));
             }
-            outcomes.Add(new CommitOutcome(c, r.Status, r.Message));
+            outcomes.Add(new CommitOutcome(c, r.Status, r.Message, r.Asked));
         }
         // #302 (AUDIT-1.1): AT COMMIT, who initiated each change the jobs will put in force -- under this request's
         // correlation id (the commit's audit event and its change rows carry the same id), keyed by the changed target so
         // a removal is still attributed after the row is gone. A template release is a job start: recorded by the jobs client.
         if (_attribution is not null)
         {
-            var entries = outcomes.Where(o => o.Status == WriteStatus.Saved && o.Change.Kind is not (ChangeKinds.TemplateRelease or ChangeKinds.TemplateRollback))
+            var entries = outcomes.Where(o => o.Status == WriteStatus.Saved && !o.Asked && o.Change.Kind is not (ChangeKinds.TemplateRelease or ChangeKinds.TemplateRollback))
                 .Select(o => AttributionOf(o.Change, by)).ToList();
             if (entries.Count > 0) await _attribution.RecordAsync(SI.Management.Web.Audit.ChangeAttribution.CorrelationId(), entries, ct);
         }

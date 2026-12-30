@@ -332,7 +332,8 @@ function Get-RACiSqlKeyedSql {
     @'
 SET NOCOUNT ON;
 CREATE TABLE #idList (v nvarchar(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
-INSERT #idList (v) SELECT DISTINCT LEFT(value, 450) FROM OPENJSON(@Ids) WHERE value IS NOT NULL AND value <> '';
+-- (an id over 450 characters is stored as its fingerprint, SI-RecordSql.ps1 Get-SIRecordStoredKey: never cut, two ids can share the first 450)
+INSERT #idList (v) SELECT DISTINCT CASE WHEN LEN(value) > 450 THEN N'sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(value))) AS NVARCHAR(4000))), 2)) ELSE LEFT(value, 450) END FROM OPENJSON(@Ids) WHERE value IS NOT NULL AND value <> '';
 CREATE TABLE #nameList (v nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 INSERT #nameList (v) SELECT DISTINCT LEFT(value, 400) FROM OPENJSON(@Names) WHERE value IS NOT NULL AND value <> '';
 SELECT c.CiId, c.DocJson, CASE WHEN c.LastSeen IS NOT NULL AND c.LastSeen < DATEADD(day, -CONVERT(int, @StaleDays), SYSUTCDATETIME()) THEN 1 ELSE 0 END AS Stale
@@ -644,6 +645,26 @@ function Select-RACiModeTokens {
     return $out.ToArray()      # unrolled: callers wrap in @()
 }
 
+function Set-RAPathStartTier {
+    <#
+        A row on an ATTACK PATH says two tiers: CriticalityTier (its report's: the tier of what the path reaches) and
+        SourceCriticalityTier (the tier of the asset it starts at, the one its finding is on). Where the report has no tier
+        for the start, the CI of the start asset gives it. -Ci is used only when it was found by the row's OWN asset (its
+        asset id or name, -By): an id of another thing on the path never gives the start a tier, and without a CI tier the
+        start stays without one. A start tier the report has is never changed.
+    #>
+    param([Parameter(Mandatory)]$Row, [Parameter(Mandatory)][int]$Tier, [Parameter(Mandatory)][string]$Level, [string]$By)
+    if ($By -notin 'si_ci_id', 'SI_CorrelationId', 'SI_AssetId', 'AssetId', 'name') { return }
+    $val = { param($n) $p = $Row.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { ([string]$p.Value).Trim() } else { '' } }
+    if (& $val 'SourceCriticalityTier') { return }
+    $report = & $val 'AssetDetectedInReportName'; if (-not $report) { $report = & $val 'ReportName' }
+    $category = & $val 'Category'
+    # the same rows as the store calls a path (RA-SqlStream.ps1, SI-DataKql.ps1)
+    if (-not ($report.StartsWith('Attack_Paths') -or $category.StartsWith('AttackPath') -or $category -eq 'Attack Paths')) { return }
+    Set-RARowValue $Row 'SourceCriticalityTier' $Tier
+    Set-RARowValue $Row 'SourceCriticalityTierLevel' $Level
+}
+
 function Set-RARowValue {
     param($Row, [string]$Name, $Value)
     # (a new column through the row's own property list, not the Add-Member command: this runs several times per row)
@@ -717,6 +738,7 @@ function Add-RACiContext {
         if ($null -ne $t -and $labels.ContainsKey($t)) {
             Set-RARowValue $r 'CriticalityTier' $t
             Set-RARowValue $r 'CriticalityTierLevel' $labels[$t]
+            Set-RAPathStartTier -Row $r -Tier $t -Level $labels[$t] -By ([string]$hit.By)
         }
         # the owning CMDB's values where the report has none
         foreach ($pair in $cmdbPairs) {

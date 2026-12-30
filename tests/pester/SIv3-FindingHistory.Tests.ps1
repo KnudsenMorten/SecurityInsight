@@ -18,6 +18,7 @@
     Runs on the Azure test runner (TEST_SQL_*: _SITestSql.ps1); without SQL only the offline part runs.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }

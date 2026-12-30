@@ -121,7 +121,7 @@ function Get-SIEngineJobArmList {
         if ($null -eq $pg) { throw 'no answer' }
         foreach ($x in @(Get-SIEngineJobField $pg 'value')) { if ($x) { $out.Add($x) } }
         $next = "$(Get-SIEngineJobField $pg 'nextLink')".Trim()
-        if ($next -match '^https://management\.azure\.com(/.*)$') { $next = $Matches[1] } elseif ($next -and $next -notlike '/*') { throw 'the next page is not at Azure Resource Manager' }
+        if ($next -match '^https://(?:[a-z0-9-]+\.)*management\.azure\.com(?::\d+)?(/.*)$') { $next = $Matches[1] } elseif ($next -and $next -notlike '/*') { throw 'the next page is not at Azure Resource Manager' }
     }
     $out.ToArray()
 }

@@ -5,7 +5,13 @@ create in your own tenant, at the level **you** choose, and that you can disable
 Invardia has no access to your install at all. Most installs never need it: SecurityInsight updates and repairs itself
 without any contact.
 
-## The two levels
+## The three levels
+
+**Read only.** Invardia support sees the reports your installation sends, but can open no support session and gets no
+administrator rights in your database. You choose this level in Invardia's customer portal. When you lower the level
+to *Read only* or *None*, a session that is still open is closed at the next half-hourly report.
+
+The other two levels are *Troubleshoot* and *Setup*:
 
 | | Troubleshoot | Setup |
 |---|---|---|
@@ -22,8 +28,8 @@ SecurityInsight adds only its own part: the Key Vault role and the database acce
 The Support app has its own database user in a
 read-only role (metadata, health and query plans; no table data). When a support session you asked for needs more, SecurityInsight's
 support grant opens it **just in time**: at most the level you chose, for at most 8 hours, recorded, and closed again by
-three independent checks. An install that still gives the Support app standing admin from an earlier release loses it
-through its updates and one recorded support step; your own administrators keep the database admin group. See
+three independent checks. An update never takes a right away: an install that still gives the Support app standing admin
+from an earlier release keeps it, the update says so, and one recorded support step removes it; your own administrators keep the database admin group. See
 [SQL access](sql-access). The Support app is never the engine's identity and never runs your pipeline.
 
 **The installer is run by a person at your company, never by the Support app.** An installation, and running the installer

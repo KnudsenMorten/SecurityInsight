@@ -56,9 +56,12 @@ $script:SIJobRequestsExtraAllowed = @{
     'asset-vulnerabilities'      = @('SI_VulnSync_SendId', 'SI_VulnSync_Connector', 'SI_VulnSync_CollectionTime', 'SI_VulnSync_UndoRunId')
     'asset-vulns-servicenow'     = @('SI_VulnSync_SendId', 'SI_VulnSync_Connector', 'SI_VulnSync_CollectionTime', 'SI_VulnSync_UndoRunId')
 }
-# #1391: the ONLY names outside the upper-case shape a request may carry -- exactly the Resend page's four, by name (never a
+# "Release and apply now" (Pages/Admin/Guards.cshtml.cs) starts the job of the held change with exactly these two names. They release
+# nothing: the job applies only what is released on its own row in the database
+foreach ($k in 'asset-vulnerabilities', 'asset-vulns-servicenow', 'asset-cmdb-sql', 'endpoint', 'identity', 'azure') { $script:SIJobRequestsExtraAllowed[$k] = @($script:SIJobRequestsExtraAllowed[$k] | Where-Object { $_ }) + @('SI_VulnSync_ReleaseRunId', 'SI_VulnSync_ReleasedBy') }
+# #1391: the ONLY names outside the upper-case shape a request may carry -- exactly the Resend page's four and the release's two, by name (never a
 # pattern); every other mixed-case name is still refused as "not an environment variable name"
-$script:SIJobRequestsExactNames = @('SI_VulnSync_SendId', 'SI_VulnSync_Connector', 'SI_VulnSync_CollectionTime', 'SI_VulnSync_UndoRunId')
+$script:SIJobRequestsExactNames = @('SI_VulnSync_SendId', 'SI_VulnSync_Connector', 'SI_VulnSync_CollectionTime', 'SI_VulnSync_UndoRunId', 'SI_VulnSync_ReleaseRunId', 'SI_VulnSync_ReleasedBy')
 # a value that must be one of a few words
 $script:SIJobRequestsValueRules = @{ 'SI_UPDATER_MODE' = '^apply-settings$' }
 
@@ -182,7 +185,7 @@ function Get-SIJobRequestDecision {
         matching it. @{ Ok; Why }.
     #>
     param([Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$Installed = @(),
-          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = as before
+          # #1672: Get-SIEngineJobScope's answer -- a job that is neither the engine's own nor kept for now is refused; none = not asked
           $Scope = $null)
     $c = $script:SIJobRequestsJob
     $job = [string]$Request.Job
@@ -225,7 +228,7 @@ function Invoke-SIJobRequestsJob {
           -Installed { } -> the install's job names (read once, only when a message needs it)
           -Start     { param([string]$Job, [System.Collections.IDictionary]$Env) } -> the execution name (the engine identity)
           -Say       { param([string]$Level, [string]$Text) }
-          -Scope     { } -> Get-SIEngineJobScope's answer (#1672; read once, only when a request needs it; none or not Ok = as before)
+          -Scope     { } -> Get-SIEngineJobScope's answer (#1672; read once, only when a request needs it; no answer or not Ok = a job that can't be judged is refused)
         Returns @{ ExitCode; Results = @(@{ Id; Job; By; Result; Detail }); Lines = @(the JOB-REQUEST lines) }. NEVER throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Receive, [scriptblock]$Remove, [Parameter(Mandatory)][scriptblock]$Installed,
@@ -266,7 +269,13 @@ function Invoke-SIJobRequestsJob {
                 catch { $names = $null; & $answer $id $req.Job $req.StartedBy 'failed' ('the install''s jobs could not be read: {0}' -f (([string]$_.Exception.Message) -split "`n")[0]); continue }
             }
             $at = 'deciding whether this install may start it'
-            if ($Scope -and -not $scopeRead) { $scopeRead = $true; try { $scopeNow = & $Scope; if ($scopeNow -and -not $scopeNow.Ok) { & $Say 'INFO' ('the engine''s own jobs are not known ({0}) -- every install job is taken as before' -f $scopeNow.Why); $scopeNow = $null } } catch { $scopeNow = $null } }
+            if ($Scope -and -not $scopeRead) {
+                $scopeRead = $true; $scopeWhy = 'the list of jobs gave no answer'
+                try { $scopeNow = & $Scope } catch { $scopeNow = $null; $scopeWhy = 'the list of jobs could not be read: {0}' -f (([string]$_.Exception.Message) -split "`n")[0] }
+                # not known which jobs are SecurityInsight's own: what can't be judged is refused, and the person reads why
+                if ($null -eq $scopeNow) { $scopeNow = [pscustomobject]@{ Ok = $false; PrincipalId = ''; Own = @(); Kept = @(); Why = $scopeWhy } }
+                if (-not $scopeNow.Ok) { & $Say 'WARN' ('SecurityInsight''s own jobs are not known ({0}) -- a job that could not be checked is not started' -f $scopeNow.Why) }
+            }
             $d = Get-SIJobRequestDecision -Request $req -Installed $names -Scope $scopeNow
             if (-not $d.Ok) { & $answer $id $req.Job $req.StartedBy 'refused' $d.Why; continue }
             $exec = ''
@@ -290,6 +299,19 @@ function Invoke-SIJobRequestsJob {
     # a start this install allows that could not be made: the execution ends as failed, so it is not only a log line -- the
     # updater's daily report names it (setup\_shared\SI-WakeReport.ps1). A refused request is answered, not failed.
     & $done $(if (@($results | Where-Object { $_.Result -eq 'failed' }).Count) { 4 } else { 0 })
+}
+
+function Select-SIJobRequestStarted {
+    <# PURE. After a start whose answer was lost: the name of the execution that start made -- the earliest of the job's
+       executions that began at or after -SinceUtc (30 s for the clocks) -- or '' when there is none. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Executions = @(), [Parameter(Mandatory)][datetime]$SinceUtc)
+    $from = $SinceUtc.ToUniversalTime().AddSeconds(-30)
+    $hit = @(foreach ($e in @($Executions)) {
+        if (-not $e -or -not [string]$e.name -or -not $e.PSObject.Properties['properties'] -or -not $e.properties -or -not $e.properties.PSObject.Properties['startTime'] -or -not $e.properties.startTime) { continue }
+        $at = $null; try { $at = ([datetime]$e.properties.startTime).ToUniversalTime() } catch { $at = $null }
+        if ($at -and $at -ge $from) { [pscustomobject]@{ Name = [string]$e.name; At = $at } }
+    }) | Sort-Object At | Select-Object -First 1
+    if ($hit) { $hit.Name } else { '' }
 }
 
 function ConvertFrom-SIJobRequestQueueXml {

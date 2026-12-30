@@ -487,6 +487,15 @@ Describe 'the heartbeat''s capability probe' {
         $src | Should -Not -CMatch 'appRoleAssignments|New-SIAppRoleGrant|\bGrant-[A-Z]' -Because 'no permission is ever added for the licences'
         $src | Should -CMatch "'grant-missing'" -Because 'control: the class name is there, and the guard above does not trip on it'
     }
+    It 'the heartbeat says runNow also when nothing could be probed' {
+        $script:Posts.Clear(); $global:SI_TelemetryHalted = $null; $global:SI_Telemetry_Enabled = $null
+        $dir = Join-Path $TestDrive 'noprobe'; $null = New-Item -ItemType Directory -Force $dir
+        $rc = [pscustomobject]@{ RunId = 'r'; Engine = 'endpoint'; ShardIndex = 0; StartedAt = [datetime]'2026-10-15T06:00:00Z' }
+        $null = Send-SITelemetryRunEnd -RunContext $rc -ExitReason 'success' -AssetCount 1 -Context (New-Ctx -Mode 'identified' -Dir $dir) -Transport $script:StubOk `
+            -Now ([datetime]'2026-10-15T07:00:00Z') -HeartbeatCounts { @{} } -CapabilityProbe { throw 'down' }
+        $hb = @($script:Posts | Where-Object { "$($_.Kind)" -eq 'heartbeat' })[0]
+        @($hb.Capabilities.PSObject.Properties.Name) | Should -Be @('runNow'); $hb.Capabilities.runNow | Should -BeTrue
+    }
     It 'the heartbeat carries Capabilities and CiColumns; Licences only when identified' {
         $script:TestProbe = [pscustomobject]@{ Capabilities = [ordered]@{ defenderXdr = $true; cmdb = $false }; CiColumns = @('si-cmdb-id'); Licences = @('spe-e5') }
         foreach ($mode in 'identified', 'anonymous') {
@@ -499,6 +508,8 @@ Describe 'the heartbeat''s capability probe' {
             $hb | Should -Not -BeNullOrEmpty -Because $mode
             $hb.Capabilities.defenderXdr | Should -BeTrue
             $hb.CiColumns | Should -Be @('si-cmdb-id')
+            # RUN-NOW-1 point 6: an install with its own key says that it takes an order of a run
+            if ($mode -eq 'identified') { $hb.Capabilities.runNow | Should -BeTrue } else { $hb.Capabilities.PSObject.Properties['runNow'] | Should -BeNullOrEmpty }
             if ($mode -eq 'identified') { $hb.Licences | Should -Be @('spe-e5') } else { $hb.PSObject.Properties['Licences'] | Should -BeNullOrEmpty }
         }
     }

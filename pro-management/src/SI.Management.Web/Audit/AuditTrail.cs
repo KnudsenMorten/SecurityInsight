@@ -66,6 +66,9 @@ FROM cfg.AuditEvent AS a
 WHERE (a.RecordType = N'event' OR a.CorrelationId IS NULL
        OR NOT EXISTS (SELECT 1 FROM cfg.AuditEvent AS e WHERE e.CorrelationId = a.CorrelationId AND e.RecordType = N'event'))
   AND (@From IS NULL OR a.TsUtc >= @From) AND (@To IS NULL OR a.TsUtc < @To)
+  AND (@Name IS NULL OR a.Target LIKE @NameLike
+       OR (a.CorrelationId IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.AuditEvent AS n WHERE n.CorrelationId = a.CorrelationId AND n.RecordType = N'change'
+           AND (LEFT(n.Target, LEN(@Name) + 2) = CONCAT(@Name, N' (') OR LEFT(n.Target, LEN(@Name) + 1) = CONCAT(@Name, N'/')))))
   AND (@AllRows = 1 OR a.Actor = @Me
        OR (@AnyDomain = 1 AND a.ScopeDomain IS NOT NULL)
        OR a.ScopeDomain IN (SELECT sd.[value] FROM OPENJSON(@Domains) AS sd)
@@ -114,7 +117,7 @@ ORDER BY d.Id;
         new GridColumn("Correlation", "Correlation", GridType.Text, Sortable: false, Hidden: true),
         new GridColumn("Department", "Department", GridType.Number, Sortable: false, Hidden: true),
     ], DefaultSort: "Ts", DefaultDesc: true, KeyColumn: "Id",   // #317: newest first, on the When column (▼ shown there)
-    SourceParameters: ["From", "To", "AllRows", "Me", "AnyDomain", "Domains", "Departments"], Immutable: false,
+    SourceParameters: ["From", "To", "Name", "NameLike", "AllRows", "Me", "AnyDomain", "Domains", "Departments"], Immutable: false,
     // the documents for the page's rows only, by the event's key
     Late: new GridLate(WithDocs, "JOIN cfg.AuditEvent AS al ON al.Id = g.[Id]")));
 
@@ -124,33 +127,36 @@ ORDER BY d.Id;
     public async Task<bool> ExistsAsync(CancellationToken ct) =>
         (await _sql.QueryAsync(ExistsSql, new Dictionary<string, object?>(), ct)).FirstOrDefault()?.Long("HasTable") == 1;
 
-    public static IReadOnlyDictionary<string, object?> SourceParams(AuditVisibility v, DateTime? from, DateTime? to) => new Dictionary<string, object?>
+    /// <paramref name="name"/> (a "history" link): the events that name it, and the ones that changed the thing of that name -- a
+    /// change row is "<name> (<scope>)", or "<name>/<which one> (<scope>)" for a link to all of a kind ("domain-role"); its event names only the page and the field it was sent from ("...|id=7").
+    public static IReadOnlyDictionary<string, object?> SourceParams(AuditVisibility v, DateTime? from, DateTime? to, string? name = null) => new Dictionary<string, object?>
     {
+        ["Name"] = string.IsNullOrWhiteSpace(name) ? null : name.Trim(), ["NameLike"] = string.IsNullOrWhiteSpace(name) ? null : ProDataFilters.Like(name.Trim()),
         ["From"] = from, ["To"] = to, ["AllRows"] = v.All ? 1 : 0, ["Me"] = v.Me, ["AnyDomain"] = v.AnyDomain ? 1 : 0,
         ["Domains"] = JsonSerializer.Serialize(v.Domains), ["Departments"] = JsonSerializer.Serialize(v.Departments.Select(d => d.ToString(CultureInfo.InvariantCulture))),
     };
 
-    public async Task<(IReadOnlyList<AuditRow> Rows, long Total, string Query)> PageAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, CancellationToken ct)
+    public async Task<(IReadOnlyList<AuditRow> Rows, long Total, string Query)> PageAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, CancellationToken ct, string? name = null)
     {
-        var q = GridSql.Page(Spec, st, SourceParams(v, from, to));
+        var q = GridSql.Page(Spec, st, SourceParams(v, from, to, name));
         var rows = await _sql.QueryAsync(q.Text, q.Parameters, ct);
         var total = rows.FirstOrDefault()?.Long("TotalRows") ?? 0;
         return (rows.Select(AuditRow.From).ToList(), total, q.Text);
     }
 
     /// #287: how many events each value of one value-filter column has under the OTHER filters and the reader's visibility.
-    public async Task<IReadOnlyList<(string Value, long N)>> ValueCountsAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, string column, CancellationToken ct)
+    public async Task<IReadOnlyList<(string Value, long N)>> ValueCountsAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, string column, CancellationToken ct, string? name = null)
     {
-        var q = GridSql.ValueCounts(Spec, st, SourceParams(v, from, to), column);
+        var q = GridSql.ValueCounts(Spec, st, SourceParams(v, from, to, name), column);
         return (await _sql.QueryAsync(q.Text, q.Parameters, ct)).Select(r => (r.Str("V") ?? "", r.Long("N") ?? 0)).ToList();
     }
 
     /// EVERY row of the filtered trail, in pages of <paramref name="chunk"/> -- the export is of the whole result.
-    public async IAsyncEnumerable<AuditRow> AllAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, int chunk = 5000)
+    public async IAsyncEnumerable<AuditRow> AllAsync(GridState st, AuditVisibility v, DateTime? from, DateTime? to, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, int chunk = 5000, string? name = null)
     {
         for (var page = 1; ; page++)
         {
-            var q = GridSql.Page(Spec, st with { Page = page, Size = chunk }, SourceParams(v, from, to));
+            var q = GridSql.Page(Spec, st with { Page = page, Size = chunk }, SourceParams(v, from, to, name));
             var rows = await _sql.QueryAsync(q.Text, q.Parameters, ct);
             foreach (var r in rows) yield return AuditRow.From(r);
             if (rows.Count < chunk) yield break;

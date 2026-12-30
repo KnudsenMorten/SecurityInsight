@@ -448,7 +448,8 @@ function Set-EntraCSATag {
     [Parameter(Mandatory)][string]$ObjectId,
     [Parameter(Mandatory)][string]$AttributeSet,
     [Parameter(Mandatory)][string]$AssetTagName,
-    [Parameter(Mandatory)][string[]]$CurrentTags,
+    # empty = the identity has no tag of ours yet: this is its first one
+    [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$CurrentTags,
     [string]$DisplayName    = '<unknown>',
     [bool]$WhatIfMode       = $script:WhatIfMode,
     [bool]$SuppressErrors   = $script:SuppressErrors
@@ -520,6 +521,23 @@ function Ensure-GraphAuth {
 }
 
 function Invoke-DefenderGraphQuery {
+  <# The rows of one Defender hunting question. An answer cut at Microsoft's row limit is read again in parts; one that can
+     not be read whole is an error, never a shorter list (a rule would tag half of its machines). #>
+  param([Parameter(Mandatory)][string]$Query)
+  $rows = @(Invoke-DefenderGraphAnswer -Query $Query)
+  if ($rows.Count -ge 100000) {
+    if (-not (Get-Command -Name Invoke-SIHuntingCutSplit -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-profiling/shared/HuntingQuery.ps1') }
+    $whole = Invoke-SIHuntingCutSplit -Query $Query -Rows $rows.Count -Cut 100000 -Ask {
+      param($q)
+      try { @{ Ok = $true; Rows = @(Invoke-DefenderGraphAnswer -Query $q); Error = '' } } catch { @{ Ok = $false; Rows = @(); Error = $_.Exception.Message } }
+    }
+    if (-not $whole.Ok) { throw ('Defender hunting query failed: the answer was cut at 100,000 rows and could not be read whole in parts: {0}' -f $whole.Error) }
+    $rows = @($whole.Rows)
+  }
+  return $rows
+}
+
+function Invoke-DefenderGraphAnswer {
   param([Parameter(Mandatory)][string]$Query)
   # v2.2.394: drop Start-MgSecurityHuntingQuery (Microsoft.Graph.Security)
   # and hit the Graph REST endpoint directly. PS 5.1 sessions routinely
@@ -534,7 +552,7 @@ function Invoke-DefenderGraphQuery {
   . (Join-Path $siRoot 'auth\Get-SIGraphToken.ps1')
   $token = Get-SIGraphToken -Resource Graph
   try {
-    $resp = Invoke-RestMethod -Method Post `
+    $resp = Invoke-RestMethod -TimeoutSec 900 -Method Post `
       -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' `
       -Headers @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' } `
       -Body (@{ Query = $Query } | ConvertTo-Json -Compress)
@@ -557,9 +575,8 @@ function Invoke-DefenderGraphQuery {
     }
     throw ('Defender hunting query failed: {0}' -f $msg)
   }
-  $rawRows = @()
-  if     ($resp.results) { $rawRows = @($resp.results) }
-  elseif ($resp.Results) { $rawRows = @($resp.Results) }
+  if ($null -eq $resp -or -not $resp.PSObject.Properties['results']) { throw 'Defender hunting query failed: Defender answered without the part that holds the rows' }
+  $rawRows = @($resp.results | Where-Object { $null -ne $_ })
   # Drop any *@odata.* property pairs row-by-row so the downstream
   # field-getter logic doesn't trip on metadata noise.
   return @($rawRows | ForEach-Object { ConvertTo-PSObjectDeep $_ -StripOData })
@@ -568,13 +585,16 @@ function Invoke-DefenderGraphQuery {
 function Invoke-AzureResourceGraphQuery {
   param([Parameter(Mandatory)][string]$Query)
 
+  # Page by page with Azure's own mark of the next page: pages by number come in any order, so a resource could be passed over or
+  # come twice. An answer that is cut, or a mark that comes back, is an error -- never half a list.
   $pageSize = 1000
-  $skip     = 0
+  $mark     = ''
+  $marks    = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $allRows  = @()
 
   while ($true) {
-    if ($skip -eq 0) { $res = Search-SIAzGraph -Query $Query -First $pageSize }
-    else            { $res = Search-SIAzGraph -Query $Query -First $pageSize -Skip $skip }
+    if (-not $mark) { $res = Search-SIAzGraph -Query $Query -First $pageSize }
+    else            { $res = Search-SIAzGraph -Query $Query -First $pageSize -SkipToken $mark }
 
     $rows = @()
     if ($res) {
@@ -582,10 +602,13 @@ function Invoke-AzureResourceGraphQuery {
       else                                               { $rows = @($res) }
     }
 
-    if (-not $rows -or $rows.Count -eq 0) { break }
-    $allRows += $rows
-    if ($rows.Count -lt $pageSize) { break }
-    $skip += $pageSize
+    if ($rows.Count) { $allRows += $rows }
+    $mark = if ($null -ne $res -and $res.PSObject.Properties['SkipToken']) { [string]$res.SkipToken } else { '' }
+    if (-not $mark) {
+      if ($null -ne $res -and $res.PSObject.Properties['Truncated'] -and $res.Truncated) { throw "Azure Resource Graph cut the answer off after $($allRows.Count) row(s) and gave no next page: the list is not whole." }
+      break
+    }
+    if (-not $marks.Add($mark)) { throw "Azure Resource Graph gave the same next page twice after $($allRows.Count) row(s): the list cannot be read to its end." }
   }
 
   [pscustomobject]@{
@@ -659,7 +682,11 @@ function ConvertTo-PSObjectDeep {
   }
   function _Convert([object]$obj, [bool]$isRoot = $false) {
     if ($null -eq $obj) { return $null }
-    if ($obj -is [pscustomobject]) {
+    # Text, numbers and dates FIRST: a value that came through a pipe answers $true to -is [pscustomobject] as well, and
+    # was then turned into an object with only its length.
+    if ($obj -is [string]) { return [string]$obj }
+    if ($obj -is [System.ValueType]) { return $obj.PSObject.BaseObject }
+    if (($obj -is [pscustomobject]) -and ($obj -isnot [System.Collections.IEnumerable])) {
       $ordered = [ordered]@{}
       foreach ($p in $obj.PSObject.Properties) {
         if ($StripOData -and ($p.Name -like '*@odata*')) { continue }
@@ -761,9 +788,9 @@ function Invoke-DefenderRest {
 
       if ($null -ne $BodyObj) {
         $json = $BodyObj | ConvertTo-Json -Depth 6
-        return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers -ContentType "application/json" -Body $json
+        return Invoke-RestMethod -TimeoutSec 300 -Method $Method -Uri $Uri -Headers $Headers -ContentType "application/json" -Body $json
       } else {
-        return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers
+        return Invoke-RestMethod -TimeoutSec 300 -Method $Method -Uri $Uri -Headers $Headers
       }
     }
     catch {
@@ -1819,6 +1846,7 @@ function Get-ATRuleOutcome {
 }
 
 $atRuleFailed = New-Object System.Collections.Generic.List[object]; $atRuleTried = 0
+$atLeftOut = New-Object System.Collections.Generic.List[string]
 foreach ($rule in @($Yaml.AssetTagging)) {
 
   $ruleMode    = Get-RuleMode $rule.Mode
@@ -2264,6 +2292,8 @@ foreach ($rule in @($Yaml.AssetTagging)) {
       $skipped  = 0
       $alreadyP = 0
       $failed   = 0
+      $readOk   = 0
+      $readBad  = New-Object System.Collections.Generic.List[string]
 
       foreach ($r in $rows) {
 
@@ -2304,22 +2334,28 @@ foreach ($rule in @($Yaml.AssetTagging)) {
         # Read current CSA tags - used for skip/already-present check
         $currentTags = @()
         try {
-          $currentTags = Get-EntraCurrentCSATags `
+          $currentTags = @(Get-EntraCurrentCSATags `
             -Endpoint     $endpoint `
             -ObjectId     $objectId `
-            -AttributeSet $attributeSet
+            -AttributeSet $attributeSet)
+          $readOk++
         }
         catch {
-          if ($SuppressErrors) {
-            Write-WarnBlock -Title "Suppressed CSA read error" -Fields ([ordered]@{
-              DisplayName = $displayName
-              ObjectId    = $objectId
-              Error       = $_.Exception.Message
-            }) -SeparatorBefore
-            $skipped++
-            continue
-          }
-          throw
+          # This one is left out and named; the ones after it go on. Nothing is written over tags nobody could read.
+          $csaReadErr = ([string]$_.Exception.Message -replace '\s+', ' ').Trim()
+          Add-ATActivity -Target 'Entra' -Status 'Failed' -Rule ([string]$rule.AssetTagName) -RuleMode $ruleMode -QueryEngine 'KustoCL' `
+            -TargetId $objectId -TargetName $displayName -AssetTag $assetTagName -AssetTagType $attributeSet `
+            -ErrorMessage $csaReadErr -WhatIf $WhatIfMode
+          Write-WarnBlock -Title "Left out, the current tags could not be read" -Fields ([ordered]@{
+            DisplayName = $displayName
+            ObjectId    = $objectId
+            Error       = $csaReadErr
+          }) -SeparatorBefore
+          $failed++
+          $readBad.Add($csaReadErr)
+          # 25 refused and not one read: the permission is missing for all of them, so the rest is not asked one by one
+          if ($readOk -eq 0 -and $readBad.Count -ge 25 -and @($readBad | Where-Object { -not (Test-ATRefusedRead $_) }).Count -eq 0) { break }
+          continue
         }
 
         try {
@@ -2409,6 +2445,10 @@ foreach ($rule in @($Yaml.AssetTagging)) {
         Skipped   = $skipped
         Failed    = $failed
       }) -SeparatorBefore
+
+      # not one could be read = the rule did not run (a missing permission or a fault); some = they are named in the run's own line
+      if ($readBad.Count -gt 0 -and $readOk -eq 0) { throw $readBad[0] }
+      if ($readBad.Count -gt 0) { $atLeftOut.Add(("rule '{0}': {1} left out, their tags could not be read, the first: {2}" -f $rule.AssetTagName, $readBad.Count, $readBad[0])) }
     }
     else {
       Write-Warn2 ("Unknown QueryEngine '{0}' for rule '{1}'. Use DefenderGraph, AzureResourceGraph or KustoCL." -f $queryEngine, $rule.AssetTagName)
@@ -2445,8 +2485,13 @@ $rhTagWhy = @()
 if ([int]$atSum.Failed -gt 0) { $rhTagWhy += ('{0} tag write(s) failed' -f [int]$atSum.Failed) }
 if (-not $atPub.Published -and [int]$atPub.Rows -gt 0) { $rhTagWhy += 'the activity log could not be sent' }
 $atOutcome = Get-ATRuleOutcome -Failed $atRuleFailed.ToArray() -Ran ($atRuleTried - $atRuleFailed.Count)
+$rhTagWhy += @($atLeftOut)
 $rhTagWhy += @($atOutcome.Why)
+# for the host that writes the run in the list of connectors (Invoke-SIAssetTaggingJob.ps1): what went wrong, or nothing
+$global:SI_AssetTaggingResult = [pscustomobject]@{ Errors = $(if ($rhTagWhy.Count) { [Math]::Max(1, [int]$atSum.Failed + $atRuleFailed.Count) } else { 0 }); Why = ($rhTagWhy -join '; ') }
 if ($rhTagWhy.Count -gt 0) { $rhTagExit = 'success-partial'; $rhTagMsg = ($rhTagWhy -join '; ') }
+# held (or not checked) because of the data (Invoke-SIAssetTaggingJob.ps1): said on this same run
+if ([string]$global:SI_AssetTagHeldWhy) { $rhTagExit = 'success-partial'; $rhTagMsg = (@([string]$global:SI_AssetTagHeldWhy, $rhTagMsg) | Where-Object { $_ }) -join '; ' }
 if ($atOutcome.Throw) { throw $atOutcome.Throw }
 } catch {
   $rhTagExit = 'error'; $rhTagMsg = $_.Exception.Message

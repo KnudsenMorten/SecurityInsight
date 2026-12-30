@@ -131,7 +131,11 @@ if (-not $Cancel -and ($Force -or $Stage -or $Step -or $FromStep -or "$env:SI_FL
     } catch { }
 }
 $installed = @()
-try { $installed = @($seams.List() | Where-Object { $_ -like 'caj-si-*' }) } catch { & $say 'WARN' ('the jobs could not be listed ({0})' -f $_.Exception.Message) }
+try { $installed = @($seams.List() | Where-Object { $_ -like 'caj-si-*' }) } catch {
+    & $say 'WARN' ('the jobs could not be listed ({0})' -f $_.Exception.Message)
+    # which steps there are is not known: a run now would take steps for not installed and go on without them
+    if (-not $Cancel -and -not $housekeepingOnly) { & $say 'ERROR' 'nothing is started now -- the next wake-up tries again'; exit 1 }
+}
 # #475: KEDA for the Collect stage -- an engine with a producer job runs as producer + workers, and its step follows the
 # run's parts (Add-SIJobFlowCollectParts); the engine counts as installed by its producer
 $producers = @($installed | Where-Object { $_ -match '^caj-si-.+-producer$' })
@@ -249,7 +253,11 @@ $pipeDefinition = $null; $source = ''
 $sqlFlow = New-SIJobFlowSqlStore -Invoke $proStore.Invoke
 if ($sqlFlow) {
     try { $row = $sqlFlow.ReadDefinition(); if ($row) { $pipeDefinition = ConvertFrom-SIJobFlowJson -Json $row.Json; if ($row.Mode) { $pipeDefinition.Mode = $row.Mode.ToLowerInvariant() }; $source = 'the Pro database (cfg.JobFlow)' } }
-    catch { & $say 'WARN' ('cfg.JobFlow could not be read ({0}) -- apply the Pro database schema again (it only adds)' -f $_.Exception.Message) }
+    catch {
+        & $say 'WARN' ('cfg.JobFlow could not be read ({0}) -- apply the Pro database schema again (it only adds)' -f $_.Exception.Message)
+        # the customer's own plan is not known: the default one would also run what was switched off. No such table = no own plan.
+        if (-not $Cancel -and $_.Exception.Message -notmatch 'Invalid object name|Invalid column name') { & $say 'ERROR' 'the plan of this install could not be read -- nothing is started now, the next wake-up tries again'; exit 1 }
+    }
 }
 
 if (-not $pipeDefinition) { $pipeDefinition = New-SIDefaultJobFlow -Installed $installed; $source = 'the default pipeline' }
@@ -501,9 +509,10 @@ $imageOnlyWake = {
         if (-not (Get-Command -Name Invoke-SIImageOnlyWakeCheck -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-ImageOnlyWake.ps1') }
         if (-not (Get-Command -Name Request-SIInvardiaManifest -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InvardiaUpdate.ps1') }
         if (-not (Get-Command -Name Get-SITelemetryInstallKey -ErrorAction SilentlyContinue)) { $ts = Join-Path $siRoot 'engine/_shared/SI-TelemetrySend.ps1'; if (Test-Path -LiteralPath $ts) { . $ts } }
-        if (-not (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallRing.ps1') }
+        if (-not (Get-Command -Name Read-SIInvardiaGivenRing -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallRing.ps1') }
         if (-not (Get-Command -Name New-SIUpdateNowStartTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-UpdaterStart.ps1') }
-        $iwRing = $null; try { $iwRow = Read-SIInstallRing -Store $proStore; if ($iwRow -and $null -ne $iwRow.Ring) { $iwRing = [int]$iwRow.Ring } } catch { $iwRing = $null }
+        # the ring Invardia gave this install (a Community install: its own); none, or not readable = nothing is asked
+        $iwRing = $null; try { $iwRing = Read-SIInvardiaGivenRing -Store $proStore -OwnForCommunity } catch { $iwRing = $null }
         if (-not (Get-Command -Name Get-SILicenceHere -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InstallEdition.ps1') }
         if (-not (Get-Command -Name Get-SIInvardiaConnectSetting -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/_shared/SI-InvardiaConnect.ps1') }
         if (-not (Get-Command -Name Get-SILicense -ErrorAction SilentlyContinue)) { . (Join-Path $siRoot 'engine/SI-FeatureCatalog.ps1') }
@@ -627,6 +636,7 @@ $stopWorkers = $null
 $stopWorkers = {
         param($Job, $SinceUtc, $Execution)
         $errs = New-Object System.Collections.Generic.List[string]
+        $asked = 0      # the workers asked to stop: the answer (a cancel says how many)
         foreach ($w in @(Get-SIJobFlowWorkerJobs -Job $Job -Installed @($installed))) {
             if ([string]$w.RunsFolder -and [string]$global:SI_StorageAccount) {
                 try {
@@ -643,7 +653,7 @@ $stopWorkers = {
             try { $r = & $armSeams.Arm 'GET' ('{0}/{1}/executions' -f $armSeams.Base, $wk) $null } catch { if ("$($_.Exception.Message)" -match '404|ResourceNotFound|not found') { continue } else { $errs.Add(('{0}: {1}' -f $wk, $_.Exception.Message)); continue } }
             foreach ($e in @($r.value | Where-Object { $_ -and $_.properties -and [string]$_.properties.status -in @('Running', 'Processing') })) {
                 if ($SinceUtc -and $e.properties.startTime -and ([datetime]$e.properties.startTime).ToUniversalTime() -lt ([datetime]$SinceUtc).ToUniversalTime().AddMinutes(-5)) { continue }
-                try { $null = & $armSeams.Arm 'POST' ('{0}/{1}/stop/{2}' -f $armSeams.Base, $wk, [string]$e.name) @{}; & $say 'WARN' ('{0}: its worker {1} was stopped' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
+                try { $null = & $armSeams.Arm 'POST' ('{0}/{1}/stop/{2}' -f $armSeams.Base, $wk, [string]$e.name) @{}; $asked++; & $say 'WARN' ('{0}: its worker {1} was asked to stop' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
                 catch {
                     # it ended between the list and the stop (400 "job execution ... not found"): already stopped, not a failure
                     if (Test-SIJobFlowStopAlreadyEnded -Message ([string]$_.Exception.Message)) { & $say 'INFO' ('{0}: its worker {1} had already ended' -f (Get-SIJobFlowKey $Job), [string]$e.name) }
@@ -651,7 +661,8 @@ $stopWorkers = {
                 }
             }
         }
-        if ($errs.Count) { throw ($errs -join '; ') }
+        if ($errs.Count) { throw ('{0}{1}' -f ($errs -join '; '), $(if ($asked) { ('; {0} of its workers were asked to stop' -f $asked) } else { '' })) }
+        [int]$asked
     }
 # the runner that holds the lock for the run: another execution of this job (container), or a runner process on this
 # machine (VM: holder <computer>:<pid>:<tag>) -- never this execution / process itself
@@ -936,6 +947,8 @@ $pipeRunOne = {
                 History = $(if ($runStore.PSObject.Methods['Recent']) { { $runStore.Recent() } } else { $null })
                 # si-flow-1204: a step far past its last time is asked for its newest sign of progress (cfg.StepProgress / cfg.StepPhaseTime)
                 StepProgress = $(if ($proStore -and (Get-Command -Name Get-SIStepProgressLast -ErrorAction SilentlyContinue)) { { param($j, $e, $s) Get-SIStepProgressLast -Invoke $proStore.Invoke -Job $j -Execution $e -SinceUtc $s } } else { $null })
+                # is the install still this runner's? Asked before every save and start (a runner that was silent too long starts nothing more)
+                Held = { param($s) $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)) }
                 Heartbeat = { param($s) try { & $siShowReady $s } catch { }; $null = $control.HeartbeatLock($lockHolder, [string]$s.FlowRunId, (Get-SIPipelineStatusText -State $s -Definition $pipeDefinition)); & $releaseTick; try { & $siEdgeStartLate $s } catch { } } }
     foreach ($k in $retry.Keys) { $pArgs[$k] = $retry[$k] }
     if ($PipeReq) {
@@ -954,7 +967,7 @@ $pipeRunOne = {
     $pipeStart = [datetime]::UtcNow
     $pipeCtx = [pscustomobject]@{ RunId = ''; Engine = 'flow'; ShardIndex = 0; ShardCount = 1; CollectionTime = $pipeStart; StartedAt = $pipeStart; FailedStep = '' }
     $pipeResult = Invoke-SIJobFlow @pArgs
-    if (-not $pipeResult -or $pipeResult.Outcome -in @('Busy', 'Wait', 'Done')) { return $pipeResult }
+    if (-not $pipeResult -or $pipeResult.Outcome -in @('Busy', 'Wait', 'Done', 'TakenOver')) { return $pipeResult }
     # ONE TRUSTED RUN: the run has ended -- the web app moves to it only when it is trusted; otherwise it keeps the last
     # trusted run, and the reason is kept for the banner and Operations (the 'refused' row)
     # LIVE 2026-11-09/10 (four large installs): the run's end refreshed the copies the pages show in one long call that never
@@ -994,7 +1007,7 @@ $pipeRunOne = {
         }
         $flowRemeasure = New-SIGuardFlowRemeasure -Read $rmFind -Base ([string]$armSeams.Base) -SinceUtc ([datetime]::UtcNow) -Beat $pipeBeat
     }
-    if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForFlow -Result $pipeResult -Remeasure $flowRemeasure) -Common @{ Engine = 'flow'; RunId = [string]$pipeResult.FlowRunId; Invoke = $(if ($proStore) { $proStore.Invoke } else { $null }) } }
+    if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForFlow -Result $pipeResult -Remeasure $flowRemeasure) -Common @{ Engine = 'flow'; RunId = [string]$pipeResult.FlowRunId; Invoke = $(if ($proStore) { $proStore.Invoke } else { $null }) } } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     # 3.1.122: what goes to Invardia (this line, StepsOk) never counts a job that did not run because of the licence as a good step
     $pipeSummary = Get-SIJobFlowSummary -State $pipeResult -Reported
     $pipeText = Get-SIPipelineStatusText -State $pipeResult -Definition $pipeDefinition
@@ -1052,7 +1065,7 @@ $pipeRunOne = {
     }
     # a run that went on without a source says which one and from when its data is (the runner logged it and kept it in
     # the run's note; here it goes into the run's own run-health record)
-    $pipeWentOn = Get-SIPipelineWentOnText -State $pipeResult -Definition $pipeDefinition
+    $pipeWentOn = Get-SIPipelineWentOnText -State $pipeResult -Definition $pipeDefinition -FirstRun:([string]$pipeResult.Note -like '*first collection, not complete yet*')
     # every run that rests on an older collection of a source says how old it is; and why delivery waited, when it did
     $pipeAges = @()
     if ($retry.SourceState -and [string]$pipeResult.Scope -ne 'step') {
@@ -1388,34 +1401,7 @@ $closeCancelled = {
 # ---- a step of a run that has ENDED is never left open (live 2026-10-21, ring 2: two step rows of runs cancelled two days
 # earlier still said Running) -- every wake-up closes them with the reason, in one statement. Only ended runs' rows: never
 # the run that is going on, never the lock. A failing close is said and never stops the wake-up.
-if ($runStore -and $runStore.PSObject.Methods['CloseEndedRunSteps']) {
-    # #882: what may still run for a started step row of an ended run is stopped FIRST -- its recorded execution and its
-    # workers (their queue runs closed) -- never what the run going on now follows or runs (Get-SIJobFlowEndedStepStops).
-    # A step closed here leaves nothing behind that writes for a run that is over. A failing stop is said, never fatal.
-    if ($runStore.PSObject.Methods['EndedRunOpenSteps']) {
-        try {
-            $endedOpen = @($runStore.EndedRunOpenSteps())
-            if ($endedOpen.Count) {
-                $liveRun = $null
-                try { $lr0 = $runStore.Load(); if ($lr0 -and [string]$lr0.State -notin $script:SIPipeline.RunFinished) { $liveRun = $lr0 } } catch { $liveRun = $null }
-                foreach ($es in @(Get-SIJobFlowEndedStepStops -Rows $endedOpen -Live $liveRun)) {
-                    if ([string]$es.Execution -and $seams.PSObject.Methods['Stop']) {
-                        try { $seams.Stop([string]$es.Job, [string]$es.Execution); & $say 'WARN' ('{0}: execution {1} of a run that has ended was asked to stop' -f $es.Job, $es.Execution) }
-                        catch { & $say 'WARN' ('{0}: execution {1} of a run that has ended could not be stopped ({2})' -f $es.Job, $es.Execution, $_.Exception.Message) }
-                    }
-                    if ($es.Workers -and $stopWorkers) {
-                        try { $null = & $stopWorkers ([string]$es.Job) $es.SinceUtc ([string]$es.Execution) } catch { & $say 'WARN' ('{0}: the workers of a run that has ended could not be stopped ({1})' -f $es.Job, $_.Exception.Message) }
-                    }
-                    if ([string]$es.Why) { & $say 'INFO' ('{0}: {1}' -f $es.Job, $es.Why) }
-                }
-            }
-        } catch { & $say 'WARN' ('what still runs for the open step rows of ended runs could not be read this time: {0}' -f $_.Exception.Message) }
-    }
-    try {
-        $closedSteps = [int]$runStore.CloseEndedRunSteps()
-        if ($closedSteps -gt 0) { & $say 'INFO' ('{0} step row(s) of runs that had already ended were still open -- closed (the run ended before they finished)' -f $closedSteps) }
-    } catch { & $say 'WARN' ('the open step rows of ended runs could not be closed this time: {0}' -f $_.Exception.Message) }
-}
+if ($runStore) { $null = Close-SIJobFlowEndedRunSteps -Store $runStore -Seams $seams -StopWorkers $stopWorkers -Log $say }
 
 # ---- #945 (owner 2026-10-29; live, a customer install: the correlation step's execution ended Failed on 28 Oct 03:09Z and the run still
 # showed it running on 29 Oct, holding the install) -- EVERY wake-up, also one that finds the install busy, reads the

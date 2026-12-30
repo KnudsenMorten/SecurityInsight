@@ -115,13 +115,16 @@ public static class NotifyCatalog
 }
 
 /// <summary>
-/// #1172: who confirmed the list of people (the one setting SIWeb_MailRecipientsConfirmed, "&lt;time UTC&gt;|&lt;who&gt;"). Its
+/// #1172: who confirmed the list of people (the one setting SIWeb_MailRecipientsConfirmed, "&lt;time UTC&gt;|&lt;who&gt;", with
+/// "|nobody" behind it when that person chose that nobody gets a report: <see cref="Nobody"/>). Its
 /// presence is also what makes every report's own list exact: the jobs read it (SI-ProSettings' web settings for engines)
 /// and stop falling back to the default list.
 /// </summary>
-public sealed record Confirmation(DateTime AtUtc, string By)
+public sealed record Confirmation(DateTime AtUtc, string By, bool Nobody = false)
 {
-    public string ToValue() => AtUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture) + "|" + By.Trim();
+    private const string NobodyMark = "|nobody";
+
+    public string ToValue() => AtUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture) + "|" + By.Trim() + (Nobody ? NobodyMark : "");
 
     public static Confirmation? Of(IEnumerable<SettingRow> rows)
     {
@@ -131,10 +134,12 @@ public sealed record Confirmation(DateTime AtUtc, string By)
         try { using var d = JsonDocument.Parse(json); text = d.RootElement.ValueKind == JsonValueKind.String ? d.RootElement.GetString() : null; }
         catch (JsonException) { return null; }
         if (string.IsNullOrWhiteSpace(text)) return null;
+        var nobody = text.EndsWith(NobodyMark, StringComparison.Ordinal);
+        if (nobody) text = text[..^NobodyMark.Length];
         var bar = text.IndexOf('|');
         var at = DateTime.TryParse(bar < 0 ? text : text[..bar], System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var t) ? DateTime.SpecifyKind(t, DateTimeKind.Utc) : DateTime.MinValue;
-        return new Confirmation(at, bar < 0 ? "" : text[(bar + 1)..].Trim());
+        return new Confirmation(at, bar < 0 ? "" : text[(bar + 1)..].Trim(), nobody);
     }
 }
 
@@ -149,6 +154,9 @@ public sealed record RecipientGrid(IReadOnlyList<NotifyEntry> Columns, IReadOnly
 {
     public bool Ticked(string entryId, string address) =>
         Receivers.TryGetValue(entryId, out var l) && l.Contains(address, StringComparer.OrdinalIgnoreCase);
+
+    /// The people who receive at least one report or alert.
+    public IReadOnlyList<string> Receiving => People.Where(p => Columns.Any(c => Ticked(c.Id, p))).ToList();
 
     /// The entries a person receives.
     public IReadOnlyList<NotifyEntry> Of(string address) => Columns.Where(c => Ticked(c.Id, address)).ToList();
@@ -263,6 +271,12 @@ public sealed class NotificationService(ISettingsStoreReader reader, SettingsWri
         IReadOnlyList<MgmtReport> summaries = Array.Empty<MgmtReport>();
         try { if (await reports.ReadyAsync(ct)) summaries = await reports.ListAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "notifications: management summaries"); }
+        return StateOf(rows, summaries, error);
+    }
+
+    /// PURE. The state from rows and management summaries already read.
+    public static State StateOf(IReadOnlyList<SettingRow> rows, IReadOnlyList<MgmtReport> summaries, string? error = null)
+    {
         var row = rows.FirstOrDefault(r => r.Name.Equals(NotifySettings.Prefs, StringComparison.OrdinalIgnoreCase) && r.Scope == CatalogSetting.WebScope);
         return new State(NotificationPrefs.Parse(row?.ValueJson), row?.Version, rows, summaries, error);
     }
@@ -313,8 +327,9 @@ public sealed class NotificationService(ISettingsStoreReader reader, SettingsWri
     /// one: a refused or stale write stops the save there and says how far it got -- the confirmation is written only
     /// after everything else, so a half-saved list is never marked confirmed. <paramref name="prefs"/> = the notification
     /// choices to keep (a person added or removed); a ticked mail the web app composes is switched back on for that person.
+    /// <paramref name="nobody"/> = the person chose that nobody gets a report (kept only while the list has no tick).
     /// </summary>
-    public async Task<GridSave> SaveGridAsync(State s, RecipientGrid g, NotificationPrefs? prefs, string by, string reason, CancellationToken ct)
+    public async Task<GridSave> SaveGridAsync(State s, RecipientGrid g, NotificationPrefs? prefs, string by, string reason, CancellationToken ct, bool nobody = false)
     {
         var p = prefs ?? s.Prefs;
         foreach (var c in g.Columns.Where(c => c.HonoursNotifications))
@@ -322,8 +337,12 @@ public sealed class NotificationService(ISettingsStoreReader reader, SettingsWri
                 if (p.For(a) is var r && !r.Wants(c.Id) && p.Recipients.Any(x => x.Address.Equals(a, StringComparison.OrdinalIgnoreCase)))
                     p = p.With(r with { Off = r.Off.Where(x => !x.Equals(c.Id, StringComparison.OrdinalIgnoreCase)).ToList() });
         var written = 0;
-        GridSave Fail(WriteResult w, string what) => new(false, w.Status == WriteStatus.Stale,
-            (written > 0 ? $"{written} change{(written == 1 ? " was" : "s were")} saved, then " : "") + what + " was not: " + w.Message + ". Reload the page and check the list again.", written);
+        GridSave Fail(WriteResult w, string what)
+        {
+            cache.Remove(CacheKey);      // what was saved before it broke off is shown at once
+            return new(false, w.Status == WriteStatus.Stale,
+                (written > 0 ? $"{written} change{(written == 1 ? " was" : "s were")} saved, then " : "") + what + " was not: " + w.Message.TrimEnd('.') + ". Reload the page and check the list again.", written);
+        }
         foreach (var w in RecipientGrid.PlanWrites(g, s.Rows))
         {
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(w.To));
@@ -345,7 +364,7 @@ public sealed class NotificationService(ISettingsStoreReader reader, SettingsWri
             written++;
         }
         var conf = s.Rows.FirstOrDefault(r => r.Name.Equals(NotifySettings.Confirmed, StringComparison.OrdinalIgnoreCase) && r.Scope == CatalogSetting.WebScope);
-        using (var cdoc = JsonDocument.Parse(JsonSerializer.Serialize(new Confirmation(Now, by).ToValue())))
+        using (var cdoc = JsonDocument.Parse(JsonSerializer.Serialize(new Confirmation(Now, by, nobody && g.Receiving.Count == 0).ToValue())))
         {
             var c = await writer.WriteAsync(new SettingWrite(NotifySettings.Confirmed, CatalogSetting.WebScope, "Set", cdoc.RootElement.Clone(), null, conf?.Version, reason), by, ct);
             if (c.Status != WriteStatus.Saved) return Fail(c, "the confirmation");

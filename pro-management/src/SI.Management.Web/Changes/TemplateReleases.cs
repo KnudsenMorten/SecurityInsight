@@ -99,6 +99,12 @@ public sealed record ReleaseDiff(IReadOnlyList<ReleaseDiffItem> Items, IReadOnly
 {
     /// Get-SIProSelectionFingerprint: over the selected methods' items (null or "*" = every method).
     public string Fingerprint(IReadOnlyCollection<string>? methods) => TemplateReleases.SelectionFingerprint(this, methods);
+
+    /// What is in force NOW for the selected methods' items: kept with the staged release, so a release that somebody else did in
+    /// between is noticed before this one takes its content away. (The job's own fingerprint is over what comes, not over what is there.)
+    public string InForceFingerprint(IReadOnlyCollection<string> methods) =>
+        TemplateReleases.TextSha256(string.Join("\n", Items.Where(i => methods.Contains(TemplateReleases.AllMethods) || methods.Contains(i.MethodId))
+            .Select(i => i.Name + "=" + (i.OldHash ?? "none")).Order(StringComparer.Ordinal)));
 }
 
 public sealed record StagedPackInfo(string PackVersion, string CodeVersion, string Sha256, string Fingerprint, string? Ring, string Origin, bool IsFull, int ItemCount, DateTime? StagedAt, string? StagedBy, string? Name = null,
@@ -328,6 +334,8 @@ SELECT N'Saved' AS Outcome;
     public string JobName => string.IsNullOrWhiteSpace(_jobOptions.TemplatesJob) ? "caj-si-templates" : _jobOptions.TemplatesJob;
     public bool JobsConfigured => _jobs.IsConfigured;
 
+    public const string ReleasedMeanwhile = "Somebody released or rolled back templates of this selection: what is in force changed since this was staged. Discard it, look at what is in force now and stage it again.";
+
     public static bool IsPackVersion(string? v) => v is { Length: <= 32 } && Version.IsMatch(v);
     public static bool IsMethodId(string? m) => m is not null && MethodIdRx.IsMatch(m);
 
@@ -550,7 +558,7 @@ SELECT N'Saved' AS Outcome;
 
     /// Start caj-si-templates for an accepted release / roll back -- after re-checking that the fingerprint the Admin
     /// accepted is STILL what the release would put in force -- then record the request in the Admin's name.
-    public async Task<WriteResult> StartAsync(string mode, string version, IReadOnlyList<string> methods, string acceptedFingerprint, string by, string? reason, CancellationToken ct, string? cls = null)
+    public async Task<WriteResult> StartAsync(string mode, string version, IReadOnlyList<string> methods, string acceptedFingerprint, string by, string? reason, CancellationToken ct, string? cls = null, string? inForceWhenStaged = null)
     {
         if (mode is not ("release" or "rollback")) return new WriteResult(WriteStatus.Refused, $"unknown template release mode '{mode}'");
         if (cls is not null && (mode != "rollback" || !TemplateClasses.IsClass(cls))) return new WriteResult(WriteStatus.Refused, $"a class ('{cls}') selects the items of a roll back only");
@@ -563,6 +571,7 @@ SELECT N'Saved' AS Outcome;
         var now = SelectionFingerprint(diff, methods);
         if (!string.Equals(now, acceptedFingerprint, StringComparison.Ordinal))
             return new WriteResult(WriteStatus.Stale, "the pack, the selection or your templates changed since this was staged -- nothing was started; discard it and stage it again");
+        if (inForceWhenStaged is not null && inForceWhenStaged != diff.InForceFingerprint(methods)) return new WriteResult(WriteStatus.Stale, ReleasedMeanwhile + " Nothing was started.");
         var env = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["SI_TEMPLATES_MODE"] = mode, ["SI_TEMPLATES_PACK"] = version, ["SI_TEMPLATES_METHODS"] = string.Join(";", methods),

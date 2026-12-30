@@ -130,9 +130,10 @@ public static class MgmtDeck
                 if (services.GetService(typeof(IEstateQueries)) is IEstateQueries q)
                 {
                     var cache = services.GetService(typeof(ViewResultCache)) as ViewResultCache;
-                    var r = cache is null ? await q.RankedAssetsAsync(QueryParameters.MaxRanked, ct)
-                        : await cache.GetAsync("tier0.ranked|" + QueryParameters.MaxRanked.ToString(CultureInfo.InvariantCulture), () => q.RankedAssetsAsync(QueryParameters.MaxRanked, ct), ct, x => x.Data.Count > 0);
+                    var r = cache is null ? await q.Tier0RankedAsync(ct)
+                        : await cache.GetAsync("tier0.ranked|" + QueryParameters.MaxRanked.ToString(CultureInfo.InvariantCulture), () => q.Tier0RankedAsync(ct), ct, x => x.Data.Count > 0);
                     ranked = r.Data;
+                    if (!SI.Management.Web.Pages.Management.Tier0Model.IsKnown(r)) errors["tier0"] = "Which Tier-0 assets have findings is not known yet: no run is shown yet, or its list of assets is not worked out or could not be read.";
                     riskTrend = (await q.RiskTrendAsync(90, ct)).Data;
                 }
                 else errors["tier0"] = "The tier-0 ranking is not available in this installation.";
@@ -516,18 +517,23 @@ public static class MgmtDeck
             FigureCompleteness Week(LifecycleBucket x) => d.During(x.Start, x.Start.AddDays(6)).On("vulnerability");
             var of = FigureCompleteness.All(b.Select(Week));
             string N(long? v, FigureCompleteness c) => c.Count(v, x => Fmt.Int(x));
+            // closed because a report changed: nobody's work, so apart from the closed ones
+            static long Closed(LifecycleBucket x) => x.Closed - (x.ClosedReportChanged ?? 0);
+            string? Changed(long n, FigureCompleteness c) => n == 0 ? null : N(n, c) + " " + MgmtReports.MgmtSummaryComposer.ReportChangedWords;
+            var changed = Changed(b.Sum(x => x.ClosedReportChanged ?? 0), of);
+            string[]? note = changed is null ? Note(of) : [changed + ". They are not in the number of closed ones.", .. Note(of) ?? []];
             var cards = new List<PptxCard>
             {
                 new(N(b.Sum(x => x.Opened), of), "New vulnerabilities, last 90 days"),
-                new(N(b.Sum(x => x.Closed), of), "Closed, last 90 days"),
+                new(N(b.Sum(Closed), of), "Closed, last 90 days"),
                 new(N(b.Sum(x => x.Reopened), of), "Reopened, last 90 days"),
                 new(N(openNow, d.Now.On("vulnerability")), "Open now"),
             };
             var chart = new PptxChart(PptxChartKind.Column, "New and closed vulnerabilities per week", b.Select(x => x.Label).ToList(),
-                [new PptxSeries("New", b.Select(x => (double?)x.Opened).ToList(), PptxWriter.BadColor), new PptxSeries("Closed", b.Select(x => (double?)x.Closed).ToList(), PptxWriter.GoodColor)]);
-            var notes = "New, closed and reopened vulnerabilities per week over the last 90 days -- the same daily counts as Opened and closed in SecurityInsight. Closed counts every close (fixed, asset retired, other reason).\n"
-                + string.Join("\n", b.Select(x => x.Label + ": " + N(x.Opened, Week(x)) + " new, " + N(x.Closed, Week(x)) + " closed, " + N(x.Reopened, Week(x)) + " reopened"));
-            w.AddContentSlide(title, null, cards, chart, null, Note(of), notes);
+                [new PptxSeries("New", b.Select(x => (double?)x.Opened).ToList(), PptxWriter.BadColor), new PptxSeries("Closed", b.Select(x => (double?)Closed(x)).ToList(), PptxWriter.GoodColor)]);
+            var notes = "New, closed and reopened vulnerabilities per week over the last 90 days -- the same daily counts as Opened and closed in SecurityInsight. Closed counts fixed, asset retired and other reasons, without those that closed because a report changed.\n"
+                + string.Join("\n", b.Select(x => x.Label + ": " + N(x.Opened, Week(x)) + " new, " + N(Closed(x), Week(x)) + " closed, " + N(x.Reopened, Week(x)) + " reopened" + (Changed(x.ClosedReportChanged ?? 0, Week(x)) is { } c ? ", " + c : "")));
+            w.AddContentSlide(title, null, cards, chart, null, note, notes);
         }
 
         private void About()

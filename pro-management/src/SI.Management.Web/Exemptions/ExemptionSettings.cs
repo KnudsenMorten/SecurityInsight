@@ -25,7 +25,8 @@ public sealed class ExemptionSettings
     // #264 -- the bulk guard and how exempted findings are shown and counted
     public const string BulkMax = "SIWeb_Exemption_BulkMax";
     public const string ShowInViews = "SIWeb_Exempted_ShowInViews";
-    /// #996: may the person who asked for an exemption approve it too? Off by default (four eyes).
+    /// #996: may the person who asked for an exemption approve it too? Three answers: nothing chosen, On, and Off -- Off is a
+    /// choice of its own (a second person, also for an exemption made directly), so it has no default and is stored when chosen.
     public const string AllowSelfApproval = "SIWeb_ExemptionAllowSelfApproval";
     /// Read by the engines too (Risk Analysis, the department reports), so they live in the engines' catalog
     /// (config\settings.catalog.locked.json) at solution scope; the web app reads them from any scope.
@@ -79,12 +80,12 @@ public sealed class ExemptionSettings
             "false", "off (hidden)", when: "Turn on if your analysts should see exempted findings by default, e.g. to review them."),
         S(AllowSelfApproval, "bool", "Requester may approve their own exemption",
             "Whether the person who asked for an exemption may also approve it.",
-            "Off (the default): a request is approved by someone other than the person who asked for it -- another owner or approver of its domain, a person of its department, or an Admin; the requester may still withdraw it by rejecting it. On: a requester who may decide the request may also approve it, and the change history shows the same person as requester and approver.",
-            "false", "off (four eyes)", when: "Only in a small team where one person both raises and accepts risk, and your policy allows it."),
+            "Not set: a request is approved by someone other than the person who asked for it -- another owner or approver of its domain, a person of its department, or an Admin; the requester may still withdraw it by rejecting it. An exemption that somebody with the right to it makes directly (on a finding, the findings list or the tiers page) is in force at once, and they may make their own exemption longer. Off: chosen by you, and then both wait for another person too. On: a requester who may decide the request may also approve it, and the change history shows the same person as requester and approver.",
+            "null", "not set: a request needs another person, an exemption made directly does not", when: "Off where every exemption needs a second person. On only in a small team where one person both raises and accepts risk, and your policy allows it."),
     ];
 
     public sealed record Values(int DefaultMonths, bool AllowOpenEnded, int ReviewOverdueDays, bool MailEnabled, int ReviewDayOfMonth, int ExpiryWarningDays,
-        int BulkMax = 500, bool ShowInViews = false, bool CountInManagement = false, bool InDepartmentReports = false, bool AllowSelfApproval = false)
+        int BulkMax = 500, bool ShowInViews = false, bool CountInManagement = false, bool InDepartmentReports = false, bool AllowSelfApproval = false, bool SecondPersonChosen = false)
     {
         public static Values Defaults { get; } = new(6, false, 45, true, 1, 30);
     }
@@ -104,7 +105,7 @@ public sealed class ExemptionSettings
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning(ex, "exemption settings could not be read -- the defaults apply");
-            return Values.Defaults;
+            return Values.Defaults with { SecondPersonChosen = true };   // not readable = somebody else says yes too
         }
         var v = From(rows);
         _cache.Set("si-exemption-settings", v, TimeSpan.FromMinutes(1));
@@ -124,7 +125,7 @@ public sealed class ExemptionSettings
         return new Values(Int(DefaultMonths, d.DefaultMonths, 1, 36), Bool(AllowOpenEnded, d.AllowOpenEnded), Int(ReviewOverdueDays, d.ReviewOverdueDays, 7, 400),
             Bool(MailEnabled, d.MailEnabled), Int(ReviewDayOfMonth, d.ReviewDayOfMonth, 1, 28), Int(ExpiryWarningDays, d.ExpiryWarningDays, 0, 180),
             Int(BulkMax, d.BulkMax, 1, 2000), Bool(ShowInViews, d.ShowInViews), Bool(CountInManagement, d.CountInManagement), Bool(InDepartmentReports, d.InDepartmentReports),
-            Bool(AllowSelfApproval, d.AllowSelfApproval));
+            Bool(AllowSelfApproval, d.AllowSelfApproval), SecondPersonChosen: Str(AllowSelfApproval) == "false");
     }
 
     private static string? Parse(string json)

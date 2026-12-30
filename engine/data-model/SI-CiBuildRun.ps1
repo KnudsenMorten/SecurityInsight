@@ -341,7 +341,8 @@ function ConvertFrom-SILogRecordRow {
 }
 
 function Get-SICiRuleSetAll {
-    <# Every enrichment rule of every engine (shipped + custom + the Pro overlay), once per rule id and file. #>
+    <# Every enrichment rule of every engine (shipped + custom + the Pro overlay), once per rule id and file. -Book: Get-SIRuleSet's. #>
+    param([hashtable]$Book)
     # the rule loader writes with the profilers' console helpers (Write-SIInfo ...), which the correlation job and Risk
     # Analysis do not load -- ring 1, 2026-10-08: "The term 'Write-SIInfo' is not recognized" stopped the CI build
     if (-not (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue)) {
@@ -352,11 +353,11 @@ function Get-SICiRuleSetAll {
     }
     # Get-SIRuleSet keeps the default tier rule apart (it is the fallback, not one more vote): -Fallback returns it
     # (plus every turned-off rule, which the conversion skips). Both sets are needed; the CI rules mark fallback itself.
-    $seen = @{}
+    $seen = @{}; $more = @{}; if ($Book) { $more.Book = $Book }
     foreach ($e in 'endpoint', 'identity', 'azure', 'publicip') {
         # each answer is a list handed on in one piece: walked on its own, never through @( ). Once per rule AND file: the shared
         # default rule comes with every engine, while two engines may each have a rule file of the same id -- both count
-        foreach ($set in (Get-SIRuleSet -Engine $e 3>$null), (Get-SIRuleSet -Engine $e -Fallback 3>$null)) { foreach ($r in $set) {
+        foreach ($set in (Get-SIRuleSet -Engine $e @more 3>$null), (Get-SIRuleSet -Engine $e -Fallback @more 3>$null)) { foreach ($r in $set) {
             if ($null -eq $r) { continue }
             $k = '{0}|{1}' -f $r.Id, $r.File
             if ($seen.ContainsKey($k)) { continue }
@@ -371,10 +372,38 @@ function Get-SICiBuildRules {
         #462 every CI rule of the run: the AssetProfileBy* rule files converted onto SI fields (ConvertTo-SICiRules) + the
         native rule packs (data-model/rules, SI-CiRules.ps1) with the tagging switches applied. What could not be expressed or
         loaded is said, never silently dropped.
+        A rule file with a mistake is named in the log and in -Issues (what the run reports). With -Sql an own rule goes on as it was
+        read well last (sidata.CiBuildInputCache 'own-rules'), so a typing error makes no asset less critical.
     #>
-    param([scriptblock]$Log)
+    param([scriptblock]$Log, [scriptblock]$Sql, [AllowNull()][System.Collections.Generic.List[object]]$Issues)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[' + $l + '] ' + $m) } }
-    $conv = ConvertTo-SICiRules -RuleSet @(Get-SICiRuleSetAll)
+    if (-not (Get-Command -Name New-SIRuleFileBook -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'asset-profiling\shared\Get-SIRuleSet.ps1') }
+    $was = $null
+    if ($Sql) { $was = Read-SIBuildInputCache -Invoke $Sql -Name 'own-rules' }
+    $book = New-SIRuleFileBook -LastGood $(if ($was) { @($was.Rows) } else { @() })
+    $conv = ConvertTo-SICiRules -RuleSet @(Get-SICiRuleSetAll -Book $book)
+    foreach ($x in @($book.Broken.Values | Sort-Object { $_.Key })) {
+        $then = if ($x.Kept) { 'your rule goes on as it was read well last ({0:yyyy-MM-dd HH:mm} UTC); what was changed in it since then does not count yet' -f $was.SavedAt }
+                elseif ($x.Own) { 'your rule does nothing, and a rule of ours with the same name counts in its place' }
+                else { 'this rule of ours does nothing' }
+        $msg = 'the rule file {0} has a mistake ({1}) -- {2}. Repair that file' -f $x.File, $x.Why, $then
+        & $Log 'WARN' ('CIs: ' + $msg)
+        if ($null -ne $Issues) { $Issues.Add([pscustomobject]@{ Level = 'WARNING'; Text = $msg }) }
+    }
+    if ($Sql) {
+        # kept for the next night: the files read well now, and the last good text of the ones that have a mistake now. Not when an
+        # own file has a mistake and nothing earlier could be read: that would throw its last good text away
+        $keep = @{}; foreach ($k in $book.Good.Keys) { $keep[$k] = $book.Good[$k] }
+        foreach ($x in $book.Broken.Values) { if ($x.Kept) { $keep[$x.Key] = $book.LastGood[$x.Key] } }
+        $lost = $false
+        if (-not $was -and @($book.Broken.Values | Where-Object { $_.Own }).Count) {
+            # nothing came back: is there nothing yet, or could it not be read?
+            try { $lost = @(& $Sql (Get-SIBuildInputCacheSql -Part 'read') @{ Name = 'own-rules' } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }).Count -gt 0 } catch { $lost = $true }
+        }
+        if (-not $lost -and ($keep.Count -or ($was -and @($was.Rows).Count))) {
+            $null = Save-SIBuildInputCache -Invoke $Sql -Name 'own-rules' -Rows @($keep.Keys | Sort-Object | ForEach-Object { @{ Key = $_; Text = [string]$keep[$_] } })
+        }
+    }
     if (@($conv.Unconverted).Count -gt 0) { & $Log 'WARN' ("CIs: {0} rule detection(s) could not be expressed on SI fields and were skipped: {1}" -f @($conv.Unconverted).Count, ((@($conv.Unconverted) | Select-Object -First 5) -join '; ')) }
     $native = Get-SICiAllNativeRules 3>$null
     if (@($native.Problems).Count -gt 0) { & $Log 'WARN' ("CIs: {0} native rule(s) skipped: {1}" -f @($native.Problems).Count, ((@($native.Problems) | Select-Object -First 5) -join '; ')) }
@@ -419,7 +448,7 @@ function Get-SICiCmdbIndexFromCache {
         if ((Get-Command -Name Test-SICmdbCacheReadComplete -ErrorAction SilentlyContinue) -and -not (Test-SICmdbCacheReadComplete)) { throw ('the cache is incomplete: ' + ((Get-SICmdbCacheReadIssues) -join '; ')) }
         return (New-SICiCmdbIndex -Services $svc -CmdbCis $cis)
     } catch {
-        if ($Log) { & $Log 'WARN' ("CIs: the CMDB cache could not be read ({0}) -- CMDB values come only from the rules this run." -f $_.Exception.Message) }
+        if ($Log) { & $Log 'WARN' ("CIs: the CMDB cache could not be read whole ({0}) -- every asset keeps the service, owner and criticality it had." -f $_.Exception.Message) }
         return $empty
     }
 }
@@ -456,7 +485,7 @@ function Get-SICiCmdbIndexForOwner {
         try {
             $rows = @(& $Sql (Get-SICiOwnerCmdbRecordSql) @{ p = $Owner } 'rows')
             $recs = @(foreach ($r in $rows) { $j = [string](Get-SIItemValue $r 'DocJson'); if ($j) { try { $j | ConvertFrom-Json } catch { } } })
-        } catch { if ($Log) { & $Log 'WARN' ("CIs: the {0} CMDB records could not be read ({1}) -- CMDB values come only from the rules this run." -f $Owner, $_.Exception.Message) } }
+        } catch { if ($Log) { & $Log 'WARN' ("CIs: the {0} CMDB records could not be read whole ({1}) -- every asset keeps the service, owner and criticality it had." -f $Owner, $_.Exception.Message) }; return (New-SICiCmdbIndex) }
     }
     if ($recs.Count -eq 0 -and $Log) { & $Log 'WARN' ("CIs: the CMDB owner is {0} (SIWeb_CmdbSource), but no {0} CMDB records are in the database -- CMDB values come only from the rules; SecurityInsight's own CMDB is not used (one CMDB owner per tenant)." -f $Owner) }
     New-SICiCmdbIndexFromRecords -Records $recs
@@ -490,13 +519,17 @@ function Import-SICiCmdbStage {
         held beyond one page and one chunk; each batch of the build then looks up only its own keys (Get-SICiCmdbBatchIndex).
           cmdb        SecurityInsight's own CMDB (the CMDB cache, Azure Tables) -- only while SI_EnableCmdbProvider is on
           servicenow  that system's cmdb_ci records in the install database, in record-key pages
-        A read that fails is NOT an empty CMDB: Ok = $false with the reason (the caller makes it a build issue and does not
-        compare the CMDB's keys this build -- an empty CMDB would dirty and strip every CI that uses one).
-        Answers @{ Ok; Items; Keys; Why }.
+        A read that fails is NOT an empty CMDB: Ok = $false with the reason (the caller makes it a build issue, does not
+        compare the CMDB's keys this build -- an empty CMDB would dirty and strip every CI that uses one -- and the CIs it
+        builds keep what they had, Get-SICiCmdbKeptIndex).
+        A list that answers without an error but EMPTY, where the last whole read had items, is the same kind of drop as in
+        Get-SIRecordFeedDropVerdict: the first time nothing is taken away (Ok = $false, Empty = $true); the second time the source
+        says it, read whole both times, it is taken. A read that failed in between changes nothing to that.
+        Answers @{ Ok; Items; Keys; Why; Empty }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)]$Writer, [string]$Owner = (Get-SICmdbOwner), [scriptblock]$Log,
-          $CmdbProviderOn = $global:SI_EnableCmdbProvider, [int]$PageSize = 2000, $StorageContext)
-    $res = [ordered]@{ Ok = $true; Items = 0L; Keys = 0L; Why = '' }
+          $CmdbProviderOn = $global:SI_EnableCmdbProvider, [int]$PageSize = 2000, $StorageContext, [switch]$CompareLast, [switch]$DryRun)
+    $res = [ordered]@{ Ok = $true; Items = 0L; Keys = 0L; Why = ''; Empty = $false }
     $stage = { param($item, $kind) foreach ($r in @(ConvertTo-SICiCmdbStageItem -Item $item -Kind $kind)) { if ($r) { $Writer.Add([string]$r.K, [string]$r.H, [string]$r.V) } } }
     try {
         if ($Owner -eq 'cmdb') {
@@ -533,17 +566,58 @@ function Import-SICiCmdbStage {
         }
         $Writer.Flush()
         $res.Keys = [long]$Writer.Rows
+        $was = $null; if ($CompareLast) { $was = @(& $Sql (Get-SICiCmdbLastReadSql) @{} 'rows') | Select-Object -First 1 }
+        $seenEmpty = ([string](Get-SIItemValue $was 'EmptyRead') -eq '1')
+        $mark = ''
+        if ($res.Items -gt 0) { if ($seenEmpty) { $mark = '0' } }
+        elseif (-not $seenEmpty -and [int](Get-SIItemValue $was 'HadItems') -eq 1) { $res.Ok = $false; $res.Empty = $true; $res.Why = 'it answered without an error, but empty, and the last time it had items'; $mark = '1' }
+        if ($mark -and -not $DryRun) { $null = & $Sql (Get-SICiStateSetSql) @{ j = (ConvertTo-SIJsonArray @([ordered]@{ n = 'CmdbEmptyRead'; v = $mark })) } 'rows' }
     } catch {
         $res.Ok = $false; $res.Why = $_.Exception.Message
     }
     [pscustomobject]$res
 }
 
+function Get-SICiCmdbKeptIndex {
+    <#
+        A CMDB THAT COULD NOT BE READ WHOLE TAKES NOTHING AWAY: the index Set-SICiCmdb reads, made of what the last build
+        stored on these CIs (sidata.Ci) from the CMDB that still owns them -- so a CI that is built again for another reason
+        keeps its service, owner, criticality and data sensitivity. Each stored item is found again the way it was found
+        then: by the CMDB id a rule or a person set, by the CI's Azure or Entra link, or by its FQDN. A CI without a stored
+        CMDB item gets none; the next whole read builds it again (Get-SICiCmdbKeyStaleSql). A read that fails here THROWS:
+        the values are then not known, and the build writes nothing.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyCollection()][object[]]$Docs = @(), [string]$Owner = (Get-SICmdbOwner))
+    $ix = New-SICiCmdbIndex
+    $ids = @(foreach ($d in $Docs) { if ($null -ne $d) { [string](Get-SIItemValue $d 'si_ci_id') } }) | Where-Object { $_ }
+    if (@($ids).Count -eq 0) { return $ix }
+    $was = @{}
+    foreach ($r in @(& $Sql (Get-SICiCmdbKeptSql) @{ ids = (ConvertTo-SIJsonArray @($ids)); owner = $Owner } 'rows')) { if ($null -ne $r) { $was[[string](Get-SIItemValue $r 'CiId')] = $r } }
+    foreach ($d in $Docs) {
+        if ($null -eq $d) { continue }
+        $r = $was[[string](Get-SIItemValue $d 'si_ci_id')]
+        if ($null -eq $r) { continue }
+        $item = [ordered]@{ id = [string](Get-SIItemValue $r 'si_cmdb_id') }
+        foreach ($f in $script:SICiCmdbKeptFields) { $v = [string](Get-SIItemValue $r $f); if ($v) { $item[$f] = $v } }
+        $item = [pscustomobject]$item
+        $put = { param($map, $v) $k = ([string]$v).ToLowerInvariant(); if ($k) { $ix[$map][$k] = $item } }
+        switch ([string](Get-SIItemValue $r 'si_cmdb_match_rule')) {
+            'identifier' { & $put 'ByArm' (Get-SIItemValue $d 'si_link_azure'); & $put 'ByEntra' (Get-SIItemValue $d 'si_link_entra') }
+            'name' { & $put 'ByFqdn' (Get-SIItemValue $d 'si_fqdn') }
+            default { & $put 'Services' $item.id }
+        }
+    }
+    $ix['Count'] = $ix.Services.Count + $ix.ByArm.Count + $ix.ByEntra.Count + $ix.ByFqdn.Count
+    $ix
+}
+
 function Get-SICiCmdbBatchIndex {
     <# #639 the owning CMDB's items ONE batch can use (Get-SICiCmdbLookupKeys of its documents + the ids the rules and
        overrides can set), looked up in the build's stage -> the index Set-SICiCmdb reads. -Total: the staged keys of the
-       whole CMDB (0 = no CMDB: the empty index, nothing read). #>
-    param([Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyCollection()][object[]]$Docs = @(), [AllowEmptyCollection()][string[]]$ExtraIds = @(), [long]$Total = 0)
+       whole CMDB (0 = no CMDB: the empty index, nothing read).
+       -Kept: the CMDB could not be read whole in this build -- the index is what the last build stored for these CIs. #>
+    param([Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyCollection()][object[]]$Docs = @(), [AllowEmptyCollection()][string[]]$ExtraIds = @(), [long]$Total = 0, [switch]$Kept)
+    if ($Kept) { return (Get-SICiCmdbKeptIndex -Sql $Sql -Docs $Docs) }
     if ($Total -le 0) { return (New-SICiCmdbIndex) }
     $keys = Get-SICiCmdbLookupKeys -Docs $Docs -ExtraIds $ExtraIds
     if (@($keys).Count -eq 0) { return (ConvertTo-SICiCmdbBatchIndex -Rows @() -Total $Total) }
@@ -1131,7 +1205,7 @@ function Invoke-SICiBuild {
             $supMap = ConvertTo-SISupersededMap -Rows (ConvertTo-SICiSupersededRows -DataRows $supData -LedgerRows $supLedger)
             if ($supMap.Count -gt 0) { & $Log 'INFO' ("CIs: {0} id(s) were merged into another CI -- a record that still names one resolves to the CI it was merged into, never to the old id" -f $supMap.Count) }
         } catch { & $Log 'WARN' ("CIs: the merged-away ids could not be read ({0}) -- this build resolves ids from the identity ledger alone." -f $_.Exception.Message); $supMap = @{} }
-        if ($null -eq $Rules) { $Rules = @(Get-SICiBuildRules -Log $Log) }
+        if ($null -eq $Rules) { $Rules = @(Get-SICiBuildRules -Log $Log -Sql $sql -Issues $buildIssues) }
         # #462 the manual CI overrides in force (sidata.CiOverride; a database without the table has none) and #1219 (4) the
         # per-server software exceptions (sidata.CiSoftwareException; likewise). THE LAST GOOD READ (owner 2026-11-17): a FAILED
         # read never stops the build and never lets the rules decide without them -- the last good read (sidata.CiBuildInputCache,
@@ -1189,27 +1263,38 @@ function Invoke-SICiBuild {
         # SQL a page at a time and every batch looks up only its own keys (Get-SICiCmdbBatchIndex). A read that fails is a
         # build ISSUE and the CMDB's keys are not compared this build (an empty CMDB would make every CI that uses one lose its
         # CMDB values) -- never only a WARN line.
-        $cmdbLookup = $null; $cmdbCompare = $true; $cmdbStaged = $false; $cmdbKeysJson = '[]'
+        $cmdbLookup = $null; $cmdbRead = $null; $cmdbCompare = $true; $cmdbStaged = $false; $cmdbKeysJson = '[]'
         $ckWriter = $null; if ($hasStage) { $ckWriter = New-SICiStageWriter -Sql $sql -Kind 'ck' }
         if ($null -eq $CmdbIndex -and $hasStage) {
             $bw0 = [System.Diagnostics.Stopwatch]::StartNew()
-            $cs = Import-SICiCmdbStage -Sql $sql -Writer $ckWriter -Log $Log -PageSize $PageRows
-            if (-not $cs.Ok) {
+            $cs = Import-SICiCmdbStage -Sql $sql -Writer $ckWriter -Log $Log -PageSize $PageRows -CompareLast -DryRun:$DryRun
+            if ($cs.Empty) {
                 $cmdbCompare = $false
-                & $Log 'WARN' ("CIs: the owning CMDB ({0}) could not be read ({1}) -- CMDB values come only from the rules this run, and the CIs that use a CMDB item are not rebuilt because of it." -f (Get-SICmdbOwner), $cs.Why)
-                $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the owning CMDB ({0}) could not be read ({1}) -- CMDB values came only from the rules in this build' -f (Get-SICmdbOwner), $cs.Why) })
+                $emptyText = 'the owning CMDB ({0}) answered without an error, but it is empty, and the last time it had items -- every asset keeps the service, owner and criticality it had. If it is empty the next time too, that is taken as right and they are removed; if you did not empty it, look at the CMDB before then' -f (Get-SICmdbOwner)
+                & $Log 'WARN' ('CIs: ' + $emptyText + '.')
+                $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = $emptyText })
+            } elseif (-not $cs.Ok) {
+                $cmdbCompare = $false
+                & $Log 'WARN' ("CIs: the owning CMDB ({0}) could not be read whole ({1}) -- every asset keeps the service, owner and criticality it had, and none is rebuilt because of it." -f (Get-SICmdbOwner), $cs.Why)
+                $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the owning CMDB ({0}) could not be read whole ({1}) -- every asset keeps the service, owner and criticality it had; a new asset gets them after the next whole read' -f (Get-SICmdbOwner), $cs.Why) })
             } elseif ($cs.Items -gt 0) {
                 & $Log 'INFO' ("CIs: the owning CMDB ({0}): {1:N0} item(s), {2:N0} lookup key(s) staged in {3} statement(s) in {4:N1} s -- each batch looks up only its own" -f (Get-SICmdbOwner), $cs.Items, $cs.Keys, $ckWriter.Statements, $bw0.Elapsed.TotalSeconds)
             }
             $cmdbTotal = [long]$cs.Keys
             $cmdbExtra = Get-SICiRuleCmdbIds -Rules @($Rules) -Overrides $ovIdx
             # (not a closure: it runs inside Invoke-SICiCore, called from here, and finds $sql / $cmdbExtra / $cmdbTotal here)
-            $cmdbLookup = { param($Docs) Get-SICiCmdbBatchIndex -Sql $sql -Docs $Docs -ExtraIds $cmdbExtra -Total $cmdbTotal }
+            $cmdbLookup = { param($Docs) Get-SICiCmdbBatchIndex -Sql $sql -Docs $Docs -ExtraIds $cmdbExtra -Total $cmdbTotal -Kept:(-not $cmdbCompare) }
             $CmdbIndex = $null
         } elseif ($null -eq $CmdbIndex) {
             # a CLOSURE (also below): inside the reader, $Log is THIS block -- a plain block called itself there until the call
             # depth overflowed, on every line the reader says (a CMDB that could not be read, an owner with no records)
-            $CmdbIndex = Get-SICiCmdbIndexForOwner -Sql $sql -Log ({ param($l, $m) & $Log $l $m; if ($l -eq 'WARN' -and $m -match 'could not be read') { $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ([string]$m -replace '^CIs: ', '') }) } }.GetNewClosure())
+            $cmdbRead = @{ Ok = $true }
+            $CmdbIndex = Get-SICiCmdbIndexForOwner -Sql $sql -Log ({ param($l, $m) & $Log $l $m; if ($l -eq 'WARN' -and $m -match 'could not be read') { $cmdbRead.Ok = $false; $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = ([string]$m -replace '^CIs: ', '') }) } }.GetNewClosure())
+        }
+        # (the same without the stage table: what could not be read takes nothing away, and is not compared or kept as the CMDB)
+        if ($null -eq $cmdbLookup -and $null -ne $cmdbRead -and -not $cmdbRead.Ok) {
+            $cmdbCompare = $false; $CmdbIndex = $null
+            $cmdbLookup = { param($Docs) Get-SICiCmdbBatchIndex -Sql $sql -Docs $Docs -Kept }
         }
         # #496 the business services: the CMDB page's links and the service catalog (Pro), the service model's binding rules
         # (#639 a read that fails is a build issue)
@@ -1217,7 +1302,8 @@ function Invoke-SICiBuild {
         & $Log 'INFO' ("CIs: {0} business service(s), {1} CI(s) linked to a service on the CMDB page, {2} service model rule(s)" -f $ServiceIndex.Services.Count, $ServiceIndex.Links.Count, @($ServiceIndex.Bindings).Count)
         # #496: no service at all is not an error, but it must be said in plain words -- every CI then belongs to no business
         # service, the Services view is empty and nothing is grouped or prioritised by service
-        $noServiceText = Get-SICiNoServiceText -Services $ServiceIndex.Services.Count -Links $ServiceIndex.Links.Count -Bindings @($ServiceIndex.Bindings).Count
+        $svcKept = [bool]$ServiceIndex['Kept']
+        $noServiceText = if ($svcKept) { '' } else { Get-SICiNoServiceText -Services $ServiceIndex.Services.Count -Links $ServiceIndex.Links.Count -Bindings @($ServiceIndex.Bindings).Count }
         if ($noServiceText) { & $Log 'INFO' ('CIs: ' + $noServiceText) }
         # #493 the relations the data model declares (stage production)
         $relRules = @(Get-SICiRelationRules -Model $model)
@@ -1318,12 +1404,15 @@ function Invoke-SICiBuild {
         if ($null -ne $CmdbIndex) { $cmdbKeys = @(Get-SICiCmdbKeyHashes -Index $CmdbIndex) }
         # #496 the business services ride the same mechanism: a changed link, service or service model rule dirties only the
         # CIs that used it (their refs are written with the CMDB refs, Get-SICiCmdbRefKeys)
-        $cmdbKeys = @(@($cmdbKeys) + @(Get-SICiServiceKeyHashes -Index $ServiceIndex))
+        # (services that could not be read are not gone: their keys stay as the last whole read left them)
+        if (-not $svcKept) { $cmdbKeys = @(@($cmdbKeys) + @(Get-SICiServiceKeyHashes -Index $ServiceIndex)) }
         if ($hasStage) {
             foreach ($ckr in $cmdbKeys) { $ckWriter.Add([string]$ckr.k, [string]$ckr.h, $null) }
             $ckWriter.Flush()
+            if ($svcKept) { $null = & $sql (Get-SICiServiceKeyCarrySql) @{} 'rows' }
             $cmdbKeys = $null; $cmdbStaged = $true
         } else {
+            if ($svcKept) { $cmdbCompare = $false }
             $cmdbKeysJson = ConvertTo-SIJsonArray $cmdbKeys -Depth 3; $cmdbKeys = $null
         }
         $dirty = $null; $batchDirty = @{}; $batchGroups = @{}
@@ -1369,6 +1458,7 @@ function Invoke-SICiBuild {
         $unknownSignInCounts = @{}
         # #515 the CIs a batch posted in full, marked (PostedHash) by the next batch's write statement
         $pendingMarks = New-Object System.Collections.Generic.List[object]
+        $heldMarks = 0      # rows with a column that Azure may not store yet: marked as sent too early, so one later build sends them again (Get-SICiPostHold)
         $times = [ordered]@{ read = 0.0; core = 0.0; write = 0.0; ledger = 0.0; post = 0.0 }
         $raCis = New-Object System.Collections.Generic.List[object]
         $blobDecisions = New-Object System.Collections.Generic.List[object]; $blobSuperseded = New-Object System.Collections.Generic.List[object]
@@ -1410,9 +1500,9 @@ function Invoke-SICiBuild {
         }
         if ($laneCount -gt 1) {
             $laneBuild = @{ Batches = $nBatches; BuildAll = [bool]$buildAll; Types = $types; Ambiguous = $gr.DecisionAmbiguous; DisabledPolicy = $disabledPolicy; SplitKeys = $splitKeys; Feeds = $feeds; Model = $model
-                Rules = @($Rules); CmdbIndex = $CmdbIndex; CmdbStaged = ($null -ne $cmdbLookup); CmdbExtra = $null; CmdbTotal = [long]0; Now = $now; RunId = $RunId; Overrides = $ovIdx; ServiceIndex = $ServiceIndex
+                Rules = @($Rules); CmdbIndex = $CmdbIndex; CmdbStaged = ($null -ne $cmdbLookup); CmdbExtra = $null; CmdbTotal = [long]0; CmdbKept = $false; Now = $now; RunId = $RunId; Overrides = $ovIdx; ServiceIndex = $ServiceIndex
                 SoftwareExceptions = $swxIdx; Lifecycle = $lifeSettings; ScopeChangedAt = $scope.ChangedAt; DeletionProof = $deletionProof; Superseded = $supMap; Pinned = $decs.Plan.Pinned }
-            if ($null -ne $cmdbLookup) { $laneBuild.CmdbExtra = @($cmdbExtra); $laneBuild.CmdbTotal = [long]$cmdbTotal }
+            if ($null -ne $cmdbLookup) { $laneBuild.CmdbExtra = @($cmdbExtra); $laneBuild.CmdbTotal = [long]$cmdbTotal; $laneBuild.CmdbKept = (-not $cmdbCompare) }
             $laneSrv = ''; $laneDb = ''; if ($ledgerSql) { $laneSrv = ([string]$prov.Server).Trim(); $laneDb = ([string]$prov.Database).Trim() }
             $ciLanes = Start-SICiBuildLanes -Lanes $laneCount -Batches $toBuild -Build $laneBuild -Seam $LaneSeam -LedgerServer $laneSrv -LedgerDatabase $laneDb -Log $Log -Preference ([string]$ErrorActionPreference)
             $laneBuild = $null
@@ -1591,6 +1681,9 @@ function Invoke-SICiBuild {
                 # the CMDB lookup keys the batch's CIs used (a changed CMDB item dirties exactly those groups next run)
                 $cr = Get-SICiCmdbRefs -Docs $docs
                 $null = & $sql (Get-SICiCmdbRefWriteSql) @{ rk = (ConvertTo-SIJsonArray @($cr.RecordKeys)); r = (ConvertTo-SIJsonArray @($cr.Refs)) } 'rows'
+                # built while the CMDB could not be read whole: these CIs are built again after the next whole read
+                if (-not $cmdbCompare) { $null = & $sql (Get-SICiCmdbKeyStaleSql) @{ r = (ConvertTo-SIJsonArray @($cr.Refs)) } 'rows' }
+                if ($svcKept) { $null = & $sql (Get-SICiServiceKeyStaleSql) @{ r = (ConvertTo-SIJsonArray @($cr.Refs)) } 'rows' }
                 # #493 / #496 the graph of the CIs this batch rewrote: their services and relation claims are replaced. A full
                 # build replaces every built CI's (a changed relation or service model reaches the unchanged CIs too); an
                 # incremental build only the CIs whose content changed (the services and claims are part of the content)
@@ -1614,7 +1707,7 @@ function Invoke-SICiBuild {
                 }
                 $times.write += $bw.Elapsed.TotalSeconds; $bw.Restart()
                 # SI_CI_CL: every CI's slim seen row + the full rows whose posted content changed (all of them on a full refresh)
-                $sel = @(Select-SICiPostRows -Post $items.Post -PostedHash $posted -Full:$full)
+                $sel = @(Select-SICiPostRows -Post $items.Post -PostedHash $posted -Full:$full -Hold:((Get-SICiPostHold -State ([string]$state['PostWhereKnown'])).Hold))
                 $rows = New-Object System.Collections.Generic.List[object]
                 foreach ($p in $items.Post) { $rows.Add($p.Seen) }
                 foreach ($p in $sel) { $rows.Add($p.Row) }
@@ -1669,6 +1762,12 @@ function Invoke-SICiBuild {
                 # the payload size, measured once per batch (#515: one serialisation per row cost as much as the post itself)
                 if ($rows.Count -gt 0) { $t.Bytes += (ConvertTo-Json -InputObject $rows.ToArray() -Compress -Depth 8).Length }
                 $sent = 0
+                # when the first row with such a column goes is stored BEFORE it goes: a build that is stopped here is known to the next
+                $postHold = Get-SICiPostHold -Rows @($sel | ForEach-Object { $_.Row }) -State ([string]$state['PostWhereKnown'])
+                if ($postHold.State) {
+                    $null = & $sql (Get-SICiStateSetSql) @{ j = (ConvertTo-SIJsonArray @([ordered]@{ n = 'PostWhereKnown'; v = $postHold.State })) } 'rows'
+                    $state['PostWhereKnown'] = $postHold.State
+                }
                 & $sayStep ('sending {0} row(s) to SI_CI_CL' -f $rows.Count)
                 try {
                     if ($Post) { $sent = [int](& $Post $rows.ToArray()) }
@@ -1677,7 +1776,13 @@ function Invoke-SICiBuild {
                 if ($sent -ge $rows.Count) {
                     $t.PostedSeen += $items.Post.Count + $keptSeen; $t.PostedFull += $sel.Count
                     # marked by the NEXT batch's write statement (one round trip per batch); the last batch's after the loop
-                    foreach ($x in $sel) { $pendingMarks.Add([ordered]@{ CiId = $x.CiId; Hash = $x.Hash }) }
+                    # (while Azure starts storing a column: the rows that carry it as sent too early, and no other when values were seen to be lost)
+                    $lost = $postHold.Hold -and (Get-Command -Name Get-SILogIngestNotes -ErrorAction SilentlyContinue) -and @(Get-SILogIngestNotes | Where-Object { [string]$_.Table -eq 'SI_CI' }).Count -gt 0
+                    foreach ($x in $sel) {
+                        if ($postHold.Hold -and $postHold.CiIds.Contains([string]$x.CiId)) { $heldMarks++; $pendingMarks.Add([ordered]@{ CiId = $x.CiId; Hash = (Get-SICiPostHeldMark -Hash ([string]$x.Hash)) }); continue }
+                        if ($lost) { $heldMarks++; continue }
+                        $pendingMarks.Add([ordered]@{ CiId = $x.CiId; Hash = $x.Hash })
+                    }
                 } else { $t.PostFailed++; $batchDone = $false }
                 $times.post += $bw.Elapsed.TotalSeconds; $bw.Restart()
             }
@@ -1730,6 +1835,7 @@ function Invoke-SICiBuild {
             $pendingMarks.Clear()
             $times.post += $bw.Elapsed.TotalSeconds
         }
+        if ($heldMarks -gt 0) { & $Log 'INFO' ("CIs: {0:N0} full row(s) carry a column that is new in SI_CI_CL ({1}) or were sent while its values got lost -- a later build sends them once more, when Azure stores it." -f $heldMarks, ($script:SICiPostWhereKnownFields -join ', ')) }
         $workSeconds = $times.read + $times.ledger + $times.core + $times.write + $times.post
         # the end of the build writes too (the unchanged CIs' seen marks, the relations, the retired CIs, the build's state)
         if (-not $DryRun) { . $holdLock }
@@ -1865,7 +1971,7 @@ function Invoke-SICiBuild {
                     & $Log 'INFO' ("CIs: {0} CI(s) retired at once -- merged into the CI their records build now (one hard id, one active CI){1}; retired, never deleted." -f [int](Get-SIItemValue $mergedRetired 'Retired'), $(if ([int](Get-SIItemValue $mergedRetired 'IntoSeveral') -gt 0) { ('; {0} of them into more than one CI' -f [int](Get-SIItemValue $mergedRetired 'IntoSeveral')) } else { '' }))
                 }
                 if ($mergedRetired -and [int](Get-SIItemValue $mergedRetired 'SharedLive') -gt 0) {
-                    & $Log 'INFO' ("CIs: {0} hard id(s) are linked to two or more active CIs that each still have current records (an operator never-merge or a proven wrong-merge split) -- reported, not merged." -f [int](Get-SIItemValue $mergedRetired 'SharedLive'))
+                    & $Log 'INFO' ("CIs: {0} hard id(s) are linked to two or more active CIs that each still have current records (an operator never-merge or a proven wrong-merge split) -- reported, not merged: {1}{2}" -f [int](Get-SIItemValue $mergedRetired 'SharedLive'), [string](Get-SIItemValue $mergedRetired 'SharedNames'), $(if ([int](Get-SIItemValue $mergedRetired 'SharedLive') -gt 5) { ' ...' } else { '' }))
                 }
             } catch {
                 & $Log 'WARN' ("CIs: the CIs merged into another could not be retired this build ({0}) -- tried again on the next build." -f $_.Exception.Message)
@@ -1897,7 +2003,12 @@ function Invoke-SICiBuild {
         $retired = $null
         if (-not $DryRun) {
             try {
-                $retired = @(& $sql (Get-SICiRetireSql -FloorDays (Get-SICiRetireDays)) @{ run = [string]$RunId } 'rows') | Select-Object -First 1
+                $retired = @(& $sql (Get-SICiRetireSql -FloorDays (Get-SICiRetireDays) -LookbackDays $LookbackDays) @{ run = [string]$RunId } 'rows') | Select-Object -First 1
+                $keptText = ''; if ($retired) { $keptText = Format-SICiRetireHeldText -Held ([int](Get-SIItemValue $retired 'Held')) -Sources ([string](Get-SIItemValue $retired 'HeldSources')) }
+                if ($keptText) {
+                    & $Log 'WARN' ('CIs: {0}.' -f $keptText)
+                    $buildIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = $keptText })
+                }
                 if ($retired -and [int](Get-SIItemValue $retired 'Retired') -gt 0) {
                     & $Log 'INFO' ("CIs: {0} CI(s) retired -- no source records them any more (not seen for longer than {1} day(s){2}); retired, never deleted -- recorded again, a CI is active again." -f [int](Get-SIItemValue $retired 'Retired'), (Get-SICiRetireDays), $(if ([int](Get-SIItemValue $retired 'Orphans') -gt 0) { ('; {0} of them had no record at all' -f [int](Get-SIItemValue $retired 'Orphans')) } else { '' }))
                 }

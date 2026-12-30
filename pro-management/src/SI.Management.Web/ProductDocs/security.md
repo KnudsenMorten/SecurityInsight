@@ -35,6 +35,8 @@ review pack for your CISO is published at https://invardia.com/products/security
 - Four roles, checked on the server for every page and every action: **Reader** (every view, no changes),
   **Delegated** (decisions only inside assigned scopes), **Admin** (everything except roles, licence, updates and
   support access) and **SuperAdmin** (all of it). A kiosk *Wallboard* role sees only the wall board.
+- A program that calls the web app or the MCP server needs an access token issued for that app. Signing in with a
+  browser and connecting an MCP client need nothing extra.
 - Browser hardening: a Content Security Policy that allows scripts, styles and connections from the app itself only,
   HSTS, framing refused, no referrer, anti-forgery tokens on every
   change.
@@ -59,7 +61,7 @@ control; the only difference by design is that an unconnected Community install 
 | Browser hardening: HSTS, Content Security Policy, framing refused, anti-forgery on every change | Yes | Yes |
 | Signed updates: the release verified against keys shipped inside SecurityInsight, then by size and SHA-256 | Yes | Yes |
 | An audit trail the database protects from change, and its viewer (Operations > Audit trail) | Yes | Yes |
-| Signed requests: the engine checks the signed sign-in of the person behind configuration changes made in the web app (Configuration > Signed requests) | Yes | Yes |
+| Signed requests: the engine checks the signed sign-in of the person behind configuration changes made in the web app (Operations > Guards) | Yes | Yes |
 | Second-person approval of a restore or a guard release (optional setting) | Yes | Yes |
 | Support access by the Invardia Support app: optional, off until you create it, at the level you choose | Yes | Yes |
 
@@ -108,12 +110,14 @@ or the guided install), and delete the old backup copies of your configuration f
 ## Change control and audit
 
 - Changes in the web app are staged and written only on *Review & commit*, each in one transaction with an audit row.
+- The page *Configuration > Access* shows each person's sign-in name under their name, and the column *Changed* shows
+  who changed their access last, and when.
 - A change a job carries out names the person who asked for it, and the approver.
 - **Signed requests.** Configuration changes made in the web app, such as settings, exemptions and connectors, carry the signed
   sign-in of the person who made them, and the engine checks that sign-in (signature, issuer, audience, time and person) before
-  a new pipeline run. At first SecurityInsight only observes and reports what it would hold. Once a SuperAdmin adopts the recorded
-  configuration on *Configuration > Signed requests*, a configuration change without a verified signed request is held and
-  explained: new pipeline runs wait until the change is undone or made again by a signed-in person. A run that is going is never
+  a new pipeline run. At first SecurityInsight only observes and reports what it would hold. After 14 days in which it
+  would have held nothing, the protection switches on by itself. From then on a configuration change without a verified
+  signed request is held and explained: new pipeline runs wait until the change is undone or made again by a signed-in person. A run that is going is never
   stopped.
 - Exemptions are requested, approved by the domain's owners, reviewed monthly and ended, never deleted.
 - One deviation report lists every override, exemption, exclusion, disabled detection and changed setting.

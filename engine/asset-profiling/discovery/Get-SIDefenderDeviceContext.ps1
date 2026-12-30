@@ -284,10 +284,10 @@ function Get-SIDefenderDeviceContext {
     param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$DeviceIds, [scriptblock]$Query, [int]$PageDevices = $script:SI_MdeContextPageDevices)
     $out = @{}
     # one query per page of devices, each retried, a failed page asked once more at the end (Read-SIHuntingPages); a page
-    # that still failed is said and its devices keep their previous values -- never "no data"
+    # that still failed is said: of its devices these details are not known this run -- never "no data"
     $read = Read-SIHuntingPages -Ids $DeviceIds -Kql { param($p) Get-SIDefenderDeviceContextKql -DeviceIds $p } -Query $Query -PageSize $PageDevices
     foreach ($fl in $read.Failed) {
-        Write-Warning ('Defender device details (hardening, hardware, networks, alerts, administrator logons) were not read for {0} device(s): {1} -- {2}. Those device fields keep their previous values.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
+        Write-Warning ('Defender device details (hardening, hardware, networks, alerts, administrator logons) were not read for {0} device(s): {1} -- {2}. Those device fields are empty (not known) until the next collection that reads them.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
     }
     $rows = $read.Rows
     # the tenant-wide "this table has no row at all" marks are the same on every row; a device WITHOUT a row still needs them, so keep them

@@ -303,8 +303,10 @@ public static partial class DeviationReport
         {
             if (!string.IsNullOrEmpty(r.KeyVaultSecretName)) continue;
             if (!cat.TryGetValue(r.Name, out var s) || s.Secret) continue;
-            if (s.Default is not { } def || def.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
-            var shipped = Display(def); var cur = Display(ParseOrText(r.ValueJson));
+            var def = s.Default is { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } known ? known : (JsonElement?)null;
+            // a switch of the web app that ships as "nothing chosen": every choice differs from that
+            if (def is null && !(s.WebOnly && s.Type == "bool")) continue;
+            var shipped = def is { } d0 ? Display(d0) : "not set"; var cur = Display(ParseOrText(r.ValueJson));
             if (shipped == cur) continue;
             rows.Add(Row("Setting", r.Name, r.Scope, shipped, cur, null, H(r.Scope, null, r.Name), r.UpdatedBy, r.UpdatedBy, r.UpdatedAt, null, r.Name, r.Scope));
         }

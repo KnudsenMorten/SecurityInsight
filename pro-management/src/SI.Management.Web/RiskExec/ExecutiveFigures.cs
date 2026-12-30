@@ -58,6 +58,10 @@ public sealed class ExecutiveFigures
     /// Why there is nothing to show (no collection, not built yet); null = figures are there.
     public string? Missing { get; init; }
     public string? Error { get; init; }
+    /// The top fixes and assets, or the remediation tasks, could not be read: said as such, never as "being prepared" or "none".
+    public bool FixesUnread { get; init; }
+    public bool TasksUnread { get; init; }
+    private const string CouldNotBeRead = "could not be read from the Pro database";
 
     public bool Ready => Missing is null && Now.Count > 0;
 
@@ -167,7 +171,7 @@ public sealed class ExecutiveFigures
         var rule = Rule(Completeness, h.Block, h.Figure);
         var shown = pct ? Score(r) : r is { Available: true } ? Cnt(r, r.Value is { } hv ? (long)Math.Round(hv) : null) : Show(r);
         return new FigureLine(key, h.Label, shown, pct ? ScoreChange(change) : change,
-            TopicHref(h.Topic) + (key == "protection_technical" ? "&view=technical" : ""), r is { Available: false } ? r.Note : rule.Complete ? null : rule.Tail, shown == FigureCompleteness.NotKnown ? null : r?.Value);
+            TopicHref(h.Topic) + (key == "protection_technical" ? "&view=technical" : ""), r is { Available: false } ? r.Note : r is null && SI.Management.Web.Collection.HeldRun.Now is not null ? SI.Management.Web.Collection.HeldRun.Short : rule.Complete ? null : rule.Tail, shown == FigureCompleteness.NotKnown ? null : r?.Value);
     }
 
     /// <summary>
@@ -468,7 +472,7 @@ public sealed class ExecutiveFigures
         var v = rule.Complete || r is not { Available: true } ? Show(r, assets) : Cnt(r, assets ? r.Assets : r.Value is { } n ? (long)Math.Round(n) : null);
         if (v != FigureCompleteness.NotKnown && total && r is { Available: true, Total: { } t } && t > 0) v += " of " + Fmt.Int(t) + (rule.Complete ? " (" + Pct(assets ? r.Assets : (long?)Math.Round(r.Value ?? 0), t) + ")" : "");   // a share is not known without every report
         return new FigureLine(block + "." + figure + (dim1.Length > 0 ? "." + dim1 : ""), label, v, Change(block, figure, better, dim1, assets: assets), r is { Available: true } ? href : null,
-            r is { Available: false } ? r.Note : r is null ? "Not available yet: this figure is written by the next data sync." : rule.Complete ? null : rule.Tail, v == FigureCompleteness.NotKnown ? null : assets ? r?.Assets : r?.Value);
+            r is { Available: false } ? r.Note : r is null ? SI.Management.Web.Collection.HeldRun.OrShort("Not available yet: this figure is written by the next data sync.") : rule.Complete ? null : rule.Tail, v == FigureCompleteness.NotKnown ? null : assets ? r?.Assets : r?.Value);
     }
 
     private ReportBlock Patching(string title, string mode)
@@ -622,16 +626,18 @@ public sealed class ExecutiveFigures
     {
         var fixes = Table(Completeness, "topfixes", "Top 5 fixes by reach", ["Fix", "Kind", "Assets", "Findings closed", "Risk removed"],
             TopFixes.Select(r => (IReadOnlyList<string>)[S(r, "Fix") ?? "", S(r, "Kind") ?? "", Fmt.Int((long)N(r, "Assets")), Fmt.Int((long)N(r, "Findings")), Fmt.Score(N(r, "RiskRemoved"))]).ToList(),
-            TopFixes.Select(r => S(r, "RemediationKey") is { } k ? (string?)Detailed(("fix", k)) : null).ToList(), TopFixes.Count == 0 ? "The remediations of this collection are being prepared." : null);
+            TopFixes.Select(r => S(r, "RemediationKey") is { } k ? (string?)Detailed(("fix", k)) : null).ToList(), FixesUnread ? "The top fixes " + CouldNotBeRead + "." : TopFixes.Count == 0 ? SI.Management.Web.Collection.HeldRun.OrShort("The remediations of this collection are being prepared.") : null);
         var assets = Table(Completeness, "topassets", "Top 5 assets to fix", ["#", "Asset", "Tier", "What to do", "Findings closed"],
             TopAssets.Select(r => (IReadOnlyList<string>)[S(r, "AssetRank") ?? "", S(r, "AssetName") ?? "", S(r, "Tier") is { } t && t != ProDataFilters.Unclassified ? "Tier " + t : "Unclassified", S(r, "Fix") ?? "", Fmt.Int((long)N(r, "Findings"))]).ToList(),
-            TopAssets.Select(r => S(r, "AssetKey") is { } a ? (string?)("/Collection/Asset?key=" + Uri.EscapeDataString(a)) : null).ToList(), TopAssets.Count == 0 ? "The remediations of this collection are being prepared." : null);
+            TopAssets.Select(r => S(r, "AssetKey") is { } a ? (string?)("/Collection/Asset?key=" + Uri.EscapeDataString(a)) : null).ToList(), FixesUnread ? "The top assets " + CouldNotBeRead + "." : TopAssets.Count == 0 ? SI.Management.Web.Collection.HeldRun.OrShort("The remediations of this collection are being prepared.") : null);
         // catch-up first (owner 2026-10-19): the devices behind the monthly cycle are the work; the monthly rollout needs none
         var first = PatchSections("cve", "catchup").SelectMany(b => b.Lines).FirstOrDefault(l => l.Key == "catchup.action");
         var lines = new List<FigureLine>();
         if (first is not null) lines.Add(first with { Key = "todo.catchup", Label = "First: catch-up" });
         var (taskLines, actions) = TaskChapter();
         lines.AddRange(taskLines);
+        if (FixesUnread || TasksUnread)
+            lines.Insert(0, new FigureLine("todo.unread.action", "Not known", (FixesUnread && TasksUnread ? "the top fixes, the top assets and the remediation tasks " : FixesUnread ? "the top fixes and the top assets " : "the remediation tasks ") + CouldNotBeRead));
         // the top actions lead the tables: the mail shows three tables of a block, and these are the remediation chapter's
         return new ReportBlock("todo", title, lines, [actions, fixes, assets]);
     }
@@ -652,7 +658,7 @@ public sealed class ExecutiveFigures
         var built = TaskState is { } st && L(st, "Built") == 1;
         if (!built)
         {
-            var why = TaskState is null ? "No remediation tasks are built yet." : "The remediation task reports are " + TasksNotBuilt + ".";
+            var why = TasksUnread ? "The remediation tasks " + CouldNotBeRead + "." : TaskState is null ? "No remediation tasks are built yet." : "The remediation task reports are " + TasksNotBuilt + ".";
             return ([new FigureLine("tasks.open", "Open remediation tasks", TaskState is null ? "–" : TasksNotBuilt, Note: why)],
                 new FigureTable("topactions", topTitle, headers, [], Note: why) { MailRows = TopActions });
         }
@@ -759,7 +765,7 @@ public sealed class ExecutiveFigures
             var shown = Score(r) + (r is { Available: true, Total: { } t } && t > 0 ? " (" + Good(r.Assets) + " of " + Fmt.Int(t) + " assets in good standing)" : "");
             return new FigureLine("protection." + code, label, shown, ScoreChange(Change("headline", "protection_" + code, Better.Higher, kind: ChangeKind.Percent)),
                 TopicHref("protection") + (code == "technical" ? "&view=technical" : ""),
-                r is null ? "Not available yet: this figure is written by the next data sync." : r is { Available: false } ? r.Note : Completeness.Complete ? null : Completeness.Tail, r?.Value);
+                r is null ? SI.Management.Web.Collection.HeldRun.OrShort("Not available yet: this figure is written by the next data sync.") : r is { Available: false } ? r.Note : Completeness.Complete ? null : Completeness.Tail, r?.Value);
         }
         var noDate = Get("protection", "agebasis", "no date (counted)");
         // owner 2026-10-20 ("the toggle is also confusing as it just flips the 2 numbers around, but the numbers below doesnt
@@ -873,7 +879,7 @@ public sealed class ExecutiveFigures
         {
             var (grace, life, model) = await ProtectionWordsAsync(services, ct);
             var cols = (await views.CollectionsAsync(ct)).Data;
-            if (cols.Count == 0) return new ExecutiveFigures { Missing = "No complete collection has been loaded into the Pro database yet.", Grace = grace, Lifecycle = life, Model = model };
+            if (cols.Count == 0) return new ExecutiveFigures { Missing = SI.Management.Web.Collection.HeldRun.Or("No complete collection has been loaded into the Pro database yet."), Grace = grace, Lifecycle = life, Model = model };
             var cur = collectionId is null ? cols[0] : cols.FirstOrDefault(c => c.CollectionId == collectionId) ?? cols[0];
             // the run compared with: the chosen one (another listed run), else the run before the shown one
             var chosen = compareId is null ? null : cols.FirstOrDefault(c => c.CollectionId == compareId && c.CollectionId != cur.CollectionId);
@@ -882,6 +888,7 @@ public sealed class ExecutiveFigures
             IReadOnlyList<KeyFigureRow> before = prev is null ? [] : (await rec.KeyFiguresAsync(prev.CollectionId, ct)).Data;
             var trend = await rec.TrendAsync(90, ct);
             IReadOnlyList<IReadOnlyDictionary<string, object?>> fixes = [], assets = [];
+            bool fixesUnread = false, tasksUnread = false;
             try
             {
                 var p = new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["Top"] = 5 };
@@ -889,7 +896,7 @@ public sealed class ExecutiveFigures
                 assets = (await views.GridAsync(new GridQuery(RecommendationSql.TopAssets, p, cur.Version + "|remassets5", new GridRequest { Size = 25, Sort = "AssetRank", Desc = false }), ct)).Data.Rows
                     .Where(r => Convert.ToString(r.TryGetValue("FixRank", out var fr) ? fr : null, CultureInfo.InvariantCulture) == "1").ToList();
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; fixesUnread = true; }
             // #1283 the remediation tasks: the newest collection whose tasks are built at or before the shown one, its top actions
             // (the stored rollup, in rank order) and what was opened / closed since the run compared with
             IReadOnlyDictionary<string, object?>? taskState = null;
@@ -907,7 +914,7 @@ public sealed class ExecutiveFigures
                     taskSince = (await views.GridAsync(new GridQuery(RemediationTaskReports.Since, sp, cur.Version + "|remtasksince|" + prev?.CollectionId, new GridRequest { Size = 25 }), ct)).Data.Rows;
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; taskState = null; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _ = ex; taskState = null; tasksUnread = true; }
             // 3.1.122 which reports the figures are made without, per run -- the same marks as the run line of every page
             var facts = services.GetService(typeof(IReportAgeSource)) is IReportAgeSource ages ? await ages.ReadAsync(ct) : null;
             FigureCompleteness Of(string id) => facts is null ? FigureCompleteness.Whole : FigureCompleteness.Of(facts, id);
@@ -915,11 +922,11 @@ public sealed class ExecutiveFigures
             {
                 Completeness = Of(cur.CollectionId), BeforeCompleteness = prev is null ? FigureCompleteness.Whole : Of(prev.CollectionId), CompletenessOf = Of,
                 Grace = grace, Lifecycle = life, Model = model,
-                TaskState = taskState, TaskTop = taskTop, TaskSince = taskSince,
+                TaskState = taskState, TaskTop = taskTop, TaskSince = taskSince, FixesUnread = fixesUnread, TasksUnread = tasksUnread,
                 Current = cur, Previous = prev, Now = now.Data, Before = before, Trend = trend.Data, TopFixes = fixes, TopAssets = assets,
                 Collections = cols, Compared = chosen is not null,
                 // the shown (published) run is being prepared; an earlier run synced before the figures existed has none
-                Missing = now.Data.Count == 0 ? (cur.CollectionId == cols[0].CollectionId ? NotBuilt : NotComputed(cur)) : null,
+                Missing = now.Data.Count == 0 ? (cur.CollectionId == cols[0].CollectionId ? SI.Management.Web.Collection.HeldRun.Or(NotBuilt) : NotComputed(cur)) : null,
                 CompareNote = prev is not null && before.Count == 0 && now.Data.Count > 0
                     ? "No change is shown: the run of " + prev.CollectionTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC it is compared with has no key figures (" +
                       (cols.Count > 0 && prev.CollectionId == cols[0].CollectionId ? "they are being prepared" : "not computed for that run") + ")."
@@ -931,7 +938,7 @@ public sealed class ExecutiveFigures
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new ExecutiveFigures { Missing = NotBuilt, Error = "The key figures could not be read from the Pro database: " + ViewerError.Text(ex) };
+            return new ExecutiveFigures { Missing = "The key figures " + CouldNotBeRead + ".", Error = "The key figures could not be read from the Pro database: " + ViewerError.Text(ex) };
         }
     }
 }

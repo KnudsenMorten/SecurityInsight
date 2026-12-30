@@ -82,6 +82,15 @@ public sealed class ConfigApplier
         var sb = new StringBuilder();
         var cur = $"(SELECT TOP (1) {ContentExpr(e, "t")} FROM {e.Table} AS t WITH (UPDLOCK, HOLDLOCK) WHERE {KeyWhere(e, "t")}{LiveWhere(e, "t")})";
         sb.Append("SET XACT_ABORT ON;\nBEGIN TRAN;\n");
+        // who has access: the same rule and the same one-at-a-time as the Access page -- one SuperAdmin always stays
+        var access = e.Name == "access";
+        if (access)
+        {
+            sb.Append(SI.Management.Web.Auth.SqlAccessStore.OneAtATimeSql.Replace("\r\n", "\n")).Append('\n');
+            sb.Append($"DECLARE @supersBefore int = (SELECT COUNT(*) FROM {e.Table} WHERE Role = N'SuperAdmin');\n");
+            sb.Append("DECLARE @PrincipalId nvarchar(64) = LOWER(@k0);\n");
+            sb.Append(SI.Management.Web.Auth.SqlAccessStore.RealSupersSql.Replace("\r\n", "\n")).Append('\n');
+        }
         sb.Append($"DECLARE @cur NVARCHAR(MAX) = {cur};\n");
         sb.Append("IF ISNULL(@cur, N'') COLLATE Latin1_General_BIN2 <> ISNULL(@Expected, N'') COLLATE Latin1_General_BIN2\n");
         sb.Append("BEGIN ROLLBACK; SELECT N'Stale' AS Outcome, @cur AS Cur; RETURN; END\n");
@@ -124,6 +133,14 @@ public sealed class ConfigApplier
             default: throw new ArgumentException($"'{op}' is not Add, Modify or Remove");
         }
         sb.Append("IF @@ROWCOUNT <> 1 THROW 51420, N'the record could not be written back (it was not found as expected) -- nothing was changed', 1;\n");
+        if (access)
+        {
+            sb.Append($"IF @supersBefore > 0 AND NOT EXISTS (SELECT 1 FROM {e.Table} WHERE Role = N'SuperAdmin')\nBEGIN ROLLBACK; SELECT N'LastSuperAdmin' AS Outcome; RETURN; END\n");
+            sb.Append(SI.Management.Web.Auth.SqlAccessStore.RealSuperStaysSql.Replace("\r\n", "\n")).Append('\n');
+        }
+        if (access && op == "Remove")       // an undo or a restore that takes a group off the list, as the Access page does
+            sb.Append("DECLARE @group bit = CASE WHEN @c_PrincipalType = N'Group' THEN 1 ELSE 0 END;\n")
+              .Append(SI.Management.Web.Auth.SqlAccessStore.GroupRemovedSql.Replace("\r\n", "\n")).Append('\n');
         var after = $"(SELECT TOP (1) {ContentExpr(e, "t")} FROM {e.Table} AS t WHERE {KeyWhere(e, "t")}{LiveWhere(e, "t")})";
         sb.Append("INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)\n");
         sb.Append($"VALUES (@LogName, @LogScope, @LogKind, @LogAction, @cur, {after}, @Actor, @Reason);\n");
@@ -188,31 +205,8 @@ public sealed class ConfigApplier
     /// Writes one record back. Saved, or Stale ("changed since"), or Refused with the database's reason.
     public async Task<WriteResult> ApplyAsync(ConfigWrite w, string actor, CancellationToken ct)
     {
-        var e = _entities.Find(w.Entity);
-        if (e is null) return new WriteResult(WriteStatus.Refused, $"'{w.Entity}' is not a configuration entity");
-        if (!e.Undo) return new WriteResult(WriteStatus.Refused, $"{e.Label} cannot be undone or restored: {e.NoUndoWhy}");
-        if (w.Op is not ("Add" or "Modify" or "Remove")) return new WriteResult(WriteStatus.Refused, $"'{w.Op}' is not Add, Modify or Remove");
-        // the pipeline's mode also switches the jobs' timers: it is changed on the Jobs page, never written back here
-        if (e.Name == "jobflow" && w.Op != "Remove" && w.ExpectedContent is { } ex && ConfigEntities.Parse(ex) is { } now
-            && ConfigEntities.Text(now["Mode"]) != ConfigEntities.Text(w.Record["Mode"]))
-            return new WriteResult(WriteStatus.Refused, "the pipeline's mode (pipeline or own schedules) also switches the jobs' timers -- switch it on " + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/Jobs") + "; the definition itself can be restored once the mode matches");
-        // a setting's Key Vault reference written back (an undo, a restored or imported backup) names its own secret only
-        if (e.Name == "setting" && w.Op != "Remove" && ConfigEntities.Text(w.Record["KeyVaultSecretName"]) is { Length: > 0 } kv)
-        {
-            var setting = ConfigEntities.Text(w.Record["Name"]);
-            if (SI.Management.Web.Settings.SecretSettingPolicy.WhyNotStored(setting, kv) is { } why)
-                return new WriteResult(WriteStatus.Refused, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {why}");
-            // a customer's own name belongs to ONE setting: another secret setting that names it now keeps it
-            if (!SI.Management.Web.Settings.SecretSettingPolicy.IsOwnName(setting, kv))
-            {
-            var others = (await _sql.QueryAsync(OtherNamersSql, new Dictionary<string, object?> { ["Kv"] = kv, ["Name"] = setting }, ct)).Select(r => r.Str("Name") ?? "").Where(x => x.Length > 0).ToList();
-            if (others.Count > 0 && SI.Management.Web.Settings.SecretSettingPolicy.WhyNotStored(setting, kv, others) is { } shared)
-                return new WriteResult(WriteStatus.Refused, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {shared}");
-            }
-        }
-        // #1560 V1-PARITY-1: an undo, a restore or an imported backup never switches a tenant write on while the v2.2 import
-        // check is open and not confirmed -- it carries no confirmation (that is given where the write is switched on)
-        if (w.Op != "Remove" && await ParityRefusalAsync(e, w, ct) is { } parity) return new WriteResult(WriteStatus.Refused, parity);
+        var e = _entities.Find(w.Entity)!;
+        if (await WhyNotAsync(w, ct) is { } no) return new WriteResult(WriteStatus.Refused, no);
         var rows = await _sql.WriteUnitAsync(WriteSql(e, w.Op), ParamsFor(e, w, actor), ct);
 
         var outcome = rows.FirstOrDefault()?.Str("Outcome");
@@ -220,7 +214,42 @@ public sealed class ConfigApplier
         {
             "Saved" or "Same" => new WriteResult(WriteStatus.Saved, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} {(w.Op == "Add" ? "put back" : w.Op == "Remove" ? "taken out" : "set back")}"),
             "Stale" => new WriteResult(WriteStatus.Stale, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} changed since you looked -- review it again"),
+            "Busy" => new WriteResult(WriteStatus.Stale, $"{e.Label}: {SI.Management.Web.Auth.SqlAccessStore.BusyMessage}"),
+            "LastSuperAdmin" => new WriteResult(WriteStatus.Refused, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back: {SI.Management.Web.Auth.SqlAccessStore.LastSuperAdminMessage}"),
+            "LastRealSuperAdmin" => new WriteResult(WriteStatus.Refused, $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back: {SI.Management.Web.Auth.SqlAccessStore.LastRealSuperAdminMessage}"),
             _ => new WriteResult(WriteStatus.Refused, "the write returned no outcome"),
         };
+    }
+
+    /// Why this write would be refused, before anything is written (null = it may be written). Reads only: a restore of several
+    /// records asks it for each of them first, so that it is written as a whole or not at all.
+    public async Task<string?> WhyNotAsync(ConfigWrite w, CancellationToken ct)
+    {
+        var e = _entities.Find(w.Entity);
+        if (e is null) return $"'{w.Entity}' is not a configuration entity";
+        if (!e.Undo) return $"{e.Label} cannot be undone or restored: {e.NoUndoWhy}";
+        if (w.Op is not ("Add" or "Modify" or "Remove")) return $"'{w.Op}' is not Add, Modify or Remove";
+        // the pipeline's mode also switches the jobs' timers: it is changed on the Jobs page, never written back here
+        if (e.Name == "jobflow" && w.Op != "Remove" && w.ExpectedContent is { } ex && ConfigEntities.Parse(ex) is { } now
+            && ConfigEntities.Text(now["Mode"]) != ConfigEntities.Text(w.Record["Mode"]))
+            return "the pipeline's mode (pipeline or own schedules) also switches the jobs' timers -- switch it on " + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/Jobs") + "; the definition itself can be restored once the mode matches";
+        // a setting's Key Vault reference written back (an undo, a restored or imported backup) names its own secret only
+        if (e.Name == "setting" && w.Op != "Remove" && ConfigEntities.Text(w.Record["KeyVaultSecretName"]) is { Length: > 0 } kv)
+        {
+            var setting = ConfigEntities.Text(w.Record["Name"]);
+            if (SI.Management.Web.Settings.SecretSettingPolicy.WhyNotStored(setting, kv) is { } why)
+                return $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {why}";
+            // a customer's own name belongs to ONE setting: another secret setting that names it now keeps it
+            if (!SI.Management.Web.Settings.SecretSettingPolicy.IsOwnName(setting, kv))
+            {
+            var others = (await _sql.QueryAsync(OtherNamersSql, new Dictionary<string, object?> { ["Kv"] = kv, ["Name"] = setting }, ct)).Select(r => r.Str("Name") ?? "").Where(x => x.Length > 0).ToList();
+            if (others.Count > 0 && SI.Management.Web.Settings.SecretSettingPolicy.WhyNotStored(setting, kv, others) is { } shared)
+                return $"{e.Label}: {ConfigEntities.KeyOf(e, w.Record)} is not written back -- {shared}";
+            }
+        }
+        // #1560 V1-PARITY-1: an undo, a restore or an imported backup never switches a tenant write on while the v2.2 import
+        // check is open and not confirmed -- it carries no confirmation (that is given where the write is switched on)
+        if (w.Op != "Remove" && await ParityRefusalAsync(e, w, ct) is { } parity) return parity;
+        return null;
     }
 }

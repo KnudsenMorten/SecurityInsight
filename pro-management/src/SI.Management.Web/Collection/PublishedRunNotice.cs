@@ -17,6 +17,8 @@ public static class PublishedRunNoticeText
     public const string NotRead = "Which run this page shows could not be read right now";
     public const string Running = " · a newer run is in progress";
     public const string NotComplete = " · the newest run did not complete — showing the last complete one";
+    /// ... and there is no complete one to show: no run was ever published (HeldRun.cs says why and what to do).
+    public const string HeldFirst = " · the last run was held back by its check and there is no earlier complete one, so some figures are not shown";
     public const string Partial = " · a part of this run is from an earlier result";
     /// review S2: the findings per CI are not the shown run's (their part of the data sync failed) -- followed by their time,
     /// so the CI pages never present that copy as current.
@@ -36,7 +38,7 @@ public static class PublishedRunNoticeText
     /// PURE. What follows the time ("" = nothing): a run going now wins over a run that did not complete.
     public static string Tail(PublishedRunState s) =>
         (s.Running ? (s.ShownRunFinishing ? Finishing : Running)
-         : s.RefusedAt is not null ? (s.ShownRunIncomplete ? LastStepsIncomplete : NotComplete) : "") + (s.Partial ? Partial : "")
+         : s.RefusedAt is not null ? (s.ShownRunIncomplete ? LastStepsIncomplete : HeldRun.Is(s) ? HeldFirst : NotComplete) : "") + (s.Partial ? Partial : "")
         + (s.CiCopiesUpdating ? CiCopiesUpdating : "");
 
     /// PURE. Whether the line is a warning: the newest run did not complete and the pages show an earlier one. Not when the
@@ -44,7 +46,7 @@ public static class PublishedRunNoticeText
     public static bool Warn(PublishedRunState s) => !s.Running && s.RefusedAt is not null && !s.ShownRunIncomplete;
 
     /// PURE. Whether the line links to the pipeline (an admin, and the newest run did not complete).
-    public static bool LinkToPipeline(PublishedRunState s, bool isAdmin) => isAdmin && !s.Running && s.RefusedAt is not null;
+    public static bool LinkToPipeline(PublishedRunState s, bool isAdmin) => isAdmin && !s.Running && s.RefusedAt is not null && !HeldRun.Is(s);
 }
 
 /// <summary>Which run the pages show, for the header line. Read-only, one small read, kept for <see cref="SqlPublishedRunNotices.Ttl"/>. NEVER throws.</summary>

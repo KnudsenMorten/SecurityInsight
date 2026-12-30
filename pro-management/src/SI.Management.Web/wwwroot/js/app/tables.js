@@ -17,7 +17,7 @@
 // list), data-default-sort="<header text>" picks the column, data-default-dir="asc" the direction.
 import { numberLocale, parseLocaleNumber, formatNumber } from "./numbers.js";
 
-var SEVERITY = { "critical": 6, "very high": 5, "high": 4, "medium": 3, "moderate": 3, "low": 2, "informational": 1, "info": 1, "none": 0 };
+var SEVERITY = { "critical": 6, "very high": 5, "high": 4, "medium-high": 3.5, "medium_high": 3.5, "medium": 3, "moderate": 3, "low": 2, "informational": 1, "info": 1, "none": 0 };
 var ISO_DATE = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?( ?(UTC|Z))?$/;
 var TIME_HEADER = /^(when|started|start|time|ran|last run|recorded)\b/i;
 var CHOICE_MAX = 12;

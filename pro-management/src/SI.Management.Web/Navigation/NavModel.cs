@@ -32,6 +32,13 @@ public sealed record NavTab(string Page, string Label, string Need = "reader", s
 /// What the signed-in person may see; the layout fills it from the role and the department lookup it already does.
 public readonly record struct NavAccess(bool IsReader, bool IsAdmin, bool IsSuperAdmin, bool MayChange, bool IsWallboard, bool IsDepartmentMember)
 {
+    /// The person sees some departments only: most pages refuse them (Auth/DepartmentScopePageFilter.cs), so the menu leaves
+    /// those out. False for everyone who sees the whole estate, an Admin and a SuperAdmin among them.
+    public bool Limited { get; init; }
+
+    /// The role sees this place in the menu AND the page opens for this person.
+    public bool Opens(string page, string need) => Shown(need) && (!Limited || DepartmentScopePageFilter.Opens(page));
+
     public bool Shown(string need) => need switch
     {
         "admin" => IsAdmin,

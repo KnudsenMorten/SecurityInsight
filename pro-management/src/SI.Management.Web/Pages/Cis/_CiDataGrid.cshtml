@@ -10,7 +10,7 @@
     IReadOnlyList<string> Chosen(string p) => req[p].Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v!).ToList();
 }
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
-@if (Model.Notice is not null) { <div class="notice warn" role="status" data-grid-preparing>@Model.Notice</div> }
+@if (Model.Notice is not null) { <div class="notice warn" role="status" data-grid-preparing>@SI.Management.Web.Collection.HeldRun.Show(Model.Notice)</div> }
 @if (Model.NotLoaded) { <div class="notice" role="status" data-not-loaded>@SI.Management.Web.Pages.Cis.IndexModel.NotLoadedText</div> }
 @if (!Model.NotLoaded && Model.Error is null)
 {

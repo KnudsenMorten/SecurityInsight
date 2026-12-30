@@ -55,12 +55,23 @@ Resources
         }
     }
 
+    # what Azure itself counts, and how many subscriptions we could read when it counted (Invoke-Discover.ps1 judges with it)
+    $sayCount = {
+        param($Result)
+        if ($Result.Complete -and (Get-Command -Name Set-SIDiscoverySourceCount -ErrorAction SilentlyContinue)) {
+            $canReadNow = Get-SIArgReadableSubscriptions -SubscriptionIds $SubscriptionIds
+            Set-SIDiscoverySourceCount -Read ([long]$Result.RowCount) -Count $Result.Total -Scopes $canReadNow -ScopeStates (Get-SIArgSubscriptionStates -SubscriptionIds $SubscriptionIds -Expected $canReadNow)
+        }
+    }
+
     # #475 STREAMING (the discover phase of a run collected in parts): this source is small (virtual machines); it is read
     # whole and its assets go to the parts in batches.
     $stream = $global:SI_DiscoverStream
     if ($stream) {
         . (Join-Path $PSScriptRoot 'Invoke-SIArgPaged.ps1')
         $argResult = Invoke-SIArgPaged -Query $kql -SourceLabel 'ARG discovery' -SubscriptionIds $SubscriptionIds
+        if (-not $argResult.Complete -and (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue)) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} machine(s): {1}' -f @($argResult.Rows).Count, $argResult.Error) }
+        & $sayCount $argResult
         $batch = New-Object System.Collections.Generic.List[object]; $taken = 0
         foreach ($r in $argResult.Rows) { $x = & $buildVm $r; if ($x) { $batch.Add($x) }; if ($batch.Count -ge 1000) { $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray(); $taken += $batch.Count; $batch.Clear() } }
         if ($batch.Count) { $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray(); $taken += $batch.Count }
@@ -70,6 +81,8 @@ Resources
 
     . (Join-Path $PSScriptRoot 'Invoke-SIArgPaged.ps1')
     $argResult = Invoke-SIArgPaged -Query $kql -SourceLabel 'ARG discovery' -SubscriptionIds $SubscriptionIds
+    if (-not $argResult.Complete -and (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue)) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} machine(s): {1}' -f @($argResult.Rows).Count, $argResult.Error) }
+    & $sayCount $argResult
     $rows = New-Object System.Collections.ArrayList
     foreach ($r in $argResult.Rows) { [void]$rows.Add($r) }
 

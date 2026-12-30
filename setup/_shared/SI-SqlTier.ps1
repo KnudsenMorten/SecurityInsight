@@ -29,7 +29,7 @@
       * RIGHTS: the PATCH needs Microsoft.Sql/servers/databases/write on the database. The updater's identity has it
         through Contributor on the install's resource group (Install-SIUpdaterJob -GrantSpnRoles), where the guided install
         puts the server. A server elsewhere: the run reads the identity's permissions first and says what is missing
-        ('SQL DB Contributor' on the server) -- it grants nothing itself.
+        -- it grants nothing itself (inside the install's group setup gives it: SI-SqlSizeRight.ps1).
 
     #1509 / #1510 (owner 2026-11-29 "downgrade the sql at the smaller installs"; "we will not touch azure sql" for large ones;
     coordinator: no automatic raise) -- THIS FILE'S RULE NOW, superseding the S3-for-every-install and S1-ledger lines above:
@@ -472,7 +472,7 @@ function Invoke-SISqlTierUpgrade {
             $vb = if ($ch.Action -eq 'lower') { 'lowered' } else { 'raised' }
             if ($WhatIf) { & $add $srvName $dbName $(if ($ch.Action -eq 'lower') { 'would-lower' } else { 'would-raise' }) ('SQL database size: {0}/{1} would be {3} {2} (an online change, re-run with -Apply)' -f $srvName, $dbName, $ch.Reason, $vb) $chTo; continue }
             if ($canWrite -eq $false) {
-                & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but this identity may not change it (it lacks Microsoft.Sql/servers/databases/write) -- give it the role ''SQL DB Contributor'' on server {0} (or Contributor on resource group {3}); nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb) $want.Name
+                & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but this identity may not change it (it lacks Microsoft.Sql/servers/databases/write) -- run setup/Install-SIUpdaterJob.ps1 -GrantSpnRoles again: it gives the updater exactly this right on that one database when it is in resource group {3}; the size of a database elsewhere is changed by its own administrator; nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb) $want.Name
                 continue
             }
             $id = if ($db.PSObject.Properties['id'] -and $db.id) { [string]$db.id } else { '{0}/databases/{1}' -f [string]$srv.id, $dbName }
@@ -481,7 +481,7 @@ function Invoke-SISqlTierUpgrade {
             if ($r.Ok) {
                 & $add $srvName $dbName $vb ('SQL database size: {0}/{1} {3} {2} -- an online change (no data loss; open connections reconnect once when Azure switches over, within minutes)' -f $srvName, $dbName, $ch.Reason, $vb) $chTo
             } elseif ("$($r.Text)" -match '(?i)AuthorizationFailed|\b403\b|Forbidden|does not have authorization') {
-                & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but Azure refused this identity (Microsoft.Sql/servers/databases/write) -- give it the role ''SQL DB Contributor'' on server {0} (or Contributor on resource group {3}); nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb)
+                & $add $srvName $dbName 'missing-right' ('SQL database size: {0}/{1} should be {4} {2}, but Azure refused this identity (Microsoft.Sql/servers/databases/write) -- run setup/Install-SIUpdaterJob.ps1 -GrantSpnRoles again: it gives the updater exactly this right on that one database when it is in resource group {3}; the size of a database elsewhere is changed by its own administrator; nothing was changed' -f $srvName, $dbName, $ch.Reason, $srvRg, $vb)
             } else {
                 $why = ("$($r.Text)" -replace '\s+', ' ').Trim(); if ($why.Length -gt 300) { $why = $why.Substring(0, 297) + '...' }
                 & $add $srvName $dbName 'failed' ('SQL database size: {0}/{1} was NOT {4} {2}: {3} -- the next update tries again' -f $srvName, $dbName, $ch.Reason, $why, $vb)
@@ -502,10 +502,13 @@ function Invoke-SISizingSqlLower {
         (Invoke-SISqlTierPatch, the same as the raise), read back. NEVER raises. -Band: Get-SISizingTenantBand of real counts
         ('unknown' lowers nothing). -WhatIf: the plan only. Returns @{ Results; Lines; Items (the Sizing items of the
         databases) }. Never throws.
+        -SupportChangedUtc: when support last had the size of the Pro database changed (a signed repair). Only the load measured AFTER
+        that counts for it, so the rule cannot put the size back on the load of the old size: it needs a full week at the new one.
+        [datetime]::MaxValue = it could not be read: not lowered.
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup,
           [string[]]$ServerFqdns = @(), [string[]]$DatabaseNames = @(), [string[]]$LedgerDatabaseNames = @(), [string]$Band = 'unknown',
-          [AllowEmptyString()][string]$Override = '', [switch]$WhatIf)
+          [AllowEmptyString()][string]$Override = '', [AllowNull()][Nullable[datetime]]$SupportChangedUtc = $null, [switch]$WhatIf)
     $results = New-Object System.Collections.Generic.List[object]
     $lines = New-Object System.Collections.Generic.List[string]
     $items = New-Object System.Collections.Generic.List[object]
@@ -528,7 +531,10 @@ function Invoke-SISizingSqlLower {
                 if (-not $cur -and $db.sku) { $cur = [string]$db.sku.name }
                 $pin = Get-SISizingTag -Resource $db -Name (Get-SISizingConfig).PinTag
                 $id = if ($db.id) { [string]$db.id } else { '{0}/databases/{1}' -f [string]$srv.id, $dbName }
-                $pts = @(Read-SISizingMetricPoints -Rest $Rest -ResourceId $id -Metrics @('dtu_consumption_percent'))
+                $bad = New-Object System.Collections.Generic.List[object]
+                $pts = @(Read-SISizingMetricPoints -Rest $Rest -ResourceId $id -Metrics @('dtu_consumption_percent') -Failed $bad)
+                if ($bad.Count) { $lines.Add(('SQL database size: WARNING: the load of {0}/{1} could not be read: {2} -- it is not lowered; the next update tries again' -f $srv.name, $dbName, $bad[0].Why)) }
+                if ($role -eq 'Data' -and $null -ne $SupportChangedUtc) { $pts = @($pts | Where-Object { $_ -and $_.PSObject.Properties['At'] -and $_.At -is [datetime] -and $_.At -gt $SupportChangedUtc }) }
                 $d = Get-SISizingSqlDecision -Current $cur -Role $role -Band $Band -Pin $pin -Override $(if ($role -eq 'Data') { $Override } else { '' }) -Points $pts
                 $items.Add((New-SISizingItem -Name $dbName -Kind sql -Sku $cur -DtuP95Pct7d $d.P95Pct -DtuMaxPct7d $d.MaxPct -OverridePinned ([bool]"$pin".Trim())))
                 if ($null -ne $d.P95Pct -and [double]$d.P95Pct -gt 70) { $lines.Add(('SQL database size: WARNING: {0}/{1} ({2}) ran at a 7-day p95 of {3:0.#} % -- reported (sql-load); the update never raises a tier' -f $srv.name, $dbName, $cur, [double]$d.P95Pct)) }

@@ -130,11 +130,11 @@ function Get-SISettingInfo {
     $confirmWhen = & $a 'confirmWhen'
     switch ($kind) {
         'guard' {
-            if (-not $risk) { $risk = 'Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.' }
+            if (-not $risk) { $risk = 'Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under "Off". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.' }
             if (-not $confirmWhen) { $confirmWhen = 'off' }
         }
         'guardsAll' {
-            if (-not $risk) { $risk = 'Turning this off removes EVERY safety check at once: no step is held or stopped to protect your data, whatever happens. Reversible at once: switch it back on; it applies from the next run.' }
+            if (-not $risk) { $risk = 'Turning this off removes EVERY safety check at once: no check raises an event, and the steps that only a check would hold go on. Data that is incomplete, empty or not known still never closes a finding or retires an asset. Reversible at once: switch it back on; it applies from the next run.' }
             if (-not $confirmWhen) { $confirmWhen = 'off' }
         }
         'guardMail' {

@@ -16,6 +16,8 @@ public sealed class IndexModel : PageModel
 
     public async Task<IActionResult> OnGetAsync(CancellationToken ct)
     {
+        // the wall board shows every department: a person who sees some of them only starts on their departments
+        if (HttpContext?.RequestServices.GetService(typeof(DepartmentScopePageFilter)) is DepartmentScopePageFilter limit && !User.IsMagic() && await limit.LimitedAsync(User, ct)) return RedirectToPage("/Departments/Index");
         if (LandsOnWallboard(User)) return RedirectToPage("/Wallboard");
         if (User.IsMagic() && User.FindFirst(Claims.MagicPage)?.Value is { } p && p.StartsWith('/'))
             return LocalRedirect(p + (User.FindFirst(Claims.MagicQuery)?.Value is { Length: > 0 } q ? "?" + q : ""));

@@ -410,6 +410,18 @@ function Send-RARunHealthEnd {
             $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { $__pm } else { ($ErrorMessage + ' | ' + $__pm) }
         }
     } catch { }
+    # A RESULT FILE THAT COULD NOT BE STORED where the customer wants it: the customer reads the file of an earlier run there,
+    # so the run does not end as a good one. The result in the database is complete: when nothing else was wrong the sentence
+    # says so in the words the completeness readers know, and what is solved still closes (Get-SIExportNotStoredText).
+    if ($null -ne $script:SIExportNotStored -and $script:SIExportNotStored.Count -gt 0) {
+        $__fileOnly = ($ExitReason -eq 'success' -and [string]::IsNullOrWhiteSpace($ErrorMessage))
+        $__fm = Get-SIExportNotStoredText -Files $script:SIExportNotStored.ToArray() -OnlyThis:$__fileOnly
+        $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { $__fm } else { ($ErrorMessage + ' | ' + $__fm) }
+        $__otherPartial = $true
+        if ($ExitReason -eq 'success') { $ExitReason = 'success-partial' }
+        # not a query that failed: the step the run names is the reports. A run that ends well lists it (StepsOk), so its ticket closes by itself
+        if ($__fileOnly -and $script:_RunHealthCtx) { $script:_RunHealthCtx | Add-Member -NotePropertyName FailedStep -NotePropertyValue 'ra-report' -Force }
+    }
     # THE WORKBOOK IS A CONVENIENCE OUTPUT: one that could not be written is noted on the run record and never changes the
     # exit -- the run's result is complete in the database (Invoke-RAWorkbookStep).
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAWorkbookRunNote)) {
@@ -418,6 +430,10 @@ function Send-RARunHealthEnd {
     # #774: a Detailed run that skipped its findings publish says so on the run record (Get-SIFindingsSkipNote); the exit stays
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAFindingsRunNote)) {
         $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { [string]$script:RAFindingsRunNote } else { ($ErrorMessage + ' | ' + [string]$script:RAFindingsRunNote) }
+    }
+    # exemptions that name a machine by its name: said on the run record too; the exit stays (Get-RAExemptionByNameNote)
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:RAExemptionRunNote)) {
+        $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { [string]$script:RAExemptionRunNote } else { ($ErrorMessage + ' | ' + [string]$script:RAExemptionRunNote) }
     }
     # #399: the launcher prints PARTIAL, not "completed successfully", over a partial run (as the profiling launchers do)
     $global:SI_LastRunExitReason = $ExitReason
@@ -705,6 +721,7 @@ function Invoke-SISentinelLakeQuery {
             Uri     = 'https://api.securityplatform.microsoft.com/lake/kql/v2/rest/query'
             Headers = @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' }
             Body    = $body
+            TimeoutSec = 900
         }
         $lakeHttpStatus = 0
         if ($PSVersionTable.PSVersion.Major -ge 6) {
@@ -1189,6 +1206,8 @@ function Resolve-CveFilterBlock {
     $clauses = New-Object System.Collections.Generic.List[string]
     $applied = New-Object System.Collections.Generic.List[string]
     $indent  = '              '   # match YAML let-body indent
+    # what a filter leaves out is not solved: its value is noted for the finding lifecycle (RA-ExcludeLists.ps1)
+    foreach ($n in 'SI_CVE_MinSeverity', 'SI_CVE_MinCvssScore', 'SI_CVE_RequireExploit', 'SI_CVE_MaxPublishedAgeDays') { Set-RALeftOutSetting -ReportName $ReportName -Name $n }
 
     # MinSeverity: include this severity AND everything more severe.
     $sev = [string]$global:SI_CVE_MinSeverity
@@ -1203,6 +1222,7 @@ function Resolve-CveFilterBlock {
             $sevList = ($sevSet | ForEach-Object { '"{0}"' -f $_ }) -join ', '
             [void]$clauses.Add(('{0}| where tostring(NodeProperties.rawData.severity) in~ ({1})' -f $indent, $sevList))
             [void]$applied.Add(("MinSeverity={0}" -f $sev))
+            Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_CVE_MinSeverity' -Value $sev
         }
     }
 
@@ -1214,12 +1234,14 @@ function Resolve-CveFilterBlock {
         # a threshold of 7.5 rendered as `>= 7,5` -- a KQL syntax error (#121).
         [void]$clauses.Add([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}| where toreal(NodeProperties.rawData.cvssScore) >= {1}', $indent, $cvssNum))
         [void]$applied.Add(("MinCvssScore={0}" -f $cvss))
+        Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_CVE_MinCvssScore' -Value $cvssNum
     }
 
     # RequireExploit: $true = only CVEs with a known exploit.
     if ([bool]$global:SI_CVE_RequireExploit) {
         [void]$clauses.Add(('{0}| where tobool(NodeProperties.rawData.hasExploit) == true' -f $indent))
         [void]$applied.Add('RequireExploit=true')
+        Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_CVE_RequireExploit' -Value 'on'
     }
 
     # MaxPublishedAgeDays: 0 = no filter.
@@ -1227,6 +1249,7 @@ function Resolve-CveFilterBlock {
     if ($null -ne $days -and [int]$days -gt 0) {
         [void]$clauses.Add(('{0}| where todatetime(NodeProperties.rawData.publishedDate) > ago({1}d)' -f $indent, [int]$days))
         [void]$applied.Add(("MaxPublishedAgeDays={0}" -f $days))
+        Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_CVE_MaxPublishedAgeDays' -Value $days
     }
 
     if ($clauses.Count -eq 0) {
@@ -1351,6 +1374,7 @@ function Resolve-StaleDeviceFilterBlock {
         $modeRaw = ([string]$global:SI_RA_StaleDeviceFilter).Trim().ToLowerInvariant()
         if ($modeRaw -in @('lenient','strict','off')) { $mode = $modeRaw }
     }
+    Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_RA_StaleDeviceFilter'
     if ($mode -eq 'off') { return $Query }
 
     # Threshold from existing solution-wide freshness global; default 30.
@@ -1371,6 +1395,7 @@ function Resolve-StaleDeviceFilterBlock {
                      [Environment]::NewLine + '              ')
         $newBlock = ($script:_StaleDeviceFilterBeginMark + $newBody + $script:_StaleDeviceFilterEndMark)
         $result   = $Query.Replace($bodyMatch.Value, $newBlock)
+        Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_RA_StaleDeviceFilter' -Value ('{0}, {1} days' -f $mode, $maxAge)
         Write-Info ("[stale-device] {0}: applied MaxAgeDays={1} Mode={2}" -f $ReportName, $maxAge, $mode)
         return $result
     }
@@ -1431,6 +1456,7 @@ function Resolve-StaleDeviceFilterBlock {
                   $indent + $script:_StaleDeviceFilterEndMark + [Environment]::NewLine)
 
     $result = $Query.Insert($lineStart, $injection)
+    Set-RALeftOutSetting -ReportName $ReportName -Name 'SI_RA_StaleDeviceFilter' -Value ('{0}, {1} days' -f $mode, $maxAge)
     Write-Info ("[stale-device] {0}: auto-injected (no placeholder in YAML) MaxAgeDays={1} Mode={2}" -f $ReportName, $maxAge, $mode)
     return $result
 }
@@ -2716,6 +2742,15 @@ function Add-RABucketLoss {
     [void]$script:_RABucketLoss.Add($Reason)
 }
 
+function Add-RAAssetsUnread {
+    # The assets a slice's findings belong to could not be read: those findings may land on another asset key, or on none, and
+    # the ones stored before would count as gone. The slice counts as not read, so the report keeps its last result.
+    param([string]$Bucket = '', [string]$Why = '')
+    $lead = '{0}: the assets of its findings could not be read from the database' -f $(if ($Bucket) { $Bucket } else { 'whole report' })
+    if (@($script:_RABucketLoss | Where-Object { $_ -and ([string]$_).StartsWith($lead) }).Count) { return }   # a slice taken in parts: once
+    Add-RABucketLoss ('{0} -- {1}' -f $lead, $Why)
+}
+
 function Invoke-RABucketReauth {
     # Re-authenticate BOTH Graph and Az -- the most common cause of a transient failure on a long run is
     # a token that outlived its hour. Shared by the main bucket loop, the late-retry pass and the
@@ -3092,9 +3127,9 @@ if ($ResultAll.Count -eq 0) {
     $__ciIdx = $null
     if ($script:RAStreamOn -and -not ($global:SI_RA_CiContext -and ([string]$global:SI_RA_CiContext).Trim().ToLowerInvariant() -in 'off', 'false', '0')) {
         try { $__ciIdx = Get-RAStreamCiIndex -Invoke $script:RAStream.Invoke -Rows @($ResultFiltered) -StaleDays (Get-RAStaleDays) }
-        catch { Write-Warn2 ("CI context: the CIs of this query slice could not be read from the database -- the findings are scored without them: {0}" -f $_.Exception.Message); $__ciIdx = New-RACiIndex -Cis @() }
+        catch { Add-RAAssetsUnread -Bucket $RABucket -Why $_.Exception.Message; Write-Warn2 ("CI context: the CIs of this query slice could not be read from the database -- the report is not complete, and its findings are scored without them: {0}" -f $_.Exception.Message); $__ciIdx = New-RACiIndex -Cis @() }
     }
-    try { $raFs = @(); if ($raScope -and $raScope.Active) { $raFs = @($raScope.Active.FactorSet) }; $ResultFiltered = Add-RACiContext -Rows @($ResultFiltered) -FactorSet $raFs -Index $__ciIdx } catch { Write-Warn2 ("CI context could not be added -- the findings are scored as before: {0}" -f $_.Exception.Message) }
+    try { $raFs = @(); if ($raScope -and $raScope.Active) { $raFs = @($raScope.Active.FactorSet) }; $ResultFiltered = Add-RACiContext -Rows @($ResultFiltered) -FactorSet $raFs -Index $__ciIdx } catch { Write-Warn2 ("CI context could not be added -- the findings are scored as before: {0}" -f $_.Exception.Message); if ($script:RAStreamOn) { Add-RAAssetsUnread -Bucket $RABucket -Why $_.Exception.Message } }
 
     # rich context (Defender): the exploit details of each CVE row from the Defender vulnerability API -- OPT-IN
     # (SI_RA_DefenderCveApi = on; by default the CVE reports' own query carries them and no API call is made), context
@@ -3115,6 +3150,7 @@ if ($ResultAll.Count -eq 0) {
 
     # #546 (5) known false positives of a provider's recommendation in a stated situation: the data model's default
     # exclusion rules (customer-overridable) leave them out, counted per rule with its reason. No rule = unchanged.
+    $raRecSel = $null
     try {
         $raRecIdx = Get-RARecommendationExclusionIndex
         if ($raRecIdx -and $raRecIdx.Count -gt 0) {
@@ -3123,6 +3159,9 @@ if ($ResultAll.Count -eq 0) {
             foreach ($l in (Format-RARecommendationExclusionLines -ReportName $ReportName -Suppressed $raRecSel.Suppressed)) { Write-Info $l }
         }
     } catch { Write-Warn2 ("recommendation exclusion rules could not be applied -- no finding was left out: {0}" -f $_.Exception.Message) }
+    # what the rules left out of this part is stored here (another process may give the report's result). Not stored = the part
+    # fails, so the report is not complete and nothing the rule hides is read as solved
+    if ($null -ne $raRecSel -and $raRecSel.Suppressed.Count -and $script:RAStreamOn -and [string]$script:RAStream.Grain -eq 'Detailed') { Save-SILeftOut -Invoke $script:RAStream.Invoke -ReportName $ReportName -At $script:RAStream.TimeText }
     if ($null -ne $Chunk) { $Chunk.Account.Excluded += [long]([int]$totalAfter - @($ResultFiltered).Count) }
     elseif ($script:RAStreamOn) { Set-RAStreamAccount -Stream $script:RAStream -Bucket $__acLbl -Values @{ Excluded = ([int]$totalAfter - @($ResultFiltered).Count) } }
     if (@($ResultFiltered).Count -eq 0) { Write-Info "No rows after the default exclusion rules"; return }
@@ -3988,6 +4027,20 @@ function Complete-RAReportCompleteness {
         $__npOwn = Resolve-RANotProvisionedReport -ReportName ([string]$ReportName) -StoreOn ([bool]$script:RAStreamOn) -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) }
         if (-not $__npOwn.NotApplicable) { $v = @{ State = 'NotComplete'; Reason = [string]$__npOwn.Why }; $script:RANotApplicableWhy = '' }
     }
+    # VALUES TOO LONG FOR THEIR COLUMN (not stored whole, the row itself is stored): said per column with how many, never the value.
+    # A key among them (the asset, the weakness): the finding looks gone further on, so the report is not verified in this run
+    # and nothing that is missing from it is closed.
+    $__longKeys = ''
+    if ($script:RAStreamOn -and $null -ne $script:RAStream -and $null -ne $script:RAStream.Current) {
+        $__long = Get-RAStreamTooLong -Account $script:RAStream.Current.Account
+        $__longText = Format-SIDataTooLong -Columns $__long
+        if ($__longText) {
+            Write-Warn2 ("report '{0}': {1}" -f $ReportName, $__longText)
+            $__longKeys = Format-SIDataTooLong -Columns $__long -KeysOnly
+            if ([string]$script:RAStream.Grain -eq 'Detailed' -and $__longKeys) { Add-RALaUnverifiedReport -ReportName ([string]$ReportName) -Why $__longKeys }
+            if ($__longText -ne $__longKeys -or $v.State -eq 'NotComplete' -or [string]$script:RAStream.Grain -ne 'Detailed') { $v.Reason = (@([string]$v.Reason, $__longText) | Where-Object { $_ }) -join ' | ' }
+        }
+    }
     # #1786 (3.1.122) A REPORT READ IN PARTS THAT COULD NOT BE COMPARED WITH THE WHOLE: its rows are used, and the report is
     # NOT VERIFIED in this run whatever the row count says -- stored with the mark 'cut-unverified', which the closes read:
     # a finding that is missing from it is never counted as gone, also when the run itself ends well. A report that is not
@@ -4008,6 +4061,8 @@ function Complete-RAReportCompleteness {
             $__cutHold = @{ HoldKind = 'cut-unverified'; HeldRuns = $__cutRuns }
             if (Test-SIHoldEscalated -HeldRuns $__cutRuns -Grain ([string]$script:RAStream.Grain)) {
                 Write-Warn2 ("completeness: report '{0}' could not be verified for {1} Detailed runs in a row -- nothing that is missing from it is closed until it can be ({2})" -f $ReportName, $__cutRuns, (Get-SIHoldKindCode -Kind 'cut-unverified' -Escalated))
+                # a too long value stays too long: the report, the column and what a person can do
+                if ($__longKeys) { Write-Warn2 ("report '{0}': {1}. {2}" -f $ReportName, $__longKeys, (Get-SIDataTooLongAdvice -Code (Get-SIHoldKindCode -Kind 'cut-unverified' -Escalated))) }
             }
         }
     }
@@ -4199,7 +4254,7 @@ if ($script:RAStreamOn -and $script:RAScaleRole -ne 'worker') {
             Write-Info (Format-RASourceCountLine -Counts $script:RASourceCounts)
             # 3.1.122: which reports have no data source yet -- decided here, once; a queue worker reads it from the manifest
             $script:RANoDataSource = Resolve-RANoDataSourceReports -Names @($global:RA_TemplateReportNames) -Map $script:RASourceMap.Reports -Counts $script:RASourceCounts `
-                -CountGraph { & $__ssRun 'hunting' (Get-RAGraphVulnCountKql) } -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) } `
+                -CountGraph { & $__ssRun 'hunting' (Get-RAGraphVulnCountKql) } -CountLogs { param($k) & $__ssRun 'loganalytics' $k } -ReadLastGood { param($n) Read-RAStreamLastGood -Stream $script:RAStream -Reports @($n) } `
                 -Log { param($l, $m) if ($l -eq 'WARN') { Write-Warn2 $m } else { Write-Info $m } }
         }
     } catch {
@@ -4227,7 +4282,7 @@ function Get-RAScaleOutEngineState {
     <# The run's live collections the report loop fills -- what a hand-over is taken from and merged into. #>
     if ($null -eq $script:_RAHandoffEmptyGivers) { $script:_RAHandoffEmptyGivers = @{} }
     if ($null -eq $global:SI_UplinkRetryAnswers -or $global:SI_UplinkRetryAnswers -isnot [hashtable]) { $global:SI_UplinkRetryAnswers = @{} }
-    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
+    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
     if ($null -eq $global:RA_KqlColumnTypes -and (Get-Command -Name Reset-RAKqlColumnTypes -ErrorAction SilentlyContinue)) { Reset-RAKqlColumnTypes }
     @{ RowCounts = $global:RA_RowCountsThisRun; ColumnFill = $global:RA_ColumnFillThisRun; StatusDone = $script:RAReportStatusDone; Notes = $script:RAReportNotes
        QueryHash = $script:RAReportQueryHash; Retries = $global:SI_UplinkRetryAnswers; EmptyGivers = $script:_RAHandoffEmptyGivers
@@ -4496,7 +4551,8 @@ function Invoke-RAScaleOutProducerPass {
     foreach ($f in @(Get-RAScaleOutItemFailures -Manifest $m -Markers @($w.Markers) -Handovers $handovers)) {
         Write-Err2 ("completeness: report '{0}' is NOT COMPLETE in this run -- {1}. The missing findings are unknown, not resolved." -f $f.Report, $f.Why)
         # (#831 B: a part of a split report that failed already named its report's cause -- the report is named once)
-        $__soHas = @(@($script:_RAReportFailures) | Where-Object { $null -ne $_ -and [string]$_['Report'] -eq [string]$f.Report }).Count -gt 0
+        $__soHas = @($script:_RAReportFailures | Where-Object {   # piped, not wrapped in @( ): around a New-Object list that throws
+            $null -ne $_ -and [string]$_['Report'] -eq [string]$f.Report }).Count -gt 0
         if (-not $__soHas) { Add-RAReportFailure -ReportName ([string]$f.Report) -Reason ("not complete: {0}" -f $f.Why) }
         if ($null -ne $global:RA_ReportsAttemptedThisRun -and -not $global:RA_ReportsAttemptedThisRun.Contains([string]$f.Report)) { [void]$global:RA_ReportsAttemptedThisRun.Add([string]$f.Report) }
         $o = @($plan | Where-Object { $_.Report -eq $f.Report } | Select-Object -First 1)
@@ -4695,6 +4751,7 @@ foreach ($includeItem in $script:RALoopList) {
     Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ StartedUtc = [datetime]::UtcNow }
     $global:SI_UplinkCurrentReport = [string]$ReportName
     $script:RANotApplicableWhy = ''
+    Reset-RABucketLoss   # every report starts without lost parts, also one that is asked in one question or not at all
     $ReportPurpose                  = $Entry.ReportPurpose
 
     $SecurityDomain                 = $Entry.SecurityDomain
@@ -4798,7 +4855,7 @@ foreach ($includeItem in $script:RALoopList) {
         if ($null -ne $global:RA_RowCountsThisRun) { $global:RA_RowCountsThisRun[[string]$ReportName] = 0 }
         $script:RAReportStatusDone[[string]$ReportName] = 'Complete'
         Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ EndedUtc = [datetime]::UtcNow; State = 'NotApplicable'; Why = $__nvWhy; Rows = 0; QueryHash = [string]$script:RAReportQueryHash[[string]$ReportName] }
-        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason 'not applicable in this tenant (no data source) -- no data source yet' -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message) } }
+        if ($script:RAStreamOn) { try { Set-RAStreamReportStatus -Stream $script:RAStream -ReportName $ReportName -Expected 0 -Retrieved 0 -Stored 0 -State Complete -Reason ('not applicable in this tenant (no data source) -- {0} -- no data source yet' -f ($__nvWhy -replace '^no data source yet: ', '')) -QueryHash ([string]$script:RAReportQueryHash[[string]$ReportName]) -QueryHashCarry ([string]$script:RAReportQueryHashCarry[[string]$ReportName]) } catch { Write-Warn2 ("completeness: the verdict of report '{0}' could not be stored -- {1}; it is tried again at the end of the run" -f $ReportName, $_.Exception.Message) } }
         continue
     }
 
@@ -4874,6 +4931,19 @@ foreach ($includeItem in $script:RALoopList) {
     # DeviceKey exists before the block (so the bucket filter can hash on it).
     $Query = Add-DeviceKeyBeforeBucketBlock -Query $Query
     $querySupportsBucket = Test-QueryHasBucketFilterBlock -Query $Query
+
+    # A report on unused accounts leaves out an account whose last sign-in is not known (unknown is not a finding). How many that
+    # are is counted beside it and said in the log and in the mail. Never fails the report.
+    $__usKql = Get-RAUnknownSignInCountQuery -Query $Query
+    if ($__usKql -and -not $script:SIWhatIf -and -not [string]::IsNullOrWhiteSpace([string]$global:SI_WorkspaceResourceId)) {
+        $__usN = -1L
+        try {
+            $__usRows = Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query $__usKql -TimeoutSec 120   # plain assignment: the function comma-protects its rows
+            foreach ($__r in @($__usRows)) { if ($null -ne $__r -and $__r.PSObject.Properties['UnknownSignIns']) { $__usN = [long]$__r.UnknownSignIns } }
+        } catch { Write-Diag ("accounts with an unknown last sign-in not counted: {0}" -f $_.Exception.Message) }
+        Set-RAReportNote -ReportName ([string]$ReportName) -Values @{ UnknownSignIns = $__usN }
+        foreach ($__l in @(Get-RAUnknownSignInLines -Notes @{ [string]$ReportName = @{ UnknownSignIns = $__usN } })) { Write-Info $__l }
+    }
 
     $ResultAll = @()
     # #697 (3): a key answer of the previous report is never used for this one
@@ -5365,13 +5435,17 @@ while (-not $bucketRunSucceeded -and -not $reportCannotFit) {
               $bucketAttemptDone = $true
           } catch {
               # 2026-11-23: a MERGED request that fails in any way is never classified, retried, split or lost as such: the
-              # slice is asked again at once as its own slice (its partners in their own turn), and merging stops for the
+              # slice is asked again as its own slice (its partners in their own turn), and merging stops for the
               # report. Every rule below then applies to plain slices of the report's count only.
               if (@($__mgReq.Covers).Count -gt 0) {
                   $__mgErr = [string]$_.Exception.Message
+                  # too large or too slow: at once, smaller is the answer. Busy or throttled: after the same wait as a plain slice (its
+                  # Retry-After, else the back-off) -- Microsoft: "avoid immediate retries, because all requests accrue against your usage limits"
+                  $__mgWait = if ((Get-RABucketFailureAction -Err $_ -AllTimedOut ([bool]$script:_LastGraphHuntingAllTimedOut)) -eq 'Retry') { [int](Get-RABucketRetryDelaySeconds -Attempt 1 -Err $_) } else { 0 }
                   $__mgReq = Stop-RASliceMerge -Merge $__mg -Slice $b -Why 'a request that held several parts failed'
                   $__mgCount = [int]$bucketCountToUse; $__mgIndex = $b; $__sliceLabel = '{0}/{1}' -f $bucketNo, $bucketCountToUse
-                  Write-Warn2 ("bucket {0}/{1}: the request that held it with its partner(s) failed -- asked again as its own slice, its partners each in their own turn ({2})" -f $bucketNo, $bucketCountToUse, $__mgErr)
+                  Write-Warn2 ("bucket {0}/{1}: the request that held it with its partner(s) failed -- asked again as its own slice{3}, its partners each in their own turn ({2})" -f $bucketNo, $bucketCountToUse, $__mgErr, $(if ($__mgWait) { " after $($__mgWait)s" } else { '' }))
+                  if ($__mgWait) { Start-Sleep -Seconds $__mgWait; Invoke-RABucketReauth }
                   $bucketFilter = New-BucketFilterKql -BucketCount $bucketCountToUse -BucketIndex $b -ReportName $ReportName
                   $thisQuery = Replace-BucketFilterBlock -Query $Query -BucketFilterKql $bucketFilter
                   $script:_CurrentBucketCount = $bucketCountToUse; $script:_CurrentBucketIndex = $b
@@ -7069,6 +7143,7 @@ if ($null -eq $global:WriteJsonOutput) { $global:WriteJsonOutput = $true }
 $script:RAJsonHeld = $null
 if ($script:RAStreamOn) { [int[]]$script:RAJsonHeld = @(Get-RAStreamHeldOrdinals -Stream $script:RAStream) }
 $script:RAJsonViewCount = [long]$script:RAViewCount
+$script:RAJsonNotMade = ''   # why the JSON file could not be made ('' = it was)
 $script:RAJsonStep = {
 if ([bool]$global:WriteJsonOutput) {
     $global:OutputJson = [System.IO.Path]::ChangeExtension($global:OutputXlsx, 'json')
@@ -7078,6 +7153,7 @@ if ([bool]$global:WriteJsonOutput) {
     # Azure Storage, the file's bytes go up as blocks WHILE it is written (Send-SecurityInsightExportFile.ps1); the upload
     # step then only backs up the previous file and commits them. Never on a dry run (nothing is uploaded then).
     $script:RAJsonStaged = $null
+    $script:RAJsonNotMade = ''; $__jsonWhole = $false
     if (-not $script:SIWhatIf -and -not [string]::IsNullOrWhiteSpace([string]$global:ExportDestination)) {
         try {
             if (-not (Get-Command -Name New-SIExportStagedUpload -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '_shared/Send-SecurityInsightExportFile.ps1') }
@@ -7097,11 +7173,17 @@ if ([bool]$global:WriteJsonOutput) {
             Write-RAStepPhaseRow -Stream $script:RAStream -Phase 'after the reports: the JSON file' -Seconds $__phJsonSw.Elapsed.TotalSeconds -Rows ([long]$script:RAJsonViewCount)
         }
         else { Write-RAJsonArrayFile -Rows $global:RA_ReportRows -Path $global:OutputJson -Depth 20 -Upload $script:RAJsonStaged -Total $script:RAViewCount }
+        $__jsonWhole = $true
         if ($script:RAJsonStaged) { $null = Complete-SIExportStagedUpload -Upload $script:RAJsonStaged }
         Write-Ok ("json file ready: {0}" -f $global:OutputJson)
     } catch {
         if ($script:RAJsonStaged) { Stop-SIExportStagedUpload -Upload $script:RAJsonStaged -Why $_.Exception.Message }
         Write-Warn "JSON export failed: $($_.Exception.Message) (continuing -- xlsx is still on disk)"
+        # a part of the file is never sent: it would replace the good one of an earlier run at the place the customer chose
+        if (-not $__jsonWhole) {
+            $script:RAJsonNotMade = [string]$_.Exception.Message
+            try { [System.IO.File]::Delete([string]$global:OutputJson) } catch { }
+        }
     }
 }
 }
@@ -7759,7 +7841,7 @@ if ($script:RAStreamOn -and $null -ne $script:RASourceCounts -and $null -ne $scr
             Add-RAReportFailure -ReportName ([string]$__h.Report) -Reason $__hw
             # #901 a silent source is a deliberate hold (the run still publishes); the fallback (the count could not be had) is not
             # #902: with the silent tables it is about (HoldNames: the uplink's MissingName, what an Admin may accept as empty)
-            if (-not $__h.Fallback) { Add-RADeliberateHold -Store $script:RADeliberateHolds -Report ([string]$__h.Report) -Kind 'silent-source' -Why $__hw -Names @($__h.Tables) }
+            if (-not $__h.Fallback) { Add-RADeliberateHold -Store $script:RADeliberateHolds -Report ([string]$__h.Report) -Kind 'silent-source' -Why $__hw -Names @($__h.Tables) -Steady:([bool]($__h.PSObject.Properties['Steady'] -and $__h.Steady)) }
         }
         # #902 (5): an acceptance whose source has rows again, or whose report no longer reads the source, is cleared by this
         # run (cfg.RaSourceAccept + its cfg.ChangeLog row) -- the report is judged as usual from the next run
@@ -7777,7 +7859,11 @@ if ($script:RAStreamOn -and $null -ne $script:RASourceCounts -and $null -ne $scr
             else { Write-Info ("source {0} has rows again ({1}) -- the reports reading it are judged as usual" -f $__b, [long]$__ss.Tables[$__b].Rows) }
         }
         if (@($__ss.Holds).Count) { Write-Warn2 ("{0} report(s) held for a source that went silent: {1}" -f @($__ss.Holds).Count, (@($__ss.Holds | ForEach-Object { $_.Report }) -join ', ')) }
-    } catch { Write-Warn2 ("source count: the silent-source check could not be made this run ({0}) -- no report is held for it" -f $_.Exception.Message) }
+    } catch { Write-Warn2 ("source count: the silent-source check could not be made this run ({0}) -- the reports that found nothing are kept at their last result" -f $_.Exception.Message)
+        foreach ($__h in @(Get-RAUncheckedSourceHolds -Invoke $script:RAStream.Invoke -TimeText ([string]$script:RAStream.TimeText) -Grain ([string]$script:RAStream.Grain) -Map $script:RASourceMap.Reports -Counts $script:RASourceCounts -Accepted $script:RASourceAccepted -Why $_.Exception.Message)) {
+            Add-RAReportFailure -ReportName ([string]$__h.Report) -Reason ('not complete: {0}' -f [string]$__h.Why)
+        }
+    }
 }
 
 # AUDIT #57.1(a) -- compare this run against the previous one and say so out loud. Runs only on a
@@ -7812,7 +7898,7 @@ try {
             foreach ($__ir in $script:_RAIncompleteReports) { Write-Err2 ("    {0} -- {1}" -f $__ir.Report, $__ir.Why) }
         }
         # #277: one guard event per run listing every report (mail + telemetry; never fails the run)
-        if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForRowCount -Findings @($__rcFindings) -Template $__tplName) -Common @{ Engine = 'risk-analysis'; Job = (Resolve-SITelemetryJob -Engine 'risk-analysis' -ReportTemplate $__tplName) } -Checked @('ra.output.row-drop') -Subject $__tplName -Complete (Test-RAGuardRunComplete) }
+        if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForRowCount -Findings @($__rcFindings) -Template $__tplName) -Common @{ Engine = 'risk-analysis'; Job = (Resolve-SITelemetryJob -Engine 'risk-analysis' -ReportTemplate $__tplName) } -Checked @('ra.output.row-drop') -Subject $__tplName -Complete (Test-RAGuardRunComplete) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     }
 } catch {
     # A guard must never be the reason a good run fails.
@@ -7830,7 +7916,7 @@ try {
                                          -TemplateName $__tplNameC `
                                          -Snapshots $global:RA_ColumnFillThisRun
         # #277: one guard event per run listing every report and column
-        if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForColumnFill -Findings @($__cfFindings) -Template $__tplNameC) -Common @{ Engine = 'risk-analysis'; Job = (Resolve-SITelemetryJob -Engine 'risk-analysis' -ReportTemplate $__tplNameC) } -Checked @('ra.output.column-emptied') -Subject $__tplNameC -Complete (Test-RAGuardRunComplete) }
+        if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) { $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForColumnFill -Findings @($__cfFindings) -Template $__tplNameC) -Common @{ Engine = 'risk-analysis'; Job = (Resolve-SITelemetryJob -Engine 'risk-analysis' -ReportTemplate $__tplNameC) } -Checked @('ra.output.column-emptied') -Subject $__tplNameC -Complete (Test-RAGuardRunComplete) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     }
 } catch {
     # A guard must never be the reason a good run fails.
@@ -7841,11 +7927,11 @@ try {
 # count or more than 256 (Guards page + the report to Invardia; the run completes).
 try {
     # owner 2026-10-17: a run without a jump is checked too -- a complete one clears an earlier jump warning by itself
-    if ($null -ne $script:AutoBucketJumps -and (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue)) {
+    if ($null -ne $script:AutoBucketJumps) { if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) {
         $__tplNameJ = [string]$global:ReportTemplate
         $null = Invoke-SIGuardCalls -Calls @(Get-SIRaBucketJumpGuardCalls -Jumps @($script:AutoBucketJumps.ToArray()) -Template $__tplNameJ) -Common @{ Engine = 'risk-analysis'; Job = (Resolve-SITelemetryJob -Engine 'risk-analysis' -ReportTemplate $__tplNameJ) } `
                     -Checked @('ra.bucket.count-jump') -Subject $__tplNameJ -Complete (Test-RAGuardRunComplete)
-    }
+    } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' } }
 } catch {
     Write-Warn2 ("[BucketJump] skipped: {0}" -f $_.Exception.Message)
 }
@@ -7854,7 +7940,7 @@ try {
 # this run partial too -- see Get-SIUpstreamOutcome. Unknown (no record, or it cannot be read) changes nothing.
 try {
     if ((Get-Command -Name Get-SIUpstreamRunHealthKql -ErrorAction SilentlyContinue) -and -not [string]::IsNullOrWhiteSpace([string]$global:SI_WorkspaceResourceId) -and -not $script:SIWhatIf) {
-        $__up = Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query (Get-SIUpstreamRunHealthKql) -TimeoutSec 120   # plain assignment: the function comma-protects its rows
+        $__up = Get-SIUpstreamRuns -Query { param($kql) Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId ([string]$global:SI_WorkspaceResourceId) -Query $kql -TimeoutSec 120 }   # a part whose last line is late is asked for again first
         $script:_RAUpstreamOutcome = Get-SIUpstreamOutcome -Rows $__up
         # #899: partial ONLY because the identity run's role read was not complete -> the reports that read role lists or
         # shadow admin are NOT COMPLETE (named, so only they are frozen); the rest of the run is not held for it
@@ -7864,10 +7950,23 @@ try {
             foreach ($__rn in @($__rr.Reports)) {
                 Add-RAReportFailure -ReportName ([string]$__rn) -Reason ('not complete: ' + [string]$__rr.Why)
                 Add-RADeliberateHold -Store $script:RADeliberateHolds -Report ([string]$__rn) -Kind 'role-read' -Why ('not complete: ' + [string]$__rr.Why)   # #901
-                $script:_RAIncompleteReports = @(@($script:_RAIncompleteReports) + @([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__rr.Why }))
+                # first in the list: a report that is held says why it is held, not what its rows look like for that reason
+                $script:_RAIncompleteReports = @(@([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__rr.Why }) + @($script:_RAIncompleteReports))
             }
             Write-Warn2 ("The Entra role read of the newest identity run was not complete: {0} report(s) that read role lists are NOT COMPLETE in this run and nothing of them is closed ({1}); every other report is complete" -f @($__rr.Reports).Count, (@($__rr.Reports) -join ', '))
         }
+        # the permissions of many apps were not read: the reports that say "not known" about an app keep their last complete result
+        # (one that has none shows what was read; when that can't be read it is held, as every other hold)
+        $__pl = $null; if ($script:RAStreamOn -and $null -ne $script:RAStream) { $__pl = { param($n) Read-RAStreamLastComplete -Stream $script:RAStream -Reports $n } }
+        $__pr = Resolve-RAPermissionUpstream -Outcome $script:_RAUpstreamOutcome -Reports @($global:Exposure_Reports) -Names @($global:RA_TemplateReportNames) -ReadLast $__pl
+        foreach ($__rn in @($__pr.Reports)) {
+            Add-RAReportFailure -ReportName ([string]$__rn) -Reason ('not complete: ' + [string]$__pr.Why)
+            # this kind shows EXACTLY the last complete result (no row of this run beside it); -Steady: it ends by itself, no ticket
+            Add-RADeliberateHold -Store $script:RADeliberateHolds -Report ([string]$__rn) -Kind 'unreadable-slices' -Why ('not complete: ' + [string]$__pr.Why) -Steady
+            $script:_RAIncompleteReports = @(@([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__pr.Why }) + @($script:_RAIncompleteReports))
+        }
+        if (@($__pr.Shown).Count) { Write-Warn2 ('{0} report(s) have no complete result yet, so they show what was read, and these apps as not known: {1} ({2})' -f @($__pr.Shown).Count, [string]$__pr.Why, (@($__pr.Shown) -join ', ')) }
+        if (@($__pr.Reports).Count) { Write-Warn2 ('{0} report(s) keep their last complete result, and nothing of them is closed: {1} ({2})' -f @($__pr.Reports).Count, [string]$__pr.Why, (@($__pr.Reports) -join ', ')) }
         # owner 2026-12-07: columns a profile run could not store yet (column-lag) -- the collection stays trusted; only the
         # reports that read those columns are NOT COMPLETE (their values are not known for this run: nothing of them closes)
         if (Get-Command -Name Resolve-RAColumnLagUpstream -ErrorAction SilentlyContinue) {
@@ -7876,7 +7975,7 @@ try {
                 # no hold kind of the locked list (data-model\hold-kinds.locked.json) is given: the report stays a plain
                 # NOT COMPLETE report -- the per-report freeze keeps its last result and closes nothing (the safe direction)
                 Add-RAReportFailure -ReportName ([string]$__rn) -Reason ('not complete: ' + [string]$__cl.Why)
-                $script:_RAIncompleteReports = @(@($script:_RAIncompleteReports) + @([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__cl.Why }))
+                $script:_RAIncompleteReports = @(@([pscustomobject]@{ Report = [string]$__rn; Why = [string]$__cl.Why }) + @($script:_RAIncompleteReports))
             }
             if (@($__cl.Columns).Count) { Write-Host ("[INFO] Not known for this run: {0} (Azure was still applying a new column when the profile run posted). {1} report(s) that read them keep what they found and close nothing{2}; the collection is complete." -f (@($__cl.Columns) -join ', '), @($__cl.Reports).Count, $(if (@($__cl.Reports).Count) { ' (' + (@($__cl.Reports) -join ', ') + ')' } else { '' })) }
         }
@@ -8241,6 +8340,7 @@ elseif (-not [string]::IsNullOrWhiteSpace([string]$global:ExportDestination)) {
     } catch { }
 
     foreach ($localPath in @($global:OutputXlsx, $global:OutputJson)) {
+        if ($script:RAJsonNotMade -and $localPath -eq $global:OutputJson) { Add-SIExportNotStored -FileName (Split-Path -Leaf $localPath) -Why $script:RAJsonNotMade; continue }
         if (-not [string]::IsNullOrWhiteSpace([string]$localPath) -and (Test-Path -LiteralPath $localPath) -and -not ($script:RAWorkbookSkipped -and $localPath -eq $global:OutputXlsx)) {   # no workbook this run: nothing to upload for it
             # #744: the JSON file's blocks were sent while it was written -- committed after the backup (or, when that
             # did not complete, the file goes up from the disk as before)
@@ -8662,7 +8762,7 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
         }
 
         function Split-ImpactedAssets {
-            param([AllowNull()][object]$AssetsText)
+            param([AllowNull()][object]$AssetsText, [switch]$All)   # -All: a name that is there twice stays twice
 
             if ($null -eq $AssetsText) { return @() }
             $t = if ($AssetsText -is [string]) { $AssetsText } else {
@@ -8683,7 +8783,9 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
                         $name = (Get-RowValue -Row $item -Names @("Name","name","DeviceName","deviceName","MachineName","machineName","DnsName","dnsName","Id","id"))
                         if ($name) { foreach ($__n in @($name)) { $out.Add($__n) } }
                     }
-                    return @($out | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+                    $clean = @($out | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                    if ($All) { return $clean }
+                    return @($clean | Select-Object -Unique)
                 } catch { }
             }
 
@@ -8696,6 +8798,7 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
             # as one asset name; trust the YAML author / engine's ImpactedAssets emitter
             # to format it correctly. .
             $parts = @($t -split '\s*,\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($All) { return $parts }
             return @($parts | Select-Object -Unique)
         }
 
@@ -8746,12 +8849,7 @@ if ([bool]$global:BuildSummaryByAI -or [long]$script:RAViewCount -gt 0) {
             param($Row, [object[]]$Names)
             $nm = @($Names)
             $raw = Get-RowValue -Row $Row -Names @('ImpactedAssetIds')
-            $ids = @()
-            if ($null -ne $raw -and [string]$raw -ne '') {
-                if ($raw -is [System.Collections.IEnumerable] -and $raw -isnot [string]) { $ids = @($raw | ForEach-Object { [string]$_ }) }
-                elseif (([string]$raw).TrimStart().StartsWith('[')) { try { $ids = @(ConvertFrom-Json -InputObject ([string]$raw) | ForEach-Object { [string]$_ }) } catch { $ids = @() } }
-                else { $ids = @(([string]$raw) -split '\s*;\s*') }
-            }
+            $ids = @(Get-RARowAssetIdList $raw)
             if ($ids.Count -ne $nm.Count) {
                 $one = Get-RowValue -Row $Row -Names @('AssetId')
                 # @() OUTSIDE the if: a one-item array returned from an if unrolls to a bare string, and $ids[0] is then a CHAR
@@ -9424,6 +9522,7 @@ Rules:
                     ).GetAwaiter().GetResult()
                 } catch {
                     $__aiErr = $_.Exception.Message
+                    Add-SIAiBudgetLostAnswer -ErrorRecord $_ -Body $body
                 }
                 if ($response -and $response.IsSuccessStatusCode) { break }
                 $__aiCode = if ($response) { [int]$response.StatusCode } else { 0 }
@@ -9462,6 +9561,7 @@ Rules:
             $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
             $reader = [System.IO.StreamReader]::new($stream)
 
+            try {
             while (-not $reader.EndOfStream) {
                 $line = $reader.ReadLine()
                 if ($line -and $line.StartsWith("data: ")) {
@@ -9485,6 +9585,11 @@ Rules:
                         Write-Warning "Failed to parse AI chunk: $json"
                     }
                 }
+            }
+            } catch {
+                # the answer broke off: what came of it is paid for, and counts
+                Add-SIAiBudgetUsage -Tokens ([long][Math]::Ceiling((([string]$body).Length + $sb.Length) / 3.0))
+                throw
             }
 
             $global:AI_SummaryText = ($sb.ToString() -replace "`r`n","`n" -replace "`r","`n").Trim()
@@ -10108,6 +10213,8 @@ if ([bool]$global:Report_SendMail -eq $true) {
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAWorkbookMailNote)) { $_attachNotice = [string]$script:RAWorkbookMailNote + $_attachNotice }
     # #1604: ONE line when Microsoft Defender XDR is not in this tenant -- which reports do not apply (information, never 'Failed:')
     try { $_attachNotice += [string](Get-RASourceNotProvisionedMailHtml -Notes $script:RAReportNotes) } catch { }
+    # the accounts the reports on unused accounts leave out because their last sign-in is not known, by number
+    try { $_attachNotice += [string](Get-RAUnknownSignInMailHtml -Notes $script:RAReportNotes) } catch { }
 
     $aiEnabled = [bool]$global:BuildSummaryByAI -and -not $script:_RATopListsOnly   # #1304: not built this run = not in the mail
 
@@ -10392,14 +10499,18 @@ if ([bool]$global:Report_SendMail -eq $true) {
     if ($__mailRes.Sent) {
         if ($__mailSettings.Mode -eq 'sharedMailbox') { Write-Ok ("mail sent from the shared mailbox {0} (Microsoft Graph accepted it)" -f $__mailSettings.SharedMailbox) }
         else { Write-Ok "mail sent (NOTE: SMTP 250 OK only proves the relay accepted the message -- verify actual delivery in your SMTP provider's activity log + the recipient's junk folder)" }
+        if (@($__mailRes.Refused).Count) { Write-Warn2 ("mail: these addresses refused it, everybody else has it: {0}. Correct them in the settings; this mail is not sent to them again." -f (@($__mailRes.Refused) -join ', ')) }
+    } elseif ($__mailRes.Doubt) {
+        Write-Warn2 ("mail: the mail server did not answer, so it is not known if this mail arrived. It is not sent again, so nobody gets it twice ({0})." -f $__mailRes.Error)
     } else {
         Write-Err2 ("mail FAILED: {0}. Engine continues (mail is non-fatal). This mail is not sent again by itself: a retry or restart of this step in the same pipeline run sends it; the next pipeline run sends its own, newer mail. Fix the cause." -f $__mailRes.Error)
     }
+    Write-SIMailNotDelivered -Invoke $__mailRec.Invoke -To $to -Subject $subject
     # the send record: sent, or back to waiting (a retry / restart of this step in the SAME pipeline run sends it -- the key
     # is per pipeline run, so the next pipeline run does not; a hold gives its try back)
     if ($__mailRec.Claimed) {
         $__held = [bool]($__mailRes.PSObject.Properties['Held'] -and "$($__mailRes.Held)".Trim())
-        $null = Exit-SIMailSendRecord -Invoke $__mailRec.Invoke -Key $__mailRec.Key -By $__mailRec.By -As $(if ($__mailRes.Sent) { 'sent' } else { 'waiting' }) -Reason ([string]$__mailRes.Error) -Held:$__held -What 'mail: the Risk Analysis mail of this run' -Log $__recLog
+        $null = Exit-SIMailSendRecord -Invoke $__mailRec.Invoke -Key $__mailRec.Key -By $__mailRec.By -As $(if ($__mailRes.Sent -or $__mailRes.Doubt) { 'sent' } else { 'waiting' }) -Reason ([string]$__mailRes.Error) -Held:$__held -What 'mail: the Risk Analysis mail of this run' -Log $__recLog
     }
     }
 }
@@ -10420,6 +10531,11 @@ if ($null -ne $script:_RAEndFailure) {
 }
 # #774: a Detailed run that will skip its findings (SI_Finding_CL) says so loudly and on the run record -- a warning, never
 # a changed exit (no blocking guard); the data sync fills the findings per CI from the database.
+$script:RAExemptionRunNote = ''
+if ($script:RAStreamOn -and $null -ne $script:RAStream) {
+    $script:RAExemptionRunNote = [string](Get-RAExemptionByNameNote -Invoke $script:RAStream.Invoke)
+    if ($script:RAExemptionRunNote) { Write-Warn2 $script:RAExemptionRunNote }
+}
 $script:RAFindingsRunNote = ''
 try {
     . (Join-Path $PSScriptRoot '_shared/RA-Findings.ps1')

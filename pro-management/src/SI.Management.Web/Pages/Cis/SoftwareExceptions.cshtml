@@ -75,14 +75,14 @@ else if (!Model.TableMissing)
                 <tbody>
                     @foreach (var r in Model.Rows)
                     {
-                        <tr data-sw-row="@r.Id" data-state="@(r.Removed ? "undone" : "active")">
+                        <tr data-sw-row="@r.Id" data-state="@(r.Removed ? "undone" : r.InForce ? "active" : "merged")">
                             <td><a href="/Cis/Detail?id=@Uri.EscapeDataString(r.CiId)">@r.CiId</a></td>
                             <td class="mono">@r.RuleId</td>
                             <td class="mono">@r.Software</td>
                             <td class="wrap">@r.Reason</td>
                             <td>@r.SetBy</td>
                             <td data-value="@LocalTime.Iso(r.SetAt)">@Fmt.Time(r.SetAt)</td>
-                            <td><span class="badge @(r.Removed ? "bad" : "good")">@r.StateText</span>@if (r.Removed) { <div class="hint">by @r.RemovedBy, @Fmt.Time(r.RemovedAt): @r.RemovedReason</div> }</td>
+                            <td><span class="badge @(r.Removed ? "bad" : r.InForce ? "good" : "warn")">@r.StateText</span>@if (!r.Removed && r.MergedInto is { } into) { <div class="hint">The server is now part of <a href="/Cis/Detail?id=@Uri.EscapeDataString(into)">@into</a>. Mark the detection there if it is still wrong.</div> }@if (r.Removed) { <div class="hint">by @r.RemovedBy, @Fmt.Time(r.RemovedAt): @r.RemovedReason</div> }</td>
                         </tr>
                     }
                 </tbody>

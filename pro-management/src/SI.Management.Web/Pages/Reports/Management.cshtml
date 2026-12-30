@@ -31,7 +31,11 @@ else
                                 <td>@string.Join(", ", new[] { r.Kpi ? "Risk Analysis KPI" : null, r.Domains ? "risk by domain" : null, r.Timeline ? "timeline" : null, r.Presentation ? "PowerPoint attached" : null }.Where(x => x is not null))</td>
                                 <td>@MgmtSchedule.Describe(r)</td>
                                 <td data-utc>@(r.Enabled ? Fmt.When(MgmtSchedule.NextSlot(r, Model.Now)) : "–")</td>
-                                <td data-utc>@(r.LastSentAt is { } s ? Fmt.When(s) + " (" + r.LastPeriodKey + ")" : "never")</td>
+                                <td data-utc>@if (Model.NotSent.TryGetValue(r.Id, out var ns))
+                                {
+                                    <span class="badge bad" data-mgmt-not-sent>not sent</span> <span>to @ns.To. @ns.Why</span>@if (User.IsAdmin()) { <text> </text><a href="/Admin/Settings/Email#not-sent">Try again</a> }<br />@(r.LastSentAt is { } q ? "Made " + Fmt.When(q) + " (" + r.LastPeriodKey + ")" : "")
+                                }
+                                else { @(r.LastSentAt is { } s ? Fmt.When(s) + " (" + r.LastPeriodKey + ")" : "never") }</td>
                                 <td class="wrap">@string.Join(", ", r.Recipients)</td>
                                 <td class="nowrap">
                                     <a href="?handler=Preview&amp;id=@r.Id" target="mgmt-preview" data-mgmt-preview>Preview</a>

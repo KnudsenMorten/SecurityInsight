@@ -19,6 +19,7 @@
     Offline (Graph is a fake; the SQL block needs the runner's SQL Server). PS 7.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }

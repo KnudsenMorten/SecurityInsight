@@ -209,6 +209,7 @@ public static partial class DocumentValidator
             {
                 var kind = k is IDictionary<object, object> km ? S(km, "kind") : null;
                 if (kind is null || !RuleKinds.Contains(kind)) why.Add($"detection '{did}': '{kind}' is not a detection kind the engine knows");
+                if (k is IDictionary<object, object> pm) why.AddRange(ItemValidator.PatternProblems(pm).Select(x => $"detection '{did}': {x}"));
             }
             if (dm.TryGetValue("set", out var set) && set is IDictionary<object, object> sm && sm.TryGetValue("Tier", out var t) && t is not null)
                 if (!int.TryParse(t.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) || n < 0 || n > 3)

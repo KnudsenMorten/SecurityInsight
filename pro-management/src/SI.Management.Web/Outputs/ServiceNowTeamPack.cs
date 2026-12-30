@@ -140,7 +140,7 @@ public sealed class ServiceNowTeamPack(OutputRowPreview items, OutputMapStore ma
         var target = TargetOf(e.Output) ?? throw new ArgumentException($"'{e.Output}' is not a ServiceNow output");
         OutputMapView? map = null;
         try { map = await maps.LoadAsync(e.Output, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read", e.Output); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read", e.Output); SI.Management.Web.Data.ExportSession.CouldNotRead("The output's columns and filter could not be read from the Pro database, so it is not known what would be sent."); }
         var columns = map is null ? ScopeExport.Fallback : map.Columns.Where(c => !c.Removed).Select(c => c.InForce).ToList();
         JsonObject? mapFilter = null;
         try { if (map?.FilterJson is { } fj) mapFilter = JsonNode.Parse(fj) as JsonObject; } catch (JsonException) { mapFilter = null; }

@@ -192,9 +192,9 @@ Describe 'the minimum, the start size and LOWERING (7 quiet runs, one step, neve
         (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band medium -Current (Cur 2 4)).To | Should -Be '4/8'
         (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band small -Current (Cur 2 4)).Action | Should -Be 'keep'
     }
-    It '7 quiet runs that fit the step below with 2 x headroom: ONE step down; 6 are not enough' {
+    It '7 quiet runs that fit the step below with 2 x headroom: said, and the size stays (this version never makes a job smaller)' {
         $d = Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 2 4) -Runs @(New-Runs 7 0.4)
-        $d.Action | Should -Be 'lower'; $d.To | Should -Be '1/2' -Because 'one step at a time'
+        $d.Action | Should -Be 'keep'; $d.To | Should -Be '2/4'; $d.Line | Should -Match '1/2 would fit, but this version never makes a job smaller'
         (Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 2 4) -Runs @(New-Runs 6 0.4)).Action | Should -Be 'keep'
     }
     It 'a peak that needs the size (2 x peak above the step below), a failed run, or a run not measured: never lowered' {
@@ -209,7 +209,7 @@ Describe 'the minimum, the start size and LOWERING (7 quiet runs, one step, neve
         (Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 0.5 1) -Runs @(New-Runs 9 0.1)).Action | Should -Be 'keep'
         (Get-SISizingJobDecision -JobName 'caj-si-mail' -Class light -Current (Cur 2 4) -Runs @(New-Runs 9 0.1)).Action | Should -Be 'keep'
         (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band large -Current (Cur 4 8) -Runs @(New-Runs 9 0.5)).Action | Should -Be 'keep'
-        (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band medium -Current (Cur 4 8) -Runs @(New-Runs 9 0.5)).To | Should -Be '2/4'
+        (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band medium -Current (Cur 4 8) -Runs @(New-Runs 9 0.5)).To | Should -Be '4/8'
         $mark = Format-SISizingStateTag -Cpu 2 -MemGi 4 -AtUtc $script:T0.AddHours(-4)
         (Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 2 4) -Runs @(New-Runs 9 0.2) -StateTag $mark).Action | Should -Be 'keep' -Because 'only 2 runs since the change'
     }
@@ -260,23 +260,24 @@ Describe 'the update applies the rule (Invoke-SISizingRule) -- read back, the ma
         @($r.Results)[0].Action | Should -Be 'failed'; @($r.Lines)[0] | Should -Match 'nothing is written over a size that is not known'
         @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }) | Should -BeNullOrEmpty
     }
-    It 'an EXISTING install reaches the new-install state: a tiny job at 2/4 goes 2/4 -> 1/2 -> 0.5/1 over two updates of 7 quiet measured runs each, read back' {
+    It 'an EXISTING install: a tiny job at 2/4 keeps it over updates with 7 quiet measured runs each; nothing is written' {
         $execs = @(1..8 | ForEach-Object { New-Exec ("r$_") ($_ * 2) })
         $pts = @(1..8 | ForEach-Object { @{ At = $script:T0.AddHours(-($_ * 2)).AddMinutes(5); MemGi = 0.2; Cpu = 0.05 } })
         $script:World = New-World -Jobs @((New-ArmJob 'caj-si-image-check' 2.0 '4Gi')) -Execs @{ 'caj-si-image-check' = $execs } -Metrics @{ 'caj-si-image-check' = (New-Metric $pts) }
         $r1 = Invoke-SISizingRule -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs @($script:World.Jobs.Values) -NowUtc $script:T0
-        @($r1.Results)[0].Action | Should -Be 'lowered'
-        [string]$script:World.Jobs['caj-si-image-check'].properties.template.containers[0].resources.memory | Should -Be '2.0Gi'
-        # a week later: 7 more quiet runs after the mark
+        @($r1.Results)[0].Action | Should -Be 'keep'
+        [string]$script:World.Jobs['caj-si-image-check'].properties.template.containers[0].resources.memory | Should -Be '4Gi'
+        # a week later: 7 more quiet runs
         $t1 = $script:T0.AddDays(7)
         $script:World.Execs['caj-si-image-check'] = @(1..8 | ForEach-Object { $s = $t1.AddHours(-$_); [pscustomobject]@{ name = "w$_"; properties = [pscustomobject]@{ status = 'Succeeded'; startTime = $s.ToString('o'); endTime = $s.AddMinutes(5).ToString('o') } } })
         $script:World.Metrics['caj-si-image-check'] = New-Metric @(1..8 | ForEach-Object { @{ At = $t1.AddHours(-$_).AddMinutes(2); MemGi = 0.2; Cpu = 0.05 } })
         $r2 = Invoke-SISizingRule -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs @($script:World.Jobs.Values) -NowUtc $t1
-        @($r2.Results)[0].Action | Should -Be 'lowered'
+        @($r2.Results)[0].Action | Should -Be 'keep'
         $res = $script:World.Jobs['caj-si-image-check'].properties.template.containers[0].resources
-        [double]$res.cpu | Should -Be 0.5; [string]$res.memory | Should -Be '1.0Gi'
+        [double]$res.cpu | Should -Be 2; [string]$res.memory | Should -Be '4Gi'
         $r3 = Invoke-SISizingRule -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Jobs @($script:World.Jobs.Values) -NowUtc $t1.AddDays(7)
-        @($r3.Results)[0].Action | Should -Be 'keep' -Because '0.5/1 is the tiny minimum: the new-install state'
+        @($r3.Results)[0].Action | Should -Be 'keep'
+        @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }) | Should -BeNullOrEmpty
     }
     It 'the update wires it: step 8g after the web app size, the tick fold after it, the record saved by the updater' {
         $h = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'setup\Invoke-SIContainerUpdate.ps1'))

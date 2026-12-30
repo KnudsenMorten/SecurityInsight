@@ -51,6 +51,9 @@ public static class JobSchedule
             "verification" => "Verification (data-collection gaps)",
             "schema-discovery" => "Schema discovery",
             "updater" => "Updates",
+            "image-check" => "Security updates",
+            "image-update" => "Microsoft image updates",
+            "support-query" => "Invardia support reads",
             "config-backup" => "Configuration backup",
             // SUPPORT-LINK-1 (framework, owner 2026-11-10): the customer's name of the telemetry job (caj-si-heartbeat)
             "heartbeat" => SupportLinkName,
@@ -105,6 +108,35 @@ public static class JobSchedule
         "job-requests" => new("Starts the job you ask for on these pages -- Run now, Stop, a template release, a mail sent now, and the pipeline job that applies a schedule change -- within a minute of your click, as SecurityInsight's collection identity. The web app only puts your request on a queue (it holds no right on any job); this job checks it (one of this install's jobs, only the values allowed for that job, not older than 15 minutes) and writes one line per request. Started only by its queue; never a step of the pipeline.", [], "the jobs you start on these pages"),
         _ => null,
     };
+
+    /// <summary>
+    /// PURE. The question before "Run now", in words an administrator reads: what the job does (the first two sentences of its
+    /// role, or the words here for a job without one) and roughly what happens. The title carries the job's plain name.
+    /// </summary>
+    public static string RunQuestion(string jobName, bool disabled)
+    {
+        var does = Key(jobName) switch
+        {
+            "updater" => "Looks for a newer version of SecurityInsight for this installation and installs it when there is one. The web app restarts during an update, so the pages can be away for a moment.",
+            "image-check" => "Looks for a security update for this installation and installs it when there is one.",
+            "image-update" => "Looks for newer Microsoft images for this installation and moves it to them.",
+            _ => Role(jobName) is { } r ? FirstSentences(r.Does, 2) : "",
+        };
+        return (does.Length > 0 ? does + " " : "")
+            + (disabled ? "It runs once now. It is switched off, and its own times stay off." : "It runs once now, next to its own times. You can follow the run on this page.");
+    }
+
+    private static string FirstSentences(string text, int count)
+    {
+        var at = -1;
+        for (var i = 0; i < count; i++)
+        {
+            var next = text.IndexOf(". ", at + 1, StringComparison.Ordinal);
+            if (next < 0) return text;
+            at = next;
+        }
+        return text[..(at + 1)];
+    }
 
     /// A job scheduled BEFORE a job it needs (on a daily schedule) reads yesterday's data -- the page warns.
     public static string[] RunsBeforeItsInputs(string jobName, IReadOnlyDictionary<string, int?> sortMinuteByKey)

@@ -28,7 +28,7 @@ public static class RemediationTaskSql
     /// The values of the task's kind (the finding field map's grouping kinds, and the bundled split).
     public static readonly IReadOnlyList<string> Kinds = ["security-update", "software-upgrade", "bundled-upgrade", "configuration", "cloud-recommendation", "identity-rule", "identity-review", "attack-path", "other"];
     public static readonly IReadOnlyList<string> States = ["open", "closed"];
-    public static readonly IReadOnlyList<string> ClosedWhy = ["fixed", "exempted", "asset retired", "report changed", "task changed"];
+    public static readonly IReadOnlyList<string> ClosedWhy = ["fixed", "exempted", "asset retired", "report changed", "left out", "task changed"];
     public static readonly IReadOnlyList<string> Severities = ["critical", "high", "medium", "low", "info"];
     public const string SeenNow = "this collection", SeenKept = "kept as it was";
     public static readonly IReadOnlyList<string> Seen = [SeenNow, SeenKept];
@@ -52,7 +52,7 @@ public static class RemediationTaskSql
 
     public static readonly GridSpec Tasks = GridSql.Check(new GridSpec("remediationtasks", "", $"""
 SELECT {Hex("f.TaskId")} AS TaskId, f.AssetKey, f.OwnerKey, COALESCE(f.AssetName, f.AssetKey, f.OwnerKey) AS AssetName, {ProDataSql.TierExpr("f.Tier")} AS Tier,
-       f.TaskName, f.Kind, f.State, f.ClosedWhy, f.Findings, f.Cves, f.HighestSeverity, f.MaxRiskScore, f.MaxWeightedRisk,
+       f.TaskName, f.Kind, f.State, f.ClosedWhy, f.LeftOutBy, f.Findings, f.Cves, f.HighestSeverity, f.MaxRiskScore, f.MaxWeightedRisk,
        f.Product, f.Version, f.Application, f.ApplicationVersion, f.ApplicationPaths, f.FirstSeen, f.LastSeen, f.ClosedAt, f.ReopenCount,
        CASE WHEN f.InThisCollection = 1 THEN N'{SeenNow}' ELSE N'{SeenKept}' END AS Seen,
        f.CiOwner, f.CiDepartment, d.Name AS Department, f.SecurityDomain,
@@ -80,6 +80,8 @@ WHERE f.CollectionId = {MarkedCollection}
         new("Channel", "Tool", Filter: GridFilter.Values),
         new("State", "State", Filter: GridFilter.Values),
         new("ClosedWhy", "Closed because", Filter: GridFilter.Values),
+        // the whole sentence of a task that closed because a list, a rule or a setting leaves out what it resolves
+        new("LeftOutBy", "Left out by", Hidden: true),
         new("Findings", "Findings", GridType.Number, GridFilter.Range),
         new("Cves", "CVEs", GridType.Number, GridFilter.Range),
         new("HighestSeverity", "Highest severity", Filter: GridFilter.Values, SortSql: SevSort),
@@ -145,7 +147,7 @@ WHERE f.CollectionId = {MarkedCollection}
         new("FindingKey", "Finding", Filter: GridFilter.Contains, Search: true),
         new("CveId", "CVE", Filter: GridFilter.Contains, Search: true),
         new("Title", "Title", Filter: GridFilter.Contains, Search: true),
-        new("Severity", "Severity", Filter: GridFilter.Values),
+        new("Severity", "Severity", Filter: GridFilter.Values, SortSql: SeverityOrder.SqlRank("g.[Severity]")),
         new("RiskScore", "Risk score", GridType.Number, GridFilter.Range),
         new("Version", "Version", Filter: GridFilter.Contains, Search: true),
         new("Application", "Application (bundles it)", Filter: GridFilter.Contains, Search: true),
@@ -188,7 +190,7 @@ JOIN sidata.Finding AS f ON f.CollectionId = l.CollectionId AND f.FindingId = l.
         Name = Tasks.Name + "@dept",
         Source = $"""
 SELECT {Hex("t.TaskId")} AS TaskId, t.AssetKey, t.OwnerKey, COALESCE(t.AssetName, t.AssetKey, t.OwnerKey) AS AssetName, {ProDataSql.TierExpr("s.Tier")} AS Tier,
-       t.TaskName, t.Kind, t.State, t.ClosedWhy, s.Findings, s.Cves,
+       t.TaskName, t.Kind, t.State, t.ClosedWhy, t.LeftOutBy, s.Findings, s.Cves,
        CASE s.SevRank WHEN 4 THEN N'critical' WHEN 3 THEN N'high' WHEN 2 THEN N'medium' WHEN 1 THEN N'low' ELSE N'info' END AS HighestSeverity,
        s.MaxRiskScore, s.MaxWeightedRisk,
        t.Product, t.Version, t.Application, t.ApplicationVersion, t.ApplicationPaths, t.FirstSeen, t.LastSeen, t.ClosedAt, t.ReopenCount,
@@ -313,7 +315,7 @@ WHERE t.CollectionId = {MarkedCollection}
             new("Kind", "Kind"),
             new("State", "State", SortSql: OpenFirstSort),
             new("ClosedWhy", "Closed because"),
-            new("HighestSeverity", "Highest severity"),
+            new("HighestSeverity", "Highest severity", SortSql: SevSort),
             new("MaxRiskScore", "Highest risk score", GridType.Number),
             new("Findings", "Findings", GridType.Number),
             new("AssetName", "Asset (CI)"),

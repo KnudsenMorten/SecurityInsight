@@ -71,7 +71,9 @@ Describe '#1624 the unknown ring: an identified caller''s every-ring field is ON
         (Resolve-SIUplinkFieldSwitch -Name 'X' -Value $null -EnvValue '' -Ring 2 -ConfirmedRings @(0, 1, 2, 3) -RingUnknownOn).On | Should -BeTrue
     }
     It 'every heartbeat field (each confirmed on every ring) is on for an identified install with no known ring' {
-        foreach ($f in (Get-SIHeartbeatFieldsContract).Names) {
+        # JobEnds waits for Invardia (framework JOB-ENDS-1, server first): off while its ring list is empty, held by SIv3-HeartbeatJobEnds
+        $waits = @('JobEnds' | Where-Object { -not @((Get-SIHeartbeatFieldsContract).ConfirmedRings[$_]).Count })
+        foreach ($f in @((Get-SIHeartbeatFieldsContract).Names | Where-Object { $_ -notin $waits })) {
             Test-SIUplinkEveryRing -Rings @((Get-SIHeartbeatFieldsContract).ConfirmedRings[$f]) | Should -BeTrue -Because "$f is taken on every ring"
             (Resolve-SIUplinkHeartbeatFieldSwitch -Field $f -Ring $null -Value $null -EnvValue '' -RingUnknownOn).On | Should -BeTrue -Because $f
         }

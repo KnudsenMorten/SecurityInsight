@@ -406,6 +406,25 @@
       "note": "An Azure resource no row names is Other -- never the raw ARM type: that stays in si_azure_resource_type (and si_asset_type_source)."
     },
     {
+      "id": "asset-type-role-domain-controller",
+      "source": "eg",
+      "field": "si_device_roles",
+      "match": "in",
+      "values": [
+        "domain_controller"
+      ],
+      "target": "si_asset_type",
+      "set": "Server",
+      "priority": 810,
+      "state": "enabled",
+      "when": {
+        "value": "windows_server",
+        "field": "si_os_platform",
+        "op": "eq"
+      },
+      "note": "A domain controller on Windows Server is a server, also when Defender's device type says workstation."
+    },
+    {
       "id": "asset-type-mde-workstation",
       "source": "mde",
       "field": "si_asset_type_source",

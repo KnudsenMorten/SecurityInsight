@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http;
 using SI.Management.Web.Audit;
 using SI.Management.Web.Auth;
 using SI.Management.Web.Changes;
+using SI.Management.Web.Guards;
 
 namespace SI.Management.Web.Settings;
 
@@ -21,6 +22,9 @@ public sealed record SettingsSaveResult(bool Ok, string Message, IReadOnlyDictio
 /// </summary>
 public sealed class SettingsSaver
 {
+    /// What the person reads when all safety checks would be switched off without the second yes.
+    public static readonly string AsksSecondYes = "this switches every safety check off, so it needs a second yes. Switch it off on " + SI.Management.Web.Navigation.NavModel.PathOf("/Admin/Guards", null) + ", which asks for it";
+
     private readonly SettingsCatalog _catalog;
     private readonly ISettingsStoreReader _reader;
     private readonly SettingsWriter _writer;
@@ -59,8 +63,10 @@ public sealed class SettingsSaver
                 if (!parityRead) { try { parity = _parity is null ? null : await _parity.ReadAsync(ct); parityRead = true; } catch (Exception ex) when (ex is not OperationCanceledException) { errors[s.Name] = "not switched on: the V1 parity record could not be read (" + ex.GetType().Name + ") -- try again"; continue; } }
                 if (V1Parity.Check(parity, true, form[V1Parity.ConfirmField + ":" + s.Name].LastOrDefault()) is { } gate) { errors[s.Name] = gate; continue; }
             }
-            var (_, refusal) = _writer.Prepare(write);
+            var (next, refusal) = _writer.Prepare(write);
             if (refusal is not null) { errors[s.Name] = refusal; continue; }
+            // all safety checks off: only with the second yes, whatever sent the form
+            if (GuardSwitches.SwitchesAllOff(s.Name, current?.ValueJson, next?.ValueJson) && form[GuardSwitches.ConfirmField].LastOrDefault() != GuardSwitches.SecondYes) { errors[s.Name] = AsksSecondYes; continue; }
             plans.Add((s, write with { ParityConfirm = form[V1Parity.ConfirmField + ":" + s.Name].LastOrDefault() }, current));
         }
 

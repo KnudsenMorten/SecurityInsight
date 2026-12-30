@@ -971,8 +971,9 @@ function New-SIUpdaterWebAppCopyBody {
 
 function Test-SIUpdaterSignInStart {
     <# PURE. An anonymous page request on -Fqdn is sent to the Microsoft Entra sign-in with redirect_uri
-       https://<fqdn>/signin-oidc (the web app's own address, not the old one). #>
-    param([Parameter(Mandatory)]$Probe, [Parameter(Mandatory)][string]$Fqdn)
+       https://<fqdn>/signin-oidc (the web app's own address, not the old one). -BuiltIn: the web app has Microsoft's built-in
+       sign-in, which comes back at /.auth/login/aad/callback. #>
+    param([Parameter(Mandatory)]$Probe, [Parameter(Mandatory)][string]$Fqdn, [switch]$BuiltIn)
     if ([int]$Probe.Status -notin @(301, 302, 303, 307, 308)) { return $false }
     $loc = [string]$Probe.Location
     if ($loc -notmatch '^https://login\.microsoftonline\.com/') { return $false }
@@ -982,7 +983,7 @@ function Test-SIUpdaterSignInStart {
         $pair = @($kv -split '=', 2)
         if ($pair.Count -eq 2 -and $pair[0] -eq 'redirect_uri') { $ru = [uri]::UnescapeDataString($pair[1].Replace('+', ' ')) }
     }
-    $ru -ieq ('https://{0}/signin-oidc' -f $Fqdn)
+    ($ru -ieq ('https://{0}/signin-oidc' -f $Fqdn)) -or ($BuiltIn -and $ru -ieq ('https://{0}/.auth/login/aad/callback' -f $Fqdn))
 }
 
 function New-SIUpdaterEnvPatchBody {
@@ -1203,6 +1204,8 @@ function Invoke-SIUpdaterWebAppMove {
             identity, settings, secrets re-read through ARM listSecrets, scale, ingress) and waited for -- made again from
             the old one on every update until the name is switched, so it never falls behind the old one;
           * its redirect URI https://<fqdn>/signin-oidc added to the sign-in app BESIDE the old one, as its owner, read back;
+          * a web app with Microsoft's built-in sign-in: that sign-in (authConfigs/current) put on the new one too, once its first
+            revision is ready, with its own return address /.auth/login/aad/callback;
           * read back: /healthz answers 200, and a request without a sign-in is sent to login.microsoftonline.com with the new
             redirect_uri;
           * a custom domain bound to the old web app: NOT moved -- said, and it stops here (the old app keeps serving);
@@ -1299,7 +1302,7 @@ function Invoke-SIUpdaterWebAppMove {
             if ($owned) {
                 $nf = & $fqdnOf $new; $of = if ($nf) { & $oldUriOf $nf } else { '' }
                 if ($of) {
-                    try { if (& $setUris @() @("https://$of/signin-oidc") "https://$of/signout-callback-oidc" "https://$nf/signout-callback-oidc") { $said.Add(("the old address's redirect URI was removed from the sign-in app (read back)")) } }
+                    try { if (& $setUris @() @("https://$of/signin-oidc", "https://$of/.auth/login/aad/callback") "https://$of/signout-callback-oidc" "https://$nf/signout-callback-oidc") { $said.Add(("the old address's redirect URI was removed from the sign-in app (read back)")) } }
                     catch { $said.Add(("the old address's redirect URI is still on the sign-in app ({0}) -- the next update removes it" -f $_.Exception.Message)) }
                 }
             }
@@ -1346,14 +1349,30 @@ function Invoke-SIUpdaterWebAppMove {
                 } until ([datetime]::UtcNow -gt $deadline -or $PollSeconds -le 0)
             } catch { $why = $_.Exception.Message }
             if (-not $ready) { return (& $out 'create-failed' ("{0}: {1} is not ready ({2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, $why) $why) }
+            # Microsoft's built-in sign-in is kept beside the web app (authConfigs), so the copy of the web app does not have it
+            $auth = $null
+            try { $auth = & $Arm 'GET' ((& $pathOf $OldName) + '/authConfigs/current') $null $true }
+            catch { return (& $out 'signin-failed' ("{0}: {1} runs, but how people sign in at {0} could not be read ({2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, $_.Exception.Message) ([string]$_.Exception.Message)) }
+            $builtIn = [bool]($auth -and $auth.properties -and $auth.properties.platform -and "$($auth.properties.platform.enabled)" -ieq 'true')
             # 2. its redirect URI beside the old one, as the owner
-            try { $null = & $setUris @("https://$fqdn/signin-oidc") @() '' '' }
+            try { $null = & $setUris @("https://$fqdn/signin-oidc"; if ($builtIn) { "https://$fqdn/.auth/login/aad/callback" }) @() '' '' }
             catch { return (& $out 'redirect-failed' ("{0}: {1} runs, but its redirect URI could not be added to the sign-in app ({2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, $_.Exception.Message) ([string]$_.Exception.Message)) }
+            # the same built-in sign-in on the new one, only now that its first revision is ready
+            if ($builtIn) {
+                try {
+                    $authPath = (& $pathOf $NewName) + '/authConfigs/current'
+                    $has = & $Arm 'GET' $authPath $null $true
+                    $same = $has -and ((ConvertTo-Json -InputObject $has.properties -Depth 60 -Compress) -ceq (ConvertTo-Json -InputObject $auth.properties -Depth 60 -Compress))
+                    if (-not $same) { $null = & $Arm 'PUT' $authPath ([ordered]@{ properties = $auth.properties }) $false }
+                } catch { return (& $out 'signin-failed' ("{0}: {1} runs, but Microsoft's built-in sign-in could not be put on it ({2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, $_.Exception.Message) ([string]$_.Exception.Message)) }
+            }
             # 3. read back: health, and the sign-in starts with the new address
             $hz = & $Probe ("https://$fqdn/healthz")
             if ([int]$hz.Status -ne 200) { return (& $out 'signin-failed' ("{0}: {1} does not answer its health check (HTTP {2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, [int]$hz.Status)) }
             $st = & $Probe ("https://$fqdn/")
-            if (-not (Test-SIUpdaterSignInStart -Probe $st -Fqdn $fqdn)) { return (& $out 'signin-failed' ("{0}: {1} does not send a request without a sign-in to the Microsoft sign-in with its own address (HTTP {2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, [int]$st.Status)) }
+            # the built-in sign-in takes a moment before it answers
+            for ($n = 0; $builtIn -and $n -lt 8 -and $PollSeconds -gt 0 -and -not (Test-SIUpdaterSignInStart -Probe $st -Fqdn $fqdn -BuiltIn); $n++) { Start-Sleep -Seconds $PollSeconds; $st = & $Probe ("https://$fqdn/") }
+            if (-not (Test-SIUpdaterSignInStart -Probe $st -Fqdn $fqdn -BuiltIn:$builtIn)) { return (& $out 'signin-failed' ("{0}: {1} does not send a request without a sign-in to the Microsoft sign-in with its own address (HTTP {2}) -- {0} keeps serving, the next update tries again" -f $OldName, $NewName, [int]$st.Status)) }
             # 4. what the update does not move by itself
             $domains = @()
             if ($old.properties.configuration.ingress -and $old.properties.configuration.ingress.PSObject.Properties['customDomains']) { $domains = @(@($old.properties.configuration.ingress.customDomains) | Where-Object { $_ } | ForEach-Object { [string]$_.name } | Where-Object { $_ }) }
@@ -1422,7 +1441,7 @@ function Invoke-SIUpdaterWebAppMove {
         } catch { return (& $out 'delete-failed' ("{0} serves and the install names it; {1} could not be removed yet ({2}) -- the next update removes it" -f $NewName, $OldName, $_.Exception.Message) ([string]$_.Exception.Message)) }
         $tail = ''
         if ($oldFqdn -and $owned) {
-            try { $null = & $setUris @() @("https://$oldFqdn/signin-oidc") "https://$oldFqdn/signout-callback-oidc" $(if ($newFqdn) { "https://$newFqdn/signout-callback-oidc" } else { '' }); $tail = '; its redirect URI was removed from the sign-in app (read back)' }
+            try { $null = & $setUris @() @("https://$oldFqdn/signin-oidc", "https://$oldFqdn/.auth/login/aad/callback") "https://$oldFqdn/signout-callback-oidc" $(if ($newFqdn) { "https://$newFqdn/signout-callback-oidc" } else { '' }); $tail = '; its redirect URI was removed from the sign-in app (read back)' }
             catch { $tail = ('; its redirect URI is still on the sign-in app ({0}) -- the next update removes it' -f $_.Exception.Message) }
         }
         & $out 'moved' ("{0} moved to {1}: {1} serves (healthy, signs in with its own address), the install record and the heartbeat name it, {0} was removed{2}" -f $OldName, $NewName, $tail)

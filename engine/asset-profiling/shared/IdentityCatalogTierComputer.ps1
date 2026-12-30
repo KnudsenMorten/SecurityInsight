@@ -485,6 +485,7 @@ function Get-SITierFromEntraRoles {
     foreach ($r in $Roles) { if ($script:SICatalog_EntraRoles_Tier0 -contains $r) { return 0 } }
     foreach ($r in $Roles) { if ($script:SICatalog_EntraRoles_Tier1 -contains $r) { return 1 } }
     foreach ($r in $Roles) { if ($script:SICatalog_EntraRoles_Tier2 -contains $r) { return 2 } }
+    if (@($Roles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not ($script:SICatalog_EntraRoles_Tier3 -contains $_) }).Count) { return 2 }      # one that nobody knows, also beside a known low one
     foreach ($r in $Roles) { if ($script:SICatalog_EntraRoles_Tier3 -contains $r) { return 3 } }
     if ($Roles -and $Roles.Count -gt 0) { return 2 }
     return $null
@@ -495,6 +496,7 @@ function Get-SITierFromEntraAPIPerms {
     foreach ($p in $Perms) { if ($script:SICatalog_APIPerms_Tier0.Contains($p)) { return 0 } }
     foreach ($p in $Perms) { if ($script:SICatalog_APIPerms_Tier1.Contains($p)) { return 1 } }
     foreach ($p in $Perms) { if ($script:SICatalog_APIPerms_Tier2.Contains($p)) { return 2 } }
+    if (@($Perms | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not ($script:SICatalog_APIPerms_Tier3.Contains($_)) }).Count) { return 2 }      # one that nobody knows, also beside a known low one
     foreach ($p in $Perms) { if ($script:SICatalog_APIPerms_Tier3.Contains($p)) { return 3 } }
     if ($Perms -and $Perms.Count -gt 0) { return 2 }
     return $null
@@ -519,6 +521,7 @@ function Get-SITierFromAzureRoles {
     foreach ($r in $Roles) { if ($script:SICatalog_AzureRoles_Tier0 -contains $r) { return 0 } }
     foreach ($r in $Roles) { if ($script:SICatalog_AzureRoles_Tier1 -contains $r) { return 1 } }
     foreach ($r in $Roles) { if ($script:SICatalog_AzureRoles_Tier2 -contains $r) { return 2 } }
+    if (@($Roles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not ($script:SICatalog_AzureRoles_Tier3 -contains $_) }).Count) { return 2 }      # one that nobody knows, also beside a known low one
     foreach ($r in $Roles) { if ($script:SICatalog_AzureRoles_Tier3 -contains $r) { return 3 } }
     if ($Roles -and $Roles.Count -gt 0) { return 2 }
     return $null

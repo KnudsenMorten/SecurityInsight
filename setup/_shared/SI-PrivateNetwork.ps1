@@ -141,7 +141,8 @@ function Get-SIPnArmList {
         if (-not $page) { break }
         foreach ($v in @(Get-SIPnProp $page @('value'))) { if ($null -ne $v) { $items.Add($v) } }
         $nl = [string](Get-SIPnProp $page @('nextLink'))
-        $next = if ($nl) { $nl -replace '^https://management\.azure\.com', '' } else { '' }
+        $next = if ($nl) { $nl -replace '(?i)^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', '' } else { '' }
+        if ($next -and -not $next.StartsWith('/')) { throw 'the list could not be read whole: its next part is at another address than Azure Resource Manager' }
     }
     $items.ToArray()
 }
@@ -713,6 +714,19 @@ function Get-SIPublicAccessCloseBody {
     }
 }
 
+function Get-SIPublicAccessRulesTakenOut {
+    <# PURE. The customer's own rules in the firewall of a Key Vault that closing it takes out (a private install has no exceptions):
+       the addresses and the networks, as text. '' = there are none. #>
+    param([Parameter(Mandatory)][string]$Kind, $Resource)
+    if ($Kind -ne 'vault') { return '' }
+    $ip = @(@(Get-SIPnProp $Resource @('properties', 'networkAcls', 'ipRules')) | Where-Object { $_ } | ForEach-Object { [string](Get-SIPnProp $_ @('value')) } | Where-Object { $_ })
+    $net = @(@(Get-SIPnProp $Resource @('properties', 'networkAcls', 'virtualNetworkRules')) | Where-Object { $_ } | ForEach-Object {
+                $id = ([string](Get-SIPnProp $_ @('id'))).TrimEnd('/') -split '/'
+                if ($id.Count -ge 3) { '{0}/{1}' -f $id[-3], $id[-1] } elseif ($id[-1]) { $id[-1] } })
+    $parts = @(); if ($ip.Count) { $parts += 'addresses ' + ($ip -join ', ') }; if ($net.Count) { $parts += 'networks ' + ($net -join ', ') }
+    $parts -join '; '
+}
+
 function Test-SIPublicAccessReopen {
     <# PURE. Would putting -Before back OPEN the public endpoint of a resource of -Kind? (publicNetworkAccess Enabled or not
        set -- Azure's default is Enabled -- or a firewall that allows by default.) The never-reopen guard asks this. #>
@@ -726,7 +740,8 @@ function Test-SIPublicAccessReopen {
 }
 
 function Set-SIPublicAccess {
-    <# Closes (or, with -Before, puts back) the public endpoint of -ResourceId, READ BACK. Returns @{ Ok; Line; Action }.
+    <# Closes (or, with -Before, puts back) the public endpoint of -ResourceId, READ BACK. Returns @{ Ok; Line; Action }. A change that Azure refuses is
+       an answer too (Ok = $false, the door by name and how it stands now), so the other doors are still done and each is said.
        NEVER-REOPEN GUARD (owner 2026-10-19: "when we say it is private, it stays that way"): a -Before that would open the
        endpoint again is REFUSED (nothing is sent) unless -AllowReopen is given -- and only the cut-over's rollback passes
        it, and only on the customer's own -ReopenPublicAccess. No support step, no setup re-run, no updater ever does. #>
@@ -739,21 +754,36 @@ function Set-SIPublicAccess {
     if ($Before -and -not $AllowReopen -and (Test-SIPublicAccessReopen -Kind $kind -Before $Before)) {
         return @{ Ok = $false; Action = 'refused'; Line = ('{0}: its public endpoint STAYS CLOSED -- putting it back would open it, and a private install stays private (only the customer''s own decision to leave private networking, -ReopenPublicAccess, opens it)' -f $name) }
     }
-    $have = & $Arm 'GET' $path $null
+    $short = { param($e) $t = ("$e" -split "`n")[0].Trim().TrimEnd('.'); if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; $t }
+    try { $have = & $Arm 'GET' $path $null }
+    catch { return @{ Ok = $false; Action = 'none'; Line = ('{0}: it could not be read, so it is not known whether its public endpoint is open or closed, and nothing was changed ({1})' -f $name, (& $short $_.Exception.Message)) } }
     if (-not $have) { return @{ Ok = $false; Action = 'none'; Line = ('{0} was not found' -f $name) } }
     if ($Before) {
         $body = [ordered]@{ properties = [ordered]@{} }
         foreach ($k in $Before.Keys) { if ($null -ne $Before[$k] -and "$($Before[$k])" -ne '') { $body.properties[$k] = $Before[$k] } }
-        $null = & $Arm 'PATCH' $path $body
+        # never set before = open (Azure's default, Test-SIPublicAccessReopen above says the same): left out of the change it would stay closed
         $want = [string]$Before['publicNetworkAccess']
-        $back = Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 12 -Test { param($o) -not $want -or [string](Get-SIPnProp $o @('properties', 'publicNetworkAccess')) -eq $want }
-        return @{ Ok = $true; Action = 'restore'; Line = ('{0}: its public endpoint is back as it was (read back: {1})' -f $name, [string](Get-SIPnProp $back @('properties', 'publicNetworkAccess'))) }
+        if (-not $want) { $want = 'Enabled'; $body.properties['publicNetworkAccess'] = $want }
+        try { $null = & $Arm 'PATCH' $path $body }
+        catch { return @{ Ok = $false; Action = 'restore'; Line = ('{0}: its public endpoint is NOT back as it was: Azure refused the change ({1}). Run the same command again, or set it on the resource in the Azure portal under Networking' -f $name, (& $short $_.Exception.Message)) } }
+        $back = Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 12 -Test { param($o) [string](Get-SIPnProp $o @('properties', 'publicNetworkAccess')) -eq $want }
+        $now = [string](Get-SIPnProp $back @('properties', 'publicNetworkAccess'))
+        if ($now -ne $want) { return @{ Ok = $false; Action = 'restore'; Line = ('{0}: its public endpoint is NOT back as it was: Azure shows {1}, it was {2}. Run the same command again, or set it on the resource in the Azure portal under Networking' -f $name, $(if ($now) { $now } else { 'nothing' }), $want) } }
+        return @{ Ok = $true; Action = 'restore'; Line = ('{0}: its public endpoint is back as it was (read back: {1})' -f $name, $now) }
     }
     if (Test-SIPublicAccessClosed -Kind $kind -Resource $have) { return @{ Ok = $true; Action = 'none'; Line = ('{0}: its public endpoint is already closed' -f $name) } }
-    $null = & $Arm 'PATCH' $path (Get-SIPublicAccessCloseBody -Kind $kind -Resource $have)
+    $rulesOut = Get-SIPublicAccessRulesTakenOut -Kind $kind -Resource $have
+    try { $null = & $Arm 'PATCH' $path (Get-SIPublicAccessCloseBody -Kind $kind -Resource $have) }
+    catch {
+        $why = & $short $_.Exception.Message
+        # an answer that got lost: how the door stands now is read, never guessed
+        $now = $null; try { $now = & $Arm 'GET' $path $null } catch { $now = $null }
+        if (-not $now) { return @{ Ok = $false; Action = 'close'; Line = ('{0}: the change that closes its public endpoint failed and it could not be read afterwards, so take it as open ({1})' -f $name, $why) } }
+        if (-not (Test-SIPublicAccessClosed -Kind $kind -Resource $now)) { return @{ Ok = $false; Action = 'close'; Line = ('{0}: its public endpoint is STILL OPEN, because Azure refused to close it ({1})' -f $name, $why) } }
+    }
     $back = Read-SIPnBack -Arm $Arm -Path $path -Sleep $Sleep -Tries 12 -Test { param($o) Test-SIPublicAccessClosed -Kind $kind -Resource $o }
     $ok = Test-SIPublicAccessClosed -Kind $kind -Resource $back
-    @{ Ok = [bool]$ok; Action = 'close'; Line = $(if ($ok) { '{0}: its public endpoint is closed{1} (read back)' -f $name, $(if ($kind -eq 'vault') { ' (public access disabled; its firewall denies, trusted Microsoft services allowed)' } else { '' }) } else { '{0}: its public endpoint still reads open after the change' -f $name }) }
+    @{ Ok = [bool]$ok; Action = 'close'; Line = $(if ($ok) { '{0}: its public endpoint is closed{1} (read back)' -f $name, $(if ($kind -eq 'vault') { ' (public access disabled; its firewall denies, trusted Microsoft services allowed)' } else { '' }) } else { '{0}: its public endpoint still reads open after the change' -f $name }) + $(if ($rulesOut) { '. Your own rules were taken out of its firewall, because a private installation has no exceptions: {0}. What came in through them now needs your network' -f $rulesOut } else { '' }) }
 }
 
 # ============================================================================================================== REGISTRY SKU
@@ -1502,9 +1532,53 @@ function Get-SIInstallPrivateState {
     @{ Private = $true; EnvironmentId = $envId; SubnetId = $sn; VnetId = ($sn -replace '(?i)/subnets/[^/]+$', '') }
 }
 
+function Get-SIUpdateOpenDoors {
+    <# READ ONLY. The doors of a private install that an update does not close itself: the database server, the Key Vault and the storage account
+       behind the install's own private endpoints (pe-si-sql, pe-si-vault, pe-si-blob). One that somebody opened by hand is named, and so is one
+       that can't be read. Nothing is closed here: setup does that, after it has checked the way in from inside. An endpoint that is not there = that
+       resource is not part of this install. Returns @{ Open (names); Unread (names); Lines }. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupId)
+    $open = New-Object System.Collections.Generic.List[string]; $unread = New-Object System.Collections.Generic.List[string]; $lines = New-Object System.Collections.Generic.List[string]
+    $words = [ordered]@{ sql = 'the database server'; vault = 'the Key Vault'; blob = 'the storage account' }
+    foreach ($k in $words.Keys) {
+        $what = $words[$k]
+        try {
+            $pe = & $Arm 'GET' ('{0}/providers/Microsoft.Network/privateEndpoints/{1}{2}?api-version={3}' -f $ResourceGroupId.TrimEnd('/'), (Get-SIPrivateNetworkNames).EndpointPrefix, $k, $script:SIPnNetApi) $null
+            if (-not $pe) { continue }
+            $id = @(@(Get-SIPnProp $pe @('properties', 'privateLinkServiceConnections')) + @(Get-SIPnProp $pe @('properties', 'manualPrivateLinkServiceConnections')) | ForEach-Object { [string](Get-SIPnProp $_ @('properties', 'privateLinkServiceId')) } | Where-Object { $_ })[0]
+            $kind = Get-SIPublicAccessKind $id
+            if (-not $kind) { throw 'its private endpoint does not say which resource it belongs to' }
+            $what = '{0} {1}' -f $words[$k], ($id.TrimEnd('/') -split '/')[-1]
+            $r = & $Arm 'GET' ('{0}?api-version={1}' -f $id.TrimEnd('/'), (Get-SIPublicAccessApi $kind)) $null
+            if (-not $r) { throw 'it was not found' }
+            if ([string](Get-SIPnProp $r @('properties', 'publicNetworkAccess')) -in 'Disabled', 'SecuredByPerimeter') { continue }
+            $open.Add($what)
+            $lines.Add(('{0}: its public endpoint is open to the internet, and this is a private install. An update does not close it: run the setup command again from a machine in your network, or set public network access to Disabled in the Azure portal under Networking' -f $what))
+        } catch {
+            $unread.Add($what)
+            $lines.Add(('{0}: it is not known whether its public endpoint is closed, because it could not be read ({1}). Look at it in the Azure portal under Networking' -f $what, ("$($_.Exception.Message)" -split "`n")[0].Trim().TrimEnd('.')))
+        }
+    }
+    @{ Open = $open.ToArray(); Unread = $unread.ToArray(); Lines = $lines.ToArray() }
+}
+
 function Invoke-SIUpdatePrivateRegistry {
+    <# THE UPDATER'S CALL: the container registry of a private install is made private (Invoke-SIUpdatePrivateRegistryStep, see there), and the
+       install's other doors are looked at (Get-SIUpdateOpenDoors): an open one makes Ok and Closed $false, one that can't be read makes Closed
+       $false. Same parameters and answer. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][string]$RegistryId,
+          [scriptblock]$Resolve, [switch]$WhatIf, [switch]$AdminHandled, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $r = Invoke-SIUpdatePrivateRegistryStep @PSBoundParameters
+    if (-not $r.Private) { return $r }
+    $d = Get-SIUpdateOpenDoors -Arm $Arm -ResourceGroupId $ResourceGroupId
+    if ($d.Lines.Count) { $r.Lines = @($r.Lines) + @($d.Lines); $r.Closed = $false }
+    if ($d.Open.Count) { $r.Ok = $false }
+    $r
+}
+
+function Invoke-SIUpdatePrivateRegistryStep {
     <#
-        THE UPDATER'S CALL (framework installer rule 11, general since 2026-11-04: made, recovered OR FOUND, every resource
+        THE REGISTRY PART OF THE UPDATER'S CALL (framework installer rule 11, general since 2026-11-04: made, recovered OR FOUND, every resource
         of a private install ends private, read back; the owner the same day: "if we have leftovers that are wrong, then we
         must handle that" -- existing installs reach the new-install state through the updater). Runs INSIDE the install's
         environment, so it checks name resolution from where the jobs pull. For a PRIVATE install only (Get-SIInstallPrivateState);
@@ -2031,6 +2105,8 @@ function Get-SIPrivateEgressHosts {
                 (& $h 'graph.microsoft.com' 'Microsoft Graph (identities, mail)')
                 (& $h 'api.securitycenter.microsoft.com' 'Microsoft Defender for Endpoint')
                 (& $h 'api.security.microsoft.com' 'Microsoft Defender XDR')
+                (& $h 'api.securityplatform.microsoft.com' 'reports over the data lake of Microsoft Sentinel (only when it is used)' $false)
+                (& $h 'outlook.office365.com' 'the button Set up mail in the web app (Exchange Online)')
                 (& $h 'api.loganalytics.io' 'Log Analytics queries')
                 (& $h '*.ods.opinsights.azure.com' 'Log Analytics')
                 (& $h '*.ingest.monitor.azure.com' 'Azure Monitor data ingestion')
@@ -2641,7 +2717,7 @@ function ConvertTo-B64Url([byte[]]$B) { [Convert]::ToBase64String($B).TrimEnd('=
 
 function Find-Tenant {
     if ("$TenantId".Trim()) { return "$TenantId".Trim() }
-    try { $null = Invoke-RestMethod -Method GET -Uri "$Arm/subscriptions/$(Get-Sub $(if ($HubId) { $HubId } else { $SpokeId }))?api-version=2022-12-01" -ErrorAction Stop } catch {
+    try { $null = Invoke-RestMethod -Method GET -Uri "$Arm/subscriptions/$(Get-Sub $(if ($HubId) { $HubId } else { $SpokeId }))?api-version=2022-12-01" -TimeoutSec 100 -ErrorAction Stop } catch {
         $h = ''; try { $h = "$($_.Exception.Response.Headers['WWW-Authenticate'])" } catch { }
         if (-not $h) { try { $h = (@($_.Exception.Response.Headers.WwwAuthenticate) | ForEach-Object { "$_" }) -join ', ' } catch { } }
         if ($h -match 'authorization_uri="?https://login\.(?:windows\.net|microsoftonline\.com)/([0-9a-fA-F-]{36})') { return $Matches[1] }
@@ -2679,18 +2755,29 @@ function Get-ArmToken([string]$Tenant) {
     $kv = @{}; foreach ($p in ($query -split '&')) { $k, $v = $p -split '=', 2; $kv[$k] = if ($null -ne $v) { [uri]::UnescapeDataString(($v -replace '\+', ' ')) } else { '' } }
     if ($kv['error']) { throw "Sign-in failed: $($kv['error']) -- $($kv['error_description'])" }
     if ($kv['state'] -ne $state -or -not $kv['code']) { throw 'The sign-in answer did not match this request -- run the script again.' }
-    $r = Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -Body @{
+    $r = Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/token" -TimeoutSec 100 -ContentType 'application/x-www-form-urlencoded' -Body @{
         client_id = $SignInClientId; grant_type = 'authorization_code'; code = $kv['code']; redirect_uri = $redirect; code_verifier = $verifier; scope = $scope }
     "$($r.access_token)"
 }
 
 function Invoke-Arm([string]$Method, [string]$Path, $Body = $null, [switch]$NotFoundOk) {
-    $p = @{ Method = $Method; Uri = ($Arm + $Path); Headers = @{ Authorization = "Bearer $Token" }; ErrorAction = 'Stop' }
+    $p = @{ Method = $Method; Uri = ($Arm + $Path); Headers = @{ Authorization = "Bearer $Token" }; TimeoutSec = 100; ErrorAction = 'Stop' }
     if ($null -ne $Body) { $p.ContentType = 'application/json'; $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10 -Compress)) }
-    try { Invoke-RestMethod @p } catch {
-        $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
-        if ($NotFoundOk -and $code -eq 404) { return $null }
-        throw "$Method $Path -> HTTP $code $($_.ErrorDetails.Message)"
+    # busy (429), a fault at Azure (5xx) or no answer: tried again, three times at most (every call here is a GET or a PUT that may go twice)
+    for ($try = 1; ; $try++) {
+        try { return (Invoke-RestMethod @p) } catch {
+            $err = $_; $code = 0; $wait = 0
+            try { $code = [int]$err.Exception.Response.StatusCode } catch { $code = 0 }
+            if ($NotFoundOk -and $code -eq 404) { return $null }
+            if ($try -lt 4 -and ($code -eq 0 -or $code -eq 429 -or $code -ge 500)) {
+                try { $wait = [int]$err.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds } catch { $wait = 0 }
+                if (-not $wait) { try { $wait = [int]"$(@($err.Exception.Response.Headers['Retry-After'])[0])" } catch { $wait = 0 } }
+                if ($wait -le 0) { $wait = 5 * $try }
+                if ($wait -le 300) { Start-Sleep -Seconds $wait; continue }
+            }
+            $why = "$($err.ErrorDetails.Message)"; if (-not $why) { $why = "$($err.Exception.Message)" }
+            throw "$Method $Path -> $(if ($code) { "HTTP $code" } else { 'no answer' }) $why$(if ($wait -gt 300) { " -- Azure asks to wait $([int][Math]::Ceiling($wait / 60)) minutes: run the script again after that" })"
+        }
     }
 }
 
@@ -3207,8 +3294,11 @@ function Invoke-SIPrivateNetworkEndpoints {
     if (-not $Arm) { $Arm = { param([string]$Method, [string]$Path, $Body) if ($Method -eq 'GET') { Invoke-SIArm -Path $Path -AllowNotFound } else { Invoke-SIArm -Method $Method -Path $Path -Body $Body } } }
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
     $lines = New-Object System.Collections.Generic.List[string]; $ok = $true
+    # RegistryAccess (what the caller says about the registry; it is closed by the update, not here): closed | open | unknown | '' (none given)
+    $regAccess = ''
     if ($RegistryId) {
         $reg = & $Arm 'GET' ('{0}?api-version={1}' -f $RegistryId, $script:SIPnAcrApi) $null
+        $regAccess = if (-not $reg) { 'unknown' } elseif ([string](Get-SIPnProp $reg @('properties', 'publicNetworkAccess')) -eq 'Disabled') { 'closed' } else { 'open' }
         $d = Get-SIRegistrySkuDecision -Registry $reg
         if ($d.Action -eq 'upgrade') { $x = Set-SIRegistrySku -Arm $Arm -RegistryId $RegistryId -Sku 'Premium' -Sleep $Sleep; $lines.Add($x.Line); if (-not $x.Ok) { $ok = $false } }
     }
@@ -3239,7 +3329,7 @@ function Invoke-SIPrivateNetworkEndpoints {
         $apps0 = @(Get-SIPnArmList -Arm $Arm -Path ('{0}/providers/Microsoft.App/containerApps?api-version={1}' -f ([string]$Target['ResourceGroupId']).TrimEnd('/'), $script:SIPnAppApi) | ForEach-Object { [string](Get-SIPnProp $_ @('properties', 'configuration', 'ingress', 'fqdn')) } | Where-Object { $_ })
         $get0 = { param($id, $api) if ($id) { & $Arm 'GET' ('{0}?api-version={1}' -f $id, $api) $null } else { $null } }
         $names = @(Get-SIInsideCheckNames -AppFqdns $apps0 -SqlServer (& $get0 $SqlServerId $script:SIPnSqlApi) -Vault (& $get0 $KeyVaultId $script:SIPnKvApi) -Storage (& $get0 $StorageAccountId $script:SIPnStApi))
-        return @{ Ok = $ok; Lines = $lines.ToArray(); HandOff = $handOff.ToArray(); Closed = $true; InsideCheck = @{ Ok = $true; Via = 'created-private'; Lines = @(); Failed = @() }; InsideNames = $names }
+        return @{ Ok = $ok; Lines = $lines.ToArray(); HandOff = $handOff.ToArray(); Closed = $true; InsideCheck = @{ Ok = $true; Via = 'created-private'; Lines = @(); Failed = @() }; InsideNames = $names; RegistryAccess = $regAccess }
     }
     if ($ClosePublic -and $ok) {
         $apps = @(Get-SIPnArmList -Arm $Arm -Path ('{0}/providers/Microsoft.App/containerApps?api-version={1}' -f ([string]$Target['ResourceGroupId']).TrimEnd('/'), $script:SIPnAppApi) |
@@ -3265,5 +3355,5 @@ function Invoke-SIPrivateNetworkEndpoints {
             }
         }
     } elseif ($ClosePublic) { $lines.Add('the public endpoints were NOT closed: a private way in did not read back (run again; nothing is closed before every private endpoint is ready)') }
-    @{ Ok = $ok; Lines = $lines.ToArray(); HandOff = $handOff.ToArray(); Closed = $closed; InsideCheck = $inside; InsideNames = $names }
+    @{ Ok = $ok; Lines = $lines.ToArray(); HandOff = $handOff.ToArray(); Closed = $closed; InsideCheck = $inside; InsideNames = $names; RegistryAccess = $regAccess }
 }

@@ -8,6 +8,7 @@
 <h1>@(Model.Action?.Label ?? "Actions on findings")</h1>
 @if (Model.Action is not null) { <p class="lede">@Model.Action.Hint</p> }
 @if (Model.Error is not null) { <div class="notice error" role="alert" data-action-error>@Model.Error</div> }
+@if (Model.Resolved is { Error: null, Missing.Count: > 0 } left) { <div class="notice warn" role="status" data-action-left-out>@Fmt.Int(left.Missing.Count) of the @Fmt.Int(Model.Selection!.Ids.Count) selected @(left.Missing.Count == 1 ? "is" : "are") not in this collection, or not one you may see. Nothing is done with it.</div> }
 @if (Model.Action is not null && Model.Bar is not null && targets.Count > 0 && Model.Error is null)
 {
     <section class="card" aria-labelledby="h-sel">

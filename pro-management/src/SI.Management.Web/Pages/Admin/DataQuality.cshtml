@@ -106,7 +106,7 @@ else
             <h2 id="h-warnings">The warnings</h2>
             @foreach (var a in v.Detail.Anomalies)
             {
-                var (cause, concerning) = DataQualityMath.CauseOf(a, v.Detail);
+                var (cause, concerning) = a.IsPermissions ? (Array.Empty<DataQualityChange>(), false) : DataQualityMath.CauseOf(a, v.Detail);
                 var stepLabel = DataQualityText.Step(a.Step);
                 var fields = v.Detail.FieldsOf(a);
                 var subject = a.IsSource ? "this source" : "this number";
@@ -166,7 +166,7 @@ else
                             }
                         </div>
                     }
-                    else
+                    else if (!a.IsPermissions)
                     {
                     <div class="table-wrap">
                         <table data-dq-values data-static="one row: this warning's own numbers side by side, nothing to sort or filter">

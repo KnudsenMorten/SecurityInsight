@@ -15,6 +15,7 @@
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction Ignore)) { . (Join-Path $PSScriptRoot './SI-AzRest.ps1') }
 # framework ACA-WRITE-API-1: the write check Invoke-SILogIngestRequest runs, loaded unconditionally (review 3.1.91 L-d)
 . (Join-Path $PSScriptRoot './SI-AcaWriteApi.ps1')
+. (Join-Path $PSScriptRoot './SI-OutboundTrust.ps1')   # where a sign-in may go (Test-SITokenHost)
 
 function Initialize-SIIngestGlobals {
     <#
@@ -978,6 +979,10 @@ function Invoke-SILogLaQuery {
              -Resource 'https://api.loganalytics.io/' -Auth $auth -MaxAttempts 3 -What 'Log Analytics query'
     $j = $r.Content | ConvertFrom-Json
     $tbl = @($j.tables)[0]
+    # an answer Log Analytics cut is refused, as in every other read of it; the workspace has one of the two container log tables
+    $cutBy = if ($j -and $j.PSObject.Properties['error']) { $j.error } else { $null }
+    $v = Test-SILaAnswerWhole -ErrorObject $cutBy -Rows $(if ($tbl) { @($tbl.rows).Count } else { 0 }) -MayBeMissing 'ContainerAppConsoleLogs', 'ContainerAppConsoleLogs_CL', 'ContainerAppSystemLogs', 'ContainerAppSystemLogs_CL'
+    if (-not $v.Whole) { throw (New-SILaCutAnswerError -Verdict $v -ErrorObject $cutBy) }
     if (-not $tbl) { return @() }
     $names = @(@($tbl.columns) | ForEach-Object { [string]$_.name })
     foreach ($row in @($tbl.rows)) {
@@ -1027,7 +1032,7 @@ function Add-SILogIngestNote {
     # -Missing: the columns whose values were NOT stored (column-lag: not known for this run -- Get-SIRunOutcome says them)
     param([Parameter(Mandatory)][string]$Table, [string[]]$Columns = @(), [Parameter(Mandatory)][string]$Message, [string]$Kind = 'incomplete',
           [string[]]$Missing = @())
-    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
+    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
     [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = $Table; Columns = @($Columns); Message = $Message; Kind = $Kind; Missing = @($Missing | Where-Object { $_ }) })
 }
 
@@ -1087,7 +1092,7 @@ function Get-SILogIngestNotes {
 
 function Reset-SILogIngestNotes {
     <# At the start of a run: notes and pending column checks belong to ONE run. #>
-    $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object]
+    $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new()
     $global:SI_LogIngestNewColumns = @{}
 }
 
@@ -1106,6 +1111,9 @@ function Confirm-SILogNewColumns {
     $table = if ($TableName) { $TableName -replace '_CL$', '' } else { [string]$chg.Table }
     $tk = $table.ToLowerInvariant()
     $rcache = Get-SILogIngestRunCache
+    # every column a table gained in this process, by name (the CI build asks it: Test-SICiPostGainedColumns)
+    if (-not ($rcache.GainedColumns -is [hashtable])) { $rcache.GainedColumns = @{} }
+    $rcache.GainedColumns[$tk] = @(@($rcache.GainedColumns[$tk]) + @($chg.Columns) | Where-Object { $_ } | Select-Object -Unique)
     # the probe before the post (Invoke-SILogNewColumnProbe): did a probe row confirm the table, and which columns did the
     # probe rows that were NOT stored lose? Both are taken here, ONCE, so every verdict below judges the union of the
     # probe rows' losses and the check's own (a key column lost on a probe row is a real loss whatever the check says).
@@ -1684,6 +1692,13 @@ function Get-SILogIngestRetryDelay {
     return [int][Math]::Min(60, [Math]::Pow(2, $Attempt))
 }
 
+function Write-SILogRowsInDoubt {
+    <# Azure's answer to a post got lost and the rows went again: they can stand twice, and the user reads it. Nothing for 0 rows. #>
+    param([Parameter(Mandatory)][string]$Table, [long]$Rows)
+    if ($Rows -le 0) { return }
+    Write-Warning ("Log Analytics gave no answer to a post for {0}_CL, so its {1:N0} row(s) were sent again. They are there, and may be there twice." -f ($Table -replace '_CL$', ''), $Rows)
+}
+
 function Invoke-SILogIngestRequest {
     <#
         One authenticated REST call with the retry rule (CLAUDE.md working rule 4):
@@ -1706,10 +1721,12 @@ function Invoke-SILogIngestRequest {
         [int]$MaxAttempts = 6,
         [string]$What = 'Azure Resource Manager request'
     )
-    $refreshed = $false; $forceNext = $false
+    $refreshed = $false; $forceNext = $false; $lost = 0
     # framework ACA-WRITE-API-1 (engine\_shared\SI-AzRest.ps1 Test-SIAcaWriteApiVersion): a write of a Container Apps job /
     # app below 2025-01-01 is refused BEFORE the call
     $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy }
+    # the token goes only to its own service's host, over https (a next page's address comes out of an answer)
+    $hostWhy = Test-SITokenHost -Resource $Resource -Uri $Uri; if ($hostWhy) { throw ('{0} {1}' -f $What, $hostWhy) }
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         $token = Get-SILogIngestToken -Resource $Resource -Auth $Auth -ForceRefresh:$forceNext
         $forceNext = $false
@@ -1717,7 +1734,9 @@ function Invoke-SILogIngestRequest {
         if ($Headers) { foreach ($k in $Headers.Keys) { $h[$k] = $Headers[$k] } }
         $r = Invoke-SILogIngestHttp -Method $Method -Uri $Uri -Headers $h -Body $Body -ContentType $ContentType
         $code = [int]$r.StatusCode
-        if ($code -ge 200 -and $code -lt 300) { return $r }
+        # LostAnswers: how often no answer came before this one. The service can have taken what was sent then
+        if ($code -ge 200 -and $code -lt 300) { if ($lost) { $r | Add-Member -NotePropertyName LostAnswers -NotePropertyValue $lost -Force }; return $r }
+        if ($code -in 0, 408, 504) { $lost++ }
         if ($code -eq 404 -and $AllowNotFound) { return $null }
         if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $forceNext = $true; continue }
         $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
@@ -1765,10 +1784,13 @@ function Get-SILogArmList {
     <# Every item of an ARM list, following nextLink. #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ApiVersion, [hashtable]$Auth)
     $items = New-Object 'System.Collections.Generic.List[object]'
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     $page = Invoke-SILogArm -Path $Path -ApiVersion $ApiVersion -Auth $Auth
-    while ($page) {
+    while ($true) {
+        if ($null -eq $page -or -not $page.PSObject.Properties['value']) { throw ('Azure Resource Manager GET {0}: the answer has no list in it -- not read' -f ($Path -replace '\?.*$', '')) }
         foreach ($v in @($page.value)) { if ($null -ne $v) { [void]$items.Add($v) } }
         if ([string]::IsNullOrWhiteSpace([string]$page.nextLink)) { break }
+        if (-not $asked.Add([string]$page.nextLink)) { throw ('Azure Resource Manager GET {0}: the same next page was given twice -- the list could not be read whole' -f ($Path -replace '\?.*$', '')) }
         $page = Invoke-SILogArm -Path ([string]$page.nextLink) -ApiVersion $ApiVersion -Auth $Auth
     }
     foreach ($i in $items) {
@@ -2381,8 +2403,9 @@ function Send-SILogIngestBatch {
     Write-Host ''
     $h = @{}
     if ($State.Compress) { $h['Content-Encoding'] = 'gzip' }
-    $null = Invoke-SILogIngestRequest -Method POST -Uri $State.Uri -Body ([byte[]]$payload) -ContentType 'application/json' -Headers $h `
+    $answer = Invoke-SILogIngestRequest -Method POST -Uri $State.Uri -Body ([byte[]]$payload) -ContentType 'application/json' -Headers $h `
         -Resource 'https://monitor.azure.com/' -Auth $State.Auth -What 'Log Ingestion API request'
+    if ($answer -and $answer.PSObject.Properties['LostAnswers']) { $State.InDoubt += $Rows.Count }
     $State.Posted += $Rows.Count
     $State.Bytes += [long]$rawBytes.Length
     $State.Batches++
@@ -2415,6 +2438,7 @@ function Get-SILogIngestSenderWorkerScript {
     @'
 param([string]$Uri, [byte[]]$Body, [hashtable]$Headers, [int]$MaxAttempts, $Gate)
 $notes = New-Object 'System.Collections.Generic.List[string]'
+$lost = 0
 for ($attempt = 1; ; $attempt++) {
     while ($true) {
         $until = [long]$Gate['PauseUntil']; $now = [datetime]::UtcNow.Ticks
@@ -2423,7 +2447,8 @@ for ($attempt = 1; ; $attempt++) {
     }
     $r = Invoke-SILogIngestHttp -Method POST -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json'
     $code = [int]$r.StatusCode
-    if ($code -ge 200 -and $code -lt 300) { return @{ Code = $code; Attempts = $attempt; Content = ''; Notes = $notes.ToArray() } }
+    if ($code -ge 200 -and $code -lt 300) { return @{ Code = $code; Attempts = $attempt; Content = ''; Notes = $notes.ToArray(); Lost = $lost } }
+    if ($code -in 0, 408, 504) { $lost++ }
     $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
     if (-not $transient -or $attempt -ge $MaxAttempts) { return @{ Code = $code; Attempts = $attempt; Content = [string]$r.Content; Notes = $notes.ToArray() } }
     $wait = Get-SILogIngestRetryDelay -RetryAfter ([string]$r.RetryAfter) -Attempt $attempt
@@ -2476,7 +2501,7 @@ function Start-SILogIngestSender {
         Uri = $null; Auth = $null; AuthText = ''; Compress = $true; Ratio = 1.0
         Pending = (New-Object 'System.Collections.Generic.List[byte[]]'); PendingBytes = 2L
         InFlight = (New-Object 'System.Collections.Generic.List[object]')
-        Accepted = 0L; Dispatched = 0L; Confirmed = 0L; Bytes = 0L; SentBytes = 0L; Posts = 0; Split413 = 0; MaxSent = 0L
+        Accepted = 0L; Dispatched = 0L; Confirmed = 0L; InDoubt = 0L; Bytes = 0L; SentBytes = 0L; Posts = 0; Split413 = 0; MaxSent = 0L
         Failed = $null; Pool = $null; Gate = [hashtable]::Synchronized(@{ PauseUntil = 0L; Retries = 0 }); Script = (Get-SILogIngestSenderWorkerScript)
     }
     if ($Degree -gt 1) {
@@ -2533,6 +2558,7 @@ function Complete-SILogIngestSenderBatch {
     $code = [int]$r.Code
     if ($code -ge 200 -and $code -lt 300) {
         $Sender.Confirmed += $Batch.Rows.Count
+        if ([int]$r.Lost -gt 0) { $Sender.InDoubt += $Batch.Rows.Count }
         $Sender.Bytes += [long]$Batch.Raw
         $Sender.SentBytes += [long]$Batch.Payload.Length
         if ($Batch.Payload.Length -gt $Sender.MaxSent) { $Sender.MaxSent = [long]$Batch.Payload.Length }
@@ -2694,11 +2720,12 @@ function Complete-SILogIngestSender {
     try { Sync-SILogIngestSender -Sender $s }
     finally { Close-SILogIngestSender -TableName $TableName }
     if ($s.Confirmed -ne $s.Accepted) {
-        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($s.Table + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $s.Confirmed, $s.Accepted, $s.Table) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$s.Confirmed; Limit = [long]$s.Accepted }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$s.Accepted }) -HeldCount ([long]$s.Accepted - [long]$s.Confirmed) }
+        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($s.Table + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $s.Confirmed, $s.Accepted, $s.Table) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$s.Confirmed; Limit = [long]$s.Accepted }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$s.Accepted }) -HeldCount ([long]$s.Accepted - [long]$s.Confirmed) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
         throw ("Posted {0} of {1} row(s) to {2}_CL -- the other rows are UNKNOWN, not posted." -f $s.Confirmed, $s.Accepted, $s.Table)
     }
+    Write-SILogRowsInDoubt -Table $s.Table -Rows $s.InDoubt
     if ([long]$s.Accepted -gt 0) { Invoke-SILogIngestGuardHeal -Table ($s.Table + '_CL') }
-    [pscustomobject]@{ RowsPosted = $s.Confirmed; RowsHandedOver = $s.Accepted; Posts = $s.Posts; BytesPosted = $s.Bytes; BytesSent = $s.SentBytes; MaxBytesSent = $s.MaxSent; Retries = [int]$s.Gate['Retries']; Split413 = $s.Split413 }
+    [pscustomobject]@{ RowsPosted = $s.Confirmed; RowsHandedOver = $s.Accepted; Posts = $s.Posts; BytesPosted = $s.Bytes; BytesSent = $s.SentBytes; MaxBytesSent = $s.MaxSent; Retries = [int]$s.Gate['Retries']; Split413 = $s.Split413; RowsInDoubt = [long]$s.InDoubt }
 }
 
 function Send-SILogDataToSender {
@@ -2819,7 +2846,7 @@ function Send-SILogDataRest {
     $state = @{
         Uri = ('{0}/dataCollectionRules/{1}/streams/{2}?api-version=2023-01-01' -f $endpoint.TrimEnd('/'), $immutableId, $stream)
         Auth = $auth; Compress = [bool]$EnableCompression; MaxBytes = $MaxPayloadBytes; Ratio = 1.0
-        Posted = 0; Bytes = 0L; Batches = 0; Total = $total; Table = $TableName; AuthText = $authText
+        Posted = 0; InDoubt = 0L; Bytes = 0L; Batches = 0; Total = $total; Table = $TableName; AuthText = $authText
     }
     if ($sender) {
         $sender.Uri = $state.Uri; $sender.Auth = $auth; $sender.AuthText = $authText; $sender.Compress = [bool]$EnableCompression
@@ -2828,6 +2855,7 @@ function Send-SILogDataRest {
     }
     $batch = New-Object 'System.Collections.Generic.List[byte[]]'
     $batchBytes = 2
+    try {
     foreach ($row in $Data) {
         $b = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Depth 100 -InputObject $row -Compress))
         if (-not $state.Compress -and ($b.Length + 2) -gt $MaxPayloadBytes) {
@@ -2843,12 +2871,20 @@ function Send-SILogDataRest {
         [void]$batch.Add($b); $batchBytes += $add
     }
     if ($batch.Count -gt 0) { Send-SILogIngestBatch -Rows $batch -State $state }
+    } catch {
+        # a part was refused after others were taken: the table holds a part of the rows -- how many is said, and it is a guard event
+        if ([long]$state.Posted -le 0) { throw }
+        $why = $_.Exception.Message
+        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
+        throw ("{0} -- posted {1} of {2} row(s) to {3}_CL; the other rows are UNKNOWN, not posted." -f $why, $state.Posted, $total, $TableName)
+    }
     if ($state.Posted -ne $total) {
         # #277: the short count is a guard trip -- mailed and reported (never instead of the throw)
-        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) }
+        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
         throw ("Posted {0} of {1} row(s) to {2}_CL -- the other rows are UNKNOWN, not posted." -f $state.Posted, $total, $TableName)
     }
+    Write-SILogRowsInDoubt -Table $TableName -Rows $state.InDoubt
     if ([long]$total -gt 0) { Invoke-SILogIngestGuardHeal -Table ($TableName + '_CL') }
     # BytesPosted: the uncompressed JSON bytes of the rows posted -- a caller that posts in parts sizes its next part from it
-    return [pscustomobject]@{ StatusCode = 204; RowsPosted = $state.Posted; BytesPosted = $state.Bytes; Batches = $state.Batches; Table = ($TableName + '_CL'); Stream = $stream }
+    return [pscustomobject]@{ StatusCode = 204; RowsPosted = $state.Posted; BytesPosted = $state.Bytes; Batches = $state.Batches; Table = ($TableName + '_CL'); Stream = $stream; RowsInDoubt = [long]$state.InDoubt }
 }

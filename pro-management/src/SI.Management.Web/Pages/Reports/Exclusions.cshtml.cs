@@ -36,10 +36,18 @@ public sealed class ExclusionsModel : ReportsPage
     /// The vendor reports an exclusions document may name (Risk Analysis reads exclusions of its shipped reports).
     public IEnumerable<string> ReportNames => State?.Reports.Where(r => r.Origin != ReportOrigin.Own).Select(r => r.Name) ?? Enumerable.Empty<string>();
 
-    private async Task<bool> PrepareAsync(CancellationToken ct)
+    /// <paramref name="saving"/>: a form was sent. A report that is not there then stops it: these rules are never taken for every report.
+    private async Task<bool> PrepareAsync(CancellationToken ct, bool saving = false)
     {
         if (!await LoadAsync(ct)) return false;
+        if (saving && string.IsNullOrWhiteSpace(Key)) { Messages.Add("Not staged: choose a report, or every report (global), in the list above"); Edited = true; return false; }
         Key = string.IsNullOrWhiteSpace(Key) ? "global" : Key.Trim();
+        if (saving && !Global && !ReportNames.Contains(Key, StringComparer.Ordinal))
+        {
+            Messages.Add($"Not found: '{Key}' is not a vendor report. Nothing was staged. Choose the report, or every report (global), in the list above and enter the rules there");
+            Edited = true;
+            return false;
+        }
         if (!Global && !ReportNames.Contains(Key, StringComparer.Ordinal)) { Messages.Add($"Not found: '{Key}' is not a vendor report"); Key = "global"; }
         try
         {
@@ -80,7 +88,7 @@ public sealed class ExclusionsModel : ReportsPage
     public async Task<IActionResult> OnPostStageAsync(CancellationToken ct)
     {
         if (!User.IsAdmin()) return Forbid();
-        if (!await PrepareAsync(ct)) return Page();
+        if (!await PrepareAsync(ct, saving: true)) return Page();
         var (action, body) = Change(Document, Draft, Global);
         if (action is null) { Messages.Add("Not staged: nothing changed -- these are the exclusions in force"); return Page(); }
         if (string.IsNullOrWhiteSpace(Reason) || Reason.Trim().Length < 3) { Messages.Add("Not staged: give a reason (at least 3 characters)"); Edited = true; return Page(); }
@@ -100,7 +108,7 @@ public sealed class ExclusionsModel : ReportsPage
     public async Task<IActionResult> OnPostImportAsync(CancellationToken ct)
     {
         if (!User.IsAdmin()) return Forbid();
-        if (!await PrepareAsync(ct)) return Page();
+        if (!await PrepareAsync(ct, saving: true)) return Page();
         if (Upload is null || Upload.Length == 0) { Messages.Add("Not imported: choose a JSON file"); Edited = true; return Page(); }
         if (Upload.Length > 1_000_000) { Messages.Add("Not imported: the file is larger than 1 MB"); Edited = true; return Page(); }
         string text;

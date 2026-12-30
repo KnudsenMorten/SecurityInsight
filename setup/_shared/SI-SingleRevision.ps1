@@ -11,8 +11,9 @@
       1. THE KEEPER: the app's newest revision must be its latest READY one, Provisioned, Healthy, Running / RunningAtMaxScale
          with at least one replica (the web app roll's own rule). A newest revision still on its way (a change just before
          this step -- an identity PATCH, a setting -- made it) is WAITED for, bounded (-ReadyWaitSeconds), and then judged.
-         Not proven, or traffic pinned BY NAME to another revision: NOTHING is changed on that app (never deactivate the
-         only healthy revision, never override a pin) and it is a FAILURE.
+         Not proven: NOTHING is changed on that app (never deactivate the only healthy revision) and it is a FAILURE. Traffic
+         pinned BY NAME to another revision goes to the proven one like any other: nothing old answers after an update. The
+         log names the revision the traffic was pinned to.
       2. Multiple or Labels mode, a split / labelled traffic list -> ONE PATCH of the configuration: activeRevisionsMode
          Single, ingress.traffic = latest revision 100 % (the rest of the ingress as read). A configuration change makes no
          new revision. The app's provisioningState is waited for (Succeeded) before anything else, then read again.
@@ -141,9 +142,6 @@ function Get-SISingleRevisionPlan {
        No proven keeper = Refuse (nothing is changed). #>
     param([Parameter(Mandatory)]$State)
     if (-not $State.Keeper) { return [pscustomobject]@{ Refuse = ('{0}: {1} -- nothing was changed, the revisions that answer now keep answering' -f $State.App, $State.KeeperWhy); PatchMode = $false; Deactivate = @() } }
-    # traffic pinned BY NAME to another revision is someone's deliberate choice: never overridden here -- refused, said
-    $pinned = @(@($State.Pinned) | Where-Object { $_ })
-    if ($pinned.Count) { return [pscustomobject]@{ Refuse = ('{0}: its traffic is pinned by name to {1} (not the newest revision {2}) -- nothing was changed; an older revision may still answer until the pin is removed' -f $State.App, ($pinned -join ', '), $State.Keeper); PatchMode = $false; Deactivate = @() } }
     [pscustomobject]@{ Refuse = ''; PatchMode = [bool]($State.Mode -ne 'Single' -or -not $State.TrafficOk)
                        Deactivate = @(@($State.Active) | Where-Object { $_ -and $_ -ne $State.Keeper }) }
 }
@@ -183,6 +181,7 @@ function Invoke-SISingleRevision {
     $fail = New-Object System.Collections.Generic.List[string]
     $changed = New-Object System.Collections.Generic.List[string]
     $planned = New-Object System.Collections.Generic.List[string]
+    $unpinned = New-Object System.Collections.Generic.List[string]
     $states = New-Object System.Collections.Generic.List[object]
     $out = { param($ok, $text) [pscustomobject]@{ Ok = [bool]$ok; Text = $text; Apps = $states.ToArray(); Failures = $fail.ToArray(); Changed = $changed.ToArray() } }
     $all = @()
@@ -230,7 +229,8 @@ function Invoke-SISingleRevision {
                         throw
                     }
                 }
-                $changed.Add(('{0}: Single revision mode, all traffic on {1} (was mode {2}{3})' -f $n, $st.Keeper, $st.Mode, $(if ($st.Labels) { ", $($st.Labels) traffic label(s)" } else { '' })))
+                $changed.Add(('{0}: Single revision mode, all traffic on {1} (was mode {2}{3})' -f $n, $st.Keeper, $st.Mode, $(if ($st.Labels) { ", $($st.Labels) traffic label(s)" }; if (@($st.Pinned).Count) { ", its traffic was fixed by name on $(@($st.Pinned) -join ', ')" })))
+                if (@($st.Pinned).Count) { $unpinned.Add(('{0}: its traffic was fixed by name on {1}; the update moved it to the new version {2}, so the old one no longer answers. Nothing is needed; if it was fixed on purpose, tell SecurityInsight support why' -f $n, (@($st.Pinned) -join ', '), $st.Keeper)) }
                 # the PATCH is provisioned before anything is deactivated (a deactivation during it is refused)
                 $doneBy = [datetime]::UtcNow.AddSeconds([Math]::Max(0, $WaitSeconds))
                 while ($true) {
@@ -282,6 +282,8 @@ function Invoke-SISingleRevision {
         } catch { $fail.Add(('{0}: one active revision could not be set or read back ({1}) -- an older revision may still answer' -f $n, $_.Exception.Message)) }
     }
     foreach ($l in $changed) { & $say ('one active revision: ' + $l) }
+    # somebody may have fixed the traffic on purpose: the update's report says from which version to which it went
+    if ($unpinned.Count -and (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue)) { foreach ($l in $unpinned) { Add-SIUpdaterFailure -Step 'post-roll' -Text $l } }
     if ($fail.Count) { return (& $out $false ('one active revision NOT proven: ' + ($fail -join '; '))) }
     if ($states.Count -eq 0) { return (& $out $true 'one active revision: no container app with an ingress in this install') }
     # a plan run (-WhatIf) changes nothing: it says what it WOULD set, never "set now"
@@ -290,6 +292,7 @@ function Invoke-SISingleRevision {
     foreach ($s in $states) { $list.Add(('{0} ({1})' -f [string]$s.App, [string]$s.Keeper)) }
     $setNow = ''
     if ($changed.Count -gt 0) { $setNow = ' (set now)' }
+    if ($unpinned.Count) { $setNow += ' -- ' + ($unpinned.ToArray() -join '; ') }
     $text = 'one active revision: ' + ($list.ToArray() -join ', ') + ' -- each in Single revision mode, only its newest healthy revision active, all traffic on it' + $setNow
     & $out $true $text
 }

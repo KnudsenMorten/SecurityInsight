@@ -19,6 +19,7 @@
     Offline (fakes) plus one run against a local SQL Server (.\SQLEXPRESS on the test VM). Pro path.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try {

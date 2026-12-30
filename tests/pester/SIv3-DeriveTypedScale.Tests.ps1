@@ -19,7 +19,7 @@ BeforeDiscovery {
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
 }
 
-Describe 'the derive at scale: old path vs one parse' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the derive at scale: old path vs one parse' -Tag 'Scale' {
     BeforeAll {
         $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
         . (Join-Path $script:Root 'engine\_shared\SI-SchemaGate.ps1')
@@ -157,4 +157,4 @@ SELECT @c;
         Say ('same values: every derived column of all {0:N0} rows and both facet tables, 0 differences' -f $script:N)
         $new | Should -BeLessThan $old
     }
-}
+} }

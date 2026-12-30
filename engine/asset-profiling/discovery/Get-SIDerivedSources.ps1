@@ -27,7 +27,8 @@ function Get-SISpOwnerCounts {
                Graph REST GET /servicePrincipals?$select=id&$expand=owners($select=id,displayName,userPrincipalName)&$top=100, following @odata.nextLink
                (Graph caps the page size with $expand on directory objects). An expanded owners list can be truncated
                (owners@odata.nextLink, or a full 20-item expansion): such a principal HAS owners -- its count is never 0.
-               A principal not in Counts (a failed or partial read) has an UNKNOWN owner count. Cached in
+               A principal that was not read keeps the owners its stored record names (Add-SISpOwnersStored); with none stored it
+               is not in Counts: its owner count is UNKNOWN. Cached in
                $global:SISpOwnerState for the run; -Fetch (tests): { param($Url) } -> rows (id, owners[, owners@odata.nextLink]).
     #>
     param([string]$Token, [scriptblock]$Fetch, [switch]$Refresh)
@@ -42,11 +43,12 @@ function Get-SISpOwnerCounts {
         else {
             if (-not (Get-Command -Name Invoke-SIPagedRest -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared/Invoke-SIPagedRest.ps1') }
             $page = Invoke-SIPagedRest -Url $url -Token $Token -SourceLabel 'EntraServicePrincipals owners'
-            if (-not $page.Complete) { $complete = $false; Write-Warning ('Service principal owners: {0} -- the read is partial; principals not read keep an unknown owner count.' -f $page.Error) }
+            if (-not $page.Complete) { $complete = $false; Write-Warning ('Service principal owners: {0} -- the read is partial.' -f $page.Error) }
             $rows = @($page.Rows)
         }
     } catch {
-        Write-Warning ('Service principal owners: not read ({0}) -- owner counts stay unknown this run (never "orphaned").' -f $_.Exception.Message)
+        Write-Warning ('Service principal owners: not read ({0}).' -f $_.Exception.Message)
+        Add-SISpOwnersStored -State $state
         $global:SISpOwnerState = $state
         return $state
     }
@@ -61,8 +63,33 @@ function Get-SISpOwnerCounts {
         if ($owners.Count -gt 0) { $state.Owners[$id] = @($owners | ForEach-Object { ConvertTo-SIOwnerItem $_ } | Where-Object { $_ }) }
     }
     $state.Read = $true; $state.Complete = $complete
+    if (-not $complete) { Add-SISpOwnersStored -State $state }
     $global:SISpOwnerState = $state
     return $state
+}
+
+function Add-SISpOwnersStored {
+    <#
+        NOT READ IS NOT NONE. The owners of the principals this run could not read (-State: Get-SISpOwnerCounts), as their stored
+        records name them. A stored empty list proves nothing: such a principal stays unknown -- never "no owner" -- and no finding
+        about it closes (SI-LeftOut.ps1 Get-SILeftOutAssetSql). Said once. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$State)
+    $kept = 0
+    try {
+        $stored = $null; if (Get-Command -Name Get-SIEntraStoredRoles -ErrorAction SilentlyContinue) { $stored = Get-SIEntraStoredRoles }
+        if ($stored -and $stored.Known) {
+            foreach ($id in @($stored.ByPrincipal.Keys)) {
+                if ($State.Counts.ContainsKey([string]$id)) { continue }
+                # the principal's own owners; those of its application registration come with that one
+                $had = @(@($stored.ByPrincipal[$id]['Owners']) | Where-Object { $null -ne $_ -and [string]$_.of -match '^(service principal|both)' } | ForEach-Object { [pscustomobject][ordered]@{ id = [string]$_.id; upn = [string]$_.upn; name = [string]$_.name; type = [string]$_.type } })
+                if (-not $had.Count) { continue }
+                $State.Counts[[string]$id] = $had.Count; $State.Owners[[string]$id] = $had; $kept++
+            }
+        }
+    } catch { Write-Warning ('Service principal owners: what was read before could not be looked up -- {0}' -f $_.Exception.Message) }
+    if ($kept) { $State.Read = $true }
+    Write-Warning ('Service principal owners: {0} that could not be read keep the owners that were read before. Of the others the owners are not known: none is called "no owner", and no finding about them closes until they are read.' -f $kept)
 }
 
 function ConvertTo-SIOwnerItem {
@@ -203,6 +230,10 @@ function Get-SITenantNames {
             if (-not (Get-Command -Name Invoke-SIPagedRest -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared/Invoke-SIPagedRest.ps1') }
             $page = Invoke-SIPagedRest -Url $url -Token $Token -SourceLabel 'tenant name' -WarningAction SilentlyContinue
             $rows = @($page.Rows)
+            if (-not $page.Complete) {
+                $why = 'tenant name: not read whole ({0}) -- a tenant without a name is shown by its id.' -f $page.Error
+                if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $why } else { Write-Verbose $why }
+            }
         }
         foreach ($o in $rows) {
             if ($null -eq $o) { continue }

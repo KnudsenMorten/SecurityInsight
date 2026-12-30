@@ -26,7 +26,7 @@
     @* the same always-dark brand bar as every page (BRAND-2.2), reversed logo *@
     <header class="topbar" data-brandbar>
         <span class="brand">
-            <img class="logo" src="@brand.HeaderLogo" alt="" width="167" height="36" data-edition="@(brand.Pro ? "pro" : "community")" />
+            <img class="logo" src="@brand.HeaderLogo" alt="" width="167" height="36" data-edition="@brand.Edition" />
             <span class="sr-only">@brand.LogoAlt</span>
         </span>
         @if (AppInfo.Version.Length > 0) { <span class="version-pill" data-version title="@AppInfo.Version@(AppInfo.Build.BuiltText.Length > 0 ? " (" + AppInfo.Build.BuiltText + ")" : "")">v@(SI.Management.Web.Changes.InstalledRelease.Short(AppInfo.Version))</span> }

@@ -89,12 +89,17 @@ public sealed class AccessModel : PageModel
         if (!User.IsSuperAdmin()) return Forbid();
         if (!_names.CanSearch) return DirectoryUnavailable("SecurityInsight's names are not available");
         var a = await _names.PeopleSearchAsync(q ?? "", ct);
-        return a.Unavailable is { } why ? DirectoryUnavailable(why) : new JsonResult(PickerJson(a.Found));
+        return PickerAnswer(a);
     }
 
     /// PEOPLE-SEARCH-1 point 3: the picker's answer when the directory could not be searched (HTTP 503).
     public static JsonResult DirectoryUnavailable(string why) =>
         new(new { error = why, code = "directory-unavailable", hint = "This is NOT \"nobody found\" -- the search did not run." }) { StatusCode = StatusCodes.Status503ServiceUnavailable };
+
+    /// What was found; what was found AND what could not be searched ({ found, unavailable }: access-picker.js shows both);
+    /// or, with nothing found, only the reason (HTTP 503).
+    public static JsonResult PickerAnswer(DirectorySearchAnswer a) => a.Unavailable is not { } why ? new JsonResult(PickerJson(a.Found))
+        : a.Found.Count == 0 ? DirectoryUnavailable(why) : new JsonResult(new { found = PickerJson(a.Found), unavailable = why });
 
     /// The picker's answer: id, type, name, mail, guest, disabled -- nothing else of a person.
     public static IEnumerable<object> PickerJson(IEnumerable<DirectoryPerson> found) => found.Select(p => (object)new
@@ -155,15 +160,35 @@ public sealed class AccessModel : PageModel
         // owner 2026-12-16: who Invardia Support added or raised (the journal the updater alone writes) -- the "Support" mark
         try { if (TableExists) SupportAdds = await _store.SupportAddsAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the support additions could not be read"); }
+        try { GroupLoads = await _store.GroupLoadsAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the time the groups were read could not be read"); }
         // 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): every support session Invardia Support opened here -- shown to the customer
         try { SupportOpens = await _store.SupportOpensAsync(ct); SupportOpensRead = true; }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the support sessions could not be read"); }
+        try { SupportConsent = await _store.SupportConsentAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "whether support may come in could not be read"); }
         // #1659: each person's sign-in name (UPN), from SecurityInsight's own names -- one read for the whole table
         try { SignInNames = await _names.SignInNamesAsync(People.Select(p => p.Assignment.PrincipalId).ToList(), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the sign-in names could not be read"); }
         // "Change" on a holder not carried over yet opens the form filled in, as a NEW assignment of SecurityInsight
         if (Editing is null && Edit is not null && People.FirstOrDefault(p => p.FromEntraOnly && string.Equals(p.Assignment.PrincipalId, Edit, StringComparison.OrdinalIgnoreCase)) is { } e)
         { Editing = e.Assignment; EditingIsNew = true; }
+    }
+
+    /// The newest read of each group's members; null = that could not be read.
+    public IReadOnlyDictionary<string, GroupLoad>? GroupLoads { get; private set; }
+
+    /// What the row of a group says about its read (null = no group, or an Entra holder that is not in the table yet).
+    public string? GroupReadText(PersonRow p)
+    {
+        if (p.Assignment.PrincipalType != AccessAssignment.Group || p.FromEntraOnly) return null;
+        const string Only = "a person in very many groups (Entra then lists none at the sign-in) gets nothing through it until it is read again";
+        if (GroupLoads is null) return "When its members were read could not be read just now.";
+        if (!GroupLoads.TryGetValue(p.Assignment.PrincipalId, out var l) || l.ReadUtc is null) return $"Its members were not read yet: {Only}.";
+        var at = Fmt.Time(l.ReadUtc);
+        if (l.Gone) return $"This group is not in Entra any more (read {at}): it gives nobody access. Remove it here.";
+        if (!l.Fresh) return $"Its members were read too long ago ({at}): {Only}.";
+        return $"Members read {at}: " + (l.Members == 0 ? "nobody is in it." : $"{Fmt.Int(l.Members)}.");
     }
 
     /// Owner 2026-12-16: the rows whose newest change Invardia Support made (a signed support change request), by object id.
@@ -173,6 +198,9 @@ public sealed class AccessModel : PageModel
     public IReadOnlyList<SupportOpen> SupportOpens { get; private set; } = Array.Empty<SupportOpen>();
     /// false = they could not be read (said on the page, never shown as "none").
     public bool SupportOpensRead { get; private set; }
+
+    /// The level the customer consented to; "" = none, so support can't come in; null = that could not be read.
+    public string? SupportConsent { get; private set; }
 
     /// 3.1.107: the plain words of a support session's level.
     public static string SupportLevelText(string level) => level switch
@@ -222,6 +250,9 @@ public sealed class AccessModel : PageModel
         return Assignments.Count(a => a.Role == SiRole.SuperAdmin) <= 1 ? SqlAccessStore.LastSuperAdminMessage : null;
     }
 
+    /// What is said when Entra answered that nobody has the chosen object id.
+    public const string GoneWords = "this person or group is no longer in Microsoft Entra ID -- search again and choose one from the list";
+
     [SI.Management.Web.Audit.Audited("access.assignment.save")]
     public async Task<IActionResult> OnPostSaveAsync(CancellationToken ct)
     {
@@ -244,6 +275,8 @@ public sealed class AccessModel : PageModel
         else if (forwardError is not null) r = new WriteResult(WriteStatus.Refused, forwardError);
         else if (SelfGuard(id, role) is { } self) r = new WriteResult(WriteStatus.Refused, self);
         else if (LastSuperAdminGuard(id, role) is { } last) r = new WriteResult(WriteStatus.Refused, last);
+        // a NEW role never goes to somebody who was deleted since the search; who already has one can still be changed or removed
+        else if (!Assignments.Any(a => string.Equals(a.PrincipalId, id, StringComparison.OrdinalIgnoreCase)) && await _names.IsGoneAsync(id, ct)) r = new WriteResult(WriteStatus.Refused, GoneWords);
         else r = await _store.WriteAsync(new AccessAssignment(id, type, name, role.Value, scope, AccountMail: mail, ForwardTo: forward), expected, User.ChangeName(), Reason ?? "", ct);
         Toast(r);
         if (r.Status == WriteStatus.Refused) { await LoadAsync(ct); Error = r.Message; return Page(); }
@@ -267,6 +300,7 @@ public sealed class AccessModel : PageModel
     {
         TempData["toast"] = r.Status switch
         {
+            WriteStatus.Saved when r.Unchanged => "Nothing was changed: " + r.Message + ".",
             WriteStatus.Saved => "Saved: " + r.Message + ". It applies within a few seconds.",
             _ => "Not saved: " + r.Message,
         };

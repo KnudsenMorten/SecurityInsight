@@ -357,7 +357,7 @@ Describe 'WIRING: the gate runs each suite in its own process, and only ever sto
         @((Get-SIFastGateExcludeTags -Full -Scale) -split ',' | Where-Object { $_ }) | Should -Not -Contain 'Scale'
         # both 100,000-record measurements of the CI build suite carry the tag
         $both = Join-Path (Join-Path (Join-Path $script:SIRoot 'tests') 'pester') 'SIv3-CiBuildSql.Tests.ps1'
-        if (Test-Path -LiteralPath $both) { @(@(Get-Content -LiteralPath $both) | Where-Object { $_ -like "Describe '*100,000 records*' -Tag *'Scale'*" }).Count | Should -Be 2 }
+        if (Test-Path -LiteralPath $both) { @(@(Get-Content -LiteralPath $both) | Where-Object { $_ -like "*Describe '*100,000 records*' -Tag *'Scale'*" }).Count | Should -Be 2 }
         # the 100,000-record synthetic tenant of the CI build suite is a scale benchmark
         # (a Pro suite: checked where it exists -- the Community copy has no CI build suite)
         $ciSuite = Join-Path $script:SIRoot 'tests\pester\SIv3-CiBuildSql.Tests.ps1'

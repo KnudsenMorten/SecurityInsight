@@ -14,7 +14,10 @@ public sealed record CiSoftwareExceptionRow(long Id, string CiId, string RuleId,
 {
     /// The software as the software lists carry it: "vendor/product", lower-case.
     public string Software => SoftwareKey.Of(Vendor, Product);
-    public string StateText => Removed ? "undone" : "in force";
+    /// The asset the server became part of by a merge (null = the server is still an asset of its own): then no rule reads the exception.
+    public string? MergedInto { get; init; }
+    public bool InForce => !Removed && MergedInto is null;
+    public string StateText => Removed ? "undone" : InForce ? "in force" : "not used: merged into another asset";
 }
 
 /// One path of a software copy on one of the CI's Defender devices (sidata.SoftwareEvidence, the newest run only).
@@ -131,11 +134,12 @@ public sealed class SoftwareExceptionStore
 
     public const string ListSql = """
 IF OBJECT_ID(N'sidata.CiSoftwareException') IS NOT NULL
-SELECT TOP (2000) ExceptionId, CiId, RuleId, Vendor, Product, Reason, SetBy, SetAt, CONVERT(int, Removed) AS Removed, RemovedBy, RemovedAt, RemovedReason
-FROM sidata.CiSoftwareException
-WHERE (@CiId IS NULL OR CiId = @CiId)
-  AND (Removed = 0 OR RemovedAt >= DATEADD(day, -@UndoneDays, SYSUTCDATETIME()))
-ORDER BY Removed, CiId, RuleId, Vendor, Product, SetAt DESC;
+SELECT TOP (2000) e.ExceptionId, e.CiId, e.RuleId, e.Vendor, e.Product, e.Reason, e.SetBy, e.SetAt, CONVERT(int, e.Removed) AS Removed, e.RemovedBy, e.RemovedAt, e.RemovedReason,
+       CASE WHEN c.Lifecycle = N'retired' AND ISJSON(c.DocJson) = 1 THEN NULLIF(JSON_VALUE(c.DocJson, '$.si_merged_into'), N'') END AS MergedInto
+FROM sidata.CiSoftwareException AS e LEFT JOIN sidata.Ci AS c ON c.CiId = e.CiId
+WHERE (@CiId IS NULL OR e.CiId = @CiId)
+  AND (e.Removed = 0 OR e.RemovedAt >= DATEADD(day, -@UndoneDays, SYSUTCDATETIME()))
+ORDER BY e.Removed, e.CiId, e.RuleId, e.Vendor, e.Product, e.SetAt DESC;
 """;
 
     public const string ReadSql = """
@@ -250,7 +254,7 @@ OFFSET 0 ROWS FETCH NEXT @Take ROWS ONLY', N'@AfterCi nvarchar(64), @AfterVendor
     public SoftwareExceptionStore(ISqlExecutor sql) => _sql = sql;
 
     public static CiSoftwareExceptionRow Map(SqlRow r) => new(r.Long("ExceptionId") ?? 0, r.Str("CiId") ?? "", r.Str("RuleId") ?? "", r.Str("Vendor") ?? "", r.Str("Product") ?? "",
-        r.Str("Reason") ?? "", r.Str("SetBy") ?? "", r.Date("SetAt"), (r.Long("Removed") ?? 0) != 0, r.Str("RemovedBy"), r.Date("RemovedAt"), r.Str("RemovedReason"));
+        r.Str("Reason") ?? "", r.Str("SetBy") ?? "", r.Date("SetAt"), (r.Long("Removed") ?? 0) != 0, r.Str("RemovedBy"), r.Date("RemovedAt"), r.Str("RemovedReason")) { MergedInto = r.Str("MergedInto") };
 
     /// The evidence path IN FULL, a person's folder name included (owner 2026-11-17: an Admin needs the whole path as evidence
     /// to correct a wrong conclusion); who sees it follows the department scoping.

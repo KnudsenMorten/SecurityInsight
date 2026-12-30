@@ -33,7 +33,34 @@ public sealed record FindingSelection(string Source, string? CollectionId, IRead
     /// The longest row key of an aggregated grid that is read (a CI id of 64, a '|', an asset id or a finding key...).
     public const int MaxRowKey = 1024;
 
-    public static readonly IReadOnlyList<string> OriginKeys =["tier", "sev", "dom", "rep", "kind", "q", "key", "id", "unassigned", "svc", "a", Exempted.QueryKey];
+    public static readonly IReadOnlyList<string> OriginKeys =["tier", "sev", "dom", "rep", "kind", "q", "key", "id", "unassigned", "svc", "a", Exempted.QueryKey,
+        LifecycleFilter.Parameter, SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter, "fix", GridRequest.AnywhereKey, ShownKey];
+
+    /// How many the button "Apply to all N matching" showed: what the server finds must be that many, or nothing is done.
+    public const string ShownKey = "shown";
+    public const string ListChanged = "The list has changed since you opened it. Load it again and choose once more. Nothing was done.";
+    /// PURE. No number sent = not the number shown.
+    public static bool IsShown(string? shown, long found) => long.TryParse(shown, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n == found;
+
+    /// <summary>
+    /// PURE. The finding rows of the collection as the page listed them, for "all matching": every choice of the page that isn't a
+    /// column filter or the search (one CI, one repair, within the accepted days, the CIs' lifecycle, the filters that are no column)
+    /// is made here, for the bar and for the exemption request alike. <paramref name="get"/> reads a field of the page's address.
+    /// One CI shows its findings whatever its lifecycle is.
+    /// </summary>
+    public static (GridSpec Spec, Dictionary<string, object?> Params, string Scope) ListedRows(ViewCollection c, Func<string, string?> get)
+    {
+        string? key = get("key"), fix = get("fix"), life = get(LifecycleFilter.Parameter);
+        var accepted = SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Asked(get(SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter));
+        var p = new Dictionary<string, object?> { ["CollectionId"] = c.CollectionId };
+        if (fix is null) p["AssetKey"] = key is null ? null : ProDataFilters.AssetKey(key); else p["Fix"] = ProDataFilters.Text(fix);
+        var spec = fix is null ? CollectionViewSql.Rows : CollectionViewSql.RowsOfFix;
+        if (accepted) spec = CollectionViewSql.WithinAcceptedLifecycle(spec);
+        if (FindingFilterColumns.Columns.Any(x => get("f." + x.Key) is not null)) spec = FindingFilterColumns.With(spec);
+        var lifecycle = LifecycleFilter.Parse([life]);
+        if (key is null || life is not null) spec = CollectionViewSql.WithLifecycle(spec, lifecycle) ?? spec;
+        return (spec, p, $"{c.Version}|all|fix={fix is not null}|risk={accepted}|lc={(key is null || life is not null ? lifecycle.Key : "-")}");
+    }
 
     public string? Get(string k) => Origin.TryGetValue(k, out var v) && v.Count > 0 && !string.IsNullOrWhiteSpace(v[0]) ? v[0].Trim() : null;
 
@@ -116,7 +143,6 @@ public sealed class FindingSelectionResolver
     private readonly ICollectionViews _views;
     private readonly FindingThreadService _threads;
     private readonly IDepartmentScopeResolver _scope;
-    private readonly IAccessScope _access;
     private readonly ExemptionSettings _settings;
     private readonly IExemptedSchema? _exempted;
     private readonly ILogger<FindingSelectionResolver> _log;
@@ -124,10 +150,10 @@ public sealed class FindingSelectionResolver
     private readonly ICiViews? _cis;
     private readonly SI.Management.Web.Guards.GuardModeReader? _guardMode;
 
-    public FindingSelectionResolver(IProDataQueries q, ICollectionViews views, FindingThreadService threads, IDepartmentScopeResolver scope, IAccessScope access,
+    public FindingSelectionResolver(IProDataQueries q, ICollectionViews views, FindingThreadService threads, IDepartmentScopeResolver scope,
         ExemptionSettings settings, ILogger<FindingSelectionResolver> log, IExemptedSchema? exempted = null, SI.Management.Web.Guards.GuardEventWriter? guards = null,
         ICiViews? cis = null, SI.Management.Web.Guards.GuardModeReader? guardMode = null)
-    { _q = q; _views = views; _threads = threads; _scope = scope; _access = access; _settings = settings; _log = log; _exempted = exempted; _guards = guards; _cis = cis; _guardMode = guardMode; }
+    { _q = q; _views = views; _threads = threads; _scope = scope; _settings = settings; _log = log; _exempted = exempted; _guards = guards; _cis = cis; _guardMode = guardMode; }
 
     /// #277: a refusal of the bulk guard (no narrowing filter, or more findings than the limit) is a guard event -- mailed
     /// and reported by the mail job. Never fails the request.
@@ -186,6 +212,7 @@ public sealed class FindingSelectionResolver
             IReadOnlyList<FindingRow> rows;
             long matching;
             var missing = new List<FindingActionResult>();
+            var targets = new List<GovernanceTarget>();
             if (sel.All)
             {
                 var bulkMax = await BulkMaxAsync(ct);
@@ -204,18 +231,25 @@ public sealed class FindingSelectionResolver
                     if (matching > max) await GuardAsync(action, true, matching, max, verdict.Reason!, ct);
                     return ResolvedSelection.Fail(verdict.Reason!, matching);
                 }
+                if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), matching)) return ResolvedSelection.Fail(FindingSelection.ListChanged, matching);
             }
             else
             {
                 if (sel.Ids.Count == 0) return ResolvedSelection.Fail("Select at least one finding first.");
                 if (sel.Ids.Count > action.BulkLimit)
                     return ResolvedSelection.Fail($"{Fmt.Int(sel.Ids.Count)} findings are selected -- \"{action.Label}\" takes at most {Fmt.Int(action.BulkLimit)} at once. Narrow the selection.", sel.Ids.Count);
-                rows = await SelectedAsync(sel, access, ct);
+                // chosen by number: read under the person's departments (the grids carry them in their own query)
+                if (sel.Source == SelectionSources.Findings) { targets.AddRange(await _threads.ChosenAsync(_q, access, sel.CollectionId, sel.Ids, ct)); rows = []; }
+                else rows = await SelectedAsync(sel, access, ct);
                 matching = sel.Ids.Count;
-                foreach (var id in sel.Ids.Where(id => rows.All(r => r.FindingId != id)))
-                    missing.Add(new FindingActionResult(id, null, null, false, "not in this collection (or not one you may see)"));
+                var absent = sel.Ids.Where(id => rows.All(r => r.FindingId != id) && targets.All(t => t.Finding.FindingId != id)).ToList();
+                // one that is there for somebody without a limit is hidden from this person; one that is not there at all is gone
+                var hidden = absent.Count == 0 || access.Rows is null ? new HashSet<string>(StringComparer.Ordinal)
+                    : (sel.Source == SelectionSources.Findings ? (await _threads.ChosenAsync(_q, DepartmentAccess.Everything, sel.CollectionId, absent, ct)).Select(t => t.Finding.FindingId)
+                        : (await SelectedAsync(sel with { Ids = absent }, DepartmentAccess.Everything, ct)).Select(r => r.FindingId)).ToHashSet(StringComparer.Ordinal);
+                foreach (var id in absent)
+                    missing.Add(new FindingActionResult(id, null, null, false, "not in this collection (or not one you may see)") { Gone = !hidden.Contains(id) });
             }
-            var targets = new List<GovernanceTarget>();
             foreach (var r in rows) targets.Add(await _threads.TargetAsync(r, ct));
             return new ResolvedSelection(targets, matching, missing, targets.Count == 0 && missing.Count == 0 ? "No finding matches." : null);
         }
@@ -249,7 +283,12 @@ public sealed class FindingSelectionResolver
                 await GuardAsync(action, false, 0, max, why, ct);
                 return ResolvedSelection.Fail(why);
             }
-            var page = (await _views.ExportAsync(new GridQuery(map.Spec, map.Parameters(cur, sel), cur.Version + "|act",
+            // the rows as the page listed them to this person: of the lifecycle chosen, only those of their departments
+            var p = new Dictionary<string, object?>(map.Parameters(cur, sel));
+            var listed = access.Rows is null ? map.Spec : map.Live ?? map.Spec;
+            var lifecycle = LifecycleFilter.Parse([sel.Get(LifecycleFilter.Parameter)]);
+            var (spec, scope) = Limited(CollectionViewSql.WithLifecycle(listed, lifecycle) ?? listed, p, cur.Version + "|act|lc=" + lifecycle.Key, access);
+            var page = (await _views.ExportAsync(new GridQuery(spec, p, scope,
                 new GridRequest { Search = sel.Get("q"), Filters = sel.GridFilters.ToDictionary(kv => kv.Key, kv => kv.Value), Size = 50, SearchAnywhere = GridRequest.IsAnywhere(sel.Get(GridRequest.AnywhereKey)) }), ct)).Data;
             if (page.Total > max)
             {
@@ -257,8 +296,9 @@ public sealed class FindingSelectionResolver
                 await GuardAsync(action, true, page.Total, max, why, ct);
                 return ResolvedSelection.Fail(why, page.Total);
             }
+            if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), page.Total)) return ResolvedSelection.Fail(FindingSelection.ListChanged, page.Total);
             read = page.Rows;
-            keys = page.Rows.Select(r => Key(r, map.Spec.KeyColumn)).Where(k => k is not null).Select(k => k!).ToList();
+            keys = page.Rows.Select(r => Key(r, spec.KeyColumn)).Where(k => k is not null).Select(k => k!).ToList();
         }
         else
         {
@@ -322,7 +362,15 @@ public sealed class FindingSelectionResolver
                 }
                 if (found.Count > max) break;
             }
-            if (hits == 0) missing.Add(new FindingActionResult(key, null, null, false, $"this {map.RowNoun} row stands for no finding in this collection (or none you may see)"));
+            if (hits == 0)
+            {
+                // findings that somebody without a limit sees = hidden from this person; none at all = gone
+                var hidden = false;
+                if (access.Rows is not null)
+                    foreach (var m in list)
+                        if ((await FindingRowsAsync(cur, m.AssetKey, m.AssetKey is null ? m.Issue : null, m.AssetKey is null && m.Issue is null ? m.AssetName : null, DepartmentAccess.Everything, ct)).Any(m.Matches)) { hidden = true; break; }
+                missing.Add(new FindingActionResult(key, null, null, false, $"this {map.RowNoun} row stands for no finding in this collection (or none you may see)") { Gone = !hidden });
+            }
             if (found.Count > max) break;
         }
         if (found.Count > max)
@@ -385,6 +433,16 @@ public sealed class FindingSelectionResolver
         return id is null ? cols.FirstOrDefault() : cols.FirstOrDefault(c => c.CollectionId == id);
     }
 
+    /// The grid with only the rows of the person's departments (every row for an account without a limit), its parameters added to
+    /// <paramref name="p"/>. A grid that can't be limited is refused.
+    private static (GridSpec Spec, string Scope) Limited(GridSpec spec, Dictionary<string, object?> p, string scope, DepartmentAccess access)
+    {
+        if (access.Rows is not { } vis) return (spec, scope);
+        if (!DepartmentScope.CanRestrict(spec)) throw new ArgumentException("this view cannot be limited to your departments");
+        foreach (var kv in vis.Parameters) p[kv.Key] = kv.Value;
+        return (DepartmentScope.Restrict(spec, vis), scope + "|" + vis.Key);
+    }
+
     /// The grid behind a collection / department view, with the user's department restriction (as the page applied it).
     private async Task<(GridSpec Spec, Dictionary<string, object?> Params, string Scope)?> GridAsync(FindingSelection sel, DepartmentAccess access, CancellationToken ct)
     {
@@ -403,6 +461,7 @@ public sealed class FindingSelectionResolver
             p = new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["DepartmentId"] = unassigned ? null : dept, ["Unassigned"] = unassigned ? 1 : 0 };
             scope = cur.Version + (unassigned ? "|unassigned" : "|dept" + dept);
         }
+        else if (sel.All) (spec, p, scope) = FindingSelection.ListedRows(cur, sel.Get);
         else
         {
             var key = sel.Get("key");
@@ -410,25 +469,13 @@ public sealed class FindingSelectionResolver
             p = new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["AssetKey"] = key is null ? null : ProDataFilters.AssetKey(key) };
             scope = cur.Version;
         }
-        if (access.Rows is { } vis)
-        {
-            if (!DepartmentScope.CanRestrict(spec)) throw new ArgumentException("this view cannot be limited to your departments");
-            spec = DepartmentScope.Restrict(spec, vis);
-            foreach (var kv in vis.Parameters) p[kv.Key] = kv.Value;
-            scope += "|" + vis.Key;
-        }
+        (spec, scope) = Limited(spec, p, scope, access);
         return (spec, p, scope);
     }
 
+    /// The chosen rows of a grid (its query carries the person's departments). Findings chosen by number: FindingThreadService.ChosenAsync.
     private async Task<IReadOnlyList<FindingRow>> SelectedAsync(FindingSelection sel, DepartmentAccess access, CancellationToken ct)
     {
-        if (sel.Source == SelectionSources.Findings)
-        {
-            var list = new List<FindingRow>();
-            foreach (var id in sel.Ids)
-                if ((await _q.FindingAsync(sel.CollectionId, id, ct)).Data is { } d) list.Add(d.Finding);
-            return list;
-        }
         var g = (await GridAsync(sel, access, ct))!.Value;
         var page = (await _views.ExportAsync(new GridQuery(g.Spec, g.Params, g.Scope, new GridRequest { Selected = sel.Ids.ToList(), Size = 50 }), ct)).Data;
         return await RowsOfAsync(page.Rows, sel.CollectionId, ct);
@@ -441,7 +488,10 @@ public sealed class FindingSelectionResolver
             var f = ProDataFilters.Normalize(new FindingFilter
             {
                 CollectionId = sel.CollectionId, Tier = sel.Get("tier"), Severity = sel.Get("sev"), Domain = sel.Get("dom"), Report = sel.Get("rep"),
-                AssetKind = sel.Get("kind"), Text = sel.Get("q"), Visibility = _access.Visibility(user),
+                AssetKind = sel.Get("kind"), Text = sel.Get("q"),
+                Lifecycle = LifecycleFilter.Parse([sel.Get(LifecycleFilter.Parameter)]),
+                // the person's departments, also of one who has them without a role
+                Visibility = access.Rows is { } vis ? new VisibilityPredicate(vis.Sql, vis.Parameters) : null,
             });
             var rows = (await _q.ExportAsync(f, Math.Max(1, max) + 1, ct)).Data;
             return (rows, rows.Count);

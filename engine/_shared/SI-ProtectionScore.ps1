@@ -484,16 +484,18 @@ function Get-SIProtectionModelWords {
     <#
         PURE. #1361: the score's rule in one sentence, with the values in force (the defaults when -Points / -Shares are not
         given): "The average health of the active assets (100 less 25 per open Very High fix, 10 per High, 3 per Medium, 1 per
-        Low), each tier a fixed share: Tier 0 40 %, Tier 1 30 %, Tier 2 20 %, Tier 3 10 %".
+        Low), each tier a fixed share: Tier 0 40 %, Tier 1 30 %, Tier 2 20 %, Tier 3 10 %", and when a fix does not raise it (an
+        asset is never below 0, and Medium and Low together cost no more than their limit), so nobody waits for a change that can't come.
     #>
     param($Points, $Shares, $MinorCap)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $p = $(if ($null -ne $Points) { $Points } else { Get-SIProtectionDefaultPoints })
     $s = @($(if ($null -ne $Shares -and @($Shares).Count -eq 4) { $Shares } else { Get-SIProtectionDefaultShares }))
     $pv = { param($k) if ($p -is [System.Collections.IDictionary]) { if ($p.Contains($k)) { return $p[$k] } } elseif ($p.PSObject.Properties[$k]) { return $p.$k }; (Get-SIProtectionDefaultPoints)[$k] }
-    $pw = [string]::Format($inv, '100 less {0} per open Very High fix, {1} per High, {2} per Medium, {3} per Low; Medium and Low together at most {4}', [int](& $pv 'Very High'), [int](& $pv 'High'), [int](& $pv 'Medium'), [int](& $pv 'Low'), $(if ($null -ne $MinorCap -and "$MinorCap" -ne '') { [int]$MinorCap } else { 20 }))
+    $cap = $(if ($null -ne $MinorCap -and "$MinorCap" -ne '') { [int]$MinorCap } else { 20 })
+    $pw = [string]::Format($inv, '100 less {0} per open Very High fix, {1} per High, {2} per Medium, {3} per Low, never below 0; Medium and Low together at most {4}', [int](& $pv 'Very High'), [int](& $pv 'High'), [int](& $pv 'Medium'), [int](& $pv 'Low'), $cap)
     $sw = (0..3 | ForEach-Object { [string]::Format($inv, 'Tier {0} {1:0.##} %', $_, [double]$s[$_]) }) -join ', '
-    "The average health of the active assets ($pw), each tier a fixed share: $sw"
+    "The average health of the active assets ($pw), each tier a fixed share: $sw. A fix does not raise the score while its asset is still at 0, or while the Medium and Low fixes of that asset still cost $cap or more"
 }
 
 function ConvertTo-SIProtectionMailHtml {

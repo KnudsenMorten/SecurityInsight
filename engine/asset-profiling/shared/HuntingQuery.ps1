@@ -19,8 +19,10 @@
                          the one resolved from $global:SI_WorkspaceResourceId.
                          Same submitter as LogAnalytics; only docs differ.
 
-    Returns an array of rows (PSCustomObjects) or @() on failure. Failures
-    are non-fatal per call -- engine continues with other rules.
+    Returns an array of rows (PSCustomObjects). A FAILED read is never handed
+    out as an empty answer: the caller learns it from -Outcome, from $false
+    with -OnRows, or from the warning it collects with -WarningVariable -- a
+    caller that uses none of the three gets the failure THROWN.
 #>
 
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
@@ -53,17 +55,22 @@ function Invoke-SIHuntingQuery {
         [hashtable]$Outcome
     )
     if ($Outcome) { $Outcome['Error'] = '' }
+    $mustThrow = -not ($Outcome -or $OnRows -or $PSBoundParameters.ContainsKey('WarningVariable'))
 
     if ($QueryEngine -in 'LogAnalytics','MultiWorkspace') {
         $targetWs = if (-not [string]::IsNullOrWhiteSpace($WorkspaceResourceId)) { $WorkspaceResourceId } else { $global:SI_WorkspaceResourceId }
         if ([string]::IsNullOrWhiteSpace($targetWs)) {
             if ($Outcome) { $Outcome['Error'] = 'no Log Analytics workspace is configured for this read' }
             Write-Warning 'Invoke-SIHuntingQuery: LogAnalytics route needs $global:SI_WorkspaceResourceId or -WorkspaceResourceId.'
+            if ($OnRows) { return $false }
+            if ($mustThrow) { throw 'no Log Analytics workspace is configured for this read' }
             return @()
         }
         if ($targetWs -notmatch '^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.OperationalInsights/workspaces/(?<name>[^/]+)$') {
             if ($Outcome) { $Outcome['Error'] = 'the configured Log Analytics workspace id is not valid' }
             Write-Warning ("Invoke-SIHuntingQuery (LA): Workspace ResourceId malformed: {0}" -f $targetWs)
+            if ($OnRows) { return $false }
+            if ($mustThrow) { throw 'the configured Log Analytics workspace id is not valid' }
             return @()
         }
         $sub = $matches.sub; $rg = $matches.rg; $name = $matches.name
@@ -145,6 +152,7 @@ function Invoke-SIHuntingQuery {
         Write-Warning ('Invoke-SIHuntingQuery (LA): failing query (first 500 chars): {0}' -f $qPreview)
         if ($Outcome) { $Outcome['Error'] = [string]$lastMsg }
         if ($OnRows) { return $false }
+        if ($mustThrow) { throw ('the query did not answer -- {0}' -f $lastMsg) }
         return @()
     }
 
@@ -174,6 +182,7 @@ function Invoke-SIHuntingQuery {
         Write-Warning ('Invoke-SIHuntingQuery: failing query (first 500 chars): {0}' -f $qPreview)
         if ($Outcome) { $Outcome['Error'] = [string]$one.Error }
         if ($OnRows) { return $false }
+        if ($mustThrow) { throw ('the query did not answer -- {0}' -f $one.Error) }
         return @()
     }
     $oneCount = [long]@($one.Rows).Count
@@ -188,6 +197,7 @@ function Invoke-SIHuntingQuery {
         Write-Warning ('Invoke-SIHuntingQuery: the answer was cut at {0:N0} rows (Microsoft''s limit) and could not be read whole in parts -- {1}' -f $script:SIHuntingRowCut, $whole.Error)
         if ($Outcome) { $Outcome['Error'] = [string]$whole.Error }
         if ($OnRows) { return $false }
+        if ($mustThrow) { throw ('the answer was cut and could not be read whole -- {0}' -f $whole.Error) }
         return @()
     }
     if ($OnRows) { return $true }
@@ -287,7 +297,7 @@ function Invoke-SIHuntingGraphRequest {
     if (-not $Token) { $Token = { param([bool]$Force) if ($Force) { Get-SIGraphToken -Resource Graph -ForceRefresh } else { Get-SIGraphToken -Resource Graph } } }
     if (-not $Send) {
         $Send = { param($Tk, $Q)
-            Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -Headers @{ Authorization = ('Bearer ' + $Tk) } `
+            Invoke-RestMethod -TimeoutSec 900 -Method Post -Uri 'https://graph.microsoft.com/beta/security/runHuntingQuery' -Headers @{ Authorization = ('Bearer ' + $Tk) } `
                 -ContentType 'application/json; charset=utf-8' -Body (New-SIGraphJsonBody -Object @{ Query = $Q } -Depth 5) -ErrorAction Stop }
     }
     $renewed = $false; $attempt = 0; $last = ''
@@ -297,7 +307,9 @@ function Invoke-SIHuntingGraphRequest {
         try { $tk = [string](& $Token $false) } catch { return [pscustomobject]@{ Ok = $false; Rows = @(); Error = ('token failed -- {0}' -f $_.Exception.Message) } }
         try {
             $resp = & $Send $tk $Query
-            $rows = if ($resp.results) { @($resp.results) } elseif ($resp.Results) { @($resp.Results) } else { @() }
+            # an answer without its rows part is not the answer that there are none
+            if ($null -eq $resp -or -not ($(if ($resp -is [System.Collections.IDictionary]) { $resp.Contains('results') } else { $null -ne $resp.PSObject.Properties['results'] }))) { return [pscustomobject]@{ Ok = $false; Rows = @(); Error = 'Defender answered without the part that holds the rows: it is not known what the query found' } }
+            $rows = if ($null -ne $resp.results) { @($resp.results) } else { @() }
             return [pscustomobject]@{ Ok = $true; Rows = $rows; Error = '' }
         } catch {
             $err = $_

@@ -146,7 +146,9 @@ WITH f AS (SELECT Provider, ISNULL(RecordType, N'') AS RecordType, MAX(Collectio
             FROM f JOIN sidata.CiRecord r ON r.Provider = f.Provider AND ISNULL(r.RecordType, N'') = f.RecordType AND r.CollectionTime = f.Latest
             GROUP BY f.Provider, f.RecordType, f.Latest)
 SELECT r.RecordKey, r.Provider, ISNULL(r.RecordType, N'') AS RecordType,
-       CASE WHEN CHARINDEX(N':', r.RecordKey) > 0 THEN LOWER(SUBSTRING(r.RecordKey, CHARINDEX(N':', r.RecordKey) + 1, 450)) ELSE LOWER(r.RecordKey) END AS NativeId,
+       CASE WHEN r.RecordKey LIKE N'%:sha256:%' AND ISJSON(r.DocJson) = 1   /* stored under a fingerprint (Get-SIRecordStoredKey): the whole id is in its document */
+                 THEN LOWER(SUBSTRING(JSON_VALUE(r.DocJson, '$.si_record_key'), CHARINDEX(N':', JSON_VALUE(r.DocJson, '$.si_record_key')) + 1, 4000))
+            WHEN CHARINDEX(N':', r.RecordKey) > 0 THEN LOWER(SUBSTRING(r.RecordKey, CHARINDEX(N':', r.RecordKey) + 1, 450)) ELSE LOWER(r.RecordKey) END AS NativeId,
        (SELECT TOP 1 LOWER(i.IdValue) FROM sidata.RecordIdentifier i WHERE i.RecordKey = r.RecordKey AND i.IdType = N'AadObjectId') AS AadObjectId
 FROM sidata.CiRecord r
 JOIN fl ON fl.Provider = r.Provider AND fl.RecordType = ISNULL(r.RecordType, N'')
@@ -284,20 +286,22 @@ IF OBJECT_ID(N'sidata.CiRecord') IS NULL BEGIN SELECT CAST(NULL AS NVARCHAR(450)
      fl AS (SELECT f.RecordType, f.Latest FROM f JOIN sidata.CiRecord r ON r.Provider = N'azure' AND ISNULL(r.RecordType, N'') = f.RecordType AND r.CollectionTime = f.Latest
             GROUP BY f.RecordType, f.Latest HAVING MIN(CAST(ISNULL(r.Complete, 0) AS INT)) = 1),
      x AS (SELECT j.k, LOWER(j.s) AS s, LOWER(j.n) AS n, j.d, ISNULL(r.RecordType, N'') AS RecordType
-           FROM OPENJSON(@rows) WITH (k NVARCHAR(450), s NVARCHAR(450), n NVARCHAR(450), d DATETIME2(3)) AS j
+           FROM OPENJSON(@rows) WITH (k NVARCHAR(450), s NVARCHAR(4000), n NVARCHAR(4000), d DATETIME2(3)) AS j   /* an Azure id can be longer than a key */
            LEFT JOIN sidata.CiRecord AS r ON r.RecordKey = j.k
            WHERE j.k IS NOT NULL),
-     c AS (SELECT LOWER(r2.RecordKey) AS lk, r2.FirstSeen,
-                  LOWER(RIGHT(r2.RecordKey, IIF(CHARINDEX(N'/', REVERSE(r2.RecordKey)) > 1, CHARINDEX(N'/', REVERSE(r2.RecordKey)) - 1, 0))) AS nm
+     c AS (SELECT LOWER(w.K) AS lk, LOWER(r2.RecordKey) AS rk, r2.FirstSeen,
+                  LOWER(RIGHT(w.K, IIF(CHARINDEX(N'/', REVERSE(w.K)) > 1, CHARINDEX(N'/', REVERSE(w.K)) - 1, 0))) AS nm
            FROM sidata.CiRecord AS r2 JOIN fl ON fl.RecordType = ISNULL(r2.RecordType, N'') AND r2.CollectionTime = fl.Latest
-           WHERE r2.Provider = N'azure' AND CHARINDEX(N'/', r2.RecordKey) > 0)
+           /* a record stored under a fingerprint (Get-SIRecordStoredKey): its whole key is in its document */
+           CROSS APPLY (SELECT CASE WHEN r2.RecordKey LIKE N'azure:sha256:%' AND ISJSON(r2.DocJson) = 1 THEN JSON_VALUE(r2.DocJson, '$.si_record_key') ELSE r2.RecordKey END AS K) AS w
+           WHERE r2.Provider = N'azure' AND CHARINDEX(N'/', w.K) > 0)
 SELECT x.k AS RecordKey,
        CASE WHEN x.d IS NULL OR fl.Latest IS NULL OR fl.Latest <= x.d THEN N'wait' ELSE N'move' END AS Verdict
 FROM x
 LEFT JOIN fl ON fl.RecordType = x.RecordType
 WHERE x.d IS NULL OR fl.Latest IS NULL OR fl.Latest <= x.d
    OR (x.s IS NOT NULL AND LEN(x.s) > 0 AND x.n IS NOT NULL
-       AND EXISTS (SELECT 1 FROM c WHERE c.nm = x.n AND c.lk <> LOWER(x.k) AND RIGHT(c.lk, LEN(x.s)) = x.s AND c.FirstSeen > x.d AND c.FirstSeen <= DATEADD(hour, 30, x.d)));
+       AND EXISTS (SELECT 1 FROM c WHERE c.nm = x.n AND c.rk <> LOWER(x.k) AND RIGHT(c.lk, LEN(x.s)) = x.s AND c.FirstSeen > x.d AND c.FirstSeen <= DATEADD(hour, 30, x.d)));
 '@
 }
 
@@ -444,7 +448,9 @@ function Find-SIDeletionProofMatches {
         if ($null -eq $hit -and $p -eq 'azure' -and $Proof.ContainsKey('azure') -and $null -ne $Proof['azure'] -and $nid -and $Proof['azure'].Resources.ContainsKey($nid)) { $hit = $Proof['azure'].Resources[$nid]; $src = 'azure' }
         if ($null -eq $hit -and $p -eq 'intune' -and $rt -eq 'device' -and $Proof.ContainsKey('intune') -and $null -ne $Proof['intune'] -and $nid -and $Proof['intune'].Devices.ContainsKey($nid)) { $hit = $Proof['intune'].Devices[$nid]; $src = 'intune' }
         if ($null -eq $hit) { continue }
-        $out.Add([ordered]@{ k = $key; s = $src; d = (& $fmt $hit.DeletedAt); e = [string]$hit.Evidence })
+        $m = [ordered]@{ k = $key; s = $src; d = (& $fmt $hit.DeletedAt); e = [string]$hit.Evidence }
+        if ($key -match ':sha256:[0-9a-f]{64}$') { $m['nid'] = $nid }   # the key is a fingerprint: the moved-resource check needs the id
+        $out.Add($m)
     }
     $out.ToArray()
 }
@@ -523,7 +529,8 @@ function ConvertTo-SIDeletionProofAzureCheckRows {
         $k = [string](Get-SIDeletionProofValue $r 'k'); if (-not $k) { continue }
         $d = Get-SIDeletionProofValue $r 'd'; if ($d -is [DBNull]) { $d = $null }
         if ($d -is [datetime]) { $d = ([datetime]$d).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
-        $i = $k.IndexOf(':'); $nid = $(if ($i -ge 0) { $k.Substring($i + 1) } else { $k })
+        $nid = [string](Get-SIDeletionProofValue $r 'nid')
+        if (-not $nid) { $i = $k.IndexOf(':'); $nid = $(if ($i -ge 0) { $k.Substring($i + 1) } else { $k }) }
         $s = Get-SIAzureResourceMoveSuffix $nid
         $n = ''; $j = $nid.TrimEnd('/').LastIndexOf('/'); if ($j -ge 0) { $n = $nid.TrimEnd('/').Substring($j + 1).ToLowerInvariant() }
         $out.Add([ordered]@{ k = $k; s = $s; n = $n; d = $(if ($d) { [string]$d } else { $null }) })

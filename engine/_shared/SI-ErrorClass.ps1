@@ -424,6 +424,8 @@ function Get-SIErrorClass {
     # 'unknown'): mail switched on but not set up -- Invoke-RiskAnalysis.ps1's "MAIL PRE-FLIGHT FAILED" / "SMTP PRE-FLIGHT
     # FAILED". The install's configuration (its words name a mailbox / server that may read like anything else): first here
     if ($t -match '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b') { return 'config-missing' }
+    # the ticket step has no connector to write to (si-cmdb-0704)
+    if ($t -match (Get-SIOwnWarningPatternsState).NoTicketList) { return 'config-missing' }
     if ($t -match '(?i)SecurityInsight Pro: .*settings database|in the settings database are not valid|settings documents could not be prepared') { return 'settings-error' }
     if ($t -match '(?i)\blicen[cs]e\b.*\b(invalid|not valid|expired|signature verification FAILED|tampered|no entitlement|not readable|could not be read|does not include feature|names no SecurityInsight Pro edition|does not list it)\b|no \.(pimlicense|silicense|aitlicense)|not an AutomateIT licence|signature verification FAILED.*licensing key') { return 'licence-invalid' }
 
@@ -529,6 +531,7 @@ function Get-SIOwnWarningPatternsState {
           LaAnswerTooLarge        Log Analytics' own refusal of an answer for its size (not SI's sentence: the service's code,
                                   kept here so the classifier, the run fault codes and the data sync's retry read ONE pattern)
           StepEvicted             the pipeline's sentence for a step whose container Azure stopped (Get-SIJobFlowEvictedText)
+          NoTicketList            the ticket step of an install that has no connector to write to (Invoke-SIVulnLoop.ps1)
     #>
     if ($null -eq $script:SIOwnWarningPatterns) { $script:SIOwnWarningPatterns = [pscustomobject]@{
         UpstreamPartial        = '(?i)\bbuilt on incomplete profile data\b|\bpartial snapshot -- '
@@ -540,6 +543,7 @@ function Get-SIOwnWarningPatternsState {
         OneAssetTooLarge       = '(?i)\bone asset has more rows than one answer of Log Analytics can hold\b'
         LaAnswerTooLarge       = '(?i)E_QUERY_RESULT_SET_TOO_LARGE|\b0x80DA0003\b'
         StepEvicted            = '(?i)\bAzure stopped the step''s container while it ran\b'
+        NoTicketList           = '(?i)\bthe vulnerability tickets have no list to be written to\b'
     } }
     $script:SIOwnWarningPatterns
 }

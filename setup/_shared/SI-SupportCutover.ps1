@@ -132,7 +132,8 @@ function Get-SICutoverArmList {
         if (-not $page) { break }
         foreach ($v in @(Get-SICutoverProp $page @('value'))) { if ($null -ne $v) { $items.Add($v) } }
         $nl = [string](Get-SICutoverProp $page @('nextLink'))
-        $next = if ($nl) { $nl -replace '^https://management\.azure\.com', '' } else { '' }
+        $next = if ($nl) { $nl -replace '(?i)^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', '' } else { '' }
+        if ($next -and -not $next.StartsWith('/')) { throw 'the list could not be read whole: its next part is at another address than Azure Resource Manager' }
     }
     $items.ToArray()
 }

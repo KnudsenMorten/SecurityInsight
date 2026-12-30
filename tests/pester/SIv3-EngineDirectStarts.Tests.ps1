@@ -37,6 +37,11 @@ BeforeDiscovery {
         @{ File = 'engine/data-out/SI-DataOutJob.ps1'; Match = "-Action '/start'"; Kind = 'own'; Job = 'caj-si-data-out' }
         @{ File = 'engine/support-grant/SI-SupportGrant.ps1'; Match = "\(\`$path \+ '/start'\)"; Kind = 'own'; Job = 'caj-si-heartbeat' }
         @{ File = 'engine/_shared/SI-UpdaterStart.ps1'; Match = "\(\`$path \+ '/start'\)"; Kind = 'own'; Job = 'caj-si-heartbeat' }
+        # a signed repair: only a name of Get-SISupportRepairOwnJobs (the pipeline, its steps, the heartbeat, each running as the engine; never
+        # asset tagging, which is no step of that list and runs as another identity: SIv3-SupportRepair). The size of the database is no
+        # place here: the updater changes it
+        @{ File = 'engine/support-grant/SI-SupportRepairAction.ps1'; Match = "\`$begin = .*\{0\}/\{1\}/start' -f \`$jobsPath"; Kind = 'own'; Job = 'the pipeline or the heartbeat'; Guard = 'if (-not $mine) { return' }
+        @{ File = 'engine/support-grant/SI-SupportRepairAction.ps1'; Match = "/executions/\{2\}/stop' -f \`$jobsPath"; Kind = 'own'; Job = 'the heartbeat or a step that runs as the engine'; Guard = 'if (-not $mine) { return' }
         @{ File = 'container/Start-SIInContainer.ps1'; Match = 'Get-SIExecutionStopPath -Base'; Kind = 'own'; Job = 'the job''s own second execution' }
         @{ File = 'engine/_shared/SI-JobTriggerRequests.ps1'; Match = "'PATCH' \`$path \`$body"; Kind = 'own'; Job = 'the job of the row (the runner leaves the five: -ExceptJobs)'; Guard = 'if (@($ExceptJobs) -contains $req.JobName) { continue }' }
         # ---- NOT THE ENGINE'S: the updater runs these functions, or it is no job ----

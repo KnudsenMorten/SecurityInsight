@@ -79,7 +79,7 @@ function Get-RAGpsNodeKql {
         device's columns exactly as VulnerableDevices / _DeviceEnrichment compute them), part -Page of -Pages, cut on the
         node id. -Count: the number of rows. Bits: 1 secret, 2 identity, 4 environmentAzure, 8 device, 16 a vulnerable-
         device row, 32 the storage-account label, 64 a subscription / resource-group label, 128 a resource label the
-        query takes as a target (microsoft.*, not resources/ or authorization/). Bh = the slice hash of the device key
+        query takes as a target (microsoft.*, not resources/ or authorization/, not a firewall rule). Bh = the slice hash of the device key
         (the engine's bucket filter on DeviceKey).
     #>
     param([long]$Pages = 1, [long]$Page = 0, [switch]$Count)
@@ -115,7 +115,7 @@ $(Get-RAGpsPartFilter -Column 'NodeId' -Pages $Pages -Page $Page)
                    + iff(V == 1, 16, 0)
                    + iff(NodeLabel =~ "microsoft.storage/storageaccounts", 32, 0)
                    + iff(NodeLabel in~ ("subscriptions", "resourcegroups", "microsoft.resources/subscriptions", "microsoft.resources/resourcegroups"), 64, 0)
-                   + iff(NodeLabel startswith "microsoft." and not(NodeLabel startswith "microsoft.resources/") and not(NodeLabel startswith "microsoft.authorization/"), 128, 0)),
+                   + iff(NodeLabel startswith "microsoft." and not(NodeLabel startswith "microsoft.resources/") and not(NodeLabel startswith "microsoft.authorization/") and not(NodeLabel endswith "/firewallrules"), 128, 0)),
           DeviceKey, RiskFactorSet, Cvss,
           Bh = iff(V == 1 and isnotempty(DeviceKey), tolong(strcat("0x", substring(hash_sha256(DeviceKey), 0, 8))), long(null))
 '@.TrimEnd())
@@ -473,8 +473,8 @@ function Get-RAGpsWeight {
 # that changes, or a customer's own query of the same name, is not the one this port reproduces -- it runs as before.
 # tests\pester\SIv3-RaGraphStage.Tests.ps1 pins these against the locked query file.
 $script:RAGpsShapeHash = @{
-    Detailed = '4a6f0c0c12a88c8a7bdc200a4561ba50a66f6ea6e96a089b9b66067e5d38e2f8'
-    Summary  = 'e88d72cd2b7e324511dafc01d2c0a099bd7c40091ec886e1b084584ca3238261'
+    Detailed = 'bbe928d4981732696213f7e9656edfd0bfa7f8f9cf7710e65ababb87732915d5'
+    Summary  = '42f9f80c4b169900bf1c556556e263f6d89fbc0dd4d93fd0c07369848ef51c49'
 }
 $script:RAGpsMatchLine = '| graph-match (Device)-[devEdge]->(CredOrIdent)-[bridge*0..3]->(Principal)-[role]->(RoleScope)-[inherit*0..2]->(AzureAsset)'
 # the columns a vulnerable-device row carries where the engine's slice filter reads its key (ExposureGraphNodes + the lets)
@@ -578,8 +578,7 @@ function Get-RAGpsSql {
     <# PURE. The fixed statements (every value a parameter). Walk: credential / identity -> principal (0..3 steps, walks:
        a node may be revisited, as the query engine does; only nodes from which a node with a "has role on" edge can still
        be reached in the steps left are kept -- that never drops a path) and role scope -> Azure target (0..2 steps) with
-       the query's target tests: a storage account, or a microsoft.* resource (not resources/ or authorization/) under a
-       subscription / resource group scope. #>
+       the query's target test: a microsoft.* resource (not resources/ or authorization/), whatever scope the role is on. #>
     $tables = @('RaGraphRun', 'RaGraphNode', 'RaGraphEdge', 'RaGraphCP', 'RaGraphST')
     $del = { param($t) "SET @n = 1; WHILE @n > 0 BEGIN DELETE TOP (50000) FROM sidata.$t WHERE RunNo IN (SELECT RunNo FROM @old); SET @n = @@ROWCOUNT; END;" }
     @{
@@ -668,8 +667,7 @@ INSERT sidata.RaGraphST (RunNo, S, T)
 SELECT @r, u.S, u.X
 FROM (SELECT S, X FROM #s0 UNION SELECT S, X FROM #s1 UNION SELECT S, X FROM #s2) AS u
 JOIN sidata.RaGraphNode AS t ON t.RunNo = @r AND t.K = u.X AND t.Pk = 1 AND (t.Fl & 4) = 4
-LEFT JOIN sidata.RaGraphNode AS s ON s.RunNo = @r AND s.K = u.S AND s.Pk = 1
-WHERE (t.Fl & 32) = 32 OR ((ISNULL(s.Fl, 0) & 64) = 64 AND (t.Fl & 128) = 128);
+WHERE (t.Fl & 128) = 128;
 DECLARE @st BIGINT = @@ROWCOUNT;
 SELECT Cp = @cp, St = @st;
 "@
@@ -752,7 +750,8 @@ SELECT DISTINCT dc.D, dc.C, cp.P, re.T, st.T
 FROM (SELECT DISTINCT D, C FROM #dc) AS dc
 JOIN sidata.RaGraphCP AS cp ON cp.RunNo = $r AND cp.C = dc.C
 JOIN sidata.RaGraphEdge AS re ON re.RunNo = $r AND re.S = cp.P AND re.L = 1
-JOIN sidata.RaGraphST AS st ON st.RunNo = $r AND st.S = re.T;
+JOIN sidata.RaGraphST AS st ON st.RunNo = $r AND st.S = re.T
+WHERE st.T <> dc.D;
 CREATE CLUSTERED INDEX cx ON #x (D, T);
 CREATE TABLE #n (K BINARY(16) NOT NULL PRIMARY KEY, Fl INT NOT NULL, NodeId NVARCHAR(MAX) NULL, NodeName NVARCHAR(MAX) NULL, NodeLabel NVARCHAR(MAX) NULL,
                  Bh BIGINT NULL, Cvss FLOAT NULL, B INT NULL);
@@ -921,7 +920,8 @@ function Read-RAGpsStep {
     <#
         One read (S1 or S2) in parts, every part written as it comes: -Expected rows (the source's count) in parts of about
         -TargetRows. A part advanced hunting answers 504 twice, or one too large / too slow for it, is split in two (the same
-        hash at twice the count: the halves are exactly the part); a throttled / busy part is asked again after the others
+        hash at twice the count: the halves are exactly the part), and its halves are read next. Parts finer than the rows
+        there are do not help: a part still refused there fails the read; a throttled / busy part is asked again after the others
         (the hunting call itself waits on 429s); a query defect or a part that cannot be read after every round fails the
         read. Returns @{ Rows; Calls; Parts; Finest; Seconds }. -Hunt { param($Kql) rows }; -Write { param($Rows) written }.
     #>
@@ -929,15 +929,17 @@ function Read-RAGpsStep {
           [long]$Expected = 0, [double]$TargetRows = 30000, [int]$Rounds = 4, [scriptblock]$Log, [scriptblock]$Pause)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $start = [long][Math]::Max(1, [Math]::Ceiling([double]$Expected / [Math]::Max(1.0, $TargetRows)))
-    $queue = New-Object System.Collections.Generic.Queue[object]
-    for ($p = 0L; $p -lt $start; $p++) { $queue.Enqueue(@{ Mod = $start; Idx = $p; Seen = 0; Tries = 0 }) }
+    # the count of parts past which a smaller part can not hold fewer rows (a small graph: still two halvings, for a passing fault)
+    $useful = [long][Math]::Max([long]$Expected, $start * 4)
+    $queue = New-Object System.Collections.Generic.LinkedList[object]
+    for ($p = 0L; $p -lt $start; $p++) { [void]$queue.AddLast(@{ Mod = $start; Idx = $p; Seen = 0; Tries = 0 }) }
     $late = New-Object System.Collections.Generic.List[object]
     $rows = 0L; $calls = 0; $finest = $start; $parts = 0
     $kqlOf = { param($part) if ($Step -eq 'Nodes') { Get-RAGpsNodeKql -Pages $part.Mod -Page $part.Idx } else { Get-RAGpsEdgeKql -Pages $part.Mod -Page $part.Idx } }
     $round = 0
     while ($true) {
         while ($queue.Count -gt 0) {
-            $part = $queue.Dequeue()
+            $part = $queue.First.Value; $queue.RemoveFirst()
             $canSplit = (($part.Mod * 2) -le [long][int]::MaxValue)
             $script:RAGatewayTimeoutStopAt = Get-RAGatewayTimeoutStopAt -Seen $part.Seen -SplitAt 2 -Off:(-not $canSplit)
             $script:_LastGraphHuntingGatewayTimeouts = 0
@@ -958,10 +960,11 @@ function Read-RAGpsStep {
                     $part.Seen = [int]$part.Seen + [int][Math]::Max(0, $gw)
                     if ((Get-RAGatewayTimeoutAction -Err $err -Count $part.Seen -SplitAt 2 -CanSplit $canSplit) -eq 'Split') { $act = 'Split' }
                 }
-                if ($act -eq 'Split' -and $canSplit) {
+                if ($act -eq 'Split' -and $canSplit -and [long]$part.Mod -lt $useful) {
+                    # the halves go first: when every size is refused, the end is reached after a few questions, not after all parts of all sizes
                     $m2 = [long]$part.Mod * 2
-                    $queue.Enqueue(@{ Mod = $m2; Idx = [long]$part.Idx; Seen = 0; Tries = 0 })
-                    $queue.Enqueue(@{ Mod = $m2; Idx = [long]$part.Idx + [long]$part.Mod; Seen = 0; Tries = 0 })
+                    [void]$queue.AddFirst(@{ Mod = $m2; Idx = [long]$part.Idx + [long]$part.Mod; Seen = 0; Tries = 0 })
+                    [void]$queue.AddFirst(@{ Mod = $m2; Idx = [long]$part.Idx; Seen = 0; Tries = 0 })
                     if ($m2 -gt $finest) { $finest = $m2 }
                     if ($Log) { & $Log 'INFO' ('the attack-path graph read ({0}): part {1}/{2} was too heavy for advanced hunting -- read as two halves' -f $Step, ($part.Idx + 1), $part.Mod) }
                     continue
@@ -974,7 +977,7 @@ function Read-RAGpsStep {
         $round++
         if ($round -gt $Rounds) { throw ('the attack-path graph could not be read ({0}): {1} part(s) were still refused after {2} rounds -- {3}' -f $Step, $late.Count, $Rounds, 'advanced hunting was busy or throttled') }
         if ($Pause) { & $Pause $round } elseif (Get-Command -Name Get-RABucketRetryDelaySeconds -ErrorAction SilentlyContinue) { Start-Sleep -Seconds ([int](Get-RABucketRetryDelaySeconds -Attempt $round)) } else { Start-Sleep -Seconds (30 * $round) }
-        foreach ($x in $late) { $queue.Enqueue($x) }
+        foreach ($x in $late) { [void]$queue.AddLast($x) }
         $late.Clear()
     }
     $sw.Stop()

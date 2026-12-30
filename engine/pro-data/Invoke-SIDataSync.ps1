@@ -242,7 +242,7 @@ try {
     $dataOutHand.Off = [bool]$DryRun
 } catch { Write-DataWarn ("data out  : the data-out job cannot be used this run ({0}) -- the data sync sends data out itself" -f $_.Exception.Message) }
 # #1226 (owner 2026-11-12) THE HOLD: a collection built on partial profile data is NOT trusted -- nothing is sent out from it
-# (the job hand-off below and this sync's own fallback). A read that fails holds nothing (said).
+# (the job hand-off below and this sync's own fallback). A read that fails holds too: not known is not whole.
 # THE FALLBACK, read once: the source runs' newest records (3.1.13's check) -- used only for a collection that carries no verdict
 # of its own. Never "the newest complete collection's" verdict: Risk Analysis leaves ITS collection Loading until this sync
 # completes it, so the newest COMPLETE one is the run before (agent review 2026-11-12).
@@ -456,9 +456,9 @@ try {
     # the run stopped: "a data sync is running" is taken away now, so the web app's pages move to what is stored at once
     # instead of when its limit passes (the error below is the one that is reported)
     if (-not $DryRun -and (Get-Command -Name Clear-SIDataSyncRunning -ErrorAction SilentlyContinue)) { $null = Clear-SIDataSyncRunning -Invoke $invoke -Log $log }
-    if ("$($_.Exception.Message)" -match 'NOT loaded|a chunk of \d+ wrote \d+|could not be marked complete' -and (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) {
+    if ("$($_.Exception.Message)" -match 'NOT loaded|a chunk of \d+ wrote \d+|could not be marked complete') { if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) {
         $null = Send-SIGuardEvent @guardCommon -GuardId 'datasync.collection.short-read' -Outcome 'refused' -Detail $_.Exception.Message
-    }
+    } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' } }
     throw
 } finally {
     if ($paceUsers) { $null = Set-SISqlPacingUserAware -On $false }
@@ -495,7 +495,7 @@ if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) {
         if ($syncLoadedOne) { $syncChecks += @{ GuardId = 'datasync.asset.kind-dropped'; Detail = 'Every asset kind of the loaded findings arrived with its assets.' } }
         $null = Invoke-SIGuardHeal -Checked $syncChecks -Calls $syncCalls -Complete $true -Common $guardCommon
     }
-}
+} else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
 $refusedNote = Get-SIDataRefusedSummary -Result $res
 if ($refusedNote) { $rhEnd.Exit = 'success-partial'; $rhEnd.Message = [string]$refusedNote }
 # #426: a refusal whose every cause was reported before (the guard said 'already-reported') is not a new partial run --
@@ -629,7 +629,7 @@ if (-not $dataOutHanded) {
         try {
             . (Join-Path $siRoot 'engine\_shared\SI-DataHealthHold.ps1')
             $doHold = { param([string]$Connector) Resolve-SIDataHealthHold -Channel $Connector }
-        } catch { Write-DataWarn ("data out  : the data health hold could not be checked ({0}) -- the outputs run as configured" -f $_.Exception.Message) }
+        } catch { $doHold = { param([string]$Connector) [pscustomobject]@{ Held = $true; Reason = 'it could not be checked whether the data is good; nothing is sent until it can be' } }; Write-DataWarn ("data out  : HELD -- it could not be checked whether the data is good ({0}); nothing is sent in this run" -f $_.Exception.Message) }
         # #1560 V1-PARITY-1, THE RUN-TIME CHECK: while the v2.2 import check is open and not confirmed the ServiceNow outputs
         # write nothing (held, one line); every other output as before. No parity record = the hold above unchanged.
         try {
@@ -647,7 +647,8 @@ if (-not $dataOutHanded) {
         # #1038 (1): the mark this sync made is recorded as sent here (the job, when it is installed later, starts from it)
         if ($dataOutHand.Mark -and $dataOutHand.Mark.ReadyId -and (Get-Command -Name Set-SIDataOutReadyState -ErrorAction SilentlyContinue)) {
             $doFailed = Test-SIDataOutSendFailed -Results @($global:SI_DataOutResult)
-            $null = Set-SIDataOutReadyState -Invoke $invoke -ReadyId ([long]$dataOutHand.Mark.ReadyId) -State $(if ($doFailed) { 'failed' } else { 'sent' }) -Why $(if ($doFailed) { Format-SIDataOutSendWhy -Results @($global:SI_DataOutResult) } else { '' }) -By $dataOutHand.Holder
+            $doHeld = Get-SIDataOutHeldWhy -Results @($global:SI_DataOutResult)   # every output held: nothing went, the mark waits on
+            $null = Set-SIDataOutReadyState -Invoke $invoke -ReadyId ([long]$dataOutHand.Mark.ReadyId) -State $(if ($doFailed) { 'failed' } elseif ($doHeld) { 'ready' } else { 'sent' }) -Why $(if ($doFailed) { Format-SIDataOutSendWhy -Results @($global:SI_DataOutResult) } else { $doHeld }) -By $dataOutHand.Holder
         }
     } catch {
         Write-DataWarn ("data out  : not run this time -- {0}. The data sync is not affected." -f $_.Exception.Message)
@@ -750,9 +751,9 @@ try {
     $global:SI_AuditRetentionResult = Invoke-SIAuditRetention -Invoke $auditInvoke -Months (Get-Variable -Name SI_Pro_AuditRetentionMonths -Scope Global -ValueOnly -ErrorAction SilentlyContinue) `
         -DryRun:$DryRun -Actor $auditActor -Log $auditLog
 } catch { Write-DataWarn ("audit     : the audit trail's retention step failed -- {0}. The trail is kept; it is tried again on the next run." -f $_.Exception.Message) }
-if ($global:SI_AuditRetentionResult -and [string]$global:SI_AuditRetentionResult.Problem -and (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue)) {
+if ($global:SI_AuditRetentionResult -and [string]$global:SI_AuditRetentionResult.Problem) { if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) {
     $null = Send-SIGuardEvent @guardCommon -GuardId 'audit.retention.refused' -Outcome 'refused' -Detail ([string]$global:SI_AuditRetentionResult.Problem) -Values @(@{ Name = 'retentionMonths'; Label = 'Retention set (months)'; Measured = (Get-Variable -Name SI_Pro_AuditRetentionMonths -Scope Global -ValueOnly -ErrorAction SilentlyContinue); Limit = 13 })
-}
+} else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' } }
 
 # ---- the tenant's own name for the web app's header (TENANT) -------------------------------------------------------
 # Read from Entra ID (Graph GET /organization) as this engine's identity -- Directory.Read.All is in its grants -- and

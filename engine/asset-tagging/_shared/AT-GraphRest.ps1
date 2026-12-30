@@ -96,7 +96,7 @@ function Get-ATSpnAccessToken {
         $uri  = 'https://login.microsoftonline.com/{0}/oauth2/v2.0/token' -f $TenantId
         $body = @{ client_id = $ClientId; client_secret = $ClientSecret; scope = $scope; grant_type = 'client_credentials' }
         $resp = if ($Invoke) { & $Invoke $uri $body }
-                else { Invoke-RestMethod -Method Post -Uri $uri -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop }
+                else { Invoke-RestMethod -TimeoutSec 120 -Method Post -Uri $uri -Body $body -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop }
         if (-not $resp.access_token) { throw ("the token endpoint returned no access_token for {0}." -f $Resource) }
         return [string]$resp.access_token
     }
@@ -120,12 +120,12 @@ function Invoke-ATGraphRequest {
 function Invoke-ATHuntingQuery {
     <#
         Advanced hunting (POST /security/runHuntingQuery) with asset tagging's token. Returns the result
-        rows as they came back, or an empty array.
+        rows as they came back, or an empty array. An answer without its rows part is an error, never "nothing found".
     #>
     param([Parameter(Mandatory)][string]$Query)
     $resp = Invoke-ATGraphRequest -Method Post -Uri '/security/runHuntingQuery' -Body @{ Query = $Query }
-    if ($null -eq $resp) { return @() }
-    if ($resp.PSObject.Properties['results'] -and $null -ne $resp.results) { return @($resp.results) }
+    if ($null -eq $resp -or -not $resp.PSObject.Properties['results']) { throw 'Defender hunting query failed: Defender answered without the part that holds the rows' }
+    if ($null -ne $resp.results) { return @($resp.results) }
     return @()
 }
 

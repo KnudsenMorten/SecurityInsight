@@ -120,6 +120,8 @@ function Get-RADefenderReadTimeoutSeconds {
     180
 }
 
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-OutboundTrust.ps1'))   # Test-SINextPage
+
 function Invoke-RADefenderPagedRead {
     <#
         The pager of a Defender read: Invoke-SIPagedRest's rules (follow the service's next links; a passing failure --
@@ -133,6 +135,7 @@ function Invoke-RADefenderPagedRead {
     $headers = @{ Authorization = ('Bearer ' + $Token) }
     $count = 0; $pages = 0; $retries = 0; $complete = $true; $errMsg = $null
     $next = $Url
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'; $null = $asked.Add($Url)
     while ($next) {
         $attempt = 0; $resp = $null; $failed = $false
         while ($true) {
@@ -160,9 +163,15 @@ function Invoke-RADefenderPagedRead {
             }
         }
         if ($failed) { $complete = $false; break }
+        # an answer without a list in it is not an empty list: what came before is kept, the read is not complete
+        if ($null -eq $resp -or ($null -eq $resp.value -and -not $resp.PSObject.Properties['value'])) { $complete = $false; $errMsg = ('{0}: the answer to page {1} has no list in it -- not read' -f $SourceLabel, ($pages + 1)); break }
         if ($resp.value) { $count += @($resp.value).Count; $null = & $OnPage @($resp.value) }
         $pages++
         $next = $resp.'@odata.nextLink'
+        # a next page at another host gets nothing: what came is kept, the read is not complete
+        if ($next) { $pageWhy = Test-SINextPage -Next ([string]$next) -Asked $Url; if ($pageWhy) { $complete = $false; $errMsg = ('{0}: {1}' -f $SourceLabel, $pageWhy); break } }
+        # a page that was read already: what came is kept, the read is not complete
+        if ($next -and -not $asked.Add([string]$next)) { $complete = $false; $errMsg = ('{0}: page {1} names a next page that was read already -- the list was given twice and could not be read whole' -f $SourceLabel, $pages); break }
     }
     [pscustomobject]@{ Count = $count; Complete = $complete; Pages = $pages; Retries = $retries; Error = $errMsg }
 }

@@ -1557,7 +1557,10 @@ request's timing and retries are verbose-only lines.
   keeps exactly the key it had, so no other report changes which rows it keeps;
 * a missing tier stays missing (#690): `CriticalityTier` null, `CriticalityTierLevel` blank (kept by the scope filter, then
   given a tier by the tier rules, else Unclassified), never "Low - tier 3" / tier 2 / 3. The risk index has no base for a
-  missing tier, so that side's base is 0 (the row is scored, ranked low, never dropped);
+  missing tier, so that side's base is 0 (the row is scored, ranked low, never dropped). **An attack path to something without a tier is the exception:**
+  its tier stays blank and the row says "tier not known", but it weighs as tier 2 until the tier is known (weight 30 in the report, base 2 in the
+  last four rows of the risk index). In the Summary of the GitHub, public address, group and sensitive data paths, one row has the most critical tier and
+  the highest severity of its group; with an unknown tier in the group, a known tier 0 or 1 is said, else that it is not known;
 * every finding has a severity, one of the five SI values (Very High, High, Medium-High, Medium, Low -- never "Unknown",
   never empty). The SEVERITY MODEL (`data-model/severity-model.locked.json`) is the one place that says how: per report an
   ORDERED list of metric kinds -- the provider's own severity (a word map), an impact score (CVSS, EPSS, secure-score impact,
@@ -1690,7 +1693,7 @@ that stays failed after its retries is UNKNOWN (its loss recorded, the report NO
    is split back per slice (`Split-RASliceRows`: the slice key the filter hashed, read back from the row -- `MdeDeviceId`,
    or the asset id of an asset without a Defender id), each partner's rows are written in the partner's own turn under its
    own name: the write order -- and with it which copy of a finding two slices both returned is kept -- is the one of
-   one-slice-at-a-time. A merged request the service does not answer is asked again at once as its own slice; any later
+   one-slice-at-a-time. A merged request the service does not answer is asked again as its own slice, at once or, when the service was busy, after its wait; any later
    failure gives the partners back (each asked in its own turn) and the slice goes the way any slice does; a row nothing
    places is kept with the slice and merging stops for the report. `SI_RA_SliceMerge = off` asks every slice alone.
 
@@ -1972,6 +1975,9 @@ is loaded as soon as it is in; every report that IS complete is current. Per rep
   last complete result from <date> (this run could not finish it): name" -- the date in the viewer's own format; no
   warning box and no "older data" badge (owner 2026-11-19). Run health > Reports shows it as Held with "Kept result from
   <date>".
+- *The first run was held back:* then there is no complete run to show, and "it appears after the next data sync" is not true. One text
+  (`HeldRun`, read once per page request) stands above the page and at every place that waits for a figure: what is held back, why, what an
+  administrator can do, and a link to Run health > Reports. It only words what the check decided; the check and what it holds are unchanged.
 - *No figure of a report without a result reads as complete (3.1.122).* A report without a result and without an earlier one
   adds nothing to a figure, so a figure made without it is not the whole. ONE place decides that and gives the words:
   `FigureCompleteness` (SI.Management.Core; the pages ask it through `Found`), and `engine/_shared/SI-FigureCompleteness.ps1` for
@@ -2160,7 +2166,7 @@ Each SI field on a CI is resolved from its linked records by the field's catalog
 collection time) within the field's `staleDays` (7 / 30 / 90) -- and the first provider of the field's `authority` order
 wins; with nothing fresh the newest value is kept and marked stale. Risk booleans resolve any-true, lists union, first /
 last seen min / max. `si_field_sources` records the winner (provider, record, observed at, stale) and, for an authority
-field, the **conflicts**: other fresh providers holding a different value (`SI-FieldResolution.ps1`, at most 5) -- shown
+field and for a risk boolean that is true, the **conflicts**: other fresh providers holding a different value (`SI-FieldResolution.ps1`, at most 5) -- shown
 on the CI page as "Other sources say", never deciding, outside the CI's content hash (a conflict alone does not rewrite a
 CI).
 ### Enrichment on the CI — one generic rule model (v3 P3, #462)
@@ -2545,6 +2551,13 @@ per CI, in this order: rules → manual overrides → the owning CMDB's record �
   corroborated; a connector's close-code map leaves it as it is (only `Remediated` may map to a fix), the data out sends
   `si_close_reason` as it is, the finding model's `fixed` stays `remediated` only. Seen again, it reopens like any close; the
   one-time freeze repair treats it like `remediated`.
+  **A finding of which every row only said "not known"** closes the same way (`Get-SINotReadFindingSql`), never as `remediated`. The texts and the
+  reports that write them are one list (`Get-SINotKnownTexts`, `Get-SINotKnownReports`). A role or permission without a tier belongs to it too: the row does
+  not name the role, so one that was taken away and one that got its tier look the same. **Permissions of apps that could not be read:** up to 10 apps in a run are shown as not known. With more than 10, the reports that
+  need the permissions keep their last complete result for up to 3 runs in a row (one that has none yet shows what was read); from the 4th the apps are shown as not known
+  (`Invoke-SIAppPermissionStreak`, counted in `cfg.InstallState`). The run and the data quality page say how many apps, and why.
+  **The public address scan** spends at most 30 minutes of one run on tries that fail and on waiting; the addresses that were not asked keep their last
+  scan and come first in the next run.
   **3.1.121 a report that looks at several assets together is cut only by its result.** One answer of Log Analytics can be too
   small for a report; it is then read in parts (`RA-LaPartedRead.ps1`). Four reports count over all assets or join one asset to
   another (named by `Test-RALaWholeResultReport` in 3.1.121; 3.1.122 compares every report read in parts, #1786, and has no such list any more: Identity_TooManyGlobalAdmins and Identity_SPN_OwnsResourcePublicAccess, Summary and
@@ -2555,6 +2568,12 @@ per CI, in this order: rules → manual overrides → the owning CMDB's record �
   nothing of it counts toward a close. Their count is never cut. A report whose name is not known is read the same way. A
   NotComplete verdict is written again at the end of the run; when that write fails too, nothing closes on that run. Every
   other report, a customer's own too, is read as before (backlog #1786).
+  **A role above the subscription is one row per place.** Identity_SPN_OwnsResourcePublicAccess has one row per app and
+  resource for a role on the resource or on a place up to its subscription. A role on the tenant root or a management group
+  reaches many resources at once: one row per app and place (`LinkedAzureResourceId` holds the place), with the number of
+  exposed resources it reaches and the five most serious ones by name, lowest tier first. What a place reaches is counted once
+  per place (`_placesAbove`), so the work follows the number of places and not roles times resources. Resources of which the
+  management groups are not known are counted apart in the same row. The finding is the app, so its key is the same in both forms.
   **3.1.122 a report on one role starts from its holders.** Identity_TooManyGlobalAdmins (Summary and Detailed) build their
   asset list only for the ids that hold the role, permanent or eligible, in any row of the window (`Get-RACiKqlBlock
   -RoleInAnyRow`, asset block only; `Get-RACiBlockRole` keeps it when the engine writes the block again). The newest row, the
@@ -2565,9 +2584,12 @@ per CI, in this order: rules → manual overrides → the owning CMDB's record �
   when its device has the factor internet_exposed; their device lookup now holds only those devices (`Get-RACiKqlBlock
   -PeerFactor`, peer block only, after one CI per key is chosen; `Get-RACiBlockPeerFactor` keeps it). No row
   is lost. A row can be ADDED where one device key belongs to two CIs, one exposed and one not: which of them held the key
-  was arbitrary, and when the lookup is read in parts the exposed one now stays. The fingerprint is carried
-  (`report-admin-logon-exposed-device-lookup-2026-12-25`). It makes the lookup smaller and
+  was arbitrary, and when the lookup is read in parts the exposed one now stays. It makes the lookup smaller and
   nothing more; it is not the repair of the request of 6.3 MB seen once in the Detailed report (next entry).
+  **A device of which the exposure could not be read stays in the list.** Its CI has the mark `si_internet_exposed_detail.NotRead`; only that mark is
+  sent to SI_CI_CL (`ConvertTo-SICiPostRow`, `$script:SICiPostWhereKnownFields`), the addresses and ports stay in the database. The lookup keeps such a
+  device (`peer_exposure_not_read`) unless Defender no longer lists it. The row says that it is not known, and the exposure does not count in its score.
+  An empty answer is not the mark and brings nothing in. The two reports list something else than before, so their fingerprint is not carried.
 - **3.1.122 A report that is too large for one request to Defender.**
   - *The size is measured, or the measurement fails.* `Get-RARequestWireBytes` counts in pieces; a count that fails (no
     memory) is an error, never a smaller number. A count that came back empty is the LIKELY cause of the 6.3 MB. A rest of the
@@ -2661,7 +2683,11 @@ The reason names each link that was set aside and why, with dates only. Without 
 - **What is open, what is fixed.** A retired CI and a closed finding (`CiFindingState.State = closed`) never count as open
   on the CI (`Ci.OpenFindings / RiskScore / WeightedRiskScore`, today's `CiDaily`, and so what goes to ServiceNow -- W6 / W7).
   A close is FIXED only with reason Remediated: `VulnLifecycleDaily.ClosedFixed / ClosedRetired / ClosedOther` (W9), the
-  department report's fixed count, the key figures (rc17 hotfix, W1).
+  department report's fixed count, the key figures (rc17 hotfix, W1). A close with reason "Report changed" (the report asks
+  something else now) is also in `VulnLifecycleDaily.ClosedReportChanged`: the management summary mail and the presentation
+  leave it out of "closed" and say its number beside it, and the daily close-loop mail says it under the closed ones. It is
+  counted from the first event after an installation got the column (`sidata.ViewState` 'vuln-closed-report-changed' = that
+  event's place), also when every day is made again: a day somebody has seen keeps its number.
 - **Risk Analysis' stale flag** (`si_stale_` -> `si_ci_stale`) is the lifecycle's not seen (`RA-SqlStream.ps1`,
   `RA-CiContext.ps1`); `SI_ActiveStaleDays` only decides for a CI without a lifecycle. The KQL CI blocks of the locked report
   queries keep their own day window (a report-scope option, default off) -- regenerating the locked queries is a separate
@@ -2860,6 +2886,13 @@ A read of the exceptions that FAILS changes no tier (a database without the tabl
 build builds no CI that run -- it stops before it marks itself running, so every CI keeps its last build and the dirty check
 starts from the same point next run -- and says so as a warning. The endpoint profile stops before it writes anything: the
 run publishes no profile rows, every device keeps its last good profile, and the run says why. The next run tries again.
+
+**A mistake in the customer's own rule file or list of services never makes an asset less critical.** The CI build keeps the text
+of every own `*.custom.yaml` rule file and the service model it read well (`sidata.CiBuildInputCache`, `own-rules` and
+`service-model`). A file that cannot be read, or a rule file without an `id`, is replaced by that text for the build, and the run
+names the file, the mistake and the date of the text it used. Was it never read well, then the rule does nothing, and that is said
+too. A file the customer removes or empties is his choice: it is gone at the next build. The CMDB run ends with the name of the file
+when `service-model.custom.json` cannot be used, before it writes anything.
 
 Scope is exactly (CI, rule, software): never another server, never another rule. The findings of the software are untouched
 (never hidden); the CI page marks them "detection excepted on this server", and the finding field `si_detection_excepted`
@@ -3810,6 +3843,8 @@ example            = (Tier 0 base 5 + PortOpenInternet 5) x (very high 5 + Explo
 | asset | PortOpenInternet 5, LeakedCreds 5, InternetExposed 4, RecentIncident 4, UnsupportedOS 4, AVDisabled 4, IdentityAtRisk 4, RestrictedData 4, NotOnboarded 3, AVOutOfDate 3, DefenderExcluded 3, HighMachineRisk 3, NoMFA 3, OldPassword 3, HighBlastRadius 3, ClientSecret 3, Production 3, ConfidentialData 3, HighMsCriticality 3 | EnabledNoSignInStale 2, NeverSignedIn 2, PermanentAdmin 2, NoOwner 2, CredsExpired 2, Unmanaged 2, OldAccount 1, CredsExpiring 1, PublisherUnverified 1, MultiTenantApp 1 |
 | vulnerability | KnownExploited 4, ExploitKit 4, ZeroDay 4, RCE 4, ExploitAvailable 3, NetworkNoUserAction 3, CVSS9Plus 3, Overdue 3, OldVuln 3 | ReportFactor 1 (report-scoped tokens) |
 
+A report's own word for a factor of the catalog is a `legacyTokens` entry of that factor (`UnverifiedPublisher` is `publisher_not_verified`): it then counts once.
+
 ### Break glass is a classification, not a factor (#559)
 
 `si_is_break_glass` is set by the CI build BEFORE the enrichment rules (`engine/data-model/SI-BreakGlass.ps1`), so the tier
@@ -4075,7 +4110,8 @@ then adds, per factor:
   observed-at time: it moves every build and would make every CI "changed" (the build sends only changed CIs).
 - `by` -- the providers of the evidence.
 
-and on the CI: `si_rf_<id>` (true / false) for every `ciColumn` factor and `si_rf_count` (the factors that count:
+and on the CI: `si_rf_<id>` (true / false, or null = not known: a yes / no that no source of that kind of asset gave is
+no "no", and the factor stands in `si_rf_unknown`) for every `ciColumn` factor and `si_rf_count` (the factors that count:
 enabled, impact > 0). #559: only ENABLED factors are evaluated; each entry carries `shortName`, `side` (asset), `impact`
 (the catalog's 1..5), `state` and -- for the reports' shipped CI blocks -- `axis` and `stage: production`.
 
@@ -4118,7 +4154,7 @@ si_finding_key, asset_class, si_severity, VulnerabilityBase, si_tier, AssetBase,
   `custom.csv`, a Pro item stored before) is put in first-match form (the ladder, when it has no Precedence) and translated
   row for row on load. The shipped index IS the translation of the 3.0 index (99 rows, every base value carried over), behind
   the owner's three scid-2002 rows: Defender not responding = AssetBase 5 on a server, 1 on a user client, 4 on a Tier 0
-  client (`tests/pester/SIv3-RiskIndexSi.Tests.ps1` proves every row resolves and that a v2.2 reference set scores the same
+  client, and in front of four rows for an attack path to something without a tier (`tests/pester/SIv3-RiskIndexSi.Tests.ps1` proves every row resolves and that a v2.2 reference set scores the same
   bases).
 - A blank matcher fits any value; a blank finding value never fits a filled matcher; comparison ignores case. A blank base means "this row does not set that base" (the search goes on). No row fits: 0.
 - The order is the `Precedence` column (1 = checked first; a row without one is checked after all numbered rows).
@@ -4808,6 +4844,9 @@ the instances of an access review). Ids and names always travel together.
   privilege tier. `si_role_paths` says how each role is held (direct, through a group, through a group it can activate
   into), `si_pim_activation_requires` what activating an eligible role takes, `si_controls_privileged_objects` the
   role-holding groups and service principals the identity owns.
+- **Which roles are switched on right now could not be read** (`Set-SIEntraActivatedByEligible`): an active directory role
+  that the same identity is also eligible for, at the same place or for the whole tenant, counts as switched on, so it is
+  an eligible role; every other active role counts as permanent. A role that the stored record calls permanent stays so.
 - **A role held through an activated group membership is an eligible role.** An identity can be a member of a
   role-holding group only because an eligible membership is activated right now (Privileged Identity Management for
   Groups). It then holds the group's roles only until the activation ends, so they are counted as ELIGIBLE roles, never
@@ -5048,6 +5087,10 @@ The pre-publish gate validates report structure (`RAReportStructure` / `Template
   `*_Profile_CL` Profile tables join in only for tenant correlation (Tier, UnsupportedOsDetected,
   `cmdb*`, `IsStaleAsset`). `CriticalityTier` ALWAYS sources from `SI_*_Profile_CL.Tier`
   (engine-computed) — never coalesce in EG `criticalityLevel`.
+- **A report leaves something out only when it is proven harmless.** What is not known (a tier, the level of a role, the groups
+  above a resource) stays in, and the row says that it is not known.
+- **A read that failed is never the answer "none".** What the last good read said of that one asset stays; without one it is
+  not known, nothing is concluded from it, and no finding about that asset closes until it is read (`Get-SILeftOutAssetSql`).
 - KQL comment hygiene: no inline `//` comments between expressions in a `project`/`extend` body
   (breaks LA's parser even when XDR tolerates it); `// Step X:` headers inside `|-` blocks drop the
   colon. Put doc comments above the `let`.
@@ -5631,6 +5674,8 @@ the jobs listed below with their queue scalers. Names follow *Naming* in chapter
 
 `Bootstrap-ContainerAppJob.ps1` can be run on its own with the install's `config/SecurityInsight.custom.ps1`. It is
 idempotent: every step checks whether the resource exists and reuses it, and running it again never lowers a job's size.
+Started by hand it builds no image: every job keeps the image it runs, a missing job gets the image the installation runs, and
+without any job there it stops before the first change and names the install command (`setup/_shared/SI-StartedBy.ps1`).
 The unattended server setup (`Setup-SecurityInsight-Unattended.ps1`, with its `config/setup-unattended.json`) was RETIRED in
 3.1.112 and no longer ships: it made no database, so no v3 install. The guided install (`setup/Install-SecurityInsight.ps1`)
 is the one way to install, unattended included.
@@ -5905,6 +5950,9 @@ Since #306 the default order is the Daily pipeline's three stages -- see 7b (the
 **Nothing runs twice.** The record is saved BEFORE a step is started (`Starting`) and again with the execution name.
 A runner that died is RESUMED by the next wake-up (stale heartbeat, 15 min): a `Running` step is polled, never started
 again; a `Starting` step (unknown whether it started) is reported `Interrupted` and never started again.
+A runner that was only SILENT for that long and comes back finds that it no longer holds the install (`-Held`, asked at
+every poll and before every save and start): it starts, stops and saves nothing more, answers `TakenOver` and leaves the
+run, its request and the queue to the runner that took over. An ask that fails is no answer: the run goes on.
 
 **Only the platform is started again (working rule 4; live finding 2026-10-05).** A container can die before the
 engine runs (ring 1: an execution Failed after 31 s with no console line, no transcript, no run-health row; a manual
@@ -6477,10 +6525,10 @@ EXISTING install to the same state, read back.
 
 | What | Size | Rule |
 |---|---|---|
-| Tiny 5- / 15-minute jobs: the tick `caj-si-heartbeat` (heartbeat + sign-in methods), `caj-si-image-check`, the runner `caj-si-flow` | **0.5 CPU / 1 GiB** start and minimum | auto-raise on an out-of-memory run |
+| Tiny 5- / 15-minute jobs: the tick `caj-si-heartbeat` (heartbeat + sign-in methods), `caj-si-image-check`, the runner `caj-si-flow` | **0.5 CPU / 1 GiB** minimum; a new install starts the tick and the runner at **1 / 2** (they use about 0.9 GiB, measured 2026-12-29) | auto-raise on an out-of-memory run or a peak of 85 % |
 | The security image update `caj-si-image-update` | **2 CPU / 4 GiB** | its own, kept by the 15-minute check where the install has the job (made once its conditions are met, section 12f); no size step changes it |
-| Heavy jobs: collections, CI build, Risk Analysis (+ workers), data sync, vulnerabilities | **minimum 2 / 4**; start small tenant 2 / 4, medium / large / not known 4 / 8 | measured: memory >= 2 x the 7-run peak; a large tenant's never lowered |
-| Light jobs (mail, verification, support grant, job requests, ...) | **2 / 4** start and minimum | unchanged by the owner's list |
+| Heavy jobs: collections, CI build, Risk Analysis (+ workers), data sync, vulnerabilities | **minimum 2 / 4**; start small tenant 2 / 4, medium / large / not known 4 / 8 | made larger by measurement, never smaller |
+| Light jobs (mail, verification, support grant, job requests, ...) | **2 / 4** start and minimum | unchanged by the owner's list; the database setup job `caj-si-dbinit` is written whole by every update, with this size or the larger one its tags name |
 | Web app | **1 CPU / 2 GiB**; minimum replicas by `WebAppAlwaysOn` (on demand by default, in the install form too) | tag `invardia-webapp-alwayson` records it |
 | MCP app | 0.5 / 1 GiB; **minimum replicas 1 while AI is on (`SI_EnableAI`), 0 while off** | `Invoke-SIMcpAppScale`, read back |
 | Pro database | new install: small tenant **S2**, else S3 | update: **lowered only** (below) |
@@ -6491,13 +6539,18 @@ EXISTING install to the same state, read back.
 
 **Auto-raise first** (framework SIZING-1 point 2): the newest run since the job's last size change ended out of memory (the
 Container Apps system log OOMKilled / exit 137, the engine's own out-of-memory end) or its memory peak (Azure Monitor
-`WorkingSetBytes`) reached **85 %** of what it has: the next run gets one step more (never above 4/8), by itself, at once --
+`UsageBytes`, the name a job has; `WorkingSetBytes` is an app's and Azure refuses it for a job) reached **85 %** of what it has: the next run gets one step more (never above 4/8), by itself, at once --
 the **image check runs this guard every 15 minutes** (it holds the updater's right to change jobs;
 `Invoke-SIUpdaterSizingGuard`, its own time budget), the nightly update too. Each raise is a WARNING line, the job's mark
 `si-sizing = <cpu>/<mem>@<utc>` and an entry in `cfg.InstallState 'Sizing'` (newest first, at most 10).
 
-**Lowering**: only after **7 quiet runs since the last change** (succeeded, not out of memory, a measured peak whose 2 x fits
-the step below, CPU peak within it), **one step at a time**, never below the class minimum, never without a measurement.
+**Lowering**: **this version never makes a job smaller.** Seven quiet runs can be half an hour for a job of every five minutes, and
+nothing remembers that a job needed its size before. The rule still says in the job's line when 7 quiet runs (succeeded, a measured
+peak whose 2 x fits the step below, CPU peak within it) would fit one step less. When a job runs out of memory (the system log, also without the run's name, or the engine's own record of a run
+that ended Succeeded) the image check makes the next run one step larger within about 15 minutes of the run's end.
+
+**A figure Azure does not give is said**: one WARNING line per kind and reason with the jobs, and never "every job has the size the
+rule gives". Every update says it; the image check once in 22 hours per reason (`cfg.InstallState 'SizingUnreadSaid'`).
 
 **Overrides stick** (framework SIZING-1 point 3; the names in ONE constant): a job / app tagged
 `invardia-sizing-override = 'Cpu:1.0+Memory:2Gi'` (CPU 0.25-4 in 0.25 steps, memory 0.5-8 GiB in 0.5 steps) and a database
@@ -6664,6 +6717,7 @@ default) only when nothing still needs a key, otherwise it changes nothing and l
 | Check | Source | Blocks when |
 |---|---|---|
 | Key traffic | the account's `Transactions` metric split by `Authentication`, last `-Days` (default 7) | any `AccountKey` or `SAS` request (a VM, a script or a tool outside SecurityInsight shows up here too); metrics that cannot be read also block -- unknown is not "unused" |
+| The jobs and the rights | the list of Container Apps jobs, the role assignments on the account | either one cannot be read: a job may still need the key |
 | Queue scaler | every Container Apps job in the subscription that uses the account (`SI_StorageAccount`, or a scaler on its queues) | an `azure-queue` rule with a connection secret, or with no managed identity |
 | Older release | the same jobs | a retired storage-key secret or setting still on the job |
 | Data roles | role assignments at the account and above (`atScope()`) | the identity the job signs in as (`SI_SPN_OBJECTID`) lacks Storage Blob / Queue / Table Data Contributor |
@@ -6695,7 +6749,7 @@ identity, so `-UseKEDA` with it is refused before anything is created.
 Two equivalent paths — both server-side via `az acr build`, both zero-downtime:
 
 ```powershell
-# Path A: full bootstrap (also reconciles cron, env vars, KEDA caps)
+# Path A: full bootstrap (reconciles cron, env vars, KEDA caps; started by hand every job keeps its image)
 cd <your SecurityInsight folder>
 .\Bootstrap-ContainerAppJob.ps1
 
@@ -6804,7 +6858,9 @@ install's config, or `SI_UPDATER_SQL_SERVICE_OBJECTIVE` on the updater job: a DT
 - **The right it needs:** `Microsoft.Sql/servers/databases/write` on the database. The updater's identity has it through
   Contributor on the install's resource group (`Install-SIUpdaterJob -GrantSpnRoles`), where the guided install puts the
   server. For a server elsewhere the run reads the identity's permissions first and, when the right is missing, says so
-  ("give it the role *SQL DB Contributor* on server ...") -- it grants nothing itself.
+  (the database's own administrator changes its size) -- it grants nothing itself. The setup reads what the updater's identity
+  holds and, only where no role of it allows the change of the database in the install's own group, gives it one custom role with read and write of that one database, read back
+  (`setup/_shared/SI-SqlSizeRight.ps1`); nothing is ever taken away, and the engine's identity gets nothing.
 - **The tenant's size during an update:** since #509 it no longer decides the database size; it is still read and logged
   (Graph `$count` as the updater's identity, else the collection jobs' size).
 - **Cost** (list prices, pay-as-you-go, West Europe, USD per database per month, 730 hours): Basic 4.90, S1 29.43,
@@ -7057,13 +7113,25 @@ groups + service principals, endpoint = devices, the CI build (`asset-correlatio
       event says so. When the next complete collection of that source shows the same level, the drop is accepted by
       itself and the records follow -- a real clean-up (many Azure resources removed) needs no person and takes
       effect one run later. When the next collection is back to normal, the drop never took effect.
-    - `accept` -- the collection is taken as it comes; the check only reports it, once.
-    One event per drop, never one per run; the check never stops or delays a run. Turning the check off takes every
-    collection as it comes. A collection published by several processes at once is not judged.
+      Both times the source must say itself that it was read whole (its own count, below). Without that word the drop stays
+      held, however often it comes (owner 2026-12-29: never on incomplete or not known data).
+    - `accept` -- a drop the source calls whole is taken at once; the check only reports it. Without that word: held too.
+    *A drop that is held is told and can be accepted.* One mail the first night; the run ends **partly succeeded** every night it
+    stands, with the source and the numbers (END record code `asset-drop-held:` -- Risk Analysis and what is sent out do not take
+    the whole run for incomplete because of it: only what that source no longer lists is held). A SuperAdmin accepts the lower
+    number under *Held now* on the Guards page (`cfg.GuardRelease`, kind `asset-drop`): for one source, once; not when the next
+    read brings clearly less than the person saw. Turning the check off stops the mail, never the hold.
+    One event per drop, never one per run; the check never stops or delays a run. A collection that several processes write and close
+    each for itself can't be judged: it is not called whole, what it does not list stays as it was, and the run says so, with the way out: queue-driven scaling
+    on (the update moves a job by itself, except where the customer switched that off or the job signs in with a client secret), or one
+    container for that job. (A collection
+    in parts that is closed once, as the queue-driven jobs do, is judged like every other.)
     - *A short read is never a drop of assets (3.1.83, REQUIREMENTS #1602).* Where the source can say how many it holds,
       the reader reads that count beside its rows: Entra ID devices (Entra ID's own device count), the Exposure
-      Management endpoint nodes and device nodes (the node count) and the Exposure Management AD computer accounts (their
-      count). A read that brings fewer than the source's count by more than the larger of 10 and 1 % of that count (the
+      Management endpoint nodes and device nodes (the node count), the Exposure Management AD computer accounts (their
+      count) and Azure resources (Resource Graph's `totalRecords`, only while it is known which subscription can't be read any
+      more; what we have of that one is kept, see below. One that Azure calls disabled or deleted is not missing). Intune's number of enrolled devices (its overview, `enrolledDeviceCount`; it leaves out PCs with the old Intune
+      PC agent) goes along when it matches what was read, not clearly more and not clearly fewer; it never makes a read "not complete". A read that brings fewer than the source's count by more than the larger of 10 and 1 % of that count (the
       count is read separately, so a little churn is normal) is **not complete**: what it did not bring keeps its last
       known data, the feed is not judged and not registered, so its count never becomes the level the check compares
       with. Such a read is still **reported** as this check's event -- held, *"a short read of <source> (n of m), not a
@@ -7072,11 +7140,10 @@ groups + service principals, endpoint = devices, the CI build (`asset-correlatio
       per episode (the next run that is still short against the same last good collection is
       not reported again; after a complete read a new short read is a new episode). A count that cannot be read, or
       whose read fails, is unknown: the read is judged as before, never against a guessed count. Readers whose source
-      gives no count of its own (Defender for Endpoint's device list, Intune's managed devices, the one-query Exposure
+      gives no count of its own (Defender for Endpoint's device list, Intune when its overview does not answer, the one-query Exposure
       Graph path) say so in the log.
-      The count **never changes what the check decides** for a feed it judges: `SI_Pro_SourceDropout_AssetDropAction`
-      keeps its meaning exactly (confirm holds one run, then confirms the level; accept takes the drop at once). A count
-      from the same query as the rows, or read after them, proves no asset gone. The count only names the source and its
+      A read that brought the source's own count is what the check calls *read whole*: only such a drop is ever accepted by
+      itself. The count also names the source and its
       numbers in the event's words ("Entra ID itself counts m"; when fewer records were written than rows read -- a row
       without a device id, two rows of one device -- also "fewer assets recorded than read (n of m)"). A drop that was taken
       as it came holds nothing, and its words never say that anything was kept.
@@ -7682,6 +7749,47 @@ role and never changes a scope (a scoped role is set on the Access page).
   denied every write on `cfg.AccessAssignment` and `cfg.SupportChangeJournal` (a signed session open claims its request in
   that journal only through one procedure -- next section).
 
+#### Support repairs the install (a signed request)
+
+Inside an open support session of level *setup*, Invardia support can ask for ONE repair at a time. The message has the same
+shape as the one that adds a person, with the action `repair` and one more field, `decision` (the approval the repair stands on).
+The support grant job `caj-si-support-grant` checks it, records it as used before anything is done, reads the resource live and
+carries the repair out (`engine\_shared\SI-SupportRepair.ps1`, `engine\support-grant\SI-SupportRepairAction.ps1`).
+
+| Kind | What it does | When it is not done |
+|---|---|---|
+| `runs` | starts, stops or starts again the pipeline, one of its steps, or the heartbeat. The pipeline and its steps go through the pipeline runner; a stop cancels exactly the run that was read. Steps that send something to another system run as part of a full run only | a run is going, an update is being installed, new runs are held (`busy`) |
+| `update` | asks the updater for a run through its own queue; no version is named | an update is going (`busy`) |
+| `mark` | lets go of a lock the product set itself, when Azure says that the work behind it has ended | the work still goes, or showed a sign of life in the last 15 minutes; for the install's own lock also: any job of the install still runs in Azure, or that cannot be read (`busy`) |
+| `database` | one step up or down between S2, S3, S4 and S6, carried out by the updater (below) | a run, a step, an update or the rebuild of a large table is going, or a run waits in the queue (`busy`); another size than the request names (`size`); a database with the tag `invardia-sql-tier-pin` (`pinned`); the request's time has ended (`expired`) |
+
+**The size of the database is changed by the updater**, whose identity keeps the database at the product's size anyway; the
+engine's identity may not change a size. The support grant job checks the request, leaves it exactly as it was signed, with the
+queue's own receipt time, in one row of `cfg.InstallState` (`SupportRepair:<request id>`) and asks the updater for an
+`apply-settings` run. Its answer `started` means: checked, handed over, and the updater is asked. When the updater cannot be asked
+the row is emptied again and the answer is `failed`. The updater (`setup\_shared\SI-SupportRepairApply.ps1`) trusts nothing in that
+row: it checks the signature, the decision, the install, the ticket's open session and the support level again, refuses a
+request whose time has ended, and records it as used in `cfg.SupportChangeJournal`, which the engine cannot write. Then it takes
+the install's own lock, so no run and no update can start, and right before the change it asks Azure whether any job of the install
+still works and the database whether a step, a run in the queue, another update or a rebuild is there. What cannot be read counts
+as busy; busy is asked again a few times inside the request's time. After the change it waits for its end and lets go of the
+lock, also after an error. The final result (`done`, `started` when Azure had not finished, or why not) stands in the change log.
+
+A changed size and the product's own size rule live together: an update raises a database only from below S1, and the rule that
+lowers one after a quiet week counts only the load measured after the last size support asked for, so it needs a full week at the new
+size. S4 and S6 are never lowered by it. An install with a size of its own set (`SI_Bootstrap_SqlServiceObjective`) keeps that
+size at every update, so a repair to another one is refused with that reason.
+
+On every run the updater also records what it read of the database -- its size, whether it is pinned and whether this identity may
+change it (`cfg.InstallState` `SupportRepairDatabase`, a row the engine cannot write). The heartbeat lists the database under
+`Repairs` only from such a record of the last 26 hours.
+
+It acts only on the product's own jobs, locks and database, in the install's own resource group and with the product's own tag; anything
+else is answered `notOwn`. A repair never deletes, changes no setting, gives no right, touches no person and no customer data. Every
+request is answered once with one line and a plain reason, and stands in the change log as *Invardia support* with the ticket and the
+reason (`support.repair.apply`; a request that does not pass the checks as `support.change.refuse`). The heartbeat's field
+`Repairs` names what can be repaired at this moment; what the install cannot carry out is not in it.
+
 #### Support access opens only on a signed request
 
 Invardia's support asks for just-in-time database access by putting ONE message on the install's queue
@@ -7750,6 +7858,8 @@ signed it (framework SUPPORT-CHANGE-SIGNED-1); a CLOSE stays unsigned, because i
   younger than that many months before the server's clock. It removes at most one batch per call, and only for a
   caller in db_datawriter (the data sync job) or the owner. A refusal is a THROW and removes nothing. **Honest
   limit:** the database owner (the server's Entra admin group, which runs setup) is not bound by a DENY.
+- **An outcome in the trail is what the handler did.** Its own word first, then an exception, a 4xx / 5xx result, its red message; else ok. What the
+  form binding complains about is never an outcome: all forms of a page fill the same properties, so the fields of the other forms are always missing.
 - **A change a job carries out names the person who asked for it** (framework AUDIT-1.1). Much of what is decided in
   the web app is put in force by a job: a committed change (settings, documents, rules, asset tags, schema overlays,
   the report designer, CMDB links, connector setup) at each job's next run, an approved exemption request, a released
@@ -8276,6 +8386,11 @@ not used. A notice that cannot be queued is not confirmed, so it comes back. The
 nobody anything; the image update (`Release-SIImagePatch.ps1 -FromQueue`) takes the oldest queued notice as its instruction
 and takes it off the queue once the update is out -- an update that stopped or was switched back stays queued.
 
+**Replaced on 24 December 2026:** SecurityInsight does no work on Microsoft's images any more. Invardia's Azure agents
+find, build, prove and release them for every product, in Azure, without GitHub and without a session on a machine.
+SecurityInsight delivers only the update job in each installation. Point 4 below and the paragraphs on the image
+release tool are history.
+
 **Security images -- the agreement (SEC-PATCH-PIPELINE-1, 2026-11-26; SI #1408).** The platform's agreement for security
 images (2026-11-14 "where the image is built", 2026-11-24 every 15 minutes and the unattended image update, 2026-11-26:
 no GitHub, Azure, no VM, installs updated separately from the normal update, every 15 minutes in every product) has four
@@ -8536,7 +8651,9 @@ finding anywhere in the pipeline:
 - **Risk Analysis marks, it does not drop.** Every approved exemption -- one finding, one issue on every asset, or every
   issue of one asset -- reaches the run, and Risk Analysis keeps every row and marks the ones it covers with three
   columns: `SI_ExemptionId`, `SI_ExemptedUntil` (yyyy-MM-dd, empty = no end date) and `SI_ExemptionRequestId`. Log
-  Analytics receives every row, marked. An exemption is no longer turned into an exclusion: the exclusion lists are
+  Analytics receives every row, marked. An exemption of an asset covers the rows with that asset's ID: a name is not an id
+  (two machines can have one name) and counts only on a row that has no asset id at all. A run that finds exemptions stored
+  under the name of a machine with an id says how many, in its log and on its run record, and names the page Exemptions. An exemption is no longer turned into an exclusion: the exclusion lists are
   the customer's own "never report this" rules (a different concept, unchanged), an exemption is an accepted risk that
   stays visible to whoever asks for it. Because a marked finding is still reported, the vulnerability close-loop never
   reads an exempted vulnerability as fixed.
@@ -8837,6 +8954,52 @@ SecurityInsight adds over a single-source discovery. It is shown with its eviden
 
 ### 5b. Closing vulnerabilities -- absence is not remediation
 
+**Never on incomplete data (owner 2026-12-29).** Nothing is closed, retired, called solved or taken back at the customer's CMDB
+on data that is incomplete, empty or not known, whatever a switch says. A source has three states: **whole**, **not whole** and
+**not known**. Only *whole* may close; *not known* counts as *not whole*. The user reads which source holds the closing back, and
+since when. A safety check that is switched off stops the mail and the event, never the hold. What only adds or updates goes on.
+The other side holds too, so that a closing never waits for good:
+- *All sources whole:* what is really solved closes as before, by itself.
+- *A source the company does not have, or switched off:* complete and empty. Defender for Cloud not used on a subscription is the
+  same. A reader that **says** its refusal is asked the same question as one that throws it (`Get-SIDiscoverySourceNotInTenant`):
+  no licence for the product = nothing to read; a missing right stays a failure.
+- *What the pages say about it:* three different things, never one word for all: read whole, not in this tenant, not read. The run writes
+  them per engine at every collection (`cfg.InstallState`, `SourceReads:<engine>`: `notInTenant`, `notRead`); Performance and Get
+  Started read that row (`SourceReads`), Verification reads the reason of the check. Not in this tenant is information, never a
+  warning, and asks nothing of a person.
+- *A source that had assets and suddenly has none:* not whole. It is accepted, for that source, when the source's **own count** says 0
+  in two collections in a row (`cfg.InstallState`, `SourceRows:<engine>`, `zeroCounted`). For Azure this counts only while every
+  subscription that could be read before can still be read (`scopes`, `subs`), because Azure also answers 0 for what we may not read.
+  A subscription that is missing is asked for at Azure: disabled, deleted, or not found after it was disabled = gone, and left out from
+  then on (`Resolve-SISourceScopes`). "Not found" alone, or no access = not known: the run names the subscription, and what is in it is
+  kept, however few resources it is (`subs[id].missing`, `Get-SIMissingSubscriptionSql`): its records are taken along at the close, so
+  they are not retired and not counted as fewer; every finding of an asset in it stays open, also when another source sees that asset.
+  Everything in the other subscriptions goes on. It ends when the subscription can be read again, when Azure calls it gone, or when a
+  SuperAdmin accepts it under *Held now* on the Guards page. Not known which one (the list of subscriptions could not be read): as
+  before, only a big drop is held. Without the settings database nothing is remembered, so nothing is kept. In every other
+  case, and for a source without a count of its own (Defender's device list, the Exposure Graph), it waits until it gives assets again
+  or a person decides: a SuperAdmin accepts it once under *Held now* on the Guards page (`Resolve-SISourceEmptyRelease`, the same list
+  as "far fewer assets"; the subscriptions that can be read then are the new measure), or the source is switched off.
+- *A read that a setting cuts off* (`SI_AzureMaxResources`, with something left behind): not whole, every night the setting stands; the
+  run names the setting.
+- *An engine that never found anything* (a company without Azure resources) has no table: that is known and empty, once it ended well
+  (`Test-SIDataEngineNeverRan`). A table that is gone after something was found is not known.
+- *One source fails:* only what that source brings is marked not whole (`Set-SIRecordPullsIncomplete -Provider`).
+- *Far fewer assets from one source:* section "A collection that completes with far fewer assets".
+- *A changed collection scope* (check off by default): one run closes nothing, the next goes on. Records of assets the scope leaves out
+  stay open in every case. A run that another check stopped does not use this up.
+A computer that somebody excludes in Defender leaves every report that asks Defender. Its weaknesses are still there: they close as
+"left out by the exclusion of this computer in Defender", never as remediated, on the same road as a tag, and are open again with their
+first day when the exclusion ends. Each report notes from its own question whether it asks Defender (`Set-RALeftOutAssets`); one that
+noted nothing yet counts as one that does. *Yes*: `si_is_excluded` (the machine list, `DeviceInfo` or the Exposure Graph), or a reason of
+exclusion. *No*: the same field, or a report that asks Defender names the computer in this very run, because Defender leaves an excluded
+computer out of its tables. The software inventory is no proof: it is only read for a computer of which the `DeviceInfo` row was found,
+and a failed page keeps the list of before. *Neither*: not known. The finding and its ticket stay open and the run names the computers
+(ten at most, then a number), as long as Defender lists the computer. Where no computer has the answer, the installation does not collect
+it: nothing is held, and the run says so.
+A finding that is kept says why on the CI page: "left out by ..." for a setting, "kept as it was, waiting for a whole collection of
+..." for a source.
+
 A vulnerability is closed as fixed only when it has been missing for several complete runs in a row (`SI_VulnSync_CloseAfterRuns`, default 2), each on an asset that was actually seen in that run with its own vulnerability data. An asset missing from a run is unknown: its findings stay open, and the run says "asset not seen this run, held". Partial runs, halted runs and the same data read twice count nothing. A finding that is seen again starts its count over; a closed one that returns is reopened. An asset that is positively retired or excluded closes with that reason. The plan and the run log state why each item closed or was held. One consequence: when a device's very last vulnerability is fixed, nothing is left to show the device was seen, so that finding stays open until a later run proves it.
 
 **A finding whose asset moved to another CI is held on its own CIs, not across the run.** Sometimes an asset's identifier moves from one CI to another, and the correlation keeps both CIs instead of merging them. A finding stored under the old CI then gets a different CI from the correlation map, so the run cannot tell which record it belongs to. Both CIs are held for that run, the one it was stored under and the one the map gives now: nothing on either is opened, updated or closed, the same rule as for a part of the run that could not be read. Every other CI is planned and closed as normal. When the CI it was stored under cannot be told, the CIs of that one page of the run are held instead. The run warns and names the CIs and the findings concerned. This is a deliberate change of the safety rule: earlier, a single such finding stopped every close in the whole run, every run, until the correlation settled. A wrong close is still impossible, because the held CIs are left as they are.
@@ -8934,7 +9097,7 @@ kiosk Wallboard sign-in).
       the rules, not hidden rows; Admins follow the link to *Operations > Deviations* for who and why.
   12. **Lifecycle** -- findings added and closed since the collection before, and what the close-loop opened,
       closed and reopened until the next collection.
-  13. **What changed** -- two collections side by side: findings and CIs new, gone or changed.
+  13. **What changed** -- two collections side by side: findings and CIs new, gone or changed; a finding that was away and came back is *returned* (3.1.132).
   14. **Connector changes** -- every connector run and every item created, updated or closed until the next
       collection.
   15. **Services** -- the CMDB business services of the collection, the one carrying the most weighted risk first:
@@ -9040,6 +9203,9 @@ kiosk Wallboard sign-in).
   adds later. Audit and evidence views add a small zone label (CEST) with the UTC value in the tooltip. The
   audit trail's from / to days are read in the viewer's zone. Without script a page shows the UTC time, marked
   UTC. Exports, mails and generated reports keep their own formats.
+- **Where the ranking comes from.** Tier-0 exposure, its slide in the presentation and the chat tool `top_risks` read the shown run's row per asset in the
+  database (`sidata.AssetRiskSummary`, `ProDataSql.RankedAssets`), never the optional copy in Log Analytics. Without a run, or before its rows are worked out
+  (`sidata.AssetRiskSummaryState`), they say "not known yet" (`QueryResult.Known`), never 0 or "none".
 - **Tier-0 exposure** lists every Tier-0 asset with findings, with its rank among all the estate's assets and
   whether it is among the 100 riskiest.
 - **Jobs** (run, enable/disable, logs) and **Connector status** use the app's managed identity.
@@ -9199,7 +9365,9 @@ collection built before it (the base); the task rows of older collections are re
   exempted (the exemption undone = the task reopens); a report that asks something else now -> report changed; a finding still
   there (in a complete report) whose task no longer comes out -- its version moved or went blank, the grouping rule now names
   another task or none, the name is now the asset's own, a bundled copy's paths still holding the library under another
-  application's name -> task changed (never fixed). Anything else -- absent but not closed yet, seen only in an incomplete
+  application's name -> task changed (never fixed). A product that is not in the finding's software list any more, while the
+  report does not say that the list is whole (`si_affected_software_complete` is not true), is not a change: the task is held and
+  the run says how many. Anything else -- absent but not closed yet, seen only in an incomplete
   report or carried, a CI not seen or frozen, a bundled copy whose evidence was not read or was read with a registry row only,
   a CI whose evidence page failed -- keeps the task exactly as it was. Closed tasks are carried for
   `SI_Pro_FindingStateRetentionDays` (365).
@@ -9373,6 +9541,8 @@ collection built before it (the base); the task rows of older collections are re
 **Remediation tasks from changes (#1484, SCALE-3; the one switch `SI_Data_OneModel`, on by default).** The build produces the
 same rows, the same counts, the same task reports and the same hand-off as the full build of every CI. It does less work for
 the CIs that did not change. Switched off, every statement is the full build's, exactly as before. A run never does both.
+- *A write of the software evidence that fails*: the devices of that write are set to unknown at the end of the same step, so no
+  page or report shows the places of an earlier run as today's; when that write fails as well, the run says it.
 - *The software evidence, written from changes* (`engine/_shared/SI-SoftwareEvidence.ps1`, `Write-SISoftwareEvidenceChanges`):
   - **The write.** A page of devices is written in chunks of whole devices, one transaction per chunk. A row that did not
     change is not written again; a row gone is deleted; a new row is inserted; a row whose only change is Defender's last-seen
@@ -10130,7 +10300,13 @@ rule now.
         had copied, the move gives up (`gave-up`) and removes its copy and trigger; switching `SI_Data_RetireByPartition` off
         removes them too (the update's step). TERMINAL states (`gave-up`, `check-differs`, `waiting-space`, `blocked`; for
         Finding only `check-differs` and `blocked`, see the move in place below) are
-        skipped by the runner's work read, so a stuck move never restarts the job every wake-up. One range never carries more
+        skipped by the runner's work read, so a stuck move never restarts the job every wake-up. A table with `check-differs`
+        is checked again once a day: the same = `checked`, no longer named in the report, the old table goes a window later;
+        still different, or not to be read = it stays as it is. Only the collection that differed, compared again and the
+        same, settles it (`PartitionMoveVerified`, `<table>#differs`). When that collection is no longer kept, nothing can be
+        compared: the old table stays, the report keeps naming it, and the note says what a person looks at and that the
+        database administrator ends it with `DROP TABLE sidata.[<table>_Unpartitioned]`; the next check, within a day,
+        sees that. One range never carries more
         than about 64 MB. The partition truncate and the paced removal empty the tables in the same order (IssueContext,
         Recommendation, Finding).
       - *THE MOVE IN PLACE -- sidata.Finding* (#1777 CAPACITY-WATCH-1, 2026-12-23). Finding is the worst case for the copy:
@@ -10140,7 +10316,7 @@ rule now.
         time the database sat at its IO limit). For Finding the give-up is no longer terminal (`Get-SIPartitionWorkSql` asks for
         the job again; the copy gives up after 3 windows, not 12): the next window moves the SAME table in place -- every index
         rebuilt onto the scheme by its own name, `CREATE ... WITH (DROP_EXISTING = ON, ONLINE = ON, RESUMABLE = ON,
-        MAX_DURATION = 5 MINUTES) ON PS_SICollection (CollectionId)`, the clustered key first (its documents move with it; Finding has filtered indexes, so SQL Server refuses RESUMABLE for it -- it is rebuilt ONLINE in one go, started only in a window with time for it, 2 x table MB / 150 MB a minute, at least 10 min), then
+        MAX_DURATION = 5 MINUTES) ON PS_SICollection (CollectionId)`, the clustered key first (its documents move with it; Finding has filtered indexes, so SQL Server refuses RESUMABLE for it -- it is rebuilt ONLINE in one go, started only in a window with time for it: its MB, long texts included, at the pace measured there, else a first guess by the size of the database (S2 32 MB a minute, P2 363), at least 10 min; no time between two checks for updates long enough = it is not started and the job says so), then
         each nonclustered index (a filtered one or one that includes a MAX column: ONLINE only, SQL Server refuses RESUMABLE).
         The same when only a rename stands in the copy's way (a trigger, grant or schema-bound object of its own); a foreign key
         pointing at the table, a unique index without CollectionId or a computed column still blocks. No copy, no trigger, no
@@ -10554,7 +10730,8 @@ Management view (Findings, Tier board, Vulnerabilities over time, Trends, Risk s
 Tier-0 exposure, Template conformance, Template releases). **Ask about this page** opens the chat beside the
 page, and it already knows what you are looking at: the view, the collection, the filters in the address bar and the
 selected asset or finding. So *"top 3 here"*, *"explain this"* or *"why is this Tier 0?"* are answered about what is
-on screen. The wall board is a big-screen page and has no chat.
+on screen. The wall board is a big-screen page and has no chat. While the chat is not set up, the button is not shown;
+the **Chat** page then says how to set it up.
 
 - **Read-only, curated.** The chat can only call SecurityInsight's fixed, read-only tools -- the same ones the MCP
   server offers. Every answer lists the tool calls and the query behind each. It cannot change anything.
@@ -11113,8 +11290,8 @@ release goes on (installs update from the zip, never from the launcher). The Com
 path loads no other file: it is the repository file with two lines stamped, published as UTF-8 with a BOM.
 
 **Hosts a customer must allow** for the Pro launcher: `invardia.com`, `login.microsoftonline.com`, `management.azure.com`;
-for the Community launcher `github.com`, `api.github.com`, `objects.githubusercontent.com`,
-`release-assets.githubusercontent.com`; then the installer's own.
+for the Community launcher `github.com` and `release-assets.githubusercontent.com`, with `objects.githubusercontent.com` as
+the older name of the second host; then the installer's own.
 
 ### 12. Licence bound to your tenant
 
@@ -11297,20 +11474,32 @@ version is only registered; `-ReleaseOnly -Version <v> -Ring <n>` releases a ver
 ring (`POST /api/releases/securityinsight/<kind>/rings/<n> {version}`). Ring 2 / 3 need `-OperatorApproval` with the
 operator's own words.
 
+**What opens a ring.** Ring 1 and up is opened by the shared proof only: `Publish-SIRelease`, `Publish-SICommunityRelease` and the
+short path of `Release-SI` ask the shared tool again for that ring, and its answer becomes the ring call's testGate
+(`Join-SIRingSharedProof` in `setup/_shared/SI-ReleaseGateProof.ps1`). A testGate that is handed in, or kept from ring 0, does not
+open them. `-Carried` and `-Closed` go to the tool as they are and are kept with the version for its next ring. A line of
+`-Closed` without the run and the names of its red cases is refused before the tool is asked. A file that is "named" (switched
+off, no run on Windows) is shown and counted by itself, never as green. Two ways do not ask: the roll-back, and a RED proof sent
+as red on the owner's own recorded words. Before a package is built, every verdict handed in must name the release commit, and
+the first line of the version's notes must be "This is a security release." or "This is not a security release." when they
+speak of security (`Resolve-SIReleaseNotesLine`); that sentence goes first in what is registered.
+
 **Which ring a Pro install pulls for (since 3.1.83): the ring Invardia records for it.** Before each update check the
 updater asks Invardia's update service which ring it holds for this installation, without naming one, and pulls for
-the ring the answer names -- the same rule as the other Invardia products. The installation's own ring setting (the
-updater's `SI_UPDATER_RING`, else the ring recorded for the install in `cfg.InstallState 'Ring'`, set by the guided
-install, `setup/Set-SIInstallRing.ps1` or *Update ring* on the Settings page) is used only when:
+the ring the answer names -- the same rule as the other Invardia products. The ring is written to `cfg.InstallState 'Ring'`
+with source `record`, and every other part that asks Invardia (the wake-up of the pipeline, the check for a forced update,
+the image update) asks with that ring. The installation's own ring setting is never used for it.
 
-- Invardia's update service cannot be reached (no answer in time, or a server error other than "busy");
-- the service has no ring recorded for the installation yet, or is an older version that asks the installation for its
-  ring -- then the updater asks again, naming its own ring.
+- **No answer** (none in time, or a server error other than "busy"): the last ring Invardia gave is used. If it never
+  gave one, nothing is asked and the installed version stays.
+- **No ring on record** (HTTP 409, or 422 on the ring): nothing is asked and the installed version stays, until Invardia
+  sets a ring. The row keeps the ring, no longer as Invardia's (source `updater`), so no other part asks with it. The
+  15-minute check writes this down too.
 
 When the service is busy or asks the updater to wait, does not confirm the installation's ring, or does not name a
-valid ring, nothing is updated in that run and the own ring is not used instead; the Updates panel says so in plain
-words and the next scheduled check asks again. The heartbeat reports where the
-ring came from (Invardia's record or the installation's own setting). With no ring known at all the updater asks for
+valid ring, nothing is updated in that run; the Updates panel says so in plain
+words and the next scheduled check asks again. The heartbeat reports that the
+ring came from Invardia's record. With no ring to ask with the updater asks for
 nothing and says so (the Updates panel and `Test-SIInstall` show the reason); a manifest signed for another ring than
 the one pulled for, or for none, is refused. The anonymous Community route keeps its own ring.
 
@@ -11367,13 +11556,13 @@ when it is installed, so it is recorded then -- not only after the updater has r
 | `setup/Set-SIInstallRing.ps1` | run by an admin, or by the two below | `-Ring` when given; else the setting; else the resource-group name |
 | the guided install (step *Pro settings*) | after the settings import, as the person installing | the setting; else the resource-group name; channel `invardia` |
 | `Bootstrap-ContainerAppJob.ps1` | at the end of a Pro container install | the setting (Pro database, else `$global:SI_UpdateRing`); else the resource-group name |
-| the updater job | every run that resolves a ring | its own ring setting, `SI_UPDATER_RING` (never the ring a manifest names) (channel `internal`) |
+| the updater job | every check Invardia answers | Pro: the ring Invardia has on record, source `record` (never the ring a manifest names); Community: the setting |
 
 - **The setting `SI_UpdateRing`** (0-3, Settings page, group *Sign-in & Azure resources*) is honoured by every writer
-  that is not given a ring itself. This record is the installation's OWN ring setting. A Pro install pulls for the ring
-  Invardia records for it (12c) and uses its own setting -- `SI_UPDATER_RING` on the job, else this record -- only when
-  Invardia's update service cannot be reached, has no ring recorded for it yet, or is an older version that asks the installation for its ring; with no ring known at all, the
-  updater asks for nothing. The Community route pulls for its own setting.
+  that is not given a ring itself. A row with source `record` holds the ring Invardia has on record: no other writer
+  replaces it, except the Community route. A Pro install pulls for that ring only (12c); its own setting decides nothing,
+  also when Invardia does not answer or has no ring on record. With a ring on record *Get started* shows it and "ask Invardia",
+  without a field. The Community route pulls for its own setting.
 - **The resource-group name** follows setup's pattern `rg-si-<r0|r1|r2|prod>-<edition>-<hosting>` (`prod` = 3). A ring
   taken from the name is DERIVED: it is recorded when nothing is there yet and never replaces a recorded ring.
 - **The header** (UPDATE RING) shows, in order: the ring the updater last updated by (its update state) > the recorded
@@ -12336,7 +12525,7 @@ Support app may do.
   `SI_EnableAI`, the off-only AI switches `BuildSummaryByAI`, `SI_EnableAI_azure`, `SI_EnableAI_endpoint`,
   `SI_EnableAI_identity`, `SI_PrivilegeTierClassifier_RunAI` (#1304), and the mail list below; never a secret) through `Set-SIProSetting` (now `engine/pro-settings/SI-ProSettingWrite.ps1`, which the
   updater image carries with `SI-Settings.ps1` and the catalog), `cfg.ChangeLog` ChangedBy `the update (control-plane
-  value)` + the reason (`SI_UPDATER_CONTROLPLANE_REASON`, else a standard one), each read back. Equal = nothing written;
+  value)` + the reason (`SI_UPDATER_CONTROLPLANE_REASON`; a setting that changes needs a usable one, the mode has a standard one), each read back. Equal = nothing written;
   a refusal is a warning.
   **Mail settings (#1339)** are on the same allow-list, so an install can be set up like one where mail works, with a
   named recipient: `SI_Mail_Mode` (sharedMailbox | smtp | none); the sender's From address `SI_Mail_From` (ONE e-mail
@@ -12853,12 +13042,29 @@ operator's own words). For ring 1 the machine-local `fast-deploy-r1.ps1 -Jobs -W
 way (`Publish-SIRelease.ps1 -Build -Ring 1`) and records the released version on `caj-si-updater` (`si-installed`), so the
 next daily run counts it as applied instead of fighting the manual deploy.
 
+**What the customer set stays when setup or an update runs again.** The tasks for ServiceNow are switched on once per install, and
+the change log is asked too, so an update that stopped halfway does not do it again. The sign-in application keeps the customer's own
+name and roles, and a role of ours that he switched off stays off (`New-SIManagementAppRegistration.ps1`). A private installation
+has no exceptions, so closing its Key Vault still takes the customer's own firewall rules out -- each one is named.
+
+**A timer that fires beside the pipeline** (`engine/_shared/SI-CollectionRunGate.ps1`): while the run's step is starting, the job asks
+for under a minute which execution the run started; still unknown, the first one that asks collects and the other one skips. A step
+that is switched off, failed, ran out of time or was broken off does not count as collected: the timer collects. An answer that is
+not whole is said in the log, and the collection runs. A start request that was handed back never changes the steps, the report or the
+templates of a planned run (`SI-JobStartRequest.ps1`).
+
 **Never at the same time** (found live 2026-10-05: the first updater run and a manual fast deploy PATCHed the same jobs in
 the same minute; Azure refused one update with *ContainerAppsJobOperationInProgress*, and the updater's rollback then put
-seven jobs back on the image from BEFORE both). Three guards now: (1) a manual deploy refuses to start while
-`caj-si-updater` has an execution running; (2) while it changes anything it marks itself on the updater job (tag
-`si-deploy-running = <UTC time> <who>`, removed at the end), and the updater **defers** while that mark is younger than
-3 h (an older one is a deploy that died -- ignored and said so; `Test-SIUpdaterDeployLock`); (3) a rollback is
+seven jobs back on the image from BEFORE both). Three guards: (1) setup (`Bootstrap-ContainerAppJob.ps1`, the
+guided install, `Deploy-SIManagement.ps1`, `Install-SIUpdaterJob.ps1` and `Upgrade-SIToPro.ps1`: one guard, `Enter-SISetupGuard`) and an update that a person starts (`setup/Invoke-SIContainerUpdate.ps1 -Apply`) look before their first change
+whether `caj-si-updater` has an execution running: waited for, at most 10 minutes, then refused in words with nothing changed;
+(2) each side writes the mark on the updater job (tag `si-deploy-running = <UTC time> <setup | update | updater> <run>`) and
+empties its own on every way out. Setup writes it FIRST and then looks at the executions once more, so of two that start in the
+same moment one always sees the other. The updater **defers** to its next run while setup's mark is younger than 3 h; an older one is
+a start that died (ignored, said so; `Test-SIUpdaterDeployLock`). A mark that a closed window on the same computer left does
+not count for setup, so the person starts again at once; the updater's own old mark never holds anybody. The guided install
+takes its mark away before the first run, which starts the updater itself. Written since 3.1.132 (before that the updater read
+the mark and nothing in the product wrote it; all in `container/updater/_shared/SI-UpdateChannel.ps1`); (3) a rollback is
 **compare-and-restore** (`Get-SIContainerRollbackPlan -NewImage -Current`): a job is restored only while it still runs the
 image THIS update set -- a job someone else moved meanwhile keeps theirs.
 
@@ -13404,7 +13610,8 @@ Notifications was counted as a recipient but mailed nothing. Now:
   The reminder (`GetStartedReminderPlan.Recipients`) uses the catalog entry: its own list; until confirmed, the alert
   recipients, else the licence contact.
 - **Get Started "Who gets the reports"** (`GetStartedGuide`, required, after "Who can manage SecurityInsight"; a Pro step):
-  done exactly when `SIWeb_MailRecipientsConfirmed` is set (who and when shown). Until then it says how many people
+  done when `SIWeb_MailRecipientsConfirmed` is set AND at least one person receives a report or alert, or when somebody
+  chose "Nobody gets the reports" (the value then ends with `|nobody`); who and when are shown. Until then it says how many people
   receive a report today (the jobs' own fallbacks) or that no one does, the Waiting for you reminder names it, and every
   Reports-and-alerts line with no recipient says "no one at your organisation receives this yet". The step shows the list
   (person -> what they receive) with "Change who gets what" (the grid) and "Confirm this list", which saves it exactly as
@@ -13673,7 +13880,8 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   list); the column mapping (`sys_rest_insert_multiple` for the table and its `sys_rest_insert_multiple_column_mapping`:
   by name, by label -- no record means label --, or not known; a record of another table is never taken).
 - **The roles** the key's user needs (from ServiceNow's documentation; confirmed on a real instance before delivery):
-  `import_set_loader` and `import_transformer` to send through the Import Set API; `personalize_dictionary` to read the
+  `import_set_loader` and `import_transformer` to send through the Import Set API; read access to every staging table to see
+  whether the rows arrived (without it on a data table they are still sent, and the run says "not checked"); `personalize_dictionary` to read the
   table and its columns; `import_admin` to read the REST Insert Multiple mapping. The engine and the web app hold the same
   list (a test keeps them equal).
 - **The schema comparison** (web app, `ServiceNowSchemaCompare.Compare`, PURE): the columns IN FORCE of the output as the
@@ -14147,7 +14355,11 @@ Adding the next field is a mapping item and an output column; no table column, n
   the update's step 9k (`setup/_shared/SI-OwnSqlConnector.ps1`, free payload, loads no Pro file) moves an existing install's
   target there on every update -- one transaction per connector with its `cfg.ChangeLog` row, only while it is still off,
   read back, never a ServiceNow / REST connector or the SQL CMDB hand-off, Enabled left to the customer (a switched-off one
-  is said), Pro only, never fails the update, `-DetectOnly` plans. The two pages say plainly why they are empty
+  is said), Pro only, never fails the update, `-DetectOnly` plans. An install that has no such connector gets it (after 3.1.134): the target's
+  place is no setting since the settings live in the database, so nobody wrote the row at a new install. The guided install makes the row when
+  it writes the settings (`Write-SIInstallSettingsToDatabase`, before the first run) and the update where it is missing, with the same call and the
+  same content as the import; not when the newest `cfg.ChangeLog` row about it is a removal. Without a target the ticket step stops with
+  `si-cmdb-0704`. The two pages say plainly why they are empty
   (`Changes/OwnSqlTargetStatus.cs` over `cfg.Connector` + `cfg.ConnectorRun`): not set up, switched off, in test mode, not
   run yet, or its last run failed / was a test run -- never just "0".
 
@@ -14475,7 +14687,8 @@ The table + DCR (`dcr-si-run-health`) auto-provision on first ingest through Sec
 ├── CollectionTime        (run-level shared timestamp; same for both rows of one shard)
 ├── RunId                 (e.g. 20260426T144109Z-identity-7d8c743d)
 ├── Engine                (endpoint | identity | azure | schema-discovery)
-├── ShardIndex            (0-based replica index)
+├── ShardIndex            (0-based replica index; -1 on the End row of the step that finds the assets of a collection in parts:
+│                          ShardCount then says how many parts follow, and each of them still has to write its own End row)
 ├── ShardCount            (total shards planned for this run)
 ├── Phase                 (Start | End)
 ├── AssetCount            (-1 on Start row; populated on End from Discover stage)
@@ -14738,6 +14951,19 @@ built, no file is written and nothing is sent. `SI_Telemetry_Endpoint` changes t
 - **Never at the cost of the report.** Anything here that fails is left out; a report that Invardia does not take with these
   fields is sent again once without them; the report is kept under the uplink's size limit by shortening, then leaving out,
   the details and the least severe items.
+- **How each job ended (`JobEnds`, the version after 3.1.134; framework JOB-ENDS-1).** A job cannot report its own crash, so the
+  heartbeat job reads the ends of the others: one item per own job `{ job, runs24h, bad24h, badInARow, lastBadUtc, lastGoodUtc,
+  lastBadReason, memoryPeakPercent, readUtc, runsPerDay }`, at most 40. A bad run followed by a good one stays counted for a day.
+  *Where it comes from:* the ONE job list the tick has, then each job's list of runs (Container Apps executions), one attempt
+  each; the pages the field `Jobs` has read are used again. Azure Monitor's `UsageBytes` for the jobs that ran in the last whole
+  4 hours, and ONE query of the system log when a bad run does not say itself why it ended. All of it is reading with the rights
+  the heartbeat's identity has: no new right. *Bad:* Failed, or ended without success at the run limit or for memory; a run a
+  person or an update stopped is neither good nor bad. *Not known is said:* the two 24-hour counts are null when Azure's list does
+  not reach past the 24 hours; a job whose newest runs cannot be read is left out; `oom` only when Azure says so about that run.
+  *Names:* the key of `config/job-flow.locked.json` or a fixed name of `JobEndsMoreKeys`; a Risk Analysis job with a name of its
+  own goes as `risk-analysis-extra-<n>`. *Bounds:* 90 seconds together, nothing more after the first 429, the first job asked
+  moves every half hour. OFF on every ring until Invardia takes the field (`ConfirmedRings.JobEnds`, one line);
+  `SI_UPLINK_SENDJOBENDS` on / off per install. Code: `engine/_shared/SI-JobEnds.ps1`. Tests: `SIv3-HeartbeatJobEnds`.
 - **The web app's restarts (`WebApp`, 3.1.86, REQUIREMENTS #1626; framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS).**
   Every identified heartbeat carries exactly `{ restarts1h, restarts24h, probeFailures1h, lastRestartUtc, lastRestartReason,
   readUtc }`, so Invardia's web app restart control sees a restart loop (red at 3 restarts or 3 failed probes in an hour).
@@ -16458,6 +16684,61 @@ version (`InstalledRelease.Short`), the full release and the build date in its t
   waits releases the hold at the next check (a signal that cannot be read releases nothing; the 45 minutes end it). A run
   that died or stalled is ended by the product's own rules (the runner's dead-execution rule, the hung-step rule), never by
   an update. The normal update (the run gate) and the image-only update wait in the same way and never cancel a run.
+
+## What changed in how it works in 3.1.132 (2026-12-29; built, not tested)
+
+The rule behind most of it is *Never on incomplete data* (its own section above). This section holds what is not said there.
+
+**What goes out**
+- *A night collected in several parts is as whole as its worst part.* When a part failed, was partial or said nothing, nothing is
+  sent out on that night: no tickets, no rows to a target. What was sent before stays, the run names the part and what to do, and
+  the next whole night sends what changed. A right that was never given is the exception: that night ends well, the missing right is
+  said once a week, and the reports on roles close nothing until it is there.
+- *A job's start and a queue message are sent once.* After a lost answer the thing is looked for; found = done, not found =
+  "not known", said to the person. One exception on purpose: the message for a report in the queue is sent again, because a run without
+  that report is worse than a second message, which the worker removes. A ticket is looked for before it is sent again; without a
+  usable list of open tickets it waits for the next run.
+- *ServiceNow is read back.* Rows that show up late are asked for again. Rows that never show up stop the sending, and the message
+  says whether the account sees nothing in the table or the rows were rejected.
+
+**Tier and score**
+- *A role or right that nobody has judged gives tier 2,* also beside a known low one (Entra roles, API permissions, Azure roles), and is
+  named so that somebody can judge it. The customer's own tier for it wins.
+- *The nearest tag decides.* A tag the resource sets itself is not inherited from its group, subscription or management group. Only
+  a rule that names its level outright (`arm:subscription`) still reads the one further up; `parentTagScopes` lists every level.
+- *What could not be read is kept, not lowered.* An account keeps the Azure roles it had in a subscription that could not be read,
+  and with them its tier. The customer's own decisions stay in force while their file is missing or cannot be read.
+- *No answer is not "no".* A yes-or-no field that no source filled is empty and named. When one source says yes and another no,
+  the yes counts and the other one stands beside it.
+- *A finding on an attack path does not take the tier of the target* when the tier of its own asset is not known.
+
+**The customer's own model lines**
+- *A mapping line of the customer's own whose source has no place in the field's authority order:* the source comes LAST in the order of
+  that run (`ConvertTo-SIDataModelProDocuments`), after every source we ship. Before, the whole line was left out and the field stayed empty.
+- *The `default` of an own column* is written by all four row builders when no source gave a value. No shipped schema has a default.
+
+**Exemptions and requests**
+- *`SIWeb_ExemptionAllowSelfApproval` has three states.* Not set: who has the right makes an exemption that is in force at once, as before.
+  Stored Off: a second person is wanted. Settings that cannot be read: it becomes a request.
+- *An own request that another person decides* is not counted as waiting for the one who asked and has no Approve (`ExemptionWorkflow.OwnWaits`, `ApprovalStoppedBy`:
+  the same rules as the decision). Its page names who can decide it; with nobody else known it says that a second person needs the role, and where. The administrators
+  come from the Access page; an Entra role that was never carried over is not seen there.
+- *`SIWeb_ExemptionAllowOpenEnded` counts as a safety check:* only a SuperAdmin changes it.
+- *A request waits when the person who asked was taken off the Access page by name AFTER asking.* Both times come from the database's own
+  clock, and a group that still lets them in is not looked at.
+
+**Lists and files in the web app**
+- *Returned* (`SI-DataChanges.ps1`, block `SI:RETURNED`): a finding that the collection before did not have and one of the last 30 did.
+  What cannot be known stays *new*. The compare of the full build with the build from changes reads *returned* as *new*, because
+  it depends on what is stored of older collections and not on the pair.
+- *Many ticked:* an exemption request takes up to 2,000 findings and refuses more with both numbers; the exempt form of the findings
+  list takes 200 at once and says how many it left out. A finding that is gone is left out and named; one that the person may not see
+  stops them all.
+- *A downloaded file* carries the run, the filters and "own departments" in its name.
+
+**AI**
+- *What cannot be saved is not spent.* Today's use is saved before the first question of a process. While that fails no question goes
+  out, and the write is tried again each minute. An answer that breaks off counts by its size.
 
 ## L2 support worker on the development machine (#684) — vendor operations, in no customer payload
 

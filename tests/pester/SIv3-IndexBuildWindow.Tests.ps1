@@ -18,6 +18,7 @@
     the sample read. The ~20 M-row measurement is tagged Scale (on demand only, never in a gate).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     try { $script:HasSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:HasSql = $false }
 }
@@ -466,7 +467,7 @@ FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_object
     }
 }
 
-Describe '#1050 SCALE: a filtered index on ~20 M rows -- the estimate against the real build (ON DEMAND ONLY)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe '#1050 SCALE: a filtered index on ~20 M rows -- the estimate against the real build (ON DEMAND ONLY)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     # Owner 2026-11-01: run ONCE on the VM for the #1050 proof; never in a gate (the tag Scale is left out by every gate).
     # SQL Express: no ONLINE builds and a 1.4 GB buffer pool -- the build reads its pages from storage, as the live one did.
     BeforeAll {
@@ -523,4 +524,4 @@ FROM (SELECT TOP (1000000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM 
         ($est.Minutes * 60) | Should -BeGreaterOrEqual ($secs * 0.5) -Because 'the cold-start estimate must not promise far less than the build takes'
         $beats.Count | Should -BeGreaterOrEqual ([int][Math]::Floor($secs / 30) - 1) -Because 'the lock is beaten every 30 s through the whole build'
     }
-}
+} }

@@ -25,8 +25,8 @@ function decorateList(det, res) {
   var counts = byValue(res);
   var list = det.querySelector(".colfilter-list");
   if (!list) { return; }
-  // a filter whose choices are not drawn with the page ("+ Add filter"): the values the count read returned become its
-  // choices -- a checkbox each, of the filter's own name and form
+  // a value the count read returned that is not drawn with the page (all of them in "+ Add filter", a report of the run
+  // before on What changed) becomes a choice -- a checkbox of the filter's own name and form
   if (det.hasAttribute("data-mf-fill")) {
     var have = {};
     Array.prototype.forEach.call(list.querySelectorAll("input[type=checkbox]"), function (b) { have[String(b.value).toLowerCase()] = 1; });

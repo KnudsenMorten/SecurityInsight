@@ -11,6 +11,7 @@
 }
 <div class="wallboard-page@(Model.FullScreen ? " full" : "")" data-wallboard>
 @if (Model.MailBanner is not null) { <partial name="_MailBanner" model="Model.MailBanner" /> }
+@if (Model.UpdateStill is { } us) { <div class="notice warn" role="status" data-update-still data-utc>@us @if (User.IsAdmin()) { <a href="/Admin/Jobs">Open Jobs</a> }</div> }
 <div class="wb-head">
     <h1>Security posture</h1>
     <p class="muted" data-utc>Data from @(k?.CollectionTime is { } t ? Fmt.When(t) : "–") · page @Fmt.Time(Model.At) · refreshes every @(Model.RefreshSeconds / 60 + " min")@if (!Model.FullScreen) { <text> · </text><a href="/Wallboard?kiosk=1" data-wb-kiosk>Full screen (for a wall screen)</a> }</p>
@@ -59,6 +60,8 @@
 @* #1382 (owner 2026-11-25: "new what ?", "very high what ?" / "this is for executives"): each tile names what it counts in
    plain words, a short line under the value says what it means, and its tooltip says exactly what is counted (ExecWords) *@
 @{
+    // no run is shown yet: a count is not 0, there is none
+    long? Of(long? count) => k?.CollectionTime is null ? null : count;
     // 3.1.122: the counts of the week are made of every run of the week
     var week = Found.During(DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-6)), DateOnly.FromDateTime(DateTime.UtcNow)).On("vulnerability");
     async Task Kpi(SI.Management.Web.RiskExec.KpiText t, string value, string tone = "")
@@ -68,25 +71,29 @@
     }
 }
 <div class="wb-kpis" data-wb-kpis>
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenFindings, Found.AtLeast(k?.Findings)); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.Tier0Findings, Found.AtLeast(k?.Tier0Findings), k is { Tier0Findings: > 0 } ? "bad" : ""); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.VeryHigh, Found.AtLeast(k?.VeryHigh), k is { VeryHigh: > 0 } ? "bad" : ""); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.High, Found.AtLeast(k?.High)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenFindings, Found.AtLeast(Of(k?.Findings))); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.Tier0Findings, Found.AtLeast(Of(k?.Tier0Findings)), k is { Tier0Findings: > 0 } ? "bad" : ""); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.VeryHigh, Found.AtLeast(Of(k?.VeryHigh)), k is { VeryHigh: > 0 } ? "bad" : ""); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.High, Found.AtLeast(Of(k?.High))); }
     @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.AverageRisk, Found.Average(k?.AverageRiskScore)); }
     @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.HighestRisk, Found.Highest(k?.HighestRiskScore)); }
     @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.OpenVulns, Found.AtLeast(Model.OpenNow, Found.Now.On("vulnerability"))); }
-    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.NewVulns, Found.AtLeast(Model.Opened7, week)); }
+    @{ await Kpi(SI.Management.Web.RiskExec.ExecWords.NewOf(Model.Start7), Model.Opened7 is null ? SI.Management.Core.ProData.FigureCompleteness.NotKnown : Found.AtLeast(Model.Opened7, week)); }
     @* the fixed ones when the close-loop splits its closes by reason; before that, every close (fixed or the asset retired) *@
-    @{ await Kpi(Model.Fixed7 is null ? SI.Management.Web.RiskExec.ExecWords.ClosedVulns : SI.Management.Web.RiskExec.ExecWords.FixedVulns, Found.AtLeast(Model.Fixed7 ?? Model.Closed7, week), "good"); }
+    @{ await Kpi(Model.Fixed7 is null ? SI.Management.Web.RiskExec.ExecWords.ClosedVulns : SI.Management.Web.RiskExec.ExecWords.FixedVulns, (Model.Fixed7 ?? Model.Closed7) is null ? SI.Management.Core.ProData.FigureCompleteness.NotKnown : Found.AtLeast(Model.Fixed7 ?? Model.Closed7, week), "good"); }
 </div>
 <section class="card" aria-labelledby="h-t0" data-wb-tier0>
     <h2 id="h-t0">Top 10 Tier-0 assets, by Very High, then High vulnerabilities</h2>
     <p class="muted">Vulnerabilities = distinct CVEs per asset, in the run shown. Total risk score = the sum of the risk scores of all findings on the asset.</p>
-    @if (Model.Tier0Prepared is not true)
+    @if (Model.Tier0Unread)
     {
-        <p class="muted" data-tier0-preparing>@(Model.Tier0Prepared is null
+        <p class="muted" data-tier0-unread>The top Tier-0 assets could not be read just now. The page tries again when it refreshes.</p>
+    }
+    else if (Model.Tier0Prepared is not true)
+    {
+        <p class="muted" data-tier0-preparing>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(Model.Tier0Prepared is null
             ? "The top Tier-0 assets need the database update that adds their table: the updater adds it, and the next data sync fills it."
-            : "The top Tier-0 assets of this run are being prepared: the data sync works them out once per run. They appear after it has finished.")</p>
+            : "The top Tier-0 assets of this run are being prepared: the data sync works them out once per run. They appear after it has finished."))</p>
     }
     else if (Model.Tier0.Count == 0)
     {

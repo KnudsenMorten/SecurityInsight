@@ -106,6 +106,8 @@ public interface INonceStore
 {
     /// True the FIRST time a nonce is used, false every time after.
     Task<bool> TryUseAsync(string nonce, string page, CancellationToken ct);
+    /// Has it been used? Reads only.
+    Task<bool> IsUsedAsync(string nonce, CancellationToken ct);
 }
 
 /// <summary>
@@ -130,6 +132,8 @@ COMMIT;
 SELECT N'Fresh' AS Outcome;
 """;
 
+    public const string UsedSql = "SELECT COUNT(*) AS N FROM cfg.ChangeLog WHERE Name = @Name AND Scope = N'magic-link';";
+
     private readonly ISqlExecutor _sql;
     public ChangeLogNonceStore(ISqlExecutor sql) => _sql = sql;
 
@@ -138,6 +142,9 @@ SELECT N'Fresh' AS Outcome;
         var rows = await _sql.QueryAsync(UseSql, new Dictionary<string, object?> { ["Name"] = "magiclink/" + nonce, ["Page"] = page }, ct);
         return rows.Count > 0 && rows[0].Str("Outcome") == "Fresh";
     }
+
+    public async Task<bool> IsUsedAsync(string nonce, CancellationToken ct) =>
+        (await _sql.QueryAsync(UsedSql, new Dictionary<string, object?> { ["Name"] = "magiclink/" + nonce }, ct)) is [var row, ..] && row.Long("N") > 0;
 }
 
 public interface IKeyVaultSecretReader
@@ -200,6 +207,13 @@ public sealed class MagicLinkService
         var (key, s) = await KeyAsync(ct);
         if (key is null) return null;
         return MagicTokenCodec.Issue(key, new MagicToken(page, query, MagicTokenCodec.NewNonce(), _clock.GetUtcNow().AddMinutes(s.MagicLinkMinutes)));
+    }
+
+    /// Would this link open its page now? Reads only: opening the address (a mail program does that too) never uses a link up.
+    public async Task<bool> IsGoodAsync(string? token, CancellationToken ct)
+    {
+        var (key, s) = await KeyAsync(ct);
+        return s.MagicLinksEnabled && key is not null && MagicTokenCodec.Validate(key, token, _clock.GetUtcNow()).Token is { } t && !await _nonces.IsUsedAsync(t.Nonce, ct);
     }
 
     /// The page to open, or why not. Disabled = (null, "disabled"): the redeemer answers 404, as if the route did not exist.

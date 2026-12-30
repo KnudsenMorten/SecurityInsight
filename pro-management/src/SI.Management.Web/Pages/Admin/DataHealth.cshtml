@@ -61,11 +61,15 @@
 else if (!v.HasTables) { <div class="notice" role="status" data-no-table>This database has no data health tables yet. The next update adds them; the verification job then runs the check every day.</div> }
 else
 {
-    <section class="card" aria-labelledby="h-state" data-data-health-state="@(st.Recorded ? st.State : "none")">
+    <section class="card" aria-labelledby="h-state" data-data-health-state="@(st.Recorded ? st.Shown : "none")">
         <h2 id="h-state">State</h2>
         @if (!st.Recorded)
         {
             <p class="hint">No check has finished yet. The verification job runs it every day.</p>
+        }
+        else if (st.NothingChecked)
+        {
+            <p class="hint" data-nothing-checked>Nothing checked yet: the daily check ran, but there were no records to look at. It has something to check after the first collection.</p>
         }
         else if (st.IsUnhealthy)
         {

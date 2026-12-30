@@ -103,6 +103,7 @@ public sealed class AuditPageFilter : IAsyncPageFilter, IAsyncAlwaysRunResultFil
                 await WriteAsync(scope, AuditOutcomes.Error, ex.Message, page, handler, http, null);
                 throw;
             }
+            if (scope.Nothing && !IsMutating(http.Request.Method)) return;
             var (outcome, text) = OutcomeOf(scope, done);
             await WriteAsync(scope, outcome, text, page, handler, http, done.Result);
         }
@@ -133,8 +134,8 @@ public sealed class AuditPageFilter : IAsyncPageFilter, IAsyncAlwaysRunResultFil
             await _signed.WriteAsync(http, scope, CancellationToken.None);
     }
 
-    /// The outcome of a handler: the handler's own word first; then an exception, a 4xx / 5xx result, an invalid model, a
-    /// red toast or the page's own Error / Why message; else ok.
+    /// The outcome of a handler: the handler's own word first; then an exception, a 4xx / 5xx result, a red
+    /// toast or the page's own Error / Why message; else ok.
     public static (string Outcome, string? Text) OutcomeOf(AuditScope scope, PageHandlerExecutedContext done)
     {
         if (scope.Outcome is { } own) return (own, scope.OutcomeText);
@@ -146,8 +147,9 @@ public sealed class AuditPageFilter : IAsyncPageFilter, IAsyncAlwaysRunResultFil
             case IStatusCodeActionResult { StatusCode: >= 400 } sc:
                 return (sc.StatusCode >= 500 ? AuditOutcomes.Error : AuditOutcomes.Refused, AuditExports.MessageOf(result) ?? ("HTTP " + sc.StatusCode));
         }
-        if (!done.ModelState.IsValid)
-            return (AuditOutcomes.Refused, string.Join("; ", done.ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage).Where(m => m.Length > 0).Take(5)));
+        // What the binding complains about (ModelState) is NOT an outcome: every form of a page fills the same properties, so the
+        // fields of the other forms are "required" and missing in each post, while the handler runs and does its work. A handler
+        // that turns something down says so itself (its result, its message), and that is what is recorded.
         var pm = done.HandlerInstance as PageModel;
         var toast = pm?.TempData.Peek("toast") as string;
         var kind = pm?.TempData.Peek("toastKind") as string;
@@ -254,7 +256,8 @@ public static partial class AuditExports
 /// <summary>
 /// A request the role framework refused BEFORE any handler ran (the folder / page policies): one 'event' row
 /// <c>web.request.refused</c> -- a Reader opening an Admin page, a no-role account, a POST to a page above one's role.
-/// The default handler then answers exactly as before.
+/// The default handler then answers exactly as before, but for a button pressed while who has access could not be read: that
+/// person reads at once that nothing was changed (<see cref="AccessUnreadableNotice"/>).
 /// </summary>
 public sealed class AuditAuthorizationResultHandler : IAuthorizationMiddlewareResultHandler
 {
@@ -274,6 +277,7 @@ public sealed class AuditAuthorizationResultHandler : IAuthorizationMiddlewareRe
                 AfterJson = JsonSerializer.Serialize(new { method = context.Request.Method, role = AccessClaims.Label(context.User.EffectiveRole()) }),
             };
             await _writer.WriteAsync(scope.ToRecord(AuditOutcomes.Refused, why), CancellationToken.None);
+            if (AccessUnreadableNotice.Applies(context) && !context.Response.HasStarted) { await AccessUnreadableNotice.WriteAsync(context); return; }
         }
         await _default.HandleAsync(next, context, policy, authorizeResult);
     }

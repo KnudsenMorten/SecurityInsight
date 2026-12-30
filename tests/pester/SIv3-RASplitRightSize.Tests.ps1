@@ -204,7 +204,7 @@ Describe 'the engine wiring (#737)' {
         $script:Txt | Should -Match '-Seconds \(\[double\]\$__abSliceSw\.Elapsed\.TotalSeconds\)'
         # (#848: every queued slice also carries how it is split -- by key or by row -- and its row split)
         $script:Txt | Should -Match 'R = \[int\]\$idx; How = '
-        $script:Txt | Should -Match 'PK = \$thisParentKey; R = \$root; How = '
+        $script:Txt | Should -Match 'PK = \$thisParentKey; [^\r\n]*R = \$root; How = '
         $script:Txt | Should -Match '\$__abEv\.Rows \+= \[long\]@\(\$subConv\.Rows\)\.Count'
     }
 

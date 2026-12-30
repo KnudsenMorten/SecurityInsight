@@ -196,23 +196,16 @@
     # from https://invardia.com/support/si/Install-SecurityInsight.ps1), line 2 runs it; it downloads the release, checks it
     # and runs THIS installer from it with the same parameters. Every other setting has its default.
 .EXAMPLE
-    ./setup/Install-SecurityInsight.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
-    # the same quickest install, run from an unpacked release: every other setting has its default
-.EXAMPLE
-    ./setup/Install-SecurityInsight.ps1 -TenantId '00000000-0000-0000-0000-000000000001' -SubscriptionId '00000000-0000-0000-0000-000000000002' -Location 'westeurope' -MailTo 'secops@contoso.com' -PrivateNetwork -VnetId '/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-network-spoke/providers/Microsoft.Network/virtualNetworks/vnet-spoke-security' -AppsSubnetName 'snet-si-apps' -AppsSubnetPrefix '10.0.24.0/27' -EndpointsSubnetName 'snet-si-endpoints' -EndpointsSubnetPrefix '10.0.24.32/28' -HubVnetId '/subscriptions/00000000-0000-0000-0000-000000000005/resourceGroups/rg-network-hub/providers/Microsoft.Network/virtualNetworks/vnet-hub' -WebAppAccess internal
+    ./Install-SecurityInsight.ps1 -TenantId '00000000-0000-0000-0000-000000000001' -SubscriptionId '00000000-0000-0000-0000-000000000002' -Location 'westeurope' -MailTo 'secops@contoso.com' -PrivateNetwork -VnetId '/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-network-spoke/providers/Microsoft.Network/virtualNetworks/vnet-spoke-security' -AppsSubnetName 'snet-si-apps' -AppsSubnetPrefix '10.0.24.0/27' -EndpointsSubnetName 'snet-si-endpoints' -EndpointsSubnetPrefix '10.0.24.32/28' -HubVnetId '/subscriptions/00000000-0000-0000-0000-000000000005/resourceGroups/rg-network-hub/providers/Microsoft.Network/virtualNetworks/vnet-hub' -WebAppAccess internal
     # a private-network install as ONE command: in your existing virtual network, the web app reachable from your network
     # only. No licence on the line: SecurityInsight Pro deploys everything and runs nothing until the licence is assigned
     # to the installation; then it takes its licence and install key and starts by itself.
 .EXAMPLE
-    ./setup/Install-SecurityInsight.ps1 -Resume
+    ./Install-SecurityInsight.ps1 -Resume
     # continue an install that stopped, with the answers of its first run
 .EXAMPLE
-    ./setup/Install-SecurityInsight.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -PreflightOnly
+    ./Install-SecurityInsight.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -PreflightOnly
     # the checks only: nothing is created, changed or written
-.EXAMPLE
-    Import-Module ./setup/Install-SecurityInsight.psd1
-    Install-SecurityInsight -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Reporter { param($e) $e | ConvertTo-Json -Compress -Depth 6 } -StatePath ./state
-    # the same install as a command; the exit code is in $LASTEXITCODE
 
 .LINK
     https://invardia.com/docs/si/scripts/Install-SecurityInsight/
@@ -301,6 +294,9 @@ param(
 # Invardia for https://invardia.com/support/si/ says 'pro'. One constant line -- nothing else in the file differs.
 $siEditionStamp = 'community'
 #Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# only for the launcher that checked this package (the two install lines): from an unpacked folder it says so and stops
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-StartedBy.ps1'))
+if (-not (Test-SIStartedBy -By launcher)) { Get-SIStartedByHandText -What install | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }; exit 3 }
 # framework section 12.7 / 12.10: the documentation link first, a transcript of the run, -WhatIf writes nothing
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Install-SecurityInsight' -Quiet:([bool]$PSBoundParameters.ContainsKey('Seams'))

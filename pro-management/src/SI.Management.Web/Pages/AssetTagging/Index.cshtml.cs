@@ -36,6 +36,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "asset tagging could not be read");
             Error = "Asset tagging could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
             return false;
         }
     }

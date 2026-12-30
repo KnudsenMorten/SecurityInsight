@@ -366,21 +366,42 @@ public static class ContractCheck
 /// </summary>
 public static class KqlReadOnly
 {
-    private static readonly Regex Refused = new(@"(?ix)\b(externaldata|external_table|cluster\s*\(|database\s*\(|workspace\s*\(|app\s*\(|adx\s*\(|arg\s*\(|evaluate\s+(http_request|http_request_post|sql_request|cosmosdb_sql_request|azure_digital_twins_query_request|python|r)\b)", RegexOptions.CultureInvariant);
+    private static readonly Regex Refused = new(@"(?ix)\b(externaldata|external_table|cluster\s*\(|database\s*\(|workspace\s*\(|resource\s*\(|app\s*\(|adx\s*\(|arg\s*\(|evaluate\s+(hint\.\w+\s*=\s*\w+\s+)*(http_request|http_request_post|sql_request|mysql_request|postgresql_request|cosmosdb_sql_request|azure_digital_twins_query_request|python|r)\b)", RegexOptions.CultureInvariant);
+    /// A function called by its name between brackets (['workspace'](...)), seen after the texts were taken out.
+    private static readonly Regex NamedInBrackets = new(@"\[\s*(""""|'')\s*\]\s*\(", RegexOptions.CultureInvariant);
 
-    public static string StripCommentsAndStrings(string q)
+    public static string StripCommentsAndStrings(string q) => Strip(q, out _);
+
+    private static string Strip(string q, out bool open)
     {
+        open = false;
         var sb = new StringBuilder(q.Length);
         for (var i = 0; i < q.Length; i++)
         {
             var c = q[i];
             if (c == '/' && i + 1 < q.Length && q[i + 1] == '/') { while (i < q.Length && q[i] != '\n') i++; sb.Append('\n'); continue; }
+            // a text over several lines: between three backticks or three waves
+            if (c is '`' or '~' && i + 2 < q.Length && q[i + 1] == c && q[i + 2] == c)
+            {
+                var end = q.IndexOf(new string(c, 3), i + 3, StringComparison.Ordinal);
+                sb.Append("\"\"");
+                if (end < 0) { open = true; break; }
+                i = end + 2;
+                continue;
+            }
             if (c is '"' or '\'')
             {
+                // a text on one line; after an @ it is taken as it stands, and a doubled quote is a quote in it
                 var verbatim = i > 0 && q[i - 1] == '@';
                 i++;
-                while (i < q.Length && q[i] != c) { if (!verbatim && q[i] == '\\') i++; i++; }
+                while (i < q.Length && q[i] is not ('\n' or '\r'))
+                {
+                    if (q[i] == c) { if (verbatim && i + 1 < q.Length && q[i + 1] == c) i++; else break; }
+                    else if (!verbatim && q[i] == '\\' && i + 1 < q.Length && q[i + 1] is not ('\n' or '\r')) i++;
+                    i++;
+                }
                 sb.Append(c).Append(c);
+                if (i >= q.Length || q[i] != c) { open = true; if (i < q.Length) sb.Append('\n'); }
                 continue;
             }
             sb.Append(c);
@@ -393,7 +414,9 @@ public static class KqlReadOnly
         var why = new List<string>();
         if (string.IsNullOrWhiteSpace(query)) { why.Add("the query is empty"); return why; }
         if (query.Length > 200_000) { why.Add("the query is longer than 200,000 characters"); return why; }
-        var code = StripCommentsAndStrings(query);
+        var code = Strip(query, out var open);
+        if (open) why.Add("a text in the query is never closed (a quote is missing) -- what follows it can't be checked");
+        if (NamedInBrackets.IsMatch(code)) why.Add("a function is called by its name between brackets -- write its name without them, so it can be checked");
         foreach (var stmt in code.Split(';'))
             if (stmt.TrimStart().StartsWith('.')) { why.Add("a control command (a statement starting with '.') is not a query -- only read queries can be tested or saved"); break; }
         foreach (Match m in Refused.Matches(code)) why.Add($"'{Regex.Replace(m.Value, @"\s+", " ")}' reaches outside this workspace or runs external code -- a report reads this workspace only");

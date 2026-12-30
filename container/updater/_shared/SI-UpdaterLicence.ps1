@@ -49,7 +49,7 @@ function Invoke-SIUpdaterLicenceRequest {
         $vault = & $get 'SI_UPDATER_KEY_VAULT'
         if (-not $vault) { & $Log 'licence requests: off (SI_UPDATER_KEY_VAULT is not set on the updater job)'; return $null }
         if (-not $SIRoot) { $SIRoot = Find-SIUpdaterLicenceRoot }
-        if (-not $SIRoot) { & $Log 'licence requests: this updater image does not carry the licence client -- re-run setup/Install-SIUpdaterJob.ps1 to rebuild it'; return $null }
+        if (-not $SIRoot) { & $Log 'licence requests: this updater image does not carry the licence client -- run the install command of SecurityInsight again, or ask Invardia support'; return $null }
         . ([IO.Path]::Combine($SIRoot, 'engine', '_shared', 'SI-LicenceRequest.ps1'))
 
         $s = New-SILicenceRequestSeams -VaultName $vault -Mode Rest -SubscriptionId $SubscriptionId -SIRoot $SIRoot
@@ -177,6 +177,12 @@ function Save-SIUpdaterLicenceSummary {
         elseif (Get-Command -Name Get-SILicense -ErrorAction SilentlyContinue) { $lic = Get-SILicense -SecretText ("$(& $Seams.ReadSecret 'SI-License')") -Now $now }
         $tenant = $null
         try { $tenant = [string](& $Seams.TenantId) } catch { $tenant = $null }
+        # this run could not prove its tenant: a good licence is not recorded as bad for that -- what was recorded before stays, and
+        # the next update tries again
+        if ($lic -and "$($lic.Status)" -in 'Valid', 'Grace' -and @($lic.TenantIds | Where-Object { $_ }).Count -and -not (Test-SILicenceRequestTenantProven $tenant)) {
+            & $Log 'installed licence: it could not be checked for which tenant it is (the identity of this installation gave no tenant) -- what was recorded before stays, the next update tries again'
+            return
+        }
         $json = ConvertTo-SILicenceSummaryJson -License $lic -TenantId $tenant -NowUtc $now
         Save-SILicenceProSummary -Store $Store -Json $json
         $o = $json | ConvertFrom-Json
@@ -325,15 +331,40 @@ function Send-SIUpdaterNoticeMail {
         $g = @{}
         foreach ($k in @($set.Values.Keys)) { $g[$k] = $set.Values[$k] }
         foreach ($k in @($set.Secrets.Keys)) { if ($ReadSecret) { try { $g[$k] = & $ReadSecret $set.Secrets[$k] } catch { } } }
-        $admins = @()
-        try { $admins = @(& $Store.Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [string]$_['Mail'] }) } catch { }
+        $admins = @(); $adminsError = ''
+        try { $admins = @(& $Store.Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { [string]$_['Mail'] }) } catch { $adminsError = $_.Exception.Message }
         $rcp = Get-SIGuardMailRecipients -Globals $g -SuperAdminMails $admins
+        if (-not @($rcp.To).Count -and $adminsError) { return [pscustomobject]@{ Sent = $false; Why = ('the mail addresses of the SuperAdmins could not be read ({0}) -- the next run tries again' -f $adminsError) } }
         if (-not @($rcp.To).Count) { return [pscustomobject]@{ Sent = $false; Why = 'no recipient is configured (SI_GuardMail_To, MailTo or a SuperAdmin with a mail address)' } }
         $smtp = Get-SIGuardSmtp -Globals $g
         if ($smtp.Off) { return [pscustomobject]@{ Sent = $false; Why = 'mail is off (SI_Mail_Mode = none)' } }
         if (@($smtp.Problems).Count) { return [pscustomobject]@{ Sent = $false; Why = (@($smtp.Problems) -join '; ') } }
         $prio = if ($Notice.Kind -eq 'failure') { 'High' } else { 'Normal' }
-        $null = Send-SIGuardMailDefault -Smtp $smtp -To @($rcp.To) -Subject $Notice.Subject -Html (ConvertTo-SIProAutoMailHtml -Lines $Notice.Lines) -Priority $prio
-        [pscustomobject]@{ Sent = $true; Why = '' }
+        # A MAIL GOES ONCE: one mail a day for one subject (the send record), also when the run is started again or stops before
+        # it wrote down what it mailed. A record that cannot be read never keeps the mail back.
+        $rec = $null
+        $rf = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'data-sql', 'SI-MailSendRecord.ps1')
+        if (-not (Get-Command -Name Enter-SIMailSendRecord -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $rf)) { . $rf }
+        $noticeKey = $(if ($Notice.PSObject.Properties['Key']) { "$($Notice.Key)".Trim() } else { '' })
+        if ($noticeKey -and (Get-Command -Name Enter-SIMailSendRecord -ErrorAction SilentlyContinue)) {
+            $by = 'updater:' + [guid]::NewGuid().ToString('N')
+            $key = 'updater-notice|{0}|{1}' -f [datetime]::UtcNow.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture), $(if ($noticeKey.Length -gt 150) { $noticeKey.Substring(0, 150) } else { $noticeKey })
+            $rec = Enter-SIMailSendRecord -Invoke $Store.Invoke -Key $key -Kind 'updater-notice' -By $by -What ("mail: '{0}'" -f $Notice.Subject)
+            # (being sent by another run is not sent: that run can still fail or die, and the next run looks again)
+            if (-not $rec.Send -and $rec.State -eq 'sending') { return [pscustomobject]@{ Sent = $false; Why = 'another run is sending it now -- the next run looks whether it went' } }
+            if (-not $rec.Send) { return [pscustomobject]@{ Sent = $true; Why = 'it was sent today already' } }
+        }
+        $sent = $false; $why = ''; $global:SI_MailLastOutcome = $null
+        try {
+            $null = Send-SIGuardMailDefault -Smtp $smtp -To @($rcp.To) -Subject $Notice.Subject -Html (ConvertTo-SIProAutoMailHtml -Lines $Notice.Lines) -Priority $prio
+            $sent = $true
+        } catch {
+            $why = $_.Exception.Message
+            # the mail server took it or not? It did not answer: not sent once more, it could come twice
+            if ($null -ne $global:SI_MailLastOutcome -and $global:SI_MailLastOutcome.Doubt) { $sent = $true; $why = 'not known if it arrived: ' + $why; Write-Host ("[WARN] mail: '{0}': {1}" -f $Notice.Subject, $why) }
+        }
+        if ($sent) { Write-SIMailNotDelivered -Invoke $Store.Invoke -To @($rcp.To) -Subject $Notice.Subject }
+        if ($rec -and $rec.Claimed) { $null = Exit-SIMailSendRecord -Invoke $Store.Invoke -Key $key -By $by -As $(if ($sent) { 'sent' } else { 'waiting' }) -Reason $why -What ("mail: '{0}'" -f $Notice.Subject) }
+        [pscustomobject]@{ Sent = $sent; Why = $why }
     } catch { [pscustomobject]@{ Sent = $false; Why = $_.Exception.Message } }
 }

@@ -55,6 +55,7 @@ function Get-SISupportReadViews {
         THE CAPS: a view caps its rows PER KEY (per name, per CI, per CVE, per feed); WHICH key a request reads is enforced by
         the signed pack (a required, typed, bound parameter on that key column) -- a view read without its key returns the
         capped rows of every key, which only the pack's own queries (and the 500-row inline cap) ever do.
+        A view for 500 rows gives ONE MORE (501): the helper answers 500 and says 'truncated', and rowsInAll says of how many.
     #>
     $nonIdentity = "N'device', N'cloud_resource', N'public_ip'"
     $linkTypes = "N'device', N'azure_resource', N'child_resource', N'cmdb_ci', N'public_ip'"
@@ -105,15 +106,16 @@ s.CiId AS ciId, c.Name AS ciName, c.Class AS class, c.Tier AS tier, s.FindingKey
 "@
     & $add 'vuln_byasset' @('sidata.CiFindingStatePub', 'sidata.CiPub') @"
 SELECT x.ciId, x.ciName, x.class, x.tier, x.findingKey, x.findingType, x.severity, x.state, x.firstDetected, x.lastSeen, x.closedAt,
-  x.closeReason, x.reopenCount, x.excluded, x.exemptionId, x.dueAt
+  x.closeReason, x.reopenCount, x.excluded, x.exemptionId, x.dueAt, x.rowsInAll
 FROM (
   SELECT $vulnCols,
+    COUNT_BIG(*) OVER (PARTITION BY s.CiId) AS rowsInAll,
     ROW_NUMBER() OVER (PARTITION BY s.CiId ORDER BY s.LastSeen DESC, s.FindingKey) AS rn
   FROM sidata.CiFindingStatePub AS s
   JOIN sidata.CiPub AS c ON c.CiId = s.CiId
   WHERE c.Class IN ($nonIdentity)
 ) AS x
-WHERE x.rn <= 500;
+WHERE x.rn <= 501;
 "@
 
     $cveSelect = @"
@@ -184,12 +186,13 @@ LEFT JOIN (
 
     & $add 'run_last' @('cfg.FlowRun', 'cfg.FlowStepRun') @"
 SELECT x.flowRunId, x.flowId, x.runDay, x.runTrigger, x.runState, x.runStartedUtc, x.runEndedUtc, x.heartbeatUtc, x.stepOrder,
-  x.groupNo, x.job, x.stepState, x.execution, x.stepStartedUtc, x.stepEndedUtc, x.errorClass, x.attempts
+  x.groupNo, x.job, x.stepState, x.execution, x.stepStartedUtc, x.stepEndedUtc, x.errorClass, x.attempts, x.rowsInAll
 FROM (
   SELECT r.FlowRunId AS flowRunId, r.FlowId AS flowId, r.Day AS runDay, r.Trg AS runTrigger, r.State AS runState,
     r.StartedUtc AS runStartedUtc, r.EndedUtc AS runEndedUtc, r.HeartbeatUtc AS heartbeatUtc, s.StepOrder AS stepOrder,
     s.GroupNo AS groupNo, s.Job AS job, s.State AS stepState, s.Execution AS execution, s.StartedUtc AS stepStartedUtc,
     s.EndedUtc AS stepEndedUtc, s.ErrorClass AS errorClass, s.Attempts AS attempts,
+    COUNT_BIG(*) OVER () AS rowsInAll,
     ROW_NUMBER() OVER (ORDER BY r.StartedUtc DESC, r.FlowRunId, s.StepOrder) AS rn
   FROM (
     SELECT TOP (10) fr.FlowRunId, fr.FlowId, fr.Day, fr.Trg, fr.State, fr.StartedUtc, fr.EndedUtc, fr.HeartbeatUtc
@@ -198,23 +201,24 @@ FROM (
   ) AS r
   LEFT JOIN cfg.FlowStepRun AS s ON s.FlowRunId = r.FlowRunId
 ) AS x
-WHERE x.rn <= 500;
+WHERE x.rn <= 501;
 "@
 
     & $add 'finding_byasset' @('sidata.CiFindingPub', 'sidata.CiPub') @"
 SELECT x.ciId, x.ciName, x.class, x.tier, x.ciRiskScore, x.ciWeightedRiskScore, x.ciOpenFindings, x.findingKey, x.findingType,
-  x.severity, x.riskScore, x.weightedRiskScore, x.riskRating, x.securityDomain, x.exemptionId, x.collectionTime
+  x.severity, x.riskScore, x.weightedRiskScore, x.riskRating, x.securityDomain, x.exemptionId, x.collectionTime, x.rowsInAll
 FROM (
   SELECT f.CiId AS ciId, c.Name AS ciName, c.Class AS class, c.Tier AS tier, c.RiskScore AS ciRiskScore,
     c.WeightedRiskScore AS ciWeightedRiskScore, c.OpenFindings AS ciOpenFindings, f.FindingKey AS findingKey,
     f.FindingType AS findingType, f.Severity AS severity, f.RiskScore AS riskScore, f.WeightedRiskScore AS weightedRiskScore,
     f.RiskRating AS riskRating, f.SecurityDomain AS securityDomain, f.ExemptionId AS exemptionId, f.CollectionTime AS collectionTime,
+    COUNT_BIG(*) OVER (PARTITION BY f.CiId) AS rowsInAll,
     ROW_NUMBER() OVER (PARTITION BY f.CiId ORDER BY f.WeightedRiskScore DESC, f.FindingKey) AS rn
   FROM sidata.CiFindingPub AS f
   JOIN sidata.CiPub AS c ON c.CiId = f.CiId
   WHERE c.Class IN ($nonIdentity)
 ) AS x
-WHERE x.rn <= 500;
+WHERE x.rn <= 501;
 "@
 
     # the export view: the same columns and rules as vuln_bycve, only the row limit differs (the helper caps an export)

@@ -55,7 +55,7 @@ $schema = Get-Content -LiteralPath (Join-Path $siRoot 'sql\si-data-schema.sql') 
 $check = Test-SISchemaIsAdditive -Sql $schema
 # #277: a refused schema is a guard trip (mail + telemetry; never instead of the refusal)
 try { . (Join-Path $siRoot 'engine\_shared\SI-Guard.ps1') } catch { }
-$guardSchema = { param($file, $c) if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) { $null = Send-SIGuardEvent -GuardId 'schema.gate.refused' -Outcome 'refused' -Source 'setup' -Engine 'setup' -Subject $file -Detail (($c.Findings | ForEach-Object { 'line {0}: {1}' -f $_.Line, $_.Why }) -join '; ') -Values @(@{ Name = 'findings'; Label = 'Statements that could remove data'; Measured = @($c.Findings).Count; Limit = 0 }) } }
+$guardSchema = { param($file, $c) if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) { $null = Send-SIGuardEvent -GuardId 'schema.gate.refused' -Outcome 'refused' -Source 'setup' -Engine 'setup' -Subject $file -Detail (($c.Findings | ForEach-Object { 'line {0}: {1}' -f $_.Line, $_.Why }) -join '; ') -Values @(@{ Name = 'findings'; Label = 'Statements that could remove data'; Measured = @($c.Findings).Count; Limit = 0 }) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' } }
 if (-not $check.IsAdditive) {
     & $guardSchema 'sql\si-data-schema.sql' $check
     throw ("Initialize-SIDataSql: sql\si-data-schema.sql is not additive -- refusing to apply it: {0}" -f (($check.Findings | ForEach-Object { 'line {0}: {1}' -f $_.Line, $_.Why }) -join '; '))

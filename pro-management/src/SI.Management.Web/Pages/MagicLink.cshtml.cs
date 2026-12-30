@@ -19,9 +19,10 @@ namespace SI.Management.Web.Pages;
 /// <item>a DEPARTMENT sign-in token (#258, "d1."): per person, redeemed once against its stored hash; the session it
 /// creates is scoped to the person's department and re-checked against its row on every request.</item>
 /// </list>
+/// Opening the address does not use the link up: a mail program that looks at every link opens it too. It shows a page with a
+/// button, and the button (POST, with the page's form token) redeems. A link that is no good says so at once.
 /// A signed-in Admin or Reader is simply sent on (the token is still spent).
 /// </summary>
-[IgnoreAntiforgeryToken]
 public sealed class MagicLinkModel : PageModel
 {
     private readonly MagicLinkService _magic;
@@ -32,6 +33,8 @@ public sealed class MagicLinkModel : PageModel
     { _magic = magic; _log = log; _department = department; _front = BuiltInAuth.LinkAreaOn(configuration); }
 
     public string? Why { get; private set; }
+    /// The link is good and waits for the button.
+    public bool Ready { get; private set; }
     /// Behind the sign-in front (CR7 Option A) or the platform's built-in authentication the redeemed link becomes a link
     /// session under /MagicLink/s/ with its own cookie; with the in-app sign-in, the app's sign-in cookie as before.
     private string Scheme => _front ? LinkArea.Scheme : CookieAuthenticationDefaults.AuthenticationScheme;
@@ -42,6 +45,31 @@ public sealed class MagicLinkModel : PageModel
     {
         Response.Headers["Cache-Control"] = "no-store";
         if (t is null && ended is not null) { Why = "You are signed out of the link session. A link works once: ask for a new one."; return Page(); }
+        if (!User.IsReader() && await IsGoodAsync(t, ct))
+        {
+            if (SI.Management.Web.Audit.AuditScope.Current is { } seen) seen.Nothing = true;
+            Ready = true;
+            return Page();
+        }
+        return await RedeemAsync(t, ct);
+    }
+
+    /// The button under the link.
+    [SI.Management.Web.Audit.Audited("signin.link.redeem")]
+    public async Task<IActionResult> OnPostAsync([FromQuery] string? t, CancellationToken ct)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        return await RedeemAsync(t, ct);
+    }
+
+    private async Task<bool> IsGoodAsync(string? t, CancellationToken ct)
+    {
+        try { return SignInSecrets.IsToken(t) && _department is not null ? await _department.IsGoodAsync(t, ct) : await _magic.IsGoodAsync(t, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogError(ex, "a sign-in link could not be looked up"); return false; }
+    }
+
+    private async Task<IActionResult> RedeemAsync(string? t, CancellationToken ct)
+    {
         if (SignInSecrets.IsToken(t) && _department is not null) return await DepartmentAsync(t!, ct);
         (MagicToken? token, string? why) r;
         try { r = await _magic.RedeemAsync(t, ct); }
@@ -81,8 +109,8 @@ public sealed class MagicLinkModel : PageModel
 
     private static string Words(string? why) => why switch
     {
-        "expired" => "This link has expired.",
-        "used" => "This link has already been used -- a magic link works once.",
+        "expired" => "This link has expired. Ask for a new link.",
+        "used" => "This link has already been used -- a magic link works once. Ask for a new link.",
         "revoked" => "This link was revoked.",
         "persongone" => "This link no longer opens: you are no longer listed for that department.",
         _ => "This link is not valid.",

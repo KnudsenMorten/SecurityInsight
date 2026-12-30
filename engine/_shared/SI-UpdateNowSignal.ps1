@@ -370,7 +370,9 @@ function Invoke-SIUpdateNowHttp {
     $client = $null
     try {
         try { Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue } catch { }
-        $client = New-Object System.Net.Http.HttpClient
+        # an answer that sends it on (3xx) is not followed: the key in the header would go to that server too
+        $hand = New-Object System.Net.Http.HttpClientHandler; $hand.AllowAutoRedirect = $false
+        $client = New-Object System.Net.Http.HttpClient($hand)
         $client.Timeout = [TimeSpan]::FromSeconds([Math]::Max(1, $TimeoutSec))
         $m = if ($Method -eq 'POST') { [System.Net.Http.HttpMethod]::Post } else { [System.Net.Http.HttpMethod]::Get }
         $req = New-Object System.Net.Http.HttpRequestMessage($m, $Uri)

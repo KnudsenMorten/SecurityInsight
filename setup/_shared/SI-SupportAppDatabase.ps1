@@ -204,17 +204,26 @@ function Invoke-SISupportAppReadOnlyAccess {
 SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = u.principal_id AND r.name = N'db_owner') THEN N'1' ELSE N'0' END
     + N'|' + CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = u.principal_id AND r.name = N'si_support_read') THEN N'1' ELSE N'0' END
     FROM sys.database_principals u WHERE u.sid = $sid AND u.principal_id > 4),
-    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
+    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
 "@
     $ownerNote = { param($o) if ($o) { ' -- it STILL holds db_owner from an earlier release (not changed here; the update or Invardia support takes it off)' } else { '' } }
     # #1775 (SUPPORT-ACCESS-1): while the support level set in the Invardia portal is None, nothing is MADE -- not by the
     # guided install, the support repair or the private-network move (inline: the support SQL job carries this function
     # word for word; the same text as Get-SISupportLevelNoneSetSql, a test holds them equal)
-    $levelNone = $false
+    $levelNone = $false; $levelUnread = ''
     if ($Apply) {
         $noneQ = "SET NOCOUNT ON; DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1; SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
-        foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) { try { if (([string](& $Sql $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true } } catch { } }
+        foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
+            try { if (([string](& $Sql $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true } }
+            catch {
+                $lvWhy = [string]$_.Exception.Message
+                if ($Retry) { try { if (([string](& $Retry $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true }; $lvWhy = '' } catch { $lvWhy = [string]$_.Exception.Message } }
+                if ($lvWhy -and -not $levelUnread) { $levelUnread = '{0}: {1}' -f $db, ($lvWhy -split "`n")[0] }
+            }
+        }
     }
+    # a level that can't be read can be None: no user is made in ANY database (one that is there stays as it is)
+    $unreadNote = ' -- not made: the support level could not be read ({0}), and it can be None; run this again' -f $levelUnread
     $noneNote = ' -- not made: the support level is None in the Invardia portal (no Invardia access, the customer''s choice)'
     foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
         $row = { param($s, $u, $o, $d) [pscustomobject]@{ Database = $db; State = $s; User = [string]$u; Owner = [bool]$o; Detail = [string]$d } }
@@ -232,6 +241,7 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
             & $row 'missing' $have.User $have.Owner ($(if ($have.User) { 'its own database user is there, but not in the read-only role si_support_read' } else { 'it has no database user of its own' }) + (& $ownerNote $have.Owner))
             continue
         }
+        if ($levelUnread) { & $row 'unchecked' $have.User $have.Owner ($(if ($have.User) { 'its own database user is there, but not in the read-only role si_support_read' } else { 'it has no database user of its own' }) + $unreadNote); continue }
         try {
             $now = ConvertFrom-SISupportAppReadRoleAnswer ([string](& $Sql $db (Get-SISupportAppReadOnlyAccessSql -UserName $UserName -ClientId $ClientId)))
             if ($now.User -and $now.ReadOnly) { & $row 'granted' $now.User $now.Owner ('its own database user was made in the read-only role si_support_read (no db_owner), and read back' + (& $ownerNote $now.Owner)) }

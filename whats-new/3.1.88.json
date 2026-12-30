@@ -10,7 +10,11 @@
     },
     {
       "title": "Settings are picked from a searchable list",
-      "text": "Time zone, region, update ring and the other settings with a known set of values are now a list you can search, in Settings and in Get Started."
+      "text": "Time zone, region, update ring, sign-in method and other settings with fixed choices are now a list you can search, in Settings and in Get Started. A value you set before is kept."
+    },
+    {
+      "title": "The status report says more",
+      "text": "The status report to Invardia says how far a running step is and how many records each source delivered. Community installations send none of it."
     }
   ],
   "fixes": [
@@ -25,6 +29,10 @@
     {
       "title": "Clearer status at the top of the pages",
       "text": "The line at the top of the pages says when the data shown comes from a run that is still finishing its last steps, or whose last steps did not complete."
+    },
+    {
+      "title": "Licence checks are quieter",
+      "text": "A licence that Invardia confirms as current is kept without an error and is not asked for again at every update."
     }
   ]
 }

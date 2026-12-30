@@ -148,9 +148,12 @@ function Get-SICiServiceModelForBuild {
     <#
         The service model (levels 1 and 2 of the CMDB model) as the CMDB engine reads it (engine\asset-cmdb\_shared\
         SI-ServiceModel.ps1: the shipped file, the customer's custom file, or the Pro model materialised for the run). An
-        install without that engine, or a model that cannot be read, gives no model -- said once, never fatal.
+        install without that engine gives no model. A MODEL THAT CANNOT BE READ (a mistake in the customer's own file) IS NOT AN
+        EMPTY ONE: with -Sql the model that was read well last (sidata.CiBuildInputCache 'service-model') goes on, so no asset
+        leaves its service -- said once, by name, never fatal. None was ever read well = no model, said too.
     #>
-    param([scriptblock]$Log)
+    param([scriptblock]$Log, [scriptblock]$Sql)
+    $canKeep = $Sql -and (Get-Command -Name Read-SIBuildInputCache -ErrorAction SilentlyContinue)
     try {
         if (-not (Get-Command -Name Get-SIServiceModel -ErrorAction SilentlyContinue)) {
             # PUB-6: the Pro service model through the ONE seam (engine/_shared/SI-ProParts.ps1)
@@ -159,9 +162,18 @@ function Get-SICiServiceModelForBuild {
             if (-not [System.IO.File]::Exists($p)) { return $null }
             . $p
         }
-        return (Get-SIServiceModel 3>$null)
+        $model = Get-SIServiceModel 3>$null
+        if ($canKeep) { $null = Save-SIBuildInputCache -Invoke $Sql -Name 'service-model' -Rows @(@{ Json = (ConvertTo-Json -InputObject ([ordered]@{ Services = @($model.Services); Bindings = @($model.Bindings) }) -Depth 12 -Compress) }) }
+        return $model
     } catch {
-        if ($Log) { & $Log 'WARN' ("CIs: the service model could not be read ({0}) -- services come from the CMDB only this run." -f $_.Exception.Message) }
+        $why = $_.Exception.Message
+        $kept = $(if ($canKeep) { Read-SIBuildInputCache -Invoke $Sql -Name 'service-model' })
+        $was = $null; if ($kept -and @($kept.Rows).Count) { try { $was = [string]@($kept.Rows)[0]['Json'] | ConvertFrom-Json } catch { $was = $null } }
+        if ($was) {
+            if ($Log) { & $Log 'WARN' ("CIs: the service model could not be read ({0}) -- the services that were read well last ({1:yyyy-MM-dd HH:mm} UTC) go on, so no asset leaves its service. What was changed since then does not count yet." -f $why, $kept.SavedAt) }
+            return $was
+        }
+        if ($Log) { & $Log 'WARN' ("CIs: the service model could not be read ({0}) -- services come from the CMDB only this run." -f $why) }
         return $null
     }
 }
@@ -175,16 +187,58 @@ function Get-SICiNoServiceText {
     'no business services are defined on this install, so no CI belongs to a service and the Services view stays empty. To group CIs by service: link CIs to a service on the CMDB page, or add service rules (by tag, resource group or name) to the service model.'
 }
 
+function Get-SICiServiceKeptSql {
+    <# READ-ONLY. The business services every CI was in at the last build, as it stored them: CiId, ServiceKey, Source
+       (cmdb_link | service_model | cmdb), CmdbId (the CI's own CMDB id), ServiceJson (the service with all its facts). #>
+    @'
+SET NOCOUNT ON;
+SELECT s.CiId, s.ServiceKey, s.Source, JSON_VALUE(d.D, '$.si_cmdb_id') AS CmdbId, j.[value] AS ServiceJson
+FROM sidata.CiService s
+JOIN sidata.Ci c ON c.CiId = s.CiId
+CROSS APPLY (SELECT CASE WHEN ISJSON(c.DocJson) = 1 THEN c.DocJson END AS D) d
+CROSS APPLY OPENJSON(d.D, '$.si_services') j
+WHERE CASE WHEN j.[type] = 5 THEN JSON_VALUE(j.[value], '$.key') END = s.ServiceKey;
+'@
+}
+
+function ConvertTo-SICiServiceKeptRows {
+    <# PURE. Rows of Get-SICiServiceKeptSql -> the catalog's rows (Get-SICiServiceSourceSql), so New-SICiServiceIndex finds every
+       CI's services again the way they were found: by the link, by the CI's own CMDB id, or by the service's name. A service that
+       comes from the service model itself is left to the service model (it is read). #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    foreach ($r in $Rows) {
+        if ($null -eq $r) { continue }
+        $key = [string](Get-SIItemValue $r 'ServiceKey'); $src = [string](Get-SIItemValue $r 'Source')
+        $s = $null; try { $s = [string](Get-SIItemValue $r 'ServiceJson') | ConvertFrom-Json } catch { $s = $null }
+        if (-not $key -or $null -eq $s) { continue }
+        $name = [string](Get-SIItemValue $s 'name')
+        if ($src -eq 'service_model' -and $name -eq $key) { continue }
+        $id = ''; if ($src -eq 'cmdb') { $id = [string](Get-SIItemValue $r 'CmdbId') }
+        [pscustomobject]@{ Kind = 'service'; ServiceKey = $key; ExternalId = $(if ($id -ne $key) { $id } else { '' }); Name = $name; Owner = [string](Get-SIItemValue $s 'owner'); Criticality = [string](Get-SIItemValue $s 'criticality')
+                           DataSensitivity = [string](Get-SIItemValue $s 'data_sensitivity'); Environment = [string](Get-SIItemValue $s 'environment'); Department = [string](Get-SIItemValue $s 'department'); CiId = ''; ExtraJson = $s }
+        if ($src -eq 'cmdb_link') { [pscustomobject]@{ Kind = 'link'; ServiceKey = $key; CiId = [string](Get-SIItemValue $r 'CiId') } }
+    }
+}
+
 function Get-SICiServiceIndex {
-    <# The service index of this build: the catalog + links from the database (-Sql) and the service model. Never throws. #>
+    <# The service index of this build: the catalog + links from the database (-Sql) and the service model.
+       A CATALOG THAT COULD NOT BE READ IS NOT AN EMPTY ONE: every CI keeps the services it had (the index is made of what the last
+       build stored, Kept = $true: the caller does not compare the services' keys). A read of THAT which fails THROWS: what the CIs
+       had is then not known, and the build writes nothing. #>
     param([scriptblock]$Sql, [scriptblock]$Log, $ServiceModel)
-    $rows = @()
+    $rows = @(); $kept = $false
     if ($Sql) {
         try { $rows = @(& $Sql (Get-SICiServiceSourceSql) @{} 'rows') }
-        catch { if ($Log) { & $Log 'WARN' ("CIs: the CMDB services could not be read ({0}) -- services come from the service model and the CIs' own CMDB values this run." -f $_.Exception.Message) } }
+        catch {
+            $kept = $true
+            if ($Log) { & $Log 'WARN' ("CIs: the CMDB services could not be read ({0}) -- every asset keeps the business services it had; a new asset gets them after the next read that works." -f $_.Exception.Message) }
+        }
+        if ($kept) { $rows = @(ConvertTo-SICiServiceKeptRows -Rows @(& $Sql (Get-SICiServiceKeptSql) @{} 'rows')) }
     }
-    if ($null -eq $ServiceModel) { $ServiceModel = Get-SICiServiceModelForBuild -Log $Log }
-    New-SICiServiceIndex -Rows $rows -ServiceModel $ServiceModel
+    if ($null -eq $ServiceModel) { $ServiceModel = Get-SICiServiceModelForBuild -Log $Log -Sql $Sql }
+    $ix = New-SICiServiceIndex -Rows $rows -ServiceModel $ServiceModel
+    $ix['Kept'] = $kept
+    $ix
 }
 
 function Get-SICiServiceBindingValue {
@@ -645,8 +699,17 @@ function Get-SICiRelationResolveSql {
         it is active again). @seeded = 1: sidata.CiChange gets 'relation' (on the from CI) and 'relation_in' (on the to CI)
         rows for every relation added, ended or pointing at another CI (#495). Answers one row of counts; Skipped = 1 when
         the database has no graph tables.
+        A relation nobody names any more waits while a source of one of its two CIs was not read whole -- a source that is
+        switched off (-SourcesOff) or silent longer than the look-back holds nothing.
     #>
-    @'
+    param([int]$LookbackDays = 0, [AllowNull()][string[]]$SourcesOff)
+    if ($LookbackDays -le 0) { $LookbackDays = 30; if ($global:SI_ActiveStaleDays -and [int]$global:SI_ActiveStaleDays -gt 0) { $LookbackDays = [int]$global:SI_ActiveStaleDays } }
+    if ($null -eq $SourcesOff) {
+        if (-not (Get-Command -Name Get-SICiSourcesOff -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-CiBuildSql.ps1') }
+        $SourcesOff = @(Get-SICiSourcesOff)
+    }
+    $off = @(@($SourcesOff | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[a-z0-9_-]+$' } | Sort-Object -Unique) + @('') | ForEach-Object { "N'$_'" }) -join ', '
+    (@'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 IF OBJECT_ID('sidata.CiRelation') IS NULL OR OBJECT_ID('sidata.CiRelationClaim') IS NULL
@@ -656,7 +719,7 @@ BEGIN
 END
 DECLARE @t DATETIME2(3) = ISNULL(TRY_CONVERT(DATETIME2(3), @now, 127), SYSUTCDATETIME());
 CREATE TABLE #r (RelKey VARBINARY(32) NOT NULL PRIMARY KEY, FromCiId NVARCHAR(64) NOT NULL, Kind NVARCHAR(48) NOT NULL, ToType NVARCHAR(48) NOT NULL, ToValue NVARCHAR(400) NOT NULL,
-    ToCiId NVARCHAR(64) NULL, Detail NVARCHAR(400) NULL, Source NVARCHAR(32) NULL, Confidence NVARCHAR(16) NULL);
+    ToCiId NVARCHAR(64) NULL, Detail NVARCHAR(400) NULL, Source NVARCHAR(32) NULL, Confidence NVARCHAR(16) NULL, Kept BIT NOT NULL DEFAULT 0);
 WITH c AS (
     SELECT x.FromCiId, x.Kind, x.ToType, x.ToValue, x.Detail, x.Source, x.Confidence,
            ROW_NUMBER() OVER (PARTITION BY x.FromCiId, x.Kind, x.ToType, x.ToValue ORDER BY x.OwnerCiId, x.RelationId) AS rn
@@ -675,11 +738,30 @@ CROSS APPLY (SELECT MIN(cr.CiId) AS CiId FROM sidata.RecordIdentifier ri JOIN si
 WHERE r.ToType <> N'ci' AND m.CiId IS NOT NULL;
 -- a CI is never related to itself (a service principal and its app registration in one CI)
 DELETE FROM #r WHERE ToCiId IS NOT NULL AND ToCiId = FromCiId;
+-- a relation that nobody names any more has ended only when its CI was read whole: while a source of the CI was not (its record
+-- says so), the relation stays as it is (Kept: not touched below), and the first whole read decides
+-- (a CI that is retired, or merged away, holds nothing; only the few relations that would end are looked up)
+SELECT t.RelKey, t.FromCiId, t.Kind, t.ToType, t.ToValue, t.ToCiId, t.Detail, t.Source, t.Confidence INTO #nw
+FROM sidata.CiRelation t WHERE t.State = N'active' AND NOT EXISTS (SELECT 1 FROM #r r WHERE r.RelKey = t.RelKey);
+-- the records that hold a relation: marked not complete, within the look-back, of a source that is on and was not read whole since
+CREATE TABLE #whole (Provider NVARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL, RecordType NVARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL, WholeAt DATETIME2(3) NOT NULL);
+IF OBJECT_ID('sidata.RecordCollection') IS NOT NULL
+    INSERT #whole (Provider, RecordType, WholeAt) SELECT rc.Provider, rc.RecordType, MAX(rc.CollectionTime) FROM sidata.RecordCollection rc WHERE rc.State = N'good' GROUP BY rc.Provider, rc.RecordType;
+SELECT DISTINCT cr.CiId INTO #open
+FROM (SELECT t.FromCiId AS CiId FROM #nw t UNION SELECT t.ToCiId FROM #nw t WHERE t.ToType = N'ci' AND t.ToCiId IS NOT NULL) a
+JOIN sidata.Ci c ON c.CiId = a.CiId AND ISNULL(c.Lifecycle, N'') <> N'retired' JOIN sidata.CiRecord cr ON cr.CiId = a.CiId
+WHERE cr.Complete = 0 AND cr.CollectionTime >= DATEADD(day, -{SI_LOOKBACK}, @t) AND cr.Provider NOT IN ({SI_OFF})
+  AND NOT EXISTS (SELECT 1 FROM #whole w WHERE w.Provider = cr.Provider AND w.RecordType = ISNULL(cr.RecordType, N'') AND w.WholeAt > cr.CollectionTime);
+INSERT #r (RelKey, FromCiId, Kind, ToType, ToValue, ToCiId, Detail, Source, Confidence, Kept)
+SELECT t.RelKey, t.FromCiId, t.Kind, t.ToType, t.ToValue, t.ToCiId, t.Detail, t.Source, t.Confidence, 1
+FROM #nw t
+WHERE EXISTS (SELECT 1 FROM #open o WHERE o.CiId = t.FromCiId) OR (t.ToType = N'ci' AND EXISTS (SELECT 1 FROM #open o WHERE o.CiId = t.ToCiId));
+DECLARE @kept INT = @@ROWCOUNT;
 DECLARE @chg TABLE (Act NVARCHAR(10), FromCiId NVARCHAR(64), Kind NVARCHAR(48), ToValue NVARCHAR(400), ToCiId NVARCHAR(64), Source NVARCHAR(32),
     NewState NVARCHAR(8), OldState NVARCHAR(8), OldToCiId NVARCHAR(64));
 BEGIN TRANSACTION;
 MERGE sidata.CiRelation AS t USING #r AS s ON t.RelKey = s.RelKey
-WHEN MATCHED AND (t.State <> N'active' OR ISNULL(t.ToCiId, N'') <> ISNULL(s.ToCiId, N'') OR ISNULL(t.Detail, N'') <> ISNULL(s.Detail, N'')
+WHEN MATCHED AND s.Kept = 0 AND (t.State <> N'active' OR ISNULL(t.ToCiId, N'') <> ISNULL(s.ToCiId, N'') OR ISNULL(t.Detail, N'') <> ISNULL(s.Detail, N'')
                   OR ISNULL(t.Source, N'') <> ISNULL(s.Source, N'') OR ISNULL(t.Confidence, N'') <> ISNULL(s.Confidence, N'') OR t.LastSeen < DATEADD(hour, -20, @t)) THEN
     UPDATE SET ToCiId = s.ToCiId, Detail = s.Detail, Source = s.Source, Confidence = s.Confidence, LastSeen = @t, State = N'active', GoneAt = NULL,
                ChangedAt = CASE WHEN t.State <> N'active' OR ISNULL(t.ToCiId, N'') <> ISNULL(s.ToCiId, N'') THEN @t ELSE t.ChangedAt END
@@ -713,8 +795,8 @@ BEGIN
 END
 COMMIT TRANSACTION;
 SELECT (SELECT COUNT(*) FROM sidata.CiRelation WHERE State = N'active') AS Active, @added AS Added, @removed AS Removed, @retarget AS Retargeted,
-       (SELECT COUNT(*) FROM #r WHERE ToCiId IS NOT NULL) AS Resolved, (SELECT COUNT(*) FROM #r WHERE ToCiId IS NULL) AS Unresolved, 0 AS Skipped;
-'@
+       (SELECT COUNT(*) FROM #r WHERE ToCiId IS NOT NULL) AS Resolved, (SELECT COUNT(*) FROM #r WHERE ToCiId IS NULL) AS Unresolved, 0 AS Skipped, @kept AS Kept;
+'@).Replace('{SI_LOOKBACK}', [string]$LookbackDays).Replace('{SI_OFF}', $off)
 }
 
 function Get-SICiRelationPostSql {
@@ -779,6 +861,8 @@ function Invoke-SICiRelationStep {
             return [pscustomobject]$out
         }
         foreach ($k in 'Active', 'Added', 'Removed', 'Retargeted', 'Resolved', 'Unresolved') { $out[$k] = [int](Get-SIItemValue $r $k) }
+        $kept = [int](Get-SIItemValue $r 'Kept')
+        if ($kept -gt 0) { & $Log 'INFO' ('CIs: {0} relation(s) are not named any more by a CI that was not read whole -- they stay until a whole read says that they ended.' -f $kept) }
         if (-not $NoPost) {
             if (-not $Post -and -not (Get-Command -Name Send-SIObjectMapRows -ErrorAction SilentlyContinue)) {
                 . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-LogIngest.ps1')

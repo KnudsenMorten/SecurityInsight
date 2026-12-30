@@ -34,6 +34,9 @@ public sealed class IndexModel : PageModel
     /// The draft: the edited rows, in order, as JSON (the browser's table writes it back on every action).
     [BindProperty] public string? Draft { get; set; }
     [BindProperty] public string? Reason { get; set; }
+    /// The risk index the edits were made on: set when the page is opened, kept over every check, sort and import. A stage of
+    /// edits made on an index that somebody changed since is refused.
+    [BindProperty] public string? OpenedOn { get; set; }
     [BindProperty] public IFormFile? Upload { get; set; }
 
     public RiskIndexState? State { get; private set; }
@@ -68,6 +71,7 @@ public sealed class IndexModel : PageModel
         {
             _log.LogError(ex, "the risk index could not be read");
             Error = "The risk index could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
             return false;
         }
     }
@@ -75,6 +79,7 @@ public sealed class IndexModel : PageModel
     private void UseCommitted()
     {
         if (State is null) return;
+        OpenedOn = State.Stamp;
         if (State.HasOrder)
         {
             Rows = State.Items.Select(i => i.Row).ToList();
@@ -197,7 +202,7 @@ public sealed class IndexModel : PageModel
         var d = ReadDraft();
         if (d is null) { UseCommitted(); return Page(); }
         UseDraft(d);
-        var (change, why) = await _changes.NewAsync(Rows, Reason, ct);
+        var (change, why) = await _changes.NewAsync(Rows, Reason, ct, OpenedOn ?? "");
         if (change is null)
         {
             Issues = RiskIndexEditor.Validate(Rows);

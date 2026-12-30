@@ -50,7 +50,7 @@ function _SIShodanTableCall {
         Accept         = 'application/json;odata=nometadata'
         Authorization  = $auth
     }
-    $req = @{ Method = $Method; Uri = $url; Headers = $headers; UseBasicParsing = $true; ErrorAction = 'Stop' }
+    $req = @{ Method = $Method; Uri = $url; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 120; ErrorAction = 'Stop' }
     if ($Body) {
         # UTF-8 bytes: PS 5.1 would otherwise send a string body as ISO-8859-1.
         $req.Body        = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Compress -Depth 10))

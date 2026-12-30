@@ -947,8 +947,10 @@ function Get-SIPipelineWentOnText {
         Each dropped step may carry .LastGoodUtc (the runner sets it: when that source last collected completely); without
         it the sentence says "its last good collection" and no date. Times are UTC.
           this run went on without endpoint: its data is from 2026-10-10 14:05 UTC, because its last collection did not complete
+        -FirstRun: a new install has no last good collection, so the sentence never claims one:
+          first collection, not complete yet -- publicip did not succeed: nothing of it is there yet
     #>
-    param([Parameter(Mandatory)]$State, $Definition)
+    param([Parameter(Mandatory)]$State, $Definition, [switch]$FirstRun)
     $drop = @((Get-SIPipelineCollectVerdict -State $State -Definition $Definition).Dropouts)
     if (-not $drop.Count) { return '' }
     $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -957,6 +959,10 @@ function Get-SIPipelineWentOnText {
         $t = $null
         if ($s.PSObject.Properties['LastGoodUtc'] -and $s.LastGoodUtc) { try { $t = ([datetime]$s.LastGoodUtc).ToUniversalTime() } catch { $t = $null } }
         if ($t) { $t.ToString('yyyy-MM-dd HH:mm', $inv) + ' UTC' } else { 'its last good collection' }
+    }
+    if ($FirstRun) {
+        return ('{0} -- {1}' -f $script:SIPipelineFirstMark, ((@($drop | ForEach-Object {
+            '{0} did not succeed: {1}' -f $_.Job, $(if ($_.PSObject.Properties['LastGoodUtc'] -and $_.LastGoodUtc) { 'its data is from {0}' -f (& $when $_) } else { 'nothing of it is there yet' }) })) -join '; '))
     }
     if ($drop.Count -eq 1) {
         return ('this run went on without {0}: its data is from {1}, because its last collection did not complete' -f $drop[0].Job, (& $when $drop[0]))
@@ -1194,8 +1200,8 @@ $script:SIPipelineLockRetry = @{
     Waits   = @(2, 4, 8, 16, 30)
     # 9001 log not available; 40613 / 40501 / 40197 / 49918-49920 the database or the service busy, moving or not available;
     # 4060 cannot open the database (during a failover); 10928 / 10929 resource limits; 10053 / 10054 / 233 / 64 a reset
-    # or closed connection; -2 a client timeout
-    Numbers = @(9001, 40613, 40501, 40197, 49918, 49919, 49920, 4060, 10928, 10929, 10053, 10054, 233, 64, -2)
+    # or closed connection; -2 a client timeout; 1205 a deadlock lost (all of it was rolled back)
+    Numbers = @(9001, 40613, 40501, 40197, 49918, 49919, 49920, 4060, 10928, 10929, 10053, 10054, 233, 64, -2, 1205)
     Pattern = '(?i)\b(9001|40613|40501|40197|49918|49919|49920|10928|10929)\b|log for database .* is not available|is not currently available|transport-level error|connection was forcibly closed|forcibly closed by the remote host|connection reset|Connection reset by peer|broken pipe|Cannot open database .* requested by the login.*(failover|not currently available)'
     Class   = 'transient-sql'
 }
@@ -1327,7 +1333,10 @@ function New-SIPipelineSqlControl {
         }
         NextQueued = { $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Next') @{} 'reader' | ConvertTo-SIJobFlowSqlRows); if ($r.Count) { ConvertFrom-SIPipelineRequestRow $r[0] } else { $null } }
         MarkRunning = { param($Id, $FlowRunId, $Holder) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'MarkRunning') @{ Id = [long]$Id; FlowRunId = [string]$FlowRunId; Holder = [string]$Holder } 'reader' | ConvertTo-SIJobFlowSqlRows); ($r.Count -and [int]$r[0].Taken -gt 0) }
-        MarkDone = { param($Id, $Outcome) $null = & $this.Invoke (Get-SIPipelineSqlText 'MarkDone') @{ Id = [long]$Id; Outcome = [string]$Outcome } 'nonquery' }
+        # (closing a request twice changes nothing: tried again like the lock calls, so a good run is not told as an error)
+        MarkDone = { param($Id, $Outcome)
+            $__lkInv = $this.Invoke; $__lkArgs = @{ Id = [long]$Id; Outcome = [string]$Outcome }
+            $null = Invoke-SIPipelineLockCall -What 'the closing of a request' -Waits $this.LockWaits -Sleep $this.LockSleep -Log $this.LockLog -Call { $null = & $__lkInv (Get-SIPipelineSqlText 'MarkDone') $__lkArgs 'nonquery' } }
         Cancel = { param($Id, $By) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Cancel') @{ Id = [long]$Id; By = [string]$By } 'reader' | ConvertTo-SIJobFlowSqlRows); ($r.Count -and [int]$r[0].Cancelled -gt 0) }
         ClosedUtc = { param($FlowRunId) $r = @(& $this.Invoke (Get-SIPipelineSqlText 'Closed') @{ FlowRunId = [string]$FlowRunId } 'reader' | ConvertTo-SIJobFlowSqlRows)[0]; if ($r -and $r.ClosedUtc -and $r.ClosedUtc -isnot [System.DBNull]) { [datetime]::SpecifyKind([datetime]$r.ClosedUtc, 'Utc') } else { $null } }
         List = { @(& $this.Invoke (Get-SIPipelineSqlText 'List') @{} 'reader' | ConvertTo-SIJobFlowSqlRows | ForEach-Object { ConvertFrom-SIPipelineRequestRow $_ }) }
@@ -1645,13 +1654,14 @@ function New-SIPipelineLockBeat {
           $RunStore, $RunState)
     $beatState = @{ Said = $false; RunSaid = $false }
     {
-        $held = $false
-        try { $held = [bool]$Control.HeartbeatLock($Holder, $FlowRunId, $What) }
+        $held = $false; $gone = $false
+        try { $held = [bool]$Control.HeartbeatLock($Holder, $FlowRunId, $What); $gone = -not $held }
         catch {
             if (-not $beatState.Said -and $Log) { $beatState.Said = $true; try { & $Log 'WARN' ('the install''s lock could not be renewed ({0}) -- the work goes on; the lock lapses 15 minutes after its last renewal' -f $_.Exception.Message) } catch { } }
             $held = $false
         }
-        if ($null -ne $RunStore -and $null -ne $RunState) {
+        # (the lock is another runner's now: so is the run's record)
+        if (-not $gone -and $null -ne $RunStore -and $null -ne $RunState) {
             try {
                 if ([string]$RunState.State -in @('Running', 'Starting') -and -not $RunState.EndedUtc) {
                     $RunState.HeartbeatUtc = [datetime]::UtcNow
@@ -1677,18 +1687,32 @@ function Get-SIPipelineCancelText {
     $t
 }
 
+function Test-SIPipelineStopJobGone {
+    <# PURE. Is this the answer that the JOB itself is not there any more? Then nothing of it runs and there is nothing left to stop. #>
+    param([AllowEmptyString()][AllowNull()][string]$Message)
+    [bool]("$Message" -match '(?i)ResourceNotFound|\b404\b')
+}
+
+function Get-SIPipelineWorkerCount {
+    <# PURE. What -StopWorkers answered as a number: the workers it asked to stop (a seam that answers nothing: 0). #>
+    param($Answer)
+    $n = 0; foreach ($x in @($Answer)) { if ($x -is [int]) { $n += $x } }; $n
+}
+
 function Set-SIPipelineRunCancelled {
     <#
         #700. Marks the run record -State CANCELLED, in place: State Cancelled (a finished state -- never resumed), the stop
         reason "cancelled by <who>: <why>", CancelledBy, the end. A step still starting or running is asked to stop (-Stop
         { param($Job, $Execution) }: the job execution over ARM / the process on a VM) and is recorded Interrupted (class
-        'cancelled'); a waiting step is Skipped (class 'cancelled'). A stop that fails is said and does not stop the cancel.
+        'cancelled'); a waiting step is Skipped (class 'cancelled'). A stop that fails is said and does not stop the cancel:
+        that step stays Running, so the next wake-up of the pipeline asks again (a step written down as stopped is never
+        stopped again). -LeaveRunning: the running steps are left as they are -- the caller stops them right after this.
         #882: -StopWorkers { param($Job, $SinceUtc, $Execution) } -- the workers of such a step (a collection in parts, the
         Risk Analysis queue workers, their runs closed first) are stopped too: a cancelled step leaves nothing running.
         Returns @{ Text; Stopped (the executions asked to stop); StopFailed (job: why) }.
     #>
     param([Parameter(Mandatory)]$State, [AllowEmptyString()][string]$By = '', [AllowEmptyString()][string]$Reason = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Stop,
-          [scriptblock]$StopWorkers)
+          [scriptblock]$StopWorkers, [switch]$LeaveRunning)
     $now = $NowUtc.ToUniversalTime()
     $why = Get-SIPipelineCancelText -By $By -Reason $Reason
     $stopped = New-Object System.Collections.Generic.List[object]
@@ -1696,16 +1720,19 @@ function Set-SIPipelineRunCancelled {
     foreach ($st in @($State.Steps)) {
         if ($null -eq $st) { continue }
         if ([string]$st.State -in @('Starting', 'Running')) {
+            if ($LeaveRunning) { continue }
+            $refused = $false
             if ($Stop -and [string]$st.Execution) {
                 try { $null = & $Stop ([string]$st.Job) ([string]$st.Execution); $stopped.Add([pscustomobject]@{ Job = [string]$st.Job; Execution = [string]$st.Execution }) }
-                catch { $failed.Add(('{0}: {1}' -f $st.Job, $_.Exception.Message)) }
+                catch { $failed.Add(('{0}: {1}' -f $st.Job, $_.Exception.Message)); $refused = -not (Test-SIPipelineStopJobGone -Message ([string]$_.Exception.Message)) }
             }
             if ($StopWorkers) {
                 $wSince = if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $null }
-                try { $null = & $StopWorkers ([string]$st.Job) $wSince ([string]$st.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $st.Job, $_.Exception.Message)) }
+                try { $null = & $StopWorkers ([string]$st.Job) $wSince ([string]$st.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $st.Job, $_.Exception.Message)); $refused = $true }
             }
+            if ($refused) { continue }
             $st.State = 'Interrupted'; $st.ErrorClass = 'cancelled'; $st.EndedUtc = $now
-            $st.Error = ('stopped: the run was {0}' -f $why)
+            $st.Error = ('asked to stop: the run was {0}' -f $why)
         } elseif ([string]$st.State -eq 'Waiting') {
             $st.State = 'Skipped'; $st.ErrorClass = 'cancelled'
             $st.Error = ('not run: the run was {0}' -f $why)
@@ -1729,13 +1756,15 @@ function Invoke-SIPipelineCancelRun {
           1. the run record is marked CANCELLED (a finished state: the scheduler never resumes it; a runner that is still
              alive sees it at its next poll and starts nothing more), with who and why;
           2. its running job executions are asked to stop (-Stop; -StopWorkers { param($Job, $SinceUtc) } for the workers
-             of a collection in parts);
+             of a collection in parts; its number, when it answers one, is said). A step is written down as ended only once
+             its stop was taken: one that was refused, or that a killed cancel never came to, stays Running, and the next
+             wake-up of the pipeline (or a second cancel) asks again;
           3. its queue request ends (Outcome Cancelled), and the install's lock is released AT ONCE (only when it is held
              for this run) -- the next queued request starts on the next wake-up;
           4. the run is read back: a runner that saved it back in the meantime is overruled (marked cancelled again);
           5. -Audit { param($Result) } writes the audit record (who, why, what was stopped).
         A run already cancelled (the web app marks it, releases the lock and then starts the runner with the holder it
-        released, SI_FLOW_CANCEL_RUNNER, to stop the executions) gets steps 0 and 2-5: who and why of that cancel are kept. -FlowRunId: only this run ('' = the last run, when it has not ended). -OtherVersionThan (the updater): only
+        released, SI_FLOW_CANCEL_RUNNER, to stop the executions) gets steps 0 and 2-5: who and why of that cancel are kept. -FlowRunId: only this run, also when another one started at the same time ('' = the last run, when it has not ended). -OtherVersionThan (the updater): only
         a run that STARTED on another version (or on a version that did not record it) is cancelled.
         Returns @{ Outcome = Cancelled | NothingRunning | SameVersion | NotThatRun; FlowRunId; Version; Stopped; StopFailed;
         LockReleased; Text } -- Text is the one plain line to say.
@@ -1759,6 +1788,12 @@ function Invoke-SIPipelineCancelRun {
     )
     $mk = { param($o, $id, $ver, $text, $stp, $sf, $lr) [pscustomobject]@{ Outcome = $o; FlowRunId = [string]$id; Version = [string]$ver; Stopped = @($stp); StopFailed = @($sf); LockReleased = [bool]$lr; Text = $text } }
     $run = $Store.Load()
+    # the run that was asked for is not the newest one by its start (two runs with one start time, or a newer run beside it):
+    # it is read by its own number -- and taken only when there is something to stop in it
+    if ($FlowRunId -and $Store.PSObject.Methods['LoadRun'] -and (-not $run -or [string]$run.FlowRunId -ne $FlowRunId)) {
+        $asked = $Store.LoadRun($FlowRunId)
+        if ($asked -and ([string]$asked.State -notin $script:SIPipeline.RunFinished -or ([string]$asked.State -eq 'Cancelled' -and @(@($asked.Steps) | Where-Object { $_ -and [string]$_.State -in @('Starting', 'Running') }).Count))) { $run = $asked }
+    }
     if (-not $run) { return (& $mk 'NothingRunning' '' '' 'no pipeline run is going -- nothing to cancel' @() @() $false) }
     if ($FlowRunId -and [string]$run.FlowRunId -ne $FlowRunId) { return (& $mk 'NotThatRun' $run.FlowRunId '' ('pipeline run {0} is not the last run any more -- nothing cancelled' -f $FlowRunId) @() @() $false) }
     $ver = if ($run.PSObject.Properties['Version']) { [string]$run.Version } else { '' }
@@ -1788,7 +1823,9 @@ function Invoke-SIPipelineCancelRun {
     # holder the caller saw (the web app releases the lock at once and names the holder it released)
     $runner = [string]$RunnerHolder
     if (-not $runner) {
-        $holder = $null; try { $holder = $Control.LockHolder() } catch { $holder = $null }
+        $holder = $null
+        try { $holder = $Control.LockHolder() }
+        catch { $sf.Add(('the pipeline runner: who holds the install''s lock could not be read ({0}), so the runner of this run was not stopped -- it ends by itself when it sees that the run was cancelled' -f $_.Exception.Message)) }
         if ($holder -and [string]$holder.Holder -and [string]$holder.FlowRunId -eq [string]$run.FlowRunId) { $runner = [string]$holder.Holder }
     }
     if ($StopRunner -and $runner -and $runner -ne $Self) {
@@ -1798,20 +1835,23 @@ function Invoke-SIPipelineCancelRun {
     # 1. CANCELLED first -- before any step is stopped, so a stopped execution can never read as "resume me"
     $sinceOf = @{}; foreach ($st in $live) { $sinceOf[[string]$st.Job] = $st.StartedUtc }
     if (-not $already) {
-        # the steps are marked here without stopping them: the stop follows (step 2), from the list of what was running
-        $null = Set-SIPipelineRunCancelled -State $run -By $useBy -Reason $useWhy -NowUtc $nowU
+        # the running steps stay Running here: the stop follows (step 2). A cancel that is killed before it leaves them so, and
+        # the next wake-up stops them
+        $null = Set-SIPipelineRunCancelled -State $run -By $useBy -Reason $useWhy -NowUtc $nowU -LeaveRunning
         $Store.Save($run)
     }
     # 2. stop what still runs
+    $workers = 0
     foreach ($st in $live) {
+        $refused = $false
         if ($Stop -and [string]$st.Execution) {
             try { $null = & $Stop ([string]$st.Job) ([string]$st.Execution); $stopped.Add([pscustomobject]@{ Job = [string]$st.Job; Execution = [string]$st.Execution }) }
-            catch { $sf.Add(('{0}: {1}' -f $st.Job, $_.Exception.Message)) }
+            catch { $sf.Add(('{0}: {1}' -f $st.Job, $_.Exception.Message)); $refused = -not (Test-SIPipelineStopJobGone -Message ([string]$_.Exception.Message)) }
         }
-        if ($StopWorkers) { try { $null = & $StopWorkers ([string]$st.Job) $sinceOf[[string]$st.Job] ([string]$st.Execution) } catch { $sf.Add(('{0} (its workers): {1}' -f $st.Job, $_.Exception.Message)) } }
-        if ([string]$st.State -in @('Starting', 'Running')) {
+        if ($StopWorkers) { try { $workers += Get-SIPipelineWorkerCount (& $StopWorkers ([string]$st.Job) $sinceOf[[string]$st.Job] ([string]$st.Execution)) } catch { $sf.Add(('{0} (its workers): {1}' -f $st.Job, $_.Exception.Message)); $refused = $true } }
+        if (-not $refused -and [string]$st.State -in @('Starting', 'Running')) {
             $st.State = 'Interrupted'; $st.ErrorClass = 'cancelled'; $st.EndedUtc = $nowU
-            $st.Error = ('stopped: the run was {0}' -f $(if ($already) { [string]$run.StopReason } else { Get-SIPipelineCancelText -By $useBy -Reason $useWhy }))
+            $st.Error = ('asked to stop: the run was {0}' -f $(if ($already) { [string]$run.StopReason } else { Get-SIPipelineCancelText -By $useBy -Reason $useWhy }))
         }
     }
     if ($already) { foreach ($st in @($run.Steps | Where-Object { $_ -and [string]$_.State -eq 'Waiting' })) { $st.State = 'Skipped'; $st.ErrorClass = 'cancelled'; $st.Error = ('not run: the run was {0}' -f $run.StopReason) } }
@@ -1822,15 +1862,17 @@ function Invoke-SIPipelineCancelRun {
     try { $lr = [bool]$Control.ReleaseLockOfRun([string]$run.FlowRunId) } catch { & $Log 'WARN' ('the pipeline lock could not be released ({0}) -- it frees itself when its heartbeat is {1} minutes old' -f $_.Exception.Message, $script:SIPipeline.LockStaleMinutes) }
     # 4. read back: a runner that was saving while it was stopped is overruled
     try {
-        $back = $Store.Load()
+        $back = if ($Store.PSObject.Methods['LoadRun']) { $Store.LoadRun([string]$run.FlowRunId) } else { $Store.Load() }
         if ($back -and [string]$back.FlowRunId -eq [string]$run.FlowRunId -and [string]$back.State -ne 'Cancelled') {
-            $null = Set-SIPipelineRunCancelled -State $back -By $(if ($run.PSObject.Properties['CancelledBy']) { [string]$run.CancelledBy } else { $useBy }) -Reason '' -NowUtc $nowU
+            # what it saved as running stays so: the next wake-up looks whether it still runs and stops it
+            $null = Set-SIPipelineRunCancelled -State $back -By $(if ($run.PSObject.Properties['CancelledBy']) { [string]$run.CancelledBy } else { $useBy }) -Reason '' -NowUtc $nowU -LeaveRunning
             $back.StopReason = [string]$run.StopReason
             $Store.Save($back)
             & $Log 'WARN' ('pipeline run {0} had been saved back by its runner -- it is marked cancelled again' -f $run.FlowRunId)
         }
     } catch { & $Log 'WARN' ('the cancelled run could not be read back ({0})' -f $_.Exception.Message) }
-    $text ='pipeline run {0} {1}; {2} job execution(s) asked to stop{3}; the next run starts on the next wake-up of the pipeline' -f $run.FlowRunId, [string]$run.StopReason, $stopped.Count, $(if ($sf.Count) { ('; could not be stopped: {0}' -f ($sf -join '; ')) } else { '' })
+    $again = if (@($live | Where-Object { [string]$_.State -in @('Starting', 'Running') }).Count) { ' -- the pipeline asks again at its next wake-up' } else { '' }
+    $text ='pipeline run {0} {1}; {2} job execution(s) asked to stop{3}{4}; the next run starts on the next wake-up of the pipeline' -f $run.FlowRunId, [string]$run.StopReason, $stopped.Count, $(if ($workers) { (' and {0} of their workers' -f $workers) } else { '' }), $(if ($sf.Count) { ('; could not be stopped: {0}{1}' -f ($sf -join '; '), $again) } else { '' })
     $res = & $mk 'Cancelled' $run.FlowRunId $ver $text $stopped.ToArray() $sf.ToArray() $lr
     if ($Audit) { try { $null = & $Audit $res } catch { & $Log 'WARN' ('the cancel could not be put on the audit trail ({0})' -f $_.Exception.Message) } }
     $res
@@ -2029,6 +2071,11 @@ function Invoke-SIPipelineDrain {
             $pend = Get-SIPipelinePendingSlot -Definition $Definition -Previous $prev -NowUtc $t0
             if ($pend) { $sched = New-SIPipelineRequest -Scope pipeline -Trigger 'catch-up' -SlotUtc $pend.SlotUtc -Note $pend.Note -RequestedUtc $t0 }
         }
+        elseif ($due.Action -eq 'Wait') {
+            # a run started by hand took the place of the scheduled one: said, or the user looks for a run that never comes
+            $cov = Get-SIJobFlowCoveredSlot -Definition $Definition -Previous $prev
+            if ($cov) { & $Log 'INFO' ('the scheduled run of {0:u} is not started: run {1} was running at that time, was a run of the whole pipeline and succeeded, so it counts as the scheduled run{2}' -f $cov, $prev.FlowRunId, $(if ($due.NextUtc) { ('; the next scheduled run is at {0:u}' -f $due.NextUtc) } else { '' })) }
+        }
         if ($sched) {
             $q = $Control.Enqueue($sched)
             if ($q.Outcome -ne 'Missing') { $sched.Id = [long]$q.Id; $queued.Add($sched); if ($q.Outcome -eq 'Queued') { & $Log 'INFO' ('the scheduled run is due ({0}) -- queued' -f $(if ($sched.SlotUtc) { '{0:u}' -f $sched.SlotUtc } else { $sched.Trigger })) } }
@@ -2078,6 +2125,8 @@ function Invoke-SIPipelineDrain {
         if ($prev -and [string]$prev.State -notin $script:SIPipeline.RunFinished) {
             $null = $Control.HeartbeatLock($Holder, [string]$prev.FlowRunId, 'resuming a run')
             $r = & $RunOne $null $prev ([string]$prev.FlowRunId)
+            # this runner was silent too long and another one holds the install: the run, its request and the queue are the other's
+            if ($r -and [string]$r.Outcome -eq 'TakenOver') { return [pscustomobject]@{ Outcome = 'Blocked'; Runs = $runs.ToArray(); Lock = $lock; Queued = $queued.ToArray() } }
             if ($r) { $runs.Add($r) }
             if ($r -and [string]$r.Outcome -eq 'Busy') {
                 & $Log 'INFO' ('run {0} is still beating -- nothing else starts until it ends' -f $prev.FlowRunId)
@@ -2249,6 +2298,7 @@ function Invoke-SIPipelineDrain {
             $r = $null
             try { $r = & $RunOne $req (& $LoadLast) $fid }
             catch { & $Log 'ERROR' ('{0} could not run: {1}' -f (Get-SIPipelineRequestText $req), $_.Exception.Message); if ($req.Id) { $Control.MarkDone($req.Id, 'Error') }; continue }
+            if ($r -and [string]$r.Outcome -eq 'TakenOver') { $outcome = 'Blocked'; break }   # as above: another runner has the run and its request
             if ($r) { $runs.Add($r) }
             if ($r -and [string]$r.Outcome -eq 'Busy') {
                 # an unfinished run still beats (a runner that stopped minutes ago): the request goes back to wait

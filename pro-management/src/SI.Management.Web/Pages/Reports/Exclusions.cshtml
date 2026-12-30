@@ -35,7 +35,7 @@
             <div class="list-editor" data-list-editor="AssetTags"><label for="ex-tags">Excluded asset tags</label>
                 <textarea id="ex-tags" name="AssetTags" rows="4" class="code" readonly="@(!edit)" data-list-source placeholder="--Excluded--SI (one per line)">@Model.AssetTags</textarea></div>
             <div class="list-editor" data-list-editor="Assets"><label for="ex-assets">Excluded assets</label>
-                <p class="hint">One per line: an asset's name, its id or a service principal's application id -- or the start of a name followed by * (for example <code>SkyKick*</code>) to leave out every asset whose name starts with it.</p>
+                <p class="hint">One per line: an asset's name, its id or a service principal's application id -- or the start of a name followed by * (for example <code>backup-*</code>) to leave out every asset whose name starts with it.</p>
                 <textarea id="ex-assets" name="Assets" rows="4" class="code" readonly="@(!edit)" data-list-source placeholder="server01 (one per line)">@Model.Assets</textarea></div>
             @if (!Model.Global)
             {

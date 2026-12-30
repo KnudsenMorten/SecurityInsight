@@ -108,7 +108,14 @@ function ConvertTo-SICiKindCondition {
         }
         'nameMatches' {
             $pats = @(& $g 'namePatterns'); if (-not $pats -or -not $pats[0]) { $pats = @(& $g 'patterns') }
-            return [ordered]@{ any = @(foreach ($f in 'si_asset_name', 'si_hostname', 'si_fqdn') { [ordered]@{ field = $f; op = 'matches'; value = @($pats) } }) }
+            $byName = [ordered]@{ any = @(foreach ($f in 'si_asset_name', 'si_hostname', 'si_fqdn') { [ordered]@{ field = $f; op = 'matches'; value = @($pats) } }) }
+            # exceptDeviceCategories: the name does not count on a device of such a kind (RuleEval.ps1, Test-SIKind_nameMatches);
+            # a kind that is not known and a Windows Server never take the match away. 'NetworkDevice' -> network_device.
+            # silent: the explanation of the tier names the name that matched, not these (Get-SICiConditionMatches)
+            $except = @(@(& $g 'exceptDeviceCategories') | Where-Object { $_ } | ForEach-Object { ((([string]$_) -replace '\s', '') -creplace '([a-z0-9])([A-Z][a-z])', '$1_$2').ToLowerInvariant() })
+            if ($except.Count -eq 0) { return $byName }
+            return [ordered]@{ all = @($byName, [ordered]@{ silent = $true; any = @([ordered]@{ field = 'si_os_platform'; op = 'eq'; value = 'windows_server' },
+                                                                   [ordered]@{ field = 'si_device_category'; op = 'is_empty' }, [ordered]@{ field = 'si_device_category'; op = 'not_in'; value = $except }) }) }
         }
         'osPlatform' {
             $pats = @(& $g 'osPatterns'); if (-not $pats -or -not $pats[0]) { $pats = @(& $g 'patterns') }
@@ -309,6 +316,7 @@ function Get-SICiConditionMatches {
     param($Condition, $Item, [hashtable]$Context)
     $out = New-Object System.Collections.Generic.List[object]
     if ($null -eq $Condition) { return }
+    if ($Condition -is [System.Collections.IDictionary] -and $Condition.Contains('silent')) { return }   # a limit of the rule, no reason for the tier
     foreach ($k in 'all', 'any') {
         $has = ($Condition -is [System.Collections.IDictionary] -and $Condition.Contains($k)) -or ($Condition -isnot [System.Collections.IDictionary] -and $Condition.PSObject.Properties[$k])
         if (-not $has) { continue }
@@ -523,6 +531,27 @@ function Set-SICiTagsAll {
     $Ci['si_tags_all'] = $all.ToArray()
 }
 
+function Get-SICiNamePatterns {
+    <# PURE. The name patterns a rule can match on by the name ALONE (its nameMatches detections in an any-rule), as regexes.
+       Limited = one of them has a limit of its own (exceptDeviceCategories), so the rule can miss although the name fits. #>
+    param([Parameter(Mandatory)]$Rule)
+    $out = @{ Patterns = @(); Limited = $false }
+    if (-not $Rule.set.Contains('si_tier') -or [string]$Rule.stage -ne 'production' -or [bool]$Rule.fallback) { return $out }
+    if ($Rule.when -isnot [System.Collections.IDictionary] -or -not $Rule.when.Contains('any')) { return $out }
+    $px = New-Object System.Collections.Generic.List[object]
+    foreach ($c in @($Rule.when['any'])) {
+        $n = $c; $limited = $false
+        if ($n -is [System.Collections.IDictionary] -and $n.Contains('all') -and @($n['all'] | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('silent') }).Count) { $n = @($n['all'])[0]; $limited = $true }
+        if ($n -isnot [System.Collections.IDictionary] -or -not $n.Contains('any')) { continue }
+        $leaf = @($n['any'])[0]
+        if ([string](Get-SIItemValue $leaf 'field') -ne 'si_asset_name' -or [string](Get-SIItemValue $leaf 'op') -ne 'matches') { continue }
+        foreach ($p in (Get-SIValueList (Get-SIItemValue $leaf 'value'))) { try { $px.Add((Get-SIConditionRegex ([string]$p))) } catch { } }
+        if ($limited) { $out.Limited = $true }
+    }
+    $out.Patterns = $px.ToArray()
+    $out
+}
+
 function Invoke-SICiRules {
     <#
     .SYNOPSIS  Evaluates the CI rules on one CI and applies the result (tier + trace, purpose, category, CMDB values, tags).
@@ -554,11 +583,21 @@ function Invoke-SICiRules {
     $platform = [string]$Ci['si_os_platform']
     if ($RulesByClass) { $Rules = @(); if ($RulesByClass.ContainsKey($class)) { $Rules = $RulesByClass[$class] } }
     $claims = New-Object System.Collections.Generic.List[object]
+    # the rules this CI could only have by its name, and does not get: not for its operating system, or not for its kind
+    $byNameOnly = New-Object System.Collections.Generic.List[object]
+    $namesOf = {
+        param($Rule)
+        $nk = '__name_patterns|' + [string]$Rule.id
+        if ($FieldCache -and $FieldCache.ContainsKey($nk)) { return $FieldCache[$nk] }
+        $np = Get-SICiNamePatterns -Rule $Rule
+        if ($FieldCache) { $FieldCache[$nk] = $np }
+        $np
+    }
     foreach ($r in $Rules) {
         if ($null -ne $budgetWatch -and $budgetWatch.Elapsed.TotalSeconds -gt $BudgetSeconds) { $rulesCut = $true; break }
         if ($r.stage -eq 'not_used') { continue }
         if (@($r.classes) -notcontains $class) { continue }
-        if (@($r.osScope).Count -gt 0 -and $platform -and @($r.osScope) -notcontains $platform) { continue }
+        if (@($r.osScope).Count -gt 0 -and $platform -and @($r.osScope) -notcontains $platform) { $byNameOnly.Add($r); continue }
         $excluded = $false
         foreach ($x in @($r.exclude)) { if ($x -and ([string]$Ci['si_asset_name']) -like [string]$x) { $excluded = $true } }
         if ($excluded) { continue }
@@ -584,7 +623,7 @@ function Invoke-SICiRules {
         }
         $hit = $false
         try { $hit = Test-SICondition -Condition $r.when -Item $item -Context $Context } catch { $hit = $false }
-        if (-not $hit) { continue }
+        if (-not $hit) { if ((& $namesOf $r).Limited) { $byNameOnly.Add($r) }; continue }
         $fields = $null
         if ($FieldCache -and $FieldCache.ContainsKey([string]$r.id)) { $fields = $FieldCache[[string]$r.id] }
         else {
@@ -730,6 +769,17 @@ function Invoke-SICiRules {
             })
     } elseif ($Ci.Contains('si_software_exceptions')) { $Ci.Remove('si_software_exceptions') }
     $Ci['si_tier_explanation'] = Get-SICiTierExplanation -Ci $Ci
+    # nobody but the name says what it is: said, so a reader knows why a "dc07-laptop" is not rated as a domain controller
+    if ($null -eq $win -or $setBy -ne 'rule') {
+        $own = @(foreach ($fn in 'si_asset_name', 'si_hostname', 'si_fqdn') { if ([string]$Ci[$fn]) { [string]$Ci[$fn] } }) | Select-Object -Unique
+        $told = ''
+        foreach ($r in $byNameOnly) {
+            foreach ($px in (& $namesOf $r).Patterns) { foreach ($nm in $own) { if ($px.IsMatch($nm)) { $told = $nm; break } }; if ($told) { break } }
+            if (-not $told) { continue }
+            $Ci['si_tier_explanation'] += (' Only its name ({0}) fits the SI rule {1}; that rule is not for this kind of device, so the name gives no tier.' -f $told, (Get-SICiClaimLabel -Set $r.set -Name ([string]$r.name) -Rule ([string]$r.id)))
+            break
+        }
+    }
     # #462 testing-stage (and untrusted / stale) claims never change a value; what they WOULD change is a proposal shown
     # beside it ("testing rule X would set Tier 1")
     $props = New-Object System.Collections.Generic.List[object]
@@ -761,7 +811,7 @@ function New-SICiRiskFactorPlan {
     $eval = New-Object System.Collections.Generic.List[object]
     foreach ($f in @($Factors.factors)) {
         if ([string]$f.appliesTo -ne 'asset' -or [string]$f.evaluatedBy -ne 'catalog' -or -not (Test-SIRiskFactorEnabled $f)) { continue }
-        $eval.Add([pscustomobject]@{ F = $f; Id = [string]$f.id; ShortName = (Get-SIRiskFactorShortName $f); Name = [string]$f.name; Axis = [string]$f.axis; Impact = (Get-SIRiskFactorImpact $f) })
+        $eval.Add([pscustomobject]@{ F = $f; Id = [string]$f.id; ShortName = (Get-SIRiskFactorShortName $f); Name = [string]$f.name; Axis = [string]$f.axis; Impact = (Get-SIRiskFactorImpact $f); YesNo = @(Get-SIRiskFactorYesNoFields -Factor $f) })
     }
     [pscustomobject]@{ Factors = $Factors; ById = $byId; Asset = $eval.ToArray(); CiColumns = @(Get-SIRiskFactorCiColumns -Factors $Factors) }
 }
@@ -773,8 +823,8 @@ function Invoke-SICiRiskFactors {
     if ($null -eq $Plan -or -not [object]::ReferenceEquals($Plan.Factors, $Factors)) { $Plan = New-SICiRiskFactorPlan -Factors $Factors }
     $out = New-Object System.Collections.Generic.List[object]
     $byId = $Plan.ById
-    # #546 UNKNOWN IS NEVER A FINDING: a factor whose value the CI cannot decide (a field in si_unknown_fields, or an age /
-    # number that was never read) is listed in si_rf_unknown and counted -- never raised
+    # #546 UNKNOWN IS NEVER A FINDING: a factor whose value the CI cannot decide (a field in si_unknown_fields, an age /
+    # number that was never read, or a yes / no that no source gave) is listed in si_rf_unknown and counted -- never raised
     $unknownFields = @(foreach ($x in @($Ci['si_unknown_fields'])) { if ($x) { [string]$x } })
     $unknownFactors = New-Object System.Collections.Generic.List[string]
     # #559 risk factor model v2: an ENABLED factor is evaluated and counts its impact (1..5) on its side of the score; a
@@ -785,6 +835,11 @@ function Invoke-SICiRiskFactors {
         $f = $p.F
         $hit = $false
         try { $hit = Test-SIConditionTri -Condition $f.when -Item $Ci -Context $Context -UnknownFields $unknownFields } catch { $hit = $false }
+        # a yes / no that no source gave is not a no: the factor is unknown, never "not there"
+        if ($hit -eq $false -and $p.YesNo.Count -gt 0) {
+            $unread = @(Get-SICiUnreadYesNo -Ci $Ci -Fields $p.YesNo)
+            if ($unread.Count -gt 0) { try { $hit = Test-SIConditionTri -Condition $f.when -Item $Ci -Context $Context -UnknownFields @($unknownFields + $unread) } catch { $hit = $false } }
+        }
         if ($null -eq $hit) { $unknownFactors.Add($p.Id); continue }
         if ($hit -ne $true) { continue }
         $out.Add([ordered]@{ id = $p.Id; shortName = $p.ShortName; name = $p.Name; axis = $p.Axis; side = 'asset'; impact = $p.Impact; state = 'enabled'; stage = 'production'; tokens = @($f.legacyTokens) })
@@ -866,7 +921,9 @@ function Set-SICiCmdb {
     if ($Index.Count -eq 0) { return $Ci }
     $rec = $null; $rule = ''; $conf = ''
     $id = [string]$Ci['si_cmdb_id']
-    if ($id -and $Index.Services.ContainsKey($id.ToLowerInvariant())) { $rec = $Index.Services[$id.ToLowerInvariant()]; $rule = 'rule'; $conf = 'strong' }
+    if ($id -and $Index.Services.ContainsKey($id.ToLowerInvariant())) { $rec = $Index.Services[$id.ToLowerInvariant()]; $rule = 'rule'; $conf = 'strong'
+        # a person chose the record (an own value on the CI, Set-SICiOverrides): no rule of the customer did
+        if (@(@(Get-SIItemValue $Ci 'si_overrides') | Where-Object { $_ -and [string](Get-SIItemValue $_ 'field') -eq 'si_cmdb_id' }).Count) { $rule = 'pinned' } }
     if ($null -eq $rec -and -not $id) {
         $arm = ([string]$Ci['si_link_azure']).ToLowerInvariant()
         $ent = ([string]$Ci['si_link_entra']).ToLowerInvariant()

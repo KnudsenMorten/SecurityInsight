@@ -99,7 +99,7 @@ public static class PerfRules
     public static string StateLabel(string state) => state switch
     {
         "complete" => "Complete", "partial" => "Partly collected", "failed" => "Failed", "never" => "Never collected", "running" => "Running now",
-        "held" => "Held: last good result kept", _ => state,
+        "held" => "Held: last good result kept", "absent" => "Not in this tenant", _ => state,
     };
 
     private static string? S(SqlRow? r, string c) => r?.Str(c);
@@ -132,6 +132,12 @@ public static class PerfRules
             else if (held) { state = "partial"; note = "the newest collection did not reach every record; what it did not reach keeps its last known state"; }
             else if (good is null) { state = "never"; note = "no complete collection is recorded yet"; }
             else { state = "complete"; note = null; }
+            // read whole / not in this tenant / not read are three different things (the engine says which: SourceReads)
+            if (state is "complete" or "partial" or "never" && Get("reads", kind) is { } rr && SI.Management.Web.Collection.SourceReads.Of(rr) is { } reads)
+            {
+                if (reads.NotReadText is { } missing) { state = "partial"; note = missing; }
+                else if (reads.NotInTenantText is { } none) { if ((collected ?? 0) == 0) state = "absent"; note = note is null || state == "absent" ? none : note + ". " + none; }
+            }
             list.Add(new PerfSource(kind, SourceLabels[kind], state, good, att, collected, null, note, Stale(good)));
         }
         foreach (var (kind, grain, step) in new[] { ("riskAnalysisSummary", "Summary", "risk-analysis"), ("riskAnalysisDetailed", "Detailed", "risk-analysis-detailed") })

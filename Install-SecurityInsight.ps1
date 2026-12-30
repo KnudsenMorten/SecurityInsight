@@ -33,10 +33,11 @@
          and ends with its exit code.
 
     After a successful install the downloaded folder is removed (-KeepDownload keeps it). After a stop it is kept, and
-    -Resume uses it again (a small note remembers where it is: ~/clouddrive/invardia/securityinsight-launcher.json in
-    Azure Cloud Shell, else .invardia/securityinsight-launcher.json in your user profile). When the folder is gone (a new
-    Cloud Shell session), -Resume downloads the package again -- the install keeps its own progress in its state folder,
-    so it still continues where it stopped.
+    -Resume uses the zip in it again (a small note remembers where it is: ~/clouddrive/invardia/securityinsight-launcher.json
+    in Azure Cloud Shell, else .invardia/securityinsight-launcher.json in your user profile): the zip is checked again against
+    Invardia's signed answer and unpacked again. When it is gone (a new Cloud Shell session) or is not that file, -Resume
+    downloads the package again -- the install keeps its own progress in its state folder, so it still continues where it
+    stopped.
 
     Nothing secret is a parameter, and this file writes no secret anywhere: the keys a feature needs are asked for by the
     installer and go straight to the install's Key Vault.
@@ -226,8 +227,9 @@
       Role: Owner (or Contributor + User Access Administrator) -- on the subscription SecurityInsight is installed in
       Role: Privileged Role Administrator (or Global Administrator) -- optional -- on the tenant
       Hosts: both editions: invardia.com (the signed release of the ring), login.microsoftonline.com and
-        management.azure.com (the sign-in). SecurityInsight Community also: github.com, objects.githubusercontent.com,
-        release-assets.githubusercontent.com (the public release zip the signed manifest names). Then the installer's:
+        management.azure.com (the sign-in). SecurityInsight Community also: github.com and
+        release-assets.githubusercontent.com (the public release zip the signed manifest names), with
+        objects.githubusercontent.com as the older name of the second host. Then the installer's:
         login.microsoftonline.com, management.azure.com, graph.microsoft.com and the install's own Azure resources (the
         full list is on the documentation page)
 
@@ -330,7 +332,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.130'
+$__siLauncherVersion = '3.1.135'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -1437,7 +1439,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupAzure.ps1'] = @{ Sha256 = '21927901f50
 |    return [pscustomobject]@{ NameAvailable = [bool]$r.nameAvailable; Reason = [string]$r.reason; Message = [string]$r.message }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498e47b49a0db51042bfff6b9c0e61d0b0fe638e7b6cd67cac098'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = 'b8c308664531f94ad8fa611843e8e0306da6c21e765280185811c6d5c6603b3b'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- Azure over plain REST, without the Az.* PowerShell modules (REQUIREMENTS 9.3, decision 2:
@@ -1751,6 +1753,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        $target.AbsolutePath -match '(?i)^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/|$)') {
 |        Assert-SISupportSubscription -SubscriptionId $Matches[1] -Session $sess
 |    }
+|    # the wrapper signs for the host it is given: never one that is not the named service's own
+|    $hostRes = switch ($Audience) { 'Arm' { 'https://management.azure.com/' } 'Graph' { 'https://graph.microsoft.com/' } 'LaQuery' { 'https://api.loganalytics.io/' } 'KeyVault' { 'https://vault.azure.net/' } default { '' } }
+|    if ($hostRes) { $hostWhy = Test-SITokenHost -Resource $hostRes -Uri $Uri; if ($hostWhy) { throw $hostWhy } }
 |    $h = @{}
 |    if ($Headers) { foreach ($k in @($Headers.Keys)) { if ([string]$k -ine 'Authorization' -and [string]$k -ine 'Content-Type') { $h[[string]$k] = $Headers[$k] } elseif ([string]$k -ieq 'Content-Type' -and -not $ContentType) { $ContentType = [string]$Headers[$k] } } }
 |    $p = @{ Method = $Method.ToUpperInvariant(); Uri = $Uri }
@@ -1796,6 +1801,8 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |
 |# ACA-WRITE-API-1: THE check of every SI ARM chokepoint lives in its own file, loaded here unconditionally
 |. (Join-Path $PSScriptRoot 'SI-AcaWriteApi.ps1')
+|# where a sign-in may go (Test-SITokenHost, Test-SINextPage): asked before every token, so loaded unconditionally too
+|. (Join-Path $PSScriptRoot 'SI-OutboundTrust.ps1')
 |
 |function Invoke-SIRestMethod {
 |    <#
@@ -1837,6 +1844,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |Set-Item -Path 'function:global:Invoke-SIRestMethod' -Value ${function:Invoke-SIRestMethod}
 |# ... and so is its ACA-WRITE-API-1 check (the global Invoke-SIRestMethod must find it wherever it is called from)
 |Set-Item -Path 'function:global:Test-SIAcaWriteApiVersion' -Value ${function:Test-SIAcaWriteApiVersion}
+|# ... and the two host checks, for the same reason (a script that loaded only part of the layer still asks them)
+|Set-Item -Path 'function:global:Test-SITokenHost' -Value ${function:Test-SITokenHost}
+|Set-Item -Path 'function:global:Test-SINextPage' -Value ${function:Test-SINextPage}
 |
 |# =====================================================================================================================
 |#  The wrapper map, shared state
@@ -2133,6 +2143,8 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    <#
 |        One authenticated REST call with the retry rule:
 |          429 / 408 / 5xx / no response -> PLATFORM: wait (Retry-After when sent) and retry in-run
+|          a job's start, a message on a queue -> sent again only after a refusal (429, a busy storage service): after no answer
+|                                           or a 5xx it may have been done already, and a second one would do it twice
 |          401 once                      -> refresh the token, repeat once
 |          404 with -AllowNotFound       -> $null
 |          any other 4xx                 -> FAIL FAST with the body
@@ -2160,8 +2172,11 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        [scriptblock]$OnRetry
 |    )
 |    $refreshed = $false; $force = $false; $regTried = $false; $regNote = ''
+|    $onceOnly = $Method -ieq 'POST' -and ($Uri -match '(?i)/jobs/[^/?]+/start(\?|$)' -or ($Audience -eq 'Storage' -and $Uri -match '(?i)\.queue\.[^/]+/[^/]+/messages(\?|$)'))
 |    # ACA-WRITE-API-1: a write of a Container Apps job / app below 2025-01-01 is refused BEFORE the call (no retry, no token)
 |    if ($Audience -eq 'Arm') { $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy } }
+|    # the token of a service goes only to that service's own host, over https (a next page's address comes out of an answer)
+|    $hostWhy = Test-SITokenHost -Resource (Get-SIAzureAudience -Audience $Audience) -Uri $Uri; if ($hostWhy) { throw ('{0} {1}' -f $What, $hostWhy) }
 |    # #548: inside an Invardia support session every call SecurityInsight makes as the support app goes through Invardia's
 |    # RECORDING wrapper (Invoke-InvardiaSupportRequest: the customer's audit log, fail-closed) -- never a raw token + HTTP.
 |    # Every body and every answer goes through the wrapper: a binary body is sent unchanged, a binary answer (a download)
@@ -2220,9 +2235,10 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        }
 |        if ($AllowStatus -contains $code) { return $r }
 |        if ($code -eq 404 -and $AllowNotFound) { return $null }
-|        if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $force = $true; continue }
+|        if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $force = $true; $attempt--; continue }   # the one repeat with a new token is no attempt of its own (-MaxAttempts 1)
 |        $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
-|        if ($transient -and $attempt -lt $MaxAttempts) {
+|        $unknown = $onceOnly -and $transient -and $code -ne 429 -and -not ($code -eq 503 -and $r.Headers -and [string]$r.Headers['x-ms-error-code'] -eq 'ServerBusy')
+|        if ($transient -and -not $unknown -and $attempt -lt $MaxAttempts) {
 |            Initialize-SIAzRestHelpers
 |            $wait = Get-SILogIngestRetryDelay -RetryAfter ([string]$r.RetryAfter) -Attempt $attempt
 |            Write-Verbose ("{0}: HTTP {1}, retrying in {2}s (attempt {3}/{4})" -f $What, $code, $wait, $attempt, $MaxAttempts)
@@ -2236,6 +2252,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        if ($r.Headers -and $r.Headers['x-ms-error-code']) { $errCode = ' ' + [string]$r.Headers['x-ms-error-code'] }
 |        $resp = [pscustomobject]@{ StatusCode = $code; Content = $body; Headers = $r.Headers }
 |        if ($regText) { $body = $regText }
+|        if ($unknown) { $What = '{0}: it is not known whether it was done, so it is not sent again. It' -f $What }
 |        throw (New-SIAzRestError -Message ("{0} failed. HTTP Status: {1} ({2}){3} Response: {4}" -f $What, $code, (Get-SIAzRestStatusName $code), $errCode, $body) -Response $resp)
 |    }
 |    throw ("{0} failed after {1} attempts." -f $What, $MaxAttempts)
@@ -2370,7 +2387,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        NOT a closure (a GetNewClosure() block cannot see the functions this file defines). $global:SI_ArmBusySleep
 |        { param($Seconds) } is the test seam for the waits. Returns the response (Invoke-SIAzRestRequest's shape).
 |    #>
-|    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, $Json, [switch]$AllowNotFound, [string]$What = 'Azure Resource Manager write')
+|    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, $Json, [switch]$AllowNotFound, [string]$What = 'Azure Resource Manager write', [int]$MaxAttempts = 6)
 |    $waits = @(20, 20, 20, 20, 20, 20)
 |    $gw = Get-Variable -Scope Global -Name SI_ArmBusyWaits -ValueOnly -ErrorAction Ignore
 |    if ($null -ne $gw) { $waits = @($gw | ForEach-Object { [int]$_ }) }
@@ -2379,7 +2396,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    $resourceUri = if ($verb -in 'PUT', 'PATCH', 'DELETE') { $Uri } else { $null }
 |    $try = 0; $waited = $false
 |    while ($true) {
-|        try { $r = Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Body $Json -AllowNotFound:$AllowNotFound -What $What; break }
+|        try { $r = Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Body $Json -AllowNotFound:$AllowNotFound -What $What -MaxAttempts $MaxAttempts; break }
 |        catch {
 |            if (-not (Test-SIArmBusyError -Message ([string]$_.Exception.Message)) -or $try -ge $waits.Count) { throw }
 |            $w = [int]$waits[$try]; $try++; $waited = $true
@@ -2407,7 +2424,9 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    <#
 |        Azure Resource Manager. -Path is '/subscriptions/...' (or a full https:// URL, e.g. a nextLink); -ApiVersion is
 |        appended when the path has none. Returns the parsed body ($null for a 404 with -AllowNotFound).
-|        -List returns every item of a list, following nextLink.
+|        -List returns every item of a list, following nextLink; a part without a list in it, or a later part that is not found,
+|        is an error, never a shorter list. -MaxAttempts 1: a write that must never be sent twice by itself
+|        (the start of a job: a lost answer does not say that nothing started).
 |    #>
 |    param(
 |        [string]$Method = 'GET',
@@ -2415,7 +2434,8 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |        [string]$ApiVersion,
 |        $Body,
 |        [switch]$AllowNotFound,
-|        [switch]$List
+|        [switch]$List,
+|        [int]$MaxAttempts = 6
 |    )
 |    $uri = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }
 |    if ($ApiVersion -and $uri -notmatch '[?&]api-version=') { $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + 'api-version=' + $ApiVersion }
@@ -2427,25 +2447,32 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    $what = 'Azure Resource Manager {0} {1}' -f $Method, ($uri -replace '\?.*$', '')
 |    if (-not $List) {
 |        if ($Method.ToUpperInvariant() -eq 'GET') { $r = Invoke-SIAzRestRequest -Method $Method -Uri $uri -Body $json -AllowNotFound:$AllowNotFound -What $what }
-|        else { $r = Invoke-SIArmWriteBusyRetry -Method $Method -Uri $uri -Json $json -AllowNotFound:$AllowNotFound -What $what }
+|        else { $r = Invoke-SIArmWriteBusyRetry -Method $Method -Uri $uri -Json $json -AllowNotFound:$AllowNotFound -What $what -MaxAttempts $MaxAttempts }
 |        if (-not $r -or [string]::IsNullOrWhiteSpace([string]$r.Content)) { return $null }
 |        return ($r.Content | ConvertFrom-Json)
 |    }
 |    $items = [System.Collections.Generic.List[object]]::new()
 |    $next = $uri
+|    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
 |    while ($next) {
+|        if (-not $asked.Add($next)) { throw ('{0}: the same next page was given twice -- the list could not be read whole' -f $what) }
 |        $r = Invoke-SIAzRestRequest -Method 'GET' -Uri $next -AllowNotFound:$AllowNotFound -What $what
-|        if (-not $r) { break }
+|        if (-not $r) {
+|            if ($asked.Count -gt 1) { throw ('{0}: a later page was not found (404) -- the list could not be read whole' -f $what) }
+|            break
+|        }
 |        $page = $r.Content | ConvertFrom-Json
+|        if ($null -eq $page -or -not $page.PSObject.Properties['value']) { throw ('{0}: the answer has no list in it -- not read' -f $what) }
 |        foreach ($v in @($page.value)) { if ($null -ne $v) { [void]$items.Add($v) } }
-|        $next = [string]$page.nextLink
+|        $next = [string]$page.nextLink   # (another host is refused in Invoke-SIAzRestRequest: the list is then not read, never half of it)
 |    }
 |    return $items.ToArray()
 |}
 |
 |function Search-SIResourceGraph {
 |    <# Resource Graph: EVERY row of -Query, following $skipToken. -Subscription / -ManagementGroup scope it; neither =
-|       every subscription the identity can read (as Search-AzGraph without them). #>
+|       every subscription the identity can read (as Search-AzGraph without them). Throws when Azure cut the answer off and
+|       gives no next page: what is missing is not known, so half a list is never handed on as the list. #>
 |    param(
 |        [Parameter(Mandatory)][string]$Query,
 |        [string[]]$Subscription,
@@ -2454,16 +2481,20 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    )
 |    $rows = [System.Collections.Generic.List[object]]::new()
 |    $skip = $null
+|    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
 |    do {
+|        if ($skip -and -not $asked.Add($skip)) { throw 'Azure Resource Graph: the same next page was given twice -- the list could not be read whole' }
 |        $page = Invoke-SIResourceGraphPage -Query $Query -Subscription $Subscription -ManagementGroup $ManagementGroup -First $PageSize -SkipToken $skip
 |        foreach ($d in @($page.Data)) { if ($null -ne $d) { [void]$rows.Add($d) } }
 |        $skip = [string]$page.SkipToken
+|        if ($page.Truncated -and -not $skip) { throw ('Resource Graph cut the answer off after {0} row(s) and gave no next page -- the list is not whole' -f $rows.Count) }
 |    } while ($skip)
 |    return $rows.ToArray()
 |}
 |
 |function Invoke-SIResourceGraphPage {
-|    <# ONE Resource Graph page: @{ Data; SkipToken; TotalRecords }. #>
+|    <# ONE Resource Graph page: @{ Data; SkipToken; TotalRecords; Truncated }. Truncated = Azure itself says that there is more
+|       than this; without a SkipToken the rest cannot be read. #>
 |    param([string]$Query, [string[]]$Subscription, [string[]]$ManagementGroup, [int]$First = 1000, [int]$Skip = 0, [string]$SkipToken,
 |          # AZHANG-1: a shorter wait + fewer attempts + a retry line, for a pager that retries the page itself (Invoke-SIArgPaged)
 |          [int]$TimeoutSec = 300, [int]$MaxAttempts = 6, [scriptblock]$OnRetry)
@@ -2488,7 +2519,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    $j = $r.Content | ConvertFrom-Json
 |    $tok = $null
 |    if ($j.PSObject.Properties['$skipToken']) { $tok = [string]$j.'$skipToken' }
-|    return [pscustomobject]@{ Data = @($j.data); SkipToken = $tok; TotalRecords = $j.totalRecords }
+|    return [pscustomobject]@{ Data = @($j.data); SkipToken = $tok; TotalRecords = $j.totalRecords; Truncated = ([string]$j.resultTruncated -eq 'true') }
 |}
 |
 |function Get-SIKeyVaultSecretValue {
@@ -3136,11 +3167,11 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |}
 |
 |function Invoke-SIStorageRequest {
-|    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, $Body, [string]$ContentType, [hashtable]$Headers, [switch]$AllowNotFound, [int[]]$AllowStatus = @(), [switch]$AsBytes, [string]$What = 'Azure Storage request')
+|    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Uri, $Body, [string]$ContentType, [hashtable]$Headers, [switch]$AllowNotFound, [int[]]$AllowStatus = @(), [switch]$AsBytes, [string]$What = 'Azure Storage request', [int]$MaxAttempts = 6)
 |    $h = @{ 'x-ms-version' = (Get-SIStorageApiVersion); 'x-ms-date' = [datetime]::UtcNow.ToString('R') }
 |    if ($Headers) { foreach ($k in $Headers.Keys) { $h[$k] = $Headers[$k] } }
 |    if (-not $ContentType) { $ContentType = 'application/octet-stream' }
-|    return (Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Audience Storage -Body $Body -ContentType $ContentType -Headers $h -AllowNotFound:$AllowNotFound -AllowStatus $AllowStatus -AsBytes:$AsBytes -What $What)
+|    return (Invoke-SIAzRestRequest -Method $Method -Uri $Uri -Audience Storage -Body $Body -ContentType $ContentType -Headers $h -AllowNotFound:$AllowNotFound -AllowStatus $AllowStatus -AsBytes:$AsBytes -What $What -MaxAttempts $MaxAttempts)
 |}
 |
 |function ConvertTo-SIStorageDate {
@@ -3255,11 +3286,32 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |
 |function Send-SIQueueMessage {
 |    <# Put one message. The text is sent as-is (XML-escaped), the encoding the Az.Storage 9 queue client uses. -TtlSeconds: the
-|       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). #>
+|       message's time to live (Azure removes it after that when nobody took it); 0 = the queue's own (7 days). Put ONCE: a busy
+|       service (it took nothing) is asked again; when the answer was lost the queue is looked at, and a message that lies there
+|       was put. Not seen, or no right to look = the error: a second message would do the work twice. #>
 |    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [int]$TtlSeconds = 0)
 |    $sa = @{}; if ($TtlSeconds -gt 0) { $sa.Query = 'messagettl={0}' -f $TtlSeconds }
 |    $body = '<QueueMessage><MessageText>{0}</MessageText></QueueMessage>' -f [System.Security.SecurityElement]::Escape($Text)
-|    $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue)
+|    for ($try = 1; ; $try++) {
+|        try { $r = Invoke-SIStorageRequest -Method POST -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") @sa) -Body $body -ContentType 'application/xml' -What ("Send to queue '{0}'" -f $Queue) -MaxAttempts 1; break }
+|        catch {
+|            $sendErr = $_; $said = if ($sendErr.Exception.PSObject.Properties['Response']) { $sendErr.Exception.Response } else { $null }
+|            if (-not $said) { throw }
+|            $code = [int]$said.StatusCode; $name = if ($said.Headers) { [string]$said.Headers['x-ms-error-code'] } else { '' }
+|            if ($code -eq 429 -or ($code -eq 503 -and $name -eq 'ServerBusy')) {
+|                if ($try -ge 6) { throw }
+|                Start-Sleep -Seconds ([int][Math]::Min(60, [Math]::Pow(2, $try))); continue
+|            }
+|            if ($code -ne 0 -and $code -ne 408 -and $code -lt 500) { throw }
+|            $seen = $null
+|            try {
+|                $look = Invoke-SIStorageRequest -Method GET -Uri (Get-SIStorageUri -Account $Account -Service queue -Path ("$Queue/messages") -Query 'peekonly=true&numofmessages=32') -Headers @{ Accept = 'application/xml' } -What ("Look at queue '{0}'" -f $Queue) -MaxAttempts 2
+|                $seen = @(([xml]($look.Content -replace '^\uFEFF', '')).QueueMessagesList.QueueMessage | Where-Object { $_ -and [string]$_.MessageText -ceq $Text })[0]
+|            } catch { $seen = $null }
+|            if (-not $seen) { throw $sendErr }
+|            return [pscustomobject]@{ MessageId = [string]$seen.MessageId; PopReceipt = '' }
+|        }
+|    }
 |    $x = [xml]($r.Content -replace '^\uFEFF', '')
 |    return [pscustomobject]@{ MessageId = [string]$x.QueueMessagesList.QueueMessage.MessageId; PopReceipt = [string]$x.QueueMessagesList.QueueMessage.PopReceipt }
 |}
@@ -3678,6 +3730,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    # ACA-WRITE-API-1: never throws on an HTTP status, so a refused write answers like ARM's own refusal (400) -- not sent
 |    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $uri
 |    if ($acaWhy) { return [pscustomobject]@{ StatusCode = 400; Content = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'ApiVersionTooOld'; message = $acaWhy } }); Headers = @{}; Method = $Method.ToUpperInvariant() } }
+|    $hostWhy = Test-SITokenHost -Resource 'https://management.azure.com/' -Uri $uri; if ($hostWhy) { throw ('Azure Resource Manager {0}' -f $hostWhy) }
 |    # #548: inside an Invardia support session through the recording wrapper, never a raw token
 |    if (Test-SISupportRequestRoute -Audience Arm) { $r = Invoke-SISupportHttp -Method $Method -Uri $uri -Body $body -ContentType 'application/json' -Audience Arm }
 |    else {
@@ -3749,11 +3802,15 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |
 |function New-SIAzGraphPage {
 |    <# A page shaped like Search-AzGraph's response: enumerates as the rows, with .Data and .SkipToken. #>
-|    param([object[]]$Rows, [string]$SkipToken)
+|    param([object[]]$Rows, [string]$SkipToken, $TotalRecords, [bool]$Truncated = $false)
 |    $list = [System.Collections.Generic.List[object]]::new()
 |    foreach ($r in @($Rows)) { if ($null -ne $r) { [void]$list.Add($r) } }
 |    Add-Member -InputObject $list -NotePropertyName Data -NotePropertyValue $list.ToArray() -Force
 |    Add-Member -InputObject $list -NotePropertyName SkipToken -NotePropertyValue $(if ($SkipToken) { $SkipToken } else { $null }) -Force
+|    # Resource Graph's own number of rows of the whole question ($null = it did not say)
+|    Add-Member -InputObject $list -NotePropertyName TotalRecords -NotePropertyValue $TotalRecords -Force
+|    # Azure's own word that the answer was cut
+|    Add-Member -InputObject $list -NotePropertyName Truncated -NotePropertyValue $Truncated -Force
 |    return ,$list
 |}
 |
@@ -3761,7 +3818,7 @@ $__siLauncherFiles['engine/_shared/SI-AzRest.ps1'] = @{ Sha256 = '74791360d9e498
 |    [CmdletBinding()] param([string]$Query, [int]$First = 100, [int]$Skip, [string[]]$Subscription, [string[]]$ManagementGroup, [string]$SkipToken)
 |    if (-not $PSBoundParameters.ContainsKey('First') -or $First -le 0) { $First = 100 }
 |    $page = Invoke-SIResourceGraphPage -Query $Query -Subscription $Subscription -ManagementGroup $ManagementGroup -First $First -Skip $Skip -SkipToken $SkipToken
-|    $p = New-SIAzGraphPage -Rows $page.Data -SkipToken $page.SkipToken
+|    $p = New-SIAzGraphPage -Rows $page.Data -SkipToken $page.SkipToken -TotalRecords $page.TotalRecords -Truncated ([bool]$page.Truncated)
 |    return ,$p
 |}
 |
@@ -4806,6 +4863,167 @@ $__siLauncherFiles['engine/_shared/SI-AcaWriteApi.ps1'] = @{ Sha256 = '4fad73b23
 |    'a {0} of Microsoft.App/{1} with api-version {2} is refused before the call: every write of a Container Apps job or app uses api-version 2025-01-01 or newer (older versions drop a scale rule''s identity; framework ACA-WRITE-API-1)' -f "$Method".Trim().ToUpperInvariant(), $kind.Groups[1].Value, $have
 |}
 '@ }
+$__siLauncherFiles['engine/_shared/SI-OutboundTrust.ps1'] = @{ Sha256 = 'a4deca148585d664688679883a1014c94b61195bf303e81ff818217c4b567731'; Text = @'
+|#Requires -Version 5.1
+|<#
+|    SECURITYINSIGHT -- WHERE A CREDENTIAL MAY GO. PURE checks, each returning '' (allowed) or the reason in plain words.
+|    The engine uses them where it sends a token, a key or the install's own credential; a value one of them refuses is left
+|    out of the run and said (a warning), never the end of the run. The web app checks the same rules when a person saves a
+|    setting (pro-management/src/SI.Management.Web/Settings/OutboundHostPolicy.cs).
+|
+|      Test-SIAzureSqlHost            the SQL server the engine sends its Azure SQL access token to: an Azure SQL host
+|      Test-SITelemetryEndpointHost   the uplink the install key goes to: https, invardia.com or a subdomain of it
+|      Test-SIHttpsSameOrigin         a connector's request or next page: https, the same host and port as its own base address
+|      Test-SINextPage                the address of a Microsoft list's next page: https and the host that was asked
+|      Test-SITokenHost               the address an Azure / Graph / Log Analytics token is sent to: a host of that service
+|      Resolve-SISentOnUrl            where a connector's request may go when the server sends it on: the same server, a read
+|      Test-SISqlDatabaseName         a database name, never a connection-string fragment
+|      New-SISqlConnectionString      the Azure SQL connection string, built (never formatted) from the server and database
+|
+|    Strict-mode safe; PS 5.1 and 7.
+|#>
+|
+|function Get-SIAzureSqlHostSuffixes { @('.database.windows.net', '.database.usgovcloudapi.net', '.database.chinacloudapi.cn', '.database.cloudapi.de') }
+|
+|function Get-SISqlServerHostName {
+|    <# PURE. 'tcp:<host>,<port>' / '<host>,<port>' / '<host>' -> '<host>' (lower case). #>
+|    param([AllowEmptyString()][string]$Server = '')
+|    $h = "$Server".Trim()
+|    if ($h.StartsWith('tcp:', [StringComparison]::OrdinalIgnoreCase)) { $h = $h.Substring(4) }
+|    $c = $h.IndexOf(','); if ($c -ge 0) { $h = $h.Substring(0, $c) }
+|    $h.Trim().ToLowerInvariant()
+|}
+|
+|function Test-SIAzureSqlHost {
+|    <# PURE. '' = -Server is an Azure SQL server (public or sovereign cloud) the engine's SQL access token may go to. #>
+|    param([AllowEmptyString()][string]$Server = '')
+|    $h = Get-SISqlServerHostName -Server $Server
+|    if (-not $h) { return 'no SQL server is named' }
+|    if ($h -notmatch '^[a-z0-9.-]+$') { return ("'{0}' is not a SQL server name" -f "$Server".Trim()) }
+|    foreach ($s in (Get-SIAzureSqlHostSuffixes)) { if ($h.EndsWith($s) -and $h.Length -gt $s.Length) { return '' } }
+|    ("'{0}' is not an Azure SQL server (<name>.database.windows.net)" -f $h)
+|}
+|
+|function Test-SISqlDatabaseName {
+|    <# PURE. '' = -Database is a database name (1-128 characters, no ; = quote bracket brace or control character). #>
+|    param([AllowEmptyString()][string]$Database = '')
+|    $d = "$Database".Trim()
+|    if (-not $d) { return 'no database is named' }
+|    if ($d.Length -gt 128 -or $d -match '[;=''"\[\]{}\x00-\x1f]') { return ("'{0}' is not a database name" -f $d) }
+|    ''
+|}
+|
+|function New-SISqlConnectionString {
+|    <#
+|        PURE. The connection string for an Azure SQL database with an Entra token: built with SqlConnectionStringBuilder, so a
+|        server or database value is always ONE value (a ';' in it can never add a keyword). Encrypted, the certificate checked.
+|    #>
+|    param([Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database, [int]$ConnectTimeoutSec = 30)
+|    $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+|    $csb['Data Source'] = ('tcp:{0},1433' -f (Get-SISqlServerHostName -Server $Server))
+|    $csb['Initial Catalog'] = "$Database".Trim()
+|    $csb['Encrypt'] = $true; $csb['TrustServerCertificate'] = $false; $csb['Connect Timeout'] = $ConnectTimeoutSec
+|    $csb.ConnectionString
+|}
+|
+|function Test-SITelemetryEndpointHost {
+|    <# PURE. '' = -Endpoint is Invardia's own https address (invardia.com or a subdomain) -- the only place the install key goes. #>
+|    param([AllowEmptyString()][string]$Endpoint = '')
+|    $e = "$Endpoint".Trim()
+|    if (-not $e) { return 'no endpoint is set' }
+|    $u = $null
+|    if (-not [Uri]::TryCreate($e, [UriKind]::Absolute, [ref]$u)) { return ("'{0}' is not an address" -f $e) }
+|    if ($u.Scheme -ne 'https') { return ("'{0}' is not https" -f $e) }
+|    if ($u.UserInfo) { return ("'{0}' carries a user name" -f $u.Host) }
+|    $h = $u.Host.ToLowerInvariant()
+|    if ($h -eq 'invardia.com' -or $h.EndsWith('.invardia.com')) { return '' }
+|    ("'{0}' is not an Invardia address" -f $u.Host)
+|}
+|
+|function Test-SINextPage {
+|    <#
+|        PURE. '' = -Next, the address of a list's next page as the service named it, is https at the host of -Asked (the first
+|        request). The port is not compared: Azure may name another one of its own host (a connector's own check,
+|        Test-SIHttpsSameOrigin, compares it). Azure Resource Manager is one service under its own name and those of its regions
+|        (<region>.management.azure.com): a list may go on in a region. Defender for Endpoint has two names, exactly these: a list
+|        may go on from one to the other.
+|        Else the reason: the caller asks nothing there and says the list was NOT read whole.
+|    #>
+|    param([AllowEmptyString()][string]$Next = '', [AllowEmptyString()][string]$Asked = '')
+|    $n = $null; $a = $null
+|    if (-not [Uri]::TryCreate("$Asked".Trim(), [UriKind]::Absolute, [ref]$a) -or $a.Scheme -ne 'https') { return 'the list could not be read whole: the address it was asked at is not https' }
+|    if (-not [Uri]::TryCreate("$Next".Trim(), [UriKind]::Absolute, [ref]$n)) { return 'the list could not be read whole: its next part has no usable address' }
+|    $same = [string]::Equals($n.Host, $a.Host, [StringComparison]::OrdinalIgnoreCase)
+|    if (-not $same) { $azure = '(?i)\A([a-z0-9-]+\.)*management\.azure\.com\z'; $same = $n.Host -match $azure -and $a.Host -match $azure }
+|    if (-not $same) { $defender = @('api.securitycenter.microsoft.com', 'api.security.microsoft.com'); $same = $defender -contains $n.Host -and $defender -contains $a.Host }
+|    if ($n.Scheme -ne 'https' -or $n.UserInfo -or -not $same) {
+|        return ('the list could not be read whole: its next part is at another address ({0}://{1}), and the sign-in goes only to https://{2}' -f $n.Scheme, $n.Host, $a.Host)
+|    }
+|    ''
+|}
+|
+|function Test-SITokenHost {
+|    <#
+|        PURE. '' = -Uri is https at a host of the service the token of -Resource is for (any port), so the token may go there. Else
+|        the reason: nothing is sent. Every shared client asks this before it takes a token, so a caller that passes the full
+|        address of a next page is covered. A -Resource this list does not know is refused.
+|    #>
+|    param([AllowEmptyString()][string]$Resource = '', [AllowEmptyString()][string]$Uri = '')
+|    $r = ("$Resource".Trim() -replace '^https://', '').TrimEnd('/').ToLowerInvariant() -replace '/\.default$', ''
+|    # an exact host, or (with a dot in front) a part of the service: one vault, one storage account, one collection endpoint
+|    $may = switch ($r) {
+|        'management.azure.com'   { 'management.azure.com' }
+|        'graph.microsoft.com'    { 'graph.microsoft.com' }
+|        'api.loganalytics.io'    { 'api.loganalytics.io' }
+|        'vault.azure.net'        { '.vault.azure.net' }
+|        'storage.azure.com'      { '.core.windows.net' }
+|        'monitor.azure.com'      { '.monitor.azure.com' }
+|        'outlook.office365.com'  { 'outlook.office365.com' }
+|        default                  { '' }
+|    }
+|    if (-not $may) { return ("could not be read: no address is known for the sign-in '{0}'" -f $r) }
+|    $u = $null
+|    if (-not [Uri]::TryCreate("$Uri".Trim(), [UriKind]::Absolute, [ref]$u)) { return ('could not be read: the address is not usable, and the sign-in goes only to https://{0}' -f $may.TrimStart('.')) }
+|    $h = $u.Host.ToLowerInvariant()
+|    $region = $may -eq 'management.azure.com' -and $h.EndsWith('.management.azure.com')   # Azure answers with a region's own name too
+|    if ($u.Scheme -eq 'https' -and -not $u.UserInfo -and ($h -eq $may -or $region -or ($may.StartsWith('.') -and $h.EndsWith($may)))) { return '' }
+|    'could not be read: {0}://{1} is another address, and the sign-in goes only to https://{2}' -f $u.Scheme, $u.Host, $may.TrimStart('.')
+|}
+|
+|function Test-SIHttpsSameOrigin {
+|    <# PURE. '' = -Url is https with the same host and port as -BaseUrl (which must be https itself). #>
+|    param([AllowEmptyString()][string]$Url = '', [AllowEmptyString()][string]$BaseUrl = '')
+|    $b = $null; $u = $null
+|    if (-not [Uri]::TryCreate("$BaseUrl".Trim(), [UriKind]::Absolute, [ref]$b) -or $b.Scheme -ne 'https') { return 'the connector''s base address is not an https address' }
+|    if (-not [Uri]::TryCreate("$Url".Trim(), [UriKind]::Absolute, [ref]$u)) { return ("'{0}' is not an address" -f $Url) }
+|    if ($u.Scheme -ne 'https') { return ("'{0}' is not https" -f $u.GetLeftPart([UriPartial]::Authority)) }
+|    if ($u.UserInfo) { return ("'{0}' carries a user name" -f $u.Host) }
+|    if (-not [string]::Equals($u.Host, $b.Host, [StringComparison]::OrdinalIgnoreCase) -or $u.Port -ne $b.Port) {
+|        return ("'{0}' is not the connector's own host ({1})" -f $u.Authority, $b.Authority)
+|    }
+|    ''
+|}
+|
+|function Resolve-SISentOnUrl {
+|    <#
+|        PURE. A connector's server answered -Url with "go to -Location" (301, 302, 303, 307, 308). @{ Url; Why }: Url = where the
+|        request may go next, only for a read and only on the same server (Test-SIHttpsSameOrigin); else '' and Why, for the user.
+|        No connector lets the web client go on by itself: the sign-in would go along.
+|    #>
+|    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Url, [AllowNull()][AllowEmptyString()][string]$Location = '')
+|    $from = [Uri]$Url; $to = $null
+|    if (-not "$Location".Trim() -or -not [Uri]::TryCreate($from, "$Location".Trim(), [ref]$to)) {
+|        return @{ Url = ''; Why = ("{0} sends the request on without a usable address. Nothing more was sent; check the address of the connector" -f $from.Authority) }
+|    }
+|    if (Test-SIHttpsSameOrigin -Url $to.AbsoluteUri -BaseUrl $Url) {
+|        return @{ Url = ''; Why = ("{0} sends the request on to another address, {1}://{2}. Nothing was sent there; if that is the right server, put it in as the address of the connector" -f $from.Authority, $to.Scheme, $to.Authority) }
+|    }
+|    if (@('GET', 'HEAD') -notcontains $Method.ToUpperInvariant()) {
+|        return @{ Url = ''; Why = ("{0} sends the request on to another page of its own ({1}), and data is not sent on. Check the address of the connector" -f $from.Authority, $to.AbsolutePath) }
+|    }
+|    @{ Url = $to.AbsoluteUri; Why = '' }
+|}
+'@ }
 $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = '85f58917a27d062d172cdbcf8bd79f5ab6fbd8baacdc10a4af4c4882a0efab69'; Text = @'
 |#Requires -Version 5.1
 |<#
@@ -5195,7 +5413,7 @@ $__siLauncherFiles['engine/_shared/SI-LaParts.ps1'] = @{ Sha256 = '85f58917a27d0
 |    [pscustomobject]$out
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304d9bb3617d4bd224c9bf14b4f1dbf126a5f26994a220aae268e699'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = 'fbd28fa2e8a393e2650ff94bf322a5969af5fa9ad7b3ea10712d7196d3ad133b'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SI -- publish rows to a Log Analytics custom table through the normal DCR path.
@@ -5213,6 +5431,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |if (-not (Get-Command -Name Invoke-SIArm -ErrorAction Ignore)) { . (Join-Path $PSScriptRoot './SI-AzRest.ps1') }
 |# framework ACA-WRITE-API-1: the write check Invoke-SILogIngestRequest runs, loaded unconditionally (review 3.1.91 L-d)
 |. (Join-Path $PSScriptRoot './SI-AcaWriteApi.ps1')
+|. (Join-Path $PSScriptRoot './SI-OutboundTrust.ps1')   # where a sign-in may go (Test-SITokenHost)
 |
 |function Initialize-SIIngestGlobals {
 |    <#
@@ -6176,6 +6395,10 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |             -Resource 'https://api.loganalytics.io/' -Auth $auth -MaxAttempts 3 -What 'Log Analytics query'
 |    $j = $r.Content | ConvertFrom-Json
 |    $tbl = @($j.tables)[0]
+|    # an answer Log Analytics cut is refused, as in every other read of it; the workspace has one of the two container log tables
+|    $cutBy = if ($j -and $j.PSObject.Properties['error']) { $j.error } else { $null }
+|    $v = Test-SILaAnswerWhole -ErrorObject $cutBy -Rows $(if ($tbl) { @($tbl.rows).Count } else { 0 }) -MayBeMissing 'ContainerAppConsoleLogs', 'ContainerAppConsoleLogs_CL', 'ContainerAppSystemLogs', 'ContainerAppSystemLogs_CL'
+|    if (-not $v.Whole) { throw (New-SILaCutAnswerError -Verdict $v -ErrorObject $cutBy) }
 |    if (-not $tbl) { return @() }
 |    $names = @(@($tbl.columns) | ForEach-Object { [string]$_.name })
 |    foreach ($row in @($tbl.rows)) {
@@ -6225,7 +6448,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    # -Missing: the columns whose values were NOT stored (column-lag: not known for this run -- Get-SIRunOutcome says them)
 |    param([Parameter(Mandatory)][string]$Table, [string[]]$Columns = @(), [Parameter(Mandatory)][string]$Message, [string]$Kind = 'incomplete',
 |          [string[]]$Missing = @())
-|    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
+|    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
 |    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = $Table; Columns = @($Columns); Message = $Message; Kind = $Kind; Missing = @($Missing | Where-Object { $_ }) })
 |}
 |
@@ -6285,7 +6508,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |
 |function Reset-SILogIngestNotes {
 |    <# At the start of a run: notes and pending column checks belong to ONE run. #>
-|    $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object]
+|    $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new()
 |    $global:SI_LogIngestNewColumns = @{}
 |}
 |
@@ -6304,6 +6527,9 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    $table = if ($TableName) { $TableName -replace '_CL$', '' } else { [string]$chg.Table }
 |    $tk = $table.ToLowerInvariant()
 |    $rcache = Get-SILogIngestRunCache
+|    # every column a table gained in this process, by name (the CI build asks it: Test-SICiPostGainedColumns)
+|    if (-not ($rcache.GainedColumns -is [hashtable])) { $rcache.GainedColumns = @{} }
+|    $rcache.GainedColumns[$tk] = @(@($rcache.GainedColumns[$tk]) + @($chg.Columns) | Where-Object { $_ } | Select-Object -Unique)
 |    # the probe before the post (Invoke-SILogNewColumnProbe): did a probe row confirm the table, and which columns did the
 |    # probe rows that were NOT stored lose? Both are taken here, ONCE, so every verdict below judges the union of the
 |    # probe rows' losses and the check's own (a key column lost on a probe row is a real loss whatever the check says).
@@ -6882,6 +7108,13 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    return [int][Math]::Min(60, [Math]::Pow(2, $Attempt))
 |}
 |
+|function Write-SILogRowsInDoubt {
+|    <# Azure's answer to a post got lost and the rows went again: they can stand twice, and the user reads it. Nothing for 0 rows. #>
+|    param([Parameter(Mandatory)][string]$Table, [long]$Rows)
+|    if ($Rows -le 0) { return }
+|    Write-Warning ("Log Analytics gave no answer to a post for {0}_CL, so its {1:N0} row(s) were sent again. They are there, and may be there twice." -f ($Table -replace '_CL$', ''), $Rows)
+|}
+|
 |function Invoke-SILogIngestRequest {
 |    <#
 |        One authenticated REST call with the retry rule (CLAUDE.md working rule 4):
@@ -6904,10 +7137,12 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |        [int]$MaxAttempts = 6,
 |        [string]$What = 'Azure Resource Manager request'
 |    )
-|    $refreshed = $false; $forceNext = $false
+|    $refreshed = $false; $forceNext = $false; $lost = 0
 |    # framework ACA-WRITE-API-1 (engine\_shared\SI-AzRest.ps1 Test-SIAcaWriteApiVersion): a write of a Container Apps job /
 |    # app below 2025-01-01 is refused BEFORE the call
 |    $acaWhy = Test-SIAcaWriteApiVersion -Method $Method -Uri $Uri; if ($acaWhy) { throw $acaWhy }
+|    # the token goes only to its own service's host, over https (a next page's address comes out of an answer)
+|    $hostWhy = Test-SITokenHost -Resource $Resource -Uri $Uri; if ($hostWhy) { throw ('{0} {1}' -f $What, $hostWhy) }
 |    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
 |        $token = Get-SILogIngestToken -Resource $Resource -Auth $Auth -ForceRefresh:$forceNext
 |        $forceNext = $false
@@ -6915,7 +7150,9 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |        if ($Headers) { foreach ($k in $Headers.Keys) { $h[$k] = $Headers[$k] } }
 |        $r = Invoke-SILogIngestHttp -Method $Method -Uri $Uri -Headers $h -Body $Body -ContentType $ContentType
 |        $code = [int]$r.StatusCode
-|        if ($code -ge 200 -and $code -lt 300) { return $r }
+|        # LostAnswers: how often no answer came before this one. The service can have taken what was sent then
+|        if ($code -ge 200 -and $code -lt 300) { if ($lost) { $r | Add-Member -NotePropertyName LostAnswers -NotePropertyValue $lost -Force }; return $r }
+|        if ($code -in 0, 408, 504) { $lost++ }
 |        if ($code -eq 404 -and $AllowNotFound) { return $null }
 |        if ($code -eq 401 -and -not $refreshed) { $refreshed = $true; $forceNext = $true; continue }
 |        $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
@@ -6963,10 +7200,13 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    <# Every item of an ARM list, following nextLink. #>
 |    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ApiVersion, [hashtable]$Auth)
 |    $items = New-Object 'System.Collections.Generic.List[object]'
+|    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
 |    $page = Invoke-SILogArm -Path $Path -ApiVersion $ApiVersion -Auth $Auth
-|    while ($page) {
+|    while ($true) {
+|        if ($null -eq $page -or -not $page.PSObject.Properties['value']) { throw ('Azure Resource Manager GET {0}: the answer has no list in it -- not read' -f ($Path -replace '\?.*$', '')) }
 |        foreach ($v in @($page.value)) { if ($null -ne $v) { [void]$items.Add($v) } }
 |        if ([string]::IsNullOrWhiteSpace([string]$page.nextLink)) { break }
+|        if (-not $asked.Add([string]$page.nextLink)) { throw ('Azure Resource Manager GET {0}: the same next page was given twice -- the list could not be read whole' -f ($Path -replace '\?.*$', '')) }
 |        $page = Invoke-SILogArm -Path ([string]$page.nextLink) -ApiVersion $ApiVersion -Auth $Auth
 |    }
 |    foreach ($i in $items) {
@@ -7579,8 +7819,9 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    Write-Host ''
 |    $h = @{}
 |    if ($State.Compress) { $h['Content-Encoding'] = 'gzip' }
-|    $null = Invoke-SILogIngestRequest -Method POST -Uri $State.Uri -Body ([byte[]]$payload) -ContentType 'application/json' -Headers $h `
+|    $answer = Invoke-SILogIngestRequest -Method POST -Uri $State.Uri -Body ([byte[]]$payload) -ContentType 'application/json' -Headers $h `
 |        -Resource 'https://monitor.azure.com/' -Auth $State.Auth -What 'Log Ingestion API request'
+|    if ($answer -and $answer.PSObject.Properties['LostAnswers']) { $State.InDoubt += $Rows.Count }
 |    $State.Posted += $Rows.Count
 |    $State.Bytes += [long]$rawBytes.Length
 |    $State.Batches++
@@ -7613,6 +7854,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    @'
 |param([string]$Uri, [byte[]]$Body, [hashtable]$Headers, [int]$MaxAttempts, $Gate)
 |$notes = New-Object 'System.Collections.Generic.List[string]'
+|$lost = 0
 |for ($attempt = 1; ; $attempt++) {
 |    while ($true) {
 |        $until = [long]$Gate['PauseUntil']; $now = [datetime]::UtcNow.Ticks
@@ -7621,7 +7863,8 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    }
 |    $r = Invoke-SILogIngestHttp -Method POST -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json'
 |    $code = [int]$r.StatusCode
-|    if ($code -ge 200 -and $code -lt 300) { return @{ Code = $code; Attempts = $attempt; Content = ''; Notes = $notes.ToArray() } }
+|    if ($code -ge 200 -and $code -lt 300) { return @{ Code = $code; Attempts = $attempt; Content = ''; Notes = $notes.ToArray(); Lost = $lost } }
+|    if ($code -in 0, 408, 504) { $lost++ }
 |    $transient = ($code -eq 0 -or $code -eq 408 -or $code -eq 429 -or $code -ge 500)
 |    if (-not $transient -or $attempt -ge $MaxAttempts) { return @{ Code = $code; Attempts = $attempt; Content = [string]$r.Content; Notes = $notes.ToArray() } }
 |    $wait = Get-SILogIngestRetryDelay -RetryAfter ([string]$r.RetryAfter) -Attempt $attempt
@@ -7674,7 +7917,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |        Uri = $null; Auth = $null; AuthText = ''; Compress = $true; Ratio = 1.0
 |        Pending = (New-Object 'System.Collections.Generic.List[byte[]]'); PendingBytes = 2L
 |        InFlight = (New-Object 'System.Collections.Generic.List[object]')
-|        Accepted = 0L; Dispatched = 0L; Confirmed = 0L; Bytes = 0L; SentBytes = 0L; Posts = 0; Split413 = 0; MaxSent = 0L
+|        Accepted = 0L; Dispatched = 0L; Confirmed = 0L; InDoubt = 0L; Bytes = 0L; SentBytes = 0L; Posts = 0; Split413 = 0; MaxSent = 0L
 |        Failed = $null; Pool = $null; Gate = [hashtable]::Synchronized(@{ PauseUntil = 0L; Retries = 0 }); Script = (Get-SILogIngestSenderWorkerScript)
 |    }
 |    if ($Degree -gt 1) {
@@ -7731,6 +7974,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    $code = [int]$r.Code
 |    if ($code -ge 200 -and $code -lt 300) {
 |        $Sender.Confirmed += $Batch.Rows.Count
+|        if ([int]$r.Lost -gt 0) { $Sender.InDoubt += $Batch.Rows.Count }
 |        $Sender.Bytes += [long]$Batch.Raw
 |        $Sender.SentBytes += [long]$Batch.Payload.Length
 |        if ($Batch.Payload.Length -gt $Sender.MaxSent) { $Sender.MaxSent = [long]$Batch.Payload.Length }
@@ -7892,11 +8136,12 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    try { Sync-SILogIngestSender -Sender $s }
 |    finally { Close-SILogIngestSender -TableName $TableName }
 |    if ($s.Confirmed -ne $s.Accepted) {
-|        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($s.Table + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $s.Confirmed, $s.Accepted, $s.Table) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$s.Confirmed; Limit = [long]$s.Accepted }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$s.Accepted }) -HeldCount ([long]$s.Accepted - [long]$s.Confirmed) }
+|        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($s.Table + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $s.Confirmed, $s.Accepted, $s.Table) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$s.Confirmed; Limit = [long]$s.Accepted }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$s.Accepted }) -HeldCount ([long]$s.Accepted - [long]$s.Confirmed) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
 |        throw ("Posted {0} of {1} row(s) to {2}_CL -- the other rows are UNKNOWN, not posted." -f $s.Confirmed, $s.Accepted, $s.Table)
 |    }
+|    Write-SILogRowsInDoubt -Table $s.Table -Rows $s.InDoubt
 |    if ([long]$s.Accepted -gt 0) { Invoke-SILogIngestGuardHeal -Table ($s.Table + '_CL') }
-|    [pscustomobject]@{ RowsPosted = $s.Confirmed; RowsHandedOver = $s.Accepted; Posts = $s.Posts; BytesPosted = $s.Bytes; BytesSent = $s.SentBytes; MaxBytesSent = $s.MaxSent; Retries = [int]$s.Gate['Retries']; Split413 = $s.Split413 }
+|    [pscustomobject]@{ RowsPosted = $s.Confirmed; RowsHandedOver = $s.Accepted; Posts = $s.Posts; BytesPosted = $s.Bytes; BytesSent = $s.SentBytes; MaxBytesSent = $s.MaxSent; Retries = [int]$s.Gate['Retries']; Split413 = $s.Split413; RowsInDoubt = [long]$s.InDoubt }
 |}
 |
 |function Send-SILogDataToSender {
@@ -8017,7 +8262,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    $state = @{
 |        Uri = ('{0}/dataCollectionRules/{1}/streams/{2}?api-version=2023-01-01' -f $endpoint.TrimEnd('/'), $immutableId, $stream)
 |        Auth = $auth; Compress = [bool]$EnableCompression; MaxBytes = $MaxPayloadBytes; Ratio = 1.0
-|        Posted = 0; Bytes = 0L; Batches = 0; Total = $total; Table = $TableName; AuthText = $authText
+|        Posted = 0; InDoubt = 0L; Bytes = 0L; Batches = 0; Total = $total; Table = $TableName; AuthText = $authText
 |    }
 |    if ($sender) {
 |        $sender.Uri = $state.Uri; $sender.Auth = $auth; $sender.AuthText = $authText; $sender.Compress = [bool]$EnableCompression
@@ -8026,6 +8271,7 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |    }
 |    $batch = New-Object 'System.Collections.Generic.List[byte[]]'
 |    $batchBytes = 2
+|    try {
 |    foreach ($row in $Data) {
 |        $b = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Depth 100 -InputObject $row -Compress))
 |        if (-not $state.Compress -and ($b.Length + 2) -gt $MaxPayloadBytes) {
@@ -8041,14 +8287,22 @@ $__siLauncherFiles['engine/_shared/SI-LogIngest.ps1'] = @{ Sha256 = '1f37557b304
 |        [void]$batch.Add($b); $batchBytes += $add
 |    }
 |    if ($batch.Count -gt 0) { Send-SILogIngestBatch -Rows $batch -State $state }
+|    } catch {
+|        # a part was refused after others were taken: the table holds a part of the rows -- how many is said, and it is a guard event
+|        if ([long]$state.Posted -le 0) { throw }
+|        $why = $_.Exception.Message
+|        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
+|        throw ("{0} -- posted {1} of {2} row(s) to {3}_CL; the other rows are UNKNOWN, not posted." -f $why, $state.Posted, $total, $TableName)
+|    }
 |    if ($state.Posted -ne $total) {
 |        # #277: the short count is a guard trip -- mailed and reported (never instead of the throw)
-|        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) }
+|        if (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore) { $null = Send-SIGuardEvent -GuardId 'ingest.rows.short-count' -Outcome 'refused' -Subject ($TableName + '_CL') -Detail ("Log Analytics accepted {0} of {1} row(s) for {2}_CL." -f $state.Posted, $total, $TableName) -Values @(@{ Name = 'rowsPosted'; Label = 'Rows accepted'; Measured = [long]$state.Posted; Limit = [long]$total }, @{ Name = 'rowsGiven'; Label = 'Rows sent'; Measured = [long]$total }) -HeldCount ([long]$total - [long]$state.Posted) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
 |        throw ("Posted {0} of {1} row(s) to {2}_CL -- the other rows are UNKNOWN, not posted." -f $state.Posted, $total, $TableName)
 |    }
+|    Write-SILogRowsInDoubt -Table $TableName -Rows $state.InDoubt
 |    if ([long]$total -gt 0) { Invoke-SILogIngestGuardHeal -Table ($TableName + '_CL') }
 |    # BytesPosted: the uncompressed JSON bytes of the rows posted -- a caller that posts in parts sizes its next part from it
-|    return [pscustomobject]@{ StatusCode = 204; RowsPosted = $state.Posted; BytesPosted = $state.Bytes; Batches = $state.Batches; Table = ($TableName + '_CL'); Stream = $stream }
+|    return [pscustomobject]@{ StatusCode = 204; RowsPosted = $state.Posted; BytesPosted = $state.Bytes; Batches = $state.Batches; Table = ($TableName + '_CL'); Stream = $stream; RowsInDoubt = [long]$state.InDoubt }
 |}
 '@ }
 $__siLauncherFiles['auth/Find-SICertificate.ps1'] = @{ Sha256 = '3778fc328c239b499738360e6b4fb31eb3109db39c3a9a9d8f5a02a228ad58d8'; Text = @'
@@ -8230,7 +8484,7 @@ $__siLauncherFiles['auth/Find-SICertificate.ps1'] = @{ Sha256 = '3778fc328c239b4
 |    return [pscustomobject]@{ Thumbprint = [string]$cert.Thumbprint; PfxPath = $pfxPath }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = 'cc409838d63dd7e222ef9ca45187a41cdb6a20de62f8ef78e018a1f7e907ba0c'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '7a523faa3d9aab37d40c52ba2b0486187e9192432530ab22326f76b2547cc49e'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- WHAT KIND OF FAILURE WAS IT: one error class per failed run, for the telemetry `run` record.
@@ -8657,6 +8911,8 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = 'cc409838d6
 |    # 'unknown'): mail switched on but not set up -- Invoke-RiskAnalysis.ps1's "MAIL PRE-FLIGHT FAILED" / "SMTP PRE-FLIGHT
 |    # FAILED". The install's configuration (its words name a mailbox / server that may read like anything else): first here
 |    if ($t -match '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b') { return 'config-missing' }
+|    # the ticket step has no connector to write to (si-cmdb-0704)
+|    if ($t -match (Get-SIOwnWarningPatternsState).NoTicketList) { return 'config-missing' }
 |    if ($t -match '(?i)SecurityInsight Pro: .*settings database|in the settings database are not valid|settings documents could not be prepared') { return 'settings-error' }
 |    if ($t -match '(?i)\blicen[cs]e\b.*\b(invalid|not valid|expired|signature verification FAILED|tampered|no entitlement|not readable|could not be read|does not include feature|names no SecurityInsight Pro edition|does not list it)\b|no \.(pimlicense|silicense|aitlicense)|not an AutomateIT licence|signature verification FAILED.*licensing key') { return 'licence-invalid' }
 |
@@ -8762,6 +9018,7 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = 'cc409838d6
 |          LaAnswerTooLarge        Log Analytics' own refusal of an answer for its size (not SI's sentence: the service's code,
 |                                  kept here so the classifier, the run fault codes and the data sync's retry read ONE pattern)
 |          StepEvicted             the pipeline's sentence for a step whose container Azure stopped (Get-SIJobFlowEvictedText)
+|          NoTicketList            the ticket step of an install that has no connector to write to (Invoke-SIVulnLoop.ps1)
 |    #>
 |    if ($null -eq $script:SIOwnWarningPatterns) { $script:SIOwnWarningPatterns = [pscustomobject]@{
 |        UpstreamPartial        = '(?i)\bbuilt on incomplete profile data\b|\bpartial snapshot -- '
@@ -8773,6 +9030,7 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = 'cc409838d6
 |        OneAssetTooLarge       = '(?i)\bone asset has more rows than one answer of Log Analytics can hold\b'
 |        LaAnswerTooLarge       = '(?i)E_QUERY_RESULT_SET_TOO_LARGE|\b0x80DA0003\b'
 |        StepEvicted            = '(?i)\bAzure stopped the step''s container while it ran\b'
+|        NoTicketList           = '(?i)\bthe vulnerability tickets have no list to be written to\b'
 |    } }
 |    $script:SIOwnWarningPatterns
 |}
@@ -8873,7 +9131,7 @@ $__siLauncherFiles['engine/_shared/SI-KqlError.ps1'] = @{ Sha256 = 'f293cec59420
 |    return $false
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-SqlRetry.ps1'] = @{ Sha256 = '86f8278d1a1619b68c794c8e7480248a85f19d38c073498d490bca164fe8fb64'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-SqlRetry.ps1'] = @{ Sha256 = '7d02cd5166c5a708897b43ceebaa592ecf7577e03e2865962ef5f57aac12b8f6'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- THE ONE SQL CONNECTION RETRY (owner 2026-10-22: "why not use shared everywhere" / "stability is prio
@@ -8978,19 +9236,31 @@ $__siLauncherFiles['engine/_shared/SI-SqlRetry.ps1'] = @{ Sha256 = '86f8278d1a16
 |    $false
 |}
 |
+|function Test-SISqlDeadlockLost {
+|    <# PURE and SELF-CONTAINED. Did this statement lose a deadlock (SQL error 1205, by its number)? SQL then rolled all of it back. #>
+|    param([AllowNull()]$ErrorRecord)
+|    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+|    while ($ex) {
+|        if ($ex -is [System.Data.SqlClient.SqlException]) { foreach ($er in @($ex.Errors)) { if ([int]$er.Number -eq 1205) { return $true } } }
+|        try { if ($ex.Data -and $ex.Data.Contains('SISqlNumbers') -and @($ex.Data['SISqlNumbers'] | ForEach-Object { [string]$_ }) -contains '1205') { return $true } } catch { }
+|        $ex = $ex.InnerException
+|    }
+|    $false
+|}
+|
 |function Invoke-SISqlWriteUnit {
 |    <#
 |        ONE write of a settings table (cfg.Setting, Document, ItemOverride, Connector) through a store's seam (-Invoke: sql, params,
 |        mode). THE CALLER SAYS BY CALLING THIS that its batch is one unit: one EXEC of cfg.SettingSet, or one transaction the batch
 |        itself begins and ends with XACT_ABORT ON -- so a failure rolled ALL of it back. The batch text is never judged here.
-|        Refused by the history (13535, Test-SISqlHistoryRace) = the WHOLE unit is run again, 3 times in all, after a short random
+|        Refused by the history (13535, Test-SISqlHistoryRace) or lost to a deadlock (1205, Test-SISqlDeadlockLost) = the WHOLE unit is run again, 3 times in all, after a short random
 |        pause: it then begins after the other write, and the version check inside it is made again. Every other failure, and the
 |        third refusal, is thrown as it came. Never for a batch inside a transaction the caller holds open (mode 'transaction').
 |    #>
 |    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, $Params, [ValidateSet('reader', 'nonquery', 'scalar')][string]$Mode = 'nonquery')
 |    for ($attempt = 1; ; $attempt++) {
 |        try { & $Invoke $Sql $Params $Mode; return }
-|        catch { if ($attempt -ge 3 -or -not (Test-SISqlHistoryRace $_)) { throw } }
+|        catch { if ($attempt -ge 3 -or -not ((Test-SISqlHistoryRace $_) -or (Test-SISqlDeadlockLost $_))) { throw } }
 |        Start-Sleep -Milliseconds (Get-Random -Minimum (50 * $attempt) -Maximum (400 * $attempt))
 |    }
 |}
@@ -9111,11 +9381,18 @@ $__siLauncherFiles['engine/_shared/SI-SqlRetry.ps1'] = @{ Sha256 = '86f8278d1a16
 |            # failed open then threw "not recognized", hid the real SQL error and lost the retry. The same rules as those two.
 |            $msgText = [string]$_.Exception.Message
 |            $notYet = [bool]($msgText -match '(?i)Login failed|\b18456\b|\b40615\b|is not allowed to access the server')
+|            # a database that lets nobody in for a moment (4060) says "The login failed" too: its number decides, not its words
+|            $ex = $_.Exception
+|            while ($ex) {
+|                if ($ex -is [System.Data.SqlClient.SqlException] -and (@([int]$ex.Number) + @(foreach ($er in @($ex.Errors)) { [int]$er.Number })) -contains 4060) { $notYet = $false; break }
+|                $ex = $ex.InnerException
+|            }
 |            $transient = $false
 |            if (-not $notYet) {
 |                $ex = $_.Exception
 |                while ($ex) {
 |                    if ($ex -is [System.Data.SqlClient.SqlException] -and @(40613, 40197, 40501, 49918, 49919, 49920, 4060, 10928, 10929, -2, 258) -contains [int]$ex.Number) { $transient = $true; break }
+|                    if ($ex -is [System.Data.SqlClient.SqlException] -and @(foreach ($er in @($ex.Errors)) { [int]$er.Number }) -contains 4060) { $transient = $true; break }
 |                    $ex = $ex.InnerException
 |                }
 |                if (-not $transient) { $transient = [bool]($msgText -match 'is not currently available|Please retry the connection later|too busy|try again') }
@@ -10259,7 +10536,7 @@ $__siLauncherFiles['setup/_shared/SI-SetupSignIn.ps1'] = @{ Sha256 = 'f833df3adb
 |    Clear-SISetupHandoff
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b44486177790495b6903a77f5a53f91f7acf034aa452ca5eb8e87f39575'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = '7801f47d6f99a8d3870e02a0800dc65f3a2d8e85ef8b7f40a0559cf3f11035e5'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- UPDATES FROM INVARDIA (#240). The client side of Invardia's frozen update contract v1 (owner
@@ -10287,8 +10564,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        all (SI-InvardiaRetry.ps1, framework rule 2026-12-04: invardia.com answers 503 while it deploys); then as above. A
 |        Retry-After above 120 s, or unreadable, is not waited for: the answer decides at once (429 -> waiting; the next scheduled check asks)
 |    THE RING IS SECURITYINSIGHT'S (framework UPDATE-1.7, operator 2026-10-06: "Solution (si, pim) decides WHAT version and
-|      WHICH Ring to release in updates, Invardia relays only"): the pull carries this environment's OWN ring -- the ring
-|      recorded for the install (cfg.InstallState 'Ring', #308; DATA-SI3-B011: never the job's environment). With no ring known, NO pull is
+|      WHICH Ring to release in updates, Invardia relays only"): a Pro pull carries the ring Invardia has on record for this install
+|      (Resolve-SIInvardiaRingAuthority below); DATA-SI3-B011: never the job's environment. With no ring known, NO pull is
 |      made and the result says why (Action 'off'). Invardia answers with what SI released to that ring.
 |    VERIFY before anything is used:
 |      * the signature: RS256 (RSASSA-PKCS1-v1_5, SHA-256) over the base64-DECODED manifest bytes (UPDATE-1.2), against the TRUSTED
@@ -10438,7 +10715,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |    <# PURE. Why no Pro pull is made when this environment has no update ring (UPDATE-1.7), in plain words. #>
 |    param([AllowNull()]$Ring)
 |    $what = if ($null -ne $Ring -and "$Ring".Trim()) { "'$Ring' is not 0, 1, 2 or 3" } else { 'none is set' }
-|    "this environment has no update ring ($what) -- SecurityInsight decides which ring an environment is in, so no update is asked for until one is set: 'Update ring' on the Settings page, or setup\Set-SIInstallRing.ps1 -Ring <0-3>"
+|    "this environment has no update ring ($what) -- no update is asked for until one is set. Pro: Invardia sets it, ask Invardia. Community: 'Update ring' on the Settings page, or setup\Set-SIInstallRing.ps1 -Ring <2 or 3>"
 |}
 |
 |function ConvertFrom-SIInvardiaBase64 {
@@ -10729,6 +11006,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |function Invoke-SIInvardiaUpdateHttp {
 |    <#
 |        One POST with a JSON body and, when given, the install key in its header (-KeyHeader; the key claim sends none).
+|        It never follows an answer that sends it on (3xx = the status): the key would go to that server too.
 |        Returns @{ Status (0 = no answer); Body; RetryAfter; RetryAfterHeader (the header as sent, for Invoke-SIInvardiaRetry);
 |        Error }; never throws. Headers are not part of exception text, and the error text is scrubbed anyway.
 |    #>
@@ -10741,7 +11019,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |    if ($InstallKey) { $h[$KeyHeader] = $InstallKey }
 |    $h = Add-SIInvardiaInstallIdHeader -Headers $h -InstallId $InstallId
 |    try {
-|        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $h -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+|        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $h -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop
 |        $content = $r.Content; if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
 |        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$content; RetryAfter = 0; RetryAfterHeader = ''; Error = '' }
 |    } catch {
@@ -10893,8 +11171,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        $key = "$key".Trim()
 |        if (-not $key) { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason ("no Invardia install key in the install's Key Vault ({0}) -- the updater claims one on its next run" -f $script:SIInvardiaUpdateSecretKey)) }
 |        if (-not (Test-SIInvardiaInstallKeyFormat $key)) { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason ("the Invardia install key in {0} is not an install key (it must start with inv-)" -f $script:SIInvardiaUpdateSecretKey)) }
-|        $lic = $Licence
-|        if (-not "$lic".Trim() -and $Seams['ReadSecret']) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = '' } }
+|        $lic = $Licence; $licUnread = ''   # a licence that could not be read is told as that, never as none
+|        if (-not "$lic".Trim() -and $Seams['ReadSecret']) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = ''; $licUnread = ("$($_.Exception.Message)" -split "`n")[0].Trim() } }
+|        if ($licUnread) { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason ("the SecurityInsight Pro licence could not be read from the install's Key Vault ({0}) -- updates from Invardia need it, so nothing was asked; the next run reads it again" -f $licUnread)) }
 |        if (-not "$lic".Trim()) { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason 'no SecurityInsight Pro licence is installed -- updates from Invardia need one') }
 |        $ringN = ConvertTo-SIInvardiaPullRing $Ring
 |        if ($ringN -lt 0) { return (New-SIInvardiaManifestResult -Kind $Kind -Action 'off' -Reason (Get-SIInvardiaNoRingReason -Ring $Ring)) }
@@ -10970,17 +11249,17 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |# ---- RING-AUTHORITY-1 (framework; owner decision 2026-11-30 "Invardia's record (Recommended)") ----------------------------
 |# The ring a PRO install runs is Invardia's RECORD of it -- the same rule as PIM (Resolve-PimInvardiaRingAuthority) and EPS
 |# (Resolve-EpsUpdateRing). The updater asks POST /head WITHOUT a ring; Invardia answers for the recorded ring and names it.
-|# The install's own ring (cfg 'Ring' / the Update ring setting) is used ONLY when: Invardia cannot be
-|# reached (no answer / a timeout, 408, a 5xx other than 503), /head answers 409 noRingOnRecord, or an OLDER Invardia answers
-|# 422 { fields: ['ring'] } -- then the call is made again WITH the own ring and that ring is kept for the run. A 503 or 429
+|# ONE RING (decided December 2026): Invardia cannot be reached (no answer / a timeout, 408, a 5xx other than 503) = the LAST ring
+|# Invardia gave this install, never the install's own setting; it never gave one = nothing is asked. No ring on record (409
+|# noRingOnRecord, or 422 { fields: ['ring'] }) = nothing is asked either: the install keeps the version it has and says so. A 503 or 429
 |# that UPDATE-RETRY-AFTER-1 gave up on is BUSY: this check is given up -- no repeat, no manifest pull, no further Invardia call
 |# (the same EFFECT as PIM-InvardiaUpdate.ps1, "a check already met a 503 / 429 makes no further Invardia call"; but where PIM
 |# labels a busy 503 'own', SI reports NO ring for the run and keeps the last ringSource, and SI records the check as
 |# 'waiting' where PIM records it as failed). Only a Retry-After Invardia SENT is said (RetryAfter; none = 0, never a guessed
 |# default) and no wait is stored: the next scheduled check asks again (UPDATE-RETRY-AFTER-1). 401 / 403 /
 |# 404 / any other refusal: nothing is pulled, never the own ring. A 200 without a usable ring (ring missing, not a JSON whole number
-|# 0-3) is MALFORMED: nothing ring-dependent changes this run, no fallback, no second call; said, asked again next run. The
-|# repeat with the own ring counts refusals exactly as the first call. The anonymous Community route is out of scope.
+|# 0-3) is MALFORMED: nothing ring-dependent changes this run, no fallback, no second call; said, asked again next run.
+|# The anonymous Community route is out of scope: it keeps its own choice.
 |function Get-SIInvardiaHeadUri {
 |    <# PURE. The head call's address beside the manifest address the install uses: <...>/securityinsight/head. #>
 |    param([Parameter(Mandatory)][string]$ManifestUri)
@@ -11006,26 +11285,27 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |
 |function Resolve-SIInvardiaRingAuthority {
 |    <#
-|        RING-AUTHORITY-1: the ring THIS run pulls for. NEVER throws. -OwnRing: the install's own ring (0-3, or $null / not a ring
-|        = none). -Seams.HeadHttp { param($Uri, $Body, $InstallKey, $KeyHeader, $InstallId) } -> @{ Status; Body; RetryAfter;
+|        RING-AUTHORITY-1: the ring THIS run pulls for. NEVER throws. -LastRing: the last ring Invardia gave this install (0-3, or
+|        $null / not a ring = it never gave one). -OwnRing: the install's own ring -- only said in the line, never used. -Seams.HeadHttp { param($Uri, $Body, $InstallKey, $KeyHeader, $InstallId) } -> @{ Status; Body; RetryAfter;
 |        RetryAfterHeader; Error } (default Invoke-SIInvardiaUpdateHttp), through Invoke-SIInvardiaRetry (-Seams.RetrySleep).
-|        Returns @{ Ring (0-3 or $null = no usable ring); RingSource ('record' | 'own' | ''); Refused; Malformed; Busy;
+|        Returns @{ Ring (0-3 or $null = no usable ring); RingSource ('record' | ''); Refused; NoRecord; Malformed; Busy;
 |        RetryAfter (the seconds Invardia's Retry-After asked to wait on a busy answer; 0 = none was sent); Calls; Asked; Line }. Refused / Malformed /
-|        Busy: nothing is pulled this run and the own ring is NOT used (Ring $null, source ''). No install key / no licence /
-|        not asked = the own ring, as when Invardia cannot be reached (Asked $false). Line: plain words -- it reaches the
+|        Busy: nothing is pulled this run (Ring $null, source ''). NoRecord (with Refused): Invardia said that it has no ring for this
+|        install. No install key / no licence / not asked = as when Invardia cannot be reached (Asked $false; without a last ring also
+|        NotAsked: no failure of the update). Line: plain words -- it reaches the
 |        Updates panel and the run record (no "head check", no "own ring" jargon).
 |    #>
 |    param([System.Collections.IDictionary]$Seams = @{}, [Parameter(Mandatory)][string]$HeadUri, [string]$KeyHeader,
 |          [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Licence = '',
-|          [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()]$OwnRing = $null, [int]$TimeoutSec = 30,
+|          [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()]$OwnRing = $null, [AllowNull()]$LastRing = $null, [int]$TimeoutSec = 30,
 |          [ValidateRange(1, 3)][int]$MaxAttempts = 3,
-|          # #1722 (framework UPDATE-1.6 (g)): updates switched off -- both head bodies carry featureUpdatesOff: true and -RunningVersion;
+|          # #1722 (framework UPDATE-1.6 (g)): updates switched off -- the head body carries featureUpdatesOff: true and -RunningVersion;
 |          # Invardia then answers version null when no security release waits (NothingToInstall). No readable running version = no
 |          # call at all (Refused, NotAsked, said in one line)
 |          [switch]$FeatureUpdatesOff, [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
 |    $own = ConvertTo-SIInvardiaPullRing $OwnRing
-|    $ownTxt = if ($own -ge 0) { "this installation's own update ring setting ($own)" } else { "this installation's own update ring setting (none is set)" }
-|    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = ''
+|    $last = ConvertTo-SIInvardiaPullRing $LastRing
+|    $res = [ordered]@{ Ring = $null; RingSource = ''; Refused = $false; NoRecord = $false; Malformed = $false; Busy = $false; RetryAfter = 0; Calls = 0; Asked = $false; Line = ''
 |                       NotAsked = $false; NothingToInstall = $false }
 |    $offRv = ConvertTo-SIInvardiaRunningVersion $RunningVersion
 |    if ($FeatureUpdatesOff -and -not $offRv) {
@@ -11033,13 +11313,15 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        $res.Line = 'update ring: Invardia was not asked -- updates are switched off and the version this install runs could not be read, so no security release can be asked for; nothing is installed this run'
 |        return [pscustomobject]$res
 |    }
-|    # the head body: { kind, licence [, ring] } -- with updates off also { featureUpdatesOff: true, runningVersion }
-|    $headBody = { param($withRing)
+|    # the head body: { kind, licence }, never a ring -- with updates off also { featureUpdatesOff: true, runningVersion }
+|    $headBody = {
 |        $hb = [ordered]@{ kind = 'code'; licence = [string]$lic }
-|        if ($null -ne $withRing) { $hb['ring'] = [int]$withRing }
 |        if ($FeatureUpdatesOff) { $hb['featureUpdatesOff'] = $true; $hb['runningVersion'] = $offRv }
 |        $hb | ConvertTo-Json -Compress }
-|    $useOwn = { param($why) $res.RingSource = 'own'; $res.Ring = $(if ($own -ge 0) { $own } else { $null }); $res.Line = "update ring: $why -- this run uses $ownTxt" }
+|    # Invardia did not say it this time: the last ring it gave; it never gave one = nothing is asked (what is not known never gives more)
+|    $useLast = { param($why)
+|        if ($last -ge 0) { $res.Ring = $last; $res.RingSource = 'record'; $res.Line = "update ring: $why -- this run uses ring $last, the last one Invardia gave this installation" }
+|        else { $res.Refused = $true; if (-not $res.Asked) { $res.NotAsked = $true }; $res.Line = "update ring: $why, and it has not given this installation an update ring before -- no update is asked for, and the installed version stays; it is checked again on the next run" } }
 |    $noUpd = 'no update this run; it is checked again on the next run'
 |    # the Retry-After Invardia SENT with the answer given up on, in seconds; 0 = none sent -- never a guessed default
 |    # (UPDATE-RETRY-AFTER-1): no Retry-After = this check is given up and the next run asks again
@@ -11062,9 +11344,9 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        if (-not $key -and $Seams['ReadSecret']) { try { $key = "$(& $Seams.ReadSecret $script:SIInvardiaUpdateSecretKey)".Trim() } catch { $key = '' } }
 |        $lic = $Licence
 |        if (-not "$lic".Trim() -and $Seams['ReadSecret']) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = '' } }
-|        if (-not (Test-SIInvardiaInstallKeyFormat $key)) { & $useOwn "Invardia was not asked for this installation's update ring (no install key)"; return [pscustomobject]$res }
-|        if (-not "$lic".Trim()) { & $useOwn "Invardia was not asked for this installation's update ring (no licence)"; return [pscustomobject]$res }
-|        if ($HeadUri -notmatch '^https://[^/\s]+/') { & $useOwn "Invardia was not asked for this installation's update ring (the update address is not https)"; return [pscustomobject]$res }
+|        if (-not (Test-SIInvardiaInstallKeyFormat $key)) { & $useLast "Invardia was not asked for this installation's update ring (no install key)"; return [pscustomobject]$res }
+|        if (-not "$lic".Trim()) { & $useLast "Invardia was not asked for this installation's update ring (no licence)"; return [pscustomobject]$res }
+|        if ($HeadUri -notmatch '^https://[^/\s]+/') { & $useLast "Invardia was not asked for this installation's update ring (the update address is not https)"; return [pscustomobject]$res }
 |        $http = if ($Seams['HeadHttp']) { $Seams['HeadHttp'] } else { { param($u, $b, $k, $hn, $id) Invoke-SIInvardiaUpdateHttp -Uri $u -Body $b -InstallKey $k -KeyHeader $hn -InstallId $id -TimeoutSec $TimeoutSec } }
 |        $iid = ConvertTo-SIInvardiaInstallId $InstallId
 |        # one head call (asked again on 503 / 429 by UPDATE-RETRY-AFTER-1); $siHeadCount counts every attempt and remembers
@@ -11078,13 +11360,13 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        # the reason text Invardia sent, scrubbed and at most 300 characters (as Request-SIInvardiaManifest)
 |        $errOf = { param($jj) $t = ''; if ($jj -and -not ($jj -is [string]) -and -not ($jj -is [ValueType]) -and $jj.PSObject.Properties['error']) { $t = "$($jj.error)".Trim() }; $t = Hide-SIInvardiaSecret $t -Secret $key; if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }; $t }
 |        $res.Asked = $true
-|        $h = & $call (& $headBody $null)
+|        $h = & $call (& $headBody)
 |        $res.Calls = $siHeadCount.N
 |        $st = [int]$h.Status
 |        $j = $null; if ("$($h.Body)".Trim()) { try { $j = "$($h.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null } }
 |        $bErr = & $errOf $j
 |        $bFields = @(); try { if ($j -and $j.PSObject.Properties['fields']) { $bFields = @($j.fields | ForEach-Object { if ($_ -is [string]) { $_ } elseif ($_.PSObject.Properties['field']) { "$($_.field)" } elseif ($_.PSObject.Properties['name']) { "$($_.name)" } }) } } catch { $bFields = @() }
-|        $repeat = $false; $why = ''
+|        $why = ''
 |        # UPDATE-RETRY-AFTER-1: a 503 / 429 the retry gave up on -- or any later answer in this check that is not a success --
 |        # is BUSY: no further Invardia call (no repeat, no manifest pull; the same effect as PIM). Unlike PIM, which labels a
 |        # busy 503 'own', SI reports no ring and keeps the last ringSource; the check is recorded 'waiting', never failed. A
@@ -11107,13 +11389,17 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |            $res.Line = "update ring: Invardia's update service did not name a valid update ring for this installation ($($p.Kind)): $noUpd"
 |            return [pscustomobject]$res
 |        }
-|        elseif ($st -eq 409 -and $bErr -eq 'noRingOnRecord') { $why = 'Invardia has no update ring recorded for this installation yet (HTTP 409)'; $repeat = $true }
-|        elseif ($st -eq 422 -and ($bFields -contains 'ring')) { $why = "this version of Invardia's update service asks the installation for its update ring (HTTP 422)"; $repeat = $true }
+|        elseif (($st -eq 409 -and $bErr -eq 'noRingOnRecord') -or ($st -eq 422 -and ($bFields -contains 'ring'))) {
+|            # no ring on record: never the own ring, no second call -- the version stays, and that is said until Invardia sets one
+|            $res.Refused = $true; $res.NoRecord = $true
+|            $res.Line = "update ring: Invardia has no update ring on record for this installation (HTTP $st) -- no update is asked for, and the installed version stays. Ask Invardia to set the update ring; it is checked again on the next run"
+|            return [pscustomobject]$res
+|        }
 |        elseif ($st -eq 0 -or $st -eq 408 -or $st -ge 500) {
 |            # no answer (a timeout, a network error), 408 or a 5xx other than a 503 the retry gave up on: Invardia not reached --
 |            # RING-AUTHORITY-1 4(c), the same split as PIM
 |            $why = if ($st -eq 0) { 'Invardia could not be reached' } else { "Invardia's update service answered HTTP $st" }
-|            & $useOwn $why
+|            & $useLast $why
 |            return [pscustomobject]$res
 |        }
 |        else {
@@ -11121,30 +11407,6 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st$(if ($bErr) { ": $bErr" })): $noUpd"
 |            return [pscustomobject]$res
 |        }
-|        # 409 noRingOnRecord / 422 [ring]: asked again WITH the own ring (the older contract) -- none set = nothing to ask with
-|        if ($own -lt 0) { & $useOwn $why; return [pscustomobject]$res }
-|        $h2 = & $call (& $headBody $own)
-|        $res.Calls = $siHeadCount.N
-|        $st2 = [int]$h2.Status
-|        if ($siHeadCount.Busy -and -not ($st2 -ge 200 -and $st2 -lt 300)) {
-|            # a 503 / 429 on the repeat is busy too: given up, never the own ring
-|            $res.Busy = $true; $res.RetryAfter = & $waitOf $h2
-|            $res.Line = & $busyLine $st2 'asked again with this installation''s own update ring setting'
-|            return [pscustomobject]$res
-|        }
-|        # the repeat counts refusals exactly as the first call: anything that is not 2xx and not "Invardia not reached" (0, 408,
-|        # 5xx) is a refusal -- 404 and a second 409 / 422 included; nothing is pulled
-|        if (-not (($st2 -ge 200 -and $st2 -lt 300) -or $st2 -eq 0 -or $st2 -eq 408 -or $st2 -ge 500)) {
-|            $res.Refused = $true
-|            $res.Line = "update ring: Invardia's update service did not confirm this installation's update ring (HTTP $st2, asked again with this installation's own update ring setting): $noUpd"
-|            return [pscustomobject]$res
-|        }
-|        & $useOwn $why
-|        if ($FeatureUpdatesOff -and $st2 -eq 200) {
-|            $j2 = $null; try { $j2 = "$($h2.Body)" | ConvertFrom-Json -ErrorAction Stop } catch { $j2 = $null }
-|            if ($j2 -and -not ($j2 -is [ValueType]) -and -not ($j2 -is [string]) -and $j2.PSObject.Properties['version'] -and $null -eq $j2.version) { $res.NothingToInstall = $true }
-|        }
-|        [pscustomobject]$res
 |    } catch {
 |        # a fault inside this check is doubt: nothing ring-dependent changes this run (never the own ring)
 |        $res.Ring = $null; $res.RingSource = ''; $res.Refused = $true
@@ -11236,6 +11498,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |                hold = ''; nextTryUtc = $null
 |                # (templates) the fingerprint of a release's template change that waits for an Admin while its code rolled ('' = none)
 |                pendingFingerprint = ''
+|                # (templates) the release whose code is installed but whose templates could not be written ('' = none): only they are tried again
+|                owedVersion = ''
 |                # (code) #1406: the version an update stopped part-way is finished for, and how many runs tried it ('' = none)
 |                # #1735: the release is installed, this later step of its update did not finish ('' = all done)
 |                unfinished = ''
@@ -11379,7 +11643,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        }
 |        return ($o | ConvertTo-Json -Compress -Depth 4)
 |    }
-|    foreach ($max in 90, 50, 20, 0) {
+|    # (the longest that fits: a hold names the step somebody has to do, and that must be readable in it)
+|    foreach ($max in 160, 120, 90, 50, 20, 0) {
 |        $short = { param($t) $t = "$t"; if ($t.Length -gt $max) { if ($max -le 3) { '' } else { $t.Substring(0, $max - 3) + '...' } } else { $t } }
 |        $c = [ordered]@{ source = $State.source; lastCheckUtc = (& $iso $State.lastCheckUtc) }
 |        # RING-AUTHORITY-1 4(d): where the last run's ring came from -- the heartbeat sends it as Update.ringSource (only these
@@ -11671,7 +11936,10 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        }
 |        $lic = $Licence
 |        if (-not $Community) {
-|            if (-not "$lic".Trim()) { try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) } catch { $lic = '' } }
+|            if (-not "$lic".Trim()) {
+|                try { $lic = [string](& $Seams.ReadSecret $script:SIInvardiaUpdateSecretLicence) }
+|                catch { return (& $out 'off' ("the SecurityInsight Pro licence could not be read from the install's Key Vault ({0}) -- an install key is claimed with the licence; the next run reads it again" -f ("$($_.Exception.Message)" -split "`n")[0].Trim())) }
+|            }
 |            if (-not "$lic".Trim()) { return (& $out 'off' 'no SecurityInsight Pro licence is installed -- an install key is claimed with the licence') }
 |        }
 |
@@ -12561,7 +12829,7 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaUpdate.ps1'] = @{ Sha256 = 'd3de6b
 |        Line = $(if ($same) { 'Invardia recorded the changed components: {0}' -f $(if ($got.Count -gt 5) { '{0} ids' -f $got.Count } else { $got -join ',' }) } else { 'WARNING: Invardia recorded other changed components than were sent (sent {0}, recorded {1})' -f ($want -join ','), ($got -join ',') }) }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '9817b4a05b6021c91c6cd3bb75e61d25587364f0889a86801136e6f4270fe917'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '48f53efd7a9c832e00394974d7833b6fb5392f0e961f61634e18a05cacf753b3'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- THE INSTALL'S LASTING ID ON ITS CALLS TO INVARDIA (Invardia S16, agreed 2026-11-01; the same contract
@@ -12621,6 +12889,8 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '981
 |    [pscustomobject]@{ First = $first; Newest = $(if ($sorted.Count) { [string]$sorted[-1].Value } else { $null }); Count = $sorted.Count }
 |}
 |
+|. (Join-Path $PSScriptRoot 'SI-OutboundTrust.ps1')   # Test-SINextPage
+|
 |function Get-SIInvardiaKvInstallIdVersions {
 |    <#
 |        The versions of a Key Vault secret over REST (engine\_shared\SI-AzRest.ps1, the run's own sign-in): GET
@@ -12631,14 +12901,21 @@ $__siLauncherFiles['engine/_shared/SI-InvardiaInstallId.ps1'] = @{ Sha256 = '981
 |    param([Parameter(Mandatory)][string]$VaultName, [string]$Name = 'SI-InstallId')
 |    $uri = 'https://{0}.vault.azure.net/secrets/{1}/versions?api-version=7.4&maxresults=25' -f $VaultName, [uri]::EscapeDataString($Name)
 |    $items = New-Object System.Collections.Generic.List[object]
-|    $pages = 0
+|    $pages = 0; $asked = New-Object 'System.Collections.Generic.HashSet[string]'
 |    while ($uri -and $pages -lt 20) {
 |        $pages++
+|        if (-not $asked.Add($uri)) { throw ("the versions of Key Vault secret '{0}' in '{1}': the same next page was given twice -- the list could not be read whole" -f $Name, $VaultName) }
 |        $r = Invoke-SIAzRestRequest -Method GET -Uri $uri -Audience KeyVault -AllowNotFound -What ("the versions of Key Vault secret '{0}' in '{1}'" -f $Name, $VaultName)
-|        if (-not $r) { break }
+|        if (-not $r) {
+|            if ($pages -gt 1) { throw ("the versions of Key Vault secret '{0}' in '{1}': a later page was not found (404) -- the list could not be read whole" -f $Name, $VaultName) }
+|            break
+|        }
 |        $j = $r.Content | ConvertFrom-Json
 |        foreach ($v in @($j.value)) { if ($v) { $items.Add($v) } }
-|        $uri = if ($j.PSObject.Properties['nextLink'] -and "$($j.nextLink)" -match '^https://') { [string]$j.nextLink } else { $null }
+|        $next = if ($j.PSObject.Properties['nextLink']) { "$($j.nextLink)".Trim() } else { '' }
+|        # another vault or host is not asked, and half the versions is not the list (the oldest one decides)
+|        if ($next) { $pageWhy = Test-SINextPage -Next $next -Asked $uri; if ($pageWhy) { throw ("the versions of Key Vault secret '{0}' in '{1}': {2}" -f $Name, $VaultName, $pageWhy) } }
+|        $uri = if ($next) { $next } else { $null }
 |    }
 |    $rows = @($items | ForEach-Object {
 |        $ver = ([string]$_.id).TrimEnd('/').Split('/')[-1]
@@ -13105,22 +13382,25 @@ function Set-SILauncherEditionStamp {
 
 function Get-SILauncherResumeDecision {
     <#
-        PURE. Framework INSTALL-1 / installer rule 12 (owner 2026-11-04: "-Resume never reuses a different package"): on
-        -Resume the release downloaded before (-Note: the launcher's note { path; folder; version; channel }, -TreePath: its
-        installer folder when it is still there) is used again ONLY when it is the SAME edition (-Edition: 'pro' |
-        'community', the note's channel) AND the same version this launcher installs now (-Version). Anything else -- another
-        edition, an older or a newer release, the folder gone -- is downloaded afresh, said in ONE line; the install itself
-        continues from its OWN saved progress (its state folder). Returns @{ Reuse; Line }.
+        Framework INSTALL-1 / installer rule 12 (owner 2026-11-04: "-Resume never reuses a different package"): on -Resume the
+        ZIP downloaded before (-Note: the launcher's note { path; folder; version; channel }, -ZipPath: the zip in that folder)
+        is used again ONLY when it is the SAME edition (-Edition: 'pro' | 'community', the note's channel) AND the same version
+        this launcher installs now (-Version) AND still has the size and the SHA-256 (-Size, -Sha256) of the signed answer
+        this run got. It is then unpacked again into a new folder: the folder unpacked before is never used (a file in it can
+        have changed). Anything else is downloaded afresh, said in ONE line; the install itself continues from its OWN saved
+        progress (its state folder). Reads the zip only. Returns @{ Reuse; Line }.
     #>
-    param($Note, [string]$TreePath = '', [Parameter(Mandatory)][string]$Edition, [AllowEmptyString()][string]$Version = '')
+    param($Note, [string]$ZipPath = '', [Parameter(Mandatory)][string]$Edition, [AllowEmptyString()][string]$Version = '', [long]$Size = 0, [AllowEmptyString()][string]$Sha256 = '')
     $label = { param($e) if ("$e" -eq 'pro') { 'Pro' } elseif ("$e" -eq 'community') { 'Community' } elseif ("$e") { "$e" } else { 'of an unknown edition' } }
     $nowV = "$Version".Trim().TrimStart('v', 'V')
-    if (-not $Note -or -not "$($Note.path)".Trim() -or -not "$TreePath".Trim()) {
-        return @{ Reuse = $false; Line = ('Resume: the release folder of the first run is not there any more, so the release ({0} {1}) is downloaded again. The install keeps its own progress, so it still continues where it stopped.' -f $nowV, (& $label $Edition)) }
+    if (-not $Note -or -not "$($Note.folder)".Trim() -or -not "$ZipPath".Trim() -or -not [IO.File]::Exists($ZipPath)) {
+        return @{ Reuse = $false; Line = ('Resume: the release zip of the first run is not there any more, so the release ({0} {1}) is downloaded again. The install keeps its own progress, so it still continues where it stopped.' -f $nowV, (& $label $Edition)) }
     }
     $prevV = "$($Note.version)".Trim().TrimStart('v', 'V'); $prevE = "$($Note.channel)".Trim()
     if ($prevE -eq $Edition -and $prevV -and $prevV -eq $nowV) {
-        return @{ Reuse = $true; Line = ('Resume: using the release {0} {1} downloaded before, in {2} -- it is the release this launcher installs, so nothing is downloaded.' -f $prevV, (& $label $prevE), $TreePath) }
+        $bad = Test-SILauncherZip -Path $ZipPath -Version $Version -Size $Size -Sha256 $Sha256 -AllowBuildNumber
+        if ($bad) { return @{ Reuse = $false; Line = ('Resume: the zip downloaded before cannot be used ({0}), so the release ({1} {2}) is downloaded again. The install continues from its own saved progress.' -f $bad, $nowV, (& $label $Edition)) } }
+        return @{ Reuse = $true; Line = ('Resume: using the zip of the release {0} {1} downloaded before ({2}) -- it is the file Invardia''s signed answer names, so nothing is downloaded; it is unpacked again.' -f $prevV, (& $label $prevE), $ZipPath) }
     }
     @{ Reuse = $false; Line = ('Resume: the release downloaded before is {0} {1}; this launcher installs {2} {3} -- downloading it. The install continues from its own saved progress.' -f $(if ($prevV) { $prevV } else { '(unknown version)' }), (& $label $prevE), $nowV, (& $label $Edition)) }
 }
@@ -13479,6 +13759,10 @@ function Clear-SILauncherHandoff {
 $code = 0
 $dir = ''
 $codeDir = ''
+# who this window's own scripts work as, and in which subscription: a copy, the sign-in below changes this same object. Put back at the end
+$siAzWas = Get-Variable -Scope Global -Name SI_AzRestState -ValueOnly -ErrorAction Ignore
+$siAzWas = if ($siAzWas -is [hashtable]) { $siAzWas.Clone() } else { $null }
+if ($siAzWas -and $siAzWas['Cache'] -is [hashtable]) { $siAzWas['Cache'] = $siAzWas['Cache'].Clone() }
 $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
 # review N2: on -Resume the Support app id comes from the saved answers -- BEFORE the hand-over is read (the sign-in below)
 if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId }
@@ -13517,25 +13801,16 @@ do {
     $noteKey = Get-SILauncherNoteKey -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId
     $steps = 5   # the same steps for both editions
 
-    # ---- 1. -Resume: the folder of the first run -- used again ONLY when it is the release this launcher installs now ----
-    # framework INSTALL-1 / installer rule 12 ("-Resume never reuses a different package", owner 2026-11-04): the release
-    # downloaded before is reused only when it is the SAME edition AND the same version this launcher would install now
-    # (Get-SILauncherResumeDecision, decided once the version is known below); otherwise it is downloaded afresh, said in
-    # ONE line, and the install continues from its OWN saved progress (its state folder).
-    $tree = ''; $treeVersion = ''; $resumeNote = $null; $resumeTree = ''; $reused = $false
+    # ---- 1. -Resume: the ZIP of the first run -- used again ONLY when it is the file the signed answer of THIS run names ----
+    # framework INSTALL-1 / installer rule 12 ("-Resume never reuses a different package", owner 2026-11-04): the zip
+    # downloaded before is reused only when it is the SAME edition AND version this launcher would install now AND its size
+    # and SHA-256 are the ones Invardia signed (Get-SILauncherResumeDecision, decided once the answer is checked below); it is
+    # then unpacked again. The folder unpacked before is never used. Otherwise the release is downloaded afresh, said in ONE
+    # line. The install continues from its OWN saved progress (its state folder).
+    $tree = ''; $treeVersion = ''; $resumeNote = $null; $reused = $false
     if ($Resume) {
         $note = Read-SILauncherNote -Path $notePath
         $resumeNote = $note[$noteKey]
-        if ($resumeNote -and "$($resumeNote.path)".Trim()) { $resumeTree = [string](Find-SILauncherTree -Dir "$($resumeNote.path)") }
-    }
-    $useEarlier = {
-        # the version this launcher installs now is known: reuse the earlier folder, or say why it is downloaded afresh
-        param([string]$NowVersion)
-        if (-not $Resume) { return $false }
-        $d = Get-SILauncherResumeDecision -Note $resumeNote -TreePath $resumeTree -Edition "$script:SIInstallChannel" -Version $NowVersion
-        Write-Host $d.Line -ForegroundColor $(if ($d.Reuse) { 'Gray' } else { 'Yellow' })
-        if ($d.Reuse) { $script:SILauncherReuse = @{ Tree = $resumeTree; Version = "$($resumeNote.version)"; Folder = "$($resumeNote.folder)" } }
-        [bool]$d.Reuse
     }
 
     if (-not $tree) {
@@ -13633,13 +13908,27 @@ do {
         if (-not $chk.Ok) { Write-Host ('Invardia''s answer cannot be used: {0}. Nothing was downloaded or installed.' -f $chk.Reason) -ForegroundColor Red; $code = 3; break }
         $relVersion = $chk.Version
         Write-Host ('  SecurityInsight {0} (ring {1}, sequence {2}): the manifest''s signature verifies with Invardia''s update-signing key' -f $relVersion, $ringSigned, $chk.Sequence)
-        $reused = & $useEarlier $relVersion
-      if (-not $reused) {
+        $assetName = Get-SIInvardiaArchiveName -Kind $chk.Kind -Version $relVersion -Archive $(if ($chk.Manifest.PSObject.Properties['archive']) { "$($chk.Manifest.archive)" } else { '' })
+        $stated = "$($chk.Manifest.sha256)".Trim().ToLowerInvariant(); try { $statedSize = [long]$chk.Manifest.size } catch { $statedSize = 0L }
+        $earlierZip = if ($resumeNote -and "$($resumeNote.folder)".Trim()) { [IO.Path]::Combine("$($resumeNote.folder)".Trim(), $assetName) } else { '' }
+        if ($Resume) {
+            $rd = Get-SILauncherResumeDecision -Note $resumeNote -ZipPath $earlierZip -Edition $edition -Version $relVersion -Size $statedSize -Sha256 $stated
+            Write-Host $rd.Line -ForegroundColor $(if ($rd.Reuse) { 'Gray' } else { 'Yellow' })
+            $reused = [bool]$rd.Reuse
+        }
 
-        # ---- 3. download into a NEW, empty folder: size and SHA-256 of the signed manifest ----
+        # ---- 3. into a NEW, empty folder: the zip kept from the first run, or the download (size and SHA-256 of the signed manifest) ----
         $dir = [IO.Path]::Combine($tempRoot, ('securityinsight-release-{0}-{1}' -f $relVersion, [guid]::NewGuid().ToString('N').Substring(0, 8)))
         [void][IO.Directory]::CreateDirectory($dir)
-        $assetName = Get-SIInvardiaArchiveName -Kind $chk.Kind -Version $relVersion -Archive $(if ($chk.Manifest.PSObject.Properties['archive']) { "$($chk.Manifest.archive)" } else { '' })
+      if ($reused) {
+        # a copy: what is checked below is the file that is unpacked
+        $zipPath = [IO.Path]::Combine($dir, $assetName)
+        try { [IO.File]::Copy($earlierZip, $zipPath) } catch {
+            Write-Host ('The zip downloaded before could not be read: {0}. Nothing was installed. Run the command again.' -f $_.Exception.Message) -ForegroundColor Red
+            try { [IO.Directory]::Delete($dir, $true) } catch { }
+            $dir = ''; $code = 3; break
+        }
+      } else {
         Write-Host ('Step 3 of {0}: downloading {1} ({2}) into {3}' -f $steps, $assetName, $(if ($isPro) { 'the Pro package, from Invardia' } else { 'the public release the signed manifest names' }), $dir)
         $saveSeams = @{}
         if ($seam['Download']) {
@@ -13653,14 +13942,9 @@ do {
             $dir = ''; $code = 3; break
         }
         $zipPath = $saved.Path
-        $stated = "$($chk.Manifest.sha256)".Trim().ToLowerInvariant(); try { $statedSize = [long]$chk.Manifest.size } catch { $statedSize = 0L }
         Write-Host ('  {0}: size and SHA-256 as the signed manifest states' -f $assetName)
       }
 
-        if ($reused) {
-            # the release downloaded before IS the one this launcher installs now (same edition, same version): used again
-            $tree = [string]$script:SILauncherReuse.Tree; $treeVersion = [string]$script:SILauncherReuse.Version; $dir = [string]$script:SILauncherReuse.Folder
-        } else {
         # ---- check it, unpack it ----
         Write-Host ('Step {0} of {1}: checking the download' -f ($steps - 1), $steps)
         $why = Test-SILauncherZip -Path $zipPath -Version $relVersion -Size $statedSize -Sha256 $stated -AllowBuildNumber
@@ -13689,7 +13973,12 @@ do {
                 $note[$noteKey] = [ordered]@{ path = $tree; folder = $dir; version = $relVersion; channel = "$script:SIInstallChannel"; savedUtc = [datetime]::UtcNow.ToString('o') }
                 Write-SILauncherNote -Path $notePath -Note $note
             } catch { Write-Host ('(the note for -Resume could not be written: {0})' -f $_.Exception.Message) -ForegroundColor DarkGray }
-        }
+            # the folder of the run before is not needed any more: removed when it is one this launcher made in the temp folder
+            $oldDir = if ($resumeNote) { "$($resumeNote.folder)".Trim() } else { '' }
+            if ($oldDir -and -not $KeepDownload -and [IO.Path]::GetFileName($oldDir) -match '^securityinsight-release-[0-9.]+-[0-9a-f]{8}$' -and
+                [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($oldDir)).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath($tempRoot).TrimEnd('\', '/') -and [IO.Directory]::Exists($oldDir)) {
+                try { [IO.Directory]::Delete($oldDir, $true) } catch { }
+            }
         }
     }
 
@@ -13701,7 +13990,10 @@ do {
     if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
     # the installer's ready lines name this file, the one the person has: said in memory only, good for this run
-    $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim() }
+    # Rollback: the SIGNED record of this release says it takes the install back to an older version (the installer refuses an
+    # older version without it, Assert-SIInstallNotOlder); the key exactly "rollback" and a JSON true, as the updater reads it
+    $signedBack = [bool]@($chk.Manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'rollback', [StringComparison]::Ordinal) -and ($_.Value -is [bool]) -and $_.Value }).Count
+    $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim(); Rollback = $signedBack }
     $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
 
     if ($code -eq 0 -and -not $KeepDownload -and "$dir".Trim()) {
@@ -13710,6 +14002,9 @@ do {
             try { $note = Read-SILauncherNote -Path $notePath; if ($note.ContainsKey($noteKey)) { [void]$note.Remove($noteKey); Write-SILauncherNote -Path $notePath -Note $note } } catch { }
         }
         Write-Host 'The downloaded release folder is removed (-KeepDownload keeps it).'
+        # a command for another person names its script as ./setup/<Name>.ps1: that folder is gone now, every such script is published
+        Write-Host '  Does a line above still name a command that starts with ./setup/<Name>.ps1? Get that script first, then run it with the same parameters:'
+        Write-Host '    Invoke-WebRequest https://invardia.com/support/si/<Name>.ps1 -OutFile <Name>.ps1; ./<Name>.ps1 ...'
     } elseif ("$dir".Trim() -or $tree) {
         Write-Host ('Release files: {0}' -f $tree)
         if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here; when a line above names a change, run that line.' -ForegroundColor Yellow }
@@ -13718,6 +14013,12 @@ do {
 } finally {
     # framework INSTALL-HANDOFF: the hand-over and a sign-in made from it end with the launcher, however it ends
     Clear-SILauncherHandoff
+    # A window that had a sign-in or a subscription of its own gets it back; one that has only the settings of an app or a managed
+    # identity uses those again. In any other window the person's sign-in stays, so the next setup script asks no second time.
+    if ($siAzWas -and ($siAzWas['Connection'] -or $siAzWas['SubscriptionId'])) { $global:SI_AzRestState = $siAzWas }
+    elseif (@('SI_SPN_AppId', 'SpnClientId', 'HighPriv_Modern_ApplicationID_Azure', 'SI_UseManagedIdentity', 'UseManagedIdentity' | Where-Object { Get-Variable -Scope Global -Name $_ -ValueOnly -ErrorAction Ignore }).Count) {
+        Remove-Variable -Scope Global -Name SI_AzRestState -ErrorAction SilentlyContinue
+    }
 }
 # the code the Pro copy wrote out for itself is not left behind (the installer runs from its own package)
 if ("$codeDir".Trim() -and [IO.Directory]::Exists($codeDir)) { try { [IO.Directory]::Delete($codeDir, $true) } catch { } }

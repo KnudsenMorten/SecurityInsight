@@ -81,8 +81,9 @@ function Invoke-SIIntuneCapture {
                (Autopilot: 'read' = the beta version answered, 'unknown' = the stable version was used). Never throws.
     .PARAMETER Fetch  (tests) { param($Url, $Label, $OnPage) } -> @{ Rows; Complete; Error } -- with $OnPage the rows go to
                       it page by page. Default: Invoke-SIPagedRest with this install's Graph token.
+    .PARAMETER CountFetch  (tests) { param($Url) } -> Intune's overview, with enrolledDeviceCount. Default: this install's Graph token.
     #>
-    param([string]$Token, [scriptblock]$Fetch, $ScopeDocument, [scriptblock]$Log)
+    param([string]$Token, [scriptblock]$Fetch, [scriptblock]$CountFetch, $ScopeDocument, [scriptblock]$Log)
     $res = [ordered]@{ Devices = 0; Compliance = 0; UpdateRings = 0; Skipped = ''; Complete = $false; Autopilot = '' }
     $global:SIIntuneCapture = $null
     if (-not $Log) { $Log = { param($Level, $Message) if ($Level -eq 'WARN') { Write-Warning $Message } else { Write-Host ('[INFO] ' + $Message) } } }
@@ -206,8 +207,22 @@ function Invoke-SIIntuneCapture {
         Set-SIRecordPull -Provider 'intune' -Complete $complete -ErrorText $err
         if ($full -and (Get-Command -Name Set-SIFullSourcePull -ErrorAction SilentlyContinue)) { Set-SIFullSourcePull -SourceSystem 'intune-device' -Complete $complete -ErrorText $err }
         if (-not $complete) { & $Log 'WARN' ('Intune: the device read is partial ({0}) -- devices not read keep an unknown value this run.' -f $err) }
-        # #1602: Intune's device list gives no count of its own -- said, and judged by the asset-drop check as before (never guessed)
-        if ($complete -and $siSeen.n -gt 0) { & $Log 'INFO' 'Intune: Intune gives no device count of its own -- this read is judged by the asset-drop check as before.' }
+        # Intune's own number of enrolled devices (its overview) goes along with what was read: the asset-drop check then knows that
+        # a lower number is what Intune itself has. No answer = no count, said, and judged as before (never guessed). It is an
+        # overview Intune refreshes by itself: it never makes a read that ended well "not complete".
+        if ($complete) {
+            $own = $null
+            if (-not $CountFetch -and $Token) {
+                if (-not (Get-Command -Name Invoke-SIGraphRest -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-GraphRest.ps1') }
+                $CountFetch = { param($Url) Invoke-SIGraphRest -Uri $Url -Token $Token -MaxAttempts 3 }
+            }
+            if ($CountFetch) { try { $ov = & $CountFetch 'https://graph.microsoft.com/beta/deviceManagement/managedDeviceOverview'; if ($null -ne $ov -and $null -ne $ov.value) { $ov = $ov.value }; if ($null -ne $ov -and $null -ne $ov.enrolledDeviceCount) { $own = [long]$ov.enrolledDeviceCount } } catch { $own = $null } }
+            # (Microsoft Graph beta, managedDeviceOverview: "Total enrolled device count. Does not include PC devices managed via Intune PC
+            # Agent". An overview that names clearly more or clearly fewer devices than were read proves nothing: no count then, a person decides)
+            if ($null -ne $own -and [Math]::Abs($own - [long]$siSeen.n) -gt [Math]::Max(10L, [long]($own * 0.01))) { $own = $null }
+            if ($null -ne $own -and (Get-Command -Name Set-SIRecordSourceCount -ErrorAction SilentlyContinue)) { Set-SIRecordSourceCount -Provider 'intune' -RecordType 'device' -Count $own -Read ([long]$siSeen.n) -Source 'Intune' }
+            elseif ($siSeen.n -gt 0) { & $Log 'INFO' 'Intune: Intune gives no device count of its own -- this read is judged by the asset-drop check as before.' }
+        }
         $global:SIIntuneCapture = [pscustomobject]@{ Read = $true; Devices = $siSeen.n; Skipped = '' }
 
         # ---- compliance policies and update rings: one paged read per policy / ring --------------------------------------

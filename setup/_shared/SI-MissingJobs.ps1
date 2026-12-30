@@ -767,6 +767,7 @@ function Invoke-SIMissingJobs {
                     if (& $isOk $r) { $s = @(@(Get-SIKedaConvertProp (& $parse $r) @('value')) | Where-Object { $_ -and [string](Get-SIKedaConvertProp $_ @('name')) -eq $b.Secret })[0] }
                     if (-not $s) { $notes += ('without {0} (the secret {1} of {2} could not be read: {3})' -f $b.Env, $b.Secret, $srcName, (& $why $r)); continue }
                     $kvu = [string](Get-SIKedaConvertProp $s @('keyVaultUrl')); $val = [string](Get-SIKedaConvertProp $s @('value'))
+                    if (-not $kvu -and -not $val) { $notes += ('without {0} (Azure gave no value for the secret {1} of {2})' -f $b.Env, $b.Secret, $srcName); continue }
                     $arg = if ($kvu) { $id = [string](Get-SIKedaConvertProp $s @('identity')); if ($id) { '{0}=keyvaultref:{1},identityref:{2}' -f $b.Secret, $kvu, $id } else { '{0}=keyvaultref:{1}' -f $b.Secret, $kvu } } else { '{0}={1}' -f $b.Secret, $val }
                     $secretArgs = @(@($secretArgs | Where-Object { ((([string]$_) -split '=', 2)[0]) -ne $b.Secret }) + @($arg))
                     $extraEnv += ('{0}=secretref:{1}' -f $b.Env, $b.Secret)
@@ -796,6 +797,8 @@ function Invoke-SIMissingJobs {
                 if (-not $liveRead) { $liveRead = $true; if (Get-Command -Name Read-SILiveIdentities -ErrorAction SilentlyContinue) { $live = Read-SILiveIdentities -Rest $Rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } }   # not read = the donor's identities, as before (said by nothing: the PUT says it if Azure refuses)
                 $spec = Get-SIMissingJobSpec -Engine $row.Engine -Donor $row.Donor -ResourceGroup $ResourceGroup -Mode $mode -Cron $cron -SecretArgs $secretArgs -RegistryPassword $regPassword -Globals $Globals -Map $map -ExtraEnv $extraEnv -LiveIdentities $live -OwnSize:([bool]$row.OwnSize) @keepSecrets
                 foreach ($il in @($spec.IdentityLines)) { $lines.Add(('missing jobs: ' + $il)) }
+                $empty = @(Get-SINewJobSecretsWithoutValue -Body $spec.Body)
+                if ($empty.Count) { & $fail ('Azure gave no value for the secret {0} of {1} -- a job is never made with an empty secret; check that the secret has a value on that job and that the updater may read it' -f ($empty -join ', '), $donorName); continue }
                 # (2) idempotent: the job may have been made since the list was read (another run, the setup) -- never overwritten
                 $r = & $call 'GET' (& $jobUri $row.Job) $null
                 if (& $isOk $r) { & $add $row 'present' ('missing jobs: {0} exists now (made meanwhile) -- left as it is' -f $row.Job); continue }

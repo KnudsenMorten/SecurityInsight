@@ -57,7 +57,10 @@ function Invoke-SIProfile {
     . (Join-Path $sharedRoot 'shared\CmdbFieldPrecedence.ps1')
 
     # ---- Pass 1: COMPILE ----
-    $rules = Get-SIRuleSet -Engine $engine
+    # a rule file with a mistake: named on the run's END record too (NotRead), not only in the log
+    $ruleBook = New-SIRuleFileBook
+    $rules = Get-SIRuleSet -Engine $engine -Book $ruleBook
+    $brokenRules = [string[]]@($ruleBook.Broken.Values | Sort-Object { $_.Key } | ForEach-Object { 'the rule file {0} has a mistake ({1}) and was not used in this step' -f $_.File, $_.Why })
     Write-SIInfo ("compile: {0} rules loaded" -f $rules.Count)
 
     # ---- Read assets from Classify-stage staging (preserves the per-source
@@ -91,7 +94,7 @@ function Invoke-SIProfile {
             AssetsScanned = $records.Count
             Matched       = 0
             NoMatch       = $records.Count
-            NotRead       = $unread.NotRead
+            NotRead       = [string[]](@($unread.NotRead) + @($brokenRules) | Where-Object { $_ })
             Summary       = $unread.Prefix + ('{0} rules x {1} assets -> 0 matched (skipped)' -f $rules.Count, $records.Count)
         }
     }
@@ -376,7 +379,7 @@ function Invoke-SIProfile {
         TotalMatches  = $totalMatches
         IndexStats    = $indexStats
         ScopeSkipped  = $skipScope
-        NotRead       = $unread.NotRead
+        NotRead       = [string[]](@($unread.NotRead) + @($brokenRules) | Where-Object { $_ })
         Summary       = $unread.Prefix + ('{0} rules x {1} assets -> {2} assets matched ({3} total rule-matches, {4} rule-evals skipped via osPlatformScope)' -f $rules.Count, $records.Count, $matchedAssets, $totalMatches, $skipScope)
     }
 }

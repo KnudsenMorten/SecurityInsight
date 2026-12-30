@@ -82,7 +82,7 @@ function Get-SIUplinkCausesState {
     IdMax          = 60
     CodePattern    = '^si-[a-z]{2,8}-\d{4}$'
     DocsBase       = 'https://invardia.com/docs/si/errors/'
-    CapabilityKeys = @('defenderXdr', 'defenderVulnMgmt', 'mdi', 'intune', 'entraP2Pim', 'cmdb', 'sentinel', 'dataLake')
+    CapabilityKeys = @('defenderXdr', 'defenderVulnMgmt', 'mdi', 'intune', 'entraP2Pim', 'cmdb', 'sentinel', 'dataLake', 'runNow')   # runNow: set by the sender, not by the probe (SI-TelemetrySend.ps1)
     MaxCiColumns   = 40
     MaxLicences    = 40
     # the SI_CI_CL columns that exist only where their source does (a CMDB, ServiceNow) -- the CMDB-less install lesson
@@ -457,12 +457,14 @@ function Get-SIRunFaultRules {
         # built on a profile run that itself ended 'success-partial' (Risk Analysis) / a partial snapshot (CMDB sync)
         $rules.Add([pscustomobject]@{ Key = 'upstream-profile-partial'; Code = 'si-ra-0915'; Pattern = [string]$p.UpstreamProfile })
         $rules.Add([pscustomobject]@{ Key = 'upstream-snapshot-partial'; Code = 'si-cmdb-0703'; Pattern = [string]$p.UpstreamSnapshot })
+        # the ticket step has no connector to write to: its own code, never the general one for a missing setting (si-flow-1219)
+        $rules.Add([pscustomobject]@{ Key = 'no-ticket-list'; Code = 'si-cmdb-0704'; Pattern = [string]$p.NoTicketList })
     }
     # 3.1.83 (Invardia task, live text): a discovery source of a collection did not complete -- the engine's Discover line
-    # "INCOMPLETE -- discovery source '<X>' did not complete (<reason>)" (Invoke-Discover.ps1). LAST (review round 2): a
+    # "INCOMPLETE -- discovery source '<X>' did not complete (<reason>)", or "... was not read whole (<reason>)" (Invoke-Discover.ps1). LAST (review round 2): a
     # specific code its reason carries (si-set-0401, si-data-1406 ...) stays the run's first code; this one is an item
     # beside it (Get-SIRunFaultCodes). Not the out-of-memory stop, which names its own code (si-col-0501) in the same words.
-    $rules.Add([pscustomobject]@{ Key = 'discovery-source-incomplete'; Code = 'si-col-0507'; Pattern = "(?i)\bdiscovery source '[^']+' did not complete \((?!si-col-0501\b)" })
+    $rules.Add([pscustomobject]@{ Key = 'discovery-source-incomplete'; Code = 'si-col-0507'; Pattern = "(?i)\bdiscovery source '[^']+' (?:did not complete|was not read whole) \((?!si-col-0501\b)" })
     $rules.ToArray()
 }
 

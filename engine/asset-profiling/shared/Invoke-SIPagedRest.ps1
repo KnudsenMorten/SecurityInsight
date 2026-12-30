@@ -105,6 +105,8 @@ function Get-SIPagedRestTokenResource {
     switch ($h) { 'graph.microsoft.com' { 'Graph' } 'api.security.microsoft.com' { 'MDE' } 'api.securitycenter.microsoft.com' { 'Defender' } default { '' } }
 }
 
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-OutboundTrust.ps1'))   # Test-SINextPage
+
 function Invoke-SIPagedRest {
     [CmdletBinding()]
     param(
@@ -117,6 +119,8 @@ function Invoke-SIPagedRest {
         # Upper bound on a single honoured Retry-After. A pathological value must not
         # stall the whole engine run.
         [int]$MaxDelaySeconds = 60,
+        # one call's own limit: an answer that does not come is asked for again, never waited for without an end
+        [int]$TimeoutSec = 300,
         # #475 streaming discovery: each page's rows are handed to this block ({ param($PageRows) }) and NOT kept -- the
         # caller turns them into objects and lets them go. Rows is then empty; Count says how many came.
         [scriptblock]$OnPage,
@@ -143,6 +147,7 @@ function Invoke-SIPagedRest {
 
     $pages = 0; $retries = 0; $complete = $true; $errMsg = $null
     $next = $Url
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'; [void]$asked.Add([string]$Url)
 
     while ($next) {
         $attempt = 0
@@ -154,7 +159,7 @@ function Invoke-SIPagedRest {
             $attempt++
             if ($TokenProvider) { try { $tk = [string](& $TokenProvider $false); if ($tk) { $headers['Authorization'] = 'Bearer ' + $tk } } catch { } }
             try {
-                $resp = Invoke-RestMethod -Method Get -Uri $next -Headers $headers -ErrorAction Stop
+                $resp = Invoke-RestMethod -Method Get -Uri $next -Headers $headers -TimeoutSec $TimeoutSec -ErrorAction Stop
                 break
             } catch {
                 $status      = Get-SIRestHttpStatus -ErrorRecord $_
@@ -189,6 +194,13 @@ function Invoke-SIPagedRest {
 
         if ($failed) { $complete = $false; break }
 
+        # an answer without a list in it is not an empty list: what came before is kept, the read is not complete
+        $hasList = if ($resp -is [System.Collections.IDictionary]) { $resp.Contains('value') } else { $null -ne $resp -and $null -ne $resp.PSObject.Properties['value'] }
+        if (-not $hasList) {
+            $complete = $false
+            $errMsg = ('{0}: the answer to page {1} has no list in it -- not read' -f $SourceLabel, ($pages + 1))
+            break
+        }
         if ($resp.value) {
             $count += @($resp.value).Count
             if ($OnPage) { $null = & $OnPage @($resp.value) }
@@ -196,6 +208,10 @@ function Invoke-SIPagedRest {
         }
         $pages++
         $next = $resp.'@odata.nextLink'
+        # a next page at another host gets nothing: what came is kept, the read is not complete
+        if ($next) { $pageWhy = Test-SINextPage -Next ([string]$next) -Asked $Url; if ($pageWhy) { $complete = $false; $errMsg = ('{0}: {1}' -f $SourceLabel, $pageWhy); break } }
+        # a page that was read already: what came is kept, the read is not complete
+        if ($next -and -not $asked.Add([string]$next)) { $complete = $false; $errMsg = ('{0}: page {1} names a next page that was read already -- the list was given twice and could not be read whole' -f $SourceLabel, $pages); break }
     }
 
     return [pscustomobject]@{

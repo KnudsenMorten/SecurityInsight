@@ -83,6 +83,8 @@ function Get-SIPublicIpSchema {
             $_
         }
     )
+    # the columns with a default (a customer's own column can have one)
+    $script:_SISchemaCache['PublicIpDefaultFields'] = @($script:_SISchemaCache['PublicIpEmitFields'] | Where-Object { $_.PSObject.Properties['default'] -and $null -ne $_.default -and "$($_.default)" -ne '' })
     return $schema
 }
 
@@ -279,6 +281,18 @@ $script:_SIAdminPorts = @{
 }
 $script:_SIDbPorts = @{ 1433=$true; 3306=$true; 5432=$true; 27017=$true; 6379=$true; 9200=$true; 5984=$true; 11211=$true; 1521=$true }
 
+# WAS THIS ADDRESS LOOKED AT? Shodan answered (200, also from the cache) or has no record of it (404). Anything else -- it was
+# not asked, or it did not answer -- is NOT KNOWN: no port count, no "not open", never read as an address without open doors.
+function _ShodanKnown {
+    param([Parameter(Mandatory)]$Meta)
+    $s = $null
+    if ($Meta -is [System.Collections.IDictionary]) { if ($Meta.Contains('SHODAN_HttpStatus')) { $s = $Meta['SHODAN_HttpStatus'] } }
+    elseif ($Meta.PSObject.Properties['SHODAN_HttpStatus']) { $s = $Meta.SHODAN_HttpStatus }
+    if ($null -eq $s) { return $true }                      # a record from before the status was kept
+    if ("$s" -in '200', '404') { return $true }
+    $null -ne (Get-SIShodanParsed -Meta $Meta)
+}
+
 function _GetOpenPortsArray {
     param([Parameter(Mandatory)]$Meta)
     $parsed = Get-SIShodanParsed -Meta $Meta
@@ -386,6 +400,8 @@ function Get-SIDerivedValue {
             $azId = if ($meta.IP_AzureResourceId) { [string]$meta.IP_AzureResourceId } else { '' }
             if (-not [string]::IsNullOrWhiteSpace($azId)) { return $true }
             $parsed = Get-SIShodanParsed -Meta $meta
+            # asked and no answer: not known, so the address is not called inactive for it
+            if ($null -eq $parsed -and -not (_ShodanKnown -Meta $meta) -and "$($meta.SHODAN_HttpStatus)" -ne '0') { return $true }
             if ($null -eq $parsed) { return $false }
             $lastUpdate = $null
             if ($parsed.PSObject.Properties['last_update']) { $lastUpdate = [string]$parsed.last_update }
@@ -399,20 +415,24 @@ function Get-SIDerivedValue {
         }
 
         'InShodan' {
+            if (-not (_ShodanKnown -Meta $meta)) { return $null }
             $parsed = Get-SIShodanParsed -Meta $meta
             return ($null -ne $parsed -and $parsed.PSObject.Properties['ip_str'])
         }
         'OpenPortCount' {
+            if (-not (_ShodanKnown -Meta $meta)) { return $null }
             return ([array](_GetOpenPortsArray -Meta $meta)).Count
         }
-        'HasRdpOpen'             { return ((_GetOpenPortsArray -Meta $meta) -contains 3389) }
-        'HasSshOpen'             { return ((_GetOpenPortsArray -Meta $meta) -contains 22) }
-        'HasSmbOpen'             { return ((_GetOpenPortsArray -Meta $meta) -contains 445) }
+        'HasRdpOpen'             { if (-not (_ShodanKnown -Meta $meta)) { return $null }; return ((_GetOpenPortsArray -Meta $meta) -contains 3389) }
+        'HasSshOpen'             { if (-not (_ShodanKnown -Meta $meta)) { return $null }; return ((_GetOpenPortsArray -Meta $meta) -contains 22) }
+        'HasSmbOpen'             { if (-not (_ShodanKnown -Meta $meta)) { return $null }; return ((_GetOpenPortsArray -Meta $meta) -contains 445) }
         'HasDbOpen' {
+            if (-not (_ShodanKnown -Meta $meta)) { return $null }
             foreach ($p in (_GetOpenPortsArray -Meta $meta)) { if ($script:_SIDbPorts.ContainsKey([int]$p)) { return $true } }
             return $false
         }
         'HasManagementPortOpen' {
+            if (-not (_ShodanKnown -Meta $meta)) { return $null }
             foreach ($p in (_GetOpenPortsArray -Meta $meta)) { if ($script:_SIAdminPorts.ContainsKey([int]$p)) { return $true } }
             return $false
         }
@@ -440,7 +460,7 @@ function Get-SIDerivedValue {
         # they eventually would.
         'OpenPorts' { return ,@(_GetOpenPortsArray -Meta $meta) }
         'Vulns'     { return ,@(_GetVulnsArray     -Meta $meta) }
-        'VulnCount' { return ([array](_GetVulnsArray -Meta $meta)).Count }
+        'VulnCount' { if (-not (_ShodanKnown -Meta $meta)) { return $null }; return ([array](_GetVulnsArray -Meta $meta)).Count }
         'MaxCvssScore' {
             $parsed = Get-SIShodanParsed -Meta $meta
             if ($null -eq $parsed -or -not $parsed.PSObject.Properties['data']) { return $null }
@@ -458,6 +478,7 @@ function Get-SIDerivedValue {
             if ($best -lt 0) { return $null } else { return $best }
         }
         'HasCriticalCve' {
+            if (-not (_ShodanKnown -Meta $meta)) { return $null }
             $score = Get-SIDerivedValue -Field ([pscustomobject]@{ name='MaxCvssScore' }) -Context $Context
             return ($null -ne $score -and $score -ge 9.0)
         }
@@ -656,6 +677,8 @@ function Build-SIPublicIpProfileRow {
         }
         $row[$fname] = $val
     }
+    # no source gave a value: the default of the column
+    foreach ($f in $script:_SISchemaCache['PublicIpDefaultFields']) { if ($null -eq $row[[string]$f.name]) { $row[[string]$f.name] = $f.default } }
 
     $row['Properties'] = $properties
 

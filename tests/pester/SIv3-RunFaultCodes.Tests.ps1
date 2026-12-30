@@ -39,6 +39,7 @@ BeforeAll {
         @($script:Posts | Where-Object { "$($_.Kind)" -eq 'run' })[0]
     }
     $script:Texts = @{
+        NoTicketList = 'The vulnerability tickets have no list to be written to, so this run opened, updated and closed nothing. Nothing is lost: the findings are in SecurityInsight, and the first run that has a list handles them. The next update adds SecurityInsight''s own list by itself, unless a person removed it; it can also be added on the Connectors page.'
         OneAsset    = 'the correlation map (SI_ObjectMap_CL) cannot be read: one asset has more rows than one answer of Log Analytics can hold (612,000 row(s), too large to read in one answer). it holds 700,000 row(s), about 110 MB; planned in 9 part(s), 8 read. One Log Analytics answer carries at most 500,000 rows and 64,000,000 bytes. The read is not whole and nothing of it is used.'
         RaUpstream  = "built on incomplete profile data: the newest endpoint profile run ended 'success-partial' -- findings missing from this run are unknown, not resolved"
         CmdbPartial = "partial snapshot -- endpoint: the endpoint run that produced the snapshot ended 'success-partial'. The CIs in the snapshot were created and updated; none of its CIs was counted absent or retired this run (a CI missing from a snapshot that is not complete is unknown, never absent). No action needed: the next complete snapshot counts absences again."
@@ -59,6 +60,7 @@ Describe 'the run-fault rules: each fault text -> its catalogue code' -Tag 'none
     It '<Key> -> <Code>' -ForEach @(
         @{ Key = 'RaUpstream'; Code = 'si-ra-0915' }
         @{ Key = 'CmdbPartial'; Code = 'si-cmdb-0703' }
+        @{ Key = 'NoTicketList'; Code = 'si-cmdb-0704' }
         @{ Key = 'NotStored'; Code = 'si-col-0506' }
         @{ Key = 'CorrWait'; Code = 'si-col-0506' }
         @{ Key = 'Settings'; Code = 'si-set-0401' }
@@ -83,6 +85,26 @@ Describe 'the run-fault rules: each fault text -> its catalogue code' -Tag 'none
         }
         @(Get-SIRunFaultRules).Count | Should -BeGreaterOrEqual 6 -Because 'the rules were read, or this test checks nothing'
         (Get-FileHash (Join-Path $script:SIRoot 'data-model\errors.locked.json')).Hash | Should -Be (Get-FileHash (Join-Path $script:SIRoot 'pro-management\src\SI.Management.Core\ProData\DataModel\errors.locked.json')).Hash
+    }
+}
+
+Describe 'si-cmdb-0704: the vulnerability tickets have no list to be written to' {
+    It 'the ticket step says it in plain words, with no name of a program setting, and the code finds that text' {
+        $src = [IO.File]::ReadAllText((Join-Path $script:SIRoot 'engine\asset-cmdb\Invoke-SIVulnLoop.ps1'))
+        $said = [regex]::Match($src, 'throw \("(The vulnerability tickets have no list[^"]+)"').Groups[1].Value
+        $said.Replace('{0}', '') | Should -BeExactly $script:Texts.NoTicketList
+        $said | Should -Not -Match 'SI_|\$global|connector registry'
+        Resolve-SIRunFaultCode -Text ($said -f " The list that was asked for, 'x', is not one it knows (Sql or ServiceNow).") | Should -Be 'si-cmdb-0704'
+    }
+    It 'the catalogue: what happened, that nothing is lost, who does what; on the uplink its own code, never the general one for a missing setting' {
+        $e = @($script:Catalogue | Where-Object code -eq 'si-cmdb-0704')[0]
+        $e.causeClass | Should -Be 'customer-config'; $e.whoActs | Should -Be 'customer'; $e.priority | Should -Be 'P2'; $e.opensTicket | Should -BeFalse; $e.action | Should -Be 'customer'
+        $e.customerText | Should -BeExactly 'SecurityInsight keeps its vulnerability tickets in a list of its own. This installation has no such list, so the run opened, updated and closed no ticket. Nothing is lost: the findings are in SecurityInsight, and the first run that has a list handles them. The next update adds the list by itself, unless a person removed it.'
+        Get-SIErrorClass -Message $script:Texts.NoTicketList | Should -Be 'config-missing'
+        $r = Send-Fault -Engine 'asset-vulnerabilities' -Text $script:Texts.NoTicketList
+        $r.ErrorText | Should -Match '^si-cmdb-0704: '
+        @($r.Reports | ForEach-Object Code) | Should -Contain 'si-cmdb-0704'
+        @($r.Reports | ForEach-Object Code) | Should -Not -Contain 'si-flow-1219'
     }
 }
 
@@ -278,6 +300,8 @@ Describe '3.1.83: a discovery source that did not complete has its own code (si-
     AfterEach { $global:SI_SourceHolds = $null }
     It 'the live text -> si-col-0507; the out-of-memory stop keeps si-col-0501 (no rule of this one)' {
         Resolve-SIRunFaultCode -Text $script:LiveDiscover | Should -Be 'si-col-0507'
+        # a source that answered in part (the sentence Invoke-Discover.ps1 writes since 3.1.134) carries the same code
+        Resolve-SIRunFaultCode -Text "Discover: INCOMPLETE -- discovery source 'MDE' was not read whole (its answer stopped after 10000 machine(s): HTTP 503) -- 10000 assets in 1 part(s), streamed" | Should -Be 'si-col-0507'
         Resolve-SIRunFaultCode -Text "The discovery source 'EntraUsers' did not complete (si-col-0501: out of memory) -- this identity collection is NOT COMPLETE and stays on its last good collection: x" | Should -Be ''
     }
     It 'review round 2: the rule is LAST -- a specific code its reason carries stays first, si-col-0507 is the second item' {

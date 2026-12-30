@@ -36,7 +36,7 @@ function combo(input, list, opts) {
       var na = document.createElement("li");
       na.className = "picker-none";
       na.setAttribute("data-directory-unavailable", "");
-      na.textContent = "Directory unavailable -- " + unavailable + ". This is not \"nobody found\".";
+      na.textContent = found.length ? "Not everything was searched -- " + unavailable + "." : "Directory unavailable -- " + unavailable + ". This is not \"nobody found\".";
       list.appendChild(na);
     } else if (!found.length) {
       var none = document.createElement("li");

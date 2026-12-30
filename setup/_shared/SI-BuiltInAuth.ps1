@@ -893,7 +893,15 @@ function Invoke-SIBuiltInAuthConverge {
             $rwR = Wait-SIBuiltInAuthRevisionReady -Arm $rawArm -AppId $AppId -Sleep $Sleep -Tries $RevisionTries -PauseSeconds $PauseSeconds -AppApiVersion $AppApiVersion
             if (-not $rwR.Ok) { $lines.Add(('{0}: WARNING: Microsoft''s built-in sign-in is set up, but the web app''s revision does not run: {1}' -f $web, $rwR.Why)); return (& $res $false 'failed') }
             $p = $null; if ($Probe) { try { $p = & $Probe ("https://$fqdn/") } catch { $p = $null } }
-            if ($p -and -not (Test-SIBuiltInAuthAnonymousRefused -Probe $p)) {
+            if (-not $Probe) {
+                $lines.Add(('{0}: Microsoft''s built-in sign-in is set up (an 8-hour session). It was not checked that the web app turns away a visitor who has not signed in: this run has no way to ask it' -f $web))
+                return (& $res $true 'in-place')
+            }
+            if (-not $p -or -not [int]$p.Status) {
+                $lines.Add(('{0}: WARNING: Microsoft''s built-in sign-in is set up, but the web app did not answer, so it could not be checked that it turns away a visitor who has not signed in -- the next update checks again' -f $web))
+                return (& $res $false 'failed')
+            }
+            if (-not (Test-SIBuiltInAuthAnonymousRefused -Probe $p)) {
                 $lines.Add(('{0}: WARNING: Microsoft''s built-in sign-in is set up, but a request without a sign-in was answered with HTTP {1} -- the next update checks again' -f $web, [int]$p.Status))
                 return (& $res $false 'failed')
             }

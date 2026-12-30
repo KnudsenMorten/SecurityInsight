@@ -28,7 +28,7 @@ function Get-SIVerifyNotInTenantText {
     $t = [string]$Text
     $p = ''
     if ($t -match '(?i)Account is not provisioned|advanced hunting is not provisioned') { $p = 'Microsoft Defender XDR (advanced hunting)' }
-    elseif ($t -match '(?i)tenant (?:is )?not (?:onboarded|provisioned)|not onboarded to (?:Microsoft )?Defender|\bInvalidLicense\b|\bMissingLicense\b|no valid licen[cs]e for (?:Microsoft )?Defender') { $p = 'Microsoft Defender for Endpoint' }
+    elseif ($t -match '(?i)tenant (?:is )?not (?:onboarded|provisioned)|not onboarded to (?:Microsoft )?Defender|\bInvalidLicense\b|\bMissingLicense\b|no valid licen[cs]e for (?:Microsoft )?Defender|/api/machines\b[\s\S]{0,400}?\bNo active licen[cs]e found') { $p = 'Microsoft Defender for Endpoint' }
     if (-not $p) { return '' }
     ('{0}: {1} is not part of this tenant''s licences -- nothing to check here' -f $script:SIVerifyNotInTenantPrefix, $p)
 }

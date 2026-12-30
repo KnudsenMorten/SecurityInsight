@@ -1,5 +1,6 @@
 @page
 @model SI.Management.Web.Pages.Exemptions.DecideModel
+@using SI.Management.Web.Auth
 @using SI.Management.Web.Exemptions
 @{
     ViewData["Title"] = "Exemption request";
@@ -40,18 +41,39 @@
             </table>
         </div>
     </section>
+    @if (Model.MayDecide && Model.StoppedBy == PersonMatch.Same)
+    {
+        <section class="card" aria-labelledby="h-own" data-own-request>
+            <h2 id="h-own">Another person decides this</h2>
+            <p>You asked for this yourself, so you can't approve it.</p>
+            @if (Model.Others is { Count: > 0 } others)
+            {
+                <p data-others>Who can: @string.Join(", ", others.Take(10))@(others.Count > 10 ? " and " + Fmt.Int(others.Count - 10) + " more" : "").</p>
+            }
+            else if (Model.Others is not null)
+            {
+                <p class="notice warn" data-nobody-else>No other person who can decide it is known here, so it waits until there is one. Give a second person the role Admin on <nav-ref page="/Admin/Access" />, or make them an owner of @r.ScopeLabel on <nav-ref page="/Admin/DomainRoles" />.</p>
+            }
+            else
+            {
+                <p class="hint">An owner of @r.ScopeLabel or an administrator can. Their names could not be read.</p>
+            }
+        </section>
+    }
     @if (Model.MayDecide)
     {
         <section class="card" aria-labelledby="h-d">
-            <h2 id="h-d">Decide</h2>
+            <h2 id="h-d">@(Model.StoppedBy == PersonMatch.Same ? "Take it back" : "Decide")</h2>
             <form method="post" class="stack" data-decide>
                 <input type="hidden" name="id" value="@r.RequestId" />
                 <div><label for="d-comment">Comment (required to reject; the requester gets it)</label><input id="d-comment" type="text" name="Comment" maxlength="400" /></div>
                 <div class="actions">
-                    <button type="submit" asp-page-handler="Approve" data-approve>Approve</button>
+                    @if (Model.StoppedBy == PersonMatch.Other) { <button type="submit" asp-page-handler="Approve" data-approve>Approve</button> }
                     <button type="submit" asp-page-handler="Reject" class="secondary" data-reject>Reject</button>
                 </div>
-                <p class="hint">Approving writes the exemptions now, with your name; they apply from the next Risk Analysis run.</p>
+                @if (Model.StoppedBy == PersonMatch.Other) { <p class="hint">Approving writes the exemptions now, with your name; they apply from the next Risk Analysis run.</p> }
+                else if (Model.StoppedBy == PersonMatch.Same) { <p class="hint">You can take your request back: reject it and say why.</p> }
+                else { <p class="hint" data-not-proven>It is not known whether you asked for this yourself, so you can't approve it. Reject it and have it asked for again.</p> }
             </form>
         </section>
     }

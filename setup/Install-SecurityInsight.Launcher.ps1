@@ -33,10 +33,11 @@
          and ends with its exit code.
 
     After a successful install the downloaded folder is removed (-KeepDownload keeps it). After a stop it is kept, and
-    -Resume uses it again (a small note remembers where it is: ~/clouddrive/invardia/securityinsight-launcher.json in
-    Azure Cloud Shell, else .invardia/securityinsight-launcher.json in your user profile). When the folder is gone (a new
-    Cloud Shell session), -Resume downloads the package again -- the install keeps its own progress in its state folder,
-    so it still continues where it stopped.
+    -Resume uses the zip in it again (a small note remembers where it is: ~/clouddrive/invardia/securityinsight-launcher.json
+    in Azure Cloud Shell, else .invardia/securityinsight-launcher.json in your user profile): the zip is checked again against
+    Invardia's signed answer and unpacked again. When it is gone (a new Cloud Shell session) or is not that file, -Resume
+    downloads the package again -- the install keeps its own progress in its state folder, so it still continues where it
+    stopped.
 
     Nothing secret is a parameter, and this file writes no secret anywhere: the keys a feature needs are asked for by the
     installer and go straight to the install's Key Vault.
@@ -226,8 +227,9 @@
       Role: Owner (or Contributor + User Access Administrator) -- on the subscription SecurityInsight is installed in
       Role: Privileged Role Administrator (or Global Administrator) -- optional -- on the tenant
       Hosts: both editions: invardia.com (the signed release of the ring), login.microsoftonline.com and
-        management.azure.com (the sign-in). SecurityInsight Community also: github.com, objects.githubusercontent.com,
-        release-assets.githubusercontent.com (the public release zip the signed manifest names). Then the installer's:
+        management.azure.com (the sign-in). SecurityInsight Community also: github.com and
+        release-assets.githubusercontent.com (the public release zip the signed manifest names), with
+        objects.githubusercontent.com as the older name of the second host. Then the installer's:
         login.microsoftonline.com, management.azure.com, graph.microsoft.com and the install's own Azure resources (the
         full list is on the documentation page)
 
@@ -488,22 +490,25 @@ function Set-SILauncherEditionStamp {
 
 function Get-SILauncherResumeDecision {
     <#
-        PURE. Framework INSTALL-1 / installer rule 12 (owner 2026-11-04: "-Resume never reuses a different package"): on
-        -Resume the release downloaded before (-Note: the launcher's note { path; folder; version; channel }, -TreePath: its
-        installer folder when it is still there) is used again ONLY when it is the SAME edition (-Edition: 'pro' |
-        'community', the note's channel) AND the same version this launcher installs now (-Version). Anything else -- another
-        edition, an older or a newer release, the folder gone -- is downloaded afresh, said in ONE line; the install itself
-        continues from its OWN saved progress (its state folder). Returns @{ Reuse; Line }.
+        Framework INSTALL-1 / installer rule 12 (owner 2026-11-04: "-Resume never reuses a different package"): on -Resume the
+        ZIP downloaded before (-Note: the launcher's note { path; folder; version; channel }, -ZipPath: the zip in that folder)
+        is used again ONLY when it is the SAME edition (-Edition: 'pro' | 'community', the note's channel) AND the same version
+        this launcher installs now (-Version) AND still has the size and the SHA-256 (-Size, -Sha256) of the signed answer
+        this run got. It is then unpacked again into a new folder: the folder unpacked before is never used (a file in it can
+        have changed). Anything else is downloaded afresh, said in ONE line; the install itself continues from its OWN saved
+        progress (its state folder). Reads the zip only. Returns @{ Reuse; Line }.
     #>
-    param($Note, [string]$TreePath = '', [Parameter(Mandatory)][string]$Edition, [AllowEmptyString()][string]$Version = '')
+    param($Note, [string]$ZipPath = '', [Parameter(Mandatory)][string]$Edition, [AllowEmptyString()][string]$Version = '', [long]$Size = 0, [AllowEmptyString()][string]$Sha256 = '')
     $label = { param($e) if ("$e" -eq 'pro') { 'Pro' } elseif ("$e" -eq 'community') { 'Community' } elseif ("$e") { "$e" } else { 'of an unknown edition' } }
     $nowV = "$Version".Trim().TrimStart('v', 'V')
-    if (-not $Note -or -not "$($Note.path)".Trim() -or -not "$TreePath".Trim()) {
-        return @{ Reuse = $false; Line = ('Resume: the release folder of the first run is not there any more, so the release ({0} {1}) is downloaded again. The install keeps its own progress, so it still continues where it stopped.' -f $nowV, (& $label $Edition)) }
+    if (-not $Note -or -not "$($Note.folder)".Trim() -or -not "$ZipPath".Trim() -or -not [IO.File]::Exists($ZipPath)) {
+        return @{ Reuse = $false; Line = ('Resume: the release zip of the first run is not there any more, so the release ({0} {1}) is downloaded again. The install keeps its own progress, so it still continues where it stopped.' -f $nowV, (& $label $Edition)) }
     }
     $prevV = "$($Note.version)".Trim().TrimStart('v', 'V'); $prevE = "$($Note.channel)".Trim()
     if ($prevE -eq $Edition -and $prevV -and $prevV -eq $nowV) {
-        return @{ Reuse = $true; Line = ('Resume: using the release {0} {1} downloaded before, in {2} -- it is the release this launcher installs, so nothing is downloaded.' -f $prevV, (& $label $prevE), $TreePath) }
+        $bad = Test-SILauncherZip -Path $ZipPath -Version $Version -Size $Size -Sha256 $Sha256 -AllowBuildNumber
+        if ($bad) { return @{ Reuse = $false; Line = ('Resume: the zip downloaded before cannot be used ({0}), so the release ({1} {2}) is downloaded again. The install continues from its own saved progress.' -f $bad, $nowV, (& $label $Edition)) } }
+        return @{ Reuse = $true; Line = ('Resume: using the zip of the release {0} {1} downloaded before ({2}) -- it is the file Invardia''s signed answer names, so nothing is downloaded; it is unpacked again.' -f $prevV, (& $label $prevE), $ZipPath) }
     }
     @{ Reuse = $false; Line = ('Resume: the release downloaded before is {0} {1}; this launcher installs {2} {3} -- downloading it. The install continues from its own saved progress.' -f $(if ($prevV) { $prevV } else { '(unknown version)' }), (& $label $prevE), $nowV, (& $label $Edition)) }
 }
@@ -862,6 +867,10 @@ function Clear-SILauncherHandoff {
 $code = 0
 $dir = ''
 $codeDir = ''
+# who this window's own scripts work as, and in which subscription: a copy, the sign-in below changes this same object. Put back at the end
+$siAzWas = Get-Variable -Scope Global -Name SI_AzRestState -ValueOnly -ErrorAction Ignore
+$siAzWas = if ($siAzWas -is [hashtable]) { $siAzWas.Clone() } else { $null }
+if ($siAzWas -and $siAzWas['Cache'] -is [hashtable]) { $siAzWas['Cache'] = $siAzWas['Cache'].Clone() }
 $script:SILauncherRecordedRing = $null   # 3.1.83: the ring Invardia answered on record (Pro, no -UpdateRing)
 # review N2: on -Resume the Support app id comes from the saved answers -- BEFORE the hand-over is read (the sign-in below)
 if ($Resume -and -not "$SupportAppId".Trim()) { $SupportAppId = Get-SILauncherSavedSupportAppId -StatePath $StatePath -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId }
@@ -900,25 +909,16 @@ do {
     $noteKey = Get-SILauncherNoteKey -InstallId $InstallId -TenantId $TenantId -SubscriptionId $SubscriptionId
     $steps = 5   # the same steps for both editions
 
-    # ---- 1. -Resume: the folder of the first run -- used again ONLY when it is the release this launcher installs now ----
-    # framework INSTALL-1 / installer rule 12 ("-Resume never reuses a different package", owner 2026-11-04): the release
-    # downloaded before is reused only when it is the SAME edition AND the same version this launcher would install now
-    # (Get-SILauncherResumeDecision, decided once the version is known below); otherwise it is downloaded afresh, said in
-    # ONE line, and the install continues from its OWN saved progress (its state folder).
-    $tree = ''; $treeVersion = ''; $resumeNote = $null; $resumeTree = ''; $reused = $false
+    # ---- 1. -Resume: the ZIP of the first run -- used again ONLY when it is the file the signed answer of THIS run names ----
+    # framework INSTALL-1 / installer rule 12 ("-Resume never reuses a different package", owner 2026-11-04): the zip
+    # downloaded before is reused only when it is the SAME edition AND version this launcher would install now AND its size
+    # and SHA-256 are the ones Invardia signed (Get-SILauncherResumeDecision, decided once the answer is checked below); it is
+    # then unpacked again. The folder unpacked before is never used. Otherwise the release is downloaded afresh, said in ONE
+    # line. The install continues from its OWN saved progress (its state folder).
+    $tree = ''; $treeVersion = ''; $resumeNote = $null; $reused = $false
     if ($Resume) {
         $note = Read-SILauncherNote -Path $notePath
         $resumeNote = $note[$noteKey]
-        if ($resumeNote -and "$($resumeNote.path)".Trim()) { $resumeTree = [string](Find-SILauncherTree -Dir "$($resumeNote.path)") }
-    }
-    $useEarlier = {
-        # the version this launcher installs now is known: reuse the earlier folder, or say why it is downloaded afresh
-        param([string]$NowVersion)
-        if (-not $Resume) { return $false }
-        $d = Get-SILauncherResumeDecision -Note $resumeNote -TreePath $resumeTree -Edition "$script:SIInstallChannel" -Version $NowVersion
-        Write-Host $d.Line -ForegroundColor $(if ($d.Reuse) { 'Gray' } else { 'Yellow' })
-        if ($d.Reuse) { $script:SILauncherReuse = @{ Tree = $resumeTree; Version = "$($resumeNote.version)"; Folder = "$($resumeNote.folder)" } }
-        [bool]$d.Reuse
     }
 
     if (-not $tree) {
@@ -1016,13 +1016,27 @@ do {
         if (-not $chk.Ok) { Write-Host ('Invardia''s answer cannot be used: {0}. Nothing was downloaded or installed.' -f $chk.Reason) -ForegroundColor Red; $code = 3; break }
         $relVersion = $chk.Version
         Write-Host ('  SecurityInsight {0} (ring {1}, sequence {2}): the manifest''s signature verifies with Invardia''s update-signing key' -f $relVersion, $ringSigned, $chk.Sequence)
-        $reused = & $useEarlier $relVersion
-      if (-not $reused) {
+        $assetName = Get-SIInvardiaArchiveName -Kind $chk.Kind -Version $relVersion -Archive $(if ($chk.Manifest.PSObject.Properties['archive']) { "$($chk.Manifest.archive)" } else { '' })
+        $stated = "$($chk.Manifest.sha256)".Trim().ToLowerInvariant(); try { $statedSize = [long]$chk.Manifest.size } catch { $statedSize = 0L }
+        $earlierZip = if ($resumeNote -and "$($resumeNote.folder)".Trim()) { [IO.Path]::Combine("$($resumeNote.folder)".Trim(), $assetName) } else { '' }
+        if ($Resume) {
+            $rd = Get-SILauncherResumeDecision -Note $resumeNote -ZipPath $earlierZip -Edition $edition -Version $relVersion -Size $statedSize -Sha256 $stated
+            Write-Host $rd.Line -ForegroundColor $(if ($rd.Reuse) { 'Gray' } else { 'Yellow' })
+            $reused = [bool]$rd.Reuse
+        }
 
-        # ---- 3. download into a NEW, empty folder: size and SHA-256 of the signed manifest ----
+        # ---- 3. into a NEW, empty folder: the zip kept from the first run, or the download (size and SHA-256 of the signed manifest) ----
         $dir = [IO.Path]::Combine($tempRoot, ('securityinsight-release-{0}-{1}' -f $relVersion, [guid]::NewGuid().ToString('N').Substring(0, 8)))
         [void][IO.Directory]::CreateDirectory($dir)
-        $assetName = Get-SIInvardiaArchiveName -Kind $chk.Kind -Version $relVersion -Archive $(if ($chk.Manifest.PSObject.Properties['archive']) { "$($chk.Manifest.archive)" } else { '' })
+      if ($reused) {
+        # a copy: what is checked below is the file that is unpacked
+        $zipPath = [IO.Path]::Combine($dir, $assetName)
+        try { [IO.File]::Copy($earlierZip, $zipPath) } catch {
+            Write-Host ('The zip downloaded before could not be read: {0}. Nothing was installed. Run the command again.' -f $_.Exception.Message) -ForegroundColor Red
+            try { [IO.Directory]::Delete($dir, $true) } catch { }
+            $dir = ''; $code = 3; break
+        }
+      } else {
         Write-Host ('Step 3 of {0}: downloading {1} ({2}) into {3}' -f $steps, $assetName, $(if ($isPro) { 'the Pro package, from Invardia' } else { 'the public release the signed manifest names' }), $dir)
         $saveSeams = @{}
         if ($seam['Download']) {
@@ -1036,14 +1050,9 @@ do {
             $dir = ''; $code = 3; break
         }
         $zipPath = $saved.Path
-        $stated = "$($chk.Manifest.sha256)".Trim().ToLowerInvariant(); try { $statedSize = [long]$chk.Manifest.size } catch { $statedSize = 0L }
         Write-Host ('  {0}: size and SHA-256 as the signed manifest states' -f $assetName)
       }
 
-        if ($reused) {
-            # the release downloaded before IS the one this launcher installs now (same edition, same version): used again
-            $tree = [string]$script:SILauncherReuse.Tree; $treeVersion = [string]$script:SILauncherReuse.Version; $dir = [string]$script:SILauncherReuse.Folder
-        } else {
         # ---- check it, unpack it ----
         Write-Host ('Step {0} of {1}: checking the download' -f ($steps - 1), $steps)
         $why = Test-SILauncherZip -Path $zipPath -Version $relVersion -Size $statedSize -Sha256 $stated -AllowBuildNumber
@@ -1072,7 +1081,12 @@ do {
                 $note[$noteKey] = [ordered]@{ path = $tree; folder = $dir; version = $relVersion; channel = "$script:SIInstallChannel"; savedUtc = [datetime]::UtcNow.ToString('o') }
                 Write-SILauncherNote -Path $notePath -Note $note
             } catch { Write-Host ('(the note for -Resume could not be written: {0})' -f $_.Exception.Message) -ForegroundColor DarkGray }
-        }
+            # the folder of the run before is not needed any more: removed when it is one this launcher made in the temp folder
+            $oldDir = if ($resumeNote) { "$($resumeNote.folder)".Trim() } else { '' }
+            if ($oldDir -and -not $KeepDownload -and [IO.Path]::GetFileName($oldDir) -match '^securityinsight-release-[0-9.]+-[0-9a-f]{8}$' -and
+                [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($oldDir)).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath($tempRoot).TrimEnd('\', '/') -and [IO.Directory]::Exists($oldDir)) {
+                try { [IO.Directory]::Delete($oldDir, $true) } catch { }
+            }
         }
     }
 
@@ -1084,7 +1098,10 @@ do {
     if ($null -ne $script:SILauncherRecordedRing -and -not $pass.Contains('UpdateRing')) { $pass['UpdateRing'] = [int]$script:SILauncherRecordedRing }
     Write-Host ('Step {0} of {0}: running the installer of SecurityInsight {1} ({2}) with {3} parameter(s) as given: {4}' -f $steps, $treeVersion, $editionName, $pass.Count, $installer)
     # the installer's ready lines name this file, the one the person has: said in memory only, good for this run
-    $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim() }
+    # Rollback: the SIGNED record of this release says it takes the install back to an older version (the installer refuses an
+    # older version without it, Assert-SIInstallNotOlder); the key exactly "rollback" and a JSON true, as the updater reads it
+    $signedBack = [bool]@($chk.Manifest.PSObject.Properties | Where-Object { [string]::Equals($_.Name, 'rollback', [StringComparison]::Ordinal) -and ($_.Value -is [bool]) -and $_.Value }).Count
+    $global:SI_SetupLauncherRun = @{ TenantId = $tid; StatePathGiven = [bool]"$StatePath".Trim(); Rollback = $signedBack }
     $code = [int](@(& $runInstaller $installer $pass) | Select-Object -Last 1)
 
     if ($code -eq 0 -and -not $KeepDownload -and "$dir".Trim()) {
@@ -1093,6 +1110,9 @@ do {
             try { $note = Read-SILauncherNote -Path $notePath; if ($note.ContainsKey($noteKey)) { [void]$note.Remove($noteKey); Write-SILauncherNote -Path $notePath -Note $note } } catch { }
         }
         Write-Host 'The downloaded release folder is removed (-KeepDownload keeps it).'
+        # a command for another person names its script as ./setup/<Name>.ps1: that folder is gone now, every such script is published
+        Write-Host '  Does a line above still name a command that starts with ./setup/<Name>.ps1? Get that script first, then run it with the same parameters:'
+        Write-Host '    Invoke-WebRequest https://invardia.com/support/si/<Name>.ps1 -OutFile <Name>.ps1; ./<Name>.ps1 ...'
     } elseif ("$dir".Trim() -or $tree) {
         Write-Host ('Release files: {0}' -f $tree)
         if ($code -ne 0) { Write-Host '  The same command with -Resume continues from here; when a line above names a change, run that line.' -ForegroundColor Yellow }
@@ -1101,6 +1121,12 @@ do {
 } finally {
     # framework INSTALL-HANDOFF: the hand-over and a sign-in made from it end with the launcher, however it ends
     Clear-SILauncherHandoff
+    # A window that had a sign-in or a subscription of its own gets it back; one that has only the settings of an app or a managed
+    # identity uses those again. In any other window the person's sign-in stays, so the next setup script asks no second time.
+    if ($siAzWas -and ($siAzWas['Connection'] -or $siAzWas['SubscriptionId'])) { $global:SI_AzRestState = $siAzWas }
+    elseif (@('SI_SPN_AppId', 'SpnClientId', 'HighPriv_Modern_ApplicationID_Azure', 'SI_UseManagedIdentity', 'UseManagedIdentity' | Where-Object { Get-Variable -Scope Global -Name $_ -ValueOnly -ErrorAction Ignore }).Count) {
+        Remove-Variable -Scope Global -Name SI_AzRestState -ErrorAction SilentlyContinue
+    }
 }
 # the code the Pro copy wrote out for itself is not left behind (the installer runs from its own package)
 if ("$codeDir".Trim() -and [IO.Directory]::Exists($codeDir)) { try { [IO.Directory]::Delete($codeDir, $true) } catch { } }

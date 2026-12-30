@@ -33,8 +33,15 @@
     <h2 id="h-shared">Office 365 shared mailbox (recommended)</h2>
     @if (!Model.ExchangeAvailable)
     {
-        <div class="notice warn" role="status" data-mail-setup-unavailable>@MailSetupModel.NotAvailable: <a href="@MailSetupFlow.ScriptUrl">@MailSetupFlow.ScriptUrl</a></div>
+        @* no one-click here: the command with this installation's values filled in (the same two steps as Settings > E-mail), and no form that cannot be used *@
+        <div class="notice warn" role="status" data-mail-setup-unavailable>@MailSetupModel.NotAvailable</div>
+        if (Model.MailboxSteps is { } steps)
+        {
+            @await Html.PartialAsync("_MailboxSteps", (steps, "/Admin/Settings/Email", User.IsAdmin()))
+        }
     }
+    else
+    {
     <p class="muted">One button runs every step in order: create the mailbox (if you ask for it), register SecurityInsight's identity in Exchange, create a management scope holding only that mailbox, assign 'Application Mail.Send' in that scope, verify that Mail.Send reaches the shared mailbox and NOT your own mailbox (@Model.AdminUpn), save the mail settings, and queue a test mail to you. It needs the Exchange Administrator role (Entra) or Organization Management in Exchange; steps already done are kept.</p>
     <form method="post" asp-page-handler="SharedMailbox" class="form-grid">
         <fieldset>
@@ -59,8 +66,9 @@
             @if (Model.ClientIdFromSettings) { <span class="hint">from SI_UAMI_ClientId / SI_ManagedIdentityClientId</span> }
         </div>
         <div><label for="ms-object">Engine identity -- service principal object id</label><input id="ms-object" type="text" name="ObjectId" value="@Model.ObjectId" maxlength="36" /><span class="hint">Entra admin center &gt; Enterprise applications &gt; the identity &gt; Object ID</span></div>
-        <div class="actions"><button type="submit" disabled="@(!Model.ExchangeAvailable || Model.Address is null)" data-mail-setup-run>Set up the shared mailbox</button></div>
+        <div class="actions"><button type="submit" disabled="@(Model.Address is null)" data-mail-setup-run>Set up the shared mailbox</button></div>
     </form>
+    }
 </section>
 
 <section class="card" aria-labelledby="h-smtp" data-mail-setup-smtp>

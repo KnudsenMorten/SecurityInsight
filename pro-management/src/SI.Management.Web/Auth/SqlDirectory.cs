@@ -348,10 +348,12 @@ SELECT Host FROM sidata.SignInAppHost WHERE ClientId = @c ORDER BY Host;
 /// a whole-directory crawl. The web app reads them with its database reader right (no Graph call in this class). Where the web app's own lookup is ON today, the live lookup stays the PRIMARY overage answer in 3.1.82 (ScopedFirstDirectory); this read then feeds only the heartbeat's completeness field.
 /// A group counts only while its newest COMPLETE read is at most <see cref="MaxAgeMinutes"/> old -- that read's CompleteAt is
 /// the time the read BEGAN (a read spread over several runs counts from its first run), so a member removed during a long read
-/// is never counted as fresh for longer than the age above. When EVERY named group is fresh, the answer is the groups the
-/// person IS in (possibly none). When ANY named group is not fresh (older, never read -- a group added to Access a moment
-/// ago -- or no table), the answer is null: INCOMPLETE -- the sign-in then marks the access incomplete and says so, never a
-/// partial list (a stale group may be the one that gives the higher role; review round 2).
+/// is never counted as fresh for longer than the age above. A named group that is not fresh (older, or never read -- a group
+/// added to Access a moment ago) is LEFT OUT, and only that one (decided 2026-12-29: one old group never shuts out the people
+/// of the other groups): it gives nobody a right, the sign-in marks the access incomplete, and a person who is left without a
+/// role reads that it is about the groups. No table = nothing is known (null).
+/// The groups that were taken off the Access page (cfg.AccessCarriedOver, Role 'Removed') are read too: what Entra gives their
+/// people does not count any more (AccessClaimsTransformation).
 /// </summary>
 public sealed class SqlGroupMembership(ISqlExecutor sql, ILogger<SqlGroupMembership> log) : IGroupMembershipSource
 {
@@ -368,27 +370,31 @@ IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL
 IF OBJECT_ID(N'cfg.DepartmentMember') IS NOT NULL
     INSERT @named (GroupId) SELECT DISTINCT LOWER(m.ObjectId) FROM cfg.DepartmentMember AS m
     WHERE LOWER(m.PrincipalType) = N'group' AND TRY_CONVERT(uniqueidentifier, m.ObjectId) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM @named AS x WHERE x.GroupId = LOWER(m.ObjectId));
+IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
+    INSERT @named (GroupId) SELECT DISTINCT LOWER(c.PrincipalId) FROM cfg.AccessCarriedOver AS c
+    WHERE c.Role = N'Removed' AND TRY_CONVERT(uniqueidentifier, c.PrincipalId) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM @named AS x WHERE x.GroupId = LOWER(c.PrincipalId));
 SELECT n.GroupId,
        CASE WHEN l.CompleteAt IS NOT NULL AND l.CompleteAt >= DATEADD(MINUTE, -@maxAge, SYSUTCDATETIME()) THEN 1 ELSE 0 END AS Fresh,
        CASE WHEN EXISTS (SELECT 1 FROM sidata.DirectoryGroupMember AS g WHERE g.GroupId = n.GroupId AND g.MemberId = @oid) THEN 1 ELSE 0 END AS Member
 FROM @named AS n LEFT JOIN sidata.DirectoryGroupLoad AS l ON l.GroupId = n.GroupId;
 """;
 
-    /// PURE. The rows of <see cref="GroupsOfSql"/> judged: the groups the person is in when EVERY named group's read is fresh;
-    /// null (INCOMPLETE -- the sign-in marks its access incomplete and says so) when ANY named group is not fresh (stale,
-    /// never read), or the tables are not there. 3.1.82 review round 2: never a partial list -- a stale group may be the one
-    /// that gives the higher role.
-    public static IReadOnlyList<string>? Judge(IReadOnlyList<SqlRow> rows)
+    /// PURE. The rows of <see cref="GroupsOfSql"/> judged: the groups with a fresh read the person is in, and the groups without
+    /// one; null when the tables are not there.
+    public static GroupsRead? Read(IReadOnlyList<SqlRow> rows)
     {
         if (rows.Count == 1 && rows[0].Long("NoTable") == 1) return null;
-        if (rows.Any(r => r.Long("Fresh") != 1)) return null;
-        return rows.Where(r => r.Long("Member") == 1 && r.Str("GroupId") is { Length: > 0 }).Select(r => r.Str("GroupId")!).ToList();
+        IReadOnlyList<string> Ids(Func<SqlRow, bool> which) => rows.Where(r => which(r) && r.Str("GroupId") is { Length: > 0 }).Select(r => r.Str("GroupId")!).ToList();
+        return new GroupsRead(Ids(r => r.Long("Fresh") == 1 && r.Long("Member") == 1), Ids(r => r.Long("Fresh") != 1));
     }
+    public static IReadOnlyList<string>? Judge(IReadOnlyList<SqlRow> rows) => Read(rows)?.In;
 
-    public async Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct)
+    public async Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct) => (await ReadGroupsAsync(userObjectId, ct))?.In;
+
+    public async Task<GroupsRead?> ReadGroupsAsync(string userObjectId, CancellationToken ct)
     {
         if (!SqlAccessStore.ObjectId().IsMatch(userObjectId ?? "")) return null;
-        try { return Judge(await sql.QueryAsync(GroupsOfSql, new Dictionary<string, object?> { ["oid"] = userObjectId!.Trim().ToLowerInvariant(), ["maxAge"] = MaxAgeMinutes }, ct)); }
+        try { return Read(await sql.QueryAsync(GroupsOfSql, new Dictionary<string, object?> { ["oid"] = userObjectId!.Trim().ToLowerInvariant(), ["maxAge"] = MaxAgeMinutes }, ct)); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "the group membership could not be read from SecurityInsight's tables");

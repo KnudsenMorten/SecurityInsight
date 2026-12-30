@@ -347,6 +347,11 @@ function Get-SISetupControlStatesFromHeartbeat {
     elseif ("$(& $g $la 'lastErrorCode')".Trim()) {
         & $set 'la-ingestion' 'wrong' ('the run-health query failed: ' + (& $g $la 'lastErrorCode')) $null
         & $cant 'sources-returned-rows' 'the run-health query failed, so no source can be judged' 'read-failed'
+    } elseif (-not "$(& $g $la 'lastGoodUtc')".Trim()) {
+        # a query that answered has its time here, also when it found nothing: none = it failed in a way that has no class of its own (the
+        # right to read the workspace is gone), so nobody could see whether the sources answered
+        & $cant 'la-ingestion' 'the run-health query failed' 'read-failed'
+        & $cant 'sources-returned-rows' 'the run-health query failed, so no source can be judged' 'read-failed'
     } else {
         if ($null -ne (& $g $la 'lagMin')) { & $set 'la-ingestion' 'ok' ('ingestion lag {0} min' -f (& $g $la 'lagMin')) $null }
         # #1774: lagMin is run health's lag, else the job log's -- unknown only when no SI table has a row of the last 6 hours
@@ -410,7 +415,13 @@ IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
 IF OBJECT_ID(N'cfg.Setting') IS NOT NULL
     INSERT @r (K, Name, Txt) SELECT N'setting', Name, LEFT(ValueJson, 4000) FROM cfg.Setting WHERE Name IN (N'SI_GuardMail_To', N'MailTo') AND Scope = N'solution';
 IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL
-    INSERT @r (K, N) SELECT N'admins', COUNT_BIG(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';
+BEGIN
+    -- the same people the alarm mails reach (SI-Guard.ps1 Get-SIGuardSql 'SuperAdmins'): the mail address, else a shown name that is one
+    IF COL_LENGTH(N'cfg.AccessAssignment', N'AccountMail') IS NULL
+        INSERT @r (K, N) SELECT N'admins', COUNT_BIG(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';
+    ELSE
+        INSERT @r (K, N) EXEC sp_executesql N'SELECT N''admins'', COUNT_BIG(*) FROM cfg.AccessAssignment WHERE Role = N''SuperAdmin'' AND PrincipalType = N''User'' AND (AccountMail LIKE N''%_@_%'' OR DisplayName LIKE N''%_@_%'');';
+END
 SELECT K, Name, N, Txt FROM @r;
 '@
 }

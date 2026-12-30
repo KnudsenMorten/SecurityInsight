@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using SI.Management.Web.EnvReport;
 using SI.Management.Web.Jobs;
 using SI.Management.Web.Settings;
 
@@ -6,12 +7,19 @@ namespace SI.Management.Web.GetStarted;
 
 /// This install's own resource names, as the permission fix needs them (null = not known here).
 public sealed record PermissionFixInstall(string? SubscriptionId, string? ResourceGroup, string? IdentityName, string? TaggingIdentityName,
-    string? WorkspaceResourceId, string? StorageAccountName, string? StorageResourceGroup, string? DcrResourceGroup, bool AppRegistration);
+    string? WorkspaceResourceId, string? StorageAccountName, string? StorageResourceGroup, string? DcrResourceGroup, bool AppRegistration)
+{
+    /// The managed identities the updater found in the install (the list System Documentation shows): client id, name, resource group.
+    public IReadOnlyList<InstallIdentity> Identities { get; init; } = Array.Empty<InstallIdentity>();
+}
+
+/// One managed identity of the install, as Azure reported it.
+public sealed record InstallIdentity(string? ClientId, string Name, string? ResourceGroup);
 
 /// The fix for one identity's missing permissions: who runs it, where, and the COMPLETE commands (download from
 /// invardia.com + run, this install's values filled in). <see cref="Commands"/> null = the values are not known here; the
-/// page then shows the catalog's own text.
-public sealed record PermissionFixBlock(string Script, string Who, string Where, string? Commands, string? Unknown);
+/// page then shows the catalog's own text and <see cref="Find"/>: where the person reads each missing value.
+public sealed record PermissionFixBlock(string Script, string Who, string Where, string? Commands, string? Unknown, string? Find = null);
 
 /// <summary>
 /// GET STARTED > PERMISSIONS, how to fix (owner 2026-10-11: "impossible to understand this. where is the url to download
@@ -62,18 +70,23 @@ public static class GetStartedPermissionFix
     /// inside it (id-si-&lt;label&gt;, log-si-&lt;label&gt;; setup\_shared\SI-SetupNaming.ps1). Storage has no such rule: unknown
     /// stays unknown. Asset tagging's identity (#1755): the install record's taggingIdentity (<paramref name="names"/>, the
     /// identity its job signs in as), else the setting SI_Bootstrap_TaggingIdentityName, else unknown -- never a default.
+    /// <paramref name="azure"/>: what the updater read in Azure -- the identities by their client id, and the subscription and
+    /// resource group when nothing else names them.
     /// </summary>
-    public static PermissionFixInstall Resolve(IReadOnlyList<SettingRow>? settings, JobsOptions? jobs, SI.Management.Web.Changes.InstallNames? names = null)
+    public static PermissionFixInstall Resolve(IReadOnlyList<SettingRow>? settings, JobsOptions? jobs, SI.Management.Web.Changes.InstallNames? names = null,
+        AzureFacts? azure = null)
     {
+        var identities = Identities(azure);
         var rows = settings ?? Array.Empty<SettingRow>();
         var ws = Workspace(rows);
         var wsParts = ws?.Split('/', StringSplitOptions.RemoveEmptyEntries) ?? Array.Empty<string>();
         var sub = First(Value(rows, "SI_AzSubscriptionId"), Value(rows, "SI_Bootstrap_SubscriptionId"), jobs?.SubscriptionId,
-            wsParts.Length > 1 ? wsParts[1] : null);
+            wsParts.Length > 1 ? wsParts[1] : null, azure?.SubscriptionId);
         if (sub is not null && !Guid.IsMatch(sub)) sub = null;
-        var rg = First(Value(rows, "SI_Bootstrap_ResourceGroupName"), jobs?.ResourceGroup);
+        var rg = First(Value(rows, "SI_Bootstrap_ResourceGroupName"), jobs?.ResourceGroup, azure?.ResourceGroup);
         var label = rg is not null && V3Rg.Match(rg) is { Success: true } m ? m.Groups["label"].Value : null;
-        var identity = First(Value(rows, "SI_Bootstrap_ManagedIdentityName"), label is null ? null : "id-si-" + label);
+        var identity = First(Value(rows, "SI_Bootstrap_ManagedIdentityName"),
+            identities.FirstOrDefault(i => i.Name.Equals(EngineIdentity, StringComparison.OrdinalIgnoreCase))?.Name, label is null ? null : "id-si-" + label);
         if (ws is null && sub is not null && rg is not null)
         {
             var wsName = First(Value(rows, "SI_WorkspaceName"), label is null ? null : "log-si-" + label);
@@ -83,7 +96,23 @@ public static class GetStartedPermissionFix
         var auth = Value(rows, "SI_AuthMethod");
         var appReg = auth is not null && !auth.Equals("ManagedIdentity", StringComparison.OrdinalIgnoreCase);
         return new PermissionFixInstall(sub, rg, identity, First(names?.TaggingIdentity, Value(rows, "SI_Bootstrap_TaggingIdentityName")),
-            ws, Value(rows, "SI_StorageAccount"), First(Value(rows, "SI_StorageResourceGroup"), rg), First(Value(rows, "SI_DcrResourceGroup"), rg), appReg);
+            ws, Value(rows, "SI_StorageAccount"), First(Value(rows, "SI_StorageResourceGroup"), rg), First(Value(rows, "SI_DcrResourceGroup"), rg), appReg)
+        { Identities = identities };
+    }
+
+    /// The standard name of the identity the engines run as (DeclaredIdentities).
+    private const string EngineIdentity = "id-si-engine";
+
+    private static IReadOnlyList<InstallIdentity> Identities(AzureFacts? azure) => (azure?.Resources ?? Array.Empty<AzureResource>())
+        .Where(r => r.Type.Equals("Microsoft.ManagedIdentity/userAssignedIdentities", StringComparison.OrdinalIgnoreCase) && Safe.IsMatch(r.Name))
+        .Select(r => new InstallIdentity(r.ClientId, r.Name, First(GroupOf(r.Id), azure!.ResourceGroup))).ToList();
+
+    /// The resource group in an Azure resource id (null = the id names none).
+    private static string? GroupOf(string id)
+    {
+        var parts = id.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var at = Array.FindIndex(parts, p => p.Equals("resourceGroups", StringComparison.OrdinalIgnoreCase));
+        return at >= 0 && at + 1 < parts.Length ? parts[at + 1] : null;
     }
 
     /// What one permission is for, in plain words.
@@ -140,6 +169,17 @@ public static class GetStartedPermissionFix
 
     private static string Arg(string name, string value) => " -" + name + " " + (Regex.IsMatch(value, @"^[A-Za-z0-9._/-]+$") ? value : "'" + value.Replace("'", "''") + "'");
 
+    /// Where a person reads a value the web app does not know.
+    private static string FindText(string missing, string? clientId) => missing switch
+    {
+        "the identity's name" => "The identity's name: in the Azure portal, open Managed Identities and choose the one"
+            + (string.IsNullOrEmpty(clientId) ? " SecurityInsight's jobs use" : " with client ID " + clientId) + ".",
+        "the install's resource group" => "The resource group: it is on the Overview page of that managed identity.",
+        "the subscription" => "The subscription: it is on the Overview page of SecurityInsight's resource group in the Azure portal.",
+        "the Log Analytics workspace" => "The Log Analytics workspace: open it in the Azure portal, choose JSON View on its Overview page and copy the Resource ID.",
+        _ => "The app registration's client ID: in the Entra admin center, open App registrations and choose the one SecurityInsight signs in with.",
+    };
+
     /// <summary>
     /// The block for one identity's grantable gaps. Tagging = the identity is asset tagging's own (its gaps' fix says
     /// -Tagging, or its label names asset tagging). An install on an app registration gets Grant-SIIdentity -AppId with the
@@ -159,21 +199,24 @@ public static class GetStartedPermissionFix
 
         var tagging = gaps.Any(g => g.Fix.Contains("-Tagging", StringComparison.OrdinalIgnoreCase))
             || (identityLabel ?? "").Contains("tagging", StringComparison.OrdinalIgnoreCase);
-        var name = tagging ? install.TaggingIdentityName : install.IdentityName;
         var appId = identityClientId?.Trim();
+        // the identity that reported the gap, by its client id: its real name wins over a setting or a naming rule
+        var real = string.IsNullOrEmpty(appId) ? null : install.Identities.FirstOrDefault(i => string.Equals(i.ClientId, appId, StringComparison.OrdinalIgnoreCase));
+        var name = real?.Name ?? (tagging ? install.TaggingIdentityName : install.IdentityName);
+        var group = real?.ResourceGroup ?? install.ResourceGroup;
         var appReg = install.AppRegistration && !tagging;
         var missing = new List<string>();
         if (appReg) { if (string.IsNullOrEmpty(appId) || !Guid.IsMatch(appId)) missing.Add("the app registration's client id"); }
         else
         {
             if (name is null) missing.Add("the identity's name");
-            if (install.ResourceGroup is null) missing.Add("the install's resource group");
+            if (group is null) missing.Add("the install's resource group");
         }
         if (install.SubscriptionId is null) missing.Add("the subscription");
         if (install.WorkspaceResourceId is null) missing.Add("the Log Analytics workspace");
-        if (missing.Count > 0) return new(GrantScript, who, where, null, string.Join(", ", missing));
+        if (missing.Count > 0) return new(GrantScript, who, where, null, string.Join(", ", missing), string.Join(" ", missing.Select(m => FindText(m, appId))));
 
-        var cmd = "./" + GrantScript + ".ps1" + (appReg ? Arg("AppId", appId!) : Arg("IdentityName", name!) + Arg("IdentityResourceGroup", install.ResourceGroup!))
+        var cmd = "./" + GrantScript + ".ps1" + (appReg ? Arg("AppId", appId!) : Arg("IdentityName", name!) + Arg("IdentityResourceGroup", group!))
             + Arg("SubscriptionId", install.SubscriptionId!) + Arg("WorkspaceResourceId", install.WorkspaceResourceId!);
         if (install.StorageAccountName is not null) cmd += Arg("StorageAccountName", install.StorageAccountName) + Arg("StorageResourceGroup", install.StorageResourceGroup ?? install.ResourceGroup!);
         if (install.DcrResourceGroup is not null) cmd += Arg("DcrResourceGroup", install.DcrResourceGroup);

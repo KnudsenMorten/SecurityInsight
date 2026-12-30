@@ -79,14 +79,14 @@ public sealed class ServiceModel : SI.Management.Web.Columns.DataViewPageModel
                 }
 
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the service's assets could not be read"); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the service's assets could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The service's assets could not be read from the Pro database: " + ViewerError.Text(ex)); }
             if (_graph is not null)
             {
                 // #855 M19: the CIs of the lifecycle chosen (default: active), said above the list
                 try { if (HttpContext?.RequestServices.GetService<SI.Management.Core.ProData.ICiLifecycleRulesReader>() is { } lr) LifecycleRules = await lr.ReadAsync(ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the lifecycle settings could not be read; the defaults are shown"); }
                 try { OwnedCis = (await _graph.ServiceCisAsync(Service.Number, Lifecycle, ct)).Data; OwnedCisRead = true; }
-                catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the service's CIs could not be read"); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the service's CIs could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The service's CIs could not be read from the Pro database: " + ViewerError.Text(ex)); }
             }
             History = (await _history.ReadChangeLogAsync("cmdb/" + Service.Number, 100, ct)).Rows
                 .Where(r => r.Name.Equals("cmdb/" + Service.Number, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -96,6 +96,7 @@ public sealed class ServiceModel : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "the CMDB service could not be read");
             Error = "The service could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

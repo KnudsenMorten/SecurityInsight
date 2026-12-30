@@ -102,19 +102,31 @@ function Test-SISqlHistoryRace {
     $false
 }
 
+function Test-SISqlDeadlockLost {
+    <# PURE and SELF-CONTAINED. Did this statement lose a deadlock (SQL error 1205, by its number)? SQL then rolled all of it back. #>
+    param([AllowNull()]$ErrorRecord)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+    while ($ex) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) { foreach ($er in @($ex.Errors)) { if ([int]$er.Number -eq 1205) { return $true } } }
+        try { if ($ex.Data -and $ex.Data.Contains('SISqlNumbers') -and @($ex.Data['SISqlNumbers'] | ForEach-Object { [string]$_ }) -contains '1205') { return $true } } catch { }
+        $ex = $ex.InnerException
+    }
+    $false
+}
+
 function Invoke-SISqlWriteUnit {
     <#
         ONE write of a settings table (cfg.Setting, Document, ItemOverride, Connector) through a store's seam (-Invoke: sql, params,
         mode). THE CALLER SAYS BY CALLING THIS that its batch is one unit: one EXEC of cfg.SettingSet, or one transaction the batch
         itself begins and ends with XACT_ABORT ON -- so a failure rolled ALL of it back. The batch text is never judged here.
-        Refused by the history (13535, Test-SISqlHistoryRace) = the WHOLE unit is run again, 3 times in all, after a short random
+        Refused by the history (13535, Test-SISqlHistoryRace) or lost to a deadlock (1205, Test-SISqlDeadlockLost) = the WHOLE unit is run again, 3 times in all, after a short random
         pause: it then begins after the other write, and the version check inside it is made again. Every other failure, and the
         third refusal, is thrown as it came. Never for a batch inside a transaction the caller holds open (mode 'transaction').
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Sql, $Params, [ValidateSet('reader', 'nonquery', 'scalar')][string]$Mode = 'nonquery')
     for ($attempt = 1; ; $attempt++) {
         try { & $Invoke $Sql $Params $Mode; return }
-        catch { if ($attempt -ge 3 -or -not (Test-SISqlHistoryRace $_)) { throw } }
+        catch { if ($attempt -ge 3 -or -not ((Test-SISqlHistoryRace $_) -or (Test-SISqlDeadlockLost $_))) { throw } }
         Start-Sleep -Milliseconds (Get-Random -Minimum (50 * $attempt) -Maximum (400 * $attempt))
     }
 }
@@ -235,11 +247,18 @@ function Open-SISqlConnectionRetry {
             # failed open then threw "not recognized", hid the real SQL error and lost the retry. The same rules as those two.
             $msgText = [string]$_.Exception.Message
             $notYet = [bool]($msgText -match '(?i)Login failed|\b18456\b|\b40615\b|is not allowed to access the server')
+            # a database that lets nobody in for a moment (4060) says "The login failed" too: its number decides, not its words
+            $ex = $_.Exception
+            while ($ex) {
+                if ($ex -is [System.Data.SqlClient.SqlException] -and (@([int]$ex.Number) + @(foreach ($er in @($ex.Errors)) { [int]$er.Number })) -contains 4060) { $notYet = $false; break }
+                $ex = $ex.InnerException
+            }
             $transient = $false
             if (-not $notYet) {
                 $ex = $_.Exception
                 while ($ex) {
                     if ($ex -is [System.Data.SqlClient.SqlException] -and @(40613, 40197, 40501, 49918, 49919, 49920, 4060, 10928, 10929, -2, 258) -contains [int]$ex.Number) { $transient = $true; break }
+                    if ($ex -is [System.Data.SqlClient.SqlException] -and @(foreach ($er in @($ex.Errors)) { [int]$er.Number }) -contains 4060) { $transient = $true; break }
                     $ex = $ex.InnerException
                 }
                 if (-not $transient) { $transient = [bool]($msgText -match 'is not currently available|Please retry the connection later|too busy|try again') }

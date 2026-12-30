@@ -25,8 +25,8 @@ namespace SI.Management.Web.Advisors;
 /// same mailbox -- or an Entra sign-in;</item>
 /// <item>only hashes are stored; every step has its cfg.ChangeLog row.</item>
 /// </list>
-/// Off with the magic links (SIWeb_MagicLinksEnabled, off by default); a mail also needs SIWeb_ExemptionMailEnabled (the
-/// web app's mail switch). The mails go through their own outbox (cfg.SignInMail), whose sender blanks them once sent.
+/// Off with the magic links (SIWeb_MagicLinksEnabled, off by default). SIWeb_ExemptionMailEnabled stops the exemption mails
+/// only, never these. The mails go through their own outbox (cfg.SignInMail), whose sender blanks them once sent.
 /// </summary>
 public sealed partial class DepartmentSignInService
 {
@@ -47,7 +47,7 @@ public sealed partial class DepartmentSignInService
     private readonly IDepartmentSignInStore _store;
     private readonly IAdvisorStore _people;
     private readonly WebSettings _web;
-    private readonly ExemptionSettings _mail;
+
     private readonly ISignInMailer _mailer;
     private readonly IMemoryCache _cache;
     private readonly IAccessScope _access;
@@ -56,7 +56,7 @@ public sealed partial class DepartmentSignInService
 
     public DepartmentSignInService(IDepartmentSignInStore store, IAdvisorStore people, WebSettings web, ExemptionSettings mail, ISignInMailer mailer, IMemoryCache cache,
         IAccessScope access, ILogger<DepartmentSignInService> log, TimeProvider? clock = null)
-    { _store = store; _people = people; _web = web; _mail = mail; _mailer = mailer; _cache = cache; _access = access; _log = log; _clock = clock ?? TimeProvider.System; }
+    { _store = store; _people = people; _web = web; _mailer = mailer; _cache = cache; _access = access; _log = log; _clock = clock ?? TimeProvider.System; }
 
     public DateTime Now => _clock.GetUtcNow().UtcDateTime;
     public static string SessionCacheKey(long signInId) => "si-dept-session|" + signInId.ToString(CultureInfo.InvariantCulture);
@@ -67,7 +67,7 @@ public sealed partial class DepartmentSignInService
         var w = await _web.ReadAsync(ct);
         if (!w.MagicLinksEnabled) return (false, "Magic links are off (" + NavModel.PathOf("/Admin/Settings/Email") + ": Magic links in e-mails).");
         if (string.IsNullOrWhiteSpace(w.PublicBaseUrl)) return (false, "The web app's public address is not set (SIWeb_PublicBaseUrl) -- a link needs it.");
-        if (!(await _mail.ReadAsync(ct)).MailEnabled) return (false, "Web app mails are off (SIWeb_ExemptionMailEnabled): a sign-in link could not be delivered.");
+
         if (!await _people.ReadyAsync(ct)) return (false, "The Pro database does not have the advisor / sign-in tables yet: apply sql\\si-pro-settings.sql again (it only adds).");
         return (true, null);
     }
@@ -136,6 +136,14 @@ public sealed partial class DepartmentSignInService
 
     // ------------------------------------------------------------------------------------------------- redeem
 
+    /// Would this link sign its person in now? Reads only (as MagicLinkService.IsGoodAsync); the redemption asks everything again.
+    public async Task<bool> IsGoodAsync(string? token, CancellationToken ct)
+    {
+        if (!(await _web.ReadAsync(ct)).MagicLinksEnabled || !SignInSecrets.IsToken(token)) return false;
+        if (await _store.FindAsync(SignInSecrets.TokenHash(token!), ct) is not { } id || await _store.SessionAsync(id, ct) is not { } s) return false;
+        return s.Row.RedeemedAt is null && s.Row.RevokedAt is null && s.Row.ExpiresAt > Now && s.DepartmentActive && s.PersonActive;
+    }
+
     /// The link, redeemed: the session row (Fresh), or why not. Disabled = (null, "disabled").
     public async Task<(SignInRow? Row, string? Why)> RedeemAsync(string? token, CancellationToken ct)
     {
@@ -174,7 +182,7 @@ public sealed partial class DepartmentSignInService
         if (id == 0) return new WriteResult(WriteStatus.Refused, "you signed in with your organisation account -- that already counts as the strong sign-in; no code is needed");
         if (s is null || !s.ValidAt(Now)) return new WriteResult(WriteStatus.Refused, "this sign-in has ended -- ask for a new link");
         if (s.Row.OtpConfirmedAt is not null) return new WriteResult(WriteStatus.Stale, "this sign-in is already confirmed");
-        if (!(await _mail.ReadAsync(ct)).MailEnabled) return new WriteResult(WriteStatus.Refused, "web app mails are off -- a code cannot be sent; sign in with your organisation account instead");
+
         var now = Now;
         var code = SignInSecrets.NewCode();
         var salt = SignInSecrets.NewSalt();
@@ -223,30 +231,24 @@ public sealed partial class DepartmentSignInService
 
 /// <summary>
 /// The role framework's view of the department people (#258) -- <see cref="IDepartmentGrants"/>: a sign-in link
-/// session's grant from its row (checked on every request, cached for seconds), and an Entra user's grant from the
-/// departments that list them. Advisor when every listing is as an advisor; otherwise Department.
+/// session's grant from its row, and an Entra user's grant from the departments that list them -- both asked of the
+/// database on every request, never kept: what was taken away is gone on the next page. Advisor when every listing is as an advisor; otherwise Department.
 /// </summary>
 public sealed class DepartmentGrants : IDepartmentGrants
 {
-    public static readonly TimeSpan SessionTtl = TimeSpan.FromSeconds(10);
-    public static readonly TimeSpan PersonTtl = TimeSpan.FromSeconds(30);
+    /// How long a session's row is kept: not at all.
+    public static readonly TimeSpan SessionTtl = TimeSpan.Zero;
     private readonly IDepartmentSignInStore _store;
     private readonly IAdvisorStore _people;
-    private readonly IMemoryCache _cache;
     private readonly TimeProvider _clock;
 
-    public DepartmentGrants(IDepartmentSignInStore store, IAdvisorStore people, IMemoryCache cache, TimeProvider? clock = null)
-    { _store = store; _people = people; _cache = cache; _clock = clock ?? TimeProvider.System; }
+    public DepartmentGrants(IDepartmentSignInStore store, IAdvisorStore people, IMemoryCache _, TimeProvider? clock = null)
+    { _store = store; _people = people; _clock = clock ?? TimeProvider.System; }
 
     public async Task<DepartmentGrant?> SessionAsync(ClaimsPrincipal session, CancellationToken ct)
     {
         if (DepartmentSessions.SignInId(session) is not { } id) return null;
-        var key = DepartmentSignInService.SessionCacheKey(id);
-        if (!_cache.TryGetValue(key, out SessionState? s))
-        {
-            s = await _store.SessionAsync(id, ct);
-            _cache.Set(key, s, SessionTtl);
-        }
+        var s = await _store.SessionAsync(id, ct);
         if (s is null || !s.ValidAt(_clock.GetUtcNow().UtcDateTime)) return null;
         var role = s.Row.PersonKind == DepartmentPerson.AdvisorKind || s.PersonRole == "advisor" ? SiRole.Advisor : SiRole.DepartmentMember;
         return new DepartmentGrant(role, [s.Row.DepartmentId], $"sign-in link mailed to {s.Row.Mail}",
@@ -262,12 +264,7 @@ public sealed class DepartmentGrants : IDepartmentGrants
         // guest's or an external account's (its home tenant / provider chooses that name): a guest matches by object id only
         var upn = user.DirectoryMemberName();
         if (ids.Count == 0 && string.IsNullOrWhiteSpace(upn)) return null;
-        var key = "si-dept-person|" + string.Join(",", ids.Select(i => i.ToLowerInvariant()).OrderBy(i => i, StringComparer.Ordinal)) + "|" + upn?.ToLowerInvariant();
-        if (!_cache.TryGetValue(key, out IReadOnlyList<DepartmentPerson>? people) || people is null)
-        {
-            people = await _people.PeopleAsync(ids, upn, ct);
-            _cache.Set(key, people, PersonTtl);
-        }
+        var people = await _people.PeopleAsync(ids, upn, ct);
         if (people.Count == 0) return null;
         var advisorOnly = people.All(p => p.IsAdvisor || p.Role == "advisor");
         return new DepartmentGrant(advisorOnly ? SiRole.Advisor : SiRole.DepartmentMember, people.Select(p => p.DepartmentId).Distinct().ToList(),

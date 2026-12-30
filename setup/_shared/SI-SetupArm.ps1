@@ -328,6 +328,7 @@ function Invoke-SIRetryNotThereYet {
 # The SQL connection retry (Open-SISqlConnectionRetry, Test-SISqlNotYetAnswer, Test-SISqlTransientError) lives in the ENGINE's
 # shared layer now -- one implementation for setup, the updater and the engine (owner 2026-10-22: "why not use shared everywhere").
 . ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-SqlRetry.ps1')))
+. ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', '_shared', 'SI-OutboundTrust.ps1')))   # Test-SINextPage
 
 # =====================================================================================================================
 #  Container Apps jobs -- READ-MODIFY-WRITE of the whole job
@@ -1077,11 +1078,14 @@ function Get-SIKeyVaultSecretNames {
     $names = New-Object System.Collections.Generic.List[string]
     $next = 'https://{0}.vault.azure.net/secrets?api-version={1}&maxresults=25' -f $VaultName, $script:SIKvDataApi
     try {
+        $asked = New-Object 'System.Collections.Generic.HashSet[string]'
         while ($next) {
+            if (-not $asked.Add($next)) { throw 'the same next page was given twice -- the list could not be read whole' }
             $r = Invoke-SIAzRestRequest -Method GET -Uri $next -Audience KeyVault -What ("Listing the secrets of Key Vault '{0}'" -f $VaultName)
             $j = $r.Content | ConvertFrom-Json
             foreach ($s in @($j.value)) { if ($s -and $s.id) { $names.Add(([string]$s.id).TrimEnd('/').Split('/')[-1]) } }
-            $next = [string]$j.nextLink
+            $page = $next; $next = [string]$j.nextLink
+            if ($next) { $pageWhy = Test-SINextPage -Next $next -Asked $page; if ($pageWhy) { throw $pageWhy } }   # only this vault
         }
     } catch { return $null }
     , $names.ToArray()

@@ -32,6 +32,37 @@ if (-not (Get-Command -Name Get-SIImageCheckJobNames -ErrorAction SilentlyContin
     foreach ($__siIcF in @('/si/setup/_shared/SI-ImageCheckJob.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'setup', '_shared', 'SI-ImageCheckJob.ps1'))) { if (Test-Path -LiteralPath $__siIcF) { . $__siIcF; break } }
 }
 
+function Select-SIUpdaterSizingUnsaid {
+    <#
+        What Azure did not give (-Lines, one per kind and reason) that this install's log has not said in the last 22 hours: the check
+        runs every 15 minutes, so a read that keeps failing is said once a day per reason, as the wake report does
+        (cfg.InstallState 'SizingUnreadSaid'). The jobs, their number and the ids in Azure's text do not make a new reason. No database
+        to remember it in = nothing here: every update says it. Never throws.
+    #>
+    param($Store, [AllowEmptyCollection()][string[]]$Lines = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $in = @($Lines | Where-Object { "$_".Trim() })
+    if (-not $in.Count -or -not $Store -or -not $Store.Invoke) { return @() }
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $now = $NowUtc.ToUniversalTime()
+    $said = [ordered]@{}
+    try {
+        $v = @(& $Store.Invoke "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'SizingUnreadSaid'" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+        $t = if ($v) { [string]$(if ($v -is [System.Collections.IDictionary]) { $v['Value'] } else { $v.Value }) } else { '' }
+        if ($t.Trim()) {
+            foreach ($p in ($t | ConvertFrom-Json -ErrorAction Stop).PSObject.Properties) {
+                $at = ConvertTo-SISizingUtc $p.Value
+                if ($at -and $at -le $now -and ($now - $at).TotalHours -lt 22) { $said[$p.Name] = $at.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv) }
+            }
+        }
+    } catch { $said = [ordered]@{} }
+    $out = @(foreach ($l in $in) {
+        $txt = $l -replace '\d+ job\(s\) could not be read \([^)]*\)', 'jobs could not be read' -replace '[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}', '' -replace '\d{4}-\d\d-\d\dT[\d:.]+Z?', ''
+        $k = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($txt))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
+        if (-not $said.Contains($k)) { $said[$k] = $now.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv); $l }
+    })
+    if ($out.Count -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) { $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'SizingUnreadSaid' -Value (ConvertTo-Json -Compress -InputObject $said) }
+    $out
+}
+
 function Invoke-SIUpdaterSizingGuard {
     <#
         #1509 / #1510 THE AUTO-RAISE GUARD, every 15 minutes (framework SIZING-1 point 2: a product lowers no default until it
@@ -41,12 +72,15 @@ function Invoke-SIUpdaterSizingGuard {
         one step larger (setup\_shared\SI-SizingRule.ps1 Invoke-SISizingRule -RaiseOnly: never a lowering, never a start
         size). Each raise is a WARNING line and is added to cfg.InstallState 'Sizing' (the heartbeat's Sizing block). At most
         -BudgetSeconds; the jobs after it are looked at on the next tick. -Seams (tests): Rest, Jobs, NowUtc. Never throws.
-        Returns @{ Raised; Lines }.
+        Returns @{ Raised; Lines; Unread = how many reads that failed are said now (a WARNING line each,
+        once a day per reason: Select-SIUpdaterSizingUnsaid) }.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, $Store, [hashtable]$Env = @{}, [int]$BudgetSeconds = 180, [hashtable]$Seams = @{})
     $lines = New-Object System.Collections.Generic.List[string]
+    $unread = 0
     try {
-        if (-not (Get-Command -Name Invoke-SISizingRule -ErrorAction SilentlyContinue)) {
+        # both: the image check loads the rule by itself (SI-SizingRule.ps1), and the question to the log stands in SI-JobSizing.ps1
+        if (-not (Get-Command -Name Invoke-SISizingRule -ErrorAction SilentlyContinue) -or -not (Get-Command -Name Get-SIJobSizingKql -ErrorAction SilentlyContinue)) {
             foreach ($f in @('/si/setup/_shared/SI-JobSizing.ps1', [IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'setup', '_shared', 'SI-JobSizing.ps1'))) { if (Test-Path -LiteralPath $f) { . $f; break } }
         }
         if (-not (Get-Command -Name Invoke-SISizingRule -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Raised = 0; Lines = @('sizing guard: not in this image -- the nightly update sizes the jobs') } }
@@ -54,14 +88,16 @@ function Invoke-SIUpdaterSizingGuard {
         $now = if ($Seams['NowUtc']) { [datetime]$Seams.NowUtc } else { [datetime]::UtcNow }
         $jobs = if ($Seams.ContainsKey('Jobs')) { @($Seams.Jobs) } else { @(Get-SIRestList -Rest $rest -Uri ('https://management.azure.com/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs?api-version=2025-07-01' -f $SubscriptionId, $ResourceGroup) -What 'the jobs') }
         # the runs that ended out of memory (the Container Apps system log, ONE query) -- none readable = the memory peaks only
-        $oom = @()
+        $oom = @(); $rows = @(); $rhRows = @(); $notRead = @()
         $ws = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))"   # DATA-SI3-043: the install record
         if ($ws.Trim()) {
             try {
                 $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.Trim().TrimEnd('/')
                 $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
                 $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
-            } catch { $oom = @() }
+            } catch { $oom = @(); $notRead += ('WARNING: sizing: which runs ended out of memory could not be read from the log ({0}) -- a job is made larger only by its measured memory; the next check tries again' -f $_.Exception.Message) }
+            # what the engines recorded of their runs: one that caught the out-of-memory error itself ends Succeeded
+            try { $rhRows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind RunHealthRows) }) -Compress) -What 'the Log Analytics query')) } catch { $rhRows = @() }
         }
         # the recorded state (the auto-raise history), read from the Pro database
         $state = $null
@@ -74,8 +110,12 @@ function Invoke-SIUpdaterSizingGuard {
         $upd = if (Get-Command -Name Get-SIUpdaterInstallName -ErrorAction SilentlyContinue) { [string](Get-SIUpdaterInstallName -Role updater -Env $Env) } else { 'caj-si-updater' }
         # (a size write sends the job's template back, its image with it: only while the shared image update is kept away)
         $may = if (Get-Command -Name Test-SIUpdaterMayWriteImages -ErrorAction SilentlyContinue) { { Test-SIUpdaterMayWriteImages -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $upd -What 'sizing guard' } } else { $null }
-        $g = Invoke-SISizingRule -Rest $rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $jobs -OomExecutions $oom -State $state -RaiseOnly -BudgetSeconds $BudgetSeconds -UpdaterName $upd -NowUtc $now -BeforeWrite $may
-        foreach ($l in @($g.Lines)) { $lines.Add($l) }
+        $g = Invoke-SISizingRule -Rest $rest -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Jobs $jobs -OomExecutions $oom -SystemLogRows $rows -RunHealthRows $rhRows -State $state -RaiseOnly -BudgetSeconds $BudgetSeconds -UpdaterName $upd -NowUtc $now -BeforeWrite $may
+        $unreadLines = @(Get-SISizingUnreadLines -Unread @($g.Unread))
+        foreach ($l in @($g.Lines)) { if ($unreadLines -notcontains $l) { $lines.Add($l) } }
+        $sayNow = @(Select-SIUpdaterSizingUnsaid -Store $Store -Lines (@($notRead) + $unreadLines) -NowUtc $now)
+        foreach ($l in $sayNow) { $lines.Add($l) }
+        $unread = $sayNow.Count
         # a raise is recorded at once (the nightly update keeps the history): the item of each raised job replaced in the record
         if ([int]$g.Raised -gt 0 -and $Store -and (Get-Command -Name Save-SIUpdaterInstallStateValue -ErrorAction SilentlyContinue)) {
             $raisedNames = @($g.Results | Where-Object { $_.Action -eq 'raised' } | ForEach-Object { [string]$_.Job })
@@ -84,7 +124,7 @@ function Invoke-SIUpdaterSizingGuard {
             $wao = if ($state -and $state.PSObject.Properties['webAppAlwaysOn'] -and $state.webAppAlwaysOn -is [bool]) { $state.webAppAlwaysOn } else { $null }
             $null = Save-SIUpdaterInstallStateValue -Store $Store -Name 'Sizing' -Value (ConvertTo-SISizingStateJson -Items (@($new) + @($keep)) -NowUtc $now -WebAppAlwaysOn $wao -WebAppIdle $(if (Get-Command -Name Get-SIWebAppIdleKept -ErrorAction SilentlyContinue) { Get-SIWebAppIdleKept -State $state } else { $null }))
         }
-        [pscustomobject]@{ Raised = [int]$g.Raised; Lines = $lines.ToArray() }
+        [pscustomobject]@{ Raised = [int]$g.Raised; Lines = $lines.ToArray(); Unread = $unread }
     } catch {
         $lines.Add(('sizing guard: not run this tick ({0}) -- the next tick tries again' -f $_.Exception.Message))
         [pscustomobject]@{ Raised = 0; Lines = $lines.ToArray() }
@@ -470,10 +510,10 @@ function Invoke-SIUpdaterImageCheckRun {
         }
         # 1a. no update runs: a rolling mark a stopped one left is set back, so the security image update goes on
         if (-not (Get-Module -Name Pester) -and (Get-Command -Name Clear-SIUpdaterStaleImageMark -ErrorAction SilentlyContinue)) { $null = Clear-SIUpdaterStaleImageMark -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $updJob }
-        # 1b. #1510 THE AUTO-RAISE GUARD (its own time budget; a raise is a WARNING line, said even when the check finds nothing)
+        # 1b. #1510 THE AUTO-RAISE GUARD (its own time budget; a raise, and once a day a figure Azure did not give, is a WARNING line, said even when the check finds nothing)
         if (-not $Seams.ContainsKey('NoSizingGuard') -and (Get-Command -Name Invoke-SIUpdaterSizingGuard -ErrorAction SilentlyContinue)) {
             $sg = Invoke-SIUpdaterSizingGuard -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Store $Store -Env $Env -Seams $(if ($Seams['Sizing']) { $Seams['Sizing'] } else { @{} })
-            if ([int]$sg.Raised -gt 0) { Stop-SIUpdaterQuiet -Flush }
+            if ([int]$sg.Raised -gt 0 -or [int]$sg.Unread -gt 0) { Stop-SIUpdaterQuiet -Flush }
             foreach ($l in @($sg.Lines)) { if ($l -match '^WARNING') { Write-UpdLog $l } }
         }
         # 2. the install's names, and the customer's switch for updates from Invardia (off = no check either)

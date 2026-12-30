@@ -7,7 +7,7 @@
 @{
     string S(string k) => Model.S(k);
     var state = S("State");
-    var why = S("ClosedWhy");
+    var why = S("LeftOutBy") is { Length: > 0 } leftOut ? leftOut : S("ClosedWhy");
     var tc = Model.TaskCollection;
     var tasksOf = new SI.Management.Web.Pages.Remediations.TasksRunOf(S("TaskCollectionId"), tc?.CollectionTime, Model.Current?.CollectionId);
 }

@@ -22,6 +22,7 @@ public sealed class CorrelationModel(ICollectionViews views, ILogger<Correlation
     public CorrelationReport? Report { get; private set; }
     public IReadOnlyList<CorrelationTrendPoint> Trend { get; private set; } = Array.Empty<CorrelationTrendPoint>();
     public ChartSpec? TrendChart { get; private set; }
+    public override bool RowCountKnown => CorrelatedAt is not null || Grid is { Total: > 0 };
 
     protected override async Task<GridPlan?> PrepareAsync(bool forExport, CancellationToken ct)
     {

@@ -23,6 +23,7 @@ if (-not (Get-Command -Name Add-SIEntraRolesPartialNote -ErrorAction SilentlyCon
 if (-not (Get-Command -Name Start-SIIdentityPhase -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-IdentityPhaseTime.ps1') }
 # #1383: the per-object reads (group members, PIM for Groups, application permissions) go through Graph $batch at the
 # sign-in methods read's pace (Invoke-SIGraphBatchGet) -- loaded here at file level, never inside a function
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-OutboundTrust.ps1'))   # where a sign-in may go (Test-SITokenHost)
 if (-not (Get-Command -Name Invoke-SIGraphBatchGet -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-AuthMethodsRead.ps1') }
 
 # per-process bulk-fetch cache. The Entra User + Entra SP
@@ -55,12 +56,65 @@ function Reset-SIIdentityFetcherCache {
 
 
 function Set-SIEntraRoleReadPart {
-    <# How one of the role reads went this run. A part read twice is complete only when every read was. #>
-    param([Parameter(Mandatory)][string]$Part, [bool]$Complete = $true, [string]$ErrorText = '')
+    <# How one of the role reads went this run. A part read twice is complete only when every read was. -Right: the right that is
+       missing, when Microsoft refused the read for it; it stays only as long as that is the one reason the part is not complete. #>
+    param([Parameter(Mandatory)][string]$Part, [bool]$Complete = $true, [string]$ErrorText = '', [string]$Right = '')
     if ($null -eq $global:SI_EntraRoleReadState) { $global:SI_EntraRoleReadState = @{} }
     $prev = $global:SI_EntraRoleReadState[$Part]
+    if ($prev -and -not $prev.Complete) { if ($Complete) { $Right = [string]$prev.Right } elseif ([string]$prev.Right -ne $Right) { $Right = '' } }
     if ($prev) { $Complete = [bool]$prev.Complete -and $Complete; if (-not $ErrorText) { $ErrorText = [string]$prev.Error } }
-    $global:SI_EntraRoleReadState[$Part] = [pscustomobject]@{ Complete = [bool]$Complete; Error = [string]$ErrorText }
+    $global:SI_EntraRoleReadState[$Part] = [pscustomobject]@{ Complete = [bool]$Complete; Error = [string]$ErrorText; Right = $(if ($Complete) { '' } else { $Right }) }
+}
+
+function Get-SIEntraRoleRightMissing {
+    <# PURE. The right(s) SecurityInsight was never given, when that is the ONLY reason the roles were not read whole; '' = the roles
+       are whole, or something else went wrong too (that is said every time). #>
+    param($State = $global:SI_EntraRoleReadState)
+    if ($null -eq $State) { return '' }
+    $rights = @(foreach ($p in 'Definitions', 'Permanent', 'Eligible', 'GroupTypes', 'GroupMembers', 'PimForGroups') {
+            $s = $State[$p]
+            if ($s -and $s.Complete) { continue }
+            if (-not $s -or -not [string]$s.Right) { return '' }
+            [string]$s.Right })
+    (@($rights | Sort-Object -Unique) -join ' and ')
+}
+
+function Get-SIEntraRoleRightNotice {
+    <#
+        A right that is missing for good is said ONCE A WEEK, not every night: 'say|<right>' tonight, 'quiet|<right>' when it was
+        already said in the last week, '' when no right is missing. Decided once per run; the identities carry it, so that every
+        worker of a run collected in parts says the same. What was said, and that it was still so last night, stands in the
+        database (sidata.CiBuildState). Not known there, or in a trial run: said. It decides about the WORDS only: the reports on
+        roles close nothing in either case.
+    #>
+    param([scriptblock]$Invoke)
+    if ($script:_SICache.ContainsKey('RoleRightNotice')) { return [string]$script:_SICache['RoleRightNotice'] }
+    $right = Get-SIEntraRoleRightMissing
+    $out = ''
+    if ($right) {
+        $out = 'say|' + $right
+        try {
+            if (-not $Invoke) {
+                if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../data-model/SI-RecordSql.ps1') }
+                $Invoke = New-SIRecordSqlInvoke
+            }
+            if ($Invoke -and -not $global:WhatIfMode) {
+                if (-not (Get-Command -Name Get-SICiStateSql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../data-model/SI-CiBuildSql.ps1') }
+                $inv = [cultureinfo]::InvariantCulture; $now = [datetime]::UtcNow; $said = $now
+                $row = @(& $Invoke (Get-SICiStateSql) @{ name = 'RoleRightSaid'; set = '' } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+                $was = @(if ($row) { ([string]$row.Value) -split '\|' })
+                if ($was.Count -eq 3 -and $was[0] -eq $right) {
+                    $utc = [System.Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+                    $first = [datetime]::Parse($was[1], $inv, $utc); $last = [datetime]::Parse($was[2], $inv, $utc)
+                    # a week, less half a day because a run doesn't start at the same minute; not seen for three days = it was there in between
+                    if (($now - $first).TotalDays -lt 6.5 -and ($now - $last).TotalDays -lt 3) { $said = $first; $out = 'quiet|' + $right }
+                }
+                $null = & $Invoke (Get-SICiStateSql) @{ name = 'RoleRightSaid'; set = ('{0}|{1}|{2}' -f $right, $said.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv), $now.ToString('yyyy-MM-ddTHH:mm:ssZ', $inv)) } 'rows'
+            }
+        } catch { $out = 'say|' + $right; Write-Verbose ('when the missing right was last said is not known: {0}' -f $_.Exception.Message) }
+    }
+    $script:_SICache['RoleRightNotice'] = $out
+    $out
 }
 
 function Test-SIEntraRoleReadComplete {
@@ -226,27 +280,38 @@ function Read-SIEntraRoleSetChecked {
 }
 
 function Get-SIStoredEntraRolesSql {
-    <# One page of the stored role lists of the Entra identities (sidata.CiRecord), by record key. Read-only. #>
+    <# One page of the stored role and permission lists of the Entra identities (sidata.CiRecord), by record key. Read-only. #>
     @'
 SET NOCOUNT ON;
 IF OBJECT_ID('sidata.CiRecord') IS NULL BEGIN SELECT CAST(NULL AS NVARCHAR(450)) AS RecordKey WHERE 1 = 0; RETURN; END
-SELECT TOP (CONVERT(INT, @take)) r.RecordKey,
+SELECT TOP (CONVERT(INT, @take)) r.RecordKey, r.CollectionTime,
        JSON_QUERY(d.D, '$.si_entra_roles_permanent') AS PermJ, JSON_VALUE(d.D, '$.si_entra_roles_permanent') AS PermV,
        JSON_QUERY(d.D, '$.si_entra_roles_eligible') AS EligJ, JSON_VALUE(d.D, '$.si_entra_roles_eligible') AS EligV,
-       JSON_QUERY(d.D, '$.si_entra_role_scopes') AS ScopesJ
+       JSON_QUERY(d.D, '$.si_entra_role_scopes') AS ScopesJ,
+       JSON_QUERY(d.D, '$.si_role_paths') AS PathsJ, JSON_VALUE(d.D, '$.si_role_paths') AS PathsV,
+       JSON_QUERY(d.D, '$.si_azure_role_assignments') AS AzureJ,
+       JSON_VALUE(d.D, '$.si_is_shadow_admin') AS HiddenV,
+       JSON_QUERY(d.D, '$.si_app_permissions') AS AppJ, JSON_VALUE(d.D, '$.si_app_permissions') AS AppV,
+       JSON_QUERY(d.D, '$.si_delegated_permissions') AS DelegJ, JSON_VALUE(d.D, '$.si_delegated_permissions') AS DelegV,
+       JSON_QUERY(d.D, '$.si_owners') AS OwnersJ
 FROM sidata.CiRecord r
 CROSS APPLY (SELECT CASE WHEN ISJSON(r.DocJson) = 1 THEN r.DocJson END AS D) d
 WHERE r.Provider = N'entra' AND r.RecordType IN (N'user', N'service_principal') AND r.RecordKey > @after
   AND (JSON_QUERY(d.D, '$.si_entra_roles_permanent') IS NOT NULL OR JSON_VALUE(d.D, '$.si_entra_roles_permanent') IS NOT NULL
        OR JSON_QUERY(d.D, '$.si_entra_roles_eligible') IS NOT NULL OR JSON_VALUE(d.D, '$.si_entra_roles_eligible') IS NOT NULL
-       OR JSON_QUERY(d.D, '$.si_entra_role_scopes') IS NOT NULL)
+       OR JSON_QUERY(d.D, '$.si_entra_role_scopes') IS NOT NULL
+       OR JSON_QUERY(d.D, '$.si_azure_role_assignments') IS NOT NULL
+       OR JSON_VALUE(d.D, '$.si_is_shadow_admin') = N'true'
+       OR JSON_QUERY(d.D, '$.si_app_permissions') IS NOT NULL OR JSON_VALUE(d.D, '$.si_app_permissions') IS NOT NULL
+       OR JSON_QUERY(d.D, '$.si_delegated_permissions') IS NOT NULL OR JSON_VALUE(d.D, '$.si_delegated_permissions') IS NOT NULL
+       OR (r.RecordType = N'service_principal' AND JSON_QUERY(d.D, '$.si_owners') IS NOT NULL))
 ORDER BY r.RecordKey;
 '@
 }
 
 function ConvertFrom-SIStoredRoleRows {
     <#
-        PURE. Rows of Get-SIStoredEntraRolesSql -> -Into (@{ <object id> = @{ Permanent; Eligible; Scopes } }). A list stored as
+        PURE. Rows of Get-SIStoredEntraRolesSql -> -Into (@{ <object id> = @{ Permanent; Eligible; Scopes; Paths; Azure; Hidden; App; Deleg; Owners } }). A list stored as
         a one-item text is read as that item. A scope item goes back to the form the run keeps (roleId, role, scopeId as a
         directory scope id, assignment active | eligible -- an activated one is an active assignment). Returns the last key.
     #>
@@ -278,7 +343,13 @@ function ConvertFrom-SIStoredRoleRows {
                 }
             } catch { }
         }
-        $Into[$oid] = @{ Permanent = @(& $list (& $val $r 'PermJ') (& $val $r 'PermV')); Eligible = @(& $list (& $val $r 'EligJ') (& $val $r 'EligV')); Scopes = $scopes.ToArray() }
+        $azure = @(); $aj = & $val $r 'AzureJ'
+        if ($aj) { try { $azure = @(@(ConvertFrom-Json -InputObject ([string]$aj)) | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { $azure = @() } }
+        $owners = @(); $oj = & $val $r 'OwnersJ'
+        if ($oj) { try { $owners = @(@(ConvertFrom-Json -InputObject ([string]$oj)) | ForEach-Object { $_ } | Where-Object { $null -ne $_ -and $_.id }) } catch { $owners = @() } }
+        $Into[$oid] = @{ Permanent = @(& $list (& $val $r 'PermJ') (& $val $r 'PermV')); Eligible = @(& $list (& $val $r 'EligJ') (& $val $r 'EligV')); Scopes = $scopes.ToArray()
+                         Paths = @(& $list (& $val $r 'PathsJ') (& $val $r 'PathsV')); Azure = $azure; Hidden = ([string](& $val $r 'HiddenV') -eq 'true'); At = (& $val $r 'CollectionTime')
+                         App = @(& $list (& $val $r 'AppJ') (& $val $r 'AppV')); Deleg = @(& $list (& $val $r 'DelegJ') (& $val $r 'DelegV')); Owners = $owners }
     }
     $last
 }
@@ -286,7 +357,7 @@ function ConvertFrom-SIStoredRoleRows {
 function Get-SIEntraStoredRoles {
     <#
         The role lists every Entra identity's STORED record holds (sidata.CiRecord), read once per run, a page at a time by
-        record key -- only the records that hold a role. Returns @{ Known; ByPrincipal; Error }. Known = $false when no
+        record key -- only the records that hold a role or a permission. Returns @{ Known; ByPrincipal; Error }. Known = $false when no
         database is configured or it cannot be read: then nothing can be kept, and the caller fails as before. -Invoke: the SQL
         seam ({ param($Sql, $Params, $Mode) }, Mode 'rows'); default the install's database (New-SIRecordSqlInvoke).
     #>
@@ -363,7 +434,9 @@ function Resolve-SIEntraRoleReadIncomplete {
     param([Parameter(Mandatory)][ValidateSet('Permanent', 'Eligible')][string]$Kind, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Map,
           [Parameter(Mandatory)][string]$Why, [hashtable]$Except = @{})
     $what = $(if ($Kind -eq 'Eligible') { 'eligible' } else { 'permanent' })
-    Set-SIEntraRoleReadPart -Part $Kind -Complete $false -ErrorText $Why
+    # the right that is missing stays named: of this list, or of the role definitions without which no list can be read
+    $right = ''; if ($global:SI_EntraRoleReadState) { foreach ($p in $Kind, 'Definitions') { $st = $global:SI_EntraRoleReadState[$p]; if ($st -and -not $st.Complete) { $right = [string]$st.Right; break } } }
+    Set-SIEntraRoleReadPart -Part $Kind -Complete $false -ErrorText $Why -Right $right
     $stored = Get-SIEntraStoredRoles
     if (-not $stored.Known) {
         throw ('The Entra {0} role assignments could not be read completely ({1}) and the stored roles could not be read ({2}) -- no role list is written short; the identity collection stays on its last good collection.' -f $what, $Why, $stored.Error)
@@ -374,6 +447,117 @@ function Resolve-SIEntraRoleReadIncomplete {
     if (Get-Command -Name Write-SIWarn -ErrorAction SilentlyContinue) { Write-SIWarn ('[perms] ' + $msg) } else { Write-Warning $msg }
     Add-SIEntraRolesPartialNote -Message $msg
     $script:_SICache['RoleReadPartial'] = (@([string]$script:_SICache['RoleReadPartial'], $msg) | Where-Object { $_ }) -join ' | '
+}
+
+function Add-SIEntraRolesKeptNote {
+    <# What was kept because it could not be read: one line in the run's log, and the run is partial for the role facts (#899), so
+       the reports that read them are not complete this run and close nothing. #>
+    param([Parameter(Mandatory)][string]$Message)
+    if (Get-Command -Name Write-SIWarn -ErrorAction SilentlyContinue) { Write-SIWarn ('[perms] ' + $Message) } else { Write-Warning $Message }
+    Add-SIEntraRolesPartialNote -Message $Message
+    $script:_SICache['RoleReadPartial'] = (@([string]$script:_SICache['RoleReadPartial'], $Message) | Where-Object { $_ }) -join ' | '
+}
+
+function Test-SINoPimLicence {
+    <# PURE. Does Graph say that the tenant has no licence for Privileged Identity Management? Then nobody can switch on anything:
+       that is an answer, not a read that failed. A refusal without that word stays a read that failed. #>
+    param([AllowNull()][AllowEmptyString()][string]$ErrorText)
+    [string]$ErrorText -match '(?i)AadPremiumLicenseRequired|needs? to have .*licen[sc]e|requires? .*licen[sc]e'
+}
+
+$script:SIPimLicenceDoubt = 'Microsoft says that there is no licence for roles to switch on, but at the last read there were such roles. Check the licence (Microsoft Entra ID P2 or Microsoft Entra ID Governance); these roles stay until the licence is back and they can be read again'
+function Test-SINoPimLicenceBelieved {
+    <#
+        "No licence" means that nobody can switch on a role. Is that so? NOT when somebody could at the last read: a wrong answer of
+        this kind would take the roles and the tier from all of them. Then it counts as not read, as for every source that suddenly
+        gives nothing. Nobody ever could, or no database is kept = the answer stands. What was stored can't be read = not known = not
+        believed. The record of somebody who is long gone (not seen for 8 days before the newest one) does not count.
+    #>
+    $stored = Get-SIEntraStoredRoles
+    if (-not $stored.Known) { return ([string]$stored.Error -eq 'no database is configured') }
+    $newest = @($stored.ByPrincipal.Values | ForEach-Object { $_.At } | Where-Object { $_ -is [datetime] } | Sort-Object -Descending) | Select-Object -First 1
+    foreach ($s in $stored.ByPrincipal.Values) {
+        if ($s.At -is [datetime] -and ($newest - $s.At).TotalDays -gt 8) { continue }
+        if (@($s.Eligible | Where-Object { $_ }).Count -or @(Get-SIStoredGroupWays -Stored $s | Where-Object { -not $_.Member }).Count) { return $false }
+    }
+    $true
+}
+
+function Get-SIStoredGroupWays {
+    <#
+        PURE. The ways through groups that one stored record names (Get-SIEntraStoredRoles: Paths, Azure):
+        @( @{ Groups = string[] (names, the first one reached first); Member } ). Member = a plain member of the one group; else a
+        group on the way has to be switched on.
+    #>
+    param($Stored)
+    foreach ($p in @($Stored.Paths)) {
+        $t = [string]$p
+        if ($t -match '^Group (.+) \(can activate via (.+)\) -> ') { [pscustomobject]@{ Groups = [string[]]@(@($Matches[2] -split ' -> ') + $Matches[1]); Member = $false } }
+        elseif ($t -match '^Group (.+) \(can activate\) -> ') { [pscustomobject]@{ Groups = [string[]]@($Matches[1]); Member = $false } }
+        elseif ($t -match '^Group (.+) -> ') { [pscustomobject]@{ Groups = [string[]]@($Matches[1]); Member = $true } }
+        elseif ($t -match '^.+ via (.+) \(eligible, activated') { [pscustomobject]@{ Groups = [string[]]@($Matches[1]); Member = $false } }
+    }
+    foreach ($a in @($Stored.Azure)) {
+        if ($null -eq $a) { continue }
+        $via = ''; $kind = ''; $name = ''
+        foreach ($n in $a.PSObject.Properties) { if ($n.Name -eq 'Via') { $via = [string]$n.Value } elseif ($n.Name -eq 'PrincipalType') { $kind = [string]$n.Value } elseif ($n.Name -eq 'PrincipalName') { $name = [string]$n.Value } }
+        if ($via) { [pscustomobject]@{ Groups = [string[]]@($via -split ' -> '); Member = $false } }
+        elseif ($kind -eq 'Group' -and $name) { [pscustomobject]@{ Groups = [string[]]@($name); Member = $true } }
+    }
+}
+
+function Restore-SIStoredGroupWays {
+    <#
+        WHAT COULD NOT BE READ KEEPS WHAT THE LAST WHOLE READ SAID, ALSO THROUGH A GROUP. A group whose members or whose
+        schedules were not read takes the roles and the tier away from everybody behind it -- a risk that gets lower only because
+        something was not read. So every way through groups that a STORED record names is looked at again: a step of it that this
+        run did not see is put back (into -MemberToGroups / -PimGroups) only when the group it leads into was NOT read whole. A
+        step that is missing although its group was read whole is really gone, and then the whole way is gone.
+        The last group of the way must still hold a right this run (-GroupMap). A group on the way whose id this run does not know
+        gets a made-up key with its name (-Names), so the way reads the same as before.
+        Returns the object ids that got a way back.
+    #>
+    param([Parameter(Mandatory)]$Stored, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$MemberToGroups, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$PimGroups,
+          [hashtable]$PimGroupMembers = @{}, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$GroupMap, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Names,
+          [hashtable]$Types = @{}, $WholeMembers, $WholeSchedules, [bool]$KindsUnread = $false)
+    $has = { param($map, $from, $to) $map.ContainsKey($from) -and $map[$from].Contains($to) }
+    # the groups by name: the ones that hold a right, and the ones this run saw
+    $byName = @{}
+    foreach ($id in @(@($GroupMap.Keys) + @($Types.Keys | Where-Object { [string]$Types[$_] -eq '#microsoft.graph.group' }) | Select-Object -Unique)) {
+        foreach ($n in @([string]$Names[[string]$id], [string]$id | Where-Object { $_ } | Select-Object -Unique)) {
+            if (-not $byName.ContainsKey($n)) { $byName[$n] = New-Object System.Collections.Generic.List[string] }
+            if (-not $byName[$n].Contains([string]$id)) { $byName[$n].Add([string]$id) }
+        }
+    }
+    $back = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($oid in @($Stored.ByPrincipal.Keys)) {
+        foreach ($way in @(Get-SIStoredGroupWays -Stored $Stored.ByPrincipal[$oid])) {
+            $steps = New-Object System.Collections.Generic.List[object]
+            $prev = [string]$oid; $gone = $false
+            for ($i = 0; $i -lt $way.Groups.Count; $i++) {
+                $name = [string]$way.Groups[$i]
+                $cand = @(if ($byName.ContainsKey($name)) { $byName[$name].ToArray() })
+                if ($i -eq $way.Groups.Count - 1) { $cand = @($cand | Where-Object { $GroupMap.ContainsKey($_) }); if ($cand.Count -eq 0) { $gone = $true; break } }
+                $seen = @($cand | Where-Object { (& $has $PimGroups $prev $_) -or (& $has $MemberToGroups $prev $_) -or (& $has $PimGroupMembers $prev $_) }) | Select-Object -First 1
+                if ($seen) { $prev = [string]$seen; continue }
+                $open = $null
+                if ($cand.Count -eq 0) { $open = 'stored:' + $name }
+                elseif ($KindsUnread -and $prev.StartsWith('stored:')) { $open = $cand[0] }      # who it is was not read, so the step may stand under an id without a name
+                else { $open = @($cand | Where-Object { (($way.Member -or $way.Groups.Count -gt 1) -and -not $WholeMembers.Contains($_)) -or (-not $way.Member -and -not $WholeSchedules.Contains($_)) }) | Select-Object -First 1 }
+                if (-not $open) { $gone = $true; break }
+                $steps.Add(@($prev, [string]$open)); $prev = [string]$open
+                if ($open.StartsWith('stored:')) { $Names[$open] = $name }
+            }
+            if ($gone -or $steps.Count -eq 0) { continue }
+            $into = $(if ($way.Member) { $MemberToGroups } else { $PimGroups })
+            foreach ($s in $steps) {
+                if (-not $into.ContainsKey($s[0])) { $into[$s[0]] = New-Object System.Collections.Generic.HashSet[string] }
+                [void]$into[$s[0]].Add($s[1])
+            }
+            [void]$back.Add([string]$oid)
+        }
+    }
+    , $back
 }
 
 function Get-SIEntraRoleReadPartialText {
@@ -470,7 +654,10 @@ function Invoke-SIGraphPaged {
         $pagerFile = Join-Path $PSScriptRoot 'Invoke-SIPagedRest.ps1'
         if (Test-Path -LiteralPath $pagerFile) { . $pagerFile }
     }
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($url) {
+        if (-not $asked.Add([string]$url)) { throw ('Microsoft Graph {0}: the same next page was given twice -- the list could not be read whole' -f ([uri]$url).AbsolutePath) }
+        $hostWhy = Test-SITokenHost -Resource 'https://graph.microsoft.com/' -Uri ([string]$url); if ($hostWhy) { throw ('Microsoft Graph {0}' -f $hostWhy) }   # a next page's address comes out of an answer
         $attempt = 0
         # 5 attempts, honouring Retry-After (#125). This runs once PER service principal across
         # potentially thousands of them, so Graph throttling is the NORMAL case -- and 3 attempts at
@@ -485,7 +672,7 @@ function Invoke-SIGraphPaged {
             # it back until it nears its expiry), and after a 401 ONE forced new token and the SAME page again
             if (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue) { try { $tk = [string](Get-SIGraphToken -Resource Graph); if ($tk) { $headers['Authorization'] = 'Bearer ' + $tk } } catch { } }
             try {
-                $resp = Invoke-RestMethod -Method Get -Uri $url -Headers $headers -ErrorAction Stop
+                $resp = Invoke-RestMethod -TimeoutSec 300 -Method Get -Uri $url -Headers $headers -ErrorAction Stop
                 break
             } catch {
                 $status = Get-SIGraphHttpStatus -ErrorRecord $_
@@ -522,6 +709,8 @@ function Invoke-SIGraphPaged {
             else { foreach ($v in $resp.value) { [void]$all.Add($v) } }
         } elseif ($resp -and -not $resp.value -and $resp.PSObject.Properties['id']) {
             [void]$all.Add($resp)
+        } elseif ($null -eq $resp -or ($null -eq $resp.value -and -not $resp.PSObject.Properties['value'])) {
+            throw ('Microsoft Graph {0}: the answer has no list in it -- not read' -f ([uri]$url).AbsolutePath)
         }
         $url = $resp.'@odata.nextLink'
     }
@@ -545,7 +734,7 @@ function Get-SIEntraRoleDefinitionMap {
     # LIST KEPT: a name look-up -- role id + name
     try { $rows = Invoke-SIGraphPaged -RelativeUrl '/roleManagement/directory/roleDefinitions?$select=id,displayName' -Token $Token }
     catch {
-        Set-SIEntraRoleReadPart -Part 'Definitions' -Complete $false -ErrorText $_.Exception.Message
+        Set-SIEntraRoleReadPart -Part 'Definitions' -Complete $false -ErrorText $_.Exception.Message -Right $(if ((Get-SIGraphHttpStatus -ErrorRecord $_) -eq 403) { 'RoleManagement.Read.Directory' } else { '' })
         if (-not (Test-SIEntraRolesCanBeKept)) { throw }
         # the identities are still collected: both role lists then keep every identity's stored roles, and the run is partial for them
         $script:_SICache['RoleDefUnread'] = 'the role definitions could not be read: ' + $_.Exception.Message
@@ -577,7 +766,8 @@ function Get-SIEntraActivatedRoleAssignments {
         Returns @{ Complete; Error; ByKey = @{ <Get-SIEntraRoleAssignmentKey> = <end of the activation, ISO text or ''> } }.
         -CacheOnly: what this run already read, or $null (no read is made).
         NEVER THROWS: in a tenant without Privileged Identity Management, or when the read is refused, no activation can
-        be told apart -- every active assignment then counts as permanent, exactly as before this read existed.
+        be told apart by this read. Set-SIEntraActivatedByEligible then decides by what else is known: an active role the same
+        principal can also switch on counts as switched on, every other one as permanent. The run says so.
     #>
     param([string]$Token = '', [switch]$CacheOnly)
     if ($script:_SICache -and $script:_SICache.ContainsKey('ActivatedAssignments')) { return $script:_SICache['ActivatedAssignments'] }
@@ -603,10 +793,63 @@ function Get-SIEntraActivatedRoleAssignments {
     } catch {
         $state.Error = [string]$_.Exception.Message
         $state.ByKey = @{}
-        Write-Verbose ('activated role assignments not read ({0}) -- every active assignment counts as permanent this run' -f $state.Error)
+        # said to the customer: a role somebody switched on for a few hours reads as a lasting one in this run. A tenant without the
+        # licence has no such roles to tell apart: a plain line, no warning
+        $line = '[perms] it could not be read which roles are only activated for a while ({0}) -- it is not known who switched one on: an active role that the account can also switch on itself counts as switched on in this run, unless it was a lasting one the last time, and every other active role counts as a lasting one' -f ((([string]$state.Error) -split "`r?`n")[0])
+        if ($state.Error -match '(?i)licen[sc]e|premium' -and (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue)) { Write-SIInfo $line }
+        elseif (Get-Command -Name Write-SIWarn -ErrorAction SilentlyContinue) { Write-SIWarn $line } else { Write-Warning $line }
     }
     $script:_SICache['ActivatedAssignments'] = $state
     return $state
+}
+
+function Set-SIEntraActivatedByEligible {
+    <#
+        Which roles are switched on right now could NOT be read (Get-SIEntraActivatedRoleAssignments not complete): an active
+        role is then no proof of a lasting one. An active role of a principal that is eligible for the same role, at the same
+        place or for the whole tenant, moves out of the permanent map (-Permanent, changed in place) to the activated roles,
+        and its assignments read 'activated' in the scopes. It stays permanent when one of its assignments has no such
+        eligibility, or when the stored record says it was permanent at the last read: what can't be read takes nothing back.
+        Runs after the eligible roles are in the run's scopes, before Add-SIEntraActivatedRolesToEligible.
+    #>
+    param([AllowNull()][hashtable]$Permanent)
+    $read = Get-SIEntraActivatedRoleAssignments -CacheOnly
+    if ($null -eq $read -or $read.Complete -or $null -eq $Permanent -or -not $script:_SICache.ContainsKey('RoleScopes')) { return }
+    $scopes = $script:_SICache['RoleScopes']
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($id in @($scopes.Keys)) {
+        if (-not $Permanent.ContainsKey($id)) { continue }
+        $entries = @($scopes[$id])
+        $can = @($entries | Where-Object { [string]$_.assignment -eq 'eligible' })
+        if ($can.Count -eq 0) { continue }
+        foreach ($name in @($Permanent[$id])) {
+            $on = @($entries | Where-Object { [string]$_.assignment -eq 'active' -and [string]$_.role -eq [string]$name })
+            if ($on.Count -eq 0) { continue }
+            $other = @($on | Where-Object { $a = $_; -not @($can | Where-Object { [string]$_.roleId -eq [string]$a.roleId -and ([string]$_.scopeId -eq '/' -or [string]$_.scopeId -eq [string]$a.scopeId) }).Count })
+            if ($other.Count -eq 0) { $found.Add([pscustomobject]@{ Id = [string]$id; Role = [string]$name; On = $on }) }
+        }
+    }
+    if ($found.Count -eq 0) { return }
+    $stored = Get-SIEntraStoredRoles
+    if (-not $script:_SICache.ContainsKey('ActivatedRolesMap')) { $script:_SICache['ActivatedRolesMap'] = @{} }
+    $act = $script:_SICache['ActivatedRolesMap']
+    $n = 0
+    foreach ($x in $found) {
+        $was = $null; if ($stored.Known) { $was = $stored.ByPrincipal[$x.Id.ToLowerInvariant()] }
+        if ($was -and @($was.Permanent) -contains $x.Role) { continue }
+        if (-not $act.ContainsKey($x.Id)) { $act[$x.Id] = New-Object System.Collections.ArrayList }
+        if (-not ($act[$x.Id] -contains $x.Role)) { [void]$act[$x.Id].Add($x.Role) }
+        $left = New-Object System.Collections.ArrayList
+        foreach ($r in @($Permanent[$x.Id])) { if ([string]$r -ne $x.Role) { [void]$left.Add($r) } }
+        if ($left.Count -gt 0) { $Permanent[$x.Id] = $left } else { $Permanent.Remove($x.Id) }
+        foreach ($e in $x.On) { $e.assignment = 'activated' }
+        $n++
+    }
+    if ($n -eq 0) { return }
+    $msg = 'it could not be read which roles are only switched on for a while; {0} active role(s) that the account can also switch on itself count as switched on this run' -f $n
+    # the roles of the last time are not there to compare with: nothing is closed on it
+    if (-not $stored.Known -and $stored.Error -and $stored.Error -ne 'no database is configured') { Add-SIEntraRolesKeptNote -Message ($msg + ' -- the roles of the last time could not be read either (' + $stored.Error + '), and the reports on role lists close nothing this run'); return }
+    Write-SIInfo ('[perms] ' + $msg)
 }
 
 function Add-SIEntraActivatedRolesToEligible {
@@ -636,7 +879,7 @@ function Get-SIEntraRoleAssignmentsByPrincipal {
     if (-not $unread) {
     try { $read = Read-SIEntraRoleSetChecked -RelativeUrl '/roleManagement/directory/roleAssignments' -Token $Token -Label 'role assignments (permanent)' -RoleDefinitionIds @($RoleDefinitionMap.Keys) }
     catch {
-        Set-SIEntraRoleReadPart -Part 'Permanent' -Complete $false -ErrorText $_.Exception.Message
+        Set-SIEntraRoleReadPart -Part 'Permanent' -Complete $false -ErrorText $_.Exception.Message -Right $(if ((Get-SIGraphHttpStatus -ErrorRecord $_) -eq 403) { 'RoleManagement.Read.Directory' } else { '' })
         if (-not (Test-SIEntraRolesCanBeKept)) { throw }
         $unread = [string]$_.Exception.Message
     }
@@ -874,13 +1117,19 @@ function Get-SIEntraPIMEligibleByPrincipal {
         Write-Warning ('PIM eligible fetch skipped ({0}): {1}' -f $reason, $_.Exception.Message)
         # NOT complete: "no eligible role" is unknown for every principal (a tenant without Entra ID P2 cannot be told
         # apart from a missing permission here)
-        Set-SIEntraRoleReadPart -Part 'Eligible' -Complete $false -ErrorText ($reason + ': ' + $_.Exception.Message)
+        # -- unless Graph SAYS that the licence is missing: then nobody has an eligible role, and that is an answer
+        $noLicence = Test-SINoPimLicence -ErrorText ('{0} {1}' -f $_.Exception.Message, $(if ($_.ErrorDetails) { [string]$_.ErrorDetails.Message } else { '' }))
+        # ... unless somebody had one at the last read: then it is not believed, and everybody keeps what is stored
+        $doubt = $noLicence -and -not (Test-SINoPimLicenceBelieved)
+        if ($doubt) { $noLicence = $false; $reason = $script:SIPimLicenceDoubt }
+        Set-SIEntraRoleReadPart -Part 'Eligible' -Complete $noLicence -ErrorText $(if ($noLicence) { '' } else { $reason + ': ' + $_.Exception.Message }) -Right $(if ($status -eq 403 -and -not $doubt) { 'RoleManagement.Read.Directory' } else { '' })
         # #899: a read that failed on a busy or broken service (not a refusal -- a tenant without Entra ID P2 is refused every
         # run, and has no eligible role to keep) keeps every principal's stored eligible roles when they can be read
-        if ($status -in 0, 429, 500, 502, 503, 504) {
+        if ($doubt -or $status -in 0, 429, 500, 502, 503, 504) {
             try { Resolve-SIEntraRoleReadIncomplete -Kind 'Eligible' -Map $byPrincipal -Why $reason }
             catch { Write-Warning ('the stored eligible roles could not be kept either -- {0}' -f $_.Exception.Message) }
         }
+        Set-SIEntraActivatedByEligible -Permanent $script:_SICache['PermRolesMap']
         Add-SIEntraActivatedRolesToEligible -Map $byPrincipal
         return $byPrincipal
     }
@@ -903,6 +1152,7 @@ function Get-SIEntraPIMEligibleByPrincipal {
         if (-not ($byPrincipal[$objId] -contains $name)) { [void]$byPrincipal[$objId].Add($name) }
     }
     # the roles that are active only because they are activated right now: eligible roles
+    Set-SIEntraActivatedByEligible -Permanent $script:_SICache['PermRolesMap']
     Add-SIEntraActivatedRolesToEligible -Map $byPrincipal
     if ($read.Complete) { Set-SIEntraRoleReadPart -Part 'Eligible' -Complete $true }
     else {
@@ -1063,13 +1313,44 @@ function Get-SIOauth2ClientScopes {
     return @($c.Scopes.ToArray())
 }
 
-function Reset-SIPermissionFetchFailures { $global:SI_PermissionFetchFailures = New-Object System.Collections.ArrayList }
+function Reset-SIPermissionFetchFailures {
+    $global:SI_PermissionFetchFailures = New-Object System.Collections.ArrayList
+    # the principals whose permissions are not known now: 'kind|object id'
+    $global:SI_PermissionsNotKnown = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+}
+
+function Resolve-SIPermissionNotRead {
+    <#
+        NOT READ IS NOT NONE. The permissions (-Kind application | delegated) of one principal could not be read: what its stored
+        record says stays. A stored EMPTY list proves nothing (an earlier version stored exactly that after a read that failed):
+        then, and when nothing is stored, they are not known -- $null, and Test-SIPermissionNotKnown says so. Only a read that
+        answered gives "none". The failure is counted either way (Write-SIPermissionFetchSummary).
+    #>
+    param([Parameter(Mandatory)][ValidateSet('application', 'delegated')][string]$Kind, [Parameter(Mandatory)][string]$ObjectId, [string]$Message)
+    Add-SIPermissionFetchFailure -Kind $Kind -ObjectId $ObjectId -Message $Message
+    # asked once per run, also when the database does not answer
+    $stored = $null
+    if ($script:_SICache) { if (-not $script:_SICache.ContainsKey('StoredPermissions')) { $script:_SICache['StoredPermissions'] = Get-SIEntraStoredRoles }; $stored = $script:_SICache['StoredPermissions'] }
+    if ($stored -and $stored.Known) {
+        $s = $stored.ByPrincipal[$ObjectId.ToLowerInvariant()]
+        $had = @(if ($s) { @($s[$(if ($Kind -eq 'application') { 'App' } else { 'Deleg' })]) | Where-Object { $_ } })
+        if ($had.Count -gt 0) { return , ([string[]]$had) }
+    }
+    [void]$global:SI_PermissionsNotKnown.Add("$Kind|$ObjectId")
+    $null
+}
+
+function Test-SIPermissionNotKnown {
+    <# Are the permissions of this kind of this principal not known this run (not read, and nothing stored)? #>
+    param([string]$Kind, [string]$ObjectId)
+    $null -ne $global:SI_PermissionsNotKnown -and $global:SI_PermissionsNotKnown.Contains("$Kind|$ObjectId")
+}
 
 function Add-SIPermissionFetchFailure {
     # One record per principal whose permission lookup failed after every retry. Global because the
     # fetchers and their caller are dot-sourced into different scopes; reset by the caller per run.
     param([string]$Kind, [string]$ObjectId, [string]$Message)
-    if ($null -eq $global:SI_PermissionFetchFailures) { Reset-SIPermissionFetchFailures }
+    if ($null -eq $global:SI_PermissionFetchFailures -or $null -eq $global:SI_PermissionsNotKnown) { Reset-SIPermissionFetchFailures }
     [void]$global:SI_PermissionFetchFailures.Add([pscustomobject]@{ Kind = $Kind; ObjectId = $ObjectId; Message = $Message })
 }
 
@@ -1080,7 +1361,8 @@ function Write-SIPermissionFetchSummary {
     if ($f.Count -eq 0) { return }
     $principals = @($f | ForEach-Object { $_.ObjectId } | Sort-Object -Unique).Count
     $first = $f[0].Message
-    $msg = ('[perms] {0} {1}(s): the permission lookup failed after every retry ({2} failed call(s)). Their permissions are UNKNOWN and were published EMPTY -- their tier may be too LOW. Re-run to recover them. First error: {3}' -f $principals, $Label, $f.Count, $first)
+    $open = @($global:SI_PermissionsNotKnown | ForEach-Object { ([string]$_ -split '\|', 2)[1] } | Sort-Object -Unique).Count
+    $msg = ('[perms] {0} {1}(s): the permission lookup failed after every retry ({2} failed call(s)).{5} {4} of them keep the permissions that were read before. First error: {3}' -f $principals, $Label, $f.Count, $first, ($principals - $open), $(if ($open) { ' The permissions of ' + $open + ' are UNKNOWN: they are not called "none", their tier may be too LOW, and none of their findings is closed until they are read.' }))
     if (Get-Command -Name 'Write-SIWarn' -ErrorAction SilentlyContinue) { Write-SIWarn $msg } else { Write-Warning $msg }
 }
 
@@ -1095,17 +1377,18 @@ function Get-SISPAppRoleAssignments {
     try {
         $rows = Invoke-SIGraphPaged -RelativeUrl ('/servicePrincipals/{0}/appRoleAssignments' -f $ObjectId) -Token $Token
     } catch {
-        # Still returns empty (the row must ship), but the failure is COUNTED so the run can say how many
-        # principals have UNKNOWN permissions -- it used to vanish, and an SP holding e.g.
-        # RoleManagement.ReadWrite.Directory was published as having none (#125).
-        Add-SIPermissionFetchFailure -Kind 'application' -ObjectId $ObjectId -Message $_.Exception.Message
-        return @()
+        # the row ships with what is stored, or as not known -- never as "none" (#125: an SP holding
+        # RoleManagement.ReadWrite.Directory was published as having none)
+        return (Resolve-SIPermissionNotRead -Kind 'application' -ObjectId $ObjectId -Message $_.Exception.Message)
     }
     return (ConvertTo-SISPAppRolePermissions -Rows $rows -AppRoleResolver $AppRoleResolver)
 }
 
 function ConvertTo-SISPAppRolePermissions {
-    <# PURE. One service principal's appRoleAssignments rows -> the permission values the resolver names (unique, in order). #>
+    <#
+        PURE. One service principal's appRoleAssignments rows -> the permission values the resolver names (unique, in order). One
+        without a name stays in with its id: what it allows is not known. The id of zeros is Microsoft's "default access": no permission.
+    #>
     param([AllowNull()][object[]]$Rows, [hashtable]$AppRoleResolver = @{})
     $perms = New-Object System.Collections.ArrayList
     foreach ($a in @($Rows)) {
@@ -1113,8 +1396,10 @@ function ConvertTo-SISPAppRolePermissions {
         $resourceId = [string]$a.resourceId
         $appRoleId  = [string]$a.appRoleId
         if (-not $resourceId -or -not $appRoleId) { continue }
+        if ($appRoleId -eq '00000000-0000-0000-0000-000000000000') { continue }
         $val = $AppRoleResolver[("{0}|{1}" -f $resourceId, $appRoleId)]
-        if ($val -and -not ($perms -contains $val)) { [void]$perms.Add($val) }
+        if (-not $val) { $val = 'permission {0} (name not known)' -f $appRoleId }
+        if (-not ($perms -contains $val)) { [void]$perms.Add($val) }
     }
     return $perms.ToArray()
 }
@@ -1124,8 +1409,8 @@ function Get-SISPAppRoleAssignmentsMany {
         #1383: the application permissions of MANY service principals in one go -- GET /servicePrincipals/{id}/appRoleAssignments
         through Graph $batch (Invoke-SIGraphBatchGet: 20 per request, several at once, Retry-After honoured). Returns
         @{ <object id> = @(<permission values>) } for EVERY id asked. A principal whose read failed (after every retry) is
-        counted exactly as the single read counted it (Add-SIPermissionFetchFailure: its permissions are unknown, published
-        empty, said once by Write-SIPermissionFetchSummary). Throws when the batched read itself throws (the source then
+        counted exactly as the single read counted it and keeps what is stored, else $null = not known
+        (Resolve-SIPermissionNotRead; said once by Write-SIPermissionFetchSummary). The others are not touched by it. Throws when the batched read itself throws (the source then
         ends incomplete); a single item's failure is recorded, not thrown. -PostMany / -Sleep: Invoke-SIGraphBatchGet's seams.
     #>
     param([string]$Token, [AllowNull()][string[]]$ObjectIds = @(), [hashtable]$AppRoleResolver = @{}, [scriptblock]$PostMany, [scriptblock]$Sleep)
@@ -1141,8 +1426,7 @@ function Get-SISPAppRoleAssignmentsMany {
         $o = $read.Items[$id]
         if ($null -eq $o -or [int]$o.Status -ne 200) {
             $why = if ($o) { [string]$o.Error } else { 'not answered' }
-            Add-SIPermissionFetchFailure -Kind 'application' -ObjectId $id -Message $why
-            $out[$id] = @()
+            $out[$id] = Resolve-SIPermissionNotRead -Kind 'application' -ObjectId $id -Message $why
             continue
         }
         $out[$id] = @(ConvertTo-SISPAppRolePermissions -Rows @($o.Rows) -AppRoleResolver $AppRoleResolver)
@@ -1395,6 +1679,27 @@ function Get-SIRoleAssignedGroups {
         $elig = if ($EligibleRolesByPrincipal.ContainsKey($id))  { @($EligibleRolesByPrincipal[$id])  } else { @() }
         $result[$id] = @{ Permanent = $perm; Eligible = $elig }
     }
+    if ($kinds.Failed) {
+        # which of the role holders is a group is not known, so a role held through one can't be seen: everybody keeps the stored
+        # roles that a direct assignment does not explain
+        $stored = Get-SIEntraStoredRoles
+        $kept = 0
+        foreach ($oid in @($stored.ByPrincipal.Keys)) {
+            $s = $stored.ByPrincipal[$oid]; $added = $false
+            foreach ($part in @(@('Permanent', $PermanentRolesByPrincipal), @('Eligible', $EligibleRolesByPrincipal))) {
+                foreach ($name in @($s[$part[0]])) {
+                    if (-not $name) { continue }
+                    $byGroup = @(@($s.Paths) | Where-Object { ([string]$_).Contains('-> ' + $name) -or ([string]$_).StartsWith($name + ' via ') }).Count -gt 0
+                    $direct = @(@($s.Paths) | Where-Object { ([string]$_).StartsWith($name + ' (') }).Count -gt 0
+                    if ($direct -and -not $byGroup) { continue }
+                    if (-not $part[1].ContainsKey($oid)) { $part[1][$oid] = New-Object System.Collections.ArrayList }
+                    if (-not ($part[1][$oid] -contains $name)) { [void]$part[1][$oid].Add([string]$name); $added = $true }
+                }
+            }
+            if ($added) { $kept++ }
+        }
+        if ($kept -gt 0) { Add-SIEntraRolesKeptNote -Message ('which of the role holders are groups could not be read this run ({0}); {1} identities keep the roles and the tier they had through a group -- the reports on role lists are not complete this run and nothing of them is closed' -f $kinds.Error, $kept) }
+    }
     Set-SIEntraRoleReadPart -Part 'GroupTypes' -Complete $true      # AND-ed with a chunk that failed above
     $script:_SICache['GroupRoles'] = $result
     return $result
@@ -1413,6 +1718,7 @@ function Get-SIGroupTransitiveMembers {
     if ($script:_SICache.ContainsKey('MemberToGroups')) { Write-SIInfo '[perms] group transitive members (cache hit)'; return $script:_SICache['MemberToGroups'] }
     $byMember = @{}     # userOrSpId -> HashSet[groupId]
     $nestedGroups = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $whole = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)      # the groups whose members were read
     # #1383: every group's members in ONE batched read (20 groups per request, several requests at once); a group that no
     # longer exists (404) is gone, not a read that did not complete
     $goneSet = Get-SIGoneGroupSet
@@ -1432,6 +1738,7 @@ function Get-SIGroupTransitiveMembers {
             continue
         }
         $rows = @($o.Rows)
+        [void]$whole.Add($gid)
         # #899: a member answered twice is said (a WARNING only; the read is used as read)
         $gw = New-SIIdDuplicateWatch -Label ('transitive members of role-holding group {0}' -f $gid); Add-SIIdDuplicateWatch -Watch $gw -Rows @($rows); $null = Write-SIIdDuplicateWarning $gw
         foreach ($m in $rows) {
@@ -1456,6 +1763,7 @@ function Get-SIGroupTransitiveMembers {
         }
     }
     $script:_SICache['NestedMemberGroups'] = $nestedGroups
+    $script:_SICache['GroupMembersWhole'] = $whole
     Set-SIEntraRoleReadPart -Part 'GroupMembers' -Complete $true      # AND-ed with a group that failed above
     $script:_SICache['MemberToGroups'] = $byMember
     return $byMember
@@ -1483,7 +1791,7 @@ function Get-SIDirectoryObjectTypes {
         $chunk = @($todo.GetRange($i, [Math]::Min(1000, $todo.Count - $i)))
         $body = @{ ids = $chunk; types = @('group', 'user', 'servicePrincipal') } | ConvertTo-Json -Compress
         try {
-            $resp = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/directoryObjects/getByIds' `
+            $resp = Invoke-RestMethod -TimeoutSec 300 -Method Post -Uri 'https://graph.microsoft.com/v1.0/directoryObjects/getByIds' `
                 -Headers @{ Authorization = ('Bearer ' + $Token); 'Content-Type' = 'application/json' } -Body $body -ErrorAction Stop
         } catch {
             $res.Failed = $true
@@ -1544,6 +1852,11 @@ function Get-SIPimForGroupsByPrincipal {
     Reset-SIProgress -Label 'PimForGroups' -ErrorAction SilentlyContinue
     $goneSet = Get-SIGoneGroupSet
     $endpoints = @('eligibilitySchedules', 'assignmentSchedules')
+    # which groups were read whole (their members, their schedules), and whether the kind of somebody stayed unread
+    $wholeSchedules = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $wholeMembers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($nested) + @($script:_SICache['GroupMembersWhole'] | Where-Object { $_ })) { [void]$wholeMembers.Add([string]$n) }
+    $kindsUnread = $false
     while ($queue.Count -gt 0) {
         $_pimTotal = $scanned.Count + $queue.Count
         $roundPrincipals = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1559,12 +1872,16 @@ function Get-SIPimForGroupsByPrincipal {
         foreach ($gid in $roundGroups) {
             $_pimIdx++
             try { Write-SIProgress -Label 'PimForGroups' -Index $_pimIdx -Total $_pimTotal } catch { }
+            [void]$wholeSchedules.Add($gid)
             foreach ($endpoint in $endpoints) {
                 $o = $read.Items[('{0}|{1}' -f $endpoint, $gid)]
+                $noLicence = $null -ne $o -and [int]$o.Status -ne 200 -and (Test-SINoPimLicence -ErrorText ('{0} {1}' -f $o.Code, $o.Error))
+                if ($noLicence -and (Test-SINoPimLicenceBelieved)) { continue }      # no licence: nobody can switch on a membership
                 if ($null -eq $o -or [int]$o.Status -ne 200) {
+                    [void]$wholeSchedules.Remove($gid)
                     # Tenant may lack Entra ID P2; skip silently per group/endpoint -- but the read is then NOT complete: who
                     # can elevate into a role-bearing group is unknown (shadow-admin guard)
-                    Set-SIEntraRoleReadPart -Part 'PimForGroups' -Complete $false -ErrorText $(if ($o) { [string]$o.Error } else { 'not answered' })
+                    Set-SIEntraRoleReadPart -Part 'PimForGroups' -Complete $false -ErrorText $(if ($noLicence) { $script:SIPimLicenceDoubt } elseif ($o) { [string]$o.Error } else { 'not answered' }) -Right $(if ($o -and [int]$o.Status -eq 403 -and -not $noLicence) { 'PrivilegedAccess.Read.AzureADGroup' } else { '' })
                     continue
                 }
                 $rows = @($o.Rows)
@@ -1586,6 +1903,7 @@ function Get-SIPimForGroupsByPrincipal {
         if ($ask.Count -gt 0) {
             $kinds = Get-SIDirectoryObjectTypes -Token $Token -Ids $ask
             if ($kinds.Failed) {
+                $kindsUnread = $true
                 Set-SIEntraRoleReadPart -Part 'PimForGroups' -Complete $false -ErrorText ('the kind of a principal in a group''s PIM schedules could not be read: ' + [string]$kinds.Error)
             }
             foreach ($id in $ask) { if ([string]$kinds.Types[$id] -eq '#microsoft.graph.group') { $next.Add($id) } }
@@ -1613,6 +1931,7 @@ function Get-SIPimForGroupsByPrincipal {
             Set-SIEntraRoleReadPart -Part 'PimForGroups' -Complete $false -ErrorText $why
             continue
         }
+        [void]$wholeMembers.Add([string]$pg)
         $rows = @($o.Rows)
         $gw = New-SIIdDuplicateWatch -Label ('transitive members of group {0}' -f $pg); Add-SIIdDuplicateWatch -Watch $gw -Rows @($rows); $null = Write-SIIdDuplicateWarning $gw
         foreach ($m in $rows) {
@@ -1637,6 +1956,22 @@ function Get-SIPimForGroupsByPrincipal {
         Write-SIInfo ('[perms] PIM for Groups: {0} group(s) that hold no role themselves lead into a role-holding group -- followed, {1} member(s)' -f $followed.Count, $pimGroupMembers.Count)
     }
     Set-SIEntraRoleReadPart -Part 'PimForGroups' -Complete $true      # AND-ed with a group / endpoint that failed above
+    # a group that was not read takes no role and no tier from the people behind it: they keep the way the last whole read saw
+    $unread = @(foreach ($p in 'GroupMembers', 'PimForGroups') { $st = $global:SI_EntraRoleReadState[$p]; if ($st -and -not $st.Complete) { [string]$st.Error } })
+    if ($unread.Count -gt 0) {
+        $memberMap = @{}; if ($script:_SICache.ContainsKey('MemberToGroups')) { $memberMap = $script:_SICache['MemberToGroups'] }
+        if (-not $script:_SICache.ContainsKey('RolePrincipalNames')) { $script:_SICache['RolePrincipalNames'] = @{} }
+        $types = @{}; if ($script:_SICache.ContainsKey('PrincipalTypes')) { $types = $script:_SICache['PrincipalTypes'] }
+        $stored = Get-SIEntraStoredRoles
+        $n = 0
+        if ($stored.Known) {
+            $n = (Restore-SIStoredGroupWays -Stored $stored -MemberToGroups $memberMap -PimGroups $byPrincipal -PimGroupMembers $pimGroupMembers -GroupMap $RoleAssignedGroupMap -Names $script:_SICache['RolePrincipalNames'] `
+                -Types $types -WholeMembers $wholeMembers -WholeSchedules $wholeSchedules -KindsUnread $kindsUnread).Count
+        }
+        $why = @($unread | Where-Object { $_ } | Select-Object -Unique) -join '; '
+        if ($n -gt 0) { Add-SIEntraRolesKeptNote -Message ('a group that leads to a role could not be read this run ({0}); {1} identities keep the roles and the tier they had through it -- the reports on role lists are not complete this run and nothing of them is closed' -f $why, $n) }
+        elseif (-not $stored.Known -and $stored.Error -and $stored.Error -ne 'no database is configured') { Add-SIEntraRolesKeptNote -Message ('a group that leads to a role could not be read this run ({0}), and the roles of the last time could not be read either ({1}) -- who has a role through it is not known, and the reports on role lists close nothing this run' -f $why, $stored.Error) }
+    }
     # who is a member of a role-holding group only while a membership is activated: one more read per group, kept for the
     # run (Get-SIInheritedRolesForPrincipal and the identity context read it from there). It never fails this scan.
     try { $null = Get-SIPimGroupActivatedMemberships -Token $Token -RoleAssignedGroupMap $RoleAssignedGroupMap -PostMany $PostMany -Sleep $Sleep } catch { Write-Verbose ('activated group memberships not read: {0}' -f $_.Exception.Message) }
@@ -1912,6 +2247,8 @@ function Get-SIPrivilegeHoldingGroupMap {
             $isGroup = $false
             foreach ($e in @($AzureLookup[$k])) {
                 if ($null -eq $e) { continue }
+                # a role kept from the last read stands on the person who had it through a group, not on the group
+                if ($e -is [System.Collections.IDictionary] -and $e['KeptFromLastRead']) { continue }
                 $pt = ''; if ($e -is [System.Collections.IDictionary]) { $pt = [string]$e['PrincipalType'] } elseif ($e.PSObject.Properties['PrincipalType']) { $pt = [string]$e.PrincipalType }
                 if ($pt -eq 'Group') { $isGroup = $true; break }
             }
@@ -1929,7 +2266,8 @@ function Get-SIAzureEligibleRoleEntries {
         read is known to drop schedules). The engine identity's Reader reads it (*/read covers Microsoft.Authorization reads)
         -- no new right. Each entry has the shape of an Azure delegation (RoleName, Scope, ScopeLabel, ..., EffectiveTier =
         Max(RoleTier, ScopeLevel)) plus Assignment = 'eligible'.
-        Returns @{ Entries = @( @{ ObjectId; Entry } ); Failed; Error }. Never throws: a failed read is Failed (= unknown).
+        A role whose name can't be read is kept without a name (RoleTier 2: not known is never low); RoleId tells such roles apart.
+        Returns @{ Entries = @( @{ ObjectId; RoleId; Entry } ); Failed; Error }. Never throws: a failed read is Failed (= unknown).
     #>
     param([string]$SubscriptionId, [string]$SubscriptionName = '')
     $res = @{ Entries = @(); Failed = $false; Error = '' }
@@ -1953,7 +2291,6 @@ function Get-SIAzureEligibleRoleEntries {
         if ($defs) { if ($defs.BuiltIn -and $defs.BuiltIn.ContainsKey($rdKey)) { $roleName = [string]$defs.BuiltIn[$rdKey] } elseif ($defs.Custom -and $defs.Custom.ContainsKey($rdKey)) { $roleName = [string]$defs.Custom[$rdKey] } }
         $xp = $null; if ($p.PSObject.Properties['expandedProperties']) { $xp = $p.expandedProperties }
         if (-not $roleName -and $xp -and $xp.roleDefinition -and $xp.roleDefinition.displayName) { $roleName = [string]$xp.roleDefinition.displayName }
-        if (-not $roleName) { continue }
         $scope = [string]$p.scope
         $roleTier = Get-SITierFromAzureRoles -Roles @($roleName)
         if ($null -eq $roleTier) { $roleTier = 2 }
@@ -1974,7 +2311,7 @@ function Get-SIAzureEligibleRoleEntries {
             Assignment       = 'eligible'
         }
         if ($ptype -eq 'Group') { $ca = $null; if ($p.PSObject.Properties['createdOn']) { $ca = $p.createdOn } elseif ($p.PSObject.Properties['startDateTime']) { $ca = $p.startDateTime }; Add-SIGroupAssignedOn -GroupId $oid -At $ca }
-        $out.Add(@{ ObjectId = $oid; Entry = $entry })
+        $out.Add(@{ ObjectId = $oid; RoleId = $rdKey; Entry = $entry })
     }
     $res.Entries = $out.ToArray()
     return $res
@@ -1988,6 +2325,46 @@ function Get-SIAzureAssignmentKey {
     $p = $Assignment.PSObject.Properties['RoleAssignmentId']; if ($p) { $id = [string]$p.Value }
     if (-not $id) { return '' }
     ('{0}|{1}' -f $id.Trim().ToLowerInvariant(), ([string]$Assignment.Scope).Trim().ToLowerInvariant())
+}
+
+function Restore-SIStoredAzureRoles {
+    <#
+        WHAT COULD NOT BE READ KEEPS WHAT THE LAST READ SAID. The Azure roles of a subscription that was not read this run are put
+        back into -Lookup from the stored record of each person / application (direct, or through a group: then marked
+        PrincipalType Group / Via as it was), each with KeptFromLastRead = true. A role above the subscriptions (management group,
+        tenant root) is put back only when no subscription that WAS read shows it. -Active / -Eligible: the ids of the
+        subscriptions not read for each list; -All: not even the list of subscriptions was read. Returns how many accounts.
+    #>
+    param([Parameter(Mandatory)]$Stored, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Lookup, $Active, $Eligible, [bool]$All = $false, [string[]]$ExcludeSubscriptionPatterns = @())
+    $val = { param($e, $n) if ($e -is [System.Collections.IDictionary]) { $e[$n] } else { $p = $e.PSObject.Properties[$n]; if ($p) { $p.Value } } }
+    # one role at one scope of one holder; a group by its name (the person's record holds no id of it)
+    $key = { param($oid, $e, $how) $who = if ([string](& $val $e 'PrincipalType') -eq 'Group') { 'group ' + [string](& $val $e 'PrincipalName') } else { [string]$oid }; '{0}|{1}|{2}|{3}' -f $who, [string](& $val $e 'RoleName'), [string](& $val $e 'Scope'), $how }
+    $here = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($oid in @($Lookup.Keys)) { foreach ($e in @($Lookup[$oid])) { if ($null -ne $e) { [void]$here.Add((& $key $oid $e $(if ([string](& $val $e 'Assignment') -eq 'eligible') { 'eligible' } else { 'active' }))) } } }
+    $n = 0
+    foreach ($oid in @($Stored.ByPrincipal.Keys)) {
+        $did = $false
+        foreach ($e in @($Stored.ByPrincipal[$oid].Azure)) {
+            if ($null -eq $e -or -not [string](& $val $e 'Scope')) { continue }      # a role without a name is a role too
+            # an active role of a group that a person can only switch on is stored as 'eligible' with its way (Via): the list it came from is not known, so either one will do
+            $elig = [string](& $val $e 'Assignment') -eq 'eligible'; $via = [bool][string](& $val $e 'Via')
+            if ([string](& $val $e 'Scope') -match '^/subscriptions/([^/]+)') {
+                $sub = [string]$Matches[1]
+                $unread = $All -or (($via -or -not $elig) -and $Active.Contains($sub)) -or (($via -or $elig) -and $Eligible.Contains($sub))
+            } else { $unread = $All -or (($via -or -not $elig) -and $Active.Count -gt 0) -or (($via -or $elig) -and $Eligible.Count -gt 0) }
+            if (-not $unread) { continue }
+            $name = [string](& $val $e 'SubscriptionName')
+            if ($name -and @($ExcludeSubscriptionPatterns | Where-Object { $_ -and $name -like $_ }).Count) { continue }
+            if ($here.Contains((& $key $oid $e $(if ($elig) { 'eligible' } else { 'active' }))) -or ($via -and $here.Contains((& $key $oid $e 'active')))) { continue }
+            $c = [ordered]@{}
+            if ($e -is [System.Collections.IDictionary]) { foreach ($k in @($e.Keys)) { $c[[string]$k] = $e[$k] } } else { foreach ($p in $e.PSObject.Properties) { $c[$p.Name] = $p.Value } }
+            $c['KeptFromLastRead'] = $true
+            if (-not $Lookup.ContainsKey([string]$oid)) { $Lookup[[string]$oid] = New-Object System.Collections.ArrayList }
+            [void]$Lookup[[string]$oid].Add($c); $did = $true
+        }
+        if ($did) { $n++ }
+    }
+    $n
 }
 
 function Get-SIAzureDelegationsByPrincipal {
@@ -2021,7 +2398,12 @@ function Get-SIAzureDelegationsByPrincipal {
     try {
         $subs = @(Get-SIAzSubscription -ErrorAction Stop | Where-Object { $_.State -eq 'Enabled' })
     } catch {
-        Write-Warning ('Get-AzSubscription failed -- Azure delegations skipped: {0}' -f $_.Exception.Message)
+        # nothing of Azure was read: every account keeps the Azure roles it had
+        $script:_SICache['AzureEligibleReadComplete'] = $false; $script:_SICache['AzureActiveReadComplete'] = $false
+        $stored = Get-SIEntraStoredRoles
+        $back = $(if ($stored.Known) { Restore-SIStoredAzureRoles -Stored $stored -Lookup $lookup -All $true -ExcludeSubscriptionPatterns $ExcludeSubscriptionPatterns } else { 0 })
+        Write-Warning ('  Azure RBAC: the list of subscriptions could not be read ({0}) -- the Azure roles are UNKNOWN this run, not absent. {1} account(s) keep the Azure roles they had.' -f $_.Exception.Message, $back)
+        $script:_SICache['AzureLookup'] = $lookup
         return $lookup
     }
 
@@ -2037,6 +2419,8 @@ function Get-SIAzureDelegationsByPrincipal {
     $ProgressPreference = 'SilentlyContinue'
     $failedSubs = 0; $firstFail = ''
     $failedEligSubs = 0; $firstEligFail = ''
+    $unreadActive = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)      # the subscriptions whose roles were not read
+    $unreadElig   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     # #1398: ONE ENTRY PER ASSIGNMENT. A subscription's role-assignment list also holds every assignment made ABOVE it
     # (management group, tenant root) -- so one root assignment came back once per subscription and was kept once per
     # subscription (773 subscriptions = 773 copies per principal; the out-of-memory of #702 grew with exactly that). An
@@ -2044,6 +2428,9 @@ function Get-SIAzureDelegationsByPrincipal {
     $seenActive = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $seenElig   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $dupActive = 0L
+    # an eligible role read without a name waits here (holder|role id|scope): another subscription may give the same one with its name
+    $noName = [ordered]@{}
+    $named  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     try {
         foreach ($sub in $subs) {
             $assignments = $null   # one subscription's answer at a time (#702: memory follows a subscription, not the tenant)
@@ -2058,6 +2445,7 @@ function Get-SIAzureDelegationsByPrincipal {
                     throw ('Azure RBAC: the process ran out of memory reading the role assignments of subscription {0} ({1} of {2}) -- {3}' -f $sub.Name, ([array]::IndexOf($subs, $sub) + 1), $subs.Count, $_.Exception.Message)
                 }
                 $failedSubs++; if (-not $firstFail) { $firstFail = [string]$_.Exception.Message }
+                [void]$unreadActive.Add([string]$sub.Id); [void]$unreadElig.Add([string]$sub.Id)      # the eligible ones there are not asked for either
                 Write-Warning ('  sub {0}: role-assignment read failed -- {1}' -f $sub.Name, $_.Exception.Message)
                 continue
             }
@@ -2097,10 +2485,14 @@ function Get-SIAzureDelegationsByPrincipal {
             $eligRead = Get-SIAzureEligibleRoleEntries -SubscriptionId ([string]$sub.Id) -SubscriptionName ([string]$sub.Name)
             if ($eligRead.Failed) {
                 $failedEligSubs++; if (-not $firstEligFail) { $firstEligFail = [string]$eligRead.Error }
+                [void]$unreadElig.Add([string]$sub.Id)
                 continue
             }
             foreach ($pe in @($eligRead.Entries)) {
                 $oid = [string]$pe.ObjectId
+                $idKey = '{0}|{1}|{2}' -f $oid, [string]$pe.RoleId, [string]$pe.Entry['Scope']
+                if (-not $pe.Entry['RoleName']) { if (-not $noName.Contains($idKey)) { $noName[$idKey] = $pe }; continue }
+                [void]$named.Add($idKey)
                 if (-not $lookup.ContainsKey($oid)) { $lookup[$oid] = New-Object System.Collections.ArrayList }
                 # an eligibility seen from several subscriptions (inherited from a management group / the root) once only
                 # (#1398: a set of what was kept, not a walk over the principal's whole list for every entry)
@@ -2112,10 +2504,33 @@ function Get-SIAzureDelegationsByPrincipal {
     } finally {
         $ProgressPreference = $prevProgress
     }
+    $keptNoName = 0
+    foreach ($k in $noName.Keys) {
+        if ($named.Contains($k)) { continue }
+        $oid = [string]$noName[$k].ObjectId
+        if (-not $lookup.ContainsKey($oid)) { $lookup[$oid] = New-Object System.Collections.ArrayList }
+        [void]$lookup[$oid].Add($noName[$k].Entry)
+        $count++; $keptNoName++
+    }
+    if ($keptNoName -gt 0) {
+        Write-Warning ('  Azure RBAC: the name of the role could not be read for {0} eligible role assignment(s) -- each is kept without a name and counts as a role of tier 2: what it may do is not known.' -f $keptNoName)
+    }
     if ($failedEligSubs -gt 0) {
         Write-Warning ('  Azure RBAC: the eligible role assignments of {0} of {1} subscription(s) could not be read (first: {2}) -- the eligible Azure roles held there are UNKNOWN this run, not absent.' -f $failedEligSubs, $subs.Count, $firstEligFail)
     }
     $script:_SICache['AzureEligibleReadComplete'] = ($failedEligSubs -eq 0)
+    # whether the roles of every subscription were read: with $false an account without a role here is NOT KNOWN, not "none"
+    $script:_SICache['AzureActiveReadComplete'] = ($failedSubs -eq 0)
+    if ($unreadElig.Count -gt 0) {
+        # an account never gets a lower tier because its Azure roles were not read: it keeps the ones it had there
+        $stored = Get-SIEntraStoredRoles
+        if ($stored.Known) {
+            $back = Restore-SIStoredAzureRoles -Stored $stored -Lookup $lookup -Active $unreadActive -Eligible $unreadElig -ExcludeSubscriptionPatterns $ExcludeSubscriptionPatterns
+            if ($back -gt 0) { Write-Warning ('  Azure RBAC: {0} account(s) keep the Azure roles they had in the subscription(s) that could not be read.' -f $back) }
+        } elseif ($stored.Error -and $stored.Error -ne 'no database is configured') {
+            Write-Warning ('  Azure RBAC: the Azure roles of the last time could not be read either ({0}) -- the tier of an account with a role in those subscription(s) is not known this run.' -f $stored.Error)
+        }
+    }
     if ($failedSubs -gt 0) {
         # never fewer silently: the Azure roles held in those subscriptions are UNKNOWN this run, not absent
         Write-Warning ('  Azure RBAC: the role assignments of {0} of {1} subscription(s) could not be read (first: {2}) -- the Azure roles held there are UNKNOWN this run, not absent.' -f $failedSubs, $subs.Count, $firstFail)
@@ -2151,6 +2566,7 @@ function Get-SIIdentityInfoByObjectId {
     $byOid = @{}
     if ([string]::IsNullOrWhiteSpace($WorkspaceResourceId)) {
         Write-Warning '$global:SI_WorkspaceResourceId not set -- IdentityInfo fetch skipped.'
+        $script:_SICache['IdentityInfoState'] = [pscustomobject]@{ Complete = $false; Error = 'no Log Analytics workspace is set, so the account facts were not read' }
         return $byOid
     }
     try {
@@ -2158,6 +2574,7 @@ function Get-SIIdentityInfoByObjectId {
         $wsGuid = $ws.CustomerId.Guid
     } catch {
         Write-Warning ('Workspace resolve failed -- IdentityInfo skipped: {0}' -f $_.Exception.Message)
+        $script:_SICache['IdentityInfoState'] = [pscustomobject]@{ Complete = $false; Error = ('the Log Analytics workspace could not be opened, so the account facts were not read: {0}' -f $_.Exception.Message) }
         return $byOid
     }
 
@@ -2543,8 +2960,7 @@ function Get-SISPOauth2Grants {
     try {
         $rows = Invoke-SIGraphPaged -RelativeUrl ('/servicePrincipals/{0}/oauth2PermissionGrants' -f $ObjectId) -Token $Token
     } catch {
-        Add-SIPermissionFetchFailure -Kind 'delegated' -ObjectId $ObjectId -Message $_.Exception.Message   # counted, see above (#125)
-        return @()
+        return (Resolve-SIPermissionNotRead -Kind 'delegated' -ObjectId $ObjectId -Message $_.Exception.Message)   # counted, see above (#125)
     }
     foreach ($g in $rows) {
         if ($g.scope) {
@@ -2629,7 +3045,11 @@ function Invoke-SIEgHuntingRequests {
                 $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                 $rows = @(); $ok = $false; $err = ''
                 if ($status -eq 200) {
-                    try { $p = $text | ConvertFrom-Json; $rows = if ($p.results) { @($p.results) } elseif ($p.Results) { @($p.Results) } else { @() }; $ok = $true } catch { $err = 'the answer could not be read: ' + $_.Exception.Message }
+                    try {
+                        $p = $text | ConvertFrom-Json
+                        if ($null -eq $p -or -not $p.PSObject.Properties['results']) { throw 'Defender answered without the part that holds the rows' }
+                        $rows = @($p.results | Where-Object { $null -ne $_ }); $ok = $true
+                    } catch { $err = 'the answer could not be read: ' + $_.Exception.Message }
                 } else { $err = ('{0} {1} {2}' -f $status, [string]$resp.ReasonPhrase, $(if ($text -and $text.Length -gt 400) { $text.Substring(0, 400) } else { $text })).Trim() }
                 $out.Add([pscustomobject]@{ Ok = $ok; Rows = $rows; Status = $status; RetryAfter = $ra; Error = $err; Bytes = [long]([string]$text).Length })
                 $resp.Dispose()
@@ -2927,6 +3347,7 @@ function Get-SIExposureGraphIdentities {
     if ($egCaptureRecords -and $scopeNeverSynced -ne 'SI_Identity_SkipNeverSyncedAd') { $global:SIEgAdOnlyUserBySid = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase) }
     $notFetchedTotal = 0L
     $skipNoProps = 0; $skipNoOid = 0; $kept = 0; $adKept = 0; $dropped = 0; $rowsTotal = 0; $sampleRowKeys = ''
+    $peopleWhole = $true
     $perLabelTotal = @{}; $perLabelKept = @{}; $perLabelSkipNoOid = @{}; $perLabelAdKept = @{}
     $diagSamplesPerLabel = @{}   # per-label: capture first 1 raw EntityIds payload that fails to extract -- helps diagnose schema drift
     # one answer's rows -> the index (and the records); the caller lets the answer go right after
@@ -3168,13 +3589,17 @@ function Get-SIExposureGraphIdentities {
                 else { $egRes = $_ }
             }
             foreach ($f in @($egRes.Failed)) {
-                $failedBuckets++
+                $failedBuckets++; if ($label -eq 'user') { $peopleWhole = $false }
                 $fx = $egSpec[[int]$f.Index]
                 Write-Warning ('  EG fetch failed for label={0} bucket={1}/{2} -- {3}' -f $label, $fx[1], $fx[0], $f.Error)
             }
             Write-SIInfo (('     [{0,-18}] count={1,5}  fetched={2,5}  ({3} buckets; {4} request(s), up to {5} at once, Microsoft asked to slow down {6} time(s){7})' -f $label, $rowCount, $fetched, $bucketCount, $egRes.Requests, $egRes.MaxConcurrency, $egRes.ThrottledWaves, ($(if ($egRes.Cuts) { ('; {0} cut bucket(s) read again in halves' -f $egRes.Cuts) } else { '' }) + $(if ($egRes -and $egRes.PSObject.Properties['SleptSeconds'] -and [double]$egRes.SleptSeconds -gt 0) { ('; {0} s waited before asking again' -f ([Math]::Round([double]$egRes.SleptSeconds, 1)).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) } else { '' }))) + $nfNote)
             if ($failedBuckets -gt 0) {
                 Write-Warning ('  EG identity nodes for label={0} are INCOMPLETE: {1} of {2} bucket(s) failed after retries. Identities in those buckets carry no EG enrichment this run (UNKNOWN, not absent).' -f $label, $failedBuckets, $bucketCount)
+                # the pull was called whole before the read: a node that is not in this list is not known, never gone
+                $egWhy = 'the Exposure Graph identity nodes ({0}): {1} of {2} part(s) could not be read ({3})' -f $label, $failedBuckets, $bucketCount, [string]@($egRes.Failed)[0].Error
+                if ($egCaptureRecords) { Set-SIRecordPull -Provider 'eg' -Complete $false -ErrorText $egWhy }
+                if ($egCaptureFull) { Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete $false -ErrorText $egWhy }
             }
         }
     }
@@ -3184,6 +3609,8 @@ function Get-SIExposureGraphIdentities {
         $nfC = $null; if ($scopeNeverSynced) { $nfC = $scopeCounter[$scopeNeverSynced] }
         if ($nfC) { $nfC.LeftOut = [long]$nfC.LeftOut + $notFetchedTotal; $nfC.NotFetched = [long]$notFetchedTotal }
     }
+    # how many people the map gave: none where the last run had them is judged as for any source (Invoke-Discover.ps1). Not all read = said above
+    if ($peopleWhole) { $global:SI_EgPeople = [long][int]$perLabelTotal['user'] + [long]$notFetchedTotal }
     if ($rowsTotal -eq 0 -and $notFetchedTotal -eq 0) {
         Write-Warning '  EG returned 0 identity nodes (license or permission issue?)'
         $script:_SICache['EgIdentitiesMap'] = $egMap

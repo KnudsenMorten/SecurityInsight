@@ -66,6 +66,16 @@ public static class StaleDataWarning
             string.IsNullOrWhiteSpace(state.RefusedWhy) ? null : Cut(state.RefusedWhy.Trim()));
     }
 
+    /// PURE. The warning of an installation on which no run ever published data: off (0), no run yet, or the first one not
+    /// longer ago than the limit = null. The same limit, counted from the start of the first run.
+    public static StaleDataNotice? EvaluateNoData(DateTime? firstStartUtc, int warnHours, DateTime nowUtc, FlowRun? lastRun)
+    {
+        if (warnHours <= 0 || firstStartUtc is not { } first) return null;
+        var age = nowUtc - first;
+        if (age.TotalHours <= warnHours) return null;
+        return new StaleDataNotice(first, first, age, warnHours, RunLine(lastRun), null) { NoDataYet = true };
+    }
+
     /// PURE. Who sees it where: an Admin on every page; a reader and the Wallboard screen on Home (the wall board) only.
     public static bool Shown(bool isAdmin, bool isReader, bool isWallboard, string currentPage) =>
         isAdmin || ((isReader || isWallboard) && string.Equals(currentPage, HomePage, StringComparison.OrdinalIgnoreCase));
@@ -114,14 +124,21 @@ public sealed record StaleDataNotice(DateTime NewestCompleteUtc, DateTime SinceU
 {
     /// "The newest complete data is from 2026-11-18 03:00 UTC. No new data has been published since then (8 days)."
     /// An Admin reads this; the link after it is the way to the runs.
-    public string Lead => $"The {Figures.NewestData} is from {SI.Management.Web.Pages.LocalTime.Text(NewestCompleteUtc)}. No new data has been published since then ({StaleDataWarning.Age(Age)}).";
+    /// Without any data yet: "No complete data has been published yet. The first run started on 2026-11-18 03:00 UTC (40 hours ago)."
+    public string Lead => NoDataYet
+        ? $"No complete data has been published yet, so the pages have nothing to show. The first run started on {SI.Management.Web.Pages.LocalTime.Text(SinceUtc)} ({StaleDataWarning.Age(Age)} ago)."
+        : $"The {Figures.NewestData} is from {SI.Management.Web.Pages.LocalTime.Text(NewestCompleteUtc)}. No new data has been published since then ({StaleDataWarning.Age(Age)}).";
+
+    /// No run has published data since the installation: the times are those of the first run.
+    public bool NoDataYet { get; init; }
 
     /// 3.1.122: what the figures of that data are made without: with a report without a result the data is not called complete.
     public SI.Management.Core.ProData.FigureCompleteness Figures { get; init; } = SI.Management.Core.ProData.FigureCompleteness.Whole;
 
     /// Anyone else (a reader, the Wallboard screen): what it means for the figures, and who can see why.
     public string ReaderText(string runsPath) =>
-        $"{Lead} The figures on these pages are from that time. An administrator can see why under {runsPath}.";
+        NoDataYet ? $"{Lead} An administrator can see why under {runsPath}."
+        : $"{Lead} The figures on these pages are from that time. An administrator can see why under {runsPath}.";
 
     /// The reason, for an Admin: the newest run's result and failed step, and why the newest run was not shown.
     public IEnumerable<string> AdminDetail()
@@ -164,18 +181,21 @@ public sealed class SqlStaleDataNotices : IStaleDataNotices
         try
         {
             var state = await _published.CurrentAsync(ct);
-            if (state.ShownTime is not null)
+            // no data on the pages: only when that is known (an unread state is said by the line of the run)
+            var first = state.ShownTime is null && !state.Unread ? (await _flow.FirstPipelineStartAsync(ct))?.UtcDateTime : null;
+            if (state.ShownTime is not null || first is not null)
             {
                 var hours = StaleDataWarning.DefaultHours;
                 try { hours = StaleDataWarning.HoursFrom((await _settings.ReadSettingsAsync(ct)).Rows); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { _log?.LogWarning(ex, "the settings could not be read -- the data-getting-old warning uses the default limit"); }
                 var now = _clock.GetUtcNow().UtcDateTime;
-                if (StaleDataWarning.Evaluate(state, hours, now, null) is not null)
+                StaleDataNotice? Warning(FlowRun? run) => first is not null ? StaleDataWarning.EvaluateNoData(first, hours, now, run) : StaleDataWarning.Evaluate(state, hours, now, run);
+                if (Warning(null) is not null)
                 {
                     FlowRun? last = null;
                     try { last = await _flow.LastPipelineRunAsync(ct); }
                     catch (Exception ex) when (ex is not OperationCanceledException) { _log?.LogWarning(ex, "the newest run record could not be read -- the warning goes without it"); }
-                    notice = StaleDataWarning.Evaluate(state, hours, now, last);
+                    notice = Warning(last);
                 }
             }
         }

@@ -26,6 +26,11 @@ public sealed class SummaryModel(ICollectionViews views, ILogger<SummaryModel> l
     /// The grouping (RecommendationSql.Groupings id; empty = the view's, else per recommendation).
     [BindProperty(SupportsGet = true)] public string? By { get; set; }
 
+    /// What an old address asked for and this page has no filter for (Navigation/RetiredPages.cs): said above the rows, because the
+    /// page then shows more than the link asked for. Only names we know: an address never puts words of its own on the page.
+    [BindProperty(SupportsGet = true)] public string[]? Left { get; set; }
+    public string? LeftOut => RetiredPages.LeftOutWords(Left);
+
     public override string PagePath => NamedViews.SummaryPage;
     public override string Heading => "Summary";
     /// #855: the grouped rows (sidata.SummaryGroup) and the per-CVE rows (sidata.CveSummary) are built over active CIs only --
@@ -105,7 +110,7 @@ public sealed class SummaryModel(ICollectionViews views, ILogger<SummaryModel> l
                     ? (v.Label, v.Href(PagePath, Current!.CollectionId))
                     : (RecommendationSql.GroupingOf(id).Label, ViewLink(PagePath, ("by", id))))
                 .ToList();
-            var why = SummaryBuildStatus.Text(sync, BuiltViews.Count > 0);
+            var why = SI.Management.Web.Collection.HeldRun.Or(SummaryBuildStatus.Text(sync, BuiltViews.Count > 0));
             Notice = Notice is null ? why : why + " " + Notice;   // the reason this view is missing first, any note about the collection after it
             return null;
         }
@@ -117,6 +122,9 @@ public sealed class SummaryModel(ICollectionViews views, ILogger<SummaryModel> l
             values["Severity"] = RecommendationSql.SeverityWords;
             values["RiskRating"] = RecommendationSql.RatingWords;
             values["Domain"] = Options(Facets.Domain);
+            // a name, not a part of one ("Cloud" is not "Cloud storage"), and more than one at a time -- as on Detailed
+            values["Category"] = Options(Facets.Category);
+            values["Subcategory"] = Options(Facets.Subcategory);
         }
         // #1355 "Within Accepted Lifecycle": the grouping of the findings the wall board's view counts (their own stored rows,
         // written after the key figures) -- offered only when this collection has them for this grouping; the export follows

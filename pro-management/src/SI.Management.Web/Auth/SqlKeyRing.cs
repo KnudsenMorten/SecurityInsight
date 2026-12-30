@@ -32,6 +32,17 @@ public sealed class SqlKeyRing : IXmlRepository
 
     public IReadOnlyCollection<XElement> GetAllElements()
     {
+        var all = Stored() ?? new Dictionary<string, XElement>(StringComparer.Ordinal);
+        lock (_gate) { foreach (var (k, v) in _local) all.TryAdd(k, v); }
+        return all.Values.Select(e => new XElement(e)).ToList();
+    }
+
+    /// What stands in the DATABASE only (this process's own keys left out), or null when it could not be read -- who must know
+    /// whether an old key is still there never takes "could not be read" for "nothing there".
+    public IReadOnlyCollection<XElement>? InDatabase() => Stored()?.Values.ToList();
+
+    private Dictionary<string, XElement>? Stored()
+    {
         var all = new Dictionary<string, XElement>(StringComparer.Ordinal);
         try
         {
@@ -48,9 +59,9 @@ public sealed class SqlKeyRing : IXmlRepository
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             _log.LogWarning(ex, "The shared sign-in keys could not be read from the database; this process uses its own until it can.");
+            return null;
         }
-        lock (_gate) { foreach (var (k, v) in _local) all.TryAdd(k, v); }
-        return all.Values.Select(e => new XElement(e)).ToList();
+        return all;
     }
 
     public void StoreElement(XElement element, string friendlyName)

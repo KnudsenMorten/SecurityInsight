@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    SecurityInsight -- bring a CONTAINER-hosted install up to the code the sync just pulled:
-    detect -> build -> roll -> verify -> roll back on failure. A VM install is a clean no-op.
+    SecurityInsight -- bring an install up to the release the updater job downloaded and checked:
+    detect -> build -> roll -> verify -> roll back on failure. Only the updater job starts it.
 
 .DESCRIPTION
-    Same flow as PIM4EntraPS's update hook (operator ruling 2026-09-29), run by the sync engine through
-    solution.deploy.json after a sync that changed SecurityInsight:
+    Started by the updater job caj-si-updater, which checked first who signed the release and that every byte is the signed one.
+    Started by hand it says so and changes nothing (setup/_shared/SI-StartedBy.ps1). To update now: Azure portal > the resource
+    group of SecurityInsight > caj-si-updater > Run now. What it does:
 
       1. DETECT   -- the install's containers (-ResourceGroupName, -AcrName, -SubscriptionId; the updater passes them) and
                      its settings, read from its DATABASE (DATA-SI3-B004: never a file). None -> "nothing to update", exit 0.
@@ -19,7 +20,7 @@
       4. VERIFY   -- read every job back (one job list per poll); each must now carry the new image, and nothing else
                      on it may have changed (trigger, secrets, env, resources, identity, tags ...).
       5. ROLLBACK -- on any failure after a job changed, every changed job returns to its previous image,
-                     and the script exits 1 so the sync reports the solution as failed.
+                     and the script exits 1 so the updater reports the update as failed.
      4b. THE UPDATER ITSELF -- run by the updater (caj-si-updater): once every engine job read back on this tree's image (or
                      already ran it), the updater moves its OWN job to this release's updater image at once -- before the
                      steps below, never after a roll that failed. Never fails the update; a move that fails is retried by the
@@ -124,7 +125,8 @@
      9k. OWN SQL TARGET -- (#865, setup/_shared/SI-OwnSqlConnector.ps1) Pro: SecurityInsight's own SQL vulnerability target
                      (cfg.Connector kind sql + direction vulnerability, `vulnerability-sql`) is always apply with create
                      and close -- one that is in test mode is set so, with its cfg.ChangeLog row, read back. A connector to
-                     a customer system (ServiceNow, REST) and the SQL CMDB hand-off keep their own mode. On every update
+                     a customer system (ServiceNow, REST) and the SQL CMDB hand-off keep their own mode. An install that has
+                     none gets it, switched on, unless a person removed it (the change log says so). On every update
                      (nothing to do: nothing said). Never fails the update. -DetectOnly: the plan only.
      9l. NIGHTLY 19:00 -- (setup/_shared/SI-NightlySchedule.ps1; owner 2026-10-21: "move the start time for all si jobs to
                      7pm on all sites" / "so they are done next morning") ONCE per install, right AFTER each part of 9c: the
@@ -212,8 +214,7 @@ param(
     # DATA-SI3-B004: the install's database (the settings are read there); not given = the updater job's own pointer
     [string]$SqlServer,
     [string]$SqlDatabase,
-    # Roll by hand even though an updater job owns this install's rollout (Upgrade-SIToPro.ps1). The job will
-    # move the containers back to the version your ring approves on its next run.
+    # Roll also where the settings name an updater job as the owner of this install's rollout. No way to start it by hand.
     [switch]$Force,
     # 90 (was 30): a private install builds on its agent pool inside its network, slower than the shared builders -- seen live
     # 2026-11-05, the build of the release image was still going after 30 minutes and the update gave up ("Timeout")
@@ -229,9 +230,13 @@ param(
 )
 
 #Requires -Version 5.1   # after the help and the param block: before the help, it hides the help from Get-Help
+# only for the updater job that checked this package: by hand it says so and stops (an updater of any earlier release passes)
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-StartedBy.ps1'))
+if (-not (Test-SIStartedBy -By updater)) { Get-SIStartedByHandText -What update | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }; exit 1 }
 # framework section 12.7 / 12.10: the documentation link first, a transcript of the run, -WhatIf writes nothing
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Invoke-SIContainerUpdate' -Quiet:($false)
+$siMark = $null
 if ($WhatIfPreference) { $Apply = [switch]$false; if ($Save) { $Save = [switch]$false; Write-Host '-WhatIf: the container hosting is not saved in the install''s database.' -ForegroundColor Yellow } }   # -WhatIf = detect + plan: nothing is built or rolled
 try {
 
@@ -743,6 +748,18 @@ function Get-SIUpdateRegistryHold {
         if (-not $named) { Info ("registry: the install record names '{0}', not in the resource group '{1}'" -f $name, $rg); return (& $held 'si-upd-0831' 'the container registry the install record names is not in the install''s own resource group') }
     }
     $null
+}
+# NEVER BESIDE THE AUTOMATIC UPDATE (3.1.132): an update that a PERSON starts, before its first change -- the updater runs now =
+# waited for, then refused in words; else its mark goes on the updater job and the updater waits for its next run. The updater
+# starts this same script itself (an older image too): it never waits for itself. The finally at the end takes the mark away.
+if ($rest -and $Apply -and -not $DetectOnly -and ($SizingOnly -or $Force -or -not (Get-SIUpdaterManagedJob -Globals $globals))) {
+    . ([IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+    if (-not (Test-SIDeployMarkInUpdater)) {
+        $markRest = $rest
+        $siMark = Enter-SIDeployMark -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Who update -UpdaterJob ([string](Get-SIUpdaterManagedJob -Globals $globals)) -Say { param($t) Info $t } `
+            -Arm { param($Method, $Path, $Body) Invoke-SIRestJson -Rest $markRest -Method $Method -Uri $(if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }) -Body $Body -AllowNotFound:($Method -eq 'GET') }
+        if (-not $siMark.Ok) { Warn $siMark.Why; exit 1 }
+    }
 }
 # (not on -SizingOnly and not where the updater job owns the roll and this run ends without one: neither builds nor rolls)
 if ($rest -and -not $SizingOnly -and ($Save -or $Force -or -not (Get-SIUpdaterManagedJob -Globals $globals))) {
@@ -1264,7 +1281,7 @@ function Invoke-SIUpdateWebAppSize {
 }
 # #1509 / #1510 THE SIZING RULE (setup/_shared/SI-SizingRule.ps1; framework SIZING-1, the owner's cost round 2026-11-29): every
 # job sized by ONE rule -- the auto-raise first (an out-of-memory run or a peak at 85 % of what it has: one step up), the class
-# minimum, the start size by tenant size, then a lowering only after 7 quiet runs, one step at a time; an override tag
+# minimum, the start size by tenant size, and never a lowering in this version; an override tag
 # (invardia-sizing-override) is never changed. The SQL databases: LOWERED only (small S2 / medium S3 / the identity
 # database S0, by the 7-day load rule; a large install never), a pinned one (invardia-sql-tier-pin) never touched. The MCP
 # app runs only while AI is on. Everything measured goes into cfg.InstallState 'Sizing' (the heartbeat's Sizing block, behind
@@ -1275,7 +1292,7 @@ function Invoke-SIUpdateSizingRule {
     try {
         . $lib
         . (Join-Path $PSScriptRoot '_shared/SI-SqlTier.ps1')
-        Step '8g. SIZING RULE (auto-raise first; lowered only after 7 quiet runs; override / pin tags kept; SQL lowered only)'
+        Step '8g. SIZING RULE (auto-raise first; a job is never made smaller; override / pin tags kept; SQL lowered only)'
         $wi = (-not $Apply -or $DetectOnly)
         $envOr = { param($n) $v = [Environment]::GetEnvironmentVariable($n); if ("$v".Trim()) { "$v".Trim() } else { '' } }
         $gv = { param($n) if ($globals.ContainsKey($n) -and "$($globals[$n])".Trim()) { "$($globals[$n])".Trim() } else { '' } }
@@ -1296,19 +1313,21 @@ function Invoke-SIUpdateSizingRule {
                 if ($v) { $state = ConvertFrom-SISizingStateJson -Json ([string]$v) }
             } catch { Info ('sizing: the last sizing record could not be read ({0}) -- the auto-raise history starts again' -f $_.Exception.Message) }
         }
-        # the runs that ended out of memory (Container Apps system log), read once
-        $oom = @()
+        # the runs that ended out of memory (Container Apps system log), and what the engines recorded of their runs, read once
+        $oom = @(); $rows = @(); $rhRows = @()
         $ws = & $envOr 'SI_UPDATER_WORKSPACE_RESOURCE_ID'; if (-not $ws) { $ws = & $gv 'SI_WorkspaceResourceId' }
         if ($ws) {
             try {
                 $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.TrimEnd('/')
                 $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
                 $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
-            } catch { $oom = @() }
+            } catch { $oom = @(); Warn ('sizing: which runs ended out of memory could not be read from the log ({0}) -- a job is made larger only by its measured memory; the next update tries again' -f $_.Exception.Message) }
+            try { $rhRows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind RunHealthRows) }) -Compress) -What 'the Log Analytics query')) }
+            catch { $rhRows = @(); Info ('sizing: what the engines recorded of their runs could not be read from the log ({0}) -- the next update tries again' -f $_.Exception.Message) }
         }
         $jobs = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
         $sr = Invoke-SISizingRule -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $jobs -Band $band -Globals $globals `
-                -OomExecutions $oom -State $state -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:$wi -NowUtc $now
+                -OomExecutions $oom -SystemLogRows $rows -RunHealthRows $rhRows -State $state -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:$wi -NowUtc $now
         foreach ($l in @($sr.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
         $items = New-Object System.Collections.Generic.List[object]
         foreach ($i in @($sr.Items)) { $items.Add($i) }
@@ -1316,7 +1335,17 @@ function Invoke-SIUpdateSizingRule {
         $servers = @((& $envOr 'SI_UPDATER_PRO_SQL_SERVER'), (& $gv 'SI_ProSqlServer'), (& $gv 'SI_LedgerSqlServer'), (& $gv 'SI_Pro_DataSqlServer')) | Where-Object { $_ }
         $dbs = @((& $envOr 'SI_UPDATER_PRO_SQL_DATABASE'), (& $gv 'SI_ProSqlDatabase'), (& $gv 'SI_Pro_DataSqlDatabase')) | Where-Object { $_ }
         $ledger = @((& $gv 'SI_LedgerDatabase')) | Where-Object { $_ }
-        $sq = Invoke-SISizingSqlLower -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) `
+        # a size support asked for (a signed repair) is judged by the load after it, never put back on the load before it
+        $supAt = $null
+        if ($proSrv -and $proDb) {
+            $supAt = [datetime]::MaxValue   # (not readable = not lowered)
+            try {
+                . (Join-Path $PSScriptRoot '_shared/SI-SupportRepairApply.ps1')
+                $sqlStep = '8g. SIZING RULE'; $supSql = $script:SIUpdateProSql
+                $supAt = Get-SISupportRepairLastSizeChange -Invoke { param($q, $p, $m) $x = @(& $supSql -Query $q -Params $null -Mode 'reader') | Select-Object -First 1; if ($x -and $x.PSObject.Properties['ChangedUtc']) { $x.ChangedUtc } }
+            } catch { Info ('sizing: when support last changed the size of the database could not be read ({0}) -- it is not lowered now' -f $_.Exception.Message) }
+        }
+        $sq = Invoke-SISizingSqlLower -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -ServerFqdns @($servers) -DatabaseNames @($dbs) -LedgerDatabaseNames @($ledger) -SupportChangedUtc $supAt `
                 -Band $band -Override (Get-SIUpdateSetting -Name 'SI_Bootstrap_SqlServiceObjective') -WhatIf:$wi
         foreach ($l in @($sq.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
         foreach ($i in @($sq.Items)) { $items.Add($i) }
@@ -1333,7 +1362,9 @@ function Invoke-SIUpdateSizingRule {
                 $app = Invoke-SIRestJson -Rest $rest -Uri $au -AllowNotFound -What ('the app {0}' -f $an)
                 if (-not $app) { continue }
                 $c0 = @($app.properties.template.containers | Where-Object { $_ })[0]
-                $pts = @(Read-SISizingMetricPoints -Rest $rest -ResourceId ([string]$app.id) -Metrics @('WorkingSetBytes', 'UsageNanoCores') -Interval 'PT1H')
+                $bad = New-Object System.Collections.Generic.List[object]
+                $pts = @(Read-SISizingMetricPoints -Rest $rest -ResourceId ([string]$app.id) -Metrics @('WorkingSetBytes', 'UsageNanoCores') -Interval 'PT1H' -Failed $bad)
+                foreach ($b in $bad) { Info ('sizing: {0} of the app {1} could not be read ({2}) -- it is left out of the record' -f $(if ($b.Metric -eq 'UsageNanoCores') { 'the processor use' } else { 'the memory use' }), $an, $b.Why) }
                 $pm = @($pts | Where-Object { $_.Metric -eq 'WorkingSetBytes' } | ForEach-Object { if ($null -ne $_.Max) { $_.Max } else { $_.Avg } }) | Measure-Object -Maximum
                 $pc = @($pts | Where-Object { $_.Metric -eq 'UsageNanoCores' } | ForEach-Object { if ($null -ne $_.Max) { $_.Max } else { $_.Avg } }) | Measure-Object -Maximum
                 $ov = ConvertFrom-SISizingOverride -Value (Get-SISizingTag -Resource $app -Name (Get-SISizingConfig).OverrideTag)
@@ -1916,7 +1947,11 @@ function Invoke-SIUpdateOwnSqlConnector {
         if ($proSrv -notmatch '\.') { $proSrv = $proSrv + '.database.windows.net' }
         # parameterised statements on the Pro database, signed in with this update's own token (a new connection per call)
         $sqlStep = '9k. OWN SQL TARGET'; $sql = $script:SIUpdateProSql   # dynamic scope: $proSrv, $proDb, $sqlStep come from this function
-        $r = Invoke-SIOwnSqlConnectorOn -Sql $sql -WhatIf:(-not $Apply -or $DetectOnly)
+        # a missing one is created only where the ticket step is part of the program (the Community edition has none)
+        if (-not (Get-Command -Name Get-SIProPartPath -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine/_shared/SI-ProParts.ps1') }
+        $own = @{}
+        if ((Get-SIProPartPath -Root $solRoot -Name 'cmdb.vulnloop') -and (Get-SIUpdateRecordedEdition) -ne 'community') { $own = @{ Server = $proSrv; Database = $proDb } }
+        $r = Invoke-SIOwnSqlConnectorOn -Sql $sql @own -WhatIf:(-not $Apply -or $DetectOnly)
         if (@($r.Lines).Count) { Step '9k. OWN SQL TARGET' }
         foreach ($l in @($r.Lines)) { if ($r.Action -eq 'failed') { Warn $l } else { Info $l } }
         $global:SI_UpdateOwnSqlConnector = $r
@@ -2337,7 +2372,7 @@ if ($SizingOnly) {
 $managedBy = Get-SIUpdaterManagedJob -Globals $globals
 if ($managedBy -and -not $Force) {
     Info ("These containers are updated by the updater job '{0}' (SecurityInsight Pro), to the version your update ring approves -- nothing to do here." -f $managedBy)
-    Info 'To roll this folder''s code by hand anyway, re-run with -Force; the job moves them back to the approved version on its next run.'
+    Info 'To update now, start that job: Azure portal > the resource group of SecurityInsight > the job > Run now.'
     exit 0
 }
 
@@ -2366,10 +2401,12 @@ if ($ImageOnly) { Info 'image-only update: the images only -- the registry, the 
 if ($Apply -and -not $DetectOnly -and -not $ImageOnly -and (Test-Path -LiteralPath $pnLib)) {
     try {
         if (-not (Get-Command -Name Invoke-SIUpdatePrivateRegistry -ErrorAction SilentlyContinue)) { . $pnLib }
+        # a name of its own: the build pool's functions have an (empty) -Rest parameter, and in this block $rest would be that one
+        $pnRest = $rest
         $pnArm = {
             param([string]$Method, [string]$Path, $Body)
             $u = if ($Path -match '^https://') { $Path } else { 'https://management.azure.com' + $Path }
-            Invoke-SIRestJson -Rest $rest -Method $Method -Uri $u -Body $Body -AllowNotFound -What ('{0} {1}' -f $Method, ($Path -replace '\?.*$', ''))
+            Invoke-SIRestJson -Rest $pnRest -Method $Method -Uri $u -Body $Body -AllowNotFound -What ('{0} {1}' -f $Method, ($Path -replace '\?.*$', ''))
         }
         # the registry's sign-in user is the updater's own step in the same update (Start-SIUpdater.ps1, the post-roll run at
         # the latest): ONE place decides it, writes its record and honours support's -- never changed or said here
@@ -2757,6 +2794,7 @@ Invoke-SIUpdateDataMoveStrip -JobNames @($plan | ForEach-Object { [string]$_.Nam
 # running ends on the version it started with, every job started after the roll runs the new version.
 exit (Complete-SIUpdate)
 } finally {
+    if ($siMark -and $siMark.Held) { Exit-SIDeployMark }
     if ($script:SIUpdatePointerSet) { Clear-SIUpdatePointer }   # a person's run: the pointer it set is put back
     if ($script:SIUpdateWatchOwn -and (Get-Command -Name Stop-SIUpdateWatch -ErrorAction SilentlyContinue)) { Stop-SIUpdateWatch }
     Stop-SIScriptRun -Run $siRun

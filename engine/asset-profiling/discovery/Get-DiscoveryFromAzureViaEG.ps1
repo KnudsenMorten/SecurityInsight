@@ -22,16 +22,21 @@
     resources EG hasn't ingested yet.
 
     Asset shape:
-      AssetId             -- 'eg:az:<lowercased-NodeId>'  (NodeId is the
-                             Azure resource ID per EG schema)
+      AssetId             -- 'az:<lowercased Azure resource id>' when the node
+                             names one (EntityIds, or rawData.resourceId): the
+                             id the ARG connector gives the same resource, so
+                             the two are one asset. 'eg:az:<lowercased NodeId>'
+                             only when it names none (NodeId is Defender's own
+                             number, not an Azure id).
       Source              -- 'ExposureGraph'
       Hint                -- short type label (e.g. 'key-vault', 'storage-account')
       Name                -- short resource name
-      NormalizedKey       -- lowercased resource ID for ARG dedup
+      NormalizedKey       -- lowercased Azure resource id for ARG dedup, else
+                             the NodeId
       AZ_NodeLabel        -- 'microsoft.<provider>/<type>'
       AZ_ResourceId       -- mirrors NormalizedKey
       AZ_PropertiesRawJson -- VERBATIM EG rawData JSON (the security view)
-      AZ_NodeId           -- EG node ID (== Azure resource ID)
+      AZ_NodeId           -- EG node ID
       EG_*                -- exposureScore, criticality, businessApplicationName
                              extracted as shortcut fields (also remain in rawData)
 #>
@@ -60,6 +65,41 @@ function Get-SIEgAzureNodeArmId {
     ''
 }
 
+function Get-SIEgAzureAnswerRows {
+    <# The rows of ONE hunting question. Throws when it failed, and when the answer has no rows part (not known, never "none").
+       An answer with as many rows as one answer carries was cut: it is read again in parts (Invoke-SIHuntingCutSplit). When
+       that fails too it throws -- or, with -Cut (a hashtable), hands on the rows it has and says why in $Cut.Why. #>
+    param([Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)][string]$Query, [hashtable]$Cut)
+    if (-not (Get-Command -Name Invoke-SIHuntingCutSplit -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared/HuntingQuery.ps1') }
+    $rows = @(Get-SIEgAzureOneAnswer -Token $Token -Query $Query)
+    $most = if ($script:SIHuntingRowCut) { [int]$script:SIHuntingRowCut } else { 100000 }
+    if ($rows.Count -ge $most) {
+        $ask = {
+            param($q)
+            try { @{ Ok = $true; Rows = @(Get-SIEgAzureOneAnswer -Token $Token -Query $q); Error = '' } }
+            catch { @{ Ok = $false; Rows = @(); Error = $(if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }) } }
+        }
+        $whole = Invoke-SIHuntingCutSplit -Query $Query -Rows $rows.Count -Ask $ask -Cut $most
+        if ($whole.Ok) { $rows = @($whole.Rows) }
+        else {
+            $why = 'Defender cut the answer at {0:N0} rows, and it could not be read whole in parts: {1}' -f $most, $whole.Error
+            if ($null -eq $Cut) { throw $why }
+            $Cut['Why'] = $why
+        }
+    }
+    foreach ($r in $rows) { $r }
+}
+
+function Get-SIEgAzureOneAnswer {
+    <# One question, one answer, as Defender gives it (Get-SIEgAzureAnswerRows looks whether it is whole). #>
+    param([Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)][string]$Query)
+    $resp = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/beta/security/runHuntingQuery' `
+        -Headers @{ Authorization = ('Bearer ' + $Token); 'Content-Type' = 'application/json' } `
+        -Body (@{ Query = $Query } | ConvertTo-Json -Compress) -TimeoutSec 600 -ErrorAction Stop
+    if ($null -eq $resp -or -not $resp.PSObject.Properties['results']) { throw 'Defender answered without the part that holds the rows' }
+    foreach ($r in @($resp.results)) { if ($null -ne $r) { $r } }
+}
+
 function Get-EGAzureTypeAllowlist {
     <#
         One-shot enumeration of microsoft.* node labels in EG. Cached in
@@ -83,8 +123,7 @@ function Get-EGAzureTypeAllowlist {
     try {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
-        Write-Warning ('Get-EGAzureTypeAllowlist: token failed -- {0}' -f $_.Exception.Message)
-        return @()
+        throw ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message)
     }
 
     $kql = @'
@@ -95,17 +134,14 @@ ExposureGraphNodes
     Write-SIInfo "   ExposureGraph: discovering Azure node-label allowlist (one-time per run) ..."
     $_alStart = [datetime]::UtcNow
     try {
-        $resp = Invoke-RestMethod -Method Post `
-            -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' `
-            -Headers @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' } `
-            -Body (@{ Query = $kql } | ConvertTo-Json -Compress) -ErrorAction Stop
+        $rows = @(Get-SIEgAzureAnswerRows -Token $token -Query $kql)
     } catch {
-        Write-Warning ('Get-EGAzureTypeAllowlist: query failed -- {0}' -f $_.Exception.Message)
-        return @()
+        $msg = $_.Exception.Message
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg = $_.ErrorDetails.Message }
+        throw ('the kinds of Azure resources could not be read -- {0}' -f $msg)
     }
     Write-SIInfo ("   ExposureGraph: allowlist query returned in {0:n1}s" -f ([datetime]::UtcNow - $_alStart).TotalSeconds)
 
-    $rows = if ($resp.results) { $resp.results } elseif ($resp.Results) { $resp.Results } else { @() }
     # 🔒 NON-ASSET TYPES ARE EXCLUDED HERE -- operator, 2026-08-28: "remove the role assignments. it
     # makes no sense to think of this as an asset. maybe there is a definition inside azure to fetch
     # these non-asset types."
@@ -157,8 +193,7 @@ function Get-DiscoveryFromAzureViaEG {
     try {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
-        Write-Warning ('Get-DiscoveryFromAzureViaEG: token failed -- {0}' -f $_.Exception.Message)
-        return @()
+        throw ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message)
     }
 
     # Single query for ALL allowlisted types. NodeProperties is dynamic;
@@ -172,10 +207,7 @@ ExposureGraphNodes
     # #475: the number of nodes, and the hunting call -- the whole-set path and the streaming buckets use the same call
     $huntEg = {
         param([string]$Query)
-        $resp = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' `
-            -Headers @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' } `
-            -Body (@{ Query = $Query } | ConvertTo-Json -Compress) -ErrorAction Stop
-        if ($resp.results) { $resp.results } elseif ($resp.Results) { $resp.Results } else { @() }
+        Get-SIEgAzureAnswerRows -Token $token -Query $Query
     }
     $countEg = {
         try { $c = @(& $huntEg ("ExposureGraphNodes | where NodeLabel in~ ({0}) | count" -f $typeList)); $n = 0L; if ($c.Count -gt 0 -and [long]::TryParse([string]$c[0].Count, [ref]$n)) { return $n } } catch { }
@@ -205,17 +237,21 @@ ExposureGraphNodes
         # the anchor is the ARM id the node names in EntityIds (the profile's AzureResourceId), else the id above (Get-SIEgAzureNodeArmId)
         $anchorArmId = Get-SIEgAzureNodeArmId -Row $r
         if (-not $anchorArmId) { $anchorArmId = $resourceIdLower }
+        # ONE RESOURCE, ONE ASSET: a node that names its Azure id takes the key AND the asset id Azure Resource Graph gives the
+        # same resource; Defender's own number (AZ_NodeId) stays beside it, so what was known under that number is still found.
+        $egKey = $resourceIdLower; $egAssetId = 'eg:az:' + $resourceIdLower
+        if ($anchorArmId.StartsWith('/subscriptions/')) { $egKey = $anchorArmId; $egAssetId = 'az:' + $anchorArmId }
         if ($true) { Add-SIFullSourceObject -SourceSystem 'exposure-graph' -Object (ConvertTo-SIFullExposureGraphNode -Row $r) -AnchorColumn 'AzureResourceId' -AnchorValue $anchorArmId }
 
         @{
-            AssetId               = 'eg:az:' + $resourceIdLower
+            AssetId               = $egAssetId
             Source                = 'ExposureGraph'
             Hint                  = $hint
             Name                  = $r.NodeName
-            NormalizedKey         = $resourceIdLower
+            NormalizedKey         = $egKey
             AZ_NodeLabel          = $r.NodeLabel
             AZ_NodeId             = $r.NodeId
-            AZ_ResourceId         = $resourceIdLower
+            AZ_ResourceId         = $egKey
             AZ_PropertiesRawJson  = $r.NodePropertiesJson
             # fix: EG returns exposureScore as STRING enum
             # ('None'|'Low'|'Medium'|'High') for some node types and as
@@ -242,7 +278,7 @@ ExposureGraphNodes
         $buckets = 1
         if ($null -ne $total) { $buckets = [int][Math]::Max(1, [Math]::Ceiling($total / 20000.0)) }
         else { Write-SIWarn 'EG Azure discovery: the number of nodes could not be read -- one query (a large estate may be cut off at the hunting row limit).' }
-        $taken = 0; $failed = 0
+        $taken = 0; $failed = 0; $failedWhy = ''
         for ($b = 0; $b -lt $buckets; $b++) {
             $q = $kql
             if ($buckets -gt 1) { $q = $kql.TrimEnd() + ("`n| where hash(NodeId, {0}) == {1}" -f $buckets, $b) }
@@ -250,6 +286,7 @@ ExposureGraphNodes
             catch {
                 $failed++
                 $msg = $_.Exception.Message; if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg = $_.ErrorDetails.Message }
+                if (-not $failedWhy) { $failedWhy = $msg }
                 Write-Warning ('EG Azure discovery: bucket {0} of {1} failed -- {2}. Its nodes are UNKNOWN this run, not removed.' -f ($b + 1), $buckets, $msg)
                 continue
             }
@@ -262,26 +299,29 @@ ExposureGraphNodes
         Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete ($failed -eq 0)
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['ExposureGraph'] = $taken }
         Write-SIInfo ("   EG Azure discovery: {0} node(s) in {1} bucket(s) streamed into {2} part(s){3}" -f $taken, $buckets, $stream.Parts, $(if ($failed) { (', {0} bucket(s) failed' -f $failed) } else { '' }))
+        # what was read stays in the parts; the source itself was not read whole, and the run says so
+        if ($failed) { throw ('{0} of {1} part(s) of the Azure resources could not be read -- {2}' -f $failed, $buckets, $failedWhy) }
         return
     }
 
     Write-SIInfo ("   ExposureGraph: fetching Azure resource nodes from advanced hunting ({0} types; this can take 30-120s) ..." -f $types.Count)
     $_egStart = [datetime]::UtcNow
+    $cut = @{}
     try {
-        $resp = Invoke-RestMethod -Method Post `
-            -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' `
-            -Headers @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' } `
-            -Body (@{ Query = $kql } | ConvertTo-Json -Compress) -ErrorAction Stop
+        $rows = @(Get-SIEgAzureAnswerRows -Token $token -Query $kql -Cut $cut)
     } catch {
         $msg = $_.Exception.Message
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg = $_.ErrorDetails.Message }
-        Write-Warning ('Get-DiscoveryFromAzureViaEG: query failed -- {0}' -f $msg)
-        return @()
+        throw ('the Azure resources could not be read -- {0}' -f $msg)
     }
 
-    $rows = if ($resp.results) { $resp.results } elseif ($resp.Results) { $resp.Results } else { @() }
     Write-SIInfo ("   EG Azure discovery: {0} nodes across {1} types  ({2:n1}s)" -f $rows.Count, $types.Count, ([datetime]::UtcNow - $_egStart).TotalSeconds)
-    Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete $true
+    # a cut answer that could not be read whole: what was read stays, and the source does not count as read whole
+    if ($cut.Why) {
+        Write-Warning ('EG Azure discovery: {0} node(s) read, not all of them -- {1}. The others are UNKNOWN this run, not removed.' -f $rows.Count, $cut.Why)
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the Azure resources in the Exposure Graph are not all read: {0}' -f $cut.Why) }
+    }
+    Set-SIFullSourcePull -SourceSystem 'exposure-graph' -Complete (-not $cut.Why) -ErrorText ([string]$cut.Why)
 
     # Hint mapping (last segment of node label -> short label)
     $_total = $rows.Count; $_i = 0

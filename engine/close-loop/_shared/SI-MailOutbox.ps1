@@ -29,8 +29,61 @@ function Get-SIExemptionMailSettingsSql {
     "SELECT Name, ValueJson FROM cfg.Setting WHERE Scope = N'engine:management-web' AND (Name LIKE N'SIWeb[_]Exemption%' OR Name = N'SIWeb_PublicBaseUrl');"
 }
 
+# How long a mail that waits is still worth sending: a week; a sign-in mail one day (its link or code is dead by then).
+function Get-SIMailQueueHours { param([switch]$SignIn) if ($SignIn) { 24 } else { 168 } }
+
 function Get-SIExemptionMailPendingSql {
-    "SELECT TOP (500) MailId, Kind, ToList, Subject, BodyHtml, Attempts FROM cfg.ExemptionMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) ORDER BY MailId;"
+    "SELECT TOP (500) MailId, Kind, Domain, PeriodKey, ToList, Subject, BodyHtml, Attempts FROM cfg.ExemptionMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) AND QueuedAt > DATEADD(hour, -$(Get-SIMailQueueHours), SYSUTCDATETIME()) ORDER BY MailId;"
+}
+
+# AFTER A LONG TIME WITHOUT MAIL (mail was switched off, or the job did not run): what waited more than 7 days -- a sign-in mail
+# more than a day -- is not sent any more. It stays in the list with the reason, so the mail page shows it; a sign-in mail's
+# body goes (it carried a one-time secret). A mail the server accepted but that could not be marked keeps its own note.
+function Get-SIMailQueueTooOldSql {
+    param([Parameter(Mandatory)][ValidateSet('cfg.ExemptionMail', 'cfg.SignInMail', 'cfg.ReportMail')][string]$Table)
+    $max = $script:SIExemptionMaxAttempts
+    if ($Table -eq 'cfg.SignInMail') {
+        $gone = "N'(removed: it carried a one-time sign-in secret)'"   # also of a mail nobody knows about: its note stays
+        return "IF OBJECT_ID(N'$Table') IS NOT NULL UPDATE $Table SET LastError = N'not sent: too old -- the sign-in link or code was only valid for a short time', Attempts = $max, BodyHtml = $gone WHERE SentAt IS NULL AND QueuedAt <= DATEADD(hour, -$(Get-SIMailQueueHours -SignIn), SYSUTCDATETIME()) AND ISNULL(LastError, N'') NOT LIKE N'not sent: too old%' AND ISNULL(LastError, N'') NOT LIKE N'sent, not marked%' AND ISNULL(LastError, N'') NOT LIKE N'not known if it arrived%'; IF OBJECT_ID(N'$Table') IS NOT NULL UPDATE $Table SET BodyHtml = $gone WHERE SentAt IS NULL AND QueuedAt <= DATEADD(hour, -$(Get-SIMailQueueHours -SignIn), SYSUTCDATETIME()) AND LastError LIKE N'not known if it arrived%' AND BodyHtml <> $gone;"
+    }
+    "IF OBJECT_ID(N'$Table') IS NOT NULL UPDATE $Table SET LastError = LEFT(N'not sent: older than 7 days when mail could be sent again' + ISNULL(N' (the last try: ' + LastError + N')', N''), 1000), Attempts = $max WHERE SentAt IS NULL AND Attempts < $max AND QueuedAt <= DATEADD(hour, -$(Get-SIMailQueueHours), SYSUTCDATETIME()) AND ISNULL(LastError, N'') NOT LIKE N'sent, not marked%';"
+}
+
+# The answer was lost: the mail may have arrived. It is not sent again (no tries left) and says so.
+function Get-SIMailQueueNotKnownSql {
+    param([Parameter(Mandatory)][ValidateSet('cfg.ExemptionMail', 'cfg.SignInMail', 'cfg.ReportMail')][string]$Table)
+    "UPDATE $Table SET LastError = LEFT(N'not known if it arrived: ' + @Error, 1000), Attempts = $($script:SIExemptionMaxAttempts) WHERE MailId = @MailId AND SentAt IS NULL;"
+}
+
+# One address was refused and the others have the mail: only that address stays in the list (@To), and is tried again.
+function Get-SIMailQueueRefusedSql {
+    param([Parameter(Mandatory)][ValidateSet('cfg.ExemptionMail', 'cfg.SignInMail', 'cfg.ReportMail')][string]$Table)
+    "UPDATE $Table SET ToList = @To, LastError = LEFT($(Get-SIMailGivenUpSql) + @Error, 1000), Attempts = Attempts + 1 WHERE MailId = @MailId AND SentAt IS NULL;"
+}
+
+# Every receiver is gone: nothing is sent, and the list says why.
+function Get-SIMailQueueNobodySql {
+    param([Parameter(Mandatory)][ValidateSet('cfg.ExemptionMail', 'cfg.SignInMail', 'cfg.ReportMail')][string]$Table)
+    "UPDATE $Table SET LastError = N'not sent: nobody it was for is a receiver any more', Attempts = $($script:SIExemptionMaxAttempts) WHERE MailId = @MailId AND SentAt IS NULL;"
+}
+
+function Get-SIMailGivenUpSql { "CASE WHEN Attempts + 1 - $(Get-SIMailRightNotYetSql) >= $($script:SIExemptionMaxAttempts) THEN N'given up after $($script:SIExemptionMaxAttempts) tries: ' ELSE N'' END" }
+
+# THE RECEIVERS ARE READ AGAIN WHEN A MAIL IS SENT: who was an owner or approver of this domain (@Domain; '' = any) and is not
+# one any more (every row of that person was taken back). A person who is known as a department's member now is not in it.
+function Get-SIExemptionMailLeftSql {
+    @'
+DECLARE @q nvarchar(max) = N'SELECT Principal, Role, Domain, RemovedAt FROM cfg.DomainRole';
+IF OBJECT_ID(N'cfg.CategoryRole') IS NOT NULL SET @q += N' UNION ALL SELECT Principal, Role, Domain, RemovedAt FROM cfg.CategoryRole';
+IF OBJECT_ID(N'cfg.DepartmentMember') IS NOT NULL SET @q += N' UNION ALL SELECT Mail, N''approver'', N''*'', NULL FROM cfg.DepartmentMember WHERE Mail IS NOT NULL';
+SET @q = N'SELECT LOWER(p.Principal) AS Mail FROM (' + @q + N') AS p WHERE (@d = N'''' OR p.Domain IN (@d, N''*'')) AND (@o = N'''' OR p.Role = @o) GROUP BY LOWER(p.Principal) HAVING COUNT(CASE WHEN p.RemovedAt IS NULL THEN 1 END) = 0;';
+EXEC sp_executesql @q, N'@d nvarchar(64), @o nvarchar(16)', @d = @Domain, @o = @Role;
+'@
+}
+
+# The receivers of a management summary as they stand now; no row = the report is gone or its table is not there.
+function Get-SIReportMailReceiversSql {
+    "IF OBJECT_ID(N'cfg.MgmtReport') IS NOT NULL SELECT Recipients FROM cfg.MgmtReport WHERE ReportId = @ReportId AND RemovedAt IS NULL;"
 }
 
 function Get-SIExemptionMailSentSql {
@@ -41,7 +94,7 @@ function Get-SIExemptionMailSentSql {
 # older than a day is never sent (its link or code is dead by then), and a sent one's body is BLANKED: it carried a
 # one-time secret, and the database keeps only the hashes the web app stored.
 function Get-SIExemptionMailSignInPendingSql {
-    "IF OBJECT_ID(N'cfg.SignInMail') IS NOT NULL SELECT TOP (200) MailId, Kind, ToList, Subject, BodyHtml, Attempts FROM cfg.SignInMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) AND QueuedAt > DATEADD(hour, -24, SYSUTCDATETIME()) ORDER BY MailId;"
+    "IF OBJECT_ID(N'cfg.SignInMail') IS NOT NULL SELECT TOP (200) MailId, Kind, ToList, Subject, BodyHtml, Attempts FROM cfg.SignInMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) AND QueuedAt > DATEADD(hour, -$(Get-SIMailQueueHours -SignIn), SYSUTCDATETIME()) ORDER BY MailId;"
 }
 
 function Get-SIExemptionMailSignInSentSql {
@@ -53,7 +106,7 @@ function Get-SIExemptionMailSignInFailedSql {
     # counted (a Microsoft incident must never use up a mail's tries and drop it -- review 2026-11-13)
     param([switch]$Held)
     if ($Held) { return "UPDATE cfg.SignInMail SET LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;" }
-    "UPDATE cfg.SignInMail SET Attempts = Attempts + 1, LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
+    "UPDATE cfg.SignInMail SET Attempts = Attempts + 1 - $(Get-SIMailRightNotYetSql), LastError = LEFT($(Get-SIMailGivenUpSql) + @Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
 }
 
 # #291: the scheduled management summaries (and "send now") wait in their own outbox, cfg.ReportMail; the body is kept.
@@ -62,8 +115,8 @@ function Get-SIReportMailPendingSql {
     # AttachmentBytes, written by the web app with the mail. A database without the columns yet (the settings schema adds
     # them) is read as before: the mail goes without the file, and it says where to download it.
     $cols = 'MailId, ToList, Subject, BodyHtml, Attempts'
-    $where = "FROM cfg.ReportMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) ORDER BY MailId;"
-    "IF OBJECT_ID(N'cfg.ReportMail') IS NOT NULL BEGIN IF COL_LENGTH(N'cfg.ReportMail', N'AttachmentBytes') IS NOT NULL EXEC sp_executesql N'SELECT TOP (200) $cols, AttachmentName, AttachmentBytes $where'; ELSE SELECT TOP (200) $cols $where END"
+    $where = "FROM cfg.ReportMail WHERE SentAt IS NULL AND Attempts < $($script:SIExemptionMaxAttempts) AND QueuedAt > DATEADD(hour, -$(Get-SIMailQueueHours), SYSUTCDATETIME()) ORDER BY MailId;"
+    "IF OBJECT_ID(N'cfg.ReportMail') IS NOT NULL BEGIN IF COL_LENGTH(N'cfg.ReportMail', N'AttachmentBytes') IS NOT NULL EXEC sp_executesql N'SELECT TOP (200) $cols, ReportId, AttachmentName, AttachmentBytes $where'; ELSE SELECT TOP (200) $cols $where END"
 }
 
 function ConvertTo-SIReportMailFileName {
@@ -104,7 +157,7 @@ function Get-SIReportMailFailedSql {
     # counted (a Microsoft incident must never use up a mail's tries and drop it -- review 2026-11-13)
     param([switch]$Held)
     if ($Held) { return "UPDATE cfg.ReportMail SET LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;" }
-    "UPDATE cfg.ReportMail SET Attempts = Attempts + 1, LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
+    "UPDATE cfg.ReportMail SET Attempts = Attempts + 1 - $(Get-SIMailRightNotYetSql), LastError = LEFT($(Get-SIMailGivenUpSql) + @Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
 }
 
 function Get-SIExemptionMailFailedSql {
@@ -112,7 +165,7 @@ function Get-SIExemptionMailFailedSql {
     # counted (a Microsoft incident must never use up a mail's tries and drop it -- review 2026-11-13)
     param([switch]$Held)
     if ($Held) { return "UPDATE cfg.ExemptionMail SET LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;" }
-    "UPDATE cfg.ExemptionMail SET Attempts = Attempts + 1, LastError = LEFT(@Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
+    "UPDATE cfg.ExemptionMail SET Attempts = Attempts + 1 - $(Get-SIMailRightNotYetSql), LastError = LEFT($(Get-SIMailGivenUpSql) + @Error, 1000) WHERE MailId = @MailId AND SentAt IS NULL;"
 }
 
 function Get-SIExemptionValue {
@@ -198,12 +251,21 @@ function Invoke-SIExemptionMailCore {
         $res.Skipped = 'the exemption tables are not in the Pro database yet (setup\Import-SIProSettings.ps1 adds them) -- no exemption mail.'; & $Log 'INFO' $res.Skipped; return $res
     }
     $s = ConvertTo-SIExemptionMailSettings -Rows (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailSettingsSql))
-    if (-not $s.MailEnabled) { $res.Skipped = 'exemption mails are switched off (SIWeb_ExemptionMailEnabled) -- nothing was sent.'; & $Log 'INFO' $res.Skipped; return $res }
+    # the switch is about the EXEMPTION mails only: none is planned or sent, and the sign-in mails, the reminders and the
+    # management summaries below go out as always
+    if (-not $s.MailEnabled) { $res.Skipped = 'exemption mails are switched off (SIWeb_ExemptionMailEnabled) -- no exemption mail was sent; the other mails go out.'; & $Log 'INFO' $res.Skipped }
     # mail off (or not set up) is the customer's choice: an INFORMATION line, never a warning -- the step succeeds and the
     # mails stay queued (live 2026-11-23, SUP-2026-00682: a mail job with everything off was reported as a failed run)
     if (-not $SmtpReady) { $res.Skipped = 'mail is switched off or not set up (SI_Mail_Mode) -- the exemption mails stay queued in the outbox until it is on.'; & $Log 'INFO' $res.Skipped; return $res }
 
-    if (-not $OutboxOnly -and -not $NoPlan) {
+    # the SuperAdmins' mail addresses (the one query of every alarm mail), read when an exemption mail is for them
+    $superAdmins = {
+        if (-not (Get-Command -Name Get-SIGuardSql -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-Guard.ps1')) }
+        # the rows come as ONE array: into a pipe they would go as one thing, without a mail address
+        $rows = Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIGuardSql 'SuperAdmins')
+        @(foreach ($r in $rows) { ([string](Get-SIExemptionValue $r 'Mail')).Trim() }) | Where-Object { $_ }
+    }
+    if ($s.MailEnabled -and -not $OutboxOnly -and -not $NoPlan) {
         $plan = Get-SIExemptionMailPlan -Exemptions (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailExemptionsSql)) `
             -Owners (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailOwnersSql)) `
             -History (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailHistorySql)) `
@@ -211,7 +273,14 @@ function Invoke-SIExemptionMailCore {
         $res.NoOwner = @($plan.NoOwner)
         $res.Planned = @($plan.Mails)
         foreach ($n in @($plan.NoOwner)) { & $Log 'WARN' ("exemptions in {0} have no owner to review them -- set one on Configuration > Security owners" -f $n) }
-        foreach ($m in @($plan.Mails)) {
+        # nobody owns them: the warning that they end soon goes to the SuperAdmins, once
+        if (@($plan.NoOwnerItems).Count) {
+            try {
+                $res.Planned += @(Get-SIExemptionMailNoOwnerPlan -Items @($plan.NoOwnerItems) -SuperAdmins @(& $superAdmins) `
+                    -History (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailHistorySql)) -Now $Now -WarningDays $s.WarningDays -WebBaseUrl $s.WebBaseUrl)
+            } catch { & $Log 'WARN' ("the SuperAdmins could not be told about the exemptions without an owner ({0}) -- the next run tries again" -f $_.Exception.Message) }
+        }
+        foreach ($m in @($res.Planned)) {
             if ($DryRun) { & $Log 'INFO' ("would queue {0} for {1}: {2}" -f $m.Kind, $m.Domain, $m.Subject); continue }
             & $invoke (Get-SIExemptionMailQueueSql) @{ Kind = $m.Kind; Domain = $m.Domain; PeriodKey = $m.PeriodKey; ToList = (@($m.To) -join ';'); Subject = $m.Subject; BodyHtml = $m.BodyHtml; ItemsJson = $m.ItemsJson } 'nonquery' | Out-Null
             $res.Queued++
@@ -239,15 +308,74 @@ function Invoke-SIExemptionMailCore {
         $true
     }
     $markedLate = { param([string]$table, [string]$label, $mailId, [string]$why) $null = Set-SIMailQueueSentNotMarked -Invoke $invoke -Table $table -MailId $mailId -Why $why -Label $label -Log $Log }
-    foreach ($p in (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailPendingSql))) {
+    # What the transport said about the mail it just handed over (Send-SIMail's outcome): $true = all is written down here.
+    #   an address refused, the others have it -> only that address stays and is tried again
+    #   the answer was lost                    -> not known if it arrived: never sent again, and it says so
+    # A row that cannot be written now is noted as sent: the people who have the mail must not get it again.
+    $afterSend = {
+        param([string]$table, [string]$label, $mailId, [string[]]$to)
+        $o = $global:SI_MailLastOutcome
+        if ($null -eq $o) { return $false }
+        $refused = @($o.Refused | Where-Object { "$_".Trim() })
+        if (-not $o.Doubt -and -not $refused.Count) { return $false }
+        $sql = Get-SIMailQueueNotKnownSql -Table $table; $p2 = @{ MailId = $mailId; Error = [string]$o.Error }
+        if ($refused.Count) {
+            # the row names the people; a mail that followed a forward was refused there
+            $left = @($to | Where-Object { $t = $_; if ($refused -contains $t) { return $true }; try { $f = @((Resolve-SIMailRecipients -To $t -Map (Get-SIMailForwardMap)).To); [bool](@($f | Where-Object { $refused -contains $_ }).Count) } catch { $false } })
+            if (-not $left.Count) { $left = $refused }
+            $sql = Get-SIMailQueueRefusedSql -Table $table
+            $p2 = @{ MailId = $mailId; To = ($left -join ';'); Error = ('the mail server refused the address {0}; the other receivers have the mail' -f ($refused -join ', ')) }
+        }
+        $werr = ''
+        foreach ($try in 1..3) { try { & $invoke $sql $p2 'nonquery' | Out-Null; $werr = ''; break } catch { $werr = $_.Exception.Message; if ($try -lt 3) { Start-Sleep -Seconds (2 * $try) } } }
+        if ($werr) { & $markedLate $table $label $mailId $werr } else { $null = Undo-SIMailQueueClaim -Invoke $invoke -Table $table -MailId $mailId -By $by }
+        if ($refused.Count) {
+            $res.Sent++; $res.Failed++; $res.Errors += ('{0} {1}: {2}' -f $label, $mailId, $p2.Error)
+            & $Log 'WARN' ("{0} {1}: {2} -- only that address is tried again" -f $label, $mailId, $p2.Error)
+        } else { & $Log 'WARN' ("{0} {1}: {2} -- it is not sent again" -f $label, $mailId, $o.Error) }
+        $true
+    }
+    # who is still a receiver now; $null = nobody of them (written down here)
+    $stillFor = {
+        param([string]$table, [string]$label, $mailId, [string[]]$to, [string[]]$gone)
+        $stay = @($to | Where-Object { $gone -notcontains $_ })
+        if ($stay.Count -eq $to.Count) { return $to }
+        & $Log 'INFO' ("{0} {1}: {2} is not a receiver any more and does not get it" -f $label, $mailId, (@($to | Where-Object { $gone -contains $_ }) -join ', '))
+        if ($stay.Count) { return $stay }
+        & $invoke (Get-SIMailQueueNobodySql -Table $table) @{ MailId = $mailId } 'nonquery' | Out-Null
+        $null
+    }
+    # what waited too long is listed, not sent (a statement that fails changes nothing: the queries below leave old mails out too)
+    foreach ($t in $(if ($s.MailEnabled) { 'cfg.ExemptionMail' }), 'cfg.SignInMail', 'cfg.ReportMail') {
+        if (-not $t) { continue }
+        try { & $invoke (Get-SIMailQueueTooOldSql -Table $t) @{} 'nonquery' | Out-Null } catch { & $Log 'INFO' ("the mails that waited too long could not be marked ({0}) -- they are not sent" -f $_.Exception.Message) }
+    }
+    $left = @{}
+    foreach ($p in $(if ($s.MailEnabled) { Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIExemptionMailPendingSql) })) {
         $id = Get-SIExemptionValue $p 'MailId'
         $to = @(([string](Get-SIExemptionValue $p 'ToList')) -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        # a decision goes to the person who asked; the others go to who is an owner or approver TODAY
+        $kind = [string](Get-SIExemptionValue $p 'Kind')
+        if ($to.Count -and $kind -in 'request', 'expiry', 'review') {
+            try {
+                if ([string](Get-SIExemptionValue $p 'PeriodKey') -eq 'no-owner') { $sa = @(& $superAdmins); $gone = @($to | Where-Object { $sa.Count -and $sa -notcontains $_ }) }
+                else {
+                    $dom = [string](Get-SIExemptionValue $p 'Domain'); $role = $(if ($kind -eq 'request') { '' } else { 'owner' }); $lk = "$role|$dom"
+                    if (-not $left.ContainsKey($lk)) { $left[$lk] = @(& $invoke (Get-SIExemptionMailLeftSql) @{ Domain = $dom; Role = $role } 'reader' | ForEach-Object { $_ } | ForEach-Object { [string](Get-SIExemptionValue $_ 'Mail') } | Where-Object { $_ }) }
+                    $gone = $left[$lk]
+                }
+                $to = @(& $stillFor 'cfg.ExemptionMail' 'exemption mail' $id $to $gone | Where-Object { $_ })
+                if (-not $to.Count) { continue }
+            } catch { $res.Waiting++; & $Log 'WARN' ("exemption mail {0}: its receivers could not be read again ({1}) -- it is not sent this time; the next run sends it" -f $id, $_.Exception.Message); continue }
+        }
         if (-not (& $claim 'cfg.ExemptionMail' $id 'exemption mail' (Get-SIExemptionMailSentSql))) { continue }
         $accepted = $false
         try {
             if ($to.Count -eq 0) { throw 'the mail has no recipient' }
+            $global:SI_MailLastOutcome = $null
             & $Send $to ([string](Get-SIExemptionValue $p 'Subject')) ([string](Get-SIExemptionValue $p 'BodyHtml'))
             $accepted = $true
+            if (& $afterSend 'cfg.ExemptionMail' 'exemption mail' $id $to) { continue }
             & $invoke (Get-SIExemptionMailSentSql) @{ MailId = $id } 'nonquery' | Out-Null
             $res.Sent++
         } catch {
@@ -269,8 +397,10 @@ function Invoke-SIExemptionMailCore {
             if ($to.Count -eq 0) { throw 'the mail has no recipient' }
             # #574: a sign-in link / one-time code never gets a PDF copy (4th argument: no PDF); the test mail does
             $noPdf = ([string](Get-SIExemptionValue $p 'Kind')) -ne 'mail-test'
+            $global:SI_MailLastOutcome = $null
             & $Send $to ([string](Get-SIExemptionValue $p 'Subject')) ([string](Get-SIExemptionValue $p 'BodyHtml')) $noPdf
             $accepted = $true
+            if (& $afterSend 'cfg.SignInMail' 'sign-in mail' $id $to) { continue }
             & $invoke (Get-SIExemptionMailSignInSentSql) @{ MailId = $id } 'nonquery' | Out-Null
             $res.Sent++
         } catch {
@@ -286,6 +416,18 @@ function Invoke-SIExemptionMailCore {
     foreach ($p in (Read-SIExemptionRows -Invoke $invoke -Sql (Get-SIReportMailPendingSql))) {
         $id = Get-SIExemptionValue $p 'MailId'
         $to = @(([string](Get-SIExemptionValue $p 'ToList')) -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        # a management summary goes to who is on its list TODAY (the reminder, report 0, has no list of its own)
+        $rid = 0L; $null = [long]::TryParse([string](Get-SIExemptionValue $p 'ReportId'), [ref]$rid)
+        if ($to.Count -and $rid -gt 0) {
+            try {
+                $rows = @(& $invoke (Get-SIReportMailReceiversSql) @{ ReportId = $rid } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+                if ($rows.Count) {
+                    $list = @(([string](Get-SIExemptionValue $rows[0] 'Recipients')) -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                    $to = @(& $stillFor 'cfg.ReportMail' 'management summary mail' $id $to @($to | Where-Object { $list -notcontains $_ }) | Where-Object { $_ })
+                    if (-not $to.Count) { continue }
+                }
+            } catch { $res.Waiting++; & $Log 'WARN' ("management summary mail {0}: its receivers could not be read again ({1}) -- it is not sent this time; the next run sends it" -f $id, $_.Exception.Message); continue }
+        }
         if (-not (& $claim 'cfg.ReportMail' $id 'management summary mail' (Get-SIReportMailSentSql))) { continue }
         $accepted = $false
         try {
@@ -300,15 +442,17 @@ function Invoke-SIExemptionMailCore {
             $attDir = $null
             $attPaths = @()
             if ($attBytes -is [byte[]]) {
-                $attDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('si-reportmail-' + [guid]::NewGuid().ToString('N')))
+                $attDir = New-SIMailTempFolder -Prefix 'si-reportmail-'
                 [void][IO.Directory]::CreateDirectory($attDir)
                 $attPath = [IO.Path]::Combine($attDir, (ConvertTo-SIReportMailFileName ([string](Get-SIExemptionValue $p 'AttachmentName'))))
                 [IO.File]::WriteAllBytes($attPath, $attBytes)
                 $attPaths = @($attPath)
             }
+            $global:SI_MailLastOutcome = $null
             try { & $Send $to ([string](Get-SIExemptionValue $p 'Subject')) $body $false $attPaths }
             finally { if ($attDir) { Remove-Item -LiteralPath $attDir -Recurse -Force -ErrorAction SilentlyContinue } }
             $accepted = $true
+            if (& $afterSend 'cfg.ReportMail' 'management summary mail' $id $to) { continue }
             & $invoke (Get-SIReportMailSentSql) @{ MailId = $id } 'nonquery' | Out-Null
             $res.Sent++
         } catch {

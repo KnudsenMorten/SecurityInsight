@@ -405,14 +405,23 @@ function Get-SICorrelationDecisionPlan {
         if (-not $anyKilled) { [void]$force.Add([pscustomobject]@{ AnchorKeys = $keys; Decision = $d }) }
     }
 
+    $pinRefused = @{}   # anchors pinned to different ids: a third pin does not win from the two that were refused
     foreach ($d in $pinD) {
         $k = @($d.AnchorKeys)[0]
+        if ($pinRefused.ContainsKey($k)) {
+            [void]$conflicts.Add([pscustomobject]@{
+                Problem = "anchor '$k' is pinned once more (to '$($d.PinnedId)'), after pins to different ids. This one is ignored too: keep one pin for it"
+                AnchorA = $k; AnchorB = $null
+            })
+            continue
+        }
         if ($pinned.ContainsKey($k) -and $pinned[$k] -ne $d.PinnedId) {
             [void]$conflicts.Add([pscustomobject]@{
                 Problem = "anchor '$k' is pinned to two different ids ('$($pinned[$k])' and '$($d.PinnedId)'). Both are ignored"
                 AnchorA = $k; AnchorB = $null
             })
             $pinned.Remove($k)
+            $pinRefused[$k] = $true
             continue
         }
         if (-not $pinned.ContainsKey($k)) { $pinned[$k] = $d.PinnedId }

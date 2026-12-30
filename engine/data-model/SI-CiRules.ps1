@@ -290,9 +290,10 @@ function Get-SIAssetTaggingCiRules {
             rules name off the CI when a provider brings them back (a tag an earlier tagging run wrote to Defender) -- off
             means no report treats a device as excluded because of a tagging rule. A customer's own tags are untouched.
         -Rules: the CI rules (Get-SICiNativeRules); -Config: the parsed asset-tagging.config.json (or $null); -Enabled: the
-        setting SI_AssetTagging_Enabled. Returns the rules.
+        setting SI_AssetTagging_Enabled; -SwitchesUnread: nobody could read which switch belongs to which rule -- then no rule of the
+        pack that sets an exclusion tag is used (what can't be read never leaves out more). Returns the rules.
     #>
-    param([AllowEmptyCollection()][object[]]$Rules = @(), $Config, [hashtable]$RawItems = @{}, [AllowNull()]$Enabled = $global:SI_AssetTagging_Enabled)
+    param([AllowEmptyCollection()][object[]]$Rules = @(), $Config, [hashtable]$RawItems = @{}, [AllowNull()]$Enabled = $global:SI_AssetTagging_Enabled, [switch]$SwitchesUnread)
     $taggingOn = Test-SIAssetTaggingEnabled -Value $Enabled
     foreach ($r in $Rules) {
         if ($null -eq $r -or [string]$r.pack -ne 'AssetTagging') { $r; continue }
@@ -301,6 +302,7 @@ function Get-SIAssetTaggingCiRules {
             if ($r.PSObject.Properties['strip_tags']) { $r.strip_tags = $true } else { Add-Member -InputObject $r -NotePropertyName 'strip_tags' -NotePropertyValue $true }
             $r; continue
         }
+        if ($SwitchesUnread -and @($r.set['si_tags'] | Where-Object { [string]$_ -like '*--Excluded--SI' }).Count) { $r.stage = 'not_used'; $r; continue }
         $raw = $RawItems[[string]$r.id]
         $flag = [string](Get-SIItemValue $raw 'config_flag')
         if ($flag) {
@@ -353,21 +355,31 @@ function Read-SIAssetTaggingConfig {
     $p = [System.IO.Path]::Combine($Root, 'config', 'asset-tagging.config.json')
     if ($global:SI_ProConfigRoot) { $pp = [System.IO.Path]::Combine([string]$global:SI_ProConfigRoot, 'asset-tagging.config.json'); if (Test-Path -LiteralPath $pp) { $p = $pp } }
     if (-not (Test-Path -LiteralPath $p)) { return $null }
-    try { return ([System.IO.File]::ReadAllText($p) | ConvertFrom-Json) } catch { Write-Warning ("CI rules: {0} does not parse -- the tagging switches are the defaults." -f $p); return $null }
+    try { return ([System.IO.File]::ReadAllText($p) | ConvertFrom-Json) } catch { Write-Warning ("CI rules: {0} does not parse -- the tagging switches count as off." -f $p); return $null }
 }
 
 function Get-SICiAllNativeRules {
     <# Every native CI rule, with the tagging switches applied. Returns @{ Rules; Problems }. #>
     param([string]$Root, [string]$OverlayRoot = $global:SI_DataModelOverlayRoot)
     $n = Get-SICiNativeRules -Root $Root -OverlayRoot $OverlayRoot
-    $raw = @{}
+    $problems = New-Object System.Collections.Generic.List[string]; foreach ($x in @($n.Problems)) { $problems.Add([string]$x) }
+    $raw = @{}; $unread = ''
     if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
     $atFile = [System.IO.Path]::Combine($Root, 'data-model', 'rules', 'AssetTagging.locked.yaml')
-    if (Test-Path -LiteralPath $atFile) {
-        try { foreach ($it in (Get-SIValueList (Get-SIItemValue (ConvertFrom-SIYaml -Yaml ([System.IO.File]::ReadAllText($atFile)) -SourceName $atFile) 'rules'))) { $raw[[string](Get-SIItemValue $it 'id')] = $it } } catch { }
+    try {
+        # loaded here too: the reader that Get-SICiNativeRules loads is gone when that function ends
+        if (-not (Get-Command -Name ConvertFrom-SIYaml -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-Yaml.ps1') }
+        foreach ($it in (Get-SIValueList (Get-SIItemValue (ConvertFrom-SIYaml -Yaml ([System.IO.File]::ReadAllText($atFile)) -SourceName $atFile) 'rules'))) { $raw[[string](Get-SIItemValue $it 'id')] = $it }
+        if ($raw.Count -eq 0) { $unread = 'it has no rules' }
+    } catch { $unread = $_.Exception.Message }
+    if ($unread -and (Test-SIAssetTaggingEnabled -Value $global:SI_AssetTagging_Enabled)) {
+        $problems.Add(('AssetTagging: which switch belongs to which rule could not be read from {0} ({1}) -- no asset-tagging rule sets an exclusion tag in this run' -f [System.IO.Path]::GetFileName($atFile), $unread))
     }
-    $rules = @(Get-SIAssetTaggingCiRules -Rules @($n.Rules) -Config (Read-SIAssetTaggingConfig -Root $Root) -RawItems $raw)
-    @{ Rules = $rules; Problems = @($n.Problems); Packs = $n.Packs }
+    # the customer's switches: a file that does not parse is said as well (its warning alone is not shown by the build)
+    $config = $null
+    foreach ($o in @(Read-SIAssetTaggingConfig -Root $Root 3>&1)) { if ($o -is [System.Management.Automation.WarningRecord]) { $problems.Add([string]$o.Message); Write-Warning $o.Message } elseif ($null -ne $o) { $config = $o } }
+    $rules = @(Get-SIAssetTaggingCiRules -Rules @($n.Rules) -Config $config -RawItems $raw -SwitchesUnread:([bool]$unread))
+    @{ Rules = $rules; Problems = $problems.ToArray(); Packs = $n.Packs }
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -440,6 +452,12 @@ function ConvertTo-SICiPrivilegeTierRules {
                                   (si_azure_role_assignments, EffectiveTier)
           app-permission-tier<t>  an application permission of tier t (si_app_permissions)
           ad-group-tier<t>        a critical AD group of tier t (si_ad_critical_groups)
+          entra-role-unknown      an Entra role / an application permission that no tier of the catalog names: tier 2, alone or
+          app-permission-unknown  beside a known low one -- what the profiler gives it too (IdentityCatalogTierComputer.ps1).
+                                  Not known is never low. No list of that kind at all = no rule: then nothing can be judged
+          azure-role-unknown      the same for an Azure role, one that no tier names or whose name could not be read, on a subscription, a
+                                  management group or the tenant root. On a resource group or one resource no role gets above tier 2,
+                                  whatever it is called (Get-SIAzureEffectiveTier), so there nothing is left open
         Every rule is an observed claim (mechanism privilege_catalog, never a fallback, never asserted); the CI's tier is the
         MIN of every claim, so the account takes the tier of its highest privilege. Tier 3 has no rule: holding only Tier 3
         privileges is what the default tier already says. Nothing is hard-coded: the names come from the catalog.
@@ -453,7 +471,7 @@ function ConvertTo-SICiPrivilegeTierRules {
         @((Get-SIValueList $v).ToArray())
     }
     # key -> tier, the catalog first, then the tenant's file (a custom entry moves its key to its own tier)
-    $byKind = @{ entra = @{}; app = @{}; ad = @{} }
+    $byKind = @{ entra = @{}; app = @{}; ad = @{}; appNamed = @{}; azure = @{} }
     $collect = {
         param($Doc)
         foreach ($t in 0..3) {
@@ -461,8 +479,13 @@ function ConvertTo-SICiPrivilegeTierRules {
                 foreach ($e in (& $sect $Doc $s)) { $k = [string](Get-SIItemValue $e 'DisplayName'); if ($k) { $byKind.entra[$k.ToLowerInvariant()] = @($k, $t) } }
             }
             foreach ($e in (& $sect $Doc ('EntraID_APIPermissions_Tier{0}' -f $t))) {
-                if ([string](Get-SIItemValue $e 'PermissionType') -ne 'Application') { continue }
-                $k = [string](Get-SIItemValue $e 'Value'); if ($k) { $byKind.app[$k.ToLowerInvariant()] = @($k, $t) }
+                $k = [string](Get-SIItemValue $e 'Value'); if (-not $k) { continue }
+                $isApp = [string](Get-SIItemValue $e 'PermissionType') -eq 'Application'
+                if ($isApp -or $t -eq 3) { $byKind.appNamed[$k.ToLowerInvariant()] = @($k, $t) }      # known; the profiler reads the low names of both types
+                if ($isApp) { $byKind.app[$k.ToLowerInvariant()] = @($k, $t) }
+            }
+            foreach ($s in @('Azure_BuiltInRoles_Tier{0}' -f $t), @('Azure_CustomRoles_Tier{0}' -f $t)) {
+                foreach ($e in (& $sect $Doc $s)) { $k = [string](Get-SIItemValue $e 'Name'); if ($k) { $byKind.azure[$k.ToLowerInvariant()] = @($k, $t) } }
             }
             foreach ($s in @('AD_BuiltInPermissionGroups_Tier{0}' -f $t), @('AD_CustomGroups_Tier{0}' -f $t)) {
                 foreach ($e in (& $sect $Doc $s)) { $k = [string](Get-SIItemValue $e 'Name'); if ($k) { $byKind.ad[$k.ToLowerInvariant()] = @($k, $t) } }
@@ -498,6 +521,20 @@ function ConvertTo-SICiPrivilegeTierRules {
         if ($perms.Count) { & $rule ('app-permission-tier{0}' -f $t) ('Holds a Tier {0} application permission' -f $t) $t ([ordered]@{ any = @([ordered]@{ field = 'si_app_permissions'; op = 'in'; value = $perms }) }) }
         $groups = @(& $namesOf $byKind.ad $t)
         if ($groups.Count) { & $rule ('ad-group-tier{0}' -f $t) ('Member of a Tier {0} AD group' -f $t) $t ([ordered]@{ any = @([ordered]@{ field = 'si_ad_critical_groups'; op = 'in'; value = $groups }) }) }
+    }
+    # a text that is none of the known names; each held role / permission is judged by itself
+    $notOneOf = { param([hashtable]$Map) '^(?!\s*(?:{0})\s*$)\s*\S' -f ((@($Map.Values | ForEach-Object { [regex]::Escape(([string]$_[0]).Trim()) } | Sort-Object -Unique)) -join '|') }
+    if ($byKind.entra.Count) {
+        $other = & $notOneOf $byKind.entra
+        & $rule 'entra-role-unknown' 'Holds an Entra role that the tier lists do not name' 2 ([ordered]@{ any = @('si_entra_roles_permanent', 'si_entra_roles_eligible' | ForEach-Object { [ordered]@{ field = $_; op = 'matches'; value = $other } }) })
+    }
+    if ($byKind.app.Count) { & $rule 'app-permission-unknown' 'Holds an application permission that the tier lists do not name' 2 ([ordered]@{ any = @([ordered]@{ field = 'si_app_permissions'; op = 'matches'; value = (& $notOneOf $byKind.appNamed) }) }) }
+    if ($byKind.azure.Count) {
+        # one role as its JSON text (Get-SIMatchTexts); Windows PowerShell writes ' & < > as their number
+        $inJson = { param([string]$Name) $r = [regex]::Escape($Name.Trim().Replace('\', '\\').Replace('"', '\"')); foreach ($c in "'", '&', '<', '>') { $r = $r.Replace($c, ('(?:{0}|\\u{1:x4})' -f $c, [int][char]$c)) }; $r }
+        $known = @($byKind.azure.Values | ForEach-Object { & $inJson ([string]$_[0]) } | Sort-Object -Unique) -join '|'
+        $open = '^\{(?=.*"EffectiveTier"\s*:\s*2(?![0-9]))(?!.*"Scope"\s*:\s*"\s*/subscriptions/[^/"]+/resourceGroups/[^/"])(?!.*"RoleName"\s*:\s*"\s*(?:' + $known + ')\s*")'
+        & $rule 'azure-role-unknown' 'Holds an Azure role that the tier lists do not name' 2 ([ordered]@{ any = @([ordered]@{ field = 'si_azure_role_assignments'; op = 'matches'; value = $open }) })
     }
 }
 

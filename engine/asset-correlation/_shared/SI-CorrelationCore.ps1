@@ -207,6 +207,7 @@ function Get-SICorrelationGroups {
     # named are tracked, so this stays a handful of keys however large the estate is.
     $compAnchors = @{}
     $refusals    = New-Object System.Collections.Generic.List[object]
+    $joinedByDecision = New-Object System.Collections.Generic.List[int]     # a row of every pair that a force-merge joined
 
     if ($hasPlan) {
         for ($i = 0; $i -lt $n; $i++) {
@@ -282,7 +283,7 @@ function Get-SICorrelationGroups {
             # An anchor nobody carries is not an error -- the asset may simply be absent from this
             # snapshot. It is also not a success, so it must not read as one; the caller reports it.
             for ($x = 1; $x -lt $present.Count; $x++) {
-                [void](& $union $byAnchor[$present[0]] $byAnchor[$present[$x]] ('force-merge:' + $present[$x]))
+                if (& $union $byAnchor[$present[0]] $byAnchor[$present[$x]] ('force-merge:' + $present[$x])) { $joinedByDecision.Add($byAnchor[$present[0]]) }
             }
         }
     }
@@ -292,6 +293,20 @@ function Get-SICorrelationGroups {
         $r = & $find $i
         if (-not $byRoot.ContainsKey($r)) { $byRoot[$r] = New-Object System.Collections.ArrayList }
         [void]$byRoot[$r].Add($Inputs[$i])
+    }
+
+    # EVERY JOIN IS EXPLAINED: by an identifier two rows share, or by a person (a force-merge joins rows that may share
+    # nothing). A group that has neither cannot come from the union above; if it ever does, only that group is not joined:
+    # its rows share nothing, so each stays the object it is by itself, and it is named (Unexplained). The rest goes on.
+    $decidedRoots = @{}; foreach ($i in $joinedByDecision) { $decidedRoots[(& $find $i)] = $true }
+    $basisOf = @{}
+    $unexplained = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($byRoot.Keys)) {
+        $basisOf[$r] = @(Get-SICorrelationJoinBasis -Members @($byRoot[$r]))
+        if (@($byRoot[$r]).Count -lt 2 -or $basisOf[$r].Count -gt 0 -or $decidedRoots.ContainsKey($r)) { continue }
+        $unexplained.Add((@(@($byRoot[$r]) | ForEach-Object { '{0}:{1}' -f $_.Engine, $_.SIAssetId }) -join ', '))
+        $alone = @($byRoot[$r]); [void]$byRoot.Remove($r)
+        for ($x = 0; $x -lt $alone.Count; $x++) { $byRoot["$r/$x"] = @($alone[$x]); $basisOf["$r/$x"] = @() }
     }
 
     # #61.4 -- WHICH IDENTIFIER VALUES ARE NO LONGER IDENTIFYING.
@@ -319,7 +334,7 @@ function Get-SICorrelationGroups {
 
     $out = foreach ($r in $byRoot.Keys) {
         $members = @($byRoot[$r])
-        $basis   = @(Get-SICorrelationJoinBasis -Members $members)
+        $basis   = @($basisOf[$r])
         $cid     = Get-SICorrelationId -Members $members -AmbiguousIdKeys $ambiguousIdKeys
         $pinnedBy = $null
 
@@ -365,7 +380,7 @@ function Get-SICorrelationGroups {
             SICorrelationId  = $cid
             IsCrossEngine    = ((@($members.Engine | Sort-Object -Unique)).Count -gt 1)
             JoinBasis        = $basis
-            Confidence       = (Get-SICorrelationConfidence -Members $members -JoinBasis $basis)
+            Confidence       = (Get-SICorrelationConfidence -Members $members -JoinBasis $basis -ByDecision:$decidedRoots.ContainsKey($r))
             PinnedBy         = $pinnedBy
             # #61.4 -- this group carries an identifier another group also carries, which can only
             # happen because a never-merge blocked their union. The identity layer needs to know:
@@ -383,6 +398,8 @@ function Get-SICorrelationGroups {
         $arr = $refusals.ToArray()
         foreach ($g in $out) { Add-Member -InputObject $g -NotePropertyName 'RefusedJoins' -NotePropertyValue $arr -Force }
     }
+    # the same for a group that nothing explains: it belongs to the run
+    if ($unexplained.Count -gt 0) { foreach ($g in $out) { Add-Member -InputObject $g -NotePropertyName 'Unexplained' -NotePropertyValue $unexplained.ToArray() -Force } }
     # The identity layer needs the same set: a contested anchor must be excluded from the ledger
     # lookup, the birth anchor and the write-back, or the ledger re-fuses what this just separated.
     # Same hashtable by reference -- it is small (only keys an operator named) and read-only downstream.
@@ -504,21 +521,26 @@ function Get-SICorrelationConfidence {
                             Azure-VM link rests almost entirely on it (ARM id measured 0% on endpoint
                             rows), so this is the common case here, not a rare one.
 
-        Deliberately three named states and no number. A 0.85 would invite arithmetic nobody defined --
+          decided-by-person -- the members share no identifier; a force-merge of an operator joined them. A person said
+                            it, so it is as good as an id of the source.
+
+        Deliberately named states and no number. A 0.85 would invite arithmetic nobody defined --
         the same failure that killed the tier weights, where 5 of 10 contributors ended up tied.
     #>
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Members,
-        [Parameter()][AllowEmptyCollection()][string[]] $JoinBasis
+        [Parameter()][AllowEmptyCollection()][string[]] $JoinBasis,
+        # a force-merge of an operator joined (part of) the group
+        [switch] $ByDecision
     )
 
     if (@($Members).Count -lt 2) { return 'single-source' }
     if ($null -eq $JoinBasis) { $JoinBasis = @(Get-SICorrelationJoinBasis -Members $Members) }
     $basis = @($JoinBasis)
 
-    # A multi-member group that reports no basis would mean union-find linked rows that share nothing.
-    # That cannot happen by construction -- so if it ever does, say so rather than rate it confident.
-    if ($basis.Count -eq 0) { return 'unexplained' }
+    # A multi-member group that shares nothing was joined by a person, or by nothing we know -- and that last one cannot
+    # happen by construction, so if it ever does, say so rather than rate it confident.
+    if ($basis.Count -eq 0) { if ($ByDecision) { return 'decided-by-person' }; return 'unexplained' }
 
     foreach ($t in $basis) {
         $inferred = $false
@@ -526,6 +548,12 @@ function Get-SICorrelationConfidence {
         if (-not $inferred) { return 'deterministic' }
     }
     'graph-inferred'
+}
+
+function Get-SICorrelationUnexplainedText {
+    <# PURE. The one sentence about a group that nothing explains (Get-SICorrelationGroups, Unexplained). #>
+    param([Parameter(Mandatory)][string]$Members)
+    'these records would have become one asset, but they share no id and nobody decided it, so they stay separate assets: {0}. All other assets are up to date. Tell support.' -f $Members
 }
 
 function Get-SICorrelationReport {
@@ -547,7 +575,8 @@ function Get-SICorrelationReport {
         SingleSource     = @($g | Where-Object { $_.Confidence -eq 'single-source'  }).Count
         Deterministic    = @($g | Where-Object { $_.Confidence -eq 'deterministic'  }).Count
         GraphInferred    = @($g | Where-Object { $_.Confidence -eq 'graph-inferred' }).Count
-        # Must stay 0. Anything here means a group was linked by something the basis cannot explain.
-        Unexplained      = @($g | Where-Object { $_.Confidence -eq 'unexplained'    }).Count
+        DecidedByPerson  = @($g | Where-Object { $_.Confidence -eq 'decided-by-person' }).Count
+        # Must stay 0: the groups that nothing explains. Their rows were not joined (Get-SICorrelationGroups).
+        Unexplained      = $(if ($g.Count -gt 0 -and $g[0].PSObject.Properties['Unexplained']) { @($g[0].Unexplained).Count } else { 0 })
     }
 }

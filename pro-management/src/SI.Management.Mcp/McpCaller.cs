@@ -1,4 +1,7 @@
 using System.Security.Claims;
+using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 using SI.Management.Core;
 
 namespace SI.Management.Mcp;
@@ -13,14 +16,13 @@ public sealed record McpCallerDecision(bool Allowed, ToolCaller? Caller, string 
 }
 
 /// <summary>
-/// WHO MAY USE THIS INSTALL'S MCP SERVER, decided the way the web app decides (#765 "SI decides"): the token must carry an
-/// app role of the SecurityInsight app (the endpoint's policy) AND this install's own access table (cfg.AccessAssignment,
-/// Admin &gt; Access) must give the person a role -- by their object id, or a group in their token. The table's role is the
-/// role: a person removed or lowered on the Access page is removed or lowered here too, and a role given for ANOTHER
-/// install of the same tenant (every install shares the one app registration) opens nothing here, because that install's
-/// people are not in this install's table.
+/// WHO MAY USE THIS INSTALL'S MCP SERVER, decided the way the web app decides (#765 "SI decides"): this install's own access
+/// table (cfg.AccessAssignment, Admin &gt; Access) must give the person a role -- by their object id, or a group in their token.
+/// An app role in Entra is neither needed nor enough: a person added only on the Access page is answered, a person removed or
+/// lowered there is removed or lowered here too, and a role given for ANOTHER install of the same tenant (every install shares
+/// the one app registration) opens nothing here, because that install's people are not in this install's table.
 /// <list type="bullet">
-/// <item>Reader: the read tools; Admin / SuperAdmin: also settings_read.</item>
+/// <item>Reader: the read tools; Admin / SuperAdmin: also settings_read (<see cref="SettingsReaderHandler"/>).</item>
 /// <item>Delegated (limited to scopes, "portal only"): refused here -- the MCP server does not apply scopes.</item>
 /// <item>No row, an unreadable table, no object id: refused (fail closed).</item>
 /// <item>PERSON-ONLY (framework SECURE-WEB-1 (3), the group standard, superseding APIDOC-1's read-only allowance): an
@@ -68,9 +70,6 @@ public static class McpCallerRule
         _ => 0,
     };
 
-    /// The highest app role in the token (Viewer / Reader = 1, Admin = 3, SuperAdmin = 4); 0 = none.
-    public static int AppRoleRank(ClaimsPrincipal user) =>
-        user.FindAll("roles").Concat(user.FindAll(ClaimTypes.Role)).Select(c => Rank(c.Value)).Where(r => r != 2).DefaultIfEmpty(0).Max();
 
     /// A delegated access token: it carries the scope it was issued for (scp).
     public static bool HasScope(ClaimsPrincipal user) => user.FindFirst("scp") is not null || user.FindFirst(ScopeClaimLong) is not null;
@@ -103,11 +102,25 @@ public static class McpCallerRule
     public static string PartitionKey(ClaimsPrincipal? user) =>
         user is null ? "unknown" : ObjectId(user) ?? user.FindFirst("azp")?.Value ?? user.FindFirst("appid")?.Value ?? "unknown";
 
+    /// The caller of one request, as this install's access table knows them.
+    internal static async Task<McpCallerDecision> OfAsync(IServiceProvider? services, ClaimsPrincipal? user, CancellationToken ct) =>
+        services?.GetService(typeof(McpCallerResolver)) is McpCallerResolver callers
+            ? await callers.ResolveAsync(user ?? new ClaimsPrincipal(), ct).ConfigureAwait(false) : McpCallerDecision.No(TableUnreadable);
+
+    /// The list-tools filter Program.cs puts outermost: only a caller this server answers reads the list; the refusal says why.
+    public static McpRequestFilter<ListToolsRequestParams, ListToolsResult> ListFilter() => next => async (context, ct) =>
+    {
+        var user = context.User ?? (context.Services?.GetService(typeof(IHttpContextAccessor)) as IHttpContextAccessor)?.HttpContext?.User;
+        var who = await OfAsync(context.Services, user, ct).ConfigureAwait(false);
+        if (!who.Allowed) throw new McpProtocolException(who.Why, McpErrorCode.InvalidRequest);
+        return await next(context, ct).ConfigureAwait(false);
+    };
+
     /// PURE. <paramref name="rows"/> null = the table could not be read.
     public static McpCallerDecision Decide(ClaimsPrincipal user, IReadOnlyList<McpAccessRow>? rows)
     {
         if (user.Identity?.IsAuthenticated != true) return McpCallerDecision.No("not signed in");
-        if (AppRoleRank(user) == 0) return McpCallerDecision.No("the token carries no SecurityInsight app role");
+
         if (IsIdTokenShaped(user)) return McpCallerDecision.No(IdTokenRefused);
         if (IsAppOnly(user)) return McpCallerDecision.No(AppRefused);
         if (!HasMcpScope(user)) return McpCallerDecision.No(ScopeMissing);
@@ -122,6 +135,18 @@ public static class McpCallerRule
         if (rank == 0) return McpCallerDecision.No(NotListed);
         if (rank == 2) return McpCallerDecision.No(DelegatedRefused);
         return new(true, ToolCaller.Unscoped(isAdmin: rank >= 3), rank >= 3 ? "listed: Admin" : "listed: Reader");
+    }
+}
+
+/// The settings tool is for who is Admin or SuperAdmin in THIS install's access table -- the same decision every tool call
+/// takes, asked before the tool is listed or run. No row, a lower role, an unreadable table = not theirs.
+public sealed class SettingsReaderRequirement : Microsoft.AspNetCore.Authorization.IAuthorizationRequirement { }
+
+public sealed class SettingsReaderHandler(McpCallerResolver callers) : Microsoft.AspNetCore.Authorization.AuthorizationHandler<SettingsReaderRequirement>
+{
+    protected override async Task HandleRequirementAsync(Microsoft.AspNetCore.Authorization.AuthorizationHandlerContext context, SettingsReaderRequirement requirement)
+    {
+        if ((await callers.ResolveAsync(context.User, CancellationToken.None).ConfigureAwait(false)).Caller is { IsAdmin: true }) context.Succeed(requirement);
     }
 }
 

@@ -77,6 +77,12 @@ public static class GetStartedConnector
     /// Every card as posted.
     public static IReadOnlyDictionary<string, Form> ReadAll(IFormCollection f) => Slots.ToDictionary(s => s.Key, s => Read(f, s), StringComparer.Ordinal);
 
+    /// The cards as the page shows them again after a refusal: a text that is not the name of a secret may be the secret, and is left out.
+    public static IReadOnlyDictionary<string, Form> ToShow(IReadOnlyDictionary<string, Form> posted) => posted.ToDictionary(p => p.Key, p => p.Value with
+    {
+        InstanceRef = Settings.SettingsWriter.NameToShow(p.Value.InstanceRef, null), UserRef = Settings.SettingsWriter.NameToShow(p.Value.UserRef, null), PasswordRef = Settings.SettingsWriter.NameToShow(p.Value.PasswordRef, null),
+    }, StringComparer.Ordinal);
+
     /// The card a connector row belongs to.
     public static Slot? SlotFor(ConnectorRow r) => Slots.FirstOrDefault(s => s.Kind == r.Kind && s.Direction == r.Direction);
 

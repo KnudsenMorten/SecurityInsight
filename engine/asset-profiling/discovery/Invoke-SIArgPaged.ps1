@@ -43,6 +43,66 @@ function Get-SIAzureReadTimeoutSec {
     120
 }
 
+function Get-SIArgReadableSubscriptions {
+    <# How many subscriptions this identity can read in Resource Graph right now; $null = it could not be read. Azure answers a
+       question about what we may not read with "none, 0 in total" -- its own count proves nothing when no subscription is left. #>
+    param([string[]]$SubscriptionIds = @(), [scriptblock]$PageFetcher)
+    if (-not $PageFetcher) { $PageFetcher = { param($p) Search-SIAzGraph @p -ErrorAction Stop } }
+    try {
+        $p = @{ Query = "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | count"; First = 1 }
+        if (@($SubscriptionIds).Count -gt 0) { $p['Subscription'] = $SubscriptionIds }
+        $page = & $PageFetcher $p
+        $n = 0L
+        foreach ($row in $page) { if ([long]::TryParse([string]$row.Count, [ref]$n)) { return $n }; break }
+    } catch { }
+    return $null
+}
+
+function Get-SIArgSubscriptionStates {
+    <# WHICH subscriptions this identity can read in Resource Graph right now: id -> @{ State; Name } ($null = the list could not
+       be read whole). With it a subscription that is missing later has a name, and what Azure last said of it. Never throws. #>
+    param([string[]]$SubscriptionIds = @(), [AllowNull()]$Expected, [scriptblock]$PageFetcher)
+    if ($null -eq $Expected -or [long]$Expected -lt 1) { return $null }
+    if (-not $PageFetcher) { $PageFetcher = { param($p) Search-SIAzGraph @p -ErrorAction Stop } }
+    $h = @{}
+    try {
+        $p = @{ Query = "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, state = tostring(properties.state) | order by subscriptionId asc"; First = 1000 }
+        if (@($SubscriptionIds).Count -gt 0) { $p['Subscription'] = $SubscriptionIds }
+        for ($n = 0; $n -lt 100; $n++) {
+            $page = & $PageFetcher $p
+            foreach ($row in $page) { if ($row -and $row.subscriptionId) { $h[([string]$row.subscriptionId).ToLowerInvariant()] = @{ State = [string]$row.state; Name = [string]$row.name } } }
+            $next = if ($null -ne $page -and $page.PSObject.Properties['SkipToken']) { [string]$page.SkipToken } else { '' }
+            if (-not $next) { break }
+            $p['SkipToken'] = $next
+        }
+    } catch { return $null }
+    if ([long]$h.Count -ne [long]$Expected) { return $null }   # not the same as Azure counts: which one is missing is not known
+    $h
+}
+
+function Get-SIArgSubscriptionGap {
+    <# Which of the subscriptions ASKED FOR this identity cannot read in Resource Graph: '' = all of them can be read (or none was
+       asked for by name), else a sentence that names them. Azure leaves them out of an answer without a word. A list that cannot be
+       read is said too: then nobody knows whether something is missing. Never throws. #>
+    param([string[]]$SubscriptionIds = @(), [scriptblock]$PageFetcher)
+    $asked = @($SubscriptionIds | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
+    if (-not $asked.Count) { return '' }
+    if (-not $PageFetcher) { $PageFetcher = { param($p) Search-SIAzGraph @p -ErrorAction Stop } }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    try {
+        for ($i = 0; $i -lt $asked.Count; $i += 500) {
+            $page = & $PageFetcher @{ Query = "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project id, subscriptionId | order by id asc"; First = 1000
+                                      Subscription = [string[]]$asked[$i..([Math]::Min($i + 499, $asked.Count - 1))] }
+            foreach ($row in $(if ($null -ne $page -and $page.PSObject.Properties['Data']) { $page.Data } else { $page })) {
+                foreach ($n in 'subscriptionId', 'Subscription') { $v = $row.$n; if ($v) { $null = $seen.Add([string]$v) } }
+            }
+        }
+    } catch { return ('which subscriptions can be read is not known ({0})' -f $_.Exception.Message) }
+    $gone = @($asked | Where-Object { -not $seen.Contains($_) })
+    if (-not $gone.Count) { return '' }
+    'these subscriptions were asked for and cannot be read: {0}. Give SecurityInsight the Reader role there, or take a subscription that no longer exists out of the list' -f ($gone -join ', ')
+}
+
 function Invoke-SIArgPaged {
     [CmdletBinding()]
     param(
@@ -77,7 +137,7 @@ function Invoke-SIArgPaged {
     }
 
     $rows = New-Object System.Collections.ArrayList
-    $pages = 0; $retries = 0; $complete = $true; $errMsg = $null; $rowCount = 0L
+    $pages = 0; $retries = 0; $complete = $true; $errMsg = $null; $rowCount = 0L; $total = $null
     $skipToken = $null
     $started = [datetime]::UtcNow; $lastSaid = $started
     $seenTokens = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
@@ -127,11 +187,18 @@ function Invoke-SIArgPaged {
         } else { foreach ($r in $pageRows) { [void]$rows.Add($r) }; $rowCount = $rows.Count }
         $pages++
         $skipToken = $null
+        if ($null -ne $page -and $page.PSObject.Properties['TotalRecords'] -and $null -ne $page.TotalRecords) { $total = [long]$page.TotalRecords }
         if ($null -ne $page -and $page.PSObject.Properties['SkipToken']) { $skipToken = [string]$page.SkipToken }
         # AZHANG-1: a next-page token handed back a second time would page forever -- stop, INCOMPLETE, said
         if ($skipToken -and -not $seenTokens.Add($skipToken)) {
             $complete = $false
             $errMsg = ('{0}: Resource Graph handed back the same next-page token twice after page {1} -- the read cannot be finished' -f $SourceLabel, $pages)
+            break
+        }
+        # Azure says itself that it cut the answer, and there is no next page to ask for
+        if (-not $skipToken -and $null -ne $page -and $page.PSObject.Properties['Truncated'] -and $page.Truncated) {
+            $complete = $false
+            $errMsg = ('{0}: Resource Graph cut the answer off after page {1} and gave no next page' -f $SourceLabel, $pages)
             break
         }
         if ($ProgressSeconds -gt 0 -and $skipToken -and ([datetime]::UtcNow - $lastSaid).TotalSeconds -ge $ProgressSeconds) {
@@ -140,6 +207,11 @@ function Invoke-SIArgPaged {
         }
     } while ($skipToken)
 
+    if ($complete -and @($SubscriptionIds).Count -gt 0) {
+        $gap = Get-SIArgSubscriptionGap -SubscriptionIds $SubscriptionIds -PageFetcher $PageFetcher
+        if ($gap) { $complete = $false; $errMsg = ('{0}: {1}' -f $SourceLabel, $gap) }
+    }
+
     if (-not $complete) {
         Write-Warning ('{0}: INCOMPLETE -- kept {1} row(s) from {2} page(s), the rest could not be retrieved. Assets missing from this run are UNKNOWN, not removed. {3}' -f $SourceLabel, $rowCount, $pages, $errMsg)
     }
@@ -147,6 +219,7 @@ function Invoke-SIArgPaged {
     return [pscustomobject]@{
         Rows     = $rows.ToArray()
         RowCount = $rowCount
+        Total    = $total       # Azure's own count of the whole answer; $null = it gave none
         Complete = $complete
         Pages    = $pages
         Retries  = $retries

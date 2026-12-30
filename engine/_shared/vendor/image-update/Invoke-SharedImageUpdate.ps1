@@ -57,6 +57,8 @@
                      (audited: a log line + invardia-iu-reset). NEW RIGHTS: Microsoft.App/jobs/executions/read on its
                      OWN job; Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action (a Failed build's log).
       9. DONE        IMAGE-PRUNE (the ONE pruner of the registry), the step hook, the state.
+    1.2.10 (2026-12-29; 1.2.5 with one repair, for SecurityInsight 3.1.132; it has NOTHING of 1.2.6 to 1.2.9): the two calls that get the registry's token
+    have a time limit of 30 s. They had none, so a registry that takes the call and never answers held the run until the job's own limit.
     1.2.5 (2026-12-19; no person in the loop): (a) a build that ended Failed is tried three times per set and image group (25, then 50 min
     apart), then failed for good with its step; a download in the build that failed on the network is temporary. (b) A job's FIRST failed
     run on the new image is no proof: its second one is (or none in 30 h); failed once and then completed = fine. An unhealthy web
@@ -158,7 +160,7 @@
 param([switch]$Library, [string]$ResetFailed = '')
 $ErrorActionPreference = 'Stop'
 
-$script:IuVersion = '1.2.5'          # products pin one version (map tool.version); keep in step with ./VERSION
+$script:IuVersion = '1.2.10'         # products pin one version (map tool.version); keep in step with ./VERSION
 $script:IuApi = '2025-01-01'              # Container Apps reads AND writes (ACA-WRITE-API-1)
 $script:IuAcrTasksApi = '2019-06-01-preview'
 $script:IuAcrApi = '2023-07-01'
@@ -5224,12 +5226,13 @@ function Get-IuAcrAccept([string]$Path) {
     'application/json'
 }
 $script:IuAcrTokens = @{}
+$script:IuAcrTokenTimeoutSec = 30   # 1.2.10: a small answer; no answer = a network failure, tried again
 # the registry token exchange (a seam): the identity's ARM token -> a READ-ONLY registry token for ONE repository
 $script:IuAcrToken = {
     param($Login, $Repo)
     $form = 'application/x-www-form-urlencoded'
-    $ex = Invoke-RestMethod -Method POST -MaximumRedirection 0 -Uri "https://$Login/oauth2/exchange" -ContentType $form -Body "grant_type=access_token&service=$Login&access_token=$(Get-IuMiToken 'https://management.azure.com/')"
-    $tk = Invoke-RestMethod -Method POST -MaximumRedirection 0 -Uri "https://$Login/oauth2/token" -ContentType $form -Body "grant_type=refresh_token&service=$Login&scope=$([uri]::EscapeDataString("repository:$($Repo):pull,metadata_read"))&refresh_token=$($ex.refresh_token)"
+    $ex = Invoke-RestMethod -Method POST -TimeoutSec $script:IuAcrTokenTimeoutSec -MaximumRedirection 0 -Uri "https://$Login/oauth2/exchange" -ContentType $form -Body "grant_type=access_token&service=$Login&access_token=$(Get-IuMiToken 'https://management.azure.com/')"
+    $tk = Invoke-RestMethod -Method POST -TimeoutSec $script:IuAcrTokenTimeoutSec -MaximumRedirection 0 -Uri "https://$Login/oauth2/token" -ContentType $form -Body "grant_type=refresh_token&service=$Login&scope=$([uri]::EscapeDataString("repository:$($Repo):pull,metadata_read"))&refresh_token=$($ex.refresh_token)"
     "$($tk.access_token)"
 }
 $script:IuAcrHttp = { param($Method, $Uri, $Body, $Headers) Invoke-IuRest $Method $Uri $Body $Headers }

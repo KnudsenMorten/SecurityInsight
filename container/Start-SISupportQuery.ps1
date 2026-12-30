@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 
 # the signed query pack shipped in this image, and its SHA-256 (a build-time literal; the test recomputes it from the file)
-$PackSha256 = '94732dd51d14af1906b3423c00c40a1275b495d04d04b9bfbdd4c4826367cdb5'
+$PackSha256 = '27b5d7ff74054ebca280f2e25cad095f946d77ef757266a0ebee1695ee7e814d'
 $PackPath = [IO.Path]::Combine($siRoot, 'engine', 'support-query', 'si-support-query-pack.json')
 # Invardia's API (https only; a build-time value)
 $BaseUrl = 'https://invardia.com'

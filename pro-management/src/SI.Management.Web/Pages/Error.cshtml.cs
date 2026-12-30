@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using SI.Management.Core.ProData;
+using SI.Management.Web.Auth;
 
 namespace SI.Management.Web.Pages;
 
@@ -16,6 +17,8 @@ namespace SI.Management.Web.Pages;
 public sealed class ErrorModel(ILogger<ErrorModel> log) : PageModel
 {
     public const string DefaultTitle = "Something went wrong";
+    public const string NotSavedTitle = "Not saved: the database did not answer in time";
+    public const string NoFileTitle = "No file was made: the data could not be read";
     public const string DatabaseUnreachableTitle = "The database cannot be reached right now";
 
     public string Reference { get; private set; } = "";
@@ -37,10 +40,19 @@ public sealed class ErrorModel(ILogger<ErrorModel> log) : PageModel
         var feature = HttpContext.Features.Get<IExceptionHandlerPathFeature>();
         FailedPath = feature?.Path;
         var ex = feature?.Error;
-        if (ex is null) return;
+        if (ex is null) { WhatToDo = ForReader(WhatToDo, User.IsAdmin()); return; }
         (Why, var todo) = Classify(ex);
         if (todo is not null) WhatToDo = todo;
-        if (IsDatabaseUnreachable(ex)) Title = DatabaseUnreachableTitle;
+        if (ex is Data.ExportNotReadException) Title = NoFileTitle;
+        else if (IsDatabaseUnreachable(ex)) Title = DatabaseUnreachableTitle;
+        else if (IsTooLong(ex) && !HttpMethods.IsGet(Request.Method) && !HttpMethods.IsHead(Request.Method))
+        {
+            // somebody pressed a button: a narrower view is no help, what they need to know is whether it was done
+            Title = NotSavedTitle;
+            Why = "The Pro database did not answer in time, so this was stopped. What you were saving was not saved.";
+            WhatToDo = "The data may be updated at this moment. Wait a minute, open the page again, look at what is there now, and save again. If it keeps failing, give your administrator the reference below.";
+        }
+        WhatToDo = ForReader(WhatToDo, User.IsAdmin());
         log.LogWarning("unhandled error on {Path}: {Type} {SqlNumber} (reference {Reference})", FailedPath, ex.GetType().FullName, Collection.CollectionPageModel.SqlNumber(ex), Reference);
     }
 
@@ -80,14 +92,27 @@ public sealed class ErrorModel(ILogger<ErrorModel> log) : PageModel
         return false;
     }
 
+    private static bool IsTooLong(Exception ex) => ex is ViewTimeoutException || ViewTimeout.IsCommandTimeout(ex) || ex is TimeoutException;
+
+    /// PURE. "What to do" for the person who reads it: an administrator is told where to look, never to ask the administrator.
+    public static string ForReader(string whatToDo, bool isAdmin) => !isAdmin ? whatToDo : whatToDo
+        .Replace(AskAdmin + ": the details are in the application log under it.", AdminLooks, StringComparison.Ordinal)
+        .Replace(AskAdmin + ".", AdminLooks, StringComparison.Ordinal)
+        .Replace("This install's administrator should check", "Check", StringComparison.Ordinal);
+
+    private const string AskAdmin = "give your administrator the reference below";
+    private const string AdminLooks = "look up the reference below in the application log: the details are there. Your support partner can use the same reference.";
+
     /// The plain-words reason and, where it differs from "try again", what to do.
     public static (string Why, string? WhatToDo) Classify(Exception ex)
     {
+        if (ex is Data.ExportNotReadException)
+            return (ex.Message, "Nothing was downloaded. Open the page again, and export when it shows its rows. If it keeps failing, give your administrator the reference below: the details are in the application log under it.");
         // before the timeout: a connection that timed out is "cannot be reached", not "use a narrower view"
         if (IsDatabaseUnreachable(ex))
             return ("SecurityInsight cannot reach its database right now, so this page could not be shown. Nothing was changed.",
                     "This install's administrator should check the database server's firewall (Azure portal: the SQL server, Networking -- SecurityInsight's web app must be allowed through) and that the database is running. Then open the page again. The reference below finds the details in the application log.");
-        if (ex is ViewTimeoutException || ViewTimeout.IsCommandTimeout(ex) || ex is TimeoutException)
+        if (IsTooLong(ex))
             return ("The Pro database did not answer in time, so the page was stopped.",
                     "Open the page again with a narrower view (a filter, a search, fewer rows per page). If even a narrow view runs out of time, give your administrator the reference below.");
         if (Collection.CollectionPageModel.SqlNumber(ex) is not null)

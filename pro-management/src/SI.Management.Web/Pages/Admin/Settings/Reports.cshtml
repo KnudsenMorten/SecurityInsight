@@ -14,11 +14,11 @@
 @if (Model.Error is not null) { <div class="notice error" role="alert" data-reports-error>@Model.Error</div> }
 @if (Model.Confirmed is { } c)
 {
-    <div class="notice info" role="status" data-recipients-confirmed>The list of people was confirmed@(string.IsNullOrWhiteSpace(c.By) ? "" : " by " + c.By)@(c.AtUtc > DateTime.MinValue ? " on " + Fmt.Time(c.AtUtc) : "").</div>
+    <div class="notice info" role="status" data-recipients-confirmed data-utc>The list of people was confirmed@(string.IsNullOrWhiteSpace(c.By) ? "" : " by " + c.By)@(c.AtUtc > DateTime.MinValue ? " on " + Fmt.When(c.AtUtc) : "").</div>
 }
 else
 {
-    <div class="notice warn" role="status" data-recipients-unconfirmed>Nobody at your organisation has confirmed this list yet. Check who receives each report and alert below and save it -- that confirms it, and closes the Get Started step <a href="/Admin/GetStarted?step=recipients">Who gets the reports</a>.</div>
+    <div class="notice warn" role="status" data-recipients-unconfirmed>Nobody at your organisation has confirmed this list yet. Check who receives each report and alert below and save it -- that confirms it. The Get Started step <a href="/Admin/GetStarted?step=recipients">Who gets the reports</a> is done when at least one person receives something.</div>
 }
 <div class="tiles" data-report-tiles>
     <div class="tile"><div class="label">Reports and alerts</div><div class="value" data-count="entries">@Fmt.Int(Model.Lines.Count)</div></div>
@@ -115,5 +115,5 @@ else
             </tbody>
         </table>
     </div>
-    <p class="hint">PDF: every report links to its page in SecurityInsight, which has Export PDF; attaching the PDF to the mail itself needs a renderer in the mail job and is not built yet.</p>
+    <p class="hint">PDF: every report links to its page in SecurityInsight, which has Export PDF.</p>
 </section>

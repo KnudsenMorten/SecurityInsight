@@ -31,6 +31,8 @@ function Get-DiscoveryFromEntra {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
         Write-Warning ('Entra: token acquisition failed -- {0}' -f $_.Exception.Message)
+        # not read is never "nothing there": the caller marks this source not complete
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message) }
         return @()
     }
 
@@ -109,6 +111,7 @@ function Get-DiscoveryFromEntra {
             return
         }
         Set-SIFullSourceCount -Provider 'entra' -RecordType 'device' -Count $chk.Count -Read $chk.Read -Source 'Entra ID'
+        if (-not $chk.Short -and (Get-Command -Name Set-SIDiscoverySourceCount -ErrorAction SilentlyContinue)) { Set-SIDiscoverySourceCount -Read $chk.Read -Count $chk.Count -Scopes 1 }
         if ($chk.Short) {
             $why = 'Entra ID devices: {0:N0} read, but Entra ID reports {1:N0} devices -- a short read' -f $chk.Read, $chk.Count
             Write-Warning ('{0}: this read is NOT complete, so the devices it did not bring keep their last known data (unknown, not gone). If this repeats over several runs, tell your support partner.' -f $why)
@@ -122,7 +125,7 @@ function Get-DiscoveryFromEntra {
     if ($stream) {
         $onPage = { param($PageRows) $batch = New-Object System.Collections.Generic.List[object]; foreach ($d in $PageRows) { $x = & $buildDevice $d; if ($x) { $batch.Add($x) } }; $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray() }
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'Entra /devices' -OnPage $onPage
-        if (-not $page.Complete) { Write-Warning ('Entra: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
+        if (-not $page.Complete) { if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} device(s): {1}' -f $page.Count, $page.Error) }; Write-Warning ('Entra: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
         # 3.1.82 (fix request 7e1408a4): a read that stopped early is NOT complete -- its devices are never read as gone and
         # its count never becomes the new normal level of the asset-drop check (as MDE and Intune already say)
         Set-SIFullSourcePull -SourceSystem 'entra-device' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
@@ -145,6 +148,7 @@ function Get-DiscoveryFromEntra {
     # #1602: the same count check as the streaming path, on the rows this path holds
     if ($page) { & $judgeCount ([pscustomobject]@{ Complete = [bool]$page.Complete; Count = [long]$rows.Count }) }
     if (-not $page.Complete) {
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} device(s): {1}' -f $page.Count, $page.Error) }
         Write-Warning ('Entra: {0} -- continuing with {1} device(s) from {2} page(s); the run is NOT blocked.' -f `
             $page.Error, $rows.Count, $page.Pages)
     }

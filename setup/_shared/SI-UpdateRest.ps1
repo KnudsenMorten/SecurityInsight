@@ -28,6 +28,7 @@ $script:SIUpdateRestRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command -Name Invoke-SIAzRestRequest -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($script:SIUpdateRestRoot, 'engine', '_shared', 'SI-AzRest.ps1')) }
 # framework ACA-WRITE-API-1: the write check, loaded whatever REST client the caller brought (review 3.1.91 L-d: never skipped)
 . ([IO.Path]::Combine($script:SIUpdateRestRoot, 'engine', '_shared', 'SI-AcaWriteApi.ps1'))
+. ([IO.Path]::Combine($script:SIUpdateRestRoot, 'engine', '_shared', 'SI-OutboundTrust.ps1'))   # Test-SINextPage
 if (-not (Get-Command -Name Get-SIManagedIdentityToken -ErrorAction SilentlyContinue)) {
     $siUpdMi = [IO.Path]::Combine($script:SIUpdateRestRoot, 'auth', 'SI-ManagedIdentity.ps1')
     if (Test-Path -LiteralPath $siUpdMi) { . $siUpdMi }
@@ -209,13 +210,15 @@ function Get-SIRestList {
     <# Every item of an ARM list (value[]), following nextLink. Throws when a page cannot be read (Invoke-SIRestJson). #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$Uri, [string]$What = '', [int]$MaxPages = 50)
     $all = New-Object System.Collections.Generic.List[object]
-    $url = $Uri
+    $url = $Uri; $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     for ($p = 0; $url -and $p -lt $MaxPages; $p++) {
+        if (-not $asked.Add($url)) { throw ('{0}: the same next page was given twice -- the list could not be read whole' -f $(if ($What) { $What } else { 'listing' })) }
         $page = Invoke-SIRestJson -Rest $Rest -Uri $url -What $What
         $url = ''
         if ($page -and $page.PSObject.Properties['value']) {
             foreach ($x in @($page.value)) { if ($null -ne $x) { $all.Add($x) } }
             if ($page.PSObject.Properties['nextLink']) { $url = [string]$page.nextLink }
+            if ($url) { $pageWhy = Test-SINextPage -Next $url -Asked $Uri; if ($pageWhy) { throw ('{0}: {1}' -f $(if ($What) { $What } else { 'listing' }), $pageWhy) } }
         } elseif ($page) { $all.Add($page) }
     }
     $all.ToArray()   # enumerated: wrap the call in @( )

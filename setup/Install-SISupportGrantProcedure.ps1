@@ -112,8 +112,21 @@ $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collectio
 Write-Host ('SecurityInsight support grant (just in time) -- {0}: {1}{2}' -f $Server, ($dbs -join ', '), $(if ($Apply) { '' } else { ' -- PLAN (nothing is changed; add -Apply)' })) -ForegroundColor Cyan
 
 # ---- the Support app in this tenant (its name for the database user; its object id for the roles) ----
-$sp = $null
-try { $sp = Get-SISupportAppServicePrincipal -Graph $seams.Graph -ClientId $SupportAppId } catch { & $say 'Yellow' ('the Support app could not be looked up ({0})' -f $_.Exception.Message) }
+$sp = $null; $spBad = ''
+try { $sp = Get-SISupportAppServicePrincipal -Graph $seams.Graph -ClientId $SupportAppId } catch { $spBad = 'the directory did not answer ({0})' -f $_.Exception.Message }
+# whose app it is (Get-SISupportAppOwnership): only Invardia's own gets a user, a consent or a role
+$spTid = Get-SISupportInstallTenantId -SessionTenantId $(if ($sess) { [string]$sess.TenantId } else { '' }) -Arm $seams.Arm -SubscriptionId $SubscriptionId
+$spRec = $(if ($sess) { [string]$sess.AppId } else { '' })
+$spOwn = Get-SISupportAppOwnership -App $sp -ClientId $SupportAppId -TenantId $spTid -RecordedAppId $spRec -ReadProblem $spBad
+if ($spOwn.State -eq 'no-tag') {
+    try { $spRec = (& $val (@(& $call $dbs[0] 'the Support app this install records (read-only)' (Get-SISupportAppRecordReadSql) $true)[0]) 'Value').Trim() } catch { $spRec = '' }
+    $spOwn = Get-SISupportAppOwnership -App $sp -ClientId $SupportAppId -TenantId $spTid -RecordedAppId $spRec
+}
+if ($spOwn.Text) { $result.Lines.Add(('the Support app: {0}' -f $spOwn.Text)) }
+if (-not $spOwn.Ok) {
+    $chosen = @($chosen | Where-Object { $_ -notin 'user', 'consent' })
+    $result.Lines.Add('no user, no consent and no role is made for it; what is there already is left as it is')
+}
 $userName = if ($sp -and $sp.DisplayName) { [string]$sp.DisplayName } else { 'invardia-support-app' }
 
 # ---- the consent: the Pro database's own (the Invardia portal's level, applied by the updater) -- never a Key Vault role ----
@@ -186,7 +199,7 @@ if ($chosen -contains 'roles') {
     if ($StorageAccount) { $want += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Id = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'; Scope = ('{0}/providers/Microsoft.Storage/storageAccounts/{1}/queueServices/default/queues/si-support-requests' -f $rg, $StorageAccount) } }
     else { $result.Lines.Add('roles: give -StorageAccount (the install''s storage account) for the queue sender role') }
     foreach ($w in $want) {
-        if (-not $sp) { $result.Lines.Add(('roles: {0} -- the Support app is not in this tenant' -f $w.Role)); continue }
+        if (-not $spOwn.Ok) { $result.Lines.Add(('roles: {0} -- not given: this is not known to be the Invardia Support app' -f $w.Role)); continue }
         $defId = '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $w.Id
         try {
             $have = & $seams.Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter={1}' -f $w.Scope, [uri]::EscapeDataString("principalId eq '$($sp.Id)'")) $null
@@ -208,7 +221,7 @@ if ($chosen -contains 'roles') {
 }
 
 # ---- THE READ-BACK ----
-$all = $true
+$all = [bool]$spOwn.Ok
 foreach ($db in $dbs) {
     try {
         $st = ConvertFrom-SISupportGrantState -Row (@(& $call $db 'read-back (read-only)' (Get-SISupportGrantStateSql -ClientId $SupportAppId) $true)[0])

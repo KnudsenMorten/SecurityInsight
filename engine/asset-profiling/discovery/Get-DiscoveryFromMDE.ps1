@@ -44,8 +44,11 @@ function Get-DiscoveryFromMDE {
     try {
         $token = Get-SIGraphToken -Resource Defender
     } catch {
-        Write-Warning ('MDE direct: token acquisition failed -- {0}. (ExposureGraph already covers most tenants.)' -f $_.Exception.Message)
-        return @()
+        # a refused sign-in is a source that was not read, never "no machines" (the caller marks it not complete); a tenant
+        # where the Defender for Endpoint app does not exist has no Defender for Endpoint
+        $why = [string]$_.Exception.Message; if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $why = '{0} {1}' -f $why, $_.ErrorDetails.Message }
+        if ($why -match 'AADSTS500011') { $why = 'this tenant is not onboarded to Defender for Endpoint -- ' + $why }
+        throw ('the sign-in to Defender for Endpoint failed -- {0}' -f $why)
     }
 
     $rows = New-Object System.Collections.ArrayList
@@ -147,7 +150,7 @@ function Get-DiscoveryFromMDE {
     if ($stream) {
         $onPage = { param($PageRows) $batch = New-Object System.Collections.Generic.List[object]; foreach ($m in $PageRows) { $x = & $buildMachine $m; if ($x) { $batch.Add($x) } }; $null = Add-SIDiscoverStreamAssets -Stream $stream -Assets $batch.ToArray() }
         $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'MDE /api/machines' -OnPage $onPage
-        if (-not $page.Complete) { Write-Warning ('MDE: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
+        if (-not $page.Complete) { if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} machine(s): {1}' -f $page.Count, $page.Error) }; Write-Warning ('MDE: {0} -- continuing with {1} row(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages) }
         Set-SIFullSourcePull -SourceSystem 'mde' -Complete ([bool]$page.Complete) -ErrorText ([string]$page.Error)
         if (Get-Command -Name Write-SIInfo -ErrorAction SilentlyContinue) { Write-SIInfo $noCount }
         if ($global:SI_DiscoverStreamCounts) { $global:SI_DiscoverStreamCounts['MDE'] = [int]$page.Count }
@@ -158,6 +161,7 @@ function Get-DiscoveryFromMDE {
     $page = Invoke-SIPagedRest -Url $url -Token $token -SourceLabel 'MDE /api/machines'
     foreach ($m in $page.Rows) { [void]$rows.Add($m) }
     if (-not $page.Complete) {
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} machine(s): {1}' -f $rows.Count, $page.Error) }
         Write-Warning ('MDE direct: {0} -- continuing with {1} device(s) from {2} page(s); the run is NOT blocked. (ExposureGraph already covers most tenants.)' -f `
             $page.Error, $rows.Count, $page.Pages)
     }

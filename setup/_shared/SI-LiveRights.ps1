@@ -60,6 +60,22 @@ function Get-SILiveRightsProp {
     if ($p) { $p.Value } else { $null }
 }
 
+function Read-SILiveRightsAll {
+    <# EVERY item of an Azure list, all pages (-Get { param($Path) } -> the parsed answer; nextLink is a whole address). A page that
+       does not come, or a list without an end, THROWS: half a list is never taken for the whole one. #>
+    param([Parameter(Mandatory)][scriptblock]$Get, [Parameter(Mandatory)][string]$Path)
+    $out = New-Object System.Collections.Generic.List[object]; $next = $Path
+    for ($page = 0; $next; $page++) {
+        if ($page -ge 200) { throw 'the list has more than 200 pages' }
+        $a = & $Get $next
+        if ($page -and $null -eq $a) { throw 'a page of the list did not come' }
+        foreach ($v in @(Get-SILiveRightsProp $a 'value')) { if ($v) { $out.Add($v) } }
+        $next = "$(Get-SILiveRightsProp $a 'nextLink')".Trim() -replace '(?i)^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', ''
+        if ($next -and -not $next.StartsWith('/')) { throw 'the next page of the list is at another address' }
+    }
+    $out.ToArray()   # enumerated: the callers wrap the call in @( )
+}
+
 function Get-SILiveRightsScopeWord {
     <# PURE. The first word of a row's scope ('install-rg (storage account, ...)' -> 'install-rg'). #>
     param([AllowEmptyString()][string]$Scope)
@@ -76,9 +92,10 @@ function Get-SILiveRightsFeatureState {
           -WorkerJobs   the caj-si-*-worker jobs, each @{ AuthMethod } ($null = the jobs were not read)
           -SqlPublicNetworkAccess   the install SQL server's publicNetworkAccess ('' = no server, $null = not read)
           -StorageKeySource         the install storage account's encryption.keySource ($null = not read)
+          -SqlMayChange             the updater may change the size of the install's own database, by any role ($null = not read)
         The sources are the ones the list's featureKeys block names.
     #>
-    param($Settings, $WebEnv, $WebAuthOn, $WorkerJobs, $SqlPublicNetworkAccess, $StorageKeySource)
+    param($Settings, $WebEnv, $WebAuthOn, $WorkerJobs, $SqlPublicNetworkAccess, $StorageKeySource, $SqlMayChange)
     $truthy = { param($v) "$v".Trim().Trim('"').Trim() -match '^(?i:true|1|yes|on)$' }
     $set = { param($n) if ($null -eq $Settings) { return $null }; $v = Get-SILiveRightsProp $Settings $n; if ($null -eq $v) { '' } else { "$v".Trim().Trim('"').Trim() } }
     $wenv = { param($n) if ($null -eq $WebEnv) { return $null }; $v = Get-SILiveRightsProp $WebEnv $n; if ($null -eq $v) { '' } else { "$v".Trim() } }
@@ -98,6 +115,8 @@ function Get-SILiveRightsFeatureState {
     $s['vuln-close-loop'] = if ($null -eq $Settings) { $null } else { $db = & $set 'SI_VulnSync_SqlDatabase'; [bool]($db -and $db -ine 'sqldb-si-pro') }
     $s['asset-tagging-apply'] = if ($null -eq $Settings) { $null } else { [bool](& $truthy (& $set 'SI_Pro_AssetTagging_Apply')) }
     $s['private-network-support'] = if ($null -eq $SqlPublicNetworkAccess) { $null } else { "$SqlPublicNetworkAccess".Trim() -ieq 'Disabled' }
+    # (a right of its own is needed only while no role it has covers it)
+    $s['updater-sql-size'] = if ($null -eq $SqlMayChange) { $null } else { -not [bool]$SqlMayChange }
     $s['customer-managed-keys'] = if ($null -eq $StorageKeySource) { $null } else { "$StorageKeySource".Trim() -ieq 'Microsoft.Keyvault' }
     $s
 }
@@ -381,11 +400,15 @@ function Compare-SILiveRightsRole {
         -AnyOutside (the updater, review 3.1.113 S-2/S-4):
         ANY Azure role it holds outside the install's resource group that no row takes is wider than declared, not only an
         install-rg row's role. -RegistryName: the install's registry (in scope wherever it lives). Returns
-        @{ State ok | missing | unknown; Missing[]; MissingRows[] (the list's rows); Extra[]; NotChecked; Why; Wider[]; Wrong[] }.
+        @{ State ok | missing | unknown; Missing[]; MissingRows[] (the list's rows); Extra[]; NotChecked; Why; Wider[]; Wrong[];
+        Unlisted[] (also in Extra: a right the list refuses or does not have for this identity) }. -GroupHeld: Azure rights it has only
+        because it is in a group: named, never counted as held.
+        -AbsentApis: the APIs (the list's names) that are not in this tenant at all; a permission on one is not missing.
     #>
     param([Parameter(Mandatory)]$Identity, [AllowEmptyCollection()][object[]]$Held = @(), [hashtable]$Read = @{ Azure = $true; AppRoles = $true; Directory = $true },
           [hashtable]$FeatureState = @{}, [Parameter(Mandatory)][string]$RgId, [string]$TenantId = '',
-          [switch]$AnyOutside, [AllowEmptyString()][string]$RegistryName = '')
+          [switch]$AnyOutside, [AllowEmptyString()][string]$RegistryName = '', [AllowEmptyCollection()][object[]]$GroupHeld = @(),
+          [AllowEmptyCollection()][string[]]$AbsentApis = @())
     $judgeable = @($script:SILiveRights.AzureKinds + $script:SILiveRights.AppRoleKinds + $script:SILiveRights.DirKinds)
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($r in @(Get-SILiveRightsProp $Identity 'rights')) { if ($r -and $judgeable -contains "$(Get-SILiveRightsProp $r 'kind')") { $rows.Add([pscustomobject]@{ Row = $r; Retired = $false }) } }
@@ -395,7 +418,7 @@ function Compare-SILiveRightsRole {
     $missing = New-Object System.Collections.Generic.List[string]; $extra = New-Object System.Collections.Generic.List[string]
     $notChecked = 0; $unread = $false
     $used = New-Object 'System.Collections.Generic.HashSet[int]'
-    $wrong = New-Object System.Collections.Generic.List[object]
+    $wrong = New-Object System.Collections.Generic.List[object]; $unlisted = New-Object System.Collections.Generic.List[string]
     # UPDATER-LEAST-PRIV-1 point 4: an assignment held WIDER than the resource group (subscription, management group, root) whose
     # role is that of an install-rg row is RESERVED -- a row scoped to a resource inside the group (the registry, a queue: those
     # match by role, anywhere) never takes it, so it is reported as wider, not hidden (found 2026-12-23: the updater's
@@ -448,7 +471,7 @@ function Compare-SILiveRightsRole {
                 'not-needed' { $extra.Add(('{0} (not needed now, kept)' -f $name)) }
                 'never' {
                     $why = if ("$(Get-SILiveRightsProp $x.Row 'status')" -eq 'refused') { 'refused' } else { 'retired, kept' }
-                    $extra.Add(('{0} ({1})' -f $name, $why))
+                    $extra.Add(('{0} ({1})' -f $name, $why)); if ($why -eq 'refused') { $unlisted.Add(('{0} ({1})' -f $name, $why)) }
                 }
             }
             continue
@@ -456,6 +479,8 @@ function Compare-SILiveRightsRole {
         if ($j -ne 'required') { continue }
         if (Test-SILiveRightsCovered -Row $x.Row -Held $Held -RgId $RgId) { continue }
         if (-not (& $readOf $kind)) { $unread = $true; continue }
+        # an API whose product is not in this tenant (-AbsentApis: read, and not there): there is nothing to grant, so nothing is missing
+        if ($script:SILiveRights.AppRoleKinds -contains $kind -and @($AbsentApis) -contains "$(Get-SILiveRightsProp $x.Row 'resource')".Trim()) { continue }
         $word = Get-SILiveRightsScopeWord (Get-SILiveRightsProp $x.Row 'scope')
         if ($script:SILiveRights.AzureKinds -contains $kind -and $script:SILiveRights.VisibleScopes -notcontains $word) { $notChecked++; continue }
         $missingRows.Add($x.Row)
@@ -479,10 +504,17 @@ function Compare-SILiveRightsRole {
             continue
         }
         $extra.Add((Get-SILiveRightsHeldText $h))
+        if (-not @($rows | Where-Object { if ($h.Kind -eq 'azure') { $script:SILiveRights.AzureKinds -contains "$(Get-SILiveRightsProp $_.Row 'kind')" -and (Test-SILiveRightsRoleIs -Row $_.Row -Held $h) } else { Test-SILiveRightsRowMatch -Row $_.Row -Held $h -RgId $RgId -TenantId $TenantId } }).Count) { $unlisted.Add((Get-SILiveRightsHeldText $h)) }
+    }
+    foreach ($h in @($GroupHeld | Where-Object { $_ })) {
+        $text = '{0}, through a group' -f (Get-SILiveRightsHeldText $h); $extra.Add($text)
+        $same = @($rows | Where-Object { $script:SILiveRights.AzureKinds -contains "$(Get-SILiveRightsProp $_.Row 'kind')" -and (Test-SILiveRightsRoleIs -Row $_.Row -Held $h) })
+        $wide = (Get-SILiveRightsOutside -HeldScope "$($h.Scope)" -RgId $RgId -RegistryName $RegistryName) -and @($rgRows | Where-Object { Test-SILiveRightsRoleIs -Row $_.Row -Held $h }).Count
+        if (-not $same.Count -or $wide) { $unlisted.Add($text) }
     }
     $state = if ($missing.Count) { 'missing' } elseif ($unread) { 'unknown' } else { 'ok' }
     $why = if ($unread) { 'not every kind of right could be read' } else { '' }
-    [pscustomobject]@{ State = $state; Missing = @($missing | Select-Object -Unique); MissingRows = $missingRows.ToArray(); Extra = @($extra | Select-Object -Unique); NotChecked = $notChecked; Why = $why; Wider = $wider.ToArray(); Wrong = $wrong.ToArray() }
+    [pscustomobject]@{ State = $state; Missing = @($missing | Select-Object -Unique); MissingRows = $missingRows.ToArray(); Extra = @($extra | Select-Object -Unique); NotChecked = $notChecked; Why = $why; Wider = $wider.ToArray(); Wrong = $wrong.ToArray(); Unlisted = @($unlisted | Select-Object -Unique) }
 }
 
 function Select-SILiveRightsIdentities {
@@ -511,7 +543,7 @@ function Join-SILiveRightsEntry {
     $base, $other = if ((& $rank $Second) -gt (& $rank $First)) { $Second, $First } else { $First, $Second }
     $o = [ordered]@{}; foreach ($k in @($base.Keys)) { $o[$k] = $base[$k] }
     $o.missing = @(foreach ($e in $First, $Second) { foreach ($m in @($e.missing | Where-Object { $_ })) { if ("$m" -match ' \[[^\]]+\]$') { "$m" } else { '{0} [{1}]' -f $m, $e.identity } } })
-    foreach ($k in 'wider', 'wrong') { $v = @(@($First[$k]) + @($Second[$k]) | Where-Object { $_ }); if ($v.Count) { $o[$k] = $v } }
+    foreach ($k in 'wider', 'wrong', 'unlisted') { $v = @(@($First[$k]) + @($Second[$k]) | Where-Object { $_ }); if ($v.Count) { $o[$k] = $v } }
     if (-not $o.why -and $other.why) { $o.why = '{0}: {1}' -f $other.identity, $other.why }
     $o
 }
@@ -538,13 +570,13 @@ function Invoke-SILiveRightsRead {
         for ($i = 0; $next -and $i -lt 50; $i++) { $p = & $Graph $next; foreach ($v in @(Get-SILiveRightsProp $p 'value')) { if ($v) { $out.Add($v) } }; $next = "$(Get-SILiveRightsProp $p '@odata.nextLink')" }
         $out.ToArray() }   # enumerated: the callers wrap the call in @( )
     $ids = $null
-    try { $ids = @(Get-SILiveRightsProp (& $Arm ('{0}/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version={1}' -f $rgId, $c.IdentityApi)) 'value' | Where-Object { $_ } | ForEach-Object {
+    try { $ids = @(Read-SILiveRightsAll -Get $Arm -Path ('{0}/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version={1}' -f $rgId, $c.IdentityApi) | ForEach-Object {
             [pscustomobject]@{ name = "$(Get-SILiveRightsProp $_ 'name')"; principalId = "$(Get-SILiveRightsProp (Get-SILiveRightsProp $_ 'properties') 'principalId')"; clientId = "$(Get-SILiveRightsProp (Get-SILiveRightsProp $_ 'properties') 'clientId')" } }) }
     catch { $lines.Add(('live rights: the identities of {0} could not be read ({1}) -- not checked; the next update tries again' -f $ResourceGroup, (("$($_.Exception.Message)") -split "`n")[0])); return [pscustomobject]@{ CheckedUtc = $NowUtc; Roles = $roles; Lines = $lines.ToArray(); Read = $false } }
     # the client ids the install's jobs and apps name (read only when a role has two identities, once): $null = not read
     $usedIds = @{ Read = $false; Ids = $null }
     $usedOf = { if (-not $usedIds.Read) { $usedIds.Read = $true
-            try { $usedIds.Ids = @(foreach ($k in 'jobs', 'containerApps') { foreach ($x in @(Get-SILiveRightsProp (& $Arm ('{0}/providers/Microsoft.App/{1}?api-version=2025-07-01' -f $rgId, $k)) 'value')) {
+            try { $usedIds.Ids = @(foreach ($k in 'jobs', 'containerApps') { foreach ($x in @(Read-SILiveRightsAll -Get $Arm -Path ('{0}/providers/Microsoft.App/{1}?api-version=2025-07-01' -f $rgId, $k))) {
                             foreach ($ct in @(Get-SILiveRightsProp (Get-SILiveRightsProp (Get-SILiveRightsProp $x 'properties') 'template') 'containers')) { foreach ($e in @(Get-SILiveRightsProp $ct 'env')) { $v = "$(Get-SILiveRightsProp $e 'value')".Trim(); if ($v -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') { $v } } } } } ) | Select-Object -Unique } catch { $usedIds.Ids = $null } }
         $usedIds.Ids }
     # the role names of every role definition an identity holds (one read per definition, cached)
@@ -562,20 +594,40 @@ function Invoke-SILiveRightsRead {
                 $appId = "$(Get-SILiveRightsProp $sp 'appId')".ToLowerInvariant()
                 $e = @{ Name = $(if ($resourceNames.ContainsKey($appId)) { $resourceNames[$appId] } else { "$(Get-SILiveRightsProp $sp 'displayName')" }); Roles = $m } } catch { $e = $null }
             $apis[$spId] = $e }; $apis[$spId] }
+    # an API the list names that is not in this tenant (no Defender for Endpoint: no WindowsDefenderATP): asked once per API, and
+    # only when one of its permissions is not held. Absent = the directory answered with an EMPTY list; an answer that did not
+    # come, or that has no list in it, is no proof -- the permission is then still called missing.
+    $apiAbsent = @{}
+    $isAbsent = { param($name) if (-not $apiAbsent.ContainsKey($name)) { $gone = $false; $aid = "$(Get-SILiveRightsProp $ra $name)"
+            if ($name -ne 'Microsoft Graph' -and $aid -match '^[0-9a-fA-F-]{36}$') {
+                try { $p = & $Graph ("https://graph.microsoft.com/beta/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $aid)
+                    $list = if ($p -is [System.Collections.IDictionary]) { if ($p.Contains('value')) { , $p['value'] } } elseif ($p -and $p.PSObject.Properties['value']) { , $p.value }
+                    $gone = ($null -ne $list -and $list -is [array] -and @($list | Where-Object { $_ }).Count -eq 0 -and -not "$(Get-SILiveRightsProp $p '@odata.nextLink')") } catch { $gone = $false } }
+            $apiAbsent[$name] = $gone }; $apiAbsent[$name] }
     foreach ($role in @(Get-SILiveRightsProp $List 'identities')) {
         $rn = "$(Get-SILiveRightsProp $role 'role')"
         if (-not $rn -or (Get-SILiveRightsProp $role 'vendorBuild')) { continue }   # SecurityInsight's own build-side identities are not at an install
         $two = @(Select-SILiveRightsIdentities -Role $role -Identities $ids -UsedClientIds $null)   # none = not at this install: no step for it
-        if ($two.Count -gt 1) { $two = @(Select-SILiveRightsIdentities -Role $role -Identities $ids -UsedClientIds @(& $usedOf)) }
+        # -NotSure: two identities, and which one is at work is not known (no job or app names one, or they could not be read):
+        # both are checked and shown, neither is GIVEN a right on a guess (SI-RightsGive.ps1)
+        $notSure = $false
+        if ($two.Count -gt 1) {
+            $both = $two; $used = @(& $usedOf)
+            $two = @(Select-SILiveRightsIdentities -Role $role -Identities $ids -UsedClientIds $used)
+            $notSure = -not @($both | Where-Object { "$($_.clientId)".Trim() -and $used -contains "$($_.clientId)".Trim() }).Count
+            # an earlier identity nothing signs in as may hold rights an earlier version gave it: named, and left as they are
+            foreach ($o in @($both | Where-Object { $two -notcontains $_ })) { $lines.Add(('live rights: {0} -- no job or app signs in as {1} any more; it is given nothing, and the rights it has stay as they are' -f $rn, $o.name)) }
+        }
         foreach ($id in $two) {
         $pid0 = "$($id.principalId)"
-        $held = New-Object System.Collections.Generic.List[object]; $read = @{ Azure = $true; AppRoles = $true; Directory = $true }; $readWhy = New-Object System.Collections.Generic.List[string]
+        $held = New-Object System.Collections.Generic.List[object]; $byGroup = New-Object System.Collections.Generic.List[object]; $read = @{ Azure = $true; AppRoles = $true; Directory = $true }; $readWhy = New-Object System.Collections.Generic.List[string]
         try {
-            $as = @(Get-SILiveRightsProp (& $Arm ("{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=assignedTo('{2}')" -f $rgId, $c.RoleApi, $pid0)) 'value')
+            $as = @(Read-SILiveRightsAll -Get $Arm -Path ("{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=assignedTo('{2}')" -f $rgId, $c.RoleApi, $pid0))
             foreach ($a in @($as | Where-Object { $_ })) {
                 $pr = Get-SILiveRightsProp $a 'properties'
-                if ("$(Get-SILiveRightsProp $pr 'principalId')" -and "$(Get-SILiveRightsProp $pr 'principalId')" -ne $pid0) { continue }   # a group's assignment is not this identity's own
                 $defId = "$(Get-SILiveRightsProp $pr 'roleDefinitionId')"
+                # a group's assignment is not this identity's own: it covers no row of the list, and it is named
+                if ("$(Get-SILiveRightsProp $pr 'principalId')" -and "$(Get-SILiveRightsProp $pr 'principalId')" -ne $pid0) { $byGroup.Add([pscustomobject]@{ Kind = 'azure'; Name = (& $defName $defId); RoleId = (($defId.TrimEnd('/') -split '/')[-1]); Resource = ''; Scope = "$(Get-SILiveRightsProp $pr 'scope')" }); continue }
                 $held.Add([pscustomobject]@{ Kind = 'azure'; Name = (& $defName $defId); RoleId = (($defId.TrimEnd('/') -split '/')[-1]); Resource = ''; Scope = "$(Get-SILiveRightsProp $pr 'scope')"; Condition = "$(Get-SILiveRightsProp $pr 'condition')"; Id = "$(Get-SILiveRightsProp $a 'id')" })
             }
         } catch { $read.Azure = $false; $readWhy.Add('Azure roles: ' + ((("$($_.Exception.Message)") -split "`n")[0])) }
@@ -586,7 +638,7 @@ function Invoke-SILiveRightsRead {
             try {
                 $f = [uri]::EscapeDataString("principalId eq '$pid0'")
                 $known = @{}; foreach ($hx in $held) { if ($hx.Kind -eq 'azure' -and "$($hx.Id)") { $known["$($hx.Id)".ToLowerInvariant()] = $true } }
-                foreach ($a in @(Get-SILiveRightsProp (& $Arm ("/subscriptions/{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter={2}" -f $SubscriptionId, $c.RoleApi, $f)) 'value' | Where-Object { $_ })) {
+                foreach ($a in @(Read-SILiveRightsAll -Get $Arm -Path ("/subscriptions/{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter={2}" -f $SubscriptionId, $c.RoleApi, $f))) {
                     $aid = "$(Get-SILiveRightsProp $a 'id')".ToLowerInvariant()
                     if ($aid -and $known.ContainsKey($aid)) { continue }
                     $pr = Get-SILiveRightsProp $a 'properties'
@@ -611,8 +663,11 @@ function Invoke-SILiveRightsRead {
                 $held.Add([pscustomobject]@{ Kind = 'directory'; Name = "$(Get-SILiveRightsProp (Get-SILiveRightsProp $a 'roleDefinition') 'displayName')"; RoleId = "$(Get-SILiveRightsProp $a 'roleDefinitionId')"; Resource = ''; Scope = 'tenant' })
             }
         } catch { $read.Directory = $false; $readWhy.Add('directory roles: ' + ((("$($_.Exception.Message)") -split "`n")[0])) }
-        $cmp = Compare-SILiveRightsRole -Identity $role -Held $held.ToArray() -Read $read -FeatureState $FeatureState -RgId $rgId -TenantId $TenantId -AnyOutside:($rn -eq 'updater') -RegistryName $RegistryName
-        foreach ($mr in @($cmp.MissingRows)) { $missingRows.Add([pscustomobject]@{ Role = $rn; Identity = "$($id.name)"; PrincipalId = $pid0; Row = $mr }) }
+        $absent = @(if ($read.AppRoles) { foreach ($n in @(@(Get-SILiveRightsProp $role 'rights') | Where-Object { $_ -and $c.AppRoleKinds -contains "$(Get-SILiveRightsProp $_ 'kind')" } | ForEach-Object { "$(Get-SILiveRightsProp $_ 'resource')".Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+                    if (-not @($held | Where-Object { $_.Kind -eq 'app-role' -and "$($_.Resource)" -ieq $n }).Count -and (& $isAbsent $n)) { $n } } })
+        if ($absent.Count) { $lines.Add(('live rights: {0} -- not in this tenant, so there is nothing to grant on it: {1}' -f $rn, ($absent -join ', '))) }
+        $cmp = Compare-SILiveRightsRole -AbsentApis $absent -Identity $role -Held $held.ToArray() -Read $read -FeatureState $FeatureState -RgId $rgId -TenantId $TenantId -AnyOutside:($rn -eq 'updater') -RegistryName $RegistryName -GroupHeld $byGroup.ToArray()
+        foreach ($mr in @($cmp.MissingRows)) { $missingRows.Add([pscustomobject]@{ Role = $rn; Identity = "$($id.name)"; PrincipalId = $pid0; Row = $mr; NotSure = $notSure }) }
         $entry = [ordered]@{ state = $cmp.State; identity = $id.name; missing = @($cmp.Missing); extra = @($cmp.Extra); notChecked = [int]$cmp.NotChecked }
         # a right held wider than declared (UPDATER-LEAST-PRIV-1 point 4): its own record, only when there is one
         # (Invardia's shape 2026-12-23: identity = the standard name id-si-<role> or the principal's object id; roleId = the role
@@ -622,6 +677,8 @@ function Invoke-SILiveRightsRead {
         if (@($cmp.Wider).Count) { $entry.wider = @(foreach ($wd in @($cmp.Wider)) { [ordered]@{ identity = $wIdentity; principalId = $pid0; role = [string]$wd.Role; roleId = [string]$wd.RoleId; heldScope = [string]$wd.HeldScope; approvedScope = [string]$wd.ApprovedScope; text = [string]$wd.Text } }) }
         # the updater's RBAC Administrator without SecurityInsight's condition (review 3.1.113 S-5): its own record
         if (@($cmp.Wrong).Count) { $entry.wrong = @(foreach ($wg in @($cmp.Wrong)) { [ordered]@{ identity = $wIdentity; principalId = $pid0; role = [string]$wg.Role; roleId = [string]$wg.RoleId; heldScope = [string]$wg.HeldScope; approvedScope = [string]$wg.ApprovedScope; approvedCondition = [string]$wg.ApprovedCondition; text = [string]$wg.Text } }) }
+        # refused, or not on the approved list for this identity (also in extra): its own record, only when there is one
+        if (@($cmp.Unlisted).Count) { $entry.unlisted = @($cmp.Unlisted) }
         if ($wideNote) { $entry.wideRead = $wideNote }
         if ($cmp.Why) { $entry.why = $cmp.Why + $(if ($readWhy.Count) { ' (' + ($readWhy -join '; ') + ')' } else { '' }) }
         # two identities at work (a move not finished): one record for the role, a line each
@@ -647,12 +704,14 @@ function Format-SILiveRightsLine {
     $t = 'live rights {0} ({1}): {2}' -f $Role, $Entry.identity, $Entry.state
     if (@($Entry.missing).Count) { $t += ' -- missing (Invardia support grants it): ' + (@($Entry.missing) -join ', ') }
     $wt = @(Get-SILiveRightsWiderTexts -Entry $Entry)
-    if ($wt.Count) { $t += ' -- wider than declared; Invardia support removes it: ' + ($wt -join ', ') }
+    if ($wt.Count) { $t += ' -- wider than declared; it stays, please check it: ' + ($wt -join ', ') }
     $wr = @(@(Get-SILiveRightsProp $Entry 'wrong') | Where-Object { $_ } | ForEach-Object { "$(Get-SILiveRightsProp $_ 'text')" } | Where-Object { $_ })
     if ($wr.Count) { $t += ' -- wrong; Invardia support replaces it with SecurityInsight''s condition: ' + ($wr -join ', ') }
     $wn = "$(Get-SILiveRightsProp $Entry 'wideRead')"
     if ($wn) { $t += ' -- ' + $wn }
-    $ex = @(@($Entry.extra) | Where-Object { $wt -notcontains "$_" })
+    $un = @(@(Get-SILiveRightsProp $Entry 'unlisted') | ForEach-Object { "$_" } | Where-Object { $_ })
+    if ($un.Count) { $t += ' -- not on the approved list; it stays, please check it: ' + ($un -join ', ') }
+    $ex = @(@($Entry.extra) | Where-Object { $wt -notcontains "$_" -and $un -notcontains "$_" })
     if ($ex.Count) { $t += ' -- also holds (reported only): ' + ($ex -join ', ') }
     if ([int]$Entry.notChecked) { $t += (' -- {0} right(s) outside the install''s resource group not checked here' -f [int]$Entry.notChecked) }
     $t

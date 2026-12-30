@@ -163,7 +163,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
             Queries.Add(QueryInfo.Sql(page.Query, "Findings list"));
             // #812: the default view reads the order and totals the data sync stored once per collection -- never a count and
             // a sort of every finding per open; until they are written it says so
-            if (!Results.Prepared) Notice = PreparingText(Results.Schema);
+            if (!Results.Prepared) Notice = Results.Schema ? SI.Management.Web.Collection.HeldRun.Or(PreparingText(true)) : PreparingText(false);
             var pivot = await _q.PivotAsync(f with { Skip = 0 }, ct);
             Pivot = pivot.Data;
             Queries.Add(QueryInfo.Sql(pivot.Query, "Dimensions: asset tier"));
@@ -217,7 +217,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
     {
         Source = SI.Management.Web.Actions.SelectionSources.Findings, CollectionId = C ?? r.Rows.FirstOrDefault()?.CollectionId, StripId = "quick",
         Total = r.Total, Narrowed = Narrowed, BulkMax = BulkMax,
-        Hidden = ExemptedState?.Carry is { } carry ? new[] { (Exempted.QueryKey, carry) } : Array.Empty<(string, string)>(),
+        Hidden = new[] { (Exempted.QueryKey, ExemptedState?.Carry), (LifecycleFilter.Parameter, Lifecycle.QueryValue) }.Where(x => x.Item2 is not null).Select(x => (x.Item1, x.Item2!)).ToList(),
     };
 
     /// The mark of a row the view shows: "Exempted until yyyy-MM-dd".
@@ -380,11 +380,13 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
     public async Task<IActionResult> OnGetCsvAsync(CancellationToken ct)
     {
         SI.Management.Web.Collection.ReportAgeView.Shows(HttpContext, C, Rep);
+        FindingFilter f;
         SI.Management.Web.Columns.DataTable? t;
-        try { t = await ExportTableAsync("findings", false, ct); }
+        try { Normalize(); f = ProDataFilters.Normalize(Filter()); t = await ExportTableAsync("findings", false, ct); }
         catch (ArgumentException ex) { return BadRequest(ViewerError.Text(ex)); }
         if (t is null) return NotFound(Error ?? Notice ?? "nothing to export");
-        var name = "securityinsight-findings-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + ".csv";
+        var name = "securityinsight-findings" + CsvExport.LimitPart(C ?? ExportRows?.FirstOrDefault()?.CollectionId, f.Visibility is not null,
+            [f.Tier is null ? null : "tier " + f.Tier, f.Severity, f.Domain, f.Report, f.AssetKind, f.Text]) + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + ".csv";
         var keys = t.ExportKeys(false);
         try { return await CsvExport.FileAsync(name, t.Headers(keys), sink => t.CsvAsync(sink, keys, ct), ct); }
         catch (ArgumentException ex) { return BadRequest(ViewerError.Text(ex)); }
@@ -423,6 +425,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
             if (SI.Management.Web.Columns.ExportChoices.PageOnly(Request)) info.Add("Rows", "the page shown (page " + Fmt.Int(P) + ", " + Fmt.Int(Size) + " per page)");
             info.Add("Columns", all ? "every column this view offers" : t.Layout.Source == ColumnLayout.FromUser ? "your own columns" : t.Layout.Source == ColumnLayout.FromTenant ? "the tenant default columns" : "the standard columns");
             info.Add("Exempted findings", ExemptedState is not { Ready: true } ? "counted as before (no mark in this database)" : ShowsExempted ? "included (column Exempted)" : "left out");
+            if (f.Visibility is not null) info.Notes.Add(CsvExport.OwnDepartmentsNote);
             await t.SheetAsync(x, info, "Findings", keys, ct);
         }, ct);
     }
@@ -457,19 +460,31 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         Normalize();
         // role + scope (#253), server-side: a Delegated user's selection must be inside their scopes, EVERY row -- one out
         // of scope refuses the whole action (403, nothing staged)
+        var asked = Sel.Distinct().ToList();
+        var ids = asked.Take(CacheStagingStore.MaxPerUser).ToList();
         if (!User.IsAdmin())
         {
-            var targets = new List<ScopeTarget>();
-            foreach (var id in Sel.Distinct().Take(200))
+            // read under the person's departments: one he may not see is only counted, one he may not change is named
+            IReadOnlyList<SI.Management.Web.Departments.GovernanceTarget> chosen;
+            try { chosen = await HttpContext.RequestServices.GetRequiredService<SI.Management.Web.Tasks.FindingThreadService>().ChosenAsync(User, _q, C, ids, ct); }
+            catch (ArgumentException ex) { return AccessResults.Refused(Request, AccessDecision.No("the selection is not valid: " + ViewerError.Text(ex))); }
+            // one that is gone from the collection is left out and said below; one that is there and that he may not see stops them all
+            var hidden = 0;
+            foreach (var id in ids.Except(chosen.Select(t => t.Finding.FindingId), StringComparer.Ordinal))
+                if ((await _q.FindingAsync(C, id, ct)).Data is not null) hidden++;
+            if (hidden > 0)
+                return AccessResults.Refused(Request, AccessDecision.No($"{Fmt.Int(hidden)} of the {Fmt.Int(ids.Count)} selected findings {(hidden == 1 ? "is" : "are")} not in this collection, or not one you may see, so nothing was staged for any of them"));
+            var scopes = HttpContext.RequestServices.GetRequiredService<IAccessScope>();
+            var gate = scopes.CanAll(User, AccessAction.Exempt, chosen.Select(t => ChangeAccess.ForFinding(t.Finding, ExemptScope)).ToList());
+            if (chosen.Count > 0 && !gate.Allowed)
             {
-                try { if ((await _q.FindingAsync(C, id, ct)).Data is { } fd) targets.Add(ChangeAccess.ForFinding(fd.Finding, ExemptScope)); }
-                catch (ArgumentException) { }
+                var no = chosen.Select(t => (t.Finding, Why: scopes.CanAll(User, AccessAction.Exempt, [ChangeAccess.ForFinding(t.Finding, ExemptScope)]))).Where(x => !x.Why.Allowed).ToList();
+                return AccessResults.Refused(Request, no.Count == 0 ? gate : AccessDecision.No($"{Fmt.Int(no.Count)} of the {Fmt.Int(chosen.Count)} selected findings {(no.Count == 1 ? "is" : "are")} outside your access, so nothing was staged for any of them. "
+                    + string.Join("; ", no.Take(5).Select(x => $"{x.Finding.AssetName} ({x.Finding.Title}): {x.Why.Reason}")) + (no.Count > 5 ? $"; and {Fmt.Int(no.Count - 5)} more" : "")));
             }
-            var gate = HttpContext.RequestServices.GetRequiredService<IAccessScope>().CanAll(User, AccessAction.Exempt, targets);
-            if (targets.Count > 0 && !gate.Allowed) return AccessResults.Refused(Request, gate);
         }
         var staged = 0; var refused = new List<string>();
-        foreach (var id in Sel.Distinct().Take(200))
+        foreach (var id in ids)
         {
             try
             {
@@ -478,18 +493,22 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
                 var f = d.Finding;
                 var req = new ExemptionRequest(ExemptScope, N(f.ReportName), N(f.Cve) is null ? N(f.ConfigurationId) : null, N(f.Cve),
                     ExemptScope == ExemptionRepository.ScopeIssue ? null : f.AssetKey, f.AssetName, ExemptReason ?? "",
-                    ExemptUntil is { } u ? DateTime.SpecifyKind(u.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc) : null, N(f.SecurityDomain));
+                    ExemptUntil is { } u ? DateTime.SpecifyKind(u.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc) : null, N(f.SecurityDomain)) { FindingId = id };
                 var (change, why) = _changes.NewExemption(req);
                 if (change is null) { refused.Add($"{f.AssetName}: {string.Join("; ", why)}"); continue; }
                 await _changes.StageAsync(User, ChangeAccess.Stamp(change, ChangeAccess.ForFinding(f, ExemptScope)), ct);
                 staged++;
             }
             catch (ArgumentException ex) { refused.Add($"{id}: {ViewerError.Text(ex)}"); }
+            // the list of pending changes is full: nothing more fits, and what is on it stays
+            catch (InvalidOperationException ex) { refused.AddRange(Enumerable.Repeat(ViewerError.Text(ex), ids.Count - staged - refused.Count)); break; }
         }
-        TempData["toast"] = staged > 0
+        // a selection that is cut says so
+        var cut = asked.Count > ids.Count ? $" {Fmt.Int(asked.Count - ids.Count)} of the {Fmt.Int(asked.Count)} selected left out: at most {Fmt.Int(ids.Count)} at once." : "";
+        TempData["toast"] = (staged > 0
             ? $"{Fmt.Int(staged)} exemption(s) staged -- nothing is written until you review and commit." + (refused.Count > 0 ? $" {Fmt.Int(refused.Count)} refused: {refused[0]}" : "")
-            : "Nothing staged: " + (refused.FirstOrDefault() ?? "select at least one finding");
-        TempData["toastKind"] = staged > 0 ? (refused.Count > 0 ? "warn" : "ok") : "error";
+            : "Nothing staged: " + (refused.FirstOrDefault() ?? "select at least one finding")) + cut;
+        TempData["toastKind"] = staged > 0 ? (refused.Count > 0 || cut.Length > 0 ? "warn" : "ok") : "error";
         return Redirect(Link(("p", P > 1 ? P.ToString(CultureInfo.InvariantCulture) : null)));
     }
 

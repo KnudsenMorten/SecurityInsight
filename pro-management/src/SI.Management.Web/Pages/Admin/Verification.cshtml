@@ -21,7 +21,7 @@ else
     <section class="card" aria-labelledby="h-checks" data-verification-checks>
         <div class="split">
             <h2 id="h-checks">Checks</h2>
-            <span class="muted">@(v.LastRun is { } run ? $"Last run {Fmt.Time(run.FinishedAt ?? run.StartedAt)} -- {run.Outcome}" : "The verification job has not finished a run yet.")</span>
+            <span class="muted" data-utc>@(v.LastRun is { } run ? $"Last run {Fmt.When(run.FinishedAt ?? run.StartedAt)} -- {run.Outcome}" : "The verification job has not finished a run yet.")</span>
         </div>
         <div class="table-wrap">
             <table data-sortable>
@@ -34,10 +34,10 @@ else
                             <td><a href="?check=@c.Id&status=all">@c.Title</a><br /><span class="muted mono">@c.Id</span></td>
                             <td>@c.Severity</td>
                             <td>@c.Scope</td>
-                            <td data-state="@(r?.State ?? "none")">@(r is null ? "--" : VerificationModel.StateLabel(r.State))@if (r?.Reason is { Length: > 0 } why) { <br /><span class="muted">@why</span> }</td>
+                            <td data-state="@(r?.State ?? "none")">@(r is null ? "--" : VerificationModel.StateLabel(r.State, r.Reason))@if (r?.Reason is { Length: > 0 } why) { <br /><span class="muted">@why</span> }</td>
                             <td class="num" data-value="@(r?.Findings ?? 0)">@Fmt.Int(r?.Findings ?? 0)</td>
                             <td>@c.Why</td>
-                            <td>@c.Fix</td>
+                            <td>@VerificationModel.FixText(c.Fix, r?.State, r?.Reason)</td>
                         </tr>
                     }
                 </tbody>
@@ -115,7 +115,7 @@ else
                                 <td>@Model.TitleOf(g.CheckId)</td>
                                 <td>@g.Severity</td>
                                 <td data-value="@LocalTime.Iso(g.FirstSeenAt)">@Fmt.Time(g.FirstSeenAt, "date")</td>
-                                <td>@(g.Status == "resolved" && g.ResolvedAt is { } ra ? "Resolved " + Fmt.Time(ra, "date") : "Open")</td>
+                                <td data-utc>@(g.Status == "resolved" && g.ResolvedAt is { } ra ? "Resolved " + LocalTime.Text(ra, "date") : "Open")</td>
                                 <td>
                                     @if (g.Decision is { } d)
                                     {

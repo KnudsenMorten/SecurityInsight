@@ -104,7 +104,8 @@ function Resolve-SISourcePath {
             if ($walk) {
                 if ($v -is [string]) {
                     $t = $v.Trim()
-                    if ($t.StartsWith('[')) { try { $v = $t | ConvertFrom-Json } catch { } }
+                    # -NoEnumerate: a list with ONE item stays a list; without it its item was taken apart into its values
+                    if ($t.StartsWith('[')) { try { $v = ConvertFrom-Json -InputObject $t -NoEnumerate } catch { } }
                 }
                 if ($v -is [System.Collections.IDictionary]) {
                     # [*] over an object keyed by name (Shodan's vulns: { "CVE-...": {...} }) walks its values
@@ -143,6 +144,7 @@ function Get-SIValueMapResult {
     if ($hasDefault) {
         $d = Get-SIItemValue $Map '$default'
         if ([string]$d -eq '$self_lower') { return , @{ Found = $true; Value = $s.ToLowerInvariant() } }
+        if ([string]$d -eq '$self') { if ($s) { return , @{ Found = $true; Value = $s } }; return , @{ Found = $false; Value = $null } }
         return , @{ Found = $true; Value = $d }
     }
     return , @{ Found = $false; Value = $null }

@@ -53,7 +53,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         {
             Schema = await _store.SchemaAsync(ct);
             Source = (await _store.ActiveSourceAsync(ct)).Source;
-            if (!Schema.HasCmdb) { Error = "This database has no CMDB tables yet. Run the Pro settings schema (setup) once; the CMDB then appears here."; return; }
+            if (!Schema.HasCmdb) { Error = "This database has no CMDB tables yet. Run the Pro settings schema (setup) once; the CMDB then appears here."; SI.Management.Web.Data.ExportSession.CouldNotRead(Error); return; }
             Services = await _store.ServicesAsync(Source, Retired, ct);
             Imports = await _store.ImportsAsync(20, ct);
             if (!Exporting) await LoadTablesAsync(ct);
@@ -62,6 +62,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "the CMDB could not be read");
             Error = "The CMDB could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 
@@ -136,6 +137,9 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
     // ---- files: the external CSV (snapshot) and the one-time migration of a v2.2 CMDB.csv ----
     [BindProperty] public IFormFile? ServicesFile { get; set; }
     [BindProperty] public IFormFile? MembersFile { get; set; }
+    /// "Also make empty what the file leaves empty": without it a filled value stays, and the page shows which.
+    [BindProperty] public bool MakeEmpty { get; set; }
+    public IReadOnlyList<(string Number, string Name, string Fields)> KeptFilled { get; private set; } = [];
 
     private static async Task<string?> ReadAsync(IFormFile? f, CancellationToken ct)
     {
@@ -173,12 +177,15 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         var origin = ServicesFile!.FileName + (MembersFile is { Length: > 0 } ? " + " + MembersFile.FileName : "");
         try
         {
+            if (kind == "csv-upload" && !MakeEmpty)
+                (parsed, KeptFilled) = CmdbCsv.KeepFilled(parsed, await _store.ServicesAsync(target, true, ct));
             Result = await _store.ImportAsync(target, kind, origin, CmdbCsv.Sha256(services, members), CmdbCsv.ToPayload(parsed, members is not null), User.ChangeName(),
                 kind == "migration" ? "one-time import of the v2.2 CMDB.csv" : "CMDB.csv uploaded in the web app", ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogError(ex, "the CMDB import failed");
+            KeptFilled = [];
             Error = "The import failed and nothing was written: " + ViewerError.Text(ex);
             return Page();
         }

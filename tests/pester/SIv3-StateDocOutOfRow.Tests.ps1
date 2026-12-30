@@ -20,6 +20,7 @@
         storage, and page compression's estimate (measured only) -- tests\results\statedoc-measure.json.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -330,7 +331,7 @@ Describe 'REAL SQL: the state''s document out of the row' -Skip:(-not $script:Lo
     }
 }
 
-Describe 'SCALE: the logical reads before / after, the storage, page compression (measured only)' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'SCALE: the logical reads before / after, the storage, page compression (measured only)' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
     AfterAll { Remove-TestDbs }
     It 'the main pages and the history''s statements read far fewer state pages, every reader the same' {
         $rows = if ($env:SI_TEST_STATEDOC_ROWS) { [int]$env:SI_TEST_STATEDOC_ROWS } else { 20000 }
@@ -449,4 +450,4 @@ Describe 'SCALE: the logical reads before / after, the storage, page compression
         $bc = & $pick 'base' 'count by a state column (whole collection)'; $nc = & $pick 'new' 'count by a state column (whole collection)'
         $nc | Should -BeLessThan $bc -Because "a page that reads the states' columns reads fewer pages (base $bc, new $nc)"
     }
-}
+} }

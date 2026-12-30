@@ -79,7 +79,8 @@ function ConvertTo-SIAwaitLicenceJobPatch {
 function ConvertTo-SIResumeLicenceJobPatch {
     <#
         PURE. A job the install parked (marked si-awaits-licence, its cron in si-disabled-cron) -> the PATCH body that
-        switches its schedule back on and removes both tags. $null for any other job (an administrator's Disable is kept).
+        switches its schedule back on and empties both tags (Azure keeps a tag that is left out of a PATCH). A job that has a
+        schedule already keeps it: only the tags. $null for any other job (an administrator's Disable is kept).
     #>
     param([Parameter(Mandatory)]$Job)
     $tags = ConvertTo-SIAwaitLicenceJobTags $Job
@@ -88,7 +89,8 @@ function ConvertTo-SIResumeLicenceJobPatch {
     if (-not $cron.Trim()) { return $null }
     $cfg = Get-SIAwaitLicenceJobProp $Job @('properties', 'configuration')
     $timeout = Get-SIAwaitLicenceJobProp $cfg @('replicaTimeout'); if ($null -eq $timeout) { $timeout = 1800 }
-    $tags.Remove($script:SIAwaitLicenceTag); $tags.Remove($script:SIDisabledCronTag)
+    $tags[$script:SIAwaitLicenceTag] = ''; $tags[$script:SIDisabledCronTag] = ''
+    if ([string](Get-SIAwaitLicenceJobProp $cfg @('triggerType')) -eq 'Schedule') { return [ordered]@{ tags = $tags } }
     [ordered]@{ tags = $tags; properties = [ordered]@{ configuration = [ordered]@{
         triggerType = 'Schedule'; replicaTimeout = [int]$timeout
         scheduleTriggerConfig = [ordered]@{ cronExpression = $cron; parallelism = 1; replicaCompletionCount = 1 } } } }
@@ -108,7 +110,7 @@ function Resume-SIAwaitingLicenceJobs {
         $name = [string](Get-SIAwaitLicenceJobProp $j @('name'))
         $ok = $false
         try { $ok = [bool](& $Patch $j $body) } catch { $ok = $false; if ($Log) { & $Log ('{0}: not switched on now ({1}) -- the next run tries again' -f $name, $_.Exception.Message) } }
-        if ($ok) { $done.Add($name) }
+        if ($ok -and $body.Contains('properties')) { $done.Add($name) }
     }
     $done.ToArray()   # unrolled: callers take @( ... )
 }

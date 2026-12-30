@@ -41,6 +41,8 @@ function ConvertFrom-SIGraphSecureToken {
     return [string]$Token
 }
 
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-OutboundTrust.ps1'))   # where a sign-in may go
+
 function Get-SIGraphAccessToken {
     <# A Microsoft Graph access token from setup's sign-in (Get-SIAzureToken; the sign-in caches it until five minutes before it expires). #>
     param([switch]$ForceRefresh)
@@ -209,7 +211,10 @@ function Invoke-SIGraphRequest {
     $refreshed = $false; $forceNow = $false
     # inside an Invardia Support session: no token of ours -- the recording command signs the call
     $viaSupport = Test-SIGraphViaSupport
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($url) {
+        if (-not $asked.Add([string]$url)) { throw ('Microsoft Graph {0}: the same next page was given twice -- the list could not be read whole' -f ([uri]$url).AbsolutePath) }
+        $hostWhy = Test-SITokenHost -Resource 'https://graph.microsoft.com/' -Uri $url; if ($hostWhy) { throw ('Microsoft Graph {0}' -f $hostWhy) }   # a next page's address comes out of an answer
         $attempt = 0
         while ($true) {
             $attempt++
@@ -237,6 +242,8 @@ function Invoke-SIGraphRequest {
                 throw ('Microsoft Graph {0} {1} failed: {2}{3}' -f $Method, $path, $what, $tail)
             }
             $delay = if ($r -and $r.RetryAfter) { [int]$r.RetryAfter } else { [int][Math]::Min(30, [Math]::Pow(2, $attempt)) }
+            # a wait nobody sits out: said, never slept (Microsoft may ask for hours)
+            if ($delay -gt 600) { throw ('Microsoft Graph {0} {1} failed: {2}. Microsoft asks to wait {3} minutes: run the same command again after that time.' -f $Method, $path, $what, [int][Math]::Ceiling($delay / 60)) }
             Write-Verbose ('Microsoft Graph {0} {1}: {2} -- retry {3}/{4} in {5}s' -f $Method, $path, $what, $attempt, ($MaxAttempts - 1), $delay)
             $sleep = $SIGraphRestSleep
             if ($sleep) { & $sleep $delay } else { Start-Sleep -Seconds $delay }
@@ -244,7 +251,8 @@ function Invoke-SIGraphRequest {
         $obj = $null
         if ($r.Body) { $obj = $r.Body | ConvertFrom-Json }
         if (-not $All) { return $obj }
-        if ($null -ne $obj -and $obj.PSObject.Properties['value']) { foreach ($v in @($obj.value)) { if ($null -ne $v) { $items.Add($v) } } }
+        if ($null -eq $obj -or -not $obj.PSObject.Properties['value']) { throw ('Microsoft Graph {0}: the answer has no list in it -- not read' -f ([uri]$url).AbsolutePath) }
+        foreach ($v in @($obj.value)) { if ($null -ne $v) { $items.Add($v) } }
         $url = if ($null -ne $obj -and $obj.PSObject.Properties['@odata.nextLink']) { [string]$obj.'@odata.nextLink' } else { $null }
     }
     # Unrolled on purpose: a caller's @( ) then holds exactly the items (an empty result stays empty).

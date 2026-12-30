@@ -484,7 +484,7 @@ function Get-SIEngineQueueRoleState {
                     $page = & $Arm 'GET' $next $null
                     $hit = @(@(Get-SIUpdaterWakeProp $page @('value')) | Where-Object { $_ -and ([string](Get-SIUpdaterWakeProp $_ @('name'))) -ieq $acct })[0]
                     if ($hit) { $acctScope = ([string](Get-SIUpdaterWakeProp $hit @('id'))).TrimEnd('/') }
-                    $next = [string](Get-SIUpdaterWakeProp $page @('nextLink')); if ($next -match '^https://management\.azure\.com(/.*)$') { $next = $Matches[1] } elseif ($next -notlike '/*') { $next = '' }
+                    $next = [string](Get-SIUpdaterWakeProp $page @('nextLink')); if ($next -match '^https://(?:[a-z0-9-]+\.)*management\.azure\.com(?::\d+)?(/.*)$') { $next = $Matches[1] } elseif ($next -and $next -notlike '/*') { throw 'the list of storage accounts could not be read whole: its next part is at another address' }
                 }
             }
         } catch { & $notRead ('the engine''s storage account {0} could not be read ({1}) -- its queue roles were not checked' -f $acct, (& $short $_)); continue }
@@ -986,10 +986,10 @@ function Invoke-SIUpdaterWakeConverge {
     $queueMsgActions = @('read', 'write', 'delete', 'add/action', 'process/action') | ForEach-Object { "Microsoft.Storage/storageAccounts/queueServices/queues/messages/$_" }
     $hasQueueData = { param($perms) foreach ($p in @($perms)) { foreach ($qa in $queueMsgActions) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('dataActions')) -Deny @(Get-SIUpdaterWakeProp $p @('notDataActions')) -Action $qa) { return $true } } }; $false }
     $hasListKeys = { param($perms) foreach ($p in @($perms)) { if (Test-SIUpdaterWakeActionMatch -Allow @(Get-SIUpdaterWakeProp $p @('actions')) -Deny @(Get-SIUpdaterWakeProp $p @('notActions')) -Action $c.KeyReadAction) { return $true } }; $false }
-    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none'; Declined = ''; Ready = @(); Waiting = @() }
+    $res = [ordered]@{ State = 'off'; Queues = 'none'; Sender = 'none'; Receiver = 'none'; Condition = 'none'; Job = 'none'; Row = 'none'; Checked = 'none'; Declined = ''; Ready = @(); ReadyUnread = $false; Waiting = @() }
     $openList = New-Object System.Collections.Generic.List[string]   # what step 0 could not check (si-upd-0816, never silent)
     $say = { param($lv, $t) $lineList.Add([pscustomobject]@{ Level = $lv; Text = $t }) }
-    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked; Declined = $res.Declined; Ready = @(if ($res.State -eq 'on') { $res.Ready }); Waiting = @($res.Waiting)
+    $done = { [pscustomobject]@{ State = $res.State; Queues = $res.Queues; Sender = $res.Sender; Receiver = $res.Receiver; Condition = $res.Condition; Job = $res.Job; Row = $res.Row; Checked = $res.Checked; Declined = $res.Declined; Ready = @(if ($res.State -eq 'on') { $res.Ready }); ReadyUnread = $res.ReadyUnread; Waiting = @($res.Waiting)
                                  Drift = $driftList.ToArray(); Findings = $findList.ToArray(); Unchecked = $openList.ToArray(); Lines = $lineList.ToArray() } }
     $readRow = { param($n) if (-not $Sql) { return '' }; [string](@(& $Sql (Get-SIUpdaterWakeRowSql -Name $n -Read) @{} 'reader' | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } elseif ($_ -and $_.PSObject.Properties['Value']) { $_.Value } })[0]) }
     $writeRow = {
@@ -1045,6 +1045,8 @@ function Invoke-SIUpdaterWakeConverge {
         $openList.Add([string]$why)
         & $say 'warn' ('updater wake: {0} -- what was proven last stays: the queue starts of {1}; the next update checks again' -f $why, $(if ($ready0.Count) { $ready0 -join ', ' } else { 'the last check' }))
         $res.State = 'on'; $res.Ready = $ready0; $res.Row = 'kept'
+        # the record that names the ready queues could not be read: the empty list means not known, never "none is ready"
+        $res.ReadyUnread = [bool]($prevFailed -and -not $ready0.Count)
         & $done
     }
     $notChecked = {
@@ -1277,7 +1279,7 @@ function Invoke-SIUpdaterWakeConverge {
         foreach ($q in $queuesHere) {
             $qs = Get-SIUpdaterWakeQueueScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -StorageAccount $acct -Queue $q
             foreach ($en in $engines) {
-                $all = @(); try { $all = @(& $listAt $qs $en) } catch { $findList.Add(('the engine''s rights on {0} could not be read ({1})' -f $q, (("$($_.Exception.Message)") -split "`n")[0])); continue }
+                $all = @(); try { $all = @(& $listAt $qs $en) } catch { $uncheckList.Add(('the engine''s rights on {0} could not be read ({1}) -- they were not checked' -f $q, (("$($_.Exception.Message)") -split "`n")[0])); continue }
                 foreach ($f in @(Get-SIUpdaterWakeFindings -Assignments $all -EnginePrincipalId $en -QueueScope $qs)) { $findList.Add($f) }
                 # B-L4: any OTHER role of the engine that reaches the queue (a custom role, a built-in outside the queue roles): its
                 # definition is read -- queue message dataActions there are a finding (unless the wake condition holds it off)
@@ -1462,7 +1464,7 @@ function Invoke-SIUpdaterWakeConverge {
                 $marksOk = -not @('invardia-image', 'invardia-code-version' | Where-Object { [string](Get-SIUpdaterWakeProp $plan.Body @('tags', $_)) -cne [string](Get-SIUpdaterWakeProp $cur @('tags', $_)) }).Count
                 if ($diff.Count -or $tagNow -cne $tagWant -or -not $marksOk) {
                     # #1639: the customer CA layer the live receiver carries goes with the write (Invardia's layer step owns it)
-                    if ($cur -and (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyContinue)) { $null = Copy-SICustomerTrustLayer -From $cur -To $plan.Body }
+                    if ($cur -and (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyContinue)) { $tl = [string](Copy-SICustomerTrustLayer -From $cur -To $plan.Body).Problem; if ($tl) { & $say 'warn' ('the customer CA certificates are off the job {0} until the update puts them back ({1})' -f $c.Job, $tl) } }
                     # the receiver's own notes of what it started (SI-WakeReport.ps1) go with the write
                     # -- as they are NOW: the registry was asked in between, and the receiver may have noted a start meanwhile
                     $curNow = $null; if ($cur) { try { $curNow = & $Arm 'GET' $jPath $null } catch { $curNow = $null } }

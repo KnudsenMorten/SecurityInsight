@@ -251,6 +251,8 @@ function Invoke-SIReconcile {
             # has, without log archaeology. Resolved once in Stage Schedule and carried on the
             # RunContext so the two stages can never disagree about the source.
             CmdbSource      = $__cmdbSourceForRun
+            # nothing was ever read from a CMDB: a row without a match then does not say that the CMDB lacks it (Test-SICmdbOrphan)
+            CmdbNeverRead   = [bool]($age.State -eq 'never')
         }
         # Bolt onto record
         foreach ($k in $reconcileFields.Keys) {

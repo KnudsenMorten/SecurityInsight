@@ -23,6 +23,8 @@ public sealed record GetStartedFacts
     public MailOverview? Mail { get; init; }
     /// The newest run of each engine in the last <see cref="GetStartedGuide.RunDays"/> days (Run health's own grouping).
     public IReadOnlyList<LatestRun> LatestRuns { get; init; } = Array.Empty<LatestRun>();
+    /// What the newest collections say about their sources: not in this tenant, or not read. Empty = no statement.
+    public IReadOnlyList<SI.Management.Web.Collection.SourceReads> SourceReads { get; init; } = Array.Empty<SI.Management.Web.Collection.SourceReads>();
     /// Each engine's newest permission self-check in the same window (the run-health END records' PermissionGaps,
     /// <see cref="GetStartedPermissions.Latest"/>); read with the runs, so "runs" unread covers it too.
     public IReadOnlyList<EnginePermissions> Permissions { get; init; } = Array.Empty<EnginePermissions>();
@@ -55,6 +57,11 @@ public sealed record GetStartedFacts
     /// #1755: the install's own record of its identities by role (cfg.InstallState 'InstallNames'; null = not read / none) --
     /// the permission fix names the install's REAL asset tagging identity from it, never a shipped default.
     public InstallNames? InstallNames { get; init; }
+    /// The install's Azure resources as the updater last read them (null = not read) -- the permission fix takes the real name
+    /// and resource group of the identity that reported a gap from here, as System Documentation does.
+    public SI.Management.Web.EnvReport.AzureFacts? Azure { get; init; }
+    /// The management summaries, each with its own recipients (the "Who gets the reports" step counts them too).
+    public IReadOnlyList<SI.Management.Web.MgmtReports.MgmtReport> Summaries { get; init; } = Array.Empty<SI.Management.Web.MgmtReports.MgmtReport>();
     /// The facts that could not be read (keys of <see cref="GetStartedGuide"/>: "licence", "access", ...).
     public IReadOnlySet<string> Unread { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -195,10 +202,10 @@ public static class GetStartedGuide
             "/Admin/Access", "Open Access (roles + scopes)", Access, Need: "superadmin", Form: "access"),
         // #1172 (owner 2026-11-10): who gets which mail is ONE list of people, confirmed once by someone at the install
         new("recipients", "Who gets the reports", true,
-            "Choose the people at your organisation who receive each report and alert, and confirm the list. Until it is confirmed, a report may go to an old default list -- or to no one at all.",
+            "Choose the people at your organisation who receive each report and alert, and confirm the list. This step is done when at least one person receives something, or when you choose that nobody does. Until the list is confirmed, a report may go to an old default list -- or to no one at all.",
             "/Admin/Settings/Reports#people", "Open Reports and alerts", Recipients, Form: "recipients"),
         new("ring", "Update ring", true,
-            "The update ring decides when this install receives new versions (ring 0 first, ring 3 last). It is set at installation and can be changed in Settings.",
+            "The update ring decides when this install receives new versions (ring 0 first, ring 3 last). Pro: Invardia sets it; ask Invardia to change it. Community: it is set at installation and can be changed in Settings.",
             "/Admin/Settings?q=SI_UpdateRing", "Open Settings", Ring, Fields: ["SI_UpdateRing"]),
         // ---- waiting: these close by themselves when the first run's data is there -- neutral, never red, never counted --
         new("sources", "Data sources", false,
@@ -330,14 +337,21 @@ public static class GetStartedGuide
     }
 
     /// #1172: done only once someone at the install confirmed the list of people (the setting saving it records -- who and
-    /// when). Until then it says how many people receive a report today (the jobs' own fallbacks), or that no one does.
+    /// when) AND at least one person on it receives a report or alert, or that someone chose that nobody does. A list saved
+    /// without a tick is not done. Until then it says how many people receive a report today (the jobs' own fallbacks).
     public static StepCheck Recipients(GetStartedFacts f)
     {
         if (!f.Read("settings")) return new(false, NotRead);
+        var people = SI.Management.Web.Notify.RecipientGrid.Build(SI.Management.Web.Notify.NotificationService.StateOf(f.Settings, f.Summaries), f.NowUtc).Receiving.Count;
         if (SI.Management.Web.Notify.Confirmation.Of(f.Settings) is { } c)
-            return new(true, "confirmed" + (c.By.Length > 0 ? " by " + c.By : "") + (c.AtUtc > DateTime.MinValue ? " on " + Pages.LocalTime.Text(c.AtUtc) : ""));
-        var people = SI.Management.Web.Notify.NotifyCatalog.Fixed.Where(e => e.RecipientSettings.Count > 0)
-            .SelectMany(e => SI.Management.Web.Notify.NotifyCatalog.RecipientsOf(e, f.Settings)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        {
+            var who = "confirmed" + (c.By.Length > 0 ? " by " + c.By : "") + (c.AtUtc > DateTime.MinValue ? " on " + Pages.LocalTime.Text(c.AtUtc) : "");
+            if (people > 0) return new(true, who);
+            if (c.Nobody) return new(true, "nobody gets a report or alert, by choice -- " + who);
+            // a summary that could not be read may be the one that has a recipient
+            return !f.Read("summaries") ? new(false, NotRead)
+                : new(false, "nobody receives a report or alert yet -- choose who gets each one, or choose below that nobody gets them");
+        }
         return new(false, people == 0
             ? "no one at your organisation receives the reports yet -- choose who gets each report and alert, then confirm the list"
             : Plural(people, "person receives", "people receive") + " reports or alerts today -- check the list and confirm it");
@@ -346,8 +360,9 @@ public static class GetStartedGuide
     public static StepCheck Mail(GetStartedFacts f)
     {
         if (!f.Read("mail") || f.Mail is not { } m) return new(false, NotRead);
-        // owner 2026-10-12: "No mail" is the install's own answer -- a finished choice, never an open step
-        if (m.Mode.IsNone) return new(false, "no mail -- this install sends no mail, by choice; choose a shared mailbox or an SMTP relay below to turn it on", Chosen: true);
+        // owner 2026-10-12: "No mail" is the install's own answer -- a finished choice, never an open step. The words do not say
+        // that somebody chose it: the installer writes the same value when nobody was asked
+        if (m.Mode.IsNone) return new(false, "no mail -- this install sends no mail; choose a shared mailbox or an SMTP relay below to turn it on", Chosen: true);
         if (m.Mode.IsSharedMailbox)
         {
             if (m.LastTest is { Failed: true }) return new(false, "shared mailbox: the last test mail failed", Problem: true);
@@ -385,6 +400,8 @@ public static class GetStartedGuide
             else if (RunHealthModel.IsDryRun(run.Row.ExitReason)) open.Add(label + ": only a dry run");
             else if (RunHealthModel.IsThrottled(run.Row.ExitReason)) open.Add(label + ": throttled by Microsoft -- it runs again automatically");
             else if (!RunHealthModel.IsOk(run.Row.ExitReason)) open.Add(label + ": failed (" + run.Row.ExitReason + ")");
+            // the job ended well and still did not read everything
+            else if (SI.Management.Web.Collection.SourceReads.For(f.SourceReads, e) is { NotRead.Count: > 0 } r) open.Add(label + ": not read, or not completely: " + string.Join(", ", r.NotRead));
         }
         var now = running.Count > 0 ? " (running now: " + string.Join(", ", running) + ")" : "";
         // owner 2026-10-12: nothing ended badly, and what is missing only waits for the first run (not started, or in
@@ -392,7 +409,9 @@ public static class GetStartedGuide
         if (open.Count == 0 && FirstRun(f) && (notRun.Count > 0 || running.Count > 0))
             return new(false, WaitingForFirstRun(f) + (f.RunStartedUtc is null ? now : ""), Waiting: true);
         open.AddRange(notRun.Select(l => l + ": " + NoRunText(f)));
-        return open.Count == 0 ? new(true, "all four sources succeeded on their newest finished run" + now) : new(false, string.Join("; ", open) + now);
+        var absent = f.SourceReads.SelectMany(r => r.NotInTenant).Distinct(StringComparer.Ordinal).ToList();
+        var none = absent.Count == 0 ? "" : "; not in this tenant, so nothing is read from it: " + string.Join(", ", absent);
+        return open.Count == 0 ? new(true, "all four sources succeeded on their newest finished run" + none + now) : new(false, string.Join("; ", open) + now);
     }
 
     public static string SourceLabel(string engine) => engine switch
@@ -422,10 +441,13 @@ public static class GetStartedGuide
                       : new(false, "0 tier-0 assets of " + Plural(all, "asset", "assets"));
     }
 
+    /// The ring is the one Invardia has on record for this installation: it is set there, so there is nothing to choose here.
+    public static bool RingFromInvardia(GetStartedFacts? f) => f?.Ring?.Source == "record";
+
     public static StepCheck Ring(GetStartedFacts f)
     {
         if (!f.Read("ring")) return new(false, NotRead);
-        if (f.Ring is { } r) return new(true, "ring " + r.Ring + (r.Source is { } src ? " (set by " + src + ")" : ""));
+        if (f.Ring is { } r) return new(true, "ring " + r.Ring + (r.Source is { } src ? src == "record" ? " (from Invardia's record)" : " (set by " + src + ")" : ""));
         if (f.RingSetting is { } s) return new(true, "ring " + s + " (Settings)");
         return new(false, "no update ring recorded");
     }

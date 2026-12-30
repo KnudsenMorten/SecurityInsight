@@ -54,13 +54,14 @@ function Get-SIDataRunHealthKql {
         PURE. The END records of recent Risk Analysis runs -- the close-loop's columns (Get-SIVulnRunHealthKql: StartedAt,
         DurationSec, ExitReason, RunId) PLUS the run's own message (Detail), so a collection held because its run ended
         'success-partial' can say WHAT was incomplete (which report, which bucket) on the Guards page and in the mail.
+        A run whose only fault is a result file that could not be stored counts as success, as there.
     #>
     param([int]$LookbackDays = 3)
     @"
 SI_RunHealth_CL
 | where TimeGenerated > ago($($LookbackDays)d)
 | where Engine == "risk-analysis" and Phase == "End"
-| project StartedAt = CollectionTime, DurationSec = toint(DurationSec), ExitReason = tostring(ExitReason), RunId = tostring(RunId), Detail = tostring(column_ifexists("ErrorMessage", ""))
+| project StartedAt = CollectionTime, DurationSec = toint(DurationSec), ExitReason = iff(tostring(ExitReason) == "success-partial" and tostring(column_ifexists("ErrorMessage", "")) startswith_cs "The result of this run is complete, only a result file was not stored.", "success", tostring(ExitReason)), RunId = tostring(RunId), Detail = tostring(column_ifexists("ErrorMessage", ""))
 "@
 }
 

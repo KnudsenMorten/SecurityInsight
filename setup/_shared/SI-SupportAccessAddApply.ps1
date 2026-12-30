@@ -136,9 +136,36 @@ function Test-SISupportAccessAddGuest {
     ($ut -ieq 'Guest') -or ($upn -match '#EXT#') -or ($ct -ieq 'Invitation') -or [bool]$es.Trim()
 }
 
+function Test-SISupportAccessAddGroupMembers {
+    <# Is there a guest in the group, at any depth? @{ Code ('' = none | guest | failed); Why }. Members that can't be read, or a user
+       Entra says too little about, = failed: the group is not added. Read page by page, stopped at the first guest. Never throws. #>
+    param([Parameter(Mandatory)][string]$GroupId, [switch]$Hidden, [Parameter(Mandatory)][scriptblock]$Graph)
+    $not = { param($why) [pscustomobject]@{ Code = 'failed'; Why = ('the members of the group could not be checked for guests ({0}) -- the group was not added; add the person on their own' -f $why) } }
+    if ($Hidden) { return (& $not 'its membership is hidden') }
+    try {
+        $uri = 'https://graph.microsoft.com/beta/groups/{0}/transitiveMembers?$select=id,userType,userPrincipalName,creationType,externalUserState&$top=999' -f [uri]::EscapeDataString($GroupId)
+        for ($page = 1; $uri; $page++) {
+            if ($page -gt 500) { return (& $not 'it has too many members') }
+            $a = & $Graph $uri
+            $names = if ($a -is [System.Collections.IDictionary]) { @($a.Keys) } elseif ($null -ne $a) { @($a.PSObject.Properties.Name) } else { @() }
+            if ($names -cnotcontains 'value') { return (& $not 'Entra gave no list') }
+            foreach ($m in @(Get-SISupportAccessAddValue $a 'value')) {
+                if ($null -eq $m) { continue }
+                if (Test-SISupportAccessAddGuest -User $m) { return [pscustomobject]@{ Code = 'guest'; Why = 'a guest from another tenant is in the group, or in a group inside it -- only a group of this install''s own people can be added' } }
+                $kind = [string](Get-SISupportAccessAddValue $m '@odata.type')
+                if ((-not $kind -or $kind -eq '#microsoft.graph.user') -and -not [string](Get-SISupportAccessAddValue $m 'userPrincipalName')) { return (& $not 'Entra did not say who one of them is') }
+            }
+            $uri = [string](Get-SISupportAccessAddValue $a '@odata.nextLink')
+            if ($uri -and $uri -notmatch '^https://graph\.microsoft\.com(:\d+)?/') { return (& $not 'the next page is not at Microsoft Graph') }
+        }
+        [pscustomobject]@{ Code = ''; Why = '' }
+    } catch { & $not (($_.Exception.Message -split "`n")[0]) }
+}
+
 function Find-SISupportAccessAddPrincipal {
     <#
         The person or group in the install's OWN tenant (-Graph: the updater's Graph token -- that tenant's by construction).
+        A GROUP is refused the same way when a guest is in it, at any depth, and when its members can't be read.
         Returns @{ Ok; Code (not-found | disabled | guest | not-security-group | failed); Why; Id; Type; DisplayName; Mail }. The
         stored name and mail come from Entra, never from the request. Never throws.
         Framework SUPPORT-ADD-PERSON-1 point 1: `a guest from another tenant or a principal of another tenant = refused` -- a user
@@ -150,11 +177,13 @@ function Find-SISupportAccessAddPrincipal {
     $p = [string]$Body.Principal
     try {
         if ($Body.PrincipalType -ceq 'Group') {
-            $g = & $Graph ('https://graph.microsoft.com/beta/groups/{0}?$select=id,displayName,securityEnabled,mail' -f [uri]::EscapeDataString($p))
+            $g = & $Graph ('https://graph.microsoft.com/beta/groups/{0}?$select=id,displayName,securityEnabled,mail,visibility' -f [uri]::EscapeDataString($p))
             if ($null -eq $g) { return (& $no 'not-found' 'no group with this object id in this install''s tenant') }
             if (-not [bool](Get-SISupportAccessAddValue $g 'securityEnabled')) { return (& $no 'not-security-group' 'the group is not a security group -- only a security group can carry access') }
             $id = ([string](Get-SISupportAccessAddValue $g 'id')).ToLowerInvariant()
             $dn = [string](Get-SISupportAccessAddValue $g 'displayName'); if (-not $dn.Trim()) { $dn = $id }
+            $gm = Test-SISupportAccessAddGroupMembers -GroupId $id -Hidden:([string](Get-SISupportAccessAddValue $g 'visibility') -eq 'HiddenMembership') -Graph $Graph
+            if ($gm.Code) { return (& $no $gm.Code $gm.Why) }
             return [pscustomobject]@{ Ok = $true; Code = ''; Why = ''; Id = $id; Type = 'Group'; DisplayName = $dn.Trim(); Mail = '' }
         }
         # a guest's sign-in name is refused before Entra is even asked
@@ -194,6 +223,7 @@ function Get-SISupportAccessAddMailNotice {
     param([Parameter(Mandatory)]$Who, [Parameter(Mandatory)][string]$Role, [AllowEmptyString()][string]$Was, [Parameter(Mandatory)]$Envelope, [Parameter(Mandatory)][datetime]$AtUtc)
     $name = '{0}{1}' -f $Who.DisplayName, $(if ($Who.Mail) { ' (' + $Who.Mail + ')' } elseif ($Who.Type -eq 'Group') { ' (group)' } else { '' })
     [pscustomobject]@{
+        RequestId = [string]$Envelope['requestId']   # never shown: one mail for one request
         Subject = 'Invardia Support gave {0} SecurityInsight access as {1} ({2})' -f $Who.DisplayName, $Role, $Envelope['ticket']
         Lines   = @(
             ('Invardia Support added {0} on the Access page as {1}{2}.' -f $name, $Role, $(if ($Was) { ' (was ' + $Was + ')' } else { '' }))
@@ -257,8 +287,9 @@ function Invoke-SISupportAccessAddApply {
         $rid = $name.Substring($c.HandoverPrefix.Length)
         $res = [ordered]@{ RequestId = $rid; Result = 'failed'; ChangeId = $null; PrincipalId = ''; Role = ''; Why = ''; Was = ''; Who = $null; MailDue = $false }
         # $claim: the journal row's values, once the request passed its checks; $claimed: the journal holds its outcome;
-        # $later: nothing said or removed, the next run answers it
-        $claim = $null; $claimed = $false; $later = $false; $state = 'new'; $envObj = $null; $body = $null; $mailAt = $NowUtc
+        # $later: nothing said or removed, the next run answers it; $mailOpen: another run is sending the mail, so the hand-over row
+        # stays and the next run looks whether it went
+        $claim = $null; $claimed = $false; $later = $false; $mailOpen = $false; $state = 'new'; $envObj = $null; $body = $null; $mailAt = $NowUtc
         try {
             # ---- 1. the request as handed over, checked again
             $hv = ConvertFrom-SISupportAccessAddHandoverValue -Value ([string](Get-SISupportAccessAddValue $row 'Value'))
@@ -398,15 +429,20 @@ function Invoke-SISupportAccessAddApply {
             }
             if ($res.Result -in 'added', 'raised' -and $res.MailDue -and $Mail) {
                 $sent = $false
-                try { $sent = [bool](& $Mail (Get-SISupportAccessAddMailNotice -Who $res.Who -Role $res.Role -Was $res.Was -Envelope $envObj -AtUtc $mailAt)) } catch { $sent = $false }
-                if (-not $sent) { & $say ('support change {0}: the mail to the SuperAdmins was not sent -- the access stands; the Access page and the change history show it' -f $res.RequestId) }
-                try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Mailed) @{ RequestId = $rid; MailSent = $sent } 'nonquery' }
+                try {
+                    $told = & $Mail (Get-SISupportAccessAddMailNotice -Who $res.Who -Role $res.Role -Was $res.Was -Envelope $envObj -AtUtc $mailAt)
+                    $mailOpen = ($told -is [string] -and $told -eq 'sending'); $sent = (-not $mailOpen -and [bool]$told)
+                } catch { $sent = $false }
+                if ($mailOpen) { & $say ('support change {0}: another run is sending the mail to the SuperAdmins now -- the next run looks whether it went, and sends it if not' -f $res.RequestId) }
+                elseif (-not $sent) { & $say ('support change {0}: the mail to the SuperAdmins was not sent -- the access stands; the Access page and the change history show it' -f $res.RequestId) }
+                # (still open = nothing is written: MailSent stays empty, or as that other run writes it)
+                try { if (-not $mailOpen) { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name Mailed) @{ RequestId = $rid; MailSent = $sent } 'nonquery' } }
                 catch { & $say ('support change {0}: whether the mail was sent could not be recorded ({1})' -f $res.RequestId, (& $err $_)) }
             }
             Add-SISupportAccessAddReport -Store $Store -Entry ([ordered]@{ requestId = $res.RequestId; action = 'access'; result = $res.Result; changeId = $res.ChangeId
                 atUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
                 ticket = $(if ($envObj) { [string]$envObj['ticket'] } else { '' }); principal = $res.PrincipalId; role = $res.Role })
-            try { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name RemoveHandover) @{ Name = $name } 'nonquery' }
+            try { if (-not $mailOpen) { $null = & $Store.Invoke (Get-SISupportAccessAddApplySql -Name RemoveHandover) @{ Name = $name } 'nonquery' } }
             catch { & $say ('support change {0}: the hand-over row could not be removed ({1}) -- read again on the next run and answered the same' -f $res.RequestId, (& $err $_)) }
             # Invardia security ruling 2026-12-18: a request NOT carried out is on the audit trail too (support.change.refuse) --
             # also one refused before its claim (schema / expired / session / consent / ...), which has no journal row; a write
@@ -435,7 +471,8 @@ function Send-SISupportAccessAddMail {
     <#
         The real -Mail seam: ONE mail to every SuperAdmin (their own mail; Send-SIMail applies each person's forward) with the
         install's own mail settings (the Pro database; secrets from the install's Key Vault through -ReadSecret), the one
-        mail transport. $true when sent. Never throws.
+        mail transport. $true when sent (now, or by another run); 'sending' when another run is sending it now: not known yet if it
+        goes. Never throws.
     #>
     param([Parameter(Mandatory)]$Notice, [Parameter(Mandatory)]$Store, [scriptblock]$ReadSecret, [Parameter(Mandatory)][string]$SIRoot)
     try {
@@ -450,7 +487,28 @@ function Send-SISupportAccessAddMail {
         if (-not $to.Count) { return $false }
         $smtp = Get-SIGuardSmtp -Globals $g
         if ($smtp.Off -or @($smtp.Problems).Count) { return $false }
-        $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $Notice.Subject -Html (ConvertTo-SIProAutoMailHtml -Lines $Notice.Lines) -Priority 'Normal'
-        $true
+        # A MAIL GOES ONCE for one request (the send record), also when the run stops before it wrote down that it mailed
+        $rec = $null
+        $rf = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'data-sql', 'SI-MailSendRecord.ps1')
+        if (-not (Get-Command -Name Enter-SIMailSendRecord -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $rf)) { . $rf }
+        $request = $(if ($Notice.PSObject.Properties['RequestId']) { "$($Notice.RequestId)".Trim() } else { '' })
+        $what = 'mail: the SuperAdmins about the access Invardia support gave'
+        if ($request -and (Get-Command -Name Enter-SIMailSendRecord -ErrorAction SilentlyContinue)) {
+            $by = 'support-access:' + [guid]::NewGuid().ToString('N'); $key = 'support-access|' + $request
+            $rec = Enter-SIMailSendRecord -Invoke $Store.Invoke -Key $key -Kind 'support-access' -By $by -What $what
+            if (-not $rec.Send) { if ($rec.State -eq 'sending') { return 'sending' }; return $true }
+        }
+        $sent = $false; $why = ''; $global:SI_MailLastOutcome = $null
+        try {
+            $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $Notice.Subject -Html (ConvertTo-SIProAutoMailHtml -Lines $Notice.Lines) -Priority 'Normal'
+            $sent = $true
+        } catch {
+            $why = $_.Exception.Message
+            # the mail server took it or not? It did not answer: not sent once more, it could come twice
+            if ($null -ne $global:SI_MailLastOutcome -and $global:SI_MailLastOutcome.Doubt) { $sent = $true; Write-Host ('[WARN] {0}: not known if it arrived: {1}' -f $what, $why) }
+        }
+        if ($sent) { Write-SIMailNotDelivered -Invoke $Store.Invoke -To $to -Subject $Notice.Subject }
+        if ($rec -and $rec.Claimed) { $null = Exit-SIMailSendRecord -Invoke $Store.Invoke -Key $key -By $by -As $(if ($sent) { 'sent' } else { 'waiting' }) -Reason $why -What $what }
+        $sent
     } catch { $false }
 }

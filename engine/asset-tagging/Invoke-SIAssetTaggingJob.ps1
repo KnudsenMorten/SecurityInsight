@@ -27,11 +27,17 @@ $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # CR2 (#656): while SecurityInsight's data is Unhealthy tagging reports only, unless a SuperAdmin let it through
+$dhHeld = ''; $dhNote = ''
 if ($Apply) {
     try {
         . ([System.IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-DataHealthHold.ps1'))
-        if ((Resolve-SIDataHealthHold -Channel 'asset-tagging' -Log { param($l, $m) Write-Host ('[asset-tagging] {0}' -f $m) }).Held) { $Apply = [switch]$false }
-    } catch { Write-Host ('[asset-tagging] the data health hold could not be checked ({0}) -- tagging runs as configured' -f $_.Exception.Message) }
+        $dh = Resolve-SIDataHealthHold -Channel 'asset-tagging' -Log { param($l, $m) Write-Host ('[asset-tagging] {0}' -f $m) }
+        if ($dh.Held) { $Apply = [switch]$false; $dhHeld = ('held, no tag was written -- ' + [string]$dh.Reason) }
+    } catch {
+        # tagging only ADDS tags and never takes one away: it goes on with what was really read, and says so
+        $dhNote = ('it could not be checked whether the data is good ({0}). Tags were added as usual; tagging never takes one away' -f $_.Exception.Message)
+        Write-Host ('[asset-tagging] ' + $dhNote)
+    }
 }
 # #1560 V1-PARITY-1, THE RUN-TIME CHECK: after a v2.2 import nothing is written to the tenant while the v2.2 import check is
 # open and not confirmed -- whatever SI_Pro_AssetTagging_Apply (at any scope) says. The run goes on REPORT ONLY, said in one
@@ -76,7 +82,8 @@ if (-not [string]::IsNullOrWhiteSpace([string]$global:SI_ProAssetTaggingPath)) {
 # #429 (operator 2026-10-07: "we cannot have hidden connectors doing changes without telling customers") -- asset tagging
 # writes to Defender, Azure and Entra, so it is a REGISTERED connector: every run on Configuration > Connectors > Runs
 # (cfg.ConnectorRun, name 'asset-tagging'). The tags it set or would set, per asset, are in SI_AssetTagActivity_CL.
-$tagRunId = [guid]::NewGuid().ToString(); $tagStarted = [datetime]::UtcNow; $tagError = ''
+$global:SI_AssetTagHeldWhy = $dhHeld + $dhNote   # the run itself says it too (AssetTagging.ps1), never a plain success
+$tagRunId = [guid]::NewGuid().ToString(); $tagStarted = [datetime]::UtcNow; $tagError = ''; $global:SI_AssetTaggingResult = $null
 try { & ([System.IO.Path]::Combine($siRoot, 'engine', 'asset-tagging', 'AssetTagging.ps1')) -RunMode $(if ($Apply) { 'write' } else { 'report' }) }   # the decision above is passed on; the engine never re-decides it
 catch { $tagError = $_.Exception.Message; throw }
 finally {
@@ -87,9 +94,11 @@ finally {
         $tagStore = $null
         if (Test-Path -LiteralPath $cxHelper) { . $cxHelper; $tagStore = New-SIConnectorRegistryStore }
         if ($tagStore) {
-            $why = if ($Apply) { 'tags set in Defender, Azure and Entra -- each tag, per asset, is in SI_AssetTagActivity_CL' } elseif ($pvHeld) { 'held: the v2.2 import check is open -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' } else { 'report only -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' }
+            $why = if ($dhHeld) { $dhHeld } elseif ($dhNote -and $Apply) { $dhNote } elseif ($Apply) { 'tags set in Defender, Azure and Entra -- each tag, per asset, is in SI_AssetTagActivity_CL' } elseif ($pvHeld) { 'held: the v2.2 import check is open -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' } else { 'report only -- nothing was written; the tags the rules would set are in SI_AssetTagActivity_CL' }
+            $tagBad = if ($global:SI_AssetTaggingResult) { [int]$global:SI_AssetTaggingResult.Errors } else { 0 }   # a run where a tag failed is never 'success'
             $row = New-SIConnectorJobRunRecord -Name 'asset-tagging' -Kind 'defender-azure-entra' -RunId $tagRunId -StartedAt $tagStarted -WhatIf (-not [bool]$Apply) `
-                       -Outcome $(if ($tagError) { 'failed' } else { 'success' }) -Errors $(if ($tagError) { 1 } else { 0 }) -Why $why -ErrorText $tagError
+                       -Outcome $(if ($tagError) { 'failed' } elseif ($tagBad) { 'partial' } else { 'success' }) -Errors $(if ($tagBad) { $tagBad } elseif ($tagError) { 1 } else { 0 }) `
+                       -Why $why -ErrorText $(if ($tagError) { $tagError } elseif ($tagBad) { [string]$global:SI_AssetTaggingResult.Why } else { '' })
             $w = Write-SIConnectorRun -Store $tagStore -Record $row
             if ($w) { Write-Host ('[asset-tagging] the run could not be recorded in cfg.ConnectorRun: {0}' -f $w) }
         }

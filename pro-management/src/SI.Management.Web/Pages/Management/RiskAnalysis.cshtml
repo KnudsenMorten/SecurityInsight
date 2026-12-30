@@ -43,7 +43,7 @@ else if (f is null)
 {
     <section class="card" data-exec-empty>
         <h2>No Risk Analysis view yet</h2>
-        <p>No @v.Grain report has kept its view yet. It appears here after the next Risk Analysis run of either report and the data sync that follows it.</p>
+        <p>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or("No " + v.Grain + " report has kept its view yet. It appears here after the next Risk Analysis run of either report and the data sync that follows it."))</p>
         @if (Model.All.Count > 0 && v.SummaryOn) { <p><a href="?grain=@other.ToLowerInvariant()">Show the @other report instead</a>.</p> }
     </section>
 }

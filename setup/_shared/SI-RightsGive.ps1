@@ -40,21 +40,24 @@ function Get-SIRightsGivePlaces {
     <# The install's own resources by the list's scope word -> its id ('' = none, or more than one of its kind: never guessed). A kind
        that cannot be read is ''. -RegistryName: the install record's registry. Never throws. #>
     param([Parameter(Mandatory)][scriptblock]$Get, [Parameter(Mandatory)][string]$RgId, [AllowEmptyString()][string]$RegistryName = '')
-    $p = @{ 'install-rg' = $RgId.TrimEnd('/'); 'install-registry' = ''; 'install-vault' = ''; 'install-storage' = '' }
+    $p = @{ 'install-rg' = $RgId.TrimEnd('/'); 'install-registry' = ''; 'install-vault' = ''; 'install-storage' = ''; unread = @() }   # unread: the places a read did not come for
     # the vault and the storage account the install's own jobs name: one with another name is somebody else's (nothing named = not compared)
-    $named = @{ 'install-vault' = @(); 'install-storage' = @() }
+    # EVERY page of the jobs; a list that did not come whole = the vault and the storage account are not known: nothing is given there
+    $named = @{ 'install-vault' = @(); 'install-storage' = @() }; $jobsRead = $false
     try {
-        $env = @(Get-SILiveRightsProp (& $Get ('{0}/providers/Microsoft.App/jobs?api-version=2024-03-01' -f $RgId.TrimEnd('/'))) 'value' | Where-Object { $_ } | ForEach-Object { Get-SILiveRightsProp (Get-SILiveRightsProp (Get-SILiveRightsProp $_ 'properties') 'template') 'containers' } | Where-Object { $_ } | ForEach-Object { Get-SILiveRightsProp $_ 'env' } | Where-Object { $_ })
+        $env = @(Read-SILiveRightsAll -Get $Get -Path ('{0}/providers/Microsoft.App/jobs?api-version=2024-03-01' -f $RgId.TrimEnd('/')) | ForEach-Object { Get-SILiveRightsProp (Get-SILiveRightsProp (Get-SILiveRightsProp $_ 'properties') 'template') 'containers' } | Where-Object { $_ } | ForEach-Object { Get-SILiveRightsProp $_ 'env' } | Where-Object { $_ })
         $of = { param($Names) @($env | Where-Object { $Names -ccontains "$(Get-SILiveRightsProp $_ 'name')" } | ForEach-Object { ("$(Get-SILiveRightsProp $_ 'value')".Trim() -replace '^https://', '' -split '[./]')[0] } | Where-Object { $_ } | Sort-Object -Unique) }
+        $jobsRead = $true
         $named['install-vault'] = @(& $of @('SI_UPDATER_KEY_VAULT', 'SI_KEY_VAULT')); $named['install-storage'] = @(& $of @('SI_STORAGE_ACCOUNT'))
     } catch { }
     foreach ($k in @(@('install-registry', 'Microsoft.ContainerRegistry/registries', '2023-07-01'), @('install-vault', 'Microsoft.KeyVault/vaults', '2023-07-01'), @('install-storage', 'Microsoft.Storage/storageAccounts', '2023-05-01'))) {
+        if (-not $jobsRead -and $named.ContainsKey($k[0])) { $p.unread += $k[0]; continue }
         try {
-            $l = @(Get-SILiveRightsProp (& $Get ('{0}/providers/{1}?api-version={2}' -f $RgId.TrimEnd('/'), $k[1], $k[2])) 'value' | Where-Object { $_ -and "$(Get-SILiveRightsProp $_ 'id')" })
+            $l = @(Read-SILiveRightsAll -Get $Get -Path ('{0}/providers/{1}?api-version={2}' -f $RgId.TrimEnd('/'), $k[1], $k[2]) | Where-Object { $_ -and "$(Get-SILiveRightsProp $_ 'id')" })
             if ($k[0] -eq 'install-registry' -and "$RegistryName".Trim()) { $l = @($l | Where-Object { "$(Get-SILiveRightsProp $_ 'name')" -ieq "$RegistryName".Trim() }) }
             if ($l.Count -eq 1 -and $named.ContainsKey($k[0]) -and @($named[$k[0]]).Count -and @($named[$k[0]]) -notcontains "$(Get-SILiveRightsProp $l[0] 'name')") { continue }
             if ($l.Count -eq 1) { $p[$k[0]] = "$(Get-SILiveRightsProp $l[0] 'id')" }
-        } catch { }
+        } catch { $p.unread += $k[0] }
     }
     $p
 }
@@ -73,11 +76,13 @@ function Get-SIRightsGivePlan {
                elseif ($script:SIRightsGive.Roles -notcontains "$($m.Role)") { 'an identity''s own update never gives it this right: SecurityInsight support gives it' }
                elseif ("$(Get-SILiveRightsProp $r 'conditionText')" -or $null -ne (Get-SILiveRightsProp $r 'conditionAssignAdds') -or (-not $cond -and "$(Get-SILiveRightsProp $r 'scopeNote')" -match '(?i)condition') -or $script:SIRightsGive.Places -notcontains $scope) { 'its own step of the update gives it' }
                elseif (-not $rid -or @($AllowedRoleIds) -notcontains $rid) { 'the updater may not give this role: SecurityInsight support gives it' }
+               elseif ([bool](Get-SILiveRightsProp $m 'NotSure')) { 'this install has two identities for this work and none of its jobs or apps names the one it signs in as: not given on a guess' }
+               elseif (-not $at -and @($Places['unread']) -contains $scope) { 'the resource it belongs on could not be read now: the next update tries again' }
                elseif (-not $at) { 'the one resource it belongs on was not found in the install''s resource group' }
                else { '' }
         $st = Get-SILiveRightsProp $r 'stopsJob'
         [pscustomobject]@{ Role = "$($m.Role)"; Identity = "$($m.Identity)"; PrincipalId = "$($m.PrincipalId)"; Id = "$(Get-SILiveRightsProp $r 'id')"; Right = "$(Get-SILiveRightsProp $r 'value')"; RoleId = $rid
-            Scope = $at; Condition = $cond; Give = (-not $why); Why = $why; StopsSince = "$(Get-SILiveRightsProp $st 'since')".Trim(); StopsJob = "$(Get-SILiveRightsProp $st 'job')".Trim() }
+            Scope = $at; Condition = $cond; Give = (-not $why); Why = $why; NotKnown = [bool]((Get-SILiveRightsProp $m 'NotSure') -or (-not $at -and @($Places['unread']) -contains $scope)); StopsSince = "$(Get-SILiveRightsProp $st 'since')".Trim(); StopsJob = "$(Get-SILiveRightsProp $st 'job')".Trim() }
     }
 }
 
@@ -122,9 +127,15 @@ function Invoke-SIRightsGive {
             if (-not $ok) { $why = 'given, but it does not read back yet' }
         } catch {
             $why = (("$($_.Exception.Message)") -split "`n")[0]
+            # an error can come after Azure made it: read back all the same (a plain refusal is looked at once, anything else a few times)
+            $looks = if ($why -match '(?i)AuthorizationFailed|Forbidden|\b403\b|RoleAssignmentExists') { 1 } else { [Math]::Min(3, $Tries) }
+            for ($i = 0; $i -lt $looks -and -not $ok; $i++) {
+                if ($i) { & $Sleep 5 }
+                try { $ok = Test-SIRightsGiveIs -Assignment (& $Get $path) -Item $p } catch { }
+            }
             if ($why -match 'RoleAssignmentExists') {   # there under another name: read, never assumed
                 $why = 'Azure says it is there already, but it does not read back'
-                try { $ok = [bool]@(Get-SILiveRightsProp (& $Get ("{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=principalId eq '{2}'" -f $p.Scope.TrimEnd('/'), $script:SIRightsGive.AuthApi, $p.PrincipalId)) 'value' | Where-Object { $_ -and (Test-SIRightsGiveIs -Assignment $_ -Item $p -OrWider) }).Count } catch { }
+                try { $ok = $ok -or [bool]@(Read-SILiveRightsAll -Get $Get -Path ("{0}/providers/Microsoft.Authorization/roleAssignments?api-version={1}&`$filter=principalId eq '{2}'" -f $p.Scope.TrimEnd('/'), $script:SIRightsGive.AuthApi, $p.PrincipalId) | Where-Object { $_ -and (Test-SIRightsGiveIs -Assignment $_ -Item $p -OrWider) }).Count } catch { }
             }
         }
         if ($ok) { $given.Add($p); $lines.Add(('{0} has {1} on {2} now (read back)' -f $p.Identity, $p.Right, $place)) }
@@ -154,7 +165,7 @@ function Invoke-SIRightsBeforeCode {
         $plan = @(Get-SIRightsGivePlan -Missing $missing -Places (Get-SIRightsGivePlaces -Get $Get -RgId $rgId -RegistryName $RegistryName) -AllowedRoleIds $allowed)
         if ($PlanOnly) { return [pscustomobject]@{ Checked = $true; Given = @(); Left = $plan; Hold = ''; Lines = @($plan | ForEach-Object { '{0} misses {1} -- {2}' -f $_.Identity, $_.Right, $(if ($_.Give) { 'the update gives it' } else { $_.Why }) }) } }
         $g = Invoke-SIRightsGive -Plan $plan -Get $Get -Put $Put -SubscriptionId $SubscriptionId -Sleep $Sleep
-        $stop = @($g.Left | Where-Object { Test-SIRightsHolds -Since $_.StopsSince -Installed $Installed })
+        $stop = @($g.Left | Where-Object { -not $_.NotKnown -and (Test-SIRightsHolds -Since $_.StopsSince -Installed $Installed) })
         $hold = if ($stop.Count) { 'the update is held: {0} job(s) that work today would stop, because a right is missing ({1}); nothing was built or changed -- the next update tries again' -f @($stop.StopsJob | Select-Object -Unique).Count, (@($stop | ForEach-Object { '{0} for {1}' -f $_.Right, $_.Identity } | Select-Object -First 5) -join ', ') } else { '' }
         [pscustomobject]@{ Checked = $true; Given = $g.Given; Left = $g.Left; Hold = $hold; Lines = $g.Lines }
     } catch { & $none ((("$($_.Exception.Message)") -split "`n")[0]) }

@@ -34,6 +34,13 @@ public static partial class GuardReleaseText
     public static bool IsHandoff(GuardRelease r) => string.Equals(r.Kind, "sql-cmdb", StringComparison.OrdinalIgnoreCase);
     public static bool IsAssetProperties(GuardRelease r) => string.Equals(r.Kind, "asset-properties", StringComparison.OrdinalIgnoreCase);
 
+    /// A source that brought far fewer assets than last time ('asset-drop/&lt;collection&gt;/&lt;source&gt;/&lt;kind&gt;'), held until somebody accepts the number.
+    public static bool IsAssetDrop(GuardRelease r) => string.Equals(r.Kind, "asset-drop", StringComparison.OrdinalIgnoreCase);
+
+    /// ... of which the list of business services of the customer's own CMDB ('asset-drop/cmdb-import/&lt;source&gt;/&lt;services | links&gt;'): no asset, and no job of ours reads it.
+    public static bool IsCmdbImport(GuardRelease r) => IsAssetDrop(r) && (r.Connector ?? "").StartsWith("asset-drop/cmdb-import/", StringComparison.OrdinalIgnoreCase);
+    private static bool IsLinks(GuardRelease r) => (r.Connector ?? "").EndsWith("/links", StringComparison.OrdinalIgnoreCase);
+
     /// Where a vulnerability connector writes, in words: never the connector's id.
     public static string Target(string? kind) => (kind ?? "").ToLowerInvariant() switch
     {
@@ -72,6 +79,8 @@ public static partial class GuardReleaseText
                 : $"This run's CMDB hand-off ({Count(r.HeldCount, "configuration item", "configuration items", c)}) changed unusually much. Held so a broken collection doesn't reach ServiceNow.";
         if (IsAssetProperties(r))
             return $"The asset data from {Source(r)} changed by {(Num(r, "ChangePercent") is { } p ? N(Math.Abs(p), c) + " %" : "an unusual amount")}{(Num(r, "PreviousRows") is { } before ? $" ({N(before, c)} before, {N(r.HeldCount, c)} now)" : "")}. Held so a broken collection doesn't reach your CMDB.";
+        if (IsAssetDrop(r))
+            return $"{Source(r)}: {N(r.HeldCount, c)} now{(Num(r, "PreviousRows") is { } last ? $", {N(last, c)} last time" : "")}. Held because it isn't known whether the source was read whole; the missing ones stay as they were.";
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)}{(r.Assets > 0 ? " on " + Count(r.Assets, "device", "devices", c) : "")} would be marked as fixed in {Target(r.Kind)}. Held because that is unusually many at once.";
     }
 
@@ -85,6 +94,10 @@ public static partial class GuardReleaseText
             return $"ServiceNow imports this run's hand-off of {Count(r.HeldCount, "configuration item", "configuration items", c)} with its next import.";
         if (IsAssetProperties(r))
             return $"The new asset data from {Source(r)} ({Count(r.HeldCount, "object", "objects", c)}) goes to your CMDB and vulnerability system with the next run.";
+        if (IsCmdbImport(r))
+            return $"The lower number ({N(r.HeldCount, c)}) is accepted once, with the next import of your CMDB: " + (IsLinks(r) ? "the links between services and assets that it no longer lists are removed." : "the services that it no longer lists are retired.") + " A later drop is held again.";
+        if (IsAssetDrop(r))
+            return $"The lower number ({N(r.HeldCount, c)}) is accepted for this one source, once, with its next read: what it no longer lists is marked not seen, and retires after the usual days. A later drop is held again.";
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)} {(r.HeldCount == 1 ? "is" : "are")} marked as fixed in {Target(r.Kind)} with the next run -- only those that are still gone then.";
     }
 
@@ -93,5 +106,7 @@ public static partial class GuardReleaseText
         r.IsCollection ? "Nothing is lost: the next complete Risk Analysis is loaded as normal."
         : IsHandoff(r) ? "Nothing is lost: ServiceNow keeps importing the previous hand-off until a run is back within the limit."
         : IsAssetProperties(r) ? "Nothing is lost: the previous asset data of this source is used until a run is back within the limit."
+        : IsCmdbImport(r) ? "Nothing is lost: the services and their links stay as they were. Every import says it again until the list is whole."
+        : IsAssetDrop(r) ? "Nothing is lost: the missing assets keep their last known data, none is retired and none of their findings is closed. The run says it every night."
         : "Nothing is lost: the vulnerabilities stay open in your list exactly as they were.";
 }

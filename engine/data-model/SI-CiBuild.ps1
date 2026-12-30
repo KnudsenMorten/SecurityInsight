@@ -429,10 +429,14 @@ function Resolve-SICiField {
     if ($ownerOnly) { $Candidates = @(foreach ($c in $Candidates) { if ([string]$c.Provider -eq $CmdbOwner) { $c } }); if ($Candidates.Count -eq 0) { return $null } }
     $staleDays = 30
     if ($null -ne $Field.resolution.staleDays) { $staleDays = [double]$Field.resolution.staleDays }
+    $shape = [string](Get-SIItemValue $Field 'shape')
     $cands = New-Object System.Collections.Generic.List[object]
     foreach ($c in $Candidates) {
         $v = Get-SIItemValue $c.Record ([string]$Field.name)
         if (Test-SIValueEmpty $v) { if (-not ($v -is [bool])) { continue } }
+        # a list of one stays a list, in the form every reader of the field expects. A record keeps every such value as a list, so
+        # only the catalog can say that a field is one object (shape): that one stays the object
+        if ([string]$Field.type -eq 'dynamic' -and $shape -ne 'object' -and -not ($v -is [System.Collections.IList]) -and (Test-SIItemIsList $c.Record ([string]$Field.name))) { $v = [object[]]@(, $v) }
         $seen = ConvertTo-SIUtcOrNull (Get-SIItemValue $c.Record 'si_source_last_seen')
         $fresh = ($c.State -in 'active', 'frozen') -and ($null -ne $seen) -and ((($Now - $seen).TotalDays) -le $staleDays)
         $rank = [array]::IndexOf($authority, [string]$c.Provider)
@@ -559,7 +563,9 @@ function New-SICiDocument {
         $state = [string]$ls.State
         $p = [string](Get-SIItemValue $r 'si_provider')
         $key = [string](Get-SIItemValue $r 'si_record_key')
-        $native = $key; $i = $key.IndexOf(':'); if ($i -ge 0) { $native = $key.Substring($i + 1) }
+        # a record stored under a fingerprint carries its whole key along (ConvertFrom-SICiStoredRecord)
+        $native = [string](Get-SIItemValue $r 'si_record_key_whole'); if (-not $native) { $native = $key }
+        $i = $native.IndexOf(':'); if ($i -ge 0) { $native = $native.Substring($i + 1) }
         $lo = [pscustomobject][ordered]@{
                 provider = $p; type = [string](Get-SIItemValue $r 'si_record_type'); id = $native; record_key = $key
                 primary = $false; state = $state; last_seen = (ConvertTo-SIUtcOrNull (Get-SIItemValue $r 'si_source_last_seen'))

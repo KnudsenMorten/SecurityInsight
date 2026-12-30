@@ -90,13 +90,24 @@ public sealed class SqlAssetLifecycleStore : IAssetLifecycleStore
     // retire category (the CI build's Get-SICiRetireCategory, from its class, OS and Azure / identity type) gives its grace
     // period from the rules in force; "since" and "why" are the CI's own lifecycle evidence (si_lifecycle_since / _reason).
     // Retiring EARLY stays the existing action on cmdbsync.AssetLifecycle (keyed by the same CI key), unchanged.
-    private const string ListBody = """
+    // What an Admin retired early stands with the retired ones at once (@Early: the row of the action itself and its event): the CI
+    // takes it on the CMDB job's next run, and a decision must show at once. Only while no source saw the asset after it.
+    private const string EarlyRows = """
+OUTER APPLY (SELECT TOP (1) a.RetiredAt, N'retired early by an Admin: ' + ISNULL(a.RetireReason, N'') AS Why FROM cmdbsync.AssetLifecycle AS a
+             WHERE a.CiKey = c.CiId AND c.Lifecycle = N'not_seen' AND a.State = N'retired' AND (c.LastSeen IS NULL OR c.LastSeen <= a.RetiredAt)
+               AND EXISTS (SELECT 1 FROM cmdbsync.AssetLifecycleEvent AS v WHERE v.CiKey = a.CiKey AND v.Change = N'retired-early' AND v.Actor = a.RetiredBy)) AS e
+""";
+    private const string NoEarlyRows = "OUTER APPLY (SELECT CAST(NULL AS datetime2(3)) AS RetiredAt, CAST(NULL AS nvarchar(400)) AS Why) AS e";
+
+    private static readonly string ListBody = $"""
 SELECT 1 AS HasTable, COUNT_BIG(*) OVER () AS Total, c.CiId AS CiKey, c.Name, x.Category, c.Class AS Kind, c.LastSeen,
-       CASE WHEN c.Lifecycle = N'not_seen' THEN N'not-seen' ELSE N'retired' END AS State, x.Since AS StateChangedAt, x.Reason AS RetireReason,
+       CASE WHEN c.Lifecycle = N'not_seen' AND e.RetiredAt IS NULL THEN N'not-seen' ELSE N'retired' END AS State,
+       CASE WHEN e.RetiredAt IS NULL THEN x.Since ELSE CONVERT(datetime2(0), e.RetiredAt) END AS StateChangedAt, ISNULL(e.Why, x.Reason) AS RetireReason,
        CONVERT(bigint, ISNULL(c.OpenFindings, 0)) AS OpenFindings,
        (SELECT STRING_AGG(CAST(t.FindingKey AS nvarchar(max)), N', ') FROM (SELECT TOP (5) s.FindingKey FROM sidata.CiFindingState AS s
-         WHERE s.OwnerKey = c.CiId AND s.State <> N'closed' ORDER BY s.Severity, s.FindingKey) AS t) AS TopFindings
+         WHERE s.OwnerKey = c.CiId AND s.State <> N'closed' ORDER BY {SI.Management.Core.ProData.SeverityOrder.SqlRank("s.Severity")}, s.FindingKey) AS t) AS TopFindings
 FROM sidata.Ci AS c
+@Early
 CROSS APPLY (SELECT CASE WHEN ISJSON(c.DocJson) = 1 THEN TRY_CONVERT(datetime2(0), JSON_VALUE(c.DocJson, '$.si_lifecycle_since'), 127) END AS Since,
                     CASE WHEN ISJSON(c.DocJson) = 1 THEN LEFT(JSON_VALUE(c.DocJson, '$.si_lifecycle_reason'), 400) END AS Reason,
                     CASE WHEN c.Class = N'device' AND ISJSON(c.DocJson) = 1 AND LOWER(CONCAT(JSON_VALUE(c.DocJson, '$.si_azure_resource_type'), N'')) LIKE N'microsoft.compute/virtualmachines%' THEN N'azure-vm'
@@ -107,7 +118,8 @@ CROSS APPLY (SELECT CASE WHEN ISJSON(c.DocJson) = 1 THEN TRY_CONVERT(datetime2(0
                          WHEN c.Class = N'identity' THEN N'user'
                          WHEN c.Class = N'cloud_resource' THEN N'azure-resource'
                          ELSE N'other' END AS Category) AS x
-WHERE (@State = N'not_seen' AND c.Lifecycle = N'not_seen') OR (@State = N'retired' AND c.Lifecycle = N'retired' AND x.Since >= DATEADD(day, -@Days, SYSUTCDATETIME()))
+WHERE (@State = N'not_seen' AND c.Lifecycle = N'not_seen' AND e.RetiredAt IS NULL) OR (@State = N'retired' AND c.Lifecycle = N'retired' AND x.Since >= DATEADD(day, -@Days, SYSUTCDATETIME()))
+   OR (@State = N'retired' AND c.Lifecycle = N'not_seen' AND e.RetiredAt >= DATEADD(day, -@Days, SYSUTCDATETIME()))
 ORDER BY c.LastSeen, x.Since DESC, c.Name, c.CiId
 OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY
 OPTION (RECOMPILE)
@@ -124,7 +136,8 @@ OPTION (RECOMPILE)
     public static readonly string ListSql =
         "SET NOCOUNT ON;\n" +
         "IF OBJECT_ID(N'sidata.Ci') IS NULL OR OBJECT_ID(N'sidata.CiFindingState') IS NULL\n    SELECT 0 AS HasTable;\n" +
-        "ELSE\n    EXEC sp_executesql N'" + Quote(ListBody) + "', N'@Days int, @State nvarchar(16), @Skip int, @Take int', @Days = @Days, @State = @State, @Skip = @Skip, @Take = @Take;\n";
+        "ELSE IF OBJECT_ID(N'cmdbsync.AssetLifecycle') IS NOT NULL AND OBJECT_ID(N'cmdbsync.AssetLifecycleEvent') IS NOT NULL\n    EXEC sp_executesql N'" + Quote(ListBody.Replace("@Early", EarlyRows)) + "', N'@Days int, @State nvarchar(16), @Skip int, @Take int', @Days = @Days, @State = @State, @Skip = @Skip, @Take = @Take;\n" +
+        "ELSE\n    EXEC sp_executesql N'" + Quote(ListBody.Replace("@Early", NoEarlyRows)) + "', N'@Days int, @State nvarchar(16), @Skip int, @Take int', @Days = @Days, @State = @State, @Skip = @Skip, @Take = @Take;\n";
 
     /// How many CIs are active (the CI's own lifecycle; none = active) -- the count the CI list's default shows.
     public const string ActiveSql = """

@@ -81,7 +81,7 @@ WHERE r.CollectionId = {ThisCollection}
         new("RiskRemoved", "Risk removed", GridType.Number, GridFilter.Range),
         new("Tier", "Most critical tier", GridType.Tier, GridFilter.Values, SortSql: TierSort),
         new("Tier0Assets", "On Tier 0", GridType.Number, GridFilter.Range),
-        new("Effort", "Effort", Filter: GridFilter.Values),
+        new("Effort", "Effort", Filter: GridFilter.Values, SortSql: "CASE g.[Effort] WHEN N'Low' THEN 0 WHEN N'Moderate' THEN 1 WHEN N'High' THEN 2 END"),
         new("FixOwner", "Owner", Filter: GridFilter.Contains, Search: true),
         new("Department", "Department", Filter: GridFilter.Values),
         new("Status", "Status", Filter: GridFilter.Values),
@@ -176,6 +176,12 @@ WHERE ra.CollectionId = {ThisCollection} AND ra.AssetRank <= @Top AND ra.FixRank
     private static string WordSort(string col, IReadOnlyList<string> words) =>
         "CASE g.[" + col + "] " + string.Join(" ", words.Select((w, i) => $"WHEN N'{w}' THEN {i + 1}")) + " ELSE 99 END";
 
+    /// A key that is a severity, a rating or a CVSS band sorts by what it means, never by the alphabet; the other keys are names.
+    private static string? KeySort(string key, string col) => key switch
+    {
+        "Severity" => CollectionViewSql.SeverityRank(col), "Risk rating" => CollectionViewSql.RatingRank(col), "CVSS band" => CollectionViewSql.CvssBandRank(col), _ => null,
+    };
+
     /// The grouping a request names (an unknown or empty id = the default).
     public static SummaryGroupingDef GroupingOf(string? id) =>
         Groupings.FirstOrDefault(g => string.Equals(g.Id, id?.Trim(), StringComparison.OrdinalIgnoreCase)) ?? Groupings[0];
@@ -220,14 +226,14 @@ WHERE s.CollectionId = {ThisCollection} AND s.GroupingId = N'{g.Id}'
         for (var i = 0; i < g.Keys.Count; i++)
             cols.Add(g.Keys[i] == "Tier"
                 ? new($"K{i + 1}", g.Keys[i], GridType.Tier, GridFilter.Values, SortSql: $"CASE WHEN g.[K{i + 1}] = N'Unclassified' THEN 9 ELSE TRY_CONVERT(int, g.[K{i + 1}]) END")
-                : new($"K{i + 1}", g.Keys[i], Filter: GridFilter.Contains, Search: true, Hidden: g.Named && i == 0 && g.Id == "asset"));
+                : new($"K{i + 1}", g.Keys[i], Filter: GridFilter.Contains, Search: true, SortSql: KeySort(g.Keys[i], $"g.[K{i + 1}]"), Hidden: g.Named && i == 0 && g.Id == "asset"));
         if (g.Named) cols.Add(new("Title", g.Id == "asset" ? "Asset" : "Security recommendation", Filter: GridFilter.Contains, Search: true));
         if (report)
             cols.AddRange(
             [
                 new("Domain", "Security domain", Filter: GridFilter.Values, LateSql: LateOf("Domain")),
-                new("Category", "Category", Filter: GridFilter.Contains, Search: true, LateSql: LateOf("Category")),
-                new("Subcategory", "Subcategory", Filter: GridFilter.Contains, Search: true, LateSql: LateOf("Subcategory")),
+                new("Category", "Category", Filter: GridFilter.Values, Search: true, LateSql: LateOf("Category")),
+                new("Subcategory", "Subcategory", Filter: GridFilter.Values, Search: true, LateSql: LateOf("Subcategory")),
                 new("Severity", "Severity", Filter: GridFilter.Values, SortSql: WordSort("Severity", SeverityWords), LateSql: LateOf("Severity")),
                 new("RiskRating", "Risk rating", Filter: GridFilter.Values, SortSql: WordSort("RiskRating", RatingWords), LateSql: LateOf("RiskRating")),
             ]);

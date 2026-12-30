@@ -7,6 +7,7 @@
     Live 2026-11-12: a customer install's run was built on an endpoint run that ended 'success-partial' (#1223) and data out would have sent
     it to ServiceNow (the old hold only covered a FAILED step). Offline: the Log Analytics read is a fake.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }

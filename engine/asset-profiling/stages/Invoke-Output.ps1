@@ -262,6 +262,8 @@ function Write-SIClassificationToLogAnalytics {
         }
     })
     Write-SIInfo ('row builder: built {0} row(s) in {1:n1}s' -f $flat.Count, ([datetime]::UtcNow - $_rowStart).TotalSeconds)
+    # what the rows could not read, for the run's END record
+    if ($wantRows -and $RunContext.Engine -eq 'azure') { $Built['NotRead'] = @(Get-SIAzureSubscriptionTagsUnread) }
 
     # ---- v3: SI_AssetName UNIQUENESS -- the snapshot pass a row builder cannot be ----
     # 🔒 OPERATOR, 2026-08-28: "all assets must have a unique name and identifier. 100%", then
@@ -552,7 +554,7 @@ function Write-SIClassificationToLogAnalytics {
             $tok = Get-SIAzAccessToken -ResourceUrl 'https://management.azure.com/' -ErrorAction Stop
             $tokStr = if ($tok.Token -is [System.Security.SecureString]) {
                 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($tok.Token)
-                try { [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+                try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
             } else { [string]$tok.Token }
             $parts = $tokStr -split '\.'
             if ($parts.Length -eq 3) {
@@ -1418,6 +1420,7 @@ function Invoke-SIOutput {
         Stage       = 'Output'
         Count       = $records.Count
         SinkResults = $sinkResults
+        NotRead     = [string[]]@($(if ($built) { $built['NotRead'] }) | Where-Object { $_ })
         Summary     = ('{0} rows -> {1}/{2} sink(s) OK{3} [{4}]' -f $records.Count, $okCount, ($sinkResults.Count - $notWritten), $(if ($notWritten) { ', {0} not written (file outputs are not kept)' -f $notWritten } else { '' }), ($sinkLabels -join ' '))
     }
 }

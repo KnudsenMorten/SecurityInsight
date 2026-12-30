@@ -99,7 +99,13 @@ public sealed class IndexModel : PageModel
             Error = "The settings database could not be read: " + ViewerError.Text(ex);
             Query = SqlSettingsReader.SettingsSql;
         }
-        try { Installed = await _installed.ReadAsync(ct); }
+        try
+        {
+            var (record, garbled) = await _installed.ReadRecordAsync(ct);
+            Installed = record;
+            // a record that is no licence is told as that, never as "not recorded yet"
+            if (garbled) InstalledError = "what the updater job wrote down about it is damaged. The updater job writes it again tonight.";
+        }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the installed licence failed"); InstalledError = ViewerError.Text(ex); }
         try { Licence = await _licence.ReadAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "reading the licence request state failed"); LicenceError = ViewerError.Text(ex); }

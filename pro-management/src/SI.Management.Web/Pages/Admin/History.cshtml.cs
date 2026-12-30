@@ -34,7 +34,7 @@ public sealed class HistoryModel : PageModel
         [("1", "Last month"), ("3", "Last 3 months"), ("6", "Last 6 months"), ("13", "Last 13 months"), ("24", "Last 24 months"), ("all", "All time")];
     public const int PrintMax = 2000;
 
-    // ---- the legacy filter (deep links from Deviations, Settings, the CMDB): a name -> Target contains
+    // ---- the links "history" (Deviations, Settings, the CMDB): what was done to the thing of this name
     [BindProperty(SupportsGet = true)] public string? Name { get; set; }
     [BindProperty(SupportsGet = true)] public int Top { get; set; } = 200;
     [BindProperty(SupportsGet = true)] public string? Win { get; set; }
@@ -92,7 +92,7 @@ public sealed class HistoryModel : PageModel
     {
         var st = State = GridState(size);
         (FromUtc, ToUtc) = Range();
-        (Events, Total, Query) = await _trail.PageAsync(st, vis, FromUtc, ToUtc, ct);
+        (Events, Total, Query) = await _trail.PageAsync(st, vis, FromUtc, ToUtc, ct, Name);
         Changes = await _trail.ChangesAsync(Events.Where(e => e.RecordType == "event" && e.Changes > 0).Select(e => e.CorrelationId!), ct);
     }
 
@@ -127,7 +127,7 @@ public sealed class HistoryModel : PageModel
             await using (var w = new StreamWriter(file, new UTF8Encoding(true), 64 * 1024, leaveOpen: true))
             {
                 await w.WriteLineAsync(string.Join(",", ExportColumns));
-                await foreach (var r in _trail.AllAsync(st, vis, range.Item1, range.Item2, ct))
+                await foreach (var r in _trail.AllAsync(st, vis, range.Item1, range.Item2, ct, name: Name))
                 {
                     await w.WriteLineAsync(string.Join(",", Cells(r).Select(c => Findings.IndexModel.Csv(c is DateTime d ? d.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) : Convert.ToString(c, CultureInfo.InvariantCulture)))));
                     n++;
@@ -156,7 +156,7 @@ public sealed class HistoryModel : PageModel
             info.Filter("Time window", WindowText(range.Item1, range.Item2));
             info.Filter("Filter", filter);
             using var s = x.AddSheet("Audit trail", ExportColumns);
-            await foreach (var r in _trail.AllAsync(st, vis, range.Item1, range.Item2, ct))
+            await foreach (var r in _trail.AllAsync(st, vis, range.Item1, range.Item2, ct, name: Name))
             {
                 if (s.RowCount + 2 >= XlsxWriter.MaxRows) { info.Notes.Add("Excel's row limit was reached -- the CSV export carries every row."); break; }
                 s.WriteRow(Cells(r));
@@ -187,7 +187,7 @@ public sealed class HistoryModel : PageModel
             if (!await _trail.ExistsAsync(ct) || AuditTrailReader.Spec.Column(col) is not { Filter: GridFilter.Values or GridFilter.Tokens } c)
                 return new JsonResult(new { ok = false });
             var (from, to) = Range();
-            var counts = await _trail.ValueCountsAsync(GridState(null), vis, from, to, c.Key, ct);
+            var counts = await _trail.ValueCountsAsync(GridState(null), vis, from, to, c.Key, ct, Name);
             return new JsonResult(new { ok = true, column = c.Key, values = counts.Select(x => new { value = x.Value, n = x.N, text = Fmt.Int(x.N) }) });
         }
         catch (ArgumentException ex) { return new JsonResult(new { ok = false, message = ViewerError.Text(ex) }); }
@@ -203,8 +203,6 @@ public sealed class HistoryModel : PageModel
             var joined = string.Join("|", kv.Value.Where(v => !string.IsNullOrWhiteSpace(v)));
             if (joined.Length > 0) filters[kv.Key[2..]] = joined;
         }
-        // a deep link by name (Deviations, Settings, the CMDB): the target names it
-        if (!string.IsNullOrWhiteSpace(Name) && !filters.ContainsKey("Target")) filters["Target"] = Name.Trim();
         var dir = (string?)q["dir"];
         var req = new GridRequest
         {
@@ -244,6 +242,7 @@ public sealed class HistoryModel : PageModel
         var parts = new List<string> { "window " + Windows.First(w => w.Value == WindowValue).Label.ToLowerInvariant() };
         if (!string.IsNullOrWhiteSpace(From)) parts.Add("from " + From);
         if (!string.IsNullOrWhiteSpace(To)) parts.Add("to " + To);
+        if (!string.IsNullOrWhiteSpace(Name)) parts.Add("about " + Name.Trim());
         if (st.Search is { } s) parts.Add("search \"" + s + "\"");
         foreach (var f in st.Filters)
             parts.Add((AuditTrailReader.Spec.Column(f.Key)?.Label ?? f.Key) + ": " + (f.Values.Count > 0 ? string.Join(" or ", f.Values) : f.Text ?? (f.Low + ".." + f.High)));

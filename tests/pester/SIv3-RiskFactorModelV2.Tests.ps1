@@ -176,6 +176,11 @@ Describe '4. one row''s factors: once, on their side, with their impact' {
         $r.AssetImpact | Should -Be 4
         @($r.AssetTokens).Count | Should -Be 1
     }
+    It 'a publisher that is not verified counts once: the report''s own word and the factor of the asset are the same thing' {
+        $r = Measure-RARowFactors -AssetTokens @('UnverifiedPublisher', 'ClientSecret', 'NoOwner', 'publisher_not_verified', 'PublisherUnverified') -Map $script:Map
+        $r.AssetTokens | Should -Be @('PublisherUnverified', 'ClientSecret', 'NoOwner')
+        $r.AssetImpact | Should -Be (@('publisher_not_verified', 'has_secret', 'no_owner') | ForEach-Object { [int]$script:ById[$_].impact } | Measure-Object -Sum).Sum
+    }
     It 'an unknown report token keeps its column''s side and counts the report_scoped impact' {
         $r = Measure-RARowFactors -AssetTokens @('MultipleIPs') -VulnerabilityTokens @('DomainTakeoverPotential') -Map $script:Map
         $r.AssetImpact | Should -Be 1; $r.VulnerabilityImpact | Should -Be 1

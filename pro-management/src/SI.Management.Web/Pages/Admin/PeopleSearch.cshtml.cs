@@ -18,6 +18,6 @@ public sealed class PeopleSearchModel(IDirectoryNames names) : PageModel
         if (!User.IsAdmin()) return Forbid();
         if (!names.CanSearch) return AccessModel.DirectoryUnavailable("SecurityInsight's names are not available");
         var a = await names.PeopleSearchAsync(q ?? "", ct);
-        return a.Unavailable is { } why ? AccessModel.DirectoryUnavailable(why) : new JsonResult(AccessModel.PickerJson(a.Found));
+        return AccessModel.PickerAnswer(a);
     }
 }

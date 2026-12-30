@@ -83,7 +83,7 @@ Describe 'the thirteen views of sisupportread' -Tag 'database' {
         ($script:Views | Where-Object Name -eq 'asset_byname').Text | Should -Match "l\.RecordType IN \(N'device', N'azure_resource', N'child_resource', N'cmdb_ci', N'public_ip'\)" -Because 'a link to an identity record is never shown'
     }
     It 'carry their last-N limit inside the view (point 3 f); only the export view has none' {
-        $want = @{ asset_byname = 50; asset_sourcecounts = 200; vuln_byasset = 500; vuln_bycve = 200; collection_lastruns = 200; datahealth_current = 200; run_last = 500; finding_byasset = 500; finding_endpoint_pair = 501; collection_detailed = 60 }
+        $want = @{ asset_byname = 50; asset_sourcecounts = 200; vuln_byasset = 501; vuln_bycve = 200; collection_lastruns = 200; datahealth_current = 200; run_last = 501; finding_byasset = 501; finding_endpoint_pair = 501; collection_detailed = 60 }
         foreach ($k in $want.Keys) { ($script:Views | Where-Object Name -eq $k).Text | Should -Match ('rn <= {0}\b' -f $want[$k]) -Because $k }
         ($script:Views | Where-Object Name -eq 'vuln_bycve_export').Text | Should -Not -Match 'rn <='
         ($script:Views | Where-Object Name -eq 'run_last').Text | Should -Match 'TOP \(10\)' -Because 'the newest 10 runs'

@@ -294,7 +294,7 @@ Describe 'the faster join writes exactly what the join before wrote (release 3.1
         $n | Should -BeGreaterThan 5 -Because 'the proof is not empty'
     }
 }
-Describe 'every path at scale (on demand only)' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'every path at scale (on demand only)' -Tag 'Scale' {
     It 'a large install''s shape: every device''s whole inventory in the evidence, many CVE rows per vulnerable copy -- the same fields as the join before, and the time and memory of both' -Skip:(-not $env:SI_BENCH_SHAPE_DEVICES) {
         # run when SI_BENCH_SHAPE_DEVICES is set: that many devices, each with SI_BENCH_SOFTWARE software in its evidence (default 300, every
         # one of its inventory -- as the endpoint collection stores it) of SI_BENCH_COPY_PATHS paths (2), SI_BENCH_VULN of them
@@ -386,4 +386,4 @@ Describe 'every path at scale (on demand only)' -Tag 'Scale' {
         }
         (@($r).si_evidence_paths -join '') | Should -Not -Match 'more'
     }
-}
+} }

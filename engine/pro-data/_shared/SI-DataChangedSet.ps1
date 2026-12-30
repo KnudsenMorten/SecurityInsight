@@ -93,6 +93,10 @@ $script:SIDataChangedSet = [ordered]@{
     # settings that change it (their values; a setting not set counts as not set). The typing statement (#1318) and the
     # template set (cfg.Template + cfg.ItemOverride) are read on their own.
     BuildFolders  = @('data-model')
+    # files in those folders the build never reads: they count with ONE fixed value, whatever is in them, so that a new error text does not make
+    # every installation build all its data again. (errors: read by engine\_shared\SI-UplinkCauses.ps1, for the run record and the support
+    # reports, and by the web app for its texts. The value is the file as it was in 3.1.130 -- it must never change, a change of it is itself a full build everywhere)
+    NotOfTheBuild = @{ 'data-model/errors.locked.json' = 'D4958DDBB2D5B75E5D3984521AE7A976EF288B5E79897E14EC5CD1E9FAB47AD0' }
     BuildSettings = @('SI_Data_ParseAtInsert', 'ReportTemplate', 'RiskAnalysis_ReportTemplate_Default_Detailed', 'RiskAnalysis_ReportTemplate_Default_Summary')
     BuildPartNames = [ordered]@{ m = 'the data-model files (mappings, outputs, rules)'; y = 'the typing statement'; t = 'the template set'; s = 'the settings that change what the build writes' }
     # the hash's own rule (a change of the rule = another HashSet = a full build). fh2 (#1354): the row's writer left out
@@ -247,7 +251,8 @@ $script:SIDataChangedSetBuildPrint = $null
 function Get-SIDataChangedSetFilesPrint {
     <# The fingerprint of the files under -Folders (relative to -Root): SHA-256 over '<relative path, / separated, lower case>
        <SHA-256 of the file>' per file, ordinal order, line ends made one ('none' when there is no file). The same files give the
-       same print on every machine; a file added, removed, renamed or changed gives another. #>
+       same print on every machine; a file added, removed, renamed or changed gives another (a file of NotOfTheBuild: only when it is
+       added or removed). #>
     param([string]$Root = $script:SIDataChangedSetRoot, [string[]]$Folders = $script:SIDataChangedSet.BuildFolders)
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($fo in @($Folders)) {
@@ -255,6 +260,8 @@ function Get-SIDataChangedSetFilesPrint {
         if (-not [IO.Directory]::Exists($dir)) { continue }
         foreach ($f in [IO.Directory]::GetFiles($dir, '*', [IO.SearchOption]::AllDirectories)) {
             $rel = $f.Substring($Root.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/').ToLowerInvariant()
+            $fixed = $script:SIDataChangedSet.NotOfTheBuild[$rel]
+            if ($fixed) { $lines.Add(('{0} {1}' -f $rel, $fixed)); continue }
             $txt = ([IO.File]::ReadAllText($f)).Replace("`r`n", "`n")
             $lines.Add(('{0} {1}' -f $rel, (Get-SIDataChangedSetSha -Text $txt)))
         }

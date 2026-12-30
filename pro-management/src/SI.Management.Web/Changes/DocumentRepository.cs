@@ -58,8 +58,19 @@ COMMIT;
 SELECT N'Saved' AS Outcome;
 """;
 
+    public const string ShippedReportsSql = """
+IF OBJECT_ID(N'cfg.Template') IS NOT NULL
+SELECT SUBSTRING(ItemKey, 8, 256) AS ReportName
+FROM cfg.Template
+WHERE Kind = N'rareport' AND ItemKey LIKE N'report/%' AND RetiredAt IS NULL;
+""";
+
     private readonly ISqlExecutor _sql;
     public DocumentRepository(ISqlExecutor sql) => _sql = sql;
+
+    /// The reports we ship, also one that found nothing in the last run.
+    public async Task<IReadOnlyList<string>> ShippedReportsAsync(CancellationToken ct) =>
+        (await _sql.QueryAsync(ShippedReportsSql, new Dictionary<string, object?>(), ct)).Select(r => r.Str("ReportName") ?? "").Where(n => n.Length > 0).ToList();
 
     private static DocumentRow Map(SqlRow r) => new(r.Str("Kind") ?? "", r.Str("DocKey") ?? "", r.Str("Body") ?? "", r.Date("UpdatedAt"), r.Str("UpdatedBy"), r.Long("Version") ?? 0);
 

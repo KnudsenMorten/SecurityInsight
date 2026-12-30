@@ -111,7 +111,7 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
         Guid.TryParse(configured?.Trim(), out var g) && g != Guid.Empty ? g.ToString() : null;
 
     /// The tooltip when no ring is known at all -- it says how to set one.
-    public const string NoRingDetail = "No update ring is recorded for this install. An admin sets it on the Settings page: \"Update ring\" (0 development, 1 internal, 2 early release, 3 broad). The updater also records it on its next run.";
+    public const string NoRingDetail = "No update ring is recorded for this install. Pro: Invardia sets it, and the updater records it on its next run. Community: an admin sets it on the Settings page, \"Update ring\" (2 early release, 3 broad).";
 
     /// UPDATE RING (#308): the ring the updater last updated by (its state) > the ring recorded with the install
     /// (cfg.InstallState 'Ring', written at install time) > the admin's setting SI_UpdateRing. "not recorded" only when
@@ -136,6 +136,7 @@ public sealed class HeaderContext(ISettingsStoreReader settings, UpdateStateRead
         {
             var how = recorded.Source switch
             {
+                "record" => " (from Invardia's record)",
                 "setting" => " (from the Update ring setting)",
                 "resource-group" => " (from the install's resource-group name)",
                 "updater" => " (by the updater)",

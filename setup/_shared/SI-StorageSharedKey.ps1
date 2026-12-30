@@ -87,15 +87,20 @@ function Get-SIStorageSharedKeyBlockers {
         PURE. Why shared-key access must NOT be switched off yet: one row per finding, @{ Target; Why; Fix }. Empty = safe.
           -KeyTraffic   ConvertFrom-SIStorageTransactionMetrics output; $null = the metrics could not be read (a blocker:
                         nothing proves the account key is unused).
-          -Jobs         Container Apps jobs (ARM JSON); only the ones that use the account are looked at.
-          -RoleAssignments  role assignments at the account's scope and above (ARM JSON, $filter=atScope()).
+          -Jobs         Container Apps jobs (ARM JSON); only the ones that use the account are looked at. $null = the list could not
+                        be read (a blocker: a job may still need the key). An empty list = there are none.
+          -RoleAssignments  role assignments at the account's scope and above (ARM JSON, $filter=atScope()). $null = not read (a
+                        blocker, said once instead of as a missing role per job).
+          -JobsWhy / -RolesWhy  what Azure answered when the list could not be read.
     #>
     param(
         [Parameter(Mandatory)][string]$AccountName,
         [AllowNull()][hashtable]$KeyTraffic,
         [int]$Days = 7,
-        [object[]]$Jobs = @(),
-        [object[]]$RoleAssignments = @()
+        [AllowNull()][AllowEmptyCollection()][object[]]$Jobs = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]]$RoleAssignments = @(),
+        [AllowEmptyString()][string]$JobsWhy = '',
+        [AllowEmptyString()][string]$RolesWhy = ''
     )
     $out = New-Object System.Collections.Generic.List[object]
     $add = { param($t, $w, $f) $out.Add([pscustomobject]@{ Target = $t; Why = $w; Fix = $f }) }
@@ -115,7 +120,15 @@ function Get-SIStorageSharedKeyBlockers {
         }
     }
 
-    # 2. Every Container Apps job that uses the account.
+    # 2. Every Container Apps job that uses the account. A list that could not be read is not an empty one.
+    if ($null -eq $Jobs) {
+        & $add $AccountName ('the list of Container Apps jobs could not be read{0}, so a job may still need the key' -f $(if ($JobsWhy) { ' (' + $JobsWhy + ')' } else { '' })) `
+            'sign in with an account that has Reader on the subscription, and run again'
+    }
+    if ($null -eq $RoleAssignments) {
+        & $add $AccountName ('the rights on the storage account could not be read{0}, so nobody knows whether the jobs can do without the key' -f $(if ($RolesWhy) { ' (' + $RolesWhy + ')' } else { '' })) `
+            'sign in with an account that has Reader on the storage account, and run again'
+    }
     $retiredEnv = @(Get-SIRetiredSettingNames | ForEach-Object { ([string]$_ -replace '_', '').ToUpperInvariant() })
     foreach ($j in @(Get-SIStorageAccountJobs -Jobs $Jobs -AccountName $AccountName)) {
         $jn = [string]$j.name
@@ -128,7 +141,7 @@ function Get-SIStorageSharedKeyBlockers {
             }
         }
         foreach ($s in @(Get-SIRetiredJobSecretNames -Job $j)) {
-            & $add $jn ('the job still carries the storage-key secret ''{0}'' of an older release' -f $s) 'run Bootstrap-ContainerAppJob.ps1 again: it moves the job to the current release and removes the secret'
+            & $add $jn ('the job still carries the storage-key secret ''{0}'' of an older release' -f $s) 'run Bootstrap-ContainerAppJob.ps1 again: it removes the secret'
         }
         foreach ($c in @($j.properties.template.containers | Where-Object { $_ })) {
             foreach ($e in @($c.env | Where-Object { $_ })) {
@@ -139,7 +152,7 @@ function Get-SIStorageSharedKeyBlockers {
         }
         # The identity the engine signs in as (the managed identity's principal, or the app's object id).
         $principal = Get-SIJobEnvValue -Job $j -Name 'SI_SPN_OBJECTID'
-        if ([string]::IsNullOrWhiteSpace($principal)) { continue }
+        if ([string]::IsNullOrWhiteSpace($principal) -or $null -eq $RoleAssignments) { continue }
         $held = @($RoleAssignments | Where-Object { $_ -and [string]$_.properties.principalId -ieq $principal } |
                   ForEach-Object { ([string]$_.properties.roleDefinitionId -split '/')[-1].ToLowerInvariant() })
         foreach ($role in $script:SIStorageDataRoleIds.Keys) {

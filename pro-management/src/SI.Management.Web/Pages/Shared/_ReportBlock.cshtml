@@ -7,7 +7,7 @@
     <h2 id="kf-@Model.Key">@Model.Title</h2>
     @if (Model.Unavailable is not null)
     {
-        <p class="hint" data-kf-unavailable>@Model.Unavailable</p>
+        <p class="hint" data-kf-unavailable>@SI.Management.Web.Collection.HeldRun.Show(Model.Unavailable)</p>
     }
     else
     {

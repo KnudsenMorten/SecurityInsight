@@ -31,6 +31,7 @@
     { "slug": "side-by-side",               "title": "SecurityInsight 3 beside 2.2",       "order": 19, "file": "side-by-side.md" },
     { "slug": "remediation-tasks",          "title": "Remediation tasks",                  "order": 20, "file": "remediation-tasks.md" },
     { "slug": "protection-score",           "title": "The protection score",               "order": 21, "file": "protection-score.md" },
-    { "slug": "ai",                         "title": "AI in SecurityInsight",              "order": 22, "file": "ai.md" }
+    { "slug": "ai",                         "title": "AI in SecurityInsight",              "order": 22, "file": "ai.md" },
+    { "slug": "remove",                     "title": "Remove SecurityInsight",             "order": 23, "file": "remove.md" }
   ]
 }

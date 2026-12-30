@@ -22,6 +22,7 @@ BeforeAll {
     $script:RaDir  = Join-Path $script:SIRoot 'engine\risk-analysis'
     . (Join-Path $script:RaDir '_shared\RA-RiskScore.ps1')
     . (Join-Path $script:RaDir '_shared\RA-AutoBucketing.ps1')
+    . (Join-Path $script:RaDir '_shared\RA-ExcludeLists.ps1')
     # SCRIPT scope, never global: a global stub outlives this file in the gate's single process and
     # once silenced the Trend suite's output. The functions under test are dot-sourced into this same
     # scope, so they still resolve it.

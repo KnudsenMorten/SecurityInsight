@@ -110,6 +110,7 @@ function Invoke-Hunting([string]$Kql) {
     $r = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -Headers $headers -ContentType 'application/json' -Body $body
     @($r.results)
 }
+. ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'engine', '_shared', 'SI-OutboundTrust.ps1'))   # Test-SINextPage
 function Read-GraphIds([string]$Url) {
     $ids = New-Object System.Collections.Generic.List[string]
     $u = 'https://graph.microsoft.com/v1.0' + $Url
@@ -117,6 +118,7 @@ function Read-GraphIds([string]$Url) {
         $r = Invoke-RestMethod -Method Get -Uri $u -Headers $headers
         foreach ($v in @($r.value)) { if ($v.id) { $ids.Add(([string]$v.id).ToLowerInvariant()) } }
         $u = $r.'@odata.nextLink'
+        if ($u) { $pageWhy = Test-SINextPage -Next $u -Asked 'https://graph.microsoft.com/'; if ($pageWhy) { throw $pageWhy } }
     }
     $ids
 }

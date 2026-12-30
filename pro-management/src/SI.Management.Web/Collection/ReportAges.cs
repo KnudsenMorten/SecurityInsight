@@ -12,7 +12,7 @@ public sealed class WebReportAges(IPublishedRunNotices runs, IPartialCollections
     {
         var run = await runs.CurrentAsync(ct);
         var (known, m) = await marks.ReadAsync(ct);
-        return new(known, !run.Unread && (run.ShownTime is null || run.ShownId is not null), run.ShownId, run.ShownTime, m);
+        return new(known, !run.Unread && (run.ShownTime is null || run.ShownId is not null), run.ShownId, run.ShownTime, m) { CiCopiesUpdating = run.CiCopiesUpdating };
     }
 }
 
@@ -96,9 +96,9 @@ public static class ReportAgeView
 
     /// The age for an export of <paramref name="collectionId"/> (null = what the page shows); null when there is nothing to add.
     public static async Task<ReportAge?> ExportAsync(string? collectionId, CancellationToken ct) =>
-        Current is { } http && await OfAsync(http, collectionId, ct) is { Quiet: false } age ? age : null;
+        Current is { } http && await OfAsync(http, collectionId, ct) is { NothingToSay: false } age ? age : null;
 
     /// The age of a collection outside a request (the mails, the presentation): every report counts.
     public static async Task<ReportAge?> OfAsync(IServiceProvider? services, string? collectionId, CancellationToken ct) =>
-        services?.GetService(typeof(IReportAgeSource)) is IReportAgeSource s && ReportAge.For(await s.ReadAsync(ct), collectionId) is { Quiet: false } age ? age : null;
+        services?.GetService(typeof(IReportAgeSource)) is IReportAgeSource s && ReportAge.For(await s.ReadAsync(ct), collectionId) is { NothingToSay: false } age ? age : null;
 }

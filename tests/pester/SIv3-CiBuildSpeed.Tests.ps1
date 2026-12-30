@@ -23,6 +23,7 @@
     saying so, where there is none.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:IsPwsh = $PSVersionTable.PSVersion.Major -ge 7
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
@@ -128,7 +129,7 @@ Describe 'The CI build is faster than before on the same CIs (a generous bound)'
         $script:NewSeconds | Should -BeLessThan ($script:OldSeconds * 0.8)
     }
 }
-Describe 'The CI build at a large install''s size (on demand only)' -Tag 'Scale' -Skip:(-not $script:IsPwsh -or -not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'The CI build at a large install''s size (on demand only)' -Tag 'Scale' -Skip:(-not $script:IsPwsh -or -not $script:HasSql) {
     It 'builds ~77,000 CIs from ~94,000 records and says how long each stage took' {
         $out = Join-Path ([IO.Path]::GetTempPath()) ('ci-scale-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
         & (Join-Path $script:SIRoot 'tests\fixtures\ci-perf\Measure-SICiBuildScale.ps1') -SIRoot $script:SIRoot -Scale 1 -Cpus 2 -OutFile $out
@@ -137,4 +138,4 @@ Describe 'The CI build at a large install''s size (on demand only)' -Tag 'Scale'
         $r.Build.Failed | Should -BeFalse
         [int]$r.Build.CiCount | Should -BeGreaterThan 70000
     }
-}
+} }

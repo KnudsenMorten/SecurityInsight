@@ -54,10 +54,12 @@ function Get-SIContentHash {
 # The schema is additive-only (no key change), so a LONG identifier value is stored as its SHA-256 instead. The decision
 # depends on the value alone, so the same identifier is the same stored value on every record (the grouping compares
 # equality only), and the readers that match a plain value against the table hash it the same way
-# (Get-SIRecordIdValueSqlExpr). A record whose key is still too long is written without that identifier, with a warning,
-# instead of failing the batch.
+# (Get-SIRecordIdValueSqlExpr). A record whose key leaves no room for ANY of its identifiers is stored under a fingerprint of
+# its key (Get-SIRecordStoredKey): without an identifier it never became an asset. A record that has room for one keeps its
+# key; an identifier of it that does not fit is left out, with a warning that names the record.
 $script:SIRecordIdValueMaxChars = 128
 $script:SIRecordIdKeyMaxBytes = 900
+$script:SIRecordIdTypeMaxChars = 40   # sidata.RecordIdentifier.IdType
 
 function ConvertTo-SIRecordIdValue {
     <# PURE. The stored form of an identifier value: the value (lower-cased), or 'sha256:' + the lower-case hex SHA-256 of its
@@ -69,6 +71,29 @@ function ConvertTo-SIRecordIdValue {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { return ('sha256:' + (([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::Unicode.GetBytes($v))) -replace '-', '').ToLowerInvariant())) }
     finally { $sha.Dispose() }
+}
+
+function Get-SIRecordStoredKey {
+    <#
+        PURE. The key a record is stored under (sidata.CiRecord.RecordKey, 450 characters): its own key -- or, when that is too
+        long to hold one single identifier of the record beside it, '<provider>:sha256:<hex>', the fingerprint of the whole id
+        (ConvertTo-SIRecordIdValue: the same id gives the same key on every run, two ids never the same one). The whole key
+        stays in the record's document (si_record_key). A key that has always worked is never changed. A SQL reader that joins
+        a whole id to a record key asks for both forms (Get-SIRecordIdValueSqlExpr).
+    #>
+    param([AllowNull()][string]$Key, [Parameter(Mandatory)]$Record, [hashtable]$TypeMap)
+    if (2 * ($Key.Length + $script:SIRecordIdTypeMaxChars + $script:SIRecordIdValueMaxChars) -le $script:SIRecordIdKeyMaxBytes) { return $Key }
+    if (2 * $Key.Length -le $script:SIRecordIdKeyMaxBytes) {
+        if ($null -eq $TypeMap) { $TypeMap = Get-SICiLedgerTypeMap }
+        $n = 0
+        foreach ($i in (Get-SIRecordIdentifiers -Record $Record -TypeMap $TypeMap)) {
+            $n++
+            if (2 * ($Key.Length + ([string]$i.Type).Length + (ConvertTo-SIRecordIdValue ([string]$i.Value)).Length) -le $script:SIRecordIdKeyMaxBytes) { return $Key }
+        }
+        if ($n -eq 0) { return $Key }
+    }
+    $at = $Key.IndexOf(':')
+    $Key.Substring(0, $at + 1).ToLowerInvariant() + (ConvertTo-SIRecordIdValue $Key.Substring($at + 1))
 }
 
 function Get-SIRecordIdValueSqlExpr {
@@ -94,14 +119,15 @@ function ConvertTo-SIRecordSqlItems {
     # two rows' columns, and only that row's identifiers
     $last = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::OrdinalIgnoreCase)
     $all = @($Rows)
+    $stored = New-Object 'string[]' $all.Count
     for ($n = 0; $n -lt $all.Count; $n++) {
         if ($null -eq $all[$n]) { continue }
-        $k = [string](Get-SIItemValue $all[$n] 'si_record_key'); if ($k) { $last[$k] = $n }
+        $k = [string](Get-SIItemValue $all[$n] 'si_record_key'); if ($k) { $stored[$n] = Get-SIRecordStoredKey -Key $k -Record $all[$n] -TypeMap $TypeMap; $last[$stored[$n]] = $n }
     }
     for ($n = 0; $n -lt $all.Count; $n++) {
         $r = $all[$n]
         if ($null -eq $r) { continue }
-        $key = [string](Get-SIItemValue $r 'si_record_key')
+        $key = $stored[$n]
         if (-not $key -or $last[$key] -ne $n) { continue }
         $complete = Get-SIItemValue $r 'si_collection_complete'
         $recs.Add([ordered]@{
@@ -116,7 +142,9 @@ function ConvertTo-SIRecordSqlItems {
         foreach ($i in (Get-SIRecordIdentifiers -Record $r -TypeMap $TypeMap)) {
             $iv = ConvertTo-SIRecordIdValue ([string]$i.Value)
             if (2 * ($key.Length + ([string]$i.Type).Length + $iv.Length) -gt $script:SIRecordIdKeyMaxBytes) {
-                $script:SIRecordIdTooLong++
+                if ($null -eq $script:SIRecordIdTooLong) { $script:SIRecordIdTooLong = New-Object System.Collections.Generic.List[string] }
+                $nm = [string](Get-SIItemValue $r 'si_asset_name'); if (-not $nm) { $nm = $key }
+                $script:SIRecordIdTooLong.Add(('{0} ({1})' -f $nm, [string]$i.Type))
                 continue
             }
             $ids.Add([ordered]@{ RecordKey = $key; IdType = [string]$i.Type; IdValue = $iv; SeenAt = $Now.ToUniversalTime().ToString('o') })
@@ -325,8 +353,18 @@ function Write-SIRecordsToSql {
     $items = $null
     $attempt = 0; $why = $null
     $pinned = @()
+    # A record without its collection time can't be stored (the table needs one), and it took its whole batch with it. It is left out
+    # and named, before the pins are chosen; it counts as failed, so the collection is not called complete and nothing is shown as gone.
+    $noTime = @(foreach ($r0 in $Rows) { if ($null -ne $r0 -and -not "$(Get-SIItemValue $r0 'si_collection_time')".Trim() -and [string](Get-SIItemValue $r0 'si_record_key')) { $r0 } })
+    if ($noTime.Count) {
+        $names = @($noTime | Select-Object -First 5 | ForEach-Object { $nm = [string](Get-SIItemValue $_ 'si_asset_name'); if ($nm) { $nm } else { [string](Get-SIItemValue $_ 'si_record_key') } }) -join ', '
+        if ($noTime.Count -gt 5) { $names += ' and {0} more' -f ($noTime.Count - 5) }
+        $Rows = @(foreach ($r0 in $Rows) { if ($null -ne $r0 -and "$(Get-SIItemValue $r0 'si_collection_time')".Trim()) { $r0 } })
+        Write-Warning ('records: {0} record(s) could not be written to the database, because the time they were collected is missing: {1}. They keep their last good state; the other {2} record(s) of this batch go on. The next run writes them again.' -f $noTime.Count, $names, $Rows.Count)
+        if ($Close) { $Close.Failed = [int]$Close.Failed + $noTime.Count }
+    }
     try {
-        $script:SIRecordIdTooLong = 0
+        $script:SIRecordIdTooLong = New-Object System.Collections.Generic.List[string]
         if ($Close) { $pinned = @(Set-SIRecordFeedPins -Rows $Rows -Close $Close | Where-Object { $null -ne $_ }) }
         $changedKeys = $null
         try {
@@ -343,10 +381,12 @@ function Write-SIRecordsToSql {
             if ($null -ne $changedKeys) { $items.Identifiers = @($items.Identifiers | Where-Object { $changedKeys.Contains([string]$_.RecordKey) }) }
         }
         finally { foreach ($pr in $pinned) { $pr.si_collection_complete = $true } }   # the rows themselves are handed on unchanged
-        if ($script:SIRecordIdTooLong -gt 0) {
-            Write-Warning ('records: {0} identifier(s) left out -- their record key is too long for the identifier index (900 bytes); those records are kept and grouped by their other identifiers.' -f $script:SIRecordIdTooLong)
+        if ($script:SIRecordIdTooLong.Count -gt 0) {
+            $tl = @($script:SIRecordIdTooLong | Select-Object -First 5) -join ', '
+            if ($script:SIRecordIdTooLong.Count -gt 5) { $tl += ' and {0} more' -f ($script:SIRecordIdTooLong.Count - 5) }
+            Write-Warning ('records: {0} identifier(s) left out, because the id of their record is too long to store them beside it: {1}. These records are kept and become assets by their other identifiers. Nothing to do.' -f $script:SIRecordIdTooLong.Count, $tl)
         }
-        if ($items.Records.Count -eq 0) { return [pscustomobject]@{ Seen = 0; Changed = 0; Identifiers = 0; Failed = 0 } }
+        if ($items.Records.Count -eq 0) { return [pscustomobject]@{ Seen = 0; Changed = 0; Identifiers = 0; Failed = $noTime.Count } }
         $p = @{ r = (ConvertTo-SIJsonArray $items.Records); i = (ConvertTo-SIJsonArray $items.Identifiers) }
         # A DEADLOCK OR A LOCK TIMEOUT IS WRITTEN AGAIN (record-deadlock, 2026-10-26: 3,632 of 36,011 records of a run were
         # lost to two 1205s). The statement is safe to rerun: it rolled back in full. Any other failure, or the last attempt,
@@ -386,14 +426,14 @@ function Write-SIRecordsToSql {
         $of = ''; if ($What) { $of = ' of ' + $What }
         if ($older -gt 0) { Write-Host ('[INFO] records: {0} record(s){1} were not changed: a newer collection already wrote them.' -f $older, $of) }
         if ($stale -gt 0) { Write-Host ('[INFO] records: {0} record(s){1} were changed by another collection while this one was written -- not stamped with this collection''s time; written again with their whole content.' -f $stale, $of) }
-        [pscustomobject]@{ Seen = (& $num $row 'Seen'); Changed = ((& $num $row 'Changed') + $changed2); Identifiers = ((& $num $row 'Identifiers') + $ids2); Older = $older; Stale = $stale; Failed = 0 }
+        [pscustomobject]@{ Seen = (& $num $row 'Seen'); Changed = ((& $num $row 'Changed') + $changed2); Identifiers = ((& $num $row 'Identifiers') + $ids2); Older = $older; Stale = $stale; Failed = $noTime.Count }
     } catch {
         $n = 0; if ($items) { $n = @($items.Records).Count }
         $tries = ''; if ($why -and $attempt -gt 1) { $tries = (' -- FAILED after {0} attempts, the last a {1}' -f $attempt, $why) }
         $where = ''; if ($What) { $where = ' of ' + $What }
         Write-Warning ('records: {0} record(s){1} could not be written to the database{2} -- {3}. The next run writes them again.' -f $n, $where, $tries, $_.Exception.Message)
         if ($Close) { $Close.Failed = [int]$Close.Failed + [Math]::Max(1, $n) }
-        [pscustomobject]@{ Seen = 0; Changed = 0; Identifiers = 0; Failed = $n }
+        [pscustomobject]@{ Seen = 0; Changed = 0; Identifiers = 0; Failed = ($n + $noTime.Count) }
     }
 }
 
@@ -420,7 +460,18 @@ function New-SIRecordFeedClose {
     # Get-SIRecordShortReads). Kept in memory and in the hand-over of a close published by several processes; nothing of it
     # is written to the database.
     [pscustomobject]@{ Engine = ([string]$Engine).Trim().ToLowerInvariant(); Pins = (New-Object System.Collections.Generic.List[string])
-                       Feeds = @{}; Incomplete = @{}; Failed = 0; PinFeed = @{}; Expected = @{} }
+                       Feeds = @{}; Incomplete = @{}; Failed = 0; PinFeed = @{}; Expected = @{}; Asked = @{} }
+}
+
+function Add-SIRecordFeedCloseAsked {
+    <# The sources (providers) that answered this run without a failure, onto the close: one of them that brought nothing at all is named
+       the first time it happens (Write-SIRecordMissingFeeds). -Pulls: the capture state's Pulls. Never throws. #>
+    param([Parameter(Mandatory)]$Close, $Pulls)
+    try {
+        if ($null -eq $Pulls) { return }
+        if (-not $Close.PSObject.Properties['Asked'] -or $null -eq $Close.Asked) { $Close | Add-Member -NotePropertyName Asked -NotePropertyValue @{} -Force }
+        foreach ($p in @($Pulls.Values)) { if ($p -and $p.Complete -and -not [string]$p.Code) { $Close.Asked[([string]$p.Provider).Trim().ToLowerInvariant()] = $true } }
+    } catch { Write-Verbose ('records: the sources of this run could not be added to the close -- {0}' -f $_.Exception.Message) }
 }
 
 function Add-SIRecordFeedCloseExpected {
@@ -458,6 +509,7 @@ function Set-SIRecordFeedPins {
         if ($null -eq $r) { continue }
         $key = [string](Get-SIItemValue $r 'si_record_key')
         if (-not $key) { continue }
+        $key = Get-SIRecordStoredKey -Key $key -Record $r   # the pins are closed by the key they are stored under
         $feed = Get-SIRecordFeed $r
         $c = Get-SIItemValue $r 'si_collection_complete'
         if ($null -ne $c -and -not ($c -eq $true -or "$c" -match '^(?i)(true|1)$')) { $Close.Incomplete[$feed] = $true; continue }
@@ -527,7 +579,13 @@ SELECT @n AS Closed, @feeds AS Feeds;
 #                      run goes on. When the NEXT complete collection of that feed shows the same level (within the
 #                      limit of the dropped level) the drop is accepted by itself -- a real mass deletion needs no person
 #                      and costs one run. Back to normal instead = the drop never took effect.
-#   accept             the records are taken as they came; the guard only reports.
+#                      Only when the source said BOTH times that it was read whole (its own count beside the rows, see below):
+#                      without that word nobody knows whether the short list is the whole one, and it stays held however often
+#                      it comes -- the text names the day of the last good collection, the run ends partly succeeded every
+#                      night, and a SuperAdmin's release on the Guards page (one source, once: Resolve-SIRecordDropReleases) is
+#                      a person's way to say that it is right. Earlier numbers that can't be read = not known = held.
+#   accept             the records are taken at once -- only when the source said that it was read whole (owner 2026-12-29).
+# The guard's switch decides about the mail only: a drop is held whatever it says.
 # THE SOURCE'S OWN COUNT (#1602, fix request 7e1408a4: one install's device feed was held 10 times, 4,868 -> 2,200, because
 # a device READ stopped early). Where a reader can read the source's count beside its rows (Entra ID's /devices/$count, the
 # Exposure Management node counts), a read short of it -- beyond the larger of 10 and 1 % of the count -- is NOT complete:
@@ -536,7 +594,8 @@ SELECT @n AS Closed, @feeds AS Feeds;
 # customer's choice above keeps its meaning (a count from the same query as the rows, or read after them, proves no asset
 # gone); it only names the source and its numbers in the check's words.
 # One event per drop: the first collection that drops raises it; the collections that follow while it is unconfirmed do not.
-# A collection published by several processes at once (scheduled shards) is not judged: each sees only its own part.
+# A collection published by several processes at once (scheduled shards) is not judged: each sees only its own part. It is
+# not called whole either: what it does not list stays as it was, and the run and the page say that it was not judged.
 $script:SIRecordDropMinRecords = 20
 $script:SIRecordDropGuardId = 'collection.source.asset-drop'
 # A FEED SEVERAL STEPS WRITE IS JUDGED ONLY BY THE STEP THAT WRITES IT WHOLE. Every collection step reads the Exposure
@@ -547,6 +606,15 @@ $script:SIRecordDropGuardId = 'collection.source.asset-drop'
 # is a subset of the owner's (same record keys), so the owner's close always sees the whole feed; the others do not judge it.
 $script:SIRecordFeedOwner = @{ 'eg|azure_resource' = 'azure'; 'eg|public_ip' = 'azure'; 'eg|device' = 'endpoint'
                                'eg|user' = 'identity'; 'eg|service_principal' = 'identity' }
+
+function Get-SIRecordCloseWriters {
+    <# How many processes write and close this collection at once. A close that holds the WHOLE collection (Judge = $true: every part's
+       records were handed over and published once) is one, whatever number of parts the job was given (SI_SHARD_COUNT). #>
+    param([Parameter(Mandatory)]$Close)
+    if ($Close.PSObject.Properties['Judge'] -and $Close.Judge) { return 1 }
+    $sc = 0; if (-not [int]::TryParse([string][Environment]::GetEnvironmentVariable('SI_SHARD_COUNT'), [ref]$sc)) { $sc = 1 }
+    [Math]::Max(1, $sc)
+}
 
 function Test-SIRecordFeedJudgedBy {
     <# PURE. Whether the collection step -Engine judges the feed (provider|record type): its owner does, a step that writes
@@ -570,13 +638,15 @@ function Get-SIRecordDropSettings {
 function Get-SIRecordFeedDropVerdict {
     <#
         PURE. One feed's collection against its history. -Now: its record count; -History: its earlier collections, NEWEST
-        FIRST (@{ Records; State }: good | drop | held). Returns @{ Action; Drop; Baseline; ChangePercent; Event; Confirmed }:
+        FIRST (@{ Records; State; Whole }: good | drop | held). -Whole: the source said that this collection is all it has. Returns @{ Action; Drop; Baseline; ChangePercent; Event; Confirmed }:
           take    not a drop (or nothing to compare with, or a feed too small to judge) -- taken as it came;
           hold    a drop under 'confirm': the last good collection is kept (Event = $true only for the FIRST such collection);
-          accept  a drop that is taken: under 'accept' at once (Event = $true, it only reports), or under 'confirm' because
-                  the collection before it was a drop at the same level (Confirmed = $true, no event).
+          accept  a drop that is taken: under 'accept' at once when the source said that it was read whole (Event = $true, it
+                  only reports; owner 2026-12-29: never on data nobody called whole), or under 'confirm' because
+                  the collection before it was a drop at the same level and the source said both times that it was read
+                  whole (Confirmed = $true, no event).
     #>
-    param([int]$Now, [AllowEmptyCollection()][object[]]$History = @(), [int]$Percent = 30, [int]$MinRecords = 20, [string]$Action = 'confirm')
+    param([int]$Now, [AllowEmptyCollection()][object[]]$History = @(), [int]$Percent = 30, [int]$MinRecords = 20, [string]$Action = 'confirm', [bool]$Whole = $false)
     $res = [ordered]@{ Action = 'take'; Drop = $false; Baseline = $null; ChangePercent = $null; Event = $false; Confirmed = $false }
     $hist = @($History | Where-Object { $_ })
     $good = @($hist | Where-Object { [string]$_.State -eq 'good' }) | Select-Object -First 1
@@ -586,11 +656,11 @@ function Get-SIRecordFeedDropVerdict {
     $res.ChangePercent = [math]::Round(100.0 * ($Now - $base) / $base, 1)
     if ($res.ChangePercent -gt (0 - $Percent)) { return [pscustomobject]$res }
     $res.Drop = $true
-    if ($Action -eq 'accept') { $res.Action = 'accept'; $res.Event = $true; return [pscustomobject]$res }
+    if ($Action -eq 'accept' -and $Whole) { $res.Action = 'accept'; $res.Event = $true; return [pscustomobject]$res }
     $prev = $hist[0]
     if ([string]$prev.State -eq 'drop') {
         $pr = [int]$prev.Records
-        if ($pr -gt 0 -and [math]::Abs(100.0 * ($Now - $pr) / $pr) -lt $Percent) { $res.Action = 'accept'; $res.Confirmed = $true }
+        if ($Whole -and [bool](Get-SIItemValue $prev 'Whole') -and $pr -gt 0 -and [math]::Abs(100.0 * ($Now - $pr) / $pr) -lt $Percent) { $res.Action = 'accept'; $res.Confirmed = $true }
         else { $res.Action = 'hold' }
         return [pscustomobject]$res
     }
@@ -625,18 +695,24 @@ function Get-SIRecordFeedDropSql {
 SET NOCOUNT ON;
 IF OBJECT_ID('sidata.RecordCollection') IS NULL
 BEGIN
-    SELECT CAST(NULL AS NVARCHAR(32)) AS Provider, CAST(NULL AS NVARCHAR(32)) AS RecordType, 0 AS NowRecords, CAST(NULL AS DATETIME2(3)) AS CollectionTime, 0 AS Records, CAST(NULL AS NVARCHAR(16)) AS State WHERE 1 = 0;
+    SELECT CAST(NULL AS NVARCHAR(32)) AS Provider, CAST(NULL AS NVARCHAR(32)) AS RecordType, 0 AS NowRecords, CAST(NULL AS DATETIME2(3)) AS CollectionTime, 0 AS Records, CAST(NULL AS NVARCHAR(16)) AS State, 0 AS Whole WHERE 1 = 0;
     RETURN;
 END
 DECLARE @ct DATETIME2(3) = TRY_CONVERT(DATETIME2(3), NULLIF(@ctText, N''), 127);
 SELECT f.Provider, ISNULL(f.RecordType, N'') AS RecordType,
        (SELECT COUNT(*) FROM sidata.CiRecord r WHERE r.Provider = f.Provider AND ISNULL(r.RecordType, N'') = ISNULL(f.RecordType, N'') AND r.CollectionTime = @ct) AS NowRecords,
-       h.CollectionTime, h.Records, h.State
+       h.CollectionTime, h.Records, h.State, CASE WHEN h.Reason LIKE N'Read whole.%' THEN 1 ELSE 0 END AS Whole
 FROM OPENJSON(@h) WITH (Provider NVARCHAR(32), RecordType NVARCHAR(32)) f
-OUTER APPLY (SELECT TOP (8) c.CollectionTime, c.Records, c.State FROM sidata.RecordCollection c
+-- (the newest good one is always among them: a source that stays short longer than 8 times is still held against it)
+OUTER APPLY (SELECT n.CollectionTime, n.Records, n.State, n.Reason FROM (SELECT TOP (8) c.CollectionTime, c.Records, c.State, c.Reason FROM sidata.RecordCollection c
              WHERE c.Provider = f.Provider AND c.RecordType = ISNULL(f.RecordType, N'') AND c.CollectionTime < @ct
                AND (ISNULL(@engine, N'') = N'' OR ISNULL(c.Engine, N'') = @engine)
-             ORDER BY c.CollectionTime DESC) h
+             ORDER BY c.CollectionTime DESC) n
+             UNION
+             SELECT g.CollectionTime, g.Records, g.State, g.Reason FROM (SELECT TOP (1) c.CollectionTime, c.Records, c.State, c.Reason FROM sidata.RecordCollection c
+             WHERE c.Provider = f.Provider AND c.RecordType = ISNULL(f.RecordType, N'') AND c.CollectionTime < @ct AND c.State = N'good'
+               AND (ISNULL(@engine, N'') = N'' OR ISNULL(c.Engine, N'') = @engine)
+             ORDER BY c.CollectionTime DESC) g) h
 WHERE f.Provider IS NOT NULL
 ORDER BY f.Provider, f.RecordType, h.CollectionTime DESC;
 '@
@@ -645,9 +721,10 @@ ORDER BY f.Provider, f.RecordType, h.CollectionTime DESC;
 function Get-SIRecordFeedDrops {
     <#
         The asset-drop guard's verdicts for the feeds of one collection, at its close: @(@{ Feed; Provider; RecordType; Now;
-        Baseline; ChangePercent; Action; Event; Confirmed; Text }) -- only the feeds that DROPPED. Nothing is judged when
-        the guard is off (Settings > Guards), when the collection is published by several processes at once (scheduled
-        shards), or when the history cannot be read. Never throws -- a guard never blocks a run.
+        Baseline; ChangePercent; Action; Event; Confirmed; Text }) -- only the feeds that DROPPED. Judged whatever the guard's
+        switch says (owner 2026-12-29: never on incomplete or not known data; the switch decides about the mail only). A
+        collection published by several processes at once (scheduled shards) can't be judged -- each sees only its own part -- so every
+        feed that had enough assets to judge is held and said to be not judged (NotJudged = $true). When the history cannot be read, every feed is held: not known is not whole. Never throws.
     #>
     param([AllowEmptyCollection()][object[]]$Feeds = @(), [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$CollectionTimeText, [string]$Engine = '',
           $Settings, [int]$ShardCount = -1,
@@ -656,16 +733,15 @@ function Get-SIRecordFeedDrops {
           [System.Collections.Generic.List[object]]$Checks,
           # #1056 the install's identity choice (Get-SIIdentityScopeChoice); not given = the install's settings
           $IdentityChoice,
-          # #1602: the sources' own count per feed (the close's Expected) -- named in the words, never part of the decision
+          # #1602: the sources' own count per feed (the close's Expected) -- named in the words, and the source's word that it was
+          # read whole (what a second drop at the same level needs)
           [System.Collections.IDictionary]$Expected)
     try {
         if (-not @($Feeds).Count) { return }
         if ($ShardCount -lt 0) { $sc = 0; if (-not [int]::TryParse([string][Environment]::GetEnvironmentVariable('SI_SHARD_COUNT'), [ref]$sc)) { $sc = 1 }; $ShardCount = $sc }
-        if ($ShardCount -gt 1) { return }
         # a feed this step writes only a part of is judged by the step that writes it whole (Test-SIRecordFeedJudgedBy)
         $Feeds = @(@($Feeds) | Where-Object { $_ -and (Test-SIRecordFeedJudgedBy -Feed ('{0}|{1}' -f (Get-SIItemValue $_ 'Provider'), (Get-SIItemValue $_ 'RecordType')) -Engine $Engine) })
         if (-not $Feeds.Count) { return }
-        if ((Get-Command -Name Test-SIGuardOn -ErrorAction SilentlyContinue) -and -not (Test-SIGuardOn -GuardId $script:SIRecordDropGuardId)) { return }
         if (-not $Settings) {
             $Settings = Get-SIRecordDropSettings
             # GUARD-STRICT v2: the configured share always; the stricter period only adds a warning at half of it
@@ -678,13 +754,27 @@ function Get-SIRecordFeedDrops {
             }
         }
         $rows = @(& $Invoke (Get-SIRecordFeedDropSql) @{ h = (ConvertTo-SIJsonArray @($Feeds)); ctText = $CollectionTimeText; engine = ([string]$Engine).Trim().ToLowerInvariant() } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if ($ShardCount -gt 1) {
+            $said = @{}
+            foreach ($r in $rows) {   # newest first
+                $p = [string](Get-SIItemValue $r 'Provider'); $rt = [string](Get-SIItemValue $r 'RecordType'); $k = '{0}|{1}' -f $p, $rt
+                if (-not $p -or $said.ContainsKey($k) -or [string](Get-SIItemValue $r 'State') -ne 'good') { continue }
+                $said[$k] = $true
+                if ([int](Get-SIItemValue $r 'Records') -lt $Settings.MinRecords) { continue }
+                $text = '{0}: not judged. This collection is written by {1} processes at once, and each sees only its own part. SecurityInsight keeps the last good data for what this collection does not list, every time. The way out, under Settings > Schedules & what runs: switch "Queue-driven scaling" on (the next update moves the job), or set this job''s "containers in parallel" back to 1' -f (Get-SIRecordFeedPlainName -Provider $p -RecordType $rt), $ShardCount
+                Write-Host ('[WARN] records: ' + $text)
+                [pscustomobject]@{ Feed = $k; Provider = $p; RecordType = $rt; Now = 0; Baseline = 0; ChangePercent = $null; Action = 'hold'; Event = $false; Confirmed = $false; NotJudged = $true
+                                   Whole = $false; Percent = 0; Text = $text; SourceCount = $null; SourceRead = $null; Source = '' }
+            }
+            return
+        }
         $by = [ordered]@{}
         foreach ($r in $rows) {
             $p = [string](Get-SIItemValue $r 'Provider'); if (-not $p) { continue }
             $k = '{0}|{1}' -f $p, [string](Get-SIItemValue $r 'RecordType')
             if (-not $by.Contains($k)) { $by[$k] = [pscustomobject]@{ Provider = $p; RecordType = [string](Get-SIItemValue $r 'RecordType'); Now = [int](Get-SIItemValue $r 'NowRecords'); History = (New-Object System.Collections.Generic.List[object]) } }
             $st = Get-SIItemValue $r 'State'
-            if ($null -ne $st -and -not ($st -is [DBNull]) -and "$st") { $rc = Get-SIItemValue $r 'Records'; if ($null -eq $rc -or $rc -is [DBNull]) { $rc = 0 }; $by[$k].History.Add([pscustomobject]@{ Records = [int]$rc; State = [string]$st }) }
+            if ($null -ne $st -and -not ($st -is [DBNull]) -and "$st") { $rc = Get-SIItemValue $r 'Records'; if ($null -eq $rc -or $rc -is [DBNull]) { $rc = 0 }; $ht = Get-SIItemValue $r 'CollectionTime'; $by[$k].History.Add([pscustomobject]@{ Records = [int]$rc; State = [string]$st; Time = $ht; Whole = ([string](Get-SIItemValue $r 'Whole') -eq '1') }) }
         }
         # #1056 a customer's choice (SI_Identity_SkipNeverSyncedAd / SI_Identity_SkipNeverSyncedDisabledAd / SI_Identity_SkipDeletedGroups) leaves records out
         # of the Exposure Graph feed on purpose: they are added back to the count judged here, so the choice is never read as a
@@ -701,7 +791,10 @@ function Get-SIRecordFeedDrops {
                 Write-Host ('[INFO] records: {0} {1}: {2} record(s) left out by the install''s choice this run are counted with the {3} recorded for the asset-drop check' -f $f.Provider, $f.RecordType, $leftOut[$lk], $f.Now)
                 $f.Now = [int]([Math]::Min([long][int]::MaxValue, [long]$f.Now + [long]$leftOut[$lk]))
             }
-            $v = Get-SIRecordFeedDropVerdict -Now $f.Now -History $f.History.ToArray() -Percent $Settings.Percent -MinRecords $Settings.MinRecords -Action $Settings.Action
+            $src = Get-SIRecordFeedSourceCount -Expected $Expected -Feed $k
+            # the source's own word: it counted, and the read brought that many (within the readers' own tolerance)
+            $whole = [bool]($null -ne $src -and $src.Read -ge 0 -and ($src.Count - $src.Read) -le [Math]::Max(10L, [long]([long]$src.Count * 0.01)))
+            $v = Get-SIRecordFeedDropVerdict -Whole $whole -Now $f.Now -History $f.History.ToArray() -Percent $Settings.Percent -MinRecords $Settings.MinRecords -Action $Settings.Action
             if ($null -ne $Checks) { $ck = Get-SIRecordFeedDropCheck -Feed $f -Verdict $v -Percent $Settings.Percent; if ($ck) { $Checks.Add($ck) } }
             if (-not $v.Drop) {
                 # GUARD-STRICT v2: in the stricter period a drop of half the configured share or more is a warning, never a hold
@@ -713,25 +806,39 @@ function Get-SIRecordFeedDrops {
             # owner 2026-11-16 ("Customers dont understand this mail"): plain words, the real numbers first --
             # "Defender for Endpoint devices: 697 now, 990 last time (-29.6 %). SecurityInsight keeps the last good data ..."
             $what = '{0}: {1} now, {2} last time ({3} %)' -f (Get-SIRecordFeedPlainName -Provider $f.Provider -RecordType $f.RecordType), $f.Now, $v.Baseline, $v.ChangePercent
-            # #1602: the source's own count, when its reader read one -- said with the numbers, never part of the decision. The
+            # #1602: the source's own count, when its reader read one -- said with the numbers. The
             # read itself was within the tolerance of it (a short read is not complete and never reaches this check), so a feed
             # holding fewer RECORDS than the rows read lost them after the read (no device id, two rows of one device merged):
             # said as "fewer assets recorded than read (n of m)".
-            $src = Get-SIRecordFeedSourceCount -Expected $Expected -Feed $k
             if ($null -ne $src) {
                 $what += ('; {0} itself counts {1}' -f $src.Source, $src.Count)
                 if ($src.Read -ge 0 -and $f.Now -lt $src.Read) { $what += (' -- fewer assets recorded than read ({0} of {1})' -f $f.Now, $src.Read) }
             }
+            $good = @($f.History.ToArray() | Where-Object { [string]$_.State -eq 'good' }) | Select-Object -First 1
+            $since = ''
+            if ($null -ne $good -and $good.Time) { try { $since = ([datetime]$good.Time).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } catch { $since = '' } }
             $text = switch ($v.Action) {
-                'hold' { $what + '. SecurityInsight keeps the last good data for the missing ones until the next complete read shows the same level' }
+                'hold' {
+                    $what + '. SecurityInsight keeps the last good data' + $(if ($since) { ' (of ' + $since + ')' } else { '' }) + ' for the missing ones ' +
+                    $(if ($whole) { 'until the next complete read shows the same level' }
+                      else { 'as long as the source does not say that it was read whole. If the new number is right, release it once: Operations > Guards (safety checks), "Held now"' })
+                }
                 default { if ($v.Confirmed) { $what + '. The same level as the read before, so the new level is accepted' } else { $what + '. Taken as it came, because drops are set to be accepted at once (SI_Pro_SourceDropout_AssetDropAction = accept)' } }
             }
             Write-Host ('[{0}] records: {1}' -f $(if ($v.Action -eq 'hold') { 'WARN' } else { 'INFO' }), $text)
             [pscustomobject]@{ Feed = $k; Provider = $f.Provider; RecordType = $f.RecordType; Now = $f.Now; Baseline = $v.Baseline; ChangePercent = $v.ChangePercent
-                               Action = $v.Action; Event = [bool]$v.Event; Confirmed = [bool]$v.Confirmed; Text = $text; Percent = $Settings.Percent
-                               SourceCount = $(if ($null -ne $src) { $src.Count } else { $null }); SourceRead = $(if ($null -ne $src) { $src.Read } else { $null }); Source = $(if ($null -ne $src) { $src.Source } else { '' }) }
+                               Action = $v.Action; Event = [bool]$v.Event; Confirmed = [bool]$v.Confirmed; Text = $text; Whole = $whole; Percent = $Settings.Percent
+                               SourceCount = $(if ($null -ne $src) { $src.Count } else { $null }); SourceRead = $(if ($null -ne $src) { $src.Read } else { $null }); Source = $(if ($null -ne $src) { $src.Source } else { '' })
+                               GoodTime = $(if ($null -ne $good) { $good.Time } else { $null }) }
         }
-    } catch { Write-Warning ('records: the asset-drop check could not be made -- {0}. The collection is taken as it came.' -f $_.Exception.Message) }
+    } catch {
+        Write-Warning ('records: the number of assets of the last times could not be read -- {0}. Not known whether something is missing: what this collection did not bring stays as it was, until the next one.' -f $_.Exception.Message)
+        foreach ($f in @($Feeds | Where-Object { $_ })) {
+            $pv = [string](Get-SIItemValue $f 'Provider'); $rt = [string](Get-SIItemValue $f 'RecordType')
+            [pscustomobject]@{ Feed = ('{0}|{1}' -f $pv, $rt); Provider = $pv; RecordType = $rt; Now = 0; Baseline = 0; ChangePercent = $null; Action = 'hold'; Event = $false; Confirmed = $false; Whole = $false; Percent = 0
+                               Text = ('{0}: the number of the last times could not be read, so what is missing stays as it was' -f (Get-SIRecordFeedPlainName -Provider $pv -RecordType $rt)); SourceCount = $null; SourceRead = $null; Source = '' }
+        }
+    }
 }
 
 function Get-SIRecordFeedSourceCount {
@@ -835,8 +942,7 @@ function Send-SIRecordShortReadEvents {
           $Settings)
     try {
         if ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge) { return }
-        $sc = 0; if (-not [int]::TryParse([string][Environment]::GetEnvironmentVariable('SI_SHARD_COUNT'), [ref]$sc)) { $sc = 1 }
-        if ($sc -gt 1) { return }
+        if ((Get-SIRecordCloseWriters -Close $Close) -gt 1) { return }
         $short = @(Get-SIRecordShortReads -Close $Close)
         if (-not $short.Count) { return }
         foreach ($s in $short) { Write-Host ('[WARN] records: ' + $s.Text) }
@@ -863,7 +969,7 @@ function Send-SIRecordShortReadEvents {
             $common = @{ Engine = [string]$Close.Engine }
             if ($Close.Engine) { $common['Job'] = 'si-' + ([string]$Close.Engine).Trim().ToLowerInvariant() }
             $null = Invoke-SIGuardCalls -Calls $calls -Common $common
-        }
+        } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     } catch { Write-Warning ('records: the short-read report could not be raised -- {0}' -f $_.Exception.Message) }
 }
 
@@ -931,6 +1037,27 @@ function Get-SIRecordDropReportNote {
     $s + '.'
 }
 
+function Set-SIRecordDropUntold {
+    <# A drop that is still held raised its event the first time -- unless that event could not be written then (or the first time it was
+       held, its numbers could not be read). No event of this source since its last good collection = nobody was told: this run raises it
+       (Event = $true, in place). When that cannot be read nothing changes: the run and the page say that it is held. Never throws. #>
+    param([AllowEmptyCollection()][object[]]$Drops = @(), [string]$Engine = '')
+    foreach ($d in @($Drops | Where-Object { $_ -and $_.Action -eq 'hold' -and -not $_.Event -and [int]$_.Baseline -gt 0 -and $_.PSObject.Properties['GoodTime'] -and $_.GoodTime })) {
+        try {
+            if (-not (Get-Command -Name Resolve-SIGuardEventInvoke -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-Guard.ps1')) }
+            $gi = Resolve-SIGuardEventInvoke -IsTest ([bool](Get-Module -Name Pester))
+            if (-not $gi) { return }
+            $told = & $gi @'
+IF OBJECT_ID(N'cfg.GuardEvent') IS NULL SELECT 1;
+ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM cfg.GuardEvent WHERE GuardId = @GuardId AND Subject = @Subject AND ISNULL(Engine, N'') = @Engine AND Outcome = N'held'
+                              AND TsUtc >= TRY_CONVERT(DATETIME2(3), @Since, 126)) THEN 1 ELSE 0 END;
+'@ @{ GuardId = $script:SIRecordDropGuardId; Subject = ('{0} {1}' -f $d.Provider, $d.RecordType); Engine = $Engine
+      Since = ([datetime]$d.GoodTime).ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture) } 'scalar'
+            if ($null -ne $told -and [int]$told -eq 0) { $d.Event = $true }
+        } catch { Write-Verbose ('records: whether the held source was told before could not be read -- {0}' -f $_.Exception.Message) }
+    }
+}
+
 function Send-SIRecordFeedDropEvents {
     <# Raises the drops' guard events (the Guards page, run health, the guard's mail). Never throws; without the guard
        code loaded the drop is in the run log only. #>
@@ -951,8 +1078,133 @@ function Send-SIRecordFeedDropEvents {
             if ($Engine) { $common['Job'] = 'si-' + $Engine.Trim().ToLowerInvariant() }
             if ($checked.Count) { $null = Invoke-SIGuardCalls -Calls $calls -Common $common -Checked $checked -Complete $true }
             else { $null = Invoke-SIGuardCalls -Calls $calls -Common @{ Engine = $Engine } }
-        }
+        } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     } catch { Write-Warning ('records: the asset-drop event could not be raised -- {0}' -f $_.Exception.Message) }
+}
+
+function Get-SIRecordMissingFeedsSql {
+    <# The feeds this collection step brought before and brings nothing of now: the last collection with records is 12 hours to 30 days
+       old, and either this step brought nothing at all (@none = 1), or the source answered this very run (@asked) and gave none, or the
+       step missed the feed the time before too (one collection that comes in several parts is not taken for a missing one). Without sidata.RecordCollection: no rows. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.RecordCollection') IS NULL
+BEGIN
+    SELECT CAST(NULL AS NVARCHAR(32)) AS Provider, CAST(NULL AS NVARCHAR(32)) AS RecordType, CAST(NULL AS NVARCHAR(30)) AS LastText, 0 AS Records WHERE 1 = 0;
+    RETURN;
+END
+DECLARE @ct DATETIME2(3) = TRY_CONVERT(DATETIME2(3), NULLIF(@ctText, N''), 127);
+SELECT x.Provider, x.RecordType, CONVERT(NVARCHAR(10), x.CollectionTime, 23) AS LastText, x.Records
+FROM (SELECT c.Provider, c.RecordType, c.CollectionTime, c.Records, ROW_NUMBER() OVER (PARTITION BY c.Provider, c.RecordType ORDER BY c.CollectionTime DESC) AS Nr
+      FROM sidata.RecordCollection c WHERE c.Engine = @engine AND c.CollectionTime >= DATEADD(day, -30, @ct) AND c.CollectionTime <= @ct AND ISNULL(c.Records, 0) > 0) x
+WHERE x.Nr = 1 AND x.CollectionTime < DATEADD(hour, -12, @ct)
+  AND NOT EXISTS (SELECT 1 FROM OPENJSON(@seen) s WHERE LOWER(s.value) = LOWER(x.Provider + N'|' + x.RecordType))
+  AND (@none = N'1' OR EXISTS (SELECT 1 FROM OPENJSON(@asked) a WHERE LOWER(a.value) = LOWER(x.Provider)) OR EXISTS (SELECT 1 FROM sidata.RecordCollection n WHERE n.Engine = @engine AND n.CollectionTime > DATEADD(hour, 12, x.CollectionTime) AND n.CollectionTime < DATEADD(hour, -12, @ct)))
+ORDER BY x.Provider, x.RecordType;
+'@
+}
+
+function Write-SIRecordMissingFeeds {
+    <#
+        A SOURCE THAT ANSWERS WITH NOTHING AT ALL. It writes no record, so nothing else at the close sees it. It is not registered as a
+        collection (not whole), its assets stay as the last good read left them -- and here the run says which source it is and since when.
+        Whatever the guards say. Not on a close that is one of several processes publishing the same collection. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Close, [Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$CollectionTime)
+    try {
+        if ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge) { return }
+        if ((Get-SIRecordCloseWriters -Close $Close) -gt 1 -or -not [string]$Close.Engine -or [int]$Close.Failed -gt 0) { return }
+        $seen = @(@($Close.Feeds.Keys) + @($Close.Incomplete.Keys) + @(Get-SIRecordShortReads -Close $Close | ForEach-Object { $_.Feed }) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $p = @{ engine = ([string]$Close.Engine).Trim().ToLowerInvariant(); seen = (ConvertTo-SIJsonArray $seen); none = $(if ($seen.Count) { '0' } else { '1' })
+                asked = (ConvertTo-SIJsonArray @($(if ($Close.PSObject.Properties['Asked'] -and $null -ne $Close.Asked) { $Close.Asked.Keys } else { @() })))
+                ctText = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
+        foreach ($r in @(& $Invoke (Get-SIRecordMissingFeedsSql) $p 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            $pv = [string](Get-SIItemValue $r 'Provider'); $rt = [string](Get-SIItemValue $r 'RecordType')
+            if (-not $pv -or -not (Test-SIRecordFeedJudgedBy -Feed ('{0}|{1}' -f $pv, $rt) -Engine ([string]$Close.Engine))) { continue }
+            Write-Host ('[WARN] records: {0}: nothing came in this time, {1} on {2}. An empty answer is not believed: these assets stay as they were, none of them is shown as gone. If the source is not used any more, switch it off in the collection scope; else check that SecurityInsight may still read it.' -f (Get-SIRecordFeedPlainName -Provider $pv -RecordType $rt), (Get-SIItemValue $r 'Records'), (Get-SIItemValue $r 'LastText'))
+        }
+    } catch { Write-Warning ('records: whether a source brought nothing at all could not be read -- {0}. Nothing is shown as gone because of it.' -f $_.Exception.Message) }
+}
+
+function Get-SIRecordDropConnector {
+    <# PURE. The release key of one feed of one collection step: the acceptance of a lower number counts for this source only. #>
+    param([Parameter(Mandatory)]$Drop, [string]$Engine = '')
+    ('asset-drop/{0}/{1}/{2}' -f ([string]$Engine).Trim().ToLowerInvariant(), [string]$Drop.Provider, [string]$Drop.RecordType).ToLowerInvariant()
+}
+
+function Resolve-SIRecordDropReleases {
+    <#
+        A DROP A PERSON ACCEPTED (owner 2026-12-29: held whatever the switch says, so there must be a way to say "this number
+        is right"). The road is the one every held set has: Operations > Guards (safety checks), "Held now", Release -- by a
+        SuperAdmin, audited, for ONE source and ONCE. A held feed with such a release is accepted; not when this read brings
+        clearly less than the person saw, and not while that person no longer has the right to release. Changes -Drops in place,
+        returns the releases that were used. Never throws: a release that cannot be read leaves the feed held.
+    #>
+    param([AllowEmptyCollection()][object[]]$Drops = @(), [Parameter(Mandatory)][scriptblock]$Invoke, [string]$Engine = '')
+    $held = @($Drops | Where-Object { $_ -and $_.Action -eq 'hold' -and [int]$_.Baseline -gt 0 })
+    if (-not $held.Count) { return }
+    try {
+        if ([int](& $Invoke "SELECT CASE WHEN OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL THEN 1 ELSE 0 END;" @{} 'scalar') -ne 1) { return }
+        if (-not (Get-Command -Name Get-SIVulnReleaseSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'close-loop', '_shared', 'SI-VulnRelease.ps1')) }
+        $null = & $Invoke (Get-SIVulnReleaseSql 'Expire') @{} 'nonquery'
+        $people = @{}; $read = { param($s, $p, $m) & $Invoke $s $p 'rows' }.GetNewClosure()
+        foreach ($d in $held) {
+            $rel = @(& $Invoke (Get-SIVulnReleaseSql 'Open') @{ Connector = (Get-SIRecordDropConnector -Drop $d -Engine $Engine) } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ -and [string](Get-SIItemValue $_ 'State') -eq 'released' } | Where-Object {
+                $who = [string](Get-SIItemValue $_ 'ReleasedBy')
+                $at = Get-SIItemValue $_ 'ReleasedUtc'; $key = '{0}|{1:o}' -f $who, $at
+                if (-not $people.ContainsKey($key)) { $people[$key] = Get-SIReleaseRight -Invoke $read -Person $who -ReleasedAt $at }
+                $people[$key] -notin 'no', 'unread' }) | Select-Object -First 1
+            if (-not $rel) { continue }
+            $seen = [int](Get-SIItemValue $rel 'HeldCount'); $by = [string](Get-SIItemValue $rel 'ReleasedBy')
+            if ([int]$d.Now -lt $seen * (1 - [int]$d.Percent / 100.0)) {
+                Write-Host ('[WARN] records: {0}: {1} accepted {2}, but this read brings only {3}, so it stays held.' -f (Get-SIRecordFeedPlainName -Provider $d.Provider -RecordType $d.RecordType), $by, $seen, $d.Now)
+                continue
+            }
+            $d.Action = 'accept'; $d.Confirmed = $true; $d.Event = $false
+            $d.Text = '{0}: {1} now, {2} last time. {3} accepted the new number, for this source and this time' -f (Get-SIRecordFeedPlainName -Provider $d.Provider -RecordType $d.RecordType), $d.Now, $d.Baseline, $by
+            Write-Host ('[INFO] records: ' + $d.Text)
+            [pscustomobject]@{ ReleaseId = [long](Get-SIItemValue $rel 'ReleaseId'); Text = $d.Text }
+        }
+    } catch { Write-Warning ('records: whether somebody accepted a lower number could not be read -- {0}. What is held stays held.' -f $_.Exception.Message) }
+}
+
+function Save-SIRecordDropHolds {
+    <# After the close: the releases that were used are marked used, and every feed still held is offered for release (one open
+       question per source: the newest replaces the older ones). Never throws. #>
+    param([AllowEmptyCollection()][object[]]$Drops = @(), [AllowEmptyCollection()][object[]]$Used = @(), [Parameter(Mandatory)][scriptblock]$Invoke, [string]$Engine = '', [string]$CollectionTimeText = '')
+    $held = @($Drops | Where-Object { $_ -and $_.Action -eq 'hold' -and [int]$_.Baseline -gt 0 })
+    $done = @($Used | Where-Object { $_ })
+    if (-not $held.Count -and -not $done.Count) { return }
+    try {
+        if ([int](& $Invoke "SELECT CASE WHEN OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL THEN 1 ELSE 0 END;" @{} 'scalar') -ne 1) { return }
+        if (-not (Get-Command -Name Get-SIVulnReleaseSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'close-loop', '_shared', 'SI-VulnRelease.ps1')) }
+        foreach ($u in $done) { $null = & $Invoke (Get-SIVulnReleaseSql 'SetState') @{ State = 'applied'; AppliedRunId = $CollectionTimeText; Text = $u.Text; ReleaseId = $u.ReleaseId } 'nonquery' }
+        foreach ($d in $held) {
+            $conn = Get-SIRecordDropConnector -Drop $d -Engine $Engine
+            $id = 'asset-drop@{0}/{1}' -f ($CollectionTimeText -replace '\.\d+Z$', 'Z'), $d.Feed
+            $id = $id.Substring(0, [Math]::Min(64, $id.Length))
+            $sum = ConvertTo-Json -Compress -InputObject ([ordered]@{ Source = (Get-SIRecordFeedPlainName -Provider $d.Provider -RecordType $d.RecordType); PreviousRows = [long]$d.Baseline; CurrentRows = [long]$d.Now; ChangePercent = $d.ChangePercent })
+            # (every parameter goes in as text here, and DATEADD takes no text: the days are written into the statement)
+            $null = & $Invoke ((Get-SIVulnReleaseSql 'Insert').Replace('@Days', '7')) @{ GuardId = $script:SIRecordDropGuardId; Connector = $conn; ConnectorKind = 'asset-drop'; RunId = $id
+                HeldCount = [int]$d.Now; SummaryJson = $sum; ItemsJson = '[]' } 'nonquery'
+            $null = & $Invoke (Get-SIVulnReleaseSql 'Supersede') @{ Connector = $conn; GuardId = $script:SIRecordDropGuardId; RunId = $id; ByKey = '0'; Text = 'replaced by the newer read of this source' } 'rows'
+        }
+        # a source that is not held any more has no open question
+        foreach ($conn in @($Drops | Where-Object { $_ -and $_.Action -ne 'hold' } | ForEach-Object { Get-SIRecordDropConnector -Drop $_ -Engine $Engine })) {
+            $null = & $Invoke (Get-SIVulnReleaseSql 'Supersede') @{ Connector = $conn; GuardId = $script:SIRecordDropGuardId; RunId = $CollectionTimeText; ByKey = '0'; Text = 'the new number was accepted' } 'rows'
+        }
+    } catch { Write-Warning ('records: a lower number that is held could not be offered for release -- {0}. It stays held; the next run tries again.' -f $_.Exception.Message) }
+}
+
+function Add-SIRecordDropNote {
+    <# The run's note that a source brought far fewer assets and is held (owner 2026-12-29: the run is partly succeeded EVERY night
+       this stands, with source and numbers). Its own code 'asset-drop-held:': Risk Analysis does not take the whole run for
+       incomplete because of it (Get-SIUpstreamOutcome) -- what the source no longer lists is held for itself. #>
+    param([AllowEmptyCollection()][object[]]$Drops = @())
+    $texts = @($Drops | Where-Object { $_ -and $_.Action -eq 'hold' } | ForEach-Object { [string]$_.Text -replace '\s+\|\s+', ' / ' })
+    if (-not $texts.Count) { return }
+    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
+    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = 'records'; Columns = @(); Message = ('asset-drop-held: ' + ($texts -join ' / ')); Kind = 'asset-drop-held' })
 }
 
 function Complete-SIRecordFeeds {
@@ -971,11 +1223,20 @@ function Complete-SIRecordFeeds {
             Write-Warning ('records: this collection is NOT complete -- {0} record(s) could not be written. The records it did not reach keep their last good state (nothing is shown as gone); the next collection that completes sets it right.' -f [int]$Close.Failed)
             return [pscustomobject]@{ Closed = 0; Feeds = 0; Held = $true }
         }
+        Write-SIRecordMissingFeeds -Close $Close -Invoke $Invoke -CollectionTime $CollectionTime
         if ($Close.Pins.Count -eq 0) { return [pscustomobject]@{ Closed = 0; Feeds = 0; Held = $false } }
         $feeds = @(@($Close.Feeds.Keys) | Where-Object { -not $Close.Incomplete.ContainsKey($_) } | Sort-Object | ForEach-Object {
                 $i = ([string]$_).IndexOf('|'); [ordered]@{ Provider = ([string]$_).Substring(0, $i); RecordType = ([string]$_).Substring($i + 1) } })
         # (a feed whose own pull was not complete has no pins: all of its records say "not complete", and it is not registered)
         $ctText = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+        # AN AZURE SUBSCRIPTION THAT CAN'T BE READ ANY MORE: what the last whole collection had of it is taken along to this one, so it is
+        # not gone and not counted as fewer. When that fails the collection is not closed (below): nothing is then shown as gone
+        if (@($feeds | Where-Object { $_.Provider -in 'azure', 'mdc' }).Count) {
+            if (-not (Get-Command -Name Get-SIMissingSubscriptionSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), '_shared', 'SI-SourceStreak.ps1')) }
+            $ms = @(& $Invoke (Get-SIMissingSubscriptionSql 'Keep') @{ ctText = $ctText; engine = ([string]$Close.Engine).Trim().ToLowerInvariant(); f = (ConvertTo-SIJsonArray $feeds) } 'rows') | Select-Object -First 1
+            $msN = [int](Get-SIItemValue $ms 'Kept')
+            if ($msN -gt 0) { Write-Host ('[INFO] records: {0} record(s) of Azure subscriptions that can''t be read any more stay as they were' -f $msN) }
+        }
         # THE ASSET-DROP GUARD, before the close: a feed that completed with far fewer assets than its last good collection
         # keeps the last good collection (one of its pins stays "not complete") until the next collection confirms the level
         $dropChecks = New-Object System.Collections.Generic.List[object]
@@ -984,8 +1245,9 @@ function Complete-SIRecordFeeds {
         $drops = @()
         if (-not ($Close.PSObject.Properties['Judge'] -and -not $Close.Judge)) {
             $exp = $null; if ($Close.PSObject.Properties['Expected']) { $exp = $Close.Expected }
-            $drops = @(Get-SIRecordFeedDrops -Feeds $feeds -Invoke $Invoke -CollectionTimeText $ctText -Engine ([string]$Close.Engine) -Checks $dropChecks -Expected $exp)
+            $drops = @(Get-SIRecordFeedDrops -Feeds $feeds -Invoke $Invoke -CollectionTimeText $ctText -Engine ([string]$Close.Engine) -Checks $dropChecks -Expected $exp -ShardCount (Get-SIRecordCloseWriters -Close $Close))
         }
+        $used = @(Resolve-SIRecordDropReleases -Drops $drops -Invoke $Invoke -Engine ([string]$Close.Engine))
         $pins = New-Object System.Collections.Generic.List[string]
         $kept = @{}
         foreach ($d in @($drops | Where-Object { $_.Action -eq 'hold' })) { $kept[[string]$d.Feed] = $d }
@@ -997,10 +1259,13 @@ function Complete-SIRecordFeeds {
         }
         foreach ($f in $feeds) {
             $fk = '{0}|{1}' -f $f.Provider, $f.RecordType
-            if ($kept.ContainsKey($fk) -and $left.ContainsKey($fk)) { $f['State'] = 'drop'; $f['Reason'] = [string]$kept[$fk].Text }
+            if ($kept.ContainsKey($fk) -and $left.ContainsKey($fk)) { $f['State'] = 'drop'; $why = $(if ($kept[$fk].Whole) { 'Read whole. ' } else { '' }) + [string]$kept[$fk].Text; $f['Reason'] = $why.Substring(0, [Math]::Min(400, $why.Length)) }
         }
         $p = @{ k = (ConvertTo-SIJsonArray $pins.ToArray()); f = (ConvertTo-SIJsonArray $feeds); ctText = $ctText; engine = [string]$Close.Engine }
         $row = @(& $Invoke (Get-SIRecordFeedCloseSql) $p 'rows') | Select-Object -First 1
+        Save-SIRecordDropHolds -Drops $drops -Used $used -Invoke $Invoke -Engine ([string]$Close.Engine) -CollectionTimeText $ctText
+        Add-SIRecordDropNote -Drops $drops
+        Set-SIRecordDropUntold -Drops $drops -Engine ([string]$Close.Engine)
         # the collection CLOSED complete (every batch written): the feeds back at the normal level clear an earlier drop
         Send-SIRecordFeedDropEvents -Drops $drops -Engine ([string]$Close.Engine) -Checks $dropChecks.ToArray()
         [pscustomobject]@{ Closed = [int](Get-SIItemValue $row 'Closed'); Feeds = [int](Get-SIItemValue $row 'Feeds'); Held = $false; Drops = $drops }
@@ -1395,7 +1660,7 @@ function Send-SICiBuildWaitEvent {
         if (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) {
             $inv = $null; if (Get-Command -Name Get-SIGuardProInvoke -ErrorAction SilentlyContinue) { $inv = Get-SIGuardProInvoke }
             $null = Invoke-SIGuardCalls -Calls @(Get-SIGuardCallsForCiBuildWait -Other $Other -Who $Who -RunId $RunId -Engine $Engine) -Common @{ Invoke = $inv }
-        }
+        } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
     } catch { Write-Warning ('CIs: the event of a CI build that waits could not be raised -- {0}' -f $_.Exception.Message) }
 }
 

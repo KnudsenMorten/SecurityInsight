@@ -9,7 +9,7 @@ namespace SI.Management.Web.Pages.Collection;
 /// </summary>
 public static class ChangeWording
 {
-    public const string New = "new", Gone = "gone", Changed = "changed", Unchanged = "unchanged";
+    public const string New = "new", Returned = "returned", Gone = "gone", Changed = "changed", Unchanged = "unchanged";
     /// The reasons the comparison can prove for a finding missing from the newer collection.
     public const string Absent = "absent", ExemptedReason = "exempted";
 
@@ -33,6 +33,7 @@ public static class ChangeWording
     public static string Label(string? code, string? reason = null) => code switch
     {
         New => "New",
+        Returned => "Returned",
         Gone => reason switch { Absent => NotFound, ExemptedReason => Exempted, _ => NoLongerReported },
         Changed => "Changed",
         Unchanged => "Unchanged",
@@ -44,6 +45,7 @@ public static class ChangeWording
     public static string? Tooltip(string? code, string? reason = null, bool asset = false) => code switch
     {
         New => asset ? "Not in the earlier run; in the newest one." : "Not in the earlier run; reported in the newest one.",
+        Returned => "Not in the earlier run, but an older run reported it: it is back.",
         Gone => asset ? AssetNoLongerReportedTip : reason switch { Absent => NotFoundTip, ExemptedReason => ExemptedTip, _ => NoLongerReportedTip },
         Changed => asset ? "In both runs, with a different number of findings, total risk or tier." : "In both runs, with a different severity, risk score, tier or rating.",
         _ => null,
@@ -52,7 +54,7 @@ public static class ChangeWording
     /// True when the column is the side this row does not have: a "before" column of a new row, an "after" column of a
     /// row no longer reported. Its cell reads <see cref="NoValue"/>, never "Unclassified" or blank.
     public static bool MissingSide(string column, string? code) =>
-        (code == New && column.EndsWith("Before", StringComparison.Ordinal)) || (code == Gone && column.EndsWith("After", StringComparison.Ordinal));
+        (code is New or Returned && column.EndsWith("Before", StringComparison.Ordinal)) || (code == Gone && column.EndsWith("After", StringComparison.Ordinal));
 
     /// The hover text of a risk change that is the whole risk of one side (a new row, or one no longer reported).
     public static string? RiskChangeTooltip(string? code, bool asset = false) => code switch
@@ -60,7 +62,7 @@ public static class ChangeWording
         Gone => asset
             ? "The whole risk counts as the change because the asset has no finding in the newest run -- not because they were fixed."
             : "The whole risk counts as the change because the finding is not in the newest run -- not because it was fixed.",
-        New => asset
+        New or Returned => asset
             ? "The whole risk counts as the change because the asset had no finding in the earlier run."
             : "The whole risk counts as the change because the finding was not in the earlier run.",
         _ => null,
@@ -70,7 +72,7 @@ public static class ChangeWording
     public static string Chip(IReadOnlyList<string> values)
     {
         var set = values.ToHashSet(StringComparer.Ordinal);
-        if (set.SetEquals(new[] { New, Gone, Changed })) return "any";
+        if (set.SetEquals(new[] { New, Gone, Changed }) || set.SetEquals(new[] { New, Returned, Gone, Changed })) return "any";
         if (set.SetEquals(new[] { New, Gone, Changed, Unchanged })) return "any, or unchanged";
         return string.Join(" or ", values.Select(v => Label(v)));
     }

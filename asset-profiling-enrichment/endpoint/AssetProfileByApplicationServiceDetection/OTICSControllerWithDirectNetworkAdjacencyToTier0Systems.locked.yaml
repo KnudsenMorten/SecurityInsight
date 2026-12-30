@@ -17,6 +17,11 @@ detections:
       any:
         - kind: hasSoftwareInstalled
           tvmSoftwareNames:
+            - 'simatic*'
+            - 'factorytalk*'
+            - 'modicon*'
+            - 'proficy*'
+            # some software lists put the maker in front of the product's name
             - 'siemens_simatic*'
             - 'rockwell_factorytalk*'
             - 'schneider_modicon*'

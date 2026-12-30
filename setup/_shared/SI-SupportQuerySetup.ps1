@@ -851,8 +851,8 @@ function Invoke-SISupportQueryConverge {
                     $nl = [string](Get-SISupportQueryProp $ex @('nextLink'))
                     $next = ''
                     if ($nl) {
-                        $rel = $nl -replace '^https://management\.(azure\.com|usgovcloudapi\.net|chinacloudapi\.cn)(?=/)', ''
-                        if ($rel -match '^/subscriptions/') { $next = $rel } else { throw ('the executions list points its next page off ARM ({0})' -f ($nl -replace '\?.*$', '')) }
+                        $rel = $nl -replace '^https://management\.(azure\.com|usgovcloudapi\.net|chinacloudapi\.cn)(:\d+)?(?=/)', ''
+                        if ($rel -match '^/subscriptions/') { $next = $rel } else { throw ('the executions list points its next page off ARM ({0}): its next part is at another address' -f ($nl -replace '\?.*$', '')) }
                     }
                 }
                 $jobCmd = @(Get-SISupportQueryProp (@(Get-SISupportQueryProp $existing @('properties', 'template', 'containers')) | Where-Object { $_ } | Select-Object -First 1) @('command')) -join ' '

@@ -70,8 +70,17 @@ public interface IAccessStore
     Task<IReadOnlyDictionary<string, SupportAdd>> SupportAddsAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyDictionary<string, SupportAdd>>(new Dictionary<string, SupportAdd>(StringComparer.OrdinalIgnoreCase));
     /// 3.1.107 (SUPPORT-CHANGE-SIGNED-1 point 7): the support sessions Invardia Support opened here, newest first (at most 50).
+    /// The level the customer consented to for the Invardia Support app: "" = no consent (no support session can be opened);
+    /// null = this database does not hold the consent yet (an older schema).
+    Task<string?> SupportConsentAsync(CancellationToken ct) => Task.FromResult<string?>(null);
     Task<IReadOnlyList<SupportOpen>> SupportOpensAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<SupportOpen>>(Array.Empty<SupportOpen>());
+    /// The newest read of each group's members (the engine's), by group id. Empty = none read yet.
+    Task<IReadOnlyDictionary<string, GroupLoad>> GroupLoadsAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, GroupLoad>>(new Dictionary<string, GroupLoad>(StringComparer.OrdinalIgnoreCase));
 }
+
+/// When the members of a group were read last, how many there are, whether that is too long ago to count, and whether the group is gone.
+public sealed record GroupLoad(DateTime? ReadUtc, long Members, bool Fresh, bool Gone);
 
 /// <summary>
 /// THE one class that knows the shape of cfg.AccessAssignment (sql\si-pro-settings.sql): PrincipalId, PrincipalType,
@@ -82,6 +91,7 @@ public interface IAccessStore
 /// </summary>
 public sealed partial class SqlAccessStore : IAccessStore
 {
+    // the table is not kept any more (it is asked on every request); these names are left for who still clears them
     public const string CacheKey = "si-access-assignments";
     public const string CarriedCacheKey = "si-access-carried";
     private const string CarryMissingKey = "si-access-carry-missing";
@@ -108,6 +118,65 @@ FROM cfg.AccessAssignment ORDER BY Role DESC, DisplayName;');
 END;
 """;
 
+    /// <summary>
+    /// ONE change of who has access at a time, for every road that can take a SuperAdmin away (save, remove, undo, restore,
+    /// import): the first statement of its transaction. "One SuperAdmin always stays" counts the others, so two changes at the
+    /// same moment would each count the person the other one is taking away. Held until the transaction ends.
+    /// </summary>
+    public const string OneAtATimeSql = """
+DECLARE @lock int;
+EXEC @lock = sp_getapplock @Resource = N'SI-Access-Write', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000;
+IF @lock < 0
+BEGIN
+    ROLLBACK;
+    SELECT N'Busy' AS Outcome;
+    RETURN;
+END;
+""";
+    /// A GROUP that goes off the list (@group = 1) is marked 'Removed', beside the marks of the roles: from then on the role Entra
+    /// gives its people does not count (AccessClaimsTransformation). A mark of its own, so that a group removed before this
+    /// existed takes nothing away from anybody by an update.
+    public const string GroupRemovedSql = """
+IF @group = 1 AND OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
+    INSERT cfg.AccessCarriedOver (PrincipalId, Role)
+    SELECT @PrincipalId, N'Removed' WHERE NOT EXISTS (SELECT 1 FROM cfg.AccessCarriedOver AS c WHERE c.PrincipalId = @PrincipalId AND c.Role = N'Removed');
+""";
+    /// <summary>
+    /// WHO REALLY COUNTS as a SuperAdmin before a change of @PrincipalId: a group only when its newest complete read is at most
+    /// two hours old (SqlGroupMembership.MaxAgeMinutes) and has somebody in it; an account not when Entra switched it off, and not
+    /// when the names of the last collection don't have it while they have the person this change is about (or were read whole).
+    /// Where SecurityInsight has no names yet, every account counts: a new install is never stopped by this.
+    /// </summary>
+    public const string RealSupersSql = """
+DECLARE @real TABLE (Id nvarchar(64) NOT NULL PRIMARY KEY);
+INSERT @real (Id) SELECT PrincipalId FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType <> N'Group';
+IF OBJECT_ID(N'sidata.DirectoryGroupLoad') IS NOT NULL
+    INSERT @real (Id) SELECT a.PrincipalId FROM cfg.AccessAssignment AS a
+    WHERE a.Role = N'SuperAdmin' AND a.PrincipalType = N'Group' AND EXISTS (SELECT 1 FROM sidata.DirectoryGroupLoad AS l
+        WHERE l.GroupId = a.PrincipalId AND l.Members > 0 AND l.CompleteAt >= DATEADD(MINUTE, -120, SYSUTCDATETIME()));
+IF OBJECT_ID(N'sidata.DirectoryName') IS NOT NULL AND OBJECT_ID(N'sidata.DirectoryNameLoad') IS NOT NULL
+BEGIN
+    DELETE r FROM @real AS r JOIN sidata.DirectoryName AS n ON n.ObjectId = r.Id WHERE n.Kind = N'user' AND n.AccountEnabled = 0;
+    IF EXISTS (SELECT 1 FROM sidata.DirectoryName WHERE ObjectId = @PrincipalId AND Kind = N'user' AND Source = N'collection')
+       OR EXISTS (SELECT 1 FROM sidata.DirectoryNameLoad WHERE Kind = N'user' AND Complete = 1 AND [Rows] > 0)
+        DELETE r FROM @real AS r JOIN cfg.AccessAssignment AS a ON a.PrincipalId = r.Id
+        WHERE a.PrincipalType <> N'Group' AND NOT EXISTS (SELECT 1 FROM sidata.DirectoryName AS n WHERE n.ObjectId = r.Id);
+END;
+""";
+    /// ... and after it, where a SuperAdmin row is left: at least one of them is still SuperAdmin, else nothing is written.
+    public const string RealSuperStaysSql = """
+IF EXISTS (SELECT 1 FROM @real) AND EXISTS (SELECT 1 FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin')
+   AND NOT EXISTS (SELECT 1 FROM @real AS r JOIN cfg.AccessAssignment AS a ON a.PrincipalId = r.Id WHERE a.Role = N'SuperAdmin')
+BEGIN
+    ROLLBACK;
+    SELECT N'LastRealSuperAdmin' AS Outcome;
+    RETURN;
+END;
+""";
+    public const string LastRealSuperAdminMessage = "the SuperAdmin that would be left can't be counted: a group with nobody in it, a group SecurityInsight could not read in the last two hours, or an account that was deleted or switched off in Entra. Make a person who can sign in SuperAdmin first. If you just did, wait until SecurityInsight has read the names from Entra again";
+    public const string GoneMessage = "somebody removed this person or group from the Access page since you opened it -- nothing was written; to give access again, add them as new";
+    public const string BusyMessage = "somebody else is changing the access at this moment -- nothing was written; try again in a few seconds";
+
     public const string WriteSql = """
 SET XACT_ABORT ON;
 IF OBJECT_ID(N'cfg.AccessAssignment') IS NULL
@@ -117,12 +186,34 @@ BEGIN
 END;
 DECLARE @hasMail bit = CASE WHEN COL_LENGTH(N'cfg.AccessAssignment', N'ForwardTo') IS NULL THEN 0 ELSE 1 END;
 BEGIN TRAN;
+
+""" + OneAtATimeSql + """
+
 DECLARE @cur bigint = (SELECT CONVERT(bigint, RowVersion) FROM cfg.AccessAssignment WITH (UPDLOCK, HOLDLOCK) WHERE PrincipalId = @PrincipalId);
 DECLARE @old nvarchar(max) = (SELECT Role + COALESCE(N' ' + ScopeJson, N'') FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId);
-DECLARE @oldFwd nvarchar(320) = NULL;
+DECLARE @oldFwd nvarchar(320) = NULL, @oldMail nvarchar(320) = NULL;
 IF @hasMail = 1 AND @cur IS NOT NULL
-    EXEC sp_executesql N'SELECT @o = ForwardTo FROM cfg.AccessAssignment WHERE PrincipalId = @p;', N'@o nvarchar(320) OUTPUT, @p nvarchar(64)', @o = @oldFwd OUTPUT, @p = @PrincipalId;
+    EXEC sp_executesql N'SELECT @o = ForwardTo, @m = AccountMail FROM cfg.AccessAssignment WHERE PrincipalId = @p;', N'@o nvarchar(320) OUTPUT, @m nvarchar(320) OUTPUT, @p nvarchar(64)', @o = @oldFwd OUTPUT, @m = @oldMail OUTPUT, @p = @PrincipalId;
 IF @oldFwd IS NOT NULL SET @old = @old + N' -- mail to ' + @oldFwd;
+IF @Expected IS NOT NULL AND @cur IS NULL
+BEGIN
+    COMMIT;
+    SELECT N'Gone' AS Outcome;
+    RETURN;
+END;
+-- the same as it is stored: nothing is written, also no line in the history. The first save of a role that came from Entra is
+-- a decision of its own (the marks below are not all there yet), so that one is written
+DECLARE @decided bit = 1;
+IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
+    SET @decided = CASE WHEN (SELECT COUNT(*) FROM cfg.AccessCarriedOver WHERE PrincipalId = @PrincipalId AND Role IN (N'Reader', N'Admin', N'SuperAdmin')) = 3 THEN 1 ELSE 0 END;
+IF @cur = @Expected AND @decided = 1 AND COALESCE(@oldFwd, N'') = COALESCE(@ForwardTo, N'') AND (@hasMail = 0 OR @AccountMail IS NULL OR @AccountMail = COALESCE(@oldMail, N''))
+   AND EXISTS (SELECT 1 FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId AND PrincipalType = @PrincipalType AND Role = @Role
+       AND DisplayName = @DisplayName COLLATE Latin1_General_BIN2 AND COALESCE(ScopeJson, N'') = COALESCE(@ScopeJson, N'') COLLATE Latin1_General_BIN2)
+BEGIN
+    COMMIT;
+    SELECT N'Same' AS Outcome;
+    RETURN;
+END;
 IF (@Expected IS NULL AND @cur IS NOT NULL) OR (@Expected IS NOT NULL AND (@cur IS NULL OR @cur <> @Expected))
 BEGIN
     COMMIT;
@@ -130,6 +221,9 @@ BEGIN
     RETURN;
 END;
 DECLARE @supersBefore int = (SELECT COUNT(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin');
+
+""" + RealSupersSql + """
+
 IF @cur IS NULL
 BEGIN
     IF @hasMail = 1
@@ -160,6 +254,9 @@ BEGIN
     SELECT N'LastSuperAdmin' AS Outcome;
     RETURN;
 END;
+
+""" + RealSuperStaysSql + """
+
 -- #765: SecurityInsight decided for this identity -- no Entra app role of theirs is carried over on top of it later
 IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
     INSERT cfg.AccessCarriedOver (PrincipalId, Role)
@@ -181,15 +278,22 @@ BEGIN
     RETURN;
 END;
 BEGIN TRAN;
+
+""" + OneAtATimeSql + """
+
 DECLARE @cur bigint = (SELECT CONVERT(bigint, RowVersion) FROM cfg.AccessAssignment WITH (UPDLOCK, HOLDLOCK) WHERE PrincipalId = @PrincipalId);
 DECLARE @old nvarchar(max) = (SELECT Role + COALESCE(N' ' + ScopeJson, N'') + N' -- ' + DisplayName FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId);
+DECLARE @group bit = CASE WHEN EXISTS (SELECT 1 FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId AND PrincipalType = N'Group') THEN 1 ELSE 0 END;
 IF @cur IS NULL OR @cur <> @Expected
 BEGIN
     COMMIT;
-    SELECT N'Stale' AS Outcome;
+    SELECT CASE WHEN @cur IS NULL THEN N'Gone' ELSE N'Stale' END AS Outcome;
     RETURN;
 END;
 DECLARE @supersBefore int = (SELECT COUNT(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin');
+
+""" + RealSupersSql + """
+
 DELETE FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId;
 IF @supersBefore > 0 AND NOT EXISTS (SELECT 1 FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin')
 BEGIN
@@ -197,11 +301,17 @@ BEGIN
     SELECT N'LastSuperAdmin' AS Outcome;
     RETURN;
 END;
+
+""" + RealSuperStaysSql + """
+
 -- #765: SecurityInsight decided for this identity -- no Entra app role of theirs is carried over on top of it later
 IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
     INSERT cfg.AccessCarriedOver (PrincipalId, Role)
     SELECT @PrincipalId, r.Role FROM (VALUES (N'Reader'), (N'Admin'), (N'SuperAdmin')) AS r(Role)
     WHERE NOT EXISTS (SELECT 1 FROM cfg.AccessCarriedOver AS c WHERE c.PrincipalId = @PrincipalId AND c.Role = r.Role);
+
+""" + GroupRemovedSql + """
+
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
 VALUES (LEFT(N'access/' + @PrincipalId, 128), N'access', N'access', N'Reset', @old, NULL, @By, LEFT(@Reason, 400));
 COMMIT;
@@ -320,6 +430,32 @@ ELSE
     ORDER BY g.AtUtc DESC, g.EntryId DESC;
 """;
 
+    public const string SupportConsentSql = """
+IF OBJECT_ID(N'cfg.SupportConsent') IS NULL SELECT CAST(NULL AS nvarchar(16)) AS [Level];
+ELSE SELECT ISNULL((SELECT [Level] FROM cfg.SupportConsent WHERE Id = 1), N'') AS [Level];
+""";
+
+    public async Task<string?> SupportConsentAsync(CancellationToken ct)
+    {
+        var rows = await _sql.QueryAsync(SupportConsentSql, new Dictionary<string, object?>(), ct);
+        return rows.Count == 1 ? rows[0].Str("Level")?.Trim() : null;
+    }
+
+    public const string GroupLoadsSql = """
+IF OBJECT_ID(N'sidata.DirectoryGroupLoad') IS NOT NULL
+    SELECT GroupId, CompleteAt, CAST(Members AS bigint) AS Members, CASE WHEN CompleteAt >= DATEADD(MINUTE, -@maxAge, SYSUTCDATETIME()) THEN 1 ELSE 0 END AS Fresh,
+           CASE WHEN Complete = 1 AND Members = 0 AND Detail LIKE N'%no longer exists%' THEN 1 ELSE 0 END AS Gone
+    FROM sidata.DirectoryGroupLoad;
+""";
+
+    public async Task<IReadOnlyDictionary<string, GroupLoad>> GroupLoadsAsync(CancellationToken ct)
+    {
+        var d = new Dictionary<string, GroupLoad>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in await _sql.QueryAsync(GroupLoadsSql, new Dictionary<string, object?> { ["maxAge"] = SqlGroupMembership.MaxAgeMinutes }, ct))
+            if (r.Str("GroupId") is { Length: > 0 } id) d[id.Trim()] = new GroupLoad(r.Date("CompleteAt"), r.Long("Members") ?? 0, r.Long("Fresh") == 1, r.Long("Gone") == 1);
+        return d;
+    }
+
     public async Task<IReadOnlyList<SupportOpen>> SupportOpensAsync(CancellationToken ct)
     {
         var rows = await _sql.QueryAsync(SupportOpensSql, new Dictionary<string, object?>(), ct);
@@ -354,22 +490,24 @@ ELSE
 
     public async Task<IReadOnlyList<AccessAssignment>> ListAsync(CancellationToken ct)
     {
-        if (_cache.TryGetValue(CacheKey, out IReadOnlyList<AccessAssignment>? hit) && hit is not null) return hit;
+        // who may see what is asked of the database every time, never kept: a role or a limit that was changed -- in this web
+        // app or anywhere else -- counts from the person's next page. Can't it be read, then nobody has a role (AccessClaimsTransformation)
         var rows = await _sql.QueryAsync(ListSql, new Dictionary<string, object?>(), ct);
-        IReadOnlyList<AccessAssignment> list = rows.Select(Map).Where(a => a is not null).Select(a => a!).ToList();
-        _cache.Set(CacheKey, list, CacheFor);
-        return list;
+        return rows.Select(Map).Where(a => a is not null).Select(a => a!).ToList();
     }
 
     public async Task<IReadOnlySet<string>> CarriedAsync(CancellationToken ct)
     {
-        if (_cache.TryGetValue(CarriedCacheKey, out IReadOnlySet<string>? hit) && hit is not null) return hit;
+        // asked every time too: a group that was taken off the Access page is a mark here
         var rows = await _sql.QueryAsync(CarriedSql, new Dictionary<string, object?>(), ct);
-        IReadOnlySet<string> set = rows.Select(r => (r.Str("PrincipalId") ?? "").Trim().ToLowerInvariant() + "|" + (r.Str("Role") ?? "").Trim())
+        return rows.Select(r => (r.Str("PrincipalId") ?? "").Trim().ToLowerInvariant() + "|" + (r.Str("Role") ?? "").Trim())
             .Where(k => !k.StartsWith('|')).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _cache.Set(CarriedCacheKey, set, CacheFor);
-        return set;
     }
+
+    /// The groups that were taken off the Access page and are not on it now.
+    public static IReadOnlySet<string> RemovedGroups(IReadOnlySet<string> carried, IReadOnlyList<AccessAssignment> now) =>
+        carried.Where(k => k.EndsWith("|Removed", StringComparison.OrdinalIgnoreCase)).Select(k => k[..^"|Removed".Length])
+            .Where(id => !now.Any(a => string.Equals(a.PrincipalId, id, StringComparison.OrdinalIgnoreCase))).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     public static string CarriedKey(string principalId, SiRole role) => principalId.Trim().ToLowerInvariant() + "|" + AccessClaims.Label(role);
 
@@ -437,6 +575,8 @@ ELSE
             ["Expected"] = expectedVersion, ["By"] = Trim256(by), ["Reason"] = reason.Trim(),
         }, ct);
         _cache.Remove(CacheKey); _cache.Remove(CarriedCacheKey);
+        if (rows.Count > 0 && rows[0].Str("Outcome") == "Same")
+            return new WriteResult(WriteStatus.Saved, $"{a.DisplayName} was already {AccessClaims.Label(a.Role)}, exactly as you saved it") { Unchanged = true };
         return Outcome(rows, $"{a.DisplayName} is {AccessClaims.Label(a.Role)}" + (AccessClaims.IsScopeBound(a.Role) ? $" for {a.Scope.Describe()}" : "")
             + (a.ForwardTo is null ? "" : $"; SecurityInsight mail to them goes to {a.ForwardTo.Trim().ToLowerInvariant()}"));
     }
@@ -457,8 +597,11 @@ ELSE
     {
         "Saved" => new WriteResult(WriteStatus.Saved, saved),
         "Stale" => new WriteResult(WriteStatus.Stale, "the assignment changed since you opened the page -- nothing was written; open it again"),
+        "Gone" => new WriteResult(WriteStatus.Stale, GoneMessage),
+        "Busy" => new WriteResult(WriteStatus.Stale, BusyMessage),
         "Missing" => new WriteResult(WriteStatus.Refused, MissingTableMessage),
         "LastSuperAdmin" => new WriteResult(WriteStatus.Refused, LastSuperAdminMessage),
+        "LastRealSuperAdmin" => new WriteResult(WriteStatus.Refused, LastRealSuperAdminMessage),
         _ => throw new InvalidOperationException("the access write returned no outcome"),
     };
 

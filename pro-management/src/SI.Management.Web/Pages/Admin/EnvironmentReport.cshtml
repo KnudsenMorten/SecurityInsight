@@ -22,7 +22,7 @@
     var s = r.Summary;
     <article class="report-doc" data-env-report data-confidential="Confidential -- @s.Customer">
         <section class="report-cover" data-cover>
-            <img src="@brand.LightLogo" alt="@brand.LogoAlt" class="report-logo" data-edition="@(brand.Pro ? "pro" : "community")" />
+            <img src="@brand.LightLogo" alt="@brand.LogoAlt" class="report-logo" data-edition="@brand.Edition" />
             <h1>System Documentation</h1>
             <p class="report-customer">@s.Customer</p>
             <p>Tenant @s.Tenant @if (s.TenantId is not null) { <code class="tech">@s.TenantId</code> } · environment @s.Environment</p>

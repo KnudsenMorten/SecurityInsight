@@ -4,7 +4,10 @@
 
     Provisions the production runtime for the orchestrator:
       * Azure Container Registry (ACR) -- holds the orchestrator image
-      * Builds the image IN the registry (ACR Tasks over ARM REST: setup\_shared\SI-AcrBuild.ps1 -- no Docker, no az CLI)
+      * Builds the image IN the registry (ACR Tasks over ARM REST: setup\_shared\SI-AcrBuild.ps1 -- no Docker, no az CLI),
+        only when the install command starts this script. Started by hand no image is built: every job keeps the image it
+        runs, a missing job gets the image the installation runs, and the rest is repaired. Without any job there it stops
+        before the first change and names the install command (setup\_shared\SI-StartedBy.ps1).
       * Container Apps Environment (CAE) -- managed Kubernetes-backed runtime
       * Container App Job per engine -- runs the orchestrator on schedule
 
@@ -207,7 +210,10 @@ param(
     # script -- this script then never creates one and refuses one that is not private; -AcrAgentPool: the registry's agent
     # pool in the network that every image build runs on, from the first. Empty: as before (public install).
     [Parameter()][switch]$PrivateRegistry,
-    [Parameter()][string]$AcrAgentPool = ''
+    [Parameter()][string]$AcrAgentPool = '',
+    # the -Schedule* values given are only the start times of NEW jobs (the guided install gives them on every run): they are
+    # not somebody's own choice, so a job that has a time keeps it, and a time in -Settings wins
+    [Parameter()][switch]$SchedulesForNewJobs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -216,7 +222,7 @@ $ErrorActionPreference = 'Stop'
 # Inside a function, $PSBoundParameters refers to the function's bound params,
 # not the caller's. Same pattern the launchers use.
 $cliBound = @{}
-foreach ($k in $PSBoundParameters.Keys) { $cliBound[$k] = $true }
+foreach ($k in $PSBoundParameters.Keys) { if (-not ($SchedulesForNewJobs -and $k -like 'Schedule*')) { $cliBound[$k] = $true } }
 
 # DATA-SI3-B004 (framework DATA-IN-SQL-1): NO SETTINGS FILE. The install's settings are what the CALLER gives (-Settings, plus the
 # pointer and the names as parameters) -- never config\SecurityInsight.custom.ps1, never a file in the folder this script was
@@ -247,6 +253,16 @@ function _Apply-CustomDefault {
     if ($null -eq $g) { return }
     if ($g -is [string] -and [string]::IsNullOrWhiteSpace($g)) { return }
     Set-Variable -Name $ParamName -Value $g -Scope Script
+}
+
+function _Get-JobTime {
+    <# The time an EXISTING job gets: its own (the web app's Operations > Jobs and the Azure portal change it there), unless this
+       run was given a time for it (-Given: a parameter or a setting) or it has none. A time that is kept and is not setup's is said. #>
+    param([Parameter(Mandatory)]$Job, [string]$Cron, [bool]$Given)
+    $own = "$($Job.properties.configuration.scheduleTriggerConfig.cronExpression)".Trim()
+    if ($Given -or -not $own -or $own -eq $Cron) { return $Cron }
+    Write-Host ("       {0} keeps its own time '{1}' (UTC); setup's is '{2}'. Change it in the web app: Operations > Jobs." -f $Job.name, $own, $Cron)
+    $own
 }
 
 # Bootstrap-wide knobs (one custom-file global per param, SI_Bootstrap_<Name>).
@@ -657,6 +673,39 @@ Write-Host ('  Sign-in      : {0}' -f $(switch ($authMode) {
     default           { "SPN $spnAppId by client secret" } }))
 Write-Host ''
 
+# An image is made from this folder only for a caller that checked the package (SI-StartedBy.ps1). By hand: every job keeps the
+# image it runs and the rest is repaired. No job there = no image to keep: said, before the first change.
+. ([IO.Path]::Combine($PSScriptRoot, 'setup', '_shared', 'SI-StartedBy.ps1'))
+$keepImages = -not $SkipImageBuild -and -not (Test-SIStartedBy -By launcher) -and -not (Test-SIStartedBy -By updater)
+function Get-SIBootstrapJobImage {
+    <# By hand: the image a job gets, and the version label that belongs to it. -Job: the job as it is -- its own image. No job
+       (or one without an image): the image most jobs of this installation run, from this registry; $null when there is none. #>
+    param($Job)
+    $j = $Job
+    if (-not $j -or -not [string]@($j.properties.template.containers)[0].image) {
+        $ours = '^{0}(-[a-z0-9]+)?\.[^/]+/si-orchestrator[:@]' -f [regex]::Escape($AcrName)
+        $running = @(Get-SIContainerAppJobList -ResourceGroupName $ResourceGroupName -SubscriptionId $subId | Where-Object {
+            $_ -and [string]$_.name -like 'caj-si-*' -and [string]$_.name -notmatch '(?i)updater|dbinit|index-build|support-query' -and [string]@($_.properties.template.containers)[0].image -match $ours })
+        $most = $running | Group-Object { [string]@($_.properties.template.containers)[0].image } | Sort-Object Count, Name -Descending | Select-Object -First 1
+        if (-not $most) { return $null }
+        $j = $most.Group[0]
+    }
+    $img = [string]@($j.properties.template.containers)[0].image
+    $label = [string](Get-SISetupArmProp $j @('tags', 'si-build'))
+    if (-not $label) { $label = ($img -split '/')[-1] -replace '^[^:@]*[:@]', '' }
+    [pscustomobject]@{ Image = $img; Tag = ('si-build={0}' -f $label) }
+}
+if ($keepImages -and -not (Get-SIBootstrapJobImage)) {
+    throw (@(Get-SIStartedByHandText -What part -Part ("collection job in the resource group '{0}' that runs an image of the registry '{1}'" -f $ResourceGroupName, $AcrName)) -join [Environment]::NewLine)
+}
+
+# ---- NEVER BESIDE THE AUTOMATIC UPDATE (3.1.132) ----
+# Before the first change: the updater runs now = waited for, then refused in words; else setup's mark goes on the updater job
+# and the updater waits for the next run while it is there. Taken away at the end, on every way out (the finally at the bottom).
+. ([IO.Path]::Combine($PSScriptRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+$siMark = Enter-SISetupGuard -SubscriptionId $subId -ResourceGroup $ResourceGroupName -UpdaterJob ([string]$global:SI_Bootstrap_UpdaterJob)
+try {
+
 # ---- 0. Resource provider registrations ----
 # Required for Container Apps. Registering is a SUBSCRIPTION action (#223): setup running with rights on the SI resource
 # group only cannot do it -- that is a one-time customer task, not a reason to stop before the first resource.
@@ -719,6 +768,8 @@ $siBuildTag = ('si-build={0}{1}' -f $siBuild.display, $(if ($siBuild.shortCommit
 Write-Host ('       build: {0}' -f (Format-SIBuildLine $siBuild))
 if ($SkipImageBuild) {
     Write-Host '[2/5] Skipping image build (-SkipImageBuild).'
+} elseif ($keepImages) {
+    Write-Host '[2/5] Started by hand: no image is built. Every job keeps the image it runs, and the next update brings the new release.'
 } else {
     Write-Host ('[2/5] Building image via ACR Tasks: {0}{1} ...' -f $image, $(if ("$AcrAgentPool".Trim()) { (' on the registry''s agent pool {0}, inside your network' -f "$AcrAgentPool".Trim()) } else { '' }))
     # Build context is this script's own folder -- the solution root (container/Dockerfile does COPY . /app/). It is packed
@@ -1190,6 +1241,12 @@ foreach ($engine in $Engines) {
         'signin-methods'          { $ScheduleSignInMethods }
         default                  { if ($raJob) { $raJob.Cron } else { $ScheduleEndpoint } }
     }
+    # Was this time GIVEN (the job's own -Schedule<Engine> parameter or SI_Bootstrap_Schedule<Engine>, the mail's send time, an extra
+    # report's own Cron), or is it setup's default? A default never replaces the time an existing job has (_Get-JobTime).
+    $scheduleName  = 'Schedule' + (($engine -replace '^(asset-(?!tagging|properties)|privilege-tier-)', '') -replace '-', '')
+    $scheduleGiven = [bool]($cliBound.ContainsKey($scheduleName) -or
+        "$(Get-Variable -Name ('SI_Bootstrap_' + $scheduleName) -ValueOnly -Scope Global -ErrorAction SilentlyContinue)".Trim() -or
+        ($engine -eq 'close-loop-mail' -and "$global:Mail_CloseLoop_Daily_SendTimeUtc".Trim()) -or ($raJob -and $engine -like 'ra-*'))
     $parallelism = switch ($engine) {
         'identity'         { $ParallelismIdentity }
         'azure'            { $ParallelismAzure }
@@ -1216,6 +1273,11 @@ foreach ($engine in $Engines) {
 
     $existing = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $jobName -SubscriptionId $subId
     $verb = if ($existing) { 'update' } else { 'create' }
+    if ($keepImages) {
+        $kept = Get-SIBootstrapJobImage -Job $existing
+        if (-not $kept) { throw ("Setup stopped at {0}: no job of this installation is there any more, so there is no image to give it. Run the install command again." -f $jobName) }
+        $image = $kept.Image; $siBuildTag = $kept.Tag
+    }
     # #269: a NEW job's trigger follows the orchestration mode (Get-SIBootstrapTriggerPlan); an EXISTING job keeps the
     # trigger it has -- a job the web app moved into the flow (Manual) is never put back on a timer by setup.
     $trigPlan = Get-SIBootstrapTriggerPlan -Engine $engine -Mode $orch.Mode -Cron $schedule -Map $flowMap
@@ -1536,7 +1598,7 @@ foreach ($engine in $Engines) {
                       Tags = @($siBuildTag) + $siSizeTags; Env = @($envArgs); SetSecrets = @($secretArgs); RemoveSecrets = $removeSecrets.ToArray() }
             # a manual-only job has no schedule to set (and must never get one)
             # #269: and a job the flow runs (Manual) keeps no timer -- its remembered one is the web app's to restore
-            if (-not $isManualOnly -and -not $existingManual) { $upd['Cron'] = $schedule }
+            if (-not $isManualOnly -and -not $existingManual) { $upd['Cron'] = _Get-JobTime -Job $existing -Cron $schedule -Given $scheduleGiven }
             # A KEDA worker gets the same queue scale rule on every run of setup -- an older worker, whose scaler had no
             # sign-in, now signs in as the jobs' managed identity.
             if ($effectiveUseKEDA) {
@@ -1582,10 +1644,12 @@ foreach ($engine in $Engines) {
             Write-Host ('       Ensuring Risk Analysis worker job {0} (queue {1}, up to {2} at once) ...' -f $raWorkerName, $raWorkerQueue, $raWorkerMax)
             $raWorkerEnv = @(Get-SIRaWorkerEnvArgs -EnvArgs $envArgs -ReplicaTimeout ([int]$jobRes.ReplicaTimeout) -Workers $raWorkerMax)
             $raWorkerExisting = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $raWorkerName -SubscriptionId $subId
+            $raWorkerImage = $image; $raWorkerTag = $siBuildTag
+            if ($keepImages -and $raWorkerExisting) { $kept = Get-SIBootstrapJobImage -Job $raWorkerExisting; $raWorkerImage = $kept.Image; $raWorkerTag = $kept.Tag }
             $raWorkerArgs = @(Get-SIKedaWorkerCreateArgs -Name $raWorkerName -ResourceGroup $ResourceGroupName -Environment $EnvName -Image $image `
                 -LoginServer $acr.loginServer -ReplicaTimeout $jobRes.ReplicaTimeout -Cpu $jobRes.Cpu -Memory $jobRes.Memory -MaxExecutions $raWorkerMax `
                 -Engine $engine -StorageAccount ([string]$global:SI_StorageAccount) -IdentityResourceId ([string]$engAuth.IdentityResourceId) -QueueName $raWorkerQueue)
-            $raWorkerArgs += @('--tags', $siBuildTag) + $siSizeTags
+            $raWorkerArgs += @('--tags', $raWorkerTag) + $siSizeTags
             $raWorkerArgs += $engRegistry
             $raWorkerArgs += @('--mi-user-assigned', [string]$engAuth.IdentityResourceId)
             if ($secretArgs.Count -gt 0) { $raWorkerArgs += @('--secrets'); $raWorkerArgs += $secretArgs }
@@ -1595,8 +1659,8 @@ foreach ($engine in $Engines) {
                     $null = New-SIContainerAppJobFromArgs -CreateArgs $raWorkerArgs -Location $Location -EnvironmentId ([string]$cae.id) -SubscriptionId $subId
                 } else {
                     $wupd = @{ ResourceGroupName = $ResourceGroupName; Name = $raWorkerName; SubscriptionId = $subId; Job = $raWorkerExisting
-                               Image = $image; ReplicaTimeout = [int]$jobRes.ReplicaTimeout; Cpu = [string]$jobRes.Cpu; Memory = [string]$jobRes.Memory
-                               Tags = @($siBuildTag) + $siSizeTags; Env = @($raWorkerEnv); SetSecrets = @($secretArgs)
+                               Image = $raWorkerImage; ReplicaTimeout = [int]$jobRes.ReplicaTimeout; Cpu = [string]$jobRes.Cpu; Memory = [string]$jobRes.Memory
+                               Tags = @($raWorkerTag) + $siSizeTags; Env = @($raWorkerEnv); SetSecrets = @($secretArgs)
                                RemoveSecrets = @(Get-SIRetiredJobSecretNames -Job $raWorkerExisting | ForEach-Object { [string]$_ })
                                ScaleRule = (ConvertFrom-SIScaleRuleArgs -ScaleArgs @(Get-SIKedaQueueScaleArgs -Engine $engine -StorageAccount ([string]$global:SI_StorageAccount) -IdentityResourceId ([string]$engAuth.IdentityResourceId) -QueueName $raWorkerQueue))
                                AddIdentity = [string]$engAuth.IdentityResourceId }
@@ -1639,10 +1703,12 @@ foreach ($engine in $Engines) {
         $producerExisting = $producerExistingPeek
         $producerVerb = if ($producerExisting) { 'update' } else { 'create' }
 
+        $producerImage = $image; $producerTag = $siBuildTag
+        if ($keepImages -and $producerExisting) { $kept = Get-SIBootstrapJobImage -Job $producerExisting; $producerImage = $kept.Image; $producerTag = $kept.Tag }
         $producerCreateArgs = @(Get-SIKedaProducerCreateArgs -Name $producerName -ResourceGroup $ResourceGroupName -Environment $EnvName `
             -Cron $schedule -Image $image -LoginServer $acr.loginServer -Cpu ([string]$jobRes.Cpu) -Memory ([string]$jobRes.Memory) -ReplicaTimeout ([int]$jobRes.ReplicaTimeout))
         if ($producerPlan.Trigger -eq 'Manual') { $producerCreateArgs = ConvertTo-SIManualCreateArgs -CreateArgs $producerCreateArgs -RememberCron $producerPlan.RememberCron }
-        $producerCreateArgs += @('--tags', $siBuildTag) + $siSizeTags
+        $producerCreateArgs += @('--tags', $producerTag) + $siSizeTags
         $producerCreateArgs += $registryAuthArgs
         if ($jobAuth.IdentityResourceId) { $producerCreateArgs += @('--mi-user-assigned',$jobAuth.IdentityResourceId) }
         if ($producerSecretArgs.Count -gt 0) { $producerCreateArgs += @('--secrets'); $producerCreateArgs += $producerSecretArgs }
@@ -1654,10 +1720,10 @@ foreach ($engine in $Engines) {
             } else {
                 # the producer update mirrors the worker's: READ-MODIFY-WRITE, the command / args kept as they are
                 $pupd = @{ ResourceGroupName = $ResourceGroupName; Name = $producerName; SubscriptionId = $subId; Job = $producerExisting
-                           Image = $image; Env = @($producerEnvArgs); Tags = @($siBuildTag) + $siSizeTags
+                           Image = $producerImage; Env = @($producerEnvArgs); Tags = @($producerTag) + $siSizeTags
                            RemoveSecrets = @(Get-SIRetiredJobSecretNames -Job $producerExisting | ForEach-Object { [string]$_ }) }
                 # #1096: a producer the pipeline starts (Manual) keeps no timer -- never put back on one by setup
-                if (-not $producerManual) { $pupd['Cron'] = $schedule }
+                if (-not $producerManual) { $pupd['Cron'] = _Get-JobTime -Job $producerExisting -Cron $schedule -Given $scheduleGiven }
                 if ($jobAuth.IdentityResourceId) { $pupd['AddIdentity'] = [string]$jobAuth.IdentityResourceId }
                 # #209: a producer moving to the certificate needs its Key Vault reference set (secret mode keeps the
                 # update exactly as it was).
@@ -1777,3 +1843,4 @@ if (-not $SkipTemplateInstall -and "$SqlServer".Trim() -and "$SqlDatabase".Trim(
 Write-Host ''
 Write-Host ('Start any job now: Operations > Jobs in the web app (Pro), or the Azure portal: resource group {0} > caj-si-<engine> > Run now.' -f $ResourceGroupName)
 Write-Host 'Its log: the job''s Execution history in the portal, or ContainerAppConsoleLogs_CL in the SI workspace.'
+} finally { if ($siMark) { Exit-SIDeployMark } }

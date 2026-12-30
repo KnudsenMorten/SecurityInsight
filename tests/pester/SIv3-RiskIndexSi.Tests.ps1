@@ -81,7 +81,9 @@ Describe '2. the translation table and the shipped translation' {
         $tr.Count | Should -Be $script:V30.Count
         $owner = @($script:Shipped | Where-Object { [string]$_.asset_class -in 'device_server', 'device_client' })
         $owner.Count | Should -Be 3
-        $rest = @($script:Shipped | Select-Object -Skip $owner.Count)
+        $last = @($script:Shipped | Where-Object { [string]$_.si_category -in 'Attack Paths', 'AttackPath_GitHubToAzure', 'AttackPath_PublicIPWithCVE' })   # an attack path to something without a tier
+        $last.Count | Should -Be 3
+        $rest = @($script:Shipped | Select-Object -Skip $owner.Count | Select-Object -SkipLast $last.Count)
         $rest.Count | Should -Be $tr.Count
         for ($i = 0; $i -lt $tr.Count; $i++) {
             foreach ($c in 'si_category', 'si_subcategory', 'si_finding_key', 'asset_class', 'si_severity', 'VulnerabilityBase', 'si_tier', 'AssetBase') {

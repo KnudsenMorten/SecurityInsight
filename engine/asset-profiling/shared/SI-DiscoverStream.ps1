@@ -229,7 +229,7 @@ function Get-SIGraphObjectCount {
         ConsistencyLevel: eventual. $null when it cannot be read (then the caller does not stream). -Invoke is the HTTP seam.
     #>
     param([Parameter(Mandatory)][string]$Collection, [Parameter(Mandatory)][string]$Token, [scriptblock]$Invoke)
-    if (-not $Invoke) { $Invoke = { param($Uri, $Headers) Invoke-RestMethod -Method Get -Uri $Uri -Headers $Headers -ErrorAction Stop } }
+    if (-not $Invoke) { $Invoke = { param($Uri, $Headers) Invoke-RestMethod -TimeoutSec 300 -Method Get -Uri $Uri -Headers $Headers -ErrorAction Stop } }
     try {
         $r = & $Invoke ('https://graph.microsoft.com/v1.0/{0}/$count' -f $Collection) @{ Authorization = ('Bearer ' + $Token); ConsistencyLevel = 'eventual' }
         $n = 0L
@@ -242,7 +242,7 @@ function Get-SIHuntingCount {
     <# The single number an advanced hunting '| count' query returns, or $null when it cannot be read. -Invoke is the seam. #>
     param([Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)][string]$Query, [scriptblock]$Invoke)
     if (-not $Invoke) {
-        $Invoke = { param($Q, $T) $r = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -Headers @{ Authorization = ('Bearer ' + $T); 'Content-Type' = 'application/json' } -Body (@{ Query = $Q } | ConvertTo-Json -Compress) -ErrorAction Stop
+        $Invoke = { param($Q, $T) $r = Invoke-RestMethod -TimeoutSec 900 -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -Headers @{ Authorization = ('Bearer ' + $T); 'Content-Type' = 'application/json' } -Body (@{ Query = $Q } | ConvertTo-Json -Compress) -ErrorAction Stop
             if ($r.results) { $r.results } elseif ($r.Results) { $r.Results } else { @() } }
     }
     try {

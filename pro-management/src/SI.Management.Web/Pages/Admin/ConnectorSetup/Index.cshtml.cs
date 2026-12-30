@@ -111,6 +111,7 @@ public sealed class IndexModel : PageModel
         {
             _log.LogWarning(ex, "connectors could not be read");
             Errors.Add("The connectors could not be read: " + ViewerError.Text(ex));
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Errors[^1]);
             return;
         }
         try
@@ -122,6 +123,7 @@ public sealed class IndexModel : PageModel
         {
             _log.LogWarning(ex, "connector runs could not be read");
             Errors.Add("The last runs could not be read: " + ViewerError.Text(ex));
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Errors[^1]);
         }
     }
 

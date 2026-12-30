@@ -94,6 +94,7 @@ public abstract class TaskListPage : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "reading tasks failed");
             Error = "The tasks could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

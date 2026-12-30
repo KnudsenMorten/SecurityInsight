@@ -166,6 +166,15 @@ function Build-SIDataEvidence {
         if ($Set.Members -and $Set.Members.ContainsKey($key)) { $members = @($Set.Members[$key]) }
         if ($members.Count -eq 0) { continue }
         $multi = $members.Count -gt 1
+        # how many of the records carry each id: an id only one of them has did not join it
+        $carry = @{}
+        if ($multi) {
+            foreach ($m in $members) {
+                $own = @{}; $x = $Index[([string]$m.SIAssetId).ToLowerInvariant()]
+                if ($x) { foreach ($i in $x.Identifiers) { $own[((Get-SICanonicalIdType -Type ([string]$i.Type)) + '|' + ([string]$i.Value).Trim()).ToLowerInvariant()] = $true } }
+                foreach ($c in $own.Keys) { $carry[$c] = 1 + [int]$carry[$c] }
+            }
+        }
         $rows = New-Object System.Collections.Generic.List[object]
         $seen = @{}
         $names = @(); $oses = @(); $domains = @(); $cmdbIds = @()
@@ -181,10 +190,18 @@ function Build-SIDataEvidence {
             $profiled = [bool]$m.Profiled
             if (-not $profiled -and -not $e) { $kind = 'finding' }
             if (-not $kind) { $kind = 'finding' }
-            # the record's own confidence: a lone record is exact; a joined one is as good as the engine's join
+            # the record's own confidence: a lone record is exact; a joined one is as good as what joins IT -- an id it shares
+            # with another record, else only the graph link (the engine's verdict is the whole group's; it decides only where
+            # the map shows no shared id)
             $recConf = 'exact'
             if ($multi -and $e) {
-                switch ([string]$e.JoinConfidence) { 'graph-inferred' { $recConf = 'strong' } default { $recConf = 'exact' } }
+                $byId = $false; $byLink = $false
+                foreach ($i in $e.Identifiers) {
+                    $it = (Get-SICanonicalIdType -Type ([string]$i.Type)).ToLowerInvariant()
+                    if ([int]$carry[$it + '|' + ([string]$i.Value).Trim().ToLowerInvariant()] -lt 2) { continue }
+                    if ($it -eq 'exposuregraphnodeid') { $byLink = $true } elseif ($joinable.ContainsKey($it)) { $byId = $true }
+                }
+                if (-not $byId -and ($byLink -or [string]$e.JoinConfidence -eq 'graph-inferred')) { $recConf = 'strong' }
             }
             $recSeen = $null; if ($p) { try { $recSeen = ConvertTo-SIDataUtc $p.CollectionTime } catch { $recSeen = $null } }
             if ($null -eq $recSeen) { $recSeen = $m.LastSeen }

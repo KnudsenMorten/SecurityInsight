@@ -91,6 +91,7 @@ $script:SIEngineDenies = @(
 $script:SIEngineObjectGrants = @(
     # ---- reads only: settings, templates, departments, CMDB and the web app's decisions the engine applies ----
     @{ Object = 'cfg.AccessAssignment';        Verbs = 'SELECT' }   # the guards' mail goes to the SuperAdmins (never a write: see NeverGranted)
+    @{ Object = 'cfg.AccessCarriedOver';       Verbs = 'SELECT' }   # the groups that were taken off the Access page: the web app must know who is in them (SI-DirectoryScoped.ps1)
     @{ Object = 'cfg.CategoryRole';            Verbs = 'SELECT' }
     @{ Object = 'cfg.CmdbServiceAsset';        Verbs = 'SELECT' }
     @{ Object = 'cfg.Connector';               Verbs = 'SELECT' }
@@ -125,14 +126,14 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.ConnectorRun';            Verbs = 'SELECT, INSERT, UPDATE' }
     @{ Object = 'cfg.DataOutItem';             Verbs = 'SELECT, INSERT, UPDATE, DELETE' }   # what data-out sent; a removed item's row goes
     @{ Object = 'cfg.DataOutBatch';            Verbs = 'SELECT, INSERT, UPDATE' }           # #914 one row per data-out batch (writing -> complete / failed / held, the read-back); never deleted
-    @{ Object = 'cfg.DepartmentReport';        Verbs = 'SELECT, INSERT' }
+    @{ Object = 'cfg.DepartmentReport';        Verbs = 'SELECT, INSERT, DELETE' }   # the row is written before the mail and taken back when it did not go (so it never goes twice); the same for the next three
     @{ Object = 'cfg.ExemptionMail';           Verbs = 'SELECT, INSERT, UPDATE' }
-    @{ Object = 'cfg.FindingTaskDigest';       Verbs = 'SELECT, INSERT' }
+    @{ Object = 'cfg.FindingTaskDigest';       Verbs = 'SELECT, INSERT, DELETE' }
     @{ Object = 'cfg.FlowRun';                 Verbs = 'SELECT, INSERT, UPDATE' }   # the job flow runner (MERGE)
     @{ Object = 'cfg.FlowStepRun';             Verbs = 'SELECT, INSERT, UPDATE' }
     @{ Object = 'cfg.GovernanceEntry';         Verbs = 'SELECT, INSERT' }
     @{ Object = 'cfg.GovernanceMail';          Verbs = 'SELECT, UPDATE' }
-    @{ Object = 'cfg.GovernanceNotice';        Verbs = 'SELECT, INSERT' }
+    @{ Object = 'cfg.GovernanceNotice';        Verbs = 'SELECT, INSERT, DELETE' }
     @{ Object = 'cfg.GovernanceState';         Verbs = 'SELECT, INSERT' }
     @{ Object = 'cfg.GuardAccept';             Verbs = 'SELECT' }                   # the owner's acceptance (written only by cfg.GuardAcceptSet)
     @{ Object = 'cfg.SupportQueryInstall';     Verbs = 'SELECT' }                   # #1637: the heartbeat reads the updater's check of the support query job (si-upd-0808)
@@ -159,7 +160,7 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.SignInMail';              Verbs = 'SELECT, UPDATE' }
     @{ Object = 'cfg.StepPhaseTime';           Verbs = 'SELECT, INSERT' }           # a long step's time per phase (Write-SIStepPhase); append-only for the engine
     @{ Object = 'cfg.StepProgress';            Verbs = 'SELECT, INSERT, UPDATE' }   # a step's progress, one row per execution: its newest sign of progress and what it does now (Write-SIStepProgress)
-    @{ Object = 'cfg.TechnicalReview';         Verbs = 'SELECT, INSERT' }
+    @{ Object = 'cfg.TechnicalReview';         Verbs = 'SELECT, INSERT, DELETE' }
     @{ Object = 'cfg.VerificationCheckRun';    Verbs = 'SELECT, INSERT' }
     @{ Object = 'cfg.VerificationFinding';     Verbs = 'SELECT, INSERT, UPDATE' }
     @{ Object = 'cfg.VerificationFindingEvent'; Verbs = 'SELECT, INSERT' }
@@ -183,6 +184,10 @@ $script:SIEngineObjectGrants = @(
     @{ Object = 'cfg.SupportGrantClose';       Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantSweep';       Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantStatus';      Verbs = 'EXECUTE' }
+    # which support session is really open: a repair and an added person are judged by the mark and the grant the signed procedures wrote,
+    # never by the list the engine keeps itself (read only: every write on them is denied above)
+    @{ Object = 'cfg.SupportGrant';            Verbs = 'SELECT' }
+    @{ Object = 'cfg.SupportJitMarker';        Verbs = 'SELECT' }
     # owner decision a916bd92 (2026-12-16, SUPPORT-CHANGE-SIGNED-1 point 6 (d)): a signed support-session open claims its request
     # id + nonce ONCE in the add-person journal, in the open's own transaction -- ONLY through this one procedure (one INSERT,
     # Action 'support-session', never an update or delete); the DENY on every write to cfg.SupportChangeJournal stays
@@ -217,6 +222,11 @@ $script:SIEngineObjectGrants = @(
 # grant procedure never gives a database-level right (its rules are frozen), so setup, the cut-over and every update grant
 # it in a batch of its own (Get-SIEngineDatabaseGrantSql, never inside a transaction); refused = a warning, nothing fails.
 $script:SIEngineDatabaseGrants = @('VIEW DATABASE PERFORMANCE STATE')
+
+# The two records that say which support session is really open. An update gives them with the text below too: it runs on EVERY update before the
+# jobs get the new code, and the updater of the release before runs it as well (its own image is renewed last) -- so no repair is refused in between.
+# ... and, for the same reason, the groups that were taken off the Access page (cfg.AccessCarriedOver, read only)
+$script:SIEngineSessionReads = @('cfg.SupportGrant', 'cfg.SupportJitMarker', 'cfg.AccessCarriedOver')
 
 # Never the engine's, whatever a later change to the lists above says (the static test enforces it): the sign-in key
 # ring, the secret hand-over, who may sign in, the audit trail's history and the settings the web app writes.
@@ -325,9 +335,6 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'ConvertFrom-SISupportGrantState'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportStandingOffSql'; Why = 'the Support app''s standing db_owner read, run only by the database setup job (caj-si-dbinit) when the updater names the Support app -- never by the engine' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantErrorResult'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
-    # #1368 (Invardia 2026-11-25, SEC-CHANGE-1 point 1: no right for a log line): the grant job's read of the open grants is NOT
-    # granted to si_engine -- where the role refuses it the job says it could not read the other open grants and closes as before
-    @{ File = 'engine/support-grant/SI-SupportGrant.ps1';      Function = 'Get-SISupportGrantOpenGrantsSql'; Why = 'a read si_engine is NOT granted on purpose (#1368, SEC-CHANGE-1 point 1): answered only where the engine still has db_datareader; refused = the grant job''s line says it could not read the other open grants' }
     @{ File = 'engine/_shared/SI-ReleaseControl.ps1';           Function = 'Get-SIReleaseScopeSaveSql';     Why = 'the updater (Save-SIReleaseScopeRecords: the component fingerprints of the release it installed)' }
 )
 
@@ -400,12 +407,23 @@ function Get-SIEngineDatabaseGrantSql {
         or another transaction: a refused GRANT is caught and answered, never an uncommittable transaction. One row:
         Granted (1 = granted now, 3 = held already, 2 = nothing to do here -- no role, or a server that does not know the
         right, 0 = refused) and Reason. Run by setup, the cut-over and every update; a refusal is a warning, never a stop.
+        The same batch first gives the role its read of the records in $script:SIEngineSessionReads where it is missing: a
+        DENY somebody set stays, a refusal stops nothing here and is said by the updater's check of the rights and by the heartbeat.
     #>
     $r = $script:SIEngineRole
     $p = $script:SIEngineDatabaseGrants[0]
+    $reads = @(foreach ($o in $script:SIEngineSessionReads) { @"
+IF DATABASE_PRINCIPAL_ID(N'$r') IS NOT NULL AND OBJECT_ID(N'$o') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'$o') AND minor_id = 0 AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND permission_name = N'SELECT')
+BEGIN
+    BEGIN TRY EXEC (N'GRANT SELECT ON OBJECT::$o TO [$r]'); END TRY
+    BEGIN CATCH SET @why = N''; END CATCH
+END
+"@ }) -join "`n"
     @"
 SET NOCOUNT ON;
 DECLARE @g int = 0, @why nvarchar(400) = N'';
+$reads
 IF DATABASE_PRINCIPAL_ID(N'$r') IS NULL SELECT @g = 2, @why = N'the role $r is not in this database';
 ELSE IF NOT EXISTS (SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name = N'$p') SELECT @g = 2, @why = N'this SQL Server does not know the right $p';
 ELSE IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 0 AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND permission_name = N'$p' AND state IN ('G', 'W')) SET @g = 3;

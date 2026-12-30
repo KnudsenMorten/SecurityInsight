@@ -737,7 +737,7 @@ Describe 'DATA-SI3-042: the OpenAI key is written as SI-OpenAI-Key; the older Op
                 $i = 0
                 foreach ($line in [IO.File]::ReadAllLines($_.FullName)) {
                     $i++
-                    if ($line -cmatch 'OpenAI-ApiKey' -and $line -notmatch 'DATA-SI3-042') { '{0}:{1}' -f $rel, $i }   # case-sensitive: the job secret alias openai-apikey is another name
+                    if ($line -cmatch 'OpenAI-ApiKey' -and $line -notmatch 'DATA-SI3-042|the older secret name OpenAI-ApiKey keeps working') { '{0}:{1}' -f $rel, $i }   # case-sensitive: the job secret alias openai-apikey is another name
                 }
             })
         $bad | Should -BeNullOrEmpty

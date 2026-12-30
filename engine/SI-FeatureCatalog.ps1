@@ -199,15 +199,24 @@ function ConvertFrom-SILicenseText {
     try { return ($t | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
 }
 
+function Get-SILicenseUnreadText {
+    <# PURE. Why the licence could not be read, in one short sentence: which Key Vault, and the status it answered with when the message names one. #>
+    param([AllowNull()][AllowEmptyString()][string]$Vault, [AllowNull()][AllowEmptyString()][string]$Message)
+    $m = [regex]::Match("$Message", '(?i)\b(?:HTTP|Status)\D{0,12}([45]\d\d)\b')
+    "the licence could not be read from the Key Vault $("$Vault".Trim())".Trim() + $(if ($m.Success) { " (it answered $($m.Groups[1].Value))" } else { '' })
+}
+
 function Get-SILicenseSecretText {
-    <# The SI-License secret, without the customer having to edit their config. Never throws. #>
+    <# The SI-License secret, without the customer having to edit their config. Never throws. A Key Vault that did not answer (refused,
+       busy, no sign-in) is not "there is none": why is kept in $script:SILicenseUnread, '' when every place answered. #>
+    $script:SILicenseUnread = ''
     if ($global:SI_License) { return [string]$global:SI_License }
     # an internal install: the platform Key Vault (signed in by SecurityInsight itself -- auth/SI-PlatformConnect.ps1)
     if ($global:Context -and $global:KV_HighPriv_KeyVaultName) {
         try {
             if (-not (Get-Command -Name Get-SIPlatformSecret -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'auth', 'SI-PlatformConnect.ps1')) }
             return [string](Get-SIPlatformSecret -Context $global:Context -Name 'SI-License' -AsPlainText -ErrorAction Stop)
-        } catch { }
+        } catch { if ("$($_.Exception.Message)" -notmatch 'not found') { $script:SILicenseUnread = Get-SILicenseUnreadText -Vault ([string]$global:KV_HighPriv_KeyVaultName) -Message $_.Exception.Message } }
     }
     # The vault is resolved the way every other SI component resolves it (#173): SI_KeyVaultName, then the
     # 2.2.x name SpnKeyVaultName, ... -- an upgraded install carrying only the older name was otherwise
@@ -225,7 +234,13 @@ function Get-SILicenseSecretText {
             if (Test-Path -LiteralPath $kvHelper) { . $kvHelper }
         }
         if (Get-Command -Name Get-SIKvSecret -ErrorAction SilentlyContinue) {
-            try { return [string](Get-SIKvSecret -VaultName $vault -SecretName 'SI-License') } catch { }
+            # Get-SIKvSecret says a vault that refused as a warning and gives nothing back, the same as for a secret that is not there
+            try {
+                $kvSaid = $null
+                $kvText = [string](Get-SIKvSecret -VaultName $vault -SecretName 'SI-License' -WarningVariable kvSaid)
+                if ($kvText) { $script:SILicenseUnread = ''; return $kvText }
+                if (@($kvSaid).Count) { $script:SILicenseUnread = Get-SILicenseUnreadText -Vault $vault -Message "$(@($kvSaid)[-1])" }
+            } catch { $script:SILicenseUnread = Get-SILicenseUnreadText -Vault $vault -Message $_.Exception.Message }
         }
     }
     return $null
@@ -288,7 +303,8 @@ function Get-SILicense {
     <#
     .SYNOPSIS
         This install's licence status (cached per process): Key Vault secret first, then config\.
-        Always a status object (Missing / Invalid / NotYetValid / Valid / Grace / Expired), never a throw.
+        Always a status object (Missing / Unreadable / Invalid / NotYetValid / Valid / Grace / Expired), never a throw.
+        Unreadable = the Key Vault did not answer and there is no licence file either: whether there is a licence is not known.
     #>
     [CmdletBinding()]
     param(
@@ -320,6 +336,8 @@ function Get-SILicense {
     } else {
         $dir = if ("$LicenseDirectory".Trim()) { $LicenseDirectory } else { [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'config') }
         $lic = Get-AitLicense -Directory $dir -TrustedCertsB64 $TrustedCertsB64 -Now $Now
+        # not read is not "none": the paid jobs do not run on it, and the user reads why
+        if (-not $PSBoundParameters.ContainsKey('SecretText') -and "$($lic.Status)" -eq 'Missing' -and "$script:SILicenseUnread") { $lic.Status = 'Unreadable'; $lic.Reason = "$script:SILicenseUnread" }
         Add-Member -InputObject $lic -NotePropertyName Source -NotePropertyValue $(if ($lic.Path) { "file $($lic.Path)" } else { 'none' }) -Force
         # the file is read again for its limits and its signed product -- and verified again, so a file swapped in between gives none
         $limits = $null; $pdoc = $null
@@ -397,6 +415,9 @@ function Test-SIFeatureAvailable {
     if ($null -eq $License -or "$($License.Status)" -notin @('Valid', 'Grace')) {
         $st = if ($License) { "$($License.Status)" } else { 'Missing' }
         $res = [pscustomobject]@{ Allowed = $false; Reason = "no entitlement: licence status is $st" }
+        if ($st -eq 'Unreadable') { $res.Reason = "$($License.Reason)" }
+    } elseif (@($License.TenantIds | Where-Object { $_ }).Count -and (-not "$TenantId".Trim() -or $TenantId -eq 'unproven-managed-identity-tenant')) {
+        $res = [pscustomobject]@{ Allowed = $false; Reason = "the licence could not be checked: this installation's identity did not say which tenant it is in" }
     } elseif (-not (Test-AitLicenseTenant -License $License -TenantId $TenantId)) {
         $res = [pscustomobject]@{ Allowed = $false; Reason = "licence '$($License.Customer)' is not valid for tenant $TenantId" }
     } else {
@@ -427,12 +448,14 @@ function Get-SILicenceNotRunReason {
         to say: no licence was found at an install that is not RECORDED as Pro (-Edition; plain Community, or no record) -- there a paid job
         ends as it always did.
     #>
-    param([AllowNull()][AllowEmptyString()][string]$Status, [bool]$TenantOk = $true, [AllowNull()][AllowEmptyString()][string]$Edition)
+    param([AllowNull()][AllowEmptyString()][string]$Status, [bool]$TenantOk = $true, [AllowNull()][AllowEmptyString()][string]$Edition, [switch]$TenantUnknown)
     switch -Exact ("$Status".Trim()) {
         'Expired'     { return 'the licence and its grace period have ended. Renew it with Invardia.' }
         'Invalid'     { return 'the installed licence does not verify. Install a licence from Invardia.' }
         'NotYetValid' { return 'the licence has not started yet.' }
+        'Unreadable'  { if ("$Edition".Trim() -ieq 'community') { return '' }; return 'the licence could not be read from the Key Vault. The next run tries again.' }
         { $_ -in 'Valid', 'Grace' } {
+            if ($TenantUnknown) { return 'the licence could not be checked: the identity of this installation did not say which tenant it is in. The next run tries again.' }
             if (-not $TenantOk) { return 'the licence is for another tenant. Ask Invardia for a licence for this tenant.' }
             return 'the installed licence does not include this job.'
         }
@@ -450,17 +473,18 @@ function Set-SILicenceNotRun {
     try {
         $lic = Get-SILicense 3>$null
         $st = if ($lic) { "$($lic.Status)" } else { 'Missing' }
-        $tenantOk = $true
+        $tenantOk = $true; $tenantUnknown = $false
         if ($st -in 'Valid', 'Grace') {
             if (-not "$TenantId".Trim()) { $TenantId = Get-SIRunTenantId }
             $tenantOk = [bool](Test-AitLicenseTenant -License $lic -TenantId $TenantId)
+            $tenantUnknown = (-not "$TenantId".Trim() -or $TenantId -eq 'unproven-managed-identity-tenant')
         }
         if (-not (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue)) {
             $edLib = [System.IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-InstallEdition.ps1')
             if (Test-Path -LiteralPath $edLib) { . $edLib }
         }
         $ed = if (Get-Command -Name Get-SIRecordedEdition -ErrorAction SilentlyContinue) { [string](Get-SIRecordedEdition).Edition } else { '' }
-        $why = Get-SILicenceNotRunReason -Status $st -TenantOk $tenantOk -Edition $ed
+        $why = Get-SILicenceNotRunReason -Status $st -TenantOk $tenantOk -Edition $ed -TenantUnknown:$tenantUnknown
         if (-not $why) { return }
         $global:SI_LicenceNotRun = [pscustomobject]@{ Feature = $Feature; Text = ('Did not run: {0}' -f $why) }
         Write-Host (' [LICENCE] Did not run: {0}' -f $why)
@@ -480,12 +504,14 @@ function Assert-SIFeatureOrSkip {
     $r = Test-SIFeatureAvailable -Feature $Feature -TenantId $TenantId
     # #277: a licence in its grace period, or an installed licence that does not let a Pro job run, is a guard trip
     # (mail + telemetry, once per feature per process). No licence at all is the Community edition -- not a trip.
-    if ((Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) -and (Test-SIFeatureIsPaid -Feature $Feature)) {
+    if (Test-SIFeatureIsPaid -Feature $Feature) { if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) {
         if ($null -eq $script:SILicenseGuardSent) { $script:SILicenseGuardSent = @{} }
         if (-not $script:SILicenseGuardSent.ContainsKey($Feature)) {
             try {
                 $lic = Get-SILicense 3>$null
                 $st = if ($lic) { [string]$lic.Status } else { 'Missing' }
+                # an install that is recorded as Community never had one: a vault that did not answer is no alarm there
+                if ($st -eq 'Unreadable' -and "$global:SI_InstallEdition".Trim() -ieq 'community') { $st = 'Missing' }
                 if ($r.Allowed -and $st -eq 'Grace') {
                     $script:SILicenseGuardSent[$Feature] = $true
                     $null = Send-SIGuardEvent -GuardId 'licence.state.grace' -Outcome 'warning' -Subject $Feature -Detail ('The SecurityInsight Pro licence {0}.' -f $lic.Reason)
@@ -495,13 +521,15 @@ function Assert-SIFeatureOrSkip {
                 }
             } catch { }
         }
-    }
+    } else { if (-not $script:SILicenseGuardMissingSaid) { $script:SILicenseGuardMissingSaid = $true; Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' } } }
     if ($r.Allowed) { return $true }
     $entry = Get-SIFeatureCatalog | Where-Object { $_.Name -ieq $Feature } | Select-Object -First 1
     $what = $null
     if ($entry) { $what = $entry.Title; if (-not $what) { $what = $entry.Description } }
     if (-not $what) { $what = $Feature }
-    Write-Host (" [INFO] {0} is part of SecurityInsight Pro and did not run ({1}). Nothing was changed or published; the previous results stay as they were." -f $what, $r.Reason)
+    Write-Host (" [INFO] {0} is part of SecurityInsight Pro and did not run ({1}). Nothing was changed or published; the previous results stay as they were. {2}" -f $what, $r.Reason, $(
+            if ($r.Reason -match 'could not be (read|checked)') { 'The next run tries again. If it stays so, start the update of SecurityInsight: it gives the jobs their rights again.' }
+            else { 'Licences come from Invardia: https://portal.invardia.com/ > Licences, or info@invardia.com.' }))
     if ($WholeRun) { Set-SILicenceNotRun -Feature $Feature -TenantId $TenantId }
     return $false
 }
@@ -575,6 +603,30 @@ function Set-SILicenceProductStatus {
     $License
 }
 
+function Get-SILicenceKeepReason {
+    <#
+        PURE. A new licence never makes an installation worse than it was: why the licence IN USE stays when this new one is put
+        in, in plain words, or '' when the new one may take its place. Asked where a licence is written (setup\Set-SILicense.ps1)
+        and by the licence request that fetched it (engine\_shared\SI-LicenceRequest.ps1).
+          in use = Valid or in its grace period, and for this tenant. Anything else protects nothing: the new one is written.
+          stays  = the new one has not started yet (Pro would stop until it does), or it ends sooner than the one in use.
+          -EvenIfItEndsSooner, or a move to a higher edition (Pro Business -> Pro Enterprise): the sooner end does not count --
+          that swap is asked for. A licence that has not started never replaces one that is in use.
+    #>
+    param([AllowNull()]$Current, [AllowNull()]$New, [AllowNull()][string]$TenantId, [switch]$EvenIfItEndsSooner)
+    if ($null -eq $Current -or $null -eq $New -or "$($Current.Status)" -notin 'Valid', 'Grace') { return '' }
+    if ("$TenantId".Trim() -and -not (Test-AitLicenseTenant -License $Current -TenantId $TenantId)) { return '' }
+    $day = { param($d) if ($d) { ([datetime]$d).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { 'without an end date' } }
+    if ("$($New.Status)" -eq 'NotYetValid') {
+        return ('the new licence starts on {0} and the licence in use runs until {1} (with its grace period until {2}). The licence in use stays in use. Keep the new file and put it in on {0} or later' -f (& $day $New.ValidFrom), (& $day $Current.ValidTo), (& $day $Current.GraceUntil))
+    }
+    if ($EvenIfItEndsSooner -or -not $New.ValidTo) { return '' }
+    $rank = @{ 'Community' = 0; 'Pro Business' = 1; 'Pro Enterprise' = 2 }
+    if ($rank[(Get-SILicenceDimension -License $New)] -gt $rank[(Get-SILicenceDimension -License $Current)]) { return '' }
+    if ($Current.ValidTo -and [datetime]$New.ValidTo -ge [datetime]$Current.ValidTo) { return '' }
+    'the new licence ends on {0}, sooner than the licence in use ({1}). The licence in use stays in use' -f (& $day $New.ValidTo), (& $day $Current.ValidTo)
+}
+
 function Test-SILicenseForInstall {
     <#
       PURE (#173). May this licence be INSTALLED? Checked by setup\Set-SILicense.ps1 before anything is written,
@@ -585,7 +637,8 @@ function Test-SILicenseForInstall {
           SecurityInsight has. features[] is informational for an edition licence, so a Pro licence with an empty or
           old features[] installs; feature ids SecurityInsight does not have are a NOTE, never a refusal. (The first
           licence issued granted 'SI.ServiceNow' / 'SI.Correlation' -- under the edition rule its sku Pro covers SI.)
-        * when it is bound to tenants and the tenant is known, this tenant must be one of them.
+        * it must name the tenant(s) it is for: one that names none counts nowhere (Test-AitLicenseTenant); when the tenant is
+          known, this tenant must be one of them.
         * framework 12.6c LICENCE-PRODUCT-SIGNED: the product inside the SIGNED payload (Get-SILicense records it) is exactly
           'SecurityInsight' -- another product is refused with "this licence is for <product>"; none is accepted during the
           transition (Test-SILicenceAcceptWithoutProduct). -Document: the licence document, when the caller has it and the
@@ -616,9 +669,10 @@ function Test-SILicenseForInstall {
     $unknown = @($feats | Where-Object { $_ -ne '*' -and ($KnownFeatures -notcontains $_) })
     if ($unknown.Count) { $notes.Add(("features[] names ids SecurityInsight does not have: {0} -- informational only, the edition decides" -f ($unknown -join ', '))) }
     $ids = @($License.TenantIds | Where-Object { $_ })
-    if ($ids.Count -and "$TenantId".Trim() -and -not (@($ids | Where-Object { "$_".Trim() -ieq "$TenantId".Trim() }).Count)) {
+    if (-not $ids.Count) { $problems.Add('it names no company (no tenant id), so it counts nowhere -- ask Invardia for a licence that names your tenant') }
+    elseif ("$TenantId".Trim() -and -not (@($ids | Where-Object { "$_".Trim() -ieq "$TenantId".Trim() }).Count)) {
         $problems.Add(("it is bound to tenant(s) {0}, not to this tenant {1}" -f ($ids -join ', '), $TenantId))
     }
-    $summary = "{0} -- {1}; edition: {2}; features: {3}; tenants: {4}" -f $License.Customer, $License.Reason, $edition, $(if ($feats.Count) { $feats -join ', ' } else { 'none listed' }), $(if ($ids.Count) { $ids -join ', ' } else { 'any' })
+    $summary = "{0} -- {1}; edition: {2}; features: {3}; tenants: {4}" -f $License.Customer, $License.Reason, $edition, $(if ($feats.Count) { $feats -join ', ' } else { 'none listed' }), $(if ($ids.Count) { $ids -join ', ' } else { 'none named' })
     [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = $problems.ToArray(); Notes = $notes.ToArray(); Edition = $edition; Summary = $summary }
 }

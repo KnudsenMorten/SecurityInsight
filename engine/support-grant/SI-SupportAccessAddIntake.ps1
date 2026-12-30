@@ -80,12 +80,14 @@ function Invoke-SISupportAccessAddIntake {
         $level = Get-SISupportGrantRowValue $inst 'SupportLevel'
         $st = Read-SISupportGrantRow -Invoke $Invoke -Sql (Get-SISupportGrantCallSql -Name Status)
         $consent = Get-SISupportGrantRowValue $st 'Consent'
-        $sessions = ConvertFrom-SISupportAccessAddSessions -Value (Read-SISupportGrantValue -Invoke $Invoke -Sql (Get-SISupportAccessAddHandoverSql -Name Sessions))
+        $sessions = Read-SISupportOpenSessions -Invoke $Invoke
         $tp = @{ Message = $Change; Install = $install; ReceivedUtc = $inserted; NowUtc = $NowUtc; Consent = $consent; RecordedLevel = $level; Sessions = @($sessions) }
         if ($Verify) { $tp.Verify = $Verify }
         $v = Test-SISupportAccessAddRequest @tp
         if ($v.RequestId) { $rid = [string]$v.RequestId }
         if (-not $v.Ok) { return (& $done $v.Code ('refused ({0}): {1}' -f $v.Code, $v.Why) $v.Body) }
+        # a request that waited on the queue until its time was over is refused, as a repair is (it is at most 15 minutes good)
+        if ($NowUtc.ToUniversalTime() -gt ([datetime]$v.ExpiresUtc).AddMinutes((Get-SISupportAccessAddContract).SkewMinutes)) { return (& $done 'expired' 'refused (expired): the request waited on the queue until its time had ended -- ask again' $v.Body) }
         $val = ConvertTo-SISupportAccessAddHandoverValue -Text ([string]$Message.Text) -InsertedUtc $inserted
         $saved = Read-SISupportGrantValue -Invoke $Invoke -Sql (Get-SISupportAccessAddHandoverSql -Name Write) -Params @{ Name = ((Get-SISupportAccessAddContract).HandoverPrefix + $rid); Value = $val }
         if ("$saved" -ne '1') { return (& $done 'replay' 'refused (replay): this request was handed over before' $v.Body) }

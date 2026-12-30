@@ -8,7 +8,11 @@ namespace SI.Management.Web.Changes;
 
 /// One exemption as the GUI writes it. Domain = the finding's security domain (#252: whose owners review it); null = unknown.
 public sealed record ExemptionRequest(string Scope, string? ReportName, string? ConfigurationId, string? Cve, string? AssetKey, string? AssetName, string Reason, DateTime? ExpiresAt,
-    string? Domain = null);
+    string? Domain = null)
+{
+    /// The finding it was asked from, when it was one: the request reads its category from it (whose owners decide).
+    public string? FindingId { get; init; }
+}
 
 public sealed record ExemptionRow(string ExemptionId, string Scope, string? ReportName, string? ConfigurationId, string? Cve, string? AssetKey,
     string Reason, DateTime? ExpiresAt, string CreatedBy, DateTime? CreatedAt, DateTime? RevokedAt);
@@ -160,11 +164,22 @@ ORDER BY e.CreatedAt DESC;
         return rows.Count > 0 && rows[0].Long("HasTable") == 1;
     }
 
+    /// FOUR EYES (#996), the one answer for every road that writes an exemption: true = an exemption one person makes alone
+    /// is not allowed, somebody else approves it. Only where the customer CHOSE that (SIWeb_ExemptionAllowSelfApproval saved as off;
+    /// not readable = the same). Nothing chosen = no second person (CONFIG-1 1.5).
+    public async Task<bool> NeedsSecondPersonAsync(CancellationToken ct) =>
+        _settings is not null && (await _settings.ReadAsync(ct)).SecondPersonChosen;
+
+    /// <summary>
+    /// The direct write: one person makes the exemption and is recorded as the one who approved it. Refused HERE, whichever page
+    /// it came from, only where the customer chose a second person (<see cref="NeedsSecondPersonAsync"/>; the commit asks for it instead).
+    /// </summary>
     public async Task<WriteResult> CreateAsync(ExemptionRequest r, string by, CancellationToken ct)
     {
         r = await WithDefaultPeriodAsync(r, ct);
         var why = Validate(r);
         if (why.Count > 0) return new WriteResult(WriteStatus.Refused, string.Join("; ", why));
+        if (await NeedsSecondPersonAsync(ct)) return new WriteResult(WriteStatus.Refused, "an exemption needs a second person here -- ask for it, and another owner or approver (or an Admin) approves it; nothing was written");
         if (string.IsNullOrWhiteSpace(by)) return new WriteResult(WriteStatus.Refused, "the signed-in user has no name to record");
         var body = JsonSerializer.Serialize(new { r.Scope, r.ReportName, r.ConfigurationId, r.Cve, r.AssetKey, ExpiresAt = r.ExpiresAt?.ToString("o", CultureInfo.InvariantCulture) });
         var rows = await _sql.QueryAsync(CreateSql, new Dictionary<string, object?>

@@ -11,6 +11,7 @@
     Opt-in real SQL: SI_TEST_LOCALSQL (the test runner sets it). Marking and undoing an exception on real SQL, with the web app's
     own statements: SoftwareExceptionLocalSqlTests (xunit).
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = $false
     try { $script:HasSql = [bool]"$env:SI_TEST_LOCALSQL".Trim() -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:HasSql = $false }

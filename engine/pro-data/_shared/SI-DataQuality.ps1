@@ -144,6 +144,8 @@ $script:SIDataQuality = @{
 # =====================================================================================================================
 #  Settings -- PURE
 # =====================================================================================================================
+$script:SIDataQualityPermissionKey = 'permissions.not_read'
+
 function Get-SIDataQualitySettings {
     <#
         PURE. The thresholds and the mail switch, from -Globals (a hashtable; else the live globals). A value that is not a
@@ -338,7 +340,7 @@ $script:SIDataQualityClassGaps = [ordered]@{
     'finding.no_rating' = @{ Label = 'Classification incomplete: findings without a risk rating'; Step = 'risk-analysis-detailed'; Unit = 'finding(s)'
                              Cause = 'report {0} gave {1} finding(s) no risk rating -- the report emits none for them' }
     'finding.no_tier'   = @{ Label = 'Classification incomplete: findings without a tier 0-3'; Step = 'risk-analysis-detailed'; Unit = 'finding(s)'
-                             Cause = 'report {0} gave {1} finding(s) no tier -- the asset (for an attack path: the target it reaches) has no CI with a tier' }
+                             Cause = 'report {0} gave {1} finding(s) no tier -- the asset (for an attack path: the one it starts at) has no CI with a tier' }
     'finding.no_asset'  = @{ Label = 'Classification incomplete: findings without an asset'; Step = 'risk-analysis-detailed'; Unit = 'finding(s)'
                              Cause = 'report {0} gave {1} finding(s) no asset -- the report names no asset for them' }
     'ci.no_tier'        = @{ Label = 'Classification incomplete: active CIs without a tier 0-3'; Step = 'asset-correlation'; Unit = 'CI(s)'
@@ -440,6 +442,27 @@ function Find-SIDataQualityClassificationGaps {
         })
     }
     @($out | Sort-Object @{ Expression = { [double]$_.Now }; Descending = $true }, Key)
+}
+
+function Get-SIDataQualityPermissionWarning {
+    <#
+        The apps whose permissions could not be read, when they are too many to be a fact about each app (SI-SourceStreak.ps1
+        Invoke-SIAppPermissionStreak keeps the number, the reason and how long it has gone on): ONE warning (rule permissions-not-read),
+        for the page only -- never in the mail about unusual numbers. None, or it can't be read = nothing. -Invoke: the settings database.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    if (-not (Get-Command -Name ConvertFrom-SIAppPermissionState -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($script:SIDataQualityEngineRoot, '_shared', 'SI-SourceStreak.ps1')) }
+    $row = @(Read-SIDataQualityRows $Invoke (Get-SISourceStreakReadSql) @{ Name = $script:SIAppPermissionName }) | Select-Object -First 1
+    if ($null -eq $row) { return }
+    $s = ConvertFrom-SIAppPermissionState -Value ([string](Get-SIDataQualityValue $row 'Value'))
+    if ($s.Apps -le 0) { return }
+    $cause = 'Microsoft Entra ID did not answer for them{0}, in {1} collection(s) in a row. {2}' -f $(if ($s.Why) { ' (' + $s.Why + ')' } else { '' }), $s.Runs, $(
+        if ($s.Held) { 'The reports that need the permissions show their last complete result, and nothing in them is closed. A report without a complete result yet shows what was read, and these apps as not known.' }
+        else { 'The reports that need the permissions show what was read, and these apps as not known.' })
+    [pscustomobject]@{
+        Key = $script:SIDataQualityPermissionKey; Kind = 'notread'; Label = 'Apps whose permissions could not be read'; Step = 'identity'; Rule = 'permissions-not-read'
+        Direction = 'rise'; Earlier = @(); Expected = 0.0; Now = [double]$s.Apps; ChangePct = [double]$s.Apps; Cause = $cause; CauseChangeIds = @(); Fields = @()
+    }
 }
 
 function Get-SIDataQualityClassificationIssue {
@@ -1107,6 +1130,7 @@ function Format-SIDataQualityChange {
         'class' { return ('{0}{1} % of all active CIs' -f $sign, $c.ToString('N0', $Culture)) }
         'classgap' { return ('{0} to classify' -f $c.ToString('N0', $Culture)) }
         'corr' { return ('{0} to look at' -f $c.ToString('N0', $Culture)) }
+        'notread' { return ('{0} not known' -f $c.ToString('N0', $Culture)) }
         default { return ('{0}{1} %' -f $sign, $c.ToString('N0', $Culture)) }
     }
 }
@@ -1126,7 +1150,7 @@ function Get-SIDataQualityRunHealthLines {
     param([AllowEmptyCollection()][object[]]$Anomalies = @(), [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture)
     @($Anomalies | ForEach-Object {
         $f = @(Get-SIDataQualityFields $_)
-        if ([string]$_.Rule -eq 'classification-incomplete' -or [string]$_.Rule -eq 'correlation-suspect') {
+        if ([string]$_.Rule -in 'classification-incomplete', 'correlation-suspect', 'permissions-not-read') {
             'data quality: {0}: {1} -- {2}' -f $_.Label, (Format-SIDataQualityNumber $_.Now 'classgap' $Culture), $_.Cause
         } elseif ($f.Count) {
             'data quality: {0}: their average fill is {1}, expected {2} from the last 3 runs ({3}); the largest: {4} is {5}, expected {6} ({7})' -f $_.Label,
@@ -1473,7 +1497,7 @@ function Get-SIDataQualitySql {
 SELECT r.RunId, r.ComputedAt, r.MailedAt, a.MetricKey, a.Label
 FROM (SELECT TOP (1) RunId, ComputedAt, MailedAt FROM sidata.DataQualityRun
       WHERE MailState = N'sent' AND RunId <> @RunId ORDER BY ComputedAt DESC, RunId DESC) AS r
-LEFT JOIN sidata.DataQualityAnomaly AS a ON a.RunId = r.RunId;
+LEFT JOIN sidata.DataQualityAnomaly AS a ON a.RunId = r.RunId AND a.[Rule] <> N'permissions-not-read'; -- (that one is never in the mail)
 '@ }
         # why no mail went out for a run (unchanged | day-limit | off | no-recipients): the panel says it on the run
         'MarkNotMailed' { "UPDATE sidata.DataQualityRun SET MailState = @MailState WHERE RunId = @RunId AND MailedAt IS NULL;" }
@@ -1677,12 +1701,16 @@ function Invoke-SIDataQuality {
         $corrGaps = @()
         if ($CorrelationSuspects -and [string]$CorrelationSuspects.Status -in @('ok', 'no-schema')) { $corrGaps = @(@($CorrelationSuspects.Anomalies) | Where-Object { $_ }) }
         if ($corrGaps.Count) { $anomalies = @(@($corrGaps) + @($anomalies)) }
+        # the permissions of many apps were not read: said on the page and in the run, never in the mail (below)
+        $permGap = @()
+        try { $permGap = @(Get-SIDataQualityPermissionWarning -Invoke $SettingsInvoke) } catch { & $Log 'WARN' ('data quality: whether the permissions of apps could be read is not known -- {0}' -f $_.Exception.Message) }
+        if ($permGap.Count) { $anomalies = @(@($permGap) + @($anomalies)) }
         $res.Anomalies = $anomalies
         $culture = if (Get-Command -Name Get-SIGuardCulture -ErrorAction SilentlyContinue) { Get-SIGuardCulture -Globals $Globals } else { [System.Globalization.CultureInfo]::InvariantCulture }
         $res.Lines = @(Get-SIDataQualitySummaryLines -Anomalies $anomalies -Culture $culture)
         if ($cmp.Learning) {
             & $Log 'INFO' ('data quality: {0} key numbers measured; learning ({1} earlier run(s), 3 are needed before anything is compared)' -f $metrics.Count, $cmp.EarlierRuns)
-            foreach ($l in @(Get-SIDataQualityRunHealthLines -Anomalies (@($corrGaps) + @($classGaps)) -Culture $culture)) { & $Log 'WARN' $l }
+            foreach ($l in @(Get-SIDataQualityRunHealthLines -Anomalies (@($permGap) + @($corrGaps) + @($classGaps)) -Culture $culture)) { & $Log 'WARN' $l }
         }
         elseif (-not $anomalies.Count) { & $Log 'OK' ('data quality: {0} key numbers measured, all within the expected range of the last 3 runs' -f $metrics.Count) }
         else { foreach ($l in $res.Lines) { & $Log 'WARN' $l } }
@@ -1735,6 +1763,8 @@ function Invoke-SIDataQuality {
             $null = & $Invoke (Get-SIDataQualitySql 'InsertAnomalies') @{ RunId = $RunId; j = $aj } 'scalar'
         }
 
+        if ($permGap.Count) { $anomalies = @($anomalies | Where-Object { [string]$_.Rule -ne 'permissions-not-read' }) }
+
         # THE MAIL -- only when the warnings differ from the last run that was MAILED (a new warning, or one that is gone;
         # all gone = one "back to normal" mail), and at most one a day. Why no mail went out is kept on the run
         # (MailState), so the panel says it. A run still learning compares nothing, so it never mails.
@@ -1777,9 +1807,10 @@ function Invoke-SIDataQuality {
         $sentToday = 0; try { $sentToday = [long](& $Invoke (Get-SIDataQualitySql 'MailedToday') @{ DayStart = $dayStart } 'scalar') } catch { }
         if ($sentToday -gt 0) { & $skip 'day-limit' 'a data-quality mail went out today already -- the panel shows this run; the next run mails what is different then'; return [pscustomobject]$res }
         if (-not $Send) { $res.MailNote = 'no mail transport in this session'; return [pscustomobject]$res }
-        $admins = @()
-        if (Get-Command -Name Get-SIGuardSql -ErrorAction SilentlyContinue) { try { $admins = @(Read-SIDataQualityRows $SettingsInvoke (Get-SIGuardSql 'SuperAdmins') @{} | ForEach-Object { [string](Get-SIDataQualityValue $_ 'Mail') }) } catch { } }
+        $admins = @(); $adminsError = ''
+        if (Get-Command -Name Get-SIGuardSql -ErrorAction SilentlyContinue) { try { $admins = @(Read-SIDataQualityRows $SettingsInvoke (Get-SIGuardSql 'SuperAdmins') @{} | ForEach-Object { [string](Get-SIDataQualityValue $_ 'Mail') }) } catch { $adminsError = $_.Exception.Message } }
         $rcp = Get-SIDataQualityRecipients -Globals $Globals -MailTo $settings.MailTo -SuperAdminMails $admins
+        if (-not @($rcp.To).Count -and $adminsError) { & $skip 'failed' ('the mail addresses of the SuperAdmins could not be read ({0}) -- not sent, the next run tries again' -f $adminsError) 'WARN'; return [pscustomobject]$res }
         if (-not @($rcp.To).Count) { & $skip 'no-recipients' 'the data-quality mail has no recipients (set SI_Pro_DataQuality_Mail_To, SI_GuardMail_To or MailTo) -- not sent' 'WARN'; return [pscustomobject]$res }
         $tag = if (Get-Command -Name Get-SIGuardTenantTag -ErrorAction SilentlyContinue) { Get-SIGuardTenantTag -Globals $Globals } else { '' }
         $lastAt = if ($lastMailed) { $lastMailed.ComputedAt } else { $null }
@@ -1804,11 +1835,14 @@ function Invoke-SIDataQuality {
             if ($rc.MailState -eq 'not-true') { & $skip 'not-true' ('no longer true when read again ({0}) -- not mailed; the panel shows the newer run' -f $rc.Why); return [pscustomobject]$res }
             if ($rc.MailState -eq 'not-checked') { $res.AlarmReport = [string]$rc.Report; & $skip 'not-checked' ([string]$rc.Report) 'WARN'; return [pscustomobject]$res }
         }
-        $ok = $false
+        $ok = $false; $global:SI_MailLastOutcome = $null
         try { $ok = [bool](& $Send @($rcp.To) $mail.Subject $mail.Html) } catch { & $Log 'WARN' ('data quality: the mail was not sent -- {0}' -f $_.Exception.Message) }
+        # the mail server did not answer: it may have arrived, so it is not sent once more
+        $doubt = if ($null -ne $global:SI_MailLastOutcome -and $global:SI_MailLastOutcome.Doubt) { $ok = $true; ' (the mail server did not answer: not known if it arrived)' } else { '' }
+        if ($null -ne $global:SI_MailLastOutcome) { Write-SIMailNotDelivered -Invoke $Invoke -To @($rcp.To) -Subject $mail.Subject -Log $Log }
         $res.Mailed = $ok
         $res.MailState = if ($ok) { 'sent' } else { 'failed' }
-        $res.MailNote = if ($ok) { $(if ($anomalies.Count) { 'mailed to ' } else { 'back to normal: mailed to ' }) + (@($rcp.To) -join ', ') } else { 'the mail was not sent' }
+        $res.MailNote = if ($ok) { $(if ($anomalies.Count) { 'mailed to ' } else { 'back to normal: mailed to ' }) + (@($rcp.To) -join ', ') + $doubt } else { 'the mail was not sent' }
         try { $null = & $Invoke (Get-SIDataQualitySql 'MarkMailed') @{ RunId = $RunId; MailTo = (@($rcp.To) -join ';'); MailState = $(if ($ok) { 'sent' } else { 'failed' }) } 'nonquery' } catch { }
         & $Log $(if ($ok) { 'OK' } else { 'WARN' }) ('data quality: ' + $res.MailNote)
     } catch {

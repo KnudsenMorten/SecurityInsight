@@ -9,7 +9,7 @@
     var isSuperAdmin = User.IsSuperAdmin();
     var now = Model.NowUtc;
     var prices = Model.Prices;
-    string Badge(string state) => state switch { "complete" => "good", "running" => "info", "partial" => "warn", "held" => "warn", "never" => "", _ => "bad" };
+    string Badge(string state) => state switch { "complete" => "good", "running" => "info", "partial" => "warn", "held" => "warn", "never" or "absent" => "", _ => "bad" };
     string RunBadge(string state) => state switch { "Succeeded" => "good", "Running" => "info", "Failed" => "bad", _ => "warn" };
     IReadOnlyList<(DateTime, double)> Max(IReadOnlyList<PerfLoadHour> l) => l.Select(h => (h.HourUtc, h.Max)).ToList();
 }
@@ -41,6 +41,10 @@
             else if (p.EstimatedEndUtc is { } end)
             {
                 <br /><span data-perf-estimate="@p.Confidence">Expected to end around @Fmt.Time(end)@(p.Confidence == "known" ? "" : p.Confidence == "overdue" ? " at the earliest -- a step runs longer than last time" : " at the earliest -- a step has no earlier time to go by").</span>
+            }
+            else if (p.Confidence == "overdue")
+            {
+                <br /><span data-perf-estimate="overdue">No end can be estimated: a step runs longer than last time.</span>
             }
             else
             {
@@ -125,6 +129,10 @@
     @if (!Model.ReportsKnown)
     {
         <p class="hint">Not available: this database does not record the reports' verdicts yet.</p>
+    }
+    else if (!Model.AnyReport)
+    {
+        <p class="hint" data-perf-reports-none>No Risk Analysis run has finished a report yet.</p>
     }
     else if (Model.Incomplete.Count == 0)
     {
@@ -330,7 +338,7 @@
     }
     else
     {
-        <p data-perf-health="@h.State.State">@(h.State.IsUnhealthy ? "Unhealthy since " + DataHealthRules.When(h.State.Since) + " -- nothing is sent out while it lasts." : "Healthy since " + DataHealthRules.When(h.State.Since) + ".")@(shown is not null ? " Last check: " + DataHealthRules.When(shown.FinishedAt) + "." : "")</p>
+        <p data-perf-health="@h.State.Shown">@(h.State.NothingChecked ? DataHealthState.NothingCheckedText + "." : h.State.IsUnhealthy ? "Unhealthy since " + DataHealthRules.When(h.State.Since) + " -- nothing is sent out while it lasts." : "Healthy since " + DataHealthRules.When(h.State.Since) + ".")@(shown is not null ? " Last check: " + DataHealthRules.When(shown.FinishedAt) + "." : "")</p>
         @if (h.Results.Count > 0)
         {
             <div class="table-wrap">

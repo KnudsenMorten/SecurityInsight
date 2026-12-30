@@ -39,7 +39,7 @@ public abstract class FindingRowsPageModel : CollectionPageModel
         }
         var s = await Views.GroupingStateAsync(Current!, view.GroupingId, ct);
         if (s.Query.Length > 0) Queries.Add(QueryInfo.From(s, "The collection's grouped rows"));
-        if (!s.Data.Built) { Notice = GroupingPreparingText(s.Data.Schema); return null; }
+        if (!s.Data.Built) { Notice = s.Data.Schema ? SI.Management.Web.Collection.HeldRun.Or(GroupingPreparingText(true)) : GroupingPreparingText(false); return null; }
         NamedView = view;
         return new GridPlan(SummaryGroupViewSql.Spec(view), new Dictionary<string, object?> { ["CollectionId"] = Current!.CollectionId, ["GroupingId"] = view.GroupingId },
             Current.Version + "|grp@" + s.Data.Version, new Dictionary<string, IReadOnlyList<string>> { ["Tier"] = TierValues });
@@ -257,7 +257,7 @@ public static class AssetSummaryPlan
         if (departmentScoped) return (live, current.Version + "|live", null);
         var s = await views.AssetSummaryStateAsync(current, ct);
         if (s.Query.Length > 0) queries.Add(QueryInfo.From(s, "The collection's per-CI rows"));
-        if (!s.Data.Built) return (null, current.Version, PreparingText(s.Data.Schema));
+        if (!s.Data.Built) return (null, current.Version, s.Data.Schema ? SI.Management.Web.Collection.HeldRun.Or(PreparingText(true)) : PreparingText(false));
         return (summary, current.Version + "|cis@" + s.Data.Version, s.Data.StaleFor(current) ? StaleText : null);
     }
 
@@ -508,7 +508,7 @@ public sealed class VulnerabilitiesModel(ICollectionViews views, ILogger<Vulnera
         if (s.Query.Length > 0) Queries.Add(QueryInfo.From(s, "The collection's per-CVE rows"));
         if (!Summary.Built)
         {
-            Notice = PreparingText(Summary.Schema);
+            Notice = Summary.Schema ? SI.Management.Web.Collection.HeldRun.Or(PreparingText(true)) : PreparingText(false);
             return null;
         }
         if (Summary.StaleFor(Current!))
@@ -867,7 +867,7 @@ public sealed class ChangesModel(ICollectionViews views, ILogger<ChangesModel> l
         if (!forExport) { var s = await Views.ChangeSummaryAsync(Base, Current, ct); Summary = s.Data; Queries.Add(QueryInfo.From(s, "What changed: the counts")); await LoadFacetsAsync(ct); }
         var p = new Dictionary<string, object?> { ["A"] = Base.CollectionId, ["B"] = Current.CollectionId };
         var scope = Base.Version + "~" + Current.Version + "|changes@" + State.Version;
-        var defaults = new Dictionary<string, string> { ["Change"] = "new|gone|changed" };
+        var defaults = new Dictionary<string, string> { ["Change"] = AssetsMode ? "new|gone|changed" : "new|returned|gone|changed" };
         if (!AssetsMode && HttpContext?.Request.Query.TryGetValue("f.Change", out var chosen) == true
             && chosen.Any(v => v?.Split('|').Contains("unchanged", StringComparer.OrdinalIgnoreCase) == true))
             Notice ??= "Unchanged findings are counted above but not listed: they are the findings both runs report alike -- every one of them is on Raw rows.";
@@ -881,7 +881,7 @@ public sealed class ChangesModel(ICollectionViews views, ILogger<ChangesModel> l
     }
 
     /// The finding changes the stored comparison lists (an unchanged finding is counted, not listed).
-    public static readonly string[] Listed = ["new", "gone", "changed"];
+    public static readonly string[] Listed = ["new", "returned", "gone", "changed"];
     /// The stored comparison of the current collection (null until read).
     public ChangeState? State { get; private set; }
 
@@ -918,7 +918,7 @@ public sealed class ChangesModel(ICollectionViews views, ILogger<ChangesModel> l
     {
         "Change" => ChangeWording.Tooltip(Code(row), Reason(row), AssetsMode),
         "RiskDelta" => ChangeWording.RiskChangeTooltip(Code(row), AssetsMode),
-        _ when ChangeWording.MissingSide(c.Key, Code(row)) => Code(row) == ChangeWording.New ? "Not in the earlier run." : "Not in the newest run.",
+        _ when ChangeWording.MissingSide(c.Key, Code(row)) => Code(row) is ChangeWording.New or ChangeWording.Returned ? "Not in the earlier run." : "Not in the newest run.",
         _ => null,
     };
 
@@ -957,7 +957,7 @@ public sealed class ServicesModel(ICollectionViews views, ILogger<ServicesModel>
         if (Svc is not null) Svc = CollectionViewSql.ServiceKey(Svc);
         var s = await Views.ServicesStateAsync(Current!, ct); State = s.Data; Queries.Add(QueryInfo.From(s, "Services in this collection"));
         if (State.DerivedAt is null)
-            Notice ??= "This collection's services are computed by the data sync after each load, and have not been computed for this collection yet. They fill in after the next data sync.";
+            Notice ??= SI.Management.Web.Collection.HeldRun.Or("This collection's services are computed by the data sync after each load, and have not been computed for this collection yet. They fill in after the next data sync.");
         var scope = Current.Version + "|svc@" + State.Version;
         if (Svc is null)
             return new GridPlan(CollectionViewSql.Services, new Dictionary<string, object?> { ["CollectionId"] = Current.CollectionId }, scope);

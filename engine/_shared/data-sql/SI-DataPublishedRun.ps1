@@ -105,7 +105,11 @@ function Get-SIDataPublishEligibility {
     # a continued run below (Get-SIDataPublishContinuedSteps), never refused for its scope (refused here, no re-run was ever shown)
     $rerun = $scope -eq 'from-step' -and $State.PSObject.Properties['FromStep'] -and [string]$State.FromStep
     if ($scope -ne 'pipeline' -and -not $rerun) { return (& $no ('a run of one {0} is not a whole run' -f $(if ($scope -eq 'from-step') { 'part of the pipeline' } else { $scope }))) }
-    if ([string]$State.State -ne 'Succeeded') { return (& $no ('the run ended {0}' -f ([string]$State.State).ToLowerInvariant())) }
+    if ([string]$State.State -ne 'Succeeded') {
+        # the job that failed is named: people read this sentence as the reason why they see an older run
+        $why = @($State.Steps | Where-Object { $_ -and [string]$_.State -in @('Failed', 'TimedOut', 'Interrupted') } | ForEach-Object { Get-SIJobFlowKey ([string]$_.Job) } | Select-Object -Unique)
+        return (& $no ('the run ended {0}{1}' -f ([string]$State.State).ToLowerInvariant(), $(if ($why.Count) { ': {0} did not succeed' -f ($why -join ', ') } else { '' })))
+    }
     $steps = @($State.Steps | Where-Object { $_ })
     $from = $null; $contId = ''
     if ($State.PSObject.Properties['FromStep'] -and [string]$State.FromStep) {
@@ -923,6 +927,58 @@ function Test-SIDataPublishWaitsForSync {
     [bool]("$Reason" -like 'the newest data is still being prepared by the data sync*')
 }
 
+function Set-SIDataPublishOwed {
+    <# A trusted run whose publish failed on the way (a time-out, a lost connection) is still to be shown: what the publisher was
+       asked is kept (sidata.ViewState 'publish-owed:...'), the next wake-up asks it again. NEVER throws: $true = kept. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][hashtable]$Prm)
+    try {
+        $how = '{0}|{1}|{2}' -f $Prm.Grains, $Prm.NeedCiBuild, $Prm.AllowPartial
+        $null = & $Invoke @'
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DELETE FROM sidata.ViewState WHERE Name LIKE N'publish-owed:%';
+INSERT sidata.ViewState (Name, Value) VALUES (N'publish-owed:run', @OwedRun), (N'publish-owed:from', @OwedFrom), (N'publish-owed:to', @OwedTo), (N'publish-owed:how', @OwedHow);
+COMMIT;
+'@ @{ OwedRun = [string]$Prm.FlowRunId; OwedFrom = [string]$Prm.RunStartedUtc; OwedTo = [string]$Prm.RunEndedUtc; OwedHow = $how } 'nonquery'
+        $true
+    } catch { $false }
+}
+
+function Clear-SIDataPublishOwed {
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try { $null = & $Invoke "DELETE FROM sidata.ViewState WHERE Name LIKE N'publish-owed:%';" @{} 'nonquery' } catch { }   # (left behind: the next wake-up looks again)
+}
+
+function Get-SIDataPublishOwed {
+    <# The run that is still to be shown (Set-SIDataPublishOwed): @{ FlowRunId; RunStartedUtc; RunEndedUtc; Grains; NeedCiBuild;
+       AllowPartial }, $null = none. It is dropped when the web app shows it already, or when a newer run has begun to write its
+       data (that run is shown at its own end; the tables are no longer this run's). NEVER throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $rows = @(& $Invoke @'
+IF OBJECT_ID(N'sidata.ViewState') IS NULL BEGIN SELECT TOP (0) N'' AS Run; RETURN; END;
+DECLARE @run nvarchar(64), @from nvarchar(64), @to nvarchar(64), @how nvarchar(64), @end datetime2(3);
+SELECT @run = MAX(CASE WHEN Name = N'publish-owed:run' THEN Value END), @from = MAX(CASE WHEN Name = N'publish-owed:from' THEN Value END),
+       @to = MAX(CASE WHEN Name = N'publish-owed:to' THEN Value END), @how = MAX(CASE WHEN Name = N'publish-owed:how' THEN Value END)
+FROM sidata.ViewState WHERE Name LIKE N'publish-owed:%';
+SET @end = TRY_CONVERT(datetime2(3), @to, 126);
+SELECT @run AS Run, @from AS StartedUtc, @to AS EndedUtc, @how AS How,
+       CASE WHEN @end IS NULL OR EXISTS (SELECT 1 FROM sidata.PublishedRun WHERE Name = N'current' AND (FlowRunId = @run OR DetailedCollectionTime > @end))
+              OR EXISTS (SELECT 1 FROM sidata.Collection WHERE Kind = N'Detailed' AND CollectionTime > @end)
+              OR EXISTS (SELECT 1 FROM sidata.RiskExecView WHERE GeneratedAt > @end)
+              OR EXISTS (SELECT 1 FROM sidata.CiBuildState WHERE Name = N'LastBuildStart' AND CONVERT(datetime2(3), SWITCHOFFSET(TRY_CONVERT(datetimeoffset(7), LEFT(Value, 64)), 0)) > @end)
+            THEN 1 ELSE 0 END AS Dropped
+WHERE @run IS NOT NULL;
+'@ @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if (-not $rows.Count) { return $null }
+        $r = $rows[0]; $val = { param($n) if ($r -is [System.Collections.IDictionary]) { [string]$r[$n] } elseif ($r.PSObject.Properties[$n]) { [string]$r.$n } else { '' } }
+        $how = @((& $val 'How') -split '\|')
+        if (-not (& $val 'Run')) { return $null }
+        if ((& $val 'Dropped') -ne '0' -or $how.Count -ne 3) { Clear-SIDataPublishOwed -Invoke $Invoke; return $null }
+        @{ FlowRunId = (& $val 'Run'); RunStartedUtc = (& $val 'StartedUtc'); RunEndedUtc = (& $val 'EndedUtc'); Grains = $how[0]; NeedCiBuild = $how[1]; AllowPartial = $how[2] }
+    } catch { $null }
+}
+
 function Invoke-SIDataPublishRun {    <#
         Publish (or not) one ended run. NEVER throws. -Invoke: the data database seam (sql, params, mode 'rows'), $null = no
         database (nothing to publish). -State + -Map: a pipeline run (Source 'run'); -Source 'schedules': no run, the
@@ -948,6 +1004,7 @@ function Invoke-SIDataPublishRun {    <#
           # #1489 each copy's time and rows when the copies are caught up here (Invoke-SIPublishedCopyCatchUp -Phase)
           [scriptblock]$Phase)
     $res = [pscustomobject]@{ Published = $false; Skipped = $false; Reason = ''; CollectionId = $null; CollectionTime = $null; Partial = $false; Text = '' }
+    $owed = $null; $prm = $null; $asked = $false
     $cuPh = @{}; if ($Phase) { $cuPh['Phase'] = $Phase }   # #1489 (only when given: a stand-in catch-up of a test has no -Phase)
     try {
         if (-not $Invoke) { $res.Skipped = $true; $res.Reason = 'this install has no database'; $res.Text = Get-SIDataPublishText -Result $res; return $res }
@@ -956,12 +1013,15 @@ function Invoke-SIDataPublishRun {    <#
             $n = @(& $Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.PublishedRun') IS NULL OR OBJECT_ID(N'sidata.PublishedRunSet') IS NULL THEN 1 ELSE (SELECT COUNT(*) FROM sidata.PublishedRun WHERE Name = N'current') END AS N" @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
             $has = if ($n.Count) { $v = if ($n[0] -is [System.Collections.IDictionary]) { $n[0]['N'] } else { $n[0].N }; [int]$v -gt 0 } else { $true }
             # a run is published: its copies of the merged assets caught up when they are older than it (one cheap read when not)
-            if ($has) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat @cuPh; $res.Skipped = $true; $res.Reason = 'a run is published'; return $res }
+            # a trusted run whose publish failed on the way is asked for again first
+            if ($has) { $owed = Get-SIDataPublishOwed -Invoke $Invoke }
+            if ($has -and -not $owed) { $null = Invoke-SIPublishedCopyCatchUp -Invoke $Invoke -Log $Log -Beat $Beat @cuPh; $res.Skipped = $true; $res.Reason = 'a run is published'; return $res }
         }
         $prm = @{ Source = $Source; FlowRunId = ''; RunStartedUtc = ''; RunEndedUtc = ''; SolutionVersion = $SolutionVersion
                   Grains = 'Detailed,Summary'; NeedCiBuild = '0'; AllowPartial = $(if ($AllowPartial) { '1' } else { '0' }); RefuseWhy = ''
                   SnapshotKeepDays = $(if ($RetentionDays -gt 0) { $RetentionDays } elseif ([int]$global:SI_Pro_DataRetentionDays -gt 0) { [int]$global:SI_Pro_DataRetentionDays } else { 90 }) }
-        if ($Source -eq 'run') {
+        if ($owed) { $prm.Source = 'run'; foreach ($k in @($owed.Keys)) { $prm[$k] = $owed[$k] } }
+        elseif ($Source -eq 'run') {
             if (-not $State) { throw 'no run record' }
             if ($Early) {
                 $el = Get-SIDataPublishEarlyEligibility -State $State -Map $Map -FindingsReady:$FindingsReady
@@ -991,6 +1051,7 @@ function Invoke-SIDataPublishRun {    <#
             $prm.Grains = $el.Grains; $prm.NeedCiBuild = $(if ($el.NeedCiBuild) { '1' } else { '0' })
         }
         # the rows as one list, however the seam hands them back (one array, or one row after the other)
+        $asked = $true
         $rows = @(& $Invoke (Get-SIDataPublishSql) $prm 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
         if (-not $rows.Count) { throw 'the database answered no result' }
         $r = $rows[0]
@@ -1001,6 +1062,8 @@ function Invoke-SIDataPublishRun {    <#
         $res.CollectionId = & $val 'CollectionId'
         $res.CollectionTime = & $val 'CollectionTime'
         $res.Partial = & $bit (& $val 'Partial')
+        # answered: no longer owed (only a passing 'not now' keeps it for the next wake-up)
+        if ($owed -and ($res.Published -or $res.Reason -notmatch 'another publish was running|are being replaced by the data sync')) { Clear-SIDataPublishOwed -Invoke $Invoke }
         # an attempt that did not publish caught up the shown run's copies when they were older than it: said (a data-health warning)
         Write-SIDataPublishCopiesLine -Rows $rows -Log $Log
         # #881 the copies follow the pointer range by range, right after it moved (CopiedAt only when every range is done); an
@@ -1013,7 +1076,7 @@ function Invoke-SIDataPublishRun {    <#
             & $Log 'INFO' $res.Text
             return $res
         }
-        if (($Source -in @('schedules', 'update')) -and -not $res.Published) { $res.Skipped = $true; $res.Text = ''; return $res }
+        if (($Source -in @('schedules', 'update')) -and -not $res.Published -and -not $owed) { $res.Skipped = $true; $res.Text = ''; return $res }
         $res.Text = Get-SIDataPublishText -Result $res
         # 3.1.88 (#1650): published while the run goes on -- said so
         if ($Early -and $FindingsReady -and $res.Published) { $res.Text += ' -- as soon as its findings were stored; the remediation tasks of this run follow' }
@@ -1027,7 +1090,9 @@ function Invoke-SIDataPublishRun {    <#
         }
     } catch {
         $res.Published = $false
-        $res.Reason = ('it could not be published ({0}) -- the next trusted run publishes' -f $_.Exception.Message)
+        # a trusted run at its end (not -Early: its end asks again) is asked for again by the next wake-up
+        $again = [bool]$owed -or ($asked -and $Source -eq 'run' -and -not $Early -and $prm -and (Set-SIDataPublishOwed -Invoke $Invoke -Prm $prm))
+        $res.Reason = ('it could not be published ({0}) -- {1}' -f $_.Exception.Message, $(if ($again) { 'the next wake-up tries again' } else { 'the next trusted run publishes' }))
         $res.Text = Get-SIDataPublishText -Result $res
         & $Log 'WARN' $res.Text
     }

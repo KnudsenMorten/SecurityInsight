@@ -105,6 +105,8 @@ function Get-DiscoveryFromEntraServicePrincipals {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
         Write-Warning ('EntraServicePrincipals: token failed -- {0}' -f $_.Exception.Message)
+        # not read is never "nothing there": the caller marks this source not complete
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message) }
         return @()
     }
 
@@ -156,6 +158,10 @@ function Get-DiscoveryFromEntraServicePrincipals {
     $activatedGroupMemberships = $grpLookups.ActivatedMembers
     $groupNames = Get-SIRolePrincipalNames
     Write-SIInfo ('[perms] {0} principals inherit at least one role via group membership' -f $memberToGroups.Count)
+    # what the groups' reads added to it
+    if (Get-Command -Name Get-SIEntraRoleReadPartialText -ErrorAction SilentlyContinue) { $rolePartial = [string](Get-SIEntraRoleReadPartialText) }
+    # is it a right that was never given? Then it is said once a week (the people were read before: decided there)
+    $roleRight = ''; if (Get-Command -Name Get-SIEntraRoleRightNotice -ErrorAction SilentlyContinue) { $roleRight = [string](Get-SIEntraRoleRightNotice) }
     $null = Stop-SIIdentityPhase $ph -Rows ([long]$privGroups.Count) -Detail 'privilege-holding groups'
 
     # SP sign-in activity from LA. same Defender-workspace
@@ -324,6 +330,14 @@ function Get-DiscoveryFromEntraServicePrincipals {
         }
         # #899: the role lists above were kept from the stored record this run (only then is it said)
         if ($rolePartial) { $spRec['ENTRA_RoleReadPartial'] = $rolePartial }
+        # not read, and nothing stored: not known (the profile then leaves IsHighRiskPermissionGrant empty, never false)
+        # The mark on the record itself (part 'permissionsNotRead' -> si_permissions_not_read) is written ONLY here: a record is stored new
+        # each time, so the first read that answers takes it away. An empty answer without this mark is not a failed read
+        if (Test-SIPermissionNotKnown -Kind 'application' -ObjectId ([string]$sp.id)) {
+            $spRec['ENTRA_AppPermissionsNotKnown'] = $true
+            if (Get-Command -Name Add-SIRecordPart -ErrorAction SilentlyContinue) { Add-SIRecordPart -Provider 'entra' -RecordType 'service_principal' -Key ([string]$sp.id) -Part 'permissionsNotRead' -Object ([pscustomobject]@{ notRead = $true }) }
+        }
+        if ($roleRight) { $spRec['ENTRA_RoleRightMissing'] = $roleRight }
         $spRec
     }
 
@@ -394,6 +408,7 @@ function Get-DiscoveryFromEntraServicePrincipals {
         $null = Write-SIGraphRetrySummary
         $null = Write-SIIdDuplicateWarning $spDupWatch
         if (-not $page.Complete) {
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} app(s): {1}' -f $page.Count, $page.Error) }
             Write-Warning ('EntraServicePrincipals: {0} -- continuing with {1} SP(s) from {2} page(s); the run is NOT blocked.' -f $page.Error, $page.Count, $page.Pages)
         }
         Write-SIPermissionFetchSummary -Label 'service principal'
@@ -418,6 +433,7 @@ function Get-DiscoveryFromEntraServicePrincipals {
         [void]$rows.Add($sp)
     }
     if (-not $page.Complete) {
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after {0} app(s): {1}' -f $page.Count, $page.Error) }
         Write-Warning ('EntraServicePrincipals: {0} -- continuing with {1} SP(s) from {2} page(s); the run is NOT blocked.' -f `
             $page.Error, $rows.Count, $page.Pages)
     }

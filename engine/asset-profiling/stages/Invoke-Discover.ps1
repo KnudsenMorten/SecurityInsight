@@ -30,8 +30,39 @@ function Get-SIDiscoverySourceNotInTenant {
     param([AllowNull()][AllowEmptyString()][string]$Text)
     $t = [string]$Text
     if ($t -match '(?i)Account is not provisioned|advanced hunting is not provisioned') { return 'Microsoft Defender XDR (advanced hunting)' }
-    if ($t -match '(?i)tenant (?:is )?not (?:onboarded|provisioned)|not onboarded to (?:Microsoft )?Defender|\bInvalidLicense\b|\bMissingLicense\b|no valid licen[cs]e for (?:Microsoft )?Defender') { return 'Microsoft Defender for Endpoint' }
+    if ($t -match '(?i)tenant (?:is )?not (?:onboarded|provisioned)|not onboarded to (?:Microsoft )?Defender|\bInvalidLicense\b|\bMissingLicense\b|no valid licen[cs]e for (?:Microsoft )?Defender|/api/machines\b[\s\S]{0,400}?\bNo active licen[cs]e found') { return 'Microsoft Defender for Endpoint' }
     return ''
+}
+
+function Get-SIDiscoverySourceNotHere {
+    <#
+        PURE. The answer of a source that is not there to be read -> what is wrong and what to do, in plain words; else ''. Two answers:
+        Microsoft's app for Defender for Endpoint is disabled in this tenant (AADSTS500014: a subscription that ended, or somebody
+        switched it off), and advanced hunting does not know the table ExposureGraphNodes. Such a source gives nothing, and is judged as
+        one without rows (Get-SISourceEmptyVerdict): it never had any = nothing is missed; it had some = nothing is read as removed
+        and a person is asked on Guards. A refused right, a busy service, a timeout, or Microsoft Graph itself disabled: '' = not read.
+        (No licence: Get-SIDiscoverySourceNotInTenant.)
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($Text -match 'AADSTS500014' -and $Text -match 'sign-in to Defender for Endpoint') {
+        return "Microsoft's app for Defender for Endpoint is disabled in this tenant, for example because its subscription has ended. If you still use Defender for Endpoint, check its subscription and enable the app WindowsDefenderATP again in Entra (Enterprise applications, Properties)"
+    }
+    if ($Text -match "(?i)Failed to resolve table.{0,60}\bExposureGraphNodes\b") {
+        return 'the Exposure Graph is not there for SecurityInsight in this tenant (advanced hunting does not know its table). If you use Defender XDR, check its licence and that SecurityInsight may read all of its data'
+    }
+    ''
+}
+
+function Get-SIDiscoveryPullsOf {
+    <# The record pulls that belong to one discovery source: the provider it reads, and every pull it registered itself
+       (-Before: provider -> pull object, as they were when it started). #>
+    param([Parameter(Mandatory)][string]$Source, [hashtable]$Before = @{})
+    $names = New-Object System.Collections.Generic.List[string]
+    $own = [string](Get-SIDiscoverySourceProvider -Source $Source); if ($own) { $names.Add($own) }
+    if ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Pulls) {
+        foreach ($k in @($global:SIRecordCaptureState.Pulls.Keys)) { if (-not [object]::ReferenceEquals($global:SIRecordCaptureState.Pulls[$k], $Before[$k]) -and -not $names.Contains([string]$k)) { $names.Add([string]$k) } }
+    }
+    $names.ToArray()
 }
 
 function Save-SIEgExportsForParts {
@@ -283,6 +314,7 @@ function Invoke-SIDiscover {
     # complete is counted (SI-SourceStreak.ps1), so the run's code escalates si-col-0507 -> si-col-0508 at 3 in a row
     $srcFailed = New-Object System.Collections.Generic.List[string]
     $srcDone = New-Object System.Collections.Generic.List[string]
+    $srcNotInTenant = @{}   # source -> the product this tenant has no licence for
 
     # per-source progress lines. Without these the operator can't
     # tell which connector is slow / hung / 403'ing -- only the final summary
@@ -291,12 +323,32 @@ function Invoke-SIDiscover {
     # writes were appending mid-line and producing glued output ('- EntraUsers ...
     # [INFO] [perms] fetching ...'). New pattern: announce start on its own line,
     # let helpers write freely, summarize on completion.
+    # what each source gave at its last collection with rows: a source that suddenly gives none is not read whole (SI-SourceStreak.ps1)
+    if (-not (Get-Command -Name Read-SISourceRows -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-SourceStreak.ps1') }
+    if (-not (Get-Command -Name Test-SICollectionProviderEnabled -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'discovery/Get-SIIntuneContext.ps1') }
+    $rowsKept = Read-SISourceRows -Engine ([string]$RunContext.Engine)
+    $rowsNow = @{}; $rowsSudden = New-Object System.Collections.Generic.List[string]
+    $rowsCounted = New-Object System.Collections.Generic.List[string]; $rowsScopes = @{}; $rowsSubs = @{}
+    $rowsReleased = [System.Collections.Generic.List[string]]::new(); $rowsNotProven = [System.Collections.Generic.List[string]]::new()   # a zero that a person accepted, and one that proves nothing
     Write-SIStep ("sources: {0}" -f (($sources | ForEach-Object { $_.Name }) -join ', '))
+    # no licence for a source any more: what we still know from it waits, so a person must be able to say that this is right (as for one that gives nothing)
+    $askKnown = { param([string]$n)
+        if ($rowsKept.Before -and $rowsKept.Before.ContainsKey($n) -and [string]$rowsKept.Before[$n].EmptyAt) { return }
+        $known = Get-SISourceKnownAssets -Source $n -Engine ([string]$RunContext.Engine); if ($known -le 0) { return }
+        if ((Resolve-SISourceEmptyRelease -Source $n -Engine ([string]$RunContext.Engine) -Rows $known).Action -eq 'accept') { $rowsReleased.Add($n); return }
+        Write-SIWarn ("source '{0}': we still know {1} assets from it. They stay as they are until a SuperAdmin accepts under Operations > Guards (safety checks), Held now, that this source is empty; then they can retire." -f $n, $known)
+    }
+    $global:SI_EgPeople = $null
     foreach ($pair in $sources) {
         Write-SIStep ("source '{0}' starting ..." -f $pair.Name)
         $srcStart = [datetime]::UtcNow
+        $global:SI_DiscoveryNotWhole = New-Object System.Collections.Generic.List[string]; $global:SI_DiscoverySourceCount = $null
+        $pullsBefore = @{}
+        if ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Pulls) { foreach ($pk in @($global:SIRecordCaptureState.Pulls.Keys)) { $pullsBefore[$pk] = $global:SIRecordCaptureState.Pulls[$pk] } }
+        $srcOff = ''
         try {
-            $sourceRows = & $pair.Fn
+            # (a source that is not there and says so by throwing: judged below, together with the ones that note it)
+            try { $sourceRows = & $pair.Fn } catch { if (-not (Get-SIDiscoverySourceNotHere -Text ([string]$_.Exception.Message))) { throw }; $sourceRows = @(); $global:SI_DiscoveryNotWhole.Add([string]$_.Exception.Message) }
         } catch {
             # #702 / owner's trust rule: a source that threw is NOT "0 from this source" -- its pulls are marked not complete,
             # so nothing is read as removed from what it did not reach (absence is not remediation). Said plainly, with the reason.
@@ -309,11 +361,12 @@ function Invoke-SIDiscover {
             if ($srcAbsent) {
                 Write-SIInfo ("discovery source '{0}': not in this tenant -- {1} is not part of this tenant's licences, so there is nothing to collect from it." -f $pair.Name, $srcAbsent)
                 $perSourceCounts[$pair.Name] = 0
-                $srcDone.Add([string]$pair.Name)
+                $rowsNow[[string]$pair.Name] = 0; & $askKnown ([string]$pair.Name)
+                $srcDone.Add([string]$pair.Name); $srcNotInTenant[[string]$pair.Name] = $srcAbsent
                 continue
             }
             if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) {
-                $null = Set-SIRecordPullsIncomplete -Reason ("discovery source '{0}' failed" -f $pair.Name)
+                $null = Set-SIRecordPullsIncomplete -Reason ("discovery source '{0}' failed" -f $pair.Name) -Provider @(Get-SIDiscoveryPullsOf -Source ([string]$pair.Name) -Before $pullsBefore)
             }
             # OUT OF MEMORY stops the collection (customer B 2026-10-15: both identity sources threw OutOfMemoryException and
             # were carried on with zero rows): the process can no longer be trusted, so the stream's parts written so far are
@@ -330,9 +383,76 @@ function Invoke-SIDiscover {
             $srcFailed.Add([string]$pair.Name)
             $sourceRows = @()
         }
-        if (-not $srcFailed.Contains([string]$pair.Name)) { $srcDone.Add([string]$pair.Name) }
+        # it answered, but not with everything: its rows are used, and nothing from it is read as removed
+        $notWhole = @($global:SI_DiscoveryNotWhole); $global:SI_DiscoveryNotWhole = $null
         $cnt = ($sourceRows | Measure-Object).Count
         if ($global:SI_DiscoverStreamCounts -and $global:SI_DiscoverStreamCounts.ContainsKey($pair.Name)) { $cnt = [int]$global:SI_DiscoverStreamCounts[$pair.Name] }
+        # a reader that says its refusal instead of throwing it: the same question as above -- is the product in this tenant at all?
+        if ($notWhole.Count -and $cnt -eq 0 -and -not $srcFailed.Contains([string]$pair.Name)) {
+            $srcNotHere = Get-SIDiscoverySourceNotInTenant -Text ($notWhole -join ' ')
+            if ($srcNotHere) {
+                Write-SIInfo ("discovery source '{0}': not in this tenant -- {1} is not part of this tenant's licences, so there is nothing to collect from it." -f $pair.Name, $srcNotHere)
+                # its own pulls are as they were before it was asked (nothing was read, and nothing is missed)
+                if ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Pulls) {
+                    foreach ($pk in @($global:SIRecordCaptureState.Pulls.Keys)) { if ($pullsBefore.ContainsKey($pk)) { $global:SIRecordCaptureState.Pulls[$pk] = $pullsBefore[$pk] } else { $global:SIRecordCaptureState.Pulls.Remove($pk) } }
+                }
+                $perSourceCounts[$pair.Name] = 0
+                $rowsNow[[string]$pair.Name] = 0; & $askKnown ([string]$pair.Name)
+                $srcDone.Add([string]$pair.Name); $srcNotInTenant[[string]$pair.Name] = $srcNotHere
+                continue
+            }
+            # not there to be read: it goes on as a source without rows. Only when all it said is that, and only with a place that keeps
+            # what it gave before (else nobody knows whether something is missed, and it is not read)
+            $away = @($notWhole | ForEach-Object { Get-SIDiscoverySourceNotHere -Text $_ })
+            if ($rowsKept.Store -and -not $pair.RecordsOnly -and $away -notcontains '') {
+                $srcOff = [string]$away[0]; $notWhole = @()
+                Write-SIInfo ("discovery source '{0}': {1}." -f $pair.Name, $srcOff)
+                if ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Pulls) {
+                    foreach ($pk in @($global:SIRecordCaptureState.Pulls.Keys)) { if ($pullsBefore.ContainsKey($pk)) { $global:SIRecordCaptureState.Pulls[$pk] = $pullsBefore[$pk] } else { $global:SIRecordCaptureState.Pulls.Remove($pk) } }
+                }
+            }
+        }
+        if ($notWhole.Count -and -not $srcFailed.Contains([string]$pair.Name)) {
+            if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) { $null = Set-SIRecordPullsIncomplete -Reason ("discovery source '{0}' was not read whole" -f $pair.Name) -Provider @(Get-SIDiscoveryPullsOf -Source ([string]$pair.Name) -Before $pullsBefore) }
+            Write-SIWarn ("Discovery source '{0}' was not read whole -- {1}. What was read is used; nothing from this source is read as removed." -f $pair.Name, ($notWhole -join '; '))
+            $notComplete.Add(("discovery source '{0}' was not read whole ({1})" -f $pair.Name, ($notWhole -join '; ')))
+            $srcFailed.Add([string]$pair.Name)
+        }
+        # what the source counted itself. Azure: when it can't be read any more in a subscription where it could be read before, what we have
+        # of that one stays as it is (Get-SIMissingSubscriptionSql) and its count goes along for the others. When it is not known which
+        # one is missing, the count does not go along: a person looks at a big drop then. A subscription that Azure itself calls disabled
+        # or deleted is not missing (Resolve-SISourceScopes)
+        $ownCount = $global:SI_DiscoverySourceCount; $global:SI_DiscoverySourceCount = $null
+        $ownEmpty = $false; $fewer = ''
+        if ($ownCount -and -not $srcFailed.Contains([string]$pair.Name)) {
+            $keptOf = $null; if ($rowsKept.Before -and $rowsKept.Before.ContainsKey([string]$pair.Name)) { $keptOf = $rowsKept.Before[[string]$pair.Name] }
+            $canRead = 0L; $scope = $null; $enough = $false
+            if ($null -ne $ownCount.Scopes) {
+                $canRead = [long]$ownCount.Scopes; $rowsScopes[[string]$pair.Name] = $canRead
+                $scope = Resolve-SISourceScopes -Before $keptOf -CanRead $canRead -Now $ownCount.ScopeStates
+                if ($pair.Name -eq 'AzureResources' -and $cnt -gt 0) {
+                    foreach ($t in @(Resolve-SISubscriptionReleases -Scope $scope -Before $keptOf)) { Write-SIInfo ("source '{0}': {1}" -f $pair.Name, $t) }
+                    if ($scope.MissingIds.Count -eq 0 -and $null -ne $scope.Subs) { $scope.Enough = ($canRead -ge 1 -and $canRead -ge $scope.Most) }
+                }
+                $enough = $scope.Enough; $rowsSubs[[string]$pair.Name] = $scope.Subs
+                if ($keptOf) { $keptOf.Scopes = $scope.Most }
+                if ($scope.Gone.Count) { Write-SIInfo ("source '{0}': Azure says that {1} subscription(s) are disabled or deleted, so nothing is missed there: {2}" -f $pair.Name, $scope.Gone.Count, ($scope.Gone -join ', ')) }
+            }
+            # (fewer subscriptions than before: what is empty may only be what we may not read any more, so that is no proof either)
+            $ownEmpty = ($cnt -eq 0 -and $ownCount.Count -eq 0 -and $enough)
+            if ($scope -and -not $enough -and $scope.Most -gt 0) {
+                $names = if ($scope.Missing.Count) { ' (not readable: {0}{1})' -f (@($scope.Missing | Select-Object -First 10) -join ', '), $(if ($scope.Missing.Count -gt 10) { ' and {0} more' -f ($scope.Missing.Count - 10) } else { '' }) } else { '' }
+                $fewer = ' -- only {0} of {1} subscriptions can be read now{2}, so give SecurityInsight the Reader role on the others again' -f $(if ($scope.Missing.Count) { $scope.Most - $scope.Missing.Count } else { $canRead }), $scope.Most, $names
+                if ($pair.Name -eq 'AzureResources' -and $scope.MissingIds.Count) {
+                    Write-SIWarn ("source '{0}'{1}. The resources we know in the missing ones stay as they are: none is retired and none of their findings closes. Everything else goes on. If a missing one isn't yours any more, release it once under Operations > Guards (safety checks), Held now. A subscription that Azure shows as disabled or deleted is left out by itself." -f $pair.Name, $fewer)
+                } else {
+                    Write-SIWarn ("source '{0}'{1}. What can be read is used and everything else goes on. Only when far fewer Azure resources are found than before do the missing ones stay as they were; if they are really gone, release that once under Operations > Guards (safety checks), Held now. A subscription that Azure shows as disabled or deleted is left out by itself." -f $pair.Name, $fewer)
+                }
+            }
+            if ($pair.Name -eq 'AzureResources' -and ($enough -or ($scope -and $scope.MissingIds.Count)) -and $null -ne $rowsKept.Before -and (Get-Command -Name Set-SIFullSourceCount -ErrorAction SilentlyContinue)) {
+                Set-SIFullSourceCount -Provider 'azure' -RecordType 'azure_resource' -Count $ownCount.Count -Read $ownCount.Read -Source 'Azure'
+            }
+        }
         $perSourceCounts[$pair.Name] = $cnt
         $elapsed = ([datetime]::UtcNow - $srcStart).TotalSeconds
         if ($pair.RecordsOnly) { Write-SIInfo ("source '{0}' done -- records only, no profile rows  ({1,5:n1}s)" -f $pair.Name, $elapsed) }
@@ -358,18 +478,113 @@ function Invoke-SIDiscover {
         # to return it" (slow).
         # A records-only source (RecordsOnly: its objects go to the record capture, never to the profile) has no rows BY
         # DESIGN -- it says what it read, or that its objects are unknown, on its own line.
-        if ($cnt -eq 0 -and -not $pair.RecordsOnly) {
+        # a source that threw already said so and is not complete; the others are judged against what they gave before
+        $emptyMeans = ''
+        if (-not $srcFailed.Contains([string]$pair.Name) -and -not $pair.RecordsOnly) {
+            $rowsNow[[string]$pair.Name] = $cnt
+            if ($cnt -eq 0) {
+                $prov = [string](Get-SIDiscoverySourceProvider -Source ([string]$pair.Name))
+                $offNow = @(); if ($prov -and -not (Test-SICollectionProviderEnabled -Provider $prov)) { $offNow = @($prov) }
+                $emptyMeans = Get-SISourceEmptyVerdict -Source ([string]$pair.Name) -Before $rowsKept.Before -SourcesOff $offNow -CountedEmpty $ownEmpty
+                if ($ownEmpty) { $rowsCounted.Add([string]$pair.Name) } elseif ($ownCount -or $offNow.Count) { $rowsNotProven.Add([string]$pair.Name) }
+            }
+        }
+        # a person may have accepted that this source is empty (Guards, "Held now"); if not, it is offered there
+        if ($emptyMeans -eq 'sudden') {
+            $emptyDrop = Resolve-SISourceEmptyRelease -Source ([string]$pair.Name) -Engine ([string]$RunContext.Engine) -Rows ([long]$rowsKept.Before[[string]$pair.Name].Rows)
+            if ($emptyDrop -and $emptyDrop.Action -eq 'accept') { $emptyMeans = 'released'; $rowsReleased.Add([string]$pair.Name); $rowsKept.Before[[string]$pair.Name].Scopes = 0L; $rowsKept.Before[[string]$pair.Name].Subs = $null; $rowsSubs[[string]$pair.Name] = $(if ($ownCount) { $ownCount.ScopeStates }) }   # (from now on the subscriptions it can read today are the measure)
+        }
+        # it had nothing at the last collection either (or none is on record), and nobody ever said that this is right, while we still know
+        # assets from it: they would wait for good. The same question on the same place, once per source; the night itself is whole
+        elseif ($emptyMeans -in 'first', 'never' -and -not ($rowsKept.Before.ContainsKey([string]$pair.Name) -and [string]$rowsKept.Before[[string]$pair.Name].EmptyAt)) {
+            $knownN = Get-SISourceKnownAssets -Source ([string]$pair.Name) -Engine ([string]$RunContext.Engine)
+            if ($knownN -gt 0) {
+                $emptyDrop = Resolve-SISourceEmptyRelease -Source ([string]$pair.Name) -Engine ([string]$RunContext.Engine) -Rows $knownN
+                if ($emptyDrop -and $emptyDrop.Action -eq 'accept') { $emptyMeans = 'released'; $rowsReleased.Add([string]$pair.Name) }
+                elseif ($srcOff -and -not $rowsKept.Before.ContainsKey([string]$pair.Name)) {
+                    # (nothing is kept of a source that is not there, so the CMDB step does not know that they wait: SI-AssetLifecycle.ps1)
+                    if (-not (Get-Command -Name Get-SICiLifecycleSettings -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'data-model/SI-CiLifecycle.ps1') }
+                    Write-SIWarn ("source '{0}' is not there, and we still know {1} assets from it. In the CMDB list they retire when nothing has seen them for {2} days (or the days you set for their kind), and their findings then close as asset retired. If you still use this source, make it readable again before that." -f $pair.Name, $knownN, (Get-SICiLifecycleSettings).DefaultDays)
+                }
+                else { Write-SIWarn ("source '{0}' has nothing to give, and we still know {1} assets from it. They stay as they are. If this source is really empty, a SuperAdmin accepts that once under Operations > Guards (safety checks), Held now; then they can retire." -f $pair.Name, $knownN) }
+            }
+        }
+        # (not there to be read proves nothing: what was kept, an acceptance too, stays as it is)
+        if ($srcOff -and $emptyMeans -in 'first', 'never') { $rowsNow.Remove([string]$pair.Name) }
+        if ($emptyMeans -in 'sudden', 'unknown') {
+            $was = if ($emptyMeans -eq 'sudden') { $kp = $rowsKept.Before[[string]$pair.Name]; ('it gave {0} on {1}' -f $kp.Rows, ([string]$kp.At).Split('T')[0]) + $(if ($kp.ZeroSince) { ' and none since {0}' -f ([string]$kp.ZeroSince).Split('T')[0] } else { '' }) } else { 'what it gave before could not be read ({0})' -f $rowsKept.Why }
+            $was += $fewer + $(if ($srcOff) { ' -- ' + $srcOff } else { '' })
+            Write-SIWarn ("discovery source '{0}' returned NO rows after {1:n1}s, and {2}. It does NOT count as read whole: nothing from it is read as removed and no asset is retired for it until it gives rows again{4}. If this source is really empty, a SuperAdmin accepts that once under Operations > Guards (safety checks), Held now; if it is no longer in use, switch '{3}' off in the collection scope." -f $pair.Name, $elapsed, $was, [string](Get-SIDiscoverySourceProvider -Source ([string]$pair.Name)), $(if ($ownEmpty) { ', or says at the next collection too that it has none' } else { '' }))
+            if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) { $null = Set-SIRecordPullsIncomplete -Reason ("discovery source '{0}' gave no rows" -f $pair.Name) -Provider @(Get-SIDiscoveryPullsOf -Source ([string]$pair.Name) -Before $pullsBefore) }
+            $notComplete.Add(("discovery source '{0}' gave no rows ({1})" -f $pair.Name, $was))
+            $srcFailed.Add([string]$pair.Name)
+            if ($emptyMeans -eq 'sudden') { $rowsSudden.Add([string]$pair.Name) } else { $rowsNow.Remove([string]$pair.Name) }
+        }
+        elseif ($emptyMeans -eq 'accepted') { Write-SIInfo ("source '{0}' is empty: by its own count it had nothing in two collections in a row, so that is accepted (it gave {1} on {2})" -f $pair.Name, $rowsKept.Before[[string]$pair.Name].Rows, ([string]$rowsKept.Before[[string]$pair.Name].At).Split('T')[0]) }
+        elseif ($emptyMeans -eq 'released') { Write-SIInfo ("source '{0}' is empty, and that was accepted: {1}" -f $pair.Name, $emptyDrop.Text) }
+        elseif ($emptyMeans -eq 'never') { Write-SIInfo ("source '{0}' has nothing to give: it had no rows at the last collection either" -f $pair.Name) }
+        elseif ($emptyMeans -eq 'off') { Write-SIInfo ("source '{0}' is switched off in the collection scope: it gives nothing, and nothing is missed" -f $pair.Name) }
+        elseif ($emptyMeans -and -not $srcOff) {
             Write-SIWarn ("discovery source '{0}' returned NO rows after {1:n1}s. If this source normally returns data, treat every downstream count as suspect -- assets it uniquely contributes will be missing, and any that depend on it for their last-seen date can be dropped later as 'inactive' rather than reported as lost." -f $pair.Name, $elapsed)
         }
 
+        if (-not $srcFailed.Contains([string]$pair.Name)) { $srcDone.Add([string]$pair.Name) }
         foreach ($a in $sourceRows) { [void]$rawAssets.Add($a) }
+    }
+    # the people on Microsoft's map are read beside the users, not as a source of their own: none where there were people before is no
+    # answer, by the same rule. Their records stay as they are (the critical AD groups are on those), until there are people again or a
+    # person accepts that there are none
+    if ($null -ne $global:SI_EgPeople) {
+        $people = 'ExposureGraphPeople'; $rowsNow[$people] = [long]$global:SI_EgPeople
+        $peopleMeans = ''; if ($rowsNow[$people] -eq 0) { $peopleMeans = Get-SISourceEmptyVerdict -Source $people -Before $rowsKept.Before -SourcesOff $(if (Test-SICollectionProviderEnabled -Provider 'eg') { @() } else { @('eg') }) }
+        if ($peopleMeans -in 'sudden', 'unknown', 'first') {
+            $peopleKnown = Get-SISourceKnownAssets -Source $people -Engine ([string]$RunContext.Engine)
+            if ($peopleMeans -eq 'sudden') { $peopleKnown = [Math]::Max($peopleKnown, [long]$rowsKept.Before[$people].Rows) }
+            if ($peopleMeans -ne 'first' -or $peopleKnown -gt 0) {
+                if ($peopleKnown -gt 0 -and (Resolve-SISourceEmptyRelease -Source $people -Engine ([string]$RunContext.Engine) -Rows $peopleKnown).Action -eq 'accept') { $rowsReleased.Add($people) }
+                else {
+                    $peopleWhy = 'the Exposure Graph gave no people, and we know {0} from it' -f $peopleKnown
+                    Write-SIWarn ("{0}. That does NOT count as read: what we have of them stays as it is, and nothing about them is read as removed. If there really are none any more, a SuperAdmin accepts that once under Operations > Guards (safety checks), Held now." -f $peopleWhy)
+                    if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) { $null = Set-SIRecordPullsIncomplete -Reason $peopleWhy -Provider @('eg') }
+                    $notComplete.Add($peopleWhy)
+                    if ($peopleMeans -eq 'sudden') { $rowsSudden.Add($people) } else { $rowsNow.Remove($people) }
+                }
+            }
+        }
+        $global:SI_EgPeople = $null
+    }
+    # what each source gave is kept for the next collection (when what was kept could not be read, it is left as it is)
+    if ($rowsKept.Store -and $null -ne $rowsKept.Before) {
+        try { Save-SISourceRows -Engine ([string]$RunContext.Engine) -State (Update-SISourceRowsState -Before $rowsKept.Before -Now $rowsNow -Sudden $rowsSudden.ToArray() -Counted $rowsCounted.ToArray() -Scopes $rowsScopes -Subs $rowsSubs -Released $rowsReleased.ToArray() -NotProven $rowsNotProven.ToArray()) }
+        catch { Write-SIWarn ('discovery sources: what each source gave could not be kept -- {0}. The next collection compares with the one before this.' -f $_.Exception.Message)
+            # the close of this collection reads there which subscriptions are missing: without it nothing from Azure may be called whole
+            $az = $rowsSubs['AzureResources']
+            if ($az -and @($az.Keys | Where-Object { [string]$az[$_].Missing }).Count -and (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue)) {
+                $null = Set-SIRecordPullsIncomplete -Reason 'which Azure subscriptions can''t be read any more could not be kept' -Provider @('azure', 'mdc')
+                $notComplete.Add('which Azure subscriptions can''t be read any more could not be kept, so nothing from Azure is read as removed')
+            }
+        }
     }
     # 3.1.83 (R2): the sources' run counts -- a source that did not complete counts one more collection in a row, one that
     # completed starts again ($global:SI_SourceHolds: what the run's uplink record reads). Never fails the collection.
     try {
-        if (-not (Get-Command -Name Invoke-SISourceStreakUpdate -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-SourceStreak.ps1') }
         $null = Invoke-SISourceStreakUpdate -Engine ([string]$RunContext.Engine) -Incomplete $srcFailed.ToArray() -Complete $srcDone.ToArray() -Log { param($m) Write-SIInfo $m }
     } catch { Write-SIWarn ('discovery sources: their run count could not be kept -- {0}. The collection is unaffected.' -f $_.Exception.Message) }
+
+    try { Save-SISourceReads -Engine ([string]$RunContext.Engine) -NotInTenant $srcNotInTenant -NotRead $srcFailed.ToArray() }
+    catch { Write-SIWarn ('discovery sources: what was read and what was not could not be kept for the pages -- {0}. The collection is unaffected.' -f $_.Exception.Message) }
+
+    # the permissions of many apps that could not be read are a read that failed, not a fact about each app (SI-SourceStreak.ps1)
+    if ([string]$RunContext.Engine -eq 'identity' -and $srcDone -contains 'EntraServicePrincipals') {
+        # the apps that carry the mark: their own permissions are not known (IdentityRoleFetcher.ps1 Resolve-SIPermissionNotRead)
+        $permsOf = @(@($global:SI_PermissionsNotKnown) | Where-Object { [string]$_ -like 'application|*' }).Count
+        $permsWhy = @($global:SI_PermissionFetchFailures | Where-Object { $_ -and [string]$_.Kind -eq 'application' }) | Select-Object -First 1
+        $permsSaid = Invoke-SIAppPermissionStreak -Apps $permsOf -Why ([string]$(if ($permsWhy) { $permsWhy.Message }))
+        if ($permsSaid.Text) {
+            Write-SIWarn ('Entra apps: ' + $permsSaid.Text + '.')
+            if (Get-Command -Name Add-SIRunSaidNote -ErrorAction SilentlyContinue) { Add-SIRunSaidNote -Code $permsSaid.Code -Message $permsSaid.Text }
+        }
+    }
 
     # Intune managed devices -> records of provider 'intune' (encryption, primary user, ownership, check-in, the compliance
     # policies a device does not meet, its update ring). Endpoint only; switched in data-model/collection-scope; a read the
@@ -378,7 +593,8 @@ function Invoke-SIDiscover {
     if ([string]$RunContext.Engine -eq 'endpoint') {
         try {
             if (-not (Get-Command -Name Invoke-SIIntuneCapture -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'discovery/Get-SIIntuneContext.ps1') }
-            $null = Invoke-SIIntuneCapture -Log { param($l, $m) if ($l -eq 'WARN') { Write-SIWarn $m } else { Write-SIInfo $m } }
+            $intuneRead = Invoke-SIIntuneCapture -Log { param($l, $m) if ($l -eq 'WARN') { Write-SIWarn $m } else { Write-SIInfo $m } }
+            if ($intuneRead -and [string]$intuneRead.Skipped -match '^switched off') { Write-SIInfo 'Intune: switched off in the collection scope -- its devices are not read, and nothing is missed.' }
         } catch { Write-SIWarn ("Intune: the devices could not be read -- {0}. The profile is unaffected." -f $_.Exception.Message) }
     }
 
@@ -574,12 +790,12 @@ function Write-SIDiscoverParts {
 function Merge-SIDiscoverRecordsByMdeId {
     <#
         Merge discovered records that carry the same Defender device id -- MDE_DeviceId (Defender discovery) or
-        EG_MdeDeviceId (the graph node's SenseDeviceId). In place on -ByKey; returns @{ Merged; Refused }.
+        EG_MdeDeviceId (the graph node's SenseDeviceId). In place on -ByKey; returns @{ Merged; Refused; RefusedNames }.
         The id comes from Defender itself on both sides, so no name heuristic is applied; a record whose subrecords
         carry TWO different Defender ids is refused (never fused) and left as it is.
     #>
     param([Parameter(Mandatory)][hashtable]$ByKey, [Parameter(Mandatory)][string[]]$ReservedKeys, [Parameter(Mandatory)][hashtable]$SourcePriority)
-    $byMde = @{}; $drop = New-Object System.Collections.Generic.List[string]; $merged = 0; $refused = 0
+    $byMde = @{}; $drop = New-Object System.Collections.Generic.List[string]; $merged = 0; $refused = 0; $refusedNames = New-Object System.Collections.Generic.List[string]
     # ORDINAL key order (#348): the first record of an id becomes the primary, so the order must be a contract.
     $ordKeys = @($ByKey.Keys | ForEach-Object { [string]$_ })
     if ($ordKeys.Count -gt 1) { [Array]::Sort($ordKeys, [System.StringComparer]::Ordinal) }
@@ -593,7 +809,7 @@ function Merge-SIDiscoverRecordsByMdeId {
             }
         }
         if ($ids.Count -eq 0) { continue }
-        if ($ids.Count -gt 1) { $refused++; continue }
+        if ($ids.Count -gt 1) { $refused++; $refusedNames.Add($(if ($rec.Name) { [string]$rec.Name } else { [string]$rec.AssetId })); continue }
         $id = @($ids)[0].ToLowerInvariant()
         if (-not $byMde.ContainsKey($id)) { $byMde[$id] = $entry.Key; continue }
         $primary = $ByKey[$byMde[$id]]
@@ -615,13 +831,13 @@ function Merge-SIDiscoverRecordsByMdeId {
         $drop.Add($entry.Key); $merged++
     }
     foreach ($k in $drop) { [void]$ByKey.Remove($k) }
-    [pscustomobject]@{ Merged = $merged; Refused = $refused }
+    [pscustomobject]@{ Merged = $merged; Refused = $refused; RefusedNames = $refusedNames.ToArray() }
 }
 
 function Merge-SIDiscoverRecordsByName {
     <#
         FIRST-PASS MERGE: one record per device NAME across all discovery sources (#348).
-        PURE -- no I/O. Returns @{ ByKey; AmbiguousNames; SplitRecords }.
+        PURE -- no I/O. Returns @{ ByKey; AmbiguousNames; SplitRecords; AmbiguousEntraNames; SplitEntraRecords }.
 
         WHY IT IS A FUNCTION AND WHY IT SORTS. Measured on ring 1 2026-10-05: 26 Exposure Graph device nodes
         share the name `DummyDeviceName` (devices excluded by tag, not onboarded), each with its own Defender
@@ -643,7 +859,10 @@ function Merge-SIDiscoverRecordsByName {
              by name + Defender id instead (a graph record without the id borrows it through its node id from the
              graph record that has both; failing that it is keyed by its own node id, then its own asset id).
              Every device is kept; none is chosen. No cap, nothing dropped -- the count is reported.
-          A name with ONE Defender id (or none) merges exactly as before: the same machine seen as a device node
+          3. A name no Defender device carries, shared by records with DIFFERENT Entra device ids, does not identify a
+             device either: two computers registered in Entra under one name. Keyed by name + Entra id in the same way (a
+             graph record without the id borrows it through its node id, else its own node id, else its own asset id).
+          A name with ONE Defender id (or none, and at most one Entra id) merges exactly as before: the same machine seen as a device node
           and a VM node, or by Entra and Exposure Graph under one name, is still one asset.
     #>
     [CmdletBinding()]
@@ -682,6 +901,15 @@ function Merge-SIDiscoverRecordsByName {
         return $null
     }
 
+    $entraIdOf = {
+        param($r)
+        foreach ($f in 'MDE_AadDeviceId', 'EG_AadDeviceId', 'ENTRA_AadDeviceId') {
+            $v = ([string](& $get $r $f)).Trim().ToLowerInvariant()
+            if ($v -and $v -ne '00000000-0000-0000-0000-000000000000') { return $v }
+        }
+        return $null
+    }
+
     # ---- 1. stable, ordinal order ----
     $n = @($RawAssets).Count
     $sortKeys = New-Object 'string[]' $n
@@ -715,9 +943,26 @@ function Merge-SIDiscoverRecordsByName {
     $ambiguous = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($k in @($idsByName.Keys)) { if ($idsByName[$k].Count -gt 1) { [void]$ambiguous.Add([string]$k) } }
 
+    # names no Defender device carries, but more than one Entra device
+    $entraByName = @{}
+    $nodeToEntra = @{}
+    foreach ($a in $items) {
+        $k = & $nameKeyOf $a
+        if ($idsByName.ContainsKey($k)) { continue }
+        $d = & $entraIdOf $a
+        if (-not $d) { continue }
+        if (-not $entraByName.ContainsKey($k)) { $entraByName[$k] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal) }
+        [void]$entraByName[$k].Add($d)
+        $node = & $nodeIdOf $a
+        if ($node -and -not $nodeToEntra.ContainsKey($k + $sep + $node)) { $nodeToEntra[$k + $sep + $node] = $d }
+    }
+    $ambiguousEntra = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($k in @($entraByName.Keys)) { if ($entraByName[$k].Count -gt 1) { [void]$ambiguousEntra.Add([string]$k) } }
+
     # ---- 3. merge ----
     $byKey = @{}
     $split = 0
+    $splitEntra = 0
     foreach ($a in $items) {
         $k = & $nameKeyOf $a
         if ($ambiguous.Contains($k)) {
@@ -726,6 +971,14 @@ function Merge-SIDiscoverRecordsByName {
             $node = & $nodeIdOf $a
             if (-not $d -and $node -and $nodeToDefender.ContainsKey($k + $sep + $node)) { $d = $nodeToDefender[$k + $sep + $node] }
             $k = if ($d) { '{0}|mde:{1}' -f $k, $d }
+                 elseif ($node) { '{0}|eg:{1}' -f $k, $node }
+                 else { '{0}|id:{1}' -f $k, ([string](& $get $a 'AssetId')).ToLowerInvariant() }
+        } elseif ($ambiguousEntra.Contains($k)) {
+            $splitEntra++
+            $d = & $entraIdOf $a
+            $node = & $nodeIdOf $a
+            if (-not $d -and $node -and $nodeToEntra.ContainsKey($k + $sep + $node)) { $d = $nodeToEntra[$k + $sep + $node] }
+            $k = if ($d) { '{0}|aad:{1}' -f $k, $d }
                  elseif ($node) { '{0}|eg:{1}' -f $k, $node }
                  else { '{0}|id:{1}' -f $k, ([string](& $get $a 'AssetId')).ToLowerInvariant() }
         }
@@ -770,7 +1023,9 @@ function Merge-SIDiscoverRecordsByName {
 
     $names = @($ambiguous | ForEach-Object { [string]$_ })
     if ($names.Count -gt 1) { [Array]::Sort($names, [System.StringComparer]::Ordinal) }
-    return @{ ByKey = $byKey; AmbiguousNames = $names; SplitRecords = $split }
+    $namesEntra = @($ambiguousEntra | ForEach-Object { [string]$_ })
+    if ($namesEntra.Count -gt 1) { [Array]::Sort($namesEntra, [System.StringComparer]::Ordinal) }
+    return @{ ByKey = $byKey; AmbiguousNames = $names; SplitRecords = $split; AmbiguousEntraNames = $namesEntra; SplitEntraRecords = $splitEntra }
 }
 
 function Get-SIOrdinalSortedEntries {
@@ -802,6 +1057,11 @@ function Merge-SIDiscoveredAssets {
         $_amb = @($nameMerge.AmbiguousNames)
         $_shown = if ($_amb.Count -gt 10) { (($_amb[0..9]) -join ', ') + (' (+{0} more)' -f ($_amb.Count - 10)) } else { $_amb -join ', ' }
         Write-SIInfo ('discovery: {0} device name(s) are carried by devices with DIFFERENT Defender ids ({1}); their {2} record(s) are kept apart by Defender id instead of being merged on the name -- every device is profiled.' -f $_amb.Count, $_shown, $nameMerge.SplitRecords)
+    }
+    if (@($nameMerge.AmbiguousEntraNames).Count -gt 0) {
+        $_amb = @($nameMerge.AmbiguousEntraNames)
+        $_shown = if ($_amb.Count -gt 10) { (($_amb[0..9]) -join ', ') + (' (+{0} more)' -f ($_amb.Count - 10)) } else { $_amb -join ', ' }
+        Write-SIInfo ('discovery: {0} device name(s) are not known to Defender and are used by devices with DIFFERENT Entra ids ({1}); their {2} record(s) are kept apart by Entra id instead of being merged on the name. Is one of them an old registration of the same computer? Delete it in Entra.' -f $_amb.Count, $_shown, $nameMerge.SplitEntraRecords)
     }
 
     # SECOND-PASS merge by AadDeviceId. NormalizedKey-based merge
@@ -1051,7 +1311,7 @@ function Merge-SIDiscoveredAssets {
     # Measured 2026-10-02: the PIM hybrid worker was two endpoint assets -- the MDE record (short name) and the graph
     # record (FQDN) never shared a name key, and a server has no Entra id for the second pass.
     $mdeMerge = Merge-SIDiscoverRecordsByMdeId -ByKey $byKey -ReservedKeys $reservedKeys -SourcePriority $sourcePriority
-    Write-SIInfo ('correlation (Defender device id): merged {0}; refused {1} record(s) carrying two different Defender ids; {2} asset(s) after merge.' -f $mdeMerge.Merged, $mdeMerge.Refused, $byKey.Count)
+    Write-SIInfo ('correlation (Defender device id): merged {0}; refused {1} record(s) carrying two different Defender ids{3}; {2} asset(s) after merge.' -f $mdeMerge.Merged, $mdeMerge.Refused, $byKey.Count, $(if ($mdeMerge.Refused) { ' (' + (@($mdeMerge.RefusedNames | Select-Object -First 10) -join ', ') + $(if ($mdeMerge.Refused -gt 10) { ' +{0} more' -f ($mdeMerge.Refused - 10) }) + ')' }))
 
     # AUDIT #27 -- report correlation coverage on EVERY run.
     #

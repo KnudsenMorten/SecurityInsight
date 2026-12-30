@@ -20,6 +20,7 @@
     The timing of both on a larger fixture is printed ('[#1212 timing]'). NO EMOJI IN THIS FILE.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:OnTestVm = ($PSScriptRoot -like 'C:\work\si\*') -or ($PSScriptRoot -like 'C:\work\si-*')
     $script:SqlUp = $false
@@ -609,7 +610,7 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
         Write-Host $line
         $n.Seconds | Should -BeLessThan $o.Seconds
     }
-    It '#1275 (4) SCALE (on demand): 1.5 M rows with a column in another case -- the database form runs, reads every row, figures exact; time and memory printed' -Tag 'Scale' {
+    if ($env:SI_TEST_SCALE -eq '1') { It '#1275 (4) SCALE (on demand): 1.5 M rows with a column in another case -- the database form runs, reads every row, figures exact; time and memory printed' -Tag 'Scale' {
         # the base: 4 reports, one spelling 'CVE' / 'securityseverity' / 'cmdbname' (the live decline), compared with the row loop
         $db = New-Db -Tag 'scale'
         $s = New-StoredRun -Db $db -Reports 4 -Assets 2000 -PerAsset 4 -Mutate $script:CaseMutate
@@ -708,7 +709,7 @@ EXEC sp_executesql @sql, N'@cid int, @c int', @cid = @cid, @c = @c;
             (ConvertTo-Canon @($n.Findings | ForEach-Object { Get-FindingFace $_ $false })) | Should -Be (ConvertTo-Canon @($o2.Findings | ForEach-Object { Get-FindingFace $_ $false }))
             Write-Host ([string]::Format($inv, '[#1275 scale] the row loop over {0:N0} rows: {1:N1} s', $o2.Rows, $o2.Seconds))
         }
-    }
+    } }
     It '#1470 every statement of the database pass is timed (Parts) and the engine writes each as a phase row -- the lists unchanged' {
         $p = $script:NewAi.R.Parts
         $p | Should -Not -BeNullOrEmpty
@@ -722,7 +723,7 @@ EXEC sp_executesql @sql, N'@cid int, @c int', @cid = @cid, @c = @c;
         $script:Engine | Should -Match ([regex]::Escape("-Phase ('after the reports: the Top 50 lists -- ' + [string]`$__sbPn)"))
     }
 
-    It '#1470 SCALE (on demand): the base database form and this one on the same rows at SI_SCALE_RA_ROWS -- the same lists (ties included) and figures; each statement''s seconds printed' -Tag 'Scale', 'Top50Scale' {
+    if ($env:SI_TEST_SCALE -eq '1') { It '#1470 SCALE (on demand): the base database form and this one on the same rows at SI_SCALE_RA_ROWS -- the same lists (ties included) and figures; each statement''s seconds printed' -Tag 'Scale', 'Top50Scale' {
         . (Join-Path $PSScriptRoot '_SIScaleSqlMemory.ps1')
         $mem = Set-SIScaleSqlMemory
         try {
@@ -841,7 +842,7 @@ EXEC sp_executesql @sql, N'@cid int, @c int', @cid = @cid, @c = @c;
             }
             Write-Host ([string]::Format($inv, '[#1470 scale] {0:N0} rows: old and new give the same lists and figures (AI on and off); memory {1} MB', $view, $mem.Mb))
         } finally { Restore-SIScaleSqlMemory $mem }
-    }
+    } }
 }
 
 Describe '#1321 (S2): rows of equal score across slices -- the order index before and with the finding''s key, and the switch-over (SQL Server)' -Skip:(-not $script:HasSql) {

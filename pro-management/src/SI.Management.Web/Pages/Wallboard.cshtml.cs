@@ -25,13 +25,17 @@ public sealed class WallboardModel : PageModel
     private readonly SI.Management.Web.Settings.MailVerifier _verifier;
     private readonly SI.Management.Web.Settings.MailSetupFlow _mailFlow;
     public WallboardModel(IProDataQueries q, WebSettings settings, ExecViewLoader exec, SI.Management.Web.Settings.MailOverviewLoader mail,
-        SI.Management.Web.Settings.MailVerifier verifier, SI.Management.Web.Settings.MailSetupFlow mailFlow, ILogger<WallboardModel> log)
-    { _q = q; _settings = settings; _exec = exec; _mail = mail; _verifier = verifier; _mailFlow = mailFlow; _log = log; }
+        SI.Management.Web.Settings.MailVerifier verifier, SI.Management.Web.Settings.MailSetupFlow mailFlow, ILogger<WallboardModel> log, SI.Management.Web.Changes.UpdateStateReader updates)
+    { _updates = updates; _q = q; _settings = settings; _exec = exec; _mail = mail; _verifier = verifier; _mailFlow = mailFlow; _log = log; }
 
     /// The mail banner (red: mail is not set up; amber: it works but should move) -- for readers and up on the normal
     /// layout; the kiosk screen never shows it. Null = not shown to this viewer.
     public SI.Management.Web.Settings.MailBannerView? MailBanner { get; private set; }
     private string? _verifyMessage;
+    private readonly SI.Management.Web.Changes.UpdateStateReader _updates;
+
+    /// The update job did not look for updates for two days or more: the warning on Home; null = it did, or it never reported.
+    public string? UpdateStill { get; private set; }
 
     /// "Verify" on the mail banner: starts the mail job once to check the Mail.Send restriction again (it rewrites
     /// cfg.InstallState 'MailRestriction'), then shows the page. Admin.
@@ -72,6 +76,8 @@ public sealed class WallboardModel : PageModel
             MailBanner = new SI.Management.Web.Settings.MailBannerView(o, User.IsAdmin(), User.IsAdmin(), _verifyMessage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "wallboard mail banner"); }
+        try { UpdateStill = (await _updates.ReadAsync(ct))?.StandsStill(DateTime.UtcNow); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "wallboard update job"); }
     }
 
     /// ?kiosk=1: the full-screen layout without the menu (a reader's account on a TV); the Wallboard role always has it.
@@ -89,8 +95,11 @@ public sealed class WallboardModel : PageModel
     public ExecutiveFigures Protection { get; private set; } = new() { Missing = ExecutiveFigures.NotBuilt };
     [Microsoft.AspNetCore.Mvc.BindProperty(SupportsGet = true)] public string? View { get; set; }
     public string ViewKey => ExecutiveFigures.ProtectionView(View);
-    public long Opened7 { get; private set; }
-    public long Closed7 { get; private set; }
+    /// Null = not known: the week could not be read, or no day of it is there.
+    public long? Opened7 { get; private set; }
+    /// The first run, when it is in the week: what it found is the starting point, never "new".
+    public LifecycleStart? Start7 { get; private set; }
+    public long? Closed7 { get; private set; }
     /// #1382: the closes of the week that were fixes (CloseReason Remediated), null = a day of the week has no split by reason.
     public long? Fixed7 { get; private set; }
     public long? OpenNow { get; private set; }
@@ -122,8 +131,9 @@ public sealed class WallboardModel : PageModel
             var days = (await _q.LifecycleAsync(8, ct)).Data;
             var since = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-7));
             var week = days.Where(d => d.Day > since).ToList();
-            Opened7 = week.Sum(d => d.Opened);
-            Closed7 = week.Sum(d => d.Closed);
+            Start7 = LifecycleStart.Of(days, since.AddDays(-1)) is { } start && start.Day > since ? start : null;
+            Opened7 = week.Count > 0 && Start7 is not { Only: true } ? week.Sum(d => d.Opened) : null;
+            Closed7 = week.Count > 0 ? week.Sum(d => d.Closed) : null;
             // #1382: "Fixed" only when every day of the week has its closes split by reason (#855 W9), else the tile says "Closed"
             Fixed7 = week.Count > 0 && week.All(d => d.ClosedFixed is not null) ? week.Sum(d => d.ClosedFixed!.Value) : null;
             OpenNow = days.LastOrDefault(d => d.OpenAtEndOfDay is not null)?.OpenAtEndOfDay;
@@ -136,9 +146,11 @@ public sealed class WallboardModel : PageModel
             Tier0Prepared = await _q.Tier0PreparedAsync(ct);
             if (Tier0Prepared == true) Tier0 = (await _q.Tier0TopAsync(10, Lifecycle, ct)).Data;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogError(ex, "wallboard tier-0 assets"); Errors.Add("Top Tier-0 assets unavailable"); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogError(ex, "wallboard tier-0 assets"); Tier0Unread = true; Errors.Add("Top Tier-0 assets unavailable"); }
     }
 
     /// #812: whether the shown collection's top Tier-0 assets are written (false = being prepared; null = the update adds the tables).
     public bool? Tier0Prepared { get; private set; } = true;
+    /// They could not be read: never shown as "no Tier-0 asset has findings".
+    public bool Tier0Unread { get; private set; }
 }

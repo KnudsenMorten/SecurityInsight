@@ -482,7 +482,7 @@ Describe 'wiring (the classifier source)' {
         $script:EngineSrc | Should -Match 'Write-PTCDownloadedTiers -Tiered \$tiered -Catalog \$script:PtcCatalog'
         $script:EngineSrc | Should -Match 'Set-PTCTiersFromDownloaded -Tiered \$Tiered -Maps \$Catalog\.Maps'
         $script:EngineSrc | Should -Match '-CatalogSource\s+\(\[string\]\$script:PtcCatalog\.Source\)'
-        $script:EngineSrc | Should -Match "-CatalogSource \('\{0\}:\{1\}' -f \`$script:PtcCatalog\.Source, \`$script:PtcCatalog\.Version\)"
+        $script:EngineSrc | Should -Match "-CatalogSource \('\{0\}:\{1\}\{2\}' -f \`$script:PtcCatalog\.Source, \`$script:PtcCatalog\.Version, "
         $script:EngineSrc | Should -Match '\$_phRH_Err = \$script:PtcCatalog\.Note'
     }
     It 'the download is shared through the storage account under its own name, like the custom catalog' {

@@ -801,9 +801,14 @@ SELECT DISTINCT st.AssetKey INTO #dca FROM sidata.FindingStateDelta AS d JOIN si
 CREATE CLUSTERED INDEX cx ON #dca (AssetKey);
 '@
     $full = $full.Replace($declA, $pre)
+    # 'returned' depends on what was stored of older collections, not on this pair: this check reads it as the 'new' it is made from
+    $full = [regex]::Replace($full, '(?s)-- SI:RETURNED a finding.*?-- SI:RETURNED end\r?\n', '')
+    $asNew = "CASE WHEN r.Change = N'returned' THEN N'new' ELSE r.Change END AS Change"
     $j = $full.IndexOf('BEGIN TRAN;')
     if ($j -lt 0) { throw 'What changed''s statement is not the one this check was written for (the write)' }
     $cols = @('ChangeKey', 'Change', 'ChangeReason', 'AssetKey', 'AssetName', 'Issue', 'Title', 'ReportName', 'SeverityBefore', 'SeverityAfter', 'RiskBefore', 'RiskAfter', 'RiskDelta', 'TierBefore', 'TierAfter')
+    $was = { param($t) "(SELECT r.CollectionId, $((@($cols | ForEach-Object { if ($_ -eq 'Change') { $asNew } else { "r.$_" } })) -join ', ') FROM sidata.$t AS r)" }
+    $wasN = { param($t) "(SELECT r.CollectionId, r.What, $asNew, SUM(r.N) AS N FROM sidata.$t AS r GROUP BY r.CollectionId, r.What, CASE WHEN r.Change = N'returned' THEN N'new' ELSE r.Change END)" }
     $hx = { param($al) "HASHBYTES('SHA2_256', " + ((@($cols | ForEach-Object { Get-SIDataChangedSetColumnPart -Alias $al -Column $_ })) -join ' + ') + ')' }
     $acols = @('AssetKey', 'AssetName', 'Change', 'FindingsBefore', 'FindingsAfter', 'RiskBefore', 'RiskAfter', 'RiskDelta', 'TierBefore', 'TierAfter')
     $hxa = { param($al) "HASHBYTES('SHA2_256', " + ((@($acols | ForEach-Object { Get-SIDataChangedSetColumnPart -Alias $al -Column $_ })) -join ' + ') + ')' }
@@ -812,12 +817,12 @@ CREATE CLUSTERED INDEX cx ON #dca (AssetKey);
 DECLARE @unch0 BIGINT = (SELECT COUNT_BIG(DISTINCT m.KeyHash) FROM sidata.FindingStateMember AS m WHERE m.CollectionId = @CollectionId AND NOT EXISTS (SELECT 1 FROM #dk AS dk WHERE dk.K = m.KeyHash));
 DECLARE @unch1 BIGINT = (SELECT COUNT_BIG(DISTINCT m.KeyHash) FROM sidata.FindingStateMember AS m JOIN sidata.FindingState AS s ON s.StateId = m.StateId WHERE m.CollectionId = @CollectionId AND s.ExemptionId IS NULL AND NOT EXISTS (SELECT 1 FROM #dk AS dk WHERE dk.K = m.KeyHash));
 SELECT c.Counted, $(& $hx 'c') AS H INTO #new FROM #fc AS c WHERE c.Change <> N'unchanged';
-SELECT CONVERT(bit, 0) AS Counted, $(& $hx 'x') AS H INTO #old FROM sidata.FindingChange AS x WHERE x.CollectionId = @CollectionId
-UNION ALL SELECT CONVERT(bit, 1), $(& $hx 'x') FROM sidata.FindingChangeCounted AS x WHERE x.CollectionId = @CollectionId;
+SELECT CONVERT(bit, 0) AS Counted, $(& $hx 'x') AS H INTO #old FROM $(& $was 'FindingChange') AS x WHERE x.CollectionId = @CollectionId
+UNION ALL SELECT CONVERT(bit, 1), $(& $hx 'x') FROM $(& $was 'FindingChangeCounted') AS x WHERE x.CollectionId = @CollectionId;
 SELECT c.Counted, c.Change, COUNT_BIG(*) + CASE WHEN c.Change = N'unchanged' THEN CASE WHEN c.Counted = 1 THEN @unch1 ELSE @unch0 END ELSE 0 END AS N INTO #cnt FROM #fc AS c GROUP BY c.Counted, c.Change;
 INSERT #cnt (Counted, Change, N) SELECT v.Counted, N'unchanged', v.N FROM (VALUES (CONVERT(bit, 0), @unch0), (CONVERT(bit, 1), @unch1)) AS v (Counted, N) WHERE v.N > 0 AND NOT EXISTS (SELECT 1 FROM #cnt AS q WHERE q.Counted = v.Counted AND q.Change = N'unchanged');
-SELECT CONVERT(bit, 0) AS Counted, x.Change, x.N INTO #ocnt FROM sidata.ChangeCount AS x WHERE x.CollectionId = @CollectionId AND x.What = N'findings'
-UNION ALL SELECT CONVERT(bit, 1), x.Change, x.N FROM sidata.ChangeCountCounted AS x WHERE x.CollectionId = @CollectionId AND x.What = N'findings';
+SELECT CONVERT(bit, 0) AS Counted, x.Change, x.N INTO #ocnt FROM $(& $wasN 'ChangeCount') AS x WHERE x.CollectionId = @CollectionId AND x.What = N'findings'
+UNION ALL SELECT CONVERT(bit, 1), x.Change, x.N FROM $(& $wasN 'ChangeCountCounted') AS x WHERE x.CollectionId = @CollectionId AND x.What = N'findings';
 DECLARE @dr BIGINT = (SELECT COUNT_BIG(*) FROM (SELECT Counted, H, COUNT(*) AS N FROM #new GROUP BY Counted, H) AS a FULL JOIN (SELECT Counted, H, COUNT(*) AS N FROM #old GROUP BY Counted, H) AS b ON b.Counted = a.Counted AND b.H = a.H WHERE a.H IS NULL OR b.H IS NULL OR a.N <> b.N);
 DECLARE @dc BIGINT = (SELECT COUNT_BIG(*) FROM #cnt AS a FULL JOIN #ocnt AS b ON b.Counted = a.Counted AND b.Change = a.Change COLLATE DATABASE_DEFAULT WHERE a.Change IS NULL OR b.Change IS NULL OR a.N <> b.N);
 SELECT c.Counted, $(& $hxa 'c') AS H INTO #anew FROM #ac AS c;

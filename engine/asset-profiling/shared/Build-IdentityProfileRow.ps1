@@ -100,6 +100,8 @@ function Get-SIIdentitySchema {
             $_
         }
     )
+    # the columns with a default (a customer's own column can have one)
+    $script:_SISchemaCache['IdentityDefaultFields'] = @($script:_SISchemaCache['IdentityEmitFields'] | Where-Object { $_.PSObject.Properties['default'] -and $null -ne $_.default -and "$($_.default)" -ne '' })
     return $schema
 }
 
@@ -829,6 +831,8 @@ function Build-SIIdentityProfileRow {
         }
         $row[$fname] = $val
     }
+    # no source gave a value: the default of the column
+    foreach ($f in $script:_SISchemaCache['IdentityDefaultFields']) { if ($null -eq $row[[string]$f.name]) { $row[[string]$f.name] = $f.default } }
 
     $row['Properties'] = $properties
 
@@ -867,6 +871,7 @@ function Build-SIIdentityProfileRow {
     $rfHash = @{} + $row
     $rfHash['Verdict']  = $verdict
     $rfHash['Metadata'] = $Record.Metadata
+    $rfHash['CmdbNeverRead'] = if ($Record.PSObject.Properties['CmdbNeverRead']) { $Record.CmdbNeverRead } else { $null }   # for Test-SICmdbOrphan only: never a column of the row
     $rf = Get-SIIdentityRiskFactors -Record ([pscustomobject]$rfHash)
     foreach ($k in $rf.Keys) { $row[$k] = $rf[$k] }
 

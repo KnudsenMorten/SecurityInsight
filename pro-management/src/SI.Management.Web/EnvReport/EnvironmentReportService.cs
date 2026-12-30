@@ -26,6 +26,10 @@ public sealed class EnvironmentReportService(GetStartedService getStarted, Heade
         var f = gs?.Facts;
         HeaderInfo? h = null;
         try { h = await header.ReadAsync(ct); } catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "system documentation: header"); }
+        // the page shows what it has; in the file a missing part would read as "there is none", so then there is no file
+        var unread = (f is null ? ["setup steps, the settings and the licence"] : new[] { ("settings", "settings"), ("licence", "licence"), ("mail", "mail sender"), ("runs", "permissions of the jobs") }
+            .Where(x => !f.Read(x.Item1) && (x.Item1 != "runs" || !string.IsNullOrWhiteSpace(estate.Value.WorkspaceId))).Select(x => x.Item2)).Concat(h is null ? ["name of this installation"] : Array.Empty<string>()).ToList();
+        if (unread.Count > 0) SI.Management.Web.Data.ExportSession.CouldNotRead("The " + string.Join(", the ", unread) + " could not be read.");
         InstallTenant? t = null;
         try { t = await tenant.ReadAsync(ct); } catch (Exception ex) when (ex is not OperationCanceledException) { log.LogInformation(ex, "system documentation: tenant"); }
         AzureFacts az;

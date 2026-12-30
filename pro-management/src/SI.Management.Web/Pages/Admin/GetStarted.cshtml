@@ -72,6 +72,11 @@
                 switch (step.Form)
                 {
                     case "settings":
+                        if (Model.RingFromInvardia)
+                        {
+                            <p data-gs-ring-invardia>This installation follows ring @r.Facts!.Ring!.Ring, the ring Invardia has on record for it. To change it, ask Invardia.</p>
+                            break;
+                        }
                         <div class="set-fields gs-fields">
                             @foreach (var f in Model.Fields)
                             {
@@ -170,7 +175,7 @@
                         <p data-gs-recipients>Each report and alert goes exactly to the people ticked for it on <a href="/Admin/Settings/Reports#people">Reports and alerts</a> -- nobody else, and never to the person who installed SecurityInsight unless they are on the list.</p>
                         if (rg is null || rg.People.Count == 0)
                         {
-                            <p class="hint" data-gs-recipients-empty>No one at your organisation receives a report or alert yet. Add the people who should on Reports and alerts, then confirm the list here.</p>
+                            <p class="hint" data-gs-recipients-empty>No one at your organisation receives a report or alert yet. Add the people who should on Reports and alerts, then confirm the list here -- or choose that nobody gets them.</p>
                         }
                         else
                         {
@@ -191,7 +196,14 @@
                         }
                         <div class="gs-inline">
                             <a class="button secondary" href="/Admin/Settings/Reports#people" data-gs-recipients-edit>Change who gets what</a>
-                            <button type="submit" name="__action" value="confirmrecipients" data-gs-confirm-recipients>Confirm this list</button>
+                            @if (rg is not null && rg.Receiving.Count > 0)
+                            {
+                                <button type="submit" name="__action" value="confirmrecipients" data-gs-confirm-recipients>Confirm this list</button>
+                            }
+                            else
+                            {
+                                <button type="submit" class="secondary" name="__action" value="confirmnobody" data-gs-confirm-nobody>Nobody gets the reports</button>
+                            }
                         </div>
                         break;
 
@@ -253,7 +265,7 @@
                                             }
                                             else
                                             {
-                                                <p class="hint" data-gs-perm-unknown>The web app does not know @fix.Unknown of this install, so it cannot fill in the command. Download the script from <a href="@(GetStartedPermissionFix.UrlBase + fix.Script + ".ps1")">@(GetStartedPermissionFix.UrlBase + fix.Script + ".ps1")</a> and run it: <code>@grantable[0].Fix</code></p>
+                                                <p class="hint" data-gs-perm-unknown>The web app does not know @fix.Unknown of this install, so it cannot fill in the command. @fix.Find Download the script from <a href="@(GetStartedPermissionFix.UrlBase + fix.Script + ".ps1")">@(GetStartedPermissionFix.UrlBase + fix.Script + ".ps1")</a> and run it: <code>@grantable[0].Fix</code></p>
                                             }
                                             <a class="script-doc" data-script-doc="@fix.Script" href="@SI.Management.Web.Links.ScriptDocs.Url(fix.Script)" target="_blank" rel="noopener noreferrer">What does @fix.Script do?</a>
                                         </div>
@@ -317,7 +329,7 @@
                                     var okRun = last is not null && SI.Management.Web.GetStarted.GetStartedGuide.RunOk(last.Outcome);
                                     <section class="card gs-connector" data-gs-connector="@slot.Key" aria-labelledby="gs-cx-@slot.Key">
                                         <h3 id="gs-cx-@slot.Key">@slot.Title @if (row is not null) { <span class="badge @(row.Enabled ? "ok" : "")" data-gs-connector-state="@slot.Key">@(row.Enabled ? "on" : "off") · @row.Mode</span> } else { <span class="badge" data-gs-connector-state="@slot.Key">not set up</span> }</h3>
-                                        <p class="hint">@slot.What @if (slot.OnInPro) { <strong data-gs-connector-pro>On by default in Pro.</strong> }</p>
+                                        <p class="hint">@slot.What @if (slot.OnInPro && row is not null) { <strong data-gs-connector-pro>On by default in Pro.</strong> }</p>
                                         @if (row is not null)
                                         {
                                             <p data-gs-connector-last="@slot.Key">
@@ -325,7 +337,7 @@
                                                 @if (last is null) { <text>not run yet.</text> }
                                                 else
                                                 {
-                                                    <text>last run @last.Outcome@(last.StartedAt is { } at ? " (" + Fmt.Time(at) + ")" : "")</text>
+                                                    <span data-utc>last run @last.Outcome@(last.StartedAt is { } at ? " (" + Fmt.When(at) + ")" : "")</span>
                                                     @if (!okRun && (last.HaltReason ?? last.Error) is { Length: > 0 } why) { <span class="notice error" role="status" data-gs-connector-why="@slot.Key">@why</span> }
                                                     <text> -- </text><a href="/Collection/Connectors">its runs</a>
                                                 }
@@ -362,7 +374,7 @@
                                                 @if (SI.Management.Web.Changes.ConnectorRepository.IsOwnSqlTarget(slot.Kind, slot.Direction))
                                                 {
                                                     @* #865: SI's own SQL target is never in test mode -- it would record nothing *@
-                                                    <p class="hint" data-gs-own-sql-always-on>@SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNote</p>
+                                                    <p class="hint" data-gs-own-sql-always-on>@(row is { Enabled: true } ? SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNote : SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNoteWhenOff)</p>
                                                 }
                                             </div>
                                             <div class="set-field">

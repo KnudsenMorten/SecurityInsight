@@ -80,7 +80,7 @@ public class OutputFieldsModel : PageModel
                 {
                     var filter = MapFilter(e.Output);
                     var (n, total) = await HttpContext.RequestServices.GetRequiredService<ServiceNowRowCount>().CiAsync(filter, ct);
-                    SnowCounts[e.Output] = (n is { } x ? Fmt.Int(x) + " of " + Fmt.Int(total) + " CI row(s) would be sent" : "the export counts the rows (the output's filter names more than the CI's class)")
+                    SnowCounts[e.Output] = (total == 0 ? "not counted yet: the assets are not built yet, the next run builds them" : n is { } x ? Fmt.Int(x) + " of " + Fmt.Int(total) + " CI row(s) would be sent" : "the export counts the rows (the output's filter names more than the CI's class)")
                         + " -- the output's filter: " + FilterWords(filter);
                 }
                 else
@@ -137,6 +137,8 @@ public class OutputFieldsModel : PageModel
     private string? _outputsText;
     private long? _outputsVersion;
     private string? _outputsScope;
+    /// The outputs as this page shows them: goes with every switch, so a page opened before somebody else's change is refused.
+    public string OutputsAsShown => _outputsVersion?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none";
 
     /// The direction of the ServiceNow connector an output needs (#903: both ServiceNow outputs, the one data-out connector).
     public static string? DirectionOf(DataOutEntry e) => e.Output is "servicenow-vulnerable-item" or "servicenow-ci" ? ServiceNowDataOut.Direction : null;
@@ -193,8 +195,12 @@ public class OutputFieldsModel : PageModel
         }
     }
 
+    private const string ChangedMeanwhile = "Not changed: someone changed the outputs since this page was opened. The page now shows how they are; switch it again if it is still needed.";
+
     [BindProperty] public string? SwitchOutput { get; set; }
     [BindProperty] public bool SwitchOn { get; set; }
+    /// <see cref="OutputsAsShown"/> of the page the person pressed the button on.
+    [BindProperty] public string? OutputsVersion { get; set; }
 
     /// One output switched on or off: SI_DataOut_Outputs written with its reason (the settings writer: version-checked,
     /// cfg.ChangeLog), every other output kept as it runs now.
@@ -213,6 +219,8 @@ public class OutputFieldsModel : PageModel
             var writer = HttpContext.RequestServices.GetRequiredService<SI.Management.Web.Settings.SettingsWriter>();
             var setting = catalog.Find(OutputsSetting);
             if (setting is null) message = "Not changed: this install's settings catalog has no " + OutputsSetting + ".";
+            else if (On is null) message = "Not changed: which outputs are on could not be read. Try again in a moment.";
+            else if (OutputsVersion != OutputsAsShown) message = ChangedMeanwhile;
             else
             {
                 var value = Switched(OutputMapRules.Catalog, _outputsText, e.Output, SwitchOn);
@@ -226,7 +234,7 @@ public class OutputFieldsModel : PageModel
                     var r = await writer.WriteAsync(w, User.ChangeName(), ct);
                     ok = r.Status == WriteStatus.Saved;
                     message = ok ? $"{e.Label} is switched {(SwitchOn ? "on" : "off")} ({OutputsSetting} {(value is null ? "back to the defaults" : "= " + value)}). It applies from the next run."
-                        : r.Status == WriteStatus.Stale ? "Not changed: someone changed the outputs since this page was opened -- open it again." : "Not changed: " + r.Message;
+                        : r.Status == WriteStatus.Stale ? ChangedMeanwhile : "Not changed: " + r.Message;
                 }
             }
         }
@@ -267,7 +275,7 @@ public class OutputFieldsModel : PageModel
     {
         if (HttpContext.RequestServices.GetService<SI.Management.Web.Reports.IReportStore>() is not { } store) return null;
         try { return await store.SchemaAsync(ct) ? (await store.LoadAsync(ct)).ScopeOf("cmdb-servicenow") : null; }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read; the CI export is not scoped"); return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read; the CI export is not scoped"); SI.Management.Web.Data.ExportSession.CouldNotRead("The CI scope could not be read from the Pro database, so it is not known which CIs would be sent."); return null; }
     }
 
     private async Task<(OutputScope? Scope, IReadOnlySet<string>? Resolved)> ScopeOfAsync(DataOutEntry e, CancellationToken ct)
@@ -280,7 +288,7 @@ public class OutputFieldsModel : PageModel
             var scope = st.ScopeOf("vuln-servicenow");
             return (scope, scope.Resolved(st.Membership()));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the connector scope could not be read; the sample rows are not scoped"); return (null, null); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the connector scope could not be read; the sample rows are not scoped"); SI.Management.Web.Data.ExportSession.CouldNotRead("The connector's scope could not be read from the Pro database, so it is not known which rows would be sent."); return (null, null); }
     }
 
     private async Task LoadMapsAsync(CancellationToken ct)
@@ -294,6 +302,7 @@ public class OutputFieldsModel : PageModel
         {
             _log.LogError(ex, "the output maps could not be read");
             Error = "The output maps could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 
@@ -375,6 +384,13 @@ public class OutputFieldsModel : PageModel
         if (!User.IsAdmin()) return Forbid();
         await LoadMapsAsync(ct);
         if (Selected is null) return RedirectToPage(new { output = Output });
+        // the page shows the first output when the one asked for is not there: these columns are not for that one
+        if (Selected.Entry.Output != Output)
+        {
+            TempData["toast"] = $"Not staged: there is no output '{Output}' here. Choose the output and change its columns again.";
+            TempData["toastKind"] = "error";
+            return RedirectToPage();
+        }
         var (cols, adds) = ReadBuilder();
         var plan = OutputColumnBuilder.Plan(Selected, cols, adds);
         var problems = plan.Problems.ToList();

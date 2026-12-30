@@ -1,7 +1,7 @@
 {
   "schema": "invardia.support-query-pack/1",
   "product": "si",
-  "packVersion": "4",
+  "packVersion": "5",
   "viewSchema": "sisupportread",
   "queries": [
     {
@@ -25,9 +25,9 @@
     {
       "name": "vuln.byAsset",
       "view": "vuln_byasset",
-      "viewSha256": "812a9e3d6bdce5228b7c8470dfa48fb076b875d58ea231f492f754e0a6745035",
+      "viewSha256": "7a9ec23333cc09cd7ca99cad36e8a5ac7bf4ab9bbcf72ad91b021880c274bd3b",
       "consent": "troubleshoot",
-      "columns": ["ciId", "ciName", "class", "tier", "findingKey", "findingType", "severity", "state", "firstDetected", "lastSeen", "closedAt", "closeReason", "reopenCount", "excluded", "exemptionId", "dueAt"],
+      "columns": ["ciId", "ciName", "class", "tier", "findingKey", "findingType", "severity", "state", "firstDetected", "lastSeen", "closedAt", "closeReason", "reopenCount", "excluded", "exemptionId", "dueAt", "rowsInAll"],
       "params": { "ciId": { "type": "string", "required": true, "minLength": 1, "maxLength": 64, "pattern": "[A-Za-z0-9][A-Za-z0-9:._@/+=-]{0,63}" } },
       "where": [ { "column": "ciId", "op": "=", "param": "ciId" } ],
       "orderBy": [ { "column": "lastSeen", "desc": true }, { "column": "findingKey" } ]
@@ -61,17 +61,17 @@
     {
       "name": "run.last",
       "view": "run_last",
-      "viewSha256": "f09b1fede73ee3e4c7ad40faeb0b0f65b9a482cd5f5f57651155bae3e4bbcd2b",
+      "viewSha256": "0586c2673a4e6ce48aa056dd7e64f0e507efcc25d1d3d7b5817d20d69dc09eef",
       "consent": "metadata",
-      "columns": ["flowRunId", "flowId", "runDay", "runTrigger", "runState", "runStartedUtc", "runEndedUtc", "heartbeatUtc", "stepOrder", "groupNo", "job", "stepState", "execution", "stepStartedUtc", "stepEndedUtc", "errorClass", "attempts"],
+      "columns": ["flowRunId", "flowId", "runDay", "runTrigger", "runState", "runStartedUtc", "runEndedUtc", "heartbeatUtc", "stepOrder", "groupNo", "job", "stepState", "execution", "stepStartedUtc", "stepEndedUtc", "errorClass", "attempts", "rowsInAll"],
       "orderBy": [ { "column": "runStartedUtc", "desc": true }, { "column": "flowRunId" }, { "column": "stepOrder" } ]
     },
     {
       "name": "finding.byAsset",
       "view": "finding_byasset",
-      "viewSha256": "970a915bf948c88ea4d78de238ee1e44866d22778b14c517543f380b4882e342",
+      "viewSha256": "a01825276b53439a297e0254a272b6f8b2d69877361d1b0c8661a482eb591a1e",
       "consent": "troubleshoot",
-      "columns": ["ciId", "ciName", "class", "tier", "ciRiskScore", "ciWeightedRiskScore", "ciOpenFindings", "findingKey", "findingType", "severity", "riskScore", "weightedRiskScore", "riskRating", "securityDomain", "exemptionId", "collectionTime"],
+      "columns": ["ciId", "ciName", "class", "tier", "ciRiskScore", "ciWeightedRiskScore", "ciOpenFindings", "findingKey", "findingType", "severity", "riskScore", "weightedRiskScore", "riskRating", "securityDomain", "exemptionId", "collectionTime", "rowsInAll"],
       "params": { "ciId": { "type": "string", "required": true, "minLength": 1, "maxLength": 64, "pattern": "[A-Za-z0-9][A-Za-z0-9:._@/+=-]{0,63}" } },
       "where": [ { "column": "ciId", "op": "=", "param": "ciId" } ],
       "orderBy": [ { "column": "weightedRiskScore", "desc": true }, { "column": "findingKey" } ]

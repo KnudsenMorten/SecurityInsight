@@ -45,7 +45,7 @@ function New-SICmdbTableIfNotExists {
     $bodyJson  = ConvertTo-Json @{ TableName = $Table } -Compress
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
     try {
-        Invoke-RestMethod -Method Post -Uri $url -Headers $headers -Body $bodyBytes -ErrorAction Stop | Out-Null
+        Invoke-RestMethod -TimeoutSec 120 -Method Post -Uri $url -Headers $headers -Body $bodyBytes -ErrorAction Stop | Out-Null
         Write-SIOk ("CMDB table created: {0}" -f $Table)
     } catch {
         $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
@@ -103,7 +103,7 @@ function Set-SICmdbTableEntity {
             Authorization  = $auth
         }
         try {
-            Invoke-RestMethod -Method Put -Uri $url -Headers $headers -Body $bodyBytes -ErrorAction Stop | Out-Null
+            Invoke-RestMethod -TimeoutSec 120 -Method Put -Uri $url -Headers $headers -Body $bodyBytes -ErrorAction Stop | Out-Null
             return
         } catch {
             $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }

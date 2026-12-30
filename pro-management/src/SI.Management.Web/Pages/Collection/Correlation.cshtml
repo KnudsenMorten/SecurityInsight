@@ -70,7 +70,8 @@
         }
     </section>
 }
-@if (Model.Grid is not null)
+@* not worked out for this collection: the page says so above, and a list of 0 assets would say that there are none *@
+@if (Model.Grid is not null && Model.RowCountKnown)
 {
     @* a figure's assets come straight under the figures, and every figure links to this anchor: a click always lands on its list *@
     <section class="card drill@(Model.Drilled ? " is-drilled" : "")" id="@CorrelationModel.DrillAnchor" aria-labelledby="h-drill"

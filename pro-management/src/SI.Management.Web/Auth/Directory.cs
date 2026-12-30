@@ -25,7 +25,12 @@ public sealed class AccessOptions
 public interface IGroupMembershipSource
 {
     Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct);
+    /// The same with the groups that could not be read named: only those are left out. Null = nothing is known.
+    async Task<GroupsRead?> ReadGroupsAsync(string userObjectId, CancellationToken ct) => await GroupsOfAsync(userObjectId, ct) is { } g ? new GroupsRead(g, []) : null;
 }
+
+/// The groups a user is in, and the groups named in SecurityInsight nobody can say that of now (read too long ago, or never).
+public sealed record GroupsRead(IReadOnlyList<string> In, IReadOnlyList<string> Unread);
 
 /// The display name of a user or group, for the Access page. Null = unknown (not read yet, or the read failed).
 public interface IDirectoryNames
@@ -43,6 +48,9 @@ public interface IDirectoryNames
     /// When the picker's names were read by SecurityInsight's engine; null = a live directory (or unknown).
     Task<DirectoryFreshness?> FreshnessAsync(CancellationToken ct) => Task.FromResult<DirectoryFreshness?>(null);
     Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct);
+    /// True only when a LIVE directory answered that nobody (and no group) has this object id. No live directory, a refusal
+    /// or a failed read = false: not known is never "gone".
+    Task<bool> IsGoneAsync(string objectId, CancellationToken ct) => Task.FromResult(false);
     /// #335: a person typed into a department's people field -- a mail address (a user's mail or sign-in name) or an
     /// object id (a user or group) -- as the directory knows them. Null = unknown (lookup off, not found, or failed).
     Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct) => Task.FromResult<DirectoryPerson?>(null);
@@ -108,6 +116,7 @@ public sealed record DirectorySignInName(string Kind, string? Upn, string? Mail,
 }
 
 /// PEOPLE-SEARCH-1 point 3: what the people picker found, or why the directory could not be searched (null = it was searched).
+/// Both set = one of the two searches (people, groups) failed: Found holds what the other found.
 public sealed record DirectorySearchAnswer(IReadOnlyList<DirectoryPerson> Found, string? Unavailable);
 
 /// A user or group found in the directory: Type "user" | "group", its object id, name and mail (null when it has none);
@@ -185,6 +194,12 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
 
     public bool Enabled => true;
 
+    /// Microsoft Graph gave no answer that can be read. A time-out of the call is one of them (only the person's own page
+    /// that went away is not): it must never break the page.
+    private static bool NotRead(Exception ex, CancellationToken ct) =>
+        ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException
+        || (ex is OperationCanceledException && !ct.IsCancellationRequested);
+
     private async Task<HttpRequestMessage> Request(HttpMethod m, string url, CancellationToken ct)
     {
         var token = await _credential.GetTokenAsync(new TokenRequestContext(Scope), ct);
@@ -205,7 +220,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             using var d = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
             return d.RootElement.GetProperty("value").EnumerateArray().Select(v => v.GetString() ?? "").Where(v => v.Length > 0).ToList();
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "group membership could not be read from Microsoft Graph");
             return null;
@@ -227,10 +242,27 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
                 : odata.EndsWith("user", StringComparison.OrdinalIgnoreCase) ? AccessAssignment.User : "";
             return type.Length == 0 || name.Length == 0 ? null : (type, name);
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "a name could not be read from Microsoft Graph");
             return null;
+        }
+    }
+
+    /// Only Entra's own "not found" for the object id counts; anything else is not known (false).
+    public async Task<bool> IsGoneAsync(string objectId, CancellationToken ct)
+    {
+        if (!SqlAccessStore.ObjectId().IsMatch(objectId)) return false;
+        try
+        {
+            using var req = await Request(HttpMethod.Get, $"{Graph}/directoryObjects/{objectId}", ct);
+            using var res = await _http.SendAsync(req, ct);
+            return res.StatusCode == System.Net.HttpStatusCode.NotFound;
+        }
+        catch (Exception ex) when (NotRead(ex, ct))
+        {
+            _log.LogWarning(ex, "it could not be read from Microsoft Graph whether a person is still there");
+            return false;
         }
     }
 
@@ -254,19 +286,30 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
 
     /// Users -- members and guests (name, mail or sign-in name starting with the text) -- and groups (name starting with
     /// it), up to 8 of each.
-    public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct)
+    public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct) => (await PeopleSearchAsync(text, ct)).Found;
+
+    /// The same, and why Microsoft could not be searched: a search that failed is never "nobody found". What the
+    /// other search found is answered beside the reason: a web app that may read only people, or only groups, keeps working.
+    public async Task<DirectorySearchAnswer> PeopleSearchAsync(string text, CancellationToken ct)
     {
         var userFilter = UserSearchFilter(text);
-        if (userFilter is null) return Array.Empty<DirectoryPerson>();
+        if (userFilter is null) return new DirectorySearchAnswer(Array.Empty<DirectoryPerson>(), null);
         var v = (text ?? "").Trim().Replace("'", "''", StringComparison.Ordinal);
         var found = new List<DirectoryPerson>();
-        async Task Read(string url, string type)
+        async Task<string?> Read(string url, string type)
         {
+            var what = type == "group" ? "groups" : "people";
             try
             {
                 using var req = await Request(HttpMethod.Get, url, ct);
                 using var res = await _http.SendAsync(req, ct);
-                if (!res.IsSuccessStatusCode) { _log.LogWarning("the people search answered {Status}", (int)res.StatusCode); return; }
+                if (!res.IsSuccessStatusCode)
+                {
+                    _log.LogWarning("the people search answered {Status}", (int)res.StatusCode);
+                    return res.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized
+                        ? $"{what} could not be searched: the web app has no right to search them in Microsoft Entra ID"
+                        : $"{what} could not be searched: Microsoft Entra ID is not available now -- try again in a few minutes";
+                }
                 using var d = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
                 foreach (var e in d.RootElement.GetProperty("value").EnumerateArray())
                 {
@@ -275,16 +318,18 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
                     var guest = type == "user" && (string.Equals(S("userType"), "Guest", StringComparison.OrdinalIgnoreCase) || (S("userPrincipalName") ?? "").Contains("#EXT#", StringComparison.OrdinalIgnoreCase));
                     found.Add(new DirectoryPerson(type, id.ToLowerInvariant(), S("displayName") ?? S("mail") ?? id, S("mail") ?? (type == "user" ? S("userPrincipalName") : null), guest));
                 }
+                return null;
             }
-            catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+            catch (Exception ex) when (NotRead(ex, ct))
             {
                 _log.LogWarning(ex, "the people search could not read Microsoft Graph");
+                return $"{what} could not be searched: Microsoft Entra ID did not answer -- try again in a few minutes";
             }
         }
         // userType is not part of the basic profile (User.ReadBasic.All): a guest is known by the #EXT# of its sign-in name
-        await Read($"{Graph}/users?$select=id,displayName,mail,userPrincipalName&$top=8&$filter=" + Uri.EscapeDataString(userFilter), "user");
-        await Read($"{Graph}/groups?$select=id,displayName,mail&$top=8&$filter=" + Uri.EscapeDataString($"startswith(displayName,'{v}')"), "group");
-        return found;
+        var people = await Read($"{Graph}/users?$select=id,displayName,mail,userPrincipalName&$top=8&$filter=" + Uri.EscapeDataString(userFilter), "user");
+        var groups = await Read($"{Graph}/groups?$select=id,displayName,mail&$top=8&$filter=" + Uri.EscapeDataString($"startswith(displayName,'{v}')"), "group");
+        return new DirectorySearchAnswer(found, people ?? groups);
     }
 
     /// #446: the enterprise application's app role assignments (GET /servicePrincipals?$filter=appId eq ... then
@@ -319,7 +364,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             }
             return list;
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "the app role holders could not be read from Microsoft Graph");
             return null;
@@ -339,7 +384,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             if (!d.RootElement.TryGetProperty("web", out var web) || web.ValueKind != JsonValueKind.Object || !web.TryGetProperty("redirectUris", out var uris)) return Array.Empty<string>();
             return SignInHosts.Of(uris.EnumerateArray().Select(u => u.GetString()));
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "the sign-in application's addresses could not be read from Microsoft Graph");
             return null;
@@ -378,7 +423,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             if (type.Length == 0 || id is null) return null;
             return new DirectoryPerson(type, id.ToLowerInvariant(), S("displayName") ?? S("mail") ?? id, S("mail") ?? (type == "user" ? S("userPrincipalName") : null));
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "a person could not be looked up in Microsoft Graph");
             return null;
@@ -413,7 +458,7 @@ public sealed class GraphDirectory : IGroupMembershipSource, IDirectoryNames
             }
             return MailMatch.Judge(q, found);
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException or Azure.Identity.AuthenticationFailedException)
+        catch (Exception ex) when (NotRead(ex, ct))
         {
             _log.LogWarning(ex, "an address could not be looked up in Microsoft Graph");
             return MailMatch.Unavailable;
@@ -452,9 +497,12 @@ public sealed class ScopedFirstDirectory(SqlGroupMembership groups, SqlDirectory
     }
 
     /// The group OVERAGE: lookup ON -- the live Graph answer (exactly today's behaviour: no lower role, no delayed removal);
-    /// lookup OFF -- SecurityInsight's tables, and ANY named group not fresh = incomplete (null), never a partial list.
+    /// lookup OFF -- SecurityInsight's tables: a named group that is not fresh is left out, and only that one.
     public async Task<IReadOnlyList<string>?> GroupsOfAsync(string userObjectId, CancellationToken ct) =>
         Live("group membership") is { } g ? await g.GroupsOfAsync(userObjectId, ct) : await groups.GroupsOfAsync(userObjectId, ct);
+
+    public async Task<GroupsRead?> ReadGroupsAsync(string userObjectId, CancellationToken ct) =>
+        Live("group membership") is { } g ? await ((IGroupMembershipSource)g).ReadGroupsAsync(userObjectId, ct) : await groups.ReadGroupsAsync(userObjectId, ct);
 
     public async Task<IReadOnlyList<AppRoleHolder>?> AppRoleHoldersAsync(string clientId, CancellationToken ct) =>
         Live("the sign-in application's role holders") is { } g ? await g.AppRoleHoldersAsync(clientId, ct) : await names.AppRoleHoldersAsync(clientId, ct);
@@ -463,12 +511,16 @@ public sealed class ScopedFirstDirectory(SqlGroupMembership groups, SqlDirectory
         Live("the sign-in application's web addresses") is { } g ? await g.SignInHostsAsync(clientId, ct) : await names.SignInHostsAsync(clientId, ct);
 
     public async Task<DirectorySearchAnswer> PeopleSearchAsync(string text, CancellationToken ct) =>
-        Live("the people picker") is { } g ? new DirectorySearchAnswer(await g.SearchAsync(text, ct), null) : await names.PeopleSearchAsync(text, ct);
+        Live("the people picker") is { } g ? await g.PeopleSearchAsync(text, ct) : await names.PeopleSearchAsync(text, ct);
 
     public async Task<IReadOnlyList<DirectoryPerson>> SearchAsync(string text, CancellationToken ct) => (await PeopleSearchAsync(text, ct)).Found;
 
     public async Task<(string Type, string Name)?> NameOfAsync(string objectId, CancellationToken ct) =>
         Live("a name") is { } g ? await g.NameOfAsync(objectId, ct) : (await names.NameOfStateAsync(objectId, ct)).Value;
+
+    /// SecurityInsight's own names hold only who was read last: somebody missing there is not known to be gone.
+    public async Task<bool> IsGoneAsync(string objectId, CancellationToken ct) =>
+        Live("whether a person is still there") is { } g && await g.IsGoneAsync(objectId, ct);
 
     public async Task<DirectoryPerson?> FindAsync(string mailOrObjectId, CancellationToken ct) => (await FindWithStateAsync(mailOrObjectId, ct)).Person;
 

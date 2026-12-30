@@ -30,7 +30,7 @@ function Get-SIUpdaterLiveRightsFacts {
     <# The feature states' sources (see Get-SILiveRightsFeatureState): each read on its own; one that fails stays $null
        (its feature rows are then not judged). Never throws. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sql, [Parameter(Mandatory)][string]$RgId, [string]$WebApp = 'ca-si-management')
-    $f = @{ Settings = $null; WebEnv = $null; WebAuthOn = $null; WorkerJobs = $null; SqlPublicNetworkAccess = $null; StorageKeySource = $null }
+    $f = @{ Settings = $null; WebEnv = $null; WebAuthOn = $null; WorkerJobs = $null; SqlPublicNetworkAccess = $null; StorageKeySource = $null; SqlMayChange = $null }
     if ($Sql) {
         try {
             $names = "N'SI_EnableAI', N'OpenAI_endpoint', N'OpenAI_deployment', N'SIWeb_MagicLinksEnabled', N'SI_Mail_Mode', N'SI_VulnSync_SqlDatabase', N'SI_Pro_AssetTagging_Apply'"
@@ -77,6 +77,15 @@ function Get-SIUpdaterLiveRightsFacts {
     try {
         $srv = @(Get-SILiveRightsProp (& $Arm ('{0}/providers/Microsoft.Sql/servers?api-version=2023-08-01-preview' -f $RgId)) 'value' | Where-Object { $_ }) | Select-Object -First 1
         $f.SqlPublicNetworkAccess = if ($srv) { "$(Get-SILiveRightsProp (Get-SILiveRightsProp $srv 'properties') 'publicNetworkAccess')" } else { '' }
+        # may THIS identity (the updater) change the size of the install's own database, by whatever role? Asked of Azure for that database
+        $db = if ($Sql) { "$(& $Sql 'SELECT CONVERT(nvarchar(128), DB_NAME());' @{} 'scalar')".Trim() } else { '' }
+        if ($srv -and $db -match '^[A-Za-z0-9._-]{1,128}$') {
+            $pm = & $Arm ('{0}/databases/{1}/providers/Microsoft.Authorization/permissions?api-version=2022-04-01' -f "$(Get-SILiveRightsProp $srv 'id')", $db)
+            if ($pm) {
+                $has = { param($list) @(@($list) | Where-Object { "$_" -and 'Microsoft.Sql/servers/databases/write' -like "$_" }).Count -gt 0 }
+                $f.SqlMayChange = @(@(Get-SILiveRightsProp $pm 'value') | Where-Object { $_ -and (& $has (Get-SILiveRightsProp $_ 'actions')) -and -not (& $has (Get-SILiveRightsProp $_ 'notActions')) }).Count -gt 0
+            }
+        }
     } catch { }
     try {
         $st = @(Get-SILiveRightsProp (& $Arm ('{0}/providers/Microsoft.Storage/storageAccounts?api-version=2023-05-01' -f $RgId)) 'value' | Where-Object { $_ }) | Select-Object -First 1

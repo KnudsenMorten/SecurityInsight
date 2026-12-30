@@ -21,7 +21,7 @@ BeforeDiscovery {
     try { $script:HasSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:HasSql = $false }
 }
 
-Describe 'the attack-path graph at scale (500,000 edges)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the attack-path graph at scale (500,000 edges)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     BeforeAll {
         . (Join-Path $PSScriptRoot '_RaGraphStageTest.ps1')
         # owner 2026-11-28: "we will not spend time on larger tests" / "500000 is way sufficient": 500,000 edges by default, never larger
@@ -237,4 +237,4 @@ Describe 'the attack-path graph at scale (500,000 edges)' -Tag 'Scale' -Skip:(-n
         Complete-RAGraphStageRun
         [long](& $script:Db.Scalar 'SELECT (SELECT COUNT_BIG(*) FROM sidata.RaGraphNode) + (SELECT COUNT_BIG(*) FROM sidata.RaGraphEdge) + (SELECT COUNT_BIG(*) FROM sidata.RaGraphCP) + (SELECT COUNT_BIG(*) FROM sidata.RaGraphST)') | Should -Be 0
     }
-}
+} }

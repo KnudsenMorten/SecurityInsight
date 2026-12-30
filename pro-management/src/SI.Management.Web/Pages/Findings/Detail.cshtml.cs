@@ -92,7 +92,7 @@ public sealed class DetailModel : PageModel
                 Covering = (await _exemptions.ActiveAsync(f.AssetKey, 500, ct)).Rows
                     .Where(e => ExemptionRepository.Covers(e, f.AssetKey, f.ReportName, f.ConfigurationId, f.Cve)).ToList();
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "exemptions could not be read"); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "exemptions could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The exemptions of this finding could not be read from the Pro database: " + ViewerError.Text(ex)); }
             await LoadGovernanceAsync(Detail.Finding, ct);
             await LoadLinksAsync(Detail.Finding, ct);
             return true;
@@ -102,6 +102,7 @@ public sealed class DetailModel : PageModel
         {
             _log.LogError(ex, "reading a finding failed");
             Error = "The finding could not be read: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
             return false;
         }
     }
@@ -149,7 +150,7 @@ public sealed class DetailModel : PageModel
         if (!gate.Allowed) return AccessResults.Refused(Request, gate);
         var req = new ExemptionRequest(ExemptScope, Blank(f.ReportName), Blank(f.Cve) is null ? Blank(f.ConfigurationId) : null, Blank(f.Cve),
             ExemptScope == ExemptionRepository.ScopeIssue ? null : f.AssetKey, f.AssetName, ExemptReason ?? "",
-            ExemptUntil is { } u ? DateTime.SpecifyKind(u.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc) : null, Blank(f.SecurityDomain));
+            ExemptUntil is { } u ? DateTime.SpecifyKind(u.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc) : null, Blank(f.SecurityDomain)) { FindingId = Id };
         var (change, why) = _changes.NewExemption(req);
         if (change is null) { Problems = why; return Page(); }
         await _changes.StageAsync(User, ChangeAccess.Stamp(change, target), ct);

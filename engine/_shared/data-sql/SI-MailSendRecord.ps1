@@ -182,20 +182,22 @@ function Format-SIMailSendRecordTaken {
 
 function Enter-SIMailSendRecord {
     <#
-        Before a mail that must go at most once: may it be sent now? @{ Send; Claimed; OutboxMailId; Line }.
+        Before a mail that must go at most once: may it be sent now? @{ Send; Claimed; State; OutboxMailId; Line }.
           -Problem   the record's database could not be opened -> SENT AS BEFORE (fail open), said once: a duplicate is possible
           -Invoke    $null (no database is configured for this run at all) -> sent as before, nothing recorded
           claimed    -> Send, Claimed (the caller then calls Exit-SIMailSendRecord)
           no-table   -> sent as before (the updater adds the table), said once
           taken      -> not sent, said once (Format-SIMailSendRecordTaken) -- the ONLY answer that keeps a mail back
           unreadable -> SENT AS BEFORE (fail open), said once: a duplicate is possible
+          State      only when it is taken: sent (accepted, also when that could not be marked) | queued | sending. SENDING IS NOT SENT:
+                     that run can still fail or die, so a caller that writes down that somebody was told leaves it open and looks again.
         Owner rule: a lost mail is worse than a rare duplicate -- only a definite "already sent / kept / being sent by another
         run" suppresses a mail; a record that cannot be read or written never does.
     #>
     param([scriptblock]$Invoke, [string]$Problem, [string]$Key, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$By,
           [Parameter(Mandatory)][string]$What, [int]$LeaseMinutes = 60, [scriptblock]$Log)
     if (-not $Log) { $Log = { param($l, $m) Write-Host ('[{0}] {1}' -f $l, $m) } }
-    $out = [ordered]@{ Send = $false; Claimed = $false; OutboxMailId = $null; Line = '' }
+    $out = [ordered]@{ Send = $false; Claimed = $false; State = ''; OutboxMailId = $null; Line = '' }
     $failOpen = { param($why) $out.Send = $true; $out.Line = ('{0}: its send record could not be checked ({1}) -- it is sent as before, so a duplicate is possible' -f $What, $why); & $Log 'WARN' $out.Line }
     if ("$Problem".Trim()) { & $failOpen "$Problem".Trim(); return [pscustomobject]$out }
     if ($null -eq $Invoke) { $out.Send = $true; return [pscustomobject]$out }
@@ -204,7 +206,7 @@ function Enter-SIMailSendRecord {
     switch ($c.Outcome) {
         'claimed'  { $out.Send = $true; $out.Claimed = $true }
         'no-table' { $out.Send = $true; $out.Line = ('{0}: the database does not keep a send record yet (the update adds it) -- sent as before' -f $What); & $Log 'INFO' $out.Line }
-        'taken'    { $out.OutboxMailId = $c.OutboxMailId; $out.Line = (Format-SIMailSendRecordTaken -Claim $c -What $What); & $Log 'INFO' $out.Line }
+        'taken'    { $out.State = $(if ("$($c.LastError)" -like 'sent, not marked*') { 'sent' } else { [string]$c.State }); $out.OutboxMailId = $c.OutboxMailId; $out.Line = (Format-SIMailSendRecordTaken -Claim $c -What $What); & $Log 'INFO' $out.Line }
         default    { & $failOpen $c.Error }
     }
     [pscustomobject]$out
@@ -302,6 +304,13 @@ function Get-SIMailQueueClaimSql {
     "SET NOCOUNT ON; IF COL_LENGTH(N'$Table', N'ClaimedBy') IS NULL SELECT -1; ELSE EXEC sp_executesql N'UPDATE $Table SET ClaimedAt = SYSUTCDATETIME(), ClaimedBy = @b WHERE MailId = CONVERT(bigint, @m) AND SentAt IS NULL AND ISNULL(LastError, N'''') NOT LIKE N''sent, not marked%'' AND (ClaimedBy IS NULL OR ClaimedAt IS NULL OR ClaimedAt < DATEADD(minute, -CONVERT(int, @l), SYSUTCDATETIME())); IF @@ROWCOUNT > 0 SELECT 1; ELSE IF EXISTS (SELECT 1 FROM $Table WHERE MailId = CONVERT(bigint, @m) AND SentAt IS NULL AND LastError LIKE N''sent, not marked%'') SELECT -2; ELSE SELECT 0;', N'@m nvarchar(40), @b nvarchar(200), @l nvarchar(10)', @m = @ClaimMailId, @b = @ClaimBy, @l = @ClaimLease;"
 }
 
+function Get-SIMailRightNotYetSql {
+    <# 1 when @Error says that Microsoft does not accept the right to send yet (SI-MailTransport.ps1, 'not-granted': a new
+       right can need up to 2 hours), else 0: such a try is not counted, so the mail waits and goes once the right works. The
+       age limit of the queue stands beside this: a mail that got too old is listed and not sent. #>
+    "CASE WHEN CHARINDEX(N'missing or not active yet', @Error) > 0 THEN 1 ELSE 0 END"
+}
+
 function Get-SIMailQueueSentNotMarkedSql {
     <# The note on a row the server ACCEPTED but that could not be marked sent: it keeps every later claim -- the lease too --
        away from it (Get-SIMailQueueClaimSql). A sign-in mail's body is blanked as a sent one's is (it carried a one-time
@@ -333,25 +342,136 @@ function Get-SIMailQueueReleaseSql {
     "SET NOCOUNT ON; IF COL_LENGTH(N'$Table', N'ClaimedBy') IS NOT NULL EXEC sp_executesql N'UPDATE $Table SET ClaimedAt = NULL, ClaimedBy = NULL WHERE MailId = CONVERT(bigint, @m) AND ClaimedBy = @b AND SentAt IS NULL;', N'@m nvarchar(40), @b nvarchar(200)', @m = @ClaimMailId, @b = @ClaimBy;"
 }
 
+# The mails that are not queued: each has a table with one row per mail that went. The row is written BEFORE the mail (the
+# claim) and taken away again when the mail did not go. Back stands here in full: the check of the engine's rights reads the
+# code for each statement on a table, and says at an update when the right is not there.
+# Through a function, not a $script: variable: the mail job starts the reports as scripts of their own, and there a function
+# loaded before them finds the script variables of THAT script, so the table was empty and no such mail went.
+function Get-SIMailNoteTables { @{
+    'cfg.FindingTaskDigest' = @{ Columns = 'AssigneeKey, DigestDay, Items'; Values = '@AssigneeKey, CONVERT(date, @Today, 23), @Items'
+                                 Key = 'AssigneeKey = @AssigneeKey AND DigestDay = CONVERT(date, @Today, 23)'; Back = 'DELETE FROM cfg.FindingTaskDigest' }
+    'cfg.DepartmentReport'  = @{ Columns = 'DepartmentId, [Month], Recipients'; Values = '@DepartmentId, @Month, @Recipients'; Key = 'DepartmentId = @DepartmentId AND [Month] = @Month'; Back = 'DELETE FROM cfg.DepartmentReport' }
+    'cfg.TechnicalReview'   = @{ Columns = 'DepartmentId, [Month], Recipients'; Values = '@DepartmentId, @Month, @Recipients'; Key = 'DepartmentId = @DepartmentId AND [Month] = @Month'; Back = 'DELETE FROM cfg.TechnicalReview' }
+    'cfg.GovernanceNotice'  = @{ Columns = 'DepartmentId, CollectionId, Items, Recipients'; Values = '@DepartmentId, @CollectionId, @Items, @Recipients'; Key = 'DepartmentId = @DepartmentId AND CollectionId = @CollectionId'; Back = 'DELETE FROM cfg.GovernanceNotice' }
+} }
+
+function Get-SIMailNoteKey {
+    <# PURE. The send record's key of such a mail; Get-SIMailNoteStoppedSql builds the same text from the row. #>
+    param([Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)][hashtable]$Row)
+    $k = switch ($Table) { 'cfg.FindingTaskDigest' { $Row.AssigneeKey, $Row.Today } 'cfg.GovernanceNotice' { $Row.DepartmentId, $Row.CollectionId } default { $Row.DepartmentId, $Row.Month } }
+    '{0}|{1}|{2}' -f $Table, $k[0], $k[1]
+}
+
+# May this identity write the send record of this database? (A function, not a $script: variable: see Get-SIMailNoteTables.)
+function Get-SIMailNoteRecordSql { "OBJECT_ID(N'sidata.MailSendRecord') IS NOT NULL AND HAS_PERMS_BY_NAME(N'sidata.MailSendRecord', N'OBJECT', N'INSERT') = 1 AND HAS_PERMS_BY_NAME(N'sidata.MailSendRecord', N'OBJECT', N'UPDATE') = 1" }
+
+function Get-SIMailNoteStoppedSql {
+    <# A JOB THAT WAS STOPPED WHILE IT SENT (its claim is older than an hour, longer than the longest send): nobody knows if the mail
+       left. Its row is taken away, so the mail is made again, and the send record keeps that it was stopped, so the second mail says
+       that it may come twice. Both or neither. Answers how many. #>
+    param([Parameter(Mandatory)][ValidateSet('cfg.FindingTaskDigest', 'cfg.DepartmentReport', 'cfg.TechnicalReview', 'cfg.GovernanceNotice')][string]$Table)
+    $key = switch ($Table) { 'cfg.FindingTaskDigest' { "AssigneeKey, N'|', CONVERT(nvarchar(10), DigestDay, 23)" } 'cfg.GovernanceNotice' { "DepartmentId, N'|', CollectionId" } default { "DepartmentId, N'|', [Month]" } }
+    "SET NOCOUNT ON; SET XACT_ABORT ON; DECLARE @n int = 0; IF ISNULL(HAS_PERMS_BY_NAME(N'$Table', N'OBJECT', N'DELETE'), 0) = 1 AND $(Get-SIMailNoteRecordSql)
+BEGIN
+    BEGIN TRAN;
+    UPDATE sidata.MailSendRecord SET State = N'waiting', ClaimedBy = NULL, ClaimedAt = NULL, LastError = CASE WHEN LastError LIKE N'stopped%' THEN N'stopped twice while it was sent' ELSE N'stopped while it was sent' END
+    WHERE Kind = N'note' AND State = N'sending' AND MailKey LIKE N'$Table|%' AND ClaimedAt < DATEADD(minute, -60, SYSUTCDATETIME()) AND ISNULL(LastError, N'') NOT LIKE N'sent, not marked%';
+    SET @n = @@ROWCOUNT;
+    IF @n > 0 $((Get-SIMailNoteTables)[$Table].Back) WHERE EXISTS (SELECT 1 FROM sidata.MailSendRecord AS r WHERE r.MailKey = CONCAT(N'$Table|', $key) AND r.Kind = N'note' AND r.State = N'waiting' AND r.LastError LIKE N'stopped%');
+    COMMIT;
+END
+SELECT @n;"
+}
+
+function Reset-SIMailNoteStopped {
+    <# Get-SIMailNoteStoppedSql, before the job asks which mails are due. Never throws: when it fails the mails of a stopped job wait
+       for the next run, and the log says so. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)][scriptblock]$Log)
+    try {
+        $n = 0; $null = [int]::TryParse("$(@(& $Invoke (Get-SIMailNoteStoppedSql -Table $Table) @{} 'scalar') | Select-Object -Last 1)", [ref]$n)
+        if ($n -gt 0) { & $Log 'WARN' ('{0} mail(s): an earlier run was stopped while it sent them, so it is not known if they arrived -- each is made once more and says that it may come twice' -f $n) }
+    } catch { & $Log 'WARN' ('whether an earlier run was stopped while it sent a mail could not be read ({0}) -- the next run looks again' -f $_.Exception.Message) }
+}
+
+function Add-SIMailMayComeTwice {
+    <# PURE. The line at the top of a mail that is sent once more after a stopped job. #>
+    param([Parameter(Mandatory)][string]$Html)
+    $line = '<p><strong>You may get this mail twice: the job was stopped while it sent the first one, so nobody knows if that one arrived.</strong></p>'
+    $m = [regex]::Match($Html, '(?i)<body\b[^>]*>'); if ($m.Success) { return $Html.Insert($m.Index + $m.Length, $line) }
+    $line + $Html
+}
+
+function Complete-SIMailQueueClaim {
+    <# The mail of this row went: its send record says sent, with the time, so no later run takes it for a stopped one. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)][hashtable]$Row, [Parameter(Mandatory)]$Claim,
+          [Parameter(Mandatory)][string]$By, [string]$What = 'the mail', [scriptblock]$Log)
+    if ($Claim.PSObject.Properties['Recorded'] -and $Claim.Recorded) { $null = Exit-SIMailSendRecord -Invoke $Invoke -Key (Get-SIMailNoteKey -Table $Table -Row $Row) -By $By -As sent -What $What -Log $Log }
+}
+
+function Get-SIMailNoteClaimSql {
+    <# Writes the row of this mail when there is none, and beside it who sends it and since when (sidata.MailSendRecord, Kind 'note'),
+       in one go. 0 = there already is a row (sent, or being sent by another run). This run sends: 1 = without a send record (none in
+       this database), 4 = with one, 5 = once more after a stopped job. 6 = stopped twice already: not sent again.
+       -1 = this identity may not take a row away again yet (the update gives that right): as before. #>
+    param([Parameter(Mandatory)][ValidateSet('cfg.FindingTaskDigest', 'cfg.DepartmentReport', 'cfg.TechnicalReview', 'cfg.GovernanceNotice')][string]$Table)
+    $n = (Get-SIMailNoteTables)[$Table]
+    $put = "INSERT $Table ($($n.Columns)) SELECT $($n.Values) WHERE NOT EXISTS (SELECT 1 FROM $Table WITH (UPDLOCK, HOLDLOCK) WHERE $($n.Key));"
+    "SET NOCOUNT ON; SET XACT_ABORT ON; IF ISNULL(HAS_PERMS_BY_NAME(N'$Table', N'OBJECT', N'DELETE'), 0) = 0 SELECT -1;
+ELSE IF NOT ($(Get-SIMailNoteRecordSql)) BEGIN $put SELECT @@ROWCOUNT; END
+ELSE
+BEGIN
+    DECLARE @n int, @e nvarchar(2000);
+    BEGIN TRAN;
+    $put
+    SET @n = @@ROWCOUNT;
+    IF @n = 1
+    BEGIN
+        SELECT @e = LastError FROM sidata.MailSendRecord WITH (UPDLOCK, HOLDLOCK) WHERE MailKey = @NoteKey;
+        UPDATE sidata.MailSendRecord SET State = N'sending', ClaimedBy = @NoteBy, ClaimedAt = SYSUTCDATETIME(), Attempts = Attempts + 1 WHERE MailKey = @NoteKey;
+        IF @@ROWCOUNT = 0 INSERT sidata.MailSendRecord (MailKey, Kind, State, ClaimedBy, ClaimedAt, Attempts) VALUES (@NoteKey, N'note', N'sending', @NoteBy, SYSUTCDATETIME(), 1);
+        SET @n = CASE WHEN @e LIKE N'stopped twice%' THEN 6 WHEN @e LIKE N'stopped%' THEN 5 ELSE 4 END;
+    END;
+    COMMIT;
+    SELECT @n;
+END"
+}
+
+function Get-SIMailNoteReleaseSql {
+    <# The row this run wrote for a mail that did not go is taken away again: a later run sends it. #>
+    param([Parameter(Mandatory)][ValidateSet('cfg.FindingTaskDigest', 'cfg.DepartmentReport', 'cfg.TechnicalReview', 'cfg.GovernanceNotice')][string]$Table)
+    $n = (Get-SIMailNoteTables)[$Table]
+    "SET NOCOUNT ON; $($n.Back) WHERE $($n.Key); IF $(Get-SIMailNoteRecordSql) UPDATE sidata.MailSendRecord SET State = N'waiting', ClaimedBy = NULL, ClaimedAt = NULL WHERE MailKey = @NoteKey AND State = N'sending';"
+}
+
 function Request-SIMailQueueClaim {
     <# Claims one queued row: 'claimed' | 'as-before' (no claim columns yet) | 'taken' | 'sent-unmarked' (the server accepted
-       it but it could not be marked sent: never sent again) | 'unreadable' (+ Error). Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)]$MailId,
+       it but it could not be marked sent: never sent again) | 'unreadable' (+ Error). Never throws.
+       -Row instead of -MailId: a mail that is not queued -- its row is written first (Get-SIMailNoteClaimSql). Its 'claimed' also
+       says Recorded (Complete-SIMailQueueClaim after the send) and Again (an earlier run was stopped while it sent this mail: say in
+       it that it may come twice); 'not-known' = stopped twice, not sent again. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, $MailId, [hashtable]$Row,
           [Parameter(Mandatory)][string]$By, [int]$LeaseMinutes = 60)
     try {
-        $v = @(& $Invoke (Get-SIMailQueueClaimSql -Table $Table) @{ ClaimMailId = [string]$MailId; ClaimBy = $By; ClaimLease = [string]$LeaseMinutes } 'scalar') | Select-Object -Last 1
+        if ($Row) { $global:SI_MailLastOutcome = $null }   # what is said about THIS mail decides if its row may be taken back
+        $v = $(if ($Row) { @(& $Invoke (Get-SIMailNoteClaimSql -Table $Table) ($Row + @{ NoteKey = (Get-SIMailNoteKey -Table $Table -Row $Row); NoteBy = $By }) 'scalar') | Select-Object -Last 1 }
+               else { @(& $Invoke (Get-SIMailQueueClaimSql -Table $Table) @{ ClaimMailId = [string]$MailId; ClaimBy = $By; ClaimLease = [string]$LeaseMinutes } 'scalar') | Select-Object -Last 1 })
         if ($v -is [System.DBNull]) { $v = $null }
         $n = 0
         if ($null -eq $v -or -not [int]::TryParse("$v", [ref]$n)) { return [pscustomobject]@{ Outcome = 'unreadable'; Error = 'the claim answered nothing usable' } }
         if ($n -eq -2) { return [pscustomobject]@{ Outcome = 'sent-unmarked'; Error = '' } }
         if ($n -lt 0) { return [pscustomobject]@{ Outcome = 'as-before'; Error = '' } }
+        if ($n -eq 6) { return [pscustomobject]@{ Outcome = 'not-known'; Error = 'the job was stopped twice while it sent this mail'; Recorded = $true } }
+        if ($Row -and $n -ge 4) { return [pscustomobject]@{ Outcome = 'claimed'; Error = ''; Recorded = $true; Again = ($n -eq 5) } }
         if ($n -ge 1) { return [pscustomobject]@{ Outcome = 'claimed'; Error = '' } }
         [pscustomobject]@{ Outcome = 'taken'; Error = '' }
     } catch { [pscustomobject]@{ Outcome = 'unreadable'; Error = $_.Exception.Message } }
 }
 
 function Undo-SIMailQueueClaim {
-    <# Releases this sender's claim on a row that was not sent. Never throws. #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, [Parameter(Mandatory)]$MailId, [Parameter(Mandatory)][string]$By)
+    <# Releases this sender's claim on a row that was not sent (-Row: takes the row away again, never the row of a mail that went
+       or whose answer was lost: such a mail would come twice). Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$Table, $MailId, [hashtable]$Row, [Parameter(Mandatory)][string]$By)
+    if ($Row -and $global:SI_MailLastOutcome -and ($global:SI_MailLastOutcome.Sent -or $global:SI_MailLastOutcome.Doubt)) { return $true }
+    if ($Row) { try { [void](& $Invoke (Get-SIMailNoteReleaseSql -Table $Table) ($Row + @{ NoteKey = (Get-SIMailNoteKey -Table $Table -Row $Row) }) 'nonquery'); return $true } catch { return $false } }
     try { [void](& $Invoke (Get-SIMailQueueReleaseSql -Table $Table) @{ ClaimMailId = [string]$MailId; ClaimBy = $By } 'nonquery'); $true } catch { $false }
 }

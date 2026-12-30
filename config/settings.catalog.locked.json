@@ -1641,7 +1641,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "Off",
-      "description": "SERVICENOW -- ONE ROUTE (#914). SecurityInsight never writes ServiceNow configuration items or vulnerable items itself: it delivers to STAGING -- the hand-off database (SQL views ServiceNow imports through a JDBC data source) or the ServiceNow data-out connector (Import Set tables, the SI_DataOut_ServiceNow* settings above) -- and ServiceNow's own import / transform rules make every change. The older push and its settings (SI_ServiceNow_ImportSetTable, SI_ServiceNow_ImportSetMaxRows, SI_VulnSync_ServiceNowImportSetTable, SI_ServiceNow_DirectWrite, SI_VulnSync_ServiceNowDirectWrite) were removed. The vulnerability close-loop's DAILY MAIL (Pro; edited on the management GUI's e-mail settings page): the last 24 hours' opened, closed and reopened vulnerabilities by severity and asset tier, what is open now, and the mean time to fix, sent after the close-loop run through the same relay as the Risk Analysis mail. Off by default.",
+      "description": "SERVICENOW -- ONE ROUTE. SecurityInsight never writes ServiceNow configuration items or vulnerable items itself: it delivers to STAGING -- the hand-off database (SQL views ServiceNow imports through a JDBC data source) or the ServiceNow data-out connector (Import Set tables, the SI_DataOut_ServiceNow* settings above) -- and ServiceNow's own import / transform rules make every change. The older push and its settings (SI_ServiceNow_ImportSetTable, SI_ServiceNow_ImportSetMaxRows, SI_VulnSync_ServiceNowImportSetTable, SI_ServiceNow_DirectWrite, SI_VulnSync_ServiceNowDirectWrite) were removed. The vulnerability close-loop's DAILY MAIL (Pro; edited on the management GUI's e-mail settings page): the last 24 hours' opened, closed and reopened vulnerabilities by severity and asset tier, what is open now, and the mean time to fix, sent after the close-loop run through the same relay as the Risk Analysis mail. Off by default.",
       "purpose": "Sends one mail a day with the vulnerabilities opened, closed and reopened in the last 24 hours, what is open now and the mean time to fix.",
       "effect": "On: a daily job mails the summary to the close-loop recipients through the same mail server as the Risk Analysis mail. Nothing is sent without recipients.",
       "whenToChange": "Turn on when the team should get a daily view of vulnerability progress.",
@@ -3143,7 +3143,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "Off: no tagging rule sets a tag anywhere and no report treats a device as excluded because of one",
-      "description": "Asset tagging (#643). Off by default: the asset-tagging rules (e.g. Auto-CanBeOnboarded--Excluded--SI) set no tag anywhere -- not on the CIs inside SecurityInsight, not in Defender, Azure or Entra -- and no report treats a device as excluded because of a tagging rule (a tag an earlier tagging run wrote is ignored). Your own exclusion tags keep working. On: the rules apply inside SecurityInsight; writing to your tenant is still the separate SI_Pro_AssetTagging_Apply / SI_AssetTagging_Apply.",
+      "description": "Asset tagging. Off by default: the asset-tagging rules (e.g. Auto-CanBeOnboarded--Excluded--SI) set no tag anywhere -- not on the CIs inside SecurityInsight, not in Defender, Azure or Entra -- and no report treats a device as excluded because of a tagging rule (a tag an earlier tagging run wrote is ignored). Your own exclusion tags keep working. On: the rules apply inside SecurityInsight; writing to your tenant is still the separate SI_Pro_AssetTagging_Apply / SI_AssetTagging_Apply.",
       "purpose": "Turns asset tagging on: the asset-tagging rules (for example Auto-CanBeOnboarded--Excluded--SI for the devices Defender can onboard) apply inside SecurityInsight, and the tagging job may run.",
       "effect": "On, the asset-tagging rules you have switched on tag the CIs inside SecurityInsight, and a rule whose tag ends in --Excluded--SI takes the device out of every report. Writing the tags to Defender, Azure and Entra stays the separate 'Asset tagging writes tags' setting. Off, no tagging rule tags anything, the tagging job does not run, and a tag an earlier tagging run wrote is ignored; your own exclusion tags keep working.",
       "whenToChange": "Turn it on when you want the automatic exclusion rules (devices Defender cannot onboard, name patterns) to take devices out of the reports -- and check the Excluded assets report afterwards.",
@@ -3477,12 +3477,12 @@
       "defaultText": "No cap of its own; Resource Graph's own limit still applies.",
       "description": "Hard cap on resources pulled from ARG in one run (0 = ARG's own 100k cap applies). Use a smaller value for first-runs in big tenants (limits AI metaprofile spend).",
       "purpose": "A safety cap on how many resources the Azure engine pulls from Azure Resource Graph in one run.",
-      "effect": "Stops reading Resource Graph once the cap is reached, which shortens first runs in large estates and limits AI spend. Resources beyond the cap are missing unless the exposure graph returns them.",
+      "effect": "Stops reading Resource Graph once the cap is reached, which shortens first runs in large estates and limits AI spend. Resources beyond the cap are missing unless the exposure graph returns them. While the cap cuts a run off, that run is not complete: nothing is closed or shown as gone because of it, and the run says so.",
       "whenToChange": "For a first run in a very large estate; remove it afterwards.",
       "unit": "rows",
       "info": {
         "what": "A safety cap on how many resources the Azure engine pulls from Azure Resource Graph in one run.",
-        "whenChanged": "Stops reading Resource Graph once the cap is reached, which shortens first runs in large estates and limits AI spend. Resources beyond the cap are missing unless the exposure graph returns them.",
+        "whenChanged": "Stops reading Resource Graph once the cap is reached, which shortens first runs in large estates and limits AI spend. Resources beyond the cap are missing unless the exposure graph returns them. While the cap cuts a run off, that run is not complete: nothing is closed or shown as gone because of it, and the run says so.",
         "risk": "Changes what is collected from the next run: narrowing it means some assets or data are not collected, so they look absent in profiles, CIs and reports (absence is never read as fixed). Reversible: change it back; the next run collects again.",
         "requires": "Nothing else.",
         "default": "No cap of its own; Resource Graph's own limit still applies.",
@@ -4298,7 +4298,7 @@
       "advanced": true,
       "default": null,
       "defaultText": "Falls back to SI_AzSubscriptionId, then the workspace subscription, then the signed-in Azure context.",
-      "description": "--- container hosting (written by setup; see Bootstrap-ContainerAppJob.ps1) ---- Where the containers live -- setup saves these so every update can find them. An install made before 3.0.0 records them once with: setup\\Invoke-SIContainerUpdate.ps1 -ResourceGroupName <rg> -AcrName <acr> -Save",
+      "description": "--- container hosting (written by setup; see Bootstrap-ContainerAppJob.ps1) ---- Where the containers live -- setup saves these so every update can find them. The updater job caj-si-updater carries them in its own values; nobody types them in by hand.",
       "purpose": "The Azure subscription the SecurityInsight containers are installed in, saved by setup so later updates and upgrades work in the same subscription.",
       "effect": "Container setup, updates and upgrades create and look for the containers in this subscription. A wrong value points updates at a subscription where the containers do not exist.",
       "whenToChange": "Setup writes it. Change only if the container hosting was moved to another subscription.",
@@ -5460,7 +5460,7 @@
     },
     {
       "name": "SI_Data_HistoryDays",
-      "label": "Finding history kept (days)",
+      "label": "Finding history kept (days), no longer used",
       "group": "Data & retention",
       "type": "int",
       "engines": [],
@@ -5468,19 +5468,19 @@
       "secret": false,
       "advanced": true,
       "default": null,
-      "defaultText": "30 days",
+      "defaultText": "Not used",
       "description": "Days of finding history kept: a collection stays in the history, as it was published, until it is this many days old (not set = 30; 0 = the history follows the kept collections).",
-      "purpose": "How many days of finding history are kept: a collection stays in the history, as it was published, until it is that many days old -- also after the clean-up removed its findings.",
-      "effect": "30 (the default): a collection whose findings the clean-up removed stays in the history, as it was published, until it is 30 days old, then leaves it by its partition. 0: a collection leaves the history with its findings. More days keep more history (more storage).",
-      "whenToChange": "Only when support asks for it; the pages read the kept collections.",
+      "purpose": "This setting no longer has an effect. The finding history follows the collections that are kept.",
+      "effect": "Nothing changes, whatever the value.",
+      "whenToChange": "Never. To keep the findings of more collections, use the setting Collections kept with all their findings.",
       "unit": "days",
       "info": {
-        "what": "How many days of finding history are kept: a collection stays in the history, as it was published, until it is that many days old -- also after the clean-up removed its findings.",
-        "whenChanged": "30 (the default): a collection whose findings the clean-up removed stays in the history, as it was published, until it is 30 days old, then leaves it by its partition. 0: a collection leaves the history with its findings. More days keep more history (more storage).",
-        "risk": "A higher value keeps the history of removed collections longer (more storage); nothing a page shows changes.",
+        "what": "This setting no longer has an effect. The finding history follows the collections that are kept.",
+        "whenChanged": "Nothing changes, whatever the value.",
+        "risk": "None: the value is not read.",
         "requires": "Nothing else.",
-        "default": "30 days",
-        "recommended": "30 (the default).",
+        "default": "Not used",
+        "recommended": "Leave it empty.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Data_HistoryDays/"
       }
     },
@@ -7913,13 +7913,13 @@
         "what": "The safety check that protects the asset metadata handed to your CMDB and vulnerability system: The full asset metadata collected from one source changed by more than the allowed share since the previous run, which looks like a broken collection rather than a real change, so the previous collection of that source was kept for the hand-off.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- a large change of the asset metadata is handed over like any other.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_AssetPropertiesCollectionChange_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- a large change of the asset metadata is handed over like any other. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- a large change of the asset metadata is handed over like any other. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -7977,13 +7977,13 @@
         "what": "The safety check that protects the audit trail: The audit trail retention setting (SI_Pro_AuditRetentionMonths) is not a whole number of at least 13 months, so nothing was removed.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the retention setting is not valid.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_AuditRetentionRefused_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the retention setting is not valid. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the retention setting is not valid. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8041,13 +8041,13 @@
         "what": "The safety check that protects your configuration items (CIs) from being written by two builds at the same time: A CI build was started while another CI build was still running.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event. The second CI build still waits for the first one, because two builds never write the CIs at the same time.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on: it only reports, and nothing is stopped by it. Turn it off when you do not need to know that a CI build had to wait.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CiBuildConcurrent_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event. The second CI build still waits for the first one, because two builds never write the CIs at the same time. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event. The second CI build still waits for the first one, because two builds never write the CIs at the same time. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8105,13 +8105,13 @@
         "what": "The safety check that protects the CIs your ServiceNow imports from the CMDB hand-off database: Far more of the CIs handed to ServiceNow last time are missing from this run than the connector allows, which looks like a broken collection rather than assets gone, so this run's batch was held and ServiceNow keeps importing the previous one.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- the batch is handed over to ServiceNow however many CIs changed or disappeared.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what Off means first.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbHandoffMassChange_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- the batch is handed over to ServiceNow however many CIs changed or disappeared. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- the batch is handed over to ServiceNow however many CIs changed or disappeared. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8169,13 +8169,13 @@
         "what": "The safety check that protects the configuration items (CIs) in ServiceNow: ServiceNow's import did not accept some of the CIs SecurityInsight sent, so this batch was not completed.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The rows ServiceNow did not accept are still sent again with the next run.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbServicenowCreateGate_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The rows ServiceNow did not accept are still sent again with the next run. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The rows ServiceNow did not accept are still sent again with the next run. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8233,13 +8233,13 @@
         "what": "The safety check that protects the placement of assets in your business services: The service model has errors, so no asset was placed in a business service.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the service model has errors.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbServicenowServiceModel_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the service model has errors. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the service model has errors. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8297,13 +8297,13 @@
         "what": "The safety check that protects the configuration items (CIs) in ServiceNow: The ServiceNow instance could not be reached, so nothing was sent.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because ServiceNow cannot be reached.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbServicenowUnreachable_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because ServiceNow cannot be reached. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because ServiceNow cannot be reached. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8361,13 +8361,13 @@
         "what": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: SecurityInsight sees far fewer assets than are active in the CMDB table, which looks like a broken collection rather than assets gone, so nothing was retired.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- CIs are retired even when SecurityInsight sees far fewer assets than are active in the CMDB table.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what Off means first.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlCollapse_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- CIs are retired even when SecurityInsight sees far fewer assets than are active in the CMDB table. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- CIs are retired even when SecurityInsight sees far fewer assets than are active in the CMDB table. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8413,9 +8413,9 @@
       "advanced": false,
       "default": null,
       "defaultText": "Off",
-      "description": "CMDB table: empty asset collection (cmdb.sql.empty-snapshot). Off: the step goes on as if the check had not tripped -- an empty asset collection is written too, which can retire every CI.",
+      "description": "CMDB table: empty asset collection (cmdb.sql.empty-snapshot). Off: no event and no mail. The step itself still retires nothing, because an empty asset collection does not show that an asset is gone.",
       "purpose": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: The newest asset collection holds no assets at all, so nothing was written or retired.",
-      "effect": "Off: the step goes on as if the check had not tripped -- an empty asset collection is written too, which can retire every CI. On: the check works as described on the Guards page.",
+      "effect": "Off: no event and no mail. The step itself still retires nothing, because an empty asset collection does not show that an asset is gone. On: the check works as described on the Guards page.",
       "whenToChange": "Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
       "card": "CMDB, ServiceNow and asset metadata checks",
       "needs": "SI_Guards_Enabled",
@@ -8424,14 +8424,14 @@
       "info": {
         "what": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: The newest asset collection holds no assets at all, so nothing was written or retired.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "the step goes on as if the check had not tripped -- an empty asset collection is written too, which can retire every CI.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "no event and no mail. The step itself still retires nothing, because an empty asset collection does not show that an asset is gone.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlEmptySnapshot_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- an empty asset collection is written too, which can retire every CI. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still retires nothing, because an empty asset collection does not show that an asset is gone. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8489,13 +8489,13 @@
         "what": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: The asset correlation results are missing, so assets could not be matched to their CIs and nothing was written.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because without the correlation results no asset can be matched to its CI.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlNoCorrelationMap_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because without the correlation results no asset can be matched to its CI. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because without the correlation results no asset can be matched to its CI. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8553,13 +8553,13 @@
         "what": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: The newest asset collection is not known to be complete, so the CMDB table was not changed.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because a CI is never written from an asset collection that is not complete.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlSnapshotIncomplete_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because a CI is never written from an asset collection that is not complete. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because a CI is never written from an asset collection that is not complete. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8617,13 +8617,13 @@
         "what": "The safety check that protects the configuration items (CIs) in your SQL CMDB table: Another run changed the CMDB table while this one was planning, so this run wrote nothing.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because another run changed the CMDB table meanwhile; the next run plans again.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlStale_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because another run changed the CMDB table meanwhile; the next run plans again. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because another run changed the CMDB table meanwhile; the next run plans again. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8669,9 +8669,9 @@
       "advanced": false,
       "default": null,
       "defaultText": "On",
-      "description": "Collection: far fewer assets from one source (collection.source.asset-drop). Off: a collection with far fewer assets is taken as it comes -- the assets the source no longer lists are marked not seen at once, and their CIs retire after the usual days.",
+      "description": "Collection: far fewer assets from one source (collection.source.asset-drop). Off: the drop is held in the same way -- data that may be incomplete never makes an asset look gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and names the source.",
       "purpose": "The safety check that protects your configuration items (CIs) and everything calculated from them: One source returned far fewer assets than in its last good collection, although the collection completed.",
-      "effect": "Off: a collection with far fewer assets is taken as it comes -- the assets the source no longer lists are marked not seen at once, and their CIs retire after the usual days. On: the check works as described on the Guards page.",
+      "effect": "Off: the drop is held in the same way -- data that may be incomplete never makes an asset look gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and names the source. On: the check works as described on the Guards page.",
       "whenToChange": "Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what Off means first.",
       "card": "CMDB, ServiceNow and asset metadata checks",
       "needs": "SI_Guards_Enabled",
@@ -8680,14 +8680,14 @@
       "info": {
         "what": "The safety check that protects your configuration items (CIs) and everything calculated from them: One source returned far fewer assets than in its last good collection, although the collection completed.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "a collection with far fewer assets is taken as it comes -- the assets the source no longer lists are marked not seen at once, and their CIs retire after the usual days.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "the drop is held in the same way -- data that may be incomplete never makes an asset look gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and names the source.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what Off means first.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CollectionSourceAssetDrop_Enabled/",
         "confirmWhen": "off",
-        "confirm": "a collection with far fewer assets is taken as it comes -- the assets the source no longer lists are marked not seen at once, and their CIs retire after the usual days. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the drop is held in the same way -- data that may be incomplete never makes an asset look gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and names the source. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8701,22 +8701,22 @@
       "advanced": false,
       "default": null,
       "defaultText": "On (follows the check: nothing is mailed while the check is off)",
-      "description": "Its mail: this check never sends a mail -- its event is shown on the Guards page only; a value here changes nothing.",
-      "purpose": "This safety check never sends a mail: it accepts a real drop by itself on the next complete collection, so its event is shown on the Guards page only. This switch changes nothing and is not shown on the Settings page.",
+      "description": "Its mail: off = the event is still shown on the Guards page, but not mailed.",
+      "purpose": "Whether this safety check sends a mail when it trips.",
       "effect": "Off: the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check.",
-      "whenToChange": "Never: this check sends no mail either way.",
+      "whenToChange": "Turn it off for a check whose mails you do not need, instead of turning the check off.",
       "card": "CMDB, ServiceNow and asset metadata checks",
       "needs": "SI_Guard_CollectionSourceAssetDrop_Enabled",
       "control": true,
       "failSafe": true,
       "info": {
-        "what": "This safety check never sends a mail: it accepts a real drop by itself on the next complete collection, so its event is shown on the Guards page only. This switch changes nothing and is not shown on the Settings page.",
+        "what": "Whether this safety check sends a mail when it trips.",
         "whenOn": "(follows the check: nothing is mailed while the check is off)",
         "whenOff": "the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check.",
         "risk": "Low: no data is changed and the check still works; only its mail stops, so a trip is seen only on the Guards page, in run health and in the audit trail. Reversible at once.",
         "requires": "Works only while \"Collection: far fewer assets from one source\" is on.",
         "default": "On (follows the check: nothing is mailed while the check is off)",
-        "recommended": "Keep the default. Change it when: Never: this check sends no mail either way.",
+        "recommended": "Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead of turning the check off.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_CollectionSourceAssetDrop_Mail/",
         "confirmWhen": "off",
         "confirm": "the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check. Low: no data is changed and the check still works; only its mail stops, so a trip is seen only on the Guards page, in run health and in the audit trail. Reversible at once."
@@ -8745,13 +8745,13 @@
         "what": "The safety check that protects the rows SecurityInsight sends to ServiceNow: A ServiceNow output held its push: nothing (more) was sent from it in this run.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail when a ServiceNow push is held. The push itself is still held, and the run, the ServiceNow check and the daily mail still say so.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on: it only tells you, and nothing more is stopped by it. Without it a held push is shown only on the run and in the daily mail.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowPushHeld_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail when a ServiceNow push is held. The push itself is still held, and the run, the ServiceNow check and the daily mail still say so. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail when a ServiceNow push is held. The push itself is still held, and the run, the ServiceNow check and the daily mail still say so. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8809,13 +8809,13 @@
         "what": "The safety check that protects the data the web app and its reports show: No new data has been published for longer than the warning limit.",
         "whenOn": "one warning a day on the Guards page while the data stays older than the limit.",
         "whenOff": "no event on the Guards page and no report to Invardia when the newest complete data is older than the warning limit. The warning on the Home page and at the top of the pages follows the limit alone.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: the warning on the Home page and at the top of the pages already says it. Turn it on when you also want one event a day on the Guards page; it only warns and nothing is held or stopped by it.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DataPublishedStale_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event on the Guards page and no report to Invardia when the newest complete data is older than the warning limit. The warning on the Home page and at the top of the pages follows the limit alone. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event on the Guards page and no report to Invardia when the newest complete data is older than the warning limit. The warning on the Home page and at the top of the pages follows the limit alone. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8873,13 +8873,13 @@
         "what": "The safety check that protects the asset kind filters of the Pro web app: findings of an asset kind were loaded, but their assets were stored without that kind (or without any kind), so the asset kind filter cannot show them.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail when a loaded collection has findings of an asset kind that no asset of that kind carries; the findings are loaded as before.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DatasyncAssetKindDropped_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail when a loaded collection has findings of an asset kind that no asset of that kind carries; the findings are loaded as before. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail when a loaded collection has findings of an asset kind that no asset of that kind carries; the findings are loaded as before. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -8937,13 +8937,13 @@
         "what": "The safety check that protects the collections shown in the Pro web app: Some Risk Analysis collections were not loaded into the Pro database because the run that produced them is not known to be complete.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- a collection whose Risk Analysis run did not finish completely is loaded anyway and MARKED PARTIAL in the web app.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DatasyncCollectionHeld_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- a collection whose Risk Analysis run did not finish completely is loaded anyway and MARKED PARTIAL in the web app. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- a collection whose Risk Analysis run did not finish completely is loaded anyway and MARKED PARTIAL in the web app. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9001,13 +9001,13 @@
         "what": "The safety check that protects the days shown in the Pro web app and its trends: Risk Analysis data arrived without its key columns (its finding ids, or its collection time), so it was not loaded as a day.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because rows without their finding id or collection time cannot be placed in a day.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DatasyncCollectionRefused_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because rows without their finding id or collection time cannot be placed in a day. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because rows without their finding id or collection time cannot be placed in a day. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9065,13 +9065,13 @@
         "what": "The safety check that protects the collections shown in the Pro web app: A collection could not be read or written in full, so it was not loaded.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because a collection that could not be read or written in full is not loaded.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_DatasyncCollectionShortRead_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because a collection that could not be read or written in full is not loaded. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because a collection that could not be read or written in full is not loaded. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9129,13 +9129,13 @@
         "what": "The safety check that protects your findings from being exempted in bulk by mistake: A request to exempt or change many findings at once was refused (no narrowing filter, or more findings than the limit allows).",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The request itself is still refused, because a whole collection is never exempted in one go -- raise the limit instead (Settings > Exemptions: Most findings in one bulk exemption request, up to 2,000).",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_ExemptionBulkRefused_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The request itself is still refused, because a whole collection is never exempted in one go -- raise the limit instead (Settings > Exemptions: Most findings in one bulk exemption request, up to 2,000). Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The request itself is still refused, because a whole collection is never exempted in one go -- raise the limit instead (Settings > Exemptions: Most findings in one bulk exemption request, up to 2,000). Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9193,13 +9193,13 @@
         "what": "The safety check that protects the order of the daily jobs: A scheduled start of the daily job flow was held because the previous run was still running; it ran once as soon as that run finished.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail; the daily flow still waits for its previous run.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_FlowRunCatchUp_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail; the daily flow still waits for its previous run. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail; the daily flow still waits for its previous run. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9257,13 +9257,13 @@
         "what": "The safety check that protects the jobs that depend on an earlier job: A job in the daily flow was interrupted and was not started again automatically.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail; an interrupted job is still not started again.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_FlowStepInterrupted_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail; an interrupted job is still not started again. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail; an interrupted job is still not started again. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9321,13 +9321,13 @@
         "what": "The safety check that protects the jobs that depend on an earlier job: One or more jobs in the daily flow were skipped because a job they need did not succeed.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail; jobs that need a failed job are still skipped.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_FlowStepSkipped_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail; jobs that need a failed job are still skipped. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail; jobs that need a failed job are still skipped. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9385,13 +9385,13 @@
         "what": "The safety check that protects the jobs of the daily flow: A job in the daily flow could not start: its container stopped before SecurityInsight ran (an Azure platform problem).",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail; a job that does not start is still not run.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_FlowStepStartFailed_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail; a job that does not start is still not run. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail; a job that does not start is still not run. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9449,13 +9449,13 @@
         "what": "The safety check that protects the results written to your Log Analytics workspace: Not every row of a result was accepted by Log Analytics, so the run was stopped instead of reporting a partial result as complete.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the rows Log Analytics did not accept are not there.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_IngestRowsShortCount_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the rows Log Analytics did not accept are not there. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the rows Log Analytics did not accept are not there. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9513,13 +9513,13 @@
         "what": "The safety check that protects a job from running twice at the same time: A job was started while its previous run was still running, so the new run did nothing.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because two runs of one job never run at the same time.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_JobExecutionPreviousRunning_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because two runs of one job never run at the same time. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because two runs of one job never run at the same time. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9577,13 +9577,13 @@
         "what": "The safety check that protects the data of a job that Microsoft keeps throttling: A job has not completed for a long time, because Microsoft throttled every run of it.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail when a job is stuck on throttling. Throttled runs are still shown as throttled on the Jobs and Run health pages.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_JobRunThrottledStuck_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail when a job is stuck on throttling. Throttled runs are still shown as throttled on the Jobs and Run health pages. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail when a job is stuck on throttling. Throttled runs are still shown as throttled on the Jobs and Run health pages. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9641,13 +9641,13 @@
         "what": "The safety check that protects the SecurityInsight Pro features: The SecurityInsight Pro licence is in its grace period.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail during the licence grace period; everything keeps running.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_LicenceStateGrace_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail during the licence grace period; everything keeps running. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail during the licence grace period; everything keeps running. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9705,13 +9705,13 @@
         "what": "The safety check that protects the SecurityInsight Pro features: The SecurityInsight Pro licence does not verify (it has expired or is not valid for this install), so the Pro jobs did not run.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the licence, not this switch, decides which Pro features run.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_LicenceStateInvalid_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the licence, not this switch, decides which Pro features run. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the licence, not this switch, decides which Pro features run. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9769,13 +9769,13 @@
         "what": "The safety check that protects the speed and correctness of your Risk Analysis reports: One or more reports needed far more buckets (query slices) than usual.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event when a report needs far more buckets than usual; the run itself is unchanged.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: On by default (owner-approved bucket sizing design): it only warns and never stops a run. Turn it off only if you do not want these warnings.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_RaBucketCountJump_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event when a report needs far more buckets than usual; the run itself is unchanged. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event when a report needs far more buckets than usual; the run itself is unchanged. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9833,13 +9833,13 @@
         "what": "The safety check that protects the completeness of your Risk Analysis reports: One or more report columns are empty (or gone) while they had values in the previous run.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail when a report column lost its content; the report itself is unchanged.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_RaOutputColumnEmptied_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail when a report column lost its content; the report itself is unchanged. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail when a report column lost its content; the report itself is unchanged. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9897,13 +9897,13 @@
         "what": "The safety check that protects the completeness of your Risk Analysis reports: One or more reports produced far fewer findings than the previous run.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- a report with far fewer findings than the previous run no longer makes the run partial (a failed query or a missing result still does).",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_RaOutputRowDrop_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- a report with far fewer findings than the previous run no longer makes the run partial (a failed query or a missing result still does). Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- a report with far fewer findings than the previous run no longer makes the run partial (a failed query or a missing result still does). Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -9961,13 +9961,13 @@
         "what": "The safety check that protects your SecurityInsight database: A database change was refused because it is not approved for this install, or because it could remove data.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because a database change that could remove data is never applied automatically.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_SchemaGateRefused_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because a database change that could remove data is never applied automatically. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because a database change that could remove data is never applied automatically. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10153,13 +10153,13 @@
         "what": "The safety check that protects your SecurityInsight installation from running a new version on an old database: An update stopped before it changed anything, because the new version's database changes could not be applied.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the database update failed.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_UpdateSchemaFailed_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the database update failed. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the database update failed. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10217,13 +10217,13 @@
         "what": "The safety check that protects open vulnerability records: SecurityInsight would have closed far more vulnerability records in one run than it allows, so it closed none.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- the vulnerability connector closes every record the run would close, however many; nothing is held for release.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorCloseCeiling_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- the vulnerability connector closes every record the run would close, however many; nothing is held for release. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- the vulnerability connector closes every record the run would close, however many; nothing is held for release. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10281,13 +10281,13 @@
         "what": "The safety check that protects open vulnerability records: Far fewer of the open vulnerability records are still reported than usual, which looks like a partial collection rather than a real fix, so nothing was closed.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "the step goes on as if the check had not tripped -- a result that lost most of its findings closes the records it no longer reports.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorCollapse_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- a result that lost most of its findings closes the records it no longer reports. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "the step goes on as if the check had not tripped -- a result that lost most of its findings closes the records it no longer reports. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10333,9 +10333,9 @@
       "advanced": false,
       "default": null,
       "defaultText": "Off",
-      "description": "Vulnerabilities: empty result (vuln.connector.empty-snapshot). Off: the step goes on as if the check had not tripped -- an EMPTY result closes the open records it no longer reports, so a failed collection can close every open vulnerability.",
+      "description": "Vulnerabilities: empty result (vuln.connector.empty-snapshot). Off: no event and no mail. The step itself still holds the closes, because an empty result does not show that anything is fixed.",
       "purpose": "The safety check that protects open vulnerability records: The newest Risk Analysis results held no vulnerabilities while records are still open, so nothing was closed.",
-      "effect": "Off: the step goes on as if the check had not tripped -- an EMPTY result closes the open records it no longer reports, so a failed collection can close every open vulnerability. On: the check works as described on the Guards page.",
+      "effect": "Off: no event and no mail. The step itself still holds the closes, because an empty result does not show that anything is fixed. On: the check works as described on the Guards page.",
       "whenToChange": "Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
       "card": "Vulnerability connector checks",
       "needs": "SI_Guards_Enabled",
@@ -10344,14 +10344,14 @@
       "info": {
         "what": "The safety check that protects open vulnerability records: The newest Risk Analysis results held no vulnerabilities while records are still open, so nothing was closed.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "the step goes on as if the check had not tripped -- an EMPTY result closes the open records it no longer reports, so a failed collection can close every open vulnerability.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "no event and no mail. The step itself still holds the closes, because an empty result does not show that anything is fixed.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorEmptySnapshot_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- an EMPTY result closes the open records it no longer reports, so a failed collection can close every open vulnerability. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still holds the closes, because an empty result does not show that anything is fixed. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10409,13 +10409,13 @@
         "what": "The safety check that protects your vulnerability target: A vulnerability connector is not set up completely, so it did not run.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because the connector is not set up completely and cannot run.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorRefused_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because the connector is not set up completely and cannot run. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because the connector is not set up completely and cannot run. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10461,9 +10461,9 @@
       "advanced": false,
       "default": null,
       "defaultText": "Off",
-      "description": "Vulnerabilities: Risk Analysis run not finished (vuln.connector.run-incomplete). Off: the step goes on as if the check had not tripped -- records are closed even when the Risk Analysis run behind the results did not finish cleanly.",
+      "description": "Vulnerabilities: Risk Analysis run not finished (vuln.connector.run-incomplete). Off: no event and no mail. The step itself still holds the closes, because a finding that is missing after a run that did not finish is not known to be fixed.",
       "purpose": "The safety check that protects open vulnerability records: The Risk Analysis run behind these results did not finish cleanly, so nothing was closed.",
-      "effect": "Off: the step goes on as if the check had not tripped -- records are closed even when the Risk Analysis run behind the results did not finish cleanly. On: the check works as described on the Guards page.",
+      "effect": "Off: no event and no mail. The step itself still holds the closes, because a finding that is missing after a run that did not finish is not known to be fixed. On: the check works as described on the Guards page.",
       "whenToChange": "Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
       "card": "Vulnerability connector checks",
       "needs": "SI_Guards_Enabled",
@@ -10472,14 +10472,14 @@
       "info": {
         "what": "The safety check that protects open vulnerability records: The Risk Analysis run behind these results did not finish cleanly, so nothing was closed.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "the step goes on as if the check had not tripped -- records are closed even when the Risk Analysis run behind the results did not finish cleanly.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "no event and no mail. The step itself still holds the closes, because a finding that is missing after a run that did not finish is not known to be fixed.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorRunIncomplete_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- records are closed even when the Risk Analysis run behind the results did not finish cleanly. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still holds the closes, because a finding that is missing after a run that did not finish is not known to be fixed. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10526,24 +10526,24 @@
       "default": null,
       "defaultText": "Off",
       "description": "Vulnerabilities: scope changed (vuln.connector.scope-changed). Off: the step goes on as if the check had not tripped -- records that dropped out of the collection scope are closed like any other absent record.",
-      "purpose": "The safety check that protects open vulnerability records: The scope of the collection changed, so records that dropped out of it were not closed.",
-      "effect": "Off: the step goes on as if the check had not tripped -- records that dropped out of the collection scope are closed like any other absent record. On: the check works as described on the Guards page.",
+      "purpose": "The safety check that protects open vulnerability records: The scope of the collection changed, so one run closes no vulnerability record.",
+      "effect": "Off: no run is held when the scope changes. Records of assets the scope leaves out stay open all the same: they are never closed as fixed. On: the check works as described on the Guards page.",
       "whenToChange": "Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
       "card": "Vulnerability connector checks",
       "needs": "SI_Guards_Enabled",
       "control": true,
       "failSafe": true,
       "info": {
-        "what": "The safety check that protects open vulnerability records: The scope of the collection changed, so records that dropped out of it were not closed.",
+        "what": "The safety check that protects open vulnerability records: The scope of the collection changed, so one run closes no vulnerability record.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "the step goes on as if the check had not tripped -- records that dropped out of the collection scope are closed like any other absent record.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "no run is held when the scope changes. Records of assets the scope leaves out stay open all the same: they are never closed as fixed.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "Off",
         "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorScopeChanged_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- records that dropped out of the collection scope are closed like any other absent record. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no run is held when the scope changes. Records of assets the scope leaves out stay open all the same: they are never closed as fixed. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10588,11 +10588,11 @@
       "secret": false,
       "advanced": false,
       "default": null,
-      "defaultText": "Off",
-      "description": "Vulnerabilities: results not known to be complete (vuln.connector.snapshot-incomplete). Off: the step goes on as if the check had not tripped -- absences are counted and records closed even when the newest results are not known to be complete.",
+      "defaultText": "On",
+      "description": "Vulnerabilities: results not known to be complete (vuln.connector.snapshot-incomplete). Off: no event and no mail. The step itself still holds the closes, because a finding that is missing from results that are not known to be complete is not known to be fixed.",
       "purpose": "The safety check that protects open vulnerability records: The newest Risk Analysis results are not known to be complete, so findings were opened and updated but nothing was closed.",
-      "effect": "Off: the step goes on as if the check had not tripped -- absences are counted and records closed even when the newest results are not known to be complete. On: the check works as described on the Guards page.",
-      "whenToChange": "Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
+      "effect": "Off: no event and no mail. The step itself still holds the closes, because a finding that is missing from results that are not known to be complete is not known to be fixed. On: the check works as described on the Guards page.",
+      "whenToChange": "Leave it on. Turn it off only when you do not want to hear that closing was held -- read what Off means first.",
       "card": "Vulnerability connector checks",
       "needs": "SI_Guards_Enabled",
       "control": true,
@@ -10600,14 +10600,14 @@
       "info": {
         "what": "The safety check that protects open vulnerability records: The newest Risk Analysis results are not known to be complete, so findings were opened and updated but nothing was closed.",
         "whenOn": "the check works as described on the Guards page.",
-        "whenOff": "the step goes on as if the check had not tripped -- absences are counted and records closed even when the newest results are not known to be complete.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "whenOff": "no event and no mail. The step itself still holds the closes, because a finding that is missing from results that are not known to be complete is not known to be fixed.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
-        "default": "Off",
-        "recommended": "Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability records) -- this check is a warning you can switch on. Turn it on when you want it to hold or stop the step, and mail, again.",
+        "default": "On",
+        "recommended": "Keep it on. Change it when: Leave it on. Turn it off only when you do not want to hear that closing was held -- read what Off means first.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorSnapshotIncomplete_Enabled/",
         "confirmWhen": "off",
-        "confirm": "the step goes on as if the check had not tripped -- absences are counted and records closed even when the newest results are not known to be complete. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still holds the closes, because a finding that is missing from results that are not known to be complete is not known to be fixed. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10665,13 +10665,13 @@
         "what": "The safety check that protects your vulnerability target from duplicate records: The vulnerability target (for example the ServiceNow table) could not be read in full, so nothing was written: every record the read missed would have been opened again as a duplicate.",
         "whenOn": "the check works as described on the Guards page.",
         "whenOff": "no event and no mail. The step itself still stops, because writing after a partial read of the target would open every record the read missed again as a duplicate.",
-        "risk": "Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Works only while \"All guards (safety checks)\" is on.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what Off means first.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorTargetIncomplete_Enabled/",
         "confirmWhen": "off",
-        "confirm": "no event and no mail. The step itself still stops, because writing after a partial read of the target would open every record the read missed again as a duplicate. Turning this check off removes a protection: when its condition happens, nothing holds or stops the step and no event is raised. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "no event and no mail. The step itself still stops, because writing after a partial read of the target would open every record the read missed again as a duplicate. Turning this check off removes a protection: no event is raised when its condition happens, and what the step then does is described under \"Off\". Data that is incomplete, empty or not known never closes a finding or retires an asset, whatever this switch says. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -10789,13 +10789,13 @@
         "what": "One switch for every safety check that holds, refuses or stops a step to protect your data (the list below and the Guards page).",
         "whenOn": "every check works as set below.",
         "whenOff": "None of what \"On\" describes happens.",
-        "risk": "Turning this off removes EVERY safety check at once: no step is held or stopped to protect your data, whatever happens. Reversible at once: switch it back on; it applies from the next run.",
+        "risk": "Turning this off removes EVERY safety check at once: no check raises an event, and the steps that only a check would hold go on. Data that is incomplete, empty or not known still never closes a finding or retires an asset. Reversible at once: switch it back on; it applies from the next run.",
         "requires": "Nothing else.",
         "default": "On",
         "recommended": "Keep it on. Change it when: Leave it on. Turn it off only for a short time, when the checks stop work you know is right -- and prefer turning off or tuning the one check that is in the way.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Guards_Enabled/",
         "confirmWhen": "off",
-        "confirm": "None of what \"On\" describes happens. Turning this off removes EVERY safety check at once: no step is held or stopped to protect your data, whatever happens. Reversible at once: switch it back on; it applies from the next run."
+        "confirm": "None of what \"On\" describes happens. Turning this off removes EVERY safety check at once: no check raises an event, and the steps that only a check would hold go on. Data that is incomplete, empty or not known still never closes a finding or retires an asset. Reversible at once: switch it back on; it applies from the next run."
       }
     },
     {
@@ -11423,7 +11423,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "30 days",
-      "description": "The key figures' windows (the Executive overview, report and management mail; every window a figure counts over is a setting -- #859). \"Vulnerabilities opened / fixed in the last N days\", in days (default 30).",
+      "description": "The key figures' windows (the Executive overview, report and management mail; every window a figure counts over is a setting). \"Vulnerabilities opened / fixed in the last N days\", in days (default 30).",
       "purpose": "The window of the key figures \"Vulnerabilities opened in the last N days\" and \"Vulnerabilities fixed in the last N days\" (the Executive overview, the Executive report and the management mail).",
       "effect": "The next data sync counts the CVE findings first detected, and the CVE findings remediated, within this many days before the collection; the labels say the number in force. Collections already figured keep the window they were worked out with; an update works the newest ones out again.",
       "whenToChange": "Your management reports per quarter or per sprint (for example 90 or 14).",
@@ -12091,7 +12091,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "Not set: your SMTP relay when a mail server is set, else no mail",
-      "description": "--- MAIL: how SecurityInsight sends every mail (MAIL-1) --- sharedMailbox (recommended): an Office 365 shared mailbox, through Microsoft Graph as SecurityInsight's own identity; Mail.Send is granted in Exchange only, scoped to that mailbox (setup\\Set-SIMail.ps1 sets it up). smtp: your own SMTP relay (the settings below). none: no mail. Not set: smtp when SmtpServer is set, else none.",
+      "description": "--- MAIL: how SecurityInsight sends every mail --- sharedMailbox (recommended): an Office 365 shared mailbox, through Microsoft Graph as SecurityInsight's own identity; Mail.Send is granted in Exchange only, scoped to that mailbox (setup\\Set-SIMail.ps1 sets it up). smtp: your own SMTP relay (the settings below). none: no mail. Not set: smtp when SmtpServer is set, else none.",
       "purpose": "How SecurityInsight sends every mail: sharedMailbox = an Office 365 shared mailbox through Microsoft Graph as SecurityInsight's own identity (recommended); smtp = your own SMTP relay; none = no mail.",
       "effect": "Every mail (reports, safety-check alerts, close-loop, exemption, governance and digest mails, licence notices) goes this way. With sharedMailbox SecurityInsight sends only once it has verified that Mail.Send is restricted to the shared mailbox.",
       "whenToChange": "Set up with Settings > E-mail > Set up mail, or setup\\Set-SIMail.ps1.",
@@ -12573,7 +12573,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "30 days",
-      "description": "AN ASSET SECURITYINSIGHT NO LONGER SEES (#406): how many days an asset may go unseen before SecurityInsight retires it -- its open vulnerabilities then close as AssetRetired (never as fixed), its CI is retired, and ServiceNow gets the state (u_si_state). Seen again = active again. Default for every category; each category below can override it. Default 30.",
+      "description": "AN ASSET SECURITYINSIGHT NO LONGER SEES: how many days an asset may go unseen before SecurityInsight retires it -- its open vulnerabilities then close as AssetRetired (never as fixed), its CI is retired, and ServiceNow gets the state (u_si_state). Seen again = active again. Default for every category; each category below can override it. Default 30.",
       "purpose": "How many days an asset SecurityInsight no longer sees may stay unseen before it is retired: its open vulnerabilities close as AssetRetired (never as fixed), its CI in the CI table is retired, and ServiceNow gets the state (u_si_state = retired). Used for every category that has no value of its own.",
       "effect": "Until then the asset is listed on Assets & services > CMDB > Not seen anymore with its open findings, where an Admin may retire it early. Seen again = active again, and its findings reopen. Shorter than the seen-window (8 days) is raised to the seen-window; non-numbers use 30.",
       "whenToChange": "Raise it if assets are away longer than this and come back (for example laptops during a long holiday); lower it to close the findings of removed assets sooner.",
@@ -14023,10 +14023,10 @@
       "advanced": true,
       "default": null,
       "defaultText": "confirm",
-      "description": "A collection that COMPLETES with far fewer assets than the last good one (down by SI_Pro_DataQuality_AssetDropPercent or more): confirm = keep the last good collection and accept the drop by itself when the next complete collection shows the same level (a real clean-up costs one run); accept = take it as it comes, the safety check only reports.",
+      "description": "A collection that COMPLETES with far fewer assets than the last good one (down by SI_Pro_DataQuality_AssetDropPercent or more): confirm = keep the last good collection and accept the drop by itself when the next complete collection shows the same level and the source said both times that it was read whole (a real clean-up costs one run); accept = take it as it comes, the safety check only reports.",
       "purpose": "What happens when a source's collection completes with far fewer assets than its last good collection (down by the data-quality asset drop limit or more). That can be a real clean-up, for example many Azure resources removed, or a source that answered only in part.",
-      "effect": "confirm: the last good collection is kept (nothing is marked not seen), the run goes on, and the drop is accepted by itself when the next complete collection of that source shows the same level -- a real clean-up takes effect one run later. accept: the collection is taken as it comes and the safety check only reports it.",
-      "whenToChange": "Set accept when large clean-ups are normal for you and must show at once.",
+      "effect": "confirm: the last good collection is kept (nothing is marked not seen), the run goes on, and the drop is accepted by itself when the next complete collection of that source shows the same level and the source said both times that it was read whole -- a real clean-up takes effect one run later. accept: a drop is taken at once, without waiting for the second collection, when the source says that it was read whole. A source that gives no count of its own never says so: with both choices its drop waits until a SuperAdmin releases it once on the Guards page, for that source only.",
+      "whenToChange": "Set accept when large clean-ups are normal for you and must show at once where the source can prove them.",
       "values": [
         "confirm",
         "accept"
@@ -14034,11 +14034,11 @@
       "card": "Data-quality warnings",
       "info": {
         "what": "What happens when a source's collection completes with far fewer assets than its last good collection (down by the data-quality asset drop limit or more). That can be a real clean-up, for example many Azure resources removed, or a source that answered only in part.",
-        "whenChanged": "confirm: the last good collection is kept (nothing is marked not seen), the run goes on, and the drop is accepted by itself when the next complete collection of that source shows the same level -- a real clean-up takes effect one run later. accept: the collection is taken as it comes and the safety check only reports it.",
-        "risk": "Accept: a source that answered only in part is taken as the truth at once -- the assets it no longer lists are marked not seen, and their CIs retire after the usual days. Confirm (the default) costs one run when a clean-up is real. A read that falls short of the source's own count (where the source gives one) is never taken, whatever is chosen here. Reversible at once; it applies from the next collection.",
+        "whenChanged": "confirm: the last good collection is kept (nothing is marked not seen), the run goes on, and the drop is accepted by itself when the next complete collection of that source shows the same level and the source said both times that it was read whole -- a real clean-up takes effect one run later. accept: a drop is taken at once, without waiting for the second collection, when the source says that it was read whole. A source that gives no count of its own never says so: with both choices its drop waits until a SuperAdmin releases it once on the Guards page, for that source only.",
+        "risk": "Accept: when a source says that it was read whole, the assets it no longer lists are marked not seen at once, and their CIs retire after the usual days. Confirm (the default) costs one run when a clean-up is real. A drop of a source that gives no count of its own, or a read that falls short of that count, is never taken by itself, whatever is chosen here: a SuperAdmin releases it once on the Guards page. Reversible at once; it applies from the next collection.",
         "requires": "Nothing else.",
         "default": "confirm",
-        "recommended": "Keep the default. Change it when: Set accept when large clean-ups are normal for you and must show at once.",
+        "recommended": "Keep the default. Change it when: Set accept when large clean-ups are normal for you and must show at once where the source can prove them.",
         "docUrl": "https://invardia.com/docs/si/settings/SI_Pro_SourceDropout_AssetDropAction/"
       }
     },
@@ -14414,7 +14414,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "0 days: it counts from the day it is found",
-      "description": "(#860) The accepted lifecycle above is for PATCH findings only (a vulnerability with a vendor fix: a fix release date, a recommended update or a patch cycle). Every other finding -- configuration, identity, Azure, attack paths -- has its own grace per asset type, in days; default 0 = it counts as a risk from the day it is found.",
+      "description": "The accepted lifecycle above is for PATCH findings only (a vulnerability with a vendor fix: a fix release date, a recommended update or a patch cycle). Every other finding -- configuration, identity, Azure, attack paths -- has its own grace per asset type, in days; default 0 = it counts as a risk from the day it is found.",
       "purpose": "How many days a Very High or High device finding that is NOT a patch (a configuration, an attack path, a vulnerability with no vendor fix) may be open before it counts in the \"within Accepted Lifecycle\" view.",
       "effect": "0: such a finding is a risk from day one in both views. A higher number gives it a grace like a patch's (its age: the source's first-seen, else SI's first detection); a finding with no date always counts.",
       "whenToChange": "Your process accepts a time to fix configuration findings too (for example 14 days).",
@@ -14527,7 +14527,7 @@
       "advanced": false,
       "default": null,
       "defaultText": "40,30,20,10",
-      "description": "(#1361) The protection score's share of each tier, Tier 0..3 in percent, whatever the number of assets in the tier (an unclassified asset counts as Tier 3; a tier with no assets hands its share to the others). Default '40,30,20,10'.",
+      "description": "The protection score's share of each tier, Tier 0..3 in percent, whatever the number of assets in the tier (an unclassified asset counts as Tier 3; a tier with no assets hands its share to the others). Default '40,30,20,10'.",
       "purpose": "How much of the protection score each tier owns, Tier 0 to Tier 3 in percent, separated by commas -- whatever the number of assets in the tier (an unclassified asset counts as Tier 3).",
       "effect": "The score = Tier 0's average asset health x its share + Tier 1's x its share + ...; a tier with no assets hands its share to the others. Four numbers, 0 or more, not all 0; anything else = the default. From the next run; stored collections keep their score.",
       "whenToChange": "Your management wants Tier 0 to count even more, or the tiers more evenly.",
@@ -18802,14 +18802,14 @@
       "default": null,
       "defaultText": "Not set: the ring the installation recorded at install time (from its resource-group name), until the updater records the ring it updates by",
       "description": "SecurityInsight Pro: this install's update ring (0 dev, 1 internal, 2 early release, 3 broad), recorded with the install so the web app shows it before the updater has run. Not set = the ring in the resource-group name.",
-      "purpose": "The update ring this installation belongs to: 0 = development, 1 = internal test, 2 = early release, 3 = broad. It is shown in the header (UPDATE RING) and recorded with the installation, so the ring is known from the day it is installed -- also before the updater job has run.",
+      "purpose": "Pro: Invardia has your installation's ring on record, and the updater follows that ring. The ring set here is used by the Community edition only; ask Invardia to change the ring of a Pro installation. The rings: 0 = development, 1 = internal test, 2 = early release, 3 = broad.",
       "effect": "The header shows this ring and setup records it as the installation's ring. Once the updater job has run, the header shows the ring the updater actually updated by -- which ring an installation receives releases on is decided by the update service, not by this setting.",
       "whenToChange": "Once, when the installation's ring is not shown, or was recorded wrongly at install time.",
       "max": 3,
       "min": 0,
       "card": "Licence and updates",
       "info": {
-        "what": "The update ring this installation belongs to: 0 = development, 1 = internal test, 2 = early release, 3 = broad. It is shown in the header (UPDATE RING) and recorded with the installation, so the ring is known from the day it is installed -- also before the updater job has run.",
+        "what": "Pro: Invardia has your installation's ring on record, and the updater follows that ring. The ring set here is used by the Community edition only; ask Invardia to change the ring of a Pro installation. The rings: 0 = development, 1 = internal test, 2 = early release, 3 = broad.",
         "whenChanged": "The header shows this ring and setup records it as the installation's ring. Once the updater job has run, the header shows the ring the updater actually updated by -- which ring an installation receives releases on is decided by the update service, not by this setting.",
         "risk": "Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected jobs at their next run (nothing is changed or deleted); a broader identity or right gives the jobs more access than they need. Reversible: correct it and run again.",
         "requires": "Nothing else.",
@@ -19916,18 +19916,18 @@
       "secret": false,
       "advanced": true,
       "default": null,
-      "defaultText": "Empty: the product's choice -- around the clock (one replica always) in this release.",
-      "description": "Whether the web app runs around the clock ($true: one replica always) or starts on demand ($false). Empty = the product's choice (around the clock in this release). Recorded on the app as the tag invardia-webapp-alwayson.",
-      "purpose": "Whether the web app keeps one replica running at all times (true) or starts when someone opens it (false).",
-      "effect": "Every update sets the web app's minimum replicas to 1 (true) or 0 (false, with a rule that starts a replica on the first request) and records the choice on the app (tag invardia-webapp-alwayson). On demand costs less; the first page after a quiet time takes a little longer while the web app starts.",
-      "whenToChange": "When the web app is used only now and then and a slower first page is acceptable.",
+      "defaultText": "On demand: the web app stops when nobody uses it and starts on the first visit.",
+      "description": "Whether the web app runs around the clock ($true: one replica always) or starts on demand ($false). Empty = the product's choice (on demand). Recorded on the app as the tag invardia-webapp-alwayson.",
+      "purpose": "Whether the web app keeps running all the time (true) or starts when someone opens it (false, the default). An installation that chose around the clock keeps it.",
+      "effect": "true: one copy of the web app always runs. false: the web app stops when nobody uses it, which costs less, and the first page after a quiet time takes some seconds. Every update applies the choice.",
+      "whenToChange": "When the web app is used all day and nobody should wait for the first page.",
       "info": {
-        "what": "Whether the web app keeps one replica running at all times (true) or starts when someone opens it (false).",
-        "whenChanged": "Every update sets the web app's minimum replicas to 1 (true) or 0 (false, with a rule that starts a replica on the first request) and records the choice on the app (tag invardia-webapp-alwayson). On demand costs less; the first page after a quiet time takes a little longer while the web app starts.",
+        "what": "Whether the web app keeps running all the time (true) or starts when someone opens it (false, the default). An installation that chose around the clock keeps it.",
+        "whenChanged": "true: one copy of the web app always runs. false: the web app stops when nobody uses it, which costs less, and the first page after a quiet time takes some seconds. Every update applies the choice.",
         "risk": "Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected jobs at their next run (nothing is changed or deleted); a broader identity or right gives the jobs more access than they need. Reversible: correct it and run again.",
         "requires": "Nothing else.",
-        "default": "Empty: the product's choice -- around the clock (one replica always) in this release.",
-        "recommended": "Keep the default. Change it when: When the web app is used only now and then and a slower first page is acceptable.",
+        "default": "On demand: the web app stops when nobody uses it and starts on the first visit.",
+        "recommended": "Keep the default. Change it when: When the web app is used all day and nobody should wait for the first page.",
         "docUrl": "https://invardia.com/docs/si/settings/WebAppAlwaysOn/"
       }
     },

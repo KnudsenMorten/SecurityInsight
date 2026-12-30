@@ -5,17 +5,17 @@ and how you stay in control.
 
 ## How an install updates itself
 
-Every install has one updater: a Container Apps job (`caj-si-updater`) that checks for an update twice a day, at 18:30
-and at 08:30 in the local time of the install's Azure region (Danish time when the region is not known). The 18:30 check
+Every install has one updater: a Container Apps job that checks for an update twice a day, at 18:30 and at 08:30 in the local time of the install's Azure region (Danish time when the region is not known). The 18:30 check
 comes before the daily pipeline (19:00 in the same time zone). The 08:30 check means a release that comes out in the
 evening is installed the next morning; it can install during working hours, and the web app is then briefly unavailable
-while it restarts. A running pipeline run is never stopped: the update waits until the run has ended. The updater reads
-the release of **its own update ring** and applies it. Nothing is pushed into your environment: the install pulls, checks
+while it restarts. A running pipeline run is never stopped: the update waits until the run has ended. There is one
+exception: a step that runs far longer than it usually does and has written nothing for hours is stopped and reported,
+and the update follows when the run has ended. A step that still shows progress is never stopped. The updater reads the
+release of **its own update ring** and applies it. Nothing is pushed into your environment: the install pulls, checks
 and applies, with its own identity. See [Releases, rings and waves](releases) for how a release travels from ring to
 ring.
 
-**Security updates of the images within 15 minutes.** A second schedule of the same updater (`caj-si-image-check`)
-asks every 15 minutes whether your ring has a newer security update of the base images. Such an update is applied at
+**Security updates of the images within 15 minutes.** A second schedule of the same updater asks every 15 minutes whether your ring has a newer security update of the base images. Such an update is applied at
 once, without stopping a run that is going. A security release from Invardia is found by this check too: it starts the
 updater at once, which waits while a pipeline runs and installs the release between two runs. Every other release
 that changes SecurityInsight's code waits for the twice-daily update, 08:30 and 18:30 local time. An update that waited
@@ -75,7 +75,7 @@ through the signed procedure, and checks the rest for drift (a warning, never a 
 | Review template changes first | A template pack that would change templates in force is staged and waits until an Admin releases it on *Template releases*, per detection method. Your own overrides are never changed. |
 | Stop feature updates (Pro) | Switch *Pro updates from Invardia* off (`SI_InvardiaUpdate_Enabled`). The updater then installs no feature release and no template pack. Security releases from Invardia are installed also when this is off; a security release brings everything released before it, also features that were held back. A hold, a release that needs a manual step and a stopped updater always win. Microsoft's security images are not part of this switch: they install in any case. Only update rings 2 and 3 get releases marked as security releases, so an install on ring 0 or 1 gets nothing while this is off. |
 | Stop the automatic licence request (Pro) | Switch *Automatic licence request* off (`SI_LicenseRequest_Auto`). |
-| Choose how early you get releases | Your install's ring (*Settings > Update ring*, or `Set-SIInstallRing`). Community: ring 2 or 3. Most installs are on ring 3 (Broad). |
+| Choose how early you get releases | Your installation's update ring. Pro: ask Invardia to change it; the ring Invardia has on record decides. Community: ring 2 or 3, with *Settings > Update ring* or `Set-SIInstallRing`. Most installs are on ring 3 (Broad). |
 | Update by hand instead | Available from SecurityInsight 3.0.2, for both editions: one published script that you run yourself. It reads the same signed manifest, makes the same checks and applies the same steps as the updater. You can then leave the updater job switched off. |
 
 An unreadable database never overrules your choice: when the updater cannot read the switches, it skips every
@@ -95,3 +95,7 @@ When a release changed engine code (not only templates, texts or the web app), t
 There is no upgrade from 2.2. The updater on this page keeps a SecurityInsight 3 install up to date; it never touches
 a 2.2 install. You install SecurityInsight 3 beside 2.2, compare the two, and switch 2.2 off when you are ready. See
 [SecurityInsight 3 beside 2.2](side-by-side) for why, and for every step.
+
+## Moving to another edition, or removing SecurityInsight
+
+See [Remove SecurityInsight](remove). It also says why you do not have to remove anything to change edition.

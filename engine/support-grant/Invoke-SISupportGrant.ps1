@@ -83,7 +83,7 @@ $report = {
     param($Event)
     # #1540 (framework SUPPORT-ACCESS-1 point 3): the session this job opened / closed, recorded in the Pro database FIRST, so
     # the extra heartbeat below already carries it in SupportSessions. Never fails the job.
-    try { $sl = Save-SISupportSessionEvent -Invoke (@($dbs.Values)[0]) -Event $Event; if ($sl) { & $say 'INFO' $sl } } catch { & $say 'INFO' ('support sessions: the record could not be written ({0})' -f $_.Exception.Message) }
+    try { $sl = Save-SISupportSessionEvent -Invoke (@($dbs.Values)[0]) -Event $Event; if ($sl) { & $say $(if ($sl -match 'WARNING|could not be written|not recorded') { 'WARN' } else { 'INFO' }) $sl } } catch { & $say 'INFO' ('support sessions: the record could not be written ({0})' -f $_.Exception.Message) }
     try {
         $hb = Start-SISupportAccessHeartbeat
         if ($hb.Started) { & $say 'INFO' ('support access: the heartbeat is sent now, so Invardia sees the change ({0})' -f $(if ($hb.Execution) { $hb.Execution } else { 'started' })) }
@@ -97,8 +97,13 @@ $change = $null
 if (Get-Command -Name Invoke-SISupportAccessAddIntake -ErrorAction SilentlyContinue) {
     $change = { param($Message, $Change) Invoke-SISupportAccessAddIntake -Message $Message -Change $Change -Invoke (@($dbs.Values)[0]) -NowUtc ([datetime]::UtcNow) -Say $say }
 }
-$r = Invoke-SISupportGrantJob -Databases $dbs -Receive $receive -Remove $remove -NowUtc $nowUtc -Say $say -Report $report -Change $change
-# one SUPPORT-CHANGE line per change request (the line Invardia reads for it)
+# framework STANDING-REPAIRS-1: a signed repair, carried out here (SI-SupportRepairAction.ps1)
+$repair = $null
+if (Get-Command -Name Invoke-SISupportRepairIntake -ErrorAction SilentlyContinue) {
+    $repair = { param($Message, $Change) Invoke-SISupportRepairIntake -Message $Message -Change $Change -Invoke (@($dbs.Values)[0]) -NowUtc ([datetime]::UtcNow) -Say $say }
+}
+$r = Invoke-SISupportGrantJob -Databases $dbs -Receive $receive -Remove $remove -NowUtc $nowUtc -Say $say -Report $report -Change $change -Repair $repair
+# one SUPPORT-CHANGE line per change request (the line Invardia reads for it), a repair's plain reason right before it
 foreach ($l in @($r.ChangeLines)) { if ($l) { Write-Host $l } }
 # THE line Invardia reads (ARM may not report the exit code) -- none for an empty queue (#1154: no request to answer)
 # SUPPORT-CHANGE-SIGNED-1: the answer to each signed request by its requestId (the sender matches its own), then THE line

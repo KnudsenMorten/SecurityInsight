@@ -1956,12 +1956,14 @@ function Invoke-SIDataMovePreRoll {
             & $say ('{0} setting(s) imported from the jobs, {1} already there{2}' -f $written, $kept, $(if ($waiting) { ('; {0} the running release does not know wait until the jobs run {1}' -f $waiting, $Release) } else { '' }))
         }
         # the ring (DATA-SI3-B011): SI_UPDATER_RING -> cfg.InstallState 'Ring', source move
-        $ringAfter = $null
+        $ringAfter = $null; $rr = $null
         if ($plan.Ring.Present -and $null -ne $plan.Ring.Ring -and $Apply -and -not $preHeld -and (Get-Command -Name Invoke-SIRecordInstallRing -ErrorAction SilentlyContinue)) {
             $rr = Invoke-SIRecordInstallRing -Store $Store -Ring $plan.Ring.Ring -RingSource move -SetBy $script:SIDataMoveBy
             if ($rr.Reason) { & $say ('update ring: {0}' -f $rr.Reason) }
         }
         try { if (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue) { $rv = Read-SIInstallRing -Store $Store; if ($rv) { $ringAfter = $rv.Ring } } } catch { $ringAfter = $null }
+        # the row holds the ring of Invardia's record: the job's old value decides nothing any more, so a difference never holds the move
+        if ($rr -and $rr.Source -ceq 'record') { $ringAfter = $plan.Ring.Ring }
         if ((-not $Apply -or $preHeld) -and $plan.Ring.Present) { $ringAfter = $plan.Ring.Ring }
         # e. the compare
         $rowsAfter = $rows

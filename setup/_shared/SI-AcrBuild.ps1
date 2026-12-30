@@ -517,7 +517,7 @@ function Get-SIAcrDigestTags {
         $url = ''
         $lk = $null; try { if ($r.Headers) { $lk = $r.Headers['Link'] } } catch { $lk = $null }
         if (((@($lk) | Where-Object { $_ }) -join ',') -match '<([^>]+)>\s*;\s*rel="?next"?') { $nx = $Matches[1]; $url = if ($nx -match '^https://') { $nx } else { 'https://{0}{1}' -f $LoginServer, $nx } }
-        if ($url -and -not $url.StartsWith(('https://{0}/' -f $LoginServer), [StringComparison]::OrdinalIgnoreCase)) { throw 'the registry''s image list points outside the registry' }
+        if ($url -and $url -notmatch ('^(?i)https://{0}(:\d+)?/' -f [regex]::Escape($LoginServer))) { throw 'the registry''s image list points outside the registry' }
     }
     if ($url) { throw 'the registry''s image list did not end' }
     [pscustomobject]@{ Found = $false; Tags = @() }

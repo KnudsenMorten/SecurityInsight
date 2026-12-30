@@ -132,11 +132,32 @@ public sealed class FindingThreadService
         }
     }
 
+    /// May somebody with this access see the finding? A finding without a department, or whose department could not be
+    /// read, is seen only by a person without a limit.
+    public static bool Sees(DepartmentAccess access, GovernanceTarget t) => access.Unrestricted || (t.DepartmentId is { } dep && access.Sees(dep));
+
+    /// <summary>
+    /// THE read of findings a person chose by their number (the bar under the lists, the task form): each one only when
+    /// it is in the collection AND the person may see it. What is left out is only a number for the caller: nothing of it
+    /// (its machine, its title) comes back, and a finding of another department reads the same as one that isn't there.
+    /// </summary>
+    public async Task<IReadOnlyList<GovernanceTarget>> ChosenAsync(SI.Management.Core.ProData.IProDataQueries q, DepartmentAccess access, string? collectionId, IEnumerable<string> ids, CancellationToken ct)
+    {
+        var list = new List<GovernanceTarget>();
+        foreach (var id in ids)
+            if ((await q.FindingAsync(collectionId, id, ct)).Data is { } d && await TargetAsync(d.Finding, ct) is var t && Sees(access, t)) list.Add(t);
+        return list;
+    }
+
+    /// The same for the signed-in person, for a page that does not hold their departments itself.
+    public async Task<IReadOnlyList<GovernanceTarget>> ChosenAsync(ClaimsPrincipal user, SI.Management.Core.ProData.IProDataQueries q, string? collectionId, IEnumerable<string> ids, CancellationToken ct) =>
+        await ChosenAsync(q, await _scope.ResolveAsync(user, ct), collectionId, ids, ct);
+
     public async Task<FindingThreadView> LoadAsync(ClaimsPrincipal user, GovernanceTarget t, string returnUrl, CancellationToken ct, bool showGovernanceForm = true)
     {
         var f = t.Finding;
         var access = await _scope.ResolveAsync(user, ct);
-        if (!access.Unrestricted && (t.DepartmentId is not { } dep || !access.Sees(dep)))
+        if (!Sees(access, t))
             return new FindingThreadView { Target = t, CollectionId = f.CollectionId, FindingId = f.FindingId, ReturnUrl = returnUrl, Visible = false,
                 HiddenWhy = "This finding is not one of your departments', so its thread and tasks are not shown." };
         var rk = t.RecommendationKey;

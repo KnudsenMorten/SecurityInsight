@@ -56,6 +56,10 @@ public interface IUpdateWindowProbe
     /// The read with the target version the updater wrote into the lock ("(to 3.1.74)"). A probe that knows no version
     /// answers its plain reading.
     async Task<UpdateWindowInfo> ReadInfoAsync(CancellationToken ct) => new(await ReadAsync(ct), "");
+
+    /// The same; <paramref name="reached"/> is called when the database answered the connection and the row is being read. A
+    /// read that then says nothing waits behind the update; one that never got there says that the database is away.
+    Task<UpdateWindowInfo> ReadInfoAsync(Action reached, CancellationToken ct) => ReadInfoAsync(ct);
 }
 
 /// No Pro database: never an update window.
@@ -101,7 +105,9 @@ public sealed class SqlUpdateWindowProbe : IUpdateWindowProbe
 
     public async Task<UpdateWindowReading> ReadAsync(CancellationToken ct) => (await ReadInfoAsync(ct)).Reading;
 
-    public async Task<UpdateWindowInfo> ReadInfoAsync(CancellationToken ct)
+    public Task<UpdateWindowInfo> ReadInfoAsync(CancellationToken ct) => ReadInfoAsync(() => { }, ct);
+
+    public async Task<UpdateWindowInfo> ReadInfoAsync(Action reached, CancellationToken ct)
     {
         SqlConnection? cn = null;
         try
@@ -115,6 +121,7 @@ public sealed class SqlUpdateWindowProbe : IUpdateWindowProbe
             if (cn is not null) await cn.DisposeAsync();
             return new(UpdateWindowReading.NotUpdating, "");
         }
+        reached();
         await using (cn)
         {
             var ms = Math.Max(250, _o.ProbeTimeoutMs);
@@ -187,14 +194,16 @@ public sealed class UpdateWindowState
         var target = "";
         try
         {
-            // bounded here too: a read that does not end within its own time (plus a second) is a locked table -- never a wait
+            // bounded here too: a read that does not end within its own time (plus a second) is a locked table -- never a wait.
+            // A connection that does not open in that time is no update: the database is away, and the page says that
             using var stop = new CancellationTokenSource();
-            var read = _probe.ReadInfoAsync(stop.Token);
+            var reached = false;
+            var read = _probe.ReadInfoAsync(() => Volatile.Write(ref reached, true), stop.Token);
             var bound = Task.Delay(Math.Max(250, _o.ProbeTimeoutMs) + 1000, stop.Token);
             if (await Task.WhenAny(read, bound) == read) { var info = await read; r = info.Reading; target = info.TargetVersion ?? ""; }
             else
             {
-                r = UpdateWindowReading.TimedOut;
+                r = Volatile.Read(ref reached) ? UpdateWindowReading.TimedOut : UpdateWindowReading.NotUpdating;
                 _ = read.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             }
             stop.Cancel();
@@ -228,9 +237,33 @@ public sealed class UpdateInProgressException : OperationCanceledException
 public static class UpdateWindowScope
 {
     private static readonly AsyncLocal<bool> Guarded = new();
+    private static readonly AsyncLocal<AwayNote?> Note = new();
     public static bool IsGuarded => Guarded.Value;
-    public static void Enter() => Guarded.Value = true;
-    public static void Exit() => Guarded.Value = false;
+    public static void Enter(HttpContext? ctx = null)
+    {
+        Guarded.Value = true;
+        // one note per request, also when the error page answers it (the request then comes by here a second time)
+        Note.Value = ctx is null ? new AwayNote() : ctx.Items[typeof(AwayNote)] as AwayNote ?? new AwayNote();
+        if (ctx is not null) ctx.Items[typeof(AwayNote)] = Note.Value;
+    }
+    public static void Exit() { Guarded.Value = false; Note.Value = null; }
+
+    internal static AwayNote? Away => Note.Value;
+
+    /// <summary>
+    /// The database could not be reached for this request. An open that fails takes many seconds (it is tried again), and a page
+    /// makes a dozen reads after each other: the ones after it fail at once, so that the person reads it soon.
+    /// </summary>
+    internal sealed class AwayNote
+    {
+        private static readonly TimeSpan For = TimeSpan.FromSeconds(15);
+        private volatile Tuple<Exception, long>? _seen;
+        public void Saw(Exception ex) => _seen = Tuple.Create(ex, System.Diagnostics.Stopwatch.GetTimestamp());
+        public void ThrowIfAway()
+        {
+            if (_seen is { } s && System.Diagnostics.Stopwatch.GetElapsedTime(s.Item2) < For) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(s.Item1).Throw();
+        }
+    }
 }
 
 /// <summary>
@@ -238,6 +271,7 @@ public static class UpdateWindowScope
 ///   * in the window: no query is sent -- <see cref="UpdateInProgressException"/> at once;
 ///   * a query that runs past <see cref="UpdateWindowOptions.QueryBudgetMs"/>: the window is checked (and again every
 ///     <see cref="UpdateWindowOptions.PollMs"/>); once it is open the query is cancelled and the request answers the notice.
+///   * after a call that could not reach the database: the calls that follow in the same request fail at once.
 /// Outside a guarded request (background work, the key ring) every call goes through exactly as before.
 /// </summary>
 public sealed class UpdateWindowSqlExecutor : ISqlExecutor
@@ -253,6 +287,9 @@ public sealed class UpdateWindowSqlExecutor : ISqlExecutor
     {
         var o = _window.Options;
         if (!o.Enabled || !UpdateWindowScope.IsGuarded) return await _inner.QueryAsync(sql, parameters, ct);
+        var note = UpdateWindowScope.Away;
+        // the line in the audit trail is always tried: who pressed what is worth the wait
+        if (sql != SI.Management.Web.Audit.SqlAuditWriter.InsertSql) note?.ThrowIfAway();
         if (await _window.IsUpdatingAsync()) throw new UpdateInProgressException();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var work = _inner.QueryAsync(sql, parameters, cts.Token);
@@ -260,7 +297,11 @@ public sealed class UpdateWindowSqlExecutor : ISqlExecutor
         while (true)
         {
             var done = await Task.WhenAny(work, Task.Delay(wait, ct));
-            if (done == work) return await work;
+            if (done == work)
+            {
+                try { return await work; }
+                catch (Exception ex) when (SI.Management.Web.Pages.ErrorModel.IsDatabaseUnreachable(ex)) { note?.Saw(ex); throw; }
+            }
             ct.ThrowIfCancellationRequested();
             if (await _window.IsUpdatingAsync())
             {
@@ -289,15 +330,22 @@ public static class UpdateWindowNotice
         return ex is AggregateException a && a.Flatten().InnerExceptions.Any(i => i is UpdateInProgressException);
     }
 
-    /// A browser opening a page (GET/HEAD asking for HTML, not a script's fetch) gets the page; everything else the API shape.
+    /// A browser that shows the answer to a person (a page opened, or a form sent; not a script's fetch) gets the page; everything
+    /// else the API shape.
     public static bool WantsPage(HttpRequest r)
     {
-        if (!HttpMethods.IsGet(r.Method) && !HttpMethods.IsHead(r.Method)) return false;
+        if (!IsRead(r) && !HttpMethods.IsPost(r.Method)) return false;
         if (string.Equals(r.Headers["X-Requested-With"], "XMLHttpRequest", StringComparison.OrdinalIgnoreCase)) return false;
         var mode = r.Headers["Sec-Fetch-Mode"].ToString();
         if (mode.Length > 0) return string.Equals(mode, "navigate", StringComparison.OrdinalIgnoreCase);
         return r.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool IsRead(HttpRequest r) => HttpMethods.IsGet(r.Method) || HttpMethods.IsHead(r.Method);
+
+    /// What somebody reads who pressed a button: nothing of it was done, or (the request had begun) that is not certain.
+    public const string NotSavedLine = "What you were saving was not saved. Save it again when the update is done.";
+    public const string LookFirstLine = "What you were saving may not have been saved. When the update is done, look first, and save it again if it is not there.";
 
     /// UPDATE-NOTICE-1 (framework, exact text): an image-only release -- a FOUR-part version (3.1.69.2; the same rule as
     /// SI-ImageOnlyRelease.ps1 / COMMUNITY-IMAGE-PATCH-1).
@@ -328,19 +376,23 @@ public static class UpdateWindowNotice
     /// The notice page. BRAND-2: the app's own stylesheets (site.css + app.css: its font stack and colour variables -- in the
     /// window the middleware answers them itself, also before sign-in: <see cref="Stylesheets"/>); the app's CSP allows no inline style, so the look lives in
     /// site.css (.update-notice).
-    public static string Page(int refreshSeconds, string? targetVersion = null, string? pathBase = null)
+    /// <paramref name="saving"/> = somebody pressed a button: what became of it, and a way back to the page; no refresh, which would
+    /// open the address of the button.
+    public static string Page(int refreshSeconds, string? targetVersion = null, string? pathBase = null, string? saving = null, string? path = null)
     {
         var enc = System.Text.Encodings.Web.HtmlEncoder.Default;
         var b = enc.Encode((pathBase ?? "").TrimEnd('/'));
         var kind = KindOf(targetVersion);
         var line = KindLine(targetVersion);
         var kindHtml = line.Length > 0 ? $"<p class=\"update-notice-kind\" data-update-kind=\"{kind}\">{enc.Encode(line)}</p>" : "";
+        var back = path is { Length: > 0 } && path[0] == '/' && !path.StartsWith("//", StringComparison.Ordinal) ? path : "/";
+        var lead = saving is null ? $"<p>{PageLine}</p>" : $"<p data-update-saving>{enc.Encode(saving)}</p><p><a href=\"{b}{enc.Encode(back)}\">Open the page again</a></p>";
         return "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             + "<meta name=\"color-scheme\" content=\"light dark\">"
-            + $"<meta http-equiv=\"refresh\" content=\"{refreshSeconds}\"><meta name=\"robots\" content=\"noindex\"><title>{Title}</title>"
+            + (saving is null ? $"<meta http-equiv=\"refresh\" content=\"{refreshSeconds}\">" : "") + "<meta name=\"robots\" content=\"noindex\"><title>" + Title + "</title>"
             + $"<link rel=\"stylesheet\" href=\"{b}/css/site.css\"><link rel=\"stylesheet\" href=\"{b}/css/app.css\"></head>"
             + "<body class=\"update-notice-page\"><header class=\"topbar update-notice-bar\"><span class=\"update-notice-brand\">SecurityInsight</span></header>"
-            + $"<main class=\"update-notice\"><h1>{Title}</h1>{kindHtml}<p>{PageLine}</p><p class=\"update-notice-later\">{LaterLine}</p></main></body></html>\n";
+            + $"<main class=\"update-notice\"><h1>{Title}</h1>{kindHtml}{lead}<p class=\"update-notice-later\">{LaterLine}</p></main></body></html>\n";
     }
 
     /// The security headers the app sets on every answer (Program.cs) -- kept across the notice's Clear().
@@ -387,7 +439,8 @@ public static class UpdateWindowNotice
         return true;
     }
 
-    public static async Task WriteAsync(HttpContext ctx, UpdateWindowOptions o, string? targetVersion = null)
+    /// <paramref name="begun"/> = the request had started its work when the update was met.
+    public static async Task WriteAsync(HttpContext ctx, UpdateWindowOptions o, string? targetVersion = null, bool begun = false)
     {
         var res = ctx.Response;
         ClearKeepingSecurityHeaders(res);
@@ -398,7 +451,8 @@ public static class UpdateWindowNotice
         if (WantsPage(ctx.Request))
         {
             res.ContentType = "text/html; charset=utf-8";
-            if (!HttpMethods.IsHead(ctx.Request.Method)) await res.WriteAsync(Page(retry, targetVersion, ctx.Request.PathBase.Value));
+            if (!HttpMethods.IsHead(ctx.Request.Method)) await res.WriteAsync(Page(retry, targetVersion, ctx.Request.PathBase.Value,
+                IsRead(ctx.Request) ? null : begun ? LookFirstLine : NotSavedLine, ctx.Request.Path.ToUriComponent()));
         }
         else
         {
@@ -449,11 +503,11 @@ public sealed class UpdateWindowMiddleware
             && await UpdateWindowNotice.WriteStylesheetAsync(ctx, _webRoot)) return;
         if (IsExcluded(ctx.Request.Path)) { await _next(ctx); return; }
         if (await _window.IsUpdatingAsync()) { await UpdateWindowNotice.WriteAsync(ctx, _window.Options, _window.TargetVersion); return; }
-        UpdateWindowScope.Enter();
+        UpdateWindowScope.Enter(ctx);
         try { await _next(ctx); }
         catch (Exception ex) when (UpdateWindowNotice.Is(ex) && !ctx.Response.HasStarted)
         {
-            await UpdateWindowNotice.WriteAsync(ctx, _window.Options, _window.TargetVersion);
+            await UpdateWindowNotice.WriteAsync(ctx, _window.Options, _window.TargetVersion, begun: true);
         }
         finally { UpdateWindowScope.Exit(); }
     }

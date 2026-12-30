@@ -36,6 +36,8 @@ public interface IFlowStore
     /// #1396: the newest run of the WHOLE pipeline (Scope 'pipeline' or 'from-step') -- never one job or stage a
     /// person ran on its own. A store without the distinction answers the newest run.
     Task<FlowRun?> LastPipelineRunAsync(CancellationToken ct) => LastRunAsync(ct);
+    /// When the oldest kept run of the whole pipeline started: since when an installation without any data has been trying.
+    Task<DateTimeOffset?> FirstPipelineStartAsync(CancellationToken ct) => Task.FromResult<DateTimeOffset?>(null);
 }
 
 public sealed class SqlFlowStore : IFlowStore
@@ -170,6 +172,17 @@ END
 
     public Task<FlowRun?> LastRunAsync(CancellationToken ct) => RunAsync(LastRunSql, ct);
     public Task<FlowRun?> LastPipelineRunAsync(CancellationToken ct) => RunAsync(LastPipelineRunSql, ct);
+
+    public const string FirstPipelineStartSql = """
+IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL
+BEGIN
+    DECLARE @q nvarchar(max) = N'SELECT MIN(StartedUtc) AS StartedUtc FROM cfg.FlowRun WHERE FlowId = N''daily'''
+        + CASE WHEN COL_LENGTH(N'cfg.FlowRun', N'Scope') IS NOT NULL THEN N' AND (Scope IS NULL OR Scope IN (N''pipeline'', N''from-step''))' ELSE N'' END + N';';
+    EXEC sp_executesql @q;
+END
+""";
+    public async Task<DateTimeOffset?> FirstPipelineStartAsync(CancellationToken ct) =>
+        (await _sql.QueryAsync(FirstPipelineStartSql, None, ct)).FirstOrDefault() is { } r ? Utc(r, "StartedUtc") : null;
 
     private async Task<FlowRun?> RunAsync(string runSql, CancellationToken ct)
     {

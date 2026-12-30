@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
+using SI.Management.Core.ProData;
 
 namespace SI.Management.Web.Navigation;
 
@@ -16,7 +17,8 @@ namespace SI.Management.Web.Navigation;
 ///   /Collection/Vulnerabilities -> Summary, view "Vulnerabilities (CVE)"
 ///   /Collection/TopFindings   -> Summary, view "Critical and High" (the most weighted risk first)
 /// A BROWSER NAVIGATION is redirected (a bookmark, a link in a mail, a typed address: the request says
-/// Sec-Fetch-Mode: navigate). A handler of the old page (an export, the value counts) and a programmatic read keep
+/// Sec-Fetch-Mode: navigate). A filter of the old page that the new one does not have is never dropped in silence: its name goes
+/// along (left=) and Summary says that it shows more than the link asked for. A handler of the old page (an export, the value counts) and a programmatic read keep
 /// answering at the old address, so an export link that is still open somewhere keeps working.
 /// </summary>
 public static class RetiredPages
@@ -33,7 +35,11 @@ public static class RetiredPages
         {
             ["c"] = "c", ["tier"] = "f.Tier", ["sev"] = "f.Severity", ["dom"] = "f.SecurityDomain", ["rep"] = "f.ReportName", ["kind"] = "f.AssetKind", ["q"] = "q",
         }),
-        ["/Summary"] = (NamedViews.SummaryPage, null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["q"] = "q", ["by"] = "by" }),
+        ["/Summary"] = (NamedViews.SummaryPage, null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["q"] = "q", ["by"] = "by", ["tier"] = "f.Tier", ["severity"] = "f.Severity", ["domain"] = "f.Domain", ["rating"] = "f.RiskRating",
+            ["category"] = "f.Category", ["subcategory"] = "f.Subcategory",
+        }),
         ["/Collection/RiskRating"] = (NamedViews.DetailedPage, "critical-high", Grid),
         ["/Collection/Mitre"] = (NamedViews.DetailedPage, "mitre", Grid),
         ["/Collection/Compliance"] = (NamedViews.DetailedPage, "compliance", Grid),
@@ -42,6 +48,20 @@ public static class RetiredPages
         ["/Collection/TopFindings"] = (NamedViews.SummaryPage, "critical-high", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["c"] = "c" }),
     };
 
+    /// The parameter that names what was left out, and the filters it may name (an old filter of the summary -> its words).
+    public const string LeftParameter = "left";
+    private static readonly IReadOnlyDictionary<string, string> Filters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["q"] = "a search", ["tier"] = "tier", ["severity"] = "severity", ["domain"] = "security domain", ["rating"] = "risk rating", ["category"] = "category",
+        ["subcategory"] = "subcategory", ["cmdb"] = "CMDB group", ["report"] = "report", ["other"] = "a column",
+    };
+
+    /// PURE. "category and CMDB group" (null = nothing we know was left out).
+    public static string? LeftOutWords(IEnumerable<string?>? left)
+    {
+        var words = (left ?? []).Select(l => l is not null && Filters.TryGetValue(l, out var w) ? w : null).Where(w => w is not null).Select(w => w!).Distinct().ToList();
+        return words.Count == 0 ? null : words.Count == 1 ? words[0] : string.Join(", ", words.Take(words.Count - 1)) + " and " + words[^1];
+    }
 
     /// The retired addresses (without "/Index").
     public static IEnumerable<string> Paths => Table.Keys;
@@ -55,11 +75,20 @@ public static class RetiredPages
         var view = t.View is null ? null : NamedViews.Find(t.Page, t.View);
         var parts = new List<string>();
         var given = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var left = new HashSet<string>(StringComparer.Ordinal);
+        var grouped = p.Equals("/Summary", StringComparison.OrdinalIgnoreCase) ? RecommendationSql.GroupingOf(query.FirstOrDefault(q => q.Key.Equals("by", StringComparison.OrdinalIgnoreCase)).Value.ToString()) : null;
         foreach (var (k, vs) in query)
         {
             var key = t.Map.TryGetValue(k, out var m) ? m : k.StartsWith("f.", StringComparison.OrdinalIgnoreCase) && ReferenceEquals(t.Map, Grid) ? k : null;
-            if (key is null) continue;
-            foreach (var v in vs) if (!string.IsNullOrWhiteSpace(v)) { parts.Add(Uri.EscapeDataString(key) + "=" + Uri.EscapeDataString(v!)); given.Add(key); }
+            if (key is not null && grouped is not null) key = SummaryKey(key, grouped);
+            if (key is null)
+            {
+                if (t.Page != NamedViews.SummaryPage || vs.All(string.IsNullOrWhiteSpace)) continue;
+                var name = k.StartsWith("f.", StringComparison.OrdinalIgnoreCase) ? "other" : Filters.ContainsKey(k) && !k.Equals("other", StringComparison.OrdinalIgnoreCase) ? k.ToLowerInvariant() : null;
+                if (name is not null && left.Add(name)) parts.Add(LeftParameter + "=" + name);
+                continue;
+            }
+            foreach (var one in vs) if (!string.IsNullOrWhiteSpace(one)) { var v = grouped is not null && k.Equals("tier", StringComparison.OrdinalIgnoreCase) ? SummaryTiers(one!) : one!; parts.Add(Uri.EscapeDataString(key) + "=" + Uri.EscapeDataString(v)); given.Add(key); }
         }
         if (view is not null)
         {
@@ -69,6 +98,20 @@ public static class RetiredPages
         }
         return NavModel.HrefOf(t.Page) + (parts.Count > 0 ? "?" + string.Join("&", parts) : "");
     }
+
+    /// The column of the grouped summary that carries a filter of the old page (null = this grouping has none): the tier a row is
+    /// on is one of its keys, the others are columns.
+    private static string? SummaryKey(string key, RecommendationSql.SummaryGroupingDef g)
+    {
+        if (!key.StartsWith("f.", StringComparison.Ordinal)) return key;
+        if (key != "f.Tier") return RecommendationSql.Grouped(g.Id).Column(key[2..]) is { Filter: not GridFilter.None } ? key : null;
+        for (var i = 0; i < g.Keys.Count; i++) if (g.Keys[i] == "Tier") return "f.K" + (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return null;
+    }
+
+    /// The old page called an asset without a tier "none".
+    private static string SummaryTiers(string v) =>
+        string.Join(ProDataFilters.ValueSeparator, v.Split(ProDataFilters.ValueSeparator).Select(t => t.Trim().Equals("none", StringComparison.OrdinalIgnoreCase) ? ProDataFilters.Unclassified : t.Trim()));
 
     /// A browser navigation to a page (not a handler, not a programmatic read).
     public static bool IsNavigation(HttpRequest r) =>

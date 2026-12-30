@@ -360,6 +360,16 @@ FROM cfg.GovernanceEntry AS e JOIN cfg.Department AS d ON d.DepartmentId = e.Dep
 WHERE e.ExemptionRequestId = @RequestId;
 """;
 
+    /// The same for many requests in one read: a request whose entries name more than one active department has none.
+    public const string RequestDepartmentsSql = """
+IF OBJECT_ID(N'cfg.GovernanceEntry') IS NOT NULL
+SELECT e.ExemptionRequestId AS RequestId, MIN(e.DepartmentId) AS DepartmentId
+FROM cfg.GovernanceEntry AS e JOIN cfg.Department AS d ON d.DepartmentId = e.DepartmentId AND d.RetiredAt IS NULL
+WHERE e.ExemptionRequestId IN (SELECT TRY_CONVERT(bigint, j.[value]) FROM OPENJSON(@RequestIds) AS j)
+GROUP BY e.ExemptionRequestId
+HAVING COUNT(DISTINCT e.DepartmentId) = 1;
+""";
+
     /// What the "check an asset" preview needs of one CI: its name, kind and platform tags (sidata.Asset / sidata.AssetTag).
     public const string AssetFactsSql = $"""
 SELECT N'asset' AS Row, a.AssetName AS A, a.AssetKind AS B, a.ResponsibilitySource AS C, d.Name AS D
@@ -513,6 +523,14 @@ WHERE sm.AssetKey = @AssetKey AND sm.CollectionId = {SI.Management.Core.ProData.
     {
         var rows = await _sql.QueryAsync(RequestDepartmentSql, new Dictionary<string, object?> { ["RequestId"] = requestId }, ct);
         return rows.Count == 1 && rows[0].Long("DepartmentId") is { } id and > 0 ? ((int)id, rows[0].Str("Name") ?? "") : null;
+    }
+
+    /// The department each of these exemption requests was raised from (one that has none is left out). Throws when it can't be read.
+    public async Task<IReadOnlyDictionary<long, int>> RequestDepartmentsAsync(IReadOnlyCollection<long> requestIds, CancellationToken ct)
+    {
+        if (requestIds.Count == 0) return new Dictionary<long, int>();
+        var rows = await _sql.QueryAsync(RequestDepartmentsSql, new Dictionary<string, object?> { ["RequestIds"] = JsonSerializer.Serialize(requestIds.Distinct()) }, ct);
+        return rows.Where(r => r.Long("RequestId") is > 0 && r.Long("DepartmentId") is > 0).ToDictionary(r => r.Long("RequestId")!.Value, r => (int)r.Long("DepartmentId")!.Value);
     }
 
     // ---- writes ---------------------------------------------------------------------------------------------------

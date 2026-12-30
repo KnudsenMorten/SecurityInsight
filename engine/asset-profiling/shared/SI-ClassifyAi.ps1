@@ -12,7 +12,8 @@
       (b) BATCHES -- up to 25 assets per request (Get-SIClassifyBatchSize), one instruction block per request.
       (c) ONLY THE DECIDING FIELDS -- AssetId, Hint, Sources, the posture-rule labels (at most 20), the cross-engine
           signals (XENG_* / EG_*) and the asset's short plain facts (at most 40, each at most 200 characters); never raw
-          Metadata, never a nested blob.
+          Metadata, never a nested blob. No name or address of a person, no secret (Test-SIClassifyPrivate); of the tags of
+          Azure only the ones on a fixed list (Test-SIClassifyTagKnown).
       (d) The instruction text says exactly that (Get-SIClassifyBatchInstruction).
     Pure helpers + the cache store; Invoke-SIClassify (stages/Invoke-Classify.ps1) wires them.
 #>
@@ -30,9 +31,31 @@ function Test-SIClassifyPlainValue {
     $false
 }
 
+function Test-SIClassifyPrivate {
+    <#
+        PURE. Does this field stay here? A TEXT whose field name is about a person (user, owner, sign-in, administrator, mail,
+        manager, created by ...) or a secret, and any text that holds an e-mail address, a DOMAIN\name or something that looks
+        like a secret. A number or a yes/no says how a thing is set up, not who somebody is, and goes along; so does the KIND
+        of an administrator or a logon (a name that ends on Type).
+    #>
+    param([string]$Name, $Value)
+    if ($Value -isnot [string]) { return $false }
+    if ($Value -match '[^\s@/:]+@[^\s@/]+\.[A-Za-z]{2,}' -or $Value -match '^[A-Za-z0-9._-]+\\[^\\\s]+$') { return $true }
+    if ($Value -match '(?i)(password|pwd|secret|accountkey|sharedaccesskey|token|[?&]sig)\s*=' -or $Value -cmatch '^eyJ[A-Za-z0-9_-]{10,}\.') { return $true }
+    if ($Name -match '(?i)password|passwd|passphrase|pwd|secret|credential|token|connection_?string|api_?key|access_?key|account_?key|shared_?key') { return $true }
+    if ($Name -match '(?i)types?$') { return $false }
+    $Name -match '(?i)user|owner(?!ship)|upn|mail|contact|person(?!al)|manager|responsible|assignee|employee|admin|logon|logged|interactiveaccount|samaccount|displayname|distinguishedname|(created|modified|changed|updated|accessed|requested)_?-?by'
+}
+
+function Test-SIClassifyTagKnown {
+    <# PURE. A tag is the customer's own text, so only a tag whose name says what the resource is or is for goes along. #>
+    param([string]$Name)
+    $Name -match '(?i)^([a-z0-9]+[ ._:-])?(env|environment|stage|app|application|service|system|solution|product|project|workload|role|function|purpose|tier|criticality|critical|priority|classification|data_?-?classification|confidentiality|compliance|zone|network|business_?-?unit|department|platform|os|version|backup|sla|dr|region|location)([ ._:-]?(name|type|level|class|tier|id))?$'
+}
+
 function Get-SIClassifyPlainMap {
-    <# PURE. The plain values of a hashtable / object (Test-SIClassifyPlainValue), key-sorted, at most -Max, keys matching -Skip left out. #>
-    param($Source, [int]$Max = 40, [string]$Skip = '(?i)raw|json|properties|blob|payload|cert|secret|key$')
+    <# PURE. The plain values of a hashtable / object (Test-SIClassifyPlainValue), key-sorted, at most -Max; keys matching -Skip and what is private (Test-SIClassifyPrivate) left out. #>
+    param($Source, [int]$Max = 40, [string]$Skip = '(?i)raw|json|properties|blob|payload|cert|secret|key$', [switch]$TagsOnly)
     $out = [ordered]@{}
     if ($null -eq $Source) { return $out }
     $pairs = if ($Source -is [System.Collections.IDictionary]) { @($Source.Keys | ForEach-Object { [pscustomobject]@{ Name = [string]$_; Value = $Source[$_] } }) }
@@ -40,7 +63,8 @@ function Get-SIClassifyPlainMap {
     foreach ($p in @($pairs | Sort-Object Name)) {
         if ($out.Count -ge $Max) { break }
         if ($Skip -and $p.Name -match $Skip) { continue }
-        if (-not (Test-SIClassifyPlainValue $p.Value)) { continue }
+        if ($TagsOnly -and -not (Test-SIClassifyTagKnown $p.Name)) { continue }
+        if (-not (Test-SIClassifyPlainValue $p.Value) -or (Test-SIClassifyPrivate -Name $p.Name -Value $p.Value)) { continue }
         $v = $p.Value
         if ($v -is [datetime]) { $v = $v.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
         elseif ($v -is [string]) { $v = $v.Trim() }
@@ -86,7 +110,7 @@ function Get-SIClassifyAiItem {
         try { $pos = $md.AZ_Posture } catch { }
         try { $tags = $md.AZ_Tags } catch { }
         if ($pos) { $p = Get-SIClassifyPlainMap -Source $pos -Max 30 -Skip ''; if ($p.Count) { $item.Posture = $p } }
-        if ($tags) { $t = Get-SIClassifyPlainMap -Source $tags -Max 15 -Skip ''; if ($t.Count) { $item.Tags = $t } }
+        if ($tags) { $t = Get-SIClassifyPlainMap -Source $tags -Max 15 -Skip '' -TagsOnly; if ($t.Count) { $item.Tags = $t } }
     }
     $item
 }
@@ -187,4 +211,86 @@ function Select-SIClassifyAnswersToKeep {
     foreach ($k in @($Read.Keys)) { if ([string]$Read[$k].at -ge $cut) { $keep[$k] = $Read[$k] } }
     foreach ($k in @($Used.Keys)) { $keep[$k] = $Used[$k] }
     $keep
+}
+
+function Get-SIClassifyLastKnown {
+    <#
+        The tier and type each queued asset had last (the last 30 days): @{ Known = queue index -> @{ Tier; Type; At }; Unread = @{ queue index }; Why }.
+        Asked only for assets the AI gave no answer for. The install's database first (sidata.Asset: the tier of the asset as the
+        data sync stored it, no type), then the profile rows in Log Analytics for those the database does not hold.
+        Found by the id their row carries (PrimaryEntityId = SI_AssetId), an Azure resource also by the id it had while only
+        Defender knew it ('eg:az:<number>'); two rows of the same run: the more important tier. A tier a person set (endpoint
+        override) is not taken, the computed one is. Unread = the queue indexes nobody could be asked about, and Why.
+    #>
+    param([Parameter(Mandatory)][string]$Engine, [Parameter(Mandatory)][object[]]$Queue)
+    $known = @{}; $of = @{}; $why = @()
+    foreach ($q in $Queue) {
+        $id = [string]$q.Record.AssetId; $md = $q.Record.Metadata
+        $ids = @($id, ($id -replace '^(?:mde|eg:dev|entra|ip):', ''))
+        if ($Engine -eq 'azure') { if ($md.AZ_NodeId) { $ids += 'eg:az:' + $md.AZ_NodeId } } else { $ids += @($md.MDE_DeviceId, $md.EG_NodeId) }
+        foreach ($i in $ids) { if ($i) { $of[([string]$i).ToLowerInvariant()] = $q.Index } }
+    }
+    $onRow = {
+        param($r)
+        $new = @{ Tier = [int]$r.Tier; Type = [string]$r.Type; At = [datetime]$r.At }; $i = $of[[string]$r.Id]; $old = $known[$i]
+        if (-not $old -or $new.At -gt $old.At -or ($new.At -eq $old.At -and $new.Tier -lt $old.Tier)) { $known[$i] = $new }
+    }
+    try {
+        if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'data-model/SI-RecordSql.ps1') }
+        $sql = New-SIRecordSqlInvoke
+        $all = @($of.Keys)
+        for ($n = 0; $sql -and $n -lt $all.Count; $n += 5000) {
+            foreach ($r in @(& $sql (Get-SIClassifyLastKnownSql) @{ ids = (ConvertTo-Json -InputObject @($all[$n..([Math]::Min($n + 5000, $all.Count) - 1)]) -Compress) } 'rows')) { if ($null -ne $r) { & $onRow $r } }
+        }
+    } catch {
+        $why += 'the database: ' + $_.Exception.Message
+        Write-Warning ('Classify: the last known tiers could not be read from the database ({0}) -- Log Analytics is asked' -f $_.Exception.Message)
+    }
+    $left = @($of.Keys | Where-Object { -not $known.ContainsKey($of[$_]) })
+    $whole = @{ Known = $known; Unread = @{}; Why = '' }
+    $unread = { $u = @{}; foreach ($q in $Queue) { if (-not $known.ContainsKey($q.Index)) { $u[$q.Index] = $true } }; @{ Known = $known; Unread = $u; Why = (($why -join '; ') -replace '\s+\|\s+', ' / ') } }
+    if (-not $left.Count) { return $whole }
+    if ([string]::IsNullOrWhiteSpace([string]$global:SI_WorkspaceResourceId)) { if ($why) { return (& $unread) }; return $whole }
+    $table = [string](Get-Variable -Scope Global -Name ('SI_{0}_TableName' -f $Engine) -ValueOnly -ErrorAction Ignore)
+    $table = if ($table) { ($table -replace '_CL$', '') + '_CL' } else { @{ endpoint = 'SI_Endpoint_Profile_CL'; azure = 'SI_Azure_Profile_CL'; identity = 'SI_Identity_Profile_CL'; publicip = 'SI_PublicIP_Profile_CL' }[$Engine] }
+    if (-not (Get-Command -Name Invoke-SIEnrichKeyedLookup -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'stages/Invoke-Enrich.ps1') }
+    if (-not (Get-Command -Name Add-SIInstallRowsFilter -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-InstallRows.ps1') }
+    if (-not (Get-Command -Name Get-SISolutionVersion -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-SolutionVersion.ps1') }
+    $what = 'The last known tier and type of the assets the AI gave no answer for'
+    $ws = Resolve-SIEnrichWorkspaceGuid -WorkspaceResourceId $global:SI_WorkspaceResourceId -What $what
+    if (-not $ws) { $why += [string]@(Get-SIEnrichIssues)[-1]; return (& $unread) }
+    $kqlOf = {
+        param($kl)
+        Add-SIInstallRowsFilter -SolutionVersion (Get-SISolutionVersion) -LookbackDays 30 -TableName $table -Query @"
+let _k = $kl;
+$table
+| where TimeGenerated > ago(30d)
+| extend _id = tolower(tostring(PrimaryEntityId)), _type = tostring(column_ifexists('$(if ($Engine -eq 'azure') { 'ServiceType' } else { 'AssetType' })', '')),
+         _tier = coalesce(toint(column_ifexists('SI_TierBeforeOverride', '')), toint(column_ifexists('Tier', int(null))))
+| where _id in (_k) and _tier between (0 .. 3)
+| where not(strcat(column_ifexists('Group', ''), ' ', tostring(column_ifexists('SI_TierClaims', ''))) contains 'last-tier-unread')
+| summarize arg_max(CollectionTime, _tier, _type) by _id
+| project Id = _id, Tier = _tier, Type = _type, At = CollectionTime
+"@
+    }
+    $read = Invoke-SIEnrichKeyedLookup -WorkspaceGuid $ws -Table $table -What $what -Keys $left -KqlOf $kqlOf -OnRow $onRow -MissingHint 'no earlier run to take the last known tier from'
+    if (-not $read.Complete) { $why += [string]@(Get-SIEnrichIssues)[-1]; return (& $unread) }
+    $whole
+}
+
+function Get-SIClassifyLastKnownSql {
+    <# PURE. Read-only: the stored tier per id (@ids = a JSON list, lower case) of the assets seen in the last 30 days. An asset whose
+       tier a person set is left out (the computed tier is only in its profile row); one id on two assets: the more important tier. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.Asset') IS NULL OR OBJECT_ID('sidata.AssetIdentifier') IS NULL BEGIN SELECT CAST(NULL AS NVARCHAR(256)) AS Id WHERE 1 = 0; RETURN; END
+SELECT k.Id, MIN(a.Tier) AS Tier, MAX(a.LastSeen) AS At
+FROM OPENJSON(@ids) WITH (Id NVARCHAR(256) '$') k
+JOIN sidata.AssetIdentifier i ON i.IdentifierValue = k.Id AND i.IdentifierType = N'SI_AssetId'
+JOIN sidata.Asset a ON a.AssetKey = i.AssetKey
+WHERE a.Tier BETWEEN 0 AND 3 AND a.LastSeen > DATEADD(day, -30, SYSUTCDATETIME())
+  AND ISNULL(CASE WHEN ISJSON(a.PropertiesJson) = 1 THEN JSON_VALUE(a.PropertiesJson, '$.SI_TierSetBy') END, N'') <> N'override'
+  AND ISNULL(a.PropertiesJson, N'') NOT LIKE N'%last-tier-unread%'
+GROUP BY k.Id;
+'@
 }

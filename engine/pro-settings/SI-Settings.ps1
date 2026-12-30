@@ -307,13 +307,17 @@ function ConvertTo-SIOrderedJson {
     <# PURE. ConvertFrom-Json output -> ordered dictionaries / lists, so a property can be set while every other key keeps its place. #>
     param([AllowNull()]$Value)
     if ($null -eq $Value) { return $null }
-    if ($Value -is [pscustomobject]) {
-        $o = [ordered]@{}; foreach ($p in $Value.PSObject.Properties) { $o[$p.Name] = ConvertTo-SIOrderedJson $p.Value }; return $o
-    }
+    # Text, numbers, dates and lists FIRST: a value that came through a pipe answers $true to -is [pscustomobject] as well, and
+    # was then written as an object with only its length -- two different lists of the same length looked the same.
+    if ($Value -is [string]) { return [string]$Value }
+    if ($Value -is [System.ValueType]) { return $Value.PSObject.BaseObject }
     if ($Value -is [System.Collections.IDictionary]) {
         $o = [ordered]@{}; foreach ($k in $Value.get_Keys()) { $o[[string]$k] = ConvertTo-SIOrderedJson $Value[$k] }; return $o
     }
-    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) { return ,@(foreach ($v in $Value) { ConvertTo-SIOrderedJson $v }) }
+    if ($Value -is [System.Collections.IEnumerable]) { return ,@(foreach ($v in $Value) { ConvertTo-SIOrderedJson $v }) }
+    if ($Value -is [pscustomobject]) {
+        $o = [ordered]@{}; foreach ($p in $Value.PSObject.Properties) { $o[$p.Name] = ConvertTo-SIOrderedJson $p.Value }; return $o
+    }
     $Value
 }
 

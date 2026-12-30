@@ -50,6 +50,7 @@ public static class ServiceNowOutputs
     public static readonly IReadOnlyList<(string Call, IReadOnlyList<string> Roles, string Why)> Roles =
     [
         ("send", ["import_set_loader", "import_transformer"], "to send rows through the Import Set API"),
+        ("readback", ["read access to every staging table"], "to see whether the rows arrived -- without it every run says that it could not check them, and a sending can stop at the staging status table"),
         ("columns", ["personalize_dictionary"], "to read the table and its columns (Verify) -- without it ServiceNow refuses with 403 \"unauthorized to access table: sys_db_object\""),
         ("mapping", ["import_admin"], "optional: to read the REST Insert Multiple column mapping (Verify)"),
     ];
@@ -341,8 +342,8 @@ public static class ServiceNowChecklist
         bool? rolesOk = f is null || latest is null ? (bool?)null
             : f.ConnectionKind == "role" || f.Role.Length > 0 ? false
             : f.ConnectionOk == true && f.ColumnsRead && f.Mapping is "name" or "label" ? true : null;
-        items.Add(new("roles", rolesOk, "The ServiceNow user SecurityInsight signs in with (or the API key's user) has the roles: " + roles + ".",
-            rolesOk == false ? "The last check was refused: " + (f!.Role.Length > 0 ? "missing " + f.Role : f.ConnectionText) : rolesOk is null ? "Verify tells whether the reads are allowed; the send role shows on the first run." : null));
+        items.Add(new("roles", rolesOk, "The ServiceNow user SecurityInsight signs in with (or the API key's user) has these roles and rights: " + roles + ".",
+            rolesOk == false ? "The last check was refused: " + (f!.Role.Length > 0 ? "missing " + f.Role : f.ConnectionText) : rolesOk is null ? "Verify tells whether the reads are allowed; the send role and the read access to the staging tables show on the first run." : "Verify does not send: whether the user may send to the staging tables and read them shows on the first run."));
         return items;
     }
 

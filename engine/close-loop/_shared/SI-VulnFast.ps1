@@ -597,6 +597,47 @@ namespace SecurityInsight.VulnFast.@@NS@@ {
             string now = (alias != null && alias.Count > 0 && alias.ContainsKey(k)) ? Str(alias[k]) : id;
             return now.Trim().ToLowerInvariant() + "|" + Str(Member(a, "Cve")).Trim().ToUpperInvariant();
         }
+        // ConvertTo-SIVulnSqlRecord over the rows of one read (each row is let go as soon as it is a record): the same fields in the
+        // same order, an empty text for no value, a time as UTC text. newMaker: New-SIVulnRowMaker -PlanFields, once per field list.
+        // null when a row is not a dictionary (then the caller does it row by row, on the rows as they were)
+        public static object[] SqlRecords(object[] rows, string[] fields, string[] onlyIfThere, Func<string[], object> newMaker) {
+            foreach (object r in rows) if (r != null && !(Base(r) is IDictionary)) return null;
+            HashSet<string> opt = new HashSet<string>(onlyIfThere, StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Maker> makers = new Dictionary<string, Maker>(StringComparer.Ordinal);
+            List<object> done = new List<object>(rows.Length);
+            for (int i = 0; i < rows.Length; i++) {
+                if (rows[i] == null) continue;
+                IDictionary d = (IDictionary)Base(rows[i]); rows[i] = null;
+                List<string> names = new List<string>(fields.Length); List<object> vals = new List<object>(fields.Length);
+                foreach (string f in fields) {
+                    bool there = d.Contains(f);
+                    if (!there && opt.Contains(f)) continue;
+                    object v = there ? Base(d[f]) : null; names.Add(f);
+                    if (v == null || v is DBNull) vals.Add("");
+                    else if (v is DateTime) {
+                        DateTime t = (DateTime)v; if (t.Kind == DateTimeKind.Unspecified) t = DateTime.SpecifyKind(t, DateTimeKind.Utc);
+                        vals.Add(t.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture));
+                    }
+                    else vals.Add(Str(v));
+                }
+                string mk = string.Join("\n", names); Maker m;
+                if (!makers.TryGetValue(mk, out m)) { m = new Maker(newMaker(names.ToArray())); makers[mk] = m; }
+                done.Add(m.Make(vals.ToArray()));
+            }
+            return done.ToArray();
+        }
+        // is one of the records stored under a previous id of its asset
+        public static bool AnyAliased(object[] actual, Hashtable alias) { if (actual != null) foreach (object a in actual) if (a != null && Aliased(a, alias)) return true; return false; }
+        // New-SIVulnSyncPlan's $actualKeyOf, $assetOf (trimmed) and the same in lower case, once for each record
+        public static string[][] RecordKeys(object[] actual, Hashtable alias) {
+            string[][] r = new string[actual.Length][];
+            for (int i = 0; i < actual.Length; i++) {
+                string id = Str(Member(actual[i], "CorrelationId")).Trim(), k = id.ToLowerInvariant();
+                string now = ((alias != null && alias.Count > 0 && alias.ContainsKey(k)) ? Str(alias[k]) : id).Trim();
+                r[i] = new string[] { AKey(actual[i], alias), now, now.ToLowerInvariant() };
+            }
+            return r;
+        }
         static bool Aliased(object a, Hashtable alias) { return alias != null && alias.Count > 0 && alias.ContainsKey(Str(Member(a, "CorrelationId")).Trim().ToLowerInvariant()); }
         static bool Keyed(object o) { return !string.IsNullOrWhiteSpace(Str(Member(o, "CorrelationId"))) && !string.IsNullOrWhiteSpace(Str(Member(o, "Cve"))); }
         // Get-SIVulnSentFieldChanges' $has + $get

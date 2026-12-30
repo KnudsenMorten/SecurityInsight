@@ -165,6 +165,7 @@ function Get-SIWaitBeatWhat {
     param([string]$Database, [string]$Mode, [string]$Sql)
     $m = if ($Mode -eq 'session') { 'a session of several statements' } elseif ($Mode) { $Mode } else { 'nonquery' }
     $s = [regex]::Replace(([string]$Sql -replace '(?m)--[^\r\n]*$', ''), '\s+', ' ').Trim()
+    $s = [regex]::Replace($s, '^/\*once\*/.*?RETURN; END;\s*', '')   # the check before a write that is stored once (Get-SIDataChunkOnceSql): the write itself is named
     $s = [regex]::Replace($s, '^(SET NOCOUNT ON;\s*)', '')
     if ($s.Length -gt 120) { $s = $s.Substring(0, 117) + '...' }
     if ($s) { return ('the database {0} ({1}): {2}' -f $Database, $m, $s) }

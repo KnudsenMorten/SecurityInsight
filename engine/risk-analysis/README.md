@@ -9,19 +9,19 @@ The `SecurityInsight_RiskAnalysis` engine reads **exactly two files** from `risk
 | `RiskAnalysis_Queries_Locked.yaml`   | Curated set, ships in repo |
 | `RiskAnalysis_Queries_Custom.yaml`   | Customer additions / overrides |
 
-**v2.2.228+** — `$global:SettingsPath` is no longer required. The engine walks up from its own `$PSScriptRoot` looking for a `risk-analysis-detection/` sibling (depth cap 6) and finds the YAMLs there. Same walk-up applies to `riskscore_weighted.schema.custom.json` (the weighted-factors config used by `Get-WeightedFactorsConfig`). Set `$global:SettingsPath` explicitly only when shipping the YAML / JSON outside the standard `SOLUTIONS/SecurityInsight/risk-analysis-detection/` layout — the launcher then honors the override.
+**v2.2.228+** — `$global:SettingsPath` is no longer required. The engine walks up from its own `$PSScriptRoot` looking for a `risk-analysis-detection/` sibling (depth cap 6) and finds the YAMLs there. Same walk-up applies to `riskscore_weighted.schema.custom.json` (the weighted-factors config used by `Get-WeightedFactorsConfig`). Set `$global:SettingsPath` explicitly only when shipping the YAML / JSON outside the standard `risk-analysis-detection/` layout — the launcher then honors the override.
 
 ## Folder layout
 
 ```
-SOLUTIONS/SecurityInsight/
+SecurityInsight/
 ├── risk-analysis-detection/                      <- the catalog the engine READS
 │   ├── RiskAnalysis_Queries_Locked.yaml     (118 reports, 4 templates -- SOURCE OF TRUTH)
 │   ├── RiskAnalysis_Queries_Dev.yaml        (developer-only, gitignored)
 │   └── RiskAnalysis_Queries_Custom.sample.yaml   (customer override, wins last)
 └── engine/risk-analysis/
     ├── Invoke-RiskAnalysis.ps1               <- the engine
-    ├── _shared/                              <- RA-*.ps1, dot-sourced in place (audit #16)
+    ├── _shared/                              <- RA-*.ps1, dot-sourced in place
     ├── tools/                                <- helpers; NONE of them rebuild the catalog
     │   ├── Build-QueriesDoc.ps1              <- generates DOCS from the catalog
     │   └── Fix-CollectionTimeWhere.ps1
@@ -29,22 +29,8 @@ SOLUTIONS/SecurityInsight/
     └── README.md
 ```
 
-🔒 **Authoring loop: edit `risk-analysis-detection/RiskAnalysis_Queries_Locked.yaml` directly.**
-It is hand-maintained and is the source of truth. Nothing generates it.
-
-**Audit #28 (2026-08-06) — the old authoring loop this README described was retired, and its inputs
-and tool deleted.** It said: *"edit Summary YAML in `_source/`, then run `Build-RiskAnalysis.ps1`
-once — it regenerates Detailed siblings and rebuilds the locked file."* That had been dead for
-months: `_source/` and the consolidator went untouched since commit `536e1405` (the v2.2.0 flatten)
-while the catalog was edited continuously. Rebuilding would have produced **264 reports instead of
-118**, dropped 57 shipped reports, added 203 that never shipped, and renamed the templates to
-`*_Bucket` — leaving the launcher's `RiskAnalysis_Summary` undefined and making the engine **throw on
-every run**.
-*(This file was doubly stale: it also described `locked/`, `custom/` and `_legacy/` folders that no
-longer exist, and named `Build-DetailedCompanions.ps1` and `Build-RiskAnalysisV22Consolidated.ps1`,
-neither of which existed. Corrected against the tree above.)*
-Recover the old inputs from git if ever needed:
-`git show 536e1405:SOLUTIONS/SecurityInsight/engine/risk-analysis/_source/`
+**Edit `risk-analysis-detection/RiskAnalysis_Queries_Locked.yaml` directly.** It is maintained by hand and is the
+source of truth. Nothing generates it.
 
 **Per-report bucket metadata** (preserves the v2.1 `UseQueryBucketing=true` pattern for heavy reports). Add a `ReportTemplate:` block on any source-yaml Report to opt in:
 

@@ -7,7 +7,7 @@ namespace SI.Management.Web.Pages;
 /// <summary>
 /// "No access", told to the visitor's actual situation and effective role (Reader / Delegated / Admin / SuperAdmin).
 /// A SuperAdmin can open every page, so a SuperAdmin here only followed a stale link and goes to the start page; so does an
-/// Admin, unless the page refused was a SuperAdmin page (Admin &gt; Access). Everyone else is told their role and what the
+/// Admin, unless the page refused was a SuperAdmin page (Policies.SuperAdminPages). Everyone else is told their role and what the
 /// page needs; only an account with no role gets the "ask for a role" text.
 /// </summary>
 public sealed class DeniedModel : PageModel
@@ -24,8 +24,13 @@ public sealed class DeniedModel : PageModel
     public string Scopes => string.Join(" | ", User.Scopes().Select(s => s.Describe()));
 
     /// The refused page was one only a SuperAdmin opens.
-    public static bool IsSuperAdminPage(string? url) =>
-        (url ?? "").Split('?')[0].TrimEnd('/').Equals("/Admin/Access", StringComparison.OrdinalIgnoreCase);
+    public static bool IsSuperAdminPage(string? url)
+    {
+        var path = (url ?? "").Split('?')[0].TrimEnd('/');
+        return Policies.SuperAdminPages.Any(p => path.Equals(p, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase)
+            || (p.EndsWith("/Index", StringComparison.Ordinal) && path.Equals(p[..^"/Index".Length], StringComparison.OrdinalIgnoreCase)));
+    }
 
     public IActionResult OnGet()
     {

@@ -296,14 +296,85 @@ function ConvertTo-SIDataModelProDocuments {
         }
         $docs[$n] = [pscustomobject]$doc
     }
+    # A line of the customer's own (a property that a source sends, made a field by an Admin) names a source that has no place
+    # in the field's order: the whole line was left out as not valid, and the field stayed empty. The source comes LAST in the
+    # order of this run, so every source that we ship with a place still goes first.
+    $catalog = $docs['field-catalog']
+    if ($catalog) {
+        $fields = @{}
+        foreach ($f in @($catalog.fields)) { if ($f -and $f.name) { $fields[[string]$f.name] = $f } }
+        foreach ($it in @($Items)) {
+            if ($null -eq $it -or [string]$it.Origin -notin 'own', 'override') { continue }
+            $s = Split-SIDataModelProKey ([string]$it.Key)
+            if (-not $s.ItemKey -or $s.Name -notlike 'mappings/*') { continue }
+            $source = $s.Name.Substring(9)
+            $f = $fields[[string](& $FromJson ([string]$it.Body)).field]
+            if ($null -eq $f -or $null -eq $f.resolution -or [string]$f.resolution.policy -ne 'authority') { continue }
+            $order = @($f.resolution.authority | Where-Object { $_ })
+            if ($order -contains $source -or ($source -in 'cmdb', 'servicenow' -and $order -contains 'cmdb_owner')) { continue }
+            $f.resolution | Add-Member -MemberType NoteProperty -Name 'authority' -Value ([object[]]@($order + $source)) -Force
+        }
+    }
     return $docs
+}
+
+function Select-SIDataModelProGoodItems {
+    <#
+    .SYNOPSIS  The items of the run without the customer's own lines that break the model. Every own line of a shipped template is
+               taken out first (an override: the shipped line in its place); when the model is good then, the own lines come
+               back in groups, a group that breaks it is halved, down to the one line.
+    .OUTPUTS   @{ Items; LeftOut = [ @{ Key; Why } ] }; $null when the model is not good without the own lines either (a template
+               publish that is half-way, a line switched off): the caller then takes whole shipped templates.
+               -ProblemsOf { param($Items) problems }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Items = @(), [Parameter(Mandatory)][string]$ShippedRoot, [Parameter(Mandatory)][scriptblock]$ToJson, [Parameter(Mandatory)][scriptblock]$ProblemsOf)
+    $own = @($Items | Where-Object { $_ -and $_.PSObject.Properties['Origin'] -and [string]$_.Origin -in 'own', 'override' })
+    if (-not $own.Count) { return $null }
+    # the shipped line of each override, from the installation; an own line of a template that is not there can not be judged
+    $shipped = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    $names = @(Get-SIDataModelProTemplateNames -DataModelRoot $ShippedRoot)
+    foreach ($n in @($own | ForEach-Object { (Split-SIDataModelProKey ([string]$_.Key)).Name } | Select-Object -Unique)) {
+        if ($names -cnotcontains $n) { continue }
+        $doc = [IO.File]::ReadAllText([IO.Path]::Combine($ShippedRoot, ($n.Replace('/', [IO.Path]::DirectorySeparatorChar) + '.locked.json'))).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        foreach ($r in (Get-SIDataModelProItems -Name $n -Document $doc)) { $shipped[[string]$r.Key] = $r.Value }
+    }
+    $own = @($own | Where-Object { $names -ccontains (Split-SIDataModelProKey ([string]$_.Key)).Name -and ([string]$_.Origin -eq 'own' -or $shipped.ContainsKey([string]$_.Key)) })
+    if (-not $own.Count) { return $null }
+    $out = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)   # the own lines that are out now
+    foreach ($o in $own) { [void]$out.Add([string]$o.Key) }
+    $with = {
+        foreach ($i in $Items) {
+            if ($null -eq $i) { continue }
+            if (-not $out.Contains([string]$i.Key)) { $i; continue }
+            if ([string]$i.Origin -eq 'override') { [pscustomobject]@{ Key = $i.Key; Body = (& $ToJson $shipped[[string]$i.Key]); SortOrder = $i.SortOrder; Origin = 'template' } }
+        }
+    }
+    if (@(& $ProblemsOf @(& $with)).Count) { return $null }
+    # the fields first: an own mapping may name an own field
+    $first = @($own | Where-Object { [string]$_.Key -like 'field-catalog*' }); $rest = @($own | Where-Object { [string]$_.Key -notlike 'field-catalog*' })
+    $todo = New-Object System.Collections.Generic.Stack[object]
+    if ($rest.Count) { $todo.Push([string[]]@($rest | ForEach-Object { [string]$_.Key })) }
+    if ($first.Count) { $todo.Push([string[]]@($first | ForEach-Object { [string]$_.Key })) }
+    $left = New-Object System.Collections.Generic.List[object]
+    while ($todo.Count) {
+        $group = [string[]]$todo.Pop()
+        foreach ($k in $group) { [void]$out.Remove($k) }
+        $bad = @(& $ProblemsOf @(& $with))
+        if (-not $bad.Count) { continue }
+        foreach ($k in $group) { [void]$out.Add($k) }
+        if ($group.Count -eq 1) { $left.Add([pscustomobject]@{ Key = $group[0]; Why = [string]$bad[0] }); continue }
+        $half = [int][Math]::Floor($group.Count / 2)
+        $todo.Push([string[]]$group[$half..($group.Count - 1)]); $todo.Push([string[]]$group[0..($half - 1)])
+    }
+    return @{ Items = @(& $with); LeftOut = $left.ToArray() }
 }
 
 function Export-SIDataModelProRoot {
     <#
     .SYNOPSIS  Writes the run's data model to <RunFolder>\data-model\<template>.locked.json and validates it.
                Templates the database does not hold (none published yet for that file) are copied from -ShippedRoot, so
-               the folder is always a whole model. A model that does not validate NEVER stops the run: the templates a
+               the folder is always a whole model. A model that does not validate NEVER stops the run: the customer's own
+               lines that break it are left out by name (Select-SIDataModelProGoodItems); is that not it, the templates a
                problem names go back to the shipped copy, and if that is not enough the whole shipped model is used -- said
                in Notes. Throws only when the SHIPPED model itself does not validate (a product defect).
     .OUTPUTS   @{ Root; Templates (written from the database); Copied (from the installation); Fallback (shipped for this run); Notes }
@@ -314,7 +385,8 @@ function Export-SIDataModelProRoot {
     foreach ($d in @($root, [IO.Path]::Combine($root, 'mappings'), [IO.Path]::Combine($root, 'outputs'), [IO.Path]::Combine($root, 'rules'))) { if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null } }
     $docs = ConvertTo-SIDataModelProDocuments -Items @($Items) -FromJson $FromJson
     $utf8 = New-Object System.Text.UTF8Encoding($false)
-    foreach ($n in $docs.Keys) { [IO.File]::WriteAllText([IO.Path]::Combine($root, ($n.Replace('/', [IO.Path]::DirectorySeparatorChar) + '.locked.json')), (& $ToJson $docs[$n]), $utf8) }
+    $write = { param($d) foreach ($n in $d.Keys) { [IO.File]::WriteAllText([IO.Path]::Combine($root, ($n.Replace('/', [IO.Path]::DirectorySeparatorChar) + '.locked.json')), (& $ToJson $d[$n]), $utf8) } }
+    & $write $docs
     $copied = New-Object System.Collections.Generic.List[string]
     foreach ($n in (Get-SIDataModelProTemplateNames -DataModelRoot $ShippedRoot)) {
         if ($docs.Contains($n)) { continue }
@@ -327,6 +399,16 @@ function Export-SIDataModelProRoot {
     $problems = & $check
     $notes = New-Object System.Collections.Generic.List[string]; $fallback = New-Object System.Collections.Generic.List[string]
     $shippedNames = @(Get-SIDataModelProTemplateNames -DataModelRoot $ShippedRoot)
+    # Step 0: one own line that breaks the model takes only itself along, never the other own lines of that template.
+    if ($problems.Count) {
+        $good = Select-SIDataModelProGoodItems -Items @($Items) -ShippedRoot $ShippedRoot -ToJson $ToJson -ProblemsOf { param($Set) & $write (ConvertTo-SIDataModelProDocuments -Items @($Set) -FromJson $FromJson); & $check }
+        if ($good) {
+            $docs = ConvertTo-SIDataModelProDocuments -Items @($good.Items) -FromJson $FromJson
+            & $write $docs
+            $problems = & $check
+            if (-not $problems.Count) { foreach ($l in $good.LeftOut) { $notes.Add(('datamodel/{0}: your change does not validate ({1}) -- it is left out of this run; your other data-model changes count. Correct it on the web app' -f $l.Key, $l.Why)) } }
+        } else { & $write $docs; $problems = & $check }
+    }
     # A SETTINGS PROBLEM NEVER STOPS THE RUN (owner, ring 1 2026-10-10: a run that read the settings database while the
     # template publish was half-way -- the field catalog partly written, its mappings not yet -- stopped the whole pipeline
     # with "unknown field" x471). Step 1: every template from the database a problem names goes back to the shipped copy

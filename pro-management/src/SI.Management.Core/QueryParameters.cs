@@ -11,6 +11,8 @@ public static partial class QueryParameters
     public const int MaxTop = 100;
     /// The longest ranking a page may ask for (every exposed asset of one tier, with its estate rank).
     public const int MaxRanked = 5000;
+    /// The same for the tier 0 assets when the first MaxRanked are all tier 0 (EstateQueriesExtensions.Tier0RankedAsync).
+    public const int MaxRankedTier0 = 100_000;
     public const int MaxDays = 365;
     public const int MaxWeeks = 104;
     public const int MaxNameOrIdLength = 400;
@@ -29,7 +31,7 @@ public static partial class QueryParameters
     private static partial Regex EditionPattern();
 
     public static int Top(int top) => Bounded(top, 1, MaxTop, nameof(top));
-    public static int Ranked(int max) => Bounded(max, 1, MaxRanked, nameof(max));
+    public static int Ranked(int max) => Bounded(max, 1, MaxRankedTier0, nameof(max));
     public static int Days(int days) => Bounded(days, 1, MaxDays, nameof(days));
     public static int Weeks(int weeks) => Bounded(weeks, 1, MaxWeeks, nameof(weeks));
     public static int HistoryRows(int rows) => Bounded(rows, 1, MaxHistoryRows, nameof(rows));

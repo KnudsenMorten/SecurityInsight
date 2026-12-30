@@ -26,7 +26,9 @@ function Get-SISchemaNodeLabels {
     param()
 
     $kql = 'ExposureGraphNodes | distinct NodeLabel | order by NodeLabel asc'
-    @(Invoke-SIHuntingQuery -Query $kql -QueryEngine DefenderGraph) | ForEach-Object { [string]$_.NodeLabel }
+    # a tenant without Defender advanced hunting has none; any other failed read stops the sweep (never "no labels")
+    try { @(Invoke-SIHuntingQuery -Query $kql -QueryEngine DefenderGraph) | ForEach-Object { [string]$_.NodeLabel } }
+    catch { if (Test-SIHuntingUnread -Message $_.Exception.Message) { throw } }
 }
 
 function Get-SISchemaPropertiesPerLabel {
@@ -48,7 +50,8 @@ ExposureGraphNodes
 | take $SamplePerLabel
 | project NodePropertiesJson = tostring(NodeProperties)
 "@
-        $rows = @(Invoke-SIHuntingQuery -Query $sampleKql -QueryEngine DefenderGraph)
+        try { $rows = @(Invoke-SIHuntingQuery -Query $sampleKql -QueryEngine DefenderGraph) }
+        catch { Write-SIWarn ("the properties of '{0}' could not be read -- {1}. They are not known this time, not gone." -f $lbl, $_.Exception.Message); continue }
         $paths = New-Object System.Collections.Generic.HashSet[string]
         foreach ($r in $rows) {
             if ([string]::IsNullOrWhiteSpace($r.NodePropertiesJson)) { continue }
@@ -106,7 +109,9 @@ function Get-SISchemaEdgeTriples {
     param([int]$SamplePerEdge = 1000)
 
     # First, enumerate all distinct edge labels.
-    $edgeLabels = @(Invoke-SIHuntingQuery -Query 'ExposureGraphEdges | distinct EdgeLabel | order by EdgeLabel asc' -QueryEngine DefenderGraph) | ForEach-Object { [string]$_.EdgeLabel }
+    $edgeLabels = @()
+    try { $edgeLabels = @(@(Invoke-SIHuntingQuery -Query 'ExposureGraphEdges | distinct EdgeLabel | order by EdgeLabel asc' -QueryEngine DefenderGraph) | ForEach-Object { [string]$_.EdgeLabel }) }
+    catch { if (Test-SIHuntingUnread -Message $_.Exception.Message) { throw } }
 
     $triples = @{}
     foreach ($el in $edgeLabels) {
@@ -118,7 +123,8 @@ ExposureGraphEdges
 | summarize Count = count() by SourceNodeLabel, EdgeLabel, TargetNodeLabel
 | order by Count desc
 "@
-        $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine DefenderGraph)
+        try { $rows = @(Invoke-SIHuntingQuery -Query $kql -QueryEngine DefenderGraph) }
+        catch { Write-SIWarn ("the connections of type '{0}' could not be read -- {1}. They are not known this time, not gone." -f $el, $_.Exception.Message); continue }
         if ($rows.Count -gt 0) {
             $triples[$el] = $rows | ForEach-Object {
                 @{
@@ -159,7 +165,7 @@ function Get-SISchemaHuntingTableColumns {
                 @{ Name = [string]$_.ColumnName; Type = [string]$_.ColumnType }
             }
             if ($cols.Count -gt 0) { $byTable[$t] = $cols }
-        } catch { }
+        } catch { if (Test-SIHuntingUnread -Message $_.Exception.Message) { Write-SIWarn ("the columns of table '{0}' could not be read -- {1}. They are not known this time, not gone." -f $t, $_.Exception.Message) } }
     }
     $byTable
 }

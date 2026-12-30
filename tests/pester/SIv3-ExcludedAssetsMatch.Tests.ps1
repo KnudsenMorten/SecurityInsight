@@ -14,6 +14,7 @@
         totals and in the CI build's merge totals alike; its score stays; a closed finding and a retired CI as before (W6).
     PURE, and REAL SQL (SI_TEST_LOCALSQL) for the totals.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }

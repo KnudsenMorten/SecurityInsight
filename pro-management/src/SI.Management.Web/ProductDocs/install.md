@@ -44,9 +44,9 @@ SecurityInsight says so per source and report; it is never shown as a clean esta
 The reads from Defender XDR (advanced hunting) need at least one of these Defender products in your tenant.
 
 **Cost (estimate, list prices).** The two databases run on the Standard tier. A new install sizes the SecurityInsight
-database to your tenant (S2 for a small tenant, S3 otherwise) and the identity ledger at S0. Add the web app (one replica
-always on), the Container Apps jobs and Log Analytics ingestion, which grows with the number of assets. A size you set
-yourself always stays, except that a job that ran out of memory is raised one step.
+database to your tenant (S2 for a small tenant, S3 otherwise) and the identity ledger at S0. Add the web app, which runs on demand by default (it stops when nobody uses it and starts on the first visit, which
+lowers your cost), the Container Apps jobs and Log Analytics ingestion, which grows with the number of assets. A size
+you set yourself always stays, except that a job that ran out of memory is raised one step.
 
 ## 1. Answer the wizard
 
@@ -60,7 +60,7 @@ The wizard asks seven short pages of questions. It never asks for a password or 
 | **Reports by e-mail** | Whether to mail the Risk Analysis reports, the recipients, and how mail is sent: a shared mailbox (recommended) or your own SMTP relay. |
 | **Database and web app** | The region for the database. Whether to install the web app, and whether it is reachable from the internet behind Entra sign-in or from your network only. The web app administrators. The install's update ring. Whether asset tagging may write tags (it runs as its own identity and only reports what it would tag until you also switch writing on in the web app). |
 | **SecurityInsight Pro** | Pro only: your ServiceNow instance URL (optional). |
-| **Invardia support** | Whether Invardia Support may help you, and at which level: *Troubleshoot* (read only) or *Setup* (can also repair). Empty = no support access. See [Support access](support-access). |
+| **Invardia support** | Whether Invardia Support may help you, and at which level: *Troubleshoot* (find out what is wrong) or *Setup* (can also repair). Empty = no support access. A third level, *Read only*, can be chosen in Invardia's customer portal. See [Support access](support-access). |
 
 **Tip.** If you choose *From the internet*, add a Conditional Access policy for the SecurityInsight enterprise
 application.
@@ -100,8 +100,12 @@ TLS your firewall inspects or drops.
 
 | From subnet | Hosts (TCP 443 unless noted) | Azure service tags |
 |---|---|---|
-| The apps subnet (snet-si-apps): SecurityInsight's jobs, web app and MCP server | mcr.microsoft.com, *.data.mcr.microsoft.com, login.microsoftonline.com, *.login.microsoft.com, management.azure.com, graph.microsoft.com, api.securitycenter.microsoft.com, api.security.microsoft.com, api.loganalytics.io, *.ods.opinsights.azure.com, *.ingest.monitor.azure.com, api.msrc.microsoft.com, invardia.com, portal.invardia.com. Only when you use them: api.shodan.io, your Azure OpenAI resource, your ServiceNow instance | AzureActiveDirectory, AzureResourceManager, AzureMonitor, MicrosoftContainerRegistry, AzureFrontDoor.FirstParty |
+| The apps subnet (snet-si-apps): SecurityInsight's jobs, web app and MCP server | mcr.microsoft.com, *.data.mcr.microsoft.com, login.microsoftonline.com, *.login.microsoft.com, management.azure.com, graph.microsoft.com, api.securitycenter.microsoft.com, api.security.microsoft.com, api.securityplatform.microsoft.com (when the Microsoft Sentinel data lake is used), outlook.office365.com (the button Set up mail), api.loganalytics.io, *.ods.opinsights.azure.com, *.ingest.monitor.azure.com, api.msrc.microsoft.com, invardia.com, portal.invardia.com. Only when you use them: api.shodan.io, your Azure OpenAI resource, your ServiceNow instance | AzureActiveDirectory, AzureResourceManager, AzureMonitor, MicrosoftContainerRegistry, AzureFrontDoor.FirstParty |
 | The endpoints subnet (snet-si-endpoints): the private endpoints and the registry's image builds | mcr.microsoft.com, *.data.mcr.microsoft.com, api.nuget.org; archive.ubuntu.com and security.ubuntu.com (HTTP, TCP 80) | AzureKeyVault, Storage, EventHub, AzureActiveDirectory, AzureMonitor (TCP 443 and 12000) |
+
+**Community only.** The installer and the updater also download the release from GitHub: allow `github.com` and
+`release-assets.githubusercontent.com`. `objects.githubusercontent.com` is the older name of the second host; allow it
+too when your firewall lists hosts one by one.
 
 DNS: SecurityInsight's database, Key Vault, storage and registry resolve to their private addresses through the private
 DNS zones the install lists. Every other host resolves publicly.
@@ -197,3 +201,7 @@ a check failed, and 3 when the wizard's answers are not valid.
 
 There is no upgrade from 2.2. You install SecurityInsight 3 beside 2.2, in its own resource group, and switch 2.2 off
 when you are ready. See [SecurityInsight 3 beside 2.2](side-by-side).
+
+## If you want to remove it again
+
+You can remove SecurityInsight at any time. See [Remove SecurityInsight](remove).

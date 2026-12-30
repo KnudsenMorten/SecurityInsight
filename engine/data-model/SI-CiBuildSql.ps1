@@ -99,7 +99,9 @@ if (-not (Get-Command -Name Get-SICiCutoffRetireSql -ErrorAction SilentlyContinu
 # unless another source still sees it or a live Active Directory account is linked. The same version: the customer's correlation
 # decisions (never-merge, force-merge, pin-id) reach the CI build, so the map and the CIs agree, and a split CI's moved findings are
 # never read as fixed. Both ship in one release, so ONE bump (14 -> 15) rebuilds every CI once. CIs come out different.
-$script:SICiBuildVersion = 15
+# Version 16 (2026-12-29): a list with exactly one item keeps the form of a list on the CI:
+# CIs come out different, so every CI is rebuilt once.
+$script:SICiBuildVersion = 16
 # The three context lanes merged on si-v3 (2026-10-11): the logic hash is set once for the combined code.
 # 2026-10-12: the build's last write fills the columns the CI views read (Pro) -- no CI comes out different, so the hash is
 # re-baselined and the version stays 7. (Same day: a failure of that step is said at INFO, never as a warning of the build.)
@@ -202,7 +204,36 @@ $script:SICiBuildVersion = 15
 # writer in batch order -- every CI is the same with one lane and with three (SIv3-CiBuildLanes): re-baselined, version unchanged.
 # 2026-12-28: the two statements that name a merged CI's survivor also set UpdatedAt (the mark by which the pages' copy takes a
 # CI's document) -- no CI comes out different: re-baselined, version unchanged.
-$script:SICiBuildLogicHash = 'c45bfb5020a0a3ae563b2020d005ca1a68a68bed2352f4e5c01b4c0428dec3d0'
+# 2026-12-29: the asset-tagging rules load the YAML reader themselves, and a switch that can't be read leaves its rule unused (the build
+# in the container had the reader already, so no CI comes out different there): re-baselined, version unchanged. The baseline also takes in
+# the changes of the same day to what retires and which relations end, which had not renewed it.
+# 2026-12-29 (the join of 3.1.132): a record of which the id is too long is stored under a fingerprint of it, also where a retiring CI
+# looks for its records (such a record never became a CI before, so no CI that is there comes out different); and the rule for a domain
+# controller by its name does not count on a clock or a switch -- the rules are part of the build fingerprint, so its CIs are built again
+# without a new version: re-baselined, version unchanged.
+# 2026-12-29 (the same join): a CMDB or a list of services that could not be read whole leaves every CI the values it had -- with a good
+# read every CI comes out as before: re-baselined, version unchanged.
+# 2026-12-29 (never on incomplete data): what retires a CI and what ends a relation wait for a whole read of the sources. Both are
+# judged over EVERY CI at the end of each build (Get-SICiRetireSql, the relation step), never per rebuilt CI, and a CI that is built
+# from the same records comes out the same; a CI retired before is not taken back. So no full rebuild: re-baselined, version 15.
+# 2026-12-29 (the same join): a service model or an own rule file with a mistake in it leaves the last good one in use -- with files that can
+# be read every CI comes out as before: re-baselined, version unchanged.
+# 2026-12-29 (the same join, group 1): an asset without a tier says in its explanation when only its name looks like a domain controller; a
+# tag that a resource sets itself wins from the inherited one (settled when the record is stored, so a changed record builds its CI again);
+# roles that could not be read keep what was known. No tier or type comes out different from the same records: re-baselined, version unchanged.
+# 2026-12-29 (the same join, group 2): a yes or no that no source gave is named as not known beside the risk, and the sources that say no to a
+# yes are kept beside it. No risk factor, score, tier or type comes out different from the same records; an asset that does not change shows the
+# new explanation when it is built next: re-baselined, version unchanged.
+# 2026-12-29 (the same join, group 2): an Entra role or an application permission that the tier lists do not name gives tier 2. This is a rule, and the
+# rules are part of the build fingerprint: the CIs are built again without a new version. Re-baselined, version unchanged.
+# 2026-12-29 (3.1.132): the end of a run also retires the last assets of a source that is proven empty (Get-SICiRetireSql)
+# what a build writes for an asset is the same: the version stays 15
+# 2026-12-30: a field that the catalog calls one object (shape) keeps that form. Version 16 is not released yet and rebuilds every CI: version unchanged.
+# 2026-12-30: the ids of the management groups go to SI_CI_CL too, only for the CIs that have them. The CI itself is the same: version unchanged.
+# 2026-12-30: a role or permission that is not known gets a claim of its own, and a row with a new column goes exactly once more. Version 16 is not released yet and rebuilds every CI: version unchanged.
+# 2026-12-30: an app whose permissions gave no answer goes to SI_CI_CL with a mark of its own, only while that is so. The CI itself is the same: version unchanged.
+# 2026-12-30 (3.1.135): the mark that an exposure was not read goes to SI_CI_CL, also from a list of one; a list with one item stays a list. Version 16 rebuilds every CI at a customer: version unchanged.
+$script:SICiBuildLogicHash = 'becf74aa768d750b3c45b81744a01710b3062315a11fbc11906800d50b86808d'
 # a CI's fields that change without the CI changing (left out of its content hash)
 # (#406 si_not_seen_days: the days since a not seen / retired CI was last seen -- it grows every day by itself)
 $script:SICiVolatileFields = @('si_collection_time', 'si_run_id', 'si_days_inactive', 'si_ci_action', 'si_last_seen', 'si_field_sources', 'si_not_seen_days')
@@ -297,8 +328,15 @@ $script:SICiPostFields = @('si_ci_id', 'si_class', 'si_asset_name', 'si_tier', '
     # rc14 (#636): a public IP's first Shodan banner -- the source first-seen of its findings; every report row reads it from
     # SI_CI_CL (RA-CiContext.ps1), so it is posted (it was database only, and every row read it empty)
     'si_banner_first_seen')
+# POSTED ONLY WHERE THE CI HAS A VALUE: such a field is in the full row of the CIs that have it and in no other row, and it is not
+# part of the column contract below. So adding one posts only those CIs again, never every person, app and device. A new column
+# takes Azure a while to store: the rows sent until then are marked as sent too early (Get-SICiPostHeldMark), and one build after
+# that time sends them exactly once more (Get-SICiPostHold). The management groups above a subscription: a role on one of them reaches the resource (Risk Analysis). An app
+# whose permissions gave no answer: Risk Analysis keeps it in as not known. A machine of which it could not be read whether it is open to
+# the internet: only that mark goes (ConvertTo-SICiPostRow), the detail itself stays in the database
+$script:SICiPostWhereKnownFields = @('si_management_group_id_path', 'si_permissions_not_read', 'si_internet_exposed_detail')
 # EVERY CI FIELD OF THE FIELD CATALOG IS ACCOUNTED FOR (tests/pester/SIv3-CiPostContract.Tests.ps1): it is posted
-# ($script:SICiPostFields), or it is one of the two lists below -- so a field added to the catalog cannot silently be a
+# ($script:SICiPostFields, $script:SICiPostWhereKnownFields), or it is one of the two lists below -- so a field added to the catalog cannot silently be a
 # column that no row fills.
 #   NEVER in a full row: a value that changes every build without the CI changing (the full row would be posted every
 #   build), or that every row already carries (collection time, last seen), or the per-field provenance document.
@@ -306,6 +344,7 @@ $script:SICiPostNever = @('si_collection_time', 'si_last_seen', 'si_run_id', 'si
 #   DATABASE ONLY: detail the web app, the exports and the connectors read from the CI in the database (sidata.Ci) -- the
 #   lists (installed software, child resources, certificates ...), the ids behind a posted name, and the summaries. A Log
 #   Analytics table holds 500 columns at most; move a field up into the posted list when a report or a person needs it there.
+#   (si_internet_exposed_detail: its content stays here; only its mark 'not read' is posted, see above)
 $script:SICiPostDatabaseOnly = @(
     # #406 the lifecycle's evidence (since when, and why) -- the web app's CI page; si_lifecycle itself is posted
     'si_lifecycle_since', 'si_lifecycle_reason',
@@ -317,7 +356,7 @@ $script:SICiPostDatabaseOnly = @(
     'si_admin_logons_30d', 'si_admin_logon_accounts', 'si_is_production', 'si_handles_sensitive_data', 'si_data_classification_labels',
     'si_internet_exposure_reasons', 'si_internet_exposure_cidrs', 'si_waf_enabled', 'si_nsg_open_rdp', 'si_nsg_open_ssh', 'si_child_resources',
     'si_disks', 'si_network_interfaces', 'si_public_ip_addresses', 'si_subnets', 'si_sql_databases', 'si_sql_firewall_rules', 'si_ai_deployments',
-    'si_management_group_id_path', 'si_encryption_at_host', 'si_vm_security_type', 'si_secure_boot', 'si_vtpm_enabled', 'si_patch_mode',
+    'si_encryption_at_host', 'si_vm_security_type', 'si_secure_boot', 'si_vtpm_enabled', 'si_patch_mode',
     'si_power_state', 'si_vm_size', 'si_soft_delete_enabled', 'si_purge_protection', 'si_rbac_authorization', 'si_entra_only_auth',
     'si_cross_tenant_replication', 'si_sftp_enabled', 'si_local_users_enabled', 'si_private_endpoint_count', 'si_arc_status',
     'si_arc_last_status_change', 'si_arc_agent_version', 'si_ama_extension', 'si_disk_encryption', 'si_backup_last_status', 'si_backup_last_time',
@@ -373,14 +412,43 @@ function Get-SICiPostContractHash {
 
 function Test-SICiPostGainedColumns {
     <# True when THIS process added columns to SI_CI_CL (the ingest's run cache: a table whose new columns it checked) --
-       the rows posted while Azure starts storing a new column lose its values. Never throws. #>
+       the rows posted while Azure starts storing a new column lose its values. Never throws. Columns that only the CIs with a
+       value carry ($script:SICiPostWhereKnownFields) don't count: those CIs are sent again by themselves (Get-SICiPostHold). #>
     param([string]$Table = 'SI_CI')
     try {
         if (-not (Get-Command -Name Get-SILogIngestRunCache -ErrorAction SilentlyContinue)) { return $false }
         $rc = Get-SILogIngestRunCache
         if ($null -eq $rc -or -not ($rc.ConfirmedTables -is [hashtable])) { return $false }
-        return [bool]$rc.ConfirmedTables.ContainsKey(($Table -replace '_CL$', '').ToLowerInvariant())
+        $tk = ($Table -replace '_CL$', '').ToLowerInvariant()
+        if (-not $rc.ConfirmedTables.ContainsKey($tk)) { return $false }
+        $names = @(if ($rc.GainedColumns -is [hashtable]) { $rc.GainedColumns[$tk] | Where-Object { $_ } })
+        return ($names.Count -eq 0 -or @($names | Where-Object { $script:SICiPostWhereKnownFields -notcontains $_ }).Count -gt 0)
     } catch { return $false }
+}
+
+# how long rows with a new column stay unmarked after the first one was sent (Azure takes up to about 45 minutes to store it)
+$script:SICiPostHoldMinutes = 60
+
+function Get-SICiPostHold {
+    <#
+        PURE. A batch's rows for SI_CI_CL -> whether Azure may still be starting to store a field of $script:SICiPostWhereKnownFields
+        (Hold): then the rows with such a field are marked as sent too early (Get-SICiPostHeldMark), not as posted.
+        -State: the build state value 'PostWhereKnown' ('<the fields sent so far>|<when the last of them was sent for the first time>'),
+        so it holds for a build that carries on after a stopped one too. A field that was not sent before starts the time again. Such a row is sent again by the first build after the hold, and by none before it
+        (Select-SICiPostRows -Hold); no build starts for it.
+        Returns @{ State (the value to store before the rows go; '' = nothing to store); Hold; CiIds (the CIs with such a field) }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [AllowEmptyString()][AllowNull()][string]$State = '', [datetime]$Now = [datetime]::UtcNow)
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); $has = @{}
+    foreach ($x in $Rows) { if ($null -eq $x) { continue }; foreach ($f in $script:SICiPostWhereKnownFields) { if ($x.PSObject.Properties[$f]) { [void]$ids.Add([string]$x.si_ci_id); $has[$f] = $true } } }
+    $r = [pscustomobject]@{ State = ''; Hold = $false; CiIds = $ids }
+    $was = ([string]$State) -split '\|', 2
+    $since = $null; if ($was.Count -eq 2) { $since = ConvertTo-SIUtcOrNull $was[1] }
+    $sent = @(if ($null -ne $since) { $was[0] -split ',' }); $new = @($has.Keys | Where-Object { $sent -notcontains $_ })
+    if ($null -eq $since -and $ids.Count -eq 0) { return $r }
+    if ($new.Count) { $since = $Now.ToUniversalTime(); $r.State = '{0}|{1}' -f (@($script:SICiPostWhereKnownFields | Where-Object { $has[$_] -or $sent -contains $_ }) -join ','), $since.ToString('o') }
+    $r.Hold = ($Now.ToUniversalTime() - $since).TotalMinutes -lt $script:SICiPostHoldMinutes
+    $r
 }
 
 function Get-SICiGroupingStepSql {
@@ -871,7 +939,13 @@ function ConvertFrom-SICiStoredRecord {
     $c = Get-SIItemValue $Row 'Complete'; if ($null -ne $c) { $rec | Add-Member -NotePropertyName 'si_collection_complete' -NotePropertyValue ([bool]$c) -Force }
     $sl = & $utc (Get-SIItemValue $Row 'SourceLastSeen')
     if ($sl) { $rec | Add-Member -NotePropertyName 'si_source_last_seen' -NotePropertyValue $sl -Force }
-    $rk = [string](Get-SIItemValue $Row 'RecordKey'); if ($rk) { $rec | Add-Member -NotePropertyName 'si_record_key' -NotePropertyValue $rk -Force }
+    $rk = [string](Get-SIItemValue $Row 'RecordKey')
+    if ($rk) {
+        # stored under a fingerprint (Get-SIRecordStoredKey): the whole key goes along, the CI's link shows the real id
+        $whole = [string](Get-SIItemValue $rec 'si_record_key')
+        if ($whole -and $rk -match '^[^:]*:sha256:[0-9a-f]{64}$' -and $whole -ne $rk) { $rec | Add-Member -NotePropertyName 'si_record_key_whole' -NotePropertyValue $whole -Force }
+        $rec | Add-Member -NotePropertyName 'si_record_key' -NotePropertyValue $rk -Force
+    }
     $rec
 }
 
@@ -909,6 +983,17 @@ function ConvertTo-SICiPostRow {
                         matched = @(foreach ($mm in @(Get-SIItemValue $x 'matched')) { if ($mm) { [string]$mm } }) } })
         }
         $r[$f] = ConvertTo-SILogValue $v
+    }
+    # only where the CI has a value: a CI without one keeps the row, and so the hash, it had
+    foreach ($f in $script:SICiPostWhereKnownFields) {
+        if (-not $Ci.Contains($f) -or [string]::IsNullOrWhiteSpace([string]@($Ci[$f])[0])) { continue }   # (the first item: a list of one object is empty as text)
+        if ($f -eq 'si_internet_exposed_detail') {
+            # only that it was not read; the addresses and ports stay in the database. One object, or a list of one
+            $d = @($Ci[$f])[0]
+            if ([string](Get-SIItemValue $d 'NotRead') -eq 'True' -and [string]$Ci['si_internet_exposed'] -ne 'True') { $r[$f] = [ordered]@{ NotRead = $true } }
+            continue
+        }
+        $r[$f] = ConvertTo-SILogValue $Ci[$f]
     }
     # #464: the catalog's per-CI factor columns -- si_rf_<id> (true / false) and si_rf_count -- when the CI build set them
     foreach ($k in @($Ci.Keys)) { if ([string]$k -like 'si_rf_*') { $r[[string]$k] = ConvertTo-SILogValue $Ci[$k] } }
@@ -978,7 +1063,9 @@ function ConvertTo-SICiSqlItems {
             })
         foreach ($l in @($c['si_linked_objects'])) {
             if ($null -eq $l -or -not $l.id) { continue }
-            $links.Add([ordered]@{ CiId = $id; Provider = [string]$l.provider; RecordType = [string]$l.type; NativeId = [string]$l.id; IsPrimary = $(if ($l.primary -eq $true) { 1 } else { 0 }); State = [string]$l.state; LastSeen = (& $iso $l.last_seen) })
+            # the column holds 450 characters: a longer id is its record's fingerprint, never the first 450 of it (two ids can share those)
+            $nid = [string]$l.id; if ($nid.Length -gt 450 -and $l.record_key) { $nid = ([string]$l.record_key).Substring(([string]$l.record_key).IndexOf(':') + 1) }
+            $links.Add([ordered]@{ CiId = $id; Provider = [string]$l.provider; RecordType = [string]$l.type; NativeId = $nid; IsPrimary = $(if ($l.primary -eq $true) { 1 } else { 0 }); State = [string]$l.state; LastSeen = (& $iso $l.last_seen) })
             if ($l.record_key -and [string]$storedRec[[string]$l.record_key] -ne $id) { $map.Add([ordered]@{ RecordKey = [string]$l.record_key; CiId = $id }) }
         }
         }
@@ -1150,16 +1237,25 @@ SELECT Value FROM sidata.CiBuildState WHERE Name = @name;
 '@
 }
 
+function Get-SICiPostHeldMark {
+    <# PURE. What is stored as the posted hash of a row that was sent while Azure may not have stored its new column yet: its hash
+       without the last byte. So it is not the row's hash (it goes once more), and it still says WHICH content was sent. #>
+    param([Parameter(Mandatory)][string]$Hash)
+    $Hash.Substring(0, $Hash.Length - 2)
+}
+
 function Select-SICiPostRows {
     <#
         PURE. Which CIs of a batch go to SI_CI_CL: every one when -Full, else only those whose posted-content hash differs
-        from the one stored (never posted = differs). Returns the post items to send.
+        from the one stored (never posted = differs). -Hold (Get-SICiPostHold): what was sent with the new column a short while
+        ago (Get-SICiPostHeldMark) waits until that is over, unless its content changed. Returns the post items to send.
     #>
-    param([AllowEmptyCollection()][object[]]$Post = @(), [hashtable]$PostedHash = @{}, [switch]$Full)
+    param([AllowEmptyCollection()][object[]]$Post = @(), [hashtable]$PostedHash = @{}, [switch]$Full, [switch]$Hold)
     foreach ($p in $Post) {
         if ($null -eq $p) { continue }
         if ($Full) { $p; continue }
         $h = $PostedHash[[string]$p.CiId]
+        if ($Hold -and $h -and [string]$h -eq (Get-SICiPostHeldMark -Hash ([string]$p.Hash))) { continue }
         if (-not $h -or ([string]$h).ToUpperInvariant() -ne ([string]$p.Hash).ToUpperInvariant()) { $p }
     }
 }
@@ -1933,6 +2029,50 @@ function Get-SICiRetireDays {
     return 7
 }
 
+function Get-SICiRetireGraceDays {
+    <# The grace period per CI class (the longest of the retire categories a CI of that class can have, Get-SICiRetireCategory):
+       a CI is never retired before the period the customer set for it, however short the look-back is. #>
+    param($Settings)
+    if ($null -eq $Settings) {
+        if (-not (Get-Command -Name Get-SICiLifecycleSettings -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-CiLifecycle.ps1') }
+        $Settings = Get-SICiLifecycleSettings
+    }
+    $max = { param([string[]]$Cats) $m = 0; foreach ($c in $Cats) { $v = if ($Settings.Days.Contains($c)) { [int]$Settings.Days[$c] } else { [int]$Settings.DefaultDays }; if ($v -gt $m) { $m = $v } }; $m }
+    @{ device = (& $max @('client-pc', 'server', 'azure-vm')); identity = (& $max @('user', 'service-principal', 'other'))
+       cloud_resource = (& $max @('azure-resource', 'azure-vm', 'other')); other = [int]$Settings.DefaultDays }
+}
+
+function Get-SICiSourcesOff {
+    <# The sources that are switched off in the collection scope (shipped + the customer's overrides): they hold no asset back.
+       A scope that cannot be read: none is known to be off. #>
+    param($Document)
+    try {
+        if ($null -eq $Document) {
+            if (-not (Get-Command -Name Get-SIDataModelTemplate -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-DataModelTemplates.ps1') }
+            $Document = (Get-SIDataModelTemplate -Name 'collection-scope' -OverlayRoot $global:SI_DataModelOverlayRoot).Document
+        }
+        $provs = Get-SIItemValue $Document 'providers'
+        if ($null -eq $provs) { return }
+        $names = if ($provs -is [System.Collections.IDictionary]) { @($provs.Keys) } else { @($provs.PSObject.Properties | ForEach-Object { $_.Name }) }
+        foreach ($n in $names) {
+            $e = Get-SIItemValue (Get-SIItemValue $provs $n) 'enabled'
+            if ($null -ne $e -and ([string]$e).Trim() -match '^(?i)(false|0|off|no)$') { ([string]$n).ToLowerInvariant() }
+        }
+    } catch { }
+}
+
+function Format-SICiRetireHeldText {
+    <# PURE. The assets kept because a source was not read whole since it last recorded them, in words, with the sources. #>
+    param([int]$Held, [AllowEmptyString()][AllowNull()][string]$Sources)
+    if ($Held -le 0) { return '' }
+    $names = foreach ($s in @(([string]$Sources).Split(';') | Where-Object { $_ })) {
+        $p = $s.Split('|'); $rt = if ($p.Count -gt 1) { $p[1] } else { '' }
+        $n = Get-SIRecordFeedPlainName -Provider $p[0] -RecordType $rt
+        if ($p.Count -gt 2 -and $p[2]) { '{0} (last read whole on {1})' -f $n, $p[2] } else { '{0} (no whole read on record)' -f $n }
+    }
+    '{0} asset(s) no source lists any more are kept and NOT retired: it is not known whether they are gone, because these sources were not read whole since they last listed them: {1}. They are judged again when the source is read whole. If a source is no longer in use, switch it off in the collection scope' -f $Held, (@($names) -join ', ')
+}
+
 function Get-SICiMergedRetireSql {
     <#
         #1052 ONE HARD ID, ONE ACTIVE CI (owner 2026-11-02). AFTER A BUILD THAT FINISHED, before the retire brake
@@ -1970,7 +2110,10 @@ mv AS (
     SELECT x.CiId, x.Lifecycle, r.CiId AS IntoCiId, l.Provider, l.NativeId
     FROM cand x
     JOIN sidata.CiLink l ON l.CiId = x.CiId AND l.RecordType <> N'child_resource'
-    JOIN sidata.CiRecord r ON r.RecordKey = l.Provider + N':' + l.NativeId
+    -- a record whose id is too long is stored under the fingerprint of it (SI-RecordSql.ps1 Get-SIRecordStoredKey)
+    CROSS APPLY (VALUES (l.Provider + N':' + l.NativeId),
+                        (CASE WHEN LEN(l.NativeId) > 128 THEN l.Provider + N':sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(l.NativeId))) AS NVARCHAR(4000))), 2)) END)) rk (K)
+    JOIN sidata.CiRecord r ON r.RecordKey = rk.K
     JOIN sidata.Ci d ON d.CiId = r.CiId AND ISNULL(d.Lifecycle, N'') <> N'retired'
     WHERE r.CiId IS NOT NULL AND r.CiId <> x.CiId
       AND EXISTS (SELECT 1 FROM sidata.CiGroupMember m WHERE m.RecordKey = r.RecordKey)),
@@ -2114,7 +2257,12 @@ COMMIT TRANSACTION;
 SELECT (SELECT COUNT(*) FROM @r) AS Retired, (SELECT COUNT(*) FROM @r WHERE Targets > 1) AS IntoSeveral, @fm AS FindingsMoved, @sm AS StatesMoved,
        (SELECT COUNT(*) FROM (SELECT l.Provider, l.NativeId FROM sidata.CiLink l JOIN sidata.Ci c ON c.CiId = l.CiId AND ISNULL(c.Lifecycle, N'') <> N'retired'
                               WHERE l.RecordType <> N'child_resource' AND l.Provider NOT IN (N'cmdb', N'servicenow')
-                              GROUP BY l.Provider, l.NativeId HAVING COUNT(DISTINCT l.CiId) > 1) z) AS SharedLive;
+                              GROUP BY l.Provider, l.NativeId HAVING COUNT(DISTINCT l.CiId) > 1) z) AS SharedLive,
+       ISNULL(STUFF((SELECT TOP (5) N', ' + l.Provider + N':' + l.NativeId + N' (' + MIN(l.CiId) + N', ' + MAX(l.CiId) + N')'
+                     FROM sidata.CiLink l JOIN sidata.Ci c ON c.CiId = l.CiId AND ISNULL(c.Lifecycle, N'') <> N'retired'
+                     WHERE l.RecordType <> N'child_resource' AND l.Provider NOT IN (N'cmdb', N'servicenow')
+                     GROUP BY l.Provider, l.NativeId HAVING COUNT(DISTINCT l.CiId) > 1
+                     ORDER BY l.Provider, l.NativeId FOR XML PATH('')), 1, 2, N''), N'') AS SharedNames;
 "@
 }
 
@@ -2128,14 +2276,32 @@ function Get-SICiRetireSql {
         -FloorDays (Get-SICiRetireDays). A CI the collection scope or a disabled account leaves out still has its records in
         the grouping and is never retired by this. Retired: sidata.Ci Lifecycle and the document's si_lifecycle say
         'retired', its content hash is cleared (a CI that is recorded again is rewritten whole, active), and the change is
-        recorded (sidata.CiChange). Answers Retired, Orphans (of them, CIs that had no record at all).
+        recorded (sidata.CiChange).
+        NEVER BECAUSE WE COULD NOT LOOK (owner 2026-12-29): a CI whose records aged out of the lookback is retired only when
+        every source that recorded it was read WHOLE after it last recorded it, and within the lookback -- a source that was not read, not read whole
+        or that brought nothing keeps the CI as it is and is named (HeldSources). A source that HAS nothing left is proven by the collection:
+        its own count said none twice in a row, or a SuperAdmin accepted it on Guards (cfg.InstallState 'SourceRows:<engine>', emptyAt,
+        SI-SourceStreak.ps1), after it last recorded the CI and within the lookback. Not known or not readable there = not proven. Left out of that question: the CMDB (it does
+        not see assets), Exposure Graph while another source recorded the CI (it mirrors them), and a source the customer
+        switched off in the collection scope (-SourcesOff). Such a CI also waits for its own grace period (-GraceDays per
+        class), and a CI whose records now build another CI is left to the merge (Get-SICiMergedRetireSql), also when that failed.
+        Answers Retired, Orphans (of them, CIs that had no record at all), Held, HeldSources ('provider|type|last read whole').
     #>
-    param([int]$FloorDays = 7)
+    param([int]$FloorDays = 7, [int]$LookbackDays = 0, [hashtable]$GraceDays, [AllowNull()][string[]]$SourcesOff)
     if ($FloorDays -lt 1) { $FloorDays = 1 }
+    if ($LookbackDays -le 0) { $LookbackDays = 30; if ($global:SI_ActiveStaleDays -and [int]$global:SI_ActiveStaleDays -gt 0) { $LookbackDays = [int]$global:SI_ActiveStaleDays } }
+    if ($null -eq $GraceDays) { $GraceDays = Get-SICiRetireGraceDays }
+    if ($null -eq $SourcesOff) { $SourcesOff = @(Get-SICiSourcesOff) }
+    $off = @(@($SourcesOff | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[a-z0-9_-]+$' } | Sort-Object -Unique) + @('cmdb', 'servicenow') | ForEach-Object { "N'$_'" }) -join ', '
+    $graceSql = 'CASE c.Class'
+    foreach ($k in @($GraceDays.Keys | Where-Object { [string]$_ -match '^[a-z_]+$' -and [string]$_ -ne 'other' } | Sort-Object)) { $graceSql += (" WHEN N'{0}' THEN {1}" -f $k, [int]$GraceDays[$k]) }
+    $graceSql += (' ELSE {0} END' -f [int]$GraceDays['other'])
     @"
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 DECLARE @floor DATETIME2(3) = DATEADD(day, -$FloorDays, SYSUTCDATETIME());
+DECLARE @since DATETIME2(3) = DATEADD(day, -$LookbackDays, SYSUTCDATETIME());
+DECLARE @held INT = 0, @heldSources NVARCHAR(2000) = N'';
 DECLARE @r TABLE (CiId NVARCHAR(64) NOT NULL PRIMARY KEY, OldLifecycle NVARCHAR(16) NULL, LastSeen DATETIME2(3) NULL, Orphan BIT NOT NULL);
 INSERT @r (CiId, OldLifecycle, LastSeen, Orphan)
 SELECT c.CiId, c.Lifecycle, c.LastSeen,
@@ -2143,7 +2309,71 @@ SELECT c.CiId, c.Lifecycle, c.LastSeen,
 FROM sidata.Ci c
 WHERE ISNULL(c.Lifecycle, N'') <> N'retired'
   AND (c.LastSeen IS NULL OR c.LastSeen < @floor)
-  AND NOT EXISTS (SELECT 1 FROM sidata.CiGroupMember m JOIN sidata.CiRecord r ON r.RecordKey = m.RecordKey WHERE r.CiId = c.CiId);
+  AND NOT EXISTS (SELECT 1 FROM sidata.CiGroupMember m JOIN sidata.CiRecord r ON r.RecordKey = m.RecordKey WHERE r.CiId = c.CiId)
+  -- its records build another CI now: that is a merge, tried again by the next build
+  -- (a record whose id is too long is stored under the fingerprint of it, SI-RecordSql.ps1 Get-SIRecordStoredKey: both forms)
+  AND NOT EXISTS (SELECT 1 FROM sidata.CiLink l
+                  CROSS APPLY (VALUES (l.Provider + N':' + l.NativeId),
+                                      (CASE WHEN LEN(l.NativeId) > 128 THEN l.Provider + N':sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(l.NativeId))) AS NVARCHAR(4000))), 2)) END)) rk (K)
+                  JOIN sidata.CiRecord r2 ON r2.RecordKey = rk.K
+                  JOIN sidata.Ci d ON d.CiId = r2.CiId AND ISNULL(d.Lifecycle, N'') <> N'retired'
+                  WHERE l.CiId = c.CiId AND l.RecordType <> N'child_resource' AND r2.CiId <> c.CiId
+                    AND EXISTS (SELECT 1 FROM sidata.CiGroupMember m2 WHERE m2.RecordKey = r2.RecordKey))
+  -- its own grace period, when its records aged out of the lookback
+  AND NOT (c.LastSeen >= DATEADD(day, -($graceSql), SYSUTCDATETIME())
+           AND EXISTS (SELECT 1 FROM sidata.CiRecord ra WHERE ra.CiId = c.CiId AND ra.CollectionTime < @since));
+IF EXISTS (SELECT 1 FROM @r WHERE Orphan = 0)
+BEGIN
+    -- the sources that recorded these CIs and have not since: per CI and source, when it last recorded the CI
+    DECLARE @q TABLE (CiId NVARCHAR(64) NOT NULL, Provider NVARCHAR(32) NOT NULL, RecordType NVARCHAR(64) NOT NULL, At DATETIME2(3) NOT NULL);
+    INSERT @q (CiId, Provider, RecordType, At)
+    SELECT r0.CiId, r0.Provider, ISNULL(r0.RecordType, N''), MAX(r0.CollectionTime)
+    FROM @r x JOIN sidata.CiRecord r0 ON r0.CiId = x.CiId
+    WHERE r0.CollectionTime < @since AND r0.Provider NOT IN ($off)
+    GROUP BY r0.CiId, r0.Provider, ISNULL(r0.RecordType, N'');
+    DELETE q FROM @q q WHERE q.Provider = N'eg' AND EXISTS (SELECT 1 FROM @q o WHERE o.CiId = q.CiId AND o.Provider <> N'eg');
+    -- the newest time each of those sources was read whole: every record of that collection says complete, or it is registered good
+    DECLARE @w TABLE (Provider NVARCHAR(32) NOT NULL, RecordType NVARCHAR(64) NOT NULL, WholeAt DATETIME2(3) NOT NULL);
+    INSERT @w (Provider, RecordType, WholeAt)
+    SELECT r.Provider, ISNULL(r.RecordType, N''), r.CollectionTime FROM sidata.CiRecord r
+    WHERE r.Provider IN (SELECT Provider FROM @q)
+    GROUP BY r.Provider, ISNULL(r.RecordType, N''), r.CollectionTime HAVING MIN(CAST(ISNULL(r.Complete, 0) AS INT)) = 1;
+    IF OBJECT_ID('sidata.RecordCollection') IS NOT NULL
+    BEGIN
+        -- a record moves to the time it is recorded again, so what is left of a held night can say "complete" later: from the first
+        -- registered collection of a source on, only the register says which of them was read whole
+        DELETE w FROM @w w WHERE EXISTS (SELECT 1 FROM sidata.RecordCollection rc WHERE rc.Provider = w.Provider AND rc.RecordType = w.RecordType AND rc.CollectionTime <= w.WholeAt);
+        INSERT @w (Provider, RecordType, WholeAt)
+        SELECT rc.Provider, rc.RecordType, MAX(rc.CollectionTime) FROM sidata.RecordCollection rc
+        WHERE rc.State = N'good' AND rc.Records > 0 AND rc.Provider IN (SELECT Provider FROM @q)
+        GROUP BY rc.Provider, rc.RecordType;
+    END
+    -- (Azure is one read for all its record types: a type that has no asset left is proven by the read of the others)
+    DELETE q FROM @q q WHERE EXISTS (SELECT 1 FROM @w w WHERE w.Provider = q.Provider AND (w.RecordType = q.RecordType OR w.Provider = N'azure') AND w.WholeAt > q.At AND w.WholeAt >= @since);
+    -- a source that has nothing left writes no record and no register row: the collection keeps when that was last PROVEN. A feed that
+    -- more than one source writes is only empty when each of them is. Feeds not named here have no such proof and stay held
+    IF OBJECT_ID('cfg.InstallState') IS NOT NULL AND EXISTS (SELECT 1 FROM @q)
+    BEGIN
+        DECLARE @e TABLE (Engine NVARCHAR(64) NOT NULL, Source NVARCHAR(64) NOT NULL, EmptyAt DATETIME2(3) NULL);
+        INSERT @e (Engine, Source, EmptyAt)
+        SELECT SUBSTRING(s.Name, 12, 64), LEFT(j.[key], 64), TRY_CONVERT(DATETIME2(3), CASE WHEN JSON_VALUE(o.V, '$.rows') = N'0' THEN NULLIF(JSON_VALUE(o.V, '$.emptyAt'), N'') END, 127)
+        FROM (SELECT Name, CASE WHEN ISJSON(Value) = 1 THEN Value ELSE N'{}' END AS V FROM cfg.InstallState WHERE Name LIKE N'SourceRows:%') s CROSS APPLY OPENJSON(s.V) j
+        CROSS APPLY (SELECT CASE WHEN j.[type] = 5 THEN j.[value] ELSE N'{}' END AS V) o;
+        DECLARE @m TABLE (Engine NVARCHAR(64) NOT NULL, Source NVARCHAR(64) NOT NULL, Provider NVARCHAR(32) NOT NULL, RecordType NVARCHAR(64) NOT NULL);
+        INSERT @m (Engine, Source, Provider, RecordType) VALUES
+            (N'endpoint', N'MDE', N'mde', N'device'), (N'endpoint', N'Entra', N'entra', N'device'), (N'identity', N'EntraUsers', N'entra', N'user'),
+            (N'identity', N'EntraServicePrincipals', N'entra', N'service_principal'), (N'azure', N'AzureResources', N'azure', N'*'),
+            (N'endpoint', N'ExposureGraph', N'eg', N'device'), (N'endpoint', N'EndpointEG', N'eg', N'device'), (N'azure', N'ExposureGraph', N'eg', N'azure_resource'), (N'publicip', N'Shodan', N'shodan', N'public_ip');
+        DELETE q FROM @q q
+        WHERE EXISTS (SELECT 1 FROM @m m WHERE m.Provider = q.Provider AND m.RecordType IN (q.RecordType, N'*'))
+          AND NOT EXISTS (SELECT 1 FROM @m m WHERE m.Provider = q.Provider AND m.RecordType IN (q.RecordType, N'*')
+                          AND NOT EXISTS (SELECT 1 FROM @e e WHERE e.Engine = m.Engine AND e.Source = m.Source AND e.EmptyAt > q.At AND e.EmptyAt >= @since));
+    END
+    DELETE x FROM @r x WHERE x.CiId IN (SELECT CiId FROM @q);
+    SET @held = @@ROWCOUNT;
+    SET @heldSources = ISNULL(LEFT(STUFF((SELECT N';' + s.Provider + N'|' + s.RecordType + N'|' + ISNULL((SELECT CONVERT(NVARCHAR(10), MAX(w.WholeAt), 23) FROM @w w WHERE w.Provider = s.Provider AND w.RecordType = s.RecordType), N'')
+        FROM (SELECT DISTINCT Provider, RecordType FROM @q) s ORDER BY s.Provider, s.RecordType FOR XML PATH('')), 1, 1, N''), 2000), N'');
+END;
 BEGIN TRANSACTION;
 IF OBJECT_ID('sidata.CiChange') IS NOT NULL
     INSERT sidata.CiChange (CiId, Field, OldValue, NewValue, Source, Reason, RunId)
@@ -2159,7 +2389,7 @@ UPDATE c SET Lifecycle = N'retired', ContentHash = NULL, UpdatedAt = SYSUTCDATET
                  ELSE c.DocJson END
 FROM sidata.Ci c JOIN @r x ON x.CiId = c.CiId;
 COMMIT TRANSACTION;
-SELECT (SELECT COUNT(*) FROM @r) AS Retired, (SELECT COUNT(*) FROM @r WHERE Orphan = 1) AS Orphans;
+SELECT (SELECT COUNT(*) FROM @r) AS Retired, (SELECT COUNT(*) FROM @r WHERE Orphan = 1) AS Orphans, @held AS Held, @heldSources AS HeldSources;
 "@
 }
 
@@ -2220,7 +2450,7 @@ function Get-SICiStateAllSql {
     @'
 SET NOCOUNT ON;
 SELECT Name, Value FROM sidata.CiBuildState WHERE Name IN (N'LastFullPost', N'LastFullBuild', N'BuildFingerprint', N'LastBuildStatus', N'LastBuildStart', N'PostContract',
-    N'CarryOnFingerprint', N'CarryOnPostContract', N'CarryOnFullPost', N'CarryOnSince');
+    N'CarryOnFingerprint', N'CarryOnPostContract', N'CarryOnFullPost', N'CarryOnSince', N'PostWhereKnown');
 '@
 }
 
@@ -2463,6 +2693,70 @@ SELECT DISTINCT LEFT(x.RecordKey, 450), LEFT(x.RefKey, 400) FROM OPENJSON(@r) WI
 WHERE x.RecordKey IS NOT NULL AND x.RefKey IS NOT NULL AND x.RefKey <> N'';
 COMMIT TRANSACTION;
 SELECT @@ROWCOUNT AS Written;
+'@
+}
+
+# what of the owning CMDB's item a CI stores (Set-SICiCmdb) -- read back when the CMDB can not be read whole
+$script:SICiCmdbKeptFields = @('si_cmdb_name', 'si_cmdb_class', 'si_cmdb_criticality', 'si_cmdb_data_sensitivity', 'si_cmdb_environment', 'si_cmdb_owner', 'si_cmdb_owner_department', 'si_cmdb_service', 'si_cmdb_support_group')
+
+function Get-SICiCmdbKeptSql {
+    <# The CMDB values the last build stored on a batch's CIs (@ids = [ "CiId" ]), of the CMDB that owns them now (@owner):
+       CiId, si_cmdb_id, si_cmdb_match_rule and $script:SICiCmdbKeptFields. A CI without a CMDB item answers no row. #>
+    $cols = @(foreach ($f in @('si_cmdb_id', 'si_cmdb_match_rule') + $script:SICiCmdbKeptFields) { "JSON_VALUE(t.DocJson, '$.{0}') AS {0}" -f $f }) -join ', '
+    @"
+SET NOCOUNT ON;
+SELECT t.CiId, $cols FROM sidata.Ci t
+JOIN (SELECT DISTINCT LEFT(x.value, 64) AS CiId FROM OPENJSON(@ids) x WHERE x.value IS NOT NULL) k ON k.CiId = t.CiId
+WHERE CASE WHEN ISJSON(t.DocJson) = 1 THEN JSON_VALUE(t.DocJson, '$.si_cmdb_source') END = @owner;
+"@
+}
+
+function Get-SICiCmdbKeyStaleSql {
+    <# A batch built while the owning CMDB could not be read whole: the CMDB keys its CIs used (@r = [{ RecordKey; RefKey }])
+       lose their stored hash, so the next whole read finds them changed and builds those CIs again (Get-SICiDirtySql). The
+       business services' keys (bsvc...) are not the CMDB's and stay. #>
+    @'
+SET NOCOUNT ON;
+UPDATE s SET Hash = '' FROM sidata.CiCmdbKey s
+JOIN (SELECT DISTINCT LEFT(x.RefKey, 400) AS RefKey FROM OPENJSON(@r) WITH (RefKey NVARCHAR(400)) x
+      WHERE x.RefKey LIKE N'svc|%' OR x.RefKey LIKE N'arm|%' OR x.RefKey LIKE N'entra|%' OR x.RefKey LIKE N'fqdn|%') k ON k.RefKey = s.RefKey
+WHERE ISNULL(s.Hash, '') <> '';
+SELECT @@ROWCOUNT AS Stale;
+'@
+}
+
+function Get-SICiCmdbLastReadSql {
+    <# What the last whole read of the owning CMDB left: HadItems (1 = its keys are stored), EmptyRead ('1' = the read before this
+       one was whole and empty, and was not taken yet). #>
+    @'
+SET NOCOUNT ON;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.CiCmdbKey k WHERE k.RefKey LIKE N'svc|%' OR k.RefKey LIKE N'arm|%' OR k.RefKey LIKE N'entra|%' OR k.RefKey LIKE N'fqdn|%') THEN 1 ELSE 0 END AS HadItems,
+       (SELECT s.Value FROM sidata.CiBuildState s WHERE s.Name = N'CmdbEmptyRead') AS EmptyRead;
+'@
+}
+
+function Get-SICiServiceKeyCarrySql {
+    <# The business services could not be read in this build: their keys go into the build's stage as the last whole read stored
+       them, so none of them counts as gone or changed, and none is lost when the keys are saved. #>
+    @'
+SET NOCOUNT ON;
+INSERT sidata.CiBuildStage (Kind, K, H)
+SELECT N'ck', s.RefKey, s.Hash FROM sidata.CiCmdbKey s
+WHERE s.RefKey LIKE N'bsvc%' AND NOT EXISTS (SELECT 1 FROM sidata.CiBuildStage c WHERE c.Kind = N'ck' AND c.K = s.RefKey);
+SELECT @@ROWCOUNT AS Carried;
+'@
+}
+
+function Get-SICiServiceKeyStaleSql {
+    <# A batch built while the business services could not be read (@r = [{ RecordKey; RefKey }]): the service keys its CIs used
+       lose their hash, in the stage and in what is stored, so the next whole read builds those CIs again. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @k TABLE (K NVARCHAR(400) NOT NULL PRIMARY KEY);
+INSERT @k SELECT DISTINCT LEFT(x.RefKey, 400) FROM OPENJSON(@r) WITH (RefKey NVARCHAR(400)) x WHERE x.RefKey LIKE N'bsvc%';
+UPDATE c SET H = '' FROM sidata.CiBuildStage c JOIN @k k ON k.K = c.K WHERE c.Kind = N'ck' AND ISNULL(c.H, '') <> '';
+UPDATE s SET Hash = '' FROM sidata.CiCmdbKey s JOIN @k k ON k.K = s.RefKey WHERE ISNULL(s.Hash, '') <> '';
+SELECT @@ROWCOUNT AS Stale;
 '@
 }
 

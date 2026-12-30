@@ -118,6 +118,20 @@ function New-RAFactorImpactMap {
     return @{ ByKey = $byKey; ById = $byId; ReportScoped = $rs; Retired = $retired }
 }
 
+function Get-RAOwnModelWarning {
+    <# The line in the run log when the customer's own choices are set but can't be used, so the run goes on with the delivered
+       ones: never without a word. -What: which choices; -Why: what went wrong; -Instead: what is used in this run. #>
+    param([string]$What, [string]$Why, [string]$Instead)
+    'Your own {0} could not be used in this run: {1}. This run uses {2} instead. Correct your own choices; the next run then uses them again.' -f $What, ([string]$Why).Trim().TrimEnd('.'), $Instead
+}
+
+function Get-RAOwnModel {
+    <# The data model with the customer's own choices. It throws when it can't be read, also when its folder is gone: the reader
+       then takes the delivered one by itself, and nobody would know. #>
+    foreach ($d in $global:SI_DataModelRoot, $global:SI_DataModelOverlayRoot) { if ($d -and -not (Test-Path -LiteralPath ([string]$d))) { throw 'the folder with your own choices is not there' } }
+    Get-SIDataModel -OverlayRoot $global:SI_DataModelOverlayRoot
+}
+
 function Get-RAFactorCatalogFactors {
     <# The run's catalog factors, read once per process (data model + overlay when it loads, else the shipped file). The
        built-in factors a customer override tried to disable are enabled again here and said once in the run log (#559,
@@ -127,10 +141,10 @@ function Get-RAFactorCatalogFactors {
     if ($global:SI_DataModelRoot -or $global:SI_DataModelOverlayRoot) {
         try {
             if (Get-Command -Name Get-SIDataModel -ErrorAction SilentlyContinue) {
-                $m = Get-SIDataModel -OverlayRoot $global:SI_DataModelOverlayRoot
+                $m = Get-RAOwnModel
                 $f = @($m['risk-factors'].factors)
             }
-        } catch { $f = $null }
+        } catch { $f = $null; Write-Warning (Get-RAOwnModelWarning -What 'risk factors' -Why $_.Exception.Message -Instead 'the delivered risk factors') }
     }
     if ($null -eq $f) {
         try { if (Test-Path -LiteralPath $script:RAFactorCatalogPath) { $f = @(([System.IO.File]::ReadAllText($script:RAFactorCatalogPath) | ConvertFrom-Json).factors) } } catch { $f = $null }
@@ -159,16 +173,17 @@ function ConvertTo-RARiskRatingBands {
 
 function Get-RARiskRatingBands {
     <# The run's risk rating bands (data-model list risk_rating_bands, the customer's override included), read once per
-       process; the built-in 50 / 30 / 15 when the list is missing or invalid (the validation reports an invalid one). #>
+       process; the built-in 50 / 30 / 15 when the list is missing, invalid or not readable: the run log then says so. #>
     if ($null -ne $global:RA_RiskRatingBands) { return @($global:RA_RiskRatingBands) }
     $b = $null
     if ($global:SI_DataModelRoot -or $global:SI_DataModelOverlayRoot) {
         try {
             if (Get-Command -Name Get-SIDataModel -ErrorAction SilentlyContinue) {
-                $m = Get-SIDataModel -OverlayRoot $global:SI_DataModelOverlayRoot
+                $m = Get-RAOwnModel
                 $b = ConvertTo-RARiskRatingBands (@($m['lists'].lists) | Where-Object { $_ -and [string]$_.id -eq 'risk_rating_bands' } | Select-Object -First 1)
+                if ($null -eq $b) { throw 'the limits must be three whole numbers above 0, highest first' }
             }
-        } catch { $b = $null }
+        } catch { $b = $null; Write-Warning (Get-RAOwnModelWarning -What 'limits for Critical, High and Moderate' -Why $_.Exception.Message -Instead 'the delivered limits') }
     }
     if ($null -eq $b) {
         try {

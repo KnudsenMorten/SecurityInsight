@@ -18,6 +18,7 @@
     runner's SQL Server is NOT the proof for Azure SQL -- the live proof on Azure SQL comes before ring 1 (docs\TESTS.md).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }

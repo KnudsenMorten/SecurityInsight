@@ -483,11 +483,20 @@ function ConvertTo-SITelemetryWire {
     }
     if ($w -and $Record.Kind -eq 'heartbeat' -and $Probe) {
         try {
+            # (framework RUN-NOW-1 point 6: runNow is not the tenant's but the version's, below -- it does not wait for the probe)
             if ($Probe.Capabilities -and @($Probe.Capabilities.Keys).Count) { $w | Add-Member -NotePropertyName 'Capabilities' -NotePropertyValue ([pscustomobject]$Probe.Capabilities) -Force }
             if (@($Probe.CiColumns).Count) { $w | Add-Member -NotePropertyName 'CiColumns' -NotePropertyValue @(@($Probe.CiColumns) | Select-Object -First 40) -Force }
             # the tenant's licences say whose tenant it is: an identified heartbeat only
             if ($Mode -eq 'identified' -and @($Probe.Licences).Count) { $w | Add-Member -NotePropertyName 'Licences' -NotePropertyValue @(@($Probe.Licences) | Select-Object -First 40) -Force }
         } catch { foreach ($n in 'Capabilities', 'CiColumns', 'Licences') { if ($w.PSObject.Properties[$n]) { $w.PSObject.Properties.Remove($n) } } }
+    }
+    # RUN-NOW-1 point 6: this version takes an order of a full run (SI-RunOrder.ps1) and answers it -- only an install with its own key can
+    if ($w -and $Record.Kind -eq 'heartbeat' -and $Mode -eq 'identified') {
+        try {
+            $caps = [ordered]@{}; if ($w.PSObject.Properties['Capabilities'] -and $w.Capabilities) { foreach ($cp in $w.Capabilities.PSObject.Properties) { $caps[$cp.Name] = $cp.Value } }
+            $caps['runNow'] = $true
+            $w | Add-Member -NotePropertyName 'Capabilities' -NotePropertyValue ([pscustomobject]$caps) -Force
+        } catch { }
     }
     $w
 }
@@ -517,8 +526,14 @@ function Get-SITelemetryOptionalFields { @('wave', 'releaseMode', 'components', 
                                           'GraceUntil',
                                           # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group -- live at Invardia; here only so a refusal never costs the record
                                           'ResourceGroup',
+                                          # framework STANDING-REPAIRS-1: what a signed repair can act on here
+                                          'Repairs',
+                                          # which support grant procedures are in place: not sent until Invardia takes it (SI-HeartbeatJob.ps1)
+                                          'SupportGrantProcedures',
                                           # #1757 (framework HEARTBEAT-FIELDS v11): the open alerts with complete -- behind its own switch (rule (2))
-                                          'Alerts') }
+                                          'Alerts',
+                                          # framework JOB-ENDS-1: how the install's jobs ended -- behind its own switch, on for every ring
+                                          'JobEnds') }
 
 # framework HEARTBEAT-FIELDS (2026-12-07): the two LicenceState words added to the closed list. A validator without them
 # refuses the WHOLE record, so a record carrying one that is not taken goes again ONCE with 'none' (Send-SITelemetryRecordWithFallback)
@@ -750,7 +765,7 @@ function Send-SITelemetryRecordWithFallback {
     if ($newWord) { $Record.LicenceState = 'none' }
     $r2 = & $Transport $Record $Context.Endpoint $Context.AccessCode $TimeoutSec
     if ("$($r2.Status)" -ne 'ok') { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
-    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil', 'Alerts') }).Count) {
+    if (@($opt | Where-Object { $_ -notin @('wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'supportSqlAccess', 'build', 'setupSteps', 'UplinkBacklog', 'docsVersion', 'Retry', 'SignedRequests', 'ScopedDirectory', 'GraceUntil', 'Alerts', 'JobEnds') }).Count) {
         if (-not $global:SI_UplinkCausesWarned) { $global:SI_UplinkCausesWarned = $true; Write-SIUplinkDiag ("Invardia did not take the Invardia support link's report with the report causes / capability fields ({0}) -- it was sent without them" -f (ConvertTo-AitUplinkRedacted -Text $first)) }
     }
     if (-not $hadRelease) { return [pscustomobject]@{ Result = $r2; Record = $Record; Held = $false } }
@@ -1364,7 +1379,8 @@ function Send-SITelemetryUplink {
     if ("$Endpoint" -notmatch '^https://' -or -not "$AccessCode".Trim()) { return (Send-AitUplink -Record $Record -Endpoint $Endpoint -AccessCode $AccessCode -TimeoutSec $TimeoutSec) }
     try {
         $body = $Record | ConvertTo-Json -Depth 6 -Compress
-        $answer = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers @{ 'X-Ait-Uplink-Code' = $AccessCode; 'Content-Type' = 'application/json' } -Body $body -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+        # an answer that sends it on is not followed: the code would go to that server too
+        $answer = Invoke-RestMethod -Uri $Endpoint -Method Post -Headers @{ 'X-Ait-Uplink-Code' = $AccessCode; 'Content-Type' = 'application/json' } -Body $body -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop
         # #1540: the identified heartbeat's answer also says the support session state and the level (SUPPORT-ACCESS-1 point 2)
         # -- kept ONLY to CLOSE support access at once when it went down (never to open or raise anything)
         $sup = Get-SISupportFromAnswer $answer
@@ -1943,8 +1959,8 @@ function Send-SITelemetryRunEnd {
                             $gsSteps = ConvertTo-SISetupGetStarted -Steps @(Get-SISetupSteps -StateRows @(Read-SISetupStepRows -Invoke $obInvoke) -NowUtc $nowUtc) -Catalog $cat
                         } catch { $gsSteps = $null }
                     }
-                    # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, when the heartbeat's scope reader is loaded
-                    $rgName = ''; try { if (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue) { $rgName = [string](Get-SIHeartbeatArmScope).Rg } } catch { $rgName = '' }
+                    # 3.1.97 (framework HEARTBEAT-FIELDS v14): the install's own resource group, whichever job sends the report
+                    $rgName = ''; try { if (-not (Get-Command -Name Get-SIHeartbeatArmScope -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-InstallNames.ps1')) }; $rgName = [string](Get-SIHeartbeatArmScope).Rg } catch { $rgName = '' }
                     # #1758 (framework ENDPOINTS 8.9): the install's links, as the heartbeat carries them -- behind the setup report's ring switch
                     $epSetup = @(); try { $epSetup = @(Get-SISetupReportEndpoints -Endpoints @(if ($Context.PSObject.Properties['Endpoints']) { @($Context.Endpoints) } else { @(Get-SITelemetryInstallEndpoints) }) -Ring $(if ($Context.PSObject.Properties['Ring']) { $Context.Ring } else { $null })) } catch { $epSetup = @() }
                     $setup = New-SISetupReport -Context $Context -Catalog $cat -States $states -Scope $scope -Now $nowUtc -Permissions $permSet -GetStarted $gsSteps -ResourceGroup $rgName -Endpoints $epSetup

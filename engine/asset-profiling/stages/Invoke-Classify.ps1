@@ -726,7 +726,7 @@ function Invoke-SIClassify {
                 $reused++
                 $status  = 'ai-cached'
                 $verdict = ConvertTo-SIClassifyVerdict $aiCache[$aiHash].v
-                $aiUsed[$aiHash] = @{ v = $aiCache[$aiHash].v; at = [datetime]::UtcNow.ToString('o') }
+                $aiUsed[$aiHash] = @{ v = $aiCache[$aiHash].v; at = [datetime]::UtcNow.ToString('o'); id = [string]$r.AssetId }
             } else {
                 $status  = 'ai-pending'
                 $verdict = $null
@@ -912,7 +912,8 @@ function Invoke-SIClassify {
             SI_Tier_Proofs = $(if ($Why -eq 'budget-capped') { @(@{ Source='Budget'; ProofLabel='budget-capped'; ProofWeight=0; Reason='AI spend cap reached for this run' }) } else { $Rec.PostureHits })
         }
     }
-    $setRow = { param($Q, $V, [string]$St) $row = $classified[$Q.Index]; $row.Verdict = $V; $row.SI_Classify_Status = $St }
+    $setRow = { param($Q, $V, [string]$St) $row = $classified[$Q.Index]; $row.Verdict = $V; $row.SI_Classify_Status = $St; if ($St -ne 'ai') { [void]$noAnswer.Add($Q) } }
+    $noAnswer = New-Object System.Collections.ArrayList
     if ($aiQueue.Count) {
         $size = Get-SIClassifyBatchSize
         $maxTry = if (Get-Command -Name Get-SIOpenAIMaxAttempts -ErrorAction SilentlyContinue) { Get-SIOpenAIMaxAttempts } else { 2 }
@@ -948,8 +949,42 @@ function Invoke-SIClassify {
                 $v.SI_Tier = ConvertTo-SITierInt $v.SI_Tier
                 if ($null -eq $v.SI_Tier) { $v.SI_Tier = 2 }   # safety floor
                 & $setRow $q $v 'ai'
-                $aiUsed[$q.Hash] = @{ v = $v; at = [datetime]::UtcNow.ToString('o') }
+                $aiUsed[$q.Hash] = @{ v = $v; at = [datetime]::UtcNow.ToString('o'); id = [string]$q.Record.AssetId }
             }
+        }
+    }
+    # NO ANSWER TO BE HAD (the limit, a refusal, silence): the asset keeps its last known tier and type, so a night without the
+    # AI never changes what the reports say. Without a last one the fallback above stands; so does a posture rule's proof (tier
+    # 0 / 1) that is at least as important. The status stays 'error' / 'budget-capped', and the rules are laid over it as always.
+    # WHAT COULD NOT BE READ IS NOT "NEW": such an asset gets the fallback marked 'last-tier-unread' (no later night takes that tier
+    # for a known one) and the stage ends INCOMPLETE, so the run is partial and nothing is closed on it.
+    $tierUnread = ''
+    if ($noAnswer.Count) {
+        $last = Get-SIClassifyLastKnown -Engine $RunContext.Engine -Queue $noAnswer.ToArray()
+        # neither the database nor Log Analytics holds an earlier tier: the AI's own last answer about this asset, from the answers
+        # that are kept anyway (an asset that changed since has another key there, so it is found by its id)
+        $said = @{}
+        foreach ($e in @($aiCache.Values)) {
+            if (-not $e -or -not $e.id -or -not $e.v) { continue }
+            $t = ConvertTo-SITierInt $e.v.SI_Tier
+            if ($null -eq $t -or $t -lt 0 -or $t -gt 3) { continue }
+            $was = $said[[string]$e.id]; $new = [datetime]::Parse([string]$e.at, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+            if (-not $was -or $new -gt $was.At) { $said[[string]$e.id] = @{ Tier = $t; Type = [string]$e.v.SI_ServiceType; At = $new } }
+        }
+        foreach ($q in $noAnswer) { if (-not $last.Known[$q.Index] -and $said[[string]$q.Record.AssetId]) { $last.Known[$q.Index] = $said[[string]$q.Record.AssetId] } }
+        $kept = 0
+        foreach ($q in $noAnswer) {
+            $k = $last.Known[$q.Index]; $v = $classified[$q.Index].Verdict
+            if (-not $k) { if ($last.Unread[$q.Index] -and $v.SI_Tier -ge 2) { $classified[$q.Index].SI_Classify_Status = 'last-tier-unread'; $v.SI_Group = 'last-tier-unread' }; continue }
+            $kept++
+            if ($v.SI_Tier -lt 2 -and $v.SI_Tier -le $k.Tier) { continue }
+            $v.SI_Tier = $k.Tier; if ($k.Type) { $v.SI_ServiceType = $k.Type }
+            $v.SI_Tier_Proofs = @(@{ Source = 'LastKnown'; ProofLabel = 'LastKnownTier'; ProofWeight = 0; Reason = ('The AI gave no answer; tier and type are those of {0:yyyy-MM-dd}' -f $k.At) }) + @($q.Record.PostureHits | Where-Object { $_ })
+        }
+        Write-Warning ('Classify: the AI gave no answer for {0} asset(s): {1} keep the tier and type they had last, {2} have no earlier ones to keep and get the standard tier until the AI answers.{3}' -f $noAnswer.Count, $kept, ($noAnswer.Count - $kept - $last.Unread.Count), $(if ($kept) { ' A kept tier that came from a rule or a sign-in that is gone now stays as high as it was until the AI answers.' }))
+        if ($last.Unread.Count) {
+            $tierUnread = 'INCOMPLETE -- the AI gave no answer for {0} asset(s) and the tier they had last could not be read ({1}): their tier is unknown for this run, not lower -- ' -f $last.Unread.Count, $last.Why
+            Write-Warning ('Classify: ' + $tierUnread)
         }
     }
     # the answers used or made in this run go back into the cache (a dry run never writes it: #257)
@@ -977,6 +1012,6 @@ function Invoke-SIClassify {
         Capped        = $capped
         Deterministic = $deterministic
         AiSpent       = ('{0:n2}' -f $aiSpent)
-        Summary       = ('{0} classified -- {1} AI, {2} deterministic (rule TargetTier), {3} reused, {4} errored, {5} budget-capped (~${6})' -f $classified.Count, $aiCalls, $deterministic, $reused, $errored, $capped, ('{0:n2}' -f $aiSpent))
+        Summary       = $tierUnread + ('{0} classified -- {1} AI, {2} deterministic (rule TargetTier), {3} reused, {4} errored, {5} budget-capped (~${6})' -f $classified.Count, $aiCalls, $deterministic, $reused, $errored, $capped, ('{0:n2}' -f $aiSpent))
     }
 }

@@ -65,21 +65,28 @@ public static partial class CiDisplayName
     /// The fallback of a nameless CI (SQL over sidata.Ci AS c and its checked document d.J): NULL when the CI has a name; else
     /// its IP address (the IpAddress column where the database has it), its MAC address, the id of its primary source link,
     /// and last its CI id. Read for the page's rows only (a late column). <paramref name="mode"/> Columns (every CI's columns
-    /// are current): the COLUMNS alone -- the IpAddress column (the device's best address, filled by the data sync), else
-    /// the CI id; a page never reads a CI document once the columns are filled. Otherwise the document too.
+    /// are current): the IpAddress column (the device's best address, filled by the data sync), else -- only for a CI with
+    /// neither a name nor an address, by its key -- the MAC address or the source's id from its document, which no column holds.
+    /// Otherwise the document of every row of the page.
     /// </summary>
     public static string FallbackSql(CiFieldMode mode)
     {
-        if (mode == CiFieldMode.Columns) return "CASE WHEN NULLIF(LTRIM(c.Name), N'') IS NULL THEN COALESCE(NULLIF(c.IpAddress, N''), c.CiId) END";
+        // ISNULL around the read: COALESCE would run it twice
+        if (mode == CiFieldMode.Columns)
+            return "CASE WHEN NULLIF(LTRIM(c.Name), N'') IS NULL THEN COALESCE(NULLIF(c.IpAddress, N''), ISNULL((SELECT COALESCE(" + string.Join(", ", MacOrSourceIdSql("own.J"))
+                + ") FROM (SELECT CASE WHEN ISJSON(o.DocJson) = 1 THEN o.DocJson END AS J FROM sidata.Ci AS o WHERE o.CiId = c.CiId) AS own), c.CiId)) END";
         var parts = new List<string>();
         if (mode != CiFieldMode.Document) parts.Add("NULLIF(c.IpAddress, N'')");
         parts.Add(IpFromDocumentSql());
-        parts.Add(FirstSql("JSON_QUERY(d.J, N'$.si_mac_addresses')"));
-        parts.Add("CONVERT(nvarchar(400), JSON_VALUE(d.J, N'$.si_mac_addresses'))");
-        parts.AddRange(LinkFields.Select(f => "CONVERT(nvarchar(400), JSON_VALUE(d.J, N'$." + f + "'))"));
+        parts.AddRange(MacOrSourceIdSql("d.J"));
         parts.Add("c.CiId");
         return "CASE WHEN NULLIF(LTRIM(c.Name), N'') IS NULL THEN COALESCE(" + string.Join(", ", parts) + ") END";
     }
+
+    /// The MAC address of a CI document, then the id of its primary source link (SQL, in this order).
+    private static IEnumerable<string> MacOrSourceIdSql(string doc) =>
+        [FirstSql("JSON_QUERY(" + doc + ", N'$.si_mac_addresses')"), "CONVERT(nvarchar(400), JSON_VALUE(" + doc + ", N'$.si_mac_addresses'))",
+            .. LinkFields.Select(f => "CONVERT(nvarchar(400), JSON_VALUE(" + doc + ", N'$." + f + "'))")];
 
     [GeneratedRegex("^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$|^[0-9A-Fa-f]{12}$|^([0-9A-Fa-f]{4}\\.){2}[0-9A-Fa-f]{4}$", RegexOptions.CultureInvariant)]
     private static partial Regex MacPattern();

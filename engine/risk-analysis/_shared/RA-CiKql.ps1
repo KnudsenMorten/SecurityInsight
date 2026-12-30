@@ -202,9 +202,82 @@ function Get-RACiBlockRole {
 function Get-RACiBlockPeerFactor {
     <# PURE. The factor id a peer block is limited to (-PeerFactor), '' without one -- kept when the block is regenerated. #>
     param([string]$Block)
-    $m = [regex]::Match([string]$Block, '(?m)^[ \t]*\| where set_has_element\(si_rf_p, "(?<f>[a-z][a-z0-9_]*)"\)[ \t]*\r?\n[ \t]*\| project _peerKey = _ciKey')
+    $m = [regex]::Match([string]$Block, '(?m)^[ \t]*\| where set_has_element\(si_rf_p, "(?<f>[a-z][a-z0-9_]*)"\)(?: or _ciNotRead)?[ \t]*\r?\n[ \t]*\| project _peerKey = _ciKey')
     if ($m.Success) { return $m.Groups['f'].Value }
     return ''
+}
+
+function Get-RACiOpenRightLines {
+    <#
+        PURE. What is NOT KNOWN about the power of an account, as columns of a CI block -- for a report about privileged
+        accounts, which leaves an account out only when it is proven harmless. '' without -OpenRight. Each column is a text
+        for the reader (the report's Impact), empty when nothing is open. A tier that a person set by hand is known.
+        -OpenRight tier: from the claims on the CI's tier (si_tier_claims, engine/data-model/SI-CiRules.ps1)
+          si_role_open_         an Entra role that the tier lists do not name
+          si_role_always_open_  the same, for a role that is always on
+          si_role_request_open_ the same, for a role that can be asked for
+          si_permission_open_   an application permission that the tier lists do not name
+          si_permission_not_read_  an application whose permissions could not be read: only by the mark that a failed read leaves
+                                (si_permissions_not_read). An empty list or an empty high-risk answer is not that
+          si_tier_open_         any of these, an Azure role on a subscription or higher that the tier lists do not name or
+                                that has no readable name, permissions that were not read, or no tier at all
+        -OpenRight role: also from the roles themselves, for a report that asks about the ROLE: the three role columns also
+          speak when an account holds a role without a tier, or when it has no tier and no role list was read. An empty list
+          was read, so an account without any role stays out. (Such a report counts as one that reads roles: Get-RARoleReadReports.)
+    #>
+    param([ValidateSet('', 'tier', 'role')][string]$OpenRight = '')
+    if (-not $OpenRight) { return '' }
+    $more = 'so it may have more power than its tier says'
+    $role = "Level of its role not known -- the account holds an Entra role that the tier lists do not name, $more"
+    $azure = "Level of its role not known -- the account holds an Azure role on a subscription or higher that the tier lists do not name or whose name could not be read, $more"
+    $permission = "Level of its permission not known -- the application holds a permission that the tier lists do not name, $more"
+    $noTier = "Level of its role not known -- the account holds an Entra role without a tier, $more"
+    $unread = 'Privilege not readable -- SI could not read this account, so it may be a normal user'
+    $notRead = "Privilege not readable -- SI could not read this application's permissions"
+    $lines = @"
+
+        | extend _ciByHand = tostring(column_ifexists("si_tier_set_by", "")) == "override", _ciUntiered = isnull(toint(column_ifexists("si_tier", int(null)))), _ciClaimText = tostring(column_ifexists("si_tier_claims", dynamic(null)))
+        | extend _ciClaims = todynamic(iff(not(_ciByHand) and _ciClaimText contains "-unknown", _ciClaimText, "[]"))
+        | extend _ciClaims = iff(gettype(_ciClaims) == "array", _ciClaims, pack_array(_ciClaims))
+        | mv-apply _ciClaim = _ciClaims to typeof(dynamic) on (
+            summarize _ciOpen = make_set_if(tostring(_ciClaim.rule), tobool(_ciClaim.admissible) == true),
+                      _ciOpenRoles = make_list_if(tostring(_ciClaim.matched), tostring(_ciClaim.rule) == "identity-privilege/entra-role-unknown")
+          )
+        | extend si_role_open_ = iff(set_has_element(_ciOpen, "identity-privilege/entra-role-unknown"), "$role", ""),
+                 si_permission_open_ = iff(set_has_element(_ciOpen, "identity-privilege/app-permission-unknown"), "$permission", ""),
+                 si_permission_not_read_ = iff(tobool(column_ifexists("si_permissions_not_read", bool(null))) == true, "$notRead", "")
+        | extend si_role_request_open_ = iff(tostring(_ciOpenRoles) contains "entra roles permanent " and tostring(_ciOpenRoles) !contains "entra roles eligible ", "", si_role_open_)
+        | extend si_role_always_open_ = iff(tostring(_ciOpenRoles) contains "entra roles eligible " and tostring(_ciOpenRoles) !contains "entra roles permanent ", "", si_role_open_)
+        | extend si_tier_open_ = case(_ciByHand, "", _ciUntiered, "$unread", isnotempty(si_role_open_), si_role_open_,
+                 set_has_element(_ciOpen, "identity-privilege/azure-role-unknown"), "$azure", isnotempty(si_permission_open_), si_permission_open_, si_permission_not_read_)
+"@
+    if ($OpenRight -eq 'role') {
+        # a list as text without its brackets, quotes and spaces: '' = an empty list or no value at all
+        $lines += @'
+
+        | extend _ciAlways = tostring(column_ifexists("si_entra_roles_permanent", dynamic(null))), _ciOnRequest = tostring(column_ifexists("si_entra_roles_eligible", dynamic(null)))
+        | extend _ciAlwaysNoTier = trim(@'[\s\[\]"]+', _ciAlways) !in ("", "null") and isnull(toint(column_ifexists("si_privilege_tier_permanent", int(null)))),
+                 _ciOnRequestNoTier = trim(@'[\s\[\]"]+', _ciOnRequest) !in ("", "null") and isnull(toint(column_ifexists("si_privilege_tier_eligible", int(null))))
+
+'@.TrimEnd() + @"
+
+        | extend si_role_always_open_ = case(_ciByHand, "", isnotempty(si_role_always_open_), si_role_always_open_, _ciAlwaysNoTier, "$noTier",
+                 _ciUntiered and _ciAlways in ("", "null"), "$unread", ""),
+                 si_role_request_open_ = case(_ciByHand, "", isnotempty(si_role_request_open_), si_role_request_open_, _ciOnRequestNoTier, "$noTier",
+                 _ciUntiered and _ciOnRequest in ("", "null"), "$unread", ""),
+                 si_role_open_ = case(_ciByHand, "", isnotempty(si_role_open_), si_role_open_, _ciAlwaysNoTier or _ciOnRequestNoTier, "$noTier",
+                 _ciUntiered and _ciAlways in ("", "null") and _ciOnRequest in ("", "null"), "$unread", "")
+"@
+    }
+    return ($lines -replace "`r", '')
+}
+
+function Get-RACiBlockOpenRight {
+    <# PURE. What a block says about unknown rights (-OpenRight), '' when it says nothing -- kept when the block is regenerated. #>
+    param([string]$Block)
+    if (-not [regex]::IsMatch([string]$Block, '\bsi_tier_open_ = ')) { return '' }
+    if ([regex]::IsMatch([string]$Block, '\b_ciAlwaysNoTier = ')) { return 'role' }
+    return 'tier'
 }
 
 function Get-RACiKqlCore {
@@ -258,16 +331,20 @@ function Get-RACiKqlBlock {
                                _ciPeer always carry si_in_scope_ / peer_in_scope: the scope AND not a stale record's key.
     .PARAMETER RoleInAnyRow    asset only: the list is built only for the ids that hold this Entra role in any row of the
                                window (Get-RACiRoleFilterLine) -- for a report that lists the holders of that one role
+    .PARAMETER OpenRight       asset and link: the columns that say what is not known about an account's power
+                               (Get-RACiOpenRightLines) -- for a report about privileged accounts
     .PARAMETER PeerFactor      peer only: the lookup holds only the CIs with this factor id (after one CI per key is chosen,
-                               so a key keeps the CI it had) -- for a report that keeps a row only when its peer has the factor
+                               so a key keeps the CI it had) -- for a report that keeps a row only when its peer has the factor.
+                               internet_exposed: also the CIs of which it could not be read (peer_exposure_not_read)
     #>
     param([Parameter(Mandatory)][ValidateSet('link', 'asset', 'subtier', 'peer')][string]$Kind, [int]$StaleDays = 30, [string[]]$Classes = @(),
           [AllowEmptyCollection()][string[]]$FactorSet = @(), [AllowEmptyString()][string]$ScopePredicate = '', [hashtable]$FactorNames = @{},
-          [AllowEmptyString()][string]$RoleInAnyRow = '', [AllowEmptyString()][string]$PeerFactor = '')
+          [AllowEmptyString()][string]$RoleInAnyRow = '', [AllowEmptyString()][string]$PeerFactor = '', [ValidateSet('', 'tier', 'role')][string]$OpenRight = '')
     if ($StaleDays -le 0) { $StaleDays = 30 }
     if ($PeerFactor -and $Kind -ne 'peer') { throw 'the factor filter is for the peer lookup only' }
     if ($PeerFactor -and $PeerFactor -notmatch '^[a-z][a-z0-9_]{0,60}$') { throw 'a factor id holds lower-case letters, digits and underscores only' }
     if ($RoleInAnyRow -and $Kind -ne 'asset') { throw 'the role filter is for the asset list only (a lookup must hold every CI a finding can match)' }
+    if ($OpenRight -and $Kind -notin 'asset', 'link') { throw 'what is not known about an account is for the asset list and the link lookup only' }
     if ($ScopePredicate -match '[;\r\n]') { throw 'a scope predicate may not contain a semicolon or a line break (the hybrid path cuts a CI block at its first semicolon)' }
     if ($Kind -eq 'subtier') {
         # #675: the same CI set and the same "one CI per link key" rule as _ciLink (so the tier is the one an unsliced
@@ -298,6 +375,8 @@ $($script:RACiSubTierEnd)
 "@
     }
     $core = Get-RACiKqlCore -StaleDays $StaleDays -Classes $Classes -FactorSet $FactorSet -FactorNames $FactorNames -RoleInAnyRow $RoleInAnyRow
+    $open = Get-RACiOpenRightLines -OpenRight $OpenRight
+    $openCols = ''; if ($open) { $openCols = ', si_tier_open_, si_role_open_, si_role_always_open_, si_role_request_open_, si_permission_open_, si_permission_not_read_' }
     $hasScope = ($ScopePredicate -and $ScopePredicate.Trim() -ne 'true')
     # A STALE RECORD'S KEY IS OUT OF SCOPE (a CI with two Defender device records -- a rebuilt server: its old record, not
     # seen for longer than the not-seen window, kept the vulnerabilities the current record no longer has open on the CI).
@@ -321,7 +400,7 @@ $($script:RACiSubTierEnd)
         return @"
 $($script:RACiLinkBegin)
     let _ciLink =
-$core$scopeLine$staleApply
+$core$open$scopeLine$staleApply
         | extend _ciKeys = set_union(extract_all(@'"id"\s*:\s*"([^"]+)"', tolower(tostring(column_ifexists("si_linked_objects", dynamic([]))))), pack_array($($keys -join ', ')))
         | mv-expand _ciKey = _ciKeys to typeof(string)
         | where isnotempty(_ciKey)$staleOff
@@ -330,7 +409,7 @@ $core$scopeLine$staleApply
                   si_tier = toint(column_ifexists("si_tier", int(null))), si_tier_set_by = tostring(column_ifexists("si_tier_set_by", "")),
                   si_cmdb_id = tostring(column_ifexists("si_cmdb_id", "")), si_cmdb_name = tostring(column_ifexists("si_cmdb_name", "")),
                   si_cmdb_criticality = tostring(column_ifexists("si_cmdb_criticality", "")), si_cmdb_data_sensitivity = tostring(column_ifexists("si_cmdb_data_sensitivity", "")),
-                  si_criticality_factor = todouble(column_ifexists("si_criticality_factor", real(null))), si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_tags_$scopeCol;
+                  si_criticality_factor = todouble(column_ifexists("si_criticality_factor", real(null))), si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_tags_$openCols$scopeCol;
 $($script:RACiLinkEnd)
 "@
     }
@@ -343,6 +422,12 @@ $($script:RACiLinkEnd)
         if ($hasScope) { $scopeLine = "`n        | extend si_in_scope_ = $ScopePredicate" }
         $scopeCol = ', peer_in_scope = ' + $inScope
         $factorOnly = ''; if ($PeerFactor) { $factorOnly = "`n        | where set_has_element(si_rf_p, ""$PeerFactor"")" }
+        # a machine of which it could not be read whether it is open to the internet stays in the lookup, and says so. Only the mark counts: an
+        # empty answer is not the same. One that Defender no longer lists is left out, as when findings are closed (SI-LeftOut.ps1)
+        if ($PeerFactor -eq 'internet_exposed') {
+            $factorOnly = "`n        | extend _ciNotRead = coalesce(tobool(todynamic(tostring(column_ifexists(""si_internet_exposed_detail"", """"))).NotRead), false) and not(set_has_element(si_rf_p, ""internet_exposed"")) and (set_has_element(_ciLive, ""mde"") or not(tostring(_ciOld) contains ""\""mde\""""))$factorOnly or _ciNotRead"
+            $scopeCol += ', peer_exposure_not_read = _ciNotRead'
+        }
         return @"
 $($script:RACiPeerBegin)
     let _ciPeer =
@@ -370,11 +455,11 @@ $($script:RACiPeerEnd)
         if (($line.Length + $c.Length + 2) -gt 150) { [void]$proj.AppendLine($line + ','); $line = '                  ' + $c }
         else { $line = $line + ', ' + $c }
     }
-    [void]$proj.Append($line + ',' + "`n" + '                  si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_;')
+    [void]$proj.Append($line + ',' + "`n" + '                  si_rf_p, si_rf_c, si_rf_names_, si_stale_, si_last_seen_, si_tags_' + $openCols + ';')
     return @"
 $($script:RACiAssetBegin)
     let _ciAsset =
-$core
+$core$open
 $($proj.ToString())
 $($script:RACiAssetEnd)
 "@
@@ -458,7 +543,8 @@ function Resolve-RACiBlocks {
                 if ($null -ne $newPred) { $pr = $newPred }
                 $role = ''; if ($kind -eq 'asset') { $role = Get-RACiBlockRole -Block $m.Value }
                 $peerFactor = ''; if ($kind -eq 'peer') { $peerFactor = Get-RACiBlockPeerFactor -Block $m.Value }
-                $fresh = Get-RACiKqlBlock -Kind $kind -StaleDays $StaleDays -Classes (Get-RACiBlockClasses -Block $m.Value) -FactorSet $fs -ScopePredicate $pr -FactorNames $fn -RoleInAnyRow $role -PeerFactor $peerFactor
+                $openRight = ''; if ($kind -eq 'asset' -or $kind -eq 'link') { $openRight = Get-RACiBlockOpenRight -Block $m.Value }
+                $fresh = Get-RACiKqlBlock -Kind $kind -StaleDays $StaleDays -Classes (Get-RACiBlockClasses -Block $m.Value) -FactorSet $fs -ScopePredicate $pr -FactorNames $fn -RoleInAnyRow $role -PeerFactor $peerFactor -OpenRight $openRight
                 ConvertTo-RACiIndentedBlock -Block $fresh -Indent $ind
             })
     }

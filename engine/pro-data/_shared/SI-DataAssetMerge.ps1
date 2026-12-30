@@ -89,6 +89,8 @@ function Get-SIDataMergeAssetSql {
         (they are stored again for To on the next load), the asset row goes, and every collection that held its findings is
         derived again. Re-checked INSIDE the transaction: To exists, From exists and is not a ledger asset -- else nothing
         is changed. Returns one row per day touched (Day, Findings) -- none when nothing moved.
+        A finding that has no tier takes the one of the asset it moves to: the load filled it from the asset it was on then
+        (Get-SIDataFindingTierFromAssetSql), and that one had none. A tier it has is kept; an asset without a tier gives none.
         #1480 -KeyMap (SI_Data_OneModel on; the caller checked the database carries the map): the SAME statement, and before
         its COMMIT the merge is recorded in sidata.AssetKeyMap (@Via) and the final mapping rebuilt with the cycle check
         (SI-DataAssetKeyMap.ps1 Get-SIDataAssetKeyMapWriteSql); each row then also answers KeyMapCycle (1 = the map write was
@@ -106,7 +108,10 @@ function Get-SIDataMergeAssetSql {
         $scopeSql = @'
 
 CREATE TABLE #u (CollectionId int PRIMARY KEY);
-INSERT #u (CollectionId) SELECT t.CollectionId FROM #t AS t JOIN sidata.Collection AS c ON c.CollectionId = t.CollectionId WHERE c.DerivedAt IS NULL;
+-- (a built collection in which a finding gets its tier by this merge is derived again in full too: more than its asset key changes)
+INSERT #u (CollectionId) SELECT t.CollectionId FROM #t AS t JOIN sidata.Collection AS c ON c.CollectionId = t.CollectionId WHERE c.DerivedAt IS NULL
+    OR (EXISTS (SELECT 1 FROM sidata.Asset AS a WHERE a.AssetKey = @To AND a.Tier IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = t.CollectionId AND f.AssetKey = @From AND f.Tier IS NULL));
 UPDATE s SET ToKey = @To FROM sidata.MergeScope AS s WHERE s.ToKey = @From;
 -- #1538 a merge may only re-point scope rows (ToKey above) and leave a scope's newest mark and row count as they were: the
 -- scoped steps' done marks of every collection this merge touches go in its own transaction, so their deltas run again
@@ -139,7 +144,7 @@ IF NOT EXISTS (SELECT 1 FROM sidata.Asset WHERE AssetKey = @To) OR NOT EXISTS (S
 BEGIN ROLLBACK; SELECT CAST(NULL AS nvarchar(10)) AS [Day], CAST(-1 AS int) AS Findings WHERE 1 = 0; RETURN; END;
 CREATE TABLE #t (CollectionId int PRIMARY KEY);
 INSERT #t (CollectionId) SELECT DISTINCT CollectionId FROM sidata.Finding WHERE AssetKey = @From;
-UPDATE sidata.Finding SET AssetKey = @To WHERE AssetKey = @From;
+UPDATE sidata.Finding SET AssetKey = @To, Tier = COALESCE(Tier, (SELECT a.Tier FROM sidata.Asset AS a WHERE a.AssetKey = @To)) WHERE AssetKey = @From;
 DECLARE @n int = @@ROWCOUNT;
 UPDATE sidata.Recommendation SET AssetKey = @To WHERE AssetKey = @From;
 INSERT sidata.AssetIdentifier (AssetKey, IdentifierType, IdentifierValue, FirstSeen, LastSeen)

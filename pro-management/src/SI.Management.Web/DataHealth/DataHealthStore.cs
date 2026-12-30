@@ -14,6 +14,13 @@ public sealed record DataHealthState(bool Recorded, string State, DateTime? Sinc
 {
     public static readonly DataHealthState None = new(false, "", null, 0, null);
     public bool IsUnhealthy => Recorded && State == "Unhealthy";
+    /// Has any check looked at one record at least? False while the daily check finds nothing to look at (before the first
+    /// collection): the state is then "Healthy" only because nothing was compared, and the pages say that instead.
+    public bool Checked { get; init; } = true;
+    public bool NothingChecked => Recorded && !IsUnhealthy && !Checked;
+    public const string NothingCheckedText = "Nothing checked yet";
+    /// The word a person reads for the state.
+    public string Shown => NothingChecked ? NothingCheckedText : State;
 }
 
 /// <summary>A SuperAdmin let one data-out channel through while the data is Unhealthy.</summary>
@@ -82,6 +89,7 @@ public static class DataHealthRules
     public static string? HeaderText(DataHealthState? s)
     {
         if (s is null || !s.Recorded) return null;
+        if (s.NothingChecked) return DataHealthState.NothingCheckedText + " -- the daily check had no records to look at";
         return s.State == "Unhealthy"
             ? "Unhealthy since " + When(s.Since) + " -- data-out is held"
             : "Healthy" + (s.LastCycleAt is { } t ? " (checked " + When(t) + ")" : "");
@@ -131,7 +139,9 @@ public sealed class SqlDataHealthStore : IDataHealthStore
     public SqlDataHealthStore(ISqlExecutor sql, IMemoryCache? cache = null) { _sql = sql; _cache = cache; }
 
     public const string StateSql = """
-IF OBJECT_ID(N'cfg.DataHealthState') IS NOT NULL SELECT TOP (1) [State], Since, ConsecutiveAnomalous, LastCycleAt FROM cfg.DataHealthState WHERE Id = 1;
+IF OBJECT_ID(N'cfg.DataHealthState') IS NOT NULL SELECT TOP (1) [State], Since, ConsecutiveAnomalous, LastCycleAt,
+    CASE WHEN EXISTS (SELECT 1 FROM [cfg].[DataHealthResult] WHERE Sampled > 0) THEN 1 ELSE 0 END AS HasChecked
+FROM cfg.DataHealthState WHERE Id = 1;
 """;
     public const string ProbeSql = """
 SELECT CASE WHEN OBJECT_ID(N'cfg.DataHealthCycle') IS NOT NULL AND OBJECT_ID(N'cfg.DataHealthResult') IS NOT NULL AND OBJECT_ID(N'cfg.DataHealthMissing') IS NOT NULL
@@ -168,7 +178,7 @@ SELECT TOP (60) Setting, Feed, CollectedAt, LeftOut, Kept, Held, Applied, Detail
         if (r is null) return DataHealthState.None;
         var st = r.Str("State");
         if (st is not ("Healthy" or "Unhealthy")) return DataHealthState.None;
-        return new DataHealthState(true, st, r.Date("Since"), (int)(r.Long("ConsecutiveAnomalous") ?? 0), r.Date("LastCycleAt"));
+        return new DataHealthState(true, st, r.Date("Since"), (int)(r.Long("ConsecutiveAnomalous") ?? 0), r.Date("LastCycleAt")) { Checked = r.Long("HasChecked") != 0 };
     }
 
     private static bool? Bit(SqlRow r, string c) => r.TryGetValue(c, out var v) && v is not null ? Convert.ToBoolean(v, CultureInfo.InvariantCulture) : null;

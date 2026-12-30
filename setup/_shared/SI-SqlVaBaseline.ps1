@@ -633,12 +633,12 @@ function Get-SISqlVaCheckDecision {
         $scan = @(ConvertTo-SISqlVaRows -Rows $ScanResult.queryResults)
         $keys = @(); $bad = 0
         foreach ($r in $scan) { $k = Get-SISqlVaRowKey -Check $Check -Row $r -Index $ix -Live $Live; if ($k) { $keys += $k } else { $bad++ } }
-        $live = @(Get-SISqlVaKeys -Check $Check -Live $Live)
+        $liveKeys = @(Get-SISqlVaKeys -Check $Check -Live $Live)   # not $live: names ignore case, and step 2 needs the live set itself
         if (-not $scan.Count) { $recordWhy = 'the newest scan has no rows for this check' }
         elseif ($bad) { $recordWhy = ('{0} scan row(s) are not exactly one entry of the live set' -f $bad) }
         elseif ($keys.Count -ne @($keys | Select-Object -Unique).Count) { $recordWhy = 'two scan rows are the same live entry' }
-        elseif (-not (Test-SISqlVaSameSet $keys $live)) { $recordWhy = 'the newest scan and the live set differ (a scan from before the last change: the next scan decides)' }
-        elseif (-not (Test-SISqlVaSameSet $live $exp)) { $recordWhy = ('the live set holds {0} entr(ies) that are not this install''s own grants, or misses one -- they stay Defender findings' -f (@($live | Where-Object { $exp -notcontains $_ }).Count + @($exp | Where-Object { $live -notcontains $_ }).Count)) }
+        elseif (-not (Test-SISqlVaSameSet $keys $liveKeys)) { $recordWhy = 'the newest scan and the live set differ (a scan from before the last change: the next scan decides)' }
+        elseif (-not (Test-SISqlVaSameSet $liveKeys $exp)) { $recordWhy = ('the live set holds {0} entr(ies) that are not this install''s own grants, or misses one -- they stay Defender findings' -f (@($liveKeys | Where-Object { $exp -notcontains $_ }).Count + @($exp | Where-Object { $liveKeys -notcontains $_ }).Count)) }
         else {
             $same = $base.Count -eq $scan.Count -and (Test-SISqlVaSameSet @($base | ForEach-Object { $_ -join "`t" }) @($scan | ForEach-Object { $_ -join "`t" }))
             if ($same) { return (& $res 'none' @() 'already the baseline') }

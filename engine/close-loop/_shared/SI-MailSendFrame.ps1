@@ -45,6 +45,12 @@ function Send-SICloseLoopMail {
     if ($Smtp.Off) { Write-Host '[INFO] mail is off (SI_Mail_Mode = none) -- the mail was not sent'; return $false }
     if (@($Smtp.Problems).Count) { throw ('the close-loop mail cannot be sent: ' + (@($Smtp.Problems) -join '; ')) }
     $r = Send-SIMail -Settings $Smtp -To $To -Subject $Subject -BodyHtml $BodyHtml -Priority 'Normal' -NoPdf:$NoPdf -Severity $Severity -Attachments @($Attachments | Where-Object { "$_".Trim() })
+    # taken by the mail server or not? It did not answer. A report is not sent once more (it could come twice): the caller
+    # treats it as sent, and the queues write "not known if it arrived" ($global:SI_MailLastOutcome)
+    if (-not $r.Sent -and $r.PSObject.Properties['Doubt'] -and $r.Doubt) {
+        Write-Host ("[WARN] the mail server did not answer, so it is not known if the mail '{0}' arrived -- it is not sent again ({1})" -f $Subject, [string]$r.Error)
+        return $true
+    }
     if (-not $r.Sent) {
         # still THROWS (every caller records a mail only after it went out -- a hold must never read as sent); a mail held
         # only because the send right could not be checked carries the mark, so the job can say it as a warning

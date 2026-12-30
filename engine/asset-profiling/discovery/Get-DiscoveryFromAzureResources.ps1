@@ -200,8 +200,8 @@ $whereType
     $stream = $global:SI_DiscoverStream
     $streamTaken = 0
     $rows = New-Object System.Collections.ArrayList
-    $skipToken = $null
-    $_pageNo = 0
+    $skipToken = $null; $asked = New-Object 'System.Collections.Generic.HashSet[string]'
+    $_pageNo = 0; $azTotal = $null; $capped = $false
     $_argStart = [datetime]::UtcNow
     Write-SIInfo "   AzureResources: paging Resource Graph (1000 rows/page; this can take 5-30s/page on large estates) ..."
     . (Join-Path $PSScriptRoot 'Invoke-SIArgPaged.ps1')   # Test-SIArgTransientError
@@ -226,6 +226,7 @@ $whereType
             }
         }
         if ($null -eq $page -and $pageErr) {
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after page {0}: {1}' -f $_pageNo, $pageErr) }
             Write-Warning ('AzureResources discovery: INCOMPLETE -- page {0} failed after {1} attempt(s); keeping the {2} resource(s) already collected. Resources missing from this run are UNKNOWN, not removed. {3}' -f ($_pageNo + 1), $attempt, $rows.Count, $pageErr)
             break
         }
@@ -237,14 +238,43 @@ $whereType
             $streamTaken += $batch.Count
         } else { foreach ($r in $page) { [void]$rows.Add($r) } }
         $skipToken = $page.SkipToken
+        if ($page.PSObject.Properties['TotalRecords'] -and $null -ne $page.TotalRecords) { $azTotal = [long]$page.TotalRecords }
         $_pageNo++
         Write-SIInfo ("   AzureResources: page {0} -> {1,5} cumulative rows  ({2:n1}s)" -f $_pageNo, ($rows.Count + $streamTaken), ([datetime]::UtcNow - $_argStart).TotalSeconds)
+        if ($skipToken -and -not $asked.Add([string]$skipToken)) {
+            # as a page that failed: what came is kept, and the list is not whole
+            $page = $null; $pageErr = 'Azure Resource Graph: the same next page was given twice -- the list could not be read whole'
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('its answer stopped after page {0}: {1}' -f $_pageNo, $pageErr) }
+            Write-Warning ('AzureResources discovery: INCOMPLETE -- after page {0}: {1}. Resources missing from this run are UNKNOWN, not removed.' -f $_pageNo, $pageErr)
+            break
+        }
         if ($maxResources -gt 0 -and ($rows.Count + $streamTaken) -ge $maxResources) {
-            Write-SIInfo ("   -- safety cap {0} reached, stopping pagination (set `$global:SI_AzureMaxResources to raise)" -f $maxResources)
+            # cut off = something was left behind; then this is never a whole read (the setting says how much we read, not how much there is)
+            $capped = ([bool]$skipToken -or ($null -ne $azTotal -and $azTotal -gt ($rows.Count + $streamTaken)))
+            if ($capped) {
+                $capText = 'only {0:N0} resources{1} were read, because the setting "Azure Resource Graph row cap" (SI_AzureMaxResources) is {2:N0}. Remove the setting to have everything read' -f ($rows.Count + $streamTaken), $(if ($null -ne $azTotal) { ' of {0:N0}' -f $azTotal } else { '' }), $maxResources
+                if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text $capText }
+                Write-Warning ('AzureResources discovery: NOT WHOLE -- {0}. Until then no Azure resource is taken for gone.' -f $capText)
+            }
             break
         }
     } while ($skipToken)
-    Set-SIFullSourcePull -SourceSystem 'arm' -Complete (-not ($null -eq $page -and $pageErr)) -ErrorText ([string]$pageErr)
+    # Azure cut the answer without a next page, or leaves out a subscription that was asked for: not whole, and said by name
+    $notAll = ''
+    if (-not $capped -and -not ($null -eq $page -and $pageErr)) {
+        if ($page.PSObject.Properties['Truncated'] -and $page.Truncated -and -not $skipToken) { $notAll = 'Azure cut the answer off after {0:N0} resources and gave no next page' -f ($rows.Count + $streamTaken) }
+        else { $notAll = Get-SIArgSubscriptionGap -SubscriptionIds $SubscriptionIds }
+        if ($notAll) {
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text $notAll }
+            Write-Warning ('AzureResources discovery: NOT WHOLE -- {0}. Until then no Azure resource is taken for gone.' -f $notAll)
+        }
+    }
+    # what Azure itself counts, and how many subscriptions we could read when it counted (Invoke-Discover.ps1 judges with it)
+    if (-not $capped -and -not $notAll -and -not ($null -eq $page -and $pageErr) -and (Get-Command -Name Set-SIDiscoverySourceCount -ErrorAction SilentlyContinue)) {
+        $canReadNow = Get-SIArgReadableSubscriptions -SubscriptionIds $SubscriptionIds
+        Set-SIDiscoverySourceCount -Read ([long]($rows.Count + $streamTaken)) -Count $azTotal -Scopes $canReadNow -ScopeStates (Get-SIArgSubscriptionStates -SubscriptionIds $SubscriptionIds -Expected $canReadNow)
+    }
+    Set-SIFullSourcePull -SourceSystem 'arm' -Complete (-not $capped -and -not $notAll -and -not ($null -eq $page -and $pageErr)) -ErrorText ([string]$(if ($capped) { $capText } elseif ($notAll) { $notAll } else { $pageErr }))
 
     # THE RECORDS FIRST. Everything below (the management groups, the subscription names, backup, access, policy, changes,
     # updates, the Defender plan) is ADDED TO the Azure records this run captured -- so every resource must be a record

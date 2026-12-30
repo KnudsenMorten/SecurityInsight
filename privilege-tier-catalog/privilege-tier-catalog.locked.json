@@ -3722,6 +3722,16 @@
                                   ],
     "EntraID_APIPermissions_Tier0":  [
                                          {
+                                             "ServicePrincipal":  "Microsoft Entra AD Synchronization Service",
+                                             "AppId":  "6bf85cfa-ac8a-4be5-b5de-425a0d0dc016",
+                                             "PermissionType":  "Application",
+                                             "Value":  "ADSynchronization.ReadWrite.All",
+                                             "DisplayName":  "Read, write and manage identity synchronization with on-premises via Microsoft Entra Connect",
+                                             "Description":  "Allows the app to sync with on-prem via the Microsoft Entra Connect tools and read/write cloud identity data.",
+                                             "Tier":  0,
+                                             "Reason":  "Writes the identities that are synchronized from on-premises, including their password hashes; the same reach as the Directory Synchronization Accounts role."
+                                         },
+                                         {
                                              "ServicePrincipal":  "Microsoft Graph",
                                              "AppId":  "00000003-0000-0000-c000-000000000000",
                                              "PermissionType":  "Application",
@@ -3743,6 +3753,16 @@
                                          }
                                      ],
     "EntraID_APIPermissions_Tier1":  [
+                                         {
+                                             "ServicePrincipal":  "Microsoft password reset service",
+                                             "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                             "PermissionType":  "Application",
+                                             "Value":  "PasswordWriteback.RefreshClient.All",
+                                             "DisplayName":  "Read, write and manage self-service password reset writeback configuration",
+                                             "Description":  "Allows the app to refresh and recreate on-premises configuration for Microsoft self-service password reset.",
+                                             "Tier":  1,
+                                             "Reason":  "Can recreate the configuration that carries password resets from the cloud to on-premises accounts."
+                                         },
                                          {
                                              "ServicePrincipal":  "Microsoft Graph",
                                              "AppId":  "00000003-0000-0000-c000-000000000000",
@@ -4335,6 +4355,26 @@
                                          }
                                      ],
     "EntraID_APIPermissions_Tier2":  [
+                                         {
+                                             "ServicePrincipal":  "Microsoft password reset service",
+                                             "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                             "PermissionType":  "Application",
+                                             "Value":  "PasswordWriteback.RegisterClientVersion.All",
+                                             "DisplayName":  "Read, write and manage Microsoft Entra Connect Sync Agent",
+                                             "Description":  "Allows the app to register a newer version of on-premises Microsoft Entra Connect Sync Agent.",
+                                             "Tier":  2,
+                                             "Reason":  "Registers the version of the sync agent; no access to accounts or passwords."
+                                         },
+                                         {
+                                             "ServicePrincipal":  "Microsoft password reset service",
+                                             "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                             "PermissionType":  "Application",
+                                             "Value":  "PasswordWriteback.OffboardClient.All",
+                                             "DisplayName":  "Read, write and manage Microsoft Entra Connect Sync Agent",
+                                             "Description":  "Allows the app to uninstall Microsoft Entra Connect Sync Agent and offboard SSPR for the tenant",
+                                             "Tier":  2,
+                                             "Reason":  "Can switch off password writeback for the tenant; no access to accounts or passwords."
+                                         },
                                          {
                                              "ServicePrincipal":  "Microsoft Graph",
                                              "AppId":  "00000003-0000-0000-c000-000000000000",
@@ -15989,6 +16029,42 @@
                                          }
                                      ],
     "EntraID_APIPermissions_Catalog":  [
+                                           {
+                                               "ServicePrincipal":  "Microsoft Entra AD Synchronization Service",
+                                               "AppId":  "6bf85cfa-ac8a-4be5-b5de-425a0d0dc016",
+                                               "PermissionType":  "Application",
+                                               "Id":  "ab43b826-2c7a-4aff-9ecd-d0629d0ca6a9",
+                                               "Value":  "ADSynchronization.ReadWrite.All",
+                                               "DisplayName":  "Read, write and manage identity synchronization with on-premises via Microsoft Entra Connect",
+                                               "Description":  "Allows the app to sync with on-prem via the Microsoft Entra Connect tools and read/write cloud identity data."
+                                           },
+                                           {
+                                               "ServicePrincipal":  "Microsoft password reset service",
+                                               "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                               "PermissionType":  "Application",
+                                               "Id":  "fc7e8088-95b5-453e-8bef-b17ecfec5ba3",
+                                               "Value":  "PasswordWriteback.RefreshClient.All",
+                                               "DisplayName":  "Read, write and manage self-service password reset writeback configuration",
+                                               "Description":  "Allows the app to refresh and recreate on-premises configuration for Microsoft self-service password reset."
+                                           },
+                                           {
+                                               "ServicePrincipal":  "Microsoft password reset service",
+                                               "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                               "PermissionType":  "Application",
+                                               "Id":  "e006e431-a65b-4f3e-8808-77d29d4c5f1a",
+                                               "Value":  "PasswordWriteback.RegisterClientVersion.All",
+                                               "DisplayName":  "Read, write and manage Microsoft Entra Connect Sync Agent",
+                                               "Description":  "Allows the app to register a newer version of on-premises Microsoft Entra Connect Sync Agent."
+                                           },
+                                           {
+                                               "ServicePrincipal":  "Microsoft password reset service",
+                                               "AppId":  "93625bc8-bfe2-437a-97e0-3d0060024faa",
+                                               "PermissionType":  "Application",
+                                               "Id":  "69201c67-737b-4a20-8f16-e0c8c64e0b0e",
+                                               "Value":  "PasswordWriteback.OffboardClient.All",
+                                               "DisplayName":  "Read, write and manage Microsoft Entra Connect Sync Agent",
+                                               "Description":  "Allows the app to uninstall Microsoft Entra Connect Sync Agent and offboard SSPR for the tenant"
+                                           },
                                            {
                                                "ServicePrincipal":  "Microsoft Graph",
                                                "AppId":  "00000003-0000-0000-c000-000000000000",
@@ -78346,12 +78422,12 @@
                                        "TotalRoles":  144
                                    },
                     "APIPermissions":  {
-                                           "Tier0":  2,
-                                           "Tier1":  59,
-                                           "Tier2":  138,
+                                           "Tier0":  3,
+                                           "Tier1":  60,
+                                           "Tier2":  140,
                                            "Tier3":  1027,
                                            "Untiered":  0,
-                                           "TotalPermissions":  1226
+                                           "TotalPermissions":  1230
                                        },
                     "AzureRoles":  {
                                        "Tier0":  3,

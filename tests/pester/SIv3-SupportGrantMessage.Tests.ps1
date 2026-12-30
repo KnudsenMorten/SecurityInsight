@@ -442,12 +442,11 @@ Describe '#1356 / #1368 -- several pending requests: each read on its own, a clo
         foreach ($d in $dbs) { & $script:Calls $d 'Close' | Should -Be 1 }
         ($said) | Should -Match 'pro: closed \(1 marker'
     }
-    It 'NO new right: si_engine has no grant on cfg.SupportJitMarker / cfg.SupportGrant (writes stay DENIED); the read is listed as not granted on purpose' {
+    It 'si_engine may only READ cfg.SupportJitMarker / cfg.SupportGrant (Invardia 2026-12-29); every write stays DENIED' {
         . (Join-Path $script:SIRoot 'engine\pro-settings\SI-EngineGrants.ps1')
-        @($script:SIEngineObjectGrants | Where-Object { $_.Object -in 'cfg.SupportJitMarker', 'cfg.SupportGrant' }).Count | Should -Be 0
+        @($script:SIEngineObjectGrants | Where-Object { $_.Object -in 'cfg.SupportJitMarker', 'cfg.SupportGrant' } | ForEach-Object { $_.Verbs }) | Should -Be @('SELECT', 'SELECT')
         $d = @($script:SIEngineDenies | Where-Object { $_.Object -in 'cfg.SupportJitMarker', 'cfg.SupportGrant' })
         @($d | ForEach-Object { $_.Verbs }) | Should -Be @('INSERT, UPDATE, DELETE', 'INSERT, UPDATE, DELETE')
-        @($script:SIEngineNotEngine | Where-Object { $_.Function -eq 'Get-SISupportGrantOpenGrantsSql' }).Count | Should -Be 1
     }
     It 'the job script opens the read''s batch up into one item per message' {
         $e = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'engine\support-grant\Invoke-SISupportGrant.ps1')

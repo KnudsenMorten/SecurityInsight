@@ -24,23 +24,6 @@ public sealed class EstateQueries : IEstateQueries
 
     // ---------------------------------------------------------------- query builders (pure, testable)
 
-    internal string BuildTopRisks(int top) => BuildRanking(QueryParameters.Top(top));
-
-    /// The ranking for every exposed asset (up to QueryParameters.MaxRanked): the same statement as top_risks.
-    internal string BuildRankedAssets(int max) => BuildRanking(QueryParameters.Ranked(max));
-
-    private string BuildRanking(int rows) => QueryTemplates.Fill(QueryTemplates.TopRisks, new Dictionary<string, string>
-    {
-        ["ID_DAYS"] = Int(QueryParameters.LookbackDays(_o.IdentityLookbackDays, nameof(_o.IdentityLookbackDays))),
-        ["SNAP_DAYS"] = Int(QueryParameters.LookbackDays(_o.SnapshotLookbackDays, nameof(_o.SnapshotLookbackDays))),
-        ["EDITION"] = QueryParameters.KqlString(QueryParameters.Edition(_o.RaEditionSuffix)),
-        ["TOP"] = Int(rows),
-        ["COUNTED"] = CountedFilter(),
-    });
-
-    /// #264: the KQL form of the shared predicate under the request's exempted scope ("true" = every row).
-    internal static string CountedFilter() => SI.Management.Core.ProData.Exempted.Excluding ? SI.Management.Core.ProData.Exempted.KqlCounted : "true";
-
     /// The asset part of asset_lookup (the identity map over the profile tables, a prerequisite Risk Analysis reads in Log
     /// Analytics too). #830: its findings come from the database (<see cref="BuildAssetFindings"/>).
     internal string BuildAssetLookup(string nameOrId) => QueryTemplates.Fill(QueryTemplates.AssetLookup, new Dictionary<string, string>
@@ -102,27 +85,19 @@ public sealed class EstateQueries : IEstateQueries
 
     // ---------------------------------------------------------------- IEstateQueries
 
-    public async Task<QueryResult<IReadOnlyList<TopRisk>>> TopRisksAsync(int top, CancellationToken ct)
+    // The ranking is read from the database (ProDataSql.RankedAssets: the shown run's one row per asset), like the trend: the
+    // report-row copy in Log Analytics is optional and off by default, so an install without it answered "no asset" for ever.
+    public Task<QueryResult<IReadOnlyList<TopRisk>>> TopRisksAsync(int top, CancellationToken ct) => RankedAsync(QueryParameters.Top(top), ct);
+
+    public Task<QueryResult<IReadOnlyList<TopRisk>>> RankedAssetsAsync(int max, CancellationToken ct) => RankedAsync(QueryParameters.Ranked(max), ct);
+
+    private async Task<QueryResult<IReadOnlyList<TopRisk>>> RankedAsync(int rows, CancellationToken ct)
     {
-        var q = BuildTopRisks(top);
-        var rows = await _la.QueryAsync(q, ct).ConfigureAwait(false);
-        var data = rows.Select(r => new TopRisk(
-            Cell.Int(r, "Rank"), Cell.Str(r, "AssetName"), Cell.Str(r, "AssetId"), Cell.Str(r, "Tier"),
-            Cell.Dbl(r, "WeightedRiskScore"), Cell.Int(r, "Findings"), Cell.List(r, "Domains"))).ToList();
-        return new(MergeById(data, QueryParameters.Top(top)), q, _la.SourceName, _clock.GetUtcNow());
+        var r = await Pro.RankedAssetsAsync(rows, ct).ConfigureAwait(false);
+        return r with { Data = MergeById(r.Data, rows) };
     }
 
-    public async Task<QueryResult<IReadOnlyList<TopRisk>>> RankedAssetsAsync(int max, CancellationToken ct)
-    {
-        var q = BuildRankedAssets(max);
-        var rows = await _la.QueryAsync(q, ct).ConfigureAwait(false);
-        var data = rows.Select(r => new TopRisk(
-            Cell.Int(r, "Rank"), Cell.Str(r, "AssetName"), Cell.Str(r, "AssetId"), Cell.Str(r, "Tier"),
-            Cell.Dbl(r, "WeightedRiskScore"), Cell.Int(r, "Findings"), Cell.List(r, "Domains"))).ToList();
-        return new(MergeById(data, QueryParameters.Ranked(max)), q, _la.SourceName, _clock.GetUtcNow());
-    }
-
-    /// ONE ASSET, ONE ROW -- enforced again after the query. The KQL already aggregates on the canonical id;
+    /// ONE ASSET, ONE ROW -- enforced again after the query. The statement already has one row per asset;
     /// this guards the contract in code (and is what the offline tests can exercise): rows that share an asset id
     /// (case-insensitive) are one asset whatever they are called, rows without an id are keyed by name. Scores and
     /// findings add up, the most critical tier wins, domains union, and a real name beats an id-shaped one.

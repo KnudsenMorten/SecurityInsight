@@ -69,10 +69,16 @@ function ConvertTo-RADecimal {
     $null
 }
 
+function Test-RALaFitsLong {
+    <# PURE. Can a whole-number column hold this number? Outside -2^63 .. 2^63 it can't, and the conversion itself would stop every row. #>
+    param([double]$Value)
+    $Value -ge -9223372036854775808.0 -and $Value -lt 9223372036854775808.0
+}
+
 function Get-RALaDecimalCompanions {
     <#
       The whole-number (int / long) columns of the table that need a `<column>_Exact` companion: those
-      that receive a FRACTIONAL value in these rows, plus those whose companion the table already has (so
+      that receive a FRACTIONAL value, or one too large for a whole-number column, in these rows, plus those whose companion the table already has (so
       the companion stays filled on every run once it exists).
       WHY: a column's type is fixed once the table exists. `Impact` was born `int`, so a CVSS of 7.9 could
       not land at all. The companion carries the exact value; the int column carries it rounded.
@@ -98,7 +104,7 @@ function Get-RALaDecimalCompanions {
                 $p = $row.PSObject.Properties[$c]
                 if (-not $p -or $null -eq $p.Value) { continue }
                 $d = ConvertTo-RADecimal $p.Value
-                if ($null -ne $d -and [Math]::Floor($d) -ne $d) { [void]$need.Add($c) }
+                if ($null -ne $d -and ([Math]::Floor($d) -ne $d -or -not (Test-RALaFitsLong $d))) { [void]$need.Add($c) }
             }
         }
     }
@@ -193,7 +199,7 @@ function ConvertTo-RALaColumnValue {
             if ($Value -is [bool]) { return @{ Ok = $true; Value = [long][int]$Value } }
             if ($Value -is [double] -or $Value -is [single] -or $Value -is [decimal]) {
                 $d = [double]$Value
-                if ([Math]::Floor($d) -eq $d) { return @{ Ok = $true; Value = [long]$d } }
+                if ([Math]::Floor($d) -eq $d -and (Test-RALaFitsLong $d)) { return @{ Ok = $true; Value = [long]$d } }
                 return @{ Ok = $false }
             }
             $s = ([string]$Value).Trim()
@@ -201,7 +207,7 @@ function ConvertTo-RALaColumnValue {
             $l = 0L
             if ([long]::TryParse($s, [System.Globalization.NumberStyles]::Integer, $inv, [ref]$l)) { return @{ Ok = $true; Value = $l } }
             $d = ConvertTo-RADecimal $s
-            if ($null -ne $d -and [Math]::Floor($d) -eq $d) { return @{ Ok = $true; Value = [long]$d } }
+            if ($null -ne $d -and [Math]::Floor($d) -eq $d -and (Test-RALaFitsLong $d)) { return @{ Ok = $true; Value = [long]$d } }
             return @{ Ok = $false }
         }
         'real' {
@@ -261,7 +267,7 @@ function Set-RALaColumnTypes {
                 if ($p -and (Test-RALaIsNumber $p.Value)) {
                     $d = ConvertTo-RADecimal $p.Value
                     if ($null -ne $d) {
-                        if ([Math]::Floor($d) -eq $d) { $num = [long]$d } else { $num = $d }
+                        if ([Math]::Floor($d) -eq $d -and (Test-RALaFitsLong $d)) { $num = [long]$d } else { $num = $d }
                         $p.Value = $null; $toNumber[$c] = 1 + [int]$toNumber[$c]
                     }
                 }
@@ -301,10 +307,14 @@ function Set-RALaColumnTypes {
                 $p = $row.PSObject.Properties[$c]
                 $d = if ($p) { ConvertTo-RADecimal $p.Value } else { $null }
                 $exact = if ($null -ne $d) { $d.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                # too large for the column: kept whole beside it, digit by digit as it came, and the column itself stays empty
+                $fits = ($null -eq $d) -or (Test-RALaFitsLong $d)
+                if (-not $fits -and ($p.Value -is [decimal] -or $p.Value -is [string])) { $exact = ([System.Convert]::ToString($p.Value, [System.Globalization.CultureInfo]::InvariantCulture)).Trim() }
                 $cn = $c + $Suffix
                 if ($row.PSObject.Properties[$cn]) { $row.$cn = $exact } else { $row | Add-Member -NotePropertyName $cn -NotePropertyValue $exact }
                 if ($null -ne $d) {
                     $seenValue[$c] = $true
+                    if (-not $fits) { $p.Value = $null; continue }
                     $r = [long][Math]::Round($d, [MidpointRounding]::AwayFromZero)
                     if ([double]$r -ne $d) { $rounded[$c] = 1 + [int]$rounded[$c] }
                     $p.Value = $r

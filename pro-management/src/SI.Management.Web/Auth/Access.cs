@@ -147,11 +147,20 @@ public sealed record AccessScope
         {
             using var d = JsonDocument.Parse(json);
             if (d.RootElement.ValueKind != JsonValueKind.Object || !d.RootElement.TryGetProperty("entries", out var a) || a.ValueKind != JsonValueKind.Array) return new AccessScope();
-            return new AccessScope(a.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object)
-                .Select(x => new ScopeEntry(x.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "", x.TryGetProperty("value", out var v) ? v.GetString() ?? "" : "")));
+            // one entry that can't be read makes the whole scope unreadable: left out, it would WIDEN the rest (a department
+            // narrowed to Tier 0 would become the whole department)
+            var entries = a.EnumerateArray().Select(x => new ScopeEntry(Text(x, "type"), Text(x, "value"))).ToList();
+            return entries.Any(e => string.IsNullOrWhiteSpace(e.Type) || string.IsNullOrWhiteSpace(e.Value)) ? new AccessScope() : new AccessScope(entries);
         }
         catch (JsonException) { return new AccessScope(); }
+
+        static string Text(JsonElement x, string name) =>
+            x.ValueKind == JsonValueKind.Object && x.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
     }
+
+    /// Whether the scope says what its holder is responsible for (at least one anchor of a type this version knows). A scope
+    /// that doesn't -- empty, unreadable, only types this version does not know -- gives nothing: no change, and no row to see.
+    public bool HasAnchor(IReadOnlyList<ScopeType>? types = null) => Entries.Any(e => ScopeTypes.Find(e.Type, types)?.Anchor == true);
 
     /// "Identity, Azure" / "Endpoint (asset kind endpoint; tier 2, 3)" / "every domain".
     public string Describe()
@@ -497,10 +506,12 @@ public sealed class AccessScopeService : IAccessScope
     public VisibilityPredicate? Visibility(ClaimsPrincipal user)
     {
         if (RoleDefinitions.Find(user.EffectiveRole(), _roles) is not { ScopeBound: true }) return null;
-        var scopes = user.Scopes();
-        // a scope with no visibility-restricting entry sees everything -> the user does
-        var restricting = scopes.Select(s => s.Entries.Where(e => ScopeTypes.Find(e.Type, _types) is { RestrictsVisibility: true, Column: not null }).ToList()).ToList();
-        if (restricting.Count == 0 || restricting.Any(r => r.Count == 0)) return null;
+        // the same reading as a change (Covers): a limit that is empty or could not be read is a limit that shows NOTHING --
+        // only a scope that names what the person is responsible for counts
+        var scopes = user.Scopes().Where(s => s.HasAnchor(_types)).ToList();
+        if (scopes.Count == 0) return VisibilityPredicate.Build([]);
+        // a scope with no visibility-restricting entry (a security domain) sees everything -> the user does
+        if (scopes.Any(s => !s.Entries.Any(e => ScopeTypes.Find(e.Type, _types) is { RestrictsVisibility: true, Column: not null }))) return null;
         // a restricted scope is filtered by ALL its own columns (its restricting entries and the narrowing ones), so a
         // department scope narrowed to Tier 0 sees that department's Tier 0
         return VisibilityPredicate.Build(scopes.Select(s => (IReadOnlyList<(string, IReadOnlyList<string>)>)s.Entries

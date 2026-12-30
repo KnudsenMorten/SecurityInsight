@@ -64,6 +64,7 @@
                                     <form method="post" asp-page-handler="Switch" class="inline-form" data-output-switch="@e.Output">
                                         <input type="hidden" name="Output" value="@(sel?.Entry.Output ?? e.Output)" />
                                         <input type="hidden" name="SwitchOutput" value="@e.Output" />
+                                        <input type="hidden" name="OutputsVersion" value="@Model.OutputsAsShown" />
                                         <input type="hidden" name="SwitchOn" value="@(on.Value ? "false" : "true")" />
                                         <input type="text" name="Reason" maxlength="400" minlength="3" required placeholder="why" aria-label="Reason for switching @e.Label @(on.Value ? "off" : "on")" />
                                         <button type="submit" class="small secondary">Switch @(on.Value ? "off" : "on")</button>

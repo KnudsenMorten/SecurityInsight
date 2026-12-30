@@ -27,6 +27,7 @@
     PowerShell 7.2+ (Invardia's signature helper). Runs on the Linux test runner.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = -not [string]::IsNullOrWhiteSpace($env:SI_TEST_LOCALSQL)
 }
@@ -201,7 +202,7 @@ Describe 'Invardia''s REAL access-add request, built exactly as its tool and bac
             param($Sql, $Params, $Mode)
             if ($Sql -match 'FROM cfg\.SupportQueryInstall') { return , @(@{ InstallId = $script:InvInstall.InstallId; EnvironmentId = $script:InvInstall.EnvironmentId; SupportLevel = 'setup' }) }
             if ($Sql -match 'SupportGrantStatus') { return , @(@{ Database = 'pro'; Signed = 1; Consent = 'setup' }) }
-            if ($Sql -match "Name = N'SupportSessions'") { return (ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(3)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })) }
+            if ($Sql -match 'FROM cfg\.SupportGrant AS g') { return (ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(3)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })) }
             if ($Sql -match 'INSERT cfg\.InstallState') { if ($script:Job.Handed.ContainsKey($Params.Name)) { return 0 }; $script:Job.Handed[$Params.Name] = $Params.Value; return 1 }
             , @()
         }
@@ -356,7 +357,7 @@ Describe 'the session record as the grant job writes it, with many sessions on r
             if ($Sql -match "WHERE Name LIKE N'SupportChange:") { return , @($script:FakeApply.Pending) }
             if ($Sql -match 'FROM cfg\.SupportQueryInstall') { return , @(@{ InstallId = $script:Install.InstallId; EnvironmentId = $script:Install.EnvironmentId; SupportLevel = 'setup' }) }
             if ($Sql -match 'AS Consent') { return , @(@{ Consent = 'setup' }) }
-            if ($Sql -match "Name = N'SupportSessions'") { return , @(@{ Value = $script:FakeApply.Sessions }) }
+            if ($Sql -match 'FROM cfg\.SupportGrant AS g') { return , @(@{ Value = $script:FakeApply.Sessions }) }
             if ($Sql -match 'AS Value') { return , @(@{ Value = '' }) }
             if ($Mode -eq 'reader') { return , @() }
             return 1
@@ -504,7 +505,7 @@ Describe 'the support grant job: a change request is its own request, handed ove
             if ($Sql -match 'SupportGrantSweep') { return , @(@{ Database = 'pro'; Closed = 0; RolesRemoved = 0; UserPresent = 1; ReadOnlyHeld = 1 }) }
             if ($Sql -match 'FROM cfg\.SupportQueryInstall') { return , @(@{ InstallId = $script:Install.InstallId; EnvironmentId = $script:Install.EnvironmentId; SupportLevel = $st.Level }) }
             if ($Sql -match 'SupportGrantStatus') { return , @(@{ Database = 'pro'; Signed = 1; Consent = $st.Consent }) }
-            if ($Sql -match "Name = N'SupportSessions'") { return (ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(3)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })) }
+            if ($Sql -match 'FROM cfg\.SupportGrant AS g') { return (ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-5)); untilUtc = (& $script:Iso $script:Now.AddHours(3)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket })) }
             if ($Sql -match 'INSERT cfg\.AuditEvent') { $st.Audit.Add((($Params.Values | ForEach-Object { "$_" }) -join '|')); return 1 }
             if ($Sql -match 'INSERT cfg\.InstallState') { if ($st.Handed.ContainsKey($Params.Name)) { return 0 }; $st.Handed[$Params.Name] = $Params.Value; return 1 }
             , @()
@@ -682,11 +683,15 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
         # the install's own records: its ids and level (the updater writes them), the customer's consent, an open session
         [void](& $script:S "INSERT cfg.SupportQueryInstall (Id, InstallId, EnvironmentId, SupportLevel, UpdatedBy) VALUES (1, @i, @e, N'setup', N'caj-si-updater');" @{ i = $script:Install.InstallId; e = $script:Install.EnvironmentId } 'nonquery')
         [void](& $script:S "INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, NEWID(), N'setup', N'customer', N'admin@contoso.example');" @{} 'nonquery')
-        # more than one session on record, as at a real install (3.1.102: with 2+ entries the updater saw none open)
-        $sess = ConvertTo-SITestJsonArray @([ordered]@{ openedUtc = (& $script:Iso $script:Now.AddMinutes(-10)); untilUtc = (& $script:Iso $script:Now.AddHours(6)); closedUtc = $null; level = 'setup'; ticket = $script:Ticket }
-                                            [ordered]@{ openedUtc = (& $script:Iso $script:Now.AddDays(-2)); untilUtc = (& $script:Iso $script:Now.AddDays(-2).AddHours(4)); closedUtc = (& $script:Iso $script:Now.AddDays(-2).AddHours(1)); level = 'setup'; ticket = 'SUP-2026-00101' }
-                                            [ordered]@{ openedUtc = (& $script:Iso $script:Now.AddDays(-5)); untilUtc = (& $script:Iso $script:Now.AddDays(-5).AddHours(4)); closedUtc = (& $script:Iso $script:Now.AddDays(-5).AddHours(1)); level = 'troubleshoot'; ticket = 'SUP-2026-00102' })
-        [void](& $script:S "INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportSessions', @v, N'caj-si-support-grant');" @{ v = $sess } 'nonquery')
+        # more than one session on record, as at a real install (3.1.102: with 2+ entries the updater saw none open): the marks and grants of
+        # the signed procedures, the older two closed. The list the job keeps for show is not asked.
+        [void](& $script:S @"
+DECLARE @a uniqueidentifier = NEWID(), @b uniqueidentifier = NEWID(), @c uniqueidentifier = NEWID(), @n datetime2(0) = SYSUTCDATETIME();
+INSERT cfg.SupportJitMarker (GrantId, RoleName, Sid, PreExisting, AddedUtc, ExpiresUtc, ClosedUtc) VALUES (@a, N'db_datareader', 0x01, 0, DATEADD(day, -5, @n), DATEADD(hour, -116, @n), DATEADD(hour, -119, @n)),
+  (@b, N'db_owner', 0x01, 0, DATEADD(day, -2, @n), DATEADD(hour, -44, @n), DATEADD(hour, -47, @n)), (@c, N'db_owner', 0x01, 0, DATEADD(minute, -10, @n), DATEADD(hour, 6, @n), NULL);
+INSERT cfg.SupportGrant (GrantId, Action, LevelAsked, LevelGranted, MaxUntilUtc, Ticket, Outcome, AtUtc) VALUES (@a, N'open', N'troubleshoot', N'troubleshoot', DATEADD(hour, -116, @n), N'SUP-2026-00102', N'granted', DATEADD(day, -5, @n)),
+  (@b, N'open', N'setup', N'setup', DATEADD(hour, -44, @n), N'SUP-2026-00101', N'granted', DATEADD(day, -2, @n)), (@c, N'open', N'setup', N'setup', DATEADD(hour, 6, @n), @t, N'granted', DATEADD(minute, -10, @n));
+"@ @{ t = $script:Ticket } 'nonquery')
         # the install's one SuperAdmin, saved on the Access page (the same statement)
         $o = @(& $script:S (Get-SIAccessWriteSql) ([ordered]@{ PrincipalId = $script:Admin; PrincipalType = 'User'; DisplayName = 'Admin One'; Role = 'SuperAdmin'; ScopeJson = $null; AccountMail = 'admin@contoso.example'; ForwardTo = $null; Expected = $null; By = 'admin@contoso.example'; Reason = 'the first SuperAdmin' }) 'reader')[0]
         $o.Outcome | Should -Be 'Saved'
@@ -864,8 +869,7 @@ Describe 'ON THE TEST SQL SERVER (TEST_SQL_*): the updater carries it out' -Skip
                     Reason = 'a colleague needs the same access as the administrator'; IssuedUtc = $script:Now.AddMinutes(-1); ExpiresUtc = $script:Now.AddMinutes(9); ReceivedUtc = $script:Now }) 'nonquery')
             }
             function script:Set-SessionsClosed([bool]$Closed) {
-                if ($Closed) { $script:SessBefore = [string](& $script:S "SELECT Value FROM cfg.InstallState WHERE Name = N'SupportSessions';" @{} 'scalar') }
-                [void](& $script:S "UPDATE cfg.InstallState SET Value = @v WHERE Name = N'SupportSessions';" @{ v = $(if ($Closed) { '[]' } else { $script:SessBefore }) } 'nonquery')
+                [void](& $script:S "UPDATE cfg.SupportJitMarker SET ClosedUtc = $(if ($Closed) { 'SYSUTCDATETIME()' } else { 'NULL' }) WHERE ExpiresUtc > SYSUTCDATETIME();" @{} 'nonquery')
             }
         }
         # a test that fails leaves no request waiting for the next one

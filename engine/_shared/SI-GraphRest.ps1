@@ -33,6 +33,7 @@
 
 # #1321: the streaming advanced hunting reader (Risk Analysis reads its answers with it when SI_RA_HuntingStreamRead = on;
 # compiled on first use). Absent or not loadable: every read is the older one.
+. (Join-Path $PSScriptRoot 'SI-OutboundTrust.ps1')   # where a sign-in may go (Test-SITokenHost)
 if (-not (Get-Command -Name Read-SIHuntingAnswerStream -ErrorAction Ignore)) {
     $__siHuntStream = [System.IO.Path]::Combine($PSScriptRoot, 'SI-HuntingStreamRead.ps1')
     if ($PSScriptRoot -and [System.IO.File]::Exists($__siHuntStream)) { . $__siHuntStream }
@@ -411,6 +412,7 @@ function Invoke-SIGraphRest {
     )
 
     $url = if ($Uri -match '^https?://') { $Uri } else { ('https://graph.microsoft.com/{0}{1}' -f $ApiVersion, $Uri) }
+    $hostWhy = Test-SITokenHost -Resource 'https://graph.microsoft.com/' -Uri $url; if ($hostWhy) { throw ('Microsoft Graph {0}' -f $hostWhy) }   # a next page's address comes out of an answer
     $headers = @{ Authorization = ('Bearer ' + $Token); 'ConsistencyLevel' = 'eventual' }
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
     $renewed = $false
@@ -445,9 +447,13 @@ function Invoke-SIGraphRest {
                 if ($tk) { $headers['Authorization'] = 'Bearer ' + $tk; continue }
             }
             $temp = (Test-SIGraphRestTransient -Status $status) -or ($status -eq 500 -and $Method -ne 'Post')
+            # a POST that makes something: only a 429 says that nothing was made. After a lost answer or a 502 / 503 / 504 it may
+            # stand there already, and a second POST makes a second one. A POST that only reads is asked again as a GET is.
+            if ($Method -eq 'Post' -and $status -ne 429 -and $url -notmatch '(?i)/(getByIds|getMemberObjects|getMemberGroups|checkMemberObjects|checkMemberGroups|runHuntingQuery|query)(\?|$)') { $temp = $false }
             if (-not $temp -or $attempt -ge $MaxAttempts) { throw }
             $delay = Get-SIGraphRestRetryAfter -ErrorRecord $_
             if ($null -eq $delay) { $delay = [int][Math]::Min(60, [Math]::Pow(2, $attempt)) }   # 2, 4, 8, 16, 32 s
+            if ($delay -gt 600) { $delay = 600 }   # a wait of hours is not slept away inside a run
             Write-Verbose ('Graph transient error (HTTP {0}) on {1} -- retry {2}/{3} in {4}s' -f $status, $url, $attempt, $MaxAttempts, $delay)
             & $Sleep $delay
         }
@@ -472,9 +478,13 @@ function Invoke-SIGraphRestPaged {
 
     $all = New-Object System.Collections.ArrayList
     $url = $RelativeUrl
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($url) {
+        if (-not $asked.Add([string]$url)) { throw ('Microsoft Graph {0}: the same next page was given twice -- the list could not be read whole' -f $RelativeUrl) }
         $resp = Invoke-SIGraphRest -Uri $url -Token $Token -Method Get -TimeoutSec $TimeoutSec -ApiVersion $ApiVersion
-        if ($null -ne $resp -and $resp.PSObject.Properties['value'] -and $null -ne $resp.value) {
+        # an answer without a list in it is not an empty list: nobody can say that there is nothing
+        if ($null -eq $resp -or -not $resp.PSObject.Properties['value']) { throw ('Microsoft Graph {0}: the answer has no list in it -- not read' -f (([string]$url -split '\?')[0])) }
+        if ($null -ne $resp.value) {
             foreach ($item in @($resp.value)) { [void]$all.Add($item) }
         }
         # The nextLink is absolute and already carries the query + skiptoken.
@@ -502,6 +512,8 @@ function Get-SIHuntingTransportErrorText {
     }
     [string]$ex.Message
 }
+
+$script:SIHuntingNoRowsPart = 'advanced hunting answered without the part that holds the rows: it is not known what the query found, so this answer is not used'
 
 function Invoke-SIHuntingQueryRest {
     <#
@@ -643,8 +655,9 @@ function Invoke-SIHuntingQueryRest {
     if ($__stream -and $null -ne $http -and $http.PSObject.Properties['Answer']) {
         $__ans = $http.Answer
         $http = $null
-        if ($null -eq $__ans) { return [pscustomobject]@{ Schema = $null; Results = @(); Ok = $true; Error = $null } }
+        if ($null -eq $__ans) { throw $script:SIHuntingNoRowsPart }
         if ($__ans.ParseError) { throw ('advanced hunting returned a body that is not JSON: {0}' -f $__ans.ParseError) }
+        if ($__ans.PSObject.Properties['HasResults'] -and -not $__ans.HasResults) { throw $script:SIHuntingNoRowsPart }
         # the schema through an if-statement, exactly as the older read takes it below (a one-column list comes out as its
         # one column, an empty one as $null -- the same value either way)
         $__schema = if ($null -ne $__ans.Schema) { $__ans.Schema } else { $null }
@@ -662,6 +675,12 @@ function Invoke-SIHuntingQueryRest {
             if ($AsResult) { return [pscustomobject]@{ Ok = $false; Error = $msg; Results = @(); Schema = $null } }
             throw $msg
         }
+    }
+
+    # an answer without its rows part is not the answer that there are none: it is a failed read
+    if ($null -eq $resp -or -not $resp.PSObject.Properties['results']) {
+        if ($AsResult) { return [pscustomobject]@{ Ok = $false; Error = $script:SIHuntingNoRowsPart; Results = @(); Schema = $null } }
+        throw $script:SIHuntingNoRowsPart
     }
 
     # ---- adapt to the SDK's shape ------------------------------------------------------------------

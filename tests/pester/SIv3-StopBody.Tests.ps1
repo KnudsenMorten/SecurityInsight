@@ -53,7 +53,8 @@ Describe 'THE GUARD: every Container Apps stop call passes a JSON body' -Tag 'no
                 }
                 if ($c.InvocationOperator -in 'Ampersand', 'Dot') {
                     $pos = @($el | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] })
-                    return ($pos.Count -ge 3 -and $pos[2].Extent.Text -ne '$null')
+                    # (& $Arm 'POST' <path> <body>, or & $Arm 'POST' <path> <api-version> <body>: the LAST one is the body)
+                    return ($pos.Count -ge 3 -and $pos[-1].Extent.Text -ne '$null' -and $pos[-1].Extent.Text -notmatch '(?i)api$|^[''"]20\d\d-')
                 }
                 $false
             }
@@ -97,7 +98,9 @@ Describe 'THE GUARD: every Container Apps stop call passes a JSON body' -Tag 'no
             foreach ($b in @($r.Bad)) { $bad.Add(('{0}:{1}' -f $f.FullName.Substring($script:SIRoot.Length + 1), $b)) }
         }
         @($bad) | Should -BeNullOrEmpty -Because 'a body-less stop is answered 415 and stops nothing'
-        $n | Should -BeGreaterOrEqual 7 -Because 'the guard must see the known stop calls (hung step, updater liveness, container liveness, flow liveness, force, flow workers, the pipeline holder, the flow seam)'
+        $rp = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\support-grant\SI-SupportRepairAction.ps1'), [ref]$null, [ref]$null)
+        @((Get-StopCallFindings -Ast $rp).Calls).Count | Should -Be 1 -Because 'the stop of a signed repair is one of the calls this guard sees'
+        $n | Should -BeGreaterOrEqual 8 -Because 'the guard must see the known stop calls (hung step, updater liveness, container liveness, flow liveness, force, flow workers, the pipeline holder, the flow seam)'
     }
     It 'CONTROLS: the old one-line hung-step stop, a stop split over lines, a stop path in a variable, a builder call and a path put together with + -- each without a body -- are refused; with a body they pass' {
         $refused = @(
@@ -106,6 +109,9 @@ Describe 'THE GUARD: every Container Apps stop call passes a JSON body' -Tag 'no
             "`$p = '{0}/executions/{1}/stop' -f `$a, `$b" + "`n" + "`$m = 'POST'" + "`n" + "`$null = Invoke-SIArm -Method `$m -Path `$p"
             "`$null = & `$Arm 'POST' (Get-SIExecutionStopPath -Base `$b -Job `$j -Execution `$n)"
             "`$null = & `$Arm 'POST' ('{0}/{1}/stop/{2}' -f `$b, `$j, `$n) `$null"
+            "`$null = & `$Arm 'POST' ('{0}/{1}/executions/{2}/stop' -f `$b, `$j, `$n) `$c.JobsApi `$null"
+            "`$null = & `$Arm 'POST' ('{0}/{1}/executions/{2}/stop' -f `$b, `$j, `$n) `$c.JobsApi"
+            "`$null = & `$Arm -Method 'POST' -Path ('{0}/{1}/executions/{2}/stop' -f `$b, `$j, `$n) -ApiVersion `$c.JobsApi"
             "Invoke-SIUpdaterArm -Method POST -Path ('{0}/executions/{1}/stop' -f `$a, `$b) -Body `$null"
             "`$null = Invoke-SIArm -Method POST -Path (`$jobs + '/executions/' + `$n + '/stop')"
             "`$p = `$base + '/executions/' + `$x + '/stop?api-version=2024-03-01'" + "`n" + "`$null = & `$Arm 'POST' `$p"
@@ -115,6 +121,7 @@ Describe 'THE GUARD: every Container Apps stop call passes a JSON body' -Tag 'no
             "Invoke-SIUpdaterArm -Method POST ``" + "`n" + "    -Path ('{0}/executions/{1}/stop' -f `$a, `$b) ``" + "`n" + "    -Body @{}"
             "`$p = '{0}/executions/{1}/stop' -f `$a, `$b" + "`n" + "`$null = Invoke-SIArm -Method POST -Path `$p -Body @{}"
             "`$null = & `$Arm 'POST' (Get-SIExecutionStopPath -Base `$b -Job `$j -Execution `$n) @{}"
+            "`$null = & `$Arm -Method 'POST' -Path ('{0}/{1}/executions/{2}/stop' -f `$b, `$j, `$n) -ApiVersion `$c.JobsApi -Body @{}"
             "function Get-SIExecutionStopPath { param(`$Base, `$Job, `$Execution) ('{0}/{1}/executions/{2}/stop' -f `$Base, `$Job, `$Execution) }"
             "`$null = Invoke-SIArm -Method POST -Path (`$jobs + '/executions/' + `$n + '/stop') -Body @{}"
         )

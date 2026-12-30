@@ -40,6 +40,8 @@ $script:SIForceUpdate = @{
     # a start that has not finished is taken again only this long after it (the forced updater may not be listed yet)
     AgainMinutes   = 10
     MaxAgeHours    = 24
+    # an order that could not even begin (its start refused, Invardia not answering) is tried again at every check; support is told once after this
+    SayNotBegunMinutes = 40
     # security review 3.1.113 S1: a raisedAt more than this far in the future is not valid (clock skew allowed)
     FutureSkewMinutes = 5
     By             = 'SecurityInsight update (forced)'
@@ -124,7 +126,7 @@ function Get-SIForceDecision {
         -UpdaterRunning (an execution of the updater runs: its name), -NowUtc. Returns @{ Action; Line; Version; RaisedAt;
         Reason; Attempts }. Action:
           none        no force (or not for this install's scope) -- nothing said
-          expired     the force is older than 24 h -- one line, nothing done
+          expired     the force is older than 24 h -- one line, nothing done (one this install took and never finished: gave-up)
           done        this raisedAt was already finished or reported -- nothing
           wait        the updater runs now (its own run, or the forced one this check started) -- the next check looks again
           report      a force this install does not follow -- reported ONCE (Line = 'NOT updated: ...'), nothing started
@@ -142,10 +144,15 @@ function Get-SIForceDecision {
     $raised = [datetime]::Parse([string]$Signal.RaisedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
     # security review 3.1.113 S1: a raisedAt in the future is not valid -- ignored (never a hold that cannot age out)
     if ($raised -gt $NowUtc.ToUniversalTime().AddMinutes($c.FutureSkewMinutes)) { return (& $o 'none' ('forced update: the force names a time in the future ({0}) -- not valid, ignored' -f $Signal.RaisedAt)) }
-    if (($NowUtc.ToUniversalTime() - $raised).TotalHours -gt $c.MaxAgeHours) { return (& $o 'expired' ('forced update: the force raised {0} is older than {1} hours -- ignored' -f $Signal.RaisedAt, $c.MaxAgeHours)) }
     $same = [bool]($State -and (ConvertTo-SIForceUtc $State.raisedAt) -eq (ConvertTo-SIForceUtc $Signal.RaisedAt))
     $att = if ($same -and $State.PSObject.Properties['attempts']) { [int]$State.attempts } else { 0 }
-    if ($same -and ("$($State.phase)" -in $c.FinalPhases -or "$($State.reportedUtc)".Trim())) { return (& $o 'done' '' $att) }
+    $over = [bool]($same -and ("$($State.phase)" -in $c.FinalPhases -or "$($State.reportedUtc)".Trim()))
+    if (($NowUtc.ToUniversalTime() - $raised).TotalHours -gt $c.MaxAgeHours) {
+        # an order this install took and never finished is never forgotten in silence: reported once
+        if ($same -and -not $over -and -not "$UpdaterRunning".Trim()) { return (& $o 'gave-up' ('NOT updated: the forced update to {0} could not be done within {1} hours after it was raised ({2}) -- the nightly update runs as always' -f $Signal.Version, $c.MaxAgeHours, $Signal.RaisedAt) $att) }
+        return (& $o 'expired' ('forced update: the force raised {0} is older than {1} hours -- ignored' -f $Signal.RaisedAt, $c.MaxAgeHours))
+    }
+    if ($over) { return (& $o 'done' '' $att) }
     $tgt = ('forced update to {0} (raised {1})' -f $Signal.Version, $Signal.RaisedAt)
     if ($OffSwitch) { return (& $o 'report' $OffSwitch.Line $att) }
     $cmp = $null
@@ -154,6 +161,16 @@ function Get-SIForceDecision {
     if ("$UpdaterRunning".Trim()) { return (& $o 'wait' ('{0}: the updater runs now ({1}) -- the next check looks again' -f $tgt, $UpdaterRunning) $att) }
     if ($same -and $att -ge $c.MaxAttempts) { return (& $o 'gave-up' ('NOT updated: the forced updater was started {0} times for the force raised {1} and did not finish -- the nightly update runs as always' -f $att, $Signal.RaisedAt) $att) }
     & $o 'start' ('{0}: the updater is started now ({1})' -f $tgt, $(if ("$($Signal.ForceReason)".Trim()) { 'reason: ' + ("$($Signal.ForceReason)".Trim()) } else { 'no reason given' })) $att
+}
+
+function Test-SIForceSayNotBegun {
+    <# PURE. Is it time to tell support that the order raised -RaisedAt could not begin yet? Once per order (-WaitReportedUtc = told
+       already), and only when the order is older than SayNotBegunMinutes: a short hiccup is tried again without a word. #>
+    param([AllowNull()][AllowEmptyString()][string]$RaisedAt, $WaitReportedUtc, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ("$WaitReportedUtc".Trim()) { return $false }
+    $r = ConvertTo-SIForceUtc $RaisedAt; if (-not $r) { return $false }
+    $d = [datetime]::Parse($r, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+    ($NowUtc.ToUniversalTime() - $d).TotalMinutes -ge $script:SIForceUpdate.SayNotBegunMinutes
 }
 
 function New-SIForceStateValue {

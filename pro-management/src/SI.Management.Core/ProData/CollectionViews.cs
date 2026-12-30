@@ -9,6 +9,11 @@ public sealed record ViewCollection(string CollectionId, DateTime CollectionTime
     /// not yet: the parts' columns are empty and the explained score reads them from each finding's row).
     public DateTime? RiskPartsAt { get; init; }
 
+    /// When the departments of the collection's findings were last written, by which policy, when the aggregates without the
+    /// accepted findings followed, and the mark of a merge that moved findings (<see cref="CollectionViewSql.DepartmentsMark"/>).
+    /// null = its departments were never written.
+    public string? DepartmentsMark { get; init; }
+
     /// #1486 kept ONLY in its history (its stored findings are gone) and not readable from it now -- the one data model is
     /// off, or the collection is not served (<see cref="FindingSource.HistoryOnlyUnreadableSql"/>). A picker marks it; a read
     /// of it stops with si-set-0401 rather than show 0 findings.
@@ -23,9 +28,11 @@ public sealed record ViewCollection(string CollectionId, DateTime CollectionTime
         : HistoryOnlyWhy == "off" ? " · kept in history, switch it on to read"
         : " · kept in history, readable once its history is ready";
 
-    /// Part of every cache key: a collection whose aggregates are recomputed -- or whose risk score's parts arrive -- gets new keys.
+    /// Part of every cache key: a collection whose aggregates are recomputed, whose risk score's parts arrive -- or whose
+    /// findings got their departments again (a person limited to a department sees only that department's) -- gets new keys.
     public string Version => CollectionId + "@" + (DerivedAt?.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "0")
-        + (RiskPartsAt is { } rp ? "+" + rp.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+        + (RiskPartsAt is { } rp ? "+" + rp.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")
+        + (DepartmentsMark is { Length: > 0 } dm ? "+d" + dm : "");
 }
 
 /// #1486 (review B on 70e0dd10f, M-1486-3) what a list over the collections does NOT show: the collections in its range kept ONLY
@@ -190,6 +197,9 @@ public static class ConnectorText
 public interface ICollectionViews
 {
     Task<QueryResult<IReadOnlyList<ViewCollection>>> CollectionsAsync(CancellationToken ct);
+    /// When any collection's departments were last written (<see cref="CollectionViewSql.DepartmentsNow"/>), as one text. Never
+    /// kept: a caching reader asks it before it answers from a kept list. "" = this reader cannot say (a fake).
+    Task<string> DepartmentsNowAsync(CancellationToken ct) => Task.FromResult("");
     Task<QueryResult<GridPage>> GridAsync(GridQuery query, CancellationToken ct);
     /// Every matching row (bounded by <see cref="ProDataFilters.MaxExport"/>), never cached.
     Task<QueryResult<GridPage>> ExportAsync(GridQuery query, CancellationToken ct);
@@ -317,6 +327,14 @@ public sealed class CollectionViews : ICollectionViews
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return false; }
     }
 
+    public async Task<string> DepartmentsNowAsync(CancellationToken ct)
+    {
+        var (rows, _) = await Run(new SqlQuery(CollectionViewSql.DepartmentsNow, new Dictionary<string, object?>()), ct).ConfigureAwait(false);
+        return rows.Count > 0 ? S(rows[0], "DepartmentsNow") : "";
+    }
+
+    private static int _historyMarkSaid;
+
     public async Task<QueryResult<IReadOnlyList<ViewCollection>>> CollectionsAsync(CancellationToken ct)
     {
         var (rows, text) = await Run(CollectionViewSql.CollectionsTop(120, await HasReadyMarkAsync(ct).ConfigureAwait(false)), ct).ConfigureAwait(false);
@@ -325,11 +343,17 @@ public sealed class CollectionViews : ICollectionViews
         try
         {
             using var keep = FindingSource.KeepStored();
-            foreach (var h in (await Run(new SqlQuery(FindingSource.HistoryOnlyUnreadableSql, new Dictionary<string, object?>()), ct).ConfigureAwait(false)).Rows) hist[S(h, "CollectionId")] = S(h, "Why");
+            var none = new Dictionary<string, object?>();
+            if ((await Run(new SqlQuery(FindingSource.HistoryOnlySchemaSql, none), ct).ConfigureAwait(false)).Rows is [var has, ..] && ProDataQueries.L(has, "HasHistory") == 1)
+                foreach (var h in (await Run(new SqlQuery(FindingSource.HistoryOnlyUnreadableSql, none), ct).ConfigureAwait(false)).Rows) hist[S(h, "CollectionId")] = S(h, "Why");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            // the list is shown without the mark (opening such a report still says it); the log says why, once per start
+            if (Interlocked.Exchange(ref _historyMarkSaid, 1) == 0) FindingSource.Warn("the reports kept only in the history could not be marked in the list of reports: " + ex.Message);
+        }
         return R<IReadOnlyList<ViewCollection>>(rows.Select(r => new ViewCollection(S(r, "CollectionId"), T(r, "CollectionTime") ?? default, S(r, "Kind"),
-            ProDataQueries.LN(r, "RowTotal"), T(r, "DerivedAt"), T(r, "NextTime")) { RiskPartsAt = T(r, "RiskPartsAt"), KeptInHistoryOnly = hist.ContainsKey(S(r, "CollectionId")), HistoryOnlyWhy = hist.TryGetValue(S(r, "CollectionId"), out var why) ? why : null }).ToList(), text);
+            ProDataQueries.LN(r, "RowTotal"), T(r, "DerivedAt"), T(r, "NextTime")) { RiskPartsAt = T(r, "RiskPartsAt"), DepartmentsMark = S(r, "DepartmentsMark"), KeptInHistoryOnly = hist.ContainsKey(S(r, "CollectionId")), HistoryOnlyWhy = hist.TryGetValue(S(r, "CollectionId"), out var why) ? why : null }).ToList(), text);
     }
 
     public Task<QueryResult<GridPage>> GridAsync(GridQuery query, CancellationToken ct) => Grid(query, export: false, ct);

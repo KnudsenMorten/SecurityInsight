@@ -106,6 +106,10 @@ Describe 'what the additive check cannot see: a statement inside a text the sche
             # ---- in the files before 3.1.115: change a table's shape
             @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD' }
             @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_fix_release_date NVARCHAR(4000) NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds an empty column, once (part of the remediation tasks'' fingerprint)'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_remediation_type NVARCHAR(4000) NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds an empty column, once (part of the remediation tasks'' fingerprint)'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_product NVARCHAR(4000) NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds an empty column, once (part of the remediation tasks'' fingerprint)'; Start = 'ALTER TABLE sidata.FindingNarrow ADD Dj_si_recommendation_vendor NVARCHAR(4000) NULL;' }
+            @{ File = $data; Whole = $true; Reason = 'adds an empty column, once (part of the remediation tasks'' fingerprint)'; Start = 'ALTER TABLE sidata.FindingNarrow ADD FixRemediationFullHash BINARY(32) NULL;' }
             @{ File = $data; Whole = $true; Reason = 'adds an empty probe column: is the table free of a paused build'; Start = 'ALTER TABLE [sidata].[FindingStateMember] ADD [SiCleanupProbe] bit NULL;' }
             @{ File = $data; Whole = $true; Reason = 'takes that empty probe column off again'; Start = 'ALTER TABLE [sidata].[FindingStateMember] DROP COLUMN [SiCleanupProbe];' }
             @{ File = $data; Whole = $true; Reason = 'adds a column'; Start = 'ALTER TABLE sidata.FindingState ADD HomeCollectionId INT NULL' }

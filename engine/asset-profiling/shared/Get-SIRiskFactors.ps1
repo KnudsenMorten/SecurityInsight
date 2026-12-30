@@ -84,6 +84,17 @@ function Get-SIRecordValue {
     return $null
 }
 
+function Test-SICmdbOrphan {
+    <# Does the CMDB lack this asset? Every tier counts: the list of proposed assets is made from it. A CMDB that was never read says
+       nothing about an ordinary asset -- there only tier 0 and 1 are named, as before. #>
+    param([Parameter(Mandatory)]$Record)
+    if ([string](Get-SIRecordValue -Record $Record -Name 'CmdbMatchPhase') -ne 'orphan') { return $false }
+    if ([string](Get-SIRecordValue -Record $Record -Name 'CmdbNeverRead') -ne 'True') { return $true }
+    $t = Get-SIRecordValue -Record $Record -Name 'Tier'
+    $tier = if ($null -ne $t) { try { [int]$t } catch { 3 } } else { 3 }
+    $tier -le 1
+}
+
 # ----------------------------------------------------------------------------
 # ENDPOINT derivations
 # ----------------------------------------------------------------------------
@@ -225,10 +236,7 @@ function Get-SIEndpointRiskFactors {
     # '' when not excluded, else 'Field: tag'. Drives BOTH IsExcludedByTag and ExcludedReason below.
     $excludedReason = [string](Get-SIEndpointExclusionReason -Record $Record)
 
-    $CmdbMatchPhase = [string](Get-SIRecordValue -Record $Record -Name 'CmdbMatchPhase')
-    $tierVal    = Get-SIRecordValue -Record $Record -Name 'Tier'
-    $tier       = if ($null -ne $tierVal) { try { [int]$tierVal } catch { 3 } } else { 3 }
-    $cmdbOrphan = ($CmdbMatchPhase -eq 'orphan' -and $tier -le 1)
+    $cmdbOrphan = Test-SICmdbOrphan -Record $Record
 
     $avOutOfDate = Test-SIDefenderAvOutOfDate -Record $Record
 
@@ -327,10 +335,7 @@ function Get-SIIdentityRiskFactors {
 
     $days = Get-SIDaysInactive -Record $Record
 
-    $CmdbMatchPhase = [string](Get-SIRecordValue -Record $Record -Name 'CmdbMatchPhase')
-    $tierVal    = Get-SIRecordValue -Record $Record -Name 'Tier'
-    $tier       = if ($null -ne $tierVal) { try { [int]$tierVal } catch { 3 } } else { 3 }
-    $cmdbOrphan = ($CmdbMatchPhase -eq 'orphan' -and $tier -le 1)
+    $cmdbOrphan = Test-SICmdbOrphan -Record $Record
 
     # final: dropped IsTenantTakeoverRisk -- Tier 0 implies it.
     # Identity catalog already promotes Global Admin, Privileged Role Admin,
@@ -345,7 +350,8 @@ function Get-SIIdentityRiskFactors {
         HasNoMfa                 = [bool]$hasNoMfa
         HasPasswordNeverExpires  = [bool]$hasPwdNeverExpires
         IsExternalIdentity       = [bool]$isExternal
-        IsHighRiskPermissionGrant= [bool]$isHighRisk
+        # the permissions of the app were not read and none are stored (Resolve-SIPermissionNotRead): empty = not known, never "no"
+        IsHighRiskPermissionGrant= $(if (-not $isHighRisk -and [string](Get-SIRecordValue -Record $Record -Name 'ENTRA_AppPermissionsNotKnown') -eq 'True') { $null } else { [bool]$isHighRisk })
         DaysInactive             = [int64]$days   # Long, not Int -- matches existing DCR transform output type
         IsCmdbOrphan             = [bool]$cmdbOrphan
     }
@@ -441,10 +447,7 @@ function Get-SIAzureRiskFactors {
     $unencTraffic  = Test-SIAzureUnencryptedTraffic -Record $Record
     $openAdmin     = Test-SIAzureOpenAdminPort  -Record $Record
 
-    $CmdbMatchPhase = [string](Get-SIRecordValue -Record $Record -Name 'CmdbMatchPhase')
-    $tierVal    = Get-SIRecordValue -Record $Record -Name 'Tier'
-    $tier       = if ($null -ne $tierVal) { try { [int]$tierVal } catch { 3 } } else { 3 }
-    $cmdbOrphan = ($CmdbMatchPhase -eq 'orphan' -and $tier -le 1)
+    $cmdbOrphan = Test-SICmdbOrphan -Record $Record
 
     # final: dropped IsTenantTakeoverRisk -- Tier 0 implies it.
     # KeyVault/ManagementGroups/PolicyDefinitions get promoted to T0 by the

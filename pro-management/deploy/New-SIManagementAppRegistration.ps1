@@ -122,9 +122,40 @@ $roleSuperAdminId = '5f1e6c62-6a3b-4c38-9d8f-2a1d0c9e7a05'
 $roleDepartmentId = '5f1e6c62-6a3b-4c38-9d8f-2a1d0c9e7a06'
 
 $ownerHint = 'this identity needs Application.ReadWrite.OwnedBy (or .All) and must be an OWNER of the existing app (Entra admin center -> App registrations -> the app -> Owners)'
+$assignHint = 'giving somebody a role in this app needs the Microsoft Graph permission AppRoleAssignment.ReadWrite.All, or a person with the Entra role Application Administrator or Cloud Application Administrator'
 $userHint = 'looking up a user by UPN needs User.ReadBasic.All -- or pass the user''s OBJECT ID to -AdminUser / -ViewerUser / -WallboardUser (no lookup)'
 
 function Write-Step([string]$Text) { Write-Host ''; Write-Host ('== ' + $Text) -ForegroundColor Cyan }
+
+function Get-GraphRetryAfter {
+    <# How long Microsoft asks to wait before the next try, in seconds (0 = it did not say). #>
+    param($Response)
+    $h = if ($Response) { $Response.Headers } else { $null }
+    if ($null -eq $h) { return 0 }
+    try { if ($h.RetryAfter -and $h.RetryAfter.Delta) { return [int]$h.RetryAfter.Delta.TotalSeconds } } catch { }
+    $n = 0; try { $null = [int]::TryParse("$(@($h['Retry-After'])[0])", [ref]$n) } catch { $n = 0 }
+    $n
+}
+
+function Test-SameAsAsked {
+    <# PURE. Does what is there now (-Now) already hold everything that would be written (-Want)? A property that was not read, a
+       list with something more or less: no. A list of objects is compared by their id. #>
+    param($Now, $Want)
+    if ($null -eq $Want) { return ($null -eq $Now) }
+    if ($null -eq $Now) { return ($Want -is [array] -and -not $Want.Count) }
+    if ($Want -is [array]) {
+        $n = @($Now)
+        if ($n.Count -ne $Want.Count) { return $false }
+        foreach ($w in $Want) {
+            if ($w -is [string] -or $w -is [ValueType]) { if ($n -cnotcontains $w) { return $false } }
+            else { $o = @($n | Where-Object { [string]$_.id -eq [string]$w.id })[0]; if (-not $o -or -not (Test-SameAsAsked -Now $o -Want $w)) { return $false } }
+        }
+        return $true
+    }
+    if ($Want -is [System.Collections.IDictionary]) { foreach ($k in @($Want.Keys)) { if (-not $Now.PSObject.Properties[$k] -or -not (Test-SameAsAsked -Now $Now.$k -Want $Want[$k])) { return $false } }; return $true }
+    if ($Want -is [psobject] -and $Want -isnot [string] -and $Want -isnot [ValueType]) { foreach ($p in $Want.PSObject.Properties) { if (-not $Now.PSObject.Properties[$p.Name] -or -not (Test-SameAsAsked -Now $Now.($p.Name) -Want $p.Value)) { return $false } }; return $true }
+    "$Now" -ceq "$Want"
+}
 
 function Invoke-Graph {
     <# One Graph call (Invoke-RestMethod) with a token of setup's own sign-in (Get-GraphToken). Writes run only with -Apply;
@@ -139,6 +170,7 @@ function Invoke-Graph {
         $p.ContentType = 'application/json; charset=utf-8'
         $p.Body = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 12))
     }
+    $busy = 0
     for ($attempt = 1; ; $attempt++) {
         try { return (Invoke-SIRestMethod @p) }   # #548: through the support recorder in a support session
         catch {
@@ -151,9 +183,19 @@ function Invoke-Graph {
             $detail = "$($_.ErrorDetails) $($_.Exception.Message)"
             $replication = $status -eq 404 -or ($status -eq 400 -and $detail -match '(?i)does not exist|not found|ResourceNotFound|Request_ResourceNotFound|does not reference a valid application object|NoBackingApplicationObject' -and $detail -notmatch '(?i)Not a valid reference update')
             if (($Method -ne 'get' -or $JustCreated) -and $replication -and $attempt -lt 13) { Start-Sleep -Seconds $script:GraphRetrySeconds; continue }   # customer A 2026-10-08: the service principal of a just-created app (NoBackingApplicationObject)
+            # Microsoft is busy: waited for as long as it asks. 429 was not carried out, so every call may go again; after a 5xx
+            # nobody knows whether a POST made something, so only the others go again
+            if (($status -eq 429 -or ($status -ge 500 -and $Method -ne 'post')) -and $busy -lt 4) {
+                $wait = Get-GraphRetryAfter -Response $_.Exception.Response
+                if ($wait -gt 600) { throw ('Graph {0} {1} failed: Microsoft is busy and asks to wait {2} minutes. Run setup again after that time.' -f $Method.ToUpperInvariant(), $Url, [int][Math]::Ceiling($wait / 60)) }
+                $busy++; $attempt--
+                Start-Sleep -Seconds $(if ($wait -gt 0) { $wait } else { [Math]::Min(30, [Math]::Pow(2, $busy)) })
+                continue
+            }
             $hint = ''
             if ($status -eq 403) {
                 $hint = if ($Url -match '/users[/?]') { ' -- ' + $userHint }
+                        elseif ($Url -match '/appRoleAssignedTo(\?|$)') { ' -- ' + $assignHint }
                         elseif ($Url -match '/(applications|servicePrincipals)') { ' -- ' + $ownerHint }
                         else { ' -- the signed-in identity lacks the permission for this call' }
             }
@@ -188,13 +230,13 @@ Write-Step '1. The application (roles, API, web sign-in)'
 $app = $null
 if ($AppId) {
     # by appId: with Application.ReadWrite.OwnedBy an app the caller does not own answers 403/404 -- say why
-    try { $app = Invoke-Graph -Method get -Url ("$graph/applications(appId='{0}')?`$select=id,appId,displayName,passwordCredentials,keyCredentials,web" -f $AppId) -Read }
+    try { $app = Invoke-Graph -Method get -Url ("$graph/applications(appId='{0}')?`$select=id,appId,displayName,passwordCredentials,keyCredentials,web,appRoles,groupMembershipClaims" -f $AppId) -Read }
     catch { throw ('The application {0} could not be read: {1}. If it exists, {2}.' -f $AppId, $_.Exception.Message, $ownerHint) }
     if ($app) { Write-Host ('  exists: appId {0} -- patched' -f $app.appId) }
     elseif ($Apply) { throw ('The application {0} was not found -- {1}.' -f $AppId, $ownerHint) }
 } else {
     $filter = [uri]::EscapeDataString(("displayName eq '{0}'" -f $DisplayName.Replace("'", "''")))
-    $found = Invoke-Graph -Method get -Url ("$graph/applications?`$filter=$filter&`$select=id,appId,displayName,passwordCredentials,keyCredentials,web,appRoles") -Read
+    $found = Invoke-Graph -Method get -Url ("$graph/applications?`$filter=$filter&`$select=id,appId,displayName,passwordCredentials,keyCredentials,web,appRoles,groupMembershipClaims") -Read
     # CR5 (#655 step 2): the new-install name "SecurityInsight" is ALSO the name of SecurityInsight's engine app registration
     # (a Community install's sign-in with a secret). Under any name but today's, an app found by name is taken only when it
     # carries one of THIS app's stable role ids -- the engine's app is never patched into the web app's sign-in. Today's
@@ -213,7 +255,7 @@ if ($AppId) {
     if (-not ($found -and @($found.value).Count) -and $alias.ContainsKey($DisplayName)) {
         $other = [string]$alias[$DisplayName]
         $f2 = [uri]::EscapeDataString(("displayName eq '{0}'" -f $other))
-        $found2 = Invoke-Graph -Method get -Url ("$graph/applications?`$filter=$f2&`$select=id,appId,displayName,passwordCredentials,keyCredentials,web,appRoles") -Read
+        $found2 = Invoke-Graph -Method get -Url ("$graph/applications?`$filter=$f2&`$select=id,appId,displayName,passwordCredentials,keyCredentials,web,appRoles,groupMembershipClaims") -Read
         $ours = @($roleSuperAdminId, $roleAdminId, $roleViewerId, $roleWallboardId, $roleDepartmentId)
         $mine = @(@($(if ($found2) { $found2.value })) | Where-Object { $_ -and @(@($_.appRoles) | Where-Object { $_ -and $ours -contains [string]$_.id }).Count })
         if ($mine.Count) { Write-Host ('  found under its other name "{0}"' -f $other) -ForegroundColor DarkGray; $found = [pscustomobject]@{ value = $mine } }
@@ -224,11 +266,15 @@ if ($AppId) {
 }
 # CR5 (#655 item 5): an existing sign-in application keeps the name it HAS when that is one of its two names -- a setup run
 # never names it back ("SecurityInsight" -> "SecurityInsight Management") nor renames an existing install (the update does
-# that, setup\_shared\SI-DisplayNames.ps1). A name of the customer's own is still replaced by -DisplayName, as before.
+# that, setup\_shared\SI-DisplayNames.ps1). A name of the customer's own (found by -AppId) stays too: only a name of ours from
+# an earlier release ("SecurityInsight Management <environment>") is replaced by -DisplayName.
 if ($app -and $app.PSObject.Properties['displayName']) {
     $has = [string]$app.displayName
     if ($has -cne $DisplayName -and @('SecurityInsight Management', 'SecurityInsight') -ccontains $has -and @('SecurityInsight Management', 'SecurityInsight') -ccontains $DisplayName) {
         Write-Host ('  keeps its name "{0}"' -f $has) -ForegroundColor DarkGray
+        $DisplayName = $has
+    } elseif ($has -and $has -cne $DisplayName -and $has -cne 'SecurityInsight' -and $has -notlike 'SecurityInsight Management*') {
+        Write-Host ('  keeps its own name "{0}" (setup would call it "{1}")' -f $has, $DisplayName) -ForegroundColor DarkGray
         $DisplayName = $has
     }
 }
@@ -252,11 +298,30 @@ $roles = @(
        description = 'Sign-in for a person of a department (an external advisor as a B2B guest, an owner): grants nothing by itself; the web app shows only the departments that list them.'
        allowedMemberTypes = @('User') }
 )
-$scope = @{ id = $scopeId; value = 'Estate.Read'; type = 'Admin'; isEnabled = $true
-            adminConsentDisplayName = 'Read SecurityInsight estate data'
-            adminConsentDescription = 'Lets an MCP client call the read-only SecurityInsight tools as the signed-in user. The user still needs the Admin or Viewer app role.'
-            userConsentDisplayName = 'Read SecurityInsight estate data'
-            userConsentDescription = 'Lets the app call the read-only SecurityInsight tools as you.' }
+# (one block, used again when another setup turns out to have made the app at the same moment)
+$ourRoles = $roles
+$fromApp = {
+$roles = @($ourRoles | ForEach-Object { $_.Clone() })
+# What the customer changed stays: a role of his own is sent back as it was read (without 'origin', which only Microsoft fills in), and a role of ours that he switched off
+# stays off. (The list is replaced whole: a role that is left out would be taken away.)
+if ($app -and $app.PSObject.Properties['appRoles']) {
+    $ourIds = @($roles | ForEach-Object { [string]$_.id })
+    $nowRoles = @(@($app.appRoles) | Where-Object { $_ })
+    foreach ($r in $roles) {
+        $was = @($nowRoles | Where-Object { [string]$_.id -eq [string]$r.id }) | Select-Object -First 1
+        if ($was -and $was.PSObject.Properties['isEnabled'] -and $null -ne $was.isEnabled -and -not [bool]$was.isEnabled) {
+            $r.isEnabled = $false
+            Write-Host ('  the role {0} was switched off on this application and stays off' -f $r.value) -ForegroundColor Yellow
+        }
+    }
+    $ownRoles = @($nowRoles | Where-Object { $ourIds -notcontains [string]$_.id })
+    $same = @($ownRoles | Where-Object { @($roles | ForEach-Object { [string]$_.value }) -contains [string]$_.value })
+    if ($same.Count) { throw ('The application {0} has a role of its own with the value "{1}", which SecurityInsight needs for its own role. Nothing was changed: give that role another value (Entra admin center -> App registrations -> the app -> App roles), then run setup again.' -f $app.appId, (@($same | ForEach-Object { [string]$_.value }) -join '", "')) }
+    if ($ownRoles.Count) {
+        $roles += @($ownRoles | Select-Object -Property * -ExcludeProperty origin)
+        Write-Host ('  keeps {0} other role(s) of this application: {1}' -f $ownRoles.Count, (@($ownRoles | ForEach-Object { [string]$_.value }) -join ', ')) -ForegroundColor DarkGray
+    }
+}
 $web = @{ implicitGrantSettings = @{ enableIdTokenIssuance = $true; enableAccessTokenIssuance = $false } }
 if ($Fqdn) {
     $h = $Fqdn.Trim().TrimEnd('/') -replace '^https?://', ''
@@ -268,7 +333,15 @@ if ($Fqdn) {
     $web.logoutUrl = "https://$h/signout-callback-oidc"
     Write-Host ('  redirect https://{0}/signin-oidc' -f $h)
 }
+}
+. $fromApp
+$scope = @{ id = $scopeId; value = 'Estate.Read'; type = 'Admin'; isEnabled = $true
+            adminConsentDisplayName = 'Read SecurityInsight estate data'
+            adminConsentDescription = 'Lets an MCP client call the read-only SecurityInsight tools as the signed-in user. The user still needs the Admin or Viewer app role.'
+            userConsentDisplayName = 'Read SecurityInsight estate data'
+            userConsentDescription = 'Lets the app call the read-only SecurityInsight tools as you.' }
 
+$created = $null
 if (-not $app) {
     $created = Invoke-Graph -Method post -Url "$graph/applications" -Body @{
         displayName = $DisplayName; signInAudience = 'AzureADMyOrg'; appRoles = $roles; web = $web
@@ -279,14 +352,41 @@ if (-not $app) {
                                       resourceAccess = @(@{ id = 'e1fe6dd8-ba31-4d61-89e7-88639da4683d'; type = 'Scope' }) })
     }
     $app = if ($created) { $created } else { [pscustomobject]@{ id = '<object id>'; appId = '<app id>' } }
-} else {
+    if ($created) {
+        # TWO SETUPS AT ONCE: both looked before either app was there, and both made one. Looked once more now (after the moment Graph
+        # needs to show a new app): one stays, by a rule that gives both setups the same answer -- the one that is in use already (it
+        # has its service principal), else the older one. The app this run made a moment ago, which nothing uses yet, is taken away.
+        Start-Sleep -Seconds $script:GraphRetrySeconds
+        $f3 = [uri]::EscapeDataString(("displayName eq '{0}'" -f $DisplayName.Replace("'", "''")))
+        $now3 = Invoke-Graph -Method get -Url ("$graph/applications?`$filter=$f3&`$select=id,appId,displayName,createdDateTime,passwordCredentials,keyCredentials,web,appRoles,groupMembershipClaims") -Read
+        $ids3 = @($ourRoles | ForEach-Object { [string]$_.id })
+        $twins = @(@($(if ($now3) { $now3.value })) | Where-Object { $_ -and [string]$_.id -ne [string]$created.id -and @(@($_.appRoles) | Where-Object { $_ -and $ids3 -contains [string]$_.id }).Count })
+        $when = { param($x) $d = $x.createdDateTime; if ($d -is [datetime]) { $d.ToUniversalTime().Ticks } elseif ($d) { ([datetimeoffset]::Parse([string]$d, [Globalization.CultureInfo]::InvariantCulture)).UtcTicks } else { [long]::MaxValue } }
+        $stays = $null
+        foreach ($t3 in @($twins | Sort-Object { & $when $_ }, { [string]$_.id })) {
+            $used = Invoke-Graph -Method get -Url ("$graph/servicePrincipals?`$filter={0}&`$select=id" -f [uri]::EscapeDataString("appId eq '$($t3.appId)'")) -Read
+            if ($used -and @($used.value).Count) { $stays = $t3; break }
+            if (-not $stays -and ((& $when $t3) -lt (& $when $created) -or ((& $when $t3) -eq (& $when $created) -and [string]::CompareOrdinal([string]$t3.id, [string]$created.id) -lt 0))) { $stays = $t3 }
+        }
+        if ($stays) {
+            try { $null = Invoke-Graph -Method delete -Url ("$graph/applications/{0}" -f $created.id) }
+            catch { throw ('Another setup made the application "{0}" at the same moment, and the second one could not be taken away: {1}. Delete the application with client id {2} (Entra admin center -> App registrations), then run setup again.' -f $DisplayName, $_.Exception.Message, $created.appId) }
+            Write-Host ('  another setup made this application at the same moment (appId {0}): that one is used, and the second one made here was taken away' -f $stays.appId) -ForegroundColor Yellow
+            $app = $stays; $created = $null
+            . $fromApp
+        }
+    }
+}
+if ($app -and -not $created -and $app.id -notlike '<*') {
     # A PATCH replaces a whole complex property: `web` is sent only with -Fqdn, so a re-run without it keeps the
     # redirect URI. (Both roles are always sent, so a patch never drops one.)
-    # the name too: an app created by an earlier release carries the environment in its name; a re-run renames it
+    # the name too: an app created by an earlier release carries the environment in its name; a re-run renames it (a name of the
+    # customer's own was taken over into $DisplayName above, so it stays)
     $patch = @{ appRoles = $roles; displayName = $DisplayName }
     $patch.groupMembershipClaims = 'SecurityGroup'
     if ($Fqdn) { $patch.web = $web }
-    Invoke-Graph -Method patch -Url ("$graph/applications/{0}" -f $app.id) -Body $patch | Out-Null
+    if (Test-SameAsAsked -Now $app -Want $patch) { Write-Host '  its name, roles and sign-in settings are as they should be' -ForegroundColor DarkGray }
+    else { Invoke-Graph -Method patch -Url ("$graph/applications/{0}" -f $app.id) -Body $patch | Out-Null }
 }
 # not $appId: PowerShell names are case-insensitive, so that would re-validate the -AppId parameter and refuse the
 # plan-mode placeholder of an app that does not exist yet
@@ -297,22 +397,28 @@ $clientId = [string]$app.appId
 # every OTHER scope the app has (an update may have added one) is sent back as read -- nothing is ever dropped
 $siScopeId = $script:SISigninApiScopeId
 $mcpScopeId = $script:SIMcpScopeId
-$otherScopes = @()
+$otherScopes = @(); $apiNow = $null
 if ($app.id -notlike '<*') {
     try {
-        $apiNow = Invoke-Graph -Method get -Url ("$graph/applications/{0}?`$select=api" -f $app.id) -Read -JustCreated
+        $apiNow = Invoke-Graph -Method get -Url ("$graph/applications/{0}?`$select=api,identifierUris" -f $app.id) -Read -JustCreated
         $nowScopes = @(@($(if ($apiNow -and $apiNow.api) { $apiNow.api.oauth2PermissionScopes })) | Where-Object { $_ })
         $mine = @($nowScopes | Where-Object { [string]$_.value -ceq 'user_impersonation' }) | Select-Object -First 1
         if ($mine -and [string]$mine.id) { $siScopeId = [string]$mine.id }
         $mineMcp = @($nowScopes | Where-Object { [string]$_.value -ceq $script:SIMcpScope }) | Select-Object -First 1
         if ($mineMcp -and [string]$mineMcp.id) { $mcpScopeId = [string]$mineMcp.id }
-        $otherScopes = @($nowScopes | Where-Object { [string]$_.value -cnotin @('Estate.Read', 'user_impersonation', $script:SIMcpScope) })
-    } catch { }
+        $otherScopes = @($nowScopes | Where-Object { [string]$_.value -cnotin @('Estate.Read', 'user_impersonation', $script:SIMcpScope) } | Select-Object -Property * -ExcludeProperty origin)
+    } catch {
+        # not read = not known: the list is replaced whole, so sending it now could take a scope away that somebody uses
+        if (-not $created) { throw ('The scopes of the application {0} could not be read ({1}), so they were not changed. Run setup again.' -f $app.appId, $_.Exception.Message) }
+    }
 }
-Invoke-Graph -Method patch -Url ("$graph/applications/{0}" -f $app.id) -Body @{
-    identifierUris = @("api://$clientId")
+# an own address (identifier URI) that somebody gave the application stays beside ours
+$ownUris = @(@($(if ($apiNow) { $apiNow.identifierUris })) | Where-Object { $_ -and [string]$_ -ne "api://$clientId" } | ForEach-Object { [string]$_ })
+$apiWant = @{
+    identifierUris = @(@("api://$clientId") + $ownUris)
     api = @{ requestedAccessTokenVersion = 2; oauth2PermissionScopes = @(@($scope, (New-SISigninApiScope -Id $siScopeId), (New-SIMcpApiScope -Id $mcpScopeId)) + @($otherScopes)) }
-} | Out-Null
+}
+if (-not (Test-SameAsAsked -Now $apiNow -Want $apiWant)) { Invoke-Graph -Method patch -Url ("$graph/applications/{0}" -f $app.id) -Body $apiWant | Out-Null }
 if ($Apply) {
     # read one second after the create it answered "not found" and stopped a new install: retried while it is "not there yet"
     $check = Invoke-Graph -Method get -Url ("$graph/applications/{0}?`$select=passwordCredentials,keyCredentials" -f $app.id) -Read -JustCreated
@@ -325,7 +431,7 @@ if ($Apply) {
 Write-Step '2. The service principal (no assignment required: SecurityInsight decides who has access)'
 $sp = $null
 if ($Apply -or $app.appId -notlike '<*') {
-    $spFound = Invoke-Graph -Method get -Url ("$graph/servicePrincipals?`$filter={0}&`$select=id,appId" -f [uri]::EscapeDataString("appId eq '$clientId'")) -Read
+    $spFound = Invoke-Graph -Method get -Url ("$graph/servicePrincipals?`$filter={0}&`$select=id,appId,displayName,appRoleAssignmentRequired,tags" -f [uri]::EscapeDataString("appId eq '$clientId'")) -Read
     if ($spFound -and @($spFound.value).Count -eq 1) { $sp = @($spFound.value)[0]; Write-Host '  exists -- reused' }
 }
 if (-not $sp) { $sp = Invoke-Graph -Method post -Url "$graph/servicePrincipals" -Body @{ appId = $clientId } }
@@ -334,7 +440,10 @@ $spId = if ($sp) { $sp.id } else { '<service principal id>' }
 # #765: appRoleAssignmentRequired = $false -- SecurityInsight decides (its Access page); the web app refuses every page to a
 # signed-in person it gives no role. An install made before reaches this state through its update (SI-UpdaterWebApp.ps1,
 # Set-SIUpdaterSignInOpen) or a re-run of this script.
-Invoke-Graph -Method patch -Url "$graph/servicePrincipals/$spId" -Body @{ appRoleAssignmentRequired = $false; tags = @('WindowsAzureActiveDirectoryIntegratedApp'); displayName = $DisplayName } | Out-Null
+# (tags somebody else put on it stay)
+$spTags = @(@('WindowsAzureActiveDirectoryIntegratedApp') + @(@($(if ($sp) { $sp.tags })) | Where-Object { $_ } | ForEach-Object { [string]$_ }) | Select-Object -Unique)
+$spWant = @{ appRoleAssignmentRequired = $false; tags = $spTags; displayName = $DisplayName }
+if (-not (Test-SameAsAsked -Now $sp -Want $spWant)) { Invoke-Graph -Method patch -Url "$graph/servicePrincipals/$spId" -Body $spWant | Out-Null }
 
 # ---------------------------------------------------------------------------------------------------------------
 # #616 (a new customer install, 2026-10-12): a tenant that does not let users consent to applications stopped the first

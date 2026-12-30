@@ -11,6 +11,8 @@ public interface IStagedChangeHandler
 {
     bool Handles(string kind);
     Task<ChangePreview> PreviewAsync(StagedChange change, CancellationToken ct);
+    /// Does this change take protection away, so that it is written only after a second yes? The question (null = no).
+    Task<string?> AsksSecondYesAsync(StagedChange change, CancellationToken ct) => Task.FromResult<string?>(null);
     /// by = the signed-in identity (never a value carried in the staged change).
     Task<WriteResult> CommitAsync(StagedChange change, string by, CancellationToken ct);
 }

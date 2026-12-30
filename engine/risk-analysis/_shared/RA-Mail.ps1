@@ -64,6 +64,14 @@ function Get-RAMailReportName {
     "$ReportTemplate".Trim()
 }
 
+function Test-SIMailServerHangsUp {
+    <# Does the mail server close this new connection without one word? Then it takes no mail now, and a mail that is not handed over
+       surely did not arrive. A greeting, or silence for half a second, is $false: the send itself says the rest. #>
+    param([Parameter(Mandatory)][System.Net.Sockets.TcpClient]$Client)
+    try { return ($Client.Client.Poll(500000, [System.Net.Sockets.SelectMode]::SelectRead) -and $Client.Client.Available -eq 0) }
+    catch [System.Net.Sockets.SocketException] { return $true }
+}
+
 function Send-MailAnonymous {
     [CmdletBinding()]
     param(
@@ -109,7 +117,13 @@ function Send-MailAnonymous {
             return $false
         }
         $tcp.EndConnect($iar)
+        $hangsUp = Test-SIMailServerHangsUp -Client $tcp
         $tcp.Close()
+        if ($hangsUp) {
+            Write-Output ("   TCP pre-flight FAILED -- {0}:{1} hung up at once, before it took the mail" -f $SmtpServer, $Port)
+            Write-Output  "   (likely cause: the relay is overloaded, or it does not take mail from this address)"
+            return $false
+        }
         Write-Output ("   TCP pre-flight OK -- {0}:{1} accepted connection" -f $SmtpServer, $Port)
     } catch {
         Write-Output ("   TCP pre-flight FAILED -- {0}:{1} :: {2}" -f $SmtpServer, $Port, $_.Exception.Message)
@@ -134,7 +148,10 @@ function Send-MailAnonymous {
 
     # 2. Send; capture any non-terminating error so we can surface details
     $smtpErr = $null
+    $global:SI_MailSmtpErrors = $null
     Send-MailMessage @params -ErrorVariable smtpErr 2>$null
+    # the errors themselves: Send-SIMail reads who was refused (the others have the mail) and if the answer was lost
+    $global:SI_MailSmtpErrors = @($smtpErr)
 
     if ($smtpErr -and $smtpErr.Count -gt 0) {
         Write-Output  "   SMTP send FAILED -- relay rejected or cmdlet hit a non-terminating error:"
@@ -198,6 +215,11 @@ function Send-MailSecure {
     if ($Attachments -and $Attachments.Count -gt 0) { $params.Attachments = $Attachments }
 
     Write-Output ("Sending mail (secure) to {0} with subject '{1}'" -f ($To -join ', '), $Subject)
+    # a server that hangs up before it takes a mail: surely not sent (the send itself could not say at which moment the line broke).
+    # A server that cannot be reached is said by the send below, as before.
+    $tcp = New-Object System.Net.Sockets.TcpClient; $hangsUp = $false
+    try { if ($tcp.ConnectAsync($SmtpServer, $Port).Wait(5000)) { $hangsUp = Test-SIMailServerHangsUp -Client $tcp } } catch { $hangsUp = $false } finally { $tcp.Dispose() }
+    if ($hangsUp) { throw ('{0}:{1} hung up at once, before it took the mail' -f $SmtpServer, $Port) }
     # A refused mail is a NON-terminating error by default, so the caller used to print "secure mail sent" after a
     # rejection. Stop makes it throw; the callers catch it and print the relay's error (mail stays non-fatal for RA).
     $params.ErrorAction = 'Stop'

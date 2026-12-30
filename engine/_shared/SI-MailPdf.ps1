@@ -115,12 +115,22 @@ function New-SIMailPdf {
     }
 }
 
+function New-SIMailTempFolder {
+    <# A fresh temp folder for the files of one mail, which only the account that runs SecurityInsight may open: a report that a
+       stopped job left behind is not for the other accounts of the machine. (On Windows the account's own temp folder already is.) #>
+    param([string]$Prefix = 'si-mail-pdf-')
+    $dir = [IO.Path]::Combine([IO.Path]::GetTempPath(), $Prefix + [guid]::NewGuid().ToString('N'))
+    if ([IO.Path]::DirectorySeparatorChar -eq '/' -and ('System.IO.UnixFileMode' -as [type])) { $null = [IO.Directory]::CreateDirectory($dir, [IO.UnixFileMode]'UserRead, UserWrite, UserExecute') }
+    else { $null = New-Item -ItemType Directory -Force -Path $dir }
+    $dir
+}
+
 function Save-SIMailPdf {
-    <# Writes the PDF bytes to a fresh temp folder under its mail name; returns the path (Send-SIMail removes it). #>
+    <# Writes the PDF bytes to a fresh temp folder (its owner's only) under its mail name; returns the path (Send-SIMail removes it). #>
     param([Parameter(Mandatory)][byte[]]$Bytes, [string]$Subject)
-    $dir = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'si-mail-pdf-' + [guid]::NewGuid().ToString('N'))
-    $null = New-Item -ItemType Directory -Force -Path $dir
+    $dir = New-SIMailTempFolder
     $path = [IO.Path]::Combine($dir, (ConvertTo-SIMailPdfFileName -Subject $Subject))
     [IO.File]::WriteAllBytes($path, $Bytes)
+    if ([IO.Path]::DirectorySeparatorChar -eq '/' -and ('System.IO.UnixFileMode' -as [type])) { [IO.File]::SetUnixFileMode($path, [IO.UnixFileMode]'UserRead, UserWrite') }
     $path
 }

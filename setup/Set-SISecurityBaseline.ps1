@@ -29,8 +29,8 @@
                                     setting this script made removed; the retention stays). The updater does the same on every
                                     update.
         web-jobs-start-only         CR8 item 1: the web app gets START-ONLY rights -- "Container Apps Jobs Reader" on the
-                                    resource group, "Container Apps Jobs Operator" on every caj-si-* job, and Jobs__ChangeMode=
-                                    request (its trigger changes become requests the pipeline runner applies). Its Jobs
+                                    resource group and Jobs__ChangeMode=request (a start and a trigger change become requests
+                                    the pipeline runner carries out: the web app gets no role that starts a job). Its Jobs
                                     Contributor STAYS. Needs a release that carries the request mode on the web app and the
                                     runner. Reversible (the roles it added removed, the setting put back).
         (An older install's "Container Apps Jobs Contributor" of the web app is reported and stays: no right is taken away.)
@@ -290,7 +290,7 @@ foreach ($k in $want) {
             }
             'web-jobs-start-only' {
                 $jx = $ctx['jobs']; $dj = $jx.Decision; $lines = New-Object System.Collections.Generic.List[string]; $okAll = $true
-                $grants = @(); if ($dj.NeedReader) { $grants += ,@($rgPath, 'Reader') }; foreach ($jid in @($dj.NeedOperator)) { $grants += ,@($jid, 'Operator') }
+                $grants = @(); if ($dj.NeedReader) { $grants += ,@($rgPath, 'Reader') }
                 foreach ($g in $grants) {
                     $name = [guid]::NewGuid().ToString()
                     $jx.Added.Add(('{0}/providers/Microsoft.Authorization/roleAssignments/{1}' -f ([string]$g[0]).TrimEnd('/'), $name))

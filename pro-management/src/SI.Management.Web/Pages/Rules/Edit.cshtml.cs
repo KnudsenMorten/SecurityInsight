@@ -90,6 +90,24 @@ public sealed partial class EditModel : PageModel
 
     private string Body() => View == "yaml" ? (Yaml ?? "").Replace("\r\n", "\n") : Form.ToYaml();
 
+    /// What is wrong with a new rule's engine and id (null = nothing) -- asked by Check and by Stage.
+    private string? NewIdProblem()
+    {
+        if (!Engines.Contains(Engine)) return $"there is no engine '{Engine}' -- choose one of: {string.Join(", ", Engines)}";
+        if (!IdRx().IsMatch((NewId ?? "").Trim())) return "the rule id must be letters, digits, _ and - (starting with a letter or a digit)";
+        return Catalog!.Find(TargetKey) is not null ? $"a rule {TargetKey} exists already -- open it to change it" : null;
+    }
+
+    /// What a person must repair in the text itself before the rule check, asked by Check and by Stage: a condition without a
+    /// value, and a new rule whose YAML carries another id than the one typed above it.
+    private IReadOnlyList<string> TextProblems(string body)
+    {
+        var why = new List<string>(RuleFormModel.EmptyConditions(body));
+        if (Entry is null && RuleFormModel.IdOf(body) is var id && !string.Equals(id ?? "", (NewId ?? "").Trim(), StringComparison.OrdinalIgnoreCase) && ItemValidator.UnsupportedYaml(body) is null)
+            why.Add($"The id in the YAML is '{id}', but the rule id above is '{(NewId ?? "").Trim()}'. Make them the same.");
+        return why;
+    }
+
     /// Re-shape the form, switch between form and YAML, or check the text -- never stored.
     [SI.Management.Web.Audit.Audited("rules.draft.check")]
     public async Task<IActionResult> OnPostEditAsync(CancellationToken ct)
@@ -103,6 +121,8 @@ public sealed partial class EditModel : PageModel
         int I(int n) => parts.Length > n && int.TryParse(parts[n], NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : -1;
         var d = I(1) is var di && di >= 0 && di < Form.Detections.Count ? Form.Detections[di] : null;
         var c = d is not null && I(2) is var ci && ci >= 0 && ci < d.Conditions.Count ? d.Conditions[ci] : null;
+        // a new rule's text carries the id typed on the page
+        if (View == "form" && Entry is null && !string.IsNullOrWhiteSpace(NewId)) Form.Id = NewId.Trim();
         switch (parts[0])
         {
             case "to-yaml":
@@ -140,10 +160,11 @@ public sealed partial class EditModel : PageModel
             {
                 // Check: the same rules the run applies, on the text that would be stored
                 var key = TargetKey;
+                if (Entry is null && NewIdProblem() is { } idWhy) { Problems = new[] { idWhy }; break; }
                 var fp = View == "form" ? Form.Problems() : Array.Empty<string>();
                 if (fp.Count > 0) { Problems = fp; break; }
                 var body = Body();
-                Problems = RuleItemStore.Problems(Catalog!, key, body);
+                Problems = TextProblems(body) is { Count: > 0 } tp ? tp : RuleItemStore.Problems(Catalog!, key, body);
                 Checked = body;
                 if (Problems.Count == 0) Messages = new[] { "Checked: the rule is valid -- it is read exactly as shown below. Stage it to save it." };
                 break;
@@ -163,10 +184,8 @@ public sealed partial class EditModel : PageModel
         var act = Act ?? "save";
         if (Entry is null && act == "save")
         {
-            var id = (NewId ?? "").Trim();
-            if (!IdRx().IsMatch(id)) { Messages = new[] { "Not staged: the rule id must be letters, digits, _ and - (starting with a letter or a digit)" }; return Page(); }
-            if (View == "form") Form.Id = id;
-            if (Catalog!.Find(TargetKey) is not null) { Messages = new[] { $"Not staged: a rule {TargetKey} exists already -- open it to change it" }; return Page(); }
+            if (NewIdProblem() is { } idWhy) { Messages = new[] { "Not staged: " + idWhy }; return Page(); }
+            if (View == "form") Form.Id = NewId!.Trim();
         }
         string? body = null;
         if (act == "save")
@@ -177,6 +196,8 @@ public sealed partial class EditModel : PageModel
                 if (fp.Count > 0) { Problems = fp; Messages = new[] { "Not staged: fix the problems below" }; return Page(); }
             }
             body = Body();
+            var tp = TextProblems(body);
+            if (tp.Count > 0) { Problems = tp; Messages = new[] { "Not staged: fix the problems below" }; return Page(); }
         }
         var (change, why) = await _changes.NewAsync(TargetKey, act, body, Reason, ct);
         if (change is null) { Problems = why; Messages = new[] { "Not staged: " + string.Join("; ", why) }; return Page(); }

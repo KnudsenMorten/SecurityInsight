@@ -65,6 +65,13 @@ Analytics and marks exempted ones. The reports, the mails and the web app leave 
 
 Whether exempted findings count in the management numbers is a setting (*Configuration > Settings > Data & retention*).
 
+## Leaving assets out of the reports
+
+On *Reports > Exclusions* an Admin can leave assets out, of every report or of one report. Write one entry per line:
+the asset's name, its id, or a service principal's application id. An entry that ends in * matches every name that
+starts with the text before it, for example `Test-*`. This is a "never report" rule. To accept one finding, use an
+exemption.
+
 ## False positive on this server
 
 *SecurityInsight Pro.* Sometimes a software detection is wrong for one server: for example, WordPress files on a

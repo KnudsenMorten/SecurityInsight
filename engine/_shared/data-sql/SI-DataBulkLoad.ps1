@@ -197,15 +197,27 @@ function Invoke-SIDataBulkBatch {
         THIS batch is stored before it loads it again -- a batch is never written twice. A commit that throws is thrown
         tagged SIBulkCommitUnknown (+ SIBulkKey). -CommitHook { }: tests only (runs right after the commit; what it throws
         reads as a commit that did not answer).
+        -LockKey: the same batch is loaded by one program at a time. Held until the batch is in or rolled back; another program
+        that has it: thrown, tagged SIBulkHeld, nothing is written.
     #>
     param([Parameter(Mandatory)]$Connection, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Items, [int]$Offset, [int]$Count,
           [string]$BulkSql, [hashtable]$Params = @{}, [string]$JsonParam = 'j', [switch]$VerifyOnly, [scriptblock]$TestHook, [int]$TimeoutSec = 0,
-          [string]$BatchKey = '', [scriptblock]$CommitHook)
+          [string]$BatchKey = '', [string]$LockKey = '', [scriptblock]$CommitHook)
     $c0 = $Connection.CreateCommand(); $c0.CommandText = $script:SIDataBulkTableSql; $c0.CommandTimeout = $TimeoutSec; [void]$c0.ExecuteNonQuery()
     $want = Get-SIDataBulkHashSum -Items $Items -Offset $Offset -Count $Count
     $tx = $Connection.BeginTransaction()
     $done = $false
     try {
+        if ($LockKey) {
+            $lk = $Connection.CreateCommand(); $lk.Transaction = $tx; $lk.CommandTimeout = $TimeoutSec
+            $lk.CommandText = "DECLARE @r int; EXEC @r = sp_getapplock @Resource = @Name, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0; SELECT @r;"
+            [void]$lk.Parameters.AddWithValue('@Name', $LockKey)
+            if ([int]$lk.ExecuteScalar() -lt 0) {
+                $hx = New-Object System.Exception('another program is loading the same rows at this moment, so they are not loaded a second time')
+                $hx.Data['SIBulkHeld'] = $true
+                throw $hx
+            }
+        }
         $dt = ConvertTo-SIDataBulkTable -Items $Items -Offset $Offset -Count $Count
         $bc = New-Object System.Data.SqlClient.SqlBulkCopy($Connection, [System.Data.SqlClient.SqlBulkCopyOptions]::TableLock, $tx)
         try {
@@ -299,6 +311,13 @@ function Write-SIDataBulkRows {
             $count = $i - $from; $batchNo++
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $redo = 0; $retry = 0; $r = $null; $attempt = 0
+            # the findings of a collection: the same batch from two programs at once is written by one of them. Its name: the statement, its values and the rows
+            $lockKey = ''
+            if (-not $VerifyOnly -and $bulkSql -match '(?i)INSERT\s+(INTO\s+)?sidata\.Finding\b') {
+                $lt = @($bulkSql) + @($Params.Keys | Where-Object { $_ -ne $JsonParam } | Sort-Object | ForEach-Object { '{0}={1}' -f $_, $Params[$_] }) + @("$count", $Items[$from], $Items[$from + $count - 1], [string](Get-SIDataBulkHashSum -Items $Items -Offset $from -Count $count))
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try { $lockKey = 'si-bulk:' + ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($lt -join "`n"))) -replace '-', '') } finally { $sha.Dispose() }
+            }
             while ($true) {
                 $key = $(if ($keyed -and -not $VerifyOnly) { [guid]::NewGuid().ToString('N') } else { '' })
                 try {
@@ -306,7 +325,7 @@ function Write-SIDataBulkRows {
                     $hook = $null; if ($TestHook) { $bn = $batchNo; $an = $redo; $th = $TestHook; $hook = { param($c, $t) & $th $c $t $bn $an }.GetNewClosure() }
                     $chook = $null; if ($CommitHook) { $bn2 = $batchNo; $an2 = $attempt; $ch = $CommitHook; $chook = { & $ch $bn2 $an2 }.GetNewClosure() }
                     $attempt++
-                    $r = Invoke-SIDataBulkBatch -Connection $cn -Items $Items -Offset $from -Count $count -BulkSql $bulkSql -Params $Params -JsonParam $JsonParam -VerifyOnly:$VerifyOnly -TestHook $hook -TimeoutSec $TimeoutSec -BatchKey $key -CommitHook $chook
+                    $r = Invoke-SIDataBulkBatch -Connection $cn -Items $Items -Offset $from -Count $count -BulkSql $bulkSql -Params $Params -JsonParam $JsonParam -VerifyOnly:$VerifyOnly -TestHook $hook -TimeoutSec $TimeoutSec -BatchKey $key -LockKey $lockKey -CommitHook $chook
                 } catch {
                     $err = $_
                     try { if ($cn) { $cn.Dispose() } } catch { }; $cn = $null
@@ -338,13 +357,15 @@ function Write-SIDataBulkRows {
                         if ($w -gt 0) { & $Sleep $w }
                         continue
                     }
-                    if ((& $isTransient $err) -and $retry -lt @($Waits).Count) {
+                    # after a broken connection of our own the database can still hold the batch for it: asked again, like that break
+                    $isHeld = $false; for ($hx = $err.Exception; $hx; $hx = $hx.InnerException) { if ($hx.Data['SIBulkHeld']) { $isHeld = $true } }
+                    if (((& $isTransient $err) -or ($isHeld -and $retry -gt 0)) -and $retry -lt @($Waits).Count) {
                         $w = [int]@($Waits)[$retry]; $retry++
                         Write-Host ('       the database answered a temporary Azure SQL error while {0} were loaded ({1}) -- connecting again and loading the batch again in {2} s ({3}/{4})' -f $What, (([string]$err.Exception.Message) -split "`n")[0].Trim(), $w, $retry, @($Waits).Count) -ForegroundColor DarkYellow
                         if ($w -gt 0) { & $Sleep $w }
                         continue
                     }
-                    throw
+                    throw (New-Object System.Exception(('{0}: batch {1} ({2} row(s)) was not written: {3}' -f $What, $batchNo, $count, $err.Exception.Message), $err.Exception))
                 }
                 if ($r.Ok) { break }
                 if ($VerifyOnly) { break }

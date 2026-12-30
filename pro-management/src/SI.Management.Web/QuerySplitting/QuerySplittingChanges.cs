@@ -38,6 +38,7 @@ public sealed class QuerySplittingChanges : IStagedChangeHandler
                 Data = new(StringComparer.Ordinal) { ["templates"] = string.Join(";", templates), ["report"] = AllReports, ["reason"] = reason.Trim() },
             }, Array.Empty<string>());
         }
+        if (string.IsNullOrWhiteSpace(report)) return (null, new[] { "Not staged: choose the report to size again -- to size every report again there is its own button" });
         var row = view.Rows.FirstOrDefault(r => string.Equals(r.Template, template, StringComparison.OrdinalIgnoreCase) && r.Report == report);
         if (row is null) return (null, new[] { $"{report} ({template}) has no bucket count -- nothing to reset" });
         return (new StagedChange

@@ -112,7 +112,22 @@ $start = {
         if ($null -eq $j) { throw ('{0} is not a job of this install' -f $Job) }
         $body = New-SIJobRequestStartBody -Job $j -Env $Env -What $Job
     }
-    $r = Invoke-SIArm -Method POST -Path ($path + '/start') -ApiVersion $armApi -Body $body
+    $asked = [datetime]::UtcNow
+    # (sent again only after a refusal: the rule of Invoke-SIAzRestRequest)
+    try { $r = Invoke-SIArm -Method POST -Path ($path + '/start') -ApiVersion $armApi -Body $body }
+    catch {
+        # no answer, or a fault of Azure's own, does not say that nothing started: the job's executions are looked at, and the
+        # one that began is the answer. Never a second start on a guess.
+        $startErr = $_; $said = if ($startErr.Exception.PSObject.Properties['Response']) { $startErr.Exception.Response } else { $null }
+        $code = if ($said) { [int]$said.StatusCode } else { -1 }
+        if ($code -notin 0, 408 -and $code -lt 500) { throw $startErr }
+        foreach ($wait in 0, 3, 6) {
+            if ($wait) { Start-Sleep -Seconds $wait }
+            try { $x = Select-SIJobRequestStarted -Executions @(Invoke-SIArm -Method GET -Path ($path + '/executions') -ApiVersion $armApi -List) -SinceUtc $asked } catch { $x = '' }
+            if ($x) { return $x }
+        }
+        throw $startErr
+    }
     $n = ''
     if ($r) { if ($r.PSObject.Properties['name']) { $n = [string]$r.name }; if (-not $n -and $r.PSObject.Properties['id'] -and $r.id) { $n = ([string]$r.id -split '/')[-1] } }
     $n

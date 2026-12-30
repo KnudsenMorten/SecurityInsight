@@ -37,6 +37,7 @@ public sealed class ExecViewLoader(IRiskExecViews views, ILogger<ExecViewLoader>
         {
             log.LogWarning(ex, "risk analysis views");
             error = "The Risk Analysis view could not be read from the Pro database right now. The reason is in the application log.";
+            SI.Management.Web.Data.ExportSession.CouldNotRead(error);
         }
         var grain = asked ?? RiskExecGrain.Parse(http.Request.Cookies[Cookie]) ?? RiskExecSelector.DefaultGrain(all);
         if (asked is not null)
@@ -57,6 +58,7 @@ public sealed class ExecViewLoader(IRiskExecViews views, ILogger<ExecViewLoader>
         {
             log.LogWarning(ex, "risk analysis views");
             error = "The Risk Analysis view could not be read from the Pro database right now. The reason is in the application log.";
+            SI.Management.Web.Data.ExportSession.CouldNotRead(error);
         }
         return new Loaded(RiskExecSelector.Select(all, RiskExecGrain.Detailed, summaryOn: false), ready, error, problems, all, q, SummaryOn: false);
     }
@@ -67,7 +69,7 @@ public sealed class ExecViewLoader(IRiskExecViews views, ILogger<ExecViewLoader>
         var ids = assets.Where(a => a.AssetId is not null).Select(a => a.AssetId!).ToList();
         if (ids.Count == 0) return new Dictionary<string, string>();
         try { return await views.AssetKeysAsync(ids, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "risk analysis asset keys"); return new Dictionary<string, string>(); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "risk analysis asset keys"); SI.Management.Web.Data.ExportSession.CouldNotRead("The CIs of the assets could not be read from the Pro database: " + ViewerError.Text(ex)); return new Dictionary<string, string>(); }
     }
 
     /// <summary>
@@ -95,6 +97,7 @@ public sealed class ExecViewLoader(IRiskExecViews views, ILogger<ExecViewLoader>
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "risk analysis top assets from the database");
+            SI.Management.Web.Data.ExportSession.CouldNotRead("The riskiest CIs could not be read from the Pro database: " + ViewerError.Text(ex));
             return new TopList([], true, AiSummaryNote.TopAssetsNone, new Dictionary<string, string>(), null);
         }
     }

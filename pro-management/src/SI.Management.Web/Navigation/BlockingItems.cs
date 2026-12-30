@@ -19,7 +19,14 @@ public sealed record BlockingSummary(IReadOnlyList<BlockingItem> Items)
 {
     public static readonly BlockingSummary None = new(Array.Empty<BlockingItem>());
 
+    /// A part of what waits could not be read: then no number is no proof that nothing waits.
+    public bool Unread { get; init; }
+    public const string UnreadText = "How much waits for a decision is not known: it could not be read just now.";
+
     public int Total => Items.Sum(i => i.Count);
+
+    /// The same with another count for one kind (0 = it is gone): what waits for a person who sees a part only.
+    public BlockingSummary With(string kind, int n) => new(Items.Where(i => i.Kind != kind).Concat(SqlBlockingItemSource.Of(kind, n) is { } one ? [one] : Array.Empty<BlockingItem>()).ToList()) { Unread = Unread };
 
     /// The count on one menu entry: its own page, or any of its tabs.
     public int CountFor(NavItem item) => Items.Where(i => On(item, i)).Sum(i => i.Count);
@@ -59,7 +66,7 @@ public interface IBlockingItemSource
 /// second SuperAdmin (cfg.ConfigApproval, pending and not expired) and Microsoft content held from installing (the
 /// template releases, split install only). The two counts are read on every load (one small batch); the template state,
 /// which only an updater run or an Install changes, is kept for 30 seconds. Never fails a page: what cannot be read
-/// counts as nothing.
+/// has no number, and the summary says so (Unread).
 /// </summary>
 public sealed class SqlBlockingItemSource(ISqlExecutor sql, TemplateReleases releases, IMemoryCache cache, ILogger<SqlBlockingItemSource> log) : IBlockingItemSource
 {
@@ -82,21 +89,24 @@ SELECT Kind, N FROM @r WHERE N > 0;
     public async Task<BlockingSummary> ReadAsync(CancellationToken ct)
     {
         var items = new List<BlockingItem>();
+        var unread = false;
         try
         {
             foreach (var r in await sql.QueryAsync(CountsSql, new Dictionary<string, object?>(), ct))
                 if (Of(r.Str("Kind") ?? "", (int)(r.Long("N") ?? 0)) is { } i) items.Add(i);
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { log.LogDebug(ex, "blocking items (guards, approvals) could not be read"); }
+        catch (Exception ex) { log.LogWarning(ex, "blocking items (guards, approvals) could not be read"); unread = true; }
 
-        if (await HeldTemplatePacksAsync(ct) is { } t) items.Add(t);
-        return new BlockingSummary(items.OrderBy(i => Order(i.Kind)).ToList());
+        var (held, heldRead) = await HeldTemplatePacksAsync(ct);
+        if (Templates(held) is { } t) items.Add(t);
+        unread |= !heldRead;
+        return new BlockingSummary(items.OrderBy(i => Order(i.Kind)).ToList()) { Unread = unread };
     }
 
-    private async Task<BlockingItem?> HeldTemplatePacksAsync(CancellationToken ct)
+    private async Task<(int Held, bool Read)> HeldTemplatePacksAsync(CancellationToken ct)
     {
-        if (cache.TryGetValue(TemplateKey, out int held)) return Templates(held);
+        if (cache.TryGetValue(TemplateKey, out int held)) return (held, true);
         held = 0;
         try
         {
@@ -108,9 +118,9 @@ SELECT Kind, N FROM @r WHERE N > 0;
             }
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { log.LogDebug(ex, "held template packs could not be read"); }
+        catch (Exception ex) { log.LogWarning(ex, "held template packs could not be read"); return (0, false); }      // never kept as "none held"
         cache.Set(TemplateKey, held, TemplateCacheFor);
-        return Templates(held);
+        return (held, true);
     }
 
     /// The staged packs that wait for a person's Install: held -- the customer's Hold, or a roll back from the pack. Owner

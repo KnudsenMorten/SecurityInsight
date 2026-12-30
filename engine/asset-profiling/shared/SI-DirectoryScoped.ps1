@@ -119,6 +119,10 @@ IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL
 IF OBJECT_ID(N'cfg.DepartmentMember') IS NOT NULL
     INSERT @g (GroupId) SELECT DISTINCT LOWER(m.ObjectId) FROM cfg.DepartmentMember AS m
     WHERE LOWER(m.PrincipalType) = N'group' AND TRY_CONVERT(uniqueidentifier, m.ObjectId) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM @g AS x WHERE x.GroupId = LOWER(m.ObjectId));
+-- a group that was taken off the Access page: the web app must know who is in it, so that their role in Entra doesn't count
+IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
+    INSERT @g (GroupId) SELECT DISTINCT LOWER(c.PrincipalId) FROM cfg.AccessCarriedOver AS c
+    WHERE c.Role = N'Removed' AND TRY_CONVERT(uniqueidentifier, c.PrincipalId) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM @g AS x WHERE x.GroupId = LOWER(c.PrincipalId));
 SELECT GroupId FROM @g;
 "@
 }
@@ -340,7 +344,9 @@ function Read-SIDirectoryScopedGroupMembers {
     $ids = [System.Collections.Generic.List[string]]::new(); $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($s in @($Seed)) { $x = "$s".Trim().ToLowerInvariant(); if ((Test-SIDirectoryScopedId $x) -and $seen.Add($x)) { $ids.Add($x) } }
     $next = if ("$StartUrl".Trim()) { "$StartUrl".Trim() } else { Get-SIDirectoryScopedMembersUrl -GroupId $GroupId }
+    $asked = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     while ($next) {
+        if (-not $asked.Add($next)) { return [pscustomobject]@{ Complete = $false; Members = $ids.ToArray(); Why = 'Microsoft Graph gave the same next page twice -- the list could not be read whole'; NextLink = '' } }
         if ([datetime](& $Clock) -ge $Deadline) { return [pscustomobject]@{ Complete = $false; Members = $ids.ToArray(); Why = 'the time budget of this run was used -- the next run goes on from here'; NextLink = $next } }
         try { $page = & $Fetch $next }
         catch {
@@ -378,7 +384,9 @@ function Read-SIDirectoryScopedApp {
         $holders = [System.Collections.Generic.List[object]]::new()
         foreach ($h in @($Seed)) { if ($h) { $holders.Add([pscustomobject]@{ ObjectId = "$(Get-SIDirectoryScopedValue $h 'ObjectId')"; PrincipalType = "$(Get-SIDirectoryScopedValue $h 'PrincipalType')"; DisplayName = "$(Get-SIDirectoryScopedValue $h 'DisplayName')"; Role = "$(Get-SIDirectoryScopedValue $h 'Role')" }) } }
         $next = if ("$StartUrl".Trim()) { "$StartUrl".Trim() } else { 'https://graph.microsoft.com/v1.0/servicePrincipals/{0}/appRoleAssignedTo?$top=999' -f $spId }
+        $asked = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         while ($next) {
+            if (-not $asked.Add($next)) { throw 'the same next page was given twice -- the list could not be read whole' }
             if ([datetime](& $Clock) -ge $Deadline) { return [pscustomobject]@{ Complete = $false; Holders = $holders.ToArray(); Hosts = @(); Why = 'the time budget of this run was used -- the next run goes on from here'; NextLink = $next } }
             $page = & $Fetch $next
             foreach ($a in @(Get-SIDirectoryScopedValue $page 'value')) {

@@ -13,12 +13,12 @@ namespace SI.Management.Web.Pages.Actions;
 /// "all matching" plus the filter, and the action's form (a.* fields). In order: the action from the registry; the user
 /// may use it at all; the findings read back on the server (<see cref="FindingSelectionResolver"/> -- the department
 /// visibility and the #264 bulk guard -- a request over the guard is still refused AS A WHOLE, because that is a guard,
-/// not a scope); EVERY finding checked by the action (the role framework through the owning service). Operator decision
-/// 2026-10-04: a finding outside what the user may change, or outside what they see, is REFUSED BY NAME and the action
-/// runs for the rest (one transaction where the store allows) -- "N done, M refused", each refused finding with its
-/// reason, nothing written for a refused one. Only when EVERY finding is refused is nothing done (403). EXACTLY ONE audit
-/// event per request (AUDIT-1): the action's own audit name, the done and refused counts, the refused ids and the
-/// per-finding outcomes in its detail. A JSON caller (the bar's script) gets the results
+/// not a scope); EVERY finding checked by the action (the role framework through the owning service). Decided 29 December
+/// 2026: when one of the chosen findings may not be changed, NOTHING is changed for any of them (403) -- that one is named
+/// with its reason, so the person takes it out and goes on; of one they may not even see only the number is told. An
+/// export changes nothing and takes the allowed ones. EXACTLY ONE audit event per request (AUDIT-1): the action's own audit
+/// name, the done and refused counts, the refused ids and the per-finding outcomes in its detail. A JSON caller (the bar's
+/// script) gets the results
 /// as JSON; a form post gets this page; an export gets its file. /Actions/Prepare (no script) shows the action's form
 /// for a selection -- it writes nothing.
 /// </summary>
@@ -76,10 +76,13 @@ public sealed class ApplyModel : PageModel
 
         // every finding: inside what the user SEES (the department scope) and what the action allows them to change
         var access = await _scope.ResolveAsync(User, ct);
+        // what the person may not see is only counted: no key and no name of it goes out, in the page, the JSON answer or the results
         var refused = new List<FindingActionResult>();
+        var unseen = new HashSet<string>(StringComparer.Ordinal);
+        var missing = Resolved.Missing.Select(m => m.Gone ? m : FindingActionResult.NotNamed()).ToList();
         foreach (var t in Resolved.Targets)
         {
-            if (!access.Unrestricted && (t.DepartmentId is not { } dep || !access.Sees(dep))) { refused.Add(FindingActionResult.No(t, "this finding is not one of your departments'")); continue; }
+            if (!SI.Management.Web.Tasks.FindingThreadService.Sees(access, t)) { unseen.Add(t.Finding.FindingId); refused.Add(FindingActionResult.NotNamed()); continue; }
             var d = await action.CanAsync(User, t, ct);
             if (!d.Allowed) refused.Add(FindingActionResult.No(t, d.Reason));
         }
@@ -87,15 +90,27 @@ public sealed class ApplyModel : PageModel
         if (refused.Count > 0 && refused.Count == Resolved.Targets.Count)
             return Refuse(action, form, AccessDecision.No(Resolved.Targets.Count == 1 ? refused[0].Why!
                 : $"none of the {Fmt.Int(Resolved.Targets.Count)} findings is one you may change, so nothing was done. First: {refused[0].Why}"),
-                Resolved.Missing.Concat(refused).ToList());
+                missing.Concat(refused).ToList());
 
-        // some refused: the action runs for the allowed ones only -- nothing is written for a refused finding
+        // one that may not be changed = nothing is changed for any of them (decided 29 December 2026): the ones that stopped it
+        // are named with the reason, a finding the person may not see only counts. A file to download changes nothing: it
+        // takes the allowed ones. A finding that is not there any more stops nothing: it is left out and told in the results.
+        var stop = missing.Where(m => !m.Gone).Concat(refused).ToList();
+        if (stop.Count > 0 && !action.Downloads)
+        {
+            var chosen = Resolved.Targets.Count + Resolved.Missing.Count;
+            return Refuse(action, form, AccessDecision.No($"{Fmt.Int(stop.Count)} of the {Fmt.Int(chosen)} selected {(stop.Count == 1 ? "is" : "are")} not open to you for this, so nothing was changed for any of them. Take {(stop.Count == 1 ? "it" : "them")} out of the selection and try again. First: {stop[0].Why}."), stop);
+        }
+
+        if (Resolved.Targets.Count == 0 && !action.Downloads)
+            return Fail(action, $"None of the {Fmt.Int(Resolved.Missing.Count)} selected is in this collection any more, so nothing was done. Open the list again and choose from what it shows now.", 200, form);
+
         var refusedIds = refused.Select(r => r.FindingId).ToHashSet(StringComparer.Ordinal);
-        var allowed = Resolved.Targets.Where(t => !refusedIds.Contains(t.Finding.FindingId)).ToList();
+        var allowed = Resolved.Targets.Where(t => !refusedIds.Contains(t.Finding.FindingId) && !unseen.Contains(t.Finding.FindingId)).ToList();
         ActionOutcome outcome;
         try { outcome = await action.ExecuteAsync(User, allowed, form, ct); }
         catch (ArgumentException ex) { return Fail(action, "Nothing was done: " + ViewerError.Text(ex), 200, form); }
-        Results = Resolved.Missing.Concat(refused).Concat(outcome.Results).ToList();
+        Results = missing.Concat(refused).Concat(outcome.Results).ToList();
         var done = Results.Count(r => r.Done);
         var no = Results.Count - done;
         Message = outcome.Message;

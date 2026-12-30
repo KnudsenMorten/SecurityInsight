@@ -16,14 +16,27 @@ public sealed class GuardSwitches
 {
     public const string Master = "SI_Guards_Enabled";
 
+    /// The field that carries the second yes: the question was shown ("confirm" in the settings catalog) and answered with yes.
+    public const string ConfirmField = "confirm:" + Master;
+    public const string SecondYes = "yes";
+
+    /// PURE. Does this change switch ALL safety checks off (no row = the default, on)? Then it is saved only with the second yes.
+    public static bool SwitchesAllOff(string name, string? currentJson, string? nextJson)
+    {
+        // every word the engines read as off (IsOn below)
+        static bool Off(string? json) => (json ?? "").Trim().Trim('"').Trim().Trim('$').ToLowerInvariant() is "false" or "0" or "off" or "no" or "disabled";
+        return string.Equals(name, Master, StringComparison.OrdinalIgnoreCase) && Off(nextJson) && !Off(currentJson);
+    }
+
     /// #448 (operator: "turn off these in all env worldwide") and the guard relief (owner 2026-10-11: two brakes only): the
     /// guards that are OFF until an install switches them on -- the same list as "defaultOff": true in
     /// config\guard-catalog.locked.json (GuardSwitchesTests keeps them equal). Only the CI retire brake (cmdb.sql.collapse,
-    /// cmdb.handoff.mass-change) and the duplicates brake (vuln.connector.target-incomplete) are on by default.
+    /// cmdb.handoff.mass-change) and the duplicates brake (vuln.connector.target-incomplete) are on by default, and the
+    /// check that says closing was held because the results are not known to be complete (it only tells; the step holds by itself).
     public static readonly IReadOnlySet<string> DefaultOff = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "vuln.connector.close-ceiling", "vuln.connector.empty-snapshot", "vuln.connector.collapse", "vuln.connector.scope-changed",
-        "vuln.connector.run-incomplete", "vuln.connector.snapshot-incomplete", "vuln.connector.refused",
+        "vuln.connector.run-incomplete", "vuln.connector.refused",
         "cmdb.sql.snapshot-incomplete", "cmdb.sql.empty-snapshot", "cmdb.sql.no-correlation-map", "cmdb.sql.stale",
         "cmdb.servicenow.unreachable", "cmdb.servicenow.create-gate", "cmdb.servicenow.service-model",
         "asset.properties.collection-change",
@@ -49,7 +62,6 @@ public sealed class GuardSwitches
     /// page are unchanged.
     public static readonly IReadOnlySet<string> NeverMails = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        "collection.source.asset-drop",
         // #1396: data getting old -- a warning only (Home, the top of the pages for Admins, the Guards page)
         "data.published.stale",
     };

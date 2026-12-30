@@ -1051,6 +1051,33 @@
     "since": null
   },
   {
+    "code": "si-cmdb-0704",
+    "title": "The vulnerability tickets have no list to be written to",
+    "causeClass": "customer-config",
+    "appliesTo": {
+      "capabilities": [
+        "cmdb"
+      ],
+      "licences": []
+    },
+    "customerText": "SecurityInsight keeps its vulnerability tickets in a list of its own. This installation has no such list, so the run opened, updated and closed no ticket. Nothing is lost: the findings are in SecurityInsight, and the first run that has a list handles them. The next update adds the list by itself, unless a person removed it.",
+    "internalNote": "engine/asset-cmdb/Invoke-SIVulnLoop.ps1: Resolve-SIVulnLoopConnectors answers 'none' -- no row in cfg.Connector and no SI_VulnSync_Target. The own list is cfg.Connector 'vulnerability-sql' (kind sql, direction vulnerability). The guided install creates it when it writes the settings, and every update does where it is missing (step 9k, setup/_shared/SI-OwnSqlConnector.ps1), not when cfg.ChangeLog says a person removed it. Run error class config-missing.",
+    "whoActs": "customer",
+    "priority": "P2",
+    "opensTicket": false,
+    "action": "customer",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "customer",
+        "text": "Install the newest update: it adds the list. If a person removed the list on purpose, add it again on the Connectors page when tickets are wanted."
+      }
+    ],
+    "lesson": "What a new installation needs is made by the installer and by the update, with the same call.",
+    "since": "3.1.135"
+  },
+  {
     "code": "si-upd-0801",
     "title": "The updater may not store secrets in Key Vault (secure hand-over)",
     "causeClass": "permission",
@@ -1423,7 +1450,7 @@
     "steps": [
       {
         "who": "support",
-        "text": "Read the updater's 'WARNING: si-upd-0815' line and the registry's Role assignment permissions mode in the customer's resource group. Either switch the registry back to RBAC registry permissions, or raise the repository-reader right for the updater identity as a new right for the owner's decision."
+        "text": "Read the updater's 'WARNING: si-upd-0815' line and the registry's Role assignment permissions mode in the customer's resource group. Either switch the registry back to RBAC registry permissions, or ask Invardia for the repository-reader right for the updater identity."
       }
     ],
     "lesson": null,
@@ -3195,6 +3222,31 @@
     ],
     "lesson": "The right comes before the code that needs it.",
     "since": "3.1.128"
+  },
+  {
+    "code": "si-upd-0836",
+    "title": "The update job has not looked for updates for two days",
+    "causeClass": "unclassified",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "SecurityInsight looks for a new version every night. The job that does this has not looked for more than two days: it did not start, or it stopped before it could look. So no update and no security fix comes in. SecurityInsight keeps working on the version it runs. SecurityInsight support finds out why.",
+    "internalNote": "3.1.132. A warning of the heartbeat: lastCheckUtc in cfg.InstallState 'UpdateState' (written by the updater when it looks for updates; a run that stops before that writes cfg.InstallState 'UpdaterTried' with the reason) is more than 48 hours old (engine/_shared/SI-HeartbeatFields.ps1 Get-SIHeartbeatWarnings; since = that time). Not raised where updates are switched off (SI_InvardiaUpdate_Enabled) or blocked by the customer (SI_Updater_Block), nor where the updater never ran.",
+    "whoActs": "support",
+    "priority": "P2",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Look at the last executions of the update job caj-si-updater: does the job still have its timer, does its image start, and did it stop before it could look (its log names the reason, such as a licence that could not be read)? An image that does not start is put back to the image in the job's tag si-updater-previous."
+      }
+    ],
+    "lesson": "An updater that stands still can not say so itself: another job has to.",
+    "since": "3.1.132"
   },
   {
     "code": "si-data-1408",

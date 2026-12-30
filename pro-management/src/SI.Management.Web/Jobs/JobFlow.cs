@@ -73,6 +73,9 @@ public sealed record FlowSwitchRow(string Job, string Action, string? Cron, stri
 /// </summary>
 public static class JobFlow
 {
+    /// A CANCELLED run with steps that are still open: their jobs were not asked to stop yet, or the stop was refused. The runner
+    /// asks again at its next wake-up; a person can ask again too. A step is closed once its stop was taken.
+    public static bool StillStopping(FlowRun? run) => run is { State: "Cancelled" } && run.Steps.Any(s => s.State is "Starting" or "Running");
     public const string FlowJob = "caj-si-flow";
     /// The runner's cron only WAKES it; the runner starts the pipeline when it is due (SCHED-1.1).
     public const string TickCron = "*/5 * * * *";
@@ -959,6 +962,8 @@ public static class JobFlow
     /// The jobs whose whole run can end so (the runner's LicenceJobs, and the mail job's ServiceNow check).
     private static readonly HashSet<string> LicenceJobs = new(StringComparer.OrdinalIgnoreCase)
         { "asset-cmdb", "asset-cmdb-sql", "asset-vulnerabilities", "asset-vulns-servicenow", "close-loop-mail" };
+    /// A job that is paid as a whole (the mail job is not: only its ServiceNow check is).
+    public static bool PaidJob(string? job) => CanEndNotRun(job) && !StepKey(job!).Equals("close-loop-mail", StringComparison.OrdinalIgnoreCase);
     public static bool CanEndNotRun(string? job) => !string.IsNullOrEmpty(job) && LicenceJobs.Contains(StepKey(job));
 
     public static StageStatus StageSummary(IEnumerable<FlowStepRun?> steps)
@@ -1065,6 +1070,17 @@ public static class JobFlow
         return rows;
     }
 
-    /// The mode the install runs in when nothing is stored: the pipeline when caj-si-flow's timer is on, else schedules.
-    public static string InferMode(IEnumerable<JobInfo> jobs) => jobs.Any(j => j.Name == FlowJob && j.Enabled) ? "flow" : "schedules";
+    /// The mode the install runs in when nothing is stored: the pipeline when caj-si-flow's timer is on. A new installation
+    /// waits for its licence with EVERY job parked (its timer off and remembered): that is the pipeline waiting, not a choice
+    /// for timers per job. Timers per job = the pipeline is off and at least one of its steps has its own timer on.
+    public static string InferMode(IEnumerable<JobInfo> jobs)
+    {
+        var all = jobs.ToList();
+        var flow = all.FirstOrDefault(j => j.Name == FlowJob);
+        if (flow is null) return "schedules";
+        if (flow.Enabled) return "flow";
+        if (!flow.Disabled) return "schedules";
+        var steps = Default(all.Select(j => j.Name)).Steps.Select(s => s.Job).ToHashSet(StringComparer.Ordinal);
+        return all.Any(j => j.Enabled && steps.Contains(StepKey(j.Name))) ? "schedules" : "flow";
+    }
 }

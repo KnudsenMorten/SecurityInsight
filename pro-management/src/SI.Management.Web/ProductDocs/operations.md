@@ -25,7 +25,7 @@ the table below.
 | Configuration backup | A daily backup of every configuration record you made, in the SecurityInsight database; kept 90 days by default. | Daily, 18:00 UTC |
 | The updater | Keeps the install on its update ring. See [Updates and upgrades](upgrade). A running pipeline run is never stopped: the update waits until the run has ended and starts within about five minutes after it. | Twice a day, at 18:30 and at 08:30 in the local time of the install's Azure region (Danish time when the region is not known). The 08:30 check can install a release during working hours; the web app is then briefly unavailable while it restarts. |
 | The security image check | Asks whether your update ring has a newer security update of SecurityInsight's images, and applies it at once without stopping a run that is going. A security release from Invardia is found by this check too: it starts the updater at once, which installs it between two runs; every other release waits for the updater, and an update that waited for a running pipeline starts within about five minutes after the pipeline has ended. The one exception is an update marked urgent for your installation: the check then stops the run that is going, installs the update, reads the new version back and starts a full run. An installation whose updates are switched off takes only a security release from Invardia here (security releases from Invardia are installed also when the switch is off; a hold, a release that needs a manual step and a stopped updater always win), and says so. Microsoft's security images are not part of that switch: they install in any case. | Every 15 minutes |
-| The web app and MCP server | Views, settings, approvals; the MCP server answers read-only questions from MCP clients inside the installation (on a new installation it is closed to the internet). | Always on (the web app scales to zero) |
+| The web app and MCP server | Views, settings, approvals; the MCP server answers read-only questions from MCP clients inside the installation (on a new installation it is closed to the internet). | On demand by default: the web app stops when nobody uses it and starts on the first visit, which can take some seconds. Switch on *Web app runs around the clock* to keep it running. Report and reminder mails still go out on time. |
 
 ## Where you watch it
 
@@ -35,10 +35,14 @@ the table below.
 | *Operations > Jobs > Run health* | Every run of every engine: outcome, duration, counts, the failed stage and the reason |
 | *Operations > Guards (safety checks)* | Every held, refused or stopped step, in plain words. See [Guards and guard modes](guards). |
 | *Configuration > Connectors > Data-health hold* | The daily check of SecurityInsight's own data and the data-out it holds. See [Data health](data-health). |
+| *Operations > Security image release overview* | Each Microsoft security update of SecurityInsight's images: when it was found and when it was released |
 | The header | Environment, tenant, update ring (with a pre-release wave when there is one), data health and, for SuperAdmins, the guard mode |
 
 Every page of the web app carries one line per source that is running on an older collection, with the time that data
 is from. Excel exports and data mails carry the same sentence.
+
+An export holds every row of the list you see, with no row limit set by SecurityInsight. If the data changes while the
+export runs, nothing is downloaded and you are asked to export again, so you never get a file that is cut short.
 
 When no new data has been published for 36 hours (the setting *Warn when the newest complete data is older than*), a
 warning appears at the top of every page for Admins, with the last run's result, and on the Home page and the wall
@@ -59,11 +63,13 @@ identities may send from and nothing else, or through your own SMTP relay.
 - **Sizing.** One rule sizes the jobs, the web app and the databases, at install and again on every update. The heavy
   jobs (collections, the CI build, Risk Analysis and the data jobs) start at 2 CPU / 4 GiB, or 4 CPU / 8 GiB from 5,000
   objects. The short 5- and 15-minute jobs run at 0.5 CPU / 1 GiB, the web app at 1 CPU / 2 GiB. A job that ran out of
-  memory, or came close to its limit, is one step larger on its next run, by itself. A job is lowered one step only
-  after seven quiet runs, and a large tenant's heavy jobs are never lowered. A size you set yourself always stays, except that a job that ran out of memory is raised one step.
+  memory, or came close to its limit, is one step larger on its next run, by itself. A job is never made
+  smaller by itself. A size you set yourself always stays, except that a job that ran out of memory is raised one step.
 - **Run limits.** SecurityInsight chooses no run limit: every engine job gets the longest one Azure accepts (7 days).
   A step that runs long is reported once ("no sign of progress for 2 hours") and keeps running; a step stopped at its
-  limit is given the longest limit and started again once in the same run.
+  limit is given the longest limit and started again once in the same run. A step that runs far longer than it usually
+  does and has written nothing for hours is stopped and reported, so that a waiting update can go on. A step that still
+  shows progress is never stopped.
 - **A source that fails.** The run goes on without it. That source's data stays exactly as its last good collection
   left it, nothing of it is shown as gone or fixed, and every page says how old it is. After 7 days without a good
   collection of a source, delivery waits until it collects again.
@@ -104,7 +110,7 @@ your data:
 
 | Report | When | Carries |
 |---|---|---|
-| Status | A Pro install: every half hour, from the Invardia support link job (it runs every 15 minutes and sends at most once per half hour), whether or not the pipeline runs. A Community install: once a day, with its engine runs. | That the install is alive, and its edition, version, update ring, hosting, the kind of sign-in identity and licence state; how many users, guests and devices the tenant has; the guard mode, the pre-release wave and release mode when they apply; when the configuration backup last made a good copy, its last try and whether it worked; how many settings changed in the last 24 hours, never which ones or their values; and the oldest requests waiting in the run queue, at most five: what each one runs, when it was asked for, how it was started, and who asked as a kind (a person, Invardia support, an update or the schedule), never a person's name; the open problems at the install, at most 20: each one's published code, its title, how serious it is and since when it holds, and whether that list is complete (complete only when SecurityInsight could read everything it judges the problems from and left nothing out); codes and titles are SecurityInsight's own, never your data; the install's links (the web app and the MCP server, https only) |
+| Status | A Pro install: every half hour, from the Invardia support link job (it runs every 15 minutes and sends at most once per half hour), whether or not the pipeline runs. A Community install: once a day, with its engine runs. | That the install is alive, and its edition, version, update ring, hosting, the kind of sign-in identity and licence state; how many users, guests and devices the tenant has; the guard mode, the pre-release wave and release mode when they apply; when the configuration backup last made a good copy, its last try and whether it worked; how many settings changed in the last 24 hours, never which ones or their values; and the oldest requests waiting in the run queue, at most five: what each one runs, when it was asked for, how it was started, and who asked as a kind (a person, Invardia support, an update or the schedule), never a person's name; the open problems at the install, at most 20: each one's published code, its title, how serious it is and since when it holds, and whether that list is complete (complete only when SecurityInsight could read everything it judges the problems from and left nothing out); codes and titles are SecurityInsight's own, never your data; a paused index build and a failed refresh of the database statistics; the install's links (the web app and the MCP server, https only) |
 | Setup | An install with an install key: once a day, with the status report | The state of each of SecurityInsight's setup checks (unknown when one could not be checked), and for a few of them a value such as the update ring; never a secret, a user or group name or error text. Also the install's links (the web app and the MCP server, https only), the same links the status report sends. With *Send this install's links to Invardia* off, the links are left out of both reports. |
 | Run | Every engine run | Job, outcome, duration, failed stage, an error class, a count |
 | Guard | A safety check trips | Which check, the numbers against the limit, what was held |

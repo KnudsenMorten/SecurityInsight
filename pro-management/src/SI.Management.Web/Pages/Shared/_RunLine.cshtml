@@ -17,6 +17,8 @@
     var isAdmin = User.IsAdmin() && !wall;
     var run = await PublishedRunNotices.CurrentAsync(default);
     var age = await ReportAgeView.OfAsync(http, null, http.RequestAborted);
+    // the first run was held back: why, and what to do, with the link (a wall screen and a one-page link: no link)
+    var held = HeldRun.Is(run) && !wall && !magic;
     var says = age is { Quiet: false };
     // the page shows another collection than the published run: its age is a line of its own
     var ofRun = age is null || age.CollectionId is null || age.CollectionId == run.ShownId;
@@ -24,8 +26,8 @@
     var gap = says && age!.Gap;
     var figures = Found.Said(http);
     var inBox = gap && Found.SaidOfRun(http)?.NamedBy(age) == true;
-    // a one-page link says nothing about runs, except when a report on it is not from the run
-    var showRun = run.ShownTime is not null && (wall || !magic || (says && ofRun))
+    // a one-page link says nothing about runs, except when a report or the machine on it is not from the run
+    var showRun = run.ShownTime is not null && (wall || !magic || (says && ofRun) || run.CiCopiesUpdating)
         && !(ViewHead.LayoutRunLineRedundant(run, http.Items[ViewHead.RunShownKey] is true) && !(says && ofRun));
 }
 @if (run.Unread)
@@ -41,6 +43,10 @@ else if (showRun)
         {
             <text> </text><a href="@NavModel.HrefOf("/Admin/Jobs")" data-published-run-link>Open @NavModel.PathOf("/Admin/Jobs")</a>
         }</div>
+}
+@if (held)
+{
+    <div class="notice warn" role="status" data-held-run>@HeldRun.Show(HeldRun.Text(run))</div>
 }
 @if (says && !(showRun && ofRun) && !(run.Unread && !age!.Known))
 {

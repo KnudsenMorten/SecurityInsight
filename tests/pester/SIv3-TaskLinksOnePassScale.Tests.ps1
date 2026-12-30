@@ -9,6 +9,7 @@
       3. 3.1.122's statement as it ran, for SI_TLP_OLD_MIN minutes (default 10): how far it came, or its time when it ended.
     The database: TR_SCALE_SQL_* (the temporary large test database) or SI_TEST_LOCALSQL. NO EMOJI IN THIS FILE.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:HasDb = [bool]$env:TR_SCALE_SQL_SERVER -or [bool]$env:SI_TEST_LOCALSQL }
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -23,7 +24,7 @@ BeforeAll {
         $c.Open(); $c
     }
 }
-Describe 'the carry check at scale' -Tag Scale -Skip:(-not $script:HasDb) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the carry check at scale' -Tag Scale -Skip:(-not $script:HasDb) {
     BeforeAll {
         $script:Db = 'si_tlp_scale'
         if (-not $env:TR_SCALE_SQL_SERVER) {
@@ -94,4 +95,4 @@ JOIN dbo.TlOwner AS o ON o.I = CONVERT(int, FLOOR(13000 * POWER(CONVERT(float, x
             }
         }
     }
-}
+} }

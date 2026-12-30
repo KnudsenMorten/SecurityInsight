@@ -35,14 +35,18 @@ function Get-SIUpdaterAppIdentity {
     try { $a = Get-SIUpdaterContainerApp -App $App -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId } catch { $a = $null }
     if (-not $a -or -not $a.identity -or -not $a.identity.userAssignedIdentities) { return $null }
     $p = Select-SIUpdaterAppSqlIdentity -App $a
-    if (-not $p) { return $null }
+    if (-not $p) {
+        if (@($a.identity.userAssignedIdentities.PSObject.Properties).Count -gt 1) { Write-UpdLog ('WARNING: {0} has more than one identity and its setting AZURE_CLIENT_ID does not name one of them -- it is not known which one signs in to the database, so neither is given a right there. Set AZURE_CLIENT_ID on {0} to the client id of the identity it must use; the next update gives the rights.' -f $App) }
+        return $null
+    }
     [pscustomobject]@{ Name = (([string]$p.Name) -split '/')[-1]; ClientId = [string]$p.Value.clientId; ResourceId = [string]$p.Name }
 }
 
 function Select-SIUpdaterAppSqlIdentity {
     <#
         PURE. Of the user-assigned identities on one container app, the one the app SIGNS IN TO SQL WITH: the identity whose
-        client id the app's AZURE_CLIENT_ID names, else Identity__ManagedIdentityClientId, else the only one, else the first.
+        client id the app's AZURE_CLIENT_ID names, else Identity__ManagedIdentityClientId, else the only one. Two and none named =
+        $null: no right on a guess (such an app cannot sign in with either: Azure asks which one).
         An app can carry two (an identity move in progress, 2026-11-07 internal: the grant went to the first one listed while
         the app signed in as the other). Returns the identity's property (Name = resource id, Value.clientId) or $null.
     #>
@@ -63,7 +67,7 @@ function Select-SIUpdaterAppSqlIdentity {
             if ($hit) { return $hit }
         }
     }
-    $all[0]
+    return $null   # two and none named
 }
 
 function Resolve-SIUpdaterDbUser {
@@ -156,8 +160,59 @@ function Invoke-SIUpdaterEngineAccessCheck {
     } catch { Write-UpdLog ('WARNING: the engine identity''s database rights could not be checked: {0}' -f $_.Exception.Message); @() }
 }
 
-function Get-SIUpdaterNamedIdentity {
-    <# A user-assigned identity of the install's resource group by its name: @{ Name; ClientId }, or $null (not there). Throws on any other ARM answer. #>
+function Get-SIUpdaterMailRightSql {
+    <#
+        PURE. ONE read: the rights a mail that did not go needs, as far as this database does NOT have them. Rows: Missing.
+        - DELETE for the role si_engine on the four tables that say 'this mail went' (SI-MailSendRecord.ps1). An engine that still is
+          in db_datawriter can do it already: only a member of the role without that counts.
+        - EXECUTE on cfg.MailQueueAgain for the web app (@Web, '' = no web app): given to it, to a role of it or to everyone.
+        - who may not see the rights gets one row that says so: what can't be read is never taken for right.
+    #>
+    @"
+SELECT N'DELETE on ' + v.n + N' (the role si_engine)' AS Missing
+FROM (VALUES (N'cfg.DepartmentReport'), (N'cfg.FindingTaskDigest'), (N'cfg.GovernanceNotice'), (N'cfg.TechnicalReview')) AS v(n)
+WHERE ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 1
+  AND EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine')
+              AND NOT EXISTS (SELECT 1 FROM sys.database_role_members AS b JOIN sys.database_principals AS r ON r.principal_id = b.role_principal_id
+                              WHERE b.member_principal_id = m.member_principal_id AND r.name IN (N'db_datawriter', N'db_owner')))
+  AND (NOT EXISTS (SELECT 1 FROM sys.database_permissions AS p WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_engine') AND p.permission_name = N'DELETE' AND p.[state] IN ('G', 'W')
+                   AND ((p.class = 1 AND p.major_id = OBJECT_ID(v.n) AND p.minor_id = 0) OR (p.class = 3 AND p.major_id = SCHEMA_ID(N'cfg'))))
+       OR EXISTS (SELECT 1 FROM sys.database_permissions AS p WHERE p.grantee_principal_id IN (0, DATABASE_PRINCIPAL_ID(N'si_engine')) AND p.permission_name = N'DELETE' AND p.[state] = 'D'
+                  AND ((p.class = 1 AND p.major_id = OBJECT_ID(v.n) AND p.minor_id = 0) OR (p.class = 3 AND p.major_id = SCHEMA_ID(N'cfg')))))
+UNION ALL
+SELECT N'EXECUTE on cfg.MailQueueAgain (the web app)'
+WHERE ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 1 AND @Web <> N''
+  AND NOT EXISTS (SELECT 1 FROM sys.database_permissions AS p WHERE p.class = 1 AND p.major_id = OBJECT_ID(N'cfg.MailQueueAgain') AND p.permission_name = N'EXECUTE' AND p.[state] IN ('G', 'W')
+                  AND (p.grantee_principal_id IN (0, DATABASE_PRINCIPAL_ID(@Web))
+                       OR p.grantee_principal_id IN (SELECT m.role_principal_id FROM sys.database_role_members AS m WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@Web))))
+UNION ALL
+SELECT N'not known: the updater may not read the rights in this database'
+WHERE ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 0;
+"@
+}
+
+function Invoke-SIUpdaterMailRightCheck {
+    <#
+        The rights of Get-SIUpdaterMailRightSql READ BACK, after they were given (the schema and the grants) and before the new code
+        starts. One that is missing is said in the log and in the run's report (a warning: the mails go as they did, and the update
+        goes on) -- never a stop, never throws. Returns the missing ones; $null = could not be read (also said).
+    #>
+    param([Parameter(Mandatory)][string]$SIRoot, $Store, [string]$WebUser = '')
+    $say = { param($t) Write-UpdLog ('WARNING: {0}' -f $t); if (Get-Command -Name Add-SIUpdaterFailureIf -ErrorAction SilentlyContinue) { Add-SIUpdaterFailureIf 'database-rights' $t } }
+    try {
+        if (-not $Store -or -not $Store.Invoke) { return @() }
+        # a release from before these rights needs none of them
+        $file = [IO.Path]::Combine($SIRoot, 'engine', '_shared', 'data-sql', 'SI-MailSendRecord.ps1')
+        if (-not (Test-Path -LiteralPath $file) -or -not [IO.File]::ReadAllText($file).Contains('DELETE FROM cfg.DepartmentReport')) { return @() }
+        $rows = @(& $Store.Invoke (Get-SIUpdaterMailRightSql) @{ Web = $WebUser } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        $missing = @($rows | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [string]$_['Missing'] } else { [string]$_.Missing } } | Where-Object { $_ })
+        if (-not $missing.Count) { Write-UpdLog 'mail rights: read back, all there'; return @() }
+        & $say ('a database right for the mails is missing: {0}. The mails go as before, but one that could not be sent is not always tried again, or "Try again" on Settings > E-mail does not work. An administrator runs the database step of the setup again.' -f ($missing -join '; '))
+        $missing
+    } catch { & $say ('the database rights for the mails could not be read back: {0}' -f $_.Exception.Message); $null }
+}
+
+function Get-SIUpdaterNamedIdentity {    <# A user-assigned identity of the install's resource group by its name: @{ Name; ClientId }, or $null (not there). Throws on any other ARM answer. #>
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId)
     $r = Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.ManagedIdentity/userAssignedIdentities/' + $Name)) -ApiVersion '2023-01-31' -AllowNotFound
     if (-not $r -or -not $r.PSObject.Properties['properties'] -or -not $r.properties -or -not "$($r.properties.clientId)".Trim()) { return $null }
@@ -612,6 +667,7 @@ function Invoke-SIUpdaterDatabase {
         # #881's read right also on an update whose schema is current: it was granted only when the schema changed, so an
         # install whose schema was already recorded never got it (idempotent: "held already" says nothing)
         'noop' { $null = Invoke-SIUpdaterEngineDatabaseGrant -SIRoot $SIRoot -Store $Store; $null = Invoke-SIUpdaterEngineAccessCheck -SIRoot $SIRoot -Store $Store -Exclude $principals.ToArray()
+                 $null = Invoke-SIUpdaterMailRightCheck -SIRoot $SIRoot -Store $Store -WebUser $webUser
                  # SEC-08: asset tagging's database access, also on an update whose schema is current (idempotent: current = nothing said)
                  $null = Invoke-SIUpdaterTaggingDatabaseAccess -SIRoot $SIRoot -Store $Store -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -UseProcedure:([bool]$proc.Use)
                  # #1317: the collection partitions in the gap before the next run (bounded; a busy install gets no idle window)
@@ -655,6 +711,9 @@ function Invoke-SIUpdaterDatabase {
 
     # ---- #672: the engine identity's rights CHECKED (never changed here: framework §12.23 P8) -- a warning, never a stop ----
     $null = Invoke-SIUpdaterEngineAccessCheck -SIRoot $SIRoot -Store $Store -Exclude $principals.ToArray()
+
+    # ---- the rights a mail that did not go needs: read back before the new code starts, a missing one said in the report ----
+    $null = Invoke-SIUpdaterMailRightCheck -SIRoot $SIRoot -Store $Store -WebUser $webUser
 
     # ---- #1317: the collection partitions, a bounded part in the gap before the next run (never fails the update) ----
     $null = Invoke-SIUpdaterPartitionStep -SIRoot $SIRoot -Store $Store -SchemaCurrent $false
@@ -1810,10 +1869,10 @@ ELSE SELECT
     ISNULL(CONVERT(nvarchar(36), @app), N'') AS TrustedApp,
     ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'DbJobSupportLevel'), N'') AS Record,
     CASE WHEN @app IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = CAST(@app AS varbinary(16))) THEN N'1'
-         WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION'), 0) = 0 THEN N'' ELSE N'0' END AS AppUser,   -- '' = this identity may not see users
+         WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION'), 0) = 0 THEN N'' ELSE N'0' END AS AppUser,   -- '' = this identity may not see users
     CASE WHEN DATABASE_PRINCIPAL_ID(N'id-si-support-read') IS NOT NULL THEN 1 ELSE 0 END AS ReadUser,
     -- '1' / '0' = the support grant procedures are / are not there and signed; '' = this identity may not see it
-    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION'), 0) = 0 THEN N''
+    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION'), 0) = 0 THEN N''
          WHEN EXISTS (SELECT 1 FROM sys.crypt_properties WHERE class = 1 AND major_id = OBJECT_ID(N'cfg.SupportGrantOpen')) THEN N'1' ELSE N'0' END AS GrantSigned;
 '@
 }

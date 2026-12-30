@@ -162,7 +162,9 @@ function Invoke-SIMdcAssessmentSummaryCapture {
             if ((@($read.NotUsed).Count -or ($read.PSObject.Properties['Answered'] -and @($read.Answered).Count)) -and (Get-Command -Name Save-SIMdcNotUsedState -ErrorAction SilentlyContinue)) {
                 $stInv = $StateInvoke
                 if (-not $stInv -and (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { try { $stInv = New-SIRecordSqlInvoke } catch { $stInv = $null } }
-                $null = Save-SIMdcNotUsedState -Invoke $stInv -NotUsed @($read.NotUsed) -Answered @($(if ($read.PSObject.Properties['Answered']) { $read.Answered }))
+                $kept = Save-SIMdcNotUsedState -Invoke $stInv -NotUsed @($read.NotUsed) -Answered @($(if ($read.PSObject.Properties['Answered']) { $read.Answered }))
+                # there is a database and the answer could not be kept: the close paths would not know it, so the read is not complete
+                if ($stInv -and -not $kept) { $complete = $false; if (-not $err) { $err = 'which subscriptions do not use Defender for Cloud could not be stored' } }
             }
             if ($read.Note) { Write-Warning ('Defender for Cloud assessments per resource: ' + [string]$read.Note) }
             # a subscription the API failed for but Resource Graph answered: complete, said once here (the exposure read shares the read)
@@ -173,7 +175,7 @@ function Invoke-SIMdcAssessmentSummaryCapture {
             for ($i = 0; $i -lt $sum.Length; $i += 1000) { $null = & $take @($sum[$i..([Math]::Min($i + 999, $sum.Length - 1))]) }
         }
     } catch { $err = [string]$_.Exception.Message; $complete = $false }
-    if ($err) { Write-Warning ('Defender for Cloud assessments per resource: not read completely ({0}) -- the resources not read keep their previous summary; the findings in Risk Analysis are not affected.' -f $err) }
+    if ($err) { Write-Warning ('Defender for Cloud assessments per resource: not read completely ({0}) -- the summary of the resources not read is empty (not known) until the next collection that reads them; the findings in Risk Analysis are not affected.' -f $err) }
     $n = [int]$script:SIMdcSummaryTaken
     if ($cst -and $null -ne $droppedBefore) {
         try { $cst.Dropped.Clear(); foreach ($k in @($droppedBefore.Keys)) { $cst.Dropped[$k] = $droppedBefore[$k] } } catch { }

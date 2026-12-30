@@ -140,7 +140,8 @@ public static class GetStartedPermissions
 
     /// <summary>
     /// The step: done when every expected engine's newest check is on record, no engine's check failed to run, and no
-    /// engine reports a missing permission. Items that could not be checked are said, never counted as missing.
+    /// engine reports a missing permission or one that could not be checked: such an item is said, never counted as missing,
+    /// and it leaves the step open.
     /// </summary>
     public static StepCheck Check(GetStartedFacts f)
     {
@@ -161,7 +162,7 @@ public static class GetStartedPermissions
         if (parts.Count > 0) return new(false, string.Join("; ", parts));
         var checkedCount = engines.Count(p => p.Checked);
         var nc = groups.Sum(g => g.NotChecked.Count);
-        return new(true, "no missing permissions in " + Plural(checkedCount, "engine", "engines") + (nc > 0 ? " (" + Plural(nc, "item", "items") + " could not be checked)" : ""));
+        return new(nc == 0, "no missing permissions in " + Plural(checkedCount, "engine", "engines") + (nc > 0 ? ", but " + Plural(nc, "item", "items") + " could not be checked" : ""));
     }
 
     private static string Plural(long n, string one, string many) => Pages.Fmt.Int(n) + " " + (n == 1 ? one : many);

@@ -334,7 +334,7 @@ SELECT COALESCE(NULLIF(mg.IntoCiId, N''), rc.CiId), LEFT(x.AssetId, 400), LEFT(x
 FROM #x AS x
 OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.Ci c WHERE NULLIF(LTRIM(RTRIM(x.CiId)), N'') IS NULL AND LEN(x.AssetId) BETWEEN 1 AND 64 AND c.CiId = x.AssetId) ci
 OUTER APPLY (SELECT TOP (1) l.CiId FROM sidata.CiLink l
-             WHERE NULLIF(LTRIM(RTRIM(x.CiId)), N'') IS NULL AND ci.CiId IS NULL AND LEN(x.AssetId) BETWEEN 1 AND 450 AND l.NativeId = LOWER(x.AssetId)
+             WHERE NULLIF(LTRIM(RTRIM(x.CiId)), N'') IS NULL AND ci.CiId IS NULL AND LEN(x.AssetId) >= 1 AND l.NativeId = CAST(CASE WHEN LEN(x.AssetId) > 450 THEN N'sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(x.AssetId))) AS NVARCHAR(4000))), 2)) ELSE LOWER(x.AssetId) END AS NVARCHAR(450))
              ORDER BY l.IsPrimary DESC, CASE WHEN l.State IN (N'active', N'frozen') THEN 0 ELSE 1 END, l.LastSeen DESC) lk
 CROSS APPLY (SELECT COALESCE(NULLIF(LTRIM(RTRIM(x.CiId)), N''), ci.CiId, lk.CiId) AS CiId) rc
 -- #1052 a CI merged into another (retired, si_merged_into -- Get-SICiMergedRetireSql): its findings land on the survivor,
@@ -1499,6 +1499,18 @@ function Invoke-SIDataCiChunks {
     return $n
 }
 
+function Test-SIDataEngineNeverRan {
+    <# Has this engine (endpoint, identity, azure) NEVER had anything in this install? Its table is made with its first row, so then
+       there is none. Only when the stored state shows it: others collected, no collection of it is on record (a table removed later
+       is not "never"), and either it never ran, or it ended well and found nothing (a company without Azure resources; collections
+       are on record here, so one of it would be too). Not readable, empty or never ended well = not known = $false. #>
+    param([scriptblock]$Invoke, [Parameter(Mandatory)][string]$Engine)
+    if (-not $Invoke) { return $false }
+    try {
+        1 -eq [int](& $Invoke "IF OBJECT_ID('sidata.SourceState') IS NULL OR OBJECT_ID('sidata.RecordCollection') IS NULL SELECT 0 ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.SourceState WHERE LastGoodAt IS NOT NULL AND Source <> @e) AND (NOT EXISTS (SELECT 1 FROM sidata.SourceState WHERE Source = @e) OR (EXISTS (SELECT 1 FROM sidata.SourceState WHERE Source = @e AND LastGoodAt IS NOT NULL) AND EXISTS (SELECT 1 FROM sidata.RecordCollection))) AND NOT EXISTS (SELECT 1 FROM sidata.RecordCollection WHERE Engine = @e) THEN 1 ELSE 0 END" @{ e = $Engine.ToLowerInvariant() } 'scalar')
+    } catch { $false }
+}
+
 function Get-SIDataCiDisabledOwners {
     <#
         #533 rule 4 -- the finding-lifecycle owner keys of assets whose account is DISABLED in its own directory (this run's
@@ -1507,7 +1519,7 @@ function Get-SIDataCiDisabledOwners {
         findings freeze. Returns @{ Owners; Known }: Owners empty when both stages include disabled assets; Known $false when the
         state cannot be read (said) -- the caller then closes nothing this run, because unknown never closes.
     #>
-    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, $Policy, [scriptblock]$Log)
+    param([Parameter(Mandatory)][scriptblock]$ReadOrSkip, $Policy, [scriptblock]$Log, [scriptblock]$Invoke)
     if (-not (Get-Command -Name Get-SIDisabledAssetPolicy -ErrorAction SilentlyContinue)) {
         . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-DisabledAssets.ps1'))
     }
@@ -1518,6 +1530,9 @@ function Get-SIDataCiDisabledOwners {
         $ids = New-Object System.Collections.Generic.List[string]
         foreach ($t in 'SI_Endpoint_Profile_CL', 'SI_Identity_Profile_CL', 'SI_Azure_Profile_CL') {
             $a = & $ReadOrSkip (Get-SIDisabledAssetIdsKql -TableName $t) $t
+            # a table that is not there says nothing about who is disabled -- unless this engine never collected here
+            # (the reader gives an empty LIST for a table without a row; nothing at all = the table is not there, or not known)
+            if ($null -eq $a -and -not (Test-SIDataEngineNeverRan -Invoke $Invoke -Engine ($t -replace '^SI_|_Profile_CL$', ''))) { throw ('the table {0} is not there' -f $t) }
             foreach ($r in @($a | Where-Object { $_ })) { if ([string]$r.SI_AssetId) { $ids.Add([string]$r.SI_AssetId) } }
         }
         if ($ids.Count -eq 0) { return [pscustomobject]@{ Owners = @(); Known = $true } }
@@ -1774,7 +1789,9 @@ IF OBJECT_ID('tempdb..#ev') IS NOT NULL DROP TABLE #ev;
 CREATE TABLE #ev (CanonicalKey NVARCHAR(900) COLLATE DATABASE_DEFAULT NOT NULL, EvKey NVARCHAR(256) NULL, ReportName NVARCHAR(256) NULL, Title NVARCHAR(1000) NULL, Severity NVARCHAR(32) NULL);
 IF OBJECT_ID('sidata.FindingEvidence') IS NOT NULL
     EXEC sp_executesql N'INSERT #ev (CanonicalKey, EvKey, ReportName, Title, Severity) SELECT CanonicalKey, ConfigurationId, ReportName, Title, Severity FROM sidata.FindingEvidence WHERE CollectionId = @c', N'@c int', @c = @cid;
-CREATE CLUSTERED INDEX CX_ev ON #ev (CanonicalKey);
+-- a key that holds a very long Azure id does not fit in a clustered index (900 bytes): then one of the other kind (1,700), or none
+IF NOT EXISTS (SELECT 1 FROM #ev WHERE DATALENGTH(CanonicalKey) > 880) CREATE CLUSTERED INDEX CX_ev ON #ev (CanonicalKey);
+ELSE IF NOT EXISTS (SELECT 1 FROM #ev WHERE DATALENGTH(CanonicalKey) > 1680) CREATE INDEX CX_ev ON #ev (CanonicalKey);
 IF OBJECT_ID('tempdb..#raf') IS NOT NULL DROP TABLE #raf;
 SELECT f.FindingId, f.RaSeq, f.RaFindingKey, f.AssetKey, f.RaAssetId, f.ConfigurationId, f.Title, f.AssetName, f.SecurityDomain, f.ReportName,
        f.Tier, f.RiskScore, f.ExemptionId,
@@ -1787,7 +1804,8 @@ SELECT f.FindingId, f.RaSeq, f.RaFindingKey, f.AssetKey, f.RaAssetId, f.Configur
 INTO #raf
 FROM sidata.Finding f
 WHERE f.CollectionId = @cid AND f.RaFindingKey IS NOT NULL AND CHARINDEX(N'|', f.RaFindingKey) > 1;
-CREATE CLUSTERED INDEX CX_raf ON #raf (RaFindingKey, RaSeq);
+IF NOT EXISTS (SELECT 1 FROM #raf WHERE DATALENGTH(RaFindingKey) > 880) CREATE CLUSTERED INDEX CX_raf ON #raf (RaFindingKey, RaSeq);
+ELSE IF NOT EXISTS (SELECT 1 FROM #raf WHERE DATALENGTH(RaFindingKey) > 1680) CREATE INDEX CX_raf ON #raf (RaFindingKey, RaSeq);
 BEGIN TRAN;
 DELETE FROM sidata.CiFindingStage;
 INSERT sidata.CiFindingStage (CiId, AssetId, FindingKey, FindingType, Title, Severity, Tier, RiskScore, WeightedRiskScore, RiskRating, SecurityDomain, DetectedBy, RiskFactors, ExemptionId, CollectionTime, DocJson, Component/*ins*/)
@@ -1837,7 +1855,7 @@ OUTER APPLY (SELECT CASE WHEN EXISTS (SELECT 1 FROM #ev ev WHERE ev.CanonicalKey
 OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.Ci c WHERE k.OwnerCi IS NULL AND LEN(k.AssetIdK) BETWEEN 1 AND 64 AND c.CiId = k.AssetIdK) ci
 OUTER APPLY (SELECT TOP (1) c.CiId FROM sidata.Ci c WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND LEN(f1.AssetKey) BETWEEN 1 AND 64 AND c.CiId = f1.AssetKey) ck
 OUTER APPLY (SELECT TOP (1) l.CiId FROM sidata.CiLink l
-             WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND ck.CiId IS NULL AND LEN(k.AssetIdK) BETWEEN 1 AND 450 AND l.NativeId = LOWER(k.AssetIdK)
+             WHERE k.OwnerCi IS NULL AND ci.CiId IS NULL AND ck.CiId IS NULL AND k.AssetIdK <> N'' AND l.NativeId = CASE WHEN LEN(SUBSTRING(o.Owner, 7, 900)) > 450 THEN N'sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(SUBSTRING(o.Owner, 7, 900)))) AS NVARCHAR(4000))), 2)) ELSE LOWER(SUBSTRING(o.Owner, 7, 900)) END
              ORDER BY l.IsPrimary DESC, CASE WHEN l.State IN (N'active', N'frozen') THEN 0 ELSE 1 END, l.LastSeen DESC) lk;
 DECLARE @n INT = @@ROWCOUNT;
 COMMIT;
@@ -2290,8 +2308,15 @@ SELECT @n;
 }
 
 function Get-SIDataCiRatingBandParams {
-    <# The rating bands as the statement's parameters (invariant text): the data-model's bands when loaded, else 50 / 30 / 15. #>
+    <# The rating bands as the statement's parameters (invariant text): the run's bands -- the customer's own when they are set,
+       the same as Risk Analysis rates with -- else 50 / 30 / 15. The reader and the data model it reads are loaded here when
+       this job has not got them: without them every customer was rated with 50 / 30 / 15. #>
     $b = @(50.0, 30.0, 15.0)
+    if (-not (Get-Command -Name Get-RARiskRatingBands -ErrorAction SilentlyContinue)) {
+        $engRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        if (-not (Get-Command -Name Get-SIDataModel -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($engRoot, 'data-model', 'SI-DataModelTemplates.ps1')) }
+        . ([IO.Path]::Combine($engRoot, 'risk-analysis', '_shared', 'RA-FactorKeys.ps1'))
+    }
     if (Get-Command -Name Get-RARiskRatingBands -ErrorAction SilentlyContinue) { try { $x = [double[]]@(Get-RARiskRatingBands); if ($x.Count -eq 3) { $b = $x } } catch { } }
     $ci = [Globalization.CultureInfo]::InvariantCulture
     @{ B0 = ([double]$b[0]).ToString($ci); B1 = ([double]$b[1]).ToString($ci); B2 = ([double]$b[2]).ToString($ci) }
@@ -2578,6 +2603,9 @@ function Invoke-SIDataCiSync {
             # nothing recorded, an update that changes the staging, or asked for -- SI-DataCiFindingDelta.ps1); nothing is
             # recorded for the stored rows while any swap writes them
             if ($dOn) { $fullDue = $false }
+            # the stored rows are not what the run before recorded: a row changed from outside still holds its old content hash and
+            # would be matched by it and stay wrong -- every stored row's hash is worked out again from its data, on this run only
+            elseif ($null -ne $ciDelta -and $ciDelta.PSObject.Properties['Damaged'] -and $ciDelta.Damaged) { $fullDue = $true }
             if (Get-Command -Name Clear-SIDataCiDeltaMark -ErrorAction SilentlyContinue) { Clear-SIDataCiDeltaMark -Invoke $Invoke }
             $nSw = [long](Invoke-SIDataCiFindingSwap -Invoke $Invoke -Expected ([long]$nF) -SubCi:([bool]$state.SubCi) -Category:([bool]$state.Category) -ContentHash:$hashOn -Full:$fullDue -Log $Log -CollectionText ([string]$timeText) -PartTime $swapPart -Delta $(if ($dOn) { $ciDelta } else { $null }))
             if ($dOn) { $nF = [int]$nSw }
@@ -2651,9 +2679,12 @@ function Invoke-SIDataCiSync {
         # per report: a run partial only because named reports could not be completed is complete for every other report
         $cmp = Test-SIDataFindingCollectionComplete -SnapshotTime $snap -ReadOrSkip $ReadOrSkip -Invoke $Invoke
         $frozenReports = @(); if ($cmp.PSObject.Properties['FrozenReports']) { $frozenReports = @($cmp.FrozenReports | Where-Object { $_ }) }
-        if (-not $cmp.Complete -and $snap) { & $Log 'INFO' ("v3 model    : the finding collection is not shown complete ({0}) -- no finding is closed this run" -f $cmp.Reason) }
+        if (-not $cmp.Complete -and $snap) {
+            & $Log 'INFO' ("v3 model    : the finding collection is not shown complete ({0}) -- no finding is closed this run" -f $cmp.Reason)
+            & $say 'WARNING' ('the newest Risk Analysis collection is not known to be complete ({0}) -- no finding was closed this run; the next complete collection closes what is fixed' -f $cmp.Reason)
+        }
         elseif ($frozenReports.Count) { & $Log 'INFO' ("v3 model    : {0}" -f $cmp.Reason) }
-        $dis = Get-SIDataCiDisabledOwners -ReadOrSkip $ReadOrSkip -Log $Log
+        $dis = Get-SIDataCiDisabledOwners -ReadOrSkip $ReadOrSkip -Log $Log -Invoke $Invoke
         if (-not $dis.Known) { & $say 'WARNING' 'which accounts are disabled could not be read -- no finding was closed this run (unknown never closes)' }
         # CIs follow the collection scope: an out-of-scope CI's absent findings freeze like a disabled asset's
         $oos = Get-SIDataCiOutOfScopeOwners -Invoke $Invoke -Log $Log
@@ -2668,6 +2699,11 @@ function Invoke-SIDataCiSync {
             if (-not (Get-Command -Name Get-SISourceDropoutOwners -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-SourceState.ps1')) }
             $srcFreeze = Get-SISourceDropoutOwners -Invoke $Invoke -For Lifecycle -Log $Log
         } catch { $srcFreeze = [pscustomobject]@{ Dropouts = @(); Known = $false; Owners = @(); Why = $_.Exception.Message } }
+        $missText = ''
+        if ($srcFreeze.Known -and $srcFreeze.PSObject.Properties['Missing'] -and $srcFreeze.Missing -and @($srcFreeze.Missing.Subs).Count) {
+            $missText = [string]$srcFreeze.Missing.Text
+            & $Log 'INFO' ("v3 model    : {0} -- the findings of the {1} CI(s) and owner(s) in it are kept as they are (not counted absent, not closed); everything else closes as usual" -f $missText, @($srcFreeze.Missing.Owners).Count)
+        }
         if (@($srcFreeze.Dropouts).Count -and $srcFreeze.Known) {
             & $Log 'INFO' ("v3 model    : {0} on the last good collection -- the findings of the {1} CI(s) and owner(s) that rest on it are kept as they are this run (not counted absent, not closed); everything else closes as usual" -f (Get-SISourceDropoutText -Dropouts @($srcFreeze.Dropouts)), @($srcFreeze.Owners).Count)
             $unl = 0; if ($srcFreeze.PSObject.Properties['Unlinked']) { $unl = [int]$srcFreeze.Unlinked }
@@ -2676,7 +2712,9 @@ function Invoke-SIDataCiSync {
             $null = Invoke-SISourceCollectionMark -Invoke $Invoke -Log $Log
         } elseif (-not $srcFreeze.Known) {
             if (@($srcFreeze.Dropouts).Count) { $null = Invoke-SISourceCollectionMark -Invoke $Invoke -Log $Log }
-            & $Log 'INFO' ("v3 model    : a source is on its last good collection and {0} -- no finding is closed or counted absent this run" -f $srcFreeze.Why)
+            $sw = if (@($srcFreeze.Dropouts).Count) { '{0} has no good collection now and {1}' -f (Get-SISourceDropoutText -Dropouts @($srcFreeze.Dropouts)), $srcFreeze.Why } else { 'whether every source was collected is not known: {0}' -f $srcFreeze.Why }
+            & $Log 'INFO' ("v3 model    : {0} -- no finding is closed or counted absent this run" -f $sw)
+            & $say 'WARNING' ('{0} -- no finding was closed this run (unknown never closes)' -f $sw)
         }
         # 3.1.85 (framework TRUST-1 point 9): Defender for Cloud switched off on a subscription later -- its findings there are
         # not known, never fixed: ONLY those Defender for Cloud findings are kept as they are (per finding, the lifecycle's
@@ -2684,6 +2722,12 @@ function Invoke-SIDataCiSync {
         # (Read-SIMdcNotUsedState) -- no Azure call and no extra read of the open findings here.
         $mdcOff = @{}
         if (Get-Command -Name Read-SIMdcNotUsedState -ErrorAction SilentlyContinue) { $mdcOff = Read-SIMdcNotUsedState -Invoke $Invoke }
+        $mdcKnown = ($null -ne $mdcOff)
+        if (-not $mdcKnown) {
+            $mdcOff = @{}
+            $mw = 'the list of subscriptions where Defender for Cloud is not used could not be read -- no finding was closed this run (unknown never closes)'
+            & $Log 'WARN' ('v3 model    : ' + $mw); & $say 'WARNING' $mw
+        }
         if ($mdcOff.Count) {
             # (the hold's words come from the same file as Read-SIMdcNotUsedState -- the job that loads this file loads it, or
             # the hold is off; a job that loads this file only for its other steps -- the correlation -- never reaches here)
@@ -2691,13 +2735,46 @@ function Invoke-SIDataCiSync {
             if (Get-Command -Name Get-SIMdcNotUsedHoldText -ErrorAction SilentlyContinue) { $dates = @($mdcOff.Keys | Sort-Object | ForEach-Object { (Get-SIMdcNotUsedHoldText -Since $mdcOff[$_]) -replace '^.*\((not known - not checked since [^)]*)\)$', '$1' } | Select-Object -Unique) }
             & $Log 'INFO' ('v3 model    : Defender for Cloud is no longer used on {0} subscription(s) -- its earlier findings there are not known, never read as fixed ({1}); they are kept as they are until Defender for Cloud answers again or the asset retires; every other finding closes as usual' -f $mdcOff.Count, ($dates -join '; '))
         }
+        # A COLLECTION WITHOUT ONE FINDING OF AN ASSET is no proof that everything is fixed: while findings are open it counts as not
+        # known, and nothing is counted absent on it
+        $hasFindings = ([long]$state.LcStaged -gt 0)
+        # (a newest collection without a row is passed over for the one before it, above: then nothing is new, and it is said here)
+        $passed = $false
+        if ($sqlNormal) {
+            try {
+                $nw = & $Invoke (Get-SIDataCiLatestCompleteSql) @{} 'scalar'
+                if ($nw -and $nw -isnot [System.DBNull]) {
+                    $nwT = if ($nw -is [datetime]) { [datetime]::SpecifyKind($nw, 'Utc') } else { [datetime]::Parse([string]$nw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') }
+                    $passed = ($nwT -gt ([datetime]$dbSrc.Time).AddSeconds(1))
+                }
+            } catch { $passed = $false }
+        }
+        if ($passed -or (-not $hasFindings -and $cmp.Complete -and ($state.Read -eq 0 -or $state.LcStage))) {
+            $openLeft = 0; try { $openLeft = [int](& $Invoke "IF OBJECT_ID('sidata.CiFindingState') IS NULL SELECT 0 ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM sidata.CiFindingState WHERE State <> N'closed') THEN 1 ELSE 0 END;" @{} 'scalar') } catch { $openLeft = 1 }
+            if ($openLeft) {
+                $ew = 'the newest Risk Analysis collection is empty: it holds no finding of any asset, while findings are open -- no finding was closed this run. Check the Risk Analysis run (Operations > Jobs > Run health)'
+                & $Log 'WARN' ('v3 model    : ' + $ew); & $say 'WARNING' $ew
+            }
+        }
+        # what Risk Analysis left out by a list or a rule in this same process, and did not store itself (a run in one process)
+        $leftOutKnown = $true
+        if ($snap -and $global:SI_LeftOut -is [hashtable] -and $global:SI_LeftOut.Count) {
+            try {
+                if (-not (Get-Command -Name Save-SILeftOut -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-LeftOut.ps1')) }
+                foreach ($lr in @($global:SI_LeftOut.Keys)) { Save-SILeftOut -Invoke $Invoke -ReportName ([string]$lr) -At $snap -Done }
+            } catch {
+                $leftOutKnown = $false
+                $lw = 'what the exclusion lists and rules left out could not be stored ({0}) -- no finding was closed this run (unknown never closes)' -f $_.Exception.Message
+                & $Log 'WARN' ('v3 model    : ' + $lw); & $say 'WARNING' $lw
+            }
+        }
         $lc = $null
         if ($state.Read -gt 0 -and -not $state.LcStage) {
             # never one JSON string in one parameter: without its staging table the lifecycle waits for the updater
             & $Log 'WARN' 'v3 model    : the finding lifecycle was not updated this run -- the database does not have the staging table of its input yet (the updater adds it). The findings are stored; nothing was closed.'
             & $say 'WARNING' 'the finding lifecycle was not updated this run (the database is not updated yet) -- the findings are stored; nothing was closed'
         } else {
-            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ([bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known -and -not [bool]$global:SI_DataSync_VulnStepFailed -and -not $noClose) -Log $Log -DisabledOwners $frozenOwners -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -FrozenReports $frozenReports -MdcNotUsed @($mdcOff.Keys)
+            $lc = Invoke-SIDataCiLifecycle -Invoke $Invoke -Staged:($state.LcStaged -gt 0) -SnapshotTime $snap -Complete ($hasFindings -and $mdcKnown -and $leftOutKnown -and [bool]$cmp.Complete -and [bool]$dis.Known -and [bool]$oos.Known -and [bool]$srcFreeze.Known -and -not [bool]$global:SI_DataSync_VulnStepFailed -and -not $noClose) -Log $Log -DisabledOwners $frozenOwners -ScopeOwners @($oos.Owners | Where-Object { $_ }) -OwnersKnown ([bool]$dis.Known -and [bool]$oos.Known) -SourceOwners @($srcFreeze.Owners) -SourceName (@($(if (@($srcFreeze.Dropouts).Count) { Get-SISourceDropoutText -Dropouts @($srcFreeze.Dropouts) }), $missText | Where-Object { $_ }) -join ', ') -FrozenReports $frozenReports -MdcNotUsed @($mdcOff.Keys)
             if ($lc -and $lc.PSObject.Properties['Problem'] -and [string]$lc.Problem) { & $say 'WARNING' ('the finding lifecycle was not updated this run ({0}) -- the findings are stored; nothing was closed' -f [string]$lc.Problem) }
         }
         & $ph 'findings per CI: lifecycle' ([long]$(if ($lc) { [long]$lc.Seen + [long]$lc.Opened } else { -1 }))

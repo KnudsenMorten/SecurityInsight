@@ -54,7 +54,7 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
         SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id
         WHERE m.member_principal_id = u.principal_id AND r.name = N'db_owner') THEN N'1' ELSE N'0' END
     FROM sys.database_principals u WHERE u.sid = $sid AND u.principal_id > 4),
-    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
+    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
 "@
 }
 
@@ -103,7 +103,7 @@ function Get-SISupportAppReadRoleCheckSql {
     @"
 SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + $(& $has 'db_owner') + N'|' + $(& $has 'si_support_read')
     FROM sys.database_principals u WHERE u.sid = $sid AND u.principal_id > 4),
-    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
+    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 1 THEN N'' ELSE N'?' END) AS Value;
 "@
 }
 
@@ -112,7 +112,7 @@ function Get-SISupportReadRolePlanCheckSql {
        reqperm at all" -- query plans, never data)? '1' / '0'; '' = the database has no such role; '?' = this connection
        cannot see other principals' permissions (could not be checked, never "missing"). #>
     @"
-SELECT CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 0 THEN N'?'
+SELECT CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) = 0 THEN N'?'
             WHEN DATABASE_PRINCIPAL_ID(N'si_support_read') IS NULL THEN N''
             WHEN EXISTS (SELECT 1 FROM sys.database_permissions AS p WHERE p.class = 0 AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'si_support_read')
                          AND p.permission_name = N'SHOWPLAN' AND p.[state] IN ('G', 'W')) THEN N'1' ELSE N'0' END AS Value;
@@ -120,16 +120,53 @@ SELECT CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) = 
 }
 
 function Get-SISupportAppServicePrincipal {
-    <# The Support app's service principal in this tenant: @{ Id (object id); DisplayName }, or $null when the tenant has
-       none. A directory that cannot be read THROWS -- "could not read" is never "not there". #>
+    <# The Support app's service principal in this tenant: @{ Id (object id); DisplayName; Owner (the tenant that owns the
+       app, '' when the answer names none); Tags }, or $null when the tenant has none. Whether it IS Invardia's app: Get-SISupportAppOwnership. A directory that cannot be read THROWS -- "could not read" is never "not there". #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ClientId)
     $id = ([guid]$ClientId).ToString()
-    $r = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$id'&`$select=id,appId,displayName") $null
+    $r = & $Graph 'GET' ("https://graph.microsoft.com/beta/servicePrincipals?`$filter=appId eq '$id'&`$select=id,appId,displayName,appOwnerOrganizationId,tags") $null
     $sp = $null
     if ($r -is [System.Collections.IDictionary]) { $sp = @($r['value'])[0] } elseif ($r -and $r.PSObject.Properties['value']) { $sp = @($r.value)[0] }
     if (-not $sp) { return $null }
     $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o.PSObject.Properties[$k]) { $o.$k } else { $null } }
-    [pscustomobject]@{ Id = [string](& $get $sp 'id'); DisplayName = [string](& $get $sp 'displayName') }
+    [pscustomobject]@{ Id = [string](& $get $sp 'id'); DisplayName = [string](& $get $sp 'displayName')
+        Owner = ([string](& $get $sp 'appOwnerOrganizationId')).Trim(); Tags = @(@(& $get $sp 'tags') | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+}
+
+function Get-SISupportAppOwnership {
+    <# PURE. THE ONE RULE for whose app a filled-in Support app id is -- asked before a database user, a role or a consent is
+       made for it. Invardia's Support app is made IN the customer's own tenant (another client id in each) by
+       New-InvardiaSupportApp, which puts the tag InvardiaSupport on it. The name proves nothing: anybody can choose it.
+         -App            Get-SISupportAppServicePrincipal's answer ($null = the tenant has no such app)
+         -TenantId       the tenant of this install ('' = not known)
+         -RecordedAppId  the client id this install already records as its Support app (cfg.InstallState SupportApp), or the
+                         one the open Support session is signed in with; '' = none, or not read
+         -ReadProblem    why the directory could not be read
+       Returns @{ Ok (access may be made); State (ours | recorded | no-tag | another-company | not-there | not-known); Text }.
+       What is not known never gives access. An app without the tag that the install already records is not known either, but is
+       NOT refused (the install works today): Ok, with Text to show. This rule never removes anything. #>
+    param([AllowNull()]$App, [Parameter(Mandatory)][string]$ClientId, [AllowEmptyString()][string]$TenantId = '', [AllowEmptyString()][string]$RecordedAppId = '', [AllowEmptyString()][string]$ReadProblem = '')
+    $out = { param($ok, $state, $text) [pscustomobject]@{ Ok = [bool]$ok; State = $state; Text = $text } }
+    $again = 'run New-InvardiaSupportApp again in this tenant, and use the client id it shows'
+    $id = ([guid]$ClientId).ToString()
+    if ($ReadProblem) { return (& $out $false 'not-known' ('the application {0} could not be checked: {1}' -f $id, $ReadProblem)) }
+    if (-not $App) { return (& $out $false 'not-there' ('the tenant has no service principal for the application {0}' -f $id)) }
+    $who = 'the application "{0}" ({1})' -f $App.DisplayName, $id
+    if (-not "$TenantId".Trim()) { return (& $out $false 'not-known' ('it is not known whether {0} is the Invardia Support app: the tenant of this install could not be read. Run this again' -f $who)) }
+    if (-not $App.Owner) { return (& $out $false 'not-known' ('it is not known whether {0} is the Invardia Support app: the directory does not say who owns it. To put that right, {1}' -f $who, $again)) }
+    if ($App.Owner -ine "$TenantId".Trim()) { return (& $out $false 'another-company' ('{0} is an app of another company (it belongs to the tenant {1}). To put that right, {2}' -f $who, $App.Owner, $again)) }
+    if (@($App.Tags) -contains 'InvardiaSupport') { return (& $out $true 'ours' '') }
+    if ("$RecordedAppId".Trim() -ieq $id) { return (& $out $true 'recorded' ('it is not known whether {0} was made as Invardia''s app: it does not have the tag InvardiaSupport. This install already uses it, so its access stays. To put the tag on it, {1}' -f $who, $again)) }
+    & $out $false 'no-tag' ('{0} is not the Invardia Support app: it does not have the tag InvardiaSupport. To put that right, {1}' -f $who, $again)
+}
+
+function Get-SISupportInstallTenantId {
+    <# The tenant of this install: the Support session's, else the one Azure names for the subscription. '' = not known. #>
+    param([AllowEmptyString()][string]$SessionTenantId = '', [scriptblock]$Arm, [AllowEmptyString()][string]$SubscriptionId = '')
+    if ("$SessionTenantId".Trim()) { return "$SessionTenantId".Trim() }
+    if (-not $Arm -or -not $SubscriptionId) { return '' }
+    try { $s = & $Arm 'GET' ('/subscriptions/{0}?api-version=2022-12-01' -f $SubscriptionId) $null } catch { return '' }
+    if ($s -is [System.Collections.IDictionary]) { [string]$s['tenantId'] } elseif ($s -and $s.PSObject.Properties['tenantId']) { [string]$s.tenantId } else { '' }
 }
 
 function Test-SISupportAppGroupMember {

@@ -24,6 +24,7 @@
     THE MEASUREMENT (tag Scale -- on demand only, never in a gate): 100,000 rows, one worker against four, wall time.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 $script:HasSql = $script:HasSql -and (Test-Path -LiteralPath ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'sql', 'si-data-schema.sql')))
 $script:HasSql = $script:HasSql -and (Test-Path -LiteralPath ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'sql', 'si-identity-schema.sql')))
@@ -482,7 +483,7 @@ Describe 'one job and a producer + workers give the same result (SQL Server)' -S
     }
 }
 
-Describe 'the measurement: one worker against four (100,000 rows)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the measurement: one worker against four (100,000 rows)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     It 'wall time, the same result' {
         # 6 reports x 5,555 assets x 3 findings ~ 100,000 rows; every query slice takes 2 s at the service (its own time)
         $one = New-Db 'm1'; $four = New-Db 'm4'
@@ -495,4 +496,4 @@ Describe 'the measurement: one worker against four (100,000 rows)' -Tag 'Scale' 
             $n1 | Should -BeGreaterThan 99000
         } finally { Remove-Db $one; Remove-Db $four }
     }
-}
+} }

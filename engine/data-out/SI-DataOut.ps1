@@ -224,7 +224,7 @@ function Get-SIDataOutFindingPageSql {
 SELECT TOP (CONVERT(int, @Take)) CAST(NULL AS bigint) AS CiFindingId, s.CiId, CASE WHEN s.OwnerKey LIKE N'asset:%' THEN SUBSTRING(s.OwnerKey, 7, 400) END AS AssetId, s.FindingKey,
        CAST(NULL AS float) AS RiskScore, CAST(NULL AS float) AS WeightedRiskScore, CAST(NULL AS tinyint) AS Tier, CAST(NULL AS nvarchar(max)) AS DocJson,
        c.Name AS CiName, c.Class AS CiClass, c.AssetType AS CiAssetType, c.Tier AS CiTier, JSON_VALUE(c.DocJson, '$.si_os_family') AS CiOsFamily, c.CmdbId, c.CmdbName, c.CmdbCriticality, JSON_VALUE(c.DocJson, '$.si_cmdb_data_sensitivity') AS CmdbDataSensitivity,
-       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, s.CloseReason, s.AbsentRuns, s.OwnerKey AS PageOwner
+       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, CASE WHEN s.CloseReason LIKE N'left out by%' THEN ISNULL(s.LeftOutBy, s.CloseReason) ELSE s.CloseReason END AS CloseReason, s.AbsentRuns, s.OwnerKey AS PageOwner
 FROM sidata.CiFindingState AS s
 LEFT JOIN sidata.Ci AS c ON c.CiId = s.CiId
 CROSS APPLY (SELECT CONVERT(nvarchar(max), CASE WHEN s.CiId IS NOT NULL AND DATALENGTH(s.CiId) > 0 THEN s.CiId
@@ -256,10 +256,10 @@ ORDER BY f.CiFindingId;
 SELECT TOP (CONVERT(int, @Take)) f.CiFindingId, f.CiId, f.AssetId, f.FindingKey, f.RiskScore, f.WeightedRiskScore, f.Tier, f.DocJson, CONVERT(nvarchar(30), f.CollectionTime, 127) AS SiCollectionTimeText,
        c.Name AS CiName, c.Class AS CiClass, c.AssetType AS CiAssetType, c.Tier AS CiTier, JSON_VALUE(c.DocJson, '$.si_os_family') AS CiOsFamily, c.CmdbId, c.CmdbName, c.CmdbCriticality,
        JSON_VALUE(c.DocJson, '$.si_cmdb_data_sensitivity') AS CmdbDataSensitivity,
-       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, s.CloseReason, s.AbsentRuns
+       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, CASE WHEN s.CloseReason LIKE N'left out by%' THEN ISNULL(s.LeftOutBy, s.CloseReason) ELSE s.CloseReason END AS CloseReason, s.AbsentRuns
 FROM sidata.CiFinding AS f
 LEFT JOIN sidata.Ci AS c ON c.CiId = f.CiId
-LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = COALESCE(f.CiId, N'asset:' + f.AssetId) AND s.FindingKey = f.FindingKey
+LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = CASE WHEN f.AssetId > N'' THEN N'asset:' + f.AssetId ELSE f.CiId END AND s.FindingKey = f.FindingKey
 WHERE f.CiFindingId > CONVERT(bigint, @After)
 ORDER BY f.CiFindingId;
 '@
@@ -268,7 +268,7 @@ ORDER BY f.CiFindingId;
 SELECT TOP (CONVERT(int, @Take)) CAST(NULL AS bigint) AS CiFindingId, s.CiId, CASE WHEN s.OwnerKey LIKE N'asset:%' THEN SUBSTRING(s.OwnerKey, 7, 400) END AS AssetId, s.FindingKey,
        CAST(NULL AS float) AS RiskScore, CAST(NULL AS float) AS WeightedRiskScore, CAST(NULL AS tinyint) AS Tier, CAST(NULL AS nvarchar(max)) AS DocJson,
        c.Name AS CiName, c.Class AS CiClass, c.AssetType AS CiAssetType, c.Tier AS CiTier, JSON_VALUE(c.DocJson, '$.si_os_family') AS CiOsFamily, c.CmdbId, c.CmdbName, c.CmdbCriticality, JSON_VALUE(c.DocJson, '$.si_cmdb_data_sensitivity') AS CmdbDataSensitivity,
-       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, s.CloseReason, s.AbsentRuns, s.OwnerKey AS PageOwner
+       s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, CASE WHEN s.CloseReason LIKE N'left out by%' THEN ISNULL(s.LeftOutBy, s.CloseReason) ELSE s.CloseReason END AS CloseReason, s.AbsentRuns, s.OwnerKey AS PageOwner
 FROM sidata.CiFindingState AS s
 LEFT JOIN sidata.Ci AS c ON c.CiId = s.CiId
 WHERE s.State = N'closed'
@@ -920,7 +920,7 @@ DECLARE @a BINARY(32) = CASE WHEN NULLIF(@AfterId, N'') IS NULL THEN NULL ELSE C
             return $head + @'
 SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
        t.TaskName, t.Kind, t.Product, t.Vendor, t.Version, t.Application, t.ApplicationPaths, t.Findings, t.Cves, t.HighestSeverity, t.MaxRiskScore,
-       t.CiOwner, t.CiDepartment, t.State, t.ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
+       t.CiOwner, t.CiDepartment, t.State, COALESCE(t.LeftOutBy, t.ClosedWhy) AS ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
        CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun,
        t.WhatToDo, t.ApplicationVersion, t.DetectedPaths, t.RecommendedUpdate, t.RemediationSteps, t.CveList, t.HighestRiskRating, t.MaxWeightedRisk, t.SecurityDomain,
        t.Channel, t.ExploitAvailable, t.EndOfSupport, t.EndOfSupportDate, t.DueDate, t.FirstDetected, t.WithinAcceptedLifecycle, t.AssetType, t.AssetOs, t.AssetIp,
@@ -949,7 +949,7 @@ ORDER BY l.TaskId, l.FindingKey;
         return $head + @'
 SELECT TOP (CONVERT(int, @Take)) t.CollectionId, CONVERT(varchar(64), t.TaskId, 2) AS TaskHex, t.OwnerKey, t.CiId, {CORR} AS CorrelationId, t.AssetKey, t.AssetName, t.CmdbId, t.Tier,
        t.TaskName, t.Kind, t.Product, t.Vendor, t.Version, t.Application, t.ApplicationPaths, t.Findings, t.Cves, t.HighestSeverity, t.MaxRiskScore,
-       t.CiOwner, t.CiDepartment, t.State, t.ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
+       t.CiOwner, t.CiDepartment, t.State, COALESCE(t.LeftOutBy, t.ClosedWhy) AS ClosedWhy, t.ClosedAt, t.FirstSeen, t.LastSeen, t.ChangedAt, t.InThisCollection,
        CONVERT(varchar(64), {HASH}, 2) AS RowHashHex, @run AS SourceRun
 FROM sidata.RemediationTask AS t
 WHERE t.CollectionId = @c AND (@a IS NULL OR t.TaskId > @a)
@@ -2156,7 +2156,7 @@ function Join-SIDataOutWorkbook {
 function Import-SIDataOutXlsx {
     <# Loads the workbook writers (SI's own, no module) into the CALLER's scope: dot-source the lines this returns. #>
     $rs = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'risk-analysis', '_shared')
-    @([IO.Path]::Combine($rs, 'RA-XlsxWriter.ps1'), [IO.Path]::Combine($rs, 'RA-WorkbookExport.ps1'))
+    @([IO.Path]::Combine($rs, 'RA-XlsxWriter.ps1'), [IO.Path]::Combine($rs, 'RA-ExcelColumnTypes.ps1'), [IO.Path]::Combine($rs, 'RA-WorkbookExport.ps1'))
 }
 
 function Write-SIDataOutSheet {
@@ -2291,7 +2291,7 @@ function Close-SIDataOutSnowBatch {
     $state = if ($s.Held) { 'held' } elseif ($s.Failed -or $nErr -gt 0 -or $s.NotAccepted -gt 0) { 'failed' } else { 'complete' }
     $notSent = [long]([Math]::Max(0, $s.Delta - $s.Sent))
     $reason = switch ($state) {
-        'complete' { ('{0} row(s) accepted by {1}' -f $s.Sent, $s.Table) + $(if ($s.ContainsKey('HeldRows') -and [long]$s.HeldRows -gt 0) { ('; {0} row(s) not in this batch -- a value is longer than its column in {1}; they go once the column is wider' -f $s.HeldRows, $s.Table) } else { '' }) }
+        'complete' { ('{0} row(s) accepted by {1}' -f $s.Sent, $s.Table) + $(if (Test-SIDataOutSnowNotChecked -Session $s) { '; not checked whether they arrived' } else { '' }) + $(if ($s.ContainsKey('HeldRows') -and [long]$s.HeldRows -gt 0) { ('; {0} row(s) not in this batch -- a value is longer than its column in {1}; they go once the column is wider' -f $s.HeldRows, $s.Table) } else { '' }) }
         'held'     { [string]$s.Reason }
         default    { ('{0} of {1} row(s) accepted by {2}; {3} not accepted -- {4}' -f $s.Sent, $s.Delta, $s.Table, $notSent, $(if ($s.Failed) { $s.Failed } else { (@($s.Errors) | Select-Object -First 3) -join ' | ' })) }
     }
@@ -2370,7 +2370,7 @@ function Send-SIDataOutSnowPage {
             return [pscustomobject]@{ Ok = $false; Held = $true; Reason = $s.Reason; Errors = @(); HeldIndex = @() }
         }
     }
-    $push = Invoke-SISnowImportSetPush -Connection $s.Connection -Table $s.Table -Rows $rows
+    $push = Invoke-SISnowImportSetPush -Connection $s.Connection -Table $s.Table -Rows $rows -NoneShownBefore:([bool]($s.ContainsKey('ReadBackNoneShown') -and $s.ReadBackNoneShown))
     if ($push.Refused) { $s.Failed = [string]$push.Reason; return [pscustomobject]@{ Ok = $false; Held = $false; Reason = [string]$push.Reason; Errors = @(); HeldIndex = $heldIx } }
     $s.Sent += [long]$push.Sent
     if ($s.ContainsKey('ImportSets')) { foreach ($x in @($push.ImportSets)) { if ($x) { $s.ImportSets.Add([string]$x) } } }
@@ -2383,11 +2383,18 @@ function Send-SIDataOutSnowPage {
     if ($push.PSObject.Properties['LandedEmpty'] -and $push.LandedEmpty -and -not ($s.ContainsKey('LandedEmpty') -and $s.LandedEmpty)) {
         $s.LandedEmpty = [pscustomobject]@{ Column = [string]$push.LandedEmpty.Column; ImportSet = [string]$push.LandedEmpty.ImportSet; SentBefore = [long]$s.Sent }
     }
+    # accepted and not looked at (no right to read the table): said once per run, unless another page of it could be read back
+    if ($push.PSObject.Properties['LandedChecked'] -and $push.LandedChecked) { $s.ReadBackDone = $true }
+    elseif ($push.PSObject.Properties['ReadBackUnknown'] -and $push.ReadBackUnknown) { $s.ReadBackUnknown = [string]$push.ReadBackUnknown }
+    # a page of which no row showed stays not checked, also when another page could be read back
+    if ($push.PSObject.Properties['ReadBackNoneShown'] -and $push.ReadBackNoneShown) { $s.ReadBackNoneShown = [string]$push.ReadBackUnknown }
     # 3.1.79 review: the read-back did not find the row we sent by its key while the batch's other rows landed -- the push stops
     # the same way, and the next run resumes at the same page and reads back the same row: whatever hides it (a business rule or
     # data policy on the import set table, a trimmed key) stops the push EVERY run. Named for the same push alert.
     if ($push.PSObject.Properties['ReadBackNotFound'] -and $push.ReadBackNotFound -and -not ($s.ContainsKey('ReadBackNotFound') -and $s.ReadBackNotFound)) {
-        $s.ReadBackNotFound = [pscustomobject]@{ Key = [string]$push.ReadBackNotFound.Key; ImportSet = [string]$push.ReadBackNotFound.ImportSet; SentBefore = [long]$s.Sent }
+        $s.ReadBackNotFound = [pscustomobject]@{ Key = [string]$push.ReadBackNotFound.Key; ImportSet = [string]$push.ReadBackNotFound.ImportSet; SentBefore = [long]$s.Sent
+            NoneShown = [bool]($push.ReadBackNotFound.PSObject.Properties['NoneShown'] -and $push.ReadBackNotFound.NoneShown)
+            Sees = $(if ($push.ReadBackNotFound.PSObject.Properties['Sees']) { [string]$push.ReadBackNotFound.Sees } else { '' }) }
     }
     [pscustomobject]@{ Ok = $true; Held = $false; Reason = [string]$push.Reason; Errors = @($push.Errors | Where-Object { $_ }); HeldIndex = $heldIx }
 }
@@ -2451,6 +2458,18 @@ function Select-SIDataOutSentPage {
     $p2.Changes = @(@($Page.Changes) | Where-Object { $_ -and -not $hkSet.Contains([string]$_.ObjectKey) })
     $p2.Counts = $counts
     @{ Page = $p2; HeldKeys = $hk.ToArray(); HeldNames = $hn.ToArray(); Replaces = $rp.ToArray() }
+}
+
+function Test-SIDataOutSnowNotChecked {
+    <#
+        PURE. ServiceNow accepted the rows of this session, and nobody could look whether they arrived (the account may not read
+        the table, or sees nothing there). The rows stand, but the sending is no proof: nothing that was sent before is
+        forgotten on it (its state rows stay) and it ends no alarm of the push.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session)
+    $s = $Session
+    if ($s.ContainsKey('ReadBackNoneShown') -and $s.ReadBackNoneShown) { return $true }
+    [bool]($s.ContainsKey('ReadBackUnknown') -and $s.ReadBackUnknown -and -not ($s.ContainsKey('ReadBackDone') -and $s.ReadBackDone))
 }
 
 function Test-SIDataOutSnowStopped {
@@ -2572,7 +2591,7 @@ function Stop-SIDataOutStaleBatches {
     param([Parameter(Mandatory)][hashtable]$Session, [scriptblock]$Log)
     $s = $Session
     if (-not $s.Store -or -not $s.Store.Invoke) { return 0 }
-    $open = @(@(& $s.Store.Invoke (Get-SIDataOutOpenBatchSql) @{ OutputId = [string]$s.Entry.output; BatchId = [string]$s.BatchId } 'reader') | Where-Object { $_ -is [System.Collections.IDictionary] })
+    $open = @(@(& $s.Store.Invoke (Get-SIDataOutOpenBatchSql) @{ OutputId = [string]$s.Entry.output; BatchId = [string]$s.BatchId } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] })   # (one list: unrolled first, #1729)
     $n = 0
     foreach ($b in $open) {
         $why = ('a later sync ({0}) started while this batch was still writing -- it never ended, so it is ended as failed and its rows go again' -f $s.RunId)
@@ -2601,7 +2620,8 @@ function Read-SIDataOutBatchFeedback {
     param([Parameter(Mandatory)][hashtable]$Session, [scriptblock]$Log)
     $s = $Session
     if (-not $s.Store -or -not $s.Store.Invoke -or -not $s.Connection) { return $null }
-    $due = @(@(& $s.Store.Invoke (Get-SIDataOutFeedbackDueSql) @{ OutputId = [string]$s.Entry.output; BatchId = [string]$s.BatchId } 'reader') | Where-Object { $_ -is [System.Collections.IDictionary] }) | Select-Object -First 1
+    # the store answers its rows as ONE list (#1729): unrolled first, else no batch is ever due and what ServiceNow refused is never told
+    $due = @(@(& $s.Store.Invoke (Get-SIDataOutFeedbackDueSql) @{ OutputId = [string]$s.Entry.output; BatchId = [string]$s.BatchId } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }) | Select-Object -First 1
     if (-not $due) { return $null }
     $bid = [string]$due['BatchId']
     $ids = [string[]]@(([string]$due['ImportSetIds']) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\(\+' })
@@ -2697,7 +2717,7 @@ function Invoke-SIDataOutContractPage {
     if ($W.DataInvoke) {
         try {
             $ck = @($ciOf | Where-Object { $_ } | Select-Object -Unique)
-            if ($ck.Count) { $repl = ConvertTo-SIDataOutReplacesMap -Rows @(@(& $W.DataInvoke (Get-SIDataOutReplacesSql) @{ KeyList = (ConvertTo-Json -InputObject @($ck) -Compress) } 'reader') | Where-Object { $_ -is [System.Collections.IDictionary] }) }
+            if ($ck.Count) { $repl = ConvertTo-SIDataOutReplacesMap -Rows @(@(& $W.DataInvoke (Get-SIDataOutReplacesSql) @{ KeyList = (ConvertTo-Json -InputObject @($ck) -Compress) } 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }) }
         } catch { if (-not $W.ReplacesWarned) { $W.ReplacesWarned = $true; & $W.Log 'WARN' ('{0}: the re-keyed CIs could not be read ({1}) -- no u_si_replaces this run' -f $W.Label, $_.Exception.Message) } }
     }
     $oldKeys = @{}
@@ -2737,7 +2757,7 @@ function Invoke-SIDataOutContractPage {
         elseif ($grain -eq 'ci_finding' -and $ciOf[$i] -and $W.ContainsKey('CiScope') -and $null -ne $W.CiScope -and -not (Test-SIDataOutCiOfItemInScope -Item $it -CiScope $W.CiScope)) {
             $now = 'out_of_scope'; $reason = ('its CI ({0}) is outside the CI output''s scope ({1}) -- closed as out of scope, not as fixed' -f $ciOf[$i], (Get-SIOutputScopeText $W.CiScope))
         }
-        elseif ($grain -eq 'ci_finding' -and -not $ciOf[$i]) { $now = 'held'; $reason = 'the finding has no CI key -- it is held, never sent without its CI' }
+        elseif ($grain -eq 'ci_finding' -and -not $ciOf[$i]) { $now = 'held'; $reason = 'the finding has no CI key -- it is held, never sent without its CI'; if (-not $NoState) { $W['NoAsset'] = 1L + [long]$W['NoAsset'] } }
         elseif ($null -ne $ciOk -and -not $ciOk.Contains($ciOf[$i])) { $now = 'held'; $reason = ('its CI ({0}) is not delivered in a complete batch yet -- the item is held, never sent without its CI' -f $ciOf[$i]) }
         else { $now = Get-SIDataOutRecordClass -Grain $grain -Item $it }
         $dec = Get-SIDataOutContractAction -Now $now -Base $meta.Base -Resync:([bool]$W.Resync)
@@ -2806,6 +2826,42 @@ function Invoke-SIDataOutContractPage {
     @{ Rows = $rows.ToArray(); RowKinds = $kinds.ToArray(); State = $state.ToArray(); Changes = $chs.ToArray(); Counts = $counts; Unchanged = $unchanged }
 }
 
+function Get-SIDataOutListShort {
+    <#
+        IS THIS RUN'S LIST OF MACHINES WHOLE ENOUGH TO CALL A MACHINE GONE? (the CI output, before what is missing is sent as
+        retired). '' = yes. A list that is empty, or that holds at least 30 % fewer than ServiceNow has as active
+        (from 20 on -- the measure of a source that drops, Get-SIRecordFeedDropVerdict), proves nothing about a machine: the text says so and
+        nothing is retired this run. A person says that a short list is right by asking for a full resync of the output; an
+        empty list never is. One count; the exact one only when the first shows fewer.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    if ([string]$W.Grain -ne 'ci' -or -not $W.Store) { return '' }
+    $now = [long]$W.Seen.Count + [long]$W.FrozenSet.Count
+    $sql = "IF OBJECT_ID('cfg.DataOutItem') IS NULL SELECT CONVERT(bigint, 0) ELSE SELECT COUNT_BIG(*) FROM cfg.DataOutItem WHERE OutputId = @OutputId"
+    try {
+        $before = [long](& $W.Store.Invoke $sql @{ OutputId = $W.OutputId } 'scalar')
+        if ($now -gt 0 -and ($before -lt 20 -or $now -gt 0.7 * $before)) { return '' }
+        # those told as retired already are not missed
+        $before = [long](& $W.Store.Invoke ($sql + ' AND (RowJson IS NULL OR RowJson NOT LIKE N''%"[_][_]a":"close"%'')') @{ OutputId = $W.OutputId } 'scalar')
+    } catch { return ('how many machines were sent before could not be read ({0}), so it is not known whether the list of machines is whole -- no machine was sent as retired' -f $_.Exception.Message) }
+    if ($now -eq 0) { return $(if ($before -gt 0) { 'the list of machines is empty, and {0:N0} were sent before -- no machine was sent as retired; they stay as they are in ServiceNow until the list is back' -f $before } else { '' }) }
+    if ($before -lt 20 -or $now -gt 0.7 * $before -or $W.Resync) { return '' }
+    'the list of machines is not whole: {0:N0} now, far fewer than the {1:N0} sent before -- no machine was sent as retired; the missing ones stay as they are in ServiceNow until the list is back. If the short list is right, ask for a full resync of this output' -f $now, $before
+}
+
+function Get-SIDataOutMissingRunsSql {
+    <# READ-ONLY. For a page of finding keys (@KeyList, a JSON array of '<owner>|<finding>'): the findings that are still open and
+       that the newest run(s) no longer had -- ItemKey, AbsentRuns (in how many runs in a row it was missing). #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.CiFindingState') IS NULL SELECT CAST(NULL AS nvarchar(800)) AS ItemKey, CAST(NULL AS int) AS AbsentRuns WHERE 1 = 0;
+ELSE SELECT p.k AS ItemKey, s.AbsentRuns FROM OPENJSON(@KeyList) WITH (k nvarchar(800) '$') AS p
+     CROSS APPLY (SELECT CHARINDEX(N'|', p.k) AS Bar) AS b
+     JOIN sidata.CiFindingState AS s ON s.OwnerKey = CONVERT(nvarchar(450), LEFT(p.k, ISNULL(NULLIF(b.Bar, 0), 1) - 1)) AND s.FindingKey = CONVERT(nvarchar(256), SUBSTRING(p.k, b.Bar + 1, 800))
+     WHERE b.Bar > 1 AND s.State = N'open' AND s.AbsentRuns > 0;
+'@
+}
+
 function Invoke-SIDataOutContractGonePage {
     <#
         #914 WHAT WAS SENT BEFORE AND IS NOT IN THIS RUN'S ITEMS, a page at a time (cfg.DataOutItem by key): a disabled
@@ -2832,6 +2888,15 @@ function Invoke-SIDataOutContractGonePage {
     $rows = New-Object System.Collections.Generic.List[object]; $state = New-Object System.Collections.Generic.List[object]; $gone = New-Object System.Collections.Generic.List[string]
     $chs = New-Object System.Collections.Generic.List[object]; $counts = New-SIDataOutActionCounts
     $kinds = New-Object System.Collections.Generic.List[string]   # #1188 the count of each row (parallel to $rows)
+    # a finding that is still open here and was missing in the last run(s): the target reads in how many (not readable = the general reason)
+    $missing = @{}
+    if ([string]$W.Grain -eq 'ci_finding' -and $W['DataInvoke']) {
+        $ask = @($keys | Where-Object { -not $seen.Contains($_) })
+        if ($ask.Count) {
+            try { foreach ($m in @(& $W.DataInvoke (Get-SIDataOutMissingRunsSql) @{ KeyList = (ConvertTo-Json -InputObject $ask -Compress) } 'reader' | ForEach-Object { $_ })) { if ($m -is [System.Collections.IDictionary]) { $missing[[string]$m['ItemKey']] = [int]$m['AbsentRuns'] } } }
+            catch { if (-not $W['MissingWarned']) { $W['MissingWarned'] = $true; & $W.Log 'WARN' ('{0}: it could not be read in how many runs a finding was missing ({1}) -- the target reads only that it is not in the data any more' -f $W.Label, $_.Exception.Message) } }
+        }
+    }
     foreach ($r in $rs) {
         $k = [string]$r['ItemKey']
         if ($seen.Contains($k)) { continue }
@@ -2844,9 +2909,12 @@ function Invoke-SIDataOutContractGonePage {
         # the state. A CI's old key NEVER leaves (owner 2026-11-05: "never delete or stop sending"): it keeps its own row,
         # retired, naming the CI that replaces it -- below.
         if ($W.Replaced.Contains($k) -and -not $isCi) { $gone.Add($k); continue }
+        # the list of machines is not whole: a machine that is not in it is not known to be gone (the replaced ones are known)
+        if ($isCi -and [string]$W['ListShort'] -and -not $W.Replaced.Contains($k)) { continue }
         $isCarry = $car.Contains($k)
         if (-not $isCarry) { foreach ($cp in $W.CarryPrefixes) { if ($k.StartsWith([string]$cp, [StringComparison]::Ordinal)) { $isCarry = $true; break } } }
         $now = 'gone'; $reason = 'not in SecurityInsight''s data any more -- the target keeps the record as it is; SecurityInsight sends no more rows for it'
+        if ($missing.ContainsKey($k)) { $reason = 'not found in the last {0} run(s), and not closed in SecurityInsight yet -- the target keeps the record as it is' -f $missing[$k] }
         $ciRetire = ''
         if ($frz.Contains($k)) { $now = 'held'; $reason = 'the account or device is disabled and left out by a setting -- the target keeps what it has' }
         elseif ($isCarry) { $now = 'held'; $reason = 'the report that found it could not complete in the newest run -- the target keeps what it has' }
@@ -3078,6 +3146,7 @@ function Invoke-SIDataOutSnowContract {
         $fb = Read-SIDataOutBatchFeedback -Session $sess -Log $__siContractLog
         Step-SIDataOutProgress -Progress $__siContractProg -Phase read
         if ($fb -and $fb.Errors -gt 0) { $__siContractRes['ImportErrors'] = [long]$fb.Errors; $__siContractRes['ImportErrorBatch'] = [string]$fb.BatchId }
+        elseif ($fb -and $null -eq $fb.Counts) { $__siContractRes['ImportUnread'] = ('what your ServiceNow import did with batch {0} could not be read: {1}' -f [string]$fb.BatchId, [string]$fb.Note) }
     }
     $mode = $(if ($W.Resync) { 'resync' } else { 'live' })
     $sn = Open-SIDataOutSnowSession -Entry $e -Header $W.Header -Soft ([string[]]@(Get-SIOutputSoftColumns -Map $W.Map)) -Store $W.Store -SnowConnect $SnowConnect -Here $PSScriptRoot -RunId $W.RunId -Mode $mode `
@@ -3168,6 +3237,8 @@ function Invoke-SIDataOutSnowContract {
     Save-SIDataOutLengthNote -Note $lenNote -W $W -Session $sn -Complete $allRead
     # what was sent before and is not in this run's items
     $W.PrevAfter = ''; $W.PrevDone = $false
+    $W['ListShort'] = $(if ($allRead) { Get-SIDataOutListShort -W $W } else { '' })
+    if ($W['ListShort']) { $W.Res['ListShort'] = [string]$W['ListShort'] }
     while (-not (Write-SIDataOutSnowStop -Session $sn -Log $W.Log -Label $W.Label -Pages $nPages)) {
         Step-SIDataOutProgress -Progress $prog -Phase build
         if ($null -eq ($g = Invoke-SIDataOutContractGonePage -W $W)) { break }
@@ -3182,7 +3253,8 @@ function Invoke-SIDataOutSnowContract {
     # the state rows that go (told already / re-keyed): only after a COMPLETE batch (or, without a staging status table,
     # a run in which every row landed)
     $whole = ($sn.BatchState -eq 'complete') -or (-not $sn.StatusTable -and -not $sn.Failed -and -not $sn.Held -and $sn.Errors.Count -eq 0 -and $sn.NotAccepted -eq 0)
-    if ($whole -and $W.Store -and -not $W.WhatIf) { foreach ($g2 in $W.ContractGone) { $W.GoneBuf.Add($g2) } }
+    # and only when somebody could look whether the rows arrived: else they stay, and are looked at again on the next run
+    if ($whole -and -not (Test-SIDataOutSnowNotChecked -Session $sn) -and $W.Store -and -not $W.WhatIf) { foreach ($g2 in $W.ContractGone) { $W.GoneBuf.Add($g2) } }
     # #1729 a full resync that went through WITHOUT a staging status table has no batch row: the request is recorded as carried out
     # all the same (the batch id, the mode and the token -- no counts, no end time: nothing reads it as a batch of rows), else
     # every later run would send everything as new again
@@ -3191,7 +3263,10 @@ function Invoke-SIDataOutSnowContract {
     # reachable = halted, rows not accepted = held); a complete batch clears them
     if ($out -eq 'servicenow-ci' -and -not $W.WhatIf) { $null = Invoke-SIDataOutSnowGuards -Session $sn -Complete ([bool]$whole) -Log $W.Log }
     # owner 2026-12-03: a push held as a whole is told at once (guard event + mail); a push that went through clears it
-    if (-not $W.WhatIf) { $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $W.Log }
+    if (-not $W.WhatIf) {
+        if ($sn.Held -and [long]$sn.Delta -eq 0) { $sn['Waiting'] = Get-SIDataOutWaitingRows -Cursor $W.Cursor }
+        $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $W.Log
+    }
     $dw
 }
 
@@ -3204,7 +3279,7 @@ function Invoke-SIDataOutSnowGuards {
         Nothing when the guards are not loaded (a Community run). Never throws. Returns the trips' results.
     #>
     param([Parameter(Mandatory)][hashtable]$Session, [bool]$Complete = $false, [scriptblock]$Log, [hashtable]$Common)
-    if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) -or -not (Get-Command -Name ConvertTo-SIGuardServiceNowPushResult -ErrorAction SilentlyContinue)) { return @() }
+    if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction SilentlyContinue) -or -not (Get-Command -Name ConvertTo-SIGuardServiceNowPushResult -ErrorAction SilentlyContinue)) { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.'; return @() }
     try {
         $res = ConvertTo-SIGuardServiceNowPushResult -Session $Session
         $calls = @(Get-SIGuardCallsForServiceNowCmdb -Result $res)
@@ -3219,6 +3294,28 @@ function Invoke-SIDataOutSnowGuards {
         if ($Log) { & $Log 'WARN' ('the ServiceNow CMDB guard could not be told the push result ({0}) -- the push itself is not affected' -f $_.Exception.Message) }
         @()
     }
+}
+
+function Get-SIDataOutWaitingRows {
+    <#
+        How many rows wait behind a push that was held BEFORE its first page (#1043: then no page is read, so nothing was
+        counted): the items in hand, else the row count of the output's table from the catalogue (no read of the rows, an
+        estimate: About). Rows -1 = not known. All rows of the output, new, changed or not: none of them was compared yet.
+        Never throws.
+    #>
+    param([hashtable]$Cursor)
+    try {
+        if ($Cursor) {
+            if ($null -ne $Cursor.Items) { return [pscustomobject]@{ Rows = [long]@($Cursor.Items).Count; About = $false } }
+            if ($Cursor.Phase -eq 'gen') { return [pscustomobject]@{ Rows = [long]$Cursor.Total; About = $false } }
+            $sql = Get-SIDataOutGrainCountSql -Grain ([string]$Cursor.Grain)
+            if ($sql -and $Cursor.Invoke) {
+                $n = & $Cursor.Invoke $sql @{} 'scalar'
+                if ($null -ne $n -and -not ($n -is [System.DBNull]) -and [long]$n -ge 0) { return [pscustomobject]@{ Rows = [long]$n; About = $true } }
+            }
+        }
+    } catch { }
+    [pscustomobject]@{ Rows = -1L; About = $false }
 }
 
 function Get-SIDataOutSnowHoldAlert {
@@ -3255,6 +3352,8 @@ function Get-SIDataOutSnowHoldAlert {
     $notAcc = $(if ($s.ContainsKey('NotAccepted')) { [long]$s.NotAccepted } else { 0L })
     $errN = $(if ($s.ContainsKey('Errors') -and $null -ne $s.Errors) { @($s.Errors).Count } else { 0 })
     $ok = (-not $s.Held) -and (-not $s.Failed) -and (-not $s.Unavailable) -and $notAcc -eq 0 -and $errN -eq 0 -and ([string]$s.BatchState -ne 'failed')
+    # accepted and not checked is no proof that the push is right again: it raises no alarm and ends none
+    if (Test-SIDataOutSnowNotChecked -Session $s) { $ok = $false }
     $detail = ''
     if ($held) {
         $hc = $(if ($s.ContainsKey('HoldCheck') -and $s.HoldCheck) { $s.HoldCheck } else { $s.Check })
@@ -3271,6 +3370,10 @@ function Get-SIDataOutSnowHoldAlert {
         $cause = $cause.Trim().TrimEnd('.')
         $sentBefore = [long]$s.Sent
         $what = $(if ($sentBefore -gt 0) { 'Nothing more was sent from this output after the first {0} row(s)' -f $sentBefore } else { 'Nothing was sent from this output' })
+        # held before the first page: no row was built, so the number comes from what waits (Get-SIDataOutWaitingRows)
+        if ($sentBefore -eq 0 -and [long]$s.Delta -eq 0 -and $s.ContainsKey('Waiting') -and $s.Waiting) {
+            $what += $(if ([long]$s.Waiting.Rows -ge 0) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, ': {0}{1:N0} row(s) wait, none of them compared or sent', $(if ($s.Waiting.About) { 'about ' } else { '' }), [long]$s.Waiting.Rows) } else { ' (how many rows wait could not be counted)' })
+        }
         $detail = ('{0}: the push to the ServiceNow Import Set table {1} was held -- {2}. {3}; the rows go on the next run once this is fixed.' -f $label, $(if ($table) { $table } else { '(not set)' }), $cause, $what)
     }
     elseif ($stop) {
@@ -3278,6 +3381,12 @@ function Get-SIDataOutSnowHoldAlert {
         $tbl = $(if ($table) { $table } else { '(not set)' })
         $detail = ('{0}: the push to the ServiceNow Import Set table {1} STOPPED -- the rows reached {1} EMPTY ({2} is blank in import set {3}): ServiceNow matches the rows to the table''s columns by LABEL. In ServiceNow, set REST Insert Multiple (sys_rest_insert_multiple) for {1} to Column mappings = Column name. {4} row(s) were accepted before the stop; nothing more was sent, and the rest goes on the next run once this is fixed.' -f
                    $label, $tbl, [string]$stop.Column, [string]$stop.ImportSet, [long]$stop.SentBefore)
+    }
+    elseif ($lost -and $lost.PSObject.Properties['NoneShown'] -and $lost.NoneShown) {
+        $held = $true
+        $tbl = $(if ($table) { $table } else { '(not set)' })
+        $detail = ('{0}: the push to the ServiceNow Import Set table {1} STOPPED -- ServiceNow accepted the rows, but they could not be found there, also not when asked again. {2} {3} row(s) were accepted before the stop; nothing more was sent, and the rest goes on the next run once this is fixed.' -f
+                   $label, $tbl, (Get-SISnowNoneShownText -Table $tbl -ImportSet ([string]$lost.ImportSet) -Sees ([string]$lost.Sees)), [long]$lost.SentBefore)
     }
     elseif ($lost) {
         $held = $true
@@ -3305,7 +3414,7 @@ function Invoke-SIDataOutSnowHoldGuard {
     #>
     param([Parameter(Mandatory)][hashtable]$Session, [scriptblock]$Log, [hashtable]$Common)
     try {
-        if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction Ignore) -or -not (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore)) { return @() }
+        if (-not (Get-Command -Name Invoke-SIGuardCalls -ErrorAction Ignore) -or -not (Get-Command -Name Send-SIGuardEvent -ErrorAction Ignore)) { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.'; return @() }
         $a = Get-SIDataOutSnowHoldAlert -Session $Session
         if (-not $a.Held -and -not $a.Ok) { return @() }   # failed / not installed: not a hold, and not a push that went through
         if (-not $Common) { $Common = @{ Engine = 'data-out'; Invoke = (Get-SIGuardProInvoke) } }
@@ -3490,7 +3599,7 @@ function Invoke-SIDataOutWriter {
         elseif ([string]$Entry.kind -eq 'servicenow-importset' -and (Test-SIDataOutContractOutput -Output $id)) {
             # #914 THE CONTRACT: the full current scoped state, every row with its u_action, one batch
             $W.DataInvoke = $(if ($DataInvoke) { $DataInvoke } elseif ($cur -and $cur.ContainsKey('Invoke')) { $cur.Invoke } else { $null })
-            $W.Replaced = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)); $W.ReplacesWarned = $false
+            $W.Replaced = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)); $W.ReplacesWarned = $false; $W['NoAsset'] = 0L
             $W.BatchId = ''; $W.Resync = $false; $W.Scope = $null; $W.CiCheck = $false; $W.CiScope = $null; $W.Contract = $true; $W.ContractGone = (New-Object System.Collections.Generic.List[string]); $W.SentWritten = 0; $W.SentUpdated = 0
             $W.CutHeldKeys = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal))
             # #1044 (2) measured only: returned before anything is recorded (the finally clears the key sets)
@@ -3570,6 +3679,7 @@ function Invoke-SIDataOutWriter {
             $dw = Close-SIDataOutSnowSession -Session $sn
             # owner 2026-12-03 (the remediation task outputs come here): a push held as a whole is told at once (guard event +
             # mail); a push that went through clears it
+            if ($sn.Held -and [long]$sn.Delta -eq 0) { $sn['Waiting'] = Get-SIDataOutWaitingRows -Cursor $cur }
             $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $Log
         }
         else { $dw = [pscustomobject]@{ Ok = $false; Reason = ("the output kind '{0}' is not written here" -f $Entry.kind); Errors = @(); Target = '' } }
@@ -3578,7 +3688,7 @@ function Invoke-SIDataOutWriter {
         $res.Errors = @($dw.Errors | Where-Object { $_ }).Count
         # held by the ServiceNow check (a missing column, a value that would be cut, a mapping by label): what was not sent is
         # not marked as sent, so those rows go on the next run; reported as a failed output of this run
-        if (-not $dw.Ok -and $dw.PSObject.Properties['Held'] -and $dw.Held) { $res.Outcome = 'held'; $res.Why = [string]$dw.Reason; $res['HeldByCheck'] = $true }
+        if (-not $dw.Ok -and $dw.PSObject.Properties['Held'] -and $dw.Held) { $res.Outcome = 'held'; $res.Why = [string]$dw.Reason; $res['HeldByCheck'] = $true; $res['SentSome'] = ($sent.Written + $sent.Updated) -gt 0 }
         elseif (-not $dw.Ok) { $res.Outcome = 'failed'; $res.Why = [string]$dw.Reason }
         elseif ($res.Errors -gt 0) { $res.Outcome = 'partial'; $res.Why = [string]$dw.Reason }
         elseif ($dw.Reason -and $res.Outcome -ne 'whatif') { $res.Why = [string]$dw.Reason }
@@ -3592,10 +3702,17 @@ function Invoke-SIDataOutWriter {
             if ($res.Outcome -eq 'success') { $res.Outcome = 'held'; $res['HeldByCheck'] = $true; $res['HeldInPart'] = $true; $res.Why = ('held in part: {0}' -f [string]$dw.HeldReason) }
             elseif ($res.Outcome -ne 'held') { $res.Why = (@($res.Why, ('held in part: {0}' -f [string]$dw.HeldReason)) | Where-Object { $_ }) -join ' | ' }
         }
+        # the list of machines was not whole: the rest was sent, and the run says that nothing was retired and why
+        if ($res.Contains('ListShort')) {
+            if ($res.Outcome -eq 'success') { $res.Outcome = 'held'; $res['HeldByCheck'] = $true; $res['HeldInPart'] = $true; $res.Why = ('held in part: {0}' -f $res.ListShort) }
+            else { $res.Why = (@($res.Why, [string]$res.ListShort) | Where-Object { $_ }) -join ' | ' }
+        }
         # no longer in this output: sent before, not seen now -- never an item left out as disabled (what was sent for it
         # stays) nor one of a report the newest run could not complete. Logged and its state removed only when the
         # destination took the whole run.
         $apply = ($dw.Ok -and -not $WhatIf)
+        # ServiceNow accepted the rows and nobody could look whether they arrived: nothing is told or stored as no longer sent
+        if ($W.ContainsKey('Snow') -and $W.Snow -and (Test-SIDataOutSnowNotChecked -Session $W.Snow)) { $apply = $false }
         # the contract writer did its own pass over what was sent before (held / gone rows are part of its batch)
         if (-not ($W.ContainsKey('Contract') -and $W.Contract)) { Invoke-SIDataOutGonePass -W $W -Apply:$apply -ApplyState:($apply -and $res.Errors -eq 0) }
         if ($res.Carried) { & $Log 'INFO' ('{0}: {1} item(s) of report(s) the newest run could not complete are kept as last sent (not "no longer sent")' -f $Entry.label, $res.Carried) }
@@ -3603,6 +3720,12 @@ function Invoke-SIDataOutWriter {
         # #1729 of those, the ones only their CI's source records name -- so a first run can be judged from its log
         $lo = Format-SIDataOutByListLine -ByList ([long]$cur.ByList) -NewlyHeld ([long]$W.NewlyHeld) -KeptBefore ([long]$W.FrozenGone) -Contract:([bool]($W.ContainsKey('Contract') -and $W.Contract))
         if ($lo) { & $Log 'INFO' ('{0}: {1}' -f $Entry.label, $lo) }
+        # a finding SecurityInsight can not tie to an asset does not go to ServiceNow: said on the run, never left for somebody to miss
+        if ([long]$W['NoAsset'] -gt 0) {
+            $na = ('{0} finding(s) were not sent: they have no known asset, and a vulnerable item without one can not be placed in ServiceNow. You see them in the web app and in the reports; they go by themselves once their asset is known' -f [long]$W['NoAsset'])
+            & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $na)
+            $res.Why = (@($res.Why, $na) | Where-Object { $_ }) -join ' | '
+        }
         Write-SIDataOutCommits -W $W -State -Changes
         # #912 A BATCH THAT DID NOT END COMPLETE IS SENT AGAIN WHOLE: ServiceNow's importer never imports it, so every row this
         # run recorded as sent for this output is marked to go again (its hash cleared) -- the next complete batch carries it.
@@ -3619,6 +3742,16 @@ function Invoke-SIDataOutWriter {
                 $res.Why = (@($res.Why, ('staging status: {0} (batch {1}) -- its rows go again on the next run' -f $sn2.BatchState, $sn2.BatchId)) | Where-Object { $_ }) -join ' | '
             }
             elseif ($sn2.StatusWarning -and $res.Outcome -eq 'success') { $res.Why = (@($res.Why, ('WARNING: ' + $sn2.StatusWarning)) | Where-Object { $_ }) -join ' | ' }
+            # sent is not the same as arrived: what could not be looked at is said on the run, never left to read as done
+            $nc = @(
+                if ($sn2.ContainsKey('ReadBackNoneShown') -and $sn2.ReadBackNoneShown) {
+                    'ServiceNow accepted the rows, but it was not checked whether they arrived: they could not be found in {0}. {1}' -f $sn2.Table, ([string]$sn2.ReadBackNoneShown).TrimEnd('.')
+                }
+                elseif (Test-SIDataOutSnowNotChecked -Session $sn2) {
+                    'ServiceNow accepted the rows, but it was not checked whether their values arrived: {0} could not be read back ({1}). Give the account SecurityInsight signs in with read access to that table' -f $sn2.Table, ([string]$sn2.ReadBackUnknown).TrimEnd('.')
+                }
+                if ($res.Contains('ImportUnread')) { [string]$res.ImportUnread })
+            foreach ($t in $nc) { & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $t); $res.Why = (@($res.Why, $t) | Where-Object { $_ }) -join ' | ' }
         }
     } catch {
         $res.Outcome = 'failed'; $res.Why = $_.Exception.Message
@@ -4078,7 +4211,7 @@ function Invoke-SIDataOut {
             }
             if ($HoldCheck -and -not $WhatIf) {
                 $hold = $null
-                try { $hold = & $HoldCheck ([string]$e.connector) } catch { $hold = $null }
+                try { $hold = & $HoldCheck ([string]$e.connector) } catch { $hold = [pscustomobject]@{ Held = $true; Reason = ('it could not be checked whether this output may send ({0}); nothing is sent until it can be' -f $_.Exception.Message) } }
                 if ($hold -and $hold.Held) {
                     & $Log 'WARN' ("data out  : {0} HELD -- {1}" -f [string]$e.output, [string]$hold.Reason)
                     $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'held'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = [string]$hold.Reason; Target = '' })
@@ -4104,10 +4237,35 @@ function Invoke-SIDataOut {
                         if ($se -and [int]$se['PublishedHas'] -eq 1 -and [int]$se['CiHas'] -eq 0) {
                             $srcEmpty = [pscustomobject]@{ Empty = $true; Rows = $(if ($se['PublishedRows'] -is [System.DBNull]) { $null } else { [long]$se['PublishedRows'] }) }
                         }
-                    } catch { & $Log 'WARN' ("data out  : whether the findings per CI are stored could not be read ({0}) -- the findings outputs are written as usual" -f $_.Exception.Message) }
+                    } catch {
+                        # not known counts as not stored: a list nobody can vouch for would tell what is missing as gone
+                        $srcEmpty = [pscustomobject]@{ Empty = $false; Rows = $null; Unread = ('whether the findings are stored could not be read ({0}) -- nothing is written or marked no longer sent, the last sent stands; the next run sends it' -f $_.Exception.Message) }
+                    }
+                }
+                if ($srcEmpty.PSObject.Properties['Unread']) {
+                    & $Log 'WARN' ("data out  : {0} not written -- {1}" -f [string]$e.output, $srcEmpty.Unread)
+                    $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'failed'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = $srcEmpty.Unread; Target = '' })
+                    if (-not $WhatIf) { Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome failed -Why $srcEmpty.Unread -Log $Log }
+                    continue
                 }
                 if ($srcEmpty.Empty) {
                     $why = ('the published collection has {0} findings, but the findings per CI are not stored yet -- the last file is kept and nothing is marked no longer sent' -f $(if ($null -ne $srcEmpty.Rows) { '{0:N0}' -f $srcEmpty.Rows } else { 'its' }))
+                    & $Log 'WARN' ("data out  : {0} not written -- {1}" -f [string]$e.output, $why)
+                    $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'source-empty'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = $why; Target = '' })
+                    if (-not $WhatIf) { Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome source-empty -Why $why -Log $Log }
+                    continue
+                }
+            }
+            # AN EMPTY LIST OF MACHINES where machines were sent before is not a list: the last sent stands, in ServiceNow and in a file
+            if ($doGrain -eq 'ci' -and $Store) {
+                $why = ''
+                try {
+                    if ([int](& $Invoke "SELECT CASE WHEN OBJECT_ID('sidata.Ci') IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.Ci) THEN 1 ELSE 0 END" @{} 'scalar') -eq 0 -and
+                        [int](& $Store.Invoke "SELECT CASE WHEN OBJECT_ID('cfg.DataOutItem') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.DataOutItem WHERE OutputId = @OutputId) THEN 1 ELSE 0 END" @{ OutputId = [string]$e.output } 'scalar') -eq 1) {
+                        $why = 'the list of machines is empty, although machines were sent before -- nothing is sent and no machine is told as retired; the last sent stands until the list is back'
+                    }
+                } catch { $why = ('whether the list of machines is stored could not be read ({0}) -- nothing is sent, the last sent stands; the next run sends it' -f $_.Exception.Message) }
+                if ($why) {
                     & $Log 'WARN' ("data out  : {0} not written -- {1}" -f [string]$e.output, $why)
                     $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'source-empty'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = $why; Target = '' })
                     if (-not $WhatIf) { Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome source-empty -Why $why -Log $Log }

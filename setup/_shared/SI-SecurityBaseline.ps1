@@ -141,7 +141,7 @@ function Get-SIBaselineArmList {
         if (-not $page) { break }
         foreach ($v in @(Get-SIBaselineProp $page @('value'))) { if ($null -ne $v) { $items.Add($v) } }
         $nl = [string](Get-SIBaselineProp $page @('nextLink'))
-        $next = if ($nl) { $nl -replace '^https://management\.azure\.com', '' } else { '' }
+        $next = if ($nl) { $nl -replace '^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', '' } else { '' }
     }
     $items.ToArray()
 }
@@ -172,7 +172,7 @@ function Get-SIBaselineArmListComplete {
         $nl = ([string](Get-SIBaselineProp $page @('nextLink'))).Trim()
         $next = ''
         if ($nl) {
-            $next = $nl -replace '^https://([a-z0-9-]+\.)*management\.azure\.com(:443)?(?=/)', ''
+            $next = $nl -replace '^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', ''
             if (-not $next.StartsWith('/')) { throw ('page {0} names a next page that is not Azure Resource Manager''s' -f $n) }
         }
     }
@@ -891,8 +891,8 @@ function ConvertTo-SISqlAuditRestoreProps {
 # ============================================================================================================== 4. JOBS ROLE (report only)
 
 function Get-SIJobsRoleFinding {
-    <# PURE. CR8 step 1 for SI (the web app's "Container Apps Jobs Contributor" on the resource group -> "Jobs Operator" on
-       named jobs) is REPORTED here, never changed: the Jobs page still changes schedules, which Jobs Operator cannot.
+    <# PURE. CR8 step 1 for SI (the web app's "Container Apps Jobs Contributor" on the resource group -> reading the jobs
+       only) is REPORTED here, never changed: the Jobs page still changes schedules, which a reader cannot.
        -Assignments: role assignments at the resource group (properties.roleDefinitionId, properties.principalId);
        -WebPrincipalId: the web app's identity. @{ Found; Line }. #>
     param([object[]]$Assignments = @(), [string]$WebPrincipalId)
@@ -955,31 +955,32 @@ function Get-SIJobsStartOnlyDecision {
                         principalId, roleDefinitionId); -Jobs the install's jobs (ARM); -WebPrincipalId; -RoleIds
                         (Get-SIBaselineRoleDefinitionIds); -ChangeMode the web app's Jobs__ChangeMode; -ResourceGroupId.
         @{ Action = 'none' | 'start-only' | 'skip'; ContributorOff = 'none' | 'remove' | 'wait'; Reason; ContributorReason;
-           NeedReader (bool); NeedOperator (job ids); Contributor (assignments to remove) }.
-        start-only        = Jobs Reader on the group + Jobs Operator on every caj-si-* job + Jobs__ChangeMode=request.
+           NeedReader (bool); NeedOperator (always empty); Contributor (assignments to remove) }.
+        start-only        = Jobs Reader on the group + Jobs__ChangeMode=request. The web app never gets a role that starts a job
+                            (SECURE-WEB-1, the approved rights list): it leaves a request, and the runner starts the job. A Jobs
+                            Operator an earlier version gave it stays.
         ContributorOff    = removing Jobs Contributor, ONLY once start-only is complete (a SECOND run, after the pipeline ran green).
     #>
     param([object[]]$Assignments = @(), [object[]]$Jobs = @(), [string]$WebPrincipalId, [hashtable]$RoleIds = @{}, [string]$ChangeMode = '', [string]$ResourceGroupId = '')
     $none = @{ Action = 'skip'; ContributorOff = 'none'; NeedReader = $false; NeedOperator = @(); Contributor = @(); ContributorReason = '' }
     if (-not $WebPrincipalId) { $none.Reason = 'the web app (or its identity) was not found -- nothing to do for the jobs role'; return $none }
-    foreach ($k in 'Contributor', 'Operator', 'Reader') { if (-not [string]$RoleIds[$k]) { $none.Reason = ('Azure does not know the role "{0}" here -- not changed' -f $script:SIBaselineJobsRoles[$k]); return $none } }
+    foreach ($k in 'Contributor', 'Reader') { if (-not [string]$RoleIds[$k]) { $none.Reason = ('Azure does not know the role "{0}" here -- not changed' -f $script:SIBaselineJobsRoles[$k]); return $none } }
     $mine = @($Assignments | Where-Object { $null -ne $_ -and ([string](Get-SIBaselineProp $_ @('properties', 'principalId'))) -eq $WebPrincipalId })
     $has = { param($roleKey, $scope) [bool]@($mine | Where-Object { ([string](Get-SIBaselineProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $RoleIds[$roleKey]) -and ([string](Get-SIBaselineProp $_ @('properties', 'scope'))).TrimEnd('/') -ieq $scope.TrimEnd('/') }).Count }
     # #1637: never caj-si-support-query -- no principal but its own queue may start it (framework PRIVATE-SUPPORT-READ-1 v2)
     $named = @($Jobs | Where-Object { $null -ne $_ -and [string](Get-SIBaselineProp $_ @('name')) -like 'caj-si-*' -and [string](Get-SIBaselineProp $_ @('name')) -ne 'caj-si-support-query' })
     $needReader = -not (& $has 'Reader' $ResourceGroupId)
-    $needOp = @($named | Where-Object { -not (& $has 'Operator' ([string](Get-SIBaselineProp $_ @('id')))) } | ForEach-Object { [string](Get-SIBaselineProp $_ @('id')) })
     $modeOk = ([string]$ChangeMode).Trim().ToLowerInvariant() -eq 'request'
     # only an assignment IN the install's resource group (at the group or a job) -- one made higher up is not this install's to remove
     $contrib = @($mine | Where-Object { ([string](Get-SIBaselineProp $_ @('properties', 'roleDefinitionId'))).ToLowerInvariant().EndsWith('/' + $RoleIds['Contributor']) -and
                                         ([string](Get-SIBaselineProp $_ @('properties', 'scope'))).TrimEnd('/').StartsWith($ResourceGroupId.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) })
-    $complete = -not $needReader -and -not $needOp.Count -and $modeOk -and $named.Count
-    $r = @{ NeedReader = $needReader; NeedOperator = $needOp; Contributor = $contrib }
-    if ($complete) { $r.Action = 'none'; $r.Reason = ('the web app is start-only: Jobs Reader on the group, Jobs Operator on {0} job(s), its trigger changes are requests' -f $named.Count) }
+    $complete = -not $needReader -and $modeOk -and $named.Count
+    $r = @{ NeedReader = $needReader; NeedOperator = @(); Contributor = $contrib }
+    if ($complete) { $r.Action = 'none'; $r.Reason = ('the web app is start-only: Jobs Reader on the group; what it asks for the {0} job(s) is a request' -f $named.Count) }
     elseif (-not $named.Count) { $r.Action = 'skip'; $r.Reason = 'no caj-si-* job found -- nothing to do' }
     else {
         $r.Action = 'start-only'
-        $r.Reason = ('the web app becomes start-only: {0}{1}{2} (its own rights stay until the second run)' -f $(if ($needReader) { 'Jobs Reader on the group; ' } else { '' }), $(if ($needOp.Count) { 'Jobs Operator on {0} job(s); ' -f $needOp.Count } else { '' }), $(if (-not $modeOk) { 'Jobs__ChangeMode=request on the web app' } else { 'its mode is already request' }))
+        $r.Reason = ('the web app becomes start-only: {0}{1} (the rights it has stay)' -f $(if ($needReader) { 'Jobs Reader on the group; ' } else { '' }), $(if (-not $modeOk) { 'Jobs__ChangeMode=request on the web app' } else { 'its mode is already request' }))
     }
     if (-not $contrib.Count) { $r.ContributorOff = 'none'; $r.ContributorReason = 'the web app holds no Container Apps Jobs Contributor' }
     elseif ($complete) { $r.ContributorOff = 'remove'; $r.ContributorReason = ('Container Apps Jobs Contributor ({0} assignment(s)) can be removed: start-only is in place -- run this only after the pipeline ran green since the first run' -f $contrib.Count) }

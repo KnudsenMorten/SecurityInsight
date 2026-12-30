@@ -278,11 +278,17 @@ function Complete-SIDirectoryNameRead {
 function Invoke-SIDirectoryGraphGet {
     <# One Graph page: GET with the token, a few retries on 429 / 5xx (Retry-After honoured, at most 30 s). Throws past them. #>
     param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Token, [int]$MaxAttempts = 4)
+    # a next page's address comes out of an answer (or, resumed, out of the database): only https at Microsoft Graph is asked. Written
+    # out here: this function is carried as a script block into a scope that does not see the shared check (Test-SITokenHost)
+    $pu = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$pu) -or $pu.Scheme -ne 'https' -or $pu.UserInfo -or $pu.Host -ne 'graph.microsoft.com') {
+        throw 'the list could not be read whole: its next part is at another address than Microsoft Graph, and the sign-in goes only there'
+    }
     $hdr = @{ Authorization = ('Bearer ' + $Token) }
     $a = 0
     while ($true) {
         $a++
-        try { return (Invoke-RestMethod -Method Get -Uri $Url -Headers $hdr -ErrorAction Stop) }
+        try { return (Invoke-RestMethod -TimeoutSec 300 -Method Get -Uri $Url -Headers $hdr -ErrorAction Stop) }
         catch {
             $st = 0; try { $st = [int]$_.Exception.Response.StatusCode } catch { $st = 0 }
             if ($st -notin 429, 500, 502, 503, 504 -or $a -ge $MaxAttempts) { throw }

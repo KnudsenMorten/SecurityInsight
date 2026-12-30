@@ -1591,6 +1591,9 @@ IF COL_LENGTH('sidata.CiFindingState', 'TicketState') IS NULL ALTER TABLE sidata
 IF COL_LENGTH('sidata.CiFindingState', 'TicketClosedAt') IS NULL ALTER TABLE sidata.CiFindingState ADD TicketClosedAt DATETIME2(0) NULL;
 IF COL_LENGTH('sidata.CiFindingState', 'TicketCloseReason') IS NULL ALTER TABLE sidata.CiFindingState ADD TicketCloseReason NVARCHAR(400) NULL;
 IF COL_LENGTH('sidata.CiFindingState', 'Excluded') IS NULL ALTER TABLE sidata.CiFindingState ADD Excluded BIT NOT NULL CONSTRAINT DF_CiFindingState_Excluded DEFAULT 0;
+-- the full words of a finding that closed because the customer's own list, rule or setting leaves it out ('left out by <which one>');
+-- it counts only while CloseReason says 'left out by ...'
+IF COL_LENGTH('sidata.CiFindingState', 'LeftOutBy') IS NULL ALTER TABLE sidata.CiFindingState ADD LeftOutBy NVARCHAR(200) NULL;
 IF COL_LENGTH('sidata.CiFindingState', 'ModelAt') IS NULL ALTER TABLE sidata.CiFindingState ADD ModelAt DATETIME2(3) NULL;
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CiFindingState_Due' AND object_id = OBJECT_ID('sidata.CiFindingState'))
     EXEC (N'CREATE INDEX IX_CiFindingState_Due ON sidata.CiFindingState (State, DueAt) INCLUDE (CiId, Severity, Owner)');
@@ -2823,6 +2826,21 @@ CREATE TABLE sidata.CollectionTrust (
     WrittenUtc      DATETIME2(0)   NOT NULL CONSTRAINT DF_CollectionTrust_WrittenUtc DEFAULT SYSUTCDATETIME(),
     CONSTRAINT PK_CollectionTrust PRIMARY KEY (CollectionTime, Grain)
 );
+-- WHAT A LIST OR A RULE OF THE CUSTOMER LEFT OUT OF A REPORT, and by what (additive, a new table): written by Risk Analysis with
+-- the report's result (engine\_shared\SI-LeftOut.ps1), read by the finding lifecycle -- such a finding closes as 'left out by
+-- ...', never as 'remediated'. CiId N'' = on every asset (a list names a CVE or a configuration id). Internal; the newest
+-- collection of a report only.
+IF OBJECT_ID('sidata.RaLeftOut') IS NULL
+CREATE TABLE sidata.RaLeftOut (
+    LeftOutId       BIGINT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_RaLeftOut PRIMARY KEY,
+    ReportName      NVARCHAR(256)  NOT NULL,
+    CiId            NVARCHAR(64)   NOT NULL,
+    FindingKey      NVARCHAR(256)  NOT NULL,
+    LeftOutBy       NVARCHAR(100)  NOT NULL,   -- the exclusion list | an exclusion rule | a setting (FindingKey '*setting <name>', CollectionTime = since when)
+    CollectionTime  DATETIME2(3)   NOT NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_RaLeftOut_Key' AND object_id = OBJECT_ID('sidata.RaLeftOut'))
+    CREATE INDEX IX_RaLeftOut_Key ON sidata.RaLeftOut (FindingKey, CiId) INCLUDE (ReportName, LeftOutBy, CollectionTime);
 -- #690 (34) ADDED 2026-10-15 (additive, nullable): the report's QUERY FINGERPRINT at this run -- SHA-256 of what the report
 -- asks (its query as authored, before the run's substitutions, plus its tier / severity scope; Get-RAReportQueryFingerprint).
 -- A finding that leaves a report whose fingerprint changed since the finding was last seen closes as 'report changed', never
@@ -4610,7 +4628,7 @@ CREATE TABLE sidata.FindingChange (
     CollectionId     INT            NOT NULL,   -- B: the collection shown
     PrevCollectionId INT            NOT NULL,   -- A: the collection it is compared with
     ChangeKey        NVARCHAR(1800) NOT NULL,   -- asset (key, else name) | issue | report
-    Change           NVARCHAR(16)   NOT NULL,   -- new | gone | changed (unchanged is not listed)
+    Change           NVARCHAR(16)   NOT NULL,   -- new | returned | gone | changed (unchanged is not listed)
     ChangeReason     NVARCHAR(16)   NULL,       -- absent | exempted | NULL
     AssetKey         NVARCHAR(400)  NULL,
     AssetName        NVARCHAR(400)  NULL,
@@ -5129,6 +5147,9 @@ IF COL_LENGTH('sidata.CiFindingSummary', 'CiLifecycle') IS NULL AND OBJECT_ID('s
 IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedFixed') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD ClosedFixed INT NULL;
 IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedRetired') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD ClosedRetired INT NULL;
 IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedOther') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD ClosedOther INT NULL;
+-- of ClosedOther: closed because the report asks something else now. Counted from the first event after the column came (the mark
+-- sidata.ViewState 'vuln-closed-report-changed'); a day before it keeps the figures it was shown with
+IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedReportChanged') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD ClosedReportChanged INT NULL;
 -- the views filter one collection's findings on the lifecycle (a person's "Not seen" / "Retired" choice is a seek)
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Finding_CiLifecycle' AND object_id = OBJECT_ID('sidata.Finding'))
     EXEC (N'CREATE INDEX IX_Finding_CiLifecycle ON sidata.Finding (CollectionId, CiLifecycle) INCLUDE (AssetKey, Severity, Tier)');
@@ -5192,6 +5213,11 @@ CREATE TABLE sidata.MailSendRecord (
     CreatedAt    DATETIME2(3)   NOT NULL CONSTRAINT DF_MailSendRecord_CreatedAt DEFAULT SYSUTCDATETIME(),
     CONSTRAINT CK_MailSendRecord_State CHECK (State IN ('sending', 'sent', 'queued', 'waiting'))
 );
+
+-- Added here, before every table that is made from sidata.Finding's own columns (sidata.FindingNarrow, sidata.FindingState): a
+-- new database otherwise got it in its history only by the second schema run. What it is: see #1403 below.
+IF COL_LENGTH('sidata.Finding', 'AffectedSoftwareComplete') IS NULL
+    ALTER TABLE sidata.Finding ADD AffectedSoftwareComplete NVARCHAR(8) NULL;
 
 -- ---------------------------------------------------------------------------------------------
 -- THE NARROW FINDINGS (2026-10-25, owner: "i need the performance improvement, but no loosing of data"). The derived steps
@@ -6256,6 +6282,8 @@ DECLARE @SIRemWeb nvarchar(max) = CASE WHEN OBJECT_ID('cfg.Setting') IS NOT NULL
 -- more than SI keeps) -- the task is then HELD, never closed as task changed on a product the cut list may only have left out.
 -- Before the hand-off views (they carry it as u_si_software_lists_complete). Additive.
 IF COL_LENGTH('sidata.RemediationTask', 'SoftwareListsComplete') IS NULL ALTER TABLE sidata.RemediationTask ADD SoftwareListsComplete NVARCHAR(3) NULL;
+-- a task that closed because what it resolves is left out (ClosedWhy 'left out'): 'left out by <which list or rule>'. Additive.
+IF COL_LENGTH('sidata.RemediationTask', 'LeftOutBy') IS NULL ALTER TABLE sidata.RemediationTask ADD LeftOutBy NVARCHAR(200) NULL;
 IF OBJECT_ID('vuln.VulnerabilityItem') IS NOT NULL
     EXEC (N'CREATE OR ALTER VIEW snowstage.vImportRemediationTask AS
 SELECT LOWER(CONVERT(nvarchar(64), t.TaskId, 2)) AS u_si_task_id, COALESCE(NULLIF(t.CiId, N''''), t.OwnerKey) AS u_si_correlation_id, t.AssetName AS u_asset_name, t.CmdbId AS u_cmdb_ci,
@@ -6326,7 +6354,7 @@ CROSS APPLY (SELECT COUNT(*) AS Sent,
              WHERE l.CollectionId = t.CollectionId AND l.TaskId = t.TaskId) AS sc
 CROSS APPLY (SELECT CASE WHEN t.State = N''open'' AND ISNULL(sc.InScope, 0) = 0 THEN 1 ELSE 0 END AS Out) AS so
 CROSS APPLY (SELECT CASE WHEN so.Out = 1 THEN N''closed'' ELSE t.State END AS State,
-                    CASE WHEN so.Out = 1 THEN N''out of scope'' ELSE t.ClosedWhy END AS Why,
+                    CASE WHEN so.Out = 1 THEN N''out of scope'' ELSE COALESCE(t.LeftOutBy, t.ClosedWhy) END AS Why,
                     CASE WHEN so.Out = 1 THEN sc.OutAt ELSE t.ClosedAt END AS ClosedAt,
                     CASE WHEN so.Out = 1 AND sc.OutAt > t.ChangedAt THEN sc.OutAt ELSE t.ChangedAt END AS ChangedAt) AS st
 WHERE t.CollectionId = (SELECT TOP (1) x.CollectionId FROM sidata.Collection AS x WHERE x.RemediationTasksAt IS NOT NULL ORDER BY x.CollectionTime DESC)

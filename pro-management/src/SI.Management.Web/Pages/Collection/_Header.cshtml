@@ -19,7 +19,7 @@
     var srcNewest = Model.Current is not null && Model.Collections.Count > 0 && Model.Collections[0].CollectionId == Model.Current.CollectionId;
     var srcShow = srcOf is null ? new List<SI.Management.Web.Collection.SourceNote>() : srcOf.Where(n => !(srcNewest && srcNow.Any(x => x.Source == n.Source))).ToList();
     var scope = Model.Current is not null ? await Model.ScopeAsync(ViewContext.HttpContext.RequestAborted) : null;
-    var countGrid = Model.Grid;
+    var countGrid = Model.RowCountKnown ? Model.Grid : null;
     var older = SI.Management.Web.Pages.Collection.ViewHead.IsOlder(Model.Current, Model.Collections);
     // #1386 what this header showed, for the layout's run line and the grid's count heading (the body renders before the layout)
     if (Model.Current is not null) { ViewContext.HttpContext.Items[SI.Management.Web.Pages.Collection.ViewHead.RunShownKey] = true; }
@@ -78,6 +78,6 @@
 @if (currentMark is { PerReport: false }) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="currentMark" /> }
 @if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 @foreach (var srcNote in srcShow) { <div class="notice warn" role="status" data-utc data-collection-source="@srcNote.Source">When this collection was calculated: @(srcNote.Text(t => Fmt.When(t)))</div> }
-@if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
+@if (Model.Notice is not null) { <div class="notice warn" role="status">@SI.Management.Web.Collection.HeldRun.Show(Model.Notice)</div> }
 @* #1189: what the search matched (the fast search off an index) and the way to search anywhere in the text -- never a narrowed answer shown as the whole one *@
 @if (Model.SearchNote is { } sn) { <div class="notice" role="status" data-search-note="@(sn.Anywhere ? "anywhere" : "fast")">@sn.Text <a href="@sn.Href" data-search-anywhere="@(sn.Anywhere ? "off" : "on")">@sn.LinkText</a></div> }

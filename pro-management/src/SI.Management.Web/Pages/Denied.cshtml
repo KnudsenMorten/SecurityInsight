@@ -12,9 +12,17 @@
 @if (Model.IsAdmin)
 {
     <div class="notice warn" role="alert" data-denied-role="Admin">
-        You have the <strong>Admin</strong> role. The page you opened assigns roles and scopes, and needs the <strong>SuperAdmin</strong> role
-        (it also covers the licence, updates, template releases and support access).
+        You have the <strong>Admin</strong> role. The page you opened needs the <strong>SuperAdmin</strong> role
+        (roles and scopes, secrets, the mail setup, the licence, updates, template releases and support access).
         A SuperAdmin of this SecurityInsight Pro installation can assign it on <nav-ref page="/Admin/Access" />.
+    </div>
+    <p><a href="~/">Back to your start page</a></p>
+}
+else if (AccessClaims.LimitUnknown(User))
+{
+    <div class="notice warn" role="alert" data-denied-role="Delegated">
+        You have the <strong>Delegated</strong> role, but the limit that goes with it (what you look after) is empty or could not be read.
+        Until it is set again you see no data and can change nothing.
     </div>
     <p><a href="~/">Back to your start page</a></p>
 }

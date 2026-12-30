@@ -37,6 +37,8 @@
     Offline-testable: every Graph call goes through -Post (test seam) and every wait through -Sleep.
 #>
 
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-OutboundTrust.ps1'))   # Test-SITokenHost
+
 $script:SIAuthMethodPasswordType = '#microsoft.graph.passwordauthenticationmethod'
 # Microsoft's documented authentication method types that sign a user in WITHOUT a password (lower case, as compared)
 $script:SIAuthMethodPasswordlessSignInTypes = @(
@@ -329,7 +331,8 @@ function Invoke-SIGraphBatchGet {
         $next = $null; if ($Body -and $Body.PSObject.Properties['@odata.nextLink']) { $next = [string]$Body.'@odata.nextLink' }
         if ($next) {
             if (-not (Get-Command -Name Invoke-SIGraphPaged -ErrorAction SilentlyContinue)) { & $final $Key 0 @() 'an answer of more than one page could not be read on (the pager is not loaded)' ''; return }
-            try { foreach ($v in @(Invoke-SIGraphPaged -RelativeUrl $next -Token $Token)) { if ($null -ne $v) { $rows.Add($v) } } }
+            try { $hostWhy = Test-SITokenHost -Resource 'https://graph.microsoft.com/' -Uri $next; if ($hostWhy) { throw ('Microsoft Graph {0}' -f $hostWhy) }
+                foreach ($v in @(Invoke-SIGraphPaged -RelativeUrl $next -Token $Token)) { if ($null -ne $v) { $rows.Add($v) } } }
             catch {
                 $st = 0; if (Get-Command -Name Get-SIGraphHttpStatus -ErrorAction SilentlyContinue) { try { $st = [int](Get-SIGraphHttpStatus -ErrorRecord $_) } catch { $st = 0 } }
                 & $final $Key $st @() ([string]$_.Exception.Message) ''; return
@@ -383,7 +386,13 @@ function Invoke-SIGraphBatchGet {
                     $n = 0; if (-not [int]::TryParse([string]$item.id, [ref]$n) -or $n -lt 1 -or $n -gt $chunk.Count) { continue }
                     $key = $chunk[$n - 1]; $answered[$key] = $true
                     $st = [int]$item.status
-                    if ($st -eq 200) { & $readOn $key $item.body; continue }
+                    if ($st -eq 200) {
+                        # an answer without content is no answer, never "none" (an empty list is one: value is there): asked again
+                        $body = $item.body
+                        if ($body -and ($body.PSObject.Properties['value'] -or $body.PSObject.Properties['id'])) { & $readOn $key $body }
+                        else { $retry.Add($key); $last[$key] = @{ Status = 0; Error = 'Microsoft answered without content' } }
+                        continue
+                    }
                     $msg = ''; $code = ''
                     if ($item.PSObject.Properties['body'] -and $item.body -and $item.body.PSObject.Properties['error'] -and $item.body.error) {
                         $code = [string]$item.body.error.code; $msg = [string]$item.body.error.message

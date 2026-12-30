@@ -251,6 +251,10 @@ function Invoke-SIUpdaterLaQuery {
     $j = Invoke-SIRestJson -Rest (Get-SIUpdaterRest) -Method POST -Uri ('https://api.loganalytics.io/v1/workspaces/{0}/query' -f $cid) -Body (@{ query = $Query } | ConvertTo-Json -Compress) `
              -Resource 'https://api.loganalytics.io/' -Headers @{ 'Content-Type' = 'application/json' } -What 'Log Analytics query'
     $tbl = @($j.tables)[0]
+    # an answer Log Analytics cut is refused, as in every other read of it; the workspace has one of the two container log tables
+    $cutBy = if ($j -and $j.PSObject.Properties['error']) { $j.error } else { $null }
+    $v = Test-SILaAnswerWhole -ErrorObject $cutBy -Rows $(if ($tbl) { @($tbl.rows).Count } else { 0 }) -MayBeMissing 'ContainerAppConsoleLogs', 'ContainerAppConsoleLogs_CL'
+    if (-not $v.Whole) { throw (New-SILaCutAnswerError -Verdict $v -ErrorObject $cutBy) }
     if (-not $tbl) { return @() }
     $names = @(@($tbl.columns) | ForEach-Object { [string]$_.name })
     foreach ($row in @($tbl.rows)) { $o = [ordered]@{}; for ($i = 0; $i -lt $names.Count; $i++) { $o[$names[$i]] = @($row)[$i] }; [pscustomobject]$o }

@@ -146,7 +146,8 @@ function Get-SISupportSqlJobPlan {
         Lines[]; and every value the job body takes }. Never changes anything.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)]$Shape,
-          [Parameter(Mandatory)][string]$SupportAppId, [string]$JobName = '', [string]$SqlIdentityName = '')
+          [Parameter(Mandatory)][string]$SupportAppId, [string]$JobName = '', [string]$SqlIdentityName = '',
+          [AllowEmptyString()][string]$SessionTenantId = '', [AllowEmptyString()][string]$SessionAppId = '')
     $n = Get-SIPrivateNetworkNames
     if (-not $JobName) { $JobName = $n.SupportSqlJob }
     if (-not $SqlIdentityName) { $SqlIdentityName = $n.SqlIdentity }
@@ -200,9 +201,14 @@ function Get-SISupportSqlJobPlan {
     }
     # 5. the Support app is in this tenant
     try {
-        $sp = & $Graph 'GET' ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id,displayName" -f $SupportAppId) $null
-        $one = @(Get-SIPnProp $sp @('value') | Where-Object { $_ })[0]
-        if (-not $one) { $p.Problems.Add(('the Support app {0} is not in this tenant' -f $SupportAppId)) } else { $p.Lines.Add(('Support app: {0} ({1})' -f [string]$one.displayName, $SupportAppId)) }
+        $one = Get-SISupportAppServicePrincipal -Graph $Graph -ClientId $SupportAppId
+        if (-not $one) { $p.Problems.Add(('the Support app {0} is not in this tenant' -f $SupportAppId)) }
+        else {
+            # whose app it is (Get-SISupportAppOwnership): only Invardia's own. The database can't be read from here, so the app the
+            # Support session is signed in with stands for the install's record
+            $own = Get-SISupportAppOwnership -App $one -ClientId $SupportAppId -TenantId (Get-SISupportInstallTenantId -SessionTenantId $SessionTenantId -Arm $Arm -SubscriptionId ([string]([regex]::Match([string]$Shape.SqlServerId, '(?i)^/subscriptions/([^/]+)/').Groups[1].Value))) -RecordedAppId $SessionAppId
+            if (-not $own.Ok) { $p.Problems.Add($own.Text) } else { $p.Lines.Add(('Support app: {0} ({1})' -f $one.DisplayName, $SupportAppId)); if ($own.Text) { $p.Lines.Add($own.Text) } }
+        }
     } catch { $p.Problems.Add(('the Support app could not be looked up: {0}' -f $_.Exception.Message)) }
     # 6. a job of the one-time name: a leftover of this script is removed first; any other job of that name stops the run
     $have = & $Arm 'GET' ('{0}?api-version={1}' -f $p.JobId, $script:SISsjAppApi) $null

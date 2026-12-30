@@ -39,7 +39,7 @@ Describe 'a tiny tenant goes through the same streaming path as the large one' -
     }
 }
 
-Describe 'the large ring-2 tenant within the job''s memory' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the large ring-2 tenant within the job''s memory' -Tag 'Scale' {
     It '<Engine> at the full size: peak working set under 8 GiB, every record handed over' -TestCases @(
         @{ Engine = 'identity' }
         @{ Engine = 'endpoint' }
@@ -52,4 +52,4 @@ Describe 'the large ring-2 tenant within the job''s memory' -Tag 'Scale' {
         $r.RecordsHeldAtEndOfDiscovery | Should -Be 0
         $r.PeakWorkingSetMB | Should -BeLessThan 8192
     }
-}
+} }

@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc.Filters;
 using SI.Management.Core.ProData;
+using SI.Management.Web.Auth;
 using SI.Management.Web.Collection;
 
 namespace SI.Management.Web.Pages;
@@ -114,6 +115,9 @@ public sealed class FoundPageFilter : IAsyncPageFilter
     {
         var http = context.HttpContext;
         if (http.RequestServices.GetService<IReportAgeSource>() is { } source) Found.Keep(http, await source.ReadAsync(http.RequestAborted));
+        if (http.RequestServices.GetService<IPublishedRunNotices>() is { } runs) 
+            await HeldRun.KeepAsync(http, await runs.CurrentAsync(http.RequestAborted), async () => !http.User.IsMagic()
+                && !(http.RequestServices.GetService<DepartmentScopePageFilter>() is { } limit && await limit.LimitedAsync(http.User, http.RequestAborted)));
         await next();
     }
 }

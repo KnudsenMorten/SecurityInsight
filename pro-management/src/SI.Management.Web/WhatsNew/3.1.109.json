@@ -20,7 +20,7 @@
     },
     {
       "title": "Smaller fixes and changes",
-      "text": "Every update checks that Invardia support can put a support request on your queue when you allowed support access, and warns when it cannot; the update never fails on it. The speed tests measure with the statistics an installation has."
+      "text": "Every update checks that Invardia support can reach you when you allowed support access, and warns when it cannot. The update never fails because of it."
     }
   ]
 }

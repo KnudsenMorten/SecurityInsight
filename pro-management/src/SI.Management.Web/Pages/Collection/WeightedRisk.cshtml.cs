@@ -104,7 +104,7 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
 
         var s = await Views.ServicesStateAsync(Current!, ct); State = s.Data; Queries.Add(QueryInfo.From(s, "Services in this collection"));
         if (State.DerivedAt is null)
-            Notice ??= "This collection's services are computed by the data sync after each load, and have not been computed for this collection yet. They fill in after the next data sync.";
+            Notice ??= SI.Management.Web.Collection.HeldRun.Or("This collection's services are computed by the data sync after each load, and have not been computed for this collection yet. They fill in after the next data sync.");
         var scope = Current!.Version + "|svc@" + State.Version + "|" + Cmdb.Version;
         var crit = new Dictionary<string, IReadOnlyList<string>> { ["Criticality"] = Criticalities, ["Tier"] = TierValues, ["AssetKind"] = Kinds };
         if (Svc is not null)
@@ -128,7 +128,7 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
     private async Task LoadCmdbAsync(CancellationToken ct)
     {
         try { var c = await Views.CmdbStateAsync(ct); Cmdb = c.Data; if (c.Query.Length > 0) Queries.Add(QueryInfo.From(c, "The CMDB")); }
-        catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException) { Log.LogWarning(ex, "CMDB state"); Cmdb = CmdbState.None; }
+        catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException) { Log.LogWarning(ex, "CMDB state"); Cmdb = CmdbState.None; SI.Management.Web.Data.ExportSession.CouldNotRead("The CMDB could not be read from the Pro database: " + ViewerError.Text(ex)); }
     }
 
     /// Why the services carry no criticality yet, in words (null = they do).
@@ -266,7 +266,7 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
             }
         }
         // #812: the pivot reads the collection's stored cube; a field it does not carry, or a cube not written yet, is said
-        catch (PivotNotStoredException ex) { PivotResult = null; PivotChoices.Clear(); PivotNote = ViewerError.Text(ex); }
+        catch (PivotNotStoredException ex) { PivotResult = null; PivotChoices.Clear(); PivotNote = ex.Schema ? SI.Management.Web.Collection.HeldRun.Or(ViewerError.Text(ex)) : ViewerError.Text(ex); }
         catch (NotSupportedException) { PivotNote = "The pivot is not available in this installation."; }
         catch (ViewTimeoutException ex)
         {
@@ -280,7 +280,7 @@ public sealed class WeightedRiskModel(ICollectionViews views, ILogger<WeightedRi
         var store = HttpContext?.RequestServices.GetService(typeof(IPivotViewStore)) as IPivotViewStore;
         if (store is null) return;
         try { SavedReady = await store.ReadyAsync(ct); if (SavedReady) SavedViews = await store.ListAsync(Me, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "saved pivot views"); SavedReady = false; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "saved pivot views"); SavedReady = false; SI.Management.Web.Data.ExportSession.CouldNotRead("The saved views could not be read from the Pro database: " + ViewerError.Text(ex)); }
     }
 
     /// The page with a pivot (null = the current one), for the builder's buttons and every sort link.

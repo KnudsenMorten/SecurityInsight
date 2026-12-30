@@ -186,7 +186,7 @@ function New-SIDataSqlInvoke {
             try {
                 # mode 'session' (no fixed limits, owner 2026-10-22): ONE connection for several plain batches, so #temp tables
                 # live from one step to the next and each step is its own command -- the caller says its progress between them.
-                # -OnRow { param($Run) } gets $Run = { param($Sql, $Mode) } ('scalar' | 'reader' | anything else = no answer);
+                # -OnRow { param($Run) } gets $Run = { param($Sql, $Mode) } ('scalar' | 'reader' | 'beside' | anything else = no answer);
                 # a batch is sent WITHOUT parameters (a parameterised command runs in sp_executesql, which drops its #temp tables)
                 if ($mode -eq 'session') {
                     if (-not $OnRow) { throw "SQL mode 'session' needs a step callback (OnRow)." }
@@ -201,6 +201,8 @@ function New-SIDataSqlInvoke {
                                 try { while ($rd.Read()) { $h = @{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $h[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $out.Add($h) } } finally { $rd.Close() }
                                 , $out.ToArray()
                             }
+                            # beside: started and not waited for, while the callback does its work; the callback ends it (Command.Cancel())
+                            'beside' { $sc.CommandTimeout = 0; @{ Command = $sc; Task = $sc.ExecuteNonQueryAsync() } }
                             default { [void]$sc.ExecuteNonQuery() }
                         }
                     }.GetNewClosure()
@@ -278,6 +280,8 @@ function New-SIDataSqlInvoke {
                 $w = [int]@($waits)[$try]; $try++
                 Write-Host ('       the database {0} answered a temporary Azure SQL error ({1}) -- connecting again and running the statement again in {2} s ({3}/{4})' -f $db, $first, $w, $try, @($waits).Count) -ForegroundColor DarkYellow
                 if ($w -gt 0) { & $sleepFn $w }
+                # a statement that must know that it was sent before (its first answer may be lost while it was stored) carries this mark
+                $sql = $sql.Replace('0 /*sent before*/', '1 /*sent before*/')
             }
         }
         } finally { if ($null -ne $__wb) { $global:SI_WaitBeatLast = & $beatStop $__wb } }
@@ -372,7 +376,14 @@ VALUES (@RunId, @Engine, CONVERT(datetime2(3), @CollectionTime, 126), @Verdict,
 }
 
 function Get-SIDataNewCollectionSql {
+    # Sent again after a lost answer (New-SIDataSqlInvoke sets the mark): the row this very call stored is answered, it is not made twice.
     @'
+IF 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126) AND c.Kind = @Kind AND c.Status = 'Loading'
+    AND ISNULL(c.RunId, '') = ISNULL(@RunId, '') AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId))
+BEGIN
+    SELECT c.CollectionId FROM sidata.Collection AS c WHERE c.CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126) AND c.Kind = @Kind;
+    RETURN;
+END;
 INSERT sidata.Collection (CollectionTime, Kind, RunId, Status, SolutionVersion)
 OUTPUT inserted.CollectionId
 VALUES (CONVERT(datetime2(3), @CollectionTime, 126), @Kind, NULLIF(@RunId, ''), 'Loading', NULLIF(@SolutionVersion, ''));
@@ -387,7 +398,10 @@ UPDATE sidata.Collection SET Status = 'Complete', [Rows] = @Rows, LoadedAt = SYS
 WHERE CollectionId = @CollectionId AND Status = 'Loading'
   AND (SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = @CollectionId) = @Rows
   AND (OBJECT_ID(N'sidata.ViewState') IS NULL OR NOT EXISTS (SELECT 1 FROM sidata.ViewState v WHERE v.Name = N'carry:' + CONVERT(nvarchar(20), CONVERT(int, @CollectionId))));
-SELECT @@ROWCOUNT;
+DECLARE @n int = @@ROWCOUNT;
+-- sent again after a lost answer: marked by the first try, with the same count = marked
+IF @n = 0 AND 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @CollectionId AND Status = 'Complete' AND [Rows] = @Rows) SET @n = 1;
+SELECT @n;
 '@
 }
 
@@ -674,7 +688,7 @@ function Get-SIDataCiLifecycleColumnsSql {
         if ($t -like 'AssetRiskSummary*') { $l.Add("IF COL_LENGTH('sidata.$t', 'Unclassified') IS NULL AND OBJECT_ID('sidata.$t') IS NOT NULL ALTER TABLE sidata.$t ADD Unclassified BIGINT NULL;") }
     }
     # W9: the vulnerabilities' closes by reason
-    foreach ($c in 'ClosedFixed', 'ClosedRetired', 'ClosedOther') { $l.Add("IF COL_LENGTH('sidata.VulnLifecycleDaily', '$c') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD $c INT NULL;") }
+    foreach ($c in 'ClosedFixed', 'ClosedRetired', 'ClosedOther', 'ClosedReportChanged') { $l.Add("IF COL_LENGTH('sidata.VulnLifecycleDaily', '$c') IS NULL ALTER TABLE sidata.VulnLifecycleDaily ADD $c INT NULL;") }
     ($l -join "`r`n") + "`r`nSELECT 1;"
 }
 
@@ -803,7 +817,7 @@ function Invoke-SIDataCiLifecycleRestamp {
             [void](Invoke-SIDataFindingDaily -Invoke $Invoke -Day ([string]$p['Day']))
         }
         & $Log 'OK' ("lifecycle   : {0} collection(s) stamped with their CIs' lifecycle ({1} finding row(s)) -- their views are worked out again in this run, active CIs by default" -f $pending.Count, $n)
-        [pscustomobject]@{ Status = 'ok'; Collections = $pending.Count; Findings = $n }
+        [pscustomobject]@{ Status = 'ok'; Collections = $pending.Count; Findings = $n; Stamped = @($pending | ForEach-Object { [int]$_['CollectionId'] }) }
     } catch {
         & $Log 'WARN' ("lifecycle   : the CIs' lifecycle was not stamped on the newest collection this run -- {0}. It is tried again on the next run; until then its findings count as active." -f $_.Exception.Message)
         [pscustomobject]@{ Status = 'failed'; Error = $_.Exception.Message; Collections = 0; Findings = 0 }
@@ -886,6 +900,9 @@ function Get-SIDataVulnLifecycleIncrementalSql {
         as the full statement). A full build -- every day, as Get-SIDataVulnLifecycleSql -- when the mark is missing or not this
         version, when the mark is above the events (events were removed), when the table is empty, or with @Full = 1. Answers
         the days written; -1 without the close-loop.
+        ClosedReportChanged: of the closes, those because the report asks something else now. THE START: sidata.ViewState
+        'vuln-closed-report-changed' = the highest EventId that was in the days already built when this was first counted (0 on
+        a new installation). Only events after it are counted apart, also in a full build, so a day somebody has seen keeps its figures.
     #>
     @'
 SET XACT_ABORT ON;
@@ -904,12 +921,18 @@ BEGIN
 END
 DECLARE @first date = ISNULL(@from, (SELECT CAST(MIN([At]) AS date) FROM vuln.VulnerabilityEvent));
 DECLARE @fromAt datetime2(0) = CAST(@first AS datetime2(0));
+-- from which event on a close because of a changed report is counted apart (written once, below)
+DECLARE @rcFrom bigint = CASE WHEN OBJECT_ID('sidata.ViewState') IS NOT NULL THEN (SELECT TRY_CONVERT(bigint, Value) FROM sidata.ViewState WHERE Name = N'vuln-closed-report-changed') END;
+DECLARE @rcNew bit = CASE WHEN @rcFrom IS NULL THEN 1 ELSE 0 END;
+IF @rcFrom IS NULL
+    SET @rcFrom = CASE WHEN NOT EXISTS (SELECT 1 FROM sidata.VulnLifecycleDaily) THEN 0 WHEN @markId <= @maxId THEN @markId
+                       ELSE ISNULL((SELECT MAX(EventId) FROM vuln.VulnerabilityEvent WHERE [At] < DATEADD(day, 1, (SELECT CAST(MAX([Day]) AS datetime2(0)) FROM sidata.VulnLifecycleDaily))), 0) END;
 -- the open total at the end of the day before the window (0 for the full build: the running sum starts at the first event)
 DECLARE @open0 int = CASE WHEN @from IS NULL THEN 0 ELSE ISNULL((SELECT TOP (1) d.OpenAtEndOfDay FROM sidata.VulnLifecycleDaily AS d WHERE d.[Day] < @from ORDER BY d.[Day] DESC), 0) END;
 CREATE TABLE #src (Source nvarchar(60) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 IF @from IS NULL INSERT #src (Source) SELECT DISTINCT i.Source FROM vuln.VulnerabilityItem AS i;
 ELSE INSERT #src (Source) SELECT DISTINCT i.Source FROM vuln.VulnerabilityEvent AS e JOIN vuln.VulnerabilityItem AS i ON i.SysId = e.SysId WHERE e.[At] >= @fromAt;
-CREATE TABLE #lc ([Day] date PRIMARY KEY, Opened int, Closed int, Reopened int, OpenAtEndOfDay int, ClosedFixed int, ClosedRetired int, ClosedOther int);
+CREATE TABLE #lc ([Day] date PRIMARY KEY, Opened int, Closed int, Reopened int, OpenAtEndOfDay int, ClosedFixed int, ClosedRetired int, ClosedOther int, ClosedReportChanged int);
 WITH firstopen AS (
     -- #292 THE BASELINE (as the full statement): each source's first Open event -- read per source of the window, by its own
     -- first Open event (the same MIN as GROUP BY i.Source over every event)
@@ -931,6 +954,7 @@ WITH firstopen AS (
            SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') THEN 1 ELSE 0 END) AS Closed,
            SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') AND LEFT(ISNULL(e.Reason, N''), CHARINDEX(N':', ISNULL(e.Reason, N'') + N':') - 1) = N'Remediated' THEN 1 ELSE 0 END) AS ClosedFixed,
            SUM(CASE WHEN e.Action IN ('Close', 'EngineerClose') AND LEFT(ISNULL(e.Reason, N''), CHARINDEX(N':', ISNULL(e.Reason, N'') + N':') - 1) = N'AssetRetired' THEN 1 ELSE 0 END) AS ClosedRetired,
+           SUM(CASE WHEN e.Action = 'Close' AND e.EventId > @rcFrom AND LEFT(ISNULL(e.Reason, N''), CHARINDEX(N':', ISNULL(e.Reason, N'') + N':') - 1) = N'Report changed' THEN 1 ELSE 0 END) AS ClosedReportChanged,
            SUM(CASE WHEN e.Action = 'Reopen' THEN 1 ELSE 0 END) AS Reopened,
            SUM(CASE WHEN e.ToState = 'Open' AND ISNULL(e.FromState, '') <> 'Open' THEN 1
                     WHEN e.FromState = 'Open' AND ISNULL(e.ToState, '') <> 'Open' THEN -1 ELSE 0 END) AS Delta
@@ -942,10 +966,10 @@ WITH firstopen AS (
 ), cal AS (
     SELECT @first AS [Day] UNION ALL SELECT DATEADD(day, 1, [Day]) FROM cal WHERE [Day] < @last
 )
-INSERT #lc ([Day], Opened, Closed, Reopened, OpenAtEndOfDay, ClosedFixed, ClosedRetired, ClosedOther)
+INSERT #lc ([Day], Opened, Closed, Reopened, OpenAtEndOfDay, ClosedFixed, ClosedRetired, ClosedOther, ClosedReportChanged)
 SELECT cal.[Day], ISNULL(ev.Opened, 0), ISNULL(ev.Closed, 0), ISNULL(ev.Reopened, 0),
        @open0 + SUM(ISNULL(ev.Delta, 0)) OVER (ORDER BY cal.[Day] ROWS UNBOUNDED PRECEDING),
-       ISNULL(ev.ClosedFixed, 0), ISNULL(ev.ClosedRetired, 0), ISNULL(ev.Closed, 0) - ISNULL(ev.ClosedFixed, 0) - ISNULL(ev.ClosedRetired, 0)
+       ISNULL(ev.ClosedFixed, 0), ISNULL(ev.ClosedRetired, 0), ISNULL(ev.Closed, 0) - ISNULL(ev.ClosedFixed, 0) - ISNULL(ev.ClosedRetired, 0), ISNULL(ev.ClosedReportChanged, 0)
 FROM cal LEFT JOIN ev ON ev.[Day] = cal.[Day]
 OPTION (MAXRECURSION 0);
 BEGIN TRAN;
@@ -955,6 +979,11 @@ INSERT sidata.VulnLifecycleDaily ([Day], Opened, Closed, Reopened, OpenAtEndOfDa
 SELECT [Day], Opened, Closed, Reopened, OpenAtEndOfDay FROM #lc;
 IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedFixed') IS NOT NULL
     EXEC sp_executesql N'UPDATE d SET ClosedFixed = l.ClosedFixed, ClosedRetired = l.ClosedRetired, ClosedOther = l.ClosedOther FROM sidata.VulnLifecycleDaily AS d JOIN #lc AS l ON l.[Day] = d.[Day];';
+IF COL_LENGTH('sidata.VulnLifecycleDaily', 'ClosedReportChanged') IS NOT NULL
+BEGIN
+    EXEC sp_executesql N'UPDATE d SET ClosedReportChanged = l.ClosedReportChanged FROM sidata.VulnLifecycleDaily AS d JOIN #lc AS l ON l.[Day] = d.[Day];';
+    IF @rcNew = 1 AND OBJECT_ID('sidata.ViewState') IS NOT NULL INSERT sidata.ViewState (Name, Value) VALUES (N'vuln-closed-report-changed', CONVERT(nvarchar(20), @rcFrom));
+END
 IF OBJECT_ID('sidata.ViewState') IS NOT NULL
 BEGIN
     UPDATE sidata.ViewState SET Value = CONCAT(N'v1|', @maxId), UpdatedAt = SYSUTCDATETIME() WHERE Name = N'vuln-lifecycle';
@@ -2691,7 +2720,8 @@ function Invoke-SIDataExemptedVariants {
 #  this file -- the derive (typed columns, facets, services), the risk score's parts, the Summary rows' parts, the counted
 #  twins (with the counted day totals) -- and the day totals of a merge day, for ONE collection @CollectionId whose moved
 #  findings are in sidata.MergeScope (FromKey = the key the finding had when the collection was built; ToKey = its key now).
-#  WHAT A MERGE CHANGES: only sidata.Finding.AssetKey (SI-DataAssetMerge.ps1). Every typed column and every risk part
+#  WHAT A MERGE CHANGES: only sidata.Finding.AssetKey (SI-DataAssetMerge.ps1; a collection in which it also gives a finding
+#  its tier has no rows in sidata.MergeScope for it and is derived again in full). Every typed column and every risk part
 #  depends on DetailJson and Cve only, so a group's findings, sums and highest values are the same before and after; what
 #  changes is a DISTINCT ASSET count and whatever is keyed by the asset (the services). THE AFFECTED SET: the findings of the
 #  collection whose key is one of the affected assets (every FromKey and ToKey) -- it holds every moved finding (on its
@@ -3196,10 +3226,32 @@ function Register-SIDataScopedStepsDataSql {
 }
 Register-SIDataScopedStepsDataSql
 
-function Get-SIDataPurgeTargetsSql {
-    <# Collections past retention, and loads that died outside the look-back window (they would never be retried). #>
+function Get-SIDataNewestWholeText {
+    <# PURE. The SQL that fills @whole with the newest WHOLE collection of each kind: complete, not marked as removed, and not one
+       whose own verdict says a source was not read to the end. Where a kind has none that is whole, its newest complete one.
+       A removal by age never takes these: when collecting stands still, the last good result stays, however old it is. #>
     @'
-SET NOCOUNT ON;
+DECLARE @whole TABLE (CollectionId int NOT NULL, Kind nvarchar(16) NOT NULL, CollectionTime datetime2(3) NOT NULL);
+DECLARE @wq nvarchar(max) = N'SELECT x.CollectionId, x.Kind, x.CollectionTime FROM (SELECT c.CollectionId, c.Kind, c.CollectionTime, ROW_NUMBER() OVER (PARTITION BY c.Kind ORDER BY '
+  + CASE WHEN OBJECT_ID('sidata.CollectionTrust') IS NOT NULL THEN N'CASE WHEN EXISTS (SELECT 1 FROM sidata.CollectionTrust AS t WHERE t.CollectionTime = c.CollectionTime AND t.Grain = c.Kind AND t.Trusted = 0) THEN 1 ELSE 0 END, ' ELSE N'' END
+  + N'c.CollectionTime DESC) AS N FROM sidata.Collection AS c WHERE c.Status = N''Complete'''
+  + CASE WHEN COL_LENGTH('sidata.Collection', 'RetiredAt') IS NOT NULL THEN N' AND c.RetiredAt IS NULL' ELSE N'' END + N') AS x WHERE x.N = 1';
+INSERT @whole (CollectionId, Kind, CollectionTime) EXEC sp_executesql @wq;
+'@
+}
+function Get-SIDataNewestWholeSql {
+    <# The newest whole collection of each kind: CollectionId, Kind, CollectionTime, and when that kind was last collected, whole or not (NewestTime). SELECT only. #>
+    "SET NOCOUNT ON;`n" + (Get-SIDataNewestWholeText) + "`nSELECT w.CollectionId, w.Kind, w.CollectionTime, (SELECT MAX(c.CollectionTime) FROM sidata.Collection AS c WHERE c.Kind = w.Kind) AS NewestTime FROM @whole AS w;"
+}
+function Get-SIDataPausedKindLine {
+    <# PURE. The line of the clean-up about a kind of collection that is no longer collected (Invoke-SIDataRetention PausedKinds). #>
+    param([Parameter(Mandatory)]$Kind)
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'no {0} collection has been made since {1:yyyy-MM-dd}, longer ago than the retention time. Its last good one ({2:yyyy-MM-dd}) stays; assets that were last seen before the retention time and that nothing still stored names are removed as usual', $Kind.Kind, $Kind.NewestTime, $Kind.CollectionTime)
+}
+function Get-SIDataPurgeTargetsSql {
+    <# Collections past retention, and loads that died outside the look-back window (they would never be retried). Never the
+       newest whole one of its kind (Get-SIDataNewestWholeText), never the published one. #>
+    "SET NOCOUNT ON;`n" + (Get-SIDataNewestWholeText) + "`n" + @'
 -- ONE TRUSTED RUN: the collection the web app shows (sidata.PublishedRun) is never purged, however old it is
 DECLARE @pub int = NULL;
 IF OBJECT_ID('sidata.PublishedRun') IS NOT NULL
@@ -3210,6 +3262,7 @@ WHERE (CollectionTime < CONVERT(datetime2(3), @Cutoff, 126)
        -- 3.1.83 scoped review: a load that WAITS beside a paused index build (its deferral mark) is never removed as a stale load
        AND NOT EXISTS (SELECT 1 FROM sidata.ViewState AS v WHERE v.Name = N'datasync:deferred:' + CAST(sidata.Collection.CollectionId AS nvarchar(12)))))
   AND CollectionId <> ISNULL(@pub, -1)
+  AND NOT EXISTS (SELECT 1 FROM @whole AS w WHERE w.CollectionId = sidata.Collection.CollectionId)
 ORDER BY CollectionTime ASC
 '@
 }
@@ -3338,7 +3391,7 @@ SELECT @n;
 }
 
 function Get-SIDataPurgeOrphansSql {
-    <# Runs no collection refers to, and CIs not seen since the cutoff that no remaining finding refers to (identifiers first). #>
+    <# Runs no collection refers to, and CIs not seen since the cutoff that no remaining finding or recommendation refers to (identifiers first). #>
     param([Parameter(Mandatory)][ValidateSet('Run', 'AssetIdentifier', 'AssetTag', 'Asset', 'AssetEvidence', 'AssetConflict', 'AssetIdHistory')][string]$What)
     switch ($What) {
         # #299: correlation evidence and conflicts no load has carried since the cutoff; the id history of CIs that are
@@ -3348,10 +3401,10 @@ function Get-SIDataPurgeOrphansSql {
         'AssetConflict' { "IF OBJECT_ID('sidata.AssetConflict') IS NULL BEGIN SELECT 0; RETURN; END; DELETE TOP (@Batch) c FROM sidata.AssetConflict c WHERE c.LastSeen < CONVERT(datetime2(3), @Cutoff, 126); SELECT @@ROWCOUNT;" }
         'AssetIdHistory' { "IF OBJECT_ID('sidata.AssetIdHistory') IS NULL BEGIN SELECT 0; RETURN; END; DELETE TOP (@Batch) h FROM sidata.AssetIdHistory h WHERE h.DetectedAt < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Asset a WHERE a.AssetKey = h.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.Ci c WHERE c.CiId = h.AssetKey); SELECT @@ROWCOUNT;" }
         # the responsibility tags of a CI that is purged (#254); nothing on a database without the table
-        'AssetTag' { "IF OBJECT_ID('sidata.AssetTag') IS NULL BEGIN SELECT 0; RETURN; END; DELETE TOP (@Batch) t FROM sidata.AssetTag t JOIN sidata.Asset a ON a.AssetKey = t.AssetKey WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
+        'AssetTag' { "IF OBJECT_ID('sidata.AssetTag') IS NULL BEGIN SELECT 0; RETURN; END; DELETE TOP (@Batch) t FROM sidata.AssetTag t JOIN sidata.Asset a ON a.AssetKey = t.AssetKey WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.Recommendation n WHERE n.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
         'Run' { "DELETE TOP (@Batch) r FROM sidata.Run r WHERE r.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Collection c WHERE c.RunId = r.RunId); SELECT @@ROWCOUNT;" }
-        'AssetIdentifier' { "DELETE TOP (@Batch) i FROM sidata.AssetIdentifier i JOIN sidata.Asset a ON a.AssetKey = i.AssetKey WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
-        'Asset' { "DELETE TOP (@Batch) a FROM sidata.Asset a WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.AssetIdentifier i WHERE i.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
+        'AssetIdentifier' { "DELETE TOP (@Batch) i FROM sidata.AssetIdentifier i JOIN sidata.Asset a ON a.AssetKey = i.AssetKey WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.Recommendation n WHERE n.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
+        'Asset' { "DELETE TOP (@Batch) a FROM sidata.Asset a WHERE a.LastSeen < CONVERT(datetime2(3), @Cutoff, 126) AND NOT EXISTS (SELECT 1 FROM sidata.Finding f WHERE f.AssetKey = a.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.Recommendation n WHERE n.AssetKey = a.AssetKey) AND NOT EXISTS (SELECT 1 FROM sidata.AssetIdentifier i WHERE i.AssetKey = a.AssetKey); SELECT @@ROWCOUNT;" }
     }
 }
 
@@ -3536,6 +3589,128 @@ function Get-SIDataRetireBatchBound {
     [long][Math]::Max(1, [Math]::Floor(4000 / $n))
 }
 
+function Get-SIDataChunkOnceSql {
+    <# PURE. -Sql (one OPENJSON statement that answers its row count) as ONE transaction that also stores the chunk's own key
+       (sidata.ViewState, a key 'once:...'; the next chunk removes it, the last one of a write goes after a day: no
+       call of its own for that). Sent again
+       after a lost answer it finds the key and answers the count: the rows are there once. Only a plain INSERT needs it (an update or a merge
+       gives the same rows twice); every other statement: ''. #>
+    param([Parameter(Mandatory)][string]$Sql)
+    if ($Sql -notmatch '(?m)^\s*INSERT (INTO )?sidata\.' -or $Sql -match '(?i)\b(MERGE|UPDATE|DELETE|NOT EXISTS)\b') { return '' }
+    # (/*once*/: the line that says what a call waits on leaves this check out and names the write, Get-SIWaitBeatWhat)
+    $head = "/*once*/ IF OBJECT_ID(N'sidata.ViewState') IS NOT NULL IF EXISTS (SELECT 1 FROM sidata.ViewState WHERE Name = @SIChunk) BEGIN SELECT CONVERT(int, @SIChunkRows); RETURN; END;`n"
+    $key = @'
+IF OBJECT_ID(N'sidata.ViewState') IS NOT NULL
+BEGIN
+    IF @SIChunkDone <> N'' DELETE FROM sidata.ViewState WHERE Name = @SIChunkDone;
+    ELSE DELETE TOP (1000) FROM sidata.ViewState WITH (ROWLOCK, READPAST) WHERE Name LIKE N'once:%' AND UpdatedAt < DATEADD(hour, -24, SYSUTCDATETIME());
+    INSERT sidata.ViewState (Name, Value) VALUES (@SIChunk, N'1');
+END;
+COMMIT;
+'@
+    $commits = [regex]::Matches($Sql, '\bCOMMIT;').Count
+    if ($commits -eq 1 -and [regex]::Matches($Sql, '\bBEGIN TRAN;').Count -eq 1) { return ($head + $Sql.Replace('COMMIT;', $key)) }
+    if ($commits -eq 0 -and $Sql -notmatch '\bBEGIN TRAN\b' -and [regex]::Matches($Sql, 'SELECT @@ROWCOUNT;').Count -eq 1) {
+        return ($head + "SET XACT_ABORT ON;`nBEGIN TRAN;`n" + $Sql.Replace('SELECT @@ROWCOUNT;', "DECLARE @SIn int = @@ROWCOUNT;`n" + $key + "`nSELECT @SIn;"))
+    }
+    ''
+}
+
+# A TEXT THAT IS LONGER THAN ITS COLUMN. The insert statements read their rows with OPENJSON ... WITH (Name nvarchar(n)): a text
+# of more than n characters is CUT there after n, without an error. The row is stored, so the load goes on; what is not stored whole is
+# counted per column (never the value) and said, and a report whose KEYS are among them can't be compared with its last result.
+# The keys: what the lifecycle, the connectors and the exemptions know a finding by.
+$script:SIDataKeyColumns = @('AssetKey', 'RaAssetId', 'RaFindingKey', 'ConfigurationId', 'Cve', 'ReportName')
+$script:SIDataTooLongRx = @{}
+
+function Measure-SIDataTooLong {
+    <#
+        PURE. The texts of -Items (the JSON objects a write sends) that are longer than the column -Sql reads them into. The
+        columns and their sizes are read from the statement itself (its OPENJSON ... WITH list), so there is no second list.
+        Returns @{ Columns = @{ 'Severity|30' = <how many> }; KeyReports = <the reports of the rows whose key is among them> }.
+    #>
+    param([Parameter(Mandatory)][string]$Sql, [AllowNull()][AllowEmptyCollection()][string[]]$Items = @())
+    $out = @{ Columns = @{}; KeyReports = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase) }
+    if (-not $script:SIDataTooLongRx.ContainsKey($Sql)) {
+        $size = @{}; $at = $Sql.IndexOf('WITH ('); $end = $(if ($at -ge 0) { $Sql.IndexOf(') j;', $at) } else { -1 })
+        if ($end -gt $at) { foreach ($m in [regex]::Matches($Sql.Substring($at, $end - $at + 1), '(?<=[(,]\s*)(\w+)\s+n?varchar\((\d+)\)')) { $size[$m.Groups[1].Value] = [int]$m.Groups[2].Value } }
+        $rx = $null
+        if ($size.Count) {
+            # a quoted name in a row's own detail is written \"name\" there, so only the row's own fields match
+            $one = @(foreach ($g in ($size.Keys | Group-Object { $size[$_] })) { '(?<c>' + ((@($g.Group) | Sort-Object) -join '|') + ')":"(?>(?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u]){' + ([int]$g.Name + 1) + '})' })
+            $rx = [regex]::new('"(?:' + ($one -join '|') + ')', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+        }
+        $script:SIDataTooLongRx[$Sql] = @{ Rx = $rx; Size = $size }
+    }
+    $k = $script:SIDataTooLongRx[$Sql]
+    if ($null -eq $k.Rx) { return $out }
+    foreach ($it in $Items) {
+        if (-not $it) { continue }
+        # the row's own detail (most of the text) is cut out first: '","' can't stand inside a JSON text, so it is where the detail ends
+        $s = $it
+        foreach ($big in '"DetailJson":"', '"RowJson":"') {
+            $a = $s.IndexOf($big, [System.StringComparison]::Ordinal); if ($a -lt 0) { continue }
+            $b = $s.IndexOf('","', $a + $big.Length - 1, [System.StringComparison]::Ordinal)
+            $s = $s.Substring(0, $a) + $(if ($b -ge 0) { $s.Substring($b + 2) } else { '' })
+        }
+        for ($m = $k.Rx.Match($s); $m.Success; $m = $m.NextMatch()) {
+            $c = $m.Groups['c'].Value
+            $out.Columns[('{0}|{1}' -f $c, $k.Size[$c])] = 1L + [long]$out.Columns[('{0}|{1}' -f $c, $k.Size[$c])]
+            if ($script:SIDataKeyColumns -contains $c) {
+                $rn = [regex]::Match($it, '"ReportName":("(?:[^"\\]|\\.)*")')
+                if ($rn.Success) { [void]$out.KeyReports.Add([string](ConvertFrom-Json -InputObject $rn.Groups[1].Value)) }
+            }
+        }
+    }
+    $out
+}
+
+function Format-SIDataTooLong {
+    <# PURE. Measure-SIDataTooLong's columns as one plain sentence, '' when every text fitted. -KeysOnly: the keys among them. #>
+    param([AllowNull()][System.Collections.IDictionary]$Columns, [switch]$KeysOnly)
+    if ($null -eq $Columns) { return '' }
+    $t = @(foreach ($k in @($Columns.Keys | Sort-Object)) {
+        $c, $max = ([string]$k) -split '\|', 2
+        if ([long]$Columns[$k] -le 0 -or ($KeysOnly -and $script:SIDataKeyColumns -notcontains $c)) { continue }
+        '{0} {1} time(s) (room for {2} characters)' -f $c, [long]$Columns[$k], $max
+    })
+    if ($t.Count -eq 0) { return '' }
+    'some values are too long for their column in the database and are not stored whole: ' + ($t -join ', ')
+}
+
+function Get-SIDataTooLongAdvice {
+    <# PURE. What a person can do about a report that stays not verified because of a too long key (said once it lasts too long). #>
+    param([AllowNull()][AllowEmptyString()][string]$Code = '')
+    'In a report of your own, make that value shorter in its query. In a report that comes with SecurityInsight you can''t change it: SecurityInsight support has to. ' +
+    ('Support hears it by itself from the heartbeat of this installation (code {0}) and opens a ticket. If this installation sends no heartbeat, send this line to support.' -f $(if ($Code) { $Code } else { 'si-ra-0920' }))
+}
+
+function Set-SIDataTooLongHold {
+    <#
+        The data sync's side of it (a collection loaded from Log Analytics): the reports whose keys did not fit are marked in this
+        collection as not verified ('cut-unverified', the mark Risk Analysis gives a report it could not compare): the closes read
+        it, so a finding that is missing from such a report is not taken as gone. A mark that can't be stored fails the load.
+        HeldRuns: how many collections in a row (the one before this must carry the same mark). Returns @{ Report; HeldRuns } per report.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$CollectionTime, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Reports, [Parameter(Mandatory)][string]$Why)
+    foreach ($r in $Reports) {
+        if (-not "$r".Trim() -or $r.Length -gt 256) { continue }
+        $n = [int](& $Invoke @'
+SET XACT_ABORT ON;
+DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
+BEGIN TRAN;
+DECLARE @before datetime2(3) = (SELECT MAX(CollectionTime) FROM sidata.Collection WHERE Kind = N'Detailed' AND CollectionTime < @t);
+DECLARE @runs int = 1 + ISNULL((SELECT ISNULL(HeldRuns, 1) FROM sidata.RaReportStatus WHERE CollectionTime = @before AND Grain = N'Detailed' AND ReportName = @ReportName AND HoldKind = N'cut-unverified'), 0);
+DELETE FROM sidata.RaReportStatus WHERE CollectionTime = @t AND Grain = N'Detailed' AND ReportName = @ReportName;
+INSERT sidata.RaReportStatus (CollectionTime, Grain, ReportName, State, Reason, HoldKind, HeldRuns) VALUES (@t, N'Detailed', @ReportName, N'Unverified', LEFT(@Why, 2000), N'cut-unverified', @runs);
+COMMIT;
+SELECT @runs;
+'@ @{ CollectionTime = $CollectionTime; ReportName = $r; Why = $Why } 'scalar')
+        if ($n -lt 1) { throw ("the report '{0}' could not be marked as not verified" -f $r) }
+        [pscustomobject]@{ Report = $r; HeldRuns = $n }
+    }
+}
+
 function Write-SIDataJsonRows {
     <#
         Sends JSON object texts in chunks through one OPENJSON statement (-Sql reads @j and returns the rows it wrote).
@@ -3548,6 +3723,7 @@ function Write-SIDataJsonRows {
     $total = 0L
     $target = [long]2000000; if ($ChunkChars -and $ChunkChars.Value -gt 0) { $target = [long]$ChunkChars.Value }
     $i = 0
+    $onceSql = Get-SIDataChunkOnceSql -Sql $Sql; $key = 'once:' + [guid]::NewGuid().ToString('n'); $chunkNo = 0
     # the database's own load paces the chunks (SI-SqlPacing.ps1): a pause and a smaller chunk only while it is saturated;
     # every item is still written, in the same order
     $paced = [bool](Get-Command -Name Invoke-SISqlPacing -ErrorAction SilentlyContinue); $lastMs = 0L
@@ -3558,7 +3734,11 @@ function Write-SIDataJsonRows {
         while ($i -lt $Items.Count -and ($take.Count -eq 0 -or ($len + $Items[$i].Length + 1) -le $target)) { $take.Add($Items[$i]); $len += $Items[$i].Length + 1; $i++ }
         $p = @{}; foreach ($k in $Params.Keys) { $p[$k] = $Params[$k] }; $p['j'] = '[' + ($take -join ',') + ']'
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $n = [long](& $Invoke $Sql $p 'scalar')
+        $chunkNo++
+        if ($onceSql) { $p['SIChunk'] = '{0}:{1}' -f $key, $chunkNo; $p['SIChunkRows'] = $take.Count; $p['SIChunkDone'] = $(if ($chunkNo -gt 1) { '{0}:{1}' -f $key, ($chunkNo - 1) } else { '' }) }
+        # the batch is named; the database's own error stays inside (who asks whether it may be tried again reads it there)
+        try { $n = [long](& $Invoke $(if ($onceSql) { $onceSql } else { $Sql }) $p 'scalar') }
+        catch { throw (New-Object System.Exception(('{0}: batch {1} ({2} row(s)) was not written: {3}' -f $What, $chunkNo, $take.Count, $_.Exception.Message), $_.Exception)) }
         $sw.Stop(); $lastMs = $sw.ElapsedMilliseconds
         if ($n -ne $take.Count) { throw ("{0}: a chunk of {1} wrote {2} -- the load stops; nothing of this collection is shown until a full load succeeds." -f $What, $take.Count, $n) }
         $total += $n
@@ -3660,7 +3840,11 @@ function Invoke-SIDataRetention {
     <#
         Purges collections taken before the cutoff (and loads that died outside the look-back window), then runs no
         collection refers to and CIs not seen since the cutoff that no remaining finding refers to. sidata only.
-        Returns @{ Cutoff; Collections; Findings; Recommendations; Runs; Assets; Identifiers }.
+        The newest whole collection stays, however old it is, and so does everything that was seen in it.
+        A kind that is no longer collected keeps its newest whole collection and what that names, but does not hold back the rest
+        (PausedKinds: Kind, CollectionTime, NewestTime).
+        One that can't be removed is left out (NotRemoved: CollectionId, CollectionTime, Why) and the others are removed.
+        Returns @{ Cutoff; Collections; Findings; Recommendations; Runs; Assets; Identifiers; NotRemoved; PausedKinds }.
     #>
     # -StopNow (3.1.68 part 2, the data sync's idle mode): asked before every collection and between its tables; a stop leaves the
     # rest (a collection part way stays a target: the next pass goes on) -- '' = go on
@@ -3683,18 +3867,38 @@ function Invoke-SIDataRetention {
     $targets = @($targetsRaw)
     $batch = [long]5000
     # Paused (3.1.83): a delete SQL Server refused beside a paused index build -- the removal stopped there, the rows stay
-    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; Stopped = ''; Paused = ''; DeferredKept = $deferredKept }
+    $sum = [ordered]@{ Cutoff = $cutoff; Collections = 0; Findings = 0L; Recommendations = 0L; Runs = 0L; Assets = 0L; Identifiers = 0L; Tags = 0L; Evidence = 0L; Stopped = ''; Paused = ''; DeferredKept = $deferredKept; NotRemoved = @(); PausedKinds = @() }
     $ask = { if (-not $StopNow) { return '' }; $w = ''; try { $w = [string](& $StopNow) } catch { $w = 'stop' }; $w }
     foreach ($t in $targets) {
         if ($null -eq $t) { continue }
         $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
-        $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch) -StopNow $StopNow -PinnedMinutes $PinnedMinutes -PinUntil $pinRef
+        $r = $null
+        try { $r = Remove-SIDataCollection -Invoke $Invoke -CollectionId ([int]$t['CollectionId']) -BatchSize ([ref]$batch) -StopNow $StopNow -PinnedMinutes $PinnedMinutes -PinUntil $pinRef }
+        catch {
+            # one that can't be removed never holds up the others; it is named, and the next pass tries it again
+            $sum.NotRemoved += [pscustomobject]@{ CollectionId = [int]$t['CollectionId']; CollectionTime = $t['CollectionTime']; Why = [string]$_.Exception.Message }
+            continue
+        }
         if ($r.Stopped) { $sum.Stopped = $r.Stopped; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations; return [pscustomobject]$sum }
         if ($r.PSObject.Properties['Paused'] -and $r.Paused) { $sum.Paused = $r.Paused; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations; return [pscustomobject]$sum }
         $sum.Collections++; $sum.Findings += $r.Findings; $sum.Recommendations += $r.Recommendations
     }
     $w = & $ask; if ($w) { $sum.Stopped = $w; return [pscustomobject]$sum }
-    $cp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff) }
+    # what was seen in the newest whole collection belongs to it: while collecting stands still its assets are not removed as "not seen"
+    # (only a kind that is still collected, or all of them when nothing is: one that is switched off would hold the assets of every
+    # other kind for ever. A kind that is collected but never whole is not switched off)
+    $seenFrom = $cutoff
+    $whole = @(@(& $Invoke (Get-SIDataNewestWholeSql) @{} 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['CollectionTime'] -is [datetime] })
+    $goesOn = @($whole | Where-Object { [datetime]::SpecifyKind($_['CollectionTime'], [System.DateTimeKind]::Utc) -ge $cutoff }).Count -gt 0
+    foreach ($k in $whole) {
+        $kt = [datetime]::SpecifyKind($k['CollectionTime'], [System.DateTimeKind]::Utc)
+        if ($goesOn -and $k['NewestTime'] -is [datetime] -and [datetime]::SpecifyKind($k['NewestTime'], [System.DateTimeKind]::Utc) -lt $cutoff) {
+            $sum.PausedKinds += [pscustomobject]@{ Kind = [string]$k['Kind']; CollectionTime = $kt; NewestTime = $k['NewestTime'] }
+            continue
+        }
+        if ($kt -lt $seenFrom) { $seenFrom = $kt }
+    }
+    $cp = @{ Cutoff = (Format-SIDataSqlTime -Time $seenFrom) }
     # (each its own removal; one SQL Server refuses beside a paused index build stops the rest -- Paused; the next pass goes on)
     foreach ($o in @(@('Runs', 'Run'), @('Identifiers', 'AssetIdentifier'), @('Tags', 'AssetTag'), @('Assets', 'Asset'),
                       # #299: the correlation evidence past retention, then the id history of the CIs just purged
@@ -4909,7 +5113,9 @@ function Invoke-SIDataCollectionRetention {
         $rmState = @{ Batch = [long][Math]::Max(1L, $BatchSize); Range = @{}; Bound = @{} }
         if ($Pace) { $rmState['Pace'] = $Pace }
         $marked = New-Object System.Collections.Generic.List[object]
+        $stuck = New-Object System.Collections.Generic.List[string]
         foreach ($p in @($plan | Where-Object { $_.Action -in 'Retire', 'Finish' } | Sort-Object CollectionTime)) {
+          try {
             # #834 -MarkOnly: a collection marked already (Finish) is left as it is; a new one is only marked
             if ($MarkOnly -and $p.Action -ne 'Retire') { $marked.Add($p); continue }
             if ([datetime]::UtcNow -ge $deadline) { $out.Stopped = $true; break }
@@ -4950,6 +5156,10 @@ function Invoke-SIDataCollectionRetention {
             $out.TrustRemoved += $trustGone
             # ... and its result as it goes (the trend totals stay)
             try { & $Log 'INFO' ('collections : collection {0} ({1}, {2}): its findings are removed ({3} row(s)){4}; its totals for the trends stay' -f $prm.CollectionId, $p.Grain, $tText, (@($rm.Rows.Values) | Measure-Object -Sum).Sum, $(if ($trustGone -gt 0) { ', with its saved verdict on the source data' } else { '' })) } catch { }
+          } catch {
+            # one that can't be removed never holds up the others: it is named, and the next run tries it again
+            $stuck.Add(('collection {0} ({1}, {2}): {3}' -f $p.CollectionId, $p.Grain, (Format-SIDataSqlTime -Time $p.CollectionTime), $_.Exception.Message))
+          }
         }
         # #1228: verdicts whose collection is gone (left from before this clean-up removed them, or of a collection another
         # clean-up removed) -- older than the oldest kept collection of their grain, a bounded number per call. Only by the
@@ -4968,11 +5178,16 @@ function Invoke-SIDataCollectionRetention {
             $out.Text = if ($marked.Count -eq 0) { 'nothing older to remove' }
                         else { [string]::Format($inv, '{0} older or abandoned collection(s) are marked removed{1} -- never shown again; their rows are removed {2}', $marked.Count, $(if ($newly -lt $marked.Count) { [string]::Format($inv, ' ({0} newly)', $newly) } else { '' }), $by) }
             if (@($out.Refused).Count) { $out.Text += [string]::Format($inv, '; {0} collection(s) were not marked: the database did not confirm newer complete collections', @($out.Refused).Count) }
-            & $Log 'INFO' ('collections : ' + $out.Text)
+            if ($stuck.Count) { $out.Status = 'failed'; $out.Error = ($stuck -join '; '); $out.Text += [string]::Format($inv, '; {0} collection(s) could not be marked and stay as they are ({1}) -- the next run tries again', $stuck.Count, $out.Error) }
+            & $Log $(if ($stuck.Count) { 'WARN' } else { 'INFO' }) ('collections : ' + $out.Text)
             return [pscustomobject]$out
         }
         $out.Text = Format-SIDataRetentionText -Result ([pscustomobject]$out)
-        & $Log $(if (@($out.Removed).Count) { 'OK' } else { 'INFO' }) ('collections : ' + $out.Text)
+        if ($stuck.Count) {
+            $out.Status = 'failed'; $out.Error = ($stuck -join '; ')
+            $out.Text += [string]::Format([Globalization.CultureInfo]::InvariantCulture, ' {0} collection(s) could not be removed this run ({1}) -- nothing current is affected; the next run tries again.', $stuck.Count, $out.Error)
+        }
+        & $Log $(if ($stuck.Count) { 'WARN' } elseif (@($out.Removed).Count) { 'OK' } else { 'INFO' }) ('collections : ' + $out.Text)
     } catch {
         $out.Status = 'failed'; $out.Error = $_.Exception.Message
         $out.Text = ('the older collections were not removed this run ({0}) -- nothing current is affected; the next run tries again' -f $_.Exception.Message)

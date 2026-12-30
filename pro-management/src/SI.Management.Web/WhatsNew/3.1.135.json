@@ -1,0 +1,29 @@
+{
+  "version": "3.1.135",
+  "date": "2026-12-30",
+  "type": "fix-only",
+  "summary": "Nothing is called solved or gone when we could not see it, setup says what is not finished, and a mail comes once.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Solved only when it is solved",
+      "text": "When a source did not answer or gave only a part, findings, tickets and assets stay as they were, and the run names the source. A finding that your own list hides says so."
+    },
+    {
+      "title": "Setup and updates say what is not finished",
+      "text": "Setup names what is missing and how to go on. A new installation has its own ticket list from the first run. You get a mail when updates stand still for a week."
+    },
+    {
+      "title": "What to look at after the update",
+      "text": "Your own exemption can wait for a second person, and tickets of findings that were solved earlier can close in one go. Read the release notes before the update."
+    },
+    {
+      "title": "A mail comes once",
+      "text": "A mail that was sent is not sent again, and one refused address no longer stops the others. The email settings page lists what was not sent and why."
+    },
+    {
+      "title": "Reports say what is not known",
+      "text": "A role, a permission, a tier or an exposure that is not known is named. Pages say so when a run was held back. Some findings are new or weigh more, some close because a report changed."
+    }
+  ]
+}

@@ -13,6 +13,7 @@
     read back whole, and the block run twice changes nothing.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $script:SqlText = [IO.File]::ReadAllText([IO.Path]::Combine($script:SIRoot, 'sql', 'si-pro-settings.sql'))

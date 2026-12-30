@@ -467,7 +467,7 @@ Describe 'the Risk Analysis job goes up one size band after a report ran out of 
 }
 
 # On demand only (owner rule: the 100,000-record measurements carry the tag Scale and no gate runs them).
-Describe 'MEASURED: a run of reports each with its own ~100,000-row lookup' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'MEASURED: a run of reports each with its own ~100,000-row lookup' -Tag 'Scale' {
     It 'the memory held after 20 reports stays at about two lookups' {
         Reset-State
         $script:RowsPer = 100000
@@ -477,4 +477,4 @@ Describe 'MEASURED: a run of reports each with its own ~100,000-row lookup' -Tag
         Write-Host ('managed memory after 20 reports: {0:N0} MB' -f ([GC]::GetTotalMemory($true) / 1MB))
         $script:RowsPer = 2000
     }
-}
+} }

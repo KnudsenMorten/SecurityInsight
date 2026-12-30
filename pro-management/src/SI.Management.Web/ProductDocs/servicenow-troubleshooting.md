@@ -29,7 +29,7 @@ step's log, and (for a batch) in `u_si_reason` of the staging status table. Each
 | `ServiceNow refused the request (403): it says the user needs the role ...` | ServiceNow named the missing role | Grant that role (see [Roles of the integration user](servicenow-setup#roles-of-the-integration-user)) |
 | `ServiceNow refused the request (403): this user may not do it` | ServiceNow named no role: an access rule (ACL) of the instance refuses the table named after "ServiceNow said" | Grant the role SecurityInsight usually needs (named in the message) or an ACL that gives the same access. When it is `sys_db_object` / `sys_dictionary`, SecurityInsight checks the staging table itself and sends anyway; only the column check is left out (a warning) |
 | `the integration user was refused` | 401 or 403 on a call | Check the credential and the table's access rules |
-| `The ServiceNow connector is part of SecurityInsight Pro` / `the ServiceNow hand-off is part of SecurityInsight Pro` | The license does not include it | Nothing is sent |
+| `The ServiceNow connector is part of SecurityInsight Pro` / `the ServiceNow hand-off is part of SecurityInsight Pro` | The licence does not include it | Nothing is sent |
 
 ### Staging tables
 

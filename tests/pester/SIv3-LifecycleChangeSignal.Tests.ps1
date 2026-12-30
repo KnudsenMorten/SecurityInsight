@@ -15,6 +15,7 @@
     Runs on the Azure test runner (TEST_SQL_*: _SITestSql.ps1).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }
@@ -226,7 +227,7 @@ Describe 'every lifecycle write path sets the mark exactly when a read column ch
 }
 
 # ON DEMAND ONLY (tag Scale, owner 2026-10-11: no gate runs a scale measurement): run with -Tag Scale when the owner asks
-Describe 'the marks'' cost at a large install''s size: the lifecycle statement itself, marks off and on (real SQL)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the marks'' cost at a large install''s size: the lifecycle statement itself, marks off and on (real SQL)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:CDb = 'si_test_lccost_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         $m = New-Object System.Data.SqlClient.SqlConnection "Server=$($env:SI_TEST_LOCALSQL);Database=master;$($env:SI_TEST_SQL_AUTH);Connection Timeout=30"
@@ -285,4 +286,4 @@ INSERT sidata.CiFindingLifecycleStage (Kind, OwnerKey, FindingKey, CiId, Severit
         $seen = 'UPDATE s SET LastSeen = @t, LastSnapshot = @t, AbsentRuns = 0'
         $on.Substring($on.IndexOf($seen), 400) | Should -Be $off.Substring($off.IndexOf($seen), 400) -Because 'the every-run update of LastSeen is the statement of before, marks on or off'
     }
-}
+} }

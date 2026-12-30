@@ -186,15 +186,15 @@ function Get-SIPartitionMoveStateSql {
 SET NOCOUNT ON;
 DECLARE @ps int = (SELECT data_space_id FROM sys.partition_schemes WHERE name = N'PS_SICollection');
 DECLARE @lv int = OBJECT_ID(@Live, N'U'), @cpy int = OBJECT_ID(N'sidata.' + @Copy, N'U'), @odt int = OBJECT_ID(N'sidata.' + @Old, N'U');
-DECLARE @st nvarchar(32) = NULL, @sw datetime2(0) = NULL, @ck datetime2(0) = NULL;
+DECLARE @st nvarchar(32) = NULL, @sw datetime2(0) = NULL, @ck datetime2(0) = NULL, @up datetime2(0) = NULL, @nt nvarchar(1000) = NULL;
 IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NOT NULL
-    SELECT @st = State, @sw = SwappedAt, @ck = CheckedAt FROM sidata.PartitionMove WHERE TableName = @Name;
+    SELECT @st = State, @sw = SwappedAt, @ck = CheckedAt, @up = UpdatedAt, @nt = Note FROM sidata.PartitionMove WHERE TableName = @Name;
 SELECT CASE WHEN @ps IS NULL OR OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL OR OBJECT_ID(N'sidata.PartitionMoveTouched', N'U') IS NULL THEN 0 ELSE 1 END AS Ready,
        CASE WHEN @lv IS NULL THEN 0 ELSE 1 END AS Live,
        CASE WHEN @lv IS NOT NULL AND @ps IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @lv AND is_hypothetical = 0 AND data_space_id <> @ps) THEN 1 ELSE 0 END AS Partitioned,
        CASE WHEN @cpy IS NULL THEN 0 ELSE 1 END AS CopyExists,
        CASE WHEN @odt IS NULL THEN 0 ELSE 1 END AS OldExists,
-       @st AS State, @sw AS SwappedAt, @ck AS CheckedAt;
+       @st AS State, @sw AS SwappedAt, @ck AS CheckedAt, @up AS UpdatedAt, @nt AS Note;
 '@
 }
 
@@ -966,8 +966,14 @@ function Invoke-SIProPartitionMoveTable {
         $inPlace = Test-SIPartitionInPlaceTable -Table $Table
         # (3.1.115 review 2 A-N1: 'waiting-space' too -- one index at a time needs far less room than the copy)
         $goInPlace = $inPlace -and $state -in 'gave-up', 'rebuilding', 'waiting-space' -and [int](Get-SIPartitionMoveValue $st 'OldExists') -ne 1
-        if ($state -in 'gave-up', 'check-differs' -and -not $goInPlace) {
-            $res.State = $state; $res.Text = ('the move ended earlier: {0} -- nothing is done until support looks at it; old collections are removed a little at a time' -f $(if ($state -eq 'gave-up') { 'it gave up (runs changed the copied rows faster than it could finish)' } else { 'the check after the swap found differences, the old table is kept' }))
+        # a table whose check found a difference is checked again once a day (Get-SIPartitionWorkSql starts the job for it): the rows
+        # can be put right. Until then it says so and does nothing. An old table that a person removed ends it below
+        $up = Get-SIPartitionMoveValue $st 'UpdatedAt'
+        $again = $state -eq 'check-differs' -and [int](Get-SIPartitionMoveValue $st 'Partitioned') -eq 1 -and [int](Get-SIPartitionMoveValue $st 'OldExists') -eq 1 -and
+                 ($null -eq $up -or ([datetime]$up) -le $StartedUtc.ToUniversalTime().AddHours(-20))
+        $removed = $state -eq 'check-differs' -and [int](Get-SIPartitionMoveValue $st 'Partitioned') -eq 1 -and [int](Get-SIPartitionMoveValue $st 'OldExists') -ne 1
+        if ($state -in 'gave-up', 'check-differs' -and -not $goInPlace -and -not $again -and -not $removed) {
+            $res.State = $state; $res.Text = ('the move ended earlier: {0} -- nothing is done until support looks at it; old collections are removed a little at a time' -f $(if ($state -eq 'gave-up') { 'it gave up (runs changed the copied rows faster than it could finish)' } else { 'the check after the swap found differences, the old table is kept; it is checked again once a day' }))
             return $res
         }
         if ([int](Get-SIPartitionMoveValue $st 'Partitioned') -eq 1) {
@@ -978,14 +984,28 @@ function Invoke-SIProPartitionMoveTable {
                 Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'done' -Note 'the old table was dropped after the check passed'
                 $res.State = 'done'; $res.Text = 'moved; the old table was dropped (its check passed in an earlier window)'; return $res
             }
-            if ($state -eq 'swapped' -and ($null -eq $sw -or ([datetime]$sw) -lt $StartedUtc.ToUniversalTime().AddSeconds(-1))) {
-                $chk = Invoke-SIPartitionMoveCheck -Invoke $Invoke -Names $n -DeadlineUtc $DeadlineUtc -StopNow $stopNow
+            if ($again -or ($state -eq 'swapped' -and ($null -eq $sw -or ([datetime]$sw) -lt $StartedUtc.ToUniversalTime().AddSeconds(-1)))) {
+                $chk = $null
+                $was = @{}; if ($again) { $was = @{ Differed = $true; DifferedNote = [string](Get-SIPartitionMoveValue $st 'Note') } }
+                try { $chk = Invoke-SIPartitionMoveCheck -Invoke $Invoke -Names $n -DeadlineUtc $DeadlineUtc -StopNow $stopNow @was }
+                catch {
+                    if (-not $again) { throw }
+                    # not read = not the same: the difference that was found stays with its note (it names the collection), asked again a day later
+                    $why = ('the check after the swap found differences, and it could not be made again ({0}) -- the old table {1} is kept' -f $_.Exception.Message, $n.Old)
+                    Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'check-differs' -Note ([string](Get-SIPartitionMoveValue $st 'Note'))
+                    $res.State = 'check-differs'; $res.Text = ('WARNING: ' + $why); return $res
+                }
                 if ($chk.Outcome -eq 'same') {
                     Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'checked' -Checked -Note 'every complete, kept collection has the same rows and values as in the old table -- the old table is dropped in a later window'
                     $res.State = 'checked'; $res.Text = 'moved; the check passed (rows and checksums) -- the old table is dropped in a later window'; return $res
                 }
-                if ($chk.Outcome -eq 'stopped') { $res.State = 'swapped'; $res.StopWhy = $chk.Detail; $res.Text = ('moved; the check goes on in the next window ({0})' -f $chk.Detail); return $res }
-                # review item 7: a TERMINAL state -- the work query skips it (no restart every wake-up), support is told
+                if ($chk.Outcome -eq 'not-comparable') {
+                    $why = Get-SIPartitionMoveNotComparableText -Names $n -What $chk.Detail
+                    Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'check-differs' -Note $why
+                    $res.State = 'check-differs'; $res.Text = ('WARNING: ' + $why); return $res
+                }
+                if ($chk.Outcome -eq 'stopped') { $res.State = $state; $res.StopWhy = $chk.Detail; $res.Text = ('moved; the check goes on in the next window ({0})' -f $chk.Detail); return $res }
+                # review item 7: the work query skips this state (no restart every wake-up) but for one check a day; support is told
                 $why = [string]::Format($inv, 'the check after the swap found {0} -- the old table {1} is kept until support looks at it', $chk.Detail, $n.Old)
                 Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'check-differs' -Note $why
                 $res.State = 'check-differs'; $res.Text = ('WARNING: ' + $why); return $res
@@ -1132,7 +1152,7 @@ function Invoke-SIProPartitionMoveTable {
         # ---- 3b. VERIFY every collection copied by count: rows AND checksum, range by range (data quality) ----
         $cnt = Read-SIPartitionMoveCounts -Invoke $Invoke -Names $n -DeadlineUtc $DeadlineUtc -StopNow $stopNow
         $plan = Get-SIPartitionMovePlan -Rows $cnt.Rows -Incomplete:$cnt.Incomplete
-        $differ = 0
+        $differ = New-Object System.Collections.Generic.List[string]     # the collections found different
         foreach ($c in @($plan.Verify)) {
             if (& $stopNow) { break }
             $cmp = Invoke-SIPartitionMoveCompare -Invoke $Invoke -A $n.Table -B $n.Copy -Key $key -Columns $cols -CollectionId ([string]$c) -DeadlineUtc $DeadlineUtc -StopNow $stopNow
@@ -1141,7 +1161,7 @@ function Invoke-SIProPartitionMoveTable {
                 $oldN = if ($oldRow) { [long](Get-SIPartitionMoveValue $oldRow 'Old') } else { [long]$cmp.Rows }
                 $null = & $Invoke (Get-SIPartitionMoveVerifiedSaveSql) @{ T = $Table; CollectionId = [string]$c; Rows = [string]$oldN } 'nonquery'
             } elseif ($cmp.Outcome -eq 'different') {
-                $differ++
+                $differ.Add([string]$c)
                 $null = & $Invoke (Get-SIPartitionMoveTouchSql -Names $n) @{ CollectionId = [string]$c } 'nonquery'
             } else { break }
         }
@@ -1153,7 +1173,7 @@ function Invoke-SIProPartitionMoveTable {
             # CONVERGENCE (review item 5): a window in which runs changed copied rows again (copied again at its start, or found
             # different when verified) counts; after SIPartitionGiveUpWindows of them in a row the move gives up and leaves no
             # copy, no trigger behind (said why). Also when this window was cut short.
-            $churn = ($resetsAtStart + $differ + @($plan.Reset).Count) -gt 0
+            $churn = ($resetsAtStart + $differ.Count + @($plan.Reset).Count) -gt 0
             $giveUp = {
                 param([string]$Note)
                 Set-SIPartitionMoveNote -Invoke $Invoke -Table $Table -State 'copying' -Note $Note -Attempt
@@ -1176,8 +1196,10 @@ function Invoke-SIProPartitionMoveTable {
             }
             $left = [Math]::Max(0L, [long]$plan.ScopeRows - [long]$plan.CopiedRows)
             $rate = if ($res.RowsPerSecond -gt 0) { [string]::Format($inv, '; {0:N0} rows a second this window, about {1:N0} min of copying left', $res.RowsPerSecond, [Math]::Ceiling(([double]$left / $res.RowsPerSecond) / 60.0)) } else { '' }
+            # a collection found different is marked changed, so it is among the ones to copy again too: each is counted once
+            $again = @(@(@($plan.Reset) | ForEach-Object { [string]$_ }) + @($differ.ToArray()) | Sort-Object -Unique).Count
             $res.Text = [string]::Format($inv, 'copying onto the collection partitions: {0:N0} of {1:N0} rows ({2:N0} this window{5}; {3} collection(s) still to copy, {7} to verify{4}) -- the next window goes on{6}; the install works on the old table meanwhile',
-                $plan.CopiedRows, $plan.ScopeRows, $moved, @($plan.Copy).Count, $(if (@($plan.Reset).Count -or $differ) { [string]::Format($inv, ', {0} of them changed by a run (or not the same values) after they were copied', @($plan.Reset).Count + $differ) } else { '' }), $rate,
+                $plan.CopiedRows, $plan.ScopeRows, $moved, @($plan.Copy).Count, $(if ($again) { [string]::Format($inv, ', {0} of them changed by a run (or not the same values) after they were copied', $again) } else { '' }), $rate,
                 $(if ($res.StopWhy) { ' (stopped: ' + $res.StopWhy + ')' } else { '' }), @($plan.Verify).Count)
             if ($churn) {
                 & $giveUp $res.Text
@@ -1249,14 +1271,25 @@ function Invoke-SIProPartitionMoveTable {
     }
 }
 
+function Get-SIPartitionMoveNotComparableText {
+    <# PURE. A difference that nothing can settle any more: what happened, what a person looks at, and the step that ends it. #>
+    param([Parameter(Mandatory)]$Names, [string]$What = '')
+    ('the check after the swap found a difference{0}, and it can not be compared any more: the run it was in is no longer kept. The old table {1} is kept and nothing is removed. ' +
+     'To end it: 1. look in the web app whether the newest run is complete and its numbers are as you expect. 2. are they right, then your database administrator runs: DROP TABLE sidata.[{1}]. ' +
+     'It is seen within a day. Not sure: leave it, it only takes room, and ask support') -f $(if ($What) { ' in ' + $What } else { '' }), $Names.Old
+}
+
 function Invoke-SIPartitionMoveCheck {
     <#
         AFTER the swap (a later window): every complete, kept collection compared between the old table and the new one, rows
         AND checksums, range by range (Invoke-SIPartitionMoveCompare), bounded by -DeadlineUtc / -StopNow; what was checked is
         kept (sidata.PartitionMoveVerified '<table>#check'), so the next window goes on. Returns @{ Outcome (same | different |
-        stopped); Detail }.
+        not-comparable | stopped); Detail }.
+        A collection that differed is remembered ('<table>#differs'; -DifferedNote: the note of an earlier version names it) until
+        IT was compared again and is the same. -Differed: an earlier check found a difference. When such a collection is not kept
+        any more, or nothing at all could be compared, the answer is 'not-comparable', never 'same'.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Names, [datetime]$DeadlineUtc = [datetime]::MaxValue, [scriptblock]$StopNow)
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Names, [datetime]$DeadlineUtc = [datetime]::MaxValue, [scriptblock]$StopNow, [switch]$Differed, [string]$DifferedNote = '')
     $rows = { param($sql, $p) ConvertTo-SIPartitionMoveRows (& $Invoke $sql $p 'reader') }
     $tag = $Names.Table + '#check'
     $cols = & $rows (Get-SIPartitionMoveColumnsSql) @{ Obj = $Names.Live }
@@ -1265,14 +1298,29 @@ function Invoke-SIPartitionMoveCheck {
     $oldNames = [pscustomobject]@{ Table = $Names.Old; Copy = $Names.Table; Live = ('sidata.' + $Names.Old) }
     $ids = @(ConvertTo-SIPartitionMoveRows (& $Invoke (Get-SIPartitionMoveIdsSql -Names $oldNames) @{} 'reader') | Where-Object { [int](Get-SIPartitionMoveValue $_ 'Kept') -eq 1 -and [int](Get-SIPartitionMoveValue $_ 'Complete') -eq 1 })
     $done = @(& $rows "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMoveVerified', N'U') IS NULL SELECT CAST(NULL AS int) AS CollectionId WHERE 1 = 0; ELSE SELECT CollectionId FROM sidata.PartitionMoveVerified WHERE TableName = @T;" @{ T = $tag } | ForEach-Object { [int](Get-SIPartitionMoveValue $_ 'CollectionId') })
+    $badTag = $Names.Table + '#differs'
+    $bad = New-Object 'System.Collections.Generic.HashSet[int]'
+    if ($Differed) {
+        foreach ($b in @(& $rows "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMoveVerified', N'U') IS NULL SELECT CAST(NULL AS int) AS CollectionId WHERE 1 = 0; ELSE SELECT CollectionId FROM sidata.PartitionMoveVerified WHERE TableName = @T;" @{ T = $badTag })) { [void]$bad.Add([int](Get-SIPartitionMoveValue $b 'CollectionId')) }
+        foreach ($m in [regex]::Matches($DifferedNote, 'collection (\d+)')) { [void]$bad.Add([int]$m.Groups[1].Value) }
+    }
+    $compared = 0
     foreach ($i in $ids) {
         $c = [int](Get-SIPartitionMoveValue $i 'CollectionId')
-        if ($done -contains $c) { continue }
+        if ($done -contains $c -and -not $bad.Contains($c)) { $compared++; continue }
         $cmp = Invoke-SIPartitionMoveCompare -Invoke $Invoke -A $Names.Old -B $Names.Table -Key $key -Columns $cols -CollectionId ([string]$c) -DeadlineUtc $DeadlineUtc -StopNow $StopNow
         if ($cmp.Outcome -eq 'stopped') { return [pscustomobject]@{ Outcome = 'stopped'; Detail = $cmp.Detail } }
-        if ($cmp.Outcome -eq 'different') { return [pscustomobject]@{ Outcome = 'different'; Detail = ('collection {0}: {1}' -f $c, $cmp.Detail) } }
+        if ($cmp.Outcome -eq 'different') {
+            $null = & $Invoke (Get-SIPartitionMoveVerifiedSaveSql) @{ T = $badTag; CollectionId = [string]$c; Rows = '0' } 'nonquery'
+            # the others that differed before are named too: the note never loses one
+            $others = @($bad | Where-Object { $_ -ne $c } | Sort-Object | ForEach-Object { 'collection {0}' -f $_ })
+            return [pscustomobject]@{ Outcome = 'different'; Detail = ('collection {0}: {1}{2}' -f $c, $cmp.Detail, $(if ($others.Count) { ' (and earlier: ' + ($others -join ', ') + ')' } else { '' })) }
+        }
         $null = & $Invoke (Get-SIPartitionMoveVerifiedSaveSql) @{ T = $tag; CollectionId = [string]$c; Rows = [string]$cmp.Rows } 'nonquery'
+        if ($bad.Remove($c)) { $null = & $Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMoveVerified', N'U') IS NOT NULL DELETE FROM sidata.PartitionMoveVerified WHERE TableName = @T AND CollectionId = CONVERT(int, @CollectionId);" @{ T = $badTag; CollectionId = [string]$c } 'nonquery' }
+        $compared++
     }
+    if ($Differed -and ($bad.Count -gt 0 -or $compared -eq 0)) { return [pscustomobject]@{ Outcome = 'not-comparable'; Detail = (@($bad | Sort-Object | ForEach-Object { 'collection {0}' -f $_ }) -join ', ') } }
     [pscustomobject]@{ Outcome = 'same'; Detail = '' }
 }
 
@@ -1304,8 +1352,10 @@ function Invoke-SIPartitionMoveCheck {
 # =====================================================================================================================
 $script:SIPartitionInPlace = @{ Tables = @('Finding'); Mark = '(inplace)'; AfterWindows = 3; SliceMinutes = 5; LockMs = 30000; Editions = @(3, 5, 8)
                                 # the clustered key of a table with a filtered index cannot be RESUMABLE (SQL Server refuses it): it is rebuilt ONLINE in one go,
-                                # started only in a window with time for it at this rate (MB of the table a minute, an S2-class database's pace), at least MinOneGoMinutes
-                                OneGoMbPerMinute = 150; MinOneGoMinutes = 10
+                                # started only in a window with time for it, at least MinOneGoMinutes. The FIRST GUESS of the pace (MB of the table, its
+                                # long texts included, a minute) follows the size of the database: measured are S2 (32, over a whole build) and P2 (363, the
+                                # lowest of its builds); Get-SIPartitionInPlaceFirstRate derives the others from these two, never above P2's
+                                OneGoMbPerMinute = 32; OneGoTopMbPerMinute = 363; MinOneGoMinutes = 10
                                 # Invardia's condition for #1777 (2026-12-23): no slice STARTS while a run goes or within GapMinutes after
                                 # one ended (cfg.FlowRun, the run record the run gate reads; a run whose heartbeat is older than
                                 # StaleMinutes is a runner that stopped, as the gate says); not readable = no start
@@ -1359,6 +1409,48 @@ function Get-SIPartitionInPlaceGapDecision {
     }
     $r.Start = $fits -or ($null -eq $r.NextUtc)
     $r
+}
+
+function Get-SIPartitionInPlaceLongestGap {
+    <# PURE. The longest time in minutes between two starts of the updater (-Cron: its timer, 5 fields, UTC) in the week from -NowUtc;
+       $null = not known (no timer, or not two starts in the week). A rebuild that cannot pause and needs longer never ends between two. #>
+    param([AllowEmptyString()][AllowNull()][string]$Cron, [Parameter(Mandatory)][datetime]$NowUtc)
+    if (-not "$Cron".Trim()) { return $null }
+    $prev = Get-SIHeartbeatCronNext -Cron $Cron -NowUtc $NowUtc.ToUniversalTime()
+    if ($null -eq $prev) { return $null }
+    $most = $null; $end = $NowUtc.ToUniversalTime().AddDays(7)
+    # (every start of the whole week: a timer that starts often on working days still has its long weekend)
+    for ($i = 0; $i -le 10080 -and $prev -le $end; $i++) {
+        $next = Get-SIHeartbeatCronNext -Cron $Cron -NowUtc $prev
+        if ($null -eq $next) { return $null }
+        $m = ($next - $prev).TotalMinutes
+        if ($null -eq $most -or $m -gt $most) { $most = $m }
+        $prev = $next
+    }
+    if ($null -eq $most) { return $null }
+    [int][Math]::Floor($most)
+}
+
+function Get-SIPartitionInPlaceSizeSql {
+    <# The size of the database the rebuild runs in (its service objective, S2, P2, GP_Gen5_2 ...); NULL where there is none. #>
+    "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective') AS nvarchar(64)) AS OneGoSize;"
+}
+
+function Get-SIPartitionInPlaceFirstRate {
+    <#
+        PURE. The first guess of a one-go rebuild's pace on a database of -Size (its service objective), used until one is measured
+        there. Returns @{ Rate (MB a minute); Measured ($true only for the two sizes a whole build was measured on) }.
+        Standard: S2's pace by its DTU; Premium: P2's by its DTU; vCore: half of what as many Standard DTU would give (1 vCore = 100),
+        a serverless one half of that again, it may run smaller than its limit; a pool or anything not known: S2's. Never faster than P2.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Size)
+    $C = $script:SIPartitionInPlace
+    $s = "$Size".Trim().ToUpperInvariant(); $base = [double]$C.OneGoMbPerMinute; $top = [double]$C.OneGoTopMbPerMinute
+    $dtu = @{ BASIC = 5; S0 = 10; S1 = 20; S2 = 50; S3 = 100; S4 = 200; S6 = 400; S7 = 800; S9 = 1600; S12 = 3000; P1 = 125; P2 = 250; P4 = 500; P6 = 1000; P11 = 1750; P15 = 4000 }
+    $rate = $base
+    if ($dtu.ContainsKey($s)) { $rate = if ($s -like 'P*') { $top * $dtu[$s] / 250.0 } else { $base * $dtu[$s] / 50.0 } }
+    elseif ($s -match '^(GP|BC|HS)_(S_)?.*_(\d{1,3})$') { $rate = $base * [int]$Matches[3] * $(if ($Matches[2]) { 0.5 } else { 1.0 }) }
+    [pscustomobject]@{ Rate = [Math]::Max(1.0, [Math]::Min($top, $rate)); Measured = ($s -cin 'S2', 'P2') }
 }
 
 function Get-SIPartitionInPlaceGapSql {
@@ -1529,20 +1621,46 @@ function Invoke-SIPartitionOneGoStatement {
 
 function Get-SIPartitionInPlaceOneGoMinutes {
     <# PURE. 3.1.115 review A-S3: the minutes a ONE-GO rebuild of -Mb needs: at -MbPerMinute (measured on the move's earlier
-       one-go builds) with a quarter more, else at OneGoMbPerMinute (the first guess) with twice the time; at least
-       MinOneGoMinutes. #>
-    param([double]$Mb, $MbPerMinute = $null)
+       one-go builds) with a quarter more, else at the first guess for a database of -Size (Get-SIPartitionInPlaceFirstRate): with a
+       quarter more for a size that was measured, with twice the time for any other; at least MinOneGoMinutes. -NoMargin: at that pace
+       exactly, nothing more. #>
+    param([double]$Mb, $MbPerMinute = $null, [AllowEmptyString()][AllowNull()][string]$Size = '', [switch]$NoMargin)
     $C = $script:SIPartitionInPlace
     $measured = ($null -ne $MbPerMinute -and [double]$MbPerMinute -gt 0)
-    $rate = if ($measured) { [double]$MbPerMinute } else { [double]$C.OneGoMbPerMinute }
-    $f = if ($measured) { 1.25 } else { 2.0 }
+    $first = Get-SIPartitionInPlaceFirstRate -Size $Size
+    $rate = if ($measured) { [double]$MbPerMinute } else { [double]$first.Rate }
+    $f = if ($NoMargin) { 1.0 } elseif ($measured -or $first.Measured) { 1.25 } else { 2.0 }
     [int][Math]::Max([double]$C.MinOneGoMinutes, [Math]::Ceiling($f * [Math]::Max(0.0, $Mb) / $rate))
 }
 
 function Get-SIPartitionInPlaceRateReadSql {
     <# The pace the move's one-go builds measured in the last 7 days (KB a minute; NULL = none: the first guess counts again, so a
-       pace that was measured too low never keeps the move away for good): sidata.PartitionMove @Row's ScopeRows. #>
-    "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL SELECT CAST(NULL AS bigint) ELSE SELECT (SELECT TOP (1) ScopeRows FROM sidata.PartitionMove WHERE TableName = @Row AND UpdatedAt > DATEADD(day, -7, SYSUTCDATETIME()));"
+       pace that was measured too low never keeps the move away for good): sidata.PartitionMove @Row's ScopeRows. -Size (the
+       database's service objective): a pace whose note names ANOTHER size (Get-SIPartitionInPlaceRateNote) does not count -- the
+       database was made larger or smaller since. #>
+    param([AllowEmptyString()][AllowNull()][string]$Size = '')
+    $own = if ("$Size" -match '^[A-Za-z0-9_]{1,64}$') { "size=$Size; " } else { 'size=-; ' }
+    "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.PartitionMove', N'U') IS NULL SELECT CAST(NULL AS bigint) ELSE SELECT (SELECT TOP (1) ScopeRows FROM sidata.PartitionMove WHERE TableName = @Row AND UpdatedAt > DATEADD(day, -7, SYSUTCDATETIME()) AND (LEFT(ISNULL(Note, N''), 5) <> N'size=' OR LEFT(Note, $($own.Length - 1)) = N'$($own.TrimEnd())'));"
+}
+
+function Get-SIPartitionInPlaceRateNote {
+    <# PURE. How a pace was measured, the size of the database first: 'size=S2; PK_Finding: 33,000 MB in 1,020.0 min'. #>
+    param([AllowEmptyString()][AllowNull()][string]$Size, [string]$Index, [double]$Mb, [double]$Minutes, [bool]$Stopped)
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'size={0}; {1}: {2:N0} MB in {3:0.0} min{4}', $(if ("$Size" -match '^[A-Za-z0-9_]{1,64}$') { $Size } else { '-' }), $Index, $Mb, $Minutes, $(if ($Stopped) { ' -- stopped, not finished' } else { '' }))
+}
+
+function Get-SIPartitionInPlaceBuildPace {
+    <#
+        PURE. What a one-go build of -Mb that ran -Minutes says about the pace, in KB a minute; 0 = nothing. Finished = its MB over its
+        minutes. Stopped after 5 minutes or more = not finished in that time, so at best half of that: by its own time limit
+        (-TimedOut) always; for somebody who waits (-Cut) only when it had already run as long as its MB need at -AssumedRate (MB a
+        minute: what it was started with) -- one stopped earlier says nothing.
+    #>
+    param([double]$Mb, [double]$Minutes, [bool]$Done, [bool]$TimedOut, [bool]$Cut, [double]$AssumedRate)
+    if ($Done) { if ($Minutes -ge 0.5) { return ($Mb * 1024.0 / $Minutes) }; return 0.0 }
+    if ($Minutes -lt 5) { return 0.0 }
+    if ($TimedOut -or ($Cut -and $AssumedRate -gt 0 -and $Mb / $Minutes -lt $AssumedRate)) { return ($Mb * 1024.0 / $Minutes / 2.0) }
+    0.0
 }
 
 function Get-SIPartitionInPlaceRateSaveSql {
@@ -1729,7 +1847,7 @@ function Invoke-SIPartitionMoveInPlace {
         [string]::Format([Globalization.CultureInfo]::InvariantCulture, 'no room: {0} is not started ({1}) -- it waits until old collections free the room; a later window goes on', $Ix, $rm.Text)
     }
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    $track = [pscustomobject]@{ OnScheme = $false; Own = ''; Progressed = $false; Dropped = $false; Full = ''; Need = 0; OneGo = 0 }
+    $track = [pscustomobject]@{ OnScheme = $false; Own = ''; Progressed = $false; Dropped = $false; Full = ''; Need = 0; OneGo = 0; GapSeen = $false; LongestGap = $null }
     $out = { param($o, $d, $p = $null, $ev = 'error', $nextIn = -1)
         [pscustomobject]@{ Outcome = $o; Detail = $d; Built = $built.ToArray(); Percent = $p; Progress = $progress.ToArray(); Summary = $summary.Text
                            Event = $ev; NextMinutes = [int]$nextIn; OnScheme = $track.OnScheme; Own = $track.Own; Progressed = $track.Progressed; ColumnstoreDropped = $track.Dropped; Full = $track.Full; NeedMinutes = $track.Need; OneGoMinutes = $track.OneGo } }
@@ -1832,11 +1950,17 @@ function Invoke-SIPartitionMoveInPlace {
             }
             # 3.1.115 review A-S3: WHICH index starts. One that cannot pause (the clustered key beside a filtered index, a filtered
             # one, one that includes a document column) is rebuilt ONLINE in ONE GO -- started only when the window has the time it
-            # needs at the RATE MEASURED by the move's earlier one-go builds (OneGoMbPerMinute only as the first guess, with twice
-            # the margin). The clustered key goes first (nothing passes it); a nonclustered one-go that does not fit is passed by the
+            # needs at the RATE MEASURED by the move's earlier one-go builds on a database of this size (else the first guess for
+            # that size). The clustered key goes first (nothing passes it); a nonclustered one-go that does not fit is passed by the
             # next index that can start, so it never blocks every later one; none can start = the note names each and why.
             $hasFiltered = [bool](@($Indexes | Where-Object { $_ -and $_.Filter }).Count)
-            $rate = $null; try { $rv = & $Invoke (Get-SIPartitionInPlaceRateReadSql) @{ Row = $C.RateRow } 'scalar'; if ($null -ne $rv -and $rv -isnot [DBNull] -and [double]$rv -gt 0) { $rate = [double]$rv / 1024.0 } } catch { $rate = $null }
+            $size = ''; try { $sv = & $Invoke (Get-SIPartitionInPlaceSizeSql) @{} 'scalar'; if ($sv -is [string]) { $size = $sv.Trim() } } catch { $size = '' }
+            $rate = $null; try { $rv = & $Invoke (Get-SIPartitionInPlaceRateReadSql -Size $size) @{ Row = $C.RateRow } 'scalar'; if ($null -ne $rv -and $rv -isnot [DBNull] -and [double]$rv -gt 0) { $rate = [double]$rv / 1024.0 } } catch { $rate = $null }
+            $first = Get-SIPartitionInPlaceFirstRate -Size $size
+            $cron = ''; if ($OneGo -and $OneGo['UpdaterCron']) { try { $cron = [string](& $OneGo['UpdaterCron']) } catch { $cron = '' } }
+            # ($null = not known; the timer is looked at once a window: a week of it is many starts for one that starts every minute)
+            if (-not $track.GapSeen) { $track.GapSeen = $true; $track.LongestGap = Get-SIPartitionInPlaceLongestGap -Cron $cron -NowUtc ([datetime]::UtcNow) }
+            $longest = $track.LongestGap
             # a window too short for the next index: the next one that can be longer comes after this one and the gap after a run.
             # A window shorter than any build needs (the update's own step) says nothing about the idle windows: what is
             # recorded stays
@@ -1849,23 +1973,39 @@ function Invoke-SIPartitionMoveInPlace {
                 $r0 = Test-SIPartitionInPlaceResumable -Index $d0 -LobColumns $lob -HasFiltered:$hasFiltered
                 $mb0 = [double](Get-SIPartitionMoveValue $t 'Mb')
                 if (-not $r0) {
-                    $need = Get-SIPartitionInPlaceOneGoMinutes -Mb $mb0 -MbPerMinute $rate
+                    $need = Get-SIPartitionInPlaceOneGoMinutes -Mb $mb0 -MbPerMinute $rate -Size $size
+                    # longer than every time between two checks for updates: no window will ever be long enough, and that is said. What
+                    # keeps it away then: a pace measured AT THIS INSTALLATION (the quarter more included; it counts for 7 days, then one
+                    # try is free again), or the pace measured for this SIZE of database when it does not even fit without the quarter
+                    # more. When only that quarter does not fit it is tried once at the exact time, which gives a pace of its own. A guess
+                    # for a size nobody measured keeps nothing away: it is said, and it starts as before
+                    $never = ($null -ne $longest -and $need -gt [int]$longest)
+                    if ($never -and -not $rate -and $first.Measured) {
+                        $exact = Get-SIPartitionInPlaceOneGoMinutes -Mb $mb0 -Size $size -NoMargin
+                        if ($exact -le [int]$longest) { $need = $exact; $never = $false }
+                    }
+                    $neverText = if ($never) { [string]::Format($inv, 'the rebuild of {0} ({1:N0} MB) needs about {2} min in one go{3}, and the longest time between two checks for updates is {4} min: no window will ever be long enough for it on this database{5}. Older collections are removed as before', $nm, $mb0, $need, $(if ($rate) { '' } elseif ($first.Measured) { ' (the pace measured on a database of this size)' } else { ' (a first guess)' }), [int]$longest, $(if ($size) { ' (' + $size + ')' } else { '' })) } else { '' }
+                    if ($never -and ($rate -or $first.Measured)) {
+                        if ([int]$d0.Type -eq 1) { return (& $out 'waiting' $neverText $null 'gate' ([int]$C.HoldOffMinutes)) }
+                        if (-not $gapIn) { $gapIn = [int]$C.HoldOffMinutes }; $passed.Add($neverText); continue
+                    }
+                    if ($never) { $progress.Add(('partitions: {0}: in place: {1}' -f $Names.Table, $neverText)) }
                     if ($mins -lt $need) {
                         if (-not $track.Need) { $track.Need = [int]$need }
                         $why0 = [string]::Format($inv, '{0} ({1:N0} MB{2}) is rebuilt online in one go -- it cannot pause -- and needs a window of about {3} min ({4}); this one has {5} min left', $nm, $mb0, $(if ([int]$d0.Type -eq 1) { ', the clustered key' } else { '' }), $need,
-                                                  $(if ($rate) { [string]::Format($inv, '{0:N0} MB a minute, measured on its earlier one-go builds', $rate) } else { [string]::Format($inv, '{0} MB a minute, a first guess', [int]$C.OneGoMbPerMinute) }), $mins)
+                                                  $(if ($rate) { [string]::Format($inv, '{0:N0} MB a minute, measured on its earlier one-go builds', $rate) } else { [string]::Format($inv, '{0:N0} MB a minute, a first guess', $first.Rate) }), $mins)
                         if ([int]$d0.Type -eq 1) { return (& $out 'waiting' $why0 $null 'window' $later) }
                         $passed.Add($why0); continue
                     }
                     # 3.1.130 (#1912): every start of the updater stops it. It does not fit before the next one, but after a later one:
                     # it waits until then -- a day at most in all, and only when since when it waits can be kept
-                    $gap = if ($OneGo -and $OneGo['UpdaterCron']) { Get-SIPartitionInPlaceGapDecision -Cron ([string](& $OneGo['UpdaterCron'])) -NeedMinutes $need -NowUtc ([datetime]::UtcNow) } else { $null }
+                    $gap = if ($OneGo -and $OneGo['UpdaterCron']) { Get-SIPartitionInPlaceGapDecision -Cron $cron -NeedMinutes $need -NowUtc ([datetime]::UtcNow) } else { $null }
                     if ($gap -and -not $gap.Start) {
                         $since = $null; try { $since = & $SpaceInvoke (Get-SIPartitionInPlaceGapSql) @{ Gap = $C.GapRow; Wait = '1' } 'scalar' } catch { $since = $null }
                         if ($null -ne $since -and $since -isnot [DBNull] -and [int]$since -lt [int]$C.GapWaitMinutes) {
                             $why0 = [string]::Format($inv, 'the rebuild needs about {0} min in one go and waits until {1:yyyy-MM-dd HH:mm} UTC, so that the next check for updates does not interrupt it', $need, $gap.NextUtc)
                             if ([int]$d0.Type -eq 1) { return (& $out 'waiting' $why0 $null 'gate' $gap.Minutes) }
-                            $gapIn = [int]$gap.Minutes; $passed.Add($why0); continue
+                            $gapIn = $(if ($gapIn) { [Math]::Min($gapIn, [int]$gap.Minutes) } else { [int]$gap.Minutes }); $passed.Add($why0); continue
                         }
                     }
                 }
@@ -1922,14 +2062,15 @@ function Invoke-SIPartitionMoveInPlace {
                 if ($og.Stopped -eq 'the window''s time is used') { $lastErr = 'timeout: the window''s time is used; ' + $undone }
                 else { $cutAs = $(if ($og.Stopped -eq $C.UnreadText) { 'error' } else { 'cancelled' }); $cut = [string]::Format($inv, 'in place: the rebuild of {0} was stopped after {1:0.0} min ({2}); {3}; every row is as it was', $next, [Math]::Max(0.0, $sliceWatch.Elapsed.TotalMinutes - $undo / 60.0), $og.Stopped, $undone) }
             } elseif (-not $lastErr) { $built.Add($next) }
-            if (-not $res -and -not $cut) {
-                # THE RATE of this one-go build, kept for the next ones: done = its MB over its minutes; stopped by its time limit
-                # after a real try = it did not finish in that time, so at best half that pace (the next window needs more time)
+            if (-not $res) {
+                # THE RATE of this one-go build, kept for the next ones: done, stopped by its time limit, or stopped for somebody who
+                # waits when it had run longer than it should have needed (Get-SIPartitionInPlaceBuildPace)
                 $el = $sliceWatch.Elapsed.TotalMinutes - $undo / 60.0
-                $kbMin = if (-not $lastErr -and $el -ge 0.5) { $nextMb * 1024.0 / $el } elseif ($lastErr -match '(?i)timeout|time out|cancel' -and $lastErr -notmatch '(?i)lock request time out|1222' -and $el -ge 5) { $nextMb * 1024.0 / $el / 2.0 } else { 0 }
+                $kbMin = Get-SIPartitionInPlaceBuildPace -Mb $nextMb -Minutes $el -Done (-not $lastErr -and -not $cut) -Cut ([bool]$cut) -AssumedRate $(if ($rate) { [double]$rate } else { [double]$first.Rate }) `
+                    -TimedOut (-not $cut -and $lastErr -match '(?i)timeout|time out|cancel' -and $lastErr -notmatch '(?i)lock request time out|1222')
                 # 3.1.129: the time holds the wait for its last lock too (up to LowPriorityMinutes): a finished build never lowers the kept pace
-                if ($low -and -not $lastErr -and $rate -and $kbMin -gt 0) { $kbMin = [Math]::Max($kbMin, [double]$rate * 1024.0) }
-                if ($kbMin -gt 0) { try { $null = & $Invoke (Get-SIPartitionInPlaceRateSaveSql) @{ Row = $C.RateRow; Kb = [string][long][Math]::Max(1.0, $kbMin); N = [string]::Format($inv, '{0}: {1:N0} MB in {2:0.0} min{3}', $next, $nextMb, $el, $(if ($lastErr) { ' -- stopped, not finished' } else { '' })) } 'nonquery' } catch { } }
+                if ($low -and -not $lastErr -and -not $cut -and $rate -and $kbMin -gt 0) { $kbMin = [Math]::Max($kbMin, [double]$rate * 1024.0) }
+                if ($kbMin -gt 0) { try { $null = & $Invoke (Get-SIPartitionInPlaceRateSaveSql) @{ Row = $C.RateRow; Kb = [string][long][Math]::Max(1.0, $kbMin); N = (Get-SIPartitionInPlaceRateNote -Size $size -Index $next -Mb $nextMb -Minutes $el -Stopped ([bool]($lastErr -or $cut))) } 'nonquery' } catch { } }
             }
             if (-not $gone) {
                 # still being undone: the table is not asked now (its locks), the window ends here

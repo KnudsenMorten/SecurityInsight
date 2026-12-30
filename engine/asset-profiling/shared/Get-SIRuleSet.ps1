@@ -99,7 +99,13 @@ function Get-SIRuleSet {
         # call leaves fallback rules OUT, and -Fallback returns ONLY them (plus every turned-off rule, so the caller
         # can tell "the default rule is turned off" from "there is no default rule here").
         [Parameter()]
-        [switch]$Fallback
+        [switch]$Fallback,
+
+        # What is known about the rule files, for a caller that keeps it between two nights (New-SIRuleFileBook). In: LastGood, the
+        # text of each own file that was read well last. Out: Good, the own files read well now; Broken, the files with a mistake,
+        # by name, with the reason and whether the last good text went on in their place.
+        [Parameter()]
+        [hashtable]$Book
     )
 
     # SecurityInsight's own YAML reader (no powershell-yaml module).
@@ -206,6 +212,9 @@ function Get-SIRuleSet {
                 if ($f.BaseName -ne $Method -and $parentName -ne $Method) { continue }
             }
 
+            $ruleKey = '{0}|{1}' -f $ruleSource, ($f.FullName.Substring($ruleBase.Length).TrimStart('\', '/') -replace '\\', '/')
+            $isOwn = $f.Name -like '*.custom.yaml'
+            $mistake = ''
             try {
                 $ruleText = Get-Content -Raw $f.FullName
                 # #908: a custom rule that still carries the shipped sample's header is the EXAMPLE copied as it was (on one
@@ -215,8 +224,23 @@ function Get-SIRuleSet {
                     Write-Warning ("Get-SIRuleSet: {0} is the shipped EXAMPLE (it still starts with the '# SAMPLE / TEMPLATE' header) and is loaded as a live rule -- review it: check its detections (example names, subnets, tiers) and remove the header, or remove the file" -f $f.Name)
                 }
                 $obj = ConvertFrom-SIYaml -Yaml $ruleText -SourceName $f.FullName
-            } catch {
-                Write-Warning ('Get-SIRuleSet: skipping {0} (parse error: {1})' -f $f.Name, $_.Exception.Message)
+                # (an empty file, or one with only comments, holds no rule: that is no mistake)
+                if ($null -ne $obj -and ($obj -isnot [System.Collections.IDictionary] -or (-not $obj.Contains('AssetTagging') -and [string]::IsNullOrWhiteSpace([string]$obj.id)))) { $mistake = 'it has no id field' }
+            } catch { $mistake = 'parse error: ' + $_.Exception.Message; $obj = $null }
+            # A MISTAKE IN AN OWN FILE DOES NOT TAKE THE RULE AWAY: the text that was read well last goes on (-Book), so no asset
+            # becomes less critical by a typing error. Said by name either way.
+            if ($mistake -and $Book) {
+                $lastText = $(if ($isOwn -and $Book.LastGood -and $Book.LastGood.ContainsKey($ruleKey)) { [string]$Book.LastGood[$ruleKey] } else { '' })
+                $lastObj = $null
+                if ($lastText) { try { $lastObj = ConvertFrom-SIYaml -Yaml $lastText -SourceName $f.FullName } catch { $lastObj = $null } }
+                $Book.Broken[$ruleKey] = [pscustomobject]@{ Key = $ruleKey; File = $f.Name; Own = $isOwn; Why = $mistake; Kept = ($null -ne $lastObj) }
+                if ($lastObj) {
+                    Write-Warning ('Get-SIRuleSet: {0} has a mistake ({1}) -- its text of the last good read is used' -f $f.Name, $mistake)
+                    $obj = $lastObj; $mistake = ''
+                }
+            } elseif ($Book -and $isOwn -and $null -ne $obj) { $Book.Good[$ruleKey] = $ruleText }
+            if ($mistake -and $null -eq $obj) {
+                Write-Warning ('Get-SIRuleSet: skipping {0} ({1})' -f $f.Name, $mistake)
                 $skipped++
                 # AUDIT #29 -- counted SEPARATELY from $skipped on purpose. Most skips above are
                 # deliberate and benign (sample files, foreign schemas, engine filters), so a
@@ -509,6 +533,8 @@ function Get-SIRuleSet {
     # not just by the lint they may never run.
     # Soft dependency: RuleEval.ps1 is dot-sourced alongside this file by the profile
     # stage, but not by every caller, so absence of the registry is not an error.
+    foreach ($m in @(Get-SIRuleMistakes -Rules $results.ToArray())) { Write-Warning ('Get-SIRuleSet: ' + $m) }
+
     if (Get-Command -Name 'Get-SIKindRegistry' -ErrorAction SilentlyContinue) {
         $kindRegistry = Get-SIKindRegistry
         $unknownKinds = @{}
@@ -534,6 +560,40 @@ function Get-SIRuleSet {
     }
 
     ,$results.ToArray()
+}
+
+function Get-SIRuleMistakes {
+    <# PURE. The mistakes in the rules that load but can't work as written, one sentence each with the rule's name: a pattern that
+       can't be read (it finds nothing) and a comparison word nobody knows (it is read as 'equal'). The other rules go on. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rules = @())
+    $words = 'equal', 'like', 'has', 'regex', 'matches', 'in', 'startswith', 'endswith'
+    $get = { param($o, $n) if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } } elseif ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.PSObject.Properties[$n].Value } }
+    foreach ($r in @($Rules)) {
+        foreach ($det in @($r.Detections)) {
+            foreach ($spec in @(@(& $get $det.Detect 'any') + @(& $get $det.Detect 'all'))) {
+                if ($null -eq $spec) { continue }
+                $where = "rule '{0}' ({1}), detection '{2}'" -f $r.Id, $r.File, $det.Id
+                $op = "$(& $get $spec 'match')".Trim().ToLowerInvariant()
+                $patterns = @(& $get $spec 'namePatterns') + @(& $get $spec 'osPatterns')
+                if ([string](& $get $spec 'kind') -in 'hasTag', 'hasAzureTagDirectOrParent') {
+                    if ($op -and $op -notin $words) { "{0}: the comparison word '{1}' is not one of {2}. It is read as 'equal'. Correct it in the rule." -f $where, $op, ($words -join ', ') }
+                    if ($op -in 'regex', 'matches') { $patterns += @(& $get $spec 'value') }
+                }
+                foreach ($p in $patterns) {
+                    if ([string]::IsNullOrWhiteSpace([string]$p)) { continue }
+                    try { $null = [regex]::new([string]$p) } catch { "{0}: the pattern '{1}' can not be read, so it finds nothing ({2}). Correct it in the rule." -f $where, $p, $_.Exception.InnerException.Message }
+                }
+            }
+        }
+    }
+}
+
+function New-SIRuleFileBook {
+    <# PURE. What Get-SIRuleSet -Book reads and fills in. -LastGood: rows { Key; Text } of an earlier Good. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$LastGood = @())
+    $b = @{ LastGood = @{}; Good = @{}; Broken = @{} }
+    foreach ($r in @($LastGood)) { if ($null -ne $r -and [string]$r.Key) { $b.LastGood[[string]$r.Key] = [string]$r.Text } }
+    $b
 }
 
 function Merge-SIRuleOverride {

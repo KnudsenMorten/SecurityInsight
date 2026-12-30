@@ -180,6 +180,6 @@ if (document.querySelector("[data-settings]")) {
 }
 
 // SETTING-INFO-1: a setting with a risky value outside the Settings page (Get Started) asks before it is saved too
-if (document.querySelector('.set-field[data-confirm-when]:not([data-confirm-when=""])') && !document.querySelector("[data-settings]")) {
+if (document.querySelector('[data-confirm-when]:not([data-confirm-when=""])') && !document.querySelector("[data-settings]")) {
   load("./settings.js").then(function (m) { m.initRiskConfirm(document); });
 }

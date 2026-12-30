@@ -85,7 +85,7 @@
 <partial name="~/Pages/Shared/_ViewScope.cshtml" model="fScope" />
 <partial name="~/Pages/Shared/_LifecycleChoice.cshtml" model="SI.Management.Web.Pages.LifecycleChoice.For(ViewContext.HttpContext.Request, Model.Lifecycle)" />
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
-@if (Model.Notice is not null) { <div class="notice warn" role="status">@Model.Notice</div> }
+@if (Model.Notice is not null) { <div class="notice warn" role="status">@SI.Management.Web.Collection.HeldRun.Show(Model.Notice)</div> }
 @if (shownMark is { PerReport: false }) { <partial name="~/Pages/Shared/_PartialNotice.cshtml" model="shownMark" /> }
 @if (mergeMark is not null) { <div class="notice warn" role="status" data-merge-rebuild-pending="@mergeMark.CollectionId">@SI.Management.Web.Collection.MergeRebuildMark.Text</div> }
 
@@ -142,11 +142,11 @@
                 </tbody>
             </table>
         </div>
-        <p class="hint">@Found.Counted(Model.Pivot.Sum(p => p.Findings), "findings", "findings") on @Fmt.Int(Model.Pivot.GroupBy(p => p.Tier).Sum(g => g.Max(x => x.Assets))) or more distinct assets.</p>
+        @if (r.Prepared || Model.Pivot.Count > 0) { <p class="hint">@Found.Counted(Model.Pivot.Sum(p => p.Findings), "findings", "findings") on @Fmt.Int(Model.Pivot.GroupBy(p => p.Tier).Sum(g => g.Max(x => x.Assets))) or more distinct assets.</p> }
     </section>
 
     <section class="card" aria-labelledby="h-list">
-        <h2 id="h-list">@Found.Counted(r.Total, "finding", "findings")</h2>
+        <h2 id="h-list">@(r.Prepared ? Found.Counted(r.Total, "finding", "findings") : SI.Management.Web.Collection.HeldRun.Now is null ? "Findings: being prepared" : "Findings: held back")</h2>
         @* THE view toolbar, one row (owner 2026-10-19): Search · Filters · Columns · Layout · Export. #589: the columns -- the
            finding's context, its CI with identifiers and context, every finding field; outside the selection form (the
            chooser is a form of its own) *@
@@ -181,7 +181,7 @@
         </div>
         @if (r.Rows.Count == 0)
         {
-            <p class="hint">@Found.Nothing("No finding matches these filters.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" />
+            <p class="hint">@(r.Prepared ? Found.Nothing("No finding matches these filters.") : "The list is not there yet.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" />
         }
         else
         {
@@ -210,7 +210,7 @@
                 Size = Model.Size, SizeLink = n => Model.Link(("size", GridToolbar.SizeParam(n))),
             };
             <form id="findings-sel" method="post" asp-page-handler="Exempt" data-selectable data-strip="#quick">
-                <input type="hidden" name="c" value="@Model.C" />
+                <input type="hidden" name="c" value="@(Model.C ?? Model.ActionBar?.CollectionId)" />
                 <input type="hidden" name="tier" value="@Model.Tier" /><input type="hidden" name="sev" value="@Model.Sev" /><input type="hidden" name="dom" value="@Model.Dom" />
                 <input type="hidden" name="rep" value="@Model.Rep" /><input type="hidden" name="kind" value="@Model.Kind" /><input type="hidden" name="q" value="@Model.Q" />
                 <input type="hidden" name="sort" value="@Model.Sort" /><input type="hidden" name="size" value="@Model.Size" /><input type="hidden" name="p" value="@Model.P" />

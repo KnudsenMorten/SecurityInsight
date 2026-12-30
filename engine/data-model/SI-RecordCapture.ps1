@@ -373,14 +373,17 @@ function Set-SIRecordPullsIncomplete {
     <#
         A discovery source of this run FAILED part-way (it threw): every provider pull registered so far is marked NOT
         complete, so the records this run did write never count as a complete collection and nothing is read from what the
-        failed source did not reach (working rule 4: absence is not remediation). Without it a source that registered its
+        failed source did not reach (working rule 4: absence is not remediation). -Provider: only these are marked (the failing
+        source's own -- a source that was read whole before it stays whole), also one that has not registered a pull yet;
+        without it every pull. Without the mark a source that registered its
         pull as complete and then stopped left its feed "complete" with almost no record in it -- every other record of the
         feed then read as no longer seen. Returns the providers marked. Never throws.
     #>
-    param([string]$Reason = '')
+    param([string]$Reason = '', [string[]]$Provider = @())
     try {
         if ($null -eq $global:SIRecordCaptureState -or $null -eq $global:SIRecordCaptureState.Pulls) { return }
-        foreach ($p in @($global:SIRecordCaptureState.Pulls.Keys)) {
+        $which = @($Provider | Where-Object { $_ } | Select-Object -Unique); if (-not $which.Count) { $which = @($global:SIRecordCaptureState.Pulls.Keys) }
+        foreach ($p in $which) {
             Set-SIRecordPull -Provider ([string]$p) -Complete $false -ErrorText $Reason
             [string]$p
         }
@@ -596,6 +599,9 @@ function ConvertTo-SIProfileList {
         if ($s.StartsWith('[') -or $s.StartsWith('{')) { try { $v = $s | ConvertFrom-Json } catch { return @{ Known = $false; Items = @() } } }
         else { return @{ Known = $true; Items = @($s) } }
     }
+    # the graph writes a list as { type, data: [ ... ] }: its items are those of data, and one without items is an empty list
+    if ($v -is [System.Collections.IDictionary]) { if ($v.Contains('type') -and $v.Contains('data')) { $v = $v['data'] } }
+    elseif ($v -is [System.Management.Automation.PSCustomObject] -and $v.PSObject.Properties['type'] -and $v.PSObject.Properties['data']) { $v = $v.data }
     $items = @(@($v) | Where-Object { $null -ne $_ -and -not ($_ -is [string] -and -not $_.Trim()) })
     return @{ Known = $true; Items = $items }
 }
@@ -622,7 +628,13 @@ function Get-SIShadowAdminFromProfileRow {
     $elig = ConvertTo-SIProfileList (Get-SIItemValue $Row 'EntraRoles_Eligible')
     if ((@($perm.Items).Count + @($elig.Items).Count) -gt 0) { return $false }
     if ($null -eq $RoleReadComplete) { $RoleReadComplete = Get-SIProfileRoleReadComplete -Row $Row }
-    if ($RoleReadComplete -ne $true) { return $null }
+    if ($RoleReadComplete -ne $true) {
+        # not known now -- but one that the last whole read found stays one until the roles are read whole again
+        $props = Get-SIItemValue $Row 'Properties'
+        if ($props -is [string]) { if ($props.Contains('HiddenAdminKept')) { try { $props = $props | ConvertFrom-Json } catch { $props = $null } } else { $props = $null } }
+        if ((ConvertTo-SIBoolOrNull (Get-SIItemValue (Get-SIItemValue (Get-SIItemValue $props 'collect') 'entra') 'HiddenAdminKept')) -eq $true) { return $true }
+        return $null
+    }
     return $true
 }
 
@@ -648,6 +660,14 @@ function Get-SIProfileRoleReadComplete {
         return [bool](Test-SIEntraRoleReadComplete -State $global:SI_EntraRoleReadState)
     }
     return $null
+}
+
+function Get-SIProfileRoleRightMissing {
+    <# The right that is missing to read the roles, as the identity discovery stamped it (Get-SIEntraRoleRightNotice); '' = none. #>
+    param($Row)
+    $props = Get-SIItemValue $Row 'Properties'
+    if ($props -is [string]) { if (-not $props.Contains('RoleRightMissing')) { return '' }; try { $props = $props | ConvertFrom-Json } catch { return '' } }
+    [string](Get-SIItemValue (Get-SIItemValue (Get-SIItemValue $props 'collect') 'entra') 'RoleRightMissing')
 }
 
 function Get-SIProfileRoleReadPartial {
@@ -687,6 +707,8 @@ function Add-SIRecordPartsFromProfileRows {
     # never kept, and every identity CI came out without roles, permissions, privilege tiers, sign-in or shadow admin.
     $has = { param($id) $InParts -or ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Records.ContainsKey($id)) }
     $rolePartialSaid = $false
+    $hiddenUnknown = 0
+    $roleRight = ''
     foreach ($row in $Rows) {
         if ($null -eq $row) { continue }
         # #899: the role lists of this run were kept from the stored records -- this process's run is partial for the role
@@ -699,6 +721,7 @@ function Add-SIRecordPartsFromProfileRows {
                 Add-SIEntraRolesPartialNote -Message $rp
             }
         }
+        if (-not $roleRight) { $roleRight = Get-SIProfileRoleRightMissing -Row $row }
         $mde = [string](Get-SIItemValue $row 'MdeDeviceId')
         $t = Get-SIItemValue $row 'MostFrequentUserTier'
         # the lowest tier of an account that logged on to the device (any privileged logon counts) -- absent when none or
@@ -721,9 +744,16 @@ function Add-SIRecordPartsFromProfileRows {
             # computed from the row (unwritten-fields): shadow admin -- unknown stays out of the part, never false
             $sa = Get-SIShadowAdminFromProfileRow -Row $row
             if ($null -ne $sa) { $p['IsShadowAdmin'] = [bool]$sa }
+            elseif ((Get-SIShadowAdminFromProfileRow -Row $row -RoleReadComplete $true) -eq $true) { $hiddenUnknown++ }
             if ($p.Count -gt 0) { Add-SIRecordPart -Provider 'entra' -RecordType $rt -Key $oid -Part 'profile' -Object ([pscustomobject]$p) }
         }
     }
+    # they are not named, and so the reports on it must not be taken as whole: else their findings would be closed as solved
+    if ($hiddenUnknown -gt 0) {
+        if (-not (Get-Command -Name Add-SIEntraRolesPartialNote -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) '_shared\SI-RunOutcome.ps1') }
+        Add-SIEntraRolesPartialNote -Message ('not all Entra roles could be read this run, so it is not known whether {0} account(s) in a powerful group of the local directory are hidden administrators -- they are not named, and the reports on roles close nothing this run' -f $hiddenUnknown)
+    }
+    if ($roleRight -and (Get-Command -Name Set-SIEntraRolesNoteRight -ErrorAction SilentlyContinue)) { Set-SIEntraRolesNoteRight -Notice $roleRight }
 }
 
 # =====================================================================================================================
@@ -1099,6 +1129,7 @@ function Publish-SIRecords {
         # hand-over)
         $cst = $global:SIRecordCaptureState
         if ($recClose -and $null -ne $cst -and $cst.PSObject.Properties['SourceCounts'] -and (Get-Command -Name Add-SIRecordFeedCloseExpected -ErrorAction SilentlyContinue)) { Add-SIRecordFeedCloseExpected -Close $recClose -Counts $cst.SourceCounts }
+        if ($recClose -and $null -ne $cst -and (Get-Command -Name Add-SIRecordFeedCloseAsked -ErrorAction SilentlyContinue)) { Add-SIRecordFeedCloseAsked -Close $recClose -Pulls $cst.Pulls }
         # the close says "every record of this collection is in the database" -- it reads the database writes only
         $closed = $null
         if ($ownClose) { $closeRes = Complete-SIRecordFeeds -Close $recClose -Invoke $SqlInvoke -CollectionTime $ct; $closed = -not [bool]$closeRes.Held }

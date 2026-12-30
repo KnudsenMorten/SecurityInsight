@@ -57,7 +57,7 @@ public sealed class ResilientEstateQueries : IEstateQueries
 
 public sealed class NotConfiguredChatService : IChatService
 {
-    public const string Message = "The chat service is not configured for this installation, so no question can be answered yet.";
+    public const string Message = "The chat is not set up on this installation yet, so no question can be answered. An administrator turns it on in Get Started, step AI integration: switch it on and give the endpoint and the deployment of your own Azure OpenAI resource.";
     public Task<ChatAnswer> AskAsync(IReadOnlyList<ChatTurn> history, string question, bool isAdmin, CancellationToken ct)
         => Task.FromResult(new ChatAnswer(Message, Array.Empty<ToolCallTrace>()));
 }

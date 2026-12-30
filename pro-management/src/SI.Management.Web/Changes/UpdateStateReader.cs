@@ -102,6 +102,14 @@ public sealed record UpdateState(string Source, DateTime? LastCheckUtc, UpdateKi
              + "If this installation is connected to Invardia, there is nothing for you to do: SecurityInsight support has this report. "
              + "If it is not, send the update log to SecurityInsight support.";
     }
+    /// The update job runs every night: two days without a check is said on Home.
+    public const int StillDays = 2;
+    /// PURE. The warning when the last check is two days old or more; null = it is not, or no check is known.
+    public string? StandsStill(DateTime nowUtc)
+    {
+        if (LastCheckUtc is not { } at || nowUtc - at < TimeSpan.FromDays(StillDays)) return null;
+        return $"The update job has not looked for updates since {SI.Management.Web.Pages.Fmt.When(at)} ({(int)(nowUtc - at).TotalDays} days). Until it runs again, this installation gets no new versions and no security fixes. See on the Jobs page why it does not run, and start it there.";
+    }
     public bool Refused => new[] { Code, Templates }.Any(k => k?.Action == "refused");
     public string SourceText => Source switch
     {

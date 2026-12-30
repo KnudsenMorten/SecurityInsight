@@ -208,10 +208,10 @@ function Get-SIDefenderFindingSummary {
     param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$DeviceIds, [scriptblock]$Query, [int]$PageDevices = $script:SI_MdeSummaryPageDevices)
     $out = @{}
     # one query per page of devices, each retried, a failed page asked once more at the end (Read-SIHuntingPages); a page
-    # that still failed is said and its devices keep their previous summaries -- never "no vulnerabilities"
+    # that still failed is said: of its devices the summary is not known this run -- never "no vulnerabilities"
     $read = Read-SIHuntingPages -Ids $DeviceIds -Kql { param($p) Get-SIDefenderFindingSummaryKql -DeviceIds $p } -Query $Query -PageSize $PageDevices
     foreach ($fl in $read.Failed) {
-        Write-Warning ('Defender vulnerability and security-setting summaries were not read for {0} device(s): {1} -- {2}. The device records keep their previous summaries; the findings in Risk Analysis are not affected.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
+        Write-Warning ('Defender vulnerability and security-setting summaries were not read for {0} device(s): {1} -- {2}. Those summaries are empty (not known) on the device records until the next collection that reads them; the findings in Risk Analysis are not affected.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
     }
     $rows = $read.Rows
     # the tenant-wide "this table has rows" marks are the same on every row; a device WITHOUT a row still needs them
@@ -308,7 +308,7 @@ function Add-SIDefenderSoftwareInventoryParts {
     $res.Pages = $read.Pages
     foreach ($fl in $read.Failed) {
         $res.Failed++
-        Write-Warning ('Defender software inventory was not read for {0} device(s): {1} -- {2}. Those devices keep their previous software list; nothing else is affected.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
+        Write-Warning ('Defender software inventory was not read for {0} device(s): {1} -- {2}. The software list of those devices is empty (not known) until the next collection that reads it; nothing else is affected.' -f $fl.Count, (Get-SIHuntingFailureKind $fl), $fl.Error)
     }
     $res
 }

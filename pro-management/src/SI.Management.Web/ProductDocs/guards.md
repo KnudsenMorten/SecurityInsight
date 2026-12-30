@@ -66,6 +66,10 @@ another SuperAdmin approves or rejects it.
 Every event can be **acknowledged** once you have read it. An acknowledgement also covers later repeats of exactly the
 same event. Acknowledging does not release anything.
 
+**Signed changes.** The web app's configuration changes carry the signed sign-in of the person who made them. The
+protection that holds a change without it switches on by itself after 14 days in which it would have held nothing. A
+SuperAdmin can switch it back, with a reason. One line on this page shows its state.
+
 ## Guard modes: Normal and Strict
 
 A fault in new engine code shows most often in the first day after it is installed. So for **24 hours after a release that

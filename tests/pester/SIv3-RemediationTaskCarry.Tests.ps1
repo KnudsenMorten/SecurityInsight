@@ -21,6 +21,7 @@
     three collections (SI_BENCH_CIS 3,750 x 40 = 150,000 findings each).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -677,7 +678,7 @@ Describe 'THE WIRING: the endpoint collection reads the SAME switch (SI_Data_One
     }
 }
 
-Describe 'the remediation tasks from changes at a large install''s size: the same rows, the time measured (on demand)' -Tag 'Scale' {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'the remediation tasks from changes at a large install''s size: the same rows, the time measured (on demand)' -Tag 'Scale' {
     BeforeAll {
         if (-not $script:LocalSql) { return }
         $script:BaseTree = Get-Tree $script:Base
@@ -740,4 +741,4 @@ Describe 'the remediation tasks from changes at a large install''s size: the sam
         foreach ($ord in 1, 2, 3) { [double]$script:SR['on'][$ord].Build.Result.Seconds | Should -BeLessOrEqual ([double]$script:SR['base'][$ord].Build.Result.Seconds * 1.10) -Because "collection $ord with the switch on is no slower than the full build" }
         [double]$script:SR['on'][3].Build.Result.Seconds | Should -BeLessThan ([double]$script:SR['base'][3].Build.Result.Seconds * 0.8) -Because 'the collection that carries is clearly faster'
     }
-}
+} }

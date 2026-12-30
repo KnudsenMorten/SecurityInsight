@@ -10,6 +10,7 @@
       * three stopped windows in a row keep the move away for a day; the install works on the table as it is.
     Everything here runs on a real SQL Server (SI_TEST_LOCALSQL) -- one database, the tests in order.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL }
 
 BeforeAll {
@@ -142,7 +143,7 @@ Describe '3.1.121: a rebuild that cannot pause is stopped for an update or a run
         [int](OgV $script:OnSchemeSql) | Should -Be 0 -Because 'a stopped rebuild leaves the index where it was'
         [int](OgV "SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName = N'(inplace-rate)'") | Should -Be 0 -Because 'a rebuild that was stopped for somebody says nothing about its pace'
         # 3.1.129: the wait for its last lock never lowers the kept pace, and a pace older than a week is not used
-        [IO.File]::ReadAllText((Join-Path $script:Root 'engine\pro-settings\SI-ProPartitionMove.ps1')) | Should -Match ([regex]::Escape('if ($low -and -not $lastErr -and $rate -and $kbMin -gt 0) { $kbMin = [Math]::Max($kbMin, [double]$rate * 1024.0) }'))
+        [IO.File]::ReadAllText((Join-Path $script:Root 'engine\pro-settings\SI-ProPartitionMove.ps1')) | Should -Match ([regex]::Escape('if ($low -and -not $lastErr -and -not $cut -and $rate -and $kbMin -gt 0) { $kbMin = [Math]::Max($kbMin, [double]$rate * 1024.0) }'))
         OgQ "INSERT sidata.PartitionMove (TableName, State, ScopeRows, UpdatedAt) VALUES (N'(t-rate)', N'measured', 1000, DATEADD(day, -8, SYSUTCDATETIME()))"
         [string](OgV (Get-SIPartitionInPlaceRateReadSql).Replace('@Row', "N'(t-rate)'")) | Should -BeExactly ''
         OgQ "UPDATE sidata.PartitionMove SET UpdatedAt = SYSUTCDATETIME() WHERE TableName = N'(t-rate)'"
@@ -678,6 +679,117 @@ Describe '3.1.130: a rebuild that cannot pause starts where it fits between two 
         $t | Should -Match 'Get-SIPartitionInPlaceGapDecision'; $t | Should -Match '-HoldMinutes \$hold'
         (Get-Command Complete-SIPartitionInPlaceWindow).Definition | Should -Match '-HoldMinutes \$HoldMinutes'
         [int]$script:SIPartitionInPlace.GapWaitMinutes | Should -Be 1440
+    }
+}
+
+Describe '3.1.131: how long a rebuild that cannot pause takes depends on the size of the database' {
+    BeforeAll {
+        # the table as a fake store: -Size = the database's service objective, -RateKb = the kept pace, -Mb = the key's size
+        $script:SzStore = {
+            param([string]$sql, $p, [string]$mode)
+            if ($sql -match 'ServiceObjective') { return $script:SzSize }
+            if ($p -and $p['Gap']) { return [int]$script:SzGap }
+            if ($p -and $p['Row'] -eq '(inplace-rate)' -and $mode -eq 'scalar') { $script:SzRateSql = $sql; return $script:SzRate }
+            if ($p -and $p['Row'] -eq '(inplace-rate)') { $script:SzSaved.Add($p); return }
+            if ($sql -match 'FROM cfg\.FlowRun') { return , @(@{ Readable = 1; Running = 0; LastEndUtc = $null; NowUtc = [datetime]::UtcNow; Schedules = 0 }) }
+            if ($sql -match 'MaxSizeInBytes') { return , @(@{ TableBytes = 0; TableRows = 0; MaxBytes = $null; UsedBytes = 0 }) }
+            if ($sql -match "UNION ALL SELECT N'mark'") {
+                return , @(@{ K = 'index'; I = 'PK_Finding'; Id = 1; OnScheme = $script:SzMoved; Mb = $script:SzMb }, @{ K = 'index'; I = 'IX_Part'; Id = 2; OnScheme = 1; Mb = 1.0 }, @{ K = 'mark'; Mk = '' }, @{ K = 'edition'; Id = 5 })
+            }
+        }
+        $mk = { param($n, $type, $filter) [pscustomobject]@{ Name = $n; Type = $type; Unique = ($type -eq 1); Pk = ($type -eq 1); Filter = $filter
+                 KeyCols = [System.Collections.Generic.List[object]]@([pscustomobject]@{ Col = 'CollectionId'; Desc = $false }); Includes = [System.Collections.Generic.List[string]]::new() } }
+        $script:SzIx = @((& $mk 'PK_Finding' 1 ''), (& $mk 'IX_Part' 2 '([CollectionId]>(0))'))
+        $script:SzRun = {
+            param([string]$Size, $RateKb, [double]$Mb, [string]$Cron, [int]$WindowMinutes)
+            $script:SzSize = $Size; $script:SzRate = $RateKb; $script:SzMb = $Mb; $script:SzMoved = 0; $script:SzSent = 0; $script:SzCron = $Cron; $script:SzSaved = New-Object System.Collections.Generic.List[object]
+            Invoke-SIPartitionMoveInPlace -Invoke $script:SzStore -Names ([pscustomobject]@{ Table = 'Finding'; Live = 'sidata.Finding' }) -Indexes $script:SzIx -DeadlineUtc ([datetime]::UtcNow.AddMinutes($WindowMinutes)) -OneGo @{ Open = { }; UpdaterCron = { $script:SzCron } }
+        }
+    }
+    It 'the first guess (pure): <Size> = <Rate> MB a minute, measured = <Measured>' -ForEach @(
+        @{ Size = 'S2'; Rate = 32; Measured = $true }
+        @{ Size = 'P2'; Rate = 363; Measured = $true }
+        @{ Size = 'S0'; Rate = 6; Measured = $false }
+        @{ Size = 'S3'; Rate = 64; Measured = $false }
+        @{ Size = 'S6'; Rate = 256; Measured = $false }
+        @{ Size = 'S12'; Rate = 363; Measured = $false }
+        @{ Size = 'P1'; Rate = 181; Measured = $false }
+        @{ Size = 'P11'; Rate = 363; Measured = $false }
+        @{ Size = 'GP_Gen5_4'; Rate = 128; Measured = $false }
+        @{ Size = 'GP_S_Gen5_4'; Rate = 64; Measured = $false }
+        @{ Size = 'ElasticPool'; Rate = 32; Measured = $false }
+        @{ Size = ''; Rate = 32; Measured = $false }) {
+        $f = Get-SIPartitionInPlaceFirstRate -Size $Size
+        [int][Math]::Floor($f.Rate) | Should -Be $Rate; $f.Measured | Should -Be $Measured
+    }
+    It 'the minutes: 33,000 MB on S2 take most of a day, on P2 about two hours; a size that was not measured gets twice the time; a measured pace wins over the size' {
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 33000 -Size 'S2' | Should -Be 1290
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 33000 -Size 'P2' | Should -Be 114
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 32000 -Size 'S3' | Should -Be 1000
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 33000 -Size 'S2' -MbPerMinute 330 | Should -Be 125
+    }
+    It 'the size of the table counts its long texts too: the pages of every kind are added up' {
+        (Get-SIPartitionInPlaceStateSql) | Should -Match ([regex]::Escape('SUM(a.used_pages)')); (Get-SIPartitionInPlaceStateSql) | Should -Not -Match 'type_desc|in_row'
+    }
+    It 'the longest time between two starts of the updater: <Name>' -ForEach @(
+        @{ Name = 'four a day'; Cron = '30 7,8,17,18 * * *'; Want = 780 }
+        @{ Name = 'one a day'; Cron = '0 3 * * *'; Want = 1440 }
+        @{ Name = 'every 15 minutes'; Cron = '*/15 * * * *'; Want = 15 }
+        @{ Name = 'every 15 minutes on working days: the long weekend, more than 200 starts away'; Cron = '*/15 6-18 * * 1-5'; Want = 3555 }
+        @{ Name = 'no timer'; Cron = ''; Want = $null }
+        @{ Name = 'a timer that cannot be read'; Cron = 'not a cron'; Want = $null }) {
+        Get-SIPartitionInPlaceLongestGap -Cron $Cron -NowUtc ([datetime]::SpecifyKind([datetime]'2026-12-28T08:40:00', 'Utc')) | Should -Be $Want
+    }
+    It 'NO WINDOW WILL EVER BE LONG ENOUGH: said in one plain sentence, nothing is sent, and it looks again in a day -- <Name>' -ForEach @(
+        @{ Name = 'a size that was measured'; Size = 'S2'; RateKb = $null; Hint = ' \(the pace measured on a database of this size\)' }
+        @{ Name = 'a pace that was measured here'; Size = 'S3'; RateKb = 32768; Hint = '' }) {
+        Mock Invoke-SIPartitionOneGoStatement { $script:SzSent++ }
+        $r = & $script:SzRun $Size $RateKb 33000 '30 7,8,17,18 * * *' 2000
+        $script:SzSent | Should -Be 0; $r.Event | Should -Be 'gate' -Because $r.Detail; $r.Outcome | Should -Be 'waiting'; $r.NextMinutes | Should -Be 1440
+        $r.Detail | Should -Match ('^the rebuild of PK_Finding \(33,000 MB\) needs about 1\d{3} min in one go' + $Hint + ', and the longest time between two checks for updates is 780 min: no window will ever be long enough for it on this database \(' + $Size + '\)\. Older collections are removed as before$')
+    }
+    It 'only the quarter more does not fit: a size that was measured is tried once at its exact time; a pace measured here keeps it away' {
+        Mock Invoke-SIPartitionOneGoStatement { $script:SzSent++; $script:SzMoved = 1; [pscustomobject]@{ Error = ''; Stopped = ''; Ended = $true; UndoSeconds = 0.0; Elsewhere = $false } }
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 1800 -Size 'S2' | Should -Be 71; Get-SIPartitionInPlaceOneGoMinutes -Mb 1800 -Size 'S2' -NoMargin | Should -Be 57
+        # one start an hour; it waited its day for a time without one already, so it starts now whatever the minute is
+        $script:SzGap = 100000
+        try {
+            $r = & $script:SzRun 'S2' $null 1800 '0 * * * *' 2000
+            $script:SzSent | Should -Be 1 -Because $r.Detail; ($r.Progress -join "`n") + $r.Detail | Should -Not -Match 'no window will ever'
+            # the same pace, measured at this installation: kept away, and it looks again in a day
+            $k = & $script:SzRun 'S2' 32768 1800 '0 * * * *' 2000
+            $script:SzSent | Should -Be 0; $k.Event | Should -Be 'gate'; $k.NextMinutes | Should -Be 1440; $k.Detail | Should -Match 'no window will ever be long enough'
+        } finally { $script:SzGap = 0 }
+        # a pace measured here is not read any more after seven days
+        (Get-SIPartitionInPlaceRateReadSql -Size 'S2') | Should -Match ([regex]::Escape('UpdatedAt > DATEADD(day, -7, SYSUTCDATETIME())'))
+    }
+    It 'a guess for a size nobody measured keeps nothing away: it is said, and it starts as before' {
+        Mock Invoke-SIPartitionOneGoStatement { $script:SzSent++; $script:SzMoved = 1; [pscustomobject]@{ Error = ''; Stopped = ''; Ended = $true; UndoSeconds = 0.0; Elsewhere = $false } }
+        $r = & $script:SzRun 'S3' $null 33000 '30 7,8,17,18 * * *' 2000
+        $script:SzSent | Should -Be 1 -Because $r.Detail; ($r.Progress -join "`n") | Should -Match 'no window will ever be long enough'
+        # counter-proof: the same table on P2 fits, and nothing of the kind is said
+        $p = & $script:SzRun 'P2' $null 33000 '30 7,8,17,18 * * *' 2000
+        ($p.Progress -join "`n") + $p.Detail | Should -Not -Match 'no window will ever'
+    }
+    It 'what a build says about the pace: <Name>' -ForEach @(
+        @{ Name = 'finished'; Min = 100; Done = $true; Timed = $false; Cut = $false; Want = 32 * 1024 }
+        @{ Name = 'stopped by its time limit'; Min = 100; Done = $false; Timed = $true; Cut = $false; Want = 16 * 1024 }
+        @{ Name = 'stopped for a run after longer than it should have needed'; Min = 200; Done = $false; Timed = $false; Cut = $true; Want = 8 * 1024 }
+        @{ Name = 'stopped for a run before that: nothing'; Min = 60; Done = $false; Timed = $false; Cut = $true; Want = 0 }
+        @{ Name = 'stopped within five minutes: nothing'; Min = 4; Done = $false; Timed = $true; Cut = $false; Want = 0 }
+        @{ Name = 'failed for another reason: nothing'; Min = 100; Done = $false; Timed = $false; Cut = $false; Want = 0 }) {
+        [int](Get-SIPartitionInPlaceBuildPace -Mb 3200 -Minutes $Min -Done $Done -TimedOut $Timed -Cut $Cut -AssumedRate 32) | Should -Be $Want
+    }
+    It 'a pace counts only for the size it was measured on; one that names no size counts as before (on a real SQL Server)' -Tag 'database' -Skip:(-not $script:LocalSql) {
+        $read = { param($s) [string](OgV (Get-SIPartitionInPlaceRateReadSql -Size $s).Replace('@Row', "N'(sz-rate)'")) }
+        $save = { param($n) $null = & $script:OgStore.Invoke (Get-SIPartitionInPlaceRateSaveSql) @{ Row = '(sz-rate)'; Kb = '1000'; N = $n } 'nonquery' }
+        try {
+            & $save (Get-SIPartitionInPlaceRateNote -Size 'S2' -Index 'PK_Finding' -Mb 33000 -Minutes 1020 -Stopped $false)
+            (& $read 'S2') | Should -Be '1000'; (& $read 'P2') | Should -BeExactly ''; (& $read 'S20') | Should -BeExactly ''; (& $read '') | Should -BeExactly ''
+            & $save 'PK_Finding: 33,000 MB in 1,020.0 min'
+            (& $read 'S2') | Should -Be '1000'
+        } finally { OgQ "DELETE FROM sidata.PartitionMove WHERE TableName = N'(sz-rate)'" }
+        [string](OgV (Get-SIPartitionInPlaceSizeSql)) | Should -BeExactly '' -Because 'a SQL Server of one''s own has no such size'
     }
 }
 

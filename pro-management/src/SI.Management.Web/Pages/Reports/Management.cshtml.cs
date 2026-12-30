@@ -34,6 +34,8 @@ public sealed class ManagementModel(MgmtReportSender sender, SI.Management.Web.N
 
     public bool Ready { get; private set; }
     public IReadOnlyList<MgmtReport> Reports { get; private set; } = [];
+    /// The reports whose newest mail did not reach somebody: to whom and why.
+    public IReadOnlyDictionary<long, (string To, string Why)> NotSent { get; private set; } = new Dictionary<long, (string To, string Why)>();
     public MgmtReport? Editing { get; private set; }
     public List<string> Problems { get; } = new();
     public string? Error { get; private set; }
@@ -48,6 +50,7 @@ public sealed class ManagementModel(MgmtReportSender sender, SI.Management.Web.N
         {
             Ready = await sender.Store.ReadyAsync(ct);
             if (Ready) Reports = await sender.Store.ListAsync(ct);
+            if (Ready) NotSent = await sender.Store.NotSentAsync(ct);
             SummaryOn = await sender.SummaryOnAsync(ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -118,8 +121,9 @@ public sealed class ManagementModel(MgmtReportSender sender, SI.Management.Web.N
         if (!User.IsAdmin()) return Forbid();
         await LoadAsync(ct);
         if (!Ready || Id is not { } id || Reports.FirstOrDefault(r => r.Id == id) is not { } r) return NotFound();
-        await sender.SendAsync(r, null, AuditScope.ActorOf(User), "web", ct);
-        TempData["toast"] = $"Queued for {r.Recipients.Count} recipient(s): the mail job sends it within minutes.";
+        var people = await sender.QueueAsync(r, null, AuditScope.ActorOf(User), "web", ct) ?? 0;
+        TempData["toast"] = people == 0 ? "Not sent: every recipient has switched this summary off on the Notifications page."
+            : $"Queued for {people} recipient(s): the mail job sends it within minutes.";
         return RedirectToPage(new { Id = (long?)null });
     }
 

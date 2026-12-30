@@ -8,13 +8,14 @@ and its tags say which environment an install is.
 
 | Kind | Pattern | SecurityInsight |
 |---|---|---|
-| Container app | `ca-<code>-<purpose>` | `ca-si-management` (the web app), `ca-si-mcp` (the MCP server) |
-| Container Apps job | `caj-<code>-<purpose>` | `caj-si-<step>` for each pipeline step, `caj-si-updater`, `caj-si-image-check` (the updater's 15-minute check for security updates of the images), `caj-si-job-requests` (starts the jobs the web app asks for) |
-| Managed identity | `id-<code>-<role>` | `id-si-engine`, `id-si-web`, `id-si-mcp`, `id-si-updater`, `id-si-tagging` |
-| Entra group | `grp-<code>-<purpose>` | `grp-si-sql-admins` |
+| Container app | `ca-<code>-<purpose>` | The web app and the MCP server |
+| Container Apps job | `caj-<code>-<purpose>` | One job for each pipeline step, the updater, its 15-minute check, and the job that starts what the web app asks for |
+| Managed identity | `id-<code>-<role>` | One identity for each role: the engine, the web app, the MCP server, the updater, asset tagging |
+| Entra group | `grp-<code>-<purpose>` | The SQL admin group |
 
 The purpose words are the same in every product: `engine`, `web`, `updater`, `mcp`. The web app is the one exception:
-it is `ca-si-management` at every install, so its address stays the one your people know.
+it keeps its name at every install, so its address stays the one your people know. Every name is in the table at the
+end of this page.
 
 ## Where people read
 
@@ -55,6 +56,8 @@ with, and every part of SecurityInsight reads them from that record, so earlier 
 |---|---|---|---|
 | The pipeline and its steps (the engine jobs) | `caj-si-flow`, `caj-si-<step>` for each step | - | `id-si-engine` (earlier: `id-si-<ring>-<edition>-<hosting>`) |
 | The updater job | `caj-si-updater` | - | `id-si-updater` (earlier: `uami-si-updater`) |
+| The updater's 15-minute check for security updates | `caj-si-image-check` | - | The updater's identity |
+| The job that starts what the web app asks for | `caj-si-job-requests` | - | The engine's identity |
 | The database job | `caj-si-dbinit` | - | `id-si-dbinit` |
 | The asset tagging job | `caj-si-asset-tagging` | - | `id-si-tagging` (earlier: `uami-securityinsight-tagging`) |
 | The web app | `ca-si-management` | - (unchanged: the web app keeps its name and address at every install) | `id-si-web` (earlier: `uami-si-management`) |

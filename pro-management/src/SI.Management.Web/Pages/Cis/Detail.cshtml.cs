@@ -159,6 +159,20 @@ public sealed class DetailModel : PageModel
         }
     }
 
+    /// PURE. What a machine's page says when Defender gives no data about its weaknesses: then no finding is no proof that there is
+    /// none, and a 0 is shown as "not known". Null = Defender gave its data, or this is no machine. A device without data has no
+    /// such field at all; si_*_summary_status says that the whole tenant has none.
+    public static string? WeaknessesNotKnown(CiRow ci, CiDocument doc)
+    {
+        if (ci.Class != "device") return null;
+        bool Has(string field) => doc.Fields.Any(f => f.Field == field && !string.IsNullOrWhiteSpace(f.Text));
+        bool vulns = Has("si_vuln_count"), settings = Has("si_config_assessed_count");
+        var what = !vulns && !settings ? "vulnerabilities and security settings"
+            : !vulns && Has("si_vuln_summary_status") ? "vulnerabilities"
+            : !settings && Has("si_config_summary_status") ? "security settings" : null;
+        return what is null ? null : $"Defender gives no data about the {what} of this machine, so it is not known which weaknesses it has there.";
+    }
+
     /// "Tier 2" / "Unclassified".
     public static string TierText(int? tier) => tier is >= 0 and <= 3 ? "Tier " + tier : "Unclassified";
 

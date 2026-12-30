@@ -67,7 +67,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         var output = OutputOf(d.Key);
         OutputMapView? map = null;
         try { map = await maps.LoadAsync(output, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read; the export carries the finding's own fields", output); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read; the export carries the finding's own fields", output); SI.Management.Web.Data.ExportSession.CouldNotRead("The output's columns and filter could not be read from the Pro database, so it is not known what would be sent."); }
         var columns = map is null ? Fallback : map.Columns.Where(c => !c.Removed && !c.ShippedOff).Select(c => c.InForce).ToList();
         JsonObject? mapFilter = null;
         try { if (map?.FilterJson is { } fj) mapFilter = JsonNode.Parse(fj) as JsonObject; } catch (System.Text.Json.JsonException) { mapFilter = null; }
@@ -154,7 +154,7 @@ public sealed class ScopeExport(OutputRowPreview items, OutputMapStore maps, ILo
         if (ServiceNowOutputs.Of(e.Output) is null) throw new ArgumentException($"'{e.Output}' is not a ServiceNow output");
         OutputMapView? map = null;
         try { map = await maps.LoadAsync(e.Output, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read; the export carries the item's own fields", e.Output); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the output map {Output} could not be read; the export carries the item's own fields", e.Output); SI.Management.Web.Data.ExportSession.CouldNotRead("The output's columns and filter could not be read from the Pro database, so it is not known what would be sent."); }
         var columns = map is null ? Fallback : map.Columns.Where(c => !c.Removed && !c.ShippedOff).Select(c => c.InForce).ToList();
         JsonObject? mapFilter = null;
         try { if (map?.FilterJson is { } fj) mapFilter = JsonNode.Parse(fj) as JsonObject; } catch (System.Text.Json.JsonException) { mapFilter = null; }

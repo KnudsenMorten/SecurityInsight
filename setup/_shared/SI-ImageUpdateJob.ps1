@@ -792,7 +792,7 @@ function Invoke-SIImageUpdateJobEnsure {
                 $page = & $Arm 'GET' $next $null $n.AppApi
                 foreach ($v in @(Get-SIIuProp $page @('value'))) { if ($v) { $all.Add($v) } }
                 $next = [string](Get-SIIuProp $page @('nextLink'))
-                if ($next -and -not $next.StartsWith('https://management.azure.com/', [StringComparison]::OrdinalIgnoreCase)) { throw 'a list page pointed outside Azure Resource Manager' }
+                if ($next -and $next -notmatch '^(?i)https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?/') { throw 'a list page pointed outside Azure Resource Manager' }
             }
             # unrolled on purpose: @(& $list ...) collects the items (a ", array" would arrive as ONE item -- the job list lost)
             $all.ToArray() }

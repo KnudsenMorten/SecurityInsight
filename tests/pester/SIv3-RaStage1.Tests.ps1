@@ -18,6 +18,7 @@
     Scale (on demand): (2) over 1.5 M generated keys. NO EMOJI IN THIS FILE.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:SqlUp = $false
     if ($env:SI_TEST_LOCALSQL) {
@@ -306,7 +307,7 @@ Describe '#1275 (2) the slices are sized at half the back end''s documented time
         $res[0].Rows | Should -Be $res[1].Rows
         foreach ($r in $res) { $r.Expected | Should -Be 1200; $r.Retrieved | Should -Be 1200; $r.Stored | Should -Be 1200; $r.State | Should -Be 'Complete' }
     }
-    It 'SCALE (on demand): 1.5 M keys -- every key in exactly one slice at the old and the new count, each new slice inside one old slice' -Tag 'Scale' {
+    if ($env:SI_TEST_SCALE -eq '1') { It 'SCALE (on demand): 1.5 M keys -- every key in exactly one slice at the old and the new count, each new slice inside one old slice' -Tag 'Scale' {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $u = New-KeySource -N 1500000
         $gen = $sw.Elapsed.TotalSeconds
@@ -322,7 +323,7 @@ Describe '#1275 (2) the slices are sized at half the back end''s documented time
         }
         $proc.Refresh()
         Write-Host ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '[#1275 (2) scale] 1,500,000 keys hashed in {0:N1} s, partitions checked in {1:N1} s; peak working set {2:N0} MB', $gen, $sw.Elapsed.TotalSeconds - $gen, $proc.PeakWorkingSet64 / 1MB))
-    }
+    } }
 }
 
 # moved on purpose 2026-12-01 (3.1.66): owner 'then let them go' / 'if they block time' (RUN-WEIGHT-1) -- the count just after the read

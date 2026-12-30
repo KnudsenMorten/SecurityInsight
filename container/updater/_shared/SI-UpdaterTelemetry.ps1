@@ -145,7 +145,7 @@ function Get-SIUpdaterFailures {
 }
 
 # a record of these is never why an update failed: a check of something beside the roll, or work an earlier release left pending
-$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827', 'si-upd-0832', 'si-upd-0830', 'si-upd-0833', 'si-upd-0834'); Steps = @('updater-wake', 'build-pool') }
+$script:SIUpdaterWarningRecords = @{ Codes = @('si-upd-0808', 'si-upd-0811', 'si-upd-0812', 'si-upd-0814', 'si-upd-0816', 'si-upd-0817', 'si-upd-0821', 'si-upd-0822', 'si-upd-0823', 'si-upd-0824', 'si-upd-0825', 'si-upd-0827', 'si-upd-0832', 'si-upd-0830', 'si-upd-0833', 'si-upd-0834'); Steps = @('updater-wake', 'build-pool', 'database-rights') }
 # the steps of the roll itself (its database, templates, build, roll and restore)
 $script:SIUpdaterRollSteps = @('database', 'templates', 'build', 'roll', 'restore')
 
@@ -156,8 +156,9 @@ function Test-SIUpdaterFailureWarning {
     $w = $script:SIUpdaterWarningRecords
     $c = if ($Failure.PSObject.Properties['Code']) { "$($Failure.Code)".Trim() } else { '' }
     # #1735 / #1743 (5): the build pool that could not be scaled back after the build is a note about its cost, whatever step
-    # recorded it -- never the cause of a failed update
-    ($c -and $w.Codes -contains $c) -or $w.Steps -contains "$($Failure.Step)" -or "$($Failure.Text)" -match '(?i)\bcould not be scaled back\b'
+    # recorded it -- never the cause of a failed update; so are the two notes about what was found (traffic fixed on an old version, a
+    # half move of a job)
+    ($c -and $w.Codes -contains $c) -or $w.Steps -contains "$($Failure.Step)" -or "$($Failure.Text)" -match '(?i)\bcould not be scaled back\b|\btraffic was fixed by name\b|\bmove to a producer and workers was seen half done\b'
 }
 
 function Get-SIUpdaterRollFailures {
@@ -356,7 +357,7 @@ function New-SIUpdaterRunReport {
 }
 
 # ---- #1735: what the updater keeps between its runs about its own reports (cfg.InstallState 'UpdaterReport') ------------
-$script:SIUpdaterReportMemory = @{ Row = 'UpdaterReport'; Tag = 'si-updater-report'; RepeatHours = 22; GoneMinutes = 60; MaxCauses = 6; MaxSteps = 8
+$script:SIUpdaterReportMemory = @{ Row = 'UpdaterReport'; Tag = 'si-updater-report'; RepeatHours = 22; GoneMinutes = 60; NightRepeatHours = 167; NightGoneMinutes = 2880; MaxCauses = 6; MaxSteps = 8
                                    Epoch = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
 
 function ConvertFrom-SIUpdaterReportMemory {
@@ -397,15 +398,17 @@ function Select-SIUpdaterNewCauses {
     <#
         PURE but for -Memory, which it brings up to date. #1735 gap 14: a lasting fault of the 15-minute check is reported once per
         cause per 22 hours; the first time always at once; a cause not seen for an hour is gone, and new when it comes back.
-        Returns the causes to report now.
+        Every other run (-Night: a nightly update, one on order) says the same cause once, and again after seven days; there a cause
+        is gone when no run met it for two days. Returns the causes to report now.
     #>
-    param([AllowEmptyCollection()][object[]]$Failures = @(), [Parameter(Mandatory)]$Memory, [bool]$Failed = $false, [Parameter(Mandatory)][datetime]$NowUtc)
+    param([AllowEmptyCollection()][object[]]$Failures = @(), [Parameter(Mandatory)]$Memory, [bool]$Failed = $false, [Parameter(Mandatory)][datetime]$NowUtc, [switch]$Night)
     $m = $script:SIUpdaterReportMemory
     $now = [int][Math]::Floor(($NowUtc.ToUniversalTime() - $m.Epoch).TotalMinutes)
-    foreach ($k in @($Memory.Causes.Keys)) { $c = $Memory.Causes[$k]; if ($now - $c.Seen -gt $m.GoneMinutes -and $now - $c.Said -ge 0) { $Memory.Causes.Remove($k) } elseif ($c.Said -gt $now + 5) { $Memory.Causes.Remove($k) } }
+    $gone = $(if ($Night) { $m.NightGoneMinutes } else { $m.GoneMinutes }); $again = 60 * $(if ($Night) { $m.NightRepeatHours } else { $m.RepeatHours })
+    foreach ($k in @($Memory.Causes.Keys)) { $c = $Memory.Causes[$k]; if ($now - $c.Seen -gt $m.NightGoneMinutes -and $now - $c.Said -ge 0) { $Memory.Causes.Remove($k) } elseif ($c.Said -gt $now + 5) { $Memory.Causes.Remove($k) } }
     foreach ($f in @($Failures | Where-Object { $_ })) {
         $k = Get-SIUpdaterCauseKey -Failure $f -Failed $Failed
-        if ($Memory.Causes.ContainsKey($k) -and ($now - $Memory.Causes[$k].Said) -lt $m.RepeatHours * 60) { $Memory.Causes[$k].Seen = $now }
+        if ($Memory.Causes.ContainsKey($k) -and ($now - $Memory.Causes[$k].Seen) -le $gone -and ($now - $Memory.Causes[$k].Said) -lt $again) { $Memory.Causes[$k].Seen = $now }
         else { $Memory.Causes[$k] = [pscustomobject]@{ Said = $now; Seen = $now }; $f }
     }
 }
@@ -495,19 +498,24 @@ function Send-SIUpdaterFailureReports {
 
         # the steps of this run that are not right, whether they are reported now or not
         $notOk = @(@($fails | ForEach-Object { "$($_.Step)" }) + @($global:SI_UpdaterStanding | Where-Object { $_ }))
+        $new = @()
+        $before = @{}; foreach ($k in $mem.Causes.Keys) { $before[$k] = [pscustomobject]@{ Said = $mem.Causes[$k].Said; Seen = $mem.Causes[$k].Seen } }
         if ($rep) {
             $mine = @(@($rep.Main) + @($rep.Others))
-            $new = @(Select-SIUpdaterNewCauses -Failures $mine -Memory $mem -Failed $failed -NowUtc $now)
-            # only the 15-minute check keeps quiet about a fault it said already; every other run is asked for or comes once a day
-            if ($isCheck) {
-                if (-not $new.Count) { & $Log ('{0} finding(s) of this check were reported to Invardia less than {1} hours ago and still stand: not sent again' -f $mine.Count, $script:SIUpdaterReportMemory.RepeatHours); $rep = $null }
-                elseif ($new.Count -lt $mine.Count) {
-                    $rest = @($new | Where-Object { -not [object]::ReferenceEquals($_, $rep.Main) })
-                    $rep = if ($rest.Count -lt $new.Count) { [pscustomobject]@{ Main = $rep.Main; Others = $rest; Outcome = $rep.Outcome } }
-                           elseif ($failed) { [pscustomobject]@{ Main = $rep.Main; Others = $new; Outcome = $rep.Outcome } }
-                           else { New-SIUpdaterRunReport -Failures $new -ExitCode 0 }
-                }
+            $new = @(Select-SIUpdaterNewCauses -Failures $mine -Memory $mem -Failed $failed -NowUtc $now -Night:(-not $isCheck))
+            # a fault that was said already is not said again: by the 15-minute check for a day, by every other run for seven days
+            if (-not $new.Count) { & $Log ('{0} finding(s) of this run were reported to Invardia less than {1} ago and still stand: not sent again' -f $mine.Count, $(if ($isCheck) { '{0} hours' -f $script:SIUpdaterReportMemory.RepeatHours } else { '7 days' })); $rep = $null }
+            elseif ($new.Count -lt $mine.Count) {
+                $rest = @($new | Where-Object { -not [object]::ReferenceEquals($_, $rep.Main) })
+                $rep = if ($rest.Count -lt $new.Count) { [pscustomobject]@{ Main = $rep.Main; Others = $rest; Outcome = $rep.Outcome } }
+                       elseif ($failed) { [pscustomobject]@{ Main = $rep.Main; Others = $new; Outcome = $rep.Outcome } }
+                       else { New-SIUpdaterRunReport -Failures $new -ExitCode 0 }
             }
+        }
+        # an update that ended well ends what earlier ones said: the same fault is new when it comes back
+        if (-not $isCheck -and $ExitCode -eq 0 -and $global:SI_UpdaterCompleted) {
+            $still = @($fails | ForEach-Object { Get-SIUpdaterCauseKey -Failure $_ -Failed $failed })
+            foreach ($k in @($mem.Causes.Keys)) { if ($still -notcontains $k) { $mem.Causes.Remove($k) } }
         }
         $okr = Get-SIUpdaterOkReport -ExitCode $ExitCode -Mode $Mode -Completed ([bool]$global:SI_UpdaterCompleted) -Applied "$global:SI_UpdaterApplied" -Memory $mem -Seen @($global:SI_UpdaterStepsSeen) -NotOk $notOk
         $save = {
@@ -578,6 +586,10 @@ function Send-SIUpdaterFailureReports {
                      else { Send-SITelemetryFailure -Job updater -Step $f.Step -ErrorMessage $txt -Context $ctx -StartedAt $StartedAt @codeArgs }
             } catch { $r = [pscustomobject]@{ Status = 'error'; Reason = $_.Exception.Message } }
             $out.Add([pscustomobject]@{ Step = $f.Step; Status = $(if ($r) { "$($r.Status)" } else { '' }); Outcome = $rep.Outcome })
+            # not taken by Invardia: nothing counts as said, and the next run says it
+            if (-not $r -or "$($r.Status)" -in '', 'failed', 'error') {
+                foreach ($x in $new) { $k = Get-SIUpdaterCauseKey -Failure $x -Failed $failed; if ($before.ContainsKey($k)) { $mem.Causes[$k] = $before[$k] } else { $mem.Causes.Remove($k) } }
+            }
             # a hold opens nothing at Invardia, so there is nothing to close
             if ($rep.Outcome -eq 'failed') { $mem.Failed = $true }
             if ($rep.Outcome -ne 'held') { foreach ($s in @(@($rep.Main) + @($rep.Others) | ForEach-Object { "$($_.Step)".Trim().ToLowerInvariant() })) { if ($s) { $null = $mem.Steps.Remove($s); $mem.Steps.Add($s) } } }

@@ -116,6 +116,12 @@ ALTER TABLE snowstage.BatchCi ADD Action NVARCHAR(16) NULL;
 IF COL_LENGTH('snowstage.BatchCi', 'Cleared') IS NULL
 ALTER TABLE snowstage.BatchCi ADD Cleared NVARCHAR(1000) NULL;
 
+-- Kept (2026-12-29): this CI was missing from the collection when too many were missing at once, and is carried as it was until
+-- SecurityInsight marks it as not seen or finds it again. Remembered per batch, so it does not drop out the night after.
+-- Added IN PLACE, guarded; NULL = not kept. ServiceNow does not read it.
+IF COL_LENGTH('snowstage.BatchCi', 'Kept') IS NULL
+ALTER TABLE snowstage.BatchCi ADD Kept BIT NULL;
+
 IF OBJECT_ID('snowstage.BatchCiKeyValue') IS NULL
 CREATE TABLE snowstage.BatchCiKeyValue (
     BatchId          NVARCHAR(64)   NOT NULL,

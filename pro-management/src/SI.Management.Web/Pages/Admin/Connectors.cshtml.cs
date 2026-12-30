@@ -79,6 +79,7 @@ public sealed class ConnectorsModel : PageModel
         await Guard("run health", async () =>
         {
             var r = await _estate.RunHealthAsync(7, ct);
+            if (r.Source == SI.Management.Web.Estate.ResilientEstateQueries.Source) SI.Management.Web.Data.ExportSession.CouldNotRead("The connector engine runs could not be read right now.");
             Health = r.Data.Where(h => IsConnectorEngine(h.Engine)).ToList();
             Queries.Add(QueryInfo.From(r, "Connector engine runs"));
         });
@@ -129,6 +130,10 @@ public sealed class ConnectorsModel : PageModel
         {
             _log.LogWarning(ex, "{What} could not be read", what);
             Errors.Add($"{what}: not available ({ViewerError.Text(ex)})");
+            // the close-loop's own tables come with its first run: an install without it has nothing there (error 208: no such
+            // table), which is not a read that failed -- the workbook is made, with the note
+            if (SI.Management.Web.Pages.Collection.CollectionPageModel.SqlNumber(ex) == 208) return;
+            SI.Management.Web.Data.ExportSession.CouldNotRead($"The {what} could not be read: {ViewerError.Text(ex)}");
         }
     }
 }

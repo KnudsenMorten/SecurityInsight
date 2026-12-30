@@ -206,10 +206,10 @@ function Get-SIUpdateTrackFixKind {
 }
 
 function Send-SIUpdateTrackHttp {
-    <# The default transport: one POST. Returns @{ Status (0 = no answer); Body; RetryAfter (seconds the server asked to wait, 0 = not said) }. Never throws. #>
+    <# The default transport: one POST; an answer that sends it on (3xx) is not followed, the key would go along. Returns @{ Status (0 = no answer); Body; RetryAfter (seconds the server asked to wait, 0 = not said) }. Never throws. #>
     param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][hashtable]$Headers, [Parameter(Mandatory)][string]$Body, [int]$TimeoutSec = 10)
     try {
-        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $Headers -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($Body)) -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $Headers -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($Body)) -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop
         $c = $r.Content; if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }
         [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c; RetryAfter = 0 }
     } catch {

@@ -280,7 +280,6 @@ if ($null -ne $pagedSql) {
         Write-CorrOk ("AssetCorrelation completed in {0:n1}s -- no assets yet, nothing published" -f ([datetime]::UtcNow - $startedAt).TotalSeconds)
     } else {
     if ([long]$report.Rows -ne [long]$pg.StagedRows) { throw ("correlation: LOST ROWS -- {0} in, {1} accounted for across groups. Every input row must land in exactly one object." -f $pg.StagedRows, $report.Rows) }
-    if ([long]$report.Unexplained -gt 0) { throw ("correlation: {0} object(s) were linked by something the join basis cannot account for. That is a defect in the basis calculation, not a data problem." -f $report.Unexplained) }
     foreach ($rj in @($pg.Refused)) { Write-CorrWarn ("correlation: join REFUSED by an operator decision -- '{0}' and '{1}' kept apart (would have joined via {2})." -f $rj.AnchorA, $rj.AnchorB, $rj.Via) }
     if ($decisionCount -gt 0) { Write-CorrInfo ("  decisions applied  : {0} join(s) refused · {1} object(s) carrying a pinned id" -f @($pg.Refused).Count, $pg.PinnedApplied) }
     Write-CorrInfo ("  rows in            : {0}" -f $report.Rows)
@@ -288,6 +287,7 @@ if ($null -ne $pagedSql) {
     Write-CorrInfo ("  cross-engine       : {0}" -f $report.CrossEngine)
     Write-CorrInfo ("  largest group      : {0}" -f $report.LargestGroup)
     Write-CorrInfo ("  confidence         : deterministic {0} · graph-inferred {1} · single-source {2}" -f $report.Deterministic, $report.GraphInferred, $report.SingleSource)
+    if ($report.DecidedByPerson -gt 0) { Write-CorrInfo ("  joined by a person : {0} object(s) whose records share no id (force-merge)" -f $report.DecidedByPerson) }
     if ($pg.UnseededObjects -gt 0) {
         Write-CorrWarn ("EXCLUDED {0} object(s) / {1} row(s) from the map -- no joinable identifier and no SI_AssetId, so they cannot be keyed." -f $pg.UnseededObjects, $pg.UnseededRows)
         foreach ($k in @($pg.UnseededByEngine.Keys)) { Write-CorrWarn ("  {0,-9} {1} object(s)" -f $k, $pg.UnseededByEngine[$k]) }
@@ -425,6 +425,7 @@ Write-CorrInfo ("  cross-engine       : {0}" -f $report.CrossEngine)
 Write-CorrInfo ("  largest group      : {0}" -f $report.LargestGroup)
 Write-CorrInfo ("  confidence         : deterministic {0} · graph-inferred {1} · single-source {2}" -f `
                     $report.Deterministic, $report.GraphInferred, $report.SingleSource)
+if ($report.DecidedByPerson -gt 0) { Write-CorrInfo ("  joined by a person : {0} object(s) whose records share no id (force-merge)" -f $report.DecidedByPerson) }
 
 # ---- Guards. Each one is a failure that otherwise looks exactly like data. -------------------------
 
@@ -457,7 +458,8 @@ if (@($groups | Where-Object { -not $_.SICorrelationId }).Count -gt 0) {
     throw 'correlation: an unseeded object survived the exclusion pass. That is a defect in the exclusion, not in the data.'
 }
 if ($report.Unexplained -gt 0) {
-    throw ("correlation: {0} object(s) were linked by something the join basis cannot account for. That is a defect in the basis calculation, not a data problem." -f $report.Unexplained)
+    # only those records are not joined; every other object goes on
+    foreach ($ux in @($groups[0].Unexplained)) { $uxText = Get-SICorrelationUnexplainedText -Members $ux; Write-CorrWarn $uxText; $corrIssues.Add([pscustomobject]@{ Level = 'WARNING'; Text = $uxText }) }
 }
 
 # A runaway fusion is the failure mode with no visible symptom: one group swallows the estate, the row

@@ -454,7 +454,7 @@ if ($guardJob -and $guardExec -and $guardSub -and $guardRg -and (Get-OptionalEnv
             Send-SIRunHealthRow -Phase End -ExitReason 'skipped' -ErrorMessage ('skipped: previous still running ({0})' -f $guardOther.name) -NoTelemetry `
                 -RunContext ([pscustomobject]@{ RunId = $guardExec; Engine = $engine; ShardIndex = 0; ShardCount = 1; CollectionTime = [datetime]::UtcNow; StartedAt = [datetime]::UtcNow })
             # #277: mailed and reported (once a day while it keeps happening)
-            if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) { $null = Send-SIGuardEvent -GuardId 'job.execution.previous-running' -Outcome 'skipped' -Engine $engine -Subject $guardJob -RunId $guardExec -Detail ('{0} was started while its previous run ({1}, started {2}) was still running, so this run did nothing.' -f $guardJob, $guardOther.name, $guardOther.properties.startTime) }
+            if (Get-Command -Name Send-SIGuardEvent -ErrorAction SilentlyContinue) { $null = Send-SIGuardEvent -GuardId 'job.execution.previous-running' -Outcome 'skipped' -Engine $engine -Subject $guardJob -RunId $guardExec -Detail ('{0} was started while its previous run ({1}, started {2}) was still running, so this run did nothing.' -f $guardJob, $guardOther.name, $guardOther.properties.startTime) } else { Write-Warning 'Safety checks: the program part that records them (engine/_shared/SI-Guard.ps1) is not loaded, so the Guards page does not show what was checked here.' }
         } catch { }
         # SUPPORT-CHANGE-SIGNED-1: for the support grant job a skipped start is never Succeeded (Invardia reads that as granted);
         # its request stays on the queue for the execution that runs (Get-SIContainerGuardSkipExit)
@@ -702,6 +702,19 @@ $publishRunRecommendations = {
 }# #475 -- KEDA: every worker, once its part is marked (done or failed), checks whether it was the LAST; the last one
 # claims the run and publishes the records that the producer and every part handed over -- each record once, whole.
 # Never throws: a records publish that fails is written to the run's records marker, and the pipeline's step fails on it.
+# A RUN IN PARTS whose close held a source for bringing far fewer assets than last time: its parts ended well before the close,
+# so the run gets one more END record that says it (partly succeeded, source and numbers) -- every night it stands. Never throws.
+$sayHeldDrop = {
+    param([string]$RunId, $CollectionTime)
+    try {
+        $text = Get-SICollectHeldDropText
+        if (-not $text) { return }
+        if (-not (Get-Command -Name Send-SIRunHealthRow -ErrorAction SilentlyContinue)) { . '/app/engine/asset-profiling/shared/Send-SIRunHealthRow.ps1' }
+        $ctx = [pscustomobject]@{ RunId = $RunId; Engine = [string]$engine; ShardIndex = 0; ShardCount = 1; CollectionTime = $CollectionTime; Held = $true
+            StartedAt = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() }
+        Send-SIRunHealthRow -RunContext $ctx -Phase End -AssetCount -1 -ExitReason 'success-partial' -ErrorMessage $text -NoTelemetry   # (the job's own report says it: -HeldDrop)
+    } catch { Write-Warning ('[run] a source that is held could not be written to the run record -- {0}' -f $_.Exception.Message) }
+}
 $finishKedaRecords = {
     param([string]$RecCollectKey, [string]$RecEngineRun, [string]$RecCollectionTime)
     if (-not $RecCollectKey -or -not $RecEngineRun) { return }
@@ -756,7 +769,8 @@ $finishKedaRecords = {
             try {
                 if (-not (Get-Command -Name Send-SITelemetryRunEnd -ErrorAction SilentlyContinue)) { . '/app/engine/asset-profiling/shared/Send-SIRunHealthRow.ps1' }
                 $recFailedParts = @(@(Read-SICollectPartMarkers -Store $recStore -Engine $recEngineName -RunId $RecCollectKey) | Where-Object { $_ -and [string]$_.State -eq 'failed' }).Count
-                $recReport = Get-SICollectRunReport -Engine $recEngineName -RecordsState $recState -FailedParts $recFailedParts -RunId $RecEngineRun -StartedAt $recCt -Recommendations $recRecs
+                $recReport = Get-SICollectRunReport -Engine $recEngineName -RecordsState $recState -FailedParts $recFailedParts -RunId $RecEngineRun -StartedAt $recCt -Recommendations $recRecs -HeldDrop (Get-SICollectHeldDropText)
+                if ($recState -eq 'published' -and $recFailedParts -eq 0) { & $sayHeldDrop $RecEngineRun $recCt }
                 if ($recReport) { $null = Send-SITelemetryRunEnd -RunContext $recReport.RunContext -ExitReason $recReport.ExitReason -ErrorMessage $recReport.Message }
             } catch { Write-Warning ('[parts] the run''s report to Invardia could not be sent: {0}' -f $_.Exception.Message) }
         }
@@ -785,6 +799,9 @@ $endRunNotComplete = {
 }
 $shardCount = [int](Get-OptionalEnv 'SI_SHARD_COUNT' 1)
 $shardIndex = [int](Get-OptionalEnv 'CONTAINER_APP_JOB_REPLICA_INDEX' 0)
+if (-not $useQueue -and $shardCount -gt 1 -and -not (Get-OptionalEnv 'CONTAINER_APP_JOB_REPLICA_INDEX' $null) -and -not (Get-OptionalEnv 'SI_COLLECT_PHASE' $null)) {
+    Write-Warning ('[run] this job is set to {0} containers in parallel, but Azure did not tell this container which part is its own, so it reads part 1. The other parts may be missing. Switch "Queue-driven scaling" on, or set the job''s "containers in parallel" back to 1 (Settings > Schedules & what runs).' -f $shardCount)
+}
 $queueMessageId    = $null
 $queueMessageReceipt = $null
 $queueName         = $null
@@ -982,6 +999,7 @@ if ($collectInParts) {
     } else {
         Write-Host ('[parts] {0}: publishing the records in {1} processes at once' -f $engine, $recProcs)
         $recPar = Invoke-SIRecordsInProcesses -Script $selfScript -Environment $recBase -Processes $recProcs -Engine $engine -CollectionTime $partsCt
+        if ($failedParts.Count -eq 0) { & $sayHeldDrop ([string]$info.RunId) $partsCt }
         Write-Host ('[parts] {0}: {1} record(s) from {2} bucket(s) published by {3} processes{4}' -f $engine, $recPar.Records, $recPar.Buckets, $recPar.Processes, $(if ($recPar.Failed) { (', {0} bucket(s) failed' -f $recPar.Failed) } else { '' }))
         $rExit = 0
         if ([int]$recPar.Failed -gt 0 -or [int]$recPar.ExitCode -ne 0) { $rExit = 1 }
@@ -1033,6 +1051,7 @@ if ($collectChild -eq 'records') {
             Write-Warning ('[parts] {0}: the copy of the records to Log Analytics failed for {1} batch(es) -- the records are in the database.' -f $engine, [int]$res.ExportFailed)
         }
         if ($res.Failed -gt 0) { exit 1 }
+        if (-not $recResultFile -and [int](Get-OptionalEnv 'SI_COLLECT_PARTS_FAILED' 0) -eq 0) { & $sayHeldDrop $recRun $recCt }
         exit 0
     } catch {
         Write-Warning ('[parts] {0}: the run''s records could not be published -- {1}' -f $engine, $_.Exception.Message)

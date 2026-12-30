@@ -38,6 +38,12 @@ function Select-RARecommendationExclusions {
         if ($null -eq $rule) { $kept.Add($r); continue }
         if (-not $sup.Contains($rule.Id)) { $sup[$rule.Id] = @{ Count = 0; Reason = $rule.Reason } }
         $sup[$rule.Id].Count++
+        # left out by a rule is not solved: noted for the finding lifecycle (engine\_shared\SI-LeftOut.ps1)
+        if ($ReportName) {
+            if ($global:SI_LeftOut -isnot [hashtable]) { $global:SI_LeftOut = @{} }
+            if ($global:SI_LeftOut[$ReportName] -isnot [hashtable]) { $global:SI_LeftOut[$ReportName] = @{} }
+            $global:SI_LeftOut[$ReportName][(([string]$ciP.Value).Trim() + '|' + ([string]$cidP.Value).Trim())] = 'the exclusion rule ' + [string]$rule.Id
+        }
     }
     return @{ Rows = $kept.ToArray(); Suppressed = $sup }
 }

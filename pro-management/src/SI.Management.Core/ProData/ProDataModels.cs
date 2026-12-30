@@ -174,6 +174,25 @@ public sealed record LifecycleDay(DateOnly Day, long Opened, long Closed, long R
     public long? ClosedFixed { get; init; }
     public long? ClosedRetired { get; init; }
     public long? ClosedOther { get; init; }
+    /// Of ClosedOther: closed because the report asks something else now. Null or 0 on a day from before it was counted apart.
+    public long? ClosedReportChanged { get; init; }
+}
+
+/// <summary>
+/// The first run of the tracking, when it falls in the days read: what it found is the starting point and is not counted as new
+/// (the engine leaves it out of Opened), so a page says so beside "New" -- a bare 0 beside "Open now" reads as a contradiction.
+/// Only = nothing was counted after it yet: how many are new is not known, not 0.
+/// </summary>
+public sealed record LifecycleStart(DateOnly Day, long Found, bool Only)
+{
+    /// <paramref name="from"/> = the first day that was asked for: a first row after it is the first day of the tracking.
+    public static LifecycleStart? Of(IReadOnlyList<LifecycleDay> days, DateOnly from)
+    {
+        var first = days.OrderBy(d => d.Day).FirstOrDefault();
+        if (first is null || first.Day <= from || first.OpenAtEndOfDay is not { } open) return null;
+        var found = open - (first.Opened + first.Reopened - first.Closed);
+        return found > 0 ? new LifecycleStart(first.Day, found, days.Count == 1 && first.Opened == 0) : null;
+    }
 }
 
 /// One bucket of the closure dashboard (a day, a week starting Monday, or a month).
@@ -183,6 +202,8 @@ public sealed record LifecycleBucket(DateOnly Start, string Label, long Opened, 
     public long? ClosedFixed { get; init; }
     public long? ClosedRetired { get; init; }
     public long? ClosedOther { get; init; }
+    /// Of ClosedOther: closed because the report asks something else now. Null or 0 on a day from before it was counted apart.
+    public long? ClosedReportChanged { get; init; }
 }
 
 public static class Grains

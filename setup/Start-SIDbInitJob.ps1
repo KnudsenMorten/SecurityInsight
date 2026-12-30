@@ -79,6 +79,7 @@ $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-DbInitJob.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-GroupMemberAdd.ps1'))
+if (-not (Get-Command -Name Get-SISupportAppOwnership -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SupportSqlAccess.ps1')) }
 foreach ($f in 'SI-GrantProcedure.ps1', 'SI-EngineGrants.ps1') { $p = [IO.Path]::Combine($siRoot, 'engine', 'pro-settings', $f); if (Test-Path -LiteralPath $p) { . $p } }
 
 # the SQL seam is never used: this script does not sign in to the database
@@ -113,6 +114,16 @@ if (-not $tpl.Ok) { $stop.Add($tpl.Problem) }
 if (-not @($principals | Where-Object { $_.component -eq 'engine' }).Count) { $stop.Add('the engine identity was not found on the engine jobs') }
 & $say 'Gray' ('database: {0}/{1}; admin group {2}' -f $shape.SqlFqdn, $(if ($shape.Database) { $shape.Database } else { $n.ProDatabase }), $(if ($gid) { $gid } else { '(not a group)' }))
 & $say 'Gray' ('identities: {0}' -f ((@($principals | ForEach-Object { '{0}={1}' -f $_.component, $_.name })) -join ', '))
+# whose app it is (Get-SISupportAppOwnership): only Invardia's own gets its user; the run goes on without it otherwise. This script
+# does not sign in to the database, so the app this Support session is signed in with stands for the install's record
+if ($SupportAppId) {
+    $spObj = $null; $spBad = ''
+    try { $spObj = Get-SISupportAppServicePrincipal -Graph $seams.Graph -ClientId $SupportAppId } catch { $spBad = 'the directory did not answer ({0})' -f $_.Exception.Message }
+    $spTid = Get-SISupportInstallTenantId -SessionTenantId $(if ($sess) { [string]$sess.TenantId } else { '' }) -Arm $seams.Arm -SubscriptionId $SubscriptionId
+    $spOwn = Get-SISupportAppOwnership -App $spObj -ClientId $SupportAppId -TenantId $spTid -RecordedAppId $(if ($sess) { [string]$sess.AppId } else { '' }) -ReadProblem $spBad
+    if ($spOwn.Text) { & $say 'Yellow' ('the Support app: {0}' -f $spOwn.Text) }
+    if (-not $spOwn.Ok) { & $say 'Yellow' 'So this run gives NO Support app access; a user that is there is left as it is. The rest of the run is made'; $SupportAppId = '' }
+}
 if ($SupportAppId) { & $say 'Gray' ('this run also gives the Invardia Support app {0} its own read-only database user (si_support_read) and the just-in-time support grant -- no standing admin (no db_owner, no SQL admin group)' -f $SupportAppId) }
 if ($stop.Count) { foreach ($s in $stop) { & $say 'Yellow' ('STOP: ' + $s) }; & $say 'Yellow' 'Nothing was changed.'; if ($PassThru) { return [pscustomobject]$result }; exit 1 }
 # Never beside a running update -- a running execution of the updater job (this script never opens the database, so

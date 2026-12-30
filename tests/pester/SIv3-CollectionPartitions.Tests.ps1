@@ -21,6 +21,7 @@
     Offline (pure functions + fakes) plus runs against the test SQL Server (tests\pester\_SITestSql.ps1). Pro path.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -1310,7 +1311,7 @@ Describe '3.1.115 review A-S3: a one-go build starts only when it can finish -- 
         $script:IpNames3 = [pscustomobject]@{ Table = 'Finding'; Live = 'sidata.Finding' }
     }
     It 'the minutes (pure): the measured pace with a quarter more, else the first guess with twice the time; at least the minimum; the one-go statement waits at low priority' {
-        Get-SIPartitionInPlaceOneGoMinutes -Mb 3000 | Should -Be 40
+        Get-SIPartitionInPlaceOneGoMinutes -Mb 3000 | Should -Be 188
         Get-SIPartitionInPlaceOneGoMinutes -Mb 3000 -MbPerMinute 300 | Should -Be 13
         Get-SIPartitionInPlaceOneGoMinutes -Mb 1 | Should -Be $script:SIPartitionInPlace.MinOneGoMinutes
         $k = & $script:MkIx 'PK_Finding' 1 ''
@@ -1354,7 +1355,7 @@ Describe '3.1.115 review A-S3: a one-go build starts only when it can finish -- 
         $r.Outcome | Should -Be 'waiting' -Because $r.Detail
         @($f.State.Sql).Count | Should -Be 1
         $f.State.Sql[0] | Should -Match '^SET LOCK_TIMEOUT 30000; CREATE NONCLUSTERED INDEX \[IX_B\] .*RESUMABLE = ON'
-        $r.Detail | Should -Match 'IX_F \(30,000 MB\) is rebuilt online in one go -- it cannot pause -- and needs a window of about 400 min \(150 MB a minute, a first guess\); this one has 2[89] min left -- a later, longer window builds it'
+        $r.Detail | Should -Match 'IX_F \(30,000 MB\) is rebuilt online in one go -- it cannot pause -- and needs a window of about 1875 min \(32 MB a minute, a first guess\); this one has 2[89] min left -- a later, longer window builds it'
     }
     It 'the clustered key that cannot finish waits (nothing passes it); at the MEASURED pace it fits -- started with the long lock wait and at low priority' {
         $ix = @((& $script:MkIx 'PK_Finding' 1 ''), (& $script:MkIx 'IX_F' 2 '([RaSeq] IS NOT NULL)'))
@@ -1362,7 +1363,7 @@ Describe '3.1.115 review A-S3: a one-go build starts only when it can finish -- 
         $f = New-InPlaceFake2 -Ix $shape
         $r = Invoke-SIPartitionMoveInPlace -Invoke $f.Invoke -Names $script:IpNames3 -Indexes $ix -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30))
         $r.Outcome | Should -Be 'waiting'; @($f.State.Sql).Count | Should -Be 0
-        $r.Detail | Should -Match 'PK_Finding \(3,000 MB, the clustered key\) is rebuilt online in one go -- it cannot pause -- and needs a window of about 40 min'
+        $r.Detail | Should -Match 'PK_Finding \(3,000 MB, the clustered key\) is rebuilt online in one go -- it cannot pause -- and needs a window of about 188 min'
         $m = New-InPlaceFake2 -Ix $shape -RateKb ([long](300 * 1024))
         $r2 = Invoke-SIPartitionMoveInPlace -Invoke $m.Invoke -Names $script:IpNames3 -Indexes $ix -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30))
         $r2.Outcome | Should -Be 'moved' -Because $r2.Detail
@@ -1384,7 +1385,7 @@ Describe '3.1.115 review A-S3: a one-go build starts only when it can finish -- 
         # another session still rebuilds or undoes: not started
         Mock Invoke-SIPartitionOneGoStatement { [pscustomobject]@{ Error = ''; Stopped = ''; Ended = $true; UndoSeconds = 0.0; Elsewhere = $true } }
         (Invoke-SIPartitionMoveInPlace -Invoke $s.Invoke -Names $script:IpNames3 -Indexes $ix -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30)) -OneGo @{ Open = { } }).Event | Should -Be 'elsewhere'
-        $def | Should -Match ([regex]::Escape('$nextMb * 1024.0 / $el / 2.0'))
+        $def | Should -Match ([regex]::Escape('Get-SIPartitionInPlaceBuildPace -Mb $nextMb -Minutes $el'))
     }
 }
 
@@ -1524,7 +1525,7 @@ Describe '3.1.115 review 2: a move in place that cannot start or go on never hol
         $f.State.Sql.Count | Should -Be 0 -Because 'nothing started, so nothing was dropped'
         $r.ColumnstoreDropped | Should -BeFalse; $r.Event | Should -Be 'window'; $r.NextMinutes | Should -BeGreaterThan 140 -Because 'this window and the gap after a run'
         $g = & $new
-        $r2 = Invoke-SIPartitionMoveInPlace -Invoke $g.Invoke -Names $names -Indexes $ix -DeadlineUtc ([datetime]::UtcNow.AddMinutes(120)) -ColumnstoreSql 'THE COLUMNSTORE DROP'
+        $r2 = Invoke-SIPartitionMoveInPlace -Invoke $g.Invoke -Names $names -Indexes $ix -DeadlineUtc ([datetime]::UtcNow.AddMinutes(200)) -ColumnstoreSql 'THE COLUMNSTORE DROP'
         $r2.Outcome | Should -Be 'moved' -Because $r2.Detail
         ($g.State.Sql -join ',') | Should -Be 'drop,PK_Finding,IX_F' -Because 'once, right before the first rebuild'
         $r2.ColumnstoreDropped | Should -BeTrue

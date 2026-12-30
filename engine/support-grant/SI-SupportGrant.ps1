@@ -64,6 +64,10 @@ if (-not (Get-Command -Name Invoke-SIRecordSqlDb -ErrorAction SilentlyContinue))
 if ($PSVersionTable.PSVersion -ge [version]'7.2' -and -not (Get-Command -Name Invoke-SISupportAccessAddIntake -ErrorAction SilentlyContinue)) {
     try { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SupportAccessAddIntake.ps1')) } catch { }
 }
+# a signed REPAIR (framework STANDING-REPAIRS-1) on the same queue: carried out by this job itself, in its own file
+if ($PSVersionTable.PSVersion -ge [version]'7.2' -and -not (Get-Command -Name Invoke-SISupportRepairIntake -ErrorAction SilentlyContinue)) {
+    try { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SupportRepairAction.ps1')) } catch { }
+}
 
 $script:SISupportGrantJob = [ordered]@{
     Job            = 'caj-si-support-grant'
@@ -236,7 +240,7 @@ function ConvertTo-SISupportGrantMessageList {
 
 function Split-SISupportGrantChangeMessages {
     <#
-        PURE. Owner 2026-12-16 (SUPPORT-CHANGE-SIGNED-1): the messages read -> @{ Changes = @(@{ Message; Change }); Rest =
+        PURE. Owner 2026-12-16 (SUPPORT-CHANGE-SIGNED-1): the messages read -> @{ Changes = @(@{ Message; Change; Repair }); Rest =
         @(<message>) }. A message shaped { requestB64, signed } (ConvertFrom-SISupportAccessAddMessage) is a support CHANGE request
         and never an open / close; every other message stays for the open / close selection exactly as before. Without the
         change file (PowerShell below 7.2) nothing is a change request: the old parser refuses such a message as before.
@@ -244,11 +248,14 @@ function Split-SISupportGrantChangeMessages {
     param([AllowEmptyCollection()][object[]]$Messages = @())
     $ch = [System.Collections.Generic.List[object]]::new(); $rest = [System.Collections.Generic.List[object]]::new()
     $can = [bool](Get-Command -Name ConvertFrom-SISupportAccessAddMessage -ErrorAction SilentlyContinue)
+    $canRepair = [bool](Get-Command -Name ConvertFrom-SISupportRepairMessage -ErrorAction SilentlyContinue)
     foreach ($m in @($Messages)) {
         if ($null -eq $m) { continue }
         $c = $null
         if ($can) { try { $c = ConvertFrom-SISupportAccessAddMessage -Text ([string]$m.Text) } catch { $c = $null } }
-        if ($c) { $ch.Add([pscustomobject]@{ Message = $m; Change = $c }) } else { $rest.Add($m) }
+        if ($c) { $ch.Add([pscustomobject]@{ Message = $m; Change = $c; Repair = $false }); continue }
+        if ($canRepair) { try { $c = ConvertFrom-SISupportRepairMessage -Text ([string]$m.Text) } catch { $c = $null } }
+        if ($c) { $ch.Add([pscustomobject]@{ Message = $m; Change = $c; Repair = $true }) } else { $rest.Add($m) }
     }
     [pscustomobject]@{ Changes = $ch.ToArray(); Rest = $rest.ToArray() }
 }
@@ -314,6 +321,29 @@ function Select-SISupportGrantRequest {
     }
     [pscustomobject]@{ Message = $(if ($pick) { $pick.Message } else { $null }); Request = $(if ($pick) { $pick.Request } else { $null }); Signed = $(if ($pick) { $pick.Signed } else { $null }); Session = $(if ($pick) { $pick.Session } else { '' })
                        Dropped = $dropped.ToArray(); Refused = $refused.ToArray(); Later = $later.ToArray() }
+}
+
+function Get-SISupportSessionReadState {
+    <# READ ONLY. May the one who asks read which support session is open: 'yes', 'no' (every repair and added person is refused then), or
+       '' = could not be asked. #>
+    param([AllowNull()][scriptblock]$Invoke)
+    if (-not $Invoke) { return '' }
+    try {
+        $v = Read-SISupportGrantValue -Invoke $Invoke -Sql "SELECT CASE WHEN HAS_PERMS_BY_NAME(N'cfg.SupportGrant', N'OBJECT', N'SELECT') = 1 AND HAS_PERMS_BY_NAME(N'cfg.SupportJitMarker', N'OBJECT', N'SELECT') = 1 THEN N'yes' ELSE N'no' END AS SessionRead;"
+        if ($v -in 'yes', 'no') { return $v }
+    } catch { }
+    ''
+}
+
+function Read-SISupportOpenSessions {
+    <# READ ONLY. The support sessions as the signed procedures opened them (Get-SISupportAccessAddHandoverSql -Name Sessions). Throws,
+       with the reason in plain words, when they can't be read: then nothing is done. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        $v = Read-SISupportGrantValue -Invoke $Invoke -Sql (Get-SISupportAccessAddHandoverSql -Name Sessions)
+        if (-not "$v".Trim()) { throw 'no answer' }
+    } catch { throw ('refused, because the database could not be asked whether a support session is open here ({0})' -f ("$($_.Exception.Message)" -split "`n")[0]) }
+    ConvertFrom-SISupportAccessAddSessions -Value $v
 }
 
 function Get-SISupportGrantOpenGrantsSql {
@@ -388,6 +418,17 @@ function Get-SISupportGrantRowValue {
     if ($null -eq $v -or $v -is [System.DBNull]) { '' } else { [string]$v }
 }
 
+function Get-SISupportGrantLateText {
+    <# PURE. How long after the agreed end the access is only now taken away ('' = not over yet, or not known). -Row: cfg.SupportGrantStatus's
+       answer from just before the sweep. #>
+    param([AllowNull()]$Row, [Parameter(Mandatory)][datetime]$NowUtc)
+    if ($null -eq $Row -or (Get-SISupportGrantRowValue $Row 'JitOverdue') -in '', '0') { return '' }
+    $end = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact((Get-SISupportGrantRowValue $Row 'JitUntilUtc'), 'yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal', [ref]$end)) { return '' }
+    if ($end -gt $NowUtc) { return '' }
+    ', {0} minute(s) after the agreed end ({1} UTC)' -f [int][math]::Floor(($NowUtc - $end).TotalMinutes), $end.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Invoke-SISupportGrantSweep {
     <#
         THE SWEEP on every product database (-Databases: ordered @{ <database> = { param($Sql, $Params, $Mode) } }): a grant
@@ -399,12 +440,15 @@ function Invoke-SISupportGrantSweep {
     $closed = 0; $removed = 0; $failed = New-Object System.Collections.Generic.List[string]; $notReady = New-Object System.Collections.Generic.List[string]
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($db in @($Databases.Keys)) {
+        # the end that was agreed, read before the sweep closes it: only for the words below, so a failure here stops nothing
+        $late = ''
+        try { $late = Get-SISupportGrantLateText -Row (Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Status)) -NowUtc ([datetime]::UtcNow) } catch { $late = '' }
         try {
             $row = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Sweep) -Params @{ By = $By }
             $c = 0; [void][int]::TryParse((Get-SISupportGrantRowValue $row 'Closed'), [ref]$c)
             $r = 0; [void][int]::TryParse((Get-SISupportGrantRowValue $row 'RolesRemoved'), [ref]$r)
             $closed += $c; $removed += $r
-            if ($c) { $lines.Add(('{0}: {1} expired support grant marker(s) closed, {2} role membership(s) removed' -f $db, $c, $r)) }
+            if ($c) { $lines.Add(('{0}: {1} expired support grant marker(s) closed, {2} role membership(s) removed{3}' -f $db, $c, $r, $late)) }
             if ((Get-SISupportGrantRowValue $row 'ReadOnlyHeld') -eq '0' -and (Get-SISupportGrantRowValue $row 'UserPresent') -eq '1') { $lines.Add(('{0}: WARNING the Support app is not in its read-only role -- support may have lost its standing access' -f $db)) }
         } catch {
             $w = Get-SISupportGrantErrorResult $_
@@ -415,11 +459,26 @@ function Invoke-SISupportGrantSweep {
     [pscustomobject]@{ Closed = $closed; RolesRemoved = $removed; Failed = $failed.ToArray(); NotReady = $notReady.ToArray(); Lines = $lines.ToArray() }
 }
 
+function Get-SISupportGrantProcedureState {
+    <# PURE. Which support grant procedures one database has (-Row: cfg.SupportGrantStatus's answer; $null = it has none):
+         current   this release's text, signed
+         older     signed, but an earlier release's text (no TextNo, or a lower one): it works, an administrator renews it
+         unsigned  there, but not signed: no session can open
+         missing   not there: no session can open
+       The rules on the records of support sessions are the same in every state: nothing falls back to an earlier rule. #>
+    param([AllowNull()]$Row)
+    if ($null -eq $Row) { return 'missing' }
+    if ((Get-SISupportGrantRowValue $Row 'Signed') -ne '1') { return 'unsigned' }
+    $n = 0; [void][int]::TryParse((Get-SISupportGrantRowValue $Row 'TextNo'), [ref]$n)
+    if ($n -ge [int](Get-SISupportGrantContract).TextNo) { 'current' } else { 'older' }
+}
+
 function Get-SISupportGrantStatus {
     <#
         READ ONLY. cfg.SupportGrantStatus on every product database -> @{ Wire; Text; Rows }. Wire = the heartbeat's JIT shape
         of supportSqlAccess { readOnly, jitOpen, jitUntil, jitLevel, checkedUtc } (sent only where its switch says so);
-        $null when no database answered. NEVER throws.
+        $null when no database answered. Procedures: the worst state over the databases (Get-SISupportGrantProcedureState),
+        'unknown' when one could not be read. NEVER throws.
           readOnly  true = in EVERY database the Support app's user is in the read-only role AND the grant procedures are
                     there and signed (the path that opens a session works); false = not so in one (no role, no procedures,
                     or not signed); null = at least one could not be read and none was read as missing
@@ -428,11 +487,14 @@ function Get-SISupportGrantStatus {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Databases, [Parameter(Mandatory)][datetime]$NowUtc)
     $rows = [System.Collections.Generic.List[object]]::new(); $said = New-Object System.Collections.Generic.List[string]
     $unknown = 0; $missing = 0; $open = $false; $until = $null; $level = $null
+    $procs = New-Object System.Collections.Generic.List[string]
+    $worst = { if ($unknown) { return 'unknown' }; foreach ($s in 'missing', 'unsigned', 'older', 'current') { if ($procs.Contains($s)) { return $s } }; '' }
     foreach ($db in @($Databases.Keys)) {
         try {
             $r = Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Status)
             # no procedures in this database is MISSING, not unknown: it was read, and the grant is not there (seen live
             # 2026-11-05: the Pro database had them, the identity database not -- the heartbeat said unknown)
+            $ps = Get-SISupportGrantProcedureState -Row $r; $procs.Add($ps)
             if ($null -eq $r) { $missing++; $said.Add(('{0}: no support grant procedures yet' -f $db)); continue }
             $rows.Add($r)
             # readOnly true = the just-in-time model is in place: the read role held AND the grant procedures present and SIGNED
@@ -445,18 +507,19 @@ function Get-SISupportGrantStatus {
                 $lv = Get-SISupportGrantRowValue $r 'JitLevel'; if ($lv -eq 'setup' -or -not $level) { $level = $lv }
             }
             $over = Get-SISupportGrantRowValue $r 'JitOverdue'; $stand = Get-SISupportGrantRowValue $r 'StandingOwner'
+            if ($ps -eq 'older') { $said.Add(('{0}: the support grant procedures are an earlier release''s -- support works; Invardia support renews them (Install-SISupportGrantProcedure)' -f $db)) }
             $said.Add(('{0}: read-only {1}, {2}{3}{4}' -f $db, $(if ((Get-SISupportGrantRowValue $r 'ReadOnlyHeld') -eq '1') { 'yes' } else { 'NO' }),
                 $(if ($n -gt 0) { 'a support grant is open until ' + (Get-SISupportGrantRowValue $r 'JitUntilUtc') } else { 'no support grant open' }),
                 $(if ($over -and $over -ne '0') { ' -- OVERDUE (past maxUntil, not revoked yet)' } else { '' }),
                 $(if ($stand -eq '1') { ' -- the Support app holds db_owner outside a support grant' } else { '' })))
         } catch { $unknown++; $said.Add(('{0}: could not be read ({1})' -f $db, $_.Exception.Message)) }
     }
-    if (-not $rows.Count) { return [pscustomobject]@{ Wire = $null; Text = ('support grant: not known -- {0}' -f ($said.ToArray() -join '; ')); Rows = @(); Unread = $unknown } }
+    if (-not $rows.Count) { return [pscustomobject]@{ Wire = $null; Text = ('support grant: not known -- {0}' -f ($said.ToArray() -join '; ')); Rows = @(); Unread = $unknown; Procedures = (& $worst) } }
     $ro = $(if ($missing) { $false } elseif ($unknown) { $null } else { $true })
     $wire = [ordered]@{ readOnly = $ro; jitOpen = $open; jitUntil = $(if ($until) { $until } else { $null }); jitLevel = $(if ($level) { $level } else { $null })
                         checkedUtc = (Format-SISupportGrantUtc $NowUtc) }
     # Unread: the databases that could not be read (an error, not "no procedures") -- the SupportAccess state is then left out
-    [pscustomobject]@{ Wire = $wire; Text = ('support grant: {0}' -f ($said.ToArray() -join '; ')); Rows = $rows.ToArray(); Unread = $unknown }
+    [pscustomobject]@{ Wire = $wire; Text = ('support grant: {0}' -f ($said.ToArray() -join '; ')); Rows = $rows.ToArray(); Unread = $unknown; Procedures = (& $worst) }
 }
 
 function ConvertTo-SISupportAccessState {
@@ -557,6 +620,9 @@ function Invoke-SISupportGrantJob {
                       names action access-add never reaches the open / close selection: it is deleted, handed to -Change and
                       answered with its own SUPPORT-CHANGE line (ChangeLines). No -Change = each is refused 'not-prepared'. A
                       queue holding only change requests writes NO SUPPORT-GRANT line (nothing was opened or closed).
+          -Repair     { param($Message, $Change) } -> @{ Result; Line; ReasonLine } -- ONE signed repair (STANDING-REPAIRS-1;
+                      SI-SupportRepairAction.ps1), taken off the queue and answered as a change request is; its plain reason is the
+                      line right before its answer. No -Repair = each is refused 'not-prepared'.
           -Gate       { param($Text, $InsertedUtc, $NowUtc) } -- SUPPORT-CHANGE-SIGNED-1; default: Test-SISupportGrantGate
                       (an open only signed and verified -- envelope action support-session; the install's own ids read from the
                       Pro database when a signed message comes). An open without the gate's signed facts is never run; any
@@ -564,7 +630,7 @@ function Invoke-SISupportGrantJob {
         Returns @{ ExitCode; Result; Action; Level; Until; Line; Databases = @(rows); ChangeLines = @() }. NEVER throws.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Databases, [Parameter(Mandatory)][scriptblock]$Receive, [scriptblock]$Remove,
-          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Report, [scriptblock]$Change, [scriptblock]$Gate)
+          [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Say, [scriptblock]$Report, [scriptblock]$Change, [scriptblock]$Gate, [scriptblock]$Repair)
     if (-not $Say) { $Say = { param($l, $t) } }
     # the install's own Invardia environment + install id: the updater's record in the Pro database (read only when a signed
     # message comes; not readable = '' -- every signed open is then refused 'install')
@@ -577,6 +643,30 @@ function Invoke-SISupportGrantJob {
     $reqLines = New-Object System.Collections.Generic.List[string]
     $req = $null
     $signedNow = $null
+    # THE CHANGE REQUESTS AND REPAIRS of this read, answered after the open / close of the same read: support that waits to come in or to
+    # go out never waits behind a repair (one can take a minute), and a request sent together with its open finds the session. They are
+    # off the queue before anything is done ($asked). Answers the worst exit code; gives nothing else out.
+    $asked = @()
+    $answerChanges = {
+        $worst = 0; $cl = [System.Collections.Generic.List[string]]::new()
+        foreach ($x in @($asked)) {
+            $a = $null
+            $does = if ($x.Repair) { $Repair } else { $Change }
+            if ($does) { try { $a = & $does $x.Message $x.Change } catch { $a = $null } }
+            if (-not $a) {
+                $a = [pscustomobject]@{ Result = $(if ($does) { 'failed' } else { 'not-prepared' }); Line = '' }
+                if (Get-Command -Name Get-SISupportAccessAddLine -ErrorAction SilentlyContinue) { $a.Line = Get-SISupportAccessAddLine -Stage intake -RequestId ([string]$x.Change.RequestId) -Result $a.Result -Principal '' -Role '' -ChangeId $null -Action $(if ($x.Repair) { 'repair' } else { 'access-add' }) }
+                else { $a.Line = 'SUPPORT-CHANGE stage=intake action=access requestId=none result={0} principal=none role=none changeId=none' -f $a.Result }
+            }
+            # a repair's plain reason stands right before its own line, also when several requests are answered together
+            if ($a.PSObject.Properties['ReasonLine'] -and "$($a.ReasonLine)") { $cl.Add([string]$a.ReasonLine) }
+            $cl.Add([string]$a.Line)
+            $code = switch ([string]$a.Result) { { $_ -in 'queued', 'done', 'started' } { 0 } 'consent' { 3 } { $_ -in 'failed', 'not-prepared' } { 2 } default { 4 } }
+            if ($code -gt $worst) { $worst = $code }
+        }
+        $res.ChangeLines = $cl.ToArray()
+        $worst
+    }
     $finish = {
         param($result)
         $res.Result = $result; $res.ExitCode = Get-SISupportGrantExitCode $result
@@ -592,7 +682,15 @@ function Invoke-SISupportGrantJob {
             try { & $Report ([pscustomobject][ordered]@{ event = $ev; action = $res.Action; level = $(if ($res.Level) { $res.Level } else { $null }); untilUtc = $(if ($res.Until) { Format-SISupportGrantUtc $res.Until } else { $null }); result = $result; atUtc = (Format-SISupportGrantUtc $NowUtc)
                                                          reason = $(if ($rq) { [string]$rq.Reason } else { '' }); ticket = $(if ($rq) { [string]$rq.Ticket } else { '' }); openedBy = $who }) } catch { }
         }
+        if (@($asked).Count) { $null = & $answerChanges }
         [pscustomobject]$res
+    }
+    # the end of THIS session: an earlier release's signed procedure answers the last end of ANY open role (another session's), so the
+    # end that was asked is said when that is earlier
+    $endOf = {
+        param($readBack, $asked)
+        $a = Format-SISupportGrantUtc $asked; $b = ''; try { $b = Format-SISupportGrantUtc $readBack } catch { $b = '' }
+        if ($a -and $b -and [string]::CompareOrdinal($a, $b) -lt 0) { $a } else { $readBack }
     }
     try {
         # 1. the sweep first: an expired grant is revoked whatever the message says
@@ -611,26 +709,16 @@ function Invoke-SISupportGrantJob {
             $res.Result = 'empty'; $res.ExitCode = 0; $res.Line = ''
             return [pscustomobject]$res
         }
-        # owner 2026-12-16: the support CHANGE requests first, each on its own (deleted = answered once); never an open / close
+        # owner 2026-12-16: the support CHANGE requests, each on its own (deleted = answered once); never an open / close. They come
+        # off the queue NOW: one that is answered later in this run is not read by another execution meanwhile
         $cr = Split-SISupportGrantChangeMessages -Messages $msgs
         if (@($cr.Changes).Count) {
-            $worst = 0; $cl = [System.Collections.Generic.List[string]]::new()
             foreach ($x in @($cr.Changes)) {
                 if ($Remove) { try { & $Remove $x.Message } catch { & $Say 'WARN' ('a support change request could not be deleted from the queue ({0}) -- it is refused as a replay if read again' -f $_.Exception.Message) } }
-                $a = $null
-                if ($Change) { try { $a = & $Change $x.Message $x.Change } catch { $a = $null } }
-                if (-not $a) {
-                    $a = [pscustomobject]@{ Result = $(if ($Change) { 'failed' } else { 'not-prepared' }); Line = '' }
-                    if (Get-Command -Name Get-SISupportAccessAddLine -ErrorAction SilentlyContinue) { $a.Line = Get-SISupportAccessAddLine -Stage intake -RequestId ([string]$x.Change.RequestId) -Result $a.Result -Principal '' -Role '' -ChangeId $null }
-                    else { $a.Line = 'SUPPORT-CHANGE stage=intake action=access requestId=none result={0} principal=none role=none changeId=none' -f $a.Result }
-                }
-                $cl.Add([string]$a.Line)
-                $code = switch ([string]$a.Result) { 'queued' { 0 } 'consent' { 3 } { $_ -in 'failed', 'not-prepared' } { 2 } default { 4 } }
-                if ($code -gt $worst) { $worst = $code }
             }
-            $res.ChangeLines = $cl.ToArray()
+            $asked = @($cr.Changes)
             $msgs = @($cr.Rest)
-            if (-not $msgs.Count) { $res.Result = 'change'; $res.ExitCode = $worst; $res.Line = ''; return [pscustomobject]$res }
+            if (-not $msgs.Count) { $res.Result = 'change'; $res.ExitCode = [int](& $answerChanges); $res.Line = ''; return [pscustomobject]$res }
         }
         # #1356 / #1368: every request read on its own, oldest first; a bad one is refused alone; a close is answered first and
         # wins only over its OWN session's waiting open; another session's request stays on the queue for the next execution
@@ -682,6 +770,13 @@ function Invoke-SISupportGrantJob {
             $opened = New-Object System.Collections.Generic.List[string]
             $fail = ''
             $isFirst = $true
+            # the level Invardia told this install meanwhile, when it is LOWER than the consent the update last wrote (the customer
+            # changed it and no update has run yet): it counts from the moment it was heard. It never gives more than the consent.
+            try { $heard = Read-SISupportLevelHeard -Invoke $proSeam }
+            catch { & $Say 'WARN' ('the support request was refused: the support level Invardia last told this install could not be read ({0}) -- nothing was granted; ask again' -f (($_.Exception.Message -split "`n")[0])); return (& $finish 'failed') }
+            if ($heard -in 'none', 'read') { & $Say 'WARN' ('the support request was refused: {0} -- nothing was granted' -f (Get-SISupportLevelDownText -Level $heard)); return (& $finish 'no-consent') }
+            if ($heard -eq '?') { & $Say 'WARN' 'the support request was refused: the support level Invardia last told this install is not readable -- nothing was granted; the next half-hourly heartbeat writes it again, then ask again'; return (& $finish 'no-consent') }
+            if ($heard -eq 'troubleshoot' -and $req.Level -eq 'setup') { $p['Level'] = 'troubleshoot'; & $Say 'INFO' ('{0} -- troubleshoot is granted' -f (Get-SISupportLevelDownText -Level $heard)) }
             foreach ($db in @($Databases.Keys)) {
                 try {
                     # SUPPORT-CHANGE-SIGNED-1 point 6 (d): on the Pro database (first: it holds the consent) the nonce is recorded
@@ -702,10 +797,21 @@ function Invoke-SISupportGrantJob {
                     }
                     $rows.Add($row); $opened.Add([string]$db)
                     if ((Get-SISupportGrantRowValue $row 'RoleHeld') -ne '1') { $fail = 'failed'; & $Say 'WARN' ('{0}: the grant does not read back (the role is not held)' -f $db); break }
-                    & $Say 'INFO' ('{0}: {1} ({2}) until {3}, read back' -f $db, (Get-SISupportGrantRowValue $row 'LevelGranted'), (Get-SISupportGrantRowValue $row 'RoleName'), (Get-SISupportGrantRowValue $row 'UntilUtc'))
+                    & $Say 'INFO' ('{0}: {1} ({2}) until {3}, read back' -f $db, (Get-SISupportGrantRowValue $row 'LevelGranted'), (Get-SISupportGrantRowValue $row 'RoleName'), (Format-SISupportGrantUtc (& $endOf (Get-SISupportGrantRowValue $row 'UntilUtc') $req.MaxUntilUtc)))
+                    if ($rows.Count -eq 1) {
+                        # ONE place decides the level: the Pro database (the first). The other databases carry a copy of the
+                        # consent that may be behind, so they are asked for what was granted here, never for more
+                        $firstLevel = Get-SISupportGrantRowValue $row 'LevelGranted'
+                        if ($firstLevel -in 'troubleshoot', 'setup') { $p['Level'] = $firstLevel }
+                    } elseif ($firstLevel -ne $req.Level) {
+                        try {
+                            $copy = Get-SISupportGrantRowValue (Read-SISupportGrantRow -Invoke $Databases[$db] -Sql (Get-SISupportGrantCallSql -Name Status)) 'Consent'
+                            if ($copy -and $copy -ne $firstLevel) { & $Say 'WARN' ('{0}: its own copy of the customer''s consent still says {1}, the main database says {2} -- {2} was granted here too; the next update brings the copy in step' -f $db, $copy, $firstLevel) }
+                        } catch { & $Say 'INFO' ('{0}: its own copy of the customer''s consent could not be read ({1}) -- the level of the main database was used' -f $db, (($_.Exception.Message -split "`n")[0])) }
+                    }
                 } catch {
                     if (Test-SISupportChangeReplayError $_) { $fail = 'refused-replay'; & $Say 'WARN' 'the support request was refused: this signed request was used before -- nothing was granted'; break }
-                    if (Test-SISupportChangeStoreError $_) { $fail = 'refused-store'; & $Say 'WARN' ('the support request was refused: {0}' -f (Get-SISupportChangeStoreText)); break }
+                    if (Test-SISupportChangeStoreError $_) { $fail = 'refused-store'; & $Say 'WARN' ('the support request was refused: {0}{1}' -f (Get-SISupportChangeStoreText), $(if ("$_" -match '\berror 51484\b.*') { ' -- the database said: ' + ($Matches[0] -split "`n")[0] } else { '' })); break }
                     $fail = Get-SISupportGrantErrorResult $_
                     & $Say 'WARN' ('{0}: the support grant could not be opened -- {1}' -f $db, $_.Exception.Message)
                     break
@@ -726,8 +832,9 @@ function Invoke-SISupportGrantJob {
             # Pro database's consent is read again after the open and, gone, the grant is closed at once (the same signed close)
             try {
                 $chk = Read-SISupportGrantRow -Invoke $Databases[@($Databases.Keys)[0]] -Sql (Get-SISupportGrantCallSql -Name Status)
-                if ($null -ne $chk -and (Get-SISupportGrantRowValue $chk 'Signed') -ne '' -and -not (Get-SISupportGrantRowValue $chk 'Consent')) {
-                    $cn = Invoke-SISupportGrantCloseNow -Databases $Databases -Reason 'the support consent was withdrawn while the session opened' -By $script:SISupportGrantJob.Job
+                $lower = ((Get-SISupportGrantRowValue $rows[0] 'LevelGranted') -eq 'setup' -and (Get-SISupportGrantRowValue $chk 'Consent') -eq 'troubleshoot')
+                if ($null -ne $chk -and (Get-SISupportGrantRowValue $chk 'Signed') -ne '' -and ($lower -or -not (Get-SISupportGrantRowValue $chk 'Consent'))) {
+                    $cn = Invoke-SISupportGrantCloseNow -Databases $Databases -Reason $(if ($lower) { 'the support consent was lowered to Troubleshoot while the session opened' } else { 'the support consent was withdrawn while the session opened' }) -By $script:SISupportGrantJob.Job
                     & $Say 'WARN' $cn.Line
                     $res.Databases = $rows.ToArray()
                     return (& $finish 'no-consent')
@@ -735,7 +842,7 @@ function Invoke-SISupportGrantJob {
             } catch { & $Say 'INFO' ('the consent could not be read again after the open ({0}) -- the heartbeat checks it at its next tick' -f (($_.Exception.Message -split "`n")[0])) }
             $first = $rows[0]
             $res.Level = Get-SISupportGrantRowValue $first 'LevelGranted'
-            $res.Until = Get-SISupportGrantRowValue $first 'UntilUtc'
+            $res.Until = & $endOf (Get-SISupportGrantRowValue $first 'UntilUtc') $req.MaxUntilUtc
             if ($res.Level -ne $req.Level) { & $Say 'INFO' ('the request asked for {0}; the customer consented to {1} -- {1} was granted' -f $req.Level, $res.Level) }
             $res.Databases = $rows.ToArray()
             return (& $finish 'ok')
@@ -745,8 +852,8 @@ function Invoke-SISupportGrantJob {
         $bad = ''
         foreach ($db in @($Databases.Keys)) {
             # #1368 (LOG ONLY): one close ends every open grant here (one Support app user, one membership per role) -- say
-            # which OTHER sessions' grants it ends, read before the close. si_engine is NOT granted that read (SEC-CHANGE-1
-            # point 1: no right for a log line) -- where it is refused the line says so and the close goes on as before
+            # which OTHER sessions' grants it ends, read before the close. Where
+            # that read is refused (an install whose rights are not renewed yet) the line says so and the close goes on as before
             try {
                 $og = @(& $Databases[$db] (Get-SISupportGrantOpenGrantsSql) @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
                 foreach ($l in (Get-SISupportGrantOtherSessionLines -Rows $og -Session ([string]$pick.Session) -Database ([string]$db))) { & $Say 'WARN' $l }
@@ -942,6 +1049,8 @@ function Save-SISupportSessionEvent {
             $before = @()
             try { $before = @(ConvertTo-SISupportSessionsWire -Record $prev) } catch { $before = @() }   # an unreadable record starts again
             $after = @(Add-SISupportSessionEvent -Sessions $before -Event $Event)
+            # nothing on record and nothing to add (a close of a session no record knows): the record is never written empty
+            if (-not $after.Count) { return '' }
             $json = if ($after.Count) { ConvertTo-Json -InputObject ([object[]]$after) -Depth 4 -Compress } else { '[]' }
             # SUPPORT-ACCESS-1 point 3: a session id that changes nothing (already kept, or no session it belongs to) writes nothing
             if ("$(& $get 'action')" -eq 'session') {
@@ -953,7 +1062,10 @@ function Save-SISupportSessionEvent {
             if ($saved -eq '1') { return ('support sessions: the {0} is recorded ({1} session(s) on record)' -f $(if ("$(& $get 'action')" -eq 'session') { 'support session id' } else { "$(& $get 'action')" }), $after.Count) }
         }
         'support sessions: the record changed under this job five times -- the {0} is not recorded (the grant is not affected)' -f "$(& $get 'action')"
-    } catch { 'support sessions: the record could not be written ({0}) -- the grant is not affected' -f (($_.Exception.Message -split "`n")[0]) }
+    } catch {
+        $m = ($_.Exception.Message -split "`n")[0]
+        'support sessions: the record could not be written ({0}) -- the grant is not affected' -f $m
+    }
 }
 
 function Get-SISupportSessionsField {
@@ -1002,8 +1114,52 @@ function Save-SISupportSessionIdFromAnswer {
 #      updater from its own call).
 #  CLOSE when a grant is open AND one of: Invardia's answer says supportConsent.level read | none; Invardia's answer says
 #  support.state closed (explicitly -- an answer without it is never "closed"); this install's own consent row is gone (the
-#  updater applied read / none). ONE plain line says what was closed and why.
+#  updater applied read / none); a session at set-up is open and the level is now troubleshoot. ONE plain line says what was
+#  closed and why.
+#  THE LEVEL HEARD (cfg.InstallState 'SupportLevelHeard'): only the updater changes the consent, and that can be hours after the
+#  customer lowered the level. So the heartbeat keeps the level Invardia told it, and the support job looks at it before it
+#  opens: it can only LOWER what the consent gives, and it ends when an update has read the level itself after that.
 # =====================================================================================================================
+function Get-SISupportLevelDownText {
+    <# PURE. The one sentence about a lower level set in the Invardia portal ('' for setup or an unknown level). #>
+    param([AllowNull()][AllowEmptyString()][string]$Level)
+    switch ("$Level".Trim().ToLowerInvariant()) {
+        'none'         { 'the support level set in the Invardia portal is now None' }
+        'read'         { 'the support level set in the Invardia portal is now Read only' }
+        'troubleshoot' { 'the support level set in the Invardia portal is now Troubleshoot (no session at Set-up)' }
+        default        { '' }
+    }
+}
+
+function Read-SISupportLevelHeard {
+    <# READ ONLY. The level heard that counts now: none | read | troubleshoot, '' (nothing lower was heard, or an update has read
+       the level since), '?' (the record is there but not readable). Throws when the database can't be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $sql = "SET NOCOUNT ON; DECLARE @h nvarchar(max), @c nvarchar(max), @lv nvarchar(40), @at nvarchar(40), @read nvarchar(40);`n" +
+        "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT @h = MAX(CASE WHEN Name = N'SupportLevelHeard' THEN Value END), @c = MAX(CASE WHEN Name = N'SupportConsentPortal' THEN Value END) FROM cfg.InstallState WHERE Name IN (N'SupportLevelHeard', N'SupportConsentPortal');`n" +
+        "IF ISJSON(@h) = 1 SELECT @lv = LOWER(JSON_VALUE(@h, N'`$.level')), @at = JSON_VALUE(@h, N'`$.atUtc');`n" +
+        "IF ISJSON(@c) = 1 SET @read = JSON_VALUE(@c, N'`$.checkedUtc');`n" +
+        "SELECT CASE WHEN @h IS NULL OR @lv = N'setup' THEN N'' WHEN @lv IS NULL OR @lv NOT IN (N'none', N'read', N'troubleshoot') OR @at IS NULL THEN N'?' WHEN @read >= @at THEN N'' ELSE @lv END AS Heard;"
+    (Read-SISupportGrantValue -Invoke $Invoke -Sql $sql).Trim()
+}
+
+function Save-SISupportLevelHeard {
+    <# The level Invardia told this install (none | read | troubleshoot | setup), kept with the time. setup is written only over an
+       earlier lower one. '' back when it is kept or there is nothing to keep, else why not. NEVER throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [AllowNull()][AllowEmptyString()][string]$Level, [string]$By = 'caj-si-heartbeat')
+    $lv = "$Level".Trim().ToLowerInvariant()
+    if ($lv -notin 'none', 'read', 'troubleshoot', 'setup') { return '' }
+    try {
+        $n = Read-SISupportGrantValue -Invoke $Invoke -Params @{ Level = $lv; By = $By } -Sql (
+            "SET NOCOUNT ON; DECLARE @v nvarchar(200) = N'{`"level`":`"' + @Level + N'`",`"atUtc`":`"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z`"}';`n" +
+            "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL`nBEGIN`n" +
+            # the row is there first (looked for under a lock), then it is written: with two jobs at once the later level is kept, none is refused
+            "    IF @Level <> N'setup' INSERT cfg.InstallState (Name, Value, UpdatedBy) SELECT N'SupportLevelHeard', @v, LEFT(@By, 256) WHERE NOT EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'SupportLevelHeard');`n" +
+            "    UPDATE cfg.InstallState SET Value = @v, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'SupportLevelHeard';`nEND`nSELECT N'1' AS Kept;")
+        if ($n -eq '1') { '' } else { 'the database gave no answer' }
+    } catch { ($_.Exception.Message -split "`n")[0] }
+}
+
 function Get-SISupportCloseReason {
     <#
         PURE. Why an open support grant must be closed now -- '' = no close.
@@ -1024,7 +1180,8 @@ function Get-SISupportCloseReason {
     if (-not $open) { return '' }
     $lv = "$AnswerLevel".Trim().ToLowerInvariant()
     $down = ''
-    if ($lv -in 'read', 'none') { $down = ('the support level set in the Invardia portal is now {0}' -f $(if ($lv -eq 'read') { 'Read only' } else { 'None' })) }
+    $setupOpen = ("$(if ($w -is [System.Collections.IDictionary]) { $w['jitLevel'] } elseif ($w.PSObject.Properties['jitLevel']) { $w.jitLevel })" -eq 'setup')
+    if ($lv -in 'read', 'none' -or ($lv -eq 'troubleshoot' -and $setupOpen)) { $down = Get-SISupportLevelDownText -Level $lv }
     elseif ("$AnswerState".Trim().ToLowerInvariant() -eq 'closed') { $down = 'Invardia says the support session is closed' }
     if ($down) {
         $at = ConvertTo-SISupportSessionUtc $AnswerUtc
@@ -1036,6 +1193,8 @@ function Get-SISupportCloseReason {
     if ("$ProDatabase".Trim()) {
         $pro = @($Status.Rows | Where-Object { $null -ne $_ -and (Get-SISupportGrantRowValue $_ 'Database') -eq "$ProDatabase".Trim() })[0]
         if ($null -ne $pro -and -not (Get-SISupportGrantRowValue $pro 'Consent')) { return 'this install''s support consent is now Read only or None (no session may stay open)' }
+        # support has more than the customer agrees to now: the session ends, and a new one opens at the lower level
+        if ($null -ne $pro -and $setupOpen -and (Get-SISupportGrantRowValue $pro 'Consent') -eq 'troubleshoot') { return 'this install''s support consent is now Troubleshoot, and a session at Set-up is open' }
     }
     ''
 }
@@ -1065,6 +1224,12 @@ function Invoke-SISupportGrantCloseNow {
     $line = 'support access: closed at once -- {0}: {1} open grant marker(s) closed, {2} role membership(s) removed, {3} session(s) of the Support app ended{4}; the read-only access stays (at support level None the database setup job removes it)' -f `
         $Reason, $closed, $removed, $ended, $(if ($notEnded) { (' ({0} could not be ended)' -f $notEnded) } else { '' })
     if ($failed.Count) { $line = $line + ' -- NOT everywhere: ' + ($failed.ToArray() -join '; ') + ' (the next tick tries again)' }
+    # closed because the customer lowered the level: a new request may not open above it before the next update has read it too
+    $heardLevel = @('none', 'read', 'troubleshoot' | Where-Object { (Get-SISupportLevelDownText -Level $_) -ceq $Reason })[0]
+    if ($heardLevel) {
+        $notKept = Save-SISupportLevelHeard -Invoke @($Databases.Values)[0] -Level $heardLevel -By $By
+        if ($notKept) { $line = $line + (' -- the lower level could not be kept ({0}): until the next update a new signed request can still open a session' -f $notKept) }
+    }
     [pscustomobject]@{ Closed = $closed; RolesRemoved = $removed; SessionsEnded = $ended; SessionsNotEnded = $notEnded; Failed = $failed.ToArray(); Line = $line }
 }
 

@@ -44,6 +44,22 @@ public static partial class SecretSettingPolicy
         "SmtpServer", "SMTPPort", "SMTP_UseSSL", "SMTPUser", "OpenAI_endpoint", "SI_Pro_DataSqlServer", "SI_Pro_DataSqlDatabase", "SI_Telemetry_Endpoint", "SI_LicenseRequest_BaseUrl",
     };
 
+    /// The SAFETY CHECKS (decided 2026-12-29): only a SuperAdmin switches one off, or sets the limit that has the same effect --
+    /// on the Guards page, on Settings, and on every other page that saves a setting. The one switch, the switch of every
+    /// check (SI_Guard_..._Enabled), the data-health check with its margins, the limits below, and the two four-eyes settings:
+    /// a requester who may approve their own exemption, and the second SuperAdmin for a release or a restore. NOT the mail
+    /// switches: a mail that isn't sent lets nothing through.
+    public static bool IsSafetyCheck(string? name) =>
+        name is { Length: > 0 } n && (SafetyChecks.Contains(n) || n.StartsWith("SI_DataHealth_", StringComparison.OrdinalIgnoreCase)
+            || (n.StartsWith("SI_Guard_", StringComparison.OrdinalIgnoreCase) && n.EndsWith("_Enabled", StringComparison.OrdinalIgnoreCase)));
+
+    private static readonly IReadOnlySet<string> SafetyChecks = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        SI.Management.Web.Guards.GuardSwitches.Master, "SI_VulnSync_MaxClosePercent", "SI_VulnSync_MaxCloseAbsolute", "SI_VulnSync_CollapseFloor",
+        "SI_AssetProperties_ChangeGuardPercent", "SI_Pro_SourceDropout_AssetDropAction", "SI_RA_CompletenessCheck",
+        SI.Management.Web.Exemptions.ExemptionSettings.AllowSelfApproval, SI.Management.Web.Exemptions.ExemptionSettings.AllowOpenEnded, SI.Management.Web.ChangeJournal.ConfigSettings.SecondPerson,
+    };
+
     [GeneratedRegex("^[0-9A-Za-z-]{1,127}$", RegexOptions.CultureInvariant)]
     private static partial Regex KvName();
 
@@ -73,7 +89,7 @@ public static partial class SecretSettingPolicy
     public static string? WhyNotNew(string setting, string? secretName)
     {
         var n = (secretName ?? "").Trim();
-        if (!KvName().IsMatch(n)) return $"'{n}' is not a Key Vault secret name (letters, digits and dashes, at most 127)";
+        if (!KvName().IsMatch(n)) return "This is not a Key Vault secret name (letters, digits and dashes, at most 127)";
         if (IsReserved(n)) return $"{n} is a secret SecurityInsight keeps for another purpose -- {setting} names its own secret: {Allowed(setting)}";
         if (!IsOwn(FamilyOf(setting), n)) return $"{setting} names its own Key Vault secret: {Allowed(setting)}";
         return null;
@@ -85,7 +101,7 @@ public static partial class SecretSettingPolicy
     public static string? WhyNotStored(string setting, string? secretName, IEnumerable<string>? alsoNamedBy = null)
     {
         var n = (secretName ?? "").Trim();
-        if (!KvName().IsMatch(n)) return $"'{n}' is not a Key Vault secret name";
+        if (!KvName().IsMatch(n)) return "This is not a Key Vault secret name";
         if (IsReserved(n)) return $"{n} is a secret SecurityInsight keeps for another purpose";
         var f = FamilyOf(setting);
         if (IsOwn(f, n)) return null;
@@ -96,9 +112,10 @@ public static partial class SecretSettingPolicy
         return null;
     }
 
-    /// Does a change to this setting need SuperAdmin? The licence settings, every secret setting, and the hosts a secret is sent to.
+    /// Does a change to this setting need SuperAdmin? The licence settings, every secret setting, the hosts a secret is sent to,
+    /// and the safety checks.
     public static bool NeedsSuperAdmin(string? name, bool secret) =>
-        secret || SI.Management.Web.Auth.AccessLifecycle.IsLicenceSetting(name) || SecurityHosts.Contains(name ?? "");
+        IsSafetyCheck(name) || secret || SI.Management.Web.Auth.AccessLifecycle.IsLicenceSetting(name) || SecurityHosts.Contains(name ?? "");
 
     /// The same for a stored cfg.Setting record (an undo or a restore): a record that names Key Vault is a secret's reference.
     public static bool NeedsSuperAdminRecord(string? name, string? keyVaultSecretName) =>

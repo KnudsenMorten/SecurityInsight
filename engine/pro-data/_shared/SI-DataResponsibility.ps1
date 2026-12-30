@@ -109,7 +109,7 @@ function ConvertTo-SIDataJsonArrayText {
 $script:SIDataTagColumns = @{
     endpoint = [ordered]@{ MachineTags = 'list'; DeviceManualTags = 'list'; DeviceDynamicTags = 'list'; ServiceName = 'service'; MachineGroup = 'group'; RbacGroupName = 'group' }
     identity = [ordered]@{ Department = 'attribute'; Tags = 'list'; ServiceName = 'service' }
-    azure    = [ordered]@{ AzTags = 'bag'; AzSubscriptionTags = 'bag-subscription'; ServiceName = 'service'; AzResourceGroup = 'group'; AzSubscriptionId = 'group' }
+    azure    = [ordered]@{ AzTags = 'bag'; AzSubscriptionTags = 'bag-subscription'; AzSubscriptionTagsNotRead = 'not-read'; ServiceName = 'service'; AzResourceGroup = 'group'; AzSubscriptionId = 'group' }
 }
 
 function Get-SIDataAssetTagKql {
@@ -125,6 +125,7 @@ function Get-SIDataAssetTagKql {
         switch ($c) {
             'AzTags'             { 'AzTags = tostring(parse_json(tostring(column_ifexists("Properties", ""))).azure.tags)' }
             'AzSubscriptionTags' { 'AzSubscriptionTags = tostring(parse_json(tostring(column_ifexists("Properties", ""))).azure.parentTags.subscription)' }
+            'AzSubscriptionTagsNotRead' { 'AzSubscriptionTagsNotRead = tostring(parse_json(tostring(column_ifexists("Properties", ""))).azure.subscriptionTagsNotRead)' }
             default              { '{0} = tostring(column_ifexists("{0}", ""))' -f $c }
         }
     }
@@ -177,6 +178,8 @@ function ConvertFrom-SIDataTagRow {
                 foreach ($it in $items) { $p = Split-SIDataTag -Tag $it; if ($p) { & $add $Kind $p.Name $p.Value } }
             }
             'attribute' { & $add $Kind $c $text }
+            # no tag: the word to the store that the subscription's tags are not known, so the stored ones stay
+            'not-read'  { & $add 'not-read' '' 'azure-subscription' }
             'service'   { & $add 'service' 'Service' $text }
             'group'     {
                 $name = switch ($c) { 'RbacGroupName' { 'RbacGroup' } 'AzResourceGroup' { 'ResourceGroup' } 'AzSubscriptionId' { 'Subscription' } default { $c } }
@@ -254,18 +257,23 @@ function Get-SIDataAssetTagSchemaCheckSql {
 }
 
 function Get-SIDataUpsertAssetTagSql {
-    <# One chunk of CIs: each CI's tags REPLACED by the ones it carries now. Returns the CIs written (one per item). #>
+    <# One chunk of CIs: each CI's tags REPLACED by the ones it carries now. A CI whose subscription's tags were not read
+       ('not-read') keeps the stored ones of that source. Returns the CIs written (one per item). #>
     @'
 SET XACT_ABORT ON;
 DECLARE @a TABLE (AssetKey nvarchar(400) PRIMARY KEY, SeenAt datetime2(3), Tags nvarchar(max));
 INSERT @a SELECT j.AssetKey, CONVERT(datetime2(3), j.SeenAt, 126), j.Tags
 FROM OPENJSON(@j) WITH (AssetKey nvarchar(400), SeenAt nvarchar(40), Tags nvarchar(max) AS JSON) j;
 BEGIN TRAN;
-DELETE t FROM sidata.AssetTag AS t WHERE t.AssetKey IN (SELECT a.AssetKey FROM @a AS a);
+DECLARE @keep TABLE (AssetKey nvarchar(400) PRIMARY KEY);
+INSERT @keep SELECT DISTINCT a.AssetKey FROM @a AS a CROSS APPLY OPENJSON(a.Tags) WITH (Source nvarchar(24)) x WHERE x.Source = N'not-read';
+DELETE t FROM sidata.AssetTag AS t WHERE t.AssetKey IN (SELECT a.AssetKey FROM @a AS a)
+  AND NOT (t.Source = N'azure-subscription' AND t.AssetKey IN (SELECT k.AssetKey FROM @keep AS k));
 INSERT sidata.AssetTag (AssetKey, Source, TagName, TagValue, SeenAt)
 SELECT DISTINCT a.AssetKey, LEFT(x.Source, 24), LEFT(ISNULL(x.TagName, N''), 128), LEFT(x.TagValue, 256), a.SeenAt
 FROM @a AS a CROSS APPLY OPENJSON(a.Tags) WITH (Source nvarchar(24), TagName nvarchar(128), TagValue nvarchar(256)) x
-WHERE x.Source IS NOT NULL AND x.TagValue IS NOT NULL AND x.TagValue <> N'';
+WHERE x.Source IS NOT NULL AND x.TagValue IS NOT NULL AND x.TagValue <> N'' AND x.Source <> N'not-read'
+  AND NOT EXISTS (SELECT 1 FROM sidata.AssetTag AS o WHERE o.AssetKey = a.AssetKey AND o.Source = LEFT(x.Source, 24) AND o.TagName = LEFT(ISNULL(x.TagName, N''), 128) AND o.TagValue = LEFT(x.TagValue, 256));
 COMMIT;
 SELECT COUNT(*) FROM @a;
 '@
@@ -564,7 +572,9 @@ function Write-SIDataAssetTags {
     <# Stores the CIs' tags (Get-SIDataAssetTagItems). A database without sidata.AssetTag writes nothing and says so. Returns the CIs written, or -1. #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [AllowEmptyCollection()][string[]]$Items = @(), [ref]$ChunkChars)
     if ([int](& $Invoke (Get-SIDataAssetTagSchemaCheckSql) @{} 'scalar') -ne 1) { return -1 }
-    if (@($Items).Count -eq 0) { return 0 }
+    # no CI with a profile gives $null here (an empty answer), and @($null) counts as one: nothing to store
+    $Items = @($Items | Where-Object { $_ })
+    if ($Items.Count -eq 0) { return 0 }
     Write-SIDataJsonRows -Invoke $Invoke -Sql (Get-SIDataUpsertAssetTagSql) -Items $Items -ChunkChars $ChunkChars -What 'asset tags'
 }
 
@@ -862,6 +872,17 @@ SELECT 1;
 "@
 }
 
+function Get-SIDataDepartmentsMovedSql {
+    <# PURE. The mark sidata.ViewState 'departments-moved' = @V (a new value each time): the web app's kept pages are read again. #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.ViewState') IS NULL BEGIN SELECT 0; RETURN; END;
+UPDATE sidata.ViewState SET Value = @V, UpdatedAt = SYSUTCDATETIME() WHERE Name = N'departments-moved';
+IF @@ROWCOUNT = 0 INSERT sidata.ViewState (Name, Value) VALUES (N'departments-moved', @V);
+SELECT 1;
+'@
+}
+
 function Get-SIDataScopedServiceRuleGuardSql {
     <# PURE. 1 = an enabled service rule exists while the newest complete Detailed collection (whose services the CIs'
        departments read) still has scope rows and is not @CollectionId -- its services are rebuilt later in the pass. #>
@@ -904,6 +925,9 @@ function Invoke-SIDataResponsibilityScoped {
     $script:SIDataScopedTouchedDepts[$c] = $json
     # #1495 as the full step: the views' department facet follows the departments now
     if ($mk.DerivedAt) { [void](& $i (Get-SIDataFacetDepartmentSql) @{ CollectionId = $c } 'scalar') }
+    # the collection's own marks do not move here (nothing else is built again for them), so the web app gets a mark
+    # of its own that findings went to another CI's department: it then uses no page it read before
+    [void](& $i (Get-SIDataDepartmentsMovedSql) @{ V = [guid]::NewGuid().ToString('N') } 'scalar')
 }
 
 function Register-SIDataScopedStepsResponsibility {

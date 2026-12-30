@@ -71,6 +71,10 @@ public sealed record WriteResult(WriteStatus Status, string Message, long? NewVe
     public bool StoredRow { get; init; }
     public string? StoredValueJson { get; init; }
     public string? StoredKeyVaultSecretName { get; init; }
+    /// Saved as a REQUEST another person decides (an exemption, where one person can't make it alone): nothing is in force yet.
+    public bool Asked { get; init; }
+    /// What was saved is what was stored already: nothing was written, and the history has no line of it.
+    public bool Unchanged { get; init; }
 }
 
 /// <summary>
@@ -107,6 +111,11 @@ COMMIT;
     public const string NotTheKey ="This field takes the name of the secret in your Key Vault, not the key itself";
     private static readonly Regex HexRun = new("^[0-9A-Fa-f]{32,}$", RegexOptions.CultureInvariant);
     private static readonly Regex KeyChars = new("[+/=]", RegexOptions.CultureInvariant);
+
+    /// PURE. What a field for a secret's NAME shows again after a refusal: the text when it is such a name, else what stood there
+    /// before. A text that is no name may be the secret itself, so it is never sent back to the page.
+    public static string? NameToShow(string? typed, string? before) =>
+        string.IsNullOrWhiteSpace(typed) || (KvName.IsMatch(typed.Trim()) && !LooksLikeKey(typed) && SI.Management.Web.Changes.ConnectorRepository.IsSecretName(typed.Trim())) ? typed : before;
 
     /// Does a "secret name" look like the secret itself? A key: 32+ hex characters (an Azure OpenAI / Cognitive Services
     /// key), base64 characters (+ / =), or a long run of letters AND digits without a dash -- a Key Vault secret name is
@@ -163,7 +172,7 @@ COMMIT;
             if (string.IsNullOrEmpty(kv)) return (null, $"{s.Name} is a secret: give its Key Vault secret name, never the value");
             // a key typed into the name field would be stored as plain text in cfg.Setting: refused, and never echoed back
             if (LooksLikeKey(kv)) return (null, NotTheKey);
-            if (!KvName.IsMatch(kv)) return (null, $"'{kv}' is not a Key Vault secret name (letters, digits and dashes, at most 127)");
+            if (!KvName.IsMatch(kv)) return (null, "This is not a Key Vault secret name (letters, digits and dashes, at most 127)");
             // a secret setting names its OWN Key Vault secret only (SecretSettingPolicy; the engine applies the same rule)
             if (SecretSettingPolicy.WhyNotNew(s.Name, kv) is { } own) return (null, own);
             return (new PreparedChange(c with { Name = s.Name }, s, null, kv), null);

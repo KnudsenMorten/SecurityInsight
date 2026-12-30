@@ -61,6 +61,11 @@
                 <dt>Links removed</dt><dd>@res.LinksRemoved</dd>
                 <dt>Links not imported</dt><dd>@res.LinksRejected</dd>
             </dl>
+            @if (Model.KeptFilled.Count > 0)
+            {
+                <p class="notice" role="status">The file leaves values empty that are filled here, for @Fmt.Int(Model.KeptFilled.Count) service(s). They were kept. If they should be empty, upload the file again with "Also make empty what the file leaves empty" ticked.</p>
+                <details open data-kept-filled><summary>What was kept</summary><ul>@foreach (var k in Model.KeptFilled.Take(200)) { <li>@k.Number (@k.Name): @k.Fields kept</li> }</ul>@if (Model.KeptFilled.Count > 200) { <p>and @Fmt.Int(Model.KeptFilled.Count - 200) more</p> }</details>
+            }
             @if (!string.IsNullOrWhiteSpace(res.RejectedJson)) { <details><summary>Links not imported, and why</summary><pre><code>@res.RejectedJson</code></pre></details> }
         }
     </section>
@@ -118,6 +123,7 @@
         <p class="hint">The same columns as CMDB.csv (cmdbID;cmdbName;DataSensitivity;Criticality;Owner;OwnerMail, plus Environment, Description, Department and any of your own). The file is checked line by line; nothing is written if a line is wrong. A scheduled import can read the file from a path instead.</p>
         <div><label for="u-file">CMDB.csv</label><input id="u-file" type="file" name="ServicesFile" accept=".csv,text/csv" required /></div>
         <div><label for="u-mem">Memberships (optional: cmdbID;AssetName or cmdbID;AssetKey)</label><input id="u-mem" type="file" name="MembersFile" accept=".csv,text/csv" /></div>
+        <div><label><input type="checkbox" name="MakeEmpty" value="true" /> Also make empty what the file leaves empty (without this, a filled owner, criticality and so on stay as they are and are shown to you)</label></div>
         <div class="actions"><button type="submit">Import</button></div>
     </form>
 }
@@ -163,7 +169,7 @@
                     @foreach (var i in Model.Imports)
                     {
                         <tr><td>@Fmt.Time(i.ImportedAt)</td><td>@CmdbSources.Label(i.Source)</td><td>@i.Kind</td><td>@i.Origin</td><td>@i.ImportedBy</td>
-                            <td>@i.Outcome@if (i.Outcome != "Imported" && i.Message is not null) { <br /><span class="muted">@i.Message</span> }</td>
+                            <td>@i.Outcome@if (i.Message is not null && (i.Outcome != "Imported" || i.Message.StartsWith("Not everything", StringComparison.Ordinal))) { <br /><span class="muted">@i.Message</span> }</td>
                             <td>@Fmt.Int(i.ServicesAdded) / @Fmt.Int(i.ServicesUpdated) / @Fmt.Int(i.ServicesRetired)</td><td>@Fmt.Int(i.LinksAdded) / @Fmt.Int(i.LinksRemoved)</td><td class="num" data-value="@Fmt.Raw(i.LinksRejected)">@Fmt.Int(i.LinksRejected)</td></tr>
                     }
                 </tbody>

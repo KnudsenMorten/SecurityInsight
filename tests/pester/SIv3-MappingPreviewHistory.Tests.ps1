@@ -17,6 +17,7 @@
         the statement runs and gives exactly the stored rows' groups. Red on the old statement: it fails compiling.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -163,7 +164,7 @@ UPDATE sidata.Collection SET Status = N'Complete', [Rows] = 2400 WHERE Collectio
     }
 }
 
-Describe 'SCALE: the preview on the history branch at an install''s size (old vs new, measured)' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'SCALE: the preview on the history branch at an install''s size (old vs new, measured)' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
     It 'three collections served from the history (the seam names every one), the newest previewed: old and new timed, the same groups' {
         $rows = if ($env:SI_TEST_PREVIEW_ROWS) { [int]$env:SI_TEST_PREVIEW_ROWS } else { 20000 }
         $db = 'si_test_mphs_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -206,4 +207,4 @@ UPDATE sidata.Collection SET Status = N'Complete', [Rows] = $rows WHERE Collecti
             try { [System.Data.SqlClient.SqlConnection]::ClearAllPools(); [void](& (New-LocalInvoke 'master') "ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]" @{} 'nonquery') } catch { }
         }
     }
-}
+} }

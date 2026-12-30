@@ -14,6 +14,8 @@ public sealed record AssetTasksView
 {
     public IReadOnlyList<IReadOnlyDictionary<string, object?>> Rows { get; init; } = Array.Empty<IReadOnlyDictionary<string, object?>>();
     public long Total { get; init; }
+    /// Why no task is no proof that there is nothing to do (the CI page of a machine Defender gives no data for); null = it is one.
+    public string? NotKnown { get; init; }
     public int Page { get; init; } = 1;
     public int Size { get; init; } = AssetTasks.PageSize;
     /// The page of this section at <c>n</c> (the page's own address with the section's page parameter).
@@ -90,7 +92,8 @@ public static class AssetTasks
         var empty = new AssetTasksView { For = forWhat, AllHref = all, PageLink = pageLink, CollectionId = collectionId };
         try
         {
-            var scope = "tasks|" + spec.Name + "|" + collectionId + (visibility is null ? "" : "|" + visibility.Key);
+            // for a person limited to departments the kept answer is one of the departments as they are written NOW
+            var scope = "tasks|" + spec.Name + "|" + collectionId + (visibility is null ? "" : "|" + visibility.Key + "|" + await views.DepartmentsNowAsync(ct));
             var req = new GridRequest { Sort = "State", Desc = false, Page = page, Size = PageSize };
             var g = (await views.GridAsync(new GridQuery(spec, parameters, scope, req), ct)).Data;
             return empty with { Rows = g.Rows, Total = g.Total, Page = g.State.Page, Size = g.State.Size };

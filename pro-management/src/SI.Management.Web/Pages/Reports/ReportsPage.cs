@@ -41,6 +41,7 @@ public abstract class ReportsPage : PageModel
         {
             Log.LogError(ex, "the report catalog could not be read");
             Error = "The report catalog could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
             return false;
         }
     }

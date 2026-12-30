@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using SI.Management.Web.Auth;
 using SI.Management.Web.Exemptions;
 using SI.Management.Web.Settings;
 
@@ -28,16 +29,31 @@ public sealed class DecideModel : PageModel
     public IReadOnlyList<string> AlsoDecide { get; private set; } = Array.Empty<string>();
     /// #391: who it is asked of, and the department whose business approvers they are (null = the security owners).
     public AskedOf? AskedOf { get; private set; }
+    /// Same = this person asked for it, NotProven = it is not known whether they did: they don't approve it. Other = they may.
+    public PersonMatch StoppedBy { get; private set; } = PersonMatch.Other;
+    /// Who else can decide this person's own request. Empty = nobody is known; null = not asked, or it could not be read.
+    public IReadOnlyList<string>? Others { get; private set; }
     public string? Error { get; private set; }
+    /// The request is of a department this person does not see: refused, and not a word of it.
+    private bool _hidden;
     private Roster _roster = new(Array.Empty<DomainRoleRow>());
 
     private async Task LoadAsync(CancellationToken ct)
     {
+        Req = null; _hidden = false;
         try
         {
             if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet."; return; }
-            Req = await _flow.RequestAsync(Id, ct);
-            if (Req is null) { Error = $"Request #{Id} does not exist."; return; }
+            var r = await _flow.RequestAsync(Id, ct);
+            if (r is null) { Error = $"Request #{Id} does not exist."; return; }
+            if (!await _flow.SeesAsync(User, r, ct))
+            {
+                _hidden = true;
+                Error = $"Request #{Id} is not one of your departments' requests, so it is not shown.";
+                Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+            Req = r;
             Items = await _flow.ItemsAsync(Id, ct);
             _roster = await _flow.RosterAsync(ct);
             // #391: a request made on a department's page is asked of that department's business approvers
@@ -46,6 +62,9 @@ public sealed class DecideModel : PageModel
             AlsoDecide = _roster.Deciders(Req.Domain, Req.Category).Except(Asked).ToList();
             IsDecider = await _flow.MayDecideAsync(User, _roster, Req, ct);
             MayDecide = Req.State == ExemptionStates.Requested && IsDecider;
+            StoppedBy = ExemptionWorkflow.ApprovalStoppedBy(User, Req, await _flow.SettingsAsync(ct));
+            if (MayDecide && StoppedBy == PersonMatch.Same)
+                Others = await _flow.OtherDecidersAsync(User, _roster, Req, c => HttpContext.RequestServices.GetRequiredService<IAccessStore>().ListAsync(c), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -66,6 +85,11 @@ public sealed class DecideModel : PageModel
         // #283: a decision by someone outside the request's deciders (its category's / domain's owners, its domain's
         // approvers, or an Admin) is refused with 403 -- the audit row records the refusal and who it was asked of
         await LoadAsync(ct);
+        if (_hidden || (Req is null && Error is not null))      // not to be seen, or not read: nothing is decided
+        {
+            SI.Management.Web.Audit.AuditScope.Current?.Refused(Error!);
+            return Page();
+        }
         if (Req is not null && Error is null && !IsDecider)
         {
             var why = ExemptionWorkflow.NotYoursToDecide(_roster, Req, AskedOf);

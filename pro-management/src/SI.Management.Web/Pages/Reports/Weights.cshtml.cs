@@ -33,10 +33,18 @@ public sealed class WeightsModel : ReportsPage
     public bool IsSolution => (Scope ?? "solution") == "solution";
     public IEnumerable<string> ReportNames => State?.Reports.Where(r => r.Origin != ReportOrigin.Own).Select(r => r.Name) ?? Enumerable.Empty<string>();
 
-    private async Task<bool> PrepareAsync(CancellationToken ct)
+    /// <paramref name="saving"/>: a form was sent. A report that is not there then stops it: its weights are never taken for the whole solution.
+    private async Task<bool> PrepareAsync(CancellationToken ct, bool saving = false)
     {
         if (!await LoadAsync(ct)) return false;
+        if (saving && string.IsNullOrWhiteSpace(Scope)) { Messages.Add("Not staged: choose a report, or the whole solution, in the list above"); E = FormOf(EnginesOf(E)); return false; }
         Scope = string.IsNullOrWhiteSpace(Scope) ? "solution" : Scope.Trim();
+        if (saving && !IsSolution && !(Scope.StartsWith("report/", StringComparison.Ordinal) && ReportNames.Contains(Scope[7..], StringComparer.Ordinal)))
+        {
+            Messages.Add($"Not found: '{Scope}' is not the solution or a vendor report. Nothing was staged. Choose the report, or the whole solution, in the list above and enter the weights there");
+            E = FormOf(EnginesOf(E));
+            return false;
+        }
         if (!IsSolution && !(Scope.StartsWith("report/", StringComparison.Ordinal) && ReportNames.Contains(Scope[7..], StringComparer.Ordinal))) { Messages.Add($"Not found: '{Scope}' is not the solution or a vendor report"); Scope = "solution"; }
         try
         {
@@ -72,7 +80,7 @@ public sealed class WeightsModel : ReportsPage
     public async Task<IActionResult> OnPostStageAsync(CancellationToken ct)
     {
         if (!User.IsAdmin()) return Forbid();
-        if (!await PrepareAsync(ct)) return Page();
+        if (!await PrepareAsync(ct, saving: true)) return Page();
         var engines = EnginesOf(E);
         var empty = engines.All(e => e.Fields.Count == 0);
         var body = WeightsDocument.Write(CurrentBody, engines);

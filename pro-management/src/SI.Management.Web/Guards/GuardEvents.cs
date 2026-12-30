@@ -305,7 +305,7 @@ WHERE e.Id = @EventId;
         new GridColumn("Area", "Area", GridType.Text, GridFilter.Values),
         new GridColumn("Measured", "Measured vs limit", GridType.Text, GridFilter.Contains, Search: true),
         new GridColumn("Outcome", "Outcome", GridType.Text, GridFilter.Values),
-        new GridColumn("Severity", "Severity", GridType.Text, GridFilter.Values),
+        new GridColumn("Severity", "Severity", GridType.Text, GridFilter.Values, SortSql: "CASE g.[Severity] WHEN N'critical' THEN 0 WHEN N'warning' THEN 1 WHEN N'info' THEN 2 ELSE 3 END"),
         new GridColumn("Ack", "Status", GridType.Text, GridFilter.Values),
         new GridColumn("Held", "Held", GridType.Number, GridFilter.Range),
         new GridColumn("Trips", "Times", GridType.Number, GridFilter.Range),

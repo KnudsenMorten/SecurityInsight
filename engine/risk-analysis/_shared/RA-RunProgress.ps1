@@ -92,6 +92,15 @@ function Ensure-Directory {
   }
 }
 
+function Get-RARowAssetIdList {
+    <# The ids of a row's asset list (ImpactedAssetIds), each in its own place: '' where the source gave none; nothing when the row has no list. #>
+    param([AllowNull()]$Raw)
+    if ($null -eq $Raw -or [string]$Raw -eq '') { return }
+    if ($Raw -is [System.Collections.IEnumerable] -and $Raw -isnot [string]) { return @($Raw | ForEach-Object { [string]$_ }) }
+    if (([string]$Raw).TrimStart().StartsWith('[')) { try { $j = ConvertFrom-Json -InputObject ([string]$Raw); return @($j | ForEach-Object { [string]$_ }) } catch { return } }
+    @(([string]$Raw) -split '\s*;\s*')
+}
+
 function Resolve-AssetNamesForRow {
     [CmdletBinding()]
     param(
@@ -129,6 +138,17 @@ function Resolve-AssetNamesForRow {
 
     # 1) Summary mode: parse ImpactedAssets text (json array or comma list)
     if (-not [string]::IsNullOrWhiteSpace($assetsTextNorm)) {
+        # two machines with one name are two: with an id for each name the names stay as many as the ids, unless one machine is listed twice
+        $rowIds = @(Get-RARowAssetIdList (Get-RowValue -Row $Row -Names @('ImpactedAssetIds')))
+        if ($rowIds.Count -gt 1) {
+            $all = @(Split-ImpactedAssets -AssetsText $assetsTextNorm -All)
+            if ($all.Count -eq $rowIds.Count) {
+                $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                $twice = $false
+                for ($i = 0; $i -lt $all.Count; $i++) { if (-not $seen.Add("$($rowIds[$i])`n$($all[$i])")) { $twice = $true; break } }
+                if (-not $twice) { return $all }
+            }
+        }
         $list = Split-ImpactedAssets -AssetsText $assetsTextNorm
         if ($list -and @($list).Count -gt 0) { return @($list) }
     }

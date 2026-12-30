@@ -199,7 +199,7 @@ function Get-SIBuiltInAuthMcpOpenPathFindings {
     $want = @(@($Named.Keys) | ForEach-Object { & $norm $_ })
     $out = New-Object System.Collections.Generic.List[string]
     $extra = @($have | Where-Object { $want -notcontains $_ })
-    if ($extra.Count) { $out.Add(('mcp: open paths {0} (only the named ones: {1})' -f ($extra -join ','), ($want -join ', '))) }
+    if ($extra.Count) { $out.Add(('mcp: open paths {0} (only the named ones: {1}). To put this right: take the open path{2} {3} away (the container app of the AI tool > Authentication, in the Azure portal); the next update does it too' -f ($extra -join ','), ($want -join ', '), $(if ($extra.Count -gt 1) { 's' } else { '' }), ($extra -join ' and '))) }
     $missing = @($want | Where-Object { $have -notcontains $_ })
     if ($missing.Count) { $out.Add(('mcp: the named open path(s) {0} missing' -f ($missing -join ','))) }
     $out.ToArray()
@@ -609,7 +609,7 @@ function Get-SIBuiltInAuthPublicAppFindings {
     param([Parameter(Mandatory)]$Facts, [object[]]$Exceptions = $script:SIBuiltInAuthPublicExceptions)
     $out = New-Object System.Collections.Generic.List[string]
     $ex = @(@($Exceptions) | Where-Object { $_ -and "$(Get-SIBuiltInAuthProp $_ @('App'))".Trim() -and "$(Get-SIBuiltInAuthProp $_ @('Reason'))".Trim() } | ForEach-Object { "$(Get-SIBuiltInAuthProp $_ @('App'))".Trim().ToLowerInvariant() })
-    foreach ($p in @($Facts.PublicApps)) {
+    foreach ($p in $Facts.PublicApps) {   # never wrapped in @( ): when the apps could not be listed this is still the empty New-Object list, and @( ) around that throws
         if (-not $p) { continue }
         $n = [string]$p.Name
         if ($ex -contains $n.ToLowerInvariant()) { continue }
@@ -619,7 +619,7 @@ function Get-SIBuiltInAuthPublicAppFindings {
                elseif ("$(Get-SIBuiltInAuthProp $a @('properties', 'platform', 'enabled'))" -notmatch '^(?i)true$') { 'the platform authentication is OFF' }
                elseif (-not $act -or $act -ieq 'AllowAnonymous') { 'unauthenticatedClientAction AllowAnonymous -- requests without a sign-in reach the app' }
                else { '' }
-        if ($why) { $out.Add(('{0}: internet-facing without Microsoft''s authentication ({1})' -f $n, $why)); continue }
+        if ($why) { $out.Add(('{0}: internet-facing without Microsoft''s authentication ({1}). To put this right: switch the sign-in of {0} on (this container app > Authentication, in the Azure portal){2}' -f $n, $why, $(if ($n -ieq [string]$Facts.WebName -or $n -ieq [string]$Facts.McpName) { '; the next update does it too' } else { '' }))); continue }
         if ($n -ieq [string]$Facts.WebName -or $n -ieq [string]$Facts.McpName) { continue }   # (checked in depth by name)
         if ($act -ine 'Return401') { $out.Add(('{0}: internet-facing with unauthenticatedClientAction {1} (an API-only app answers Return401)' -f $n, $act)) }
     }

@@ -13,6 +13,9 @@ namespace SI.Management.Web.Collection;
 /// <para>Key = view + collection id + when its aggregates were computed (<see cref="ViewCollection.Version"/>) + the
 /// query shape (sort, page, filters, search, selection) -- hashed, so a long filter does not make a long key. A
 /// collection whose aggregates are recomputed gets new keys; nothing stale is served.</para>
+/// <para>A collection whose departments are written again gets new keys too, AT ONCE: before the kept list of collections is
+/// used, the database is asked whether any departments were written since (one short read, never kept). So nobody keeps
+/// seeing a CI that went to another department, however long the rows themselves are kept.</para>
 /// <para>Its OWN bounded <see cref="MemoryCache"/> (<see cref="Capacity"/> entries), so the views can never crowd out the
 /// rest of the app. An export is never cached.</para>
 /// </summary>
@@ -53,8 +56,13 @@ public sealed class CachedCollectionViews : ICollectionViews, IDisposable
         return v;
     }
 
-    public Task<QueryResult<IReadOnlyList<ViewCollection>>> CollectionsAsync(CancellationToken ct) =>
-        Get(Key("collections", "-", "-"), TimeSpan.FromSeconds(60), () => _inner.CollectionsAsync(ct));
+    public Task<string> DepartmentsNowAsync(CancellationToken ct) => _inner.DepartmentsNowAsync(ct);
+
+    public async Task<QueryResult<IReadOnlyList<ViewCollection>>> CollectionsAsync(CancellationToken ct)
+    {
+        var departments = await _inner.DepartmentsNowAsync(ct).ConfigureAwait(false);   // cannot be read = the page says so, never the kept list
+        return await Get(Key("collections", departments, "-"), TimeSpan.FromSeconds(60), () => _inner.CollectionsAsync(ct)).ConfigureAwait(false);
+    }
 
     public Task<QueryResult<GridPage>> GridAsync(GridQuery query, CancellationToken ct)
     {

@@ -24,6 +24,9 @@
     PowerShell 5.1: no ?. / ??, no ternary.
 #>
 
+# (the Azure subscriptions that can't be read any more: Read-SIMissingSubscriptionAssets, Test-SIMissingSubscriptionKey)
+if (-not (Get-Command -Name Read-SIMissingSubscriptionAssets -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'SI-SourceStreak.ps1') }
+
 function Get-SISourceStateSql {
     <# The T-SQL of the source state (one place; the real-SQL test runs it against sql\si-data-schema.sql). Times are ISO
        text (@sinceText, @nowText); a feed the step wrote counts from 5 minutes before the step started (clocks differ). #>
@@ -260,15 +263,21 @@ function Get-SISourceDropoutOwners {
         What must be frozen while a source is on its last good collection. -For Lifecycle (default): .Owners = the finding
         lifecycle's owner keys to freeze. -For Cis: .Healthy = the CI keys (lower case) whose records are all from healthy
         sources -- every other asset is frozen (Test-SISourceAssetFrozen).
-        Returns @{ Dropouts; Known; Owners; Unlinked; Healthy; Why } (Unlinked: the open owners frozen because no CI with current sources is proven for them). No source dropped: Dropouts empty, Known $true, nothing frozen.
+        .Missing: the assets in an Azure subscription that can't be read any more (Read-SIMissingSubscriptionAssets); they are frozen
+        too, and stand in .Owners.
+        Returns @{ Dropouts; Known; Owners; Unlinked; Healthy; Why; Missing } (Unlinked: the open owners frozen because no CI with current sources is proven for them). No source dropped: Dropouts empty, Known $true, nothing frozen.
         Known = $false when it cannot be told what rests on a dropped source (its feeds are not registered, or the database
         could not be read) -- the caller then closes NOTHING in that run. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [ValidateSet('Lifecycle', 'Cis')][string]$For = 'Lifecycle', [scriptblock]$Log)
-    $out = [ordered]@{ Dropouts = @(); Known = $true; Owners = @(); Unlinked = 0; Healthy = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)); Why = '' }
+    $out = [ordered]@{ Dropouts = @(); Known = $true; Owners = @(); Unlinked = 0; Healthy = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)); Why = ''; Missing = $null }
     $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r -and $r.PSObject.Properties[$n]) { $r.$n } else { $null } }
     try {
         $out.Dropouts = @((New-SISourceStateStore -Invoke $Invoke).Read() | Where-Object { -not $_.Ok })
+        # ... and what is in an Azure subscription that can't be read any more, whatever the state of the sources
+        $out.Missing = Read-SIMissingSubscriptionAssets -Invoke $Invoke
+        if (-not $out.Missing.Known) { $out.Known = $false; $out.Why = $out.Missing.Why; if ($Log) { & $Log 'WARN' $out.Why }; return [pscustomobject]$out }
+        $out.Owners = @($out.Missing.Owners)
         if (-not $out.Dropouts.Count) { return [pscustomobject]$out }
         $known = @{}
         foreach ($r in @(& $Invoke (Get-SISourceDropoutOwnersSql 'Sources') @{} 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) { $known[[string](& $val $r 'K')] = [int](& $val $r 'N') }
@@ -282,7 +291,7 @@ function Get-SISourceDropoutOwners {
         if ($For -eq 'Cis') {
             foreach ($r in $rows) { $k = [string](& $val $r 'K'); if ($k -and [int](& $val $r 'N') -eq 0) { [void]$out.Healthy.Add($k.Trim()) } }
         } else {
-            $out.Owners = @($rows | ForEach-Object { [string](& $val $_ 'K') } | Where-Object { $_ } | Sort-Object -Unique)
+            $out.Owners = @(@($rows | ForEach-Object { [string](& $val $_ 'K') }) + @($out.Missing.Owners) | Where-Object { $_ } | Sort-Object -Unique)
             # the open owners frozen because no CI is proven for them (or their CI's sources are not shown current): counted, said
             $out.Unlinked = @($rows | Where-Object { [int](& $val $_ 'N') -eq 0 -and [string](& $val $_ 'K') }).Count
         }
@@ -296,8 +305,10 @@ function Get-SISourceDropoutOwners {
 
 function Test-SISourceAssetFrozen {
     <# PURE. Is this asset (its CI key) frozen while a source is on its last good collection? Yes unless it is a CI whose
-       records are all from healthy sources (-Freeze: Get-SISourceDropoutOwners -For Cis). No source dropped: never. #>
+       records are all from healthy sources (-Freeze: Get-SISourceDropoutOwners -For Cis). No source dropped: only when it is in
+       an Azure subscription that can't be read any more. #>
     param([AllowEmptyString()][AllowNull()][string]$Key, $Freeze)
+    if ($null -ne $Freeze -and $Freeze.PSObject.Properties['Missing'] -and $Freeze.Missing -and @($Freeze.Missing.Subs).Count -and (Test-SIMissingSubscriptionKey -Key $Key -Missing $Freeze.Missing)) { return $true }
     if ($null -eq $Freeze -or -not @($Freeze.Dropouts).Count) { return $false }
     $k = ([string]$Key).Trim()
     if (-not $k) { return $true }
@@ -428,18 +439,26 @@ function Get-SISourceMailNotes {
     param([scriptblock]$Invoke, [switch]$Fresh)
     if (-not $Fresh -and -not $Invoke -and $null -ne $script:SISourceMailNotes) { return @($script:SISourceMailNotes) }
     $notes = @()
+    # not known is not "every source is fine": the mail says it
+    $unread = 'It could not be read whether every source was read whole, so it is not known which data is older. Nothing is closed as solved on that.'
+    $read = {
+        param($inv)
+        $why = New-Object System.Collections.Generic.List[string]
+        $d = @(Get-SISourceDropouts -Invoke $inv -Log { param($l, $m) $why.Add([string]$m) })
+        if ($why.Count) { $unread } else { $d | ForEach-Object { Get-SISourceNoteText -Source $_.Source -LastGoodUtc $_.LastGoodUtc } }
+    }
     try {
         if (-not $Invoke) {
             if (-not ([string]$global:SI_ProSqlServer -and [string]$global:SI_ProSqlDatabase)) { return @() }
             if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'data-model', 'SI-RecordSql.ps1')) }
             $Invoke = New-SIRecordSqlInvoke
             if (-not $Invoke) { return @() }
-            $notes = @(Get-SISourceDropouts -Invoke $Invoke | ForEach-Object { Get-SISourceNoteText -Source $_.Source -LastGoodUtc $_.LastGoodUtc })
+            $notes = @(& $read $Invoke)
             $script:SISourceMailNotes = $notes
         } else {
-            $notes = @(Get-SISourceDropouts -Invoke $Invoke | ForEach-Object { Get-SISourceNoteText -Source $_.Source -LastGoodUtc $_.LastGoodUtc })
+            $notes = @(& $read $Invoke)
         }
-    } catch { $notes = @() }
+    } catch { $notes = @($unread) }
     @($notes)
 }
 

@@ -13,6 +13,314 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.135 — Nothing is called solved when it could not be seen, setup says what is not finished, and a mail comes once
+
+This is a security release.
+
+This is 3.1.130 with the fixes below. Everything listed under 3.1.130, 3.1.129, 3.1.128, 3.1.125 and 3.1.122 applies here too.
+
+### Please read before the update
+- **A licence must name your company.** An installation with a licence that names no company no longer shows the paid pages. Ask Invardia
+  for a licence for your tenant.
+- **A connector must have the right address.** When its server sends us on to another server, nothing is sent there and the run says which
+  address to put in.
+- **Your own exemption can wait for a second person.** This is so where "Requester may approve their own exemption" is stored as Off. If
+  you work alone, a SuperAdmin switches it on under Settings > Exemptions.
+- **An exemption that is stored under the name of a machine no longer covers a machine that has an id.** Its findings show and count again.
+  The run says how many there are; put them right on the page Exemptions.
+- **Sending to ServiceNow stops when ServiceNow did not keep the rows we sent.** That is so when our ServiceNow account sees other rows in that
+  table, but not ours. The run says so, and the rows go again the next time.
+- **A ServiceNow account that may send but not read keeps sending.** The run then says that it was not checked whether the rows arrived. Give
+  that account read access to every staging table, and the message ends.
+- **An alarm about a held sending to ServiceNow ends only after a sending that could be checked.** Without that read access it stays open. A new
+  stop is still shown and mailed, at most one mail a day.
+- **A night of which a part failed or is missing is not sent out and not shown.** No tickets are made from it. What was there before stays, the
+  run names the part, and the next complete night brings what changed. A later start that wrote nothing does not change that. When the last
+  message of a part is late, SecurityInsight waits for it for up to 15 minutes.
+- **Many tickets in TOPdesk, Jira and other systems can close on the second complete night.** They are those of findings that were solved
+  earlier. When you do not want that yet, switch closing off for that connector before the update.
+- **Nothing closes any more on data that was not complete.** In a night with a part missing, more stays open than before. The findings of an
+  asset that is only "not seen" stay open too, until the asset retires.
+- **Your own ticket system must page the way its connector is set.** When it gives the same tickets again for the next page, or stops before its
+  own total, no ticket is made, changed or closed there that night, and the run says what to set. Choose paging "none" when it gives all open
+  tickets in one answer.
+- **A job that waited for your licence when SecurityInsight was installed, and that you switched off by hand later, is switched on one last time**
+  by this update. After that it stays off when you switch it off. To keep it off, remove the tag "si-awaits-licence" from that job in the
+  Azure portal before the update, or switch the job off again after it.
+- **Expect some new findings, and some that close, on the first nights.** Several reports name more than before, and two name less. See "Fixes:
+  reports" below. When you use a ticket connector, new findings give new tickets. Where the daily mail is on, it gives the number.
+- **A few findings about sign-ins on vulnerable computers close and open again under the right person.** Their first date starts again.
+- **change: an attack path to something without a tier says "tier not known" and counts as tier 2** until the tier is known. The severity and
+  the score of such a finding can go up without a change at your side.
+- **change: an administrator who signs in on a computer of which SecurityInsight could not read whether it is open to the internet is listed too.**
+  The line says that it is not known. It ends when the computer is read and is not open.
+- **change: an app that was made in your own tenant and whose publisher is not verified counts as Medium** while the level of its permissions is
+  not known. It stays High when SecurityInsight knows that it has high permissions.
+- **change: "Who gets the reports" in Get Started is done when at least one person receives something, or when you choose that nobody does.** If
+  you confirmed an empty list earlier, the step is open again until you choose.
+
+### Fixes: new installations, pages and tickets
+
+- **fix: a line that counts several attack paths shows the most critical tier and the highest severity among them.** When one of the tiers is not
+  known, the line shows a known tier 0 or 1, or else that the tier is not known.
+- **fix: a new installation has SecurityInsight's own list of vulnerability tickets from the first run.** If you removed that list yourself, it
+  stays removed.
+- **fix: a tenant without Microsoft Defender for Endpoint.** What is not in the tenant is not called missing or not read.
+- **fix: a closed ticket is opened again when the same finding is still there and no other ticket carries it.**
+- **fix: Save and Retire on a service's page.**
+- **fix: the page about Tier 0 assets lists the assets of the last run**, and says "not known yet" when there is no run.
+- **change: when the last run was held back and there is no earlier complete one, the pages say so**, with the reason and what an administrator can do.
+- **change: a product that your Microsoft licences do not include is shown as "not in this tenant".** That is information, not a warning. Everything
+  else is collected and shown as usual.
+- **change: your own exemption request says who can decide it**, and no longer counts as waiting for you.
+- **change: the home page counts open weaknesses**, not only known vulnerabilities of devices. What the first run found is the starting point and is
+  not counted as new.
+- **fix: the audit trail says "refused" only for an action that was refused.**
+- **fix: an app whose publisher is not verified gets that risk factor once.** The score of such an app can go down a little.
+- **fix: an address that does not exist shows a normal page with the menu and a way back.**
+- **fix: Get Started.** The command for missing permissions carries the names of your installation, and the mail step shows the filled-in command.
+- **fix: a condition without a value is refused** when you check or save a rule.
+- **fix: the installer says where to get a script that it asks you to run.**
+- **change: the permissions of the directory sync services have a level in the list of permissions.** An app that has one of them can get a higher level.
+
+### Fixes: reports
+- **change: what is not known is named.** Reports about people and apps with high rights also list a role or a permission whose level
+  SecurityInsight does not know, such as a role you made yourself. The line says that the level is not known. Look at what that role may do.
+- **change: the report on apps with a role on something that is open to the internet also counts roles given on the tenant root or a management
+  group.** Such a role is one line per app and place, with the number of resources it reaches and the five most serious ones by name.
+- **change: the report on multi-tenant apps with high permissions no longer lists Microsoft's own apps**, except
+  one that really holds high permissions. The other findings close.
+- **change: a finding that closes because its report changed says "report changed".** It is not counted as solved, and the mails and the
+  presentation give that number apart.
+- **fix: an answer that did not come is not an empty answer.** When the permissions or the owners of an app, or the open ports of an address,
+  cannot be read, its findings stay open. When much could not be read in one night, a report keeps its last complete result for a short
+  time, and the data quality page says why. A report without an earlier result shows what was read, and names the rest as not known.
+- **change: a public address scan that does not answer no longer holds up a run for long.** Addresses that were not asked come first the
+  next night.
+
+### Fixes: solved, closed and retired
+- **fix: a finding is solved only when it was looked for and not found.** When a source did not answer, gave only a part, or suddenly
+  gave nothing, findings and tickets stay open and the run names the source. The same holds when it cannot be checked whether the data
+  is good.
+- **fix: a finding that your own list, rule or setting leaves out says "left out by" that list, rule or setting**, and no longer solved.
+- **fix: an asset retires only when its source was read whole.** Far fewer assets from one source are held, with a mail. When the lower
+  number is right, a SuperAdmin accepts it once on the Guards page.
+- **change: an Azure subscription that cannot be read is named, and everything else goes on.** The resources we know in it
+  stay as they are, however few: none is retired and none of their findings closes. Give SecurityInsight the Reader role back, or release that
+  subscription once under Operations > Guards. One that Azure shows as disabled or deleted is left out by itself.
+- **change: the last assets of a source that is really empty are taken out.** Its own count has to say twice in a row that nothing is left, or a
+  SuperAdmin accepts it under Operations > Guards. A source that was already empty is offered there once. Until then its assets stay.
+- **change, stricter: assets we know from a source that gives nothing stay as they are** until its rows come back or a SuperAdmin accepts under
+  Operations > Guards that it is empty. The same goes when Microsoft says that you have no licence for that source any more. Before, they
+  retired in the CMDB list after their days without being seen, and their findings closed.
+  One exception: a source that is not there and that we never counted. The run then says after how many days its assets retire.
+- **change, stricter: when Microsoft suddenly says that there is no licence for roles to switch on, people who had such roles keep the role and the
+  tier.** The run is partly succeeded and says which licence to check. The roles stay until the licence is back and they can be read again.
+- **fix: a Defender for Endpoint subscription that has ended no longer holds every night.** The same goes for an Exposure Graph that is not there.
+  The run says so. When that source gave assets before, nothing is taken out, and a SuperAdmin is asked once under Operations > Guards. Until
+  then nothing is sent out.
+- **change: a computer that you exclude in Microsoft Defender leaves the reports as "left out by the exclusion of this computer in Defender"**, and
+  no longer as solved. When it is not known whether Defender excludes it, its findings stay open.
+- **change: when far fewer assets come in, you get one mail the first night.** Before, it stood on the Guards page only. The switch for this mail
+  is on the Settings page.
+- **fix: a value that is too long for the database is named by the run**, and nothing closes from that report that night. In your own report, make
+  the value shorter in its query.
+- **change: a software task stays open until its report says that its list is whole.**
+- **fix: a ticket in TOPdesk, Jira or another system closes when its finding is solved.** It closes after two complete runs without the
+  finding. A list of open tickets that names none of ours is not believed, so nothing is opened twice.
+- **fix: the list of open tickets in your own ticket system is read to its end.** When Jira, TOPdesk or another system gave fewer tickets a page
+  than SecurityInsight asked for, the other open tickets counted as closed there and were opened again.
+- **fix: nothing goes to your other systems while it is not known whether the data is good.** A held night says so on the same run.
+- **change: a much lower number is accepted only when the source itself says twice that it was read whole, or when a person accepts it.** A
+  source that you accepted as empty counts as read whole.
+- **fix: a CMDB list that is empty or far too short retires nothing**, however often it comes. A SuperAdmin can accept the shorter list under
+  Operations > Guards; an empty one is never accepted. An asset keeps its service, owner and criticality when the list of
+  services cannot be read.
+- **fix: undoing a run does not open again what somebody at your side closed since.**
+- **fix: an asset keeps its department when the tags of its Azure subscription cannot be read.** They are asked for again twice. When that fails
+  too, the asset keeps the subscription tags of the last good read, and the run says so. A tag that you took away yourself still goes.
+- **fix: a finding about a computer that is open to the internet no longer closes because Defender gave no details that night.** The computer
+  keeps "open to the internet" and "excluded" of the last good read for some days, and the run says so. After that it is not known,
+  and such a finding stays open until the computer is read again or Defender no longer lists it. A computer that is read and no longer open
+  still closes it.
+- **fix: closing very many findings at once needs less memory and less time.**
+- **fix: when the exclusion lists cannot be read, only the findings they could touch wait.** The rest of the run is written.
+
+### Fixes: runs
+- **fix: a stopped run really stops.** A job that did not stop is asked again, and the page says when not all jobs have stopped.
+- **fix: a run goes on after one error that passes**, and a job is not started twice when the answer about its start was lost.
+- **change: jobs are now sized by the memory they really use.** A job that comes near its limit gets one size more before it runs out, and one
+  that stays quiet for seven runs gets one size less. A size you fixed yourself stays.
+- **change: new installations start the two small jobs that run all day (the pipeline runner and the heartbeat) with 1 CPU / 2 GiB** instead of
+  0.5 CPU / 1 GiB.
+- **change: "Run now" starts one run.** A second click within six minutes, or beside a run that is going, starts nothing and says so. A job that
+  is switched off can still be started by hand; it stays off.
+- **fix: a start that no job took within six minutes no longer starts later.** The page says that it did not start, and you can start it again.
+- **fix: a job time that does not exist is refused when you save it.**
+- **change: a job in more than one part is held as a whole when far fewer assets come in.** If you chose more than one container for a job
+  yourself, switch on Queue-driven scaling under Settings > Schedules & what runs, or set the containers in parallel back to 1.
+- **fix: a report from an installation without a database no longer says that a run is going.**
+- **fix: the last good collection stays when collecting stands still, or when one kind of collection is switched off.** So do the assets that its
+  findings and recommendations name. Other assets that were not seen within the retention time are cleaned up as before.
+- **fix: when the AI gives no answer, an asset keeps the tier and type it had last.**
+
+### Fixes
+- **fix: support can repair a stuck run, on a signed request.** Only where you allow support to make changes, and only inside an open
+  support session. Invardia can restart, stop or start a run, start the updater, clear a lock that was left behind, or change the database by
+  one size (S2, S3, S4, S6) between two runs. A database you have pinned keeps its size. Every repair is in the change log with its
+  ticket and its reason.
+- **fix: a new version with new error messages no longer builds all data again.** The list of messages counted as part of the data model,
+  so every new message made the next run build everything.
+- **fix: the rebuild of the findings table is planned by the size of the database.** The first estimate was too fast for a small database.
+  When no gap between two checks for updates will ever be long enough, the job says so and does not start a rebuild it cannot end.
+- **fix: an ordered full run always gets an answer.** When it cannot start (a run is going, an update is being installed, or new runs are
+  held), it is refused with the reason.
+- **fix: text, numbers and dates in settings keep their value** in every path that reads them.
+- **change: the report on apps with a role on something that is open to the internet no longer lists an app that can only read
+  through its resource group or subscription.** An app whose only role there is Reader, given from a higher level, leaves the report. Its finding closes. Every
+  app with another role stays, whatever the name of that role. Expect fewer findings about identities.
+- **fix: what somebody changed in the vulnerability table by hand is written into the history also when that table is large.**
+- **fix: a job that ran out of memory gets more memory for its next run also when only the log of Azure says so.**
+- **fix: security improvement.**
+- **docs: how to remove SecurityInsight.** A new page for both editions, and corrected product pages. The installation on a Windows server,
+  which ended with 3.1.112, is no longer offered.
+
+### Fixes: updates and setup
+- **fix: an installation follows one update ring, everywhere.** The ring Invardia has on record is written down, and every part asks
+  with that one. When Invardia does not answer, the last known ring stays. When there is none on record, the version stays as it is and
+  that is said. The Community edition keeps the ring you chose.
+- **fix: an update you ask for starts the updater.** Where the name of the updater job was recorded wrongly, no update came. The next
+  update corrects the name.
+- **fix: setup says what is not finished.** The check at the end names what is missing and what could not be read, with the command that
+  goes on. It no longer says that all is well when something could not be checked. It also names a right of your own on the Key Vault
+  that stays afterwards.
+- **fix: a second installation in the same tenant reads that it gets no key, no updates and no support**, and not that the key will
+  come later.
+- **fix: the way back from a private network puts everything back.** What was open before is open again, and a job keeps its rights.
+  Each right that is given again is named, also in the plan.
+- **fix: an update of a private installation switches off a build machine that was left on**, so it no longer costs money.
+- **fix: the list of addresses for your firewall is complete.** The data lake of Microsoft Sentinel and Exchange Online are added.
+- **change: setup waits up to ten minutes for the updater, and then stops and says so.** Start it again when the other one is done. It also
+  stops, and changes nothing, when it cannot read whether an update runs.
+- **change: setup ends with "not finished" while a right that was asked for is not given yet.** Give the right and start setup again.
+- **change: when an installation moves to another identity, only the roles on our list go with it.** The others are named; give them yourself.
+- **change: the setup scripts of the updater, the web app and the jobs keep the version that runs.** Started by hand they repair settings, rights
+  and the timer. When the updater, the web app or all jobs are missing, run the install command. The upgrade to Pro needs an updater that is
+  there.
+- **change: a restore or an undo of several settings is written as a whole, or not at all.** When one of them changed while it waited, nothing is
+  written and the message names it. Discard that part and commit the others, or start again.
+- **fix: a stopped install shows the line that continues it**, and a message about a newer installed version says what to do for a repair.
+- **fix: with updates switched off, templates that did not go in with a security release are tried again.** The Updates page says so until they
+  are in.
+- **fix: setup stops at once when Azure refuses to show the administrator of the database**, and names the right that is missing.
+- **fix: the password for ServiceNow is stored whole from Azure Cloud Shell.** If you set it there before, set it again.
+- **fix: an update reads back every right it gives**, and says when a right for sending mail is missing. It takes no right away.
+
+- **fix: setup, an upgrade and an update never change the same jobs at the same time.** The one that comes second waits or says so.
+- **fix: an update waits when it cannot see whether a job is running.** After it, only the new version of the web app answers.
+- **fix: you get one mail when the job that looks for updates has not run for seven days.** Support hears of it after two days.
+- **fix: the updater puts its old image back when the new one does not start.**
+- **fix: an update does not switch on again what an administrator switched off.** Setup keeps your job times and the name and roles of your own
+  sign-in application.
+- **fix: closing the Key Vault of a private installation names the firewall rules of yours that it took out.**
+
+### Fixes: support access
+- **change: you see when a support session ended.** The page and the log say when the access was taken away. A lower support level
+  counts at once.
+- **change: the work of support belongs to a session and its ticket.** Support adds a person or makes a repair in an open session for
+  that ticket. When the session or your support level cannot be read, nothing is done and the reason is given.
+- **change: taking your consent away is confirmed.** It is read back, and you are told if it did not happen.
+- **fix: a long answer to a support question says that it was cut**, and how many rows there were.
+
+### Fixes: licence
+- **fix: a licence that could not be read is called unreadable, not missing.** The text also says where a licence comes from.
+- **fix: a new licence never makes your installation worse.** One that starts later, or ends sooner than the one in use, is not put in, and
+  you read both dates.
+
+### Fixes: mail
+- **fix: a mail that was sent does not come again.** When the mail server gave no answer, the page says that it is not known whether the
+  mail arrived. An alarm is then sent once more, and so is a digest or report whose job was stopped while it sent it. That mail
+  says that it may come twice.
+- **fix: one refused address no longer stops the mail for the others.** A mail that waits in a queue is tried again for that address
+  only. For the other mails, the email settings page names the address that did not get it.
+- **fix: a mail waits when Microsoft is busy or does not accept a new right to send yet.** The email settings page lists which mails
+  were not sent and why.
+- **fix: the task digest, the department reports and the monthly review go out again** when the mail job starts them. Each person gets
+  them once, and people without an address are named.
+- **fix: a mail with a long text and a file is no longer refused as too large.**
+- **fix: alarms go to the mail address of the SuperAdmins.** They also get a mail when an exemption has no owner any more.
+- **fix: switching off the exemption mails stops only those mails.** Sign-in mails still go.
+
+### Fixes: assets, findings and reports
+- **fix: one Azure resource is one row.** A resource that both Defender and Azure know is shown once, with what each says of it. Its
+  tier, owner, exemptions and tasks stay.
+- **fix: two machines with the same name stay two.** Each machine in a finding keeps its own id.
+- **fix: the list of proposed assets holds every asset your CMDB does not have**, not only those of tier 0 and 1. The list can be longer
+  after this update.
+- **fix: your own risk limits and your own number of days for old data count in every job.** Some ratings can change after this update
+  when you have set your own limits.
+- **fix: a CMDB record that a person chose is shown as pinned.**
+- **fix: a column in an Excel file that is sent keeps one type**, so numbers are not mixed with text.
+- **fix: the attack path report ends with a reason when Microsoft refuses the question**, instead of asking on for hours.
+- **fix: a run you start by hand in place of the scheduled one is named in the log**, with the time of the next run.
+
+- **fix: the reports about people name the right ones.** This is about guests without a second step, service accounts and administrators who
+  sign in to a weak machine.
+- **fix: a mistake in your own file with rules or services no longer switches off the lines that are right.** The wrong line is named.
+- **fix: a clock or a switch is no longer taken for a domain controller because of its name.**
+- **change: some tiers change.** An account or app with a role that SecurityInsight does not know goes from tier 3 to tier 2; give your own role
+  a tier. A tag on a resource itself wins from the same tag on its group or subscription.
+- **change: the attack path reports cover every kind of Azure resource**, so they can list more paths. The report on devices with severe
+  weaknesses can show more paths of the highest severity, because a role given directly on a resource counts as well. The paths themselves are not
+  new. A machine that only leads to itself is no longer listed there, and neither is a firewall rule of a database server: the server itself is.
+- **fix: the reports say how many accounts have no known last sign-in.** These are not called inactive.
+- **change: findings of four reports on who can sign in to a device can close once as "Report changed", and open again the same night.** An
+  account is now recognised by its own id. Nothing was repaired and nothing new was found.
+- **fix: the report on new accounts with a role at the very top looks back 48 hours** instead of 24, so an account made just after a collection
+  is listed too.
+- **change: without Microsoft Entra's sign-in logs, the four reports on sign-ins of service accounts say that they have no data source**, and how
+  to send the logs. Findings they had before stay open until the logs come in, or until an Admin accepts them as empty on the Run reports page.
+- **change: without a CMDB, fewer assets are marked as missing in the CMDB**, so some risk scores go down.
+- **change: when your file with tier decisions cannot be found, the last known decisions stay.**
+- **change: your own columns with a default get that value after the next run.** Remove the default when you do not want it.
+- **change: your own report reads its own workspace only.**
+- **change: AI is switched on only by you.** An update can only switch it off. Names and addresses of people do not go to the AI service.
+- **fix: a weakness on a part of a machine has the owner and the services of that machine.**
+- **fix: tags on accounts.** A user without a tag of ours gets the first one, and one user that cannot be read no longer stops the others.
+
+### Fixes: pages
+- **fix: what could not be read is "not known", never 0.** This holds for the tier board, the exemptions and the wallboard.
+- **fix: a save that ran out of time says that nothing was saved**, and saving without a change writes nothing. A rule or a tag with an
+  empty field can be checked and saved.
+- **fix: "Release and apply now" starts the job at once.** Before, it waited for the next run.
+- **fix: when the database is not set up or does not answer, the page says so and what to do.**
+- **change: Settings > Exemptions: only a SuperAdmin switches exemptions without an end on or off.** An exemption without an end is refused
+  unless you allow it there.
+- **fix: your own exemption is in force at once**, unless you chose that a second person approves it.
+- **change: Settings > Guards: a SuperAdmin decides about the safety checks**, and switching them all off asks for a second yes.
+- **change: Configuration > Access: one SuperAdmin always stays**, also after an undo or a restore. A role goes only to a person Microsoft
+  Entra knows.
+- **change: a new job time or a released close waits when the person who asked is no longer on the Access page.** Give the role again, or let
+  another SuperAdmin do it.
+- **fix: an approver of one department decides the requests of that department.** The menu shows only pages that open for you.
+- **fix: a machine that goes to another department is gone from the lists of the first one at once.**
+- **change: a request for more than 2,000 ticked findings is refused with both numbers.** Ask in parts, or for all that match a filter.
+- **fix: "Apply to all" takes exactly the findings that the list shows**, with every filter and choice of the page. When the list has changed
+  since you opened it, nothing is done and you are asked to load it again. The same holds for an exemption that you ask for all of them.
+- **change: a page that was opened before the update asks to be loaded again when you press "Apply to all".**
+- **change: files have longer names, with the run and the filters.** While new results are copied, a CSV file has one more column that says so.
+- **change: findings that came back read "Returned" on What changed.** A saved link that asks for "new" does not show them: save it again with
+  "Returned" ticked too.
+- **fix: a danger that no source says anything about reads "not known" on the page of an asset**, and no longer "false".
+- **fix: the AI tool answers everybody who has a role on the Access page.** Its log also holds a refused question about the settings.
+- **fix: a restore writes everything or nothing.** Saving on an old page no longer writes over what somebody else saved in between.
+- **fix: an export makes a file only when all of it could be read.** Else the page says what is missing. This also holds for the file of the
+  system documentation.
+- **fix: a rule for a report that no longer exists is refused**, and no longer set for every report.
+- **fix: lists sort severity, rating and effort by what they mean**, and an old link opens with exactly its own filter.
+- **fix: an uploaded CMDB file with empty fields does not wipe the values you have**, unless you ask for it.
+- **fix: the history of a department shows who created it, who closed it and who was made owner or approver.**
+
 ## v3.1.130 — The rebuild of the findings table notices everyone who waits
 
 This is 3.1.129 with two fixes. Everything listed under 3.1.129, 3.1.128, 3.1.125 and 3.1.122 below applies here too.

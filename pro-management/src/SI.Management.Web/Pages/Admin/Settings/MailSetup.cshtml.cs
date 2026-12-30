@@ -12,22 +12,25 @@ namespace SI.Management.Web.Pages.Admin.Settings;
 /// steps (module-free REST, with the signed-in admin's delegated Exchange token, requested only here -- incremental
 /// consent through [AuthorizeForScopes]), verifies the restriction, saves the settings and queues a test mail. SMTP:
 /// the relay settings (the password only as a Key Vault secret NAME) + a test mail. When the app cannot sign in to
-/// Exchange on the admin's behalf, the page hands over setup\Set-SIMail.ps1 instead.
+/// Exchange on the admin's behalf, the page shows the filled-in command of setup\Set-SIMail.ps1 (the same two steps as
+/// Settings &gt; E-mail) in place of the one-click form.
 /// </summary>
 [AuthorizeForScopes(Scopes = new[] { ExchangeAdminClient.DelegatedScope })]
 public sealed class MailSetupModel : PageModel
 {
     public const string NoAddressText = "Name the shared mailbox first: Settings > E-mail + links, step 1 -- this setup uses that address.";
-    public const string NotAvailable = "One-click Exchange setup is not available on this install (the web app cannot sign in to Exchange on your behalf). Download setup\\Set-SIMail.ps1 and have your Exchange administrator run it";
+    public const string NotAvailable = "One-click Exchange setup is not available on this install (the web app cannot sign in to Exchange on your behalf). Your Exchange administrator runs the command in step 1 instead; step 2 then checks it.";
 
     private readonly MailSetupFlow _flow;
     private readonly IExchangeTokenSource _tokens;
     private readonly ISettingsStoreReader _reader;
     private readonly IConfiguration _config;
+    private readonly Microsoft.Extensions.Options.IOptions<SI.Management.Web.Jobs.JobsOptions> _jobs;
     private readonly ILogger<MailSetupModel> _log;
 
-    public MailSetupModel(MailSetupFlow flow, IExchangeTokenSource tokens, ISettingsStoreReader reader, IConfiguration config, ILogger<MailSetupModel> log)
-    { _flow = flow; _tokens = tokens; _reader = reader; _config = config; _log = log; }
+    public MailSetupModel(MailSetupFlow flow, IExchangeTokenSource tokens, ISettingsStoreReader reader, IConfiguration config,
+        Microsoft.Extensions.Options.IOptions<SI.Management.Web.Jobs.JobsOptions> jobs, ILogger<MailSetupModel> log)
+    { _jobs = jobs; _flow = flow; _tokens = tokens; _reader = reader; _config = config; _log = log; }
 
     /// "sharedMailbox" (default) or "smtp".
     [BindProperty(SupportsGet = true)] public string Choice { get; set; } = MailMode.SharedMailbox;
@@ -47,6 +50,8 @@ public sealed class MailSetupModel : PageModel
     [BindProperty] public string SmtpPasswordSecretName { get; set; } = MailSetupFlow.DefaultPasswordSecretName;
 
     public bool ExchangeAvailable => _tokens.IsAvailable;
+    /// Without one-click: the two steps with the filled-in command (null = one-click works, or not read yet).
+    public SharedMailboxSteps? MailboxSteps { get; private set; }
     public string AdminUpn => User.ChangeName();
     public MailSetupResult? Result { get; private set; }
     public string? Error { get; private set; }
@@ -55,9 +60,20 @@ public sealed class MailSetupModel : PageModel
 
     public async Task OnGetAsync(CancellationToken ct) => await PrefillAsync(ct);
 
+    /// Without one-click, before any answer: what the page shows in its place. Settings that cannot be read give the standard names.
+    private async Task LoadStepsAsync(CancellationToken ct)
+    {
+        if (ExchangeAvailable) return;
+        IReadOnlyList<SettingRow> rows = [];
+        try { rows = (await _reader.ReadSettingsAsync(ct)).Rows; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "mail setup steps"); }
+        MailboxSteps = EmailModel.StepsOf(rows, User, _config, _jobs.Value);
+    }
+
     private async Task PrefillAsync(CancellationToken ct)
     {
         if (Choice is not (MailMode.SharedMailbox or MailMode.Smtp)) Choice = MailMode.SharedMailbox;
+        await LoadStepsAsync(ct);
         try
         {
             var rows = (await _reader.ReadSettingsAsync(ct)).Rows;
@@ -79,7 +95,7 @@ public sealed class MailSetupModel : PageModel
     {
         if (!User.IsSuperAdmin()) return AccessResults.Refused(Request, AccessDecision.No("setting up mail needs SuperAdmin."));
         Choice = MailMode.SharedMailbox;
-        if (!_tokens.IsAvailable) { Error = NotAvailable + " (" + MailSetupFlow.ScriptUrl + ")."; return Page(); }
+        if (!_tokens.IsAvailable) { Error = NotAvailable; await PrefillAsync(ct); return Page(); }
         // #503: the address named in step 1 -- never typed again here
         await PrefillAsync(ct);
         if (Address is null) { Error = NoAddressText; return Page(); }
@@ -109,7 +125,9 @@ public sealed class MailSetupModel : PageModel
     {
         if (!User.IsSuperAdmin()) return AccessResults.Refused(Request, AccessDecision.No("setting up mail needs SuperAdmin."));
         Choice = MailMode.Smtp;
+        await LoadStepsAsync(ct);
         var setup = new SmtpSetup((SmtpServer ?? "").Trim(), (SmtpPort ?? "").Trim(), SmtpUseSsl, SmtpUser, (From ?? "").Trim(), SmtpPasswordSecretName);
+        SmtpPasswordSecretName = SettingsWriter.NameToShow(SmtpPasswordSecretName, MailSetupFlow.DefaultPasswordSecretName) ?? "";      // a refused key does not stand on the page again
         if (MailSetupFlow.Validate(setup) is { } why) { Error = why; return Page(); }
         var to = EmailModel.OwnAddress(User);
         if (to is null) { Error = "Your account has no mail-style user name to send the test mail to."; return Page(); }

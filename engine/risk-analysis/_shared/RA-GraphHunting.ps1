@@ -270,6 +270,48 @@ function Get-RASourceNotProvisionedMailHtml {
     '<p data-si-source-na="1" style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.5;color:#3a4a5a;background:#f3f6f9;border-left:4px solid #8a9bb0;padding:8px 12px;margin:0 0 14px 0;">' + [System.Net.WebUtility]::HtmlEncode($t) + '</p>'
 }
 
+function Get-RAUnknownSignInCountQuery {
+    <# PURE. The question that counts what a report on unused accounts leaves out because the last sign-in is not known: the
+       report's own text (its scope, its accounts), with the one line that asks "too long ago" turned round, up to its bucket
+       block. '' for every other report -- also when the text no longer has that line exactly once. #>
+    param([AllowEmptyString()][string]$Query)
+    $line = [regex]::Matches($Query, '(?m)^\s*\| where LastSignInDays > (\d+) or \(LastSignInDays == -1 and CreatedDays > \1\)[ \t]*\r?$')
+    if ($line.Count -ne 1) { return '' }
+    $end = $Query.IndexOf('//__BUCKET_FILTER_BEGIN__', $line[0].Index)
+    if ($end -lt 0) { return '' }
+    $from = $line[0].Index + $line[0].Length
+    $Query.Substring(0, $line[0].Index) + ("`n| where isnull(LastSignInDays) and (isnull(CreatedDays) or CreatedDays > {0})" -f $line[0].Groups[1].Value) +
+        $Query.Substring($from, $end - $from) + "`n| summarize UnknownSignIns = dcount(si_ci_id)"
+}
+
+function Get-RAUnknownSignInLines {
+    <# PURE. One sentence for each kind of account (users, guests, privileged applications) whose report left some out because
+       the last sign-in is not known. -Notes: the run's report notes; UnknownSignIns = how many, -1 = could not be counted.
+       The counting report and the one with a line for each say the same, so a kind is said once. #>
+    param([AllowNull()][System.Collections.IDictionary]$Notes)
+    if ($null -eq $Notes) { return @() }
+    $most = @{}
+    foreach ($r in @($Notes.Keys)) {
+        $n = $Notes[$r]
+        if ($n -isnot [System.Collections.IDictionary] -or $null -eq $n['UnknownSignIns']) { continue }
+        $k = ([string]$r) -replace '_(Summary|Detailed)$', ''
+        if (-not $most.ContainsKey($k) -or [long]$n['UnknownSignIns'] -gt $most[$k]) { $most[$k] = [long]$n['UnknownSignIns'] }
+    }
+    foreach ($k in @($most.Keys | Sort-Object)) {
+        $what = if ($k -match 'Guest') { 'guest account(s)' } elseif ($k -match 'SPN') { 'application account(s) with high rights' } else { 'user account(s)' }
+        if ($most[$k] -gt 0) { 'The report {0} does not name {1} {2}: their last sign-in is not known. They may be unused; check them by hand.' -f $k, $most[$k], $what }
+        elseif ($most[$k] -lt 0) { 'How many {1} the report {0} leaves out because their last sign-in is not known could not be counted in this run.' -f $k, $what }
+    }
+}
+
+function Get-RAUnknownSignInMailHtml {
+    <# PURE. The same sentences (Get-RAUnknownSignInLines) as one block of the report mail; '' when there are none. #>
+    param([AllowNull()][System.Collections.IDictionary]$Notes)
+    $l = @(Get-RAUnknownSignInLines -Notes $Notes)
+    if (-not $l.Count) { return '' }
+    '<p data-si-unknown-sign-in="1" style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.5;color:#3a4a5a;background:#f3f6f9;border-left:4px solid #8a9bb0;padding:8px 12px;margin:0 0 14px 0;">' + (@($l | ForEach-Object { [System.Net.WebUtility]::HtmlEncode($_) }) -join '<br/>') + '</p>'
+}
+
 function Test-RAQueryNeedsAdvancedHunting {
     <# PURE. True when the query reads a Defender table at a TABLE position (start of a statement, after a pipe, '(',
        ',', '=', union / join) that advanced hunting always has and a Log Analytics workspace only has when Defender

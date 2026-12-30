@@ -30,6 +30,10 @@ detections:
             - '(?i)^rodc\d'
             - '(?i)domain.controller'
             - '(?i)read.only.domain.controller'
+          # a clock or a switch with such a name is no domain controller: where Defender says that the device is of one of
+          # these kinds, the name does not count (every other proof still does; a Windows Server, and a device whose kind is
+          # not known, keep the tier by their name)
+          exceptDeviceCategories: ['IoT', 'NetworkDevice']
         - kind: hasMdeMachineGroupTag
           machineTagPatterns:
             - '(?i)domain.controller'

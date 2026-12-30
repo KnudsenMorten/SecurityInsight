@@ -30,9 +30,11 @@ SELECT N'Saved' AS Outcome;
     private readonly IConfiguration? _config;
 
     private readonly IEstateQueries? _estate;
+    private readonly StartsUnderWay _underWay;
+    private readonly SI.Management.Web.Licensing.IProLicence? _licence;
 
-    public JobsModel(IJobsClient jobs, IConsoleLogReader logs, ISqlExecutor sql, IFlowStore flow, ILogger<JobsModel> log, IConfiguration? config = null, IEstateQueries? estate = null)
-    { _jobs = jobs; _logs = logs; _sql = sql; _flow = flow; _log = log; _config = config; _estate = estate; }
+    public JobsModel(IJobsClient jobs, IConsoleLogReader logs, ISqlExecutor sql, IFlowStore flow, ILogger<JobsModel> log, StartsUnderWay underWay, IConfiguration? config = null, IEstateQueries? estate = null, SI.Management.Web.Licensing.IProLicence? licence = null)
+    { _underWay = underWay; _licence = licence; _jobs = jobs; _logs = logs; _sql = sql; _flow = flow; _log = log; _config = config; _estate = estate; }
 
     // ---- 3.1.122: executions of a paid job that did nothing because of the licence, by what the run itself recorded ----
     private readonly Dictionary<string, string> _notRun = new(StringComparer.OrdinalIgnoreCase);
@@ -245,7 +247,7 @@ SELECT N'Saved' AS Outcome;
                 try { Executions = await _jobs.ExecutionsAsync(Job, 15, ct); }
                 catch (Exception ex) when (Asked is not null && ex is not OperationCanceledException) { _log.LogWarning(ex, "the runs of {Job} could not be read after a start was asked for", Job); Follow = StartFollow.From(Job, Asked, null, DateTimeOffset.UtcNow); throw; }
                 Follow = StartFollow.From(Job, Asked, Executions, DateTimeOffset.UtcNow);
-                if (Follow?.State == StartFollow.Waiting) Response.Headers["Refresh"] = StartFollow.RefreshSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (Follow?.LooksAgainAfter is { } again) Response.Headers["Refresh"] = again.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 if (Execution is not null || Executions.Count > 0)
                     Log = await _logs.ReadAsync(Job, Execution ?? Executions[0].Name, 24 * 7, 500, Contains, ct);
             }
@@ -256,6 +258,7 @@ SELECT N'Saved' AS Outcome;
         {
             _log.LogError(ex, "reading the jobs failed");
             Error = "The jobs could not be read: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 
@@ -280,6 +283,7 @@ SELECT N'Saved' AS Outcome;
             {
                 _log.LogError(ex, "reading the job executions failed");
                 Error = "The executions could not be read: " + ViewerError.Text(ex);
+                SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
             }
         }
         return await ExcelExport.FileAsync("jobs", null, (x, info) =>
@@ -311,15 +315,27 @@ SELECT N'Saved' AS Outcome;
         }, ct);
     }
 
+    /// A paid job without a licence does nothing when it runs, so it is not started: the person reads that at the click. The licence as the paid
+    /// pages know it; one that could not be read keeps nobody away (the job checks it again itself).
+    private async Task NeedsLicenceAsync(string job, CancellationToken ct)
+    {
+        if (_licence is null || !JobFlow.PaidJob(job) || await _licence.AnswerAsync(ct) != SI.Management.Core.Licensing.LicenceAnswer.NotPro) return;
+        throw new InvalidOperationException("nothing was started: " + SI.Management.Web.Licensing.ProFeatures.RefusalText(SI.Management.Web.Licensing.ProFeatures.CmdbConnectors, await _licence.WhyNotAsync(ct))
+            + " A licence that was installed today counts here after the updater's next run.");
+    }
+
     [SI.Management.Web.Audit.Audited("job.execution.start")]
     public Task<IActionResult> OnPostRunAsync(CancellationToken ct) => Act("run now", async j =>
     {
+        await NeedsLicenceAsync(j, ct);
         // #306: a step of the pipeline runs through the queue (never beside a run that is going); any other job starts at once
         await LoadFlowAsync(ct);
         if (FlowMode == "flow" && StepOf(j) is not null && List.Any(x => x.Name == JobFlow.FlowJob)) return await QueueRun("step", JobSchedule.Key(j), ct);
-        // a job that is already running is not started a second time beside itself: it says so and starts nothing
-        if (!JobRules.RunsSideBySide(j) && JobRules.RunningExecution(await _jobs.ExecutionsAsync(j, 15, ct)) is { } live) return JobRules.AlreadyRunningText(live);
-        return QueuedStartJobsClient.Said(await _jobs.StartAsync(j, ct));
+        // a job that is already running, or whose start is on its way, is not started a second time beside itself: it says so and starts nothing
+        var (exec, not) = await _underWay.StartOnceAsync(_jobs, j, ct);
+        if (not is not null) return not;
+        // switched off = its own times are off (Disable); a person can still run it once, and reads that it stays off
+        return QueuedStartJobsClient.Said(exec) + (List.FirstOrDefault(x => x.Name == j) is { Disabled: true } ? ". This job is switched off: it runs this once, and its own times stay off until you enable it" : "");
     }, ct);
     [SI.Management.Web.Audit.Audited("job.schedule.disable")]
     public Task<IActionResult> OnPostDisableAsync(CancellationToken ct) => Act("disable", async j => { await _jobs.DisableAsync(j, ct); return "disabled (manual trigger; the schedule is remembered)"; }, ct);
@@ -373,6 +389,7 @@ SELECT N'Saved' AS Outcome;
     {
         var step = JobSchedule.Key(Step ?? "");
         if (!Flow.Steps.Any(s => s.Job == step)) throw new ArgumentException($"{Step} is not a step of the pipeline");
+        await NeedsLicenceAsync(step, ct);
         return (null, await QueueRun("step", step, ct));
     }, ct, needsFlowJob: true, lifecycleJob: JobSchedule.Key(Step ?? "") == "updater" ? JobOpts.UpdaterJobName : null);
 
@@ -403,7 +420,15 @@ SELECT N'Saved' AS Outcome;
         if (id.Length == 0 || LastFlowRun is null || LastFlowRun.FlowRunId != id) throw new InvalidOperationException("that run is not the pipeline's last run any more -- nothing was cancelled");
         var by = User.ChangeName();
         var r = await _flow.CancelRunAsync(id, by, reason, ct);
-        switch (r.Outcome)
+        // cancelled before, and some of its jobs were not stopped (the runner could not be started, or Azure refused): asked again.
+        // Who cancelled it first, and why, stays; this press is on the audit trail too.
+        // A stop that was taken a moment ago is on its way, so a second press then changes nothing.
+        var stop = "stop " + id;
+        var asked = _underWay.Claim(stop, DateTimeOffset.UtcNow);
+        var again = r.Outcome == "NotRunning" && JobFlow.StillStopping(LastFlowRun);
+        if (again && asked is not null) throw new InvalidOperationException("that run has already ended -- it was cancelled, and its jobs are being stopped now; if some still run in a few minutes, cancel again");
+        if (!again && r.Outcome is "Missing" or "NotFound" or "NotRunning") _underWay.Release(stop);
+        if (!again) switch (r.Outcome)
         {
             case "Missing": throw new InvalidOperationException("the Pro database has no pipeline runs yet -- apply the Pro database schema again (it only adds), then try again");
             case "NotFound": throw new InvalidOperationException("that run is not in the database -- nothing was cancelled");
@@ -412,14 +437,15 @@ SELECT N'Saved' AS Outcome;
         var env = new Dictionary<string, string> { ["SI_FLOW_CANCEL"] = "1", ["SI_FLOW_CANCEL_RUN"] = id, ["SI_FLOW_CANCEL_REASON"] = reason, ["SI_FLOW_TRIGGER"] = "manual" };
         if (!string.IsNullOrEmpty(r.Holder)) env["SI_FLOW_CANCEL_RUNNER"] = r.Holder!;
         string stopped;
-        try { stopped = $"; its running jobs are being stopped (runner {QueuedStartJobsClient.Said(await _jobs.StartWithEnvAsync(JobFlow.FlowJob, env, ct))})"; }
+        try { stopped = $"; its running jobs are being stopped (runner {QueuedStartJobsClient.Said(await _jobs.StartWithEnvAsync(JobFlow.FlowJob, env, CancellationToken.None))})"; }      // the run is cancelled by now: its jobs are stopped, also when the person has closed the page
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
         {
             // the run IS cancelled (never resumed, the lock is free); only the stop of its executions did not start
             _log.LogError(ex, "starting the runner to stop the cancelled run's jobs failed");
+            if (ex is not StartInDoubtException) _underWay.Release(stop);
             stopped = $"; its running jobs could NOT be asked to stop ({ViewerError.Text(ex)}) -- cancel again to retry";
         }
-        return (null, $"the pipeline run was cancelled and will not be resumed; the next run can start now{stopped}");
+        return (null, (again ? "the pipeline run was cancelled before and some of its jobs had not stopped" : "the pipeline run was cancelled and will not be resumed; the next run can start now") + stopped);
     }, ct, needsFlowJob: true);
 
     [SI.Management.Web.Audit.Audited("job.flow.change")]
@@ -569,8 +595,11 @@ SELECT N'Saved' AS Outcome;
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or HttpRequestException)
         {
             _log.LogError(ex, "job action {What} on {Job} failed", what, job);
-            TempData["toast"] = $"{job}: {what} failed -- {ViewerError.Text(ex)}";
-            TempData["toastKind"] = "error";
+            // sent, and no answer: never "failed"; the page follows it as any other start
+            var inDoubt = ex is StartInDoubtException;
+            if (inDoubt && what == "run now") asked = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            TempData["toast"] = inDoubt ? $"{job}: {what} -- {ViewerError.Text(ex)}." : $"{job}: {what} failed -- {ViewerError.Text(ex)}";
+            TempData["toastKind"] = inDoubt ? "warn" : "error";
         }
         return RedirectToPage(new { job, asked });
     }

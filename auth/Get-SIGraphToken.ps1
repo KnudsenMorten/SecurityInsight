@@ -103,7 +103,7 @@ function Get-SIGraphToken {
             client_secret = $spnSecret
             grant_type    = 'client_credentials'
         }
-        $resp = Invoke-RestMethod -Method Post `
+        $resp = Invoke-RestMethod -TimeoutSec 120 -Method Post `
             -Uri ('https://login.microsoftonline.com/{0}/oauth2/v2.0/token' -f $spnTenantId) `
             -Body $body -ContentType 'application/x-www-form-urlencoded'
         $tokenStr = $resp.access_token
@@ -231,7 +231,7 @@ function Get-SIGraphToken {
             client_assertion      = $assertion
             grant_type            = 'client_credentials'
         }
-        $resp = Invoke-RestMethod -Method Post -Uri $tokenUri -Body $body -ContentType 'application/x-www-form-urlencoded'
+        $resp = Invoke-RestMethod -TimeoutSec 120 -Method Post -Uri $tokenUri -Body $body -ContentType 'application/x-www-form-urlencoded'
         $tokenStr  = $resp.access_token
         $expiresAt = [datetime]::UtcNow.AddSeconds(($resp.expires_in - 600))
     }

@@ -211,6 +211,7 @@ p.lede { color: var(--text-secondary); margin: 0 0 1rem; }
 .hdr-dot { width: 8px; height: 8px; border-radius: 50%; background: #3fb950; flex: none; }
 .hdr-chip.hdr-warn { background: #fff8c5; color: #9a6700; border-color: transparent; }
 .hdr-chip.hdr-warn .hdr-dot { background: #d29922; }
+.hdr-chip.hdr-none .hdr-dot { background: #8c959f; }
 .brand-val .hdr-warn, .hdr-details-panel .hdr-warn { color: #d29922; }
 /* #909 theme: a small icon beside the native select */
 .theme-pick { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--on-ink); }
@@ -496,7 +497,8 @@ dl.setting-help dd { margin: 0; }
 .diff .new pre { border-left: 4px solid var(--good); }
 
 /* ---- forms ---- */
-form.stack { display: grid; gap: .8rem; }
+/* a card beside a taller one keeps its rows' own height (else one short form becomes one giant button) */
+form.stack { display: grid; gap: .8rem; align-content: start; }
 label { font-weight: 600; font-size: .88rem; display: block; margin-bottom: .2rem; }
 input[type=text], input[type=search], input[type=number], select, textarea {
   width: 100%; max-width: 100%; font: inherit; color: var(--text-primary); background: var(--surface-1);

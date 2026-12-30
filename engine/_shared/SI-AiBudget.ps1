@@ -15,7 +15,8 @@
     ai-usage/<yyyy-MM-dd>/<writer>.json, each writer adding to ITS OWN blob only -- no two engines ever write one blob,
     and the day's total is the sum of the day's blobs. A ledger that cannot be read refuses the request (said once; read
     again after a minute): unknown spend is never a reason to spend more. Without a storage account (a test, a local run) the ledger is
-    this process only.
+    this process only. A ledger that can not be WRITTEN refuses the request too, before anything is spent: what one process can't
+    save the next one doesn't know, and it would have the whole budget again. Each process writes its own blob before its first request.
     Seams (tests): $global:SI_AiBudgetLedger = @{ Read = { param($Day) <tokens so far> }; Add = { param($Day, $Tokens) } },
     $global:SI_AiBudgetAlert = { param($Event) }, $global:SI_AiBudgetNow = { [datetime] UTC }.
 #>
@@ -75,7 +76,12 @@ function New-SIAiBudgetBlobLedger {
         }.GetNewClosure()
         Add = {
             param($Day, $Tokens)
-            if (-not $state.Mine.ContainsKey($Day)) { $state.Mine[$Day] = 0L }
+            if (-not $state.Mine.ContainsKey($Day)) {
+                # a program that starts again under the same name goes on from what it had saved, never from zero
+                $had = 0L
+                if ($getFn) { $bytes = & $getFn -Account $state.Account -Container $state.Container -Blob ("ai-usage/{0}/{1}.json" -f $Day, $state.Writer) -AllowMissing; if ($null -ne $bytes) { $had = [long]([Text.Encoding]::UTF8.GetString([byte[]]$bytes) | ConvertFrom-Json).tokens } }
+                $state.Mine[$Day] = $had
+            }
             $state.Mine[$Day] = [long]$state.Mine[$Day] + [long]$Tokens
             $json = @{ writer = $state.Writer; day = $Day; tokens = [long]$state.Mine[$Day]; at = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
             if (-not $setFn) { throw 'the AI usage ledger cannot be written in this job (Set-SIBlobContent not loaded from engine\_shared\SI-AzRest.ps1)' }
@@ -106,6 +112,7 @@ function Reset-SIAiBudgetState {
     $global:SI_AiBudgetLedger = $null; $global:SI_AiBudgetProcessUse = @{}; $global:SI_AiBudgetOpenDay = ''
     $global:SI_AiBudgetSaid = $false; $global:SI_AiBudgetUsedAtRead = 0L; $global:SI_AiBudgetAddedSinceRead = 0L; $global:SI_AiBudgetReadDay = ''
     $global:SI_AiBudgetReadAt = $null; $global:SI_AiBudgetUnreadableUntil = $null; $global:SI_AiBudgetReadWarned = $false; $global:SI_AiBudgetWriteWarned = $false
+    $global:SI_AiBudgetWrittenDay = ''
 }
 
 function Get-SIAiBudgetText {
@@ -230,6 +237,12 @@ function Test-SIAiBudgetOpen {
     }
     $used = [long]$global:SI_AiBudgetUsedAtRead + [long]$global:SI_AiBudgetAddedSinceRead
     if ($used -ge $budget) { Open-SIAiBudgetBreaker -Used $used -Budget $budget -Day $day; return $false }
+    # what is used must be saved: tried before the first request of this process, and again after a write that failed
+    if ([string]$global:SI_AiBudgetWrittenDay -ne $day) {
+        if ($global:SI_AiBudgetUnreadableUntil -is [datetime] -and $now -lt [datetime]$global:SI_AiBudgetUnreadableUntil) { return $false }
+        try { $null = & (Get-SIAiBudgetLedger).Add $day 0L; $global:SI_AiBudgetWrittenDay = $day }
+        catch { Set-SIAiBudgetUnwritable $_; return $false }
+    }
     $true
 }
 
@@ -248,16 +261,36 @@ function Get-SIAiResponseTokens {
     [long][Math]::Max(1, [Math]::Ceiling($len / 3.0))
 }
 
+function Set-SIAiBudgetUnwritable {
+    <# The ledger could not be written: said once, and no request goes for a minute -- then the write is tried again first. #>
+    param($ErrorRecord)
+    $global:SI_AiBudgetWrittenDay = ''; $global:SI_AiBudgetUnreadableUntil = [datetime]::UtcNow.AddSeconds(60)
+    if ([bool]$global:SI_AiBudgetWriteWarned) { return }
+    $global:SI_AiBudgetWriteWarned = $true
+    Write-Warning ('AI daily limit: today''s AI use could not be saved ({0}) -- no AI request is made until it can be' -f $ErrorRecord.Exception.Message)
+}
+
+function Add-SIAiBudgetLostAnswer {
+    <# A request that ended without a whole answer (it broke off, or it took too long): the service worked on it and the customer
+       pays, so it counts by its size. Nothing when the service was never reached, or when it answered with an error. #>
+    param($ErrorRecord, $Body)
+    if ((Get-SIOpenAIErrorStatus $ErrorRecord) -ne 0) { return }
+    for ($x = $ErrorRecord.Exception; $x; $x = $x.InnerException) {
+        if ($x -is [System.Net.Sockets.SocketException] -and [string]$x.SocketErrorCode -in 'ConnectionRefused', 'HostNotFound', 'HostUnreachable', 'NetworkUnreachable', 'NoData', 'TryAgain') { return }
+        if ($x -is [System.Net.WebException] -and [string]$x.Status -in 'ConnectFailure', 'NameResolutionFailure') { return }
+    }
+    Add-SIAiBudgetUsage -Tokens (Get-SIAiResponseTokens -Response $null -Body $Body)
+}
+
 function Add-SIAiBudgetUsage {
-    <# Adds one answer's tokens to today's ledger. A ledger write that fails is said once; the tokens still count in this process. Never throws. #>
+    <# Adds one answer's tokens to today's ledger. A ledger write that fails is said once and no request goes until it works again
+       (Test-SIAiBudgetOpen); the tokens still count in this process. Never throws. #>
     param([long]$Tokens)
     if ($Tokens -le 0) { return }
     $day = Get-SIAiBudgetDay
     $global:SI_AiBudgetAddedSinceRead = [long]$global:SI_AiBudgetAddedSinceRead + $Tokens
     try { & (Get-SIAiBudgetLedger).Add $day $Tokens }
-    catch {
-        if (-not [bool]$global:SI_AiBudgetWriteWarned) { $global:SI_AiBudgetWriteWarned = $true; Write-Warning ('AI daily limit: today''s AI use could not be saved ({0}) -- it still counts in this run' -f $_.Exception.Message) }
-    }
+    catch { Set-SIAiBudgetUnwritable $_ }
     $budget = Get-SIAiDailyTokenBudget
     $used = [long]$global:SI_AiBudgetUsedAtRead + [long]$global:SI_AiBudgetAddedSinceRead
     if ($used -ge $budget) { Open-SIAiBudgetBreaker -Used $used -Budget $budget -Day $day }

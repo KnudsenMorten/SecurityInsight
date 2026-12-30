@@ -5,7 +5,7 @@
 <link rel="stylesheet" href="~/css/report.css" asp-append-version="true" />
 <div class="print-bar no-print" data-export-pdf><button type="button" class="secondary" data-print>Export PDF</button></div>
 <div class="print-only" data-print-header>
-    <img src="@brand.LightLogo" alt="@brand.LogoAlt" class="report-logo" data-edition="@(brand.Pro ? "pro" : "community")" />
+    <img src="@brand.LightLogo" alt="@brand.LogoAlt" class="report-logo" data-edition="@brand.Edition" />
     <p><strong>@Model</strong> -- printed @Fmt.Time(DateTime.UtcNow) -- Confidential</p>
 </div>
 <script src="~/js/print.js" asp-append-version="true"></script>

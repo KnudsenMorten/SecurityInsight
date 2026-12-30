@@ -57,6 +57,8 @@ public static class MgmtSchedule
         if (r.Recipients.Count == 0) p.Add("Add at least one recipient.");
         foreach (var m in r.Recipients) if (!Mail.IsMatch(m)) p.Add($"'{m}' is not a mail address.");
         if (r.Recipients.Count > 50) p.Add("At most 50 recipients.");
+        if (string.Join(";", r.Recipients).Length > SI.Management.Web.Settings.MailAddressLists.Max)
+            p.Add($"The recipients are too long together: at most {SI.Management.Web.Settings.MailAddressLists.Max} characters. Use fewer people, or a mail group that has them all.");
         if (!MgmtReport.Cadences.Contains(r.Cadence)) p.Add("The schedule is weekly or monthly.");
         if (r.Cadence == MgmtReport.Weekly && r.Day is < 1 or > 7) p.Add("A weekly report needs a weekday (Monday to Sunday).");
         if (r.Cadence == MgmtReport.Monthly && r.Day is < 1 or > 28) p.Add("A monthly report needs a day of the month from 1 to 28.");
@@ -110,7 +112,8 @@ public static class MgmtSchedule
 }
 
 /// One week of the timeline: opened, closed, open at the end of the week.
-public sealed record TimelineWeek(DateOnly Monday, long Opened, long Closed, long? OpenAtEnd);
+/// Closed = without the closes because a report changed, which are ReportChanged.
+public sealed record TimelineWeek(DateOnly Monday, long Opened, long Closed, long? OpenAtEnd, long ReportChanged = 0);
 
 /// <summary>
 /// NEW CONTEXT in the summary mail: what the continuous discovery found since the last summary mail -- how many properties
@@ -155,6 +158,8 @@ public sealed record NewContextLine(IReadOnlyList<SI.Management.Web.NewContext.N
 public static class MgmtSummaryComposer
 {
     private const string Font = "font-family:Segoe UI,Arial,sans-serif;";
+    /// After the number of findings that closed because their report asks something else now (the mail and the presentation).
+    public const string ReportChangedWords = "closed because a report changed";
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
 
     /// Weeks (Monday starts) covering the last <paramref name="days"/> days up to today, summed from the daily rows.
@@ -166,7 +171,8 @@ public static class MgmtSummaryComposer
         for (var w = Monday(from); w <= today; w = w.AddDays(7))
         {
             var inWeek = daily.Where(d => d.Day >= w && d.Day < w.AddDays(7) && d.Day >= from && d.Day <= today).OrderBy(d => d.Day).ToList();
-            weeks.Add(new TimelineWeek(w, inWeek.Sum(d => d.Opened), inWeek.Sum(d => d.Closed), inWeek.LastOrDefault(d => d.OpenAtEndOfDay is not null)?.OpenAtEndOfDay));
+            var changed = inWeek.Sum(d => d.ClosedReportChanged ?? 0);
+            weeks.Add(new TimelineWeek(w, inWeek.Sum(d => d.Opened), inWeek.Sum(d => d.Closed) - changed, inWeek.LastOrDefault(d => d.OpenAtEndOfDay is not null)?.OpenAtEndOfDay, changed));
         }
         return weeks;
     }
@@ -304,18 +310,18 @@ public static class MgmtSummaryComposer
             {
                 var weeks = Weeks(daily, today, days);
                 sb.Append(H3(title));
-                if (weeks.All(w => w.Opened == 0 && w.Closed == 0 && w.OpenAtEnd is null)) { sb.Append(Para(E(Over(today.AddDays(1 - days), today).Nothing("No vulnerability changes were recorded in this period.")))); continue; }
+                if (weeks.All(w => w.Opened == 0 && w.Closed == 0 && w.ReportChanged == 0 && w.OpenAtEnd is null)) { sb.Append(Para(E(Over(today.AddDays(1 - days), today).Nothing("No vulnerability changes were recorded in this period.")))); continue; }
                 // #728: one line per week (no table): "Week of 2026-10-05: 12 opened, 8 closed, 340 open at week end"
                 sb.Append($"<div data-weeks=\"{days}\">");
                 foreach (var w in weeks)
                 {
                     var wk = Over(w.Monday, w.Monday.AddDays(6));
                     sb.Append(MailLayout.Line($"Week of {w.Monday:yyyy-MM-dd}", html:
-                        $"{Coloured(wk.Counted(w.Opened, N, "opened", "opened"), "#8a3d00")}, {Coloured(wk.Counted(w.Closed, N, "closed", "closed"), "#1b5e20")}, {wk.Count(w.OpenAtEnd, N)} open at week end"));
+                        $"{Coloured(wk.Counted(w.Opened, N, "opened", "opened"), "#8a3d00")}, {Coloured(wk.Counted(w.Closed, N, "closed", "closed"), "#1b5e20")}, {wk.Count(w.OpenAtEnd, N)} open at week end{(w.ReportChanged == 0 ? "" : "; " + wk.Counted(w.ReportChanged, N, ReportChangedWords, ReportChangedWords))}"));
                 }
                 sb.Append("</div>");
             }
-            sb.Append($"<p style=\"{Font}font-size:11px;color:#5a6a7a;\">Opened = first seen after the connector's first snapshot (that snapshot is the baseline); closed = closed by SecurityInsight or an engineer.</p>");
+            sb.Append($"<p style=\"{Font}font-size:11px;color:#5a6a7a;\">Opened = first seen after the connector's first snapshot (that snapshot is the baseline); closed = closed by SecurityInsight or an engineer. A finding that closed because a report changed is not counted as closed: the report asks something else now.</p>");
         }
         // #636: the key figures -- the Executive report's blocks the report carries (default every block), from the same stored figures
         if (keyFigures is { Ready: true } kf) sb.Append(KeyFiguresHtml(r, kf, seenDays, catchUpDays));
@@ -407,6 +413,19 @@ public interface IMgmtReportStore
     /// The same with a file the mail carries (the management presentation); null = none.
     Task QueueMailAsync(long reportId, string? periodKey, IReadOnlyList<string> to, string subject, string html, string by, MailAttachment? attachment, CancellationToken ct) =>
         QueueMailAsync(reportId, periodKey, to, subject, html, by, ct);
+
+    /// One send to more groups of receivers: every group is queued or none is, and a period that is queued is never queued again.
+    async Task QueueMailsAsync(long reportId, string? periodKey, IReadOnlyList<(IReadOnlyList<string> To, string Subject, string Html)> mails, string by, MailAttachment? attachment, CancellationToken ct)
+    {
+        foreach (var m in mails) await QueueMailAsync(reportId, periodKey, m.To, m.Subject, m.Html, by, attachment, ct);
+    }
+
+    /// A claimed period that nobody gets (everybody switched the mail off): it stays claimed, but it does not count as sent.
+    Task NobodyAsync(long id, string periodKey, DateTime? previousSentAt, CancellationToken ct) => Task.CompletedTask;
+
+    /// The newest mail of each report that is not sent any more (given up, too old, or not known if it arrived) with none sent after it: to whom and why.
+    Task<IReadOnlyDictionary<long, (string To, string Why)>> NotSentAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<long, (string To, string Why)>>(new Dictionary<long, (string To, string Why)>());
 }
 
 public sealed class SqlMgmtReportStore(ISqlExecutor sql) : IMgmtReportStore
@@ -429,6 +448,16 @@ SELECT @Id AS ReportId;
     public const string ClaimSql = "UPDATE cfg.MgmtReport SET LastPeriodKey = @Key, LastSentAt = SYSUTCDATETIME() WHERE ReportId = @Id AND RemovedAt IS NULL AND (LastPeriodKey IS NULL OR LastPeriodKey <> @Key); SELECT @@ROWCOUNT AS N;";
     /// The claim given back (UnclaimAsync): only while the row still holds this claim.
     public const string UnclaimSql = "UPDATE cfg.MgmtReport SET LastPeriodKey = @Prev, LastSentAt = @PrevAt WHERE ReportId = @Id AND LastPeriodKey = @Key; SELECT @@ROWCOUNT AS N;";
+    public const string NobodySql = "UPDATE cfg.MgmtReport SET LastSentAt = @PrevAt WHERE ReportId = @Id AND LastPeriodKey = @Key; SELECT @@ROWCOUNT AS N;";
+    public const string NotSentSql = """
+SELECT m.ReportId, m.ToList, m.Attempts, m.LastError
+FROM cfg.ReportMail AS m
+JOIN cfg.MgmtReport AS r ON r.ReportId = m.ReportId AND r.RemovedAt IS NULL
+WHERE m.SentAt IS NULL AND m.QueuedAt > DATEADD(day, -60, SYSUTCDATETIME()) AND ISNULL(m.LastError, N'') NOT LIKE N'sent, not marked%'
+  AND (m.Attempts >= 5 OR m.QueuedAt <= DATEADD(day, -7, SYSUTCDATETIME()))
+  AND NOT EXISTS (SELECT 1 FROM cfg.ReportMail AS s WHERE s.ReportId = m.ReportId AND s.SentAt IS NOT NULL AND s.QueuedAt > m.QueuedAt)
+ORDER BY m.QueuedAt DESC, m.MailId DESC;
+""";
     public const string QueueSql = """
 INSERT cfg.ReportMail (ReportId, PeriodKey, ToList, Subject, BodyHtml, QueuedBy) VALUES (@ReportId, @PeriodKey, @ToList, @Subject, @BodyHtml, @By);
 SELECT N'Saved' AS Outcome;
@@ -475,6 +504,8 @@ SELECT N'Saved' AS Outcome;
 
     public async Task<long> SaveAsync(MgmtReport r, string by, CancellationToken ct)
     {
+        // never cut in the middle of an address (the page refuses such a list with the reason, MgmtSchedule.Problems)
+        if (string.Join(";", r.Recipients).Length > SI.Management.Web.Settings.MailAddressLists.Max) throw new InvalidOperationException("the list of recipients is too long");
         var p = new Dictionary<string, object?>
         {
             ["Id"] = r.Id, ["Name"] = Cut(r.Name.Trim(), 100), ["Grain"] = r.Grain, ["Sections"] = SectionsText(r), ["Recipients"] = Cut(string.Join(";", r.Recipients), 2000),
@@ -491,6 +522,24 @@ SELECT N'Saved' AS Outcome;
 
     public async Task UnclaimAsync(long id, string periodKey, string? previousKey, DateTime? previousSentAt, CancellationToken ct) =>
         await sql.QueryAsync(UnclaimSql, new Dictionary<string, object?> { ["Id"] = id, ["Key"] = periodKey, ["Prev"] = previousKey, ["PrevAt"] = previousSentAt }, ct);
+
+    public async Task NobodyAsync(long id, string periodKey, DateTime? previousSentAt, CancellationToken ct) =>
+        await sql.QueryAsync(NobodySql, new Dictionary<string, object?> { ["Id"] = id, ["Key"] = periodKey, ["PrevAt"] = previousSentAt }, ct);
+
+    public async Task<IReadOnlyDictionary<long, (string To, string Why)>> NotSentAsync(CancellationToken ct)
+    {
+        var all = new Dictionary<long, (string To, string Why)>();
+        foreach (var g in (await sql.QueryAsync(NotSentSql, new Dictionary<string, object?>(), ct)).Where(r => r.ContainsKey("ReportId")).GroupBy(r => r.Long("ReportId") ?? 0))
+        {
+            var to = string.Join(", ", g.SelectMany(r => (r.Str("ToList") ?? "").Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.OrdinalIgnoreCase));
+            var first = g.First();
+            all[g.Key] = (to, SI.Management.Web.Settings.MailNotSentStore.WhyOf("report", first.Long("Attempts") ?? 0, first.Str("LastError")));
+        }
+        return all;
+    }
+
+    public Task QueueMailsAsync(long reportId, string? periodKey, IReadOnlyList<(IReadOnlyList<string> To, string Subject, string Html)> mails, string by, MailAttachment? attachment, CancellationToken ct) =>
+        SI.Management.Web.Settings.ReportMailBatch.AddAsync(sql, reportId, periodKey, mails, by, attachment, ct);
 
     public Task QueueMailAsync(long reportId, string? periodKey, IReadOnlyList<string> to, string subject, string html, string by, CancellationToken ct) =>
         QueueMailAsync(reportId, periodKey, to, subject, html, by, null, ct);
@@ -560,9 +609,14 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
     }
 
     /// Queues one send. Scheduled sends claim their period first, so a period is never sent twice.
-    public async Task<bool> SendAsync(MgmtReport r, string? periodKey, string by, string actorSource, CancellationToken ct)
+    public async Task<bool> SendAsync(MgmtReport r, string? periodKey, string by, string actorSource, CancellationToken ct) =>
+        await QueueAsync(r, periodKey, by, actorSource, ct) is > 0;
+
+    /// The same, with how many people it is queued for: 0 = everybody has switched it off, null = another caller has this period.
+    public async Task<int?> QueueAsync(MgmtReport r, string? periodKey, string by, string actorSource, CancellationToken ct)
     {
-        if (periodKey is not null && !await store.ClaimAsync(r.Id, periodKey, ct)) return false;
+        if (periodKey is not null && !await store.ClaimAsync(r.Id, periodKey, ct)) return null;
+        var people = 0;
         try
         {
             var c = await ComposeAsync(r, CultureInfo.GetCultureInfo("en-US"), ct);
@@ -573,9 +627,13 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
             // recipient; the mail also says where to download it (a mail system that drops a large file still has the link)
             var pack = r.Presentation ? await PresentationAsync(ct) : null;
             var packLine = pack is null ? "" : PresentationLine(baseUrl);
+            var mails = new List<(IReadOnlyList<string> To, string Subject, string Html)>();
             foreach (var g in groups)
-                await store.QueueMailAsync(r.Id, periodKey, g.To, c.Subject,
-                    MgmtSummaryComposer.WithButton(c.Html, SI.Management.Web.Notify.MailBrand.AudienceButton(baseUrl, g.Audience) + packLine, SI.Management.Web.Notify.MailBrand.Link(baseUrl, "/")), by, pack, ct);
+                mails.Add((g.To, c.Subject,
+                    MgmtSummaryComposer.WithButton(c.Html, SI.Management.Web.Notify.MailBrand.AudienceButton(baseUrl, g.Audience) + packLine, SI.Management.Web.Notify.MailBrand.Link(baseUrl, "/"))));
+            if (mails.Count > 0) await store.QueueMailsAsync(r.Id, periodKey, mails, by, pack, ct);
+            else if (periodKey is not null) await store.NobodyAsync(r.Id, periodKey, r.LastSentAt, ct);
+            people = groups.Sum(g => g.To.Count);
         }
         catch when (periodKey is not null)
         {
@@ -587,14 +645,15 @@ public sealed class MgmtReportSender(IMgmtReportStore store, IRiskExecViews view
         // a person's "send now" is written by the page's audit filter (one row per request); the scheduler writes its own
         if (actorSource == "job") await audit.WriteAsync(new SI.Management.Web.Audit.AuditRecord("report.summary.send", by, actorSource, "ok")
         {
-            Target = $"management summary #{r.Id} {r.Name}", OutcomeText = $"queued for {r.Recipients.Count} recipient(s)" + (periodKey is null ? " (send now)" : " for " + periodKey),
+            Target = $"management summary #{r.Id} {r.Name}", OutcomeText = (people == 0 ? "not sent: every recipient has switched this summary off" : $"queued for {people} recipient(s)") + (periodKey is null ? " (send now)" : " for " + periodKey),
         }, CancellationToken.None);
+        if (people == 0) return 0;
         if (jobs.IsConfigured && !string.IsNullOrWhiteSpace(options.Value.CloseLoopMailJob))
         {
             try { await jobs.StartWithEnvAsync(options.Value.CloseLoopMailJob, new Dictionary<string, string> { [SI.Management.Web.Exemptions.OutboxExemptionMailer.OnlyEnv] = "1" }, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the mail job could not be started -- the management summary goes with its next run"); }
         }
-        return true;
+        return people;
     }
 
     /// <summary>

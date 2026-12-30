@@ -23,7 +23,10 @@
       - Cache hit AND age <= $global:SI_ShodanCacheAgeDays (default 7) -> use cached JSON
       - Otherwise call GET https://api.shodan.io/shodan/host/{ip}?key=...
       - 404 from Shodan = IP not in their index -> emit row with InShodan=false
-      - Other failure -> log warning, emit row with InShodan=false
+      - Other failure (429, 5xx, no answer, an answer without content) -> asked again, with the wait Shodan names; then NOT
+        SCANNED (so are the rest, after 30 minutes of failed tries and waiting in one run; they come first in the next one):
+        the last scan stays, whatever its age, with its date; without one the open ports are not known and no
+        finding about them closes (SI-LeftOut.ps1). No address answered at all -> the source was not read (said once)
       - Optional /scan rescan triggered by either:
           * -ForceShodanRescan switch (per-IP, credit-gated)
           * $global:SI_Shodan_ForceFreshScan = $true (batch, with pending-scan
@@ -315,6 +318,8 @@ $endpointDeviceFilter
         $errBody = $null
         if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $errBody = $_.ErrorDetails.Message }
         Write-SIWarn ('Profile_CL discovery: LA query failed -- {0}' -f $_.Exception.Message)
+        # (a table that is not there yet has no addresses; any other failed read leaves them unknown)
+        if (('{0} {1}' -f $_.Exception.Message, $errBody) -notmatch '(?i)Failed to resolve|SEM\d{4}|could not be resolved') { if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the addresses of your profiled assets could not be read: {0}' -f $_.Exception.Message) } }
         if ($errBody) { Write-SIWarn ('  detail: {0}' -f $errBody) }
         Write-SIInfo '  hint: typical cause is Endpoint + Azure engines have not created Profile_CL tables yet. Run those first.'
         return @{}
@@ -334,6 +339,53 @@ $endpointDeviceFilter
 # MAIN DISCOVERY ENTRY POINT
 # ============================================================================
 
+function Get-SIShodanNow { [datetime]::UtcNow }   # the clock of the time limit below
+
+# The time Shodan may cost when it does not answer: all tries that fail and all waiting of one run together
+$script:SIShodanFailedSecondsMax = 1800
+$script:SIShodanNotAskedName = 'ShodanNotAsked'
+
+function Get-SIShodanNotAsked {
+    <# The addresses the run before had no time for, in their order (cfg.InstallState): they come first now. No database, or it can't be read = none. Never throws. #>
+    param($Store = $global:SI_ProSettingsStore)
+    if (-not $Store) { return }
+    try {
+        if (-not (Get-Command -Name Get-SISourceStreakReadSql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-SourceStreak.ps1') }
+        $row = @(& $Store.Invoke (Get-SISourceStreakReadSql) @{ Name = $script:SIShodanNotAskedName } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        if ($null -eq $row) { return }
+        $value = if ($row -is [System.Collections.IDictionary]) { [string]$row['Value'] } else { [string]$row.Value }
+        if ($value) { foreach ($ip in @($value | ConvertFrom-Json)) { [string]$ip } }
+    } catch { Write-SIWarn ('Shodan: which addresses were not asked last time could not be read -- {0}. They are asked in the usual order.' -f $_.Exception.Message) }
+}
+
+function Save-SIShodanNotAsked {
+    <# Keeps the addresses this run had no time for. Never throws. #>
+    param([AllowEmptyCollection()][string[]]$Ips = @(), $Store = $global:SI_ProSettingsStore)
+    if (-not $Store) { return }
+    try {
+        if (-not (Get-Command -Name Get-SISourceStreakSaveSql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-SourceStreak.ps1') }
+        $null = & $Store.Invoke (Get-SISourceStreakSaveSql) ([ordered]@{ Name = $script:SIShodanNotAskedName; Value = (ConvertTo-Json -InputObject @($Ips) -Compress); By = 'si-engine (discovery sources)' }) 'nonquery'
+    } catch { Write-SIWarn ('Shodan: which addresses were not asked could not be kept -- {0}. The next run asks in the usual order.' -f $_.Exception.Message) }
+}
+
+function Get-SIShodanKnownAddresses {
+    <# Which of -Ips have a scan record from before (sidata.CiRecord)? Only of those can there be a finding. No database = none; it
+       can't be read = all of them (then nothing is called gone by a guess). Reads only. Never throws. #>
+    param([AllowEmptyCollection()][string[]]$Ips = @(), [scriptblock]$Invoke)
+    if (-not $Ips.Count) { return }
+    try {
+        if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../data-model/SI-RecordSql.ps1') }
+        if (-not $Invoke) { $Invoke = New-SIRecordSqlInvoke }
+        if (-not $Invoke) { return }
+        $sql = @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.CiRecord') IS NOT NULL
+SELECT r.RecordKey FROM OPENJSON(@ips) j JOIN sidata.CiRecord r ON r.RecordKey = N'shodan:' + CONVERT(NVARCHAR(400), j.value) COLLATE DATABASE_DEFAULT WHERE r.Provider = N'shodan';
+'@
+        foreach ($r in @(& $Invoke $sql @{ ips = (ConvertTo-Json -InputObject @($Ips) -Compress) } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) { ([string]$r.RecordKey) -replace '^shodan:', '' }
+    } catch { Write-Warning ('Shodan: which addresses were scanned before could not be looked up -- {0}' -f $_.Exception.Message); $Ips }
+}
+
 function Get-DiscoveryFromShodan {
     [CmdletBinding()]
     param(
@@ -350,6 +402,7 @@ function Get-DiscoveryFromShodan {
     . (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))) "auth/Get-SIShodanKey.ps1")
     . (Join-Path (Split-Path -Parent $PSScriptRoot) 'storage/ShodanCache.ps1')
     . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared/HuntingQuery.ps1')
+    if (-not (Get-Command -Name Get-SIRetryAfterSeconds -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared/Invoke-SIPagedRest.ps1') }
 
     $apiKey      = Get-SIShodanKey
     $cacheCtx    = if ($RunContext -and $RunContext.StorageContext) { $RunContext.StorageContext } else { $null }
@@ -406,7 +459,9 @@ resources
                 if (-not $r.Ip) { continue }
                 $argIps[$r.Ip] = $r
             }
+            if (-not $argPage.Complete) { if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the list of public addresses from Azure Resource Graph is not whole: {0}' -f $argPage.Error) } }
         } catch {
+            if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the list of public addresses from Azure Resource Graph could not be read: {0}' -f $_.Exception.Message) }
             Write-SIWarn ('PublicIP discovery: ARG query failed -- {0}; continuing with EG + extras only' -f $_.Exception.Message)
         }
         Write-SIInfo ('   [publicip] ARG public IPs: {0}' -f $argIps.Count)
@@ -432,6 +487,7 @@ ExposureGraphNodes
                 $egIps[$r.Ip] = $r
             }
         } catch {
+            if (Test-SIHuntingUnread -Message $_.Exception.Message) { if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the list of public addresses from the Exposure Graph could not be read: {0}' -f $_.Exception.Message) } }
             Write-SIWarn ('PublicIP discovery: EG query failed -- {0}; continuing without EG enrichment' -f $_.Exception.Message)
         }
         Write-SIInfo ('   [publicip] EG public IP nodes: {0}' -f $egIps.Count)
@@ -519,8 +575,8 @@ ExposureGraphNodes
         } else {
             $proceed = Invoke-SIShodanFreshScanFlow -Ips ([string[]]@($allIps)) -ApiKey $apiKey -Context $cacheCtx -CreditCap $creditCap
             if (-not $proceed) {
-                Write-SIWarn 'deferring read until scan completes (state file persisted). Returning 0 rows; next run will retry.'
-                return @()
+                # waiting is no failure, and never "no addresses": they are read as Shodan knew them before, like after a scan that could not be asked for
+                Write-SIWarn 'the fresh scan is not finished: the addresses are read as Shodan knew them before; the next run asks for the scan again.'
             }
         }
     }
@@ -531,12 +587,23 @@ ExposureGraphNodes
     $rows = New-Object System.Collections.ArrayList
     $shodanHits = 0; $shodanCacheHits = 0; $shodan404 = 0; $shodanErrs = 0; $shodanScans = 0
     $creditsAtStart = if ($cacheCtx) { Get-SIShodanCreditsUsedThisMonth -Context $cacheCtx } else { 0 }
+    $asked = 0; $answered = 0; $failedInARow = 0; $keptOld = 0; $firstWhy = ''
+    $notScanned = New-Object System.Collections.Generic.List[string]
+    $notAsked = New-Object System.Collections.Generic.List[string]
+    $failedSec = 0.0; $failedMax = [double]$script:SIShodanFailedSecondsMax; $timeUp = $false   # a try is only made when it can still fail in time
     $script:_SIShodanLedgerWarned = $false   # the unreadable-ledger warning is said once per discovery pass
 
+    # what the run before had no time for comes first: otherwise the same addresses would never be read
     $total = $allIps.Count
+    $before = @(if ($apiKey) { Get-SIShodanNotAsked })
+    $ips = $allIps
+    if ($before.Count) {
+        $first = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $ips = @(@(foreach ($ip in $before) { if ($allIps.Contains($ip) -and $first.Add($ip)) { $ip } }) + @(foreach ($ip in $allIps) { if (-not $first.Contains($ip)) { $ip } }))
+    }
     $progressStep = [Math]::Max(1, [int]($total / 20))
     $i = 0
-    foreach ($ip in $allIps) {
+    foreach ($ip in $ips) {
         $i++
         if ($i -eq 1 -or ($i % $progressStep -eq 0) -or $i -eq $total) {
             Write-SIInfo ('   shodan: {0,4}/{1,-4}  current={2}' -f $i, $total, $ip)
@@ -547,6 +614,7 @@ ExposureGraphNodes
         $inCache    = $false
         $ageDays    = -1
         $shodanLastUpdate = ''
+        $old        = $null      # the last scan, older than the cache may be: used only when this one fails
 
         # 1. Cache check
         if ($cacheCtx) {
@@ -557,43 +625,66 @@ ExposureGraphNodes
                 $inCache    = $true
                 $ageDays    = $hit.AgeDays
                 $shodanCacheHits++
-            }
+            } else { $old = $hit }
         }
 
-        # 2. Live fetch when no fresh cache
-        if (-not $inCache -and $apiKey) {
+        # 2. Live fetch when no fresh cache. Ten addresses in a row without an answer, or 30 minutes spent on tries that failed and
+        #    on waiting (the time of an answer never counts): the rest is not asked any more in this run
+        if (-not $inCache -and $apiKey -and $failedSec -gt 0 -and $failedSec + $timeoutSec -gt $failedMax) { $timeUp = $true }
+        if (-not $inCache -and $apiKey -and ($timeUp -or $failedInARow -ge 10)) { $notAsked.Add($ip) }
+        if (-not $inCache -and $apiKey -and -not $timeUp -and $failedInARow -lt 10) {
+            $asked++; $lost = $false
             $url = ('https://api.shodan.io/shodan/host/{0}?key={1}&minify=false' -f $ip, $apiKey)
+            for ($try = 1; $try -le 4; $try++) {
+            $tryAt = Get-SIShodanNow
             try {
                 $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Method Get -TimeoutSec $timeoutSec -ErrorAction Stop
                 $httpStatus = [int]$resp.StatusCode
+                $parsed = $null; try { $parsed = [string]$resp.Content | ConvertFrom-Json } catch { }
+                if ($null -eq $parsed) { throw 'Shodan answered without content' }   # no answer, never "nothing open"
                 $rawJson    = [string]$resp.Content
                 if ($cacheCtx) {
-                    try {
-                        $parsed = $rawJson | ConvertFrom-Json
-                        if ($parsed.PSObject.Properties['last_update']) { $shodanLastUpdate = [string]$parsed.last_update }
-                    } catch { }
+                    if ($parsed.PSObject.Properties['last_update']) { $shodanLastUpdate = [string]$parsed.last_update }
                     Set-SIShodanHostCache -Context $cacheCtx -Ip $ip -JsonResponse $rawJson -ShodanLastUpdate $shodanLastUpdate
                 }
-                $shodanHits++
+                $shodanHits++; $answered++; $failedInARow = 0
+                break
             } catch {
                 $code = 0
                 if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch {} }
-                $httpStatus = $code
+                $httpStatus = $(if ($code) { $code } else { -1 })   # -1: it did not answer at all
                 if ($code -eq 404) {
-                    $shodan404++
+                    $shodan404++; $answered++; $failedInARow = 0
                     if ($cacheCtx) { Set-SIShodanHostCache -Context $cacheCtx -Ip $ip -JsonResponse '' }
-                } else {
-                    $shodanErrs++
+                    break
                 }
+                $failedSec += [Math]::Max(0, ((Get-SIShodanNow) - $tryAt).TotalSeconds)
+                # asked again when that can help; after five addresses in a row without an answer once is enough
+                if ($code -in 0, 408, 429, 500, 502, 503, 504 -and $try -lt 4 -and $failedInARow -lt 5) {
+                    $wait = Get-SIRetryAfterSeconds -ErrorRecord $_
+                    if ($null -eq $wait) { $wait = [Math]::Pow(2, $try) }
+                    $wait = [int][Math]::Min(60, [Math]::Max(1, $wait))
+                    if ($failedSec + $wait + $timeoutSec -le $failedMax) { Start-Sleep -Seconds $wait; $failedSec += $wait; continue }
+                }
+                $shodanErrs++; $failedInARow++; $lost = $true
+                if (-not $firstWhy) { $firstWhy = ([string]$_.Exception.Message).Replace([string]$apiKey, '***') }
+                break
+            }
             }
             # Shodan rate limit: 1 call/sec free tier. Throttle BETWEEN live calls,
             # not on cache hits (those don't touch the API).
-            if ($i -lt $total -and $throttleMs -gt 0) { Start-Sleep -Milliseconds $throttleMs }
+            if ($i -lt $total -and $throttleMs -gt 0) { Start-Sleep -Milliseconds $throttleMs; if ($lost) { $failedSec += $throttleMs / 1000 } }
+        }
+
+        # not scanned now: the last scan stays, with its own date in it. An empty one proves nothing (nothing was found THEN)
+        if (-not $inCache -and $httpStatus -notin 200, 404) {
+            if ($old -and $old.Json) { $rawJson = $old.Json; $httpStatus = 200; $inCache = $true; $ageDays = $old.AgeDays; $keptOld++ }
+            else { $notScanned.Add($ip); if ($apiKey -and -not $httpStatus) { $httpStatus = -1 } }
         }
 
         # 3. Optional on-demand /scan (rare, opt-in, credit-gated). Per-IP
         # request -- separate from the batch fresh-scan flow above.
-        if ($ForceShodanRescan -and $apiKey -and $cacheCtx) {
+        if ($ForceShodanRescan -and $apiKey -and $cacheCtx -and -not $timeUp) {
             $used = Get-SIShodanCreditsUsedThisMonth -Context $cacheCtx
             if ($null -eq $used) {
                 # FAIL CLOSED (#127): an unreadable ledger is NOT zero credits used. Paid scans are
@@ -603,12 +694,14 @@ ExposureGraphNodes
                     $script:_SIShodanLedgerWarned = $true
                 }
             } elseif ($used -lt $creditCap) {
+                $scanAt = Get-SIShodanNow
                 $scanUrl = ('https://api.shodan.io/shodan/scan?key={0}' -f $apiKey)
                 try {
-                    Invoke-WebRequest -UseBasicParsing -Uri $scanUrl -Method Post -Body ('ips={0}' -f $ip) -ErrorAction Stop | Out-Null
+                    Invoke-WebRequest -TimeoutSec 120 -UseBasicParsing -Uri $scanUrl -Method Post -Body ('ips={0}' -f $ip) -ErrorAction Stop | Out-Null
                     Add-SIShodanCreditsUsed -Context $cacheCtx -Delta 1
                     $shodanScans++
                 } catch {
+                    $failedSec += [Math]::Max(0, ((Get-SIShodanNow) - $scanAt).TotalSeconds)
                     Write-SIWarn ('Shodan /scan failed for {0}: {1}' -f $ip, $_.Exception.Message)
                 }
             } else {
@@ -708,6 +801,25 @@ ExposureGraphNodes
             CMDB_DataSensitivity  = $cmdbSens
         }
         [void]$rows.Add($row)
+    }
+
+    if ($notAsked.Count -or $before.Count) { Save-SIShodanNotAsked -Ips $notAsked.ToArray() }
+    if ($keptOld + $notScanned.Count -gt 0) {
+        # nobody answered at all (the key is refused, or the service is down): the source was not read, and what we have of it stays
+        $noAnswer = ($asked -gt 0 -and $answered -eq 0)
+        $why = $(if ($noAnswer) { 'Shodan gave no answer for any address' } elseif ($asked) { 'Shodan gave no answer for some addresses' } else { 'there is no Shodan key, so no address was scanned' }) + $(if ($firstWhy) { ' (' + $firstWhy + ')' } else { '' })
+        $open = @(); if (-not $noAnswer) { $open = @(Get-SIShodanKnownAddresses -Ips $notScanned.ToArray()) }
+        # known from before, and now without any scan: its record says only which address it is -- not known, never "nothing open"
+        if (Test-Path -Path 'function:Add-SIRecordPart') { foreach ($ip in $open) { Add-SIRecordPart -Provider 'shodan' -RecordType 'public_ip' -Key $ip -Part 'host' -Object ([pscustomobject]@{ ip_str = $ip }) } }
+        $text = '{0}: {1} address(es) keep their last scan, with its date' -f $why, $keptOld
+        if ($noAnswer) { $text += '; nothing from Shodan is read as gone' } elseif ($open.Count) { $text += '; of {0} the open ports are not known, and no finding about them closes until they are scanned' -f $open.Count }
+        if ($timeUp) {
+            $limit = '{0} address(es) were not asked, because {1} minutes went to tries that failed and to waiting; they come first in the next run' -f $notAsked.Count, [int]($failedMax / 60)
+            $text += '; ' + $limit
+            if (-not $noAnswer -and (Get-Command -Name Add-SIRunSaidNote -ErrorAction SilentlyContinue)) { Add-SIRunSaidNote -Code 'shodan-not-asked' -Message $limit }
+        }
+        if ($keptOld -or $open.Count -or $noAnswer -or $timeUp) { Write-SIWarn ('   [publicip] ' + $text + '.') }
+        if ($noAnswer -and (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue)) { Add-SIDiscoveryNotWhole -Text $text }
     }
 
     $creditsAtEnd = if ($cacheCtx) { Get-SIShodanCreditsUsedThisMonth -Context $cacheCtx } else { 0 }

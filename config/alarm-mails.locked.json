@@ -1,5 +1,5 @@
 {
-  "_": "THE CLOSED LIST of SecurityInsight's OWN alarm and warning mails (framework MAIL-TRUE-BEFORE-SENT-1, owner 2026-12-19). 'kinds': every mail SI sends by itself about a fault, a warning or a state -- what it means, the source its claim is read from, who gets it, what 'read again' means right before it is sent (engine\\_shared\\SI-AlarmMail.ps1, Invoke-SIAlarmRecheck), what happens while it stays true, what real case would NOT send it, and where the count of wrong ones is kept. 'senders': EVERY place in SI's PowerShell that calls the mail transport (Send-SIMail / Send-SIGuardMailDefault / Send-SICloseLoopMail), by file and number of calls, each named as an alarm kind or as a normal report; SIv3-AlarmMailTrue.Tests.ps1 fails on a sender that is on no list. A read again that FAILS = NOT mailed to a person (rule point 5): MailState 'not-checked' and one WARNING line in the run's report to Invardia naming the kind and 'could not be checked again' -- never silent. 'guards': every guard with whether its mail goes to the customer, whether its measure can change within minutes, and the one 60-120 s re-measure built for those that are both (Invardia ruling 2026-12-19).",
+  "_": "THE CLOSED LIST of SecurityInsight's OWN alarm and warning mails. 'kinds': every mail SI sends by itself about a fault, a warning or a state -- what it means, the source its claim is read from, who gets it, what 'read again' means right before it is sent (engine\\_shared\\SI-AlarmMail.ps1, Invoke-SIAlarmRecheck), what happens while it stays true, what real case would NOT send it, and where the count of wrong ones is kept. 'senders': EVERY place in SI's PowerShell that calls the mail transport (Send-SIMail / Send-SIGuardMailDefault / Send-SICloseLoopMail), by file and number of calls, each named as an alarm kind or as a normal report; SIv3-AlarmMailTrue.Tests.ps1 fails on a sender that is on no list. A read again that FAILS = NOT mailed to a person (rule point 5): MailState 'not-checked' and one WARNING line in the run's report to Invardia naming the kind and 'could not be checked again' -- never silent. 'guards': every guard with whether its mail goes to the customer, whether its measure can change within minutes, and the one 60-120 s re-measure built for those that are both (Invardia ruling 2026-12-19).",
   "version": 1,
   "kinds": [
     {
@@ -83,6 +83,22 @@
       }
     },
     {
+      "kind": "updates-stand-still",
+      "meaning": "The job that looks for updates every night has not looked for more than seven days (it did not start, or it stopped before it could look; then the mail says why), so no new version and no security fix comes in.",
+      "sender": "engine/_shared/SI-Guard.ps1 Send-SIUpdaterStillMail (called by Invoke-SIGuardOutbox, the mail job)",
+      "source": "cfg.InstallState 'UpdateState' lastCheckUtc: the time the update job itself writes when it looks for updates; 'UpdaterTried': a run that stopped before that, with the reason",
+      "recheck": "True by construction: the time is read in the same call, moments before the mail; nothing stored is mailed.",
+      "recipients": "SI_GuardMail_To, else MailTo, else the SuperAdmins",
+      "whenStillTrue": "One mail per standstill (cfg.InstallState 'UpdaterStillMail' = the time it last looked); mailed again only after the job has looked and then has not for seven days once more.",
+      "notSentWhen": "updates are switched off or blocked by the customer; the update job never ran; the guard mails are off; the states could not be read; this standstill was mailed already",
+      "wrongCounter": "not kept: nothing stored is mailed, so it cannot be out of date at sending time",
+      "owner": "SecurityInsight",
+      "tests": {
+        "trueCase": "tests/core/UpdateNightTold: the update job stands still for seven days",
+        "falseCase": "tests/core/UpdateStillMail: updates switched off, blocked, or run again: no mail"
+      }
+    },
+    {
       "kind": "support-access-notice",
       "meaning": "A support change gave a person access to the install; every SuperAdmin is told.",
       "sender": "setup/_shared/SI-SupportAccessAddApply.ps1 Send-SISupportAccessAddMail",
@@ -102,12 +118,13 @@
   "senders": [
     {
       "file": "engine/_shared/SI-Guard.ps1",
-      "calls": 3,
+      "calls": 4,
       "kinds": [
         "guard",
-        "guard-web"
+        "guard-web",
+        "updates-stand-still"
       ],
-      "note": "Send-SIGuardEvent, Invoke-SIGuardOutbox and the transport wrapper Send-SIGuardMailDefault"
+      "note": "Send-SIGuardEvent, Invoke-SIGuardOutbox, Send-SIUpdaterStillMail and the transport wrapper Send-SIGuardMailDefault"
     },
     {
       "file": "engine/pro-data/Invoke-SIDataSync.ps1",

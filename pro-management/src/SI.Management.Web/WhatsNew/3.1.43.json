@@ -6,16 +6,16 @@
   "new": [],
   "fixes": [
     {
-      "title": "AI off wins over every AI switch",
-      "text": "With AI switched off for your installation, no engine, no AI summary and no tier catalog build uses AI, whatever their own switches say."
+      "title": "Switching AI off turns it off everywhere",
+      "text": "When you switch AI off for your installation, nothing in SecurityInsight uses AI any more."
     },
     {
-      "title": "No failed run without an AI connection",
-      "text": "When the AI summary is on but the Azure OpenAI connection is not set, the run says so once and builds the Top 50 lists without the summary."
+      "title": "Runs no longer fail without an AI connection",
+      "text": "If the AI summary is on but the Azure OpenAI connection is not set, the run says so once and still builds your lists, without the summary."
     },
     {
-      "title": "Support can switch AI off",
-      "text": "Support can switch the AI summary and each engine's AI switch off for your installation through the nightly update, never on."
+      "title": "Support can switch AI off for you",
+      "text": "Support can switch AI off for your installation in the nightly update. Support can never switch it on."
     }
   ]
 }

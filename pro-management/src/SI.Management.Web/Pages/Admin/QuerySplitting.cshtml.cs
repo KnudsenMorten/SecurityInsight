@@ -45,7 +45,7 @@ public sealed class QuerySplittingModel : PageModel
 
     /// Stage a one-time reset of one report (Admin). Nothing is written until it is committed on Review &amp; commit.
     [Audited("riskanalysis.bucket-reset.stage")]
-    public Task<IActionResult> OnPostResetAsync(CancellationToken ct) => StageAsync(Report, ct);
+    public Task<IActionResult> OnPostResetAsync(CancellationToken ct) => StageAsync(Report ?? "", ct);   // no report named = refused, never every report
 
     /// Stage a one-time reset of every report (Admin).
     [Audited("riskanalysis.bucket-reset.stage")]

@@ -193,6 +193,10 @@ try {
             # round 2: in its OWN try -- a failure here is said as the close's, and never skips the sweep's extra heartbeat
             try {
                 if (Get-Command -Name Get-SISupportCloseReason -ErrorAction SilentlyContinue) {
+                    # the level in Invardia's answer is kept, also with no session open: the support job never opens above it, although
+                    # only an update changes the consent itself
+                    $heardLevel = $(if ($r -and $r.PSObject.Properties['SupportLevel']) { [string]$r.SupportLevel } else { '' })
+                    if ($heardLevel) { $hn = Save-SISupportLevelHeard -Invoke @($sgDbs.Values)[0] -Level $heardLevel; if ($hn) { & $say 'WARN' ('support access: the support level Invardia told this install could not be kept ({0}) -- the next tick tries again' -f $hn) } }
                     # the session record (opened times) through the heartbeat's Pro settings store -- read in mode scalar
                     $sess = @(); try { $sf = Get-SISupportSessionsField -Invoke $proInvoke; if ($null -ne $sf.Wire) { $sess = @($sf.Wire) } } catch { $sess = @() }
                     $why = Get-SISupportCloseReason -Status (Get-SISupportGrantStatus -Databases $sgDbs -NowUtc ([datetime]::UtcNow)) `

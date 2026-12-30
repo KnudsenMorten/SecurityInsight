@@ -22,6 +22,7 @@
     Needs SI_TEST_LOCALSQL. Loads Pro code (engine\pro-data): excluded from the free payload (solution.publish.json).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:Root 'engine\_shared\SI-SchemaGate.ps1')

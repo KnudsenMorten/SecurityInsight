@@ -9,6 +9,7 @@
 <h1>A follow-up task for each selected finding</h1>
 <p class="lede">One task per finding -- the same title, person and due day -- each kept on its own finding across collections. At most @Fmt.Int(FindingTaskService.MaxBulk) findings at once; if you may not write to one of them, none is created.</p>
 @if (Model.Error is not null) { <div class="notice error" role="alert" data-task-bulk-error>@Model.Error</div> }
+@if (Model.LeftOut > 0) { <div class="notice warn" role="status" data-task-left-out>@Model.LeftOutText</div> }
 @if (Model.Problems.Count > 0) { <div class="notice error" role="alert"><ul>@foreach (var p in Model.Problems) { <li>@p</li> }</ul></div> }
 @if (Model.Targets.Count > 0)
 {

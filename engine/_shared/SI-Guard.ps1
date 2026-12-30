@@ -699,7 +699,7 @@ function New-SIGuardFileStateStore {
 
 function Get-SIGuardSql {
     <# The guard statements against the Pro database (sql\si-pro-settings.sql: cfg.GuardEvent, cfg.GuardState). #>
-    param([Parameter(Mandatory)][ValidateSet('Exists', 'StateGet', 'StateSet', 'Insert', 'SuperAdmins', 'OutboxRead', 'OutboxMark', 'ClearedSince')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('Exists', 'StateGet', 'StateSet', 'Insert', 'InsertRow', 'SuperAdmins', 'MailClaim', 'MailClaimRow', 'OutboxRead', 'OutboxStuck', 'OutboxClaim', 'OutboxMark', 'ClearedSince')][string]$Name)
     switch ($Name) {
         'Exists' { "SELECT CASE WHEN OBJECT_ID(N'cfg.GuardEvent') IS NOT NULL AND OBJECT_ID(N'cfg.GuardState') IS NOT NULL THEN 1 ELSE 0 END AS HasGuards;" }
         # every column: the episode's four, and the version / clear columns where the database has them (SI-GuardHeal.ps1)
@@ -711,15 +711,72 @@ WHEN MATCHED THEN UPDATE SET GuardId = @GuardId, FirstSeenUtc = @FirstSeenUtc, L
 WHEN NOT MATCHED THEN INSERT (GuardKey, GuardId, FirstSeenUtc, LastSeenUtc, TripCount, LastMailUtc)
      VALUES (@GuardKey, @GuardId, @FirstSeenUtc, @LastSeenUtc, @TripCount, @LastMailUtc);
 '@ }
-        'Insert' { @'
+        'Insert' { (Get-SIGuardSql 'InsertRow') + "`nSELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS Id;" }
+        'InsertRow' { @'
 INSERT cfg.GuardEvent (GuardId, GuardKey, Area, Job, Engine, Source, Outcome, Severity, Protected, Subject, Detail, MeasuredText, ValuesJson,
                        HeldCount, ActionText, Link, RunId, TripCount, FirstSeenUtc, MailState, MailTo, TelemetryState)
 VALUES (@GuardId, @GuardKey, @Area, @Job, @Engine, @Source, @Outcome, @Severity, @Protected, @Subject, @Detail, @MeasuredText, @ValuesJson,
         @HeldCount, @ActionText, @Link, @RunId, @TripCount, @FirstSeenUtc, @MailState, @MailTo, @TelemetryState);
-SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS Id;
 '@ }
-        'SuperAdmins' { "IF OBJECT_ID(N'cfg.AccessAssignment') IS NULL SELECT CAST(NULL AS NVARCHAR(256)) AS Mail WHERE 1 = 0; ELSE SELECT DisplayName AS Mail FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';" }
-        'OutboxRead' { "SELECT TOP (50) Id, TsUtc, GuardId, GuardKey, Area, Job, Engine, Source, Outcome, Severity, Subject, Detail, ValuesJson, HeldCount, ActionText, Link, RunId, MailState, TelemetryState FROM cfg.GuardEvent WHERE MailState = N'pending' OR TelemetryState = N'pending' ORDER BY Id;" }
+        # Where an alarm reaches a SuperAdmin: the person's own mail address (AccountMail); the shown name only when it is an
+        # address and no mail address is known. THE one query for every alarm mail (the guards, the data quality mail, the update
+        # job's licence and certificate mails). A database without the AccountMail column yet reads the shown name, as before.
+        'SuperAdmins' { @'
+IF OBJECT_ID(N'cfg.AccessAssignment') IS NULL SELECT CAST(NULL AS NVARCHAR(320)) AS Mail WHERE 1 = 0;
+ELSE IF COL_LENGTH(N'cfg.AccessAssignment', N'AccountMail') IS NULL
+    SELECT DisplayName AS Mail FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin' AND PrincipalType = N'User' AND DisplayName LIKE N'%_@_%';
+ELSE
+    EXEC sp_executesql N'SELECT CASE WHEN AccountMail LIKE N''%_@_%'' THEN AccountMail ELSE DisplayName END AS Mail FROM cfg.AccessAssignment WHERE Role = N''SuperAdmin'' AND PrincipalType = N''User'' AND (AccountMail LIKE N''%_@_%'' OR DisplayName LIKE N''%_@_%'');';
+'@ }
+        # AN ALARM GOES ONCE: the mail of this guard is taken BEFORE it is sent (LastMailUtc moves from what was read to now), so
+        # two programs that see the same alarm at once never both send it. 1 = this program sends it, 0 = another one took it.
+        'MailClaim' { @'
+SET NOCOUNT ON;
+UPDATE cfg.GuardState WITH (UPDLOCK, HOLDLOCK) SET LastMailUtc = @At
+WHERE GuardKey = @GuardKey AND ISNULL(LastMailUtc, '19000101') = ISNULL(CONVERT(datetime2(0), @Was), '19000101');
+IF @@ROWCOUNT > 0 SELECT 1;
+ELSE
+BEGIN
+    INSERT cfg.GuardState (GuardKey, GuardId, FirstSeenUtc, LastSeenUtc, TripCount, LastMailUtc)
+    SELECT @GuardKey, @GuardId, @FirstSeenUtc, @LastSeenUtc, @TripCount, @At
+    WHERE NOT EXISTS (SELECT 1 FROM cfg.GuardState WITH (UPDLOCK, HOLDLOCK) WHERE GuardKey = @GuardKey);
+    SELECT @@ROWCOUNT;
+END
+'@ }
+        # The same for a job that mails its own alarm, together with the alarm's row ('sending'), both or neither: a job that is
+        # stopped after this leaves a row, and the mail job sends the alarm once more, marked (OutboxStuck). The Id of the row =
+        # this program sends it, 0 = another one took it.
+        'MailClaimRow' { @"
+SET NOCOUNT ON; SET XACT_ABORT ON;
+DECLARE @mine INT, @row BIGINT = 0;
+BEGIN TRAN;
+UPDATE cfg.GuardState WITH (UPDLOCK, HOLDLOCK) SET LastMailUtc = @At
+WHERE GuardKey = @GuardKey AND ISNULL(LastMailUtc, '19000101') = ISNULL(CONVERT(datetime2(0), @Was), '19000101');
+SET @mine = @@ROWCOUNT;
+IF @mine = 0
+BEGIN
+    INSERT cfg.GuardState (GuardKey, GuardId, FirstSeenUtc, LastSeenUtc, TripCount, LastMailUtc)
+    SELECT @GuardKey, @GuardId, @FirstSeenUtc, @LastSeenUtc, @TripCount, @At
+    WHERE NOT EXISTS (SELECT 1 FROM cfg.GuardState WITH (UPDLOCK, HOLDLOCK) WHERE GuardKey = @GuardKey);
+    SET @mine = @@ROWCOUNT;
+END;
+IF @mine > 0
+BEGIN
+$(Get-SIGuardSql 'InsertRow')
+    SET @row = CAST(SCOPE_IDENTITY() AS BIGINT);
+END;
+COMMIT;
+SELECT @row;
+"@ }
+        # The alarms to mail or report: waiting ('pending'), a mail that did not go ('failed': tried again until the alarm is 7
+        # days old), one whose answer was lost ('again': once more, marked), or one that a single address refused ('refused': only
+        # that address is tried again, for a day). A row another job is sending is left to it.
+        'OutboxRead' { "SELECT TOP (50) Id, TsUtc, GuardId, GuardKey, Area, Job, Engine, Source, Outcome, Severity, Subject, Detail, ValuesJson, HeldCount, ActionText, Link, MailTo, RunId, MailState, TelemetryState FROM cfg.GuardEvent WHERE MailState IN (N'pending', N'again', N'refused') OR (MailState = N'failed' AND TsUtc > DATEADD(day, -8, SYSUTCDATETIME())) OR MailState NOT IN (N'sending', N'sending-again') AND TelemetryState = N'pending' ORDER BY Id;" }
+        # A job that was stopped while it sent an alarm (nothing heard for an hour): it is not known if the mail left. The alarm
+        # goes once more, marked; when that was the second time already, the page says that it is not known.
+        'OutboxStuck' { "UPDATE e SET MailState = CASE WHEN e.MailState = N'sending' THEN N'again' ELSE N'not-known' END FROM cfg.GuardEvent AS e WHERE e.MailState IN (N'sending', N'sending-again') AND NOT EXISTS (SELECT 1 FROM cfg.GuardState AS s WHERE s.GuardKey = e.GuardKey AND s.LastMailUtc > DATEADD(hour, -1, SYSUTCDATETIME()));" }
+        # The row is taken before its mail is sent: 1 = this job sends it, 0 = another job has it (or it went).
+        'OutboxClaim' { "SET NOCOUNT ON; UPDATE cfg.GuardEvent SET MailState = @To WHERE Id = @Id AND MailState = @Was; SELECT @@ROWCOUNT;" }
         # MAIL-TRUE-BEFORE-SENT-1: read again right before a web app event is mailed -- a clear of the same guard key after it
         'ClearedSince' { "SELECT COUNT_BIG(*) AS N FROM cfg.GuardEvent WHERE GuardKey = @GuardKey AND Outcome = N'cleared' AND Id > @Id;" }
         'OutboxMark' { "UPDATE cfg.GuardEvent SET MailState = @MailState, MailTo = COALESCE(@MailTo, MailTo), TelemetryState = @TelemetryState, TripCount = COALESCE(@TripCount, TripCount), FirstSeenUtc = COALESCE(@FirstSeenUtc, FirstSeenUtc) WHERE Id = @Id;" }
@@ -757,8 +814,7 @@ function New-SIGuardSqlStateStore {
 # only WARNS (it held, stopped or refused nothing) sends no mail -- it is recorded, shown on the Guards page and in the run
 # report. A mail means something was stopped or held. The one exception: the licence grace period, which needs a renewal.
 # #937 (owner 2026-10-28, "Stop the mail"): a check whose catalog entry says "mail": "never" sends no mail whatever its
-# outcome -- collection.source.asset-drop accepts a real drop by itself on the next complete collection, so its mail asked
-# nothing of anyone. Its event, the Guards page, the run report and the report to Invardia are unchanged.
+# outcome. Its event, the Guards page, the run report and the report to Invardia are unchanged.
 # #1392: through a function, so it exists in whatever script calls it (see Get-SIGuardState)
 function Get-SIGuardWarningMails { , @('licence.state.grace') }
 function Test-SIGuardNeverMails {
@@ -826,9 +882,12 @@ function Get-SIGuardHeldSentence {
     $n = Format-SIGuardNumber ([long]$Event.HeldCount) $Culture
     switch ([string]$Event.GuardId) {
         'signedrequest.keys.wait' { return ('{0} change(s) wait. Nothing was refused and nothing is lost: nobody has to make them again.' -f $n) }
+        'collection.source.asset-drop' { if ([long]$Event.HeldCount -gt 0) { return ('{0} asset(s) are missing and stay as they were: nothing was lost, none is retired and none of their findings is closed. You get this mail once; the run says it every night until the source is read whole or a SuperAdmin accepts the new number on the Guards page.' -f $n) } }
         'signedrequest.change.refused' { return ('{0} change(s) hold the next pipeline run until each is undone, or made again signed in.' -f $n) }
     }
     if ([long]$Event.HeldCount -gt 0) { return ('{0} item(s) were held back. Nothing was lost: they stay as they were and are processed again on the next good run.' -f $n) }
+    # a sending held before its first page has no count here (the detail says how many rows wait): never 'nothing was changed'
+    if ([string]$Event.GuardId -eq 'dataout.servicenow.push-held') { return 'Nothing was lost: the rows that were not sent wait, and go on the next run once this is fixed.' }
     'Nothing was changed by this step, so nothing was lost.'
 }
 
@@ -838,7 +897,9 @@ function ConvertTo-SIGuardMail {
         and a body with what happened, the numbers against the limit, what was held (nothing lost), what to do and the link.
         Returns @{ Subject; Html; Text }.
     #>
-    param([Parameter(Mandatory)]$Event, [Parameter(Mandatory)]$Trip, [string]$TenantTag, [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture)
+    param([Parameter(Mandatory)]$Event, [Parameter(Mandatory)]$Trip, [string]$TenantTag, [System.Globalization.CultureInfo]$Culture = [System.Globalization.CultureInfo]::InvariantCulture,
+          # the second sending of an alarm whose first answer was lost: the reader is told that it may come twice
+          [switch]$MayComeTwice)
     $e = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
     # MAIL-2 / #573: free text keeps its line breaks (encoded, a <br> per break) -- never collapsed into one run-on line
     $tx = { param($s) if (Get-Command -Name ConvertTo-SIMailInlineHtml -ErrorAction SilentlyContinue) { ConvertTo-SIMailInlineHtml $s } else { [System.Net.WebUtility]::HtmlEncode([string]$s) } }
@@ -874,6 +935,7 @@ function ConvertTo-SIGuardMail {
     [void]$sb.Append('<html><body style="margin:0;padding:0;background:#f4f6f8;"><div style="' + $font + 'max-width:720px;margin:0 auto;background:#ffffff;border:1px solid #d0d7de;">')
     [void]$sb.Append('<div style="background:' + $(if ($Event.Severity -eq 'critical') { '#b42318' } else { '#9a6700' }) + ';color:#ffffff;padding:14px 22px;font-size:18px;"><strong>SecurityInsight</strong> &middot; action needed</div>')
     [void]$sb.Append('<div style="padding:18px 22px;font-size:14px;color:#1f2328;">')
+    if ($MayComeTwice) { [void]$sb.Append((& $p 'You may get this mail twice: the mail service did not say if the first one arrived.')) }
     # #728: a summary block first -- what happened, what was held, whether the reader must act (not marked
     # data-mail-summary: the guard mail carries no portal link line, as before)
     $sumLines = @('<strong>' + (& $e $lead) + '</strong>')
@@ -1224,8 +1286,8 @@ function Send-SIGuardEvent {
         }
         # A 'warning' is not prefixed: the console's own "WARNING:" already says it (it printed "WARNING: WARNING: ...").
         if ($ev.Outcome -ieq 'warning') { & $sayWarn }
-        $prev = $null
-        try { $prev = & $StateStore.Get $ev.GuardKey } catch { & $Log 'WARN' ('the guard''s earlier trips could not be read ({0}) -- treated as a first trip' -f $_.Exception.Message) }
+        $prev = $null; $prevRead = $true
+        try { $prev = & $StateStore.Get $ev.GuardKey } catch { $prevRead = $false; & $Log 'WARN' ('the guard''s earlier trips could not be read ({0}) -- treated as a first trip' -f $_.Exception.Message) }
         # ---- WHICH RELEASE (owner 2026-10-17): the version it tripped on, the one before, "the first run after the update" ----
         $marker = $null; $newMarker = $null; $attr = $null
         if (Get-Command -Name Get-SIGuardAttribution -ErrorAction SilentlyContinue) {
@@ -1268,7 +1330,15 @@ function Send-SIGuardEvent {
         $res.Trip = $trip
 
         # ---- (c) MAIL ----
-        $mailState = 'off'; $mailTo = @(); $mailSubject = ''; $alarmReport = ''
+        # $mailTook: the mail left, may have left, or another program has it -- the guard then stays quiet for its period
+        $mailState = 'off'; $mailTo = @(); $mailSubject = ''; $alarmReport = ''; $mailTook = $false
+        $mine = $null; $rowId = 0L   # the alarm's row, when it was written before the mail
+        $rowOf = { param([string]$Mail, [string]$Telemetry) @{
+            GuardId = $ev.GuardId; GuardKey = $ev.GuardKey; Area = $ev.Area; Job = $ev.Job; Engine = $ev.Engine; Source = $ev.Source
+            Outcome = $ev.Outcome; Severity = $ev.Severity; Protected = $ev.Protected; Subject = $ev.Subject; Detail = $ev.Detail
+            MeasuredText = (Format-SIGuardValues -Values $ev.Values); ValuesJson = (ConvertTo-Json -InputObject @($ev.Values) -Depth 3 -Compress); HeldCount = [long]$ev.HeldCount; ActionText = $ev.Action
+            Link = $ev.Link; RunId = $ev.RunId; TripCount = [int]$trip.TripCount; FirstSeenUtc = $trip.FirstSeenUtc
+            MailState = $Mail; MailTo = (@($mailTo) -join '; '); TelemetryState = $Telemetry } }
         if (-not $mailOn) { $mailState = 'off' }
         elseif (-not $trip.Mail) { $mailState = 'deduped' }
         else {
@@ -1278,7 +1348,8 @@ function Send-SIGuardEvent {
                 # still the fallback when the normal recipients are empty (Source '')
                 $rcp = Get-SIGuardMailRecipients -Globals $Globals -GuardId $ev.GuardId
                 if (-not [string]$rcp.Source -and $hasTables) {
-                    try { $admins = @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail }) } catch { }
+                    # a list that cannot be read is not an empty list: the mail counts as not sent, and it is tried again
+                    try { $admins = @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail }) } catch { throw ('the SuperAdmins'' addresses could not be read ({0})' -f $_.Exception.Message) }
                     $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails $admins -GuardId $ev.GuardId
                 }
                 $mailTo = @($rcp.To)
@@ -1303,18 +1374,42 @@ function Send-SIGuardEvent {
                         $rc = $null
                         if (Get-Command -Name Invoke-SIAlarmRecheck -ErrorAction SilentlyContinue) { $rc = Invoke-SIAlarmRecheck -Kind 'guard' -Check $Recheck -FoundUtc $nowUtc -Log $Log }
                         if ($rc -and -not $rc.Send) { $mailState = [string]$rc.MailState; $alarmReport = [string]$rc.Report }
+                        # the row stands in the list as 'sending' before the mail leaves; the report to Invardia is still to come
+                        elseif ($hasTables -and $prevRead -and [string]$StateStore.Kind -eq 'sql' -and -not ($mine = Request-SIGuardMailClaim -Invoke $Invoke -Event $ev -Trip $trip -Previous $prev -NowUtc $nowUtc -Row (& $rowOf 'sending' $(if ($NoTelemetry) { 'off' } else { 'pending' })) -Log $Log)) {
+                            # another program saw the same alarm at the same time and mails it
+                            $mailState = 'deduped'; $mailTook = $true
+                        }
                         else {
+                            if ($mine -is [long]) { $rowId = $mine }
+                            $global:SI_MailLastOutcome = $null
                             $ok = if ($MailTransport) { & $MailTransport $mailTo $m.Subject $m.Html $prio } else { Send-SIGuardMailDefault -Smtp $smtp -To $mailTo -Subject $m.Subject -Html $m.Html -Priority $prio }
                             $mailState = if (@($ok | Where-Object { $_ -is [bool] } | Select-Object -Last 1) -contains $false) { 'failed' } else { 'sent' }
+                            # one address refused it, the others have it: only that address is tried again (the mail job, from the row)
+                            $ref = @(Get-SIGuardMailRefused)
+                            if ($mailState -eq 'sent' -and $ref.Count -and $hasTables) { $mailState = 'refused'; $mailTook = $true; $mailTo = @(Get-SIMailRefusedPeople -To $mailTo -Refused $ref) }
                         }
                     }
                 }
             } catch {
                 $mailState = 'failed'
                 & $Log 'WARN' ('the guard mail could not be sent: {0}. The job itself is not affected.' -f $_.Exception.Message)
+                # the answer was lost: it is not known if the mail arrived. An alarm goes ONCE more, and that mail says that it may
+                # come twice -- by the mail job from the row; without the tables, right away
+                if (Test-SIGuardMailInDoubt) {
+                    $mailTook = $true
+                    if ($hasTables) { $mailState = 'again' }
+                    else {
+                        try {
+                            $m2 = ConvertTo-SIGuardMail -Event $ev -Trip $trip -TenantTag $tag -Culture (Get-SIGuardCulture -Globals $Globals) -MayComeTwice
+                            $global:SI_MailLastOutcome = $null
+                            $null = Send-SIGuardMailDefault -Smtp $smtp -To $mailTo -Subject $m2.Subject -Html $m2.Html -Priority $prio
+                            $mailState = 'sent'
+                        } catch { $mailState = $(if (Test-SIGuardMailInDoubt) { 'not-known' } else { 'failed' }) }
+                    }
+                }
             }
             # an undelivered mail is tried again on the next trip, not a day later
-            if ($mailState -ne 'sent') { $trip.LastMailUtc = $(if ($prev) { ConvertTo-SIGuardUtc $prev.LastMailUtc } else { $null }) }
+            if ($mailState -ne 'sent' -and -not $mailTook) { $trip.LastMailUtc = $(if ($prev) { ConvertTo-SIGuardUtc $prev.LastMailUtc } else { $null }) }
         }
         if ($accepted) { $mailState = 'accepted' }
         $res.Mail = [pscustomobject]@{ State = $mailState; To = $mailTo; Subject = $mailSubject }
@@ -1369,13 +1464,8 @@ function Send-SIGuardEvent {
         # ---- (e) the Guards view row ----
         if ($hasTables) {
             try {
-                $vj = ConvertTo-Json -InputObject @($ev.Values) -Depth 3 -Compress
-                $newId = & $Invoke (Get-SIGuardSql 'Insert') @{
-                    GuardId = $ev.GuardId; GuardKey = $ev.GuardKey; Area = $ev.Area; Job = $ev.Job; Engine = $ev.Engine; Source = $ev.Source
-                    Outcome = $ev.Outcome; Severity = $ev.Severity; Protected = $ev.Protected; Subject = $ev.Subject; Detail = $ev.Detail
-                    MeasuredText = (Format-SIGuardValues -Values $ev.Values); ValuesJson = $vj; HeldCount = [long]$ev.HeldCount; ActionText = $ev.Action
-                    Link = $ev.Link; RunId = $ev.RunId; TripCount = [int]$trip.TripCount; FirstSeenUtc = $trip.FirstSeenUtc
-                    MailState = $mailState; MailTo = (@($mailTo) -join '; '); TelemetryState = $telState } 'scalar'
+                if ($rowId) { $newId = $rowId; $null = & $Invoke (Get-SIGuardSql 'OutboxMark') @{ Id = $rowId; MailState = $mailState; MailTo = (@($mailTo) -join '; '); TelemetryState = $telState; TripCount = [int]$trip.TripCount; FirstSeenUtc = $trip.FirstSeenUtc } 'nonquery' }
+                else { $newId = & $Invoke (Get-SIGuardSql 'Insert') (& $rowOf $mailState $telState) 'scalar' }
                 $res.Stored = $true
                 # the version it tripped on and the words of "which release" (only where the database has the columns)
                 if ($attr) {
@@ -1438,6 +1528,127 @@ function Send-SIGuardMailDefault {
     return $true
 }
 
+function Get-SIGuardMailRefused {
+    <# The addresses that refused the mail that was just sent, while the others took it (Send-SIMail's outcome); none = @(). #>
+    $o = $global:SI_MailLastOutcome
+    if ($null -eq $o) { return @() }
+    @($o.Refused | Where-Object { "$_".Trim() })
+}
+
+function Test-SIGuardMailInDoubt {
+    <# Was the answer about the mail that was just sent lost (Send-SIMail's outcome), so that nobody knows if it arrived? #>
+    [bool]($null -ne $global:SI_MailLastOutcome -and $global:SI_MailLastOutcome.Doubt)
+}
+
+function Request-SIGuardMailClaim {
+    <#
+        AN ALARM GOES ONCE: takes the mail of this guard before it is sent (Get-SIGuardSql 'MailClaim'). $true = this program
+        sends it; $false = another program took it in the meantime. A claim that cannot be made does not hold an alarm back.
+        -Row: the alarm's row (the parameters of 'Insert'), written together with the claim ('MailClaimRow'); its Id is then the
+        answer. When that fails, the claim alone is tried, as without -Row.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Event, [Parameter(Mandatory)]$Trip, [AllowNull()]$Previous,
+          [Parameter(Mandatory)][datetime]$NowUtc, [hashtable]$Row, [scriptblock]$Log)
+    try {
+        $was = if ($Previous) { ConvertTo-SIGuardUtc $Previous.LastMailUtc } else { $null }
+        $claim = @{ GuardKey = $Event.GuardKey; GuardId = $Event.GuardId; FirstSeenUtc = $Trip.FirstSeenUtc; LastSeenUtc = $Trip.LastSeenUtc; TripCount = [int]$Trip.TripCount; At = $NowUtc; Was = $was }
+        if ($Row) {
+            try {
+                $with = $Row.Clone(); foreach ($k in $claim.Keys) { $with[$k] = $claim[$k] }
+                $id = 0L; if ([long]::TryParse("$(@(& $Invoke (Get-SIGuardSql 'MailClaimRow') $with 'scalar') | Select-Object -Last 1)", [ref]$id)) { return $(if ($id -gt 0) { $id } else { $false }) }
+            } catch { if ($Log) { & $Log 'WARN' ('the row of the alarm could not be written before its mail ({0}) -- it is written after it' -f $_.Exception.Message) } }
+        }
+        $n = @(& $Invoke (Get-SIGuardSql 'MailClaim') $claim 'scalar') | Select-Object -Last 1
+        return ("$n" -ne '0')
+    } catch {
+        if ($Log) { & $Log 'WARN' ('the guard mail could not be taken before it was sent ({0}) -- it is sent, so it can come twice' -f $_.Exception.Message) }
+        $true
+    }
+}
+
+function Get-SIUpdaterStillSql {
+    <# The statements of Send-SIUpdaterStillMail: what it reads, and the row that keeps the mail to one per standstill. #>
+    param([Parameter(Mandatory)][ValidateSet('Read', 'Claim', 'Undo')][string]$Name)
+    switch ($Name) {
+        'Read' { @'
+SET NOCOUNT ON;
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.Setting') IS NOT NULL
+    SELECT Name, Value FROM cfg.InstallState WHERE Name IN (N'UpdateState', N'UpdaterTried', N'UpdaterStillMail')
+    UNION ALL
+    SELECT Name, ValueJson FROM cfg.Setting WHERE Name IN (N'SI_InvardiaUpdate_Enabled', N'SI_Updater_Block') AND Scope = N'solution';
+'@ }
+        'Claim' { @'
+SET NOCOUNT ON; SET XACT_ABORT ON;
+DECLARE @n int = 0;
+BEGIN TRAN;
+UPDATE cfg.InstallState WITH (UPDLOCK, HOLDLOCK) SET Value = @Value, UpdatedBy = N'mail job' WHERE Name = N'UpdaterStillMail' AND ISNULL(Value, N'') <> @Value;
+SET @n = @@ROWCOUNT;
+IF @n = 0 AND NOT EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'UpdaterStillMail')
+BEGIN INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'UpdaterStillMail', @Value, N'mail job'); SET @n = 1; END;
+COMMIT;
+SELECT @n;
+'@ }
+        # emptied, not deleted: the job's own database role may write this table, but not delete from it
+        'Undo' { "UPDATE cfg.InstallState SET Value = N'', UpdatedBy = N'mail job' WHERE Name = N'UpdaterStillMail' AND Value = @Value;" }
+    }
+}
+
+function Send-SIUpdaterStillMail {
+    <#
+        NO UPDATE WAS LOOKED FOR: the update job writes when it looks (cfg.InstallState 'UpdateState' lastCheckUtc), and that time is more
+        than seven days old. It did not start, or it stopped before it could look (then 'UpdaterTried' has the time and the reason, and the
+        mail says those). It can't say so itself, so the mail job does: one mail per standstill, to the receivers of the guard
+        mails (Get-SIGuardMailRecipients). No check of its own and no setting of its own. Read in the same call as it is mailed.
+        Not sent: updates are switched off or blocked by the customer, the job never ran, the guard mails are off, the states could not be
+        read, or this standstill was mailed already (row 'UpdaterStillMail' = the time it last looked). A mail that did not go is tried
+        again at the next turn. Never throws; $true = mailed now.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$NowUtc, [System.Collections.IDictionary]$Globals, [scriptblock]$MailTransport, [switch]$DryRun,
+          [scriptblock]$Log = { param($Level, $Message) })
+    $days = 7
+    try {
+        if (-not (Test-SIGuardMailEnabled -Globals $Globals)) { return $false }
+        $of = @{}; foreach ($r in @(& $Invoke (Get-SIUpdaterStillSql 'Read') @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })) { if ("$($r.Name)") { $of["$($r.Name)"] = "$($r.Value)" } }
+        if (-not $of['UpdateState']) { return $false }
+        $last = ConvertTo-SIGuardUtc ($of['UpdateState'] | ConvertFrom-Json).lastCheckUtc
+        if (-not $last -or ($NowUtc - $last).TotalDays -le $days) { return $false }
+        if (-not (Test-SIGuardFlag -Value "$($of['SI_InvardiaUpdate_Enabled'])".Trim().Trim('"') -Default $true) -or "$($of['SI_Updater_Block'])" -match '(?i)\bengine-image\b') { return $false }
+        $mark = $last.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        if ($of['UpdaterStillMail'] -eq $mark) { return $false }
+        $to = @((Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail })).To)
+        $smtp = if ($MailTransport) { $null } else { Get-SIGuardSmtp -Globals $Globals }
+        if (-not $to.Count -or ($smtp -and ($smtp.Off -or @($smtp.Problems).Count))) { & $Log 'WARN' ('updates   : the update job has not looked for updates since {0}, and the mail about it can not go: {1}' -f $mark, $(if ($to.Count) { 'mail is not set up' } else { 'there is no receiver' })); return $false }
+        if ($DryRun) { & $Log 'INFO' ('updates   : the update job has not looked for updates since {0} -- a mail would go to {1} receiver(s)' -f $mark, $to.Count); return $false }
+        $took = @(& $Invoke (Get-SIUpdaterStillSql 'Claim') @{ Value = $mark } 'scalar') | Select-Object -Last 1
+        if ("$took" -ne '1') { return $false }
+        $since = $last.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+        $what = 'The job that looks for updates every night has not looked for one since {0} UTC: it did not start, or it stopped before it could look.' -f $since
+        $ran = $null; try { $ran = "$($of['UpdaterTried'])" | ConvertFrom-Json } catch { $ran = $null }
+        $ranAt = if ($ran) { ConvertTo-SIGuardUtc $ran.atUtc } else { $null }
+        if ($ranAt -and $ranAt -gt $last) {
+            $what = 'The job that looks for updates every night has not looked for one since {0} UTC. It did run, last at {1} UTC, but it stopped before it could look: {2}.' -f $since,
+                $ranAt.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture), [System.Net.WebUtility]::HtmlEncode("$($ran.reason)".TrimEnd('.'))
+        }
+        $h = '<p style="margin:16px 0 4px 0;font-size:15px;"><strong>{0}</strong></p><p style="margin:0 0 12px 0;">{1}</p>'
+        $html = '<html><body style="margin:0;padding:18px 22px;font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2328;"><p style="margin:0 0 12px 0;font-size:18px;"><strong>SecurityInsight does not get updates</strong></p>' +
+            ($h -f 'What happened', $what) +
+            ($h -f 'What it means for you', 'SecurityInsight keeps working on the version it runs, but no new version and no security fix comes in.') +
+            ($h -f 'What to do', 'Open the update job (caj-si-updater) in the Azure portal, look at its last run and start it once. If it does not start, or stops with an error, contact Invardia support.') +
+            '<p style="margin:16px 0 0 0;font-size:12px;color:#59636e;">You get this mail once. SecurityInsight mails you again only when the job has looked for updates and then does not for a week once more.</p></body></html>'
+        $global:SI_MailLastOutcome = $null
+        try {
+            $subject = 'Action needed: SecurityInsight has not looked for updates for more than {0} days' -f $days
+            if ($MailTransport) { $null = & $MailTransport $to $subject $html 'High' } else { $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $subject -Html $html -Priority 'High' }
+        } catch {
+            # not gone: the next turn tries again; nobody knows if it went: it stays as sent, never twice
+            if (-not (Test-SIGuardMailInDoubt)) { $null = & $Invoke (Get-SIUpdaterStillSql 'Undo') @{ Value = $mark } 'nonquery' }
+            throw
+        }
+        & $Log 'INFO' ('updates   : the update job has not looked for updates since {0} -- {1} receiver(s) were told by mail' -f $mark, $to.Count)
+        return $true
+    } catch { & $Log 'WARN' ('updates   : the mail that the update job stands still was not sent: {0}' -f $_.Exception.Message); return $false }
+}
+
 function Invoke-SIGuardOutbox {
     <#
         The mail job's step (Pro): the guard events the WEB APP wrote (cfg.GuardEvent, MailState / TelemetryState
@@ -1450,6 +1661,8 @@ function Invoke-SIGuardOutbox {
     $out = [ordered]@{ Read = 0; Mailed = 0; Reported = 0; Failed = 0 }
     try {
         if ([int](& $Invoke (Get-SIGuardSql 'Exists') @{} 'scalar') -ne 1) { & $Log 'INFO' 'guards    : the Pro database has no guard tables yet -- nothing to send'; return [pscustomobject]$out }
+        if (Send-SIUpdaterStillMail -Invoke $Invoke -NowUtc $(if ($Now) { ([datetime]$Now).ToUniversalTime() } else { [datetime]::UtcNow }) -Globals $Globals -MailTransport $MailTransport -DryRun:$DryRun -Log $Log) { $out.Mailed++ }
+        if (-not $DryRun) { $null = & $Invoke (Get-SIGuardSql 'OutboxStuck') @{} 'nonquery' }
         $rows = @(& $Invoke (Get-SIGuardSql 'OutboxRead') @{} 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
         $out.Read = $rows.Count
         if (-not $rows.Count) { return [pscustomobject]$out }
@@ -1500,24 +1713,44 @@ function Invoke-SIGuardOutbox {
                                                                                                        Effective = [Math]::Abs([double]$hv.Limit); Unit = $hv.Unit; Until = $gmo.Until; Version = [string]$gmo.Version }) -Force
                     } catch { }
                 }
-                $prev = $null; try { $prev = & $StateStore.Get $ev.GuardKey } catch { }
+                # not readable is not "nothing earlier": such an alarm is mailed, and not held against a mail nobody could read about
+                $prev = $null; $prevRead = $true
+                try { $prev = & $StateStore.Get $ev.GuardKey } catch { $prevRead = $false; & $Log 'WARN' ('guards    : the earlier alarms of {0} could not be read ({1}) -- it is mailed' -f $ev.GuardId, $_.Exception.Message) }
                 $mailOn = (Test-SIGuardMailEnabled -Globals $Globals) -and (Test-SIGuardMailOn -GuardId $ev.GuardId -Globals $Globals) -and (Test-SIGuardOutcomeMails -Event $ev)
                 $trip =Get-SIGuardTripState -Previous $prev -NowUtc $nowUtc -MailEnabled $mailOn
                 $mailState = [string]$row.MailState; $telState = [string]$row.TelemetryState; $to = $null; $alarmReport = ''
-                if ($mailState -eq 'pending') {
+                $was = $mailState; $mailTook = $false
+                $rowUtc = ConvertTo-SIGuardUtc $row.TsUtc
+                $ageDays = if ($rowUtc) { ($nowUtc - $rowUtc).TotalDays } else { 0 }
+                if ($was -in 'failed', 'again', 'refused' -and $prev) {
+                    # the same trip tried again: it is not counted once more, and a mail about this guard that went after it told it
+                    $pm = ConvertTo-SIGuardUtc $prev.LastMailUtc; $pc = 0; $null = [int]::TryParse("$($prev.TripCount)", [ref]$pc); if ($pc -lt 1) { $pc = 1 }
+                    $pf = ConvertTo-SIGuardUtc $prev.FirstSeenUtc; $pl = ConvertTo-SIGuardUtc $prev.LastSeenUtc
+                    $trip = [pscustomobject]@{ FirstSeenUtc = $(if ($pf) { $pf } else { $nowUtc }); LastSeenUtc = $(if ($pl) { $pl } else { $nowUtc }); TripCount = $pc; LastMailUtc = $nowUtc
+                                               Mail = [bool]($was -ne 'failed' -or -not ($pm -and $rowUtc -and $pm -gt $rowUtc)); StillTripping = ($pc -gt 1) }
+                }
+                if ($was -in 'pending', 'failed', 'again', 'refused') {
                     if (-not $mailOn) { $mailState = 'off' }
                     elseif (-not $trip.Mail) { $mailState = 'deduped' }
-                    elseif ($DryRun) { $mailState = 'pending' }
+                    # an old alarm is not mailed any more: it stays on the page, which says so
+                    elseif ($was -eq 'pending' -and $ageDays -gt 7) { $mailState = 'too-old' }
+                    elseif ($was -ne 'pending' -and $ageDays -gt $(if ($was -eq 'refused') { 1 } else { 7 })) { $mailState = 'given-up' }
+                    elseif ($DryRun) { $mailState = $was }
                     else {
                         $rcp = Get-SIGuardMailRecipients -Globals $Globals -SuperAdminMails @(& $Invoke (Get-SIGuardSql 'SuperAdmins') @{} 'reader' | ForEach-Object { $_ } | ForEach-Object { [string]$_.Mail }) -GuardId ([string]$ev.GuardId)
                         $to = @($rcp.To)
-                        if (-not $to.Count) { $mailState = 'no-recipients' }
+                        # an alarm sent once more goes to who it was sent to the last time: the others have it already
+                        if ($was -eq 'again') { $last = @(Get-SIMailRefusedPeople -To $to -Refused @(Split-SIGuardAddresses ([string]$row.MailTo)) -OnlyPeople); if ($last.Count) { $to = $last } }
+                        # only the address that refused it, while it still is one of the receivers
+                        if ($was -eq 'refused') { $left = @(Split-SIGuardAddresses ([string]$row.MailTo)); $to = @(Get-SIMailRefusedPeople -To $to -Refused $left -OnlyPeople) }
+                        if ($was -eq 'refused' -and -not $to.Count) { $mailState = 'sent'; $to = $null }   # the others have it, and that address is no receiver any more
+                        elseif (-not $to.Count) { $mailState = 'no-recipients' }
                         else {
                             $smtp = if ($MailTransport) { $null } else { Get-SIGuardSmtp -Globals $Globals }
                             if (-not $MailTransport -and $smtp.Off) { $mailState = 'off' }
                             elseif (-not $MailTransport -and @($smtp.Problems).Count) { $mailState = 'no-relay' }
                             else {
-                                $m = ConvertTo-SIGuardMail -Event $ev -Trip $trip -Culture (Get-SIGuardCulture -Globals $Globals)
+                                $m = ConvertTo-SIGuardMail -Event $ev -Trip $trip -Culture (Get-SIGuardCulture -Globals $Globals) -MayComeTwice:($was -eq 'again')
                                 $prio = if ($ev.Severity -eq 'critical') { 'High' } else { 'Normal' }
                                 # MAIL-TRUE-BEFORE-SENT-1: the web app wrote this event earlier -- read again right before it
                                 # leaves: a clear of the same guard key after it (cfg.GuardEvent), or its episode cleared after
@@ -1538,13 +1771,27 @@ function Invoke-SIGuardOutbox {
                                 }
                                 if ($rc -and -not $rc.Send) { $mailState = [string]$rc.MailState; $alarmReport = [string]$rc.Report }
                                 else {
+                                    # taken before it is sent: a row another job has is left to it, and a job that is stopped now never mails it twice unmarked
+                                    $mine = @(& $Invoke (Get-SIGuardSql 'OutboxClaim') @{ Id = [long]$row.Id; Was = $was; To = $(if ($was -eq 'again') { 'sending-again' } else { 'sending' }) } 'scalar') | Select-Object -Last 1
+                                    if ("$mine" -eq '0') { continue }
+                                    $mine = if ($prevRead -and [string]$StateStore.Kind -eq 'sql') { Request-SIGuardMailClaim -Invoke $Invoke -Event $ev -Trip $trip -Previous $prev -NowUtc $nowUtc -Log $Log } else { $true }
+                                    $global:SI_MailLastOutcome = $null
+                                    if (-not $mine) { $mailState = 'deduped'; $mailTook = $true }
+                                    else {
                                     try { if ($MailTransport) { $null = & $MailTransport $to $m.Subject $m.Html $prio } else { $null = Send-SIGuardMailDefault -Smtp $smtp -To $to -Subject $m.Subject -Html $m.Html -Priority $prio }; $mailState = 'sent'; $out.Mailed++ }
-                                    catch { $mailState = 'failed'; $out.Failed++; & $Log 'WARN' ('guards    : the mail about {0} was not sent: {1}' -f $ev.GuardId, $_.Exception.Message) }
+                                    catch {
+                                        $mailState = $(if ($was -in 'again', 'refused') { $was } else { 'failed' }); $out.Failed++; & $Log 'WARN' ('guards    : the mail about {0} was not sent: {1}' -f $ev.GuardId, $_.Exception.Message)
+                                        # the answer was lost: once more, marked; after the second time it is said on the page
+                                        if (Test-SIGuardMailInDoubt) { $mailState = $(if ($was -eq 'again') { 'not-known' } else { 'again' }); $mailTook = $true }
+                                    }
+                                    $ref = @(Get-SIGuardMailRefused)
+                                    if ($mailState -eq 'sent' -and $ref.Count) { $mailState = 'refused'; $mailTook = $true; $to = @(Get-SIMailRefusedPeople -To $to -Refused $ref) }
+                                    }
                                 }
                             }
                         }
                     }
-                    if ($mailState -ne 'sent') { $trip.LastMailUtc = $(if ($prev) { ConvertTo-SIGuardUtc $prev.LastMailUtc } else { $null }) }
+                    if ($mailState -ne 'sent' -and -not $mailTook) { $trip.LastMailUtc = $(if ($prev) { ConvertTo-SIGuardUtc $prev.LastMailUtc } else { $null }) }
                 }
                 if ($telState -eq 'pending' -and -not $DryRun) {
                     $enabled = if ($Globals) { Test-SIGuardFlag -Value (Get-SIGuardSetting -Name 'SI_Telemetry_Enabled' -Globals $Globals) -Default $true } else { Test-SITelemetryEnabled }

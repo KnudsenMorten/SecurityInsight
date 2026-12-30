@@ -77,7 +77,7 @@
                     {
                         var ps = v.PathsOf(e.Software);
                         <tr data-sw-exception="@e.Id" data-sw-excepted="@e.RuleId|@e.Software">
-                            <td class="wrap mono">@e.RuleId<br /><span class="badge warn" data-sw-excepted-mark>detection excepted on this server</span></td>
+                            <td class="wrap mono">@e.RuleId<br /><span class="badge warn" data-sw-excepted-mark>@(e.InForce ? "detection excepted on this server" : e.StateText)</span></td>
                             <td class="mono">@e.Software</td>
                             <td class="wrap">@e.Reason</td>
                             <td>@e.SetBy<br /><span class="muted">@Fmt.Time(e.SetAt)</span></td>

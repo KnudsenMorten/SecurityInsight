@@ -1,3 +1,4 @@
+# TEST-NEEDS: database, memory
 #Requires -Version 7.0
 <#
     #1318 PARSE ONCE AT INSERT (SCALE-2 #1314) -- THE VIEW VALUES WORKED OUT WHEN RISK ANALYSIS STORES A FINDING, THE SAME
@@ -20,6 +21,7 @@
     PS 7. Never a customer database. Not a scale test.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }

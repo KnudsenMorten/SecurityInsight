@@ -35,9 +35,9 @@ SELECT N'Saved' AS Outcome;
 
     public async Task SendAsync(QueuedMail mail, string by, CancellationToken ct)
     {
-        await _sql.QueryAsync(QueueSql, new Dictionary<string, object?>
+        foreach (var to in SI.Management.Web.Settings.MailAddressLists.Split(mail.To)) await _sql.QueryAsync(QueueSql, new Dictionary<string, object?>
         {
-            ["Kind"] = mail.Kind, ["ToList"] = Cut(string.Join(";", mail.To), 2000), ["Subject"] = Cut(mail.Subject, 400), ["BodyHtml"] = SI.Management.Core.Mail.MailLayout.Normalize(mail.BodyHtml), ["By"] = Cut(by, 256),
+            ["Kind"] = mail.Kind, ["ToList"] = to, ["Subject"] = Cut(mail.Subject, 400), ["BodyHtml"] = SI.Management.Core.Mail.MailLayout.Normalize(mail.BodyHtml), ["By"] = Cut(by, 256),
         }, ct);
         if (!_jobs.IsConfigured || string.IsNullOrWhiteSpace(_options.Value.CloseLoopMailJob)) return;
         try { await _jobs.StartWithEnvAsync(_options.Value.CloseLoopMailJob, new Dictionary<string, string> { [OutboxExemptionMailer.OnlyEnv] = "1" }, ct); }

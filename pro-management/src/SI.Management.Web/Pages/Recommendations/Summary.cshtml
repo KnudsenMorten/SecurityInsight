@@ -3,6 +3,7 @@
 <partial name="~/Pages/Collection/_Header.cshtml" model="Model" />
 @* #1355 the wall board's choice: Actual Risks (the default) | Within Accepted Lifecycle *@
 @if (Model.RiskChoice is { } riskChoice) { <partial name="~/Pages/Collection/_AcceptedLifecycleChoice.cshtml" model="riskChoice" /> }
+@if (Model.LeftOut is { } leftOut) { <div class="notice warn" role="status" data-left-out>The link you opened also filtered on @leftOut. This view has no such filter, so it shows more than the link asked for.</div> }
 @if (Model.NotBuilt is { } notBuilt)
 {
     @* #842: the view is not written for this collection -- the notice above says why; the views that ARE written follow *@

@@ -80,12 +80,17 @@ function Save-SIUpdaterReleaseRow {
 }
 
 function Get-SIUpdaterBusyJobs {
-    <# The SI jobs with an execution in progress (Running / Processing) -- an update never rolls under a running pipeline. #>
+    <# The SI jobs with an execution in progress (Running / Processing) -- an update never rolls under a running pipeline. A job
+       whose executions could not be read counts as busy, with that said; a job that is not there (404) runs nothing. #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$JobNames, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SubscriptionId)
     $busy = New-Object System.Collections.Generic.List[string]
     foreach ($n in $JobNames) {
         $ex = $null
-        try { $ex = @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/{0}/executions' -f $n)) -List) } catch { continue }
+        try { $ex = @(Invoke-SIUpdaterArm -Path (Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/{0}/executions' -f $n)) -List) }
+        catch {
+            if ("$($_.Exception.Message)" -notmatch '\b404\b|ResourceNotFound|\bNotFound\b') { $busy.Add(('{0} (whether it runs could not be read)' -f $n)) }
+            continue
+        }
         if (@($ex | Where-Object { $_ -and "$($_.properties.status)" -in @('Running', 'Processing') }).Count) { $busy.Add($n) }
     }
     $busy.ToArray()

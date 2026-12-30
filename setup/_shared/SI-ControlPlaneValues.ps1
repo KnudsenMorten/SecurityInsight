@@ -68,11 +68,11 @@
                                          updater's side: container\updater\_shared\SI-UpdaterDatabase.ps1
                                          Get-SIUpdaterSqlLpInput / Complete-SIUpdaterSqlLp). Needs a usable reason.
       SI_UPDATER_CONTROLPLANE_REASON     WHO asked and WHY -- Invardia sets it as '<person>: <why>'. REQUIRED for every
-                                         change of what is sent (an output column on OR off, "output": on OR off): without a
-                                         usable one (Test-SIControlPlaneReason: empty, one word, too short or a generic word
+                                         change of a setting (SI_UPDATER_SETTINGS) and of what is sent (an output column on
+                                         OR off, "output": on OR off): without a usable one (Test-SIControlPlaneReason: empty, one word, too short or a generic word
                                          like 'update', 'n/a', 'test', 'none', '-') those changes are refused in one warning
                                          line and nothing is written for them. Recorded in cfg.ChangeLog with each change; for the
-                                         other values it stays optional.
+                                         identity move's mode it stays optional.
 
     ChangedBy = 'the update (control-plane value)'. NEVER a secret through this path: a setting the catalog marks secret is
     refused (a secret lives in Key Vault). Anything not on the allow-list, a value of the wrong type and JSON that does
@@ -83,7 +83,7 @@
 function Get-SIControlPlaneSettingAllowList {
     <# PURE. THE settings an operator may set through SI_UPDATER_SETTINGS on the updater job. A constant: a setting is added
        here in code (with its reason in SI REQUIREMENTS #1270), never by configuration. #>
-    @('OpenAI_endpoint', 'OpenAI_deployment', 'OpenAI_apiVersion', 'SI_EnableAI') + @(Get-SIControlPlaneOffOnlyList) + @(Get-SIControlPlaneMailList)
+    @('OpenAI_endpoint', 'OpenAI_deployment', 'OpenAI_apiVersion') + @(Get-SIControlPlaneOffOnlyList) + @(Get-SIControlPlaneMailList)
 }
 
 function Get-SIControlPlaneMailList {
@@ -116,8 +116,9 @@ function Get-SIControlPlaneOffOnlyList {
     <# PURE. #1304 (Invardia 2026-11-21): the AI switches the update may switch OFF through SI_UPDATER_SETTINGS -- never on.
        A value other than false is refused. Each is written false at EVERY scope where a stored row is not false (a
        per-engine switch lives at scope 'engine:<name>'); no row at all = already off (the default), nothing written. So
-       the fleet is cleaned without an ops SQL write (#1270). A constant, changed in code only. #>
-    @('BuildSummaryByAI', 'SI_EnableAI_azure', 'SI_EnableAI_endpoint', 'SI_EnableAI_identity', 'SI_PrivilegeTierClassifier_RunAI')
+       the fleet is cleaned without an ops SQL write (#1270). SI_EnableAI, the one switch for all AI, too: only a person at
+       the customer switches AI on. A constant, changed in code only. #>
+    @('SI_EnableAI', 'BuildSummaryByAI', 'SI_EnableAI_azure', 'SI_EnableAI_endpoint', 'SI_EnableAI_identity', 'SI_PrivilegeTierClassifier_RunAI')
 }
 
 function Read-SIControlPlaneSettingRows {
@@ -307,7 +308,8 @@ function Invoke-SIControlPlaneSettings {
     <#
         SI_UPDATER_SETTINGS -> each accepted setting written by Set-SIProSetting (scope 'solution', ChangedBy 'the update
         (control-plane value)', -Reason) where the stored value differs, then READ BACK. Returns @{ Applied; Already;
-        Refused; Failed; Lines }. Needs Set-SIProSetting / Test-SISettingValue / ConvertTo-SIJsonText loaded.
+        Refused; Failed; Lines }. EVERY change needs -Reason to name who asked and why (Test-SIControlPlaneReason) -- else it is
+        not written and refused in ONE line; a value that is already there needs none. Needs Set-SIProSetting / Test-SISettingValue / ConvertTo-SIJsonText loaded.
     #>
     param([Parameter(Mandatory)]$Store, [AllowEmptyString()][string]$Json, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Catalog, [string]$Reason)
     $n = Get-SIControlPlaneNames
@@ -317,12 +319,15 @@ function Invoke-SIControlPlaneSettings {
     $res.Refused = @($plan.Refused)
     foreach ($r in @($plan.Refused)) { $lines.Add('WARNING: control-plane value: ' + $r) }
     $applied = New-Object System.Collections.Generic.List[string]; $already = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
+    $whoWhy = Test-SIControlPlaneReason -Reason $Reason
+    $needWho = New-Object System.Collections.Generic.List[string]
     foreach ($it in @($plan.Items)) {
         if ($it.OffOnly) {
             # #1304: switched off at every scope that holds it on; no row = off by default
             try {
                 $on = @(Read-SIControlPlaneSettingRows -Store $Store -Name $it.Name | Where-Object { $null -eq $_.ValueJson -or (ConvertTo-SIControlPlaneJsonKey $_.ValueJson) -cne $it.Json })
                 if (-not $on.Count) { $already.Add($it.Name); $lines.Add(('control-plane value: {0} is already off at every scope -- nothing written' -f $it.Name)); continue }
+                if ($whoWhy) { $needWho.Add($it.Name); continue }
                 $bad = @()
                 foreach ($row in $on) {
                     $null = Set-SIProSetting -Store $Store -Catalog $Catalog -Name $it.Name -Scope $row.Scope -Action Set -Value $it.Value -ChangedBy $n.ChangedBy -Reason $Reason
@@ -362,6 +367,7 @@ function Invoke-SIControlPlaneSettings {
             if ($null -ne $before -and (ConvertTo-SIControlPlaneJsonKey $before) -ceq $it.Json) {
                 $already.Add($it.Name); $lines.Add(('control-plane value: {0} is already {1} -- nothing written' -f $it.Name, $show)); . $remember; continue
             }
+            if ($whoWhy) { $needWho.Add($it.Name); continue }
             $null = Set-SIProSetting -Store $Store -Catalog $Catalog -Name $it.Name -Scope $it.Scope -Action Set -Value $it.Value -ChangedBy $n.ChangedBy -Reason $Reason
             $back = Read-SIControlPlaneSetting -Store $Store -Name $it.Name -Scope $it.Scope
             if ($null -ne $back -and (ConvertTo-SIControlPlaneJsonKey $back) -ceq $it.Json) {
@@ -374,6 +380,10 @@ function Invoke-SIControlPlaneSettings {
         } catch {
             $failed.Add($it.Name); $lines.Add(('WARNING: control-plane value: {0} not applied ({1}) -- the next update tries again' -f $it.Name, (([string]$_.Exception.Message) -split "`n")[0]))
         }
+    }
+    if ($needWho.Count) {
+        $msg = ('{0}: {1} not changed -- every change of a setting needs {2} to name who asked and why (''<person>: <why>''); {3}' -f $n.Settings, ($needWho -join ', '), $n.Reason, $whoWhy)
+        $res.Refused = @($res.Refused) + $msg; $lines.Add('WARNING: control-plane value: ' + $msg)
     }
     $res.Applied = $applied.ToArray(); $res.Already = $already.ToArray(); $res.Failed = $failed.ToArray(); $res.Lines = $lines.ToArray()
     $res
@@ -889,7 +899,8 @@ function Invoke-SIDefaultTaskOutputs {
         the catalog marks "onWithServiceNow" (the remediation tasks and their links) are switched on -- as a new install's "Switch
         on" of the data-out connector does -- through the one setting writer (ChangedBy the update, the reason in the change log)
         and READ BACK. ONCE per install (cfg.InstallState 'TaskOutputsOnByDefault'): an Admin who switches them off afterwards is
-        never switched back on. An install that does not send to ServiceNow is left as it is (recorded, nothing written). A task
+        never switched back on -- also when the update stopped between the switch and that record: the change log then says that the
+        update switched them on already (it is written together with the setting). An install that does not send to ServiceNow is left as it is (recorded, nothing written). A task
         output whose Import Set table is not set is "not set up" in the engine: nothing is sent to it, never a failure.
         Returns @{ Applied; Already; Failed; Lines }. NEVER throws.
     #>
@@ -901,6 +912,15 @@ function Invoke-SIDefaultTaskOutputs {
     try {
         $prev = Read-SIControlPlaneInstallState -Store $Store -Name $stateName
         if ($prev) { $res.Already = @('task outputs'); return $res }
+        $why = 'the remediation task outputs are on by default (owner 2026-11-17) -- switched on once by the update; an Admin may switch them off'
+        $done = @(& $Store.Invoke "SET NOCOUNT ON; IF OBJECT_ID(N'cfg.ChangeLog') IS NOT NULL SELECT TOP (1) ChangeId FROM cfg.ChangeLog WHERE Name = @Name AND Scope = @Scope AND ChangedBy = @By AND Reason = @Why;" `
+                    ([ordered]@{ Name = $n.OutputsSetting; Scope = $n.Scope; By = $n.ChangedBy; Why = $why }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })
+        if ($done.Count) {
+            Write-SIControlPlaneInstallState -Store $Store -Name $stateName -Value 'on'
+            $res.Already = @('task outputs')
+            $lines.Add('task outputs on by default: an earlier update switched them on already -- what an administrator chose since then stays as it is')
+            $res.Lines = $lines.ToArray(); return $res
+        }
         $entries = @($Allow.Entries)
         $flag = { param($e) $v = $(if ($e -is [System.Collections.IDictionary]) { $e['onWithServiceNow'] } elseif ($e.PSObject.Properties['onWithServiceNow']) { $e.onWithServiceNow } else { $null }); ($v -eq $true -or [string]$v -ieq 'true') }
         $with = @($entries | Where-Object { & $flag $_ } | ForEach-Object { [string]$_.output })
@@ -916,7 +936,6 @@ function Invoke-SIDefaultTaskOutputs {
         if ($todo.Count -eq 0) { $res.Already = $with; Write-SIControlPlaneInstallState -Store $Store -Name $stateName -Value 'on'; $res.Lines = $lines.ToArray(); return $res }
         $value = $text
         foreach ($o in $todo) { $value = Get-SIControlPlaneOutputsSwitched -Entries $entries -Setting $value -Output $o -On $true }
-        $why = 'the remediation task outputs are on by default (owner 2026-11-17) -- switched on once by the update; an Admin may switch them off'
         if ($null -eq $value) { $null = Set-SIProSetting -Store $Store -Catalog $Catalog -Name $n.OutputsSetting -Scope $n.Scope -Action Reset -ChangedBy $n.ChangedBy -Reason $why }
         else { $null = Set-SIProSetting -Store $Store -Catalog $Catalog -Name $n.OutputsSetting -Scope $n.Scope -Action Set -Value $value -ChangedBy $n.ChangedBy -Reason $why }
         $backOn = @(Get-SIControlPlaneOutputsOn -Entries $entries -Setting (ConvertFrom-SIControlPlaneSettingText (Read-SIControlPlaneSetting -Store $Store -Name $n.OutputsSetting -Scope $n.Scope)))

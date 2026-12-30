@@ -35,7 +35,8 @@ in your own Azure, reads read-only, and installs no agent.
 - [Community vs Pro](#community-vs-pro)
 - [Documentation](#documentation)
 - [Pro editions and support](#pro-editions-and-support)
-- [License](#license)
+- [Remove SecurityInsight](#remove-securityinsight)
+- [Licence](#licence)
 
 ## Why SecurityInsight
 
@@ -279,7 +280,7 @@ Screenshots use synthetic demo data. More on [invardia.com/products/securityinsi
 - Once, for the read-only Microsoft Graph and Defender permissions (for example **SecurityRecommendation.Read.All**,
   Vulnerability.Read.All and SecurityAlert.Read.All): a Privileged Role Administrator or Global Administrator.
   Without one, the install finishes and prints the exact command for them.
-- Microsoft licenses for the data you want scored: Defender for Endpoint Plan 2 or Defender Vulnerability Management
+- Microsoft licences for the data you want scored: Defender for Endpoint Plan 2 or Defender Vulnerability Management
   for vulnerabilities, Defender Exposure Management for Exposure Graph, Defender for Identity for Active Directory
   data, and Entra ID P2 for identity risk.
 
@@ -452,6 +453,7 @@ What every release changed is in [WHATSNEW.md](WHATSNEW.md). Everything about Se
 - [Community edition: the scripts you run](https://invardia.com/docs/securityinsight/community-scripts/)
 - [The daily pipeline](https://invardia.com/docs/securityinsight/pipeline/) and [Weighted risk by CMDB service](https://invardia.com/docs/securityinsight/weighted-risk/)
 - [Security](https://invardia.com/docs/securityinsight/security/) and [Identities and permissions](https://invardia.com/docs/securityinsight/identities-and-permissions/)
+- [Remove SecurityInsight](https://invardia.com/docs/securityinsight/remove/)
 - [Operations](https://invardia.com/docs/securityinsight/operations/), [Guards](https://invardia.com/docs/securityinsight/guards/) and [Data health](https://invardia.com/docs/securityinsight/data-health/)
 - [Updates](https://invardia.com/docs/securityinsight/upgrade/), including [SecurityInsight 3 beside 2.2](https://invardia.com/docs/securityinsight/upgrade/#securityinsight-3-beside-22-no-upgrade)
 
@@ -482,11 +484,17 @@ Pro Business and Pro Enterprise have the same features; Pro Business carries a d
 - Questions: [info@invardia.com](mailto:info@invardia.com)
 - Community questions and bugs: [GitHub issues](https://github.com/KnudsenMorten/SecurityInsight/issues)
 
-## License
+## Remove SecurityInsight
+
+You can remove SecurityInsight at any time: delete its resource group, then the few things it has in Entra ID. The steps,
+and what stays afterwards, are the same for both editions:
+[Remove SecurityInsight](https://invardia.com/docs/securityinsight/remove/).
+
+## Licence
 
 From version 3.0.0, the Community edition is licensed under the [PolyForm Shield License 1.0.0](LICENSE): you may use,
 change and run it, also commercially inside your own organization, but not to offer a product that competes with it.
-Pro components are not in this repository and need a license from Invardia. Versions published before 3.0.0 stay
+Pro components are not in this repository and need a licence from Invardia. Versions published before 3.0.0 stay
 under the MIT License they were published with.
 
 Invardia is a brand of 2LINKIT, founded and owned by Morten Knudsen.

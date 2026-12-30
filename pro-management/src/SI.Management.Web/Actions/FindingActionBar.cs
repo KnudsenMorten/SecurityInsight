@@ -34,7 +34,9 @@ public sealed record FindingActionBar
     public string? Grid { get; init; }
     public FindingRowMap? Map { get; init; }
     /// "All matching" is offered (an aggregated grid offers it only where the server can rebuild the page's rows).
-    public bool AllMatching => Map is null || Map.AllMatching;
+    public bool AllMatching => !OnlySelected && (Map is null || Map.AllMatching);
+    /// The list shows only the rows that were ticked before ("Show only these"): its number isn't the number that matches the filter.
+    public bool OnlySelected { get; init; }
 
     /// #264: may "apply to all N matching" be offered at all (a narrowing filter, at most SIWeb_Exemption_BulkMax)?
     public ExemptionBulkGuard.Verdict Guard => ExemptionBulkGuard.Check(Narrowed, Total, BulkMax);

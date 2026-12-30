@@ -599,6 +599,18 @@
       ]
     },
     {
+      "field": "si_is_excluded",
+      "recordTypes": [
+        "device"
+      ],
+      "sources": [
+        "node.NodeProperties.rawData.isExcluded"
+      ],
+      "normalize": [
+        "bool"
+      ]
+    },
+    {
       "field": "si_is_customer_facing",
       "recordTypes": [
         "device"

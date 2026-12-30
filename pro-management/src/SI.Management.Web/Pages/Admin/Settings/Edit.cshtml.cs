@@ -32,6 +32,8 @@ public sealed class EditModel : PageModel
     [BindProperty] public string? ReadVersions { get; set; }
     /// The v2.2 import check: the words of the open differences the admin confirmed (a tagging write switch only).
     [BindProperty] public string? ParityConfirm { get; set; }
+    /// The second yes the review gives when the change takes protection away (it showed the consequence).
+    [BindProperty] public string? SecondYes { get; set; }
     /// The open differences, when the save was refused for them (the page then shows the confirmation).
     public string? ParityWords { get; private set; }
 
@@ -81,6 +83,13 @@ public sealed class EditModel : PageModel
         // a secret's Key Vault reference and the hosts a secret is sent to: SuperAdmin
         if (Setting!.NeedsSuperAdmin && !User.IsSuperAdmin()) return AccessResults.Refused(Request, AccessDecision.No($"{Setting.Name} needs SuperAdmin to change"));
         var change = BuildChange() with { ParityConfirm = ParityConfirm };
+        // all safety checks off: only with the second yes of the review, which says what goes wrong
+        if (SecondYes != SI.Management.Web.Guards.GuardSwitches.SecondYes && _writer.Prepare(change).Item1 is { } next
+            && SI.Management.Web.Guards.GuardSwitches.SwitchesAllOff(Name!, Rows.FirstOrDefault(r => r.Scope == next.Change.Scope)?.ValueJson, next.ValueJson))
+        {
+            SI.Management.Web.Audit.AuditScope.Current?.Refused("switching every safety check off needs a second yes");
+            return await OnPostReviewAsync(ct);
+        }
         var result = await _writer.WriteAsync(change, User.ChangeName(), ct);
         switch (result.Status)
         {
@@ -101,6 +110,14 @@ public sealed class EditModel : PageModel
     public override void OnPageHandlerExecuting(Microsoft.AspNetCore.Mvc.Filters.PageHandlerExecutingContext context)
     {
         if (string.Equals(Name, SI.Management.Web.Cmdb.CmdbSources.Setting, StringComparison.OrdinalIgnoreCase)) context.Result = RedirectToPage("/Cmdb/Source");
+    }
+
+    /// Whatever a button answered: a text that is not the name of a secret may be the secret, and does not stand on the page again.
+    public override void OnPageHandlerExecuted(Microsoft.AspNetCore.Mvc.Filters.PageHandlerExecutedContext context)
+    {
+        if (Setting is not { Secret: true } || HttpMethods.IsGet(Request.Method) || Diff is not null) return;      // (a review that was accepted carries its name on)
+        KeyVaultSecretName = SettingsWriter.NameToShow(KeyVaultSecretName, Rows.FirstOrDefault(r => r.Scope == Scope)?.KeyVaultSecretName);
+        ValueText = null;
     }
 
     private async Task<bool> LoadAsync(CancellationToken ct)

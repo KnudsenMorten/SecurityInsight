@@ -102,7 +102,7 @@ $getOne = {
     $h = @{ Authorization = ('Bearer ' + (Get-SIGraphToken -Resource $resource)) }
     foreach ($k in @($extra.Keys)) { $h[$k] = $extra[$k] }
     for ($a = 1; $a -le 3; $a++) {
-        try { return (Invoke-RestMethod -Uri $url -Headers $h -ErrorAction Stop) }
+        try { return (Invoke-RestMethod -TimeoutSec 300 -Uri $url -Headers $h -ErrorAction Stop) }
         catch {
             $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
             if ($code -eq 404) { return $null }

@@ -39,7 +39,7 @@ public abstract class RemediationPageModel(ICollectionViews views, ILogger log) 
         if (state is not { RemediationAt: not null })
         {
             Preparing = true;
-            Notice ??= PreparingText;
+            Notice ??= SI.Management.Web.Collection.HeldRun.Or(PreparingText);
             return null;
         }
         return RemediationPlan(Current!);

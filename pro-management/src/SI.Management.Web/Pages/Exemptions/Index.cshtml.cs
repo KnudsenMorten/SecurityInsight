@@ -13,6 +13,12 @@ namespace SI.Management.Web.Pages.Exemptions;
 public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
 {
     public static readonly string[] Views = ["decide", "mine", "requests", "active", "expiring", "expired", "overdue", "ended", "all"];
+    /// What a person limited to departments gets: the requests of those departments. The exemptions in force carry no department,
+    /// so they are not listed here for them.
+    public static readonly string[] LimitedViews = ["decide", "mine", "requests"];
+    /// This person sees the requests of their departments only.
+    public bool Limited { get; private set; }
+    public IReadOnlyList<string> MyViews => Limited ? LimitedViews : Views;
     private readonly ExemptionWorkflow _flow;
     private readonly ILogger<IndexModel> _log;
     public IndexModel(ExemptionWorkflow flow, ILogger<IndexModel> log) { _flow = flow; _log = log; }
@@ -20,7 +26,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
     [BindProperty(SupportsGet = true)] public string? View { get; set; }
     [BindProperty(SupportsGet = true)] public string? Dom { get; set; }
 
-    public string Current => Views.Contains(View) ? View! : "active";
+    public string Current => MyViews.Contains(View) ? View! : Limited ? "mine" : "active";
     public DateTime Now { get; private set; }
     public ExemptionSettings.Values Settings { get; private set; } = ExemptionSettings.Values.Defaults;
     public Roster Roster { get; private set; } = new(Array.Empty<DomainRoleRow>());
@@ -30,16 +36,19 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
 
     public string Me => User.ChangeName();
     public IReadOnlyList<RequestRow> ToDecide => Requests.Where(r => r.State == ExemptionStates.Requested
-        && (ExemptionWorkflow.CanDecide(User, Roster, r.Domain, r.Category) || AsBusinessApprover.Contains(r.RequestId))).ToList();
+        && (ExemptionWorkflow.CanDecide(User, Roster, r.Domain, r.Category) || AsBusinessApprover.Contains(r.RequestId))
+        && !ExemptionWorkflow.OwnWaits(User, r, Settings)).ToList();
+    /// My own requests that another person has to decide: never among those that wait for me.
+    public int MineWaiting => Mine.Count(r => r.State == ExemptionStates.Requested && ExemptionWorkflow.OwnWaits(User, r, Settings));
     /// #391: the waiting requests routed to a department this user is a business approver of.
     public IReadOnlySet<long> AsBusinessApprover { get; private set; } = new HashSet<long>();
-    public IReadOnlyList<RequestRow> Mine => Requests.Where(r => string.Equals(r.RequestedBy, Me, StringComparison.OrdinalIgnoreCase)).ToList();
+    public IReadOnlyList<RequestRow> Mine => Requests.Where(r => ExemptionWorkflow.IsRequester(User, r)).ToList();
     public IEnumerable<ExemptionInfo> InDomain => Exemptions.Where(e => Dom is null || string.Equals(e.DomainKey, Dom, StringComparison.OrdinalIgnoreCase));
     public int Active => InDomain.Count(e => e.State(Now) == ExemptionStates.Active);
     public int Expiring => InDomain.Count(e => e.IsExpiringWithin(Now, Math.Max(Settings.ExpiryWarningDays, 1)));
     public int Expired => InDomain.Count(e => e.State(Now) == ExemptionStates.Expired);
     public int Overdue => InDomain.Count(e => e.IsReviewOverdue(Now, Settings.ReviewOverdueDays));
-    public bool MayReviewAny => User.IsAdmin() || Roster.IsAnyOwner(SI.Management.Web.Exemptions.RosterWho.Of(User));
+    public bool MayReviewAny => !Limited && (User.IsAdmin() || Roster.IsAnyOwner(SI.Management.Web.Exemptions.RosterWho.Of(User)));
 
     public IReadOnlyList<RequestRow> ShownRequests => Current switch
     {
@@ -66,11 +75,11 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         try
         {
             Settings = await _flow.SettingsAsync(ct);
-            if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet: run the Pro settings setup (setup\\Import-SIProSettings.ps1 -- it only adds)."; return; }
+            if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet: run the Pro settings setup (setup\\Import-SIProSettings.ps1 -- it only adds)."; SI.Management.Web.Data.ExportSession.CouldNotRead(Error); return; }
             Roster = await _flow.RosterAsync(ct);
-            Requests = await _flow.RequestsAsync(null, ct);
+            (Limited, Requests) = await _flow.RequestsForAsync(User, null, ct);
             AsBusinessApprover = await _flow.DecidedAsBusinessApproverAsync(User, Requests, ct);
-            Exemptions = await _flow.ExemptionsAsync(ct);
+            if (!Limited) Exemptions = await _flow.ExemptionsAsync(ct);
             if (View is null && ToDecide.Count > 0) View = "decide";
             if (!Exporting) await LoadTablesAsync(ct);
         }
@@ -78,6 +87,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "reading the exemptions failed");
             Error = "The exemptions could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

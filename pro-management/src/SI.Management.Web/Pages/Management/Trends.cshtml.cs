@@ -105,6 +105,7 @@ public sealed class TrendsModel : PageModel
         {
             _log.LogError(ex, "trend analytics failed");
             Error = "The trend could not be read: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

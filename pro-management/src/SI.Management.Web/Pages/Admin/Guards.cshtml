@@ -89,7 +89,7 @@ else if (st is not null)
                     <p><strong>@a.Title</strong> · asked by @a.RequestedBy @Fmt.Time(a.RequestedUtc) · <span class="badge @(a.IsOpen(now) ? "warn" : a.State is "applied" or "approved" ? "ok" : "info")">@(a.IsOpen(now) ? "waiting" : a.State)</span></p>
                     @if (!string.IsNullOrEmpty(a.Reason)) { <p class="hint">Why: @a.Reason</p> }
                     @if (!string.IsNullOrEmpty(a.OutcomeText)) { <p class="hint">@a.OutcomeText</p> }
-                    @if (Model.MayRelease && a.MayDecide(Model.Me, now))
+                    @if (Model.MayRelease && a.MayDecide(User, now))
                     {
                         <form method="post" asp-page-handler="Decide" class="inline-form" data-decide-form>
                             <input type="hidden" name="ApprovalId" value="@a.Id" />
@@ -99,7 +99,7 @@ else if (st is not null)
                             <button type="submit" name="Approve" value="false" class="secondary">Reject</button>
                         </form>
                     }
-                    else if (a.IsOpen(now) && string.Equals(a.RequestedBy, Model.Me, StringComparison.OrdinalIgnoreCase))
+                    else if (a.IsOpen(now) && a.Asker(User) == SI.Management.Web.Auth.PersonMatch.Same)
                     {
                         <p class="hint" data-own-request>You asked for this -- another SuperAdmin approves or rejects it.</p>
                     }
@@ -209,10 +209,19 @@ else if (st is not null)
             var to = Model.Field("SI_GuardMail_To");
             var dis = !Model.MayControl;
             var limitsOff = dis || !Model.MasterOn;
+            @* switching all checks off without the page's script: the server asked for the second yes, and here it is given *@
+            @if (Model.AsksSecondYes && on is not null && Model.MayControl && Model.MasterOn)
+            {
+                <form method="post" asp-page-handler="SaveControl" class="notice error" role="alert" data-second-yes>
+                    <p><strong>Switch every safety check off?</strong> @on.Setting.MoreInfo.Confirm</p>
+                    <input type="hidden" name="v:@on.Setting.Name" value="false" /><input type="hidden" name="ver:@on.Setting.Name" value="@on.Version" /><input type="hidden" name="scope:@on.Setting.Name" value="@on.Scope" />
+                    <button type="submit" name="@GuardSwitches.ConfirmField" value="@GuardSwitches.SecondYes">Switch them off anyway</button>
+                </form>
+            }
             <form method="post" asp-page-handler="SaveControl" class="stack-form guard-control-form" data-control-form>
                 @if (on is not null)
                 {
-                    <div class="set-line" data-control="master">
+                    <div class="set-line" data-control="master" data-setting="@on.Setting.Name" data-title="Safety checks" data-confirm-when="@on.Setting.MoreInfo.ConfirmWhen" data-confirm="@on.Setting.MoreInfo.Confirm">
                         <input type="hidden" name="v:@on.Setting.Name" value="false" disabled="@dis" />
                         <label><input type="checkbox" name="v:@on.Setting.Name" value="true" checked="@Model.MasterOn" disabled="@dis" /> <strong>Safety checks</strong></label>
                         <input type="hidden" name="ver:@on.Setting.Name" value="@on.Version" /><input type="hidden" name="scope:@on.Setting.Name" value="@on.Scope" />
@@ -226,6 +235,7 @@ else if (st is not null)
                         <input id="ctl-pct" type="number" name="v:@pct.Setting.Name" value="@pct.Text" min="0" max="100" step="1" inputmode="numeric" disabled="@limitsOff" /> <span>% of open vulnerabilities in one run</span>
                         <input type="hidden" name="ver:@pct.Setting.Name" value="@pct.Version" /><input type="hidden" name="scope:@pct.Setting.Name" value="@pct.Scope" />
                         <span class="hint">(default 10)</span>
+                        @if (Model.LimitIsOff(pct.Setting.Name)) { <span class="badge warn" data-limit-off>This check is switched off: nothing is held at this limit</span> }
                         @if (Model.StrictHint(pct.Setting.Name) is { Length: > 0 } sh1) { <span class="badge warn" data-strict-hint>@sh1</span> }
                     </div>
                 }
@@ -236,6 +246,7 @@ else if (st is not null)
                         <input id="ctl-cmdb" type="number" name="v:@cmdb.Setting.Name" value="@cmdb.Text" min="1" max="100" step="1" inputmode="numeric" disabled="@limitsOff" /> <span>% of CMDB items in one run</span>
                         <input type="hidden" name="ver:@cmdb.Setting.Name" value="@cmdb.Version" /><input type="hidden" name="scope:@cmdb.Setting.Name" value="@cmdb.Scope" />
                         <span class="hint">(default 10)</span>
+                        @if (Model.LimitIsOff(cmdb.Setting.Name)) { <span class="badge warn" data-limit-off>This check is switched off: nothing is held at this limit</span> }
                         @if (Model.StrictHint(cmdb.Setting.Name) is { Length: > 0 } sh2) { <span class="badge warn" data-strict-hint>@sh2</span> }
                     </div>
                 }
@@ -434,7 +445,7 @@ else if (st is not null)
                                     @if (rel is not null || held.Count > 0) { <p class="hint" data-release-pointer>What this held is under <a href="#gstate-h">Held now</a> at the top, with its Release -- as long as it is still the current hold.</p> }
                                     <p class="hint tech" data-tech>
                                         <code>@r.GuardId</code> · @r.Area · @r.Outcome@(string.IsNullOrEmpty(r.Version) ? "" : " · version " + r.Version)@(string.IsNullOrEmpty(r.Measured) ? "" : " · " + r.Measured)@(r.Held > 0 ? " · held " + Fmt.Int(r.Held) : "")@(string.IsNullOrEmpty(r.Subject) ? "" : " · where: " + r.Subject)
-                                        · mail <span data-mail="@r.MailState">@r.MailState</span> · reported <span data-telemetry="@r.TelemetryState">@r.TelemetryState</span>@(r.Acknowledged ? " · acknowledged by " + r.AckBy : "")
+                                        · mail <span data-mail="@r.MailState" class="@(GuardsModel.MailLost(r.MailState) ? "badge bad" : null)">@GuardsModel.MailWords(r.MailState)</span> · reported <span data-telemetry="@r.TelemetryState">@r.TelemetryState</span>@(r.Acknowledged ? " · acknowledged by " + r.AckBy : "")
                                     </p>
                                 </details>
                             </td>

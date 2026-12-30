@@ -328,6 +328,8 @@ function Test-SIDataModel {
         if ($n -cnotmatch '^[a-z][a-z0-9_]*$') { $p.Add("field-catalog: '$n' is not lower snake_case") }
         if ($n -notmatch '^(si_|properties_)' -and -not ($providers -contains ($n.Split('_')[0])) -and $n -notmatch '^cmdb_record_id$') { $p.Add("field-catalog: '$n' has no owner prefix (si_ or a provider)") }
         if ($validTypes -notcontains [string]$f.type) { $p.Add("field-catalog: '$n' has type '$($f.type)'") }
+        # shape 'object' = the value is one object, not a list
+        $sh = [string](Get-SIItemValue $f 'shape'); if ($sh -and ($sh -cne 'object' -or [string]$f.type -ne 'dynamic')) { $p.Add("field-catalog: '$n' has shape '$sh'") }
         if ($validLevels -notcontains [string]$f.level) { $p.Add("field-catalog: '$n' has level '$($f.level)'") }
         foreach ($c in @($f.classes)) { if ($validClasses -notcontains [string]$c) { $p.Add("field-catalog: '$n' has class '$c'") } }
         if ($validPolicies -notcontains [string]$f.resolution.policy) { $p.Add("field-catalog: '$n' has policy '$($f.resolution.policy)'") }
@@ -665,6 +667,7 @@ function Resolve-SISeverity {
                 $map = Get-SIItemValue $m 'map'; $key = ([string]$v).Trim().ToLowerInvariant()
                 $hit = $null; foreach ($e in $map.PSObject.Properties) { if ($e.Name.ToLowerInvariant() -eq $key) { $hit = [string]$e.Value; break } }
                 if ($hit) { return $hit }
+                Write-Warning ("severity: the word '{0}' of a source is not one SecurityInsight knows ({1}). It is not used; the level comes from what else is known about the finding." -f ([string]$v).Trim(), $ReportName)
             }
             'bands' {
                 $n = ConvertTo-SINumberOrNull $v

@@ -52,7 +52,7 @@
     under a quarter of the slice time -- the next slice is asked together with its partner as slice b of N/2 (and with more partners while
     the answers stay small), for the rest of the report. Only partners no request has touched yet, inside the slices THIS
     process runs; the bookkeeping, the completeness checks and the losses stay per slice of N. A merged request the
-    service does not answer (any error) is asked again at once as its own slice; a merged answer that fails later (too
+    service does not answer (any error) is asked again as its own slice (busy or throttled: after a wait); a merged answer that fails later (too
     large for the worker's memory, unreadable) gives its partners back, each asked in its own turn, and the slice itself
     goes the way any slice does (smaller slices, or its loss recorded). Merging stops for the report either way: a failure
     never loses a partner, and a slice that stays failed is UNKNOWN (the report NOT COMPLETE), never short.

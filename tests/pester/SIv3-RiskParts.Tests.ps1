@@ -19,6 +19,7 @@
     Offline (a fake database) plus a block on the local SQL Server when .\SQLEXPRESS is running (the test VM).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     try { $LocalSqlD = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $LocalSqlD = $false }
 }

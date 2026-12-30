@@ -21,6 +21,21 @@
 
 $script:SIVulnReleaseDays = 7
 
+# the person who released a set must still have the right when a run applies it -- loaded at this file's scope
+if (-not (Get-Command -Name Get-SIPersonRight -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-PersonRight.ps1')) }
+
+function Get-SIReleaseRight {
+    <# May the SuperAdmin who released a held set still do that? yes | no | unknown | unread, and the run says why it waits
+       ('no', 'unread') or that it is not known ('unknown': it goes on). -Invoke answers mode 'reader'.
+       -ReleasedAt: when they released it (UTC, the database's clock). Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [AllowEmptyString()][string]$Person, [AllowNull()]$ReleasedAt = $null)
+    $pr = try { Get-SIPersonRight -Invoke $Invoke -Person $Person -Role 'SuperAdmin' -AskedAt $ReleasedAt } catch { @{ Answer = 'unread'; Why = ('the Access page''s table could not be read: {0}' -f (([string]$_.Exception.Message) -split "`n")[0]) } }
+    if ($pr.Answer -eq 'no') { Write-Host ('[WARN] release   : what {0} released waits -- {1}. Another SuperAdmin can release it on Operations > Guards (safety checks)' -f $Person, $pr.Why) -ForegroundColor Yellow }
+    elseif ($pr.Answer -eq 'unread') { Write-Host ('[WARN] release   : what {0} released waits for the next run -- {1}' -f $Person, $pr.Why) -ForegroundColor Yellow }
+    elseif ($pr.Answer -eq 'unknown') { Write-Host ('[INFO] release   : released by {0}; whether they still have the right is not known here ({1}) -- applied as it was given' -f $Person, $pr.Why) }
+    [string]$pr.Answer
+}
+
 function Get-SIVulnReleaseSql {
     <# The statements over cfg.GuardRelease (sql\si-pro-settings.sql). Fixed text, every value a parameter. #>
     param([Parameter(Mandatory)][ValidateSet('Exists', 'Insert', 'Open', 'State', 'SetState', 'Expire', 'Supersede')][string]$Name)
@@ -99,7 +114,7 @@ function New-SIVulnReleaseStore {
     #>
     param([scriptblock]$Invoke, [string]$Folder)
     if (-not $Invoke -and -not $Folder) { return $null }
-    $s = [pscustomobject]@{ Invoke = $Invoke; Folder = $Folder; Days = $script:SIVulnReleaseDays; HasTable = $null }
+    $s = [pscustomobject]@{ Invoke = $Invoke; Folder = $Folder; Days = $script:SIVulnReleaseDays; HasTable = $null; People = @{} }
     $s | Add-Member -MemberType ScriptMethod -Name Ready -Value {
         if ($this.Folder) { if (-not (Test-Path -LiteralPath $this.Folder)) { New-Item -ItemType Directory -Path $this.Folder -Force | Out-Null }; return $true }
         if ($null -eq $this.HasTable) {
@@ -142,7 +157,18 @@ function New-SIVulnReleaseStore {
             return , $out.ToArray()
         }
         & $this.Invoke (Get-SIVulnReleaseSql 'Expire') @{} 'nonquery'
-        , @(& $this.Invoke (Get-SIVulnReleaseSql 'Open') ([ordered]@{ Connector = $connector }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } })
+        $open = @(& $this.Invoke (Get-SIVulnReleaseSql 'Open') ([ordered]@{ Connector = $connector }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [pscustomobject]$_ } else { $_ } })
+        # A release is a SuperAdmin's: whoever gave it is looked up again before a run applies it (Get-SIReleaseRight) -- every
+        # run that applies one reads it here, but for far fewer assets from one source (SI-RecordSql.ps1, the same look there).
+        # No right any more, or not readable = the set is handed out as 'waits', never as 'released'
+        # (nothing is written: it goes on by itself when they have the role, else another SuperAdmin releases it). Said once per person and moment
+        foreach ($rel in @($open | Where-Object { [string]$_.State -eq 'released' })) {
+            $by = [string]$rel.ReleasedBy
+            $at = $(if ($rel.PSObject.Properties['ReleasedUtc']) { $rel.ReleasedUtc }); $key = '{0}|{1:o}' -f $by, $at
+            if (-not $this.People.ContainsKey($key)) { $this.People[$key] = Get-SIReleaseRight -Invoke $this.Invoke -Person $by -ReleasedAt $at }
+            if ($this.People[$key] -in 'no', 'unread') { $rel.State = 'waits' }
+        }
+        , $open
     }
     # GUARD-1 (#1776): READ ONLY -- the sets one run holds, as they are now (an expired set / a release whose plan changed or
     # whose time ran out is put back first, exactly as every apply path does). There is NO release method: a held set is

@@ -44,10 +44,10 @@ ELSE
     SELECT TOP (@Take) f.CiFindingId, f.CiId, f.AssetId, f.FindingKey, f.RiskScore, f.WeightedRiskScore, f.Tier, f.DocJson, CONVERT(nvarchar(30), f.CollectionTime, 127) AS SiCollectionTimeText,
            c.Name AS CiName, c.Class AS CiClass, c.AssetType AS CiAssetType, c.CmdbId, c.CmdbName, c.CmdbCriticality,
            CAST(NULL AS nvarchar(64)) AS CmdbDataSensitivity,
-           s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, s.CloseReason, s.AbsentRuns
+           s.State, s.FirstDetected, s.LastSeen, s.ClosedAt, CASE WHEN s.CloseReason LIKE N'left out by%' THEN ISNULL(s.LeftOutBy, s.CloseReason) ELSE s.CloseReason END AS CloseReason, s.AbsentRuns
     FROM sidata.CiFinding AS f
     LEFT JOIN sidata.Ci AS c ON c.CiId = f.CiId
-    LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = COALESCE(f.CiId, N'asset:' + f.AssetId) AND s.FindingKey = f.FindingKey
+    LEFT JOIN sidata.CiFindingState AS s ON s.OwnerKey = CASE WHEN f.AssetId > N'' THEN N'asset:' + f.AssetId ELSE f.CiId END AND s.FindingKey = f.FindingKey
     ORDER BY f.CiFindingId;
 """;
 

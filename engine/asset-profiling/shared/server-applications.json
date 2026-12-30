@@ -2454,7 +2454,7 @@
       "category": "Database",
       "server_role": "Database",
       "detection_kql": "DeviceTvmSoftwareInventory\n| where SoftwareVendor == \"microsoft\"\n| where SoftwareName startswith \"sql_server\"",
-      "notes": "T1 when hosting identity/security/financial data. RULING REVIEWED AND CLOSED 2026-08-13, operator confirmed T2 stands -- do not re-open without new evidence. The open question was 'the catalog says T2 but the operator said T1'. Both were right and there was no conflict to resolve: the BASE tier is T2, which is exactly what this file's own T2 definition names ('SQL Server hosting sensitive databases'), and the T1 case is the CONDITIONAL already stated at the front of this note. Software inventory alone cannot tell which databases a server holds, so the base tier is the honest default and the conditional is raised per asset -- via the customer overlay, a CMDB criticality value, or a manual tier tag. Promoting every SQL Server to T1 would have made the tier assert something the evidence does not support, on every SQL host in every estate."
+      "notes": "T1 when hosting identity/security/financial data. The base tier is T2. Software inventory alone cannot tell which databases a server holds, so the base tier is the honest default and the conditional is raised per asset -- via the customer overlay, a CMDB criticality value, or a manual tier tag."
     },
     {
       "display_names": [

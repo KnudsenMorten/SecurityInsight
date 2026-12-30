@@ -21,11 +21,11 @@
         @foreach (var t in Model.Tiles)
         {
             var staged = t.StagedIn + t.StagedOut + t.StagedExclusions;
-            <article class="tier-tile@(t.On ? " on" : "")" id="tier-@(t.Tier)" data-tier-tile="@t.Tier" data-count="@t.Count" aria-label="@t.Label">
+            <article class="tier-tile@(t.On ? " on" : "")" id="tier-@(t.Tier)" data-tier-tile="@t.Tier" data-count="@(t.Known ? t.Count : null)" aria-label="@t.Label">
                 <h2>
                     <a class="tier-toggle" href="@t.Href" data-tier-toggle aria-current="@(t.On ? "true" : null)" title="@(t.On ? "Stop filtering the table on " + t.Label : "Show only " + t.Label + " in the table")">
                         <span class="tierdot t@(t.Tier)"></span><span class="tier-name">@t.Label</span>
-                        <span class="tier-count" data-tier-count>@Fmt.Int(t.Count)</span>
+                        <span class="tier-count" data-tier-count>@(t.Known ? Fmt.Int(t.Count) : FigureCompleteness.NotKnown)</span>
                     </a>
                 </h2>
                 @if (t.SetBy.Count > 0 || t.NotRecorded > 0)

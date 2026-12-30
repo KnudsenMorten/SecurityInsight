@@ -129,7 +129,7 @@
     { "id": "publisher_not_verified", "shortName": "PublisherUnverified", "name": "The application's publisher is not verified", "appliesTo": "asset", "group": "Apps", "class": "optional", "impact": 1, "state": "enabled", "axis": "probability", "evaluatedBy": "catalog",
       "providers": {"entra":[{"siField":"si_publisher_verified","sources":["sp.verifiedPublisher.verifiedPublisherId"],"recordTypes":["service_principal"]}]},
       "description": "The application's publisher is not verified.", "combine": "all",
-      "legacyTokens": ["RF_P_NotVerified"],
+      "legacyTokens": ["RF_P_NotVerified", "UnverifiedPublisher"],
       "when": {"all":[{"field":"si_publisher_verified","op":"is_false"}]} },
     { "id": "multitenant_app", "shortName": "MultiTenantApp", "name": "The application accepts sign-ins from other tenants", "appliesTo": "asset", "group": "Apps", "class": "optional", "impact": 1, "state": "enabled", "axis": "probability", "evaluatedBy": "catalog",
       "providers": {"entra":[{"siField":"si_is_multitenant_app","sources":["app.signInAudience","sp.signInAudience"],"recordTypes":["service_principal"]}]},

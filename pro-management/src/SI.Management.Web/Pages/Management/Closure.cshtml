@@ -24,7 +24,7 @@
 </ul>
 
 <div class="tiles">
-    <div class="tile"><div class="label">New (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Opened, Model.OfPeriod)</div></div>
+    <div class="tile"><div class="label">New (@Model.Days d)</div><div class="value">@(Model.Start is { Only: true } ? SI.Management.Core.ProData.FigureCompleteness.NotKnown : Found.AtLeast(Model.Opened, Model.OfPeriod))</div></div>
     @if (Model.ReasonsKnown)
     {
         <div class="tile" data-closed-fixed><div class="label">Fixed (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.ClosedFixed ?? 0, Model.OfPeriod)</div></div>
@@ -35,6 +35,7 @@
     <div class="tile"><div class="label">Reopened (@Model.Days d)</div><div class="value">@Found.AtLeast(Model.Reopened, Model.OfPeriod)</div></div>
     <div class="tile"><div class="label">Open now</div><div class="value">@Found.AtLeast(Model.OpenNow, Model.OfNow)</div></div>
 </div>
+@if (Model.Start is { } first) { <p class="hint" data-tracking-start>@SI.Management.Web.RiskExec.ExecWords.StartText(first)</p> }
 @* the counts are written after a run's findings are shown: the page says as of when they are *@
 @if (Model.OpenCountedAt is { } asOf) { <p class="hint" data-utc data-closeloop-asof>The figures on this page are as of @Fmt.When(asOf): they are counted after the findings of a run are shown.</p> }
 
@@ -68,7 +69,7 @@
 <div class="grid-2">
     <section class="card" aria-labelledby="h-sev">
         <h2 id="h-sev">Open now by severity and asset tier</h2>
-        @if (!Model.OpenKnown) { <p class="hint" data-open-pending>@SI.Management.Web.Pages.Management.ClosureModel.OpenPendingText</p> }
+        @if (!Model.OpenKnown) { <p class="hint" data-open-pending>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(SI.Management.Web.Pages.Management.ClosureModel.OpenPendingText))</p> }
         else if (Model.Open.Count == 0) { <p class="hint">@Found.Nothing("No open vulnerability.", Model.OfNow)</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {

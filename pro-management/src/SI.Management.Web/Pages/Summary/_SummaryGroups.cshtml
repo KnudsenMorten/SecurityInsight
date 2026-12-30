@@ -23,8 +23,8 @@
 }
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 else if (st is null || !st.HasTables) { <div class="notice" role="status" data-no-tables>@SI.Management.Web.Pages.Summary.IndexModel.GroupsNoTablesText</div> }
-else if (st.CollectionId is null) { <div class="notice" role="status" data-not-loaded>@SI.Management.Web.Pages.Summary.IndexModel.GroupsNoCollectionText</div> }
-else if (!st.Prepared) { <div class="notice" role="status" data-preparing>@SI.Management.Web.Pages.Summary.IndexModel.GroupsPreparingText</div> }
+else if (st.CollectionId is null) { <div class="notice" role="status" data-not-loaded>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(SI.Management.Web.Pages.Summary.IndexModel.GroupsNoCollectionText))</div> }
+else if (!st.Prepared) { <div class="notice" role="status" data-preparing>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(SI.Management.Web.Pages.Summary.IndexModel.GroupsPreparingText))</div> }
 else
 {
     <p class="hint" data-scope>The run of @Fmt.Time(st.CollectionTime) · @Found.AtLeast(st.Findings) finding(s) · @(Model.Counted ? "exempted findings left out" : "exempted findings included") · grouped @Fmt.Time(st.BuiltAt).</p>

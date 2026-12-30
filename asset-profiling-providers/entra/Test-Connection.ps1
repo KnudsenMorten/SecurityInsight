@@ -29,7 +29,7 @@ function Test-EntraProviderConnection {
 
         # Cheapest possible Graph call: count users with $top=1.
         $headers = @{ Authorization = "Bearer $token"; ConsistencyLevel = 'eventual' }
-        $resp = Invoke-RestMethod -Method Get `
+        $resp = Invoke-RestMethod -TimeoutSec 120 -Method Get `
             -Uri 'https://graph.microsoft.com/v1.0/users?$top=1&$count=true' `
             -Headers $headers -ErrorAction Stop
         return @{

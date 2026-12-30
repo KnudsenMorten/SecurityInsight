@@ -5,12 +5,14 @@
     queue, never a second one beside a full run that waits; what became of it is said (waiting, started, refused and why) and answered to Invardia once; its
     time ends; nothing is taken at support level None. The database part runs on a real SQL Server (SI_TEST_LOCALSQL).
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL }
 
 BeforeAll {
     $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     . (Join-Path $script:Root 'engine\_shared\SI-HeartbeatJob.ps1')
     . (Join-Path $script:Root 'engine\_shared\SI-RunOrder.ps1')
+    . (Join-Path $script:Root 'engine\_shared\SI-ForceUpdate.ps1'); . (Join-Path $script:Root 'engine\_shared\SI-SignedRequests.ps1')
     $script:Env0 = '11111111-2222-3333-4444-555555555555'
     $script:Rsa = [System.Security.Cryptography.RSA]::Create(2048); $script:Other = [System.Security.Cryptography.RSA]::Create(2048)
     $rp = $script:Rsa.ExportParameters($false)
@@ -95,7 +97,7 @@ Describe '3.1.129 the order in Invardia''s answer' {
         (ReadOrder (Offer -KeyId 'k2')).Reason | Should -Match 'signature'
         (ReadOrder (Offer -Beside @{ orderB64 = (Offer -N 2).orderB64 })).Reason | Should -Match 'signature'
         (ReadOrder (Offer -Beside @{ signature = '' })).Reason | Should -Match 'signature'
-        (ReadOrder (Offer) '').Reason | Should -Match 'own id'
+        $o = ReadOrder (Offer) ''; $o.Reason | Should -Match 'own id'; $o.AnswerId | Should -BeExactly '' -Because 'a read that failed never refuses a good order'
     }
     It 'the 15-minute check hands it over from the signal and from the head call, also when no update waits' {
         $o = Offer; $body = [ordered]@{ updateNow = $false; runNow = $o } | ConvertTo-Json -Depth 5 -Compress; $head = [ordered]@{ version = '3.1.129'; runNow = $o } | ConvertTo-Json -Depth 5 -Compress
@@ -116,6 +118,12 @@ Describe '3.1.129 the order in Invardia''s answer' {
         & $send | Should -BeFalse; $n.N | Should -Be 1; $n.Slept | Should -Be 0
         & $send | Should -BeTrue; $n.N | Should -Be 2
     }
+    It 'why new runs are held is said without a name; a hold that cannot be read is no reason (the runner asks again before it starts)' {
+        Mock Read-SIForceUpdateHold { [pscustomobject]@{ Held = $false } }; Mock Get-SISignedRequestHold { [pscustomobject]@{ Hold = 'a change by a.person@contoso.example waits' } }
+        Get-SIRunOrderHold -Invoke { } | Should -BeExactly 'new runs are held until a change made here is confirmed'
+        Mock Get-SISignedRequestHold { throw 'down' }; Get-SIRunOrderHold -Invoke { } | Should -BeExactly ''
+        Mock Read-SIForceUpdateHold { [pscustomobject]@{ Held = $true } }; Get-SIRunOrderHold -Invoke { } | Should -BeExactly 'new runs are held until an update is installed'
+    }
     It 'an answer goes out only from an install with its own key that is connected' {
         Test-SIRunOrderMayAnswer -Context $script:Ctx | Should -BeTrue
         foreach ($c in @{ Mode = 'anonymous'; AccessCode = 'shared' }, @{ Mode = 'identified'; AccessCode = '' }, @{ Mode = 'identified'; AccessCode = 'k'; Connected = $false }) { Test-SIRunOrderMayAnswer -Context ([pscustomobject]$c) | Should -BeFalse }
@@ -128,7 +136,7 @@ Describe '3.1.129 the order in Invardia''s answer' {
 }
 
 Describe '3.1.129 the order in the install''s own queue -- on a real SQL Server' -Tag 'database' {
-    BeforeEach { if ($env:SI_TEST_LOCALSQL) { $script:Sent.Clear(); $script:Code = 200; X "DELETE FROM cfg.PipelineQueue; DELETE FROM cfg.InstallState WHERE Name IN (N'RunOrder', N'SupportConsentPortal');" } }
+    BeforeEach { if ($env:SI_TEST_LOCALSQL) { $script:Sent.Clear(); $script:Code = 200; X "DELETE FROM cfg.PipelineQueue; DELETE FROM cfg.InstallState WHERE Name IN (N'RunOrder', N'RunOrderRefused', N'SupportConsentPortal');" } }
     It 'one row in the queue, once; started is said once, with the run' -Skip:(-not $script:LocalSql) {
         $o = Offer
         $r = Look $o; $r.State | Should -Be 'waiting' -Because $r.Line; $r.Changed | Should -BeTrue
@@ -197,9 +205,63 @@ Describe '3.1.129 the order in the install''s own queue -- on a real SQL Server'
         $null = Look $null; $script:Sent.Count | Should -Be 4
         (Look (Offer 2 1)).State | Should -Be 'waiting'
     }
-    It 'an order that does not count changes nothing and says why' -Skip:(-not $script:LocalSql) {
-        $r = Look (Offer -Signer $script:Other); $r.Changed | Should -BeFalse; $r.Line | Should -Match 'is not taken'
+    It 'an order that does not count starts nothing and is answered refused, once: <Name>' -Skip:(-not $script:LocalSql) -ForEach @(
+        @{ Name = 'signed by somebody else'; Bad = { Offer -Signer $script:Other }; Why = 'signature' }
+        @{ Name = 'a changed byte'; Bad = { Offer -Beside @{ orderB64 = (Offer -N 2).orderB64 } }; Why = 'signature' }
+        @{ Name = 'another installation'; Bad = { Offer -Set @{ environmentId = '99999999-2222-3333-4444-555555555555' } }; Why = 'another installation' }
+        @{ Name = 'another product'; Bad = { Offer -Set @{ product = 'pim4entraps' } }; Why = 'another product' }) {
+        $o = & $Bad
+        $r = Look $o; $r.Changed | Should -BeFalse; $r.Line | Should -Match 'is not taken'
         [int](Q "SELECT (SELECT COUNT(*) FROM cfg.PipelineQueue) + (SELECT COUNT(*) FROM cfg.InstallState WHERE Name = N'RunOrder')") | Should -Be 0
+        $script:Sent.Count | Should -Be 1; $script:Sent[0].Uri | Should -BeLike "*/run-now/$(Id 1)"; $script:Sent[0].Body.result | Should -Be 'refused'; $script:Sent[0].Body.why | Should -Match $Why
+        $null = Look $o; $script:Sent.Count | Should -Be 1 -Because 'answered once'
+        (Look (Offer 5 1)).State | Should -Be 'waiting' -Because 'a good order is taken all the same'
+    }
+    It 'a refusal that did not arrive is sent again; an id that is no id is answered nowhere' -Skip:(-not $script:LocalSql) {
+        $script:Code = 500; $o = Offer -Set @{ product = 'pim4entraps' }
+        $null = Look $o; $null = Look $o; $script:Sent.Count | Should -Be 2
+        $script:Code = 200; $null = Look $o; $null = Look $o; $script:Sent.Count | Should -Be 3
+        $script:Sent.Clear(); $null = Look (Offer -Signer $script:Other -Beside @{ id = '../head' }); $script:Sent.Count | Should -Be 0
+        $null = Look (Offer -Set @{ id = 'x' } -Beside @{ id = (Id 7) }); $script:Sent.Count | Should -Be 0 -Because 'the signature counts, so only the signed id does'
+    }
+    It 'WHILE A RUN IS GOING it is refused with the reason, nothing is queued, and the run goes on; a runner that stopped long ago is no run' -Skip:(-not $script:LocalSql) {
+        X "INSERT cfg.FlowRun (FlowRunId, Day, Trg, State, StartedUtc, HeartbeatUtc) VALUES (N'r-1', N'2026-12-29', N'schedule', N'Running', DATEADD(minute, -30, SYSUTCDATETIME()), SYSUTCDATETIME())"
+        try {
+            $r = Look (Offer); $r.State | Should -Be 'refused' -Because $r.Line; $r.Why | Should -BeExactly 'a run is going'; $r.Reported | Should -BeTrue
+            [int](Q 'SELECT COUNT(*) FROM cfg.PipelineQueue') | Should -Be 0; [string](Q "SELECT State FROM cfg.FlowRun WHERE FlowRunId = N'r-1'") | Should -Be 'Running'
+            X "UPDATE cfg.FlowRun SET HeartbeatUtc = DATEADD(hour, -2, SYSUTCDATETIME())"
+            (Look (Offer 2 1)).State | Should -Be 'waiting'
+        } finally { X 'DELETE FROM cfg.FlowRun' }
+    }
+    It 'another run starts first while it waits: refused, its own row leaves the queue; a run that started a moment ago may be its own' -Skip:(-not $script:LocalSql) {
+        $null = Look (Offer)
+        X "INSERT cfg.FlowRun (FlowRunId, Day, Trg, State, StartedUtc, HeartbeatUtc) VALUES (N'r-2', N'2026-12-29', N'schedule', N'Running', SYSUTCDATETIME(), SYSUTCDATETIME())"
+        try {
+            (Look $null).State | Should -Be 'waiting'
+            X "UPDATE cfg.FlowRun SET StartedUtc = DATEADD(minute, -10, SYSUTCDATETIME())"
+            $r = Look $null; $r.State | Should -Be 'refused'; $r.Why | Should -BeExactly 'a run is going'; [string](Q 'SELECT State FROM cfg.PipelineQueue') | Should -Be 'Cancelled'
+        } finally { X 'DELETE FROM cfg.FlowRun' }
+    }
+    It 'never past a hold or an update: <Name>' -Skip:(-not $script:LocalSql) -ForEach @(
+        @{ Name = 'an update is being installed'; Update = $true; Why = 'an update is being installed' }
+        @{ Name = 'new runs are held for an update'; Update = $false; Why = 'new runs are held until an update is installed' }) {
+        if ($Update) { X "DELETE FROM cfg.PipelineLock WHERE LockId = N'install'; INSERT cfg.PipelineLock (LockId, Holder, HeartbeatUtc) VALUES (N'install', N'caj-si-updater:u1', SYSUTCDATETIME())" }
+        else { Mock Get-SIRunOrderHold { 'new runs are held until an update is installed' } }
+        try { $r = Look (Offer); $r.State | Should -Be 'refused' -Because $r.Line; $r.Why | Should -BeExactly $Why; [int](Q 'SELECT COUNT(*) FROM cfg.PipelineQueue') | Should -Be 0 }
+        finally { X "DELETE FROM cfg.PipelineLock WHERE LockId = N'install'" }
+    }
+    It 'an order older than the last one is answered refused, once' -Skip:(-not $script:LocalSql) {
+        $null = Look (Offer 1 60 -1); $script:Sent.Clear(); $o = Offer 3 300
+        $null = Look $o; $null = Look $o; $script:Sent.Count | Should -Be 1; $script:Sent[0].Uri | Should -BeLike "*/run-now/$(Id 3)"; $script:Sent[0].Body.why | Should -Match 'newer order'
+    }
+    It 'the answer about the last order arrives in the very look that brings a NEWER one: that one is never refused, the next look takes it' -Skip:(-not $script:LocalSql) {
+        $script:Code = 500; (Look (Offer 1 60 -1)).Reported | Should -BeFalse
+        $script:Sent.Clear(); $script:Code = 200; $b = Offer 2 1
+        $r = Look $b; $r.Id | Should -Be (Id 1); $r.Reported | Should -BeTrue
+        $script:Sent.Count | Should -Be 1 -Because 'only the answer about the first order'; $script:Sent[0].Uri | Should -BeLike "*/run-now/$(Id 1)"
+        [string](Q "SELECT Value FROM cfg.InstallState WHERE Name = N'RunOrderRefused'") | Should -BeNullOrEmpty
+        $r = Look $b; $r.Id | Should -Be (Id 2); $r.State | Should -Be 'waiting' -Because $r.Why
+        $script:Sent.Count | Should -Be 1
     }
     It 'a person takes it out of the queue: refused, not queued again' -Skip:(-not $script:LocalSql) {
         $o = Offer; $null = Look $o

@@ -25,6 +25,10 @@ public sealed class Tier0Model : SI.Management.Web.Columns.DataViewPageModel
     /// Those of them within the estate's TopN riskiest assets.
     public int Tier0InTop => Tier0Risks.Count(r => InTop(r));
     public static bool InTop(TopRisk r) => r.Rank >= 1 && r.Rank <= TopN;
+    /// Whether the ranking has a source at all. False = "not known yet" on the page, never 0 and never "none".
+    public bool Known { get; private set; }
+    public static bool IsKnown(QueryResult<IReadOnlyList<TopRisk>> r) => r.Known
+        && r.Source is not (SI.Management.Web.Estate.ResilientEstateQueries.Source or SI.Management.Web.Estate.NotConfiguredEstateQueries.Source);
     public ChartSpec? Chart { get; private set; }
 
     /// Tier as the RA tables write it ("0", "Tier 0", "T0" ...): the tier-0 test is on the digit, not the spelling.
@@ -46,9 +50,11 @@ public sealed class Tier0Model : SI.Management.Web.Columns.DataViewPageModel
         Trend = await _q.RiskTrendAsync(Days, ct);
         // a ranking with rows is kept until the data version moves; an empty one (nothing loaded, or the source did not
         // answer) is read again on the next open
-        Risks = _cache is null ? await _q.RankedAssetsAsync(QueryParameters.MaxRanked, ct)
+        Risks = _cache is null ? await _q.Tier0RankedAsync(ct)
             : await _cache.GetAsync("tier0.ranked|" + QueryParameters.MaxRanked.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                () => _q.RankedAssetsAsync(QueryParameters.MaxRanked, ct), ct, r => r.Data.Count > 0);
+                () => _q.Tier0RankedAsync(ct), ct, r => r.Data.Count > 0);
+        if (Risks.Source == SI.Management.Web.Estate.ResilientEstateQueries.Source) SI.Management.Web.Data.ExportSession.CouldNotRead("The Tier-0 assets could not be read right now.");
+        Known = IsKnown(Risks);
         Tier0Risks = Risks.Data.Where(r => IsTier0(r.Tier)).OrderBy(r => r.Rank).ToList();
         var pts = Trend.Data.OrderBy(p => p.Day).ToList();
         Chart = new ChartSpec("tier0-trend", "line", pts.Select(p => Fmt.Day(p.Day)).ToList(),

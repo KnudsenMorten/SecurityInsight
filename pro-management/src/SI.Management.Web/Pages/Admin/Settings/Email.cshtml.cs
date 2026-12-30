@@ -34,17 +34,22 @@ public sealed partial class EmailModel : PageModel
     private readonly MailSetupFlow _mailFlow;
     private readonly MailVerifier _verifier;
     private readonly Microsoft.Extensions.Options.IOptions<SI.Management.Web.Jobs.JobsOptions> _jobs;
+    private readonly MailNotSentStore _notSent;
     private readonly IConfiguration _config;
     private readonly ILogger<EmailModel> _log;
 
     public EmailModel(SettingsCatalog catalog, ISettingsStoreReader reader, DeepLinks links, MailOverviewLoader mail, ISignInMailer mailer, MailSetupFlow mailFlow,
-        MailVerifier verifier, Microsoft.Extensions.Options.IOptions<SI.Management.Web.Jobs.JobsOptions> jobs, IConfiguration config, ILogger<EmailModel> log)
-    { _catalog = catalog; _reader = reader; _links = links; _mail = mail; _mailer = mailer; _mailFlow = mailFlow; _verifier = verifier; _jobs = jobs; _config = config; _log = log; }
+        MailVerifier verifier, Microsoft.Extensions.Options.IOptions<SI.Management.Web.Jobs.JobsOptions> jobs, IConfiguration config, ILogger<EmailModel> log, MailNotSentStore notSent)
+    { _notSent = notSent; _catalog = catalog; _reader = reader; _links = links; _mail = mail; _mailer = mailer; _mailFlow = mailFlow; _verifier = verifier; _jobs = jobs; _config = config; _log = log; }
 
     public IReadOnlyList<CatalogSetting> Mail { get; private set; } = Array.Empty<CatalogSetting>();
     public IReadOnlyList<CatalogSetting> Web { get; private set; } = Array.Empty<CatalogSetting>();
     public ILookup<string, SettingRow> Rows { get; private set; } = Array.Empty<SettingRow>().ToLookup(r => r.Name);
     public string? Error { get; private set; }
+
+    /// The mails that are not sent any more, and why.
+    public MailNotSentList NotSent { get; private set; } = MailNotSentList.None;
+    public string? NotSentError { get; private set; }
 
     /// The Mail card: the mode, From, restriction, attestation, last test and the shared verdict.
     public MailOverview? Overview { get; private set; }
@@ -102,6 +107,8 @@ public sealed partial class EmailModel : PageModel
         try { Rows = (await _reader.ReadSettingsAsync(ct)).Rows.ToLookup(r => r.Name, StringComparer.OrdinalIgnoreCase); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogError(ex, "cfg.Setting"); Error = "The settings could not be read: " + ViewerError.Text(ex); }
         Overview = await _mail.LoadAsync(ct);
+        try { NotSent = await _notSent.ReadAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "mails not sent"); NotSentError = "The mails that were not sent could not be read right now."; }
         MailboxSteps = StepsOf(Rows.SelectMany(g => g), User, _config, _jobs.Value);
     }
 
@@ -167,6 +174,23 @@ public sealed partial class EmailModel : PageModel
         var errors = await _mailFlow.SetSmtpKeptAsync(false, User.ChangeName(), ct);
         if (errors.Count > 0) { await LoadAsync(ct); TestError = "Not saved: " + string.Join(" ", errors); return Page(); }
         TempData["toast"] = "SecurityInsight recommends the shared mailbox again -- the hint is shown on Home and here.";
+        return RedirectToPage(null, null, "mail");
+    }
+
+    /// "Try again" on a mail that was given up: back in its queue with new tries, and the mail job is started. Admin.
+    [SI.Management.Web.Audit.Audited("mail.queue.again")]
+    public async Task<IActionResult> OnPostMailAgainAsync(string? mailQueue, long mailId, CancellationToken ct)
+    {
+        if (!User.IsAdmin()) return Forbid();
+        bool ok;
+        try { ok = await _notSent.AgainAsync((mailQueue ?? "").Trim(), mailId, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogError(ex, "a mail could not be put back in its queue");
+            await LoadAsync(ct); TestError = "The mail could not be tried again: " + ViewerError.Text(ex); return Page();
+        }
+        SI.Management.Web.Audit.AuditScope.Current?.Set(SI.Management.Web.Audit.AuditOutcomes.Ok, ok ? $"{mailQueue} mail {mailId} is tried again" : $"{mailQueue} mail {mailId} was not in the list any more");
+        TempData["toast"] = ok ? "The mail is tried again within minutes. Reload the page to see what happened." : "That mail is not in the list any more.";
         return RedirectToPage(null, null, "mail");
     }
 

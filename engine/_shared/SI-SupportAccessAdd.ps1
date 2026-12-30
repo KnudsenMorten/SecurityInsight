@@ -63,7 +63,6 @@ $script:SISupportAccessAdd = [ordered]@{
     Kind            = 'access-add'
     HandoverPrefix  = 'SupportChange:'
     HandoverBy      = 'caj-si-support-grant'
-    SessionsState   = 'SupportSessions'
     # the record the heartbeat may send (SupportChanges, behind its switch): the newest entries, at most this many
     ReportState     = 'SupportChanges'
     ReportMax       = 20
@@ -79,11 +78,13 @@ function Get-SISupportAccessAddLine {
        row = base64 of the UTF-8 JSON of the row as stored (read back after the write, or as it already was) -- framework
        SUPPORT-ADD-PERSON-1 point 6: Invardia's tool reads the line, never assumes. #>
     param([ValidateSet('intake', 'apply')][string]$Stage, [AllowEmptyString()][AllowNull()][string]$RequestId, [Parameter(Mandatory)][string]$Result,
-          [AllowEmptyString()][AllowNull()][string]$Principal, [AllowEmptyString()][AllowNull()][string]$Role, $ChangeId, [AllowEmptyString()][AllowNull()][string]$Row)
+          [AllowEmptyString()][AllowNull()][string]$Principal, [AllowEmptyString()][AllowNull()][string]$Role, $ChangeId, [AllowEmptyString()][AllowNull()][string]$Row,
+          # a repair (SI-SupportRepair.ps1) answers in the same line, with its own action word
+          [ValidateSet('access-add', 'repair')][string]$Action = 'access-add')
     $w = { param($v) $x = ("$v" -replace '[^A-Za-z0-9@._:-]', '').Trim(); if ($x) { $x } else { 'none' } }
-    $r = ("$Result".ToLowerInvariant() -replace '[^a-z0-9-]', ''); if (-not $r) { $r = 'failed' }
+    $r = ("$Result".ToLowerInvariant() -replace '[^a-z0-9-]', ''); if ($Action -ceq 'repair') { $r = "$Result" -replace '[^A-Za-z0-9-]', '' }; if (-not $r) { $r = 'failed' }
     $rb = if ("$Row".Trim()) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$Row".Trim())) } else { 'none' }
-    'SUPPORT-CHANGE stage={0} action=access-add requestId={1} result={2} principal={3} role={4} changeId={5} row={6}' -f $Stage, (& $w $RequestId), $r, (& $w $Principal), (& $w $Role), (& $w $ChangeId), $rb
+    'SUPPORT-CHANGE stage={0} action={7} requestId={1} result={2} principal={3} role={4} changeId={5} row={6}' -f $Stage, (& $w $RequestId), $r, (& $w $Principal), (& $w $Role), (& $w $ChangeId), $rb, $Action
 }
 
 function Get-SISupportAccessAddValue {
@@ -104,7 +105,8 @@ function ConvertFrom-SISupportAccessAddMessage {
         action 'access-add' is this path's. Then @{ Ok; Code; Why; RequestB64; Signed; RequestId } -- Ok false when it is not a
         valid one (code 'schema').
     #>
-    param([AllowNull()][AllowEmptyString()][string]$Text)
+    # -Action: the action routed here (a repair has its own path: SI-SupportRepair.ps1)
+    param([AllowNull()][AllowEmptyString()][string]$Text, [string]$Action = $script:SISupportAccessAdd.Action)
     $t = "$Text".Trim()
     if (-not $t.StartsWith('{')) { return $null }
     $o = $null
@@ -117,7 +119,7 @@ function ConvertFrom-SISupportAccessAddMessage {
         $sg = $o['signed']; $eb0 = if ($sg -is [System.Collections.IDictionary] -and $sg['envelopeB64'] -is [string]) { ConvertFrom-SupportQueryBase64 $sg['envelopeB64'] } else { $null }
         if ($eb0) { $e0 = ConvertFrom-SupportQueryJsonBytes -Bytes $eb0; if ($e0 -is [System.Collections.IDictionary]) { $act = $e0['action'] } }
     } catch { $act = $null }
-    if ($act -isnot [string] -or $act -cne $script:SISupportAccessAdd.Action) { return $null }
+    if ($act -isnot [string] -or $act -cne $Action) { return $null }
     $no = { param($w) [pscustomobject]@{ Ok = $false; Code = 'schema'; Why = $w; RequestB64 = ''; Signed = $null; RequestId = '' } }
     if ([Text.Encoding]::UTF8.GetByteCount($t) -gt $script:SISupportAccessAdd.MaxMessageBytes) { return (& $no ('the change request is larger than {0} bytes' -f $script:SISupportAccessAdd.MaxMessageBytes)) }
     foreach ($k in @($o.Keys)) { if ([string]$k -cnotin 'requestB64', 'signed') { return (& $no 'the change request has a field outside { requestB64, signed }') } }
@@ -157,7 +159,7 @@ function ConvertFrom-SISupportAccessAddBody {
 }
 
 function ConvertFrom-SISupportAccessAddSessions {
-    <# PURE. The grant job's session record (cfg.InstallState 'SupportSessions', a JSON array) -> @(@{ Ticket; UntilUtc; Closed }).
+    <# PURE. The sessions the signed procedures opened (Get-SISupportAccessAddHandoverSql -Name Sessions, a JSON array) -> @(@{ Ticket; UntilUtc; Closed; Level }).
        Not readable = no session. #>
     param([AllowNull()][AllowEmptyString()][string]$Value)
     $out = [System.Collections.Generic.List[object]]::new()
@@ -171,7 +173,7 @@ function ConvertFrom-SISupportAccessAddSessions {
         $un = [string]$e['untilUtc']
         if (-not [datetime]::TryParse($un, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$u)) { continue }
         $cl = $e['closedUtc']
-        $out.Add([pscustomobject]@{ Ticket = [string]$e['ticket']; UntilUtc = [datetime]::SpecifyKind($u, 'Utc'); Closed = ($null -ne $cl -and "$cl".Trim() -ne '') })
+        $out.Add([pscustomobject]@{ Ticket = [string]$e['ticket']; UntilUtc = [datetime]::SpecifyKind($u, 'Utc'); Closed = ($null -ne $cl -and "$cl".Trim() -ne ''); Level = "$($e['level'])".Trim().ToLowerInvariant() })
     }
     , $out.ToArray()
 }
@@ -198,8 +200,9 @@ function Test-SISupportAccessAddRequest {
                              (-ReceivedUtc: the queue's insertion time) inside issuedAt .. expiresAt; not 24 h past expiresAt
           body               bodySha256 = SHA-256 of the decoded requestB64 bytes; the body's own shape
           target             action 'access' and target { op, principal, role } = what the body derives
-          session / ticket   an OPEN support session of this install (the grant job's record: not closed, until in the
-                             future) whose ticket is the envelope's (SUPPORT-SETTABLE-1: only inside an open session)
+          session / ticket   an OPEN support session of this install (the database's own mark and grant: not closed, until in the
+                             future) whose ticket is the envelope's (SUPPORT-SETTABLE-1: only inside an open session) and whose
+                             level is setup (a session at troubleshoot looks only)
           consent            the install's recorded support level AND the customer's consent are both 'setup'
         Returns @{ Ok; Code; Why; Trusted (the signature verified); RequestId; Nonce; KeyId; Envelope; Body; IssuedUtc; ExpiresUtc }.
     #>
@@ -276,12 +279,15 @@ function Test-SISupportAccessAddRequest {
     # the entries, whatever array shape the caller handed (an array nested one level deeper is never one entry -- 3.1.102)
     $open = @(@($Sessions) | ForEach-Object { $_ } | Where-Object { $_ -and -not $_.Closed -and $_.UntilUtc -gt $now })
     if (-not $open.Count) { return (& $no 'session' 'no support session is open at this install -- a support change is made only inside an open session') }
-    if (-not @($open | Where-Object { [string]::Equals([string]$_.Ticket, $e['ticket'], [StringComparison]::OrdinalIgnoreCase) }).Count) { return (& $no 'ticket' 'the open support session is for another ticket') }
+    $open = @($open | Where-Object { [string]::Equals([string]$_.Ticket, $e['ticket'], [StringComparison]::OrdinalIgnoreCase) })
+    if (-not $open.Count) { return (& $no 'ticket' 'the open support session is for another ticket') }
 
     # ---- consent
     $need = $c.ConsentNeeded
     $cs = "$Consent".Trim().ToLowerInvariant(); $rl = "$RecordedLevel".Trim().ToLowerInvariant()
     if ($cs -ne $need -or $rl -ne $need) { return (& $no 'consent' ("the customer's support level is not '{0}' (consent {1}, recorded level {2}) -- support may not change anything here" -f $need, $(if ($cs) { $cs } else { 'none' }), $(if ($rl) { $rl } else { 'none' }))) }
+    # (after the consent: where the customer agreed to look only, another session doesn't help and the reason is his agreement)
+    if (-not @($open | Where-Object { [string](Get-SISupportAccessAddValue $_ 'Level') -ceq $c.ConsentNeeded }).Count) { return (& $no 'session' "the open support session is not one of level 'setup' -- open a session at Set-up to add a person") }
 
     $r.Ok = $true
     [pscustomobject]$r
@@ -329,12 +335,22 @@ function Get-SISupportAccessAddBy {
 function Get-SISupportAccessAddHandoverSql {
     <# PURE. The engine's hand-over (cfg.InstallState, which the engine may write): -Write puts ONE row 'SupportChange:<id>'
        only when there is none (Saved 1; 0 = that request was handed over before); its time is the database's (the column's
-       default). -Install: this install's own ids and recorded support level (read only). -Sessions: the session record. #>
+       default). -Install: this install's own ids and recorded support level (read only). -Sessions: the
+       newest support sessions as the signed procedures wrote them (a JSON array): a session is OPEN only while its level's mark is open
+       and its grant came with that mark or after it, and its end is its own grant's. The job's list cfg.InstallState 'SupportSessions' is for show: the engine can write it, so nothing
+       is decided by it. A table that is not there or can't be read throws: then nothing is done. #>
     param([ValidateSet('Write', 'Install', 'Sessions')][string]$Name)
     switch ($Name) {
         'Write'    { "SET NOCOUNT ON; DECLARE @n int = 0;`nINSERT cfg.InstallState (Name, Value, UpdatedBy) SELECT @Name, @Value, N'$($script:SISupportAccessAdd.HandoverBy)' WHERE NOT EXISTS (SELECT 1 FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name);`nSET @n = @@ROWCOUNT;`nSELECT @n AS Saved;" }
         'Install'  { "IF OBJECT_ID(N'cfg.SupportQueryInstall') IS NULL SELECT CAST(NULL AS nvarchar(64)) AS InstallId, CAST(NULL AS nvarchar(64)) AS EnvironmentId, CAST(NULL AS nvarchar(16)) AS SupportLevel WHERE 1 = 0;`nELSE SELECT InstallId, EnvironmentId, SupportLevel FROM cfg.SupportQueryInstall WHERE Id = 1;" }
-        'Sessions' { "SELECT ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'$($script:SISupportAccessAdd.SessionsState)'), N'') AS Value;" }
+        'Sessions' { @"
+SELECT ISNULL((SELECT TOP (20) g.Ticket AS ticket, CONVERT(nvarchar(19), g.MaxUntilUtc, 126) + N'Z' AS untilUtc, g.LevelGranted AS [level],
+    CASE WHEN EXISTS (SELECT 1 FROM cfg.SupportJitMarker AS m WHERE m.ClosedUtc IS NULL AND m.ExpiresUtc > SYSUTCDATETIME()
+                       AND m.RoleName = CASE g.LevelGranted WHEN N'setup' THEN N'db_owner' ELSE N'db_datareader' END
+                       AND g.EntryId >= (SELECT MIN(o.EntryId) FROM cfg.SupportGrant AS o WHERE o.Action = N'open' AND o.GrantId = m.GrantId AND o.AtUtc >= m.AddedUtc))
+         THEN NULL ELSE CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z' END AS closedUtc
+  FROM cfg.SupportGrant AS g WHERE g.Action = N'open' ORDER BY g.EntryId DESC FOR JSON PATH, INCLUDE_NULL_VALUES), N'[]') AS Value;
+"@ }
     }
 }
 

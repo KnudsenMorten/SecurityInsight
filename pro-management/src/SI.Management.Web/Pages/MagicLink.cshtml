@@ -3,6 +3,17 @@
 @{
     ViewData["Title"] = "Link";
 }
-<h1>This link cannot be opened</h1>
-<div class="notice warn" role="alert">@Model.Why</div>
-<p><a class="button" href="/">Sign in</a> to open SecurityInsight with your own account.</p>
+@if (Model.Ready)
+{
+    <h1>Open SecurityInsight</h1>
+    <p class="lede">This link works once. It is used when you press the button.</p>
+    <form method="post" class="stack" data-open-link>
+        <button type="submit">Open</button>
+    </form>
+}
+else
+{
+    <h1>This link cannot be opened</h1>
+    <div class="notice warn" role="alert">@Model.Why</div>
+    <p><a class="button" href="/">Sign in</a> to open SecurityInsight with your own account.</p>
+}

@@ -10,6 +10,7 @@
     The shipped schema (sql\si-pro-settings.sql) in a database of its own; Azure answers from the fixture.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:HasSql = [bool]($env:SI_TEST_LOCALSQL) }
 
 BeforeAll {

@@ -493,6 +493,14 @@ CREATE TABLE cfg.ConnectorItem (
     CONSTRAINT CK_ConnectorItem_State CHECK (State IN ('Open', 'Closed'))
 );
 
+-- How many complete runs in a row no longer have the finding, and the results the last of them was counted on: a ticket closes
+-- as solved after two. Additive: nullable, no default (NULL = not absent).
+IF COL_LENGTH('cfg.ConnectorItem', 'AbsentRuns') IS NULL
+ALTER TABLE cfg.ConnectorItem ADD AbsentRuns INT NULL;
+
+IF COL_LENGTH('cfg.ConnectorItem', 'LastAbsentSnapshot') IS NULL
+ALTER TABLE cfg.ConnectorItem ADD LastAbsentSnapshot DATETIME2(0) NULL;
+
 -- THE WEB APP'S COLLECTION VIEWS (#241): "connector changes" reads the runs and the items changed in the window of one
 -- collection (by time, across every connector). Covering on the time column, so neither reads the whole table.
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ConnectorRun_StartedAt' AND object_id = OBJECT_ID('cfg.ConnectorRun'))
@@ -1183,6 +1191,13 @@ ALTER TABLE cfg.ExemptionRequest ADD DepartmentId INT NULL;
 
 IF COL_LENGTH('cfg.ExemptionRequest', 'Routing') IS NULL
 ALTER TABLE cfg.ExemptionRequest ADD Routing NVARCHAR(32) NULL;
+
+-- FOUR EYES BY THE PERSON, NOT BY THE NAME: the Entra object id of the account that asked. Whoever approves the request, or
+-- makes its exemption longer, is compared with it -- a sign-in name can change, the object id can't. Written by the web app
+-- when the request is made. NULL on every request made before: the name is then looked up in sidata.DirectoryName, and a
+-- name of no known account counts as "not proven to be somebody else".
+IF COL_LENGTH('cfg.ExemptionRequest', 'RequestedByObjectId') IS NULL
+ALTER TABLE cfg.ExemptionRequest ADD RequestedByObjectId NVARCHAR(64) NULL;
 
 -- THE EXEMPTION MAIL OUTBOX. The web app never talks to a mail server: it QUEUES a request mail (to the approvers) and
 -- a decision mail (to the requester) here, and the close-loop mail job sends them through the Risk Analysis SMTP
@@ -2075,6 +2090,11 @@ END');
 -- 3.1.113 (security review S4): 'LiveRights' (the updater's live read of every identity's rights: the heartbeat's wider / wrong rows come
 -- from it -- an engine write could empty a finding) and 'SqlVaBaseline' (the hash of the Defender baselines the updater wrote: a forged
 -- hash would make a customer's own baseline look like the updater's) -- both written by the updater only.
+-- 3.1.131: 'SupportRepairDatabase' too -- what the updater read of the install's own database (its size, may it be changed); the heartbeat
+-- lists the database under Repairs from it, so only the identity that can change the size may say that it can.
+-- 3.1.131: 'SupportStanding', 'SupportStandingAccess' and 'DbJobSupportStanding' (support's standing access: the updater, the database
+-- setup job and Invardia support's own step), 'UpdateForce' (a forced update) and 'SupportChanges' (the persons support added, the
+-- repairs) too: the engine only reads them.
 -- 3.1.115 (DATA-SI3-B004): 'DataMove' has its OWN trigger as well (cfg.TR_InstallState_DataMove, below, in this same batch): a rollback
 -- applies the older release's schema, whose text of this trigger does not name the row -- the new trigger is unknown to it and stays.
 -- The record starts empty with the first trigger that names it (no release before 3.1.112 writes it) and stays from then on. A trigger
@@ -2087,7 +2107,7 @@ BEGIN
     SET NOCOUNT ON;
     IF ISNULL(IS_ROLEMEMBER(N''si_engine''), 0) = 0 OR ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
     IF (SELECT COUNT(*) FROM (SELECT Name FROM inserted UNION ALL SELECT Name FROM deleted) AS x
-        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'', N''InstallNames'', N''Edition'', N''SettingWriteDeny'', N''DataMove'', N''Licence'', N''LicenceRequest'', N''SupportApp'', N''SupportConsentPortal'', N''DbJobSupportLevel'', N''LiveRights'', N''SqlVaBaseline'')) > 0
+        WHERE x.Name IN (N''Ring'', N''UpdateState'', N''CommunityUpdateState'', N''ImageBases'', N''SupportQueryRegister'', N''ImageResultHeartbeat'', N''SecurityReleaseStart'', N''SupportQuerySender'', N''InstallNames'', N''Edition'', N''SettingWriteDeny'', N''DataMove'', N''Licence'', N''LicenceRequest'', N''SupportApp'', N''SupportConsentPortal'', N''DbJobSupportLevel'', N''LiveRights'', N''SqlVaBaseline'', N''SupportRepairDatabase'', N''SupportStanding'', N''SupportStandingAccess'', N''DbJobSupportStanding'', N''UpdateForce'', N''SupportChanges'')) > 0
         THROW 51463, N''cfg.InstallState: the update ring and the update state are written by the updater only'', 1;
     IF EXISTS (SELECT 1 FROM deleted WHERE Name = N''SupportClaimSeen'')
         THROW 51465, N''cfg.InstallState: the record that the claim of signed support requests was in place is only ever added'', 1;
@@ -2859,6 +2879,47 @@ END');
 IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
 GRANT EXECUTE ON OBJECT::cfg.MailRestrictionAttestationSet TO public;
 
+-- A MAIL THAT IS NOT SENT ANY MORE (given up after five tries, too old when mail worked again, or not known if it arrived), sent
+-- once more by a person: Settings > E-mail, "Try again". The web app may add a mail to a queue and nothing else; this puts ONE
+-- such row back with new tries. Never a mail that went, that waits, that the mail server accepted ('sent, not marked'), or that
+-- a job took to send it (its claim, an hour at most: SI-MailSendRecord.ps1).
+EXEC (N'CREATE OR ALTER PROCEDURE cfg.MailQueueAgain @Queue NVARCHAR(16), @MailId BIGINT
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) <> 1 AND ISNULL(IS_ROLEMEMBER(N''si_audit_writer''), 0) <> 1
+        THROW 51418, N''only the web app may put a mail back in its queue'', 1;
+    DECLARE @n INT = 0;
+    IF @Queue = N''report''
+    BEGIN
+        UPDATE cfg.ReportMail SET Attempts = 0, LastError = NULL, QueuedAt = SYSUTCDATETIME() WHERE MailId = @MailId AND SentAt IS NULL AND (Attempts >= 5 OR QueuedAt <= DATEADD(day, -7, SYSUTCDATETIME())) AND ISNULL(LastError, N'''') NOT LIKE N''sent, not marked%'' AND (ClaimedBy IS NULL OR ClaimedAt IS NULL OR ClaimedAt < DATEADD(minute, -60, SYSUTCDATETIME()));
+        SET @n = @@ROWCOUNT;
+    END
+    ELSE IF @Queue = N''exemption''
+    BEGIN
+        UPDATE cfg.ExemptionMail SET Attempts = 0, LastError = NULL, QueuedAt = SYSUTCDATETIME() WHERE MailId = @MailId AND SentAt IS NULL AND (Attempts >= 5 OR QueuedAt <= DATEADD(day, -7, SYSUTCDATETIME())) AND ISNULL(LastError, N'''') NOT LIKE N''sent, not marked%'' AND (ClaimedBy IS NULL OR ClaimedAt IS NULL OR ClaimedAt < DATEADD(minute, -60, SYSUTCDATETIME()));
+        SET @n = @@ROWCOUNT;
+    END
+    ELSE IF @Queue = N''governance''
+    BEGIN
+        UPDATE cfg.GovernanceMail SET Attempts = 0, LastError = NULL, QueuedAt = SYSUTCDATETIME() WHERE MailId = @MailId AND SentAt IS NULL AND (Attempts >= 5 OR QueuedAt <= DATEADD(day, -7, SYSUTCDATETIME())) AND ISNULL(LastError, N'''') NOT LIKE N''sent, not marked%'' AND (ClaimedBy IS NULL OR ClaimedAt IS NULL OR ClaimedAt < DATEADD(minute, -60, SYSUTCDATETIME()));
+        SET @n = @@ROWCOUNT;
+    END;
+    SELECT @n AS N;
+END');
+
+IF IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1
+GRANT EXECUTE ON OBJECT::cfg.MailQueueAgain TO public;
+
+-- A MAIL TO A DEPARTMENT OR A TASK OWNER GOES ONCE: its row is written before the mail and taken back when the mail did not go
+-- (SI-MailSendRecord.ps1). For that, and for nothing else, the engine's role may DELETE on these four tables: only its own row of
+-- a mail that did not go, never one that went or whose answer was lost. Given HERE, with the schema, so an install has the right
+-- before the new code starts; the same four stand in the role's list (engine\pro-settings\SI-EngineGrants.ps1), which the signed
+-- grant procedure gives. Dynamic SQL on purpose: an install whose role is not made yet goes on, and the update says that the
+-- right is missing (SI-UpdaterDatabase.ps1).
+IF DATABASE_PRINCIPAL_ID(N'si_engine') IS NOT NULL AND (IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_securityadmin') = 1)
+    EXEC (N'GRANT DELETE ON OBJECT::cfg.DepartmentReport TO si_engine; GRANT DELETE ON OBJECT::cfg.TechnicalReview TO si_engine; GRANT DELETE ON OBJECT::cfg.GovernanceNotice TO si_engine; GRANT DELETE ON OBJECT::cfg.FindingTaskDigest TO si_engine;');
+
 -- #1560 V1-PARITY-1, THE v2.2 IMPORT CHECK'S CONFIRMATION: an admin switched a tenant write on with the confirmation that
 -- names the open differences -- the writers (the web app's SettingsWriter / ConnectorRepository, Set-SIProSetting,
 -- Set-SIConnector) record it through this procedure INSIDE their write's transaction. It records ONLY the row
@@ -2927,6 +2988,11 @@ CREATE TABLE cfg.ConfigApproval (
     OutcomeText     NVARCHAR(2000)  NULL,
     CONSTRAINT CK_ConfigApproval_Payload CHECK (ISJSON(PayloadJson) = 1)
 );
+
+-- the Entra object id of the SuperAdmin who asked (as cfg.ExemptionRequest.RequestedByObjectId above): the second person is
+-- compared with it, not with the sign-in name. NULL = asked before it was kept (such a request expires within 7 days)
+IF COL_LENGTH('cfg.ConfigApproval', 'RequestedByObjectId') IS NULL
+ALTER TABLE cfg.ConfigApproval ADD RequestedByObjectId NVARCHAR(64) NULL;
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ConfigApproval_State' AND object_id = OBJECT_ID('cfg.ConfigApproval'))
 CREATE INDEX IX_ConfigApproval_State ON cfg.ConfigApproval (State, RequestedUtc DESC);
@@ -3876,6 +3942,21 @@ BEGIN
     THROW 51806, N''cfg.SupportConsent: the consent is written by the customer admin (Grant-SISupportAccess) only'', 1;
 END');
 
+-- each level keeps the end it was given. The open procedure of releases up to 3.1.130 lengthened EVERY open role with a new
+-- open, and it stays signed in an existing install until an admin renews it: this trigger, which comes with the update, puts a
+-- role back to the last end that was asked for ITS OWN level since it was opened. It only ever makes an end earlier.
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportGrant_OwnEnd ON cfg.SupportGrant AFTER INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted WHERE Action = N''open'')) RETURN;
+    UPDATE m SET ExpiresUtc = g.LastUntil
+      FROM cfg.SupportJitMarker AS m
+     CROSS APPLY (SELECT MAX(s.MaxUntilUtc) AS LastUntil FROM cfg.SupportGrant AS s
+                   WHERE s.Action = N''open'' AND s.AtUtc >= m.AddedUtc
+                     AND s.LevelGranted = CASE m.RoleName WHEN N''db_owner'' THEN N''setup'' ELSE N''troubleshoot'' END) AS g
+     WHERE m.ClosedUtc IS NULL AND g.LastUntil < m.ExpiresUtc;
+END');
+
 -- si-support-grant v1: created once, never altered (that would drop its signature)
 IF OBJECT_ID(N'cfg.SupportGrantOpen') IS NULL EXEC (N'CREATE PROCEDURE cfg.SupportGrantOpen
     @RequestId nvarchar(64), @Level nvarchar(16), @MaxUntilUtc nvarchar(40), @Reason nvarchar(400), @Ticket nvarchar(128) = NULL, @StartedBy nvarchar(256) = NULL
@@ -3903,11 +3984,11 @@ BEGIN
     IF @app IS NULL THROW 51803, N''no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)'', 1;
     SET @sid = CONVERT(varbinary(16), @app);
     SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN (''R'', ''A'', ''C'', ''K'');
-    IF @uid IS NULL THROW 51804, N''the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it'', 1;
+    IF @uid IS NULL THROW 51804, N''the Invardia Support app the customer agreed to has no database user here -- the customer agrees again (Grant-SISupportAccess), which also makes the user'', 1;
     SET @granted = CASE WHEN @Level = N''setup'' AND @consent = N''setup'' THEN N''setup'' ELSE N''troubleshoot'' END;
     SET @role = CASE @granted WHEN N''setup'' THEN N''db_owner'' ELSE N''db_datareader'' END;
-    -- a new open extends what is open
-    UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND ExpiresUtc < @until;
+    -- a new open extends what is open of ITS OWN role: another level keeps the end it was given
+    UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid AND ExpiresUtc < @until;
     IF (NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid))
     BEGIN
         SET @pre = CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(@role)) THEN 1 ELSE 0 END;
@@ -3919,7 +4000,7 @@ BEGIN
     COMMIT TRANSACTION;
     -- THE READ-BACK, from the catalog (never from the request)
     SELECT DB_NAME() AS [Database], @granted AS LevelGranted, @role AS RoleName,
-           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL), 126) + N''Z'' AS UntilUtc,
+           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid), 126) + N''Z'' AS UntilUtc,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(@role)) THEN 1 ELSE 0 END AS RoleHeld,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N''si_support_read'')) THEN 1 ELSE 0 END AS ReadOnlyHeld;
 END');
@@ -4080,10 +4161,13 @@ BEGIN
            CASE WHEN @uid IS NULL THEN 0 ELSE 1 END AS UserPresent,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N''si_support_read'')) THEN 1 ELSE 0 END AS ReadOnlyHeld,
            (SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL) AS JitOpen,
-           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL), 126) + N''Z'' AS JitUntilUtc,
+           -- the end of the level named beside it (the full rights first), never the later end of another level
+           CONVERT(nvarchar(19), (SELECT TOP (1) ExpiresUtc FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL ORDER BY CASE WHEN RoleName = N''db_owner'' THEN 0 ELSE 1 END, ExpiresUtc DESC), 126) + N''Z'' AS JitUntilUtc,
            CASE WHEN EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = N''db_owner'') THEN N''setup''
                 WHEN EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL) THEN N''troubleshoot'' ELSE NULL END AS JitLevel,
            (SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND ExpiresUtc <= @now) AS JitOverdue,
+           -- the number of these procedures'' text: an answer without it is an earlier release''s (Get-SISupportGrantProcedureState)
+           2 AS TextNo,
            CASE WHEN @uid IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N''db_owner''))
                  AND NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = N''db_owner'' AND PreExisting = 0) THEN 1 ELSE 0 END AS StandingOwner;
 END');

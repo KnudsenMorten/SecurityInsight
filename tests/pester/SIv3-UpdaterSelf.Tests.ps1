@@ -141,7 +141,7 @@ Describe 'a deep build context is built from a short copy (Windows long paths)' 
         $cu | Should -Not -Match 'Push-Location -LiteralPath \$solRoot'
         $ij = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'setup\Install-SIUpdaterJob.ps1')
         # #521: the updater image builds over REST too (setup\_shared\SI-AcrBuild.ps1: no az, no short copy needed)
-        $ij | Should -Match "(?s)Invoke-SIAcrRestBuild -SubscriptionId \`$sub -ResourceGroup \`$ResourceGroupName -RegistryName \`$AcrName -SourcePath \`$solRoot.*si-updater:\`$\(\`$release\.Tag\).*container/updater/Dockerfile"
+        $ij | Should -Match "(?s)Invoke-SIAcrRestBuild -SubscriptionId \`$sub -ResourceGroup \`$ResourceGroupName -RegistryName \`$AcrName -SourcePath \`$solRoot.*si-updater:\`$\(\`$rel[e]ase\.Tag\).*container/updater/Dockerfile"
         $ij | Should -Not -Match "'acr', 'build'"
         $bs = Get-Content -Raw -LiteralPath (Join-Path $script:SIRoot 'Bootstrap-ContainerAppJob.ps1')
         # #521: Bootstrap builds over REST (setup\_shared\SI-AcrBuild.ps1 packs the context in .NET -- long paths need no short copy)

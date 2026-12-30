@@ -310,7 +310,9 @@ function Invoke-SIImageCheckJobEnsure {
         if ($cur -and (Test-SIImageCheckJobReadBack -Job $cur -Body $plan.Body).Ok) { return (& $res $true $(if ($keepLine) { 'kept-unchecked' } else { 'kept' }) ('the image check job {0} is there as it must be (every 15 minutes, ''{1}'' UTC; read back){2}' -f $n.Job, $n.Cron, $(if ($keep.Keep -and -not $keepLine) { ' -- on the newer Microsoft base the security image update put in' } else { '' }))) }
         if ($WhatIf) { return (& $res $true 'plan' ('the image check job {0} would be {1}: every 15 minutes (''{2}'' UTC), the updater''s image, identity and settings, image-only releases of its ring only (re-run with -Apply)' -f $n.Job, $(if ($cur) { 'brought up to date' } else { 'made' }), $n.Cron)) }
         # #1639: the whole PUT keeps the customer CA layer the job carries now (its own route, put on by the layer's converge) --
-        # its value read back with listSecrets; a read that fails carries nothing (the converge puts it back on its next run)
+        # its value read back with listSecrets; a read that fails carries nothing (the converge puts it back on its next run),
+        # and the reason of this step says so: until then the job does not trust the customer's own certificates
+        $trustLine = ''
         if ($cur -and (Get-Command -Name Copy-SICustomerTrustLayer -ErrorAction SilentlyContinue) -and @(@(Get-SIImageCheckProp $cur @('properties', 'configuration', 'secrets')) | Where-Object { Test-SICustomerTrustLayerSecret $_ }).Count) {
             try {
                 # re-check S3: on a PRIVATE install only (its environment internal in a subnet -- the same check as
@@ -324,9 +326,10 @@ function Invoke-SIImageCheckJobEnsure {
                 if ($isPrivate -and -not $marked) {
                     $ls = & $Arm 'POST' ($path + '/listSecrets') $null
                     $vals = @{}; foreach ($v in @(Get-SIImageCheckProp $ls @('value'))) { if ($v) { $vals[[string](Get-SIImageCheckProp $v @('name'))] = $v } }
-                    $null = Copy-SICustomerTrustLayer -From $cur -To $plan.Body -SecretValues $vals
+                    $trustLine = [string](Copy-SICustomerTrustLayer -From $cur -To $plan.Body -SecretValues $vals).Problem
                 }
-            } catch { }
+            } catch { $trustLine = [string]$_.Exception.Message }
+            if ($trustLine) { $keepLine = @($keepLine, ('WARNING: the customer CA certificates are off the job {0} until the update puts them back ({1})' -f $n.Job, $trustLine) | Where-Object { $_ }) -join '; ' }
         }
         $null = & $Arm 'PUT' $path $plan.Body
         $rb = $null

@@ -262,6 +262,24 @@ CREATE TABLE #fc (Counted BIT NOT NULL, ChangeKey NVARCHAR(1800) NOT NULL, Chang
                   Issue NVARCHAR(1000) NULL, Title NVARCHAR(1000) NULL, ReportName NVARCHAR(256) NULL, SeverityBefore NVARCHAR(30) NULL, SeverityAfter NVARCHAR(30) NULL,
                   RiskBefore FLOAT NULL, RiskAfter FLOAT NULL, RiskDelta FLOAT NULL, TierBefore NVARCHAR(12) NULL, TierAfter NVARCHAR(12) NULL);
 {FCINSERTS}
+-- SI:RETURNED a finding the collection before did not report and an earlier one did is 'returned', not 'new'. Known from the 'gone'
+-- rows of the last 30 collections up to A, and from the collection before A while A's own comparison is not stored yet. What
+-- can't be known stays 'new'
+IF EXISTS (SELECT 1 FROM #fc WHERE Change = N'new')
+BEGIN
+    DECLARE @P INT = (SELECT pa.CollectionId FROM sidata.Collection AS a0 CROSS APPLY ({PREVA}) AS pa WHERE a0.CollectionId = @A);
+    CREATE TABLE #rk (K BINARY(32) NOT NULL);
+    INSERT #rk (K)
+    SELECT DISTINCT CONVERT(binary(32), HASHBYTES('SHA2_256', UPPER(RTRIM(h.ChangeKey)))) FROM sidata.FindingChange AS h
+    WHERE h.Change = N'gone' AND h.CollectionId IN (SELECT TOP (30) e.CollectionId FROM sidata.Collection AS e JOIN sidata.Collection AS a1 ON a1.CollectionId = @A WHERE e.CollectionTime <= a1.CollectionTime ORDER BY e.CollectionTime DESC);
+    IF @P IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sidata.ChangeState AS cs WHERE cs.CollectionId = @A AND cs.PrevCollectionId = @P)
+        INSERT #rk (K)
+        SELECT DISTINCT CONVERT(binary(32), HASHBYTES('SHA2_256', UPPER(RTRIM(CONCAT(COALESCE(f.AssetKey, N'name:' + LOWER(COALESCE(f.AssetName, N''))), N'|', COALESCE(f.Cve, f.ConfigurationId, f.Title, N''), N'|', COALESCE(f.ReportName, N''))))))
+        FROM sidata.Finding AS f WHERE f.CollectionId = @P;
+    CREATE CLUSTERED INDEX cx ON #rk (K);
+    UPDATE c SET Change = N'returned' FROM #fc AS c WHERE c.Change = N'new' AND EXISTS (SELECT 1 FROM #rk AS r WHERE r.K = CONVERT(binary(32), HASHBYTES('SHA2_256', UPPER(RTRIM(c.ChangeKey)))));
+END
+-- SI:RETURNED end
 -- one row per CI and side, both variants (#1334: the risk totals summed EXACTLY, decimal(38,10) -- the same bits in whatever order SQL adds)
 CREATE TABLE #a (Side TINYINT NOT NULL, AssetKey NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, AssetName NVARCHAR(400) NULL, Findings BIGINT NOT NULL, TotalRisk FLOAT NULL, Tier TINYINT NULL,
                  cFindings BIGINT NOT NULL, cAssetName NVARCHAR(400) NULL, cTotalRisk FLOAT NULL, cTier TINYINT NULL, HasAn BIT NOT NULL);
@@ -308,7 +326,7 @@ DELETE FROM sidata.ChangeState WHERE CollectionId = @CollectionId;
 INSERT sidata.ChangeState (CollectionId, PrevCollectionId, BuiltAt, FindingRows, AssetRows) VALUES (@CollectionId, @A, SYSUTCDATETIME(), @rows, @assets);
 COMMIT;
 SELECT @rows;
-'@).Replace('{PREV}', $prev).Replace('{FCINSERTS}', ($fcInsert -join "`n")).Replace('{ACINSERTS}', ($acInsert -join "`n"))
+'@).Replace('{PREV}', $prev).Replace('{PREVA}', (Get-SIDataChangePrevSql -Of 'a0')).Replace('{FCINSERTS}', ($fcInsert -join "`n")).Replace('{ACINSERTS}', ($acInsert -join "`n"))
     $text = $text.Replace('{KINSERTS}', ($kInsert -join "`n").TrimEnd()).Replace('{KUINSERTS}', ($kuInsert -join "`n").TrimEnd()).Replace('{AINSERTS}', ($aInsert -join "`n").TrimEnd()).Replace('{AUINSERTS}', ($auInsert -join "`n").TrimEnd())
     $text = $text.Replace('{SAHEAD}', $saHead).Replace('{SAAND}', $saAnd)
     if (-not $Scoped) { return $text }
@@ -371,7 +389,7 @@ INSERT #n SELECT Counted, N'assets', Change, COUNT_BIG(*) FROM #ac GROUP BY Coun
 SELECT Counted, What, Change, SUM(N) AS N INTO #t FROM #n GROUP BY Counted, What, Change;
 INSERT #t (Counted, What, Change, N)
 SELECT v.Counted, N'findings', N'unchanged',
-       CASE WHEN v.Counted = 0 THEN @nb ELSE @nbc END - ISNULL((SELECT SUM(t.N) FROM #t AS t WHERE t.Counted = v.Counted AND t.What = N'findings' AND t.Change IN (N'new', N'changed')), 0)
+       CASE WHEN v.Counted = 0 THEN @nb ELSE @nbc END - ISNULL((SELECT SUM(t.N) FROM #t AS t WHERE t.Counted = v.Counted AND t.What = N'findings' AND t.Change IN (N'new', N'returned', N'changed')), 0)
 FROM (VALUES (CONVERT(bit, 0)), (CONVERT(bit, 1))) AS v (Counted);
 IF EXISTS (SELECT 1 FROM #t WHERE N < 0) THROW 50001, N'the stored comparison''s counts do not add up for the merged assets -- nothing was written', 1;
 DELETE FROM sidata.ChangeCount WHERE CollectionId = @CollectionId;
@@ -498,14 +516,14 @@ FROM (SELECT k.ReportName AS R, CASE WHEN k.Side = 0 THEN k.N ELSE 0 END AS a0, 
              CASE WHEN k.Side = 0 THEN k.NC ELSE 0 END AS a1, CASE WHEN k.Side = 1 THEN k.NC ELSE 0 END AS b1 FROM #kr AS k
       UNION ALL
       SELECT ISNULL(c.ReportName, N'') COLLATE DATABASE_DEFAULT,
-             CASE WHEN c.Counted = 0 AND c.Change <> N'new' THEN -1 ELSE 0 END, CASE WHEN c.Counted = 0 AND c.Change <> N'gone' THEN -1 ELSE 0 END,
-             CASE WHEN c.Counted = 1 AND c.Change <> N'new' THEN -1 ELSE 0 END, CASE WHEN c.Counted = 1 AND c.Change <> N'gone' THEN -1 ELSE 0 END FROM #fc AS c) AS x
+             CASE WHEN c.Counted = 0 AND c.Change NOT IN (N'new', N'returned') THEN -1 ELSE 0 END, CASE WHEN c.Counted = 0 AND c.Change <> N'gone' THEN -1 ELSE 0 END,
+             CASE WHEN c.Counted = 1 AND c.Change NOT IN (N'new', N'returned') THEN -1 ELSE 0 END, CASE WHEN c.Counted = 1 AND c.Change <> N'gone' THEN -1 ELSE 0 END FROM #fc AS c) AS x
 GROUP BY x.R;
 IF EXISTS (SELECT 1 FROM #ck WHERE a0 <> b0 OR a1 <> b1) THROW 50003, N'What changed from the changed keys: the key totals per report of the two collections do not agree -- nothing was written', 1;
 CREATE TABLE #cf (Counted BIT NOT NULL, Change NVARCHAR(16) COLLATE DATABASE_DEFAULT NOT NULL, N BIGINT NOT NULL);
 INSERT #cf (Counted, Change, N) SELECT Counted, Change, COUNT_BIG(*) FROM #fc WHERE Change <> N'unchanged' GROUP BY Counted, Change;
 INSERT #cf (Counted, Change, N)
-SELECT v.Counted, N'unchanged', v.N - ISNULL((SELECT SUM(q.N) FROM #cf AS q WHERE q.Counted = v.Counted AND q.Change IN (N'new', N'changed')), 0)
+SELECT v.Counted, N'unchanged', v.N - ISNULL((SELECT SUM(q.N) FROM #cf AS q WHERE q.Counted = v.Counted AND q.Change IN (N'new', N'returned', N'changed')), 0)
 FROM (VALUES (CONVERT(bit, 0), @nb), (CONVERT(bit, 1), @nbc)) AS v (Counted, N);
 IF EXISTS (SELECT 1 FROM #cf WHERE N < 0) THROW 50001, N'What changed from the changed keys: the counts do not add up -- nothing was written', 1;
 DELETE FROM #cf WHERE N = 0;

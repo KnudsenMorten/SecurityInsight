@@ -108,6 +108,7 @@ public sealed class DataQualityModel : DataViewPageModel
         {
             _log.LogWarning(ex, "data quality: the fingerprint could not be read");
             Error = "The data-quality runs could not be read: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

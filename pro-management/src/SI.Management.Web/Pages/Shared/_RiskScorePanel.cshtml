@@ -15,7 +15,7 @@
         <h2 class="rs-cap" id="h-rs">By domain and severity &middot; <span data-rs-view>@m.ViewName</span></h2>
         @if (!show)
         {
-            <p class="rs-empty" data-rs-empty>No domain figures yet. They appear after the next Risk Analysis run and the data sync that follows it.</p>
+            <p class="rs-empty" data-rs-empty>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or("No domain figures yet. They appear after the next Risk Analysis run and the data sync that follows it."))</p>
         }
         else
         {
@@ -35,11 +35,11 @@
             </div>
             @if (m.Pending)
             {
-                <p class="rs-note" data-rs-note data-rs-pending>@m.ViewName: @RiskScorePanel.PendingNote</p>
+                <p class="rs-note" data-rs-note data-rs-pending>@m.ViewName: @SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(RiskScorePanel.PendingNote))</p>
             }
             else
             {
-                <p class="rs-note" data-rs-note>@m.ViewName: counts @m.Counts@if (m.FromKpi) { <text> (the Risk Analysis table of the run; the per-view counts come with the next data sync)</text> } &middot; @m.Grain report, run @if (m.GeneratedAt is { } g) { @Fmt.Time(g) }</p>
+                <p class="rs-note" data-rs-note>@m.ViewName: counts @m.Counts@if (m.FromKpi) { <text> (the Risk Analysis table of the run@(SI.Management.Web.Collection.HeldRun.Now is null ? "; the per-view counts come with the next data sync" : ""))</text> } &middot; @m.Grain report, run @if (m.GeneratedAt is { } g) { @Fmt.Time(g) }</p>
             }
         }
     </div>

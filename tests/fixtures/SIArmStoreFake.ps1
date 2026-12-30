@@ -58,6 +58,7 @@ $global:SIArmStoreFake = {
     switch ($Method) {
         'GET' {
             if ($S.Items.Contains($key)) { return (ConvertTo-SIArmStoreObject $S.Items[$key]) }
+            if ($key -match '^/subscriptions/[^/]+$') { return [pscustomobject]@{ subscriptionId = ($key -split '/')[2]; tenantId = 'tenant-of-the-fake' } }
             $kids = @($S.Items.Keys | Where-Object { $_.StartsWith($key + '/') -and ($_.Substring($key.Length + 1) -notmatch '/') })
             $m = [regex]::Match($key, '^/subscriptions/([^/]+)/providers/(.+)$')
             if (-not $kids.Count -and $m.Success) {
@@ -173,7 +174,7 @@ $global:SIArmStoreGraph = {
     }
     if ($Method -eq 'GET' -and $Uri -match "servicePrincipals\?.*appId eq '([^']+)'") {
         $sp = $global:SIArmStore.ServicePrincipals[$Matches[1]]
-        return [pscustomobject]@{ value = @($(if ($sp) { [pscustomobject]@{ id = $sp; displayName = 'Invardia Support' } })) }
+        return [pscustomobject]@{ value = @($(if ($sp) { [pscustomobject]@{ id = $sp; displayName = 'Invardia Support'; appOwnerOrganizationId = 'tenant-of-the-fake'; tags = @('InvardiaSupport') } })) }
     }
     if ($Method -eq 'GET' -and $Uri -match "applications\?.*appId eq '([^']+)'") { $a = @($G.Values | Where-Object { $_.appId -eq $Matches[1] }); return [pscustomobject]@{ value = @($a | ForEach-Object { ConvertTo-SIArmStoreObject $_ }) } }
     if ($Uri -match '/applications/([^/?]+)') {

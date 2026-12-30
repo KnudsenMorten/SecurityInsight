@@ -3,7 +3,8 @@
     screen. ONE partial. _Layout includes it for every Security posture and Management view listed below; any other
     view gets it by including it itself:  <partial name="_ChatPanel" />  (optionally ViewData["ChatView"] = "my-view").
     It renders at most once per request, only for Admin / Viewer (never Wallboard, never a one-page link session), and
-    never on the full Chat page. The context travels as structured JSON in a data attribute -- never as page HTML.
+    never on the full Chat page -- and not while the chat is not set up: a button that can answer nothing only covers the
+    page (the full Chat page says how to set it up). The context travels as structured JSON in a data attribute -- never as page HTML.
 *@
 @using System.Text.Json
 @{
@@ -32,6 +33,7 @@
     var show = view is not null
         && !route.Equals("/Chat", StringComparison.OrdinalIgnoreCase) && !route.Equals("/Wallboard", StringComparison.OrdinalIgnoreCase)
         && User.IsReader()
+        && Context.RequestServices.GetService(typeof(SI.Management.Core.IChatService)) is not SI.Management.Web.Estate.NotConfiguredChatService
         && !Context.Items.ContainsKey(Rendered);
     ChatPageContext? pageContext = null;
     if (show)

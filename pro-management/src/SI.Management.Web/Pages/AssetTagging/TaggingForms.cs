@@ -13,11 +13,13 @@ namespace SI.Management.Web.Pages.AssetTagging;
 /// </summary>
 public sealed partial class TagFormModel
 {
-    public string Stem { get; set; } = "";
+    // a field sent empty arrives as null (the framework's form binding): kept as "", so the page says what is missing
+    private string _stem = "", _marker = "tier2", _mode = "Prod", _queryEngine = "DefenderGraph";
+    public string Stem { get => _stem; set => _stem = value ?? ""; }
     /// tier0 .. tier3 | excluded
-    public string Marker { get; set; } = "tier2";
-    public string Mode { get; set; } = "Prod";
-    public string QueryEngine { get; set; } = "DefenderGraph";
+    public string Marker { get => _marker; set => _marker = value ?? ""; }
+    public string Mode { get => _mode; set => _mode = value ?? ""; }
+    public string QueryEngine { get => _queryEngine; set => _queryEngine = value ?? ""; }
     public string? Gate { get; set; }
     public bool NamePatterns { get; set; }
     public string? Description { get; set; }

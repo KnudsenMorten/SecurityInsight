@@ -14,6 +14,7 @@
     The real-SQL part skips, saying so, without SI_TEST_LOCALSQL. PS 5.1 and 7.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL) -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type])
 }

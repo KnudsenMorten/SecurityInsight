@@ -99,14 +99,23 @@ public sealed class ConfigRevertHandler : IStagedChangeHandler
         var w = WriteOf(change, out var e);
         if (w is null || e is null) return new ChangePreview(change, "", "", new[] { "this change cannot be read any more -- discard it" }, Array.Empty<string>());
         var problems = new List<string>(); var warnings = new List<string>();
-        if (!e.Undo) problems.Add($"{e.Label} cannot be undone or restored: {e.NoUndoWhy}");
+        if (await _applier.WhyNotAsync(w, ct) is { } no) problems.Add(no);
         var cur = await _applier.CurrentAsync(e.Name, w.Record, ct);
         if (!string.Equals(cur.ContentSql, w.ExpectedContent, StringComparison.Ordinal))
             problems.Add("this record changed since the change was staged -- discard it and stage it again from the commit history or the backup");
         if (change.Get("approvalId") is { Length: > 0 }) warnings.Add("Approved by you as the second SuperAdmin: committing it records the requester as the one who initiated it and you as the approver.");
         var after = w.Op == "Remove" ? "(taken out of force)" : Describe(e, w.Record);
-        return new ChangePreview(change, Describe(e, cur.Record), after, problems, warnings);
+        return new ChangePreview(change, Describe(e, cur.Record), after, problems, warnings) { AsksSecondYes = SecondYesOf(w, cur.Record) };
     }
+
+    /// An undo, a restore or an import that switches ALL safety checks off asks what the pages of the settings ask.
+    private static string? SecondYesOf(ConfigWrite w, JsonObject? now) =>
+        w.Entity == "setting" && w.Op != "Remove"
+        && SI.Management.Web.Guards.GuardSwitches.SwitchesAllOff(ConfigEntities.Text(w.Record["Name"]) ?? "", ConfigEntities.Text(now?["ValueJson"]), ConfigEntities.Text(w.Record["ValueJson"]))
+            ? "This switches every safety check off: nothing holds or stops a step any more when something looks wrong." : null;
+
+    public async Task<string?> AsksSecondYesAsync(StagedChange change, CancellationToken ct) =>
+        WriteOf(change, out var e) is { } w && e is not null && e.Name == "setting" ? SecondYesOf(w, (await _applier.CurrentAsync(e.Name, w.Record, ct)).Record) : null;
 
     public async Task<WriteResult> CommitAsync(StagedChange change, string by, CancellationToken ct)
     {
@@ -115,9 +124,11 @@ public sealed class ConfigRevertHandler : IStagedChangeHandler
         string? initiatedBy = null, approvedBy = null;
         if (long.TryParse(change.Get("approvalId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var approvalId) && approvalId > 0)
         {
-            // CONFIG-1.5: the approval must be approved, by the committer, and not by the requester
+            // CONFIG-1.5: the approval must be approved, and by the committer. That the approver is another person than the
+            // requester was proven by the account's object id when it was approved (ConfigApproval.MayApprove)
             var a = _approvals is null ? null : await _approvals.FindAsync(approvalId, ct);
-            if (a is null || a.State != "approved" || !string.Equals(a.DecidedBy, by, StringComparison.OrdinalIgnoreCase) || string.Equals(a.RequestedBy, by, StringComparison.OrdinalIgnoreCase))
+            if (a is null || a.State != "approved" || !string.Equals(a.DecidedBy, by, StringComparison.OrdinalIgnoreCase)
+                || (a.RequestedByObjectId is null && string.Equals(a.RequestedBy, by, StringComparison.OrdinalIgnoreCase)))
                 return new WriteResult(WriteStatus.Refused, "this restore needs a second SuperAdmin's approval, and only the approver commits it");
             initiatedBy = a.RequestedBy; approvedBy = by;
         }

@@ -8,12 +8,13 @@
       LIFECYCLE   sidata.CiFindingState, one row per (owner, finding key) -- owner = the CI, or 'asset:<id>' when no CI holds
                   the finding: first detected, last seen, open | reopened | closed, close reason. A finding seen again after a
                   close is REOPENED (counted). A finding absent from SI_VulnSync_CloseAfterRuns (default 2) COMPLETE Risk
-                  Analysis runs in a row closes: asset_retired (its CI is retired), no_longer_monitored (its CI is not seen /
-                  gone from the database), rekeyed (a finding under an asset key that this collection reports under a CI
+                  Analysis runs in a row closes: asset_retired (its CI is retired), no_longer_monitored (its CI is gone
+                  from the database; while a CI is only not seen its findings stay open), left out by ... (the customer's own list or
+                  rule leaves it out, SI-LeftOut.ps1), rekeyed (a finding under an asset key that this collection reports under a CI
                   instead -- proven by the stored findings: the CI's finding names the same asset id and finding key; a
                   change of key, not a fix; an empty CI id counts as none), report changed (#690 (34): a report that found it asks something else now -- its
                   query fingerprint, sidata.RaReportStatus QueryHash, differs from the one at the finding's last sighting, or
-                  the report is no longer run -- so its absence says nothing about a fix) or remediated. An INCOMPLETE run (or one whose completeness cannot be shown) changes
+                  the report is no longer run -- so its absence says nothing about a fix; or it only said "not known" and was read since) or remediated. An INCOMPLETE run (or one whose completeness cannot be shown) changes
                   nothing -- unknown never closes (the vulnerability loop's rule, Test-SIVulnSnapshotComplete). The same
                   collection twice is processed once (sidata.CiBuildState FindingStateSnapshot).
       TREND       sidata.CiDaily of today: open findings by severity and the risk-factor count (the new columns; a database
@@ -287,6 +288,38 @@ IF @complete = N'1' AND OBJECT_ID('sidata.CiFinding') IS NOT NULL
     JOIN #lcf f ON f.OwnerKey = cf.CiId AND f.FindingKey = cf.FindingKey
     WHERE s.State <> N'closed' AND s.OwnerKey LIKE N'asset:%' AND NULLIF(s.CiId, N'') IS NULL/*R:s.OwnerKey*/
       AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey);
+-- THE SAME PROOF BY THE CI'S OWN LINKS: a finding that has its CI does not keep the asset id (sidata.CiFinding.AssetId is empty,
+-- and holds 400 characters at most), but the CI is linked to that id -- with and without SI's id prefixes
+IF @complete = N'1' AND OBJECT_ID('sidata.CiLink') IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
+BEGIN
+    INSERT #rk (OwnerKey, FindingKey)
+    SELECT DISTINCT s.OwnerKey, s.FindingKey
+    FROM sidata.CiFindingState s
+    CROSS APPLY (SELECT LOWER(SUBSTRING(s.OwnerKey, 7, 450)) AS a) a0
+    CROSS APPLY (VALUES (a0.a), (CASE WHEN CHARINDEX(N':', a0.a) > 0 THEN SUBSTRING(a0.a, CHARINDEX(N':', a0.a) + 1, 450) END),
+                        (CASE WHEN a0.a LIKE N'eg:az:%' THEN SUBSTRING(a0.a, 7, 450) WHEN a0.a LIKE N'eg:dev:%' THEN SUBSTRING(a0.a, 8, 450) END)) k (Id)
+    JOIN sidata.CiLink l ON l.NativeId = k.Id
+    JOIN #lcf f ON f.OwnerKey = l.CiId AND f.FindingKey = s.FindingKey
+    WHERE s.State <> N'closed' AND s.OwnerKey LIKE N'asset:%' AND LEN(s.OwnerKey) < 450 AND NULLIF(s.CiId, N'') IS NULL AND k.Id <> N''/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #rk r WHERE r.OwnerKey = s.OwnerKey AND r.FindingKey = s.FindingKey);
+    -- an owner key of 406 characters (a stored finding keeps 400 of its asset id) or 450 is the beginning of a longer id: the link holds that id, or its fingerprint
+    -- (SI-RecordSql.ps1 Get-SIRecordStoredKey) and the record's document the whole one (looked for only when there is such a key)
+    IF EXISTS (SELECT 1 FROM sidata.CiFindingState s WHERE s.State <> N'closed' AND s.OwnerKey LIKE N'asset:%' AND LEN(s.OwnerKey) IN (406, 450)/*R:s.OwnerKey*/)
+    INSERT #rk (OwnerKey, FindingKey)
+    SELECT DISTINCT s.OwnerKey, s.FindingKey
+    FROM sidata.CiFindingState s
+    CROSS APPLY (SELECT LOWER(SUBSTRING(s.OwnerKey, 7, 450)) AS a) a0
+    CROSS APPLY (SELECT CASE WHEN a0.a LIKE N'eg:az:%' THEN SUBSTRING(a0.a, 7, 450) WHEN a0.a LIKE N'az:%' THEN SUBSTRING(a0.a, 4, 450) ELSE a0.a END AS Id) k
+    JOIN sidata.CiLink l ON l.NativeId LIKE N'sha256:%' OR (l.NativeId >= k.Id AND LEFT(l.NativeId, LEN(k.Id)) = k.Id)
+    JOIN #lcf f ON f.OwnerKey = l.CiId AND f.FindingKey = s.FindingKey
+    LEFT JOIN sidata.CiRecord r ON l.NativeId LIKE N'sha256:%' AND r.RecordKey = l.Provider + N':' + l.NativeId
+    CROSS APPLY (SELECT CASE WHEN l.NativeId NOT LIKE N'sha256:%' THEN LOWER(l.NativeId) WHEN ISJSON(r.DocJson) = 1 THEN LOWER(JSON_VALUE(r.DocJson, '$.si_record_key')) END AS Id) w
+    WHERE s.State <> N'closed' AND s.OwnerKey LIKE N'asset:%' AND LEN(s.OwnerKey) IN (406, 450) AND NULLIF(s.CiId, N'') IS NULL/*R:s.OwnerKey*/
+      AND LEFT(CASE WHEN l.NativeId LIKE N'sha256:%' THEN SUBSTRING(w.Id, CHARINDEX(N':', w.Id) + 1, 4000) ELSE w.Id END, LEN(k.Id)) = k.Id
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #rk y WHERE y.OwnerKey = s.OwnerKey AND y.FindingKey = s.FindingKey);
+END
 -- A SPLIT IS NOT A FIX: an open finding on a CI that was split, last seen before the split and absent since, moved with its
 -- record to the CI that was split off -- 'rekeyed', never 'remediated'. A finding seen after the split stays that CI's own.
 IF @complete = N'1' AND OBJECT_ID('sidata.CiSplit') IS NOT NULL
@@ -297,6 +330,101 @@ IF @complete = N'1' AND OBJECT_ID('sidata.CiSplit') IS NOT NULL
     WHERE s.State <> N'closed' AND s.LastSeen <= sp.SplitAt/*R:s.OwnerKey*/
       AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
       AND NOT EXISTS (SELECT 1 FROM #rk k WHERE k.OwnerKey = s.OwnerKey AND k.FindingKey = s.FindingKey);
+-- THE SAME WEAKNESS UNDER ITS OTHER KEY: two reports found it and one of them was stored as proof on the other's finding
+-- (sidata.FindingEvidence of the collection it was last seen in). When this collection still holds the one that was proof, the
+-- weakness is still there -- 'rekeyed', never 'remediated'. Only the findings that would close now are looked up.
+IF @complete = N'1' AND OBJECT_ID('sidata.FindingEvidence') IS NOT NULL AND OBJECT_ID('sidata.Collection') IS NOT NULL
+    INSERT #rk (OwnerKey, FindingKey)
+    SELECT DISTINCT s.OwnerKey, s.FindingKey
+    FROM sidata.CiFindingState s
+    JOIN sidata.Collection k ON k.CollectionTime BETWEEN DATEADD(second, -5, s.LastSeen) AND DATEADD(second, 5, s.LastSeen)
+    JOIN sidata.FindingEvidence e ON e.CollectionId = k.CollectionId AND e.CanonicalKey = CONCAT(s.CiId, N'|', s.FindingKey)
+    JOIN #lcf f ON f.OwnerKey = s.OwnerKey AND f.FindingKey = SUBSTRING(e.OwnKey, LEN(s.CiId) + 2, 256)
+    WHERE s.State <> N'closed' AND NULLIF(s.CiId, N'') IS NOT NULL AND s.AbsentRuns + 1 >= @after/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #rk r WHERE r.OwnerKey = s.OwnerKey AND r.FindingKey = s.FindingKey);
+-- HANDED TO ANOTHER REPORT IS NOT A FIX: the graph report (its findings are named by their title) leaves out what the Defender
+-- report tells (RA-ReportHandoff.ps1). When this collection holds the same advice, by title, on the same asset from the Defender
+-- report, it still stands -- 'rekeyed', never 'remediated'. Only the findings that would close now are looked up.
+IF @complete = N'1' AND OBJECT_ID('sidata.CiFinding') IS NOT NULL
+    INSERT #rk (OwnerKey, FindingKey)
+    SELECT DISTINCT s.OwnerKey, s.FindingKey
+    FROM sidata.CiFindingState s
+    JOIN #lcf f ON f.OwnerKey = s.OwnerKey AND f.DetectedBy LIKE N'%Azure[_]DefenderRecommendations%'
+    JOIN sidata.CiFinding cf ON cf.CiId = f.CiId AND cf.FindingKey = f.FindingKey AND LEFT(LOWER(LTRIM(RTRIM(cf.Title))), 256) = s.FindingKey
+    WHERE s.State <> N'closed' AND s.DetectedBy LIKE N'%Azure[_]Recommendations%' AND s.AbsentRuns + 1 >= @after/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #rk r WHERE r.OwnerKey = s.OwnerKey AND r.FindingKey = s.FindingKey);
+-- LEFT OUT IS NOT SOLVED: what the customer's own list or rule left out of the report that found it (sidata.RaLeftOut, written by
+-- Risk Analysis) closes as 'left out by ...', never as 'remediated'. Only the findings that would close now are looked up.
+IF OBJECT_ID('tempdb..#lo') IS NOT NULL DROP TABLE #lo;
+CREATE TABLE #lo (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, LeftOutBy NVARCHAR(100) COLLATE DATABASE_DEFAULT NOT NULL, PRIMARY KEY (OwnerKey, FindingKey));
+IF @complete = N'1' AND OBJECT_ID('sidata.RaLeftOut') IS NOT NULL
+    INSERT #lo (OwnerKey, FindingKey, LeftOutBy)
+    SELECT s.OwnerKey, s.FindingKey, MIN(l.LeftOutBy)
+    FROM sidata.CiFindingState s
+    JOIN sidata.RaLeftOut l ON l.FindingKey = s.FindingKey AND l.CiId IN (N'', ISNULL(s.CiId, N''))
+         AND CHARINDEX(N';' + REPLACE(l.ReportName, N' ', N'') + N';', N';' + REPLACE(ISNULL(s.DetectedBy, N''), N' ', N'') + N';') > 0
+    WHERE s.State <> N'closed' AND s.AbsentRuns + 1 >= @after/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+    GROUP BY s.OwnerKey, s.FindingKey;
+-- a setting that filters the report names no finding: one last seen before the setting got this value, and gone since, may be left out by it
+-- (whether it is, the report can't say: the words on the finding say both). Not when another report found it too, one whose filters did
+-- not change: that one would still have it, so it is really gone
+IF @complete = N'1' AND OBJECT_ID('sidata.RaLeftOut') IS NOT NULL
+    INSERT #lo (OwnerKey, FindingKey, LeftOutBy)
+    SELECT s.OwnerKey, s.FindingKey, MIN(l.LeftOutBy)
+    FROM sidata.CiFindingState s
+    JOIN sidata.RaLeftOut l ON l.FindingKey LIKE N'*setting %' AND l.LeftOutBy NOT LIKE N'%(off)' AND s.LastSeen < l.CollectionTime
+         AND CHARINDEX(N';' + REPLACE(l.ReportName, N' ', N'') + N';', N';' + REPLACE(ISNULL(s.DetectedBy, N''), N' ', N'') + N';') > 0
+    WHERE s.State <> N'closed' AND s.AbsentRuns + 1 >= @after/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM STRING_SPLIT(REPLACE(REPLACE(ISNULL(s.DetectedBy, N''), N' ', N''), N',', N';'), N';') d WHERE d.value <> N''
+                      AND NOT EXISTS (SELECT 1 FROM sidata.RaLeftOut n WHERE n.FindingKey LIKE N'*setting %' AND n.LeftOutBy NOT LIKE N'%(off)' AND s.LastSeen < n.CollectionTime AND REPLACE(n.ReportName, N' ', N'') = d.value COLLATE DATABASE_DEFAULT))
+    GROUP BY s.OwnerKey, s.FindingKey;
+-- a tag on the asset, the list of excluded assets, or an exclusion in Defender leaves out the whole asset: none of its findings is solved by that.
+-- Asked at EVERY absence, not only at the one that closes: a night in which it is not known ('?') is no answer, so it never counts as an
+-- absence, and a finding that waited closes after the usual number of runs, counted from the first one that knew
+IF OBJECT_ID('tempdb..#loa') IS NOT NULL DROP TABLE #loa;
+IF OBJECT_ID('tempdb..#loh') IS NOT NULL DROP TABLE #loh;
+IF OBJECT_ID('tempdb..#lon') IS NOT NULL DROP TABLE #lon;
+CREATE TABLE #lon (CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Rep NVARCHAR(MAX) COLLATE DATABASE_DEFAULT NOT NULL);
+CREATE TABLE #loa (N INT IDENTITY(1, 1) NOT NULL PRIMARY KEY, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL,
+                   CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Rep NVARCHAR(MAX) COLLATE DATABASE_DEFAULT NOT NULL);
+IF @complete = N'1'
+    INSERT #loa (OwnerKey, FindingKey, CiId, Rep)
+    SELECT s.OwnerKey, s.FindingKey, s.CiId, N';' + REPLACE(ISNULL(s.DetectedBy, N''), N' ', N'') + N';'
+    FROM sidata.CiFindingState s
+    WHERE s.State <> N'closed' AND NULLIF(s.CiId, N'') IS NOT NULL/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      -- (a report without its whole result, and an asset that is not seen now, are held below)
+      AND NOT EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
+      AND NOT EXISTS (SELECT 1 FROM sidata.Ci c WHERE c.CiId = s.CiId AND c.Lifecycle = N'not_seen')
+      AND NOT EXISTS (SELECT 1 FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey);
+INSERT #lon (CiId, Rep) SELECT DISTINCT f.CiId, N';' + REPLACE(ISNULL(f.DetectedBy, N''), N' ', N'') + N';' FROM #lcf f WHERE f.CiId IN (SELECT a.CiId FROM #loa a);
+/*SI_LEFTOUT_ASSET*/
+-- ('?' = not known whether Defender excludes the computer: that finding stays as it is)
+INSERT #lo (OwnerKey, FindingKey, LeftOutBy) SELECT a.OwnerKey, a.FindingKey, MIN(h.LeftOutBy) FROM #loh h JOIN #loa a ON a.N = h.N GROUP BY a.OwnerKey, a.FindingKey;
+-- the findings that would close now and only said "not known" (SI-LeftOut.ps1): read since then is not solved
+IF OBJECT_ID('tempdb..#nra') IS NOT NULL DROP TABLE #nra;
+IF OBJECT_ID('tempdb..#nrh') IS NOT NULL DROP TABLE #nrh;
+CREATE TABLE #nra (N INT NOT NULL, OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL);
+INSERT #nra (N, OwnerKey, FindingKey) SELECT a.N, a.OwnerKey, a.FindingKey FROM #loa a JOIN sidata.CiFindingState s ON s.OwnerKey = a.OwnerKey AND s.FindingKey = a.FindingKey
+WHERE (a.OwnerKey = a.CiId OR a.OwnerKey LIKE N'asset:%') AND s.AbsentRuns + 1 >= @after;
+-- and those whose owner is no CI of ours (not in #loa, which is about the CI: their numbers go below zero)
+IF @complete = N'1'
+    INSERT #nra (N, OwnerKey, FindingKey)
+    SELECT -CONVERT(INT, ROW_NUMBER() OVER (ORDER BY s.OwnerKey, s.FindingKey)), s.OwnerKey, s.FindingKey
+    FROM sidata.CiFindingState s
+    WHERE s.State <> N'closed' AND s.OwnerKey LIKE N'asset:%' AND NULLIF(s.CiId, N'') IS NULL AND s.AbsentRuns + 1 >= @after/*R:s.OwnerKey*/
+      AND NOT EXISTS (SELECT 1 FROM #lcf x WHERE x.OwnerKey = s.OwnerKey AND x.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #rk r WHERE r.OwnerKey = s.OwnerKey AND r.FindingKey = s.FindingKey)
+      AND NOT EXISTS (SELECT 1 FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey);
+/*SI_NOT_READ*/
+IF OBJECT_ID('tempdb..#nrf') IS NOT NULL DROP TABLE #nrf;
+SELECT a.OwnerKey, a.FindingKey INTO #nrf FROM #nrh h JOIN #nra a ON a.N = h.N;
+DROP TABLE #loa; DROP TABLE #lon; DROP TABLE #loh; DROP TABLE #nra; DROP TABLE #nrh;
 BEGIN TRANSACTION;
 /*SI_EQUIVALENCE*/
 -- SEEN AGAIN, in two parts (the end state is the one update of before): the times this collection moves, on every finding
@@ -352,29 +480,44 @@ BEGIN
            ClosedAt = CASE WHEN s.AbsentRuns + 1 >= @after THEN @t ELSE s.ClosedAt END,
            CloseReason = CASE WHEN s.AbsentRuns + 1 < @after THEN s.CloseReason
                               WHEN NULLIF(s.CiId, N'') IS NOT NULL AND c.Lifecycle = N'retired' THEN ISNULL((SELECT r.Why FROM @ret r WHERE r.CiId = s.CiId), N'asset_retired')
-                              WHEN NULLIF(s.CiId, N'') IS NOT NULL AND (c.CiId IS NULL OR c.Lifecycle = N'not_seen') THEN N'no_longer_monitored'
+                              WHEN NULLIF(s.CiId, N'') IS NOT NULL AND c.CiId IS NULL THEN N'no_longer_monitored'
                               -- the same finding is reported under a CI now (proven above) -- a change of key, not a fix
                               WHEN EXISTS (SELECT 1 FROM #rk k WHERE k.OwnerKey = s.OwnerKey AND k.FindingKey = s.FindingKey) THEN N'rekeyed'
+                              -- the customer's own list or rule leaves it out -- not a fix
+                              WHEN EXISTS (SELECT 1 FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey)
+                                   THEN (SELECT CASE WHEN o.LeftOutBy LIKE N'the exclusion rule%' THEN N'left out by an exclusion rule' WHEN o.LeftOutBy LIKE N'the exclusion list%' THEN N'left out by the exclusion list' WHEN o.LeftOutBy LIKE N'the tag %' THEN N'left out by a tag' WHEN o.LeftOutBy = N'the exclusion of this computer in Defender' THEN N'left out by a Defender exclusion' ELSE N'left out by a setting' END
+                                         FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey)
                               -- #690 (34): it left because a report that found it changed (or was removed) -- not a fix
                               WHEN EXISTS (SELECT 1 FROM @rc g WHERE g.Seen = s.LastSeen
                                              AND CHARINDEX(N';' + REPLACE(g.Name, N' ', N'') + N';', N';' + REPLACE(ISNULL(s.DetectedBy, N''), N' ', N'') + N';') > 0) THEN N'report changed'
                               -- 2026-11-09: the device record that reported it was replaced -- not a fix
                               WHEN NULLIF(s.CiId, N'') IS NOT NULL AND EXISTS (SELECT 1 FROM @rpl p WHERE p.CiId = s.CiId) THEN N'report changed'
+                              -- it only said "not known", and it was read since then -- not a fix
+                              WHEN EXISTS (SELECT 1 FROM #nrf n WHERE n.OwnerKey = s.OwnerKey AND n.FindingKey = s.FindingKey) THEN N'report changed'
                               ELSE N'remediated' END
     FROM sidata.CiFindingState s LEFT JOIN sidata.Ci c ON c.CiId = s.CiId
     WHERE s.State <> N'closed'/*R:s.OwnerKey*//*ABS*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
       AND NOT EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
+      -- an asset that is not seen now was not looked at: its findings stay open, with the day they were last seen, until it is
+      -- seen again (then they are judged) or retired (then they close as that)
+      AND ISNULL(c.Lifecycle, N'') <> N'not_seen'
+      AND NOT EXISTS (SELECT 1 FROM #lo o WHERE o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey AND o.LeftOutBy = N'?')
       AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)/*SI_MDC_HOLD*/;
     SET @absent = @@ROWCOUNT;
+    -- which list or rule it is, in full (LeftOutBy; a database that does not have the column yet keeps the short reason)
+    IF EXISTS (SELECT 1 FROM #lo) AND COL_LENGTH('sidata.CiFindingState', 'LeftOutBy') IS NOT NULL
+        EXEC sp_executesql N'UPDATE s SET LeftOutBy = LEFT(N''left out by '' + o.LeftOutBy + CASE WHEN o.LeftOutBy LIKE N''the setting %'' THEN N'', or solved since then'' ELSE N'''' END, 200) FROM sidata.CiFindingState s JOIN #lo o ON o.OwnerKey = s.OwnerKey AND o.FindingKey = s.FindingKey WHERE s.State = N''closed'' AND s.ClosedAt = @t AND s.CloseReason LIKE N''left out by%'';', N'@t DATETIME2(3)', @t = @t;
     -- #533: absent findings of a disabled, left-out asset are FROZEN -- untouched above (no count, no close)
     SELECT @frozen = COUNT(*) FROM sidata.CiFindingState s
     WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
       AND EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey);
-    -- per report: so are the absent findings of a report this run could not complete (counted once)
+    -- per report: so are the absent findings of a report this run could not complete, and those of an asset not seen now (counted once)
     SET @frozen = @frozen + (SELECT COUNT(*) FROM sidata.CiFindingState s
         WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
           AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)
-          AND EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0));
+          AND (EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
+               OR EXISTS (SELECT 1 FROM sidata.Ci c WHERE c.CiId = s.CiId AND c.Lifecycle = N'not_seen')));
+    SET @frozen = @frozen + (SELECT COUNT(*) FROM #lo o WHERE o.LeftOutBy = N'?' AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = o.OwnerKey));
 /*SI_MDC_COUNT*/
     -- (2026-12-03) the closes of this collection and how many of them were a change of key, in ONE read (IX_CiFindingState_Closed:
     -- a seek on the closed state and this time, the reason carried) -- the same two numbers as the two counts before
@@ -405,6 +548,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (v.Name, v.Value);/*}SNAP*/
 COMMIT TRANSACTION;
 DROP TABLE #lcf;
 DROP TABLE #rk;
+DROP TABLE #lo;
 DROP TABLE #rcs;
 SELECT @opened AS Opened, @seen AS Seen, @reopened AS Reopened, @closed AS Closed, @absent AS Absent, @frozen AS Frozen, 0 AS Skipped, N'' AS Note, @carried AS Carried, 0 AS Repaired,
        @retiredClosed AS RetiredClosed, (SELECT COUNT(*) FROM @reo WHERE WasReason = N'asset_retired' OR WasReason LIKE N'asset deleted in %') AS Reactivated, @rekeyed AS Rekeyed;
@@ -470,7 +614,8 @@ END
     # other caller of the ranged statement -- a range run again on its own -- computes them here, no parameter needed)
     $rcSeg = "    INSERT #rcs (ReportName, FromTime, LastTime, NextFrom, QueryHash)`n" + (Get-SIDataReportChangeSegmentSql) + ';'
     if ($Ranged) { $rcSeg = '/*RCJ{*/' + $rcSeg + '/*}RCJ*/' }
-    $out = $sql.Replace('/*SI_RC_SEGMENTS*/', $rcSeg).Replace('/*SI_RETIRED_ASSET_APPLY*/', (Get-SIDataRetiredAssetApplySql -Owner 'o.OwnerKey' -Alias 'ra').Trim())
+    if (-not (Get-Command -Name Get-SILeftOutAssetSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-LeftOut.ps1')) }
+    $out = $sql.Replace('/*SI_LEFTOUT_ASSET*/', (Get-SILeftOutAssetSql)).Replace('/*SI_NOT_READ*/', (Get-SINotReadFindingSql)).Replace('/*SI_RC_SEGMENTS*/', $rcSeg).Replace('/*SI_RETIRED_ASSET_APPLY*/', (Get-SIDataRetiredAssetApplySql -Owner 'o.OwnerKey' -Alias 'ra').Trim())
     $mdcHold = ''; $mdcCount = ''
     if ($WithMdcNotUsed) {
         $frFill += "`n" + (Get-SIDataMdcNotUsedDeclSql)
@@ -481,6 +626,7 @@ END
         WHERE s.State <> N'closed'/*R:s.OwnerKey*/ AND NOT EXISTS (SELECT 1 FROM #lcf f WHERE f.OwnerKey = s.OwnerKey AND f.FindingKey = s.FindingKey)
           AND NOT EXISTS (SELECT 1 FROM @fz z WHERE z.OwnerKey = s.OwnerKey)
           AND NOT EXISTS (SELECT 1 FROM @fr r WHERE s.DetectedBy IS NULL OR s.DetectedBy = N'' OR CHARINDEX(N';' + REPLACE(r.Name, N' ', N'') + N';', N';' + REPLACE(s.DetectedBy, N' ', N'') + N';') > 0)
+          AND NOT EXISTS (SELECT 1 FROM sidata.Ci c WHERE c.CiId = s.CiId AND c.Lifecycle = N'not_seen')
           AND $(Get-SIDataMdcHeldSql));
 "@
     }
@@ -540,6 +686,8 @@ ELSE
     $join = 'JOIN #lcf f ON f.OwnerKey = cf.CiId AND f.FindingKey = cf.FindingKey'
     if ($out.IndexOf($join) -lt 0) { throw 'the lifecycle statement is not in the shape its ranges are cut from' }
     $out = $out.Replace($join, "JOIN sidata.CiFindingLifecycleStage f ON f.Kind = N'f' AND f.OwnerKey = cf.CiId AND f.FindingKey = cf.FindingKey")
+    # ... and the same proof by the CI's links
+    $out = $out.Replace('JOIN #lcf f ON f.OwnerKey = l.CiId AND f.FindingKey = s.FindingKey', "JOIN sidata.CiFindingLifecycleStage f ON f.Kind = N'f' AND f.OwnerKey = l.CiId AND f.FindingKey = s.FindingKey")
     # 2026-11-07 THE RETIRED CIs OF THIS RANGE ONLY. The list of retired CIs (@ret, with the reason read from each CI's
     # document) was read in full by EVERY range: a scan of sidata.Ci and three JSON reads of every retired CI's document,
     # whatever the range's size -- at a large install about 8 s per range, 1,000+ ranges of one owner each. Every use of @ret
@@ -564,6 +712,8 @@ function Get-SIDataReportChangeSegmentSql {
         between two rows. A sighting X (+5 s) falls in exactly one segment (FromTime <= X < NextFrom); its newest row at or
         before X is in that segment, and it is within the 400 days of before exactly when the segment's LastTime is (inside a
         segment no gap is over 400 days) -- so the segment's fingerprint and name are the ones the per-sighting sort picked.
+        Only of a run in which the report was complete: a report that was not shows the findings of its last complete result
+        (the data sync carries them in), so they were found by the text of THAT run, not by the one of the run that failed.
         Columns: ReportName, FromTime, LastTime, NextFrom, QueryHash (aliases n, f, l, x, h with -Json).
     #>
     param([switch]$Json)
@@ -583,7 +733,7 @@ function Get-SIDataReportChangeSegmentSql {
                              LAG(r.ReportName) OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime) AS PN,
                              LAG(r.CollectionTime) OVER (PARTITION BY r.ReportName ORDER BY r.CollectionTime) AS PT
                       FROM sidata.RaReportStatus r
-                      WHERE r.Grain = N'Detailed' AND r.QueryHash IS NOT NULL AND r.CollectionTime < DATEADD(second, -5, @t)) a) b
+                      WHERE r.Grain = N'Detailed' AND r.QueryHash IS NOT NULL AND r.State <> N'NotComplete' AND r.CollectionTime < DATEADD(second, -5, @t)) a) b
           GROUP BY b.Grp, b.Seg) g
 "@
 }
@@ -624,12 +774,17 @@ function Get-SIDataMdcHeldSql {
         PURE. 3.1.85 (TRUST-1 point 9): the condition "this lifecycle row (s) is a Defender for Cloud finding of a subscription
         in @fm". Evaluated only on the rows the absence step already reads (open, absent from this collection) -- no read of
         its own: the CI's Azure link is a seek on sidata.CiLink's clustered key (CiId, ...), the 'asset:' owner key is read
-        as it is. A finding another report also found is held with it (its absence is not known either).
+        as it is. A finding another report also found is held with it (its absence is not known either). A link that holds the
+        fingerprint of a longer id (SI-RecordSql.ps1 Get-SIRecordStoredKey) does not say its subscription: the record's document
+        does, and when that cannot be read the subscription is not known -- the finding is held, never closed.
     #>
     # ONE parenthesised condition: it is used as 'AND NOT <this>' (NOT must cover all of it)
     "((ISNULL(s.DetectedBy, N'') LIKE N'%Azure[_]Recommendations[_]%' OR ISNULL(s.DetectedBy, N'') LIKE N'%Azure[_]DefenderRecommendations[_]%')" +
     " AND EXISTS (SELECT 1 FROM @fm m WHERE s.OwnerKey LIKE N'asset:/subscriptions/' + m.Sub + N'/%'" +
-    " OR EXISTS (SELECT 1 FROM sidata.CiLink l WHERE l.CiId = s.CiId AND l.NativeId LIKE N'/subscriptions/' + m.Sub + N'/%')))"
+    " OR EXISTS (SELECT 1 FROM sidata.CiLink l WHERE l.CiId = s.CiId AND l.NativeId LIKE N'/subscriptions/' + m.Sub + N'/%')" +
+    " OR EXISTS (SELECT 1 FROM sidata.CiLink l LEFT JOIN sidata.CiRecord lr ON lr.RecordKey = l.Provider + N':' + l.NativeId" +
+    " WHERE l.CiId = s.CiId AND l.Provider IN (N'azure', N'mdc') AND l.NativeId LIKE N'sha256:%'" +
+    " AND ISNULL(CASE WHEN ISJSON(lr.DocJson) = 1 THEN JSON_VALUE(lr.DocJson, '$.si_record_key') END, N':/subscriptions/' + m.Sub + N'/') LIKE N'%:/subscriptions/' + m.Sub + N'/%')))"
 }
 
 function Get-SIDataCiStagedFrozenOwnersSql {
@@ -929,6 +1084,23 @@ IF @last IS NULL SET @last = '19000101';
 CREATE TABLE #fz (OwnerKey NVARCHAR(450) NOT NULL PRIMARY KEY);
 INSERT #fz SELECT DISTINCT LEFT(z.k, 450) FROM OPENJSON(ISNULL(@dis, N'[]')) WITH (k NVARCHAR(MAX) '$') z WHERE z.k IS NOT NULL AND z.k <> N'';
 /*ownstage:#fz:@dis*/
+-- 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary') a state WITHOUT a CI
+-- reads its stored finding by asset id: N'asset:' + LOWER(AssetId) can use no index, so it was matched per state against
+-- every stored finding of its key. Now ONCE per statement (per range): the newest stored finding per (asset owner key,
+-- finding key) of the finding keys those states have, hash-joined -- the same candidates, the same newest one.
+-- Its CI too: Risk Analysis may have left a finding under its asset id while the data sync found the CI of that id -- the finding
+-- then stands at the CI, and the state gets the CI's owner and services as well.
+CREATE TABLE #am (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL,
+    FindingType NVARCHAR(32) COLLATE DATABASE_DEFAULT NULL, Title NVARCHAR(1000) COLLATE DATABASE_DEFAULT NULL, CiId NVARCHAR(64) COLLATE DATABASE_DEFAULT NULL, PRIMARY KEY (OwnerKey, FindingKey));
+INSERT #am (OwnerKey, FindingKey, FindingType, Title, CiId)
+SELECT x.OwnerKey, x.FindingKey, x.FindingType, x.Title, x.CiId
+FROM (SELECT N'asset:' + LOWER(cf.AssetId) AS OwnerKey, cf.FindingKey, cf.FindingType, cf.Title, NULLIF(cf.CiId, N'') AS CiId,
+             ROW_NUMBER() OVER (PARTITION BY N'asset:' + LOWER(cf.AssetId), cf.FindingKey ORDER BY cf.CollectionTime DESC, cf.CiFindingId DESC) AS rn
+      FROM sidata.CiFinding cf
+      WHERE cf.AssetId IS NOT NULL
+        AND cf.FindingKey IN (SELECT s.FindingKey FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND (s.State <> N'closed' OR s.ClosedAt >= @last)/*R:s.OwnerKey*/)) x
+WHERE x.rn = 1
+  AND EXISTS (SELECT 1 FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND s.OwnerKey = x.OwnerKey AND s.FindingKey = x.FindingKey/*R:s.OwnerKey*/);
 -- per CI once (not per finding): its owner, the services that own it, the criticality it inherits
 CREATE TABLE #o (CiId NVARCHAR(64) NOT NULL PRIMARY KEY, Owner NVARCHAR(256) NULL, OwnerSource NVARCHAR(16) NULL, ServiceKeys NVARCHAR(1000) NULL, ServiceCriticality NVARCHAR(64) NULL);
 INSERT #o (CiId, Owner, OwnerSource, ServiceCriticality)
@@ -939,25 +1111,11 @@ SELECT c.CiId,
             WHEN NULLIF(JSON_VALUE(c.DocJson, '$.si_owner'), N'') IS NOT NULL THEN N'ci' END,
        LEFT(JSON_VALUE(c.DocJson, '$.si_service_criticality'), 64)
 FROM sidata.Ci c
-WHERE ISJSON(c.DocJson) = 1 AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingState s WHERE s.CiId IS NOT NULL AND (s.State <> N'closed' OR s.ClosedAt >= @last)/*R:s.OwnerKey*/);
+WHERE ISJSON(c.DocJson) = 1 AND c.CiId IN (SELECT s.CiId FROM sidata.CiFindingState s WHERE s.CiId IS NOT NULL AND (s.State <> N'closed' OR s.ClosedAt >= @last)/*R:s.OwnerKey*/
+                                             UNION SELECT a.CiId FROM #am a WHERE a.CiId IS NOT NULL);
 IF OBJECT_ID('sidata.CiService') IS NOT NULL
     UPDATE o SET ServiceKeys = LEFT((SELECT STRING_AGG(CAST(cs.ServiceKey AS NVARCHAR(MAX)), N';') WITHIN GROUP (ORDER BY cs.ServiceKey) FROM sidata.CiService cs WHERE cs.CiId = o.CiId), 1000)
     FROM #o o;
--- 3.1.66 (moved on purpose 2026-12-01: owner 'are there more findings that kills time unneccassary') a state WITHOUT a CI
--- reads its stored finding by asset id: N'asset:' + LOWER(AssetId) can use no index, so it was matched per state against
--- every stored finding of its key. Now ONCE per statement (per range): the newest stored finding per (asset owner key,
--- finding key) of the finding keys those states have, hash-joined -- the same candidates, the same newest one.
-CREATE TABLE #am (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL, FindingKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL,
-    FindingType NVARCHAR(32) COLLATE DATABASE_DEFAULT NULL, Title NVARCHAR(1000) COLLATE DATABASE_DEFAULT NULL, PRIMARY KEY (OwnerKey, FindingKey));
-INSERT #am (OwnerKey, FindingKey, FindingType, Title)
-SELECT x.OwnerKey, x.FindingKey, x.FindingType, x.Title
-FROM (SELECT N'asset:' + LOWER(cf.AssetId) AS OwnerKey, cf.FindingKey, cf.FindingType, cf.Title,
-             ROW_NUMBER() OVER (PARTITION BY N'asset:' + LOWER(cf.AssetId), cf.FindingKey ORDER BY cf.CollectionTime DESC, cf.CiFindingId DESC) AS rn
-      FROM sidata.CiFinding cf
-      WHERE cf.AssetId IS NOT NULL
-        AND cf.FindingKey IN (SELECT s.FindingKey FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND (s.State <> N'closed' OR s.ClosedAt >= @last)/*R:s.OwnerKey*/)) x
-WHERE x.rn = 1
-  AND EXISTS (SELECT 1 FROM sidata.CiFindingState s WHERE s.CiId IS NULL AND s.OwnerKey = x.OwnerKey AND s.FindingKey = x.FindingKey/*R:s.OwnerKey*/);
 -- the new columns are written through dynamic SQL: this statement compiles on a database the updater has not updated yet
 EXEC sp_executesql N'
 UPDATE s SET
@@ -969,7 +1127,8 @@ UPDATE s SET
     Excluded = CASE WHEN s.State <> N''closed'' AND EXISTS (SELECT 1 FROM #fz z WHERE z.OwnerKey = s.OwnerKey) THEN 1 ELSE 0 END,
     ModelAt = SYSUTCDATETIME()
 FROM sidata.CiFindingState s
-LEFT JOIN #o o ON o.CiId = s.CiId
+LEFT JOIN #am ac ON s.CiId IS NULL AND ac.OwnerKey = s.OwnerKey AND ac.FindingKey = s.FindingKey
+LEFT JOIN #o o ON o.CiId = COALESCE(s.CiId, ac.CiId)
 -- #881 the two cases apart (the one OR made every state scan the findings per CI): a state of a CI seeks the clustered key
 -- (CiId, FindingKey) -- only a state without a CI reads by its asset id -- the same candidates, the same newest one
 OUTER APPLY (SELECT TOP (1) u.FindingType, u.Title FROM (
@@ -1371,6 +1530,34 @@ function Invoke-SIDataFindingStateRanged {
     [pscustomobject]$o
 }
 
+function Get-SIDataFindingLeftOutNameSql {
+    <# The open findings of an asset that a setting leaves out say WHICH setting (sidata.CiFindingState.LeftOutBy, read while
+       Excluded = 1): @scope = the owner keys outside the collection scope, @dis = every owner key that is left out (the rest are
+       disabled accounts and devices, @disname). Looked up by owner, written only where it differs, at most 20,000 rows a time. #>
+    @'
+SET NOCOUNT ON;
+IF COL_LENGTH('sidata.CiFindingState', 'LeftOutBy') IS NULL OR COL_LENGTH('sidata.CiFindingState', 'Excluded') IS NULL BEGIN SELECT 0; RETURN; END
+CREATE TABLE #ls (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #ls SELECT DISTINCT LEFT(z.k, 450) FROM OPENJSON(ISNULL(@scope, N'[]')) WITH (k NVARCHAR(MAX) '$') z WHERE z.k IS NOT NULL AND z.k <> N'';
+/*ownstage:#ls:@scope*/
+CREATE TABLE #ld (OwnerKey NVARCHAR(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+INSERT #ld SELECT DISTINCT LEFT(z.k, 450) FROM OPENJSON(ISNULL(@dis, N'[]')) WITH (k NVARCHAR(MAX) '$') z WHERE z.k IS NOT NULL AND z.k <> N'';
+/*ownstage:#ld:@dis*/
+DECLARE @n INT = 1, @all INT = 0;
+WHILE @n > 0
+BEGIN
+    EXEC sp_executesql N'
+UPDATE TOP (20000) s SET LeftOutBy = x.Name
+FROM #ld d JOIN sidata.CiFindingState s ON s.OwnerKey = d.OwnerKey
+CROSS APPLY (SELECT CASE WHEN EXISTS (SELECT 1 FROM #ls o WHERE o.OwnerKey = d.OwnerKey) THEN N''left out by the collection scope'' ELSE LEFT(@disname, 200) END AS Name) x
+WHERE s.State <> N''closed'' AND s.Excluded = 1 AND ISNULL(s.LeftOutBy, N'''') <> x.Name;
+SET @n = @@ROWCOUNT;', N'@disname NVARCHAR(200), @n INT OUTPUT', @disname = @disname, @n = @n OUTPUT;
+    SET @all += @n;
+END
+SELECT @all;
+'@.Replace('/*ownstage:#ls:@scope*/', (Get-SIDataCiOwnerStageFillSql -Table '#ls' -Column 'OwnerKey' -Param '@scope')).Replace('/*ownstage:#ld:@dis*/', (Get-SIDataCiOwnerStageFillSql -Table '#ld' -Column 'OwnerKey' -Param '@dis'))
+}
+
 function Invoke-SIDataFindingModel {
     <# 2026-10-29 The one finding model (Get-SIDataFindingModelSql): per OwnerKey range of the states on a real database (each
        range one command, written only where a value differs), the one statement otherwise. Answers ONE row: Updated,
@@ -1401,6 +1588,8 @@ function Invoke-SIDataCiLifecycle {
     param([Parameter(Mandatory)][scriptblock]$Invoke, [AllowEmptyCollection()][object[]]$Items = @(), $SnapshotTime, [bool]$Complete = $false, [scriptblock]$Log,
           # #533: owner keys of disabled assets left out by a setting (Get-SIDataDisabledOwnerKeys) -- their absent findings freeze
           [AllowEmptyCollection()][string[]]$DisabledOwners = @(),
+          # ... and which of them are left out by the collection scope (the others: disabled accounts and devices)
+          [AllowEmptyCollection()][string[]]$ScopeOwners = @(),
           # $false when the owners that are left out could not be read this run: the one-time repair of findings closed while
           # their asset was left out then waits for a run that knows them
           [bool]$OwnersKnown = $true,
@@ -1408,6 +1597,8 @@ function Invoke-SIDataCiLifecycle {
           # on a source that is on its last good collection (Get-SISourceDropoutOwners). Frozen exactly like the owners above,
           # but never part of the one-time repair (their earlier closes were real)
           [AllowEmptyCollection()][string[]]$SourceOwners = @(),
+          # ... and which source that is, with the time of its last good data (Get-SISourceDropoutText): the user reads it on the finding
+          [string]$SourceName = '',
           # per report: the reports this run could not complete (Test-SIDataFindingCollectionComplete's FrozenReports) -- the
           # absent findings they found freeze this run; everything else closes as usual
           [AllowEmptyCollection()][string[]]$FrozenReports = @(),
@@ -1491,6 +1682,17 @@ function Invoke-SIDataCiLifecycle {
                 $out.Answered = $true
                 foreach ($k in 'Opened', 'Seen', 'Reopened', 'Closed', 'Absent', 'Frozen', 'Carried', 'Repaired', 'RetiredClosed', 'Reactivated', 'Rekeyed') { $v = Get-SIItemValueOrNull $r $k; if ($null -ne $v -and $v -isnot [System.DBNull]) { $out[$k] = [int]$v } }
                 $out.Skipped = ([int](Get-SIItemValueOrNull $r 'Skipped')) -eq 1
+                # the computers of which it is not known whether Defender excludes them: named once a run, never a reason to stop
+                if (-not $out.Skipped -and $Complete -and (Get-Command -Name Get-SIDefenderExclusionHeldSql -ErrorAction SilentlyContinue)) {
+                    try {
+                        if ([string](& $Invoke (Get-SIDefenderExclusionCollectedSql) @{} 'scalar') -eq '0') {
+                            & $Log 'INFO' 'v3 model    : finding lifecycle -- Defender gives for none of the computers here whether it is excluded, so a finding that leaves the reports by an exclusion in Defender counts as solved (as before)'
+                        } else {
+                            $dl = Get-SIDefenderExclusionLine -Rows @(Get-SIDataSeamRows -Invoke $Invoke -Sql (Get-SIDefenderExclusionHeldSql) -Params @{})
+                            if ($dl) { & $Log 'WARN' ('v3 model    : finding lifecycle -- ' + $dl) }
+                        }
+                    } catch { & $Log 'INFO' ('v3 model    : finding lifecycle -- the computers of which it is not known whether Defender excludes them could not be named: {0}' -f $_.Exception.Message) }
+                }
             } else {
                 $out.Problem = 'the database gave no answer for this collection'
                 & $Log 'WARN' 'v3 model    : finding lifecycle -- the database gave no answer for this collection, so what was new, seen again or closed is not known this run. The findings are stored; it is read again on the next run.'
@@ -1503,6 +1705,22 @@ function Invoke-SIDataCiLifecycle {
         $fm = @(Invoke-SIDataFindingModel -Invoke $Invoke -Log $Log -Params @{ dis = (ConvertTo-SIDataCiOwnerParam -Stage $ownStage -Kind 'o' -Keys ([string[]]@($frozenOwners))); crit = [string]$sla.critical; high = [string]$sla.high
                                                           med = [string]$sla.medium; low = [string]$sla.low; exp = [string]$sla.exploited }) | Select-Object -First 1
         if ($fm -and [int](Get-SIItemValueOrNull $fm 'Skipped') -ne 1) { $out.ModelUpdated = [int](Get-SIItemValueOrNull $fm 'Updated'); $out.ModelExempted = [int](Get-SIItemValueOrNull $fm 'Exempted'); $out.ModelTickets = [int](Get-SIItemValueOrNull $fm 'Tickets') }
+        # which setting leaves the kept findings out: the user reads it on the finding
+        if (@($DisabledOwners | Where-Object { $_ }).Count) {
+            $ds = 'SI_DisabledAssets_RiskAnalysis'
+            if (Get-Command -Name Get-SIDisabledAssetPolicy -ErrorAction SilentlyContinue) { try { if ((Get-SIDisabledAssetPolicy).Effective.RiskAnalysis) { $ds = 'SI_DisabledAssets_StateActions' } } catch { } }
+            $null = & $Invoke (Get-SIDataFindingLeftOutNameSql) @{ scope = (ConvertTo-SIDataCiOwnerParam -Stage $ownStage -Kind 's' -Keys ([string[]]@($ScopeOwners))); dis = (ConvertTo-SIDataCiOwnerParam -Stage $ownStage -Kind 'r' -Keys ([string[]]@($DisabledOwners)))
+                                                                     disname = ('left out by the setting for disabled accounts and devices ({0})' -f $ds) } 'scalar'
+        }
+        # ... and which source a finding waits for that no setting leaves out
+        if ($SourceName -and @($SourceOwners | Where-Object { $_ }).Count) {
+            $named = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($DisabledOwners | Where-Object { $_ })), ([StringComparer]::OrdinalIgnoreCase)
+            $waits = @($SourceOwners | Where-Object { $_ -and -not $named.Contains([string]$_) })
+            if ($waits.Count) {
+                $null = & $Invoke (Get-SIDataFindingLeftOutNameSql) @{ scope = '[]'; dis = (ConvertTo-SIDataCiOwnerParam -Stage $ownStage -Kind 'w' -Keys ([string[]]$waits))
+                                                                         disname = ('kept as it was, waiting for a whole collection of {0}' -f $SourceName) } 'scalar'
+            }
+        }
         if (Test-SIDataLifecycleRanged $Invoke) {
             $out.Daily = [int](Invoke-SIDataCiRangedStatement -Invoke $Invoke -Sql (Get-SIDataCiDailyDetailSql -Ranged) -What 'v3 model    : today''s trend row of the CIs' -Log $Log)
         } else { $out.Daily = [int](& $Invoke (Get-SIDataCiDailyDetailSql) @{} 'scalar') }
@@ -1524,11 +1742,11 @@ function Invoke-SIDataCiLifecycle {
             if ($out.Carried -gt 0) { & $Log 'INFO' ("v3 model    : finding lifecycle -- {0} finding(s) now reported under one shared recommendation keep their history (first detected carried over)" -f $out.Carried) }
             # #406 owner 2026-10-19: a retired asset's findings close as asset retired, also those still reported
             if ($out.RetiredClosed -gt 0) { & $Log 'INFO' ("v3 model    : finding lifecycle -- {0} finding(s) of retired assets closed as asset retired (also those still reported -- never as fixed)" -f $out.RetiredClosed) }
-            if ($out.Rekeyed -gt 0) { & $Log 'INFO' ("v3 model    : finding lifecycle -- {0} finding(s) under an old asset key closed as rekeyed: the same finding is reported under its CI now (not a fix; the CI's record carries on)" -f $out.Rekeyed) }
+            if ($out.Rekeyed -gt 0) { & $Log 'INFO' ("v3 model    : finding lifecycle -- {0} finding(s) closed as rekeyed: the same finding is reported under its CI or under another key now (not a fix; that record carries on)" -f $out.Rekeyed) }
             if ($out.Reactivated -gt 0) { & $Log 'INFO' ("v3 model    : finding lifecycle -- {0} finding(s) reopened because their asset is active again (asset reactivated)" -f $out.Reactivated) }
             & $Log 'OK' ("v3 model    : finding lifecycle -- {0} new, {1} seen again, {2} reopened, {3} closed{4}" -f $out.Opened, $out.Seen, $out.Reopened, $out.Closed,
                 $(if ($Complete) { $(if ($out.Frozen -gt 0 -and @($FrozenReports).Count) { ('; {0} absent finding(s) are kept as they are -- found by a report this run could not complete ({1}), or of a disabled account or device left out by a setting -- not resolved or closed' -f $out.Frozen, (@($FrozenReports) -join ', ')) }
-                                   elseif ($out.Frozen -gt 0) { ('; {0} absent finding(s) of {1} disabled account(s) or device(s) left out by a setting are kept as they are (excluded, disabled -- not resolved or closed)' -f $out.Frozen, $out.FrozenOwners) } else { '' }) }
+                                   elseif ($out.Frozen -gt 0) { ('; {0} absent finding(s) of disabled accounts or devices left out by a setting ({1}), of assets not seen now, of computers that Defender may exclude (not known) or of a source without a good collection are kept as they are (not resolved or closed)' -f $out.Frozen, $out.FrozenOwners) } else { '' }) }
                   else { ('; {0} absent finding(s) left open: the Risk Analysis run was not shown complete' -f $out.Frozen) }))
         }
     } catch {

@@ -1,11 +1,7 @@
 #Requires -Version 5.1
 <#
-    SecurityInsight's guided install as a COMMAND: after extracting the SecurityInsight package,
-
-        Import-Module <package>/setup/Install-SecurityInsight.psd1
-        Install-SecurityInsight -ConfigPath <dir>/config.json -LicencePath <dir>/<file>.silicense -Reporter { param($e) ... } -StatePath <dir>
-
-    makes "Get-Command Install-SecurityInsight" find it -- that is how invardia.com's bootstrap locates the entry point.
+    SecurityInsight's guided install as a COMMAND. The installer behind it only starts for the install launcher that checked the
+    package (setup/_shared/SI-StartedBy.ps1): called from an unpacked package, the command shows the two install lines and stops.
     The function only FORWARDS: every parameter goes unchanged to setup/Install-SecurityInsight.ps1 next to this file,
     and that script's exit code (0 installed, 1 a step failed, 2 a check failed, 3 config.json is not valid) is left in
     $LASTEXITCODE. Paths are built with [IO.Path]::Combine, so it works the same in Azure Cloud Shell (Linux).

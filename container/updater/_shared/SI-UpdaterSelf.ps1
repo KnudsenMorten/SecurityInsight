@@ -110,6 +110,45 @@ function Save-SIUpdaterSelfRecord {
     $false
 }
 
+function Test-SIUpdaterSelfStarts {
+    <#
+        Does the updater come up on the image its job has now? One execution of its own that only loads the updater and ends
+        (-DefineOnly: it signs in nowhere and changes nothing), followed until it ends. -Job: the updater job as Azure gives it.
+        Returns @{ State = starts | fails | unknown; Why }. 'fails' only when Azure says so, or when this short execution has not
+        ended after -Minutes (an image that can not be pulled or started keeps waiting); then this one execution is stopped, never
+        another. What can not be asked or read = 'unknown'. Never throws.
+    #>
+    param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)][string]$JobPath, [int]$Minutes = 10, [int]$PollSeconds = 10)
+    $out = { param($s, $w) [pscustomobject]@{ State = $s; Why = $w } }
+    $name = ''
+    try {
+        if (-not (Get-Command -Name New-SIJobStartTemplate -ErrorAction SilentlyContinue)) { return (& $out 'unknown' 'this version can not start the updater on trial') }
+        $body = New-SIJobStartTemplate -Job $Job -Env ([ordered]@{ SI_UPDATER_MODE = 'trial' }) -What 'the updater job'
+        $c = @($body.containers)[0]
+        $c | Add-Member -NotePropertyName command -NotePropertyValue @('pwsh') -Force
+        $c | Add-Member -NotePropertyName args -NotePropertyValue @('-NoProfile', '-NonInteractive', '-File', '/updater/Start-SIUpdater.ps1', '-DefineOnly') -Force
+        $r = Invoke-SIUpdaterArm -Method POST -Path ($JobPath + '/start') -Body $body
+        if ($r -and $r.PSObject.Properties['name']) { $name = "$($r.name)".Trim() }
+    } catch { return (& $out 'unknown' ('the trial start was refused: {0}' -f $_.Exception.Message)) }
+    if (-not $name) { return (& $out 'unknown' 'Azure gave no name for the trial start') }
+    $until = [datetime]::UtcNow.AddMinutes($Minutes); $status = ''; $err = ''
+    while ($true) {
+        try {
+            $x = @(Invoke-SIUpdaterArm -Path ($JobPath + '/executions') -List | Where-Object { $_ -and [string]$_.name -eq $name })[0]
+            $status = if ($x) { "$($x.properties.status)" } else { '' }; $err = ''
+        } catch { $status = ''; $err = $_.Exception.Message }
+        if ($status -eq 'Succeeded') { return (& $out 'starts' '') }
+        if ($status -in @('Failed', 'Degraded')) { return (& $out 'fails' ('its trial start {0} ended {1}' -f $name, $status)) }
+        if ($status -eq 'Stopped') { return (& $out 'unknown' ('its trial start {0} was stopped' -f $name)) }
+        if ([datetime]::UtcNow -ge $until) { break }
+        if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { Invoke-SIUpdaterBeatingSleep -Seconds $PollSeconds -What 'waiting for the updater''s trial start' } else { Start-Sleep -Seconds $PollSeconds }
+    }
+    # left behind, it would look like an update that still runs
+    try { $null = Invoke-SIUpdaterArm -Method POST -Path ('{0}/executions/{1}/stop' -f $JobPath, $name) -Body @{} } catch { Write-UpdLog ('NOTE: updater: its trial start {0} could not be stopped ({1})' -f $name, $_.Exception.Message) }
+    if ($status -in @('Running', 'Processing')) { return (& $out 'fails' ('its trial start {0} was not up after {1} minutes' -f $name, $Minutes)) }
+    & $out 'unknown' ('how its trial start {0} ended could not be read{1}' -f $name, $(if ($err) { ": $err" } else { '' }))
+}
+
 function Invoke-SIUpdaterSelfRoll {
     <#
       THE LAST STEP of a run: the updater's own job (-JobName) onto the updater image of the release now installed (-Tag).
@@ -127,6 +166,7 @@ function Invoke-SIUpdaterSelfRoll {
     # the version this image is built from (v<version>-<commit>): the job's invardia-code-version, in the same write as the image
     $code = if ($Tag -match '^v(\d+(?:\.\d+){2,3})-([0-9a-f]{1,12}|build)$') { $Matches[1] } else { '' }
     $mark = @{}; if ($code) { $mark.CodeVersion = $code }
+    $stuck = $false
     try {
         # Invardia's shared image update put Microsoft's newest base under THIS version already: that image stays (nothing older is
         # put back), and nothing is owed any more
@@ -161,6 +201,15 @@ function Invoke-SIUpdaterSelfRoll {
             try { Invoke-SIUpdaterAcrBuild -SIRoot $SIRoot -AcrName $AcrName -SubscriptionId $SubscriptionId -Image ('si-updater:{0}' -f $Tag) -File 'container/updater/Dockerfile' }
             catch { throw ("the updater image could not be built: {0}" -f $_.Exception.Message) }
         }
+        $jobPath = Get-SIUpdaterRgPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Provider ('Microsoft.App/jobs/' + $JobName)
+        # what runs now, to put back when the new image does not start
+        $old = $CurrentImage; $oldCode = ''
+        try {
+            $was = Invoke-SIUpdaterArm -Path $jobPath
+            if (-not $old) { $old = [string]$was.properties.template.containers[0].image }
+            $oldCode = "$(Get-SIUpdaterJobMark -Job $was -Name 'invardia-code-version')"
+        } catch { $oldCode = '' }
+        if (-not $oldCode -and $old -match ':v(\d+(?:\.\d+){2,3})-') { $oldCode = $Matches[1] }
         # the roll just before this one may still be in flight on the same environment: a 409 is a wait, not a failure
         $err = ''; $ok = $false
         foreach ($w in $Waits) {
@@ -178,6 +227,18 @@ function Invoke-SIUpdaterSelfRoll {
         if ($now -ine $target) { throw $(if ($err) { "the updater job could not be pointed at {0}: {1}" -f $Tag, $err } else { "the updater job reads back '{0}', expected {1}" -f $now, $Tag }) }
         # the version mark went in the same write: one that does not read back is said (the shared image update rebuilds the code it names)
         if ($code -and (Get-SIUpdaterJobMark -Job $back -Name 'invardia-code-version') -cne $code) { throw ("the updater job runs {0}, but its version mark (invardia-code-version) does not read back as {1}" -f $Tag, $code) }
+        # an updater that does not start can not say so, and brings no update ever again: the image is tried before it is kept
+        $trial = Test-SIUpdaterSelfStarts -Job $back -JobPath $jobPath
+        if ($trial.State -eq 'fails' -and $old -and $old -ine $target) {
+            $putBack = $false; $perr = ''
+            foreach ($w in $Waits) {
+                if ($w) { Start-Sleep -Seconds $w }
+                try { Set-SIUpdaterImage -Kind jobs -Name $JobName -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId -Image $old -CodeVersion $oldCode; $putBack = $true; break } catch { $perr = $_.Exception.Message }
+            }
+            if (-not $putBack) { $stuck = $true; throw ("the new updater image {0} does not start ({1}), and the image it ran before could not be put back: {2}. Start the update job caj-si-updater once by hand; does it not come up, contact Invardia support" -f $Tag, $trial.Why, $perr) }
+            throw ("the new updater image {0} does not start ({1}), so the one before it was put back" -f $Tag, $trial.Why)
+        }
+        if ($trial.State -ne 'starts') { Write-UpdLog ("NOTE: updater: whether {0} starts could not be made sure ({1}); the updater stays on it" -f $Tag, $trial.Why) }
         $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-image' = $Tag; 'si-updater-previous' = $prevTag; 'si-updater-pending' = ''; 'invardia-updater-pending' = '' }
         $why = "the updater moves to {0} from its next run (this run finishes on {1})" -f $Tag, $(if ($prevTag) { $prevTag } else { 'its current image' })
         Write-UpdLog ("updater: {0}" -f $why)
@@ -185,7 +246,7 @@ function Invoke-SIUpdaterSelfRoll {
     } catch {
         $msg = $_.Exception.Message
         $null = Save-SIUpdaterSelfRecord -ResourceId $JobId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = $Tag; 'invardia-updater-pending' = $target }
-        $why = "{0} -- SecurityInsight IS updated; the updater keeps {1} and tries again on its next run" -f $msg, $(if ($prevTag) { $prevTag } else { 'its current image' })
+        $why = if ($stuck) { "{0} -- SecurityInsight IS updated" -f $msg } else { "{0} -- SecurityInsight IS updated; the updater keeps {1} and tries again on its next run" -f $msg, $(if ($prevTag) { $prevTag } else { 'its current image' }) }
         Write-UpdLog ("NOTE: updater: {0}" -f $why)
         return (& $res 'failed' $why)
     }

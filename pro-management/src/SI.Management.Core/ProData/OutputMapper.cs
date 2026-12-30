@@ -128,7 +128,7 @@ public static class OutputMapper
     }
 
     /// A value looked up in a value map (the engine's Get-SIValueMapResult): longest key first; $match exact / prefix /
-    /// contains, case-insensitive; else $default ($self_lower = the value itself, lower-case); else nothing.
+    /// contains, case-insensitive; else $default ($self_lower = the value itself, lower-case; $self = as it is); else nothing.
     public static JsonNode? MapValue(JsonObject map, string value)
     {
         var mode = Text(Get(map, "$match")) is { Length: > 0 } m ? m : "exact";
@@ -143,7 +143,7 @@ public static class OutputMapper
             };
             if (hit) return v?.DeepClone();
         }
-        if (map.TryGetPropertyValue("$default", out var d)) return Text(d) == "$self_lower" ? JsonValue.Create(s.ToLowerInvariant()) : d?.DeepClone();
+        if (map.TryGetPropertyValue("$default", out var d)) return Text(d) switch { "$self_lower" => JsonValue.Create(s.ToLowerInvariant()), "$self" => s.Length == 0 ? null : JsonValue.Create(s), _ => d?.DeepClone() };
         return null;
     }
 

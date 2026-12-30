@@ -21,7 +21,7 @@
     is never changed by an ops SQL write, not even behind a just-in-time setup grant. A change goes as a CONTROL-PLANE
     value on the install's updater job (caj-si-updater): SI_UPDATER_SETTINGS = '{"<SettingName>": <value>}' for the
     settings the update accepts that way (setup\_shared\SI-ControlPlaneValues.ps1: OpenAI_endpoint, OpenAI_deployment,
-    OpenAI_apiVersion, SI_EnableAI), which SI's own updater writes on its next run with this same writer, read back and in
+    OpenAI_apiVersion; an AI switch such as SI_EnableAI only to false), which SI's own updater writes on its next run with this same writer, read back and in
     the change log. -SupportSql -Apply stays for local / admin use.
 
 .EXAMPLE

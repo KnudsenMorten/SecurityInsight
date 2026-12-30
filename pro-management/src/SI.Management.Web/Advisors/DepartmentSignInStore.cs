@@ -62,6 +62,8 @@ public interface IDepartmentSignInStore
     Task<(string Outcome, long? SignInId)> IssueAsync(NewSignIn s, CancellationToken ct);
     /// Fresh (with the row) | Used | Expired | Revoked | PersonGone | Unknown. Atomic: a link is redeemed once.
     Task<(string Outcome, SignInRow? Row)> RedeemAsync(byte[] tokenHash, DateTime now, DateTime sessionExpires, CancellationToken ct);
+    /// The sign-in of a link, used or not; null = no such link. Reads only.
+    Task<long?> FindAsync(byte[] tokenHash, CancellationToken ct);
     Task<SessionState?> SessionAsync(long signInId, CancellationToken ct);
     /// Saved | Gone.
     Task<string> RevokeAsync(long signInId, int departmentId, DateTime now, string by, CancellationToken ct);
@@ -126,6 +128,8 @@ COMMIT;
 SELECT N'Fresh' AS Outcome, s.SignInId, s.DepartmentId, s.PersonKind, s.PersonId, s.Mail, s.Origin, s.TargetPath, s.IssuedAt, s.IssuedBy, s.ExpiresAt, s.RedeemedAt, s.SessionExpiresAt, s.OtpConfirmedAt, s.RevokedAt, s.RevokedBy
 FROM cfg.DepartmentSignIn AS s WHERE s.SignInId = @id;
 """;
+
+    public const string FindSql = "SELECT SignInId FROM cfg.DepartmentSignIn WHERE TokenHash = @TokenHash;";
 
     public const string SessionSql = """
 SELECT s.SignInId, s.DepartmentId, s.PersonKind, s.PersonId, s.Mail, s.Origin, s.TargetPath, s.IssuedAt, s.IssuedBy, s.ExpiresAt, s.RedeemedAt, s.SessionExpiresAt, s.OtpConfirmedAt, s.RevokedAt, s.RevokedBy,
@@ -236,6 +240,9 @@ SELECT N'Wrong' AS Outcome, (SELECT @MaxAttempts - c.Attempts FROM cfg.Departmen
         var o = rows[0].Str("Outcome") ?? "Unknown";
         return o == "Fresh" ? (o, Row(rows[0])) : (o, null);
     }
+
+    public async Task<long?> FindAsync(byte[] tokenHash, CancellationToken ct) =>
+        (await _sql.QueryAsync(FindSql, new Dictionary<string, object?> { ["TokenHash"] = tokenHash }, ct)) is [var row, ..] ? row.Long("SignInId") : null;
 
     public async Task<SessionState?> SessionAsync(long signInId, CancellationToken ct)
     {

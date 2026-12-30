@@ -219,14 +219,15 @@ function Get-SIArgPaged {
        loop ends when Resource Graph hands no further token, or hands the
        SAME token again (a service fault -- said, never looped on). #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Query, [int]$PageSize = 1000)
+    param([Parameter(Mandatory)][string]$Query, [int]$PageSize = 1000,
+          [switch]$Again)   # a page that fails is asked for again (Search-SIAzGraphAgain): the tags of the subscriptions and resource groups
     $out = New-Object System.Collections.ArrayList
     $skipToken = $null
     $pages = 0
     do {
         $params = @{ Query = $Query; First = $PageSize; ErrorAction = 'Stop' }
         if ($skipToken) { $params['SkipToken'] = $skipToken }
-        $batch = Search-SIAzGraph @params
+        if ($Again) { $batch = Search-SIAzGraphAgain @params } else { $batch = Search-SIAzGraph @params }
         if ($batch) { foreach ($row in $batch) { [void]$out.Add($row) } }
         $prevToken = $skipToken
         $skipToken = $null
@@ -346,7 +347,7 @@ ResourceContainers
 | order by subscriptionId asc
 "@
         $subs = @()
-        try { $subs = @(Get-SIArgPaged -Query $subKql) }
+        try { $subs = @(Get-SIArgPaged -Query $subKql -Again) }
         catch {
             $levels['subscription'] = $false
             Write-Warning ('subscription tags could not be read: {0} -- the resource group and management group tags are still attached' -f $_.Exception.Message)
@@ -383,7 +384,7 @@ ResourceContainers
 | order by id asc
 "@
         $rgs = @()
-        try { $rgs = @(Get-SIArgPaged -Query $rgKql) }
+        try { $rgs = @(Get-SIArgPaged -Query $rgKql -Again) }
         catch {
             $levels['resourceGroup'] = $false
             Write-Warning ('resource group tags could not be read: {0} -- the subscription and management group tags are still attached' -f $_.Exception.Message)

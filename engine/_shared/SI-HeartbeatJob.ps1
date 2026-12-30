@@ -101,6 +101,9 @@ $script:SIHeartbeatJob = @{
     # (cfg.InstallState 'SupportChanges', the updater's record). Live at Invardia 2026-12-26 for every product: on for every ring;
     # SI_Uplink_SendSupportChanges / SI_UPLINK_SENDSUPPORTCHANGES 'off' (or a ring list) turns it off
     SupportChangesConfirmedRings = @(0, 1, 2, 3)
+    # SupportGrantProcedures (current | older | unsigned | missing | unknown): which support grant procedures this install has. NOT SENT until
+    # Invardia says it takes the field (an unknown field is dropped there without a word); then this becomes $true. Said in the log now
+    SupportGrantProceduresAgreed = $false
     # a run record whose runner has not beaten for this long is not "running" -- its runner stopped (the next wake-up resumes it)
     StaleRunMinutes = 30
     ClaimRow       = 'HeartbeatJob'
@@ -199,6 +202,21 @@ function Get-SISupportChangesField {
         $Value = if ($rows.Count) { [string](Get-SISupportAccessAddValue $rows[0] 'Value') } else { '' }
     }
     ConvertTo-SISupportChangesWire -Value $Value -NowUtc $NowUtc
+}
+
+function Get-SIHeartbeatRepairs {
+    <# Framework STANDING-REPAIRS-1 point 6: the heartbeat's Repairs { checkedUtc; items } (Get-SISupportRepairsField), read as this job:
+       the install's jobs, the updater's queue, the lock table and the database. $null = not known, or this install cannot do it. #>
+    param([scriptblock]$Invoke, [Parameter(Mandatory)][datetime]$NowUtc)
+    if (-not $Invoke -or $PSVersionTable.PSVersion -lt [version]'7.2' -or -not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { return $null }
+    if (-not (Get-Command -Name Get-SISupportRepairsField -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-SupportRepair.ps1')) }
+    if (-not (Get-Command -Name Get-SIWakeAccount -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-WakeSend.ps1')) }
+    $__hrInvoke = $Invoke
+    $at = Get-SIHeartbeatArmScope; $own = Get-SISupportRepairOwnDatabase -Invoke $Invoke
+    # PLAIN blocks (never .GetNewClosure(): it could not see Invoke-SIArm)
+    $arm = { param($Method, $Path, $ApiVersion, $Body) if ($Method -eq 'LIST') { Invoke-SIArm -Method GET -Path $Path -ApiVersion $ApiVersion -List } else { Invoke-SIArm -Method GET -Path $Path -ApiVersion $ApiVersion -AllowNotFound } }
+    Get-SISupportRepairsField -Arm $arm -Invoke $Invoke -UpdaterQueue { [bool](Get-SIWakeAccount -Invoke $__hrInvoke -Target 'updater') } -SubscriptionId $at.Sub -ResourceGroup $at.Rg `
+        -Server $own.Server -Database $own.Name -NowUtc $NowUtc
 }
 
 function ConvertTo-SIHeartbeatRunProgressWire {
@@ -1166,6 +1184,8 @@ function Send-SIHeartbeatTick {
           [AllowNull()][object[]]$SupportSessionRows,
           # owner 2026-12-16: the updater's SupportChanges record (tests; default: read through -ClaimInvoke when the switch is on)
           [AllowNull()][AllowEmptyString()][string]$SupportChangesValue,
+          # framework STANDING-REPAIRS-1: the Repairs field (tests; default: read live, Get-SIHeartbeatRepairs)
+          [AllowNull()]$RepairsValue,
           # framework HEARTBEAT-FIELDS / LICENCE-REQUEST (2026-12-07): the held licence rows (cfg.InstallState 'Licence' and
           # 'LicenceRequest'; tests; default: ONE read through -ClaimInvoke) and the licence words' switch (tests)
           [AllowNull()][object[]]$LicenceRows, [AllowNull()]$LicenceWords,
@@ -1333,6 +1353,26 @@ function Send-SIHeartbeatTick {
                 if ($null -ne $scw) { $w | Add-Member -NotePropertyName 'SupportChanges' -NotePropertyValue $scw -Force }
             }
         } catch { if ($w.PSObject.Properties['SupportChanges']) { $w.PSObject.Properties.Remove('SupportChanges') } }
+        # which support grant procedures are in place: an install where they are missing, unsigned or an earlier release's says so; not readable = unknown
+        try {
+            $sgp = if ($sgs -and $sgs.PSObject.Properties['Procedures']) { [string]$sgs.Procedures } else { '' }
+            if ($sgp -and $sgp -ne 'current') { $sgpText = 'support grant procedures: {0}' -f $sgp; if ($saLine) { $saLine = $saLine + '; ' + $sgpText } else { $saLine = $sgpText } }
+            if ($sgp -and $script:SIHeartbeatJob.SupportGrantProceduresAgreed) { $w | Add-Member -NotePropertyName 'SupportGrantProcedures' -NotePropertyValue $sgp -Force }
+        } catch { if ($w.PSObject.Properties['SupportGrantProcedures']) { $w.PSObject.Properties.Remove('SupportGrantProcedures') } }
+        # may the jobs read which support session is open? Without it every repair and added person is refused: said in the line and in the setup steps
+        try {
+            if ($sgs -and @($sgs.Rows).Count -and (Get-Command -Name Get-SISupportSessionReadState -ErrorAction SilentlyContinue)) {
+                $srs1 = Get-SISupportSessionReadState -Invoke $ClaimInvoke
+                $sgs | Add-Member -NotePropertyName 'SessionRead' -NotePropertyValue $srs1 -Force
+                if ($srs1 -eq 'no') { $srText = 'the jobs may not read which support session is open: a repair or an added person is refused until the next update has given that right'; if ($saLine) { $saLine = $saLine + '; ' + $srText } else { $saLine = $srText } }
+            }
+        } catch { }
+        # framework STANDING-REPAIRS-1 point 6: Repairs -- what a signed repair can really act on here, read live by name and tag.
+        # Only an install with a Pro database has it; left out when it could not be read. Never costs the tick.
+        try {
+            $rpw = if ($PSBoundParameters.ContainsKey('RepairsValue')) { $RepairsValue } elseif (-not (Get-Module -Name Pester)) { Get-SIHeartbeatRepairs -Invoke $ClaimInvoke -NowUtc $nowUtc } else { $null }
+            if ($null -ne $rpw) { $w | Add-Member -NotePropertyName 'Repairs' -NotePropertyValue $rpw -Force }
+        } catch { if ($w.PSObject.Properties['Repairs']) { $w.PSObject.Properties.Remove('Repairs') } }
 
         # #1065 (3.0.30, Invardia's alignment gap no-setup-steps): every one-time step this install can check, with its state
         # -- the updater's record of its last run (cfg.InstallState) and this tick's support grant read. Identified only (this
@@ -1372,7 +1412,8 @@ function Send-SIHeartbeatTick {
         if ($sendProgress -or $sendCollections) {
             try {
                 if ($null -eq $RunState -and $RunStore) { $RunState = $RunStore.Load() }
-                $progress = Get-SIHeartbeatRunProgress -State $RunState -NowUtc $nowUtc
+                # no run record and nothing to read it from (the database could not be opened): not known, so nothing is said -- never idle
+                if ($null -ne $RunState -or $RunStore) { $progress = Get-SIHeartbeatRunProgress -State $RunState -NowUtc $nowUtc }
             } catch { $progress = $null }
         }
         $rpWire = $null; try { $rpWire = ConvertTo-SIHeartbeatRunProgressWire $progress } catch { $rpWire = $null }
@@ -1423,7 +1464,7 @@ function Send-SIHeartbeatTick {
             $lim = Limit-SIHeartbeatRecordSize -Record $w
             if (@($lim.Dropped).Count) { $sizeNote = ('over 48 KB: sent without {0}' -f (@($lim.Dropped) -join ', ')) }
         } catch { foreach ($k in (Get-SIHeartbeatFieldsContract).Names) { if ($w.PSObject.Properties[$k]) { $w.PSObject.Properties.Remove($k) } } }
-        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests', 'Telemetry') | Where-Object { $w.PSObject.Properties[$_] })
+        $had = @(@('guardMode', 'wave', 'releaseMode', 'components', 'evidence', 'Collections', 'RunProgress', 'supportSqlAccess', 'SupportAccess', 'SupportLevels', 'SupportSessions', 'Repairs') + @((Get-SIHeartbeatFieldsContract).Names) + @('setupSteps', 'docsVersion', 'SignedRequests', 'Telemetry') | Where-Object { $w.PSObject.Properties[$_] })
 
         # the pipeline's progress and estimated end are newer than the rest of Pipeline: a heartbeat Invardia refuses (4xx)
         # WITH them is sent again with Pipeline WITHOUT them first -- never the rest of the record lost to them (the same for

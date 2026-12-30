@@ -46,6 +46,8 @@ public sealed record GuardRelease(long Id, string GuardId, string Connector, str
     /// -> caj-si-&lt;profiler&gt;; a hold stored before, 'asset-properties/&lt;source&gt;', by the profiler that reads that source).
     public string Job => string.Equals(Kind, "servicenow", StringComparison.OrdinalIgnoreCase) ? "caj-si-asset-vulns-servicenow"
         : string.Equals(Kind, "asset-properties", StringComparison.OrdinalIgnoreCase) ? AssetPropertiesJob(Connector)
+        : GuardReleaseText.IsCmdbImport(this) ? ""   // the import runs on the customer's own schedule: nothing to start here
+        : GuardReleaseText.IsAssetDrop(this) ? "caj-si-" + ((Connector ?? "").Split('/') is { Length: > 1 } p && p[1] is "endpoint" or "identity" or "azure" or "publicip" ? (Connector ?? "").Split('/')[1] : "endpoint")   // the collection that reads the source
         : string.Equals(Kind, "sql-cmdb", StringComparison.OrdinalIgnoreCase) ? "caj-si-asset-cmdb-sql"
         : IsCollection ? "caj-si-asset-datasync" : "caj-si-asset-vulnerabilities";
 

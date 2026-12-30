@@ -192,6 +192,8 @@ function New-SIProSettingsStore {
                     $tx = $cn.BeginTransaction()
                     $txInvoke = {
                         param([string]$tsql, $tp, [string]$tmode)
+                        # the server ended the transaction (a lost deadlock): a statement sent now would be stored by itself, outside it
+                        if ($null -eq $tx.Connection) { throw 'the database ended this change halfway -- nothing was saved; try again' }
                         $tc = $cn.CreateCommand(); $tc.Transaction = $tx; $tc.CommandText = $tsql; $tc.CommandTimeout = 0
                         if ($tp) { foreach ($k in $tp.Keys) { [void]$tc.Parameters.AddWithValue('@' + $k, $(if ($null -eq $tp[$k]) { [System.DBNull]::Value } else { $tp[$k] })) } }
                         if ($tmode -eq 'reader') { $rd = $tc.ExecuteReader(); $out = New-Object System.Collections.Generic.List[object]; while ($rd.Read()) { $h = @{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $h[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $out.Add($h) }; $rd.Close(); return , $out.ToArray() }

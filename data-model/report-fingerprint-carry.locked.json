@@ -442,29 +442,6 @@
           ]
         }
       }
-    },
-    {
-      "id": "report-admin-logon-exposed-device-lookup-2026-12-25",
-      "decided": "Security Insight 2026-12-25 for 3.1.122 (a smaller device lookup)",
-      "description": "The two reports on admins who can sign in to an internet-exposed device put only the exposed devices in their device lookup. The report keeps a row only when its device is exposed, as before, so no row is lost. A row can be added where one device key belongs to two CIs, one exposed and one not: which of them held the key was arbitrary before. The fingerprint is carried and nothing closes as report changed.",
-      "reports": {
-        "Identity_Admin_LogonTo_InternetExposedDevice_Summary": {
-          "restoreText": [
-            {
-              "now": "| summarize arg_max(_ciBuild, *) by _ciKey | where set_has_element(si_rf_p, \"internet_exposed\") | project _peerKey",
-              "was": "| summarize arg_max(_ciBuild, *) by _ciKey | project _peerKey"
-            }
-          ]
-        },
-        "Identity_Admin_LogonTo_InternetExposedDevice_Detailed": {
-          "restoreText": [
-            {
-              "now": "| summarize arg_max(_ciBuild, *) by _ciKey | where set_has_element(si_rf_p, \"internet_exposed\") | project _peerKey",
-              "was": "| summarize arg_max(_ciBuild, *) by _ciKey | project _peerKey"
-            }
-          ]
-        }
-      }
     }
   ]
 }

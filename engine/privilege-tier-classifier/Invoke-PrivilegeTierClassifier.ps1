@@ -641,6 +641,15 @@ function Get-PTCUnchangedDecision {
     [pscustomobject]@{ Skip = $true; Reason = ('skipped: unchanged since {0:yyyy-MM-dd HH:mm} UTC (the roles, permissions and engine are the same; rebuilt at the latest after {1} days)' -f ([datetime]$Prior.GeneratedUtc).ToUniversalTime(), $MaxAgeDays) }
 }
 
+function Get-PTCOpenItemNames {
+    <# PURE. The names of what is still untiered (as Get-PTCOpenItemCount counts it), sorted: a person has to look at them. #>
+    param([hashtable]$Tiered)
+    if ($null -eq $Tiered) { return }
+    $key = [ordered]@{ ADGroups = 'Name'; EntraRoles = 'DisplayName'; APIPerms = 'Value'; AzureRoles = 'Name' }
+    $names = foreach ($k in $key.Keys) { foreach ($i in @($Tiered[$k])) { if ($null -ne $i -and [int]$i.Tier -eq 99) { [string]$i.($key[$k]) } } }
+    $names | Where-Object { $_ } | Sort-Object -Unique
+}
+
 function Get-PTCOpenItemCount {
     <# PURE. How many items of the tiered result are still untiered (Tier 99 -- an AI chunk failed or AI is off, and no
        earlier catalog knew them). A catalog with any is not complete. #>
@@ -1774,6 +1783,11 @@ function Main {
     if ($_unread.Count) {
         $_kept = Add-PTCPriorUnread -Tiered $tiered -PriorPath $OutputFile -Unread $_unread
         Write-Log ("{0} part(s) of the catalog could not be read this run: {1} item(s) of the previous catalog are kept for them. The next run reads them again." -f $_unread.Count, $_kept) "WARN"
+    }
+
+    $_open = @(Get-PTCOpenItemNames -Tiered $tiered)
+    if ($_open.Count) {
+        Write-Log ("{0} role(s) or permission(s) have no tier yet: nobody has judged them. Whoever holds one is counted as Tier 2 until then. Please look at them: {1}{2}" -f $_open.Count, (@($_open | Select-Object -First 25) -join ', '), $(if ($_open.Count -gt 25) { ' and {0} more' -f ($_open.Count - 25) } else { '' })) "WARN"
     }
 
     # ---- Build and export JSON ----

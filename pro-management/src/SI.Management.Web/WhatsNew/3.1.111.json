@@ -24,7 +24,7 @@
     },
     {
       "title": "Smaller fixes and changes",
-      "text": "The Azure OpenAI key has one Key Vault name, SI-OpenAI-Key, and the older name is still read. The web app has the newest YamlDotNet library with its security fix."
+      "text": "The Azure OpenAI key now has one name in your Key Vault, and the older name still works. A component of the web app was updated."
     }
   ]
 }

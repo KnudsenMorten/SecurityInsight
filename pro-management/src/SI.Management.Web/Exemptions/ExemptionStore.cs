@@ -39,6 +39,12 @@ public interface IExemptionStore
     Task<WriteStatus> RejectAsync(long requestId, string by, string comment, CancellationToken ct);
 
     Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(int top, CancellationToken ct);
+    /// These exemptions, however many there are and however old they are.
+    async Task<IReadOnlyList<ExemptionInfo>> ExemptionsOfAsync(IReadOnlyCollection<long> ids, CancellationToken ct) =>
+        (await ExemptionsAsync(5000, ct)).Where(x => ids.Contains(x.ExemptionId)).ToList();
+    /// The object ids of recorded names, for records made before the id was kept (a name of no known account is left out).
+    Task<IReadOnlyDictionary<string, string>> ObjectIdsAsync(IEnumerable<string?> names, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
     Task<WriteStatus> ExtendAsync(long exemptionId, DateTime? expiresAt, string by, string reason, CancellationToken ct);
     Task<WriteStatus> KeepAsync(long exemptionId, string by, string reason, CancellationToken ct);
     Task<WriteStatus> EndAsync(long exemptionId, string by, string reason, CancellationToken ct);
@@ -221,6 +227,9 @@ FROM OPENJSON(@Items) WITH (ItemNo int '$.n', Scope nvarchar(16) '$.scope', Repo
 IF @DepartmentId IS NOT NULL AND COL_LENGTH(N'cfg.ExemptionRequest', N'Routing') IS NOT NULL
     EXEC sp_executesql N'UPDATE cfg.ExemptionRequest SET DepartmentId = @d, Routing = @r WHERE RequestId = @i;',
         N'@d int, @r nvarchar(32), @i bigint', @d = @DepartmentId, @r = @Routing, @i = @id;
+-- the account that asks (its object id): whoever decides is compared with it, not with the sign-in name
+IF @ByOid IS NOT NULL AND COL_LENGTH(N'cfg.ExemptionRequest', N'RequestedByObjectId') IS NOT NULL
+    EXEC sp_executesql N'UPDATE cfg.ExemptionRequest SET RequestedByObjectId = @o WHERE RequestId = @i;', N'@o nvarchar(64), @i bigint', @o = @ByOid, @i = @id;
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
 VALUES (LEFT(N'exemption-request/' + CONVERT(nvarchar(30), @id), 128), N'exemption', N'exemption', N'Set', NULL,
         CONCAT(N'requested: ', @ItemCount, N' finding(s) in ', @Domain, CASE WHEN @Category IS NULL THEN N'' ELSE N' / ' + @Category END, N', ', @Until,
@@ -231,19 +240,27 @@ SELECT @id AS RequestId;
 
     private const string RequestColumns = "RequestId, Domain, Category, Reason, ExpiresAt, Approver, State, RequestedBy, RequestedAt, DecidedBy, DecidedAt, DecisionComment, ItemCount, Source";
 
+    /// @asker = the column with the asker's object id, where the update has added it (else nothing: it then reads as not known).
+    private const string AskerColumn = "DECLARE @asker nvarchar(100) = CASE WHEN COL_LENGTH(N'cfg.ExemptionRequest', N'RequestedByObjectId') IS NULL THEN N'' ELSE N', RequestedByObjectId' END;";
+
     /// #391: with the department routing where the columns exist (dynamic, so a database without them still reads), else NULL.
+    /// The asker's object id likewise (<see cref="AskerColumn"/>).
     public const string RequestsSql = $"""
+{AskerColumn}
+DECLARE @q nvarchar(max) = N'SELECT TOP (@Top) {RequestColumns}, DepartmentId, Routing' + @asker + N'
+FROM cfg.ExemptionRequest WHERE (@State IS NULL OR State = @State) ORDER BY RequestedAt DESC, RequestId DESC;';
 IF OBJECT_ID(N'cfg.ExemptionRequest') IS NOT NULL AND COL_LENGTH(N'cfg.ExemptionRequest', N'Routing') IS NOT NULL
-EXEC sp_executesql N'SELECT TOP (@Top) {RequestColumns}, DepartmentId, Routing
-FROM cfg.ExemptionRequest WHERE (@State IS NULL OR State = @State) ORDER BY RequestedAt DESC, RequestId DESC;', N'@Top int, @State nvarchar(16)', @Top = @Top, @State = @State;
+EXEC sp_executesql @q, N'@Top int, @State nvarchar(16)', @Top = @Top, @State = @State;
 ELSE IF OBJECT_ID(N'cfg.ExemptionRequest') IS NOT NULL
 SELECT TOP (@Top) {RequestColumns}, CAST(NULL AS int) AS DepartmentId, CAST(NULL AS nvarchar(32)) AS Routing
 FROM cfg.ExemptionRequest WHERE (@State IS NULL OR State = @State) ORDER BY RequestedAt DESC, RequestId DESC;
 """;
 
     public const string RequestSql = $"""
+{AskerColumn}
+DECLARE @q nvarchar(max) = N'SELECT {RequestColumns}, DepartmentId, Routing' + @asker + N' FROM cfg.ExemptionRequest WHERE RequestId = @RequestId;';
 IF OBJECT_ID(N'cfg.ExemptionRequest') IS NOT NULL AND COL_LENGTH(N'cfg.ExemptionRequest', N'Routing') IS NOT NULL
-EXEC sp_executesql N'SELECT {RequestColumns}, DepartmentId, Routing FROM cfg.ExemptionRequest WHERE RequestId = @RequestId;', N'@RequestId bigint', @RequestId = @RequestId;
+EXEC sp_executesql @q, N'@RequestId bigint', @RequestId = @RequestId;
 ELSE IF OBJECT_ID(N'cfg.ExemptionRequest') IS NOT NULL
 SELECT {RequestColumns}, CAST(NULL AS int) AS DepartmentId, CAST(NULL AS nvarchar(32)) AS Routing FROM cfg.ExemptionRequest WHERE RequestId = @RequestId;
 """;
@@ -322,15 +339,22 @@ SELECT N'Saved' AS Outcome;
 """;
 
     /// Every exemption (newest first, bounded), with the #252 columns and -- for one that came from a request -- the asset's name.
-    public const string ExemptionsSql = """
-IF OBJECT_ID(N'cfg.Exemption') IS NOT NULL AND COL_LENGTH(N'cfg.Exemption', N'ReviewedAt') IS NOT NULL AND OBJECT_ID(N'cfg.ExemptionRequestItem') IS NOT NULL
-   AND COL_LENGTH(N'cfg.Exemption', N'Category') IS NOT NULL
-EXEC sp_executesql N'
+    /// The account that asked for it comes from its request.
+    /// The newest @Top, the ones in force before the ended and expired ones; or, with @Ids (a JSON list), exactly those.
+    public const string ExemptionsSql = $"""
+{AskerColumn}
+DECLARE @q nvarchar(max) = N'
 WITH names AS (SELECT ExemptionId, MAX(AssetName) AS AssetName FROM cfg.ExemptionRequestItem WHERE ExemptionId IS NOT NULL GROUP BY ExemptionId)
 SELECT TOP (@Top) e.ExemptionId, e.Scope, e.ReportName, e.ConfigurationId, e.Cve, e.AssetKey, e.Reason, e.ExpiresAt, e.CreatedBy, e.CreatedAt,
-       e.RevokedAt, e.RevokedBy, e.RequestId, e.Domain, e.ApprovedBy, e.ApprovedAt, e.ReviewedBy, e.ReviewedAt, n.AssetName, e.Category
-FROM cfg.Exemption AS e LEFT JOIN names AS n ON n.ExemptionId = e.ExemptionId
-ORDER BY e.CreatedAt DESC, e.ExemptionId DESC;', N'@Top int', @Top = @Top;
+       e.RevokedAt, e.RevokedBy, e.RequestId, e.Domain, e.ApprovedBy, e.ApprovedAt, e.ReviewedBy, e.ReviewedAt, n.AssetName, e.Category' + @asker + N'
+FROM cfg.Exemption AS e LEFT JOIN names AS n ON n.ExemptionId = e.ExemptionId LEFT JOIN cfg.ExemptionRequest AS q ON q.RequestId = e.RequestId
+WHERE (@Ids IS NOT NULL AND e.ExemptionId IN (SELECT TRY_CONVERT(bigint, j.[value]) FROM OPENJSON(@Ids) AS j))
+   OR (@Ids IS NULL AND e.ExemptionId IN (SELECT TOP (@Top) t.ExemptionId FROM cfg.Exemption AS t
+       ORDER BY CASE WHEN t.RevokedAt IS NULL AND (t.ExpiresAt IS NULL OR t.ExpiresAt > SYSUTCDATETIME()) THEN 0 ELSE 1 END, t.CreatedAt DESC, t.ExemptionId DESC))
+ORDER BY e.CreatedAt DESC, e.ExemptionId DESC;';
+IF OBJECT_ID(N'cfg.Exemption') IS NOT NULL AND COL_LENGTH(N'cfg.Exemption', N'ReviewedAt') IS NOT NULL AND OBJECT_ID(N'cfg.ExemptionRequestItem') IS NOT NULL
+   AND COL_LENGTH(N'cfg.Exemption', N'Category') IS NOT NULL
+EXEC sp_executesql @q, N'@Top int, @Ids nvarchar(max)', @Top = @Top, @Ids = @Ids;
 """;
 
     public const string ExtendSql = """
@@ -466,17 +490,23 @@ SELECT N'Saved' AS Outcome;
     {
         var rows = await _sql.QueryAsync(CreateRequestSql, P(("Domain", r.Domain), ("Category", r.Category), ("Reason", r.Reason), ("ExpiresAt", r.ExpiresAt), ("Approver", r.Approver),
             ("By", by), ("ItemCount", r.Items.Count), ("Source", r.Source), ("Items", ItemsJson(r.Items)), ("Until", ExemptionPeriods.Describe(r.ExpiresAt)),
-            ("DepartmentId", r.DepartmentId), ("Routing", Cut(r.Routing, 32)), ("RoutingNote", Cut(r.RoutingNote, 400))), ct);
+            ("DepartmentId", r.DepartmentId), ("Routing", Cut(r.Routing, 32)), ("RoutingNote", Cut(r.RoutingNote, 400)), ("ByOid", Cut(r.RequestedByObjectId, 64))), ct);
         return rows.Count > 0 && rows[0].Long("RequestId") is { } id ? id : throw new InvalidOperationException("the request write returned no id");
     }
 
     private static RequestRow Row(SqlRow r) => new(r.Long("RequestId") ?? 0, r.Str("Domain") ?? "", r.Str("Reason") ?? "", r.Date("ExpiresAt"), r.Str("Approver"),
         r.Str("State") ?? "", r.Str("RequestedBy") ?? "", r.Date("RequestedAt") ?? default, r.Str("DecidedBy"), r.Date("DecidedAt"), r.Str("DecisionComment"),
         (int)(r.Long("ItemCount") ?? 0), r.Str("Source"), DomainRoles.NormalizeCategory(r.Str("Category")),
-        r.Long("DepartmentId") is { } d and > 0 ? (int)d : null, string.IsNullOrWhiteSpace(r.Str("Routing")) ? null : r.Str("Routing")!.Trim());
+        r.Long("DepartmentId") is { } d and > 0 ? (int)d : null, string.IsNullOrWhiteSpace(r.Str("Routing")) ? null : r.Str("Routing")!.Trim()) { RequestedByObjectId = Oid(r) };
+
+    private static string? Oid(SqlRow r) => r.Str("RequestedByObjectId") is { Length: > 0 } id ? id.Trim().ToLowerInvariant() : null;
 
     public async Task<RequestRow?> RequestAsync(long requestId, CancellationToken ct) =>
-        (await _sql.QueryAsync(RequestSql, P(("RequestId", requestId)), ct)).Select(Row).FirstOrDefault();
+        (await _sql.QueryAsync(RequestSql, P(("RequestId", requestId)), ct)).Select(Row).FirstOrDefault() is { } r
+            // asked before the object id was kept: the name is looked up among the directory's names (RecordedPerson)
+            ? r.RequestedByObjectId is not null || r.State != ExemptionStates.Requested ? r
+              : r with { RequestedByObjectId = (await SI.Management.Web.Auth.RecordedPerson.ObjectIdsAsync(_sql, [r.RequestedBy], ct)).GetValueOrDefault(r.RequestedBy.Trim()) }
+            : null;
 
     public async Task<IReadOnlyList<RequestItem>> ItemsAsync(long requestId, CancellationToken ct) =>
         (await _sql.QueryAsync(ItemsSql, P(("RequestId", requestId)), ct)).Select(r => new RequestItem(r.Str("Scope") ?? "", r.Str("ReportName"), r.Str("ConfigurationId"),
@@ -494,11 +524,18 @@ SELECT N'Saved' AS Outcome;
     public async Task<WriteStatus> RejectAsync(long requestId, string by, string comment, CancellationToken ct) =>
         Status(await _sql.QueryAsync(RejectSql, P(("RequestId", requestId), ("By", by), ("Comment", comment)), ct));
 
-    public async Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(int top, CancellationToken ct) =>
-        (await _sql.QueryAsync(ExemptionsSql, P(("Top", Math.Clamp(top, 1, 5000))), ct)).Select(r => new ExemptionInfo(
+    public Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(int top, CancellationToken ct) => ExemptionsAsync(top, null, ct);
+    public Task<IReadOnlyList<ExemptionInfo>> ExemptionsOfAsync(IReadOnlyCollection<long> ids, CancellationToken ct) =>
+        ExemptionsAsync(5000, System.Text.Json.JsonSerializer.Serialize(ids.Distinct()), ct);
+
+    private async Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(int top, string? ids, CancellationToken ct) =>
+        (await _sql.QueryAsync(ExemptionsSql, P(("Top", Math.Clamp(top, 1, 5000)), ("Ids", ids)), ct)).Select(r => new ExemptionInfo(
             r.Long("ExemptionId") ?? 0, r.Str("Scope") ?? "", r.Str("ReportName"), r.Str("ConfigurationId"), r.Str("Cve"), r.Str("AssetKey"), r.Str("Reason") ?? "",
             r.Date("ExpiresAt"), r.Str("CreatedBy") ?? "", r.Date("CreatedAt") ?? default, r.Date("RevokedAt"), r.Str("RevokedBy"), r.Long("RequestId"), r.Str("Domain"),
-            r.Str("ApprovedBy"), r.Date("ApprovedAt"), r.Str("ReviewedBy"), r.Date("ReviewedAt"), r.Str("AssetName"), DomainRoles.NormalizeCategory(r.Str("Category")))).ToList();
+            r.Str("ApprovedBy"), r.Date("ApprovedAt"), r.Str("ReviewedBy"), r.Date("ReviewedAt"), r.Str("AssetName"), DomainRoles.NormalizeCategory(r.Str("Category"))) { CreatedByObjectId = Oid(r) }).ToList();
+
+    public Task<IReadOnlyDictionary<string, string>> ObjectIdsAsync(IEnumerable<string?> names, CancellationToken ct) =>
+        SI.Management.Web.Auth.RecordedPerson.ObjectIdsAsync(_sql, names, ct);
 
     public async Task<WriteStatus> ExtendAsync(long exemptionId, DateTime? expiresAt, string by, string reason, CancellationToken ct) =>
         Status(await _sql.QueryAsync(ExtendSql, P(("ExemptionId", exemptionId), ("ExpiresAt", expiresAt), ("By", by), ("Reason", reason)), ct));
@@ -509,9 +546,13 @@ SELECT N'Saved' AS Outcome;
     public async Task<WriteStatus> EndAsync(long exemptionId, string by, string reason, CancellationToken ct) =>
         Status(await _sql.QueryAsync(EndSql, P(("ExemptionId", exemptionId), ("By", by), ("Reason", reason)), ct));
 
-    public async Task QueueMailAsync(QueuedMail m, string by, CancellationToken ct) =>
-        await _sql.QueryAsync(QueueMailSql, P(("Kind", m.Kind), ("RequestId", m.RequestId), ("Domain", m.Domain), ("ToList", Cut(string.Join(";", m.To), 2000)),
-            ("Subject", Cut(m.Subject, 400)), ("BodyHtml", SI.Management.Core.Mail.MailLayout.Normalize(m.BodyHtml)), ("By", by)), ct);
+    public async Task QueueMailAsync(QueuedMail m, string by, CancellationToken ct)
+    {
+        // a long list becomes more mails: an address is never cut
+        foreach (var to in SI.Management.Web.Settings.MailAddressLists.Split(m.To))
+            await _sql.QueryAsync(QueueMailSql, P(("Kind", m.Kind), ("RequestId", m.RequestId), ("Domain", m.Domain), ("ToList", to),
+                ("Subject", Cut(m.Subject, 400)), ("BodyHtml", SI.Management.Core.Mail.MailLayout.Normalize(m.BodyHtml)), ("By", by)), ct);
+    }
 
     public static string Invariant(DateTime d) => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 }

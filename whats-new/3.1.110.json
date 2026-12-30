@@ -20,7 +20,7 @@
     },
     {
       "title": "Smaller fixes and changes",
-      "text": "Two starts of the same run are both remembered, a support-access check that cannot finish three nights in a row is reported, and the setup report carries your links. The documentation covers more."
+      "text": "A run that is started twice is recorded twice and still runs once. A check of support access that fails three nights in a row is reported, and the setup report carries your links."
     }
   ]
 }

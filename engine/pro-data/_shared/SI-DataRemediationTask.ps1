@@ -713,13 +713,14 @@ CREATE TABLE #tr (Channel NVARCHAR(32) NOT NULL, Opened INT NOT NULL, ClosedFixe
 --            the finding is still there, the software evidence of that copy on this CI was READ this run WITH its paths on
 --            disk, and none of the task's paths holds that library version any more (the application no longer bundles it)
 --   retired / report   closed as asset retired / report changed by the lifecycle
+--   leftout  closed by the lifecycle because the customer's own list or rule leaves it out (LeftOutBy says which one)
 --   changed  the finding is still there (in a complete report) but no task with this key comes out now: its version moved or
 --            went blank, the grouping rule now names another task or none, the name is now the asset's own; a bundled copy
 --            whose paths still hold the library under another application's name
 --   unknown  anything else -- kept as it was: absent but not closed, seen only in an incomplete report or carried; a bundled
 --            copy whose evidence was not read, or was read without a path on disk (a registry row only); a task written with a
 CREATE TABLE #ls (TaskId BINARY(32) NOT NULL, St NVARCHAR(16) NOT NULL);
-CREATE TABLE #d (TaskId BINARY(32) NOT NULL PRIMARY KEY, Unknown INT NOT NULL, Fixed INT NOT NULL, Retired INT NOT NULL, Report INT NOT NULL, Exempted INT NOT NULL, N INT NOT NULL,
+CREATE TABLE #d (TaskId BINARY(32) NOT NULL PRIMARY KEY, Unknown INT NOT NULL, Fixed INT NOT NULL, Retired INT NOT NULL, Report INT NOT NULL, Exempted INT NOT NULL, LeftOut INT NOT NULL, N INT NOT NULL,
                  -- #1403 links held because the finding's affected software lists are not complete this run
                  HeldLists INT NOT NULL);
 -- THE COLLECTION'S TASKS: the ones worked out now (open; reopened when the base had them closed) + the base's tasks not worked
@@ -736,6 +737,7 @@ CREATE TABLE #cx (TaskId BINARY(32) NOT NULL, Cid INT NOT NULL, FindingId BIGINT
                   PRIMARY KEY (TaskId, Cid, FindingId));
 -- "Within Accepted Lifecycle" only for a collection whose lifecycle rows are written (the key figures' marker, as the pages read it)
 DECLARE @life BIT = 0;
+DECLARE @wasBuilt BIT = CASE WHEN EXISTS (SELECT 1 FROM sidata.Collection AS wb WHERE wb.CollectionId = @c AND wb.RemediationTasksAt IS NOT NULL) THEN 1 ELSE 0 END;
 IF EXISTS (SELECT 1 FROM sidata.KeyFigure AS kf WHERE kf.CollectionId = @c AND kf.Block = N'meta' AND kf.Figure = N'lifecycle_rows') SET @life = 1;
 {CH_DECL}
 -- the run's totals, added up range by range (the CIs of two ranges never overlap)
@@ -840,6 +842,13 @@ SELECT p.TaskId,
                  -- #1403 a software task whose finding's lists are not complete this run is HELD (its product may only be missing
                  -- from the cut list): never closed as task changed
                  CASE WHEN p.Kind = N'software-upgrade' AND fx.Cut = 1 THEN N'held'
+                      -- ... and so is one whose product is not in the list at all while nobody says that the list is whole (only the
+                      -- word true says so; the product with another version is there: then the task did change)
+                      WHEN p.Kind = N'software-upgrade'
+                           AND NOT EXISTS (SELECT 1 FROM #f AS f3 JOIN sidata.RemediationTaskSig AS s3 ON s3.BuildId = @bid AND s3.SigHash = f3.SigHash
+                                           WHERE f3.OwnerKey = p.OwnerKey AND f3.FindingKey = pl.FindingKey AND s3.Kind = N'software-upgrade' AND s3.Product = ISNULL(p.Product, N''))
+                           AND NOT EXISTS (SELECT 1 FROM #f AS f4 JOIN sidata.Finding AS fd ON fd.CollectionId = @c AND fd.FindingId = f4.FindingId
+                                           WHERE f4.OwnerKey = p.OwnerKey AND f4.FindingKey = pl.FindingKey AND LOWER(LTRIM(RTRIM(fd.AffectedSoftwareComplete))) = N'true') THEN N'held'
                       WHEN p.Kind <> N'bundled-upgrade' THEN N'changed'
                       WHEN ISNULL(p.Version, N'') = N'' OR ISNULL(p.ApplicationPaths, N'') = N'' THEN N'unknown'
                       WHEN ev.HasDisk = 1 AND pa.Held = 0 THEN N'fixed'
@@ -857,6 +866,7 @@ SELECT p.TaskId,
             WHEN st.State = N'closed' AND st.CloseReason = N'asset_retired' THEN N'retired'
             WHEN st.State = N'closed' AND st.CloseReason = N'report changed' THEN N'report'
             WHEN st.State = N'closed' AND st.CloseReason = N'rekeyed' THEN N'changed'
+            WHEN st.State = N'closed' AND st.CloseReason LIKE N'left out by%' THEN N'leftout'
             ELSE N'unknown' END
 FROM #p AS p
 JOIN #o AS o ON o.OwnerKey = p.OwnerKey AND o.Lc = N'active'
@@ -876,7 +886,8 @@ OUTER APPLY (SELECT MAX(z.Held) AS Held
                    WHERE LTRIM(RTRIM(s.[value])) <> N'') AS z) AS pa
 WHERE p.State = N'open' AND NOT EXISTS (SELECT 1 FROM #t AS t WHERE t.TaskId = p.TaskId);
 INSERT #d SELECT TaskId, SUM(CASE WHEN St IN (N'unknown', N'held') THEN 1 ELSE 0 END), SUM(CASE WHEN St = N'fixed' THEN 1 ELSE 0 END),
-                 SUM(CASE WHEN St = N'retired' THEN 1 ELSE 0 END), SUM(CASE WHEN St = N'report' THEN 1 ELSE 0 END), SUM(CASE WHEN St = N'exempted' THEN 1 ELSE 0 END), COUNT(*),
+                 SUM(CASE WHEN St = N'retired' THEN 1 ELSE 0 END), SUM(CASE WHEN St = N'report' THEN 1 ELSE 0 END), SUM(CASE WHEN St = N'exempted' THEN 1 ELSE 0 END),
+                 SUM(CASE WHEN St = N'leftout' THEN 1 ELSE 0 END), COUNT(*),
                  SUM(CASE WHEN St = N'held' THEN 1 ELSE 0 END)
 FROM #ls GROUP BY TaskId;
     SET @nHeldLists = @nHeldLists + (SELECT COUNT(*) FROM #d AS dh JOIN #p AS ph ON ph.TaskId = dh.TaskId WHERE dh.HeldLists > 0 AND ph.State = N'open');
@@ -900,13 +911,17 @@ LEFT JOIN sidata.Asset AS ad ON ad.AssetKey = t.AssetKey;
 INSERT #out (Src, CollectionId, TaskId, OwnerKey, CiId, AssetKey, AssetName, TaskKey, TaskName, Kind, Product, Vendor, Version, Application, ApplicationPaths, EvidenceAt,
              Findings, Cves, HighestSeverity, MaxRiskScore, MaxWeightedRisk, Tier, SecurityDomain, DepartmentId, Departments, CiOwner, CiDepartment, CmdbId,
              FirstSeen, LastSeen, State, ClosedAt, ClosedWhy, ReopenCount, InThisCollection, RowHash, ChangedAt, SentInScope, HighestRiskRating, ApplicationVersion,
-             SoftwareListsComplete)
+             SoftwareListsComplete, LeftOutBy)
 SELECT z.Src, @c, p.TaskId, p.OwnerKey, p.CiId, p.AssetKey, p.AssetName, p.TaskKey, p.TaskName, p.Kind, p.Product, p.Vendor, p.Version, p.Application, p.ApplicationPaths, p.EvidenceAt,
        p.Findings, p.Cves, p.HighestSeverity, p.MaxRiskScore, p.MaxWeightedRisk, p.Tier, p.SecurityDomain, p.DepartmentId, p.Departments, p.CiOwner, p.CiDepartment, p.CmdbId,
        p.FirstSeen, p.LastSeen, CASE WHEN z.Why IS NULL THEN p.State ELSE N'closed' END, CASE WHEN z.Why IS NULL THEN p.ClosedAt ELSE @ct END,
        ISNULL(z.Why, p.ClosedWhy), p.ReopenCount, 0, p.RowHash, p.ChangedAt, p.SentInScope, p.HighestRiskRating, p.ApplicationVersion,
        -- #1403 a task HELD because its finding's lists are not complete says so this run (never the base's old 'yes')
-       CASE WHEN d.HeldLists > 0 THEN N'no' ELSE p.SoftwareListsComplete END
+       CASE WHEN d.HeldLists > 0 THEN N'no' ELSE p.SoftwareListsComplete END,
+       CASE WHEN z.Why = N'left out' THEN (SELECT MIN(ISNULL(sl.LeftOutBy, sl.CloseReason)) FROM sidata.RemediationTaskFinding AS ll
+                                           JOIN sidata.CiFindingState AS sl ON sl.OwnerKey = p.OwnerKey AND sl.FindingKey = ll.FindingKey
+                                           WHERE ll.CollectionId = @b AND ll.TaskId = p.TaskId AND sl.State = N'closed' AND sl.CloseReason LIKE N'left out by%')
+            WHEN z.Why IS NULL AND p.State = N'closed' THEN p.LeftOutBy END
 FROM #p AS p
 LEFT JOIN #o AS o ON o.OwnerKey = p.OwnerKey
 LEFT JOIN #d AS d ON d.TaskId = p.TaskId
@@ -917,7 +932,7 @@ CROSS APPLY (SELECT CASE WHEN p.State = N'closed' THEN N'carried-closed'
                     CASE WHEN p.State = N'closed' THEN NULL
                          WHEN o.Lc = N'retired' THEN N'asset retired'
                          WHEN o.Lc = N'active' AND d.TaskId IS NOT NULL AND d.Unknown = 0 AND d.N > 0 THEN
-                              CASE WHEN d.Fixed = d.N THEN N'fixed' WHEN d.Fixed + d.Exempted = d.N THEN N'exempted' WHEN d.Retired > 0 THEN N'asset retired' WHEN d.Report > 0 THEN N'report changed' ELSE N'task changed' END
+                              CASE WHEN d.Fixed = d.N THEN N'fixed' WHEN d.Fixed + d.Exempted = d.N THEN N'exempted' WHEN d.LeftOut > 0 THEN N'left out' WHEN d.Retired > 0 THEN N'asset retired' WHEN d.Report > 0 THEN N'report changed' ELSE N'task changed' END
                          END AS Why) AS z
 WHERE NOT EXISTS (SELECT 1 FROM #t AS t WHERE t.TaskId = p.TaskId)
   AND (p.State = N'open' OR p.ClosedAt >= DATEADD(day, -@keep, @ct));
@@ -928,6 +943,13 @@ UPDATE o SET RowHash = HASHBYTES('SHA2_256', {HASHCOLS}) FROM #out AS o;
 UPDATE o SET ChangedAt = CASE WHEN p.TaskId IS NOT NULL AND p.RowHash = o.RowHash
                                    AND (p.ContextHash IS NULL OR o.ContextHash IS NULL OR p.ContextHash = o.ContextHash OR o.State <> N'open') THEN p.ChangedAt ELSE @now END
 FROM #out AS o LEFT JOIN #p AS p ON p.TaskId = o.TaskId;
+-- the same collection built once more: what is as this collection already had it keeps its time, so nothing is sent a second time. Only when
+-- that build was finished (marked): one that stopped part-way was never read by anybody
+IF @wasBuilt = 1
+    UPDATE o SET ChangedAt = n.ChangedAt
+    FROM #out AS o JOIN sidata.RemediationTask AS n ON n.CollectionId = @c AND n.OwnerKey = o.OwnerKey AND n.TaskId = o.TaskId
+    WHERE o.ChangedAt = @now AND n.RowHash = o.RowHash
+      AND (n.ContextHash = o.ContextHash OR (n.ContextHash IS NULL AND o.ContextHash IS NULL) OR o.State <> N'open');
     SET @noTask = @noTask + (SELECT COUNT(*) FROM (SELECT DISTINCT f.OwnerKey, f.FindingKey FROM #f AS f JOIN #o AS o ON o.OwnerKey = f.OwnerKey AND o.Lc = N'active'
                                                    WHERE f.Exempt = 0 AND NOT EXISTS (SELECT 1 FROM #l AS l WHERE l.OwnerKey = f.OwnerKey AND l.FindingKey = f.FindingKey)) AS q);
     SELECT @nTasks = @nTasks + COUNT(*), @nOpen = @nOpen + SUM(CASE WHEN State = N'open' THEN 1 ELSE 0 END), @nClosed = @nClosed + SUM(CASE WHEN State = N'closed' THEN 1 ELSE 0 END),
@@ -954,14 +976,14 @@ FROM #out AS o LEFT JOIN #p AS p ON p.TaskId = o.TaskId;
                                    TaskKeyHash, Channel, HighestRiskRating, ApplicationVersion,
                                    WhatToDo, RecommendedUpdate, RemediationSteps, CveList, ExploitAvailable, EndOfSupport, EndOfSupportDate, DueDate, FirstDetected,
                                    WithinAcceptedLifecycle, DetectedPaths, AssetType, AssetOs, AssetIp, AssetEnvironment, InternetExposed, AlsoReportedBy, ContextHash,
-                                   SoftwareListsComplete)
+                                   SoftwareListsComplete, LeftOutBy)
     SELECT o.CollectionId, o.TaskId, o.OwnerKey, o.CiId, o.AssetKey, o.AssetName, o.TaskKey, o.TaskName, o.Kind, o.Product, o.Vendor, o.Version, o.Application, o.ApplicationPaths,
            o.EvidenceAt, o.Findings, o.Cves, o.HighestSeverity, o.MaxRiskScore, o.MaxWeightedRisk, o.Tier, o.SecurityDomain, o.DepartmentId, o.Departments, o.CiOwner,
            o.CiDepartment, o.CmdbId, o.FirstSeen, o.LastSeen, o.State, o.ClosedAt, o.ClosedWhy, o.ReopenCount, o.InThisCollection, o.RowHash, o.ChangedAt, o.SentInScope,
            HASHBYTES('SHA2_256', o.TaskKey), {CHANNEL_O}, o.HighestRiskRating, o.ApplicationVersion,
            o.WhatToDo, o.RecommendedUpdate, o.RemediationSteps, o.CveList, o.ExploitAvailable, o.EndOfSupport, o.EndOfSupportDate, o.DueDate, o.FirstDetected,
            o.WithinAcceptedLifecycle, o.DetectedPaths, o.AssetType, o.AssetOs, o.AssetIp, o.AssetEnvironment, o.InternetExposed, o.AlsoReportedBy, o.ContextHash,
-           o.SoftwareListsComplete
+           o.SoftwareListsComplete, o.LeftOutBy
     FROM #out AS o JOIN #wk AS w ON w.OwnerKey = o.OwnerKey;
     INSERT sidata.RemediationTaskFinding (CollectionId, TaskId, FindingKey, OwnerKey, FindingId, Cve, Title, Severity, RiskScore, Version, InThisCollection, SentInScope,
                                           RiskRating, Category, Subcategory, SecurityDomain, WeightedRisk, Tier)
@@ -1080,7 +1102,9 @@ function Get-SIRemediationTaskSchemaCheckSql {
         # #1388 the finding model's due date (the task's due date where the provider sets none)
         "COL_LENGTH('sidata.CiFindingState', 'DueAt')",
         # #1403 whether a finding's / a task's affected software lists are complete
-        "COL_LENGTH('sidata.Finding', 'AffectedSoftwareComplete')", "COL_LENGTH('sidata.RemediationTask', 'SoftwareListsComplete')")
+        "COL_LENGTH('sidata.Finding', 'AffectedSoftwareComplete')", "COL_LENGTH('sidata.RemediationTask', 'SoftwareListsComplete')",
+        # which list or rule leaves a finding out, on the finding and on its task
+        "COL_LENGTH('sidata.CiFindingState', 'LeftOutBy')", "COL_LENGTH('sidata.RemediationTask', 'LeftOutBy')")
     'SELECT CASE WHEN ' + (($need | ForEach-Object { "$_ IS NOT NULL" }) -join ' AND ') + ' THEN 1 ELSE 0 END'
 }
 
@@ -1471,7 +1495,7 @@ function Get-SIRemediationTaskOutColumns {
     <# PURE. The columns of the task table (-Table Task) or the link table (-Table Link), in the table's order, with their
        hash type -- EVERY column (a guard test compares this list with the database catalog). #>
     param([Parameter(Mandatory)][ValidateSet('Task', 'Link')][string]$Table)
-    $t = 'CollectionId:i TaskId:b OwnerKey:s CiId:s AssetKey:s AssetName:s TaskKey:s TaskName:s Kind:s Product:s Vendor:s Version:s Application:s ApplicationPaths:s EvidenceAt:d Findings:i Cves:i HighestSeverity:s MaxRiskScore:f MaxWeightedRisk:f Tier:i SecurityDomain:s DepartmentId:i Departments:i CiOwner:s CiDepartment:s CmdbId:s FirstSeen:d LastSeen:d State:s ClosedAt:d ClosedWhy:s ReopenCount:i InThisCollection:i RowHash:b ChangedAt:d SentInScope:i TaskKeyHash:b Channel:s HighestRiskRating:s ApplicationVersion:s WhatToDo:s RecommendedUpdate:s RemediationSteps:s CveList:s ExploitAvailable:i EndOfSupport:s EndOfSupportDate:d DueDate:d FirstDetected:d WithinAcceptedLifecycle:s DetectedPaths:s AssetType:s AssetOs:s AssetIp:s AssetEnvironment:s InternetExposed:i AlsoReportedBy:s ContextHash:b SoftwareListsComplete:s'
+    $t = 'CollectionId:i TaskId:b OwnerKey:s CiId:s AssetKey:s AssetName:s TaskKey:s TaskName:s Kind:s Product:s Vendor:s Version:s Application:s ApplicationPaths:s EvidenceAt:d Findings:i Cves:i HighestSeverity:s MaxRiskScore:f MaxWeightedRisk:f Tier:i SecurityDomain:s DepartmentId:i Departments:i CiOwner:s CiDepartment:s CmdbId:s FirstSeen:d LastSeen:d State:s ClosedAt:d ClosedWhy:s ReopenCount:i InThisCollection:i RowHash:b ChangedAt:d SentInScope:i TaskKeyHash:b Channel:s HighestRiskRating:s ApplicationVersion:s WhatToDo:s RecommendedUpdate:s RemediationSteps:s CveList:s ExploitAvailable:i EndOfSupport:s EndOfSupportDate:d DueDate:d FirstDetected:d WithinAcceptedLifecycle:s DetectedPaths:s AssetType:s AssetOs:s AssetIp:s AssetEnvironment:s InternetExposed:i AlsoReportedBy:s ContextHash:b SoftwareListsComplete:s LeftOutBy:s'
     $l = 'CollectionId:i TaskId:b FindingKey:s OwnerKey:s FindingId:i Cve:s Title:s Severity:s RiskScore:f Version:s InThisCollection:i SentInScope:i Category:s Subcategory:s RiskRating:s SecurityDomain:s WeightedRisk:f Tier:i'
     $src = $(if ($Table -eq 'Task') { $t } else { $l })
     foreach ($x in $src.Split(' ')) { $p = $x.Split(':'); [pscustomobject]@{ Name = $p[0]; Type = $p[1] } }
@@ -2263,7 +2287,10 @@ function Invoke-SIDataRemediationTasks {
         $g = { param($n) $x = $p[$n]; if ($x -is [System.DBNull]) { $null } else { $x } }
         $cid = [long](& $g 'CollectionId'); $ct = [datetime](& $g 'CollectionTime')
         $at = & $g 'RemediationTasksAt'; $ctx = & $g 'ContextAt'
-        if (-not $Force -and $null -ne $at -and ($null -eq $ctx -or [datetime]$at -ge [datetime]$ctx)) { return [pscustomobject]@{ Status = 'ok'; Built = $false; Why = 'built' } }
+        if (-not $Force -and $null -ne $at -and ($null -eq $ctx -or [datetime]$at -ge [datetime]$ctx)) {
+            & $Log 'INFO' ('remediation tasks: no new collection since the one of {0:yyyy-MM-dd HH:mm} UTC -- its tasks stay as they are.' -f $ct)
+            return [pscustomobject]@{ Status = 'ok'; Built = $false; Why = 'built' }
+        }
         $stateAt = & $g 'StateAt'
         if ($null -eq $stateAt -or [datetime]$stateAt -lt $ct) {
             & $Log 'INFO' ('remediation tasks: the collection of {0:yyyy-MM-dd HH:mm} UTC waits for its findings'' lifecycle -- its tasks follow on the next run.' -f $ct)
@@ -2432,7 +2459,7 @@ function Invoke-SIDataRemediationTasks {
         # #1884 the tasks that were kept as they were: WHICH ones (ids only), so a kept task can be looked up from the log
         if ([long]$res.Kept -gt 0) { Write-SIRemediationTaskKeptIds -Invoke $Invoke -CollectionId $cid -Kept ([long]$res.Kept) -Log $Log }
         # #1403 one line per run: the software tasks held because their findings' affected software lists are not complete
-        if ($res.HeldLists -gt 0) { & $Log 'INFO' ('remediation tasks: {0} software task(s) kept open as they were -- their findings name more affected software than SecurityInsight keeps (or a list could not be read in full): never closed on a product the list may only have left out' -f $res.HeldLists) }
+        if ($res.HeldLists -gt 0) { & $Log 'INFO' ('remediation tasks: {0} software task(s) kept open as they were -- their findings name more affected software than SecurityInsight keeps (or a list could not be read in full, or nothing says that it is whole): never closed on a product the list may only have left out' -f $res.HeldLists) }
         return $res
     }
     try {

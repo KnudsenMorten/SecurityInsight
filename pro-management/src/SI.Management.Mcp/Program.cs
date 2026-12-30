@@ -5,7 +5,8 @@ using SI.Management.Core.Licensing;
 using SI.Management.Mcp;
 
 // SecurityInsight MCP server (Pro-5): curated, read-only tools over the estate's data, streamable HTTP.
-// Every request needs an Entra bearer token for this app with an app role (Viewer = Reader, Admin, SuperAdmin); settings_read needs Admin or SuperAdmin.
+// Every request needs an Entra bearer token for this app; the role is the one this install's Access page gives (Reader and up;
+// settings_read: Admin or SuperAdmin) -- never an app role in the token, exactly as in the web app (McpCaller.cs).
 // PERSON-ONLY (framework SECURE-WEB-1 (3)): a person's delegated token whose scp carries mcp.access; an application's
 // token, an ID token or a token for another scope is refused (McpCaller.cs).
 // DISCOVERY (RFC 9728, McpDiscovery.cs): /.well-known/oauth-protected-resource[/mcp] answers without a sign-in -- which
@@ -33,9 +34,10 @@ builder.Services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.Authenticatio
 builder.Services.AddAuthorization(o =>
 {
     o.AddPolicy(McpRoles.ReaderPolicy, p => p.RequireAuthenticatedUser()
-        .RequireRole(McpRoles.Viewer, McpRoles.Reader, McpRoles.Admin, McpRoles.SuperAdmin)
         .RequireAssertion(ctx => McpCallerRule.IsPersonMcpToken(ctx.User)));
+    o.AddPolicy(McpRoles.SettingsPolicy, p => p.RequireAuthenticatedUser().AddRequirements(new SettingsReaderRequirement()));
 });
+builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, SettingsReaderHandler>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSecurityInsightEstate(builder.Configuration);
 // THE LICENCE GATE (owner 2026-10-27, SI #750 (3)): deployed in every install, answering only with a Pro licence on record
@@ -63,9 +65,14 @@ builder.Services
     })
     .WithHttpTransport(o => o.Stateless = true)
     .AddAuthorizationFilters()
-    // L7 (framework API-MCP-SECURE-DESIGN-1): one audit line per tool call, tied to the person (McpCallAudit.cs)
-    .WithRequestFilters(f => f.AddCallToolFilter(McpCallAudit.Filter()))
     .WithTools<EstateMcpTools>();
+// L7 (framework API-MCP-SECURE-DESIGN-1): one audit line per tool call, tied to the person (McpCallAudit.cs). The OUTERMOST filter:
+// the check of the right on a tool runs in this same pipeline, and a call it refuses must stand in the log too
+#pragma warning disable MCPEXP002   // see McpCallAudit.cs
+builder.Services.PostConfigure<ModelContextProtocol.Server.McpServerOptions>(o => o.Filters.Request.CallToolWithAlternateFilters.Insert(0, McpCallAudit.Filter()));
+#pragma warning restore MCPEXP002
+// who has no role in this install (or one this server does not answer) does not read which tools there are either
+builder.Services.PostConfigure<ModelContextProtocol.Server.McpServerOptions>(o => o.Filters.Request.ListToolsFilters.Insert(0, McpCallerRule.ListFilter()));
 
 // L2 (framework API-MCP-SECURE-DESIGN-1): /mcp answers only on its expected host names and refuses a foreign browser Origin
 var originGuard = McpOriginGuard.FromConfiguration(builder.Configuration);

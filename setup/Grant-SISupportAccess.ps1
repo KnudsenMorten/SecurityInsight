@@ -97,6 +97,7 @@ if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
 # #1151 SEC-01: the support grant's admin steps and read-back -- the ONE source the database setup job, the guided install and
 # Install-SISupportGrantProcedure run (engine\pro-settings ships in both editions)
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
+if (-not (Get-Command -Name Get-SISupportAppOwnership -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SupportSqlAccess.ps1')) }
 # DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's settings from its DATABASE -- never a settings file
 if ("$ConfigPath".Trim()) { throw '-ConfigPath is no longer read: give -SqlServer and -SqlDatabase of the install (or -SubscriptionId and -ResourceGroupName).' }
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
@@ -127,12 +128,28 @@ function Invoke-Graph([string]$Method, [string]$Url, $Body) {
 }
 
 # ---- the support app's service principal ----
-$sp = @((Invoke-Graph Get "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$AppId'&`$select=id,appId,displayName").value)[0]
+$sp = Get-SISupportAppServicePrincipal -Graph { param([string]$m, [string]$u, $b) Invoke-Graph $m $u $b } -ClientId $AppId
 # 3.1.121: -Remove when the app is already deleted from Entra: its roles and memberships went with it; its database users did not
 # (they are found by the client id) -- the database part runs
 $spGone = $false
 if (-not $sp -and $Remove) { $spGone = $true; $sp = [pscustomobject]@{ id = ''; appId = $AppId; displayName = 'Invardia Support app (already deleted in Entra)' } }
 if (-not $sp) { throw "No service principal for app $AppId in this tenant -- create the Invardia Support app first (New-InvardiaSupportApp.ps1)." }
+# whose app it is (Get-SISupportAppOwnership): only Invardia's own gets access. -Remove is never refused: the customer may always end it
+if (-not $Remove) {
+    $spTid = ''; try { $spTid = [string](Get-SISetupAzureContext).Tenant.Id } catch { $spTid = '' }
+    $spOwn = Get-SISupportAppOwnership -App $sp -ClientId $AppId -TenantId $spTid
+    if ($spOwn.State -eq 'no-tag') {
+        $spRec = ''
+        try {
+            $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$([string]$inst.Server),1433;Database=$([string]$inst.Database);Encrypt=True;Connect Timeout=30;")
+            $cn.AccessToken = Get-Token 'https://database.windows.net/'; $cn.Open()
+            try { $c = $cn.CreateCommand(); $c.CommandText = Get-SISupportAppRecordReadSql; $spRec = ([string]$c.ExecuteScalar()).Trim() } finally { $cn.Dispose() }
+        } catch { $spRec = '' }
+        $spOwn = Get-SISupportAppOwnership -App $sp -ClientId $AppId -TenantId $spTid -RecordedAppId $spRec
+    }
+    if (-not $spOwn.Ok) { throw ('No support access was given: {0}. Nothing was changed.' -f $spOwn.Text) }
+    if ($spOwn.Text) { Show 'note' $spOwn.Text }
+}
 Write-Host ('SecurityInsight -- {0} support access for "{1}" ({2}){3}' -f $(if ($Remove) { 'REMOVING' } else { $Level }), $sp.displayName, $AppId, $(if ($WhatIfPreference) { ' -- plan only (-WhatIf)' } else { '' }))
 
 # ---- 1. Key Vault ----
@@ -293,8 +310,24 @@ if ($sqlServer -and $dbs.Count) {
     foreach ($db in $dbs) {
         if ($Remove) {
             if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'remove the consent to the support grant')) { Show 'plan' ("{0}: remove the consent to the support grant" -f $db); continue }
-            try { $null = & $sgRun $db "IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL DELETE FROM cfg.SupportConsent WHERE Id = 1; SELECT N'removed';"; Show 'removed' ("{0}: the consent to the support grant" -f $db) }
-            catch { $failed++; Show 'FAILED' ("{0}: remove the consent -- {1}" -f $db, $_.Exception.Message); $tasks.Add(("-- as the SQL Entra admin, in database {0}:`nDELETE FROM cfg.SupportConsent WHERE Id = 1;" -f $db)) }
+            # the SAME lock the signed open takes before it reads the consent: a removal and an open never cross. Then it is read back.
+            $rmSql = @'
+SET XACT_ABORT ON;
+DECLARE @lk int;
+BEGIN TRANSACTION;
+EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+IF @lk < 0 THROW 51805, N'support access is being opened or closed right now, and it was not finished within 60 seconds. The consent was NOT taken away: run this again', 1;
+IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL DELETE FROM cfg.SupportConsent WHERE Id = 1;
+COMMIT TRANSACTION;
+IF OBJECT_ID(N'cfg.SupportConsent') IS NULL SELECT N'removed';
+ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1) THEN N'still there' ELSE N'removed' END;
+'@
+            try {
+                $rmNow = [string](& $sgRun $db $rmSql)
+                if ($rmNow -cne 'removed') { throw 'the consent is still there when it is read back. Run this again' }
+                Show 'removed' ("{0}: the consent to the support grant (read back: it is gone)" -f $db)
+            }
+            catch { $failed++; Show 'FAILED' ("{0}: remove the consent -- {1}" -f $db, $_.Exception.Message); $tasks.Add(("-- as the SQL Entra admin, in database {0}:`n{1}" -f $db, $rmSql)) }
             continue
         }
         # the Support app in the standing READ-ONLY role where the database has it (the role and its rights -- metadata, health and

@@ -50,7 +50,7 @@ END
 IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL
     SELECT TOP (1) @consent = ISNULL(CONVERT(nvarchar(36), AppId), N'') FROM cfg.SupportConsent;
 SELECT @present AS Present, @rec AS Record, @tbl AS HasTable, @consent AS ConsentApp,
-       CAST(ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW DEFINITION'), 0) AS int) AS CanSee;
+       CAST(ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION'), 0) AS int) AS CanSee;
 "@
 }
 

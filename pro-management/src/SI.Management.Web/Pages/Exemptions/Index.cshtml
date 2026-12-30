@@ -5,9 +5,11 @@
     ViewData["Title"] = "Exemptions";
     string Label(string v) => v switch
     {
-        "decide" => "Waiting for my decision", "mine" => "My requests", "requests" => "All requests", "active" => "Active", "expiring" => "Expiring soon",
+        "decide" => "Waiting for my decision", "mine" => "My requests", "requests" => Model.Limited ? "Requests of my departments" : "All requests", "active" => "Active", "expiring" => "Expiring soon",
         "expired" => "Expired", "overdue" => "Review overdue", "ended" => "Ended", _ => "All exemptions",
     };
+    // what could not be read is not known, never 0
+    string Count(int n) => Model.Error is null ? Fmt.Int(n) : SI.Management.Core.ProData.FigureCompleteness.NotKnown;
     string Link(string v) => "/Exemptions?view=" + v + (Model.Dom is null ? "" : "&dom=" + Uri.EscapeDataString(Model.Dom));
 }
 <h1>Exemptions</h1>
@@ -17,27 +19,37 @@
     <p>Request one from <nav-ref page="/Collection/Rows" /> or another collection view: select rows, or take every row matching the filter, and give a reason and a period (3 months, 6 months, 1 year or a custom end date). The most specific owners get a mail and decide on this page -- a Category Owner for a finding in their category, else the Domain Owners (a Domain Owner may always decide too; one approval is enough); the requester gets the decision. Owners at both levels get one review mail each month for everything they own, and an expiry warning; an exemption nobody reviewed for @Model.Settings.ReviewOverdueDays days is flagged <span class="badge warn">review overdue</span>. Owners are set on <nav-ref page="/Admin/DomainRoles" />.</p>
 </details>
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
+@if (SI.Management.Web.Exemptions.ExemptionWorkflow.ListCutText(Model.Exemptions.Count) is { } cut) { <div class="notice warn" role="status">@cut</div> }
+@if (Model.Limited) { <p class="hint" data-limited>You see the requests of your departments only.</p> }
 
 <div class="tiles">
-    <a class="tile" href="@Link("decide")"><div class="label">Waiting for my decision</div><div class="value" data-count="decide">@Fmt.Int(Model.ToDecide.Count)</div></a>
-    <a class="tile" href="@Link("mine")"><div class="label">My requests</div><div class="value" data-count="mine">@Fmt.Int(Model.Mine.Count)</div></a>
-    <a class="tile" href="@Link("active")"><div class="label">Active</div><div class="value" data-count="active">@Fmt.Int(Model.Active)</div></a>
-    <a class="tile" href="@Link("expiring")"><div class="label">Expiring within @Math.Max(Model.Settings.ExpiryWarningDays, 1) days</div><div class="value" data-count="expiring">@Fmt.Int(Model.Expiring)</div></a>
-    <a class="tile" href="@Link("expired")"><div class="label">Expired</div><div class="value" data-count="expired">@Fmt.Int(Model.Expired)</div></a>
-    <a class="tile" href="@Link("overdue")"><div class="label">Review overdue</div><div class="value" data-count="overdue">@Fmt.Int(Model.Overdue)</div></a>
+    <a class="tile" href="@Link("decide")"><div class="label">Waiting for my decision</div><div class="value" data-count="decide">@Count(Model.ToDecide.Count)</div></a>
+    <a class="tile" href="@Link("mine")"><div class="label">My requests</div><div class="value" data-count="mine">@Count(Model.Mine.Count)</div></a>
+    @if (!Model.Limited)
+    {
+    <a class="tile" href="@Link("active")"><div class="label">Active</div><div class="value" data-count="active">@Count(Model.Active)</div></a>
+    <a class="tile" href="@Link("expiring")"><div class="label">Expiring within @Math.Max(Model.Settings.ExpiryWarningDays, 1) days</div><div class="value" data-count="expiring">@Count(Model.Expiring)</div></a>
+    <a class="tile" href="@Link("expired")"><div class="label">Expired</div><div class="value" data-count="expired">@Count(Model.Expired)</div></a>
+    <a class="tile" href="@Link("overdue")"><div class="label">Review overdue</div><div class="value" data-count="overdue">@Count(Model.Overdue)</div></a>
+    }
 </div>
 
 <nav class="tabs" aria-label="Exemption views">
-    @foreach (var v in SI.Management.Web.Pages.Exemptions.IndexModel.Views) { <a href="@Link(v)" aria-current="@(v == Model.Current ? "page" : "false")">@Label(v)</a> }
+    @foreach (var v in Model.MyViews) { <a href="@Link(v)" aria-current="@(v == Model.Current ? "page" : "false")">@Label(v)</a> }
     @if (Model.MayReviewAny) { <a class="button small" href="/Exemptions/Review@(Model.Dom is null ? "" : "?domain=" + Uri.EscapeDataString(Model.Dom))">Review what I own</a> }
 </nav>
 
 @* #589: the list is the shared data table -- every column (the CI, its identifiers, what was exempted and its context),
    the chooser, the all-rows exports with the chosen columns, Export all columns *@
-@if (Model.ShowsRequests)
+@if (Model.Error is not null) { }   @* the notice above says it: no empty list under it *@
+else if (Model.ShowsRequests)
 {
     <section class="card" aria-labelledby="h-req">
         <h2 id="h-req">@Label(Model.Current) (@Fmt.Int(Model.ShownRequests.Count))</h2>
+        @if (Model.MineWaiting > 0 && Model.Current is "decide" or "mine")
+        {
+            <p class="hint" data-own-waiting>@Fmt.Int(Model.MineWaiting) of your own @(Model.MineWaiting == 1 ? "requests waits" : "requests wait") for another person: nobody approves what they asked for themselves. Open it under <a href="@Link("mine")">My requests</a> to see who can decide.</p>
+        }
         @if (Model.TableView("requests") is { } rv) { <partial name="~/Pages/Shared/_DataTable.cshtml" model="rv" /> }
     </section>
 }

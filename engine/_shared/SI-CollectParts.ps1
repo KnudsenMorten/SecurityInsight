@@ -585,7 +585,7 @@ function Get-SICollectRunReport {
     #>
     # -Recommendations (#1399): the run's recommendations phase, @{ Refreshed; Reason } (container $publishRunRecommendations); not
     # refreshed = success-partial, failed step 'recommendations', and it is not among StepsOk (the job's ok never closes it)
-    param([Parameter(Mandatory)][string]$Engine, [Parameter(Mandatory)][string]$RecordsState, [int]$FailedParts = 0, [string]$RunId = '', $StartedAt, $Recommendations = $null)
+    param([Parameter(Mandatory)][string]$Engine, [Parameter(Mandatory)][string]$RecordsState, [int]$FailedParts = 0, [string]$RunId = '', $StartedAt, $Recommendations = $null, [string]$HeldDrop = '')
     $start = if ($StartedAt) { ([datetime]$StartedAt).ToUniversalTime() } else { [datetime]::UtcNow }
     $ctx = [pscustomobject]@{ RunId = $RunId; Engine = $Engine; ShardIndex = 0; ShardCount = 1; CollectionTime = $start; StartedAt = $start }
     if ($RecordsState -eq 'failed') {
@@ -599,5 +599,15 @@ function Get-SICollectRunReport {
         return [pscustomobject]@{ RunContext = $ctx; ExitReason = 'success-partial'; Message = ('recommendations not refreshed this run: {0}' -f [string]$Recommendations.Reason) }
     }
     $ctx | Add-Member -NotePropertyName StepsOk -NotePropertyValue (Get-SICollectRunStepsOk -Engine $Engine)
+    # -HeldDrop: a source brought far fewer assets than last time and is held (Get-SICollectHeldDropText): partly succeeded, said
+    if ($HeldDrop) {
+        $ctx | Add-Member -NotePropertyName Held -NotePropertyValue $true
+        return [pscustomobject]@{ RunContext = $ctx; ExitReason = 'success-partial'; Message = $HeldDrop }
+    }
     [pscustomobject]@{ RunContext = $ctx; ExitReason = 'success'; Message = '' }
+}
+
+function Get-SICollectHeldDropText {
+    <# What the close of this process noted about sources held for bringing far fewer assets (Add-SIRecordDropNote); '' = none. #>
+    @(@($global:SI_LogIngestNotes) | Where-Object { $_ -and $_.PSObject.Properties['Kind'] -and [string]$_.Kind -eq 'asset-drop-held' } | ForEach-Object { [string]$_.Message } | Select-Object -Unique) -join ' | '
 }

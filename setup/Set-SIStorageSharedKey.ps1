@@ -113,18 +113,18 @@ $metricsPath = '{0}/providers/Microsoft.Insights/metrics?metricnames=Transaction
     $accountId, $start.ToString('yyyy-MM-ddTHH:mm:ssZ'), $end.ToString('yyyy-MM-ddTHH:mm:ssZ'), [uri]::EscapeDataString("Authentication eq '*'")
 $traffic = $null
 try { $traffic = ConvertFrom-SIStorageTransactionMetrics -Response (Invoke-SIArm -Path $metricsPath -ApiVersion '2023-10-01') } catch { Write-Verbose ("metrics: {0}" -f $_.Exception.Message) }
-$jobs = @()
-try { $jobs = @(Invoke-SIArm -Path ("/subscriptions/$SubscriptionId/providers/Microsoft.App/jobs") -ApiVersion '2025-07-01' -List -AllowNotFound) } catch { Write-Verbose ("jobs: {0}" -f $_.Exception.Message) }
-$roles = @()
-try { $roles = @(Invoke-SIArm -Path ($accountId + '/providers/Microsoft.Authorization/roleAssignments?$filter=atScope()') -ApiVersion '2022-04-01' -List) } catch { Write-Verbose ("roles: {0}" -f $_.Exception.Message) }
+# (a list that could not be read is $null, never an empty list: nobody then knows what still needs the key)
+$jobs = $null; $jobsWhy = ''; $roles = $null; $rolesWhy = ''
+try { $jobs = @(Invoke-SIArm -Path ("/subscriptions/$SubscriptionId/providers/Microsoft.App/jobs") -ApiVersion '2025-07-01' -List -AllowNotFound) } catch { $jobs = $null; $jobsWhy = [string]$_.Exception.Message }
+try { $roles = @(Invoke-SIArm -Path ($accountId + '/providers/Microsoft.Authorization/roleAssignments?$filter=atScope()') -ApiVersion '2022-04-01' -List) } catch { $roles = $null; $rolesWhy = [string]$_.Exception.Message }
 
-$usedBy = @(Get-SIStorageAccountJobs -Jobs $jobs -AccountName $StorageAccountName)
-Write-Host ('  Container Apps jobs using it: {0}' -f $(if ($usedBy.Count) { (@($usedBy | ForEach-Object { [string]$_.name }) -join ', ') } else { 'none found' }))
+$usedBy = @(Get-SIStorageAccountJobs -Jobs @($jobs) -AccountName $StorageAccountName)
+Write-Host ('  Container Apps jobs using it: {0}' -f $(if ($null -eq $jobs) { 'NOT KNOWN -- the list of jobs could not be read' } elseif ($usedBy.Count) { (@($usedBy | ForEach-Object { [string]$_.name }) -join ', ') } else { 'none found' }))
 if ($null -ne $traffic) {
     $parts = @($traffic.Keys | Sort-Object | ForEach-Object { '{0}={1}' -f $_, [int64]$traffic[$_] })
     Write-Host ('  requests in the last {0} day(s) by sign-in: {1}' -f $Days, $(if ($parts.Count) { $parts -join ', ' } else { 'none' }))
 }
-$blockers = @(Get-SIStorageSharedKeyBlockers -AccountName $StorageAccountName -KeyTraffic $traffic -Days $Days -Jobs $jobs -RoleAssignments $roles)
+$blockers = @(Get-SIStorageSharedKeyBlockers -AccountName $StorageAccountName -KeyTraffic $traffic -Days $Days -Jobs $jobs -RoleAssignments $roles -JobsWhy $jobsWhy -RolesWhy $rolesWhy)
 if ($blockers.Count) {
     Write-Host ''
     Write-Host ('  Still needs a key ({0}):' -f $blockers.Count) -ForegroundColor Yellow

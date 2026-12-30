@@ -144,19 +144,20 @@ $($cols -join ",`n")
 function Split-SIDataSummaryList {
     <#
         PURE. An impacted-asset list as the strings it holds, in order: a JSON array (the dynamic column, '["a","b"]'), or
-        the joined text the workbook shows ("a, b"). Empty -> nothing.
+        the joined text the workbook shows ("a, b"). Empty -> nothing. -KeepPlaces: an empty entry stays, as '' -- the names and the
+        ids of a row belong together by their place, and one machine without an id must not take the id of the next.
     #>
-    param([AllowNull()][AllowEmptyString()]$Value)
+    param([AllowNull()][AllowEmptyString()]$Value, [switch]$KeepPlaces)
     if ($null -eq $Value -or $Value -is [System.DBNull]) { return , @() }
     $t = ([string]$Value).Trim()
     if (-not $t) { return , @() }
     if ($t.StartsWith('[')) {
         try {
             $o = ConvertFrom-Json -InputObject $t
-            return , @(@($o) | ForEach-Object { if ($null -ne $_) { ([string]$_).Trim() } } | Where-Object { $_ })
+            return , @(@($o) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -or $KeepPlaces })
         } catch { }
     }
-    , @($t -split ',\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    , @($t -split ',\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ -or $KeepPlaces })
 }
 
 function Get-SIDataSummaryRatingRank {
@@ -194,21 +195,23 @@ function ConvertTo-SIDataSummaryItems {
                 'number' { $v[$k] = ConvertTo-SIDataNumber $raw }
                 'tier'   { $v[$k] = ConvertTo-SIDataTier $raw }
                 'list'   {
-                    $items = Split-SIDataSummaryList $raw
+                    $items = Split-SIDataSummaryList $raw -KeepPlaces
                     if ($k -eq 'ImpactedAssetsList') { $names = $items } else { $ids = $items }
-                    $v[$k] = $(if ($items.Count) { $items -join ', ' } else { $null })
+                    $said = @($items | Where-Object { $_ })
+                    $v[$k] = $(if ($said.Count) { $said -join ', ' } else { $null })
                 }
                 default  { $t = [string]$raw; $v[$k] = $(if ($t.Trim()) { $t } else { $null }) }
             }
         }
         $v['RatingRank'] = Get-SIDataSummaryRatingRank -Rating ([string]$v['RiskRating'])
         # the count Risk Analysis computed; when it carried none, the assets the row lists
-        if ($null -eq $v['ImpactedAssetCount']) { $v['ImpactedAssetCount'] = [Math]::Max($names.Count, $ids.Count) }
+        if ($null -eq $v['ImpactedAssetCount']) { $v['ImpactedAssetCount'] = [Math]::Max(@($names | Where-Object { $_ }).Count, @($ids | Where-Object { $_ }).Count) }
         $rowItems.Add((ConvertTo-SIDataJsonObject -Values $v))
         $m = [Math]::Max($names.Count, $ids.Count)
         for ($i = 0; $i -lt $m; $i++) {
-            $nm = $null; if ($i -lt $names.Count) { $nm = $names[$i] }
-            $id = $null; if ($i -lt $ids.Count) { $id = $ids[$i] }
+            $nm = $null; if ($i -lt $names.Count -and $names[$i]) { $nm = $names[$i] }
+            $id = $null; if ($i -lt $ids.Count -and $ids[$i]) { $id = $ids[$i] }
+            if ($null -eq $nm -and $null -eq $id) { continue }
             $assetItems.Add((ConvertTo-SIDataJsonObject -Values ([ordered]@{ RowNo = $n; Ordinal = $i; AssetName = $nm; AssetId = $id })))
         }
         $n++
@@ -292,7 +295,9 @@ function Get-SIDataSummaryCompleteSql {
 UPDATE sidata.SummaryLoad SET Status = 'Complete', [Rows] = @Rows, LoadedAt = SYSUTCDATETIME()
 WHERE CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126) AND Status = 'Loading'
   AND (SELECT COUNT_BIG(*) FROM sidata.SummaryRow WHERE CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126)) = @Rows;
-SELECT @@ROWCOUNT;
+DECLARE @n int = @@ROWCOUNT;
+IF @n = 0 AND 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.SummaryLoad WHERE CollectionTime = CONVERT(datetime2(3), @CollectionTime, 126) AND Status = 'Complete' AND [Rows] = @Rows) SET @n = 1;
+SELECT @n;
 '@
 }
 
@@ -453,28 +458,44 @@ function Get-SIDataSummaryPurgeKeyedSql {
     <#
         3.1.68 part 2: ONE batch (@Batch rows) of the Summary rows past retention, SEEKABLE -- the old statement's OR split into
         its two parts, each by the key's lead (CollectionTime): -Part Cutoff = the rows before @Cutoff; -Part Stale = the rows of
-        a load that died outside the look-back window (a 'Loading' SummaryLoad before @StaleLoading). The two parts together
-        remove exactly the rows of Get-SIDataSummaryPurgeSql. -Table from an allow-list, children first.
+        a load that died outside the look-back window (a 'Loading' SummaryLoad before @StaleLoading). @Keep = the newest whole
+        Summary (Get-SIDataSummaryNewestWholeSql): it stays, however old it is. -Table from an allow-list, children first.
     #>
     param([Parameter(Mandatory)][ValidateSet('SummaryAsset', 'SummaryRow', 'SummaryLoad')][string]$Table, [Parameter(Mandatory)][ValidateSet('Cutoff', 'Stale')][string]$Part)
     if ($Table -eq 'SummaryLoad') {
-        $w = if ($Part -eq 'Cutoff') { "l.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126)" } else { "l.Status = 'Loading' AND l.CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)" }
+        $w = if ($Part -eq 'Cutoff') { "l.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126) AND l.CollectionTime <> CONVERT(datetime2(3), @Keep, 126)" } else { "l.Status = 'Loading' AND l.CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)" }
         return "DELETE TOP (CONVERT(int, @Batch)) l FROM sidata.SummaryLoad AS l WHERE $w AND NOT EXISTS (SELECT 1 FROM sidata.SummaryRow AS r WHERE r.CollectionTime = l.CollectionTime) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;"
     }
-    if ($Part -eq 'Cutoff') { return "DELETE TOP (CONVERT(int, @Batch)) t FROM sidata.$Table AS t WHERE t.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;" }
+    if ($Part -eq 'Cutoff') { return "DELETE TOP (CONVERT(int, @Batch)) t FROM sidata.$Table AS t WHERE t.CollectionTime < CONVERT(datetime2(3), @Cutoff, 126) AND t.CollectionTime <> CONVERT(datetime2(3), @Keep, 126) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;" }
     "DELETE TOP (CONVERT(int, @Batch)) t FROM sidata.$Table AS t WHERE t.CollectionTime IN (SELECT l.CollectionTime FROM sidata.SummaryLoad AS l WHERE l.Status = 'Loading' AND l.CollectionTime < CONVERT(datetime2(3), @StaleLoading, 126)) /* one-statement-ok: one batch */; SELECT @@ROWCOUNT;"
+}
+
+function Get-SIDataSummaryNewestWholeSql {
+    <# The time of the newest WHOLE Summary: complete, not marked as removed, and not one whose own verdict says a source was not
+       read to the end; where none is whole, the newest complete one. '' when there is none. SELECT only. #>
+    @'
+SET NOCOUNT ON;
+DECLARE @k nvarchar(40) = N'', @q nvarchar(max) = N'SELECT TOP (1) @k = CONVERT(nvarchar(40), l.CollectionTime, 126) FROM sidata.SummaryLoad AS l WHERE l.Status = N''Complete'''
+  + CASE WHEN COL_LENGTH('sidata.SummaryLoad', 'RetiredAt') IS NOT NULL THEN N' AND l.RetiredAt IS NULL' ELSE N'' END + N' ORDER BY '
+  + CASE WHEN OBJECT_ID('sidata.CollectionTrust') IS NOT NULL THEN N'CASE WHEN EXISTS (SELECT 1 FROM sidata.CollectionTrust AS t WHERE t.CollectionTime = l.CollectionTime AND t.Grain = N''Summary'' AND t.Trusted = 0) THEN 1 ELSE 0 END, ' ELSE N'' END
+  + N'l.CollectionTime DESC';
+EXEC sp_executesql @q, N'@k nvarchar(40) OUTPUT', @k = @k OUTPUT;
+SELECT @k;
+'@
 }
 
 function Invoke-SIDataSummaryPurge {
     <#
         3.1.68 part 2 (RUN-WEIGHT-1): the Summary rows past retention and of loads that died, children first, each part by its
         key (Get-SIDataSummaryPurgeKeyedSql), in batches; -StopNow asked before every batch (the idle mode's stop question -- a
-        stop leaves the rest for the next pass). The same rows as before. Answers the rows removed.
+        stop leaves the rest for the next pass). The newest whole Summary stays, however old it is. Answers the rows removed.
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [int]$RetentionDays, [int]$LookbackDays = 3, [datetime]$Now = [datetime]::UtcNow, [scriptblock]$StopNow, [int]$Batch = 5000)
     if ($LookbackDays -lt 1) { $LookbackDays = 3 }
     $cutoff = Get-SIDataRetentionCutoff -RetentionDays $RetentionDays -Now $Now
-    $pp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $Now.ToUniversalTime().AddDays(-($LookbackDays + 1))); Batch = [string]$Batch }
+    # none there = a time no Summary has, so nothing is left out
+    $keep = [string](& $Invoke (Get-SIDataSummaryNewestWholeSql) @{} 'scalar'); if ($keep -notmatch '^\d{4}-\d\d-\d\dT') { $keep = '1900-01-01T00:00:00.000' }
+    $pp = @{ Cutoff = (Format-SIDataSqlTime -Time $cutoff); StaleLoading = (Format-SIDataSqlTime -Time $Now.ToUniversalTime().AddDays(-($LookbackDays + 1))); Batch = [string]$Batch; Keep = $keep }
     $total = 0L
     foreach ($t in 'SummaryAsset', 'SummaryRow', 'SummaryLoad') {
         foreach ($part in 'Cutoff', 'Stale') {

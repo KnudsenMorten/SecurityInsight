@@ -34,6 +34,8 @@ function Get-DiscoveryFromExposureGraph {
         $token = Get-SIGraphToken -Resource Graph
     } catch {
         Write-Warning ('ExposureGraph: token acquisition failed -- {0}' -f $_.Exception.Message)
+        # not read is never "nothing there": the caller marks this source not complete
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the sign-in to Microsoft Graph failed -- {0}' -f $_.Exception.Message) }
         return @()
     }
 
@@ -163,6 +165,8 @@ ExposureGraphNodes
     $a = Invoke-SIHuntingGraphRequest -Query $kql -Token { param([bool]$Force) $egToken }
     if (-not $a.Ok) {
         Write-Warning ('ExposureGraph: hunting query failed -- {0}' -f $a.Error)
+        # not read is never "nothing there": the caller marks this source not complete
+        if (Get-Command -Name Add-SIDiscoveryNotWhole -ErrorAction SilentlyContinue) { Add-SIDiscoveryNotWhole -Text ('the question to the Exposure Graph failed -- {0}' -f $a.Error) }
         return @()
     }
 

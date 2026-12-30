@@ -219,7 +219,7 @@ Describe '#732: every update puts the pipeline runner on its schedule (over the 
         $b.properties.template.containers[0].PSObject.Properties['imageType'] | Should -BeNullOrEmpty
         $b.properties.template.containers[0].resources.PSObject.Properties['ephemeralStorage'] | Should -BeNullOrEmpty
         $b.tags.'si-build' | Should -Be 'b1'
-        $b.tags.PSObject.Properties['si-disabled-cron'] | Should -BeNullOrEmpty
+        $b.tags.'si-disabled-cron' | Should -BeExactly ''
         $f.W.Job.properties.configuration.triggerType | Should -Be 'Schedule'
     }
     It 'already Schedule -> no PATCH (and no call at all); whatever cron it has is kept' {

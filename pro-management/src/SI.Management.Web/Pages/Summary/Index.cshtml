@@ -19,7 +19,7 @@
 
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
 @if (Model.Error is null && !st.HasTables) { <div class="notice" role="status" data-no-tables>@SI.Management.Web.Pages.Summary.IndexModel.NoTablesText</div> }
-else if (Model.Error is null && st.Latest is null) { <div class="notice" role="status" data-not-loaded>@SI.Management.Web.Pages.Summary.IndexModel.NotLoadedText</div> }
+else if (Model.Error is null && st.Latest is null) { <div class="notice" role="status" data-not-loaded>@SI.Management.Web.Collection.HeldRun.Show(SI.Management.Web.Collection.HeldRun.Or(SI.Management.Web.Pages.Summary.IndexModel.NotLoadedText))</div> }
 
 @if (st.Latest is { } load && Model.One is { } one)
 {

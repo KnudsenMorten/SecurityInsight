@@ -72,7 +72,7 @@ public interface IDataVersion
 }
 
 /// Which of the tables the version is read from exist (a missing one is never named in a statement).
-public sealed record DataVersionSchema(bool State, bool Collection, bool Derived, bool Ci, bool CiFields, bool CiContext, bool CiFinding, bool CiRecord, bool BuildState, bool Published = false);
+public sealed record DataVersionSchema(bool State, bool Collection, bool Derived, bool Ci, bool CiFields, bool CiContext, bool CiFinding, bool CiRecord, bool BuildState, bool Published = false, bool Departments = false);
 
 /// <summary>The statements. Fixed text assembled from fixed parts by which tables exist; no parameters; read-only.</summary>
 public static class DataVersionSql
@@ -87,7 +87,8 @@ SELECT CASE WHEN OBJECT_ID(N'sidata.ViewState') IS NULL THEN 0 ELSE 1 END AS Has
        CASE WHEN OBJECT_ID(N'sidata.CiFinding') IS NULL THEN 0 ELSE 1 END AS HasCiFinding,
        CASE WHEN OBJECT_ID(N'sidata.CiRecord') IS NULL THEN 0 ELSE 1 END AS HasCiRecord,
        CASE WHEN OBJECT_ID(N'sidata.CiBuildState') IS NULL THEN 0 ELSE 1 END AS HasBuildState,
-       CASE WHEN OBJECT_ID(N'sidata.PublishedRun') IS NULL THEN 0 ELSE 1 END AS HasPublished;
+       CASE WHEN OBJECT_ID(N'sidata.PublishedRun') IS NULL THEN 0 ELSE 1 END AS HasPublished,
+       CASE WHEN OBJECT_ID(N'sidata.ViewState') IS NULL OR COL_LENGTH(N'sidata.Collection', N'ResolvedAt') IS NULL OR COL_LENGTH(N'sidata.Collection', N'ResolvedVersion') IS NULL THEN 0 ELSE 1 END AS HasDepartments;
 """;
 
     /// <summary>
@@ -177,7 +178,7 @@ public sealed class DataVersion : IDataVersion
         var rows = await Run(DataVersionSql.Schema, ct).ConfigureAwait(false);
         var r = rows.Count > 0 ? rows[0] : new Dictionary<string, object?>();
         var schema = new DataVersionSchema(Flag(r, "HasState"), Flag(r, "HasCollection"), Flag(r, "HasDerived"), Flag(r, "HasCi"), Flag(r, "HasCiFields"),
-            Flag(r, "HasCiContext"), Flag(r, "HasCiFinding"), Flag(r, "HasCiRecord"), Flag(r, "HasBuildState"), Flag(r, "HasPublished"));
+            Flag(r, "HasCiContext"), Flag(r, "HasCiFinding"), Flag(r, "HasCiRecord"), Flag(r, "HasBuildState"), Flag(r, "HasPublished"), Flag(r, "HasDepartments"));
         _schema = new Cached<DataVersionSchema>(now, schema);
         return schema;
     }
@@ -186,8 +187,17 @@ public sealed class DataVersion : IDataVersion
     public async Task<string> CurrentAsync(CancellationToken ct)
     {
         var now = _clock.GetUtcNow();
-        if (_version is { } v && now - v.At < Ttl) return v.Value;
-        var text = DataVersionSql.Version(await SchemaAsync(ct).ConfigureAwait(false));
+        var schema = await SchemaAsync(ct).ConfigureAwait(false);
+        // who may see what is never taken from a kept answer: whether the departments were written again is asked every time
+        // (one short read), also while a data sync runs -- a person limited to a department never gets its earlier CIs
+        var departments = "";
+        if (schema.Departments)
+        {
+            var d = await Run(CollectionViewSql.DepartmentsNow, ct).ConfigureAwait(false);
+            departments = "|Departments=" + (d.Count > 0 && d[0].TryGetValue("DepartmentsNow", out var dv) && dv is not null ? DataColumnKeys.Text(dv) : "");
+        }
+        if (_version is { } v && now - v.At < Ttl) return With(v.Value, departments);
+        var text = DataVersionSql.Version(schema);
         var version = "";
         if (text.Length > 0)
         {
@@ -195,8 +205,10 @@ public sealed class DataVersion : IDataVersion
             if (rows.Count > 0) version = Compose(rows[0]);
         }
         _version = new Cached<string>(now, version);
-        return version;
+        return With(version, departments);
     }
+
+    private static string With(string version, string departments) => version.Length == 0 ? "" : version + departments;
 
     private readonly object _holdLock = new();
     private string? _heldFor;                       // the running data sync (its start) the figures below are held for

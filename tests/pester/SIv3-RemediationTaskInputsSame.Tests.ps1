@@ -15,6 +15,7 @@
     The base: SI_SPEED_D2_BASE (default 1426dac7b = si-v3-rel/3.1.60). Runs on the Azure test runner (TEST_SQL_*: _SITestSql.ps1).
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }

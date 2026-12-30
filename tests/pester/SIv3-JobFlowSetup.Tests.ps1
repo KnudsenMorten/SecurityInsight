@@ -96,7 +96,7 @@ Describe 'switching between the flow and schedules (preview, reversible)' {
         $back.properties.configuration.scheduleTriggerConfig.cronExpression | Should -Be '0 4 * * *'
         $back.properties.configuration.scheduleTriggerConfig.parallelism | Should -Be 2
         $back.properties.configuration.PSObject.Properties['manualTriggerConfig'] | Should -BeNullOrEmpty
-        $back.tags.PSObject.Properties['si-disabled-cron'] | Should -BeNullOrEmpty
+        $back.tags.'si-disabled-cron' | Should -BeExactly '' -Because 'Azure keeps a tag that is left out'
         $back.tags.owner | Should -Be 'si'
         (ConvertTo-SIArmJobTrigger -Job $m -Action to-schedule).properties.configuration.scheduleTriggerConfig.cronExpression | Should -Be '0 4 * * *' -Because 'a PATCH body round-trips'
         (ConvertTo-SIArmJobTrigger -Job (ArmJob 'Manual' '') -Action to-schedule -Cron '30 10 * * *').properties.configuration.scheduleTriggerConfig.cronExpression | Should -Be '30 10 * * *'
@@ -117,7 +117,7 @@ Describe 'switching between the flow and schedules (preview, reversible)' {
         $null = ConvertTo-SIArmJobTrigger -Job $j -Action to-manual
         ($j | ConvertTo-Json -Depth 20) | Should -Be $before -Because 'the input is not changed'
         (ConvertTo-SIArmJobTrigger -Job (ArmJob 'Schedule' '0 4 * * *') -Action to-manual | ConvertTo-Json -Depth 20 -Compress) | Should -Match '"tags":\{"si-disabled-cron":"0 4 \* \* \*"\}'
-        (ConvertTo-SIArmJobTrigger -Job (ArmJob 'Manual' '' @{ 'si-disabled-cron' = '0 4 * * *' }) -Action to-schedule | ConvertTo-Json -Depth 20 -Compress) | Should -Match '"tags":\{\}' -Because 'the remembered timer is removed from the tags'
+        (ConvertTo-SIArmJobTrigger -Job (ArmJob 'Manual' '' @{ 'si-disabled-cron' = '0 4 * * *' }) -Action to-schedule | ConvertTo-Json -Depth 20 -Compress) | Should -Match '"tags":\{"si-disabled-cron":""\}' -Because 'the remembered timer is emptied: Azure keeps a tag that is left out'
     }
     It 'Azure''s refusal text survives: the az error becomes the ARM code and message' {
         $line = 'ERROR: Bad Request({"error":{"code":"ContainerAppSecretInvalid","message":"Container app secret(s) with name(s) ''si-license'' are invalid: value or keyVaultUrl and identity should be provided"}})'

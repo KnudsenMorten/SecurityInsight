@@ -70,7 +70,8 @@ if (-not $SupportAppId) { throw 'Give -SupportAppId: the Invardia Support app''s
 
 $shape = Get-SIInstallShape -Arm $seams.Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName $SqlServerName -FindSqlInResourceGroup
 if (-not @($shape.Jobs).Count) { throw ('No Container Apps job was found in {0} (subscription {1}) -- is this the install''s resource group? Nothing was changed.' -f $ResourceGroup, $SubscriptionId) }
-$plan = Get-SISupportSqlJobPlan -Arm $seams.Arm -Graph $seams.Graph -Shape $shape -SupportAppId $SupportAppId -JobName $JobName
+$plan = Get-SISupportSqlJobPlan -Arm $seams.Arm -Graph $seams.Graph -Shape $shape -SupportAppId $SupportAppId -JobName $JobName `
+            -SessionTenantId $(if ($sess) { [string]$sess.TenantId } else { '' }) -SessionAppId $(if ($sess) { [string]$sess.AppId } else { '' })
 Write-Host ('== the Support app''s database user, from inside -- {0}' -f $ResourceGroup) -ForegroundColor Cyan
 foreach ($l in $plan.Lines) { Write-Host ('   ' + $l) -ForegroundColor Gray }
 if (-not $plan.Ok) {

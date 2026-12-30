@@ -287,6 +287,10 @@ public abstract class CollectionPageModel : PageModel
     /// What one row of this view's grid is, for the pager and the heading ("Showing 1–50 of 1.117.524 findings").
     public virtual string RowNoun => GridNouns.Of(Plan?.Spec.Name);
 
+    /// Whether the header says how many rows the list has. False when what the list is made of was not worked out for this
+    /// collection: "0 assets" would say that there are none.
+    public virtual bool RowCountKnown => true;
+
     /// <summary>
     /// Owner 2026-10-19 (agreed): raw rows opened WITHOUT a filter, search or selection show how many findings each domain,
     /// severity and tier holds -- each a link that narrows the grid -- and "N findings -- pick a domain, severity or asset to
@@ -494,7 +498,7 @@ public abstract class CollectionPageModel : PageModel
         FacetRows = f.Data;
         Queries.Add(QueryInfo.From(f, "Counts per value (breakdowns)"));
         if (Current.DerivedAt is null)
-            Notice ??= "This collection's view data (risk rating, weighted score, CVSS, MITRE tactics, compliance tags and the counts per value) is computed by the data sync after each load, and has not been computed for this collection yet. The rows are shown; those columns and counts fill in after the next data sync.";
+            Notice ??= SI.Management.Web.Collection.HeldRun.Or("This collection's view data (risk rating, weighted score, CVSS, MITRE tactics, compliance tags and the counts per value) is computed by the data sync after each load, and has not been computed for this collection yet. The rows are shown; those columns and counts fill in after the next data sync.");
     }
 
     public static readonly IReadOnlyList<string> Kinds = ProDataFilters.AssetKinds;
@@ -640,11 +644,14 @@ public abstract class CollectionPageModel : PageModel
         if (ActionSource is null || Grid is null) return null;
         var hidden = ActionHidden().ToList();
         if (SI.Management.Web.Exemptions.ExemptedView.Of(HttpContext)?.Carry is { } carry) hidden.Add((Exempted.QueryKey, carry));
+        // the choices of the page that its form does not carry yet: "all matching" must read the same rows
+        if (LifecycleOffered && Lifecycle.QueryValue is { } lifecycle) hidden.Add((SI.Management.Core.ProData.LifecycleFilter.Parameter, lifecycle));
+        if (GridRequest.IsAnywhere(HttpContext?.Request.Query[GridRequest.AnywhereKey])) hidden.Add((GridRequest.AnywhereKey, "1"));
         var map = ActionSource == SI.Management.Web.Actions.SelectionSources.Rows ? SI.Management.Web.Actions.FindingRowMaps.Of(Plan?.Spec.Name) : null;
         return new SI.Management.Web.Actions.FindingActionBar
         {
             Source = ActionSource, CollectionId = Current?.CollectionId, StripId = stripId, Total = Grid.Total, Narrowed = _narrowed, BulkMax = BulkMax,
-            InGetForm = true, ShowOnlySelected = true, DepartmentId = ActionDepartment, Hidden = hidden,
+            InGetForm = true, ShowOnlySelected = true, OnlySelected = HttpContext?.Request.Query["sel"].Any(v => !string.IsNullOrWhiteSpace(v)) == true, DepartmentId = ActionDepartment, Hidden = hidden,
             Grid = Plan?.Spec.Name, Map = map is { Aggregated: true } ? map : null,
         };
     }
@@ -781,6 +788,7 @@ public abstract class CollectionPageModel : PageModel
                 info.Collection = Current?.CollectionId;
                 info.Add("Collection time (UTC)", Current?.CollectionTime);
                 info.Add("Sort", page.State.Sort + (page.State.Desc ? " (descending)" : ""));
+                if (Visibility is not null) info.Notes.Add(CsvExport.OwnDepartmentsNote);
                 info.Filter("Search", page.State.Search);
                 foreach (var f in page.State.Filters) info.Add("Filter: " + (plan.Spec.Column(f.Key)?.Label ?? f.Key), plan.Spec.Column(f.Key) is { } fc ? ExportFilterText(fc, f) : FilterText(f));
                 if (page.State.Selected.Count > 0) info.Add("Selected rows", page.State.Selected.Count);
@@ -806,7 +814,9 @@ public abstract class CollectionPageModel : PageModel
             var cols = DisplayColumns.Count > 0 ? DisplayColumns : Visible(plan.Spec);
             // 3.1.66 an earlier collection a merge changed that is not rebuilt yet: a CSV has no Export sheet, so its name says it
             var rebuildPart = await SI.Management.Web.Collection.RebuildMarkView.CsvNamePartAsync(HttpContext.RequestServices.GetService<SI.Management.Web.Collection.IRebuildMarks>(), Current?.CollectionId, ct);
-            var name = ExportName + (Current is null ? "" : "-" + Current.CollectionId) + rebuildPart + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + "Z.csv";
+            var name = ExportName + (Current is null ? "" : "-" + Current.CollectionId)
+                + CsvExport.LimitPart(null, Visibility is not null, page.State.Filters.Select(f => f.Values.Count > 0 ? string.Join(" ", f.Values) : FilterText(f)).Append(page.State.Search))
+                + rebuildPart + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) + "Z.csv";
             return await CsvExport.FileAsync(name, SI.Management.Core.ProData.DataColumnKeys.UniqueTitles(cols).ToList(), async sink =>
             {
                 // machine-readable: numbers invariant, no grouping, "." decimal -- whatever the viewer's regional format
@@ -846,6 +856,7 @@ public abstract class CollectionPageModel : PageModel
                 info.Add("Collection time (UTC)", Current?.CollectionTime);
                 info.Add("Columns", full is null ? "every column of the view" : "every column of the view, then every CI field (all fields of the CI document), whatever columns the page shows");
                 info.Add("Sort", page.State.Sort + (page.State.Desc ? " (descending)" : ""));
+                if (Visibility is not null) info.Notes.Add(CsvExport.OwnDepartmentsNote);
                 info.Filter("Search", page.State.Search);
                 foreach (var f in page.State.Filters) info.Add("Filter: " + (plan.Spec.Column(f.Key)?.Label ?? f.Key), plan.Spec.Column(f.Key) is { } fc ? ExportFilterText(fc, f) : FilterText(f));
                 if (page.State.Selected.Count > 0) info.Add("Selected rows", page.State.Selected.Count);

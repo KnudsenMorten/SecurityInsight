@@ -566,7 +566,10 @@ function Get-SIIndexBuildWindowDecision {
         A resumable index (a paused build, or a statement without a filter) starts when the window has at least ResumeMinutes:
         it builds for the window's minutes (MAX_DURATION) and pauses at its end. A filtered one starts only when its estimate
         fits the window -- or, after WaitDays of waiting, ONCE whatever the window (the next run waits for it).
-        A row still 'building' while no index build job runs is a build that ended without an outcome: it is a candidate again.
+        A row still 'building' while no index build job runs is a build that ended without an outcome (a person stopped it, or
+        its container went): it is a candidate again GapEveryHours after its last start, never minutes later in the same night
+        -- by itself at most once a night (#1910). Until then the other indexes of its table wait with it (its build may
+        still be paused in the database, and SQL Server then refuses another one there); those of other tables go on.
         THE GAP BEFORE A RUN (#1316 follow-up, for installs whose runs go back to back): -StartDue = a SCHEDULED run would
         start at this wake-up (no run runs or resumes, no Run now asked; also the first run after an update). An index that
         has waited GapAfterHours, was not started in the last GapEveryHours (its LastStartUtc) and whose job did not start in
@@ -592,10 +595,13 @@ function Get-SIIndexBuildWindowDecision {
     # 3.1.85 (a large install, 2026-12-06: a NEW index of sidata.Finding was picked beside a build paused there, and SQL Server
     # refused it): a row recorded PAUSED goes before every other -- a paused build is finished before any new one starts
     # (Get-SIIndexBuildPausedFirst, the job's own rule)
-    $cand = @($Rows | Where-Object { $_ -and $_.State -in $states -and "$($_.Statement)".Trim() } |
+    $rest = @($Rows | Where-Object { $_ -and -not $jobRuns -and [string]$_.State -eq 'building' -and $_.LastStartUtc -and ($now - ([datetime]$_.LastStartUtc).ToUniversalTime()).TotalHours -lt $S.GapEveryHours })
+    $restTables = @($rest | ForEach-Object { [string]$_.Table })
+    $cand = @($Rows | Where-Object { $_ -and $_.State -in $states -and "$($_.Statement)".Trim() -and $restTables -notcontains [string]$_.Table } |
               Sort-Object @{ Expression = { if ([string]$_.State -eq 'paused') { 0 } else { 1 } } },
                           @{ Expression = { if ($_.SinceUtc) { ([datetime]$_.SinceUtc).ToUniversalTime() } else { [datetime]::MaxValue } } },
                           @{ Expression = { if ("$($_.Table)" -match '^sidata\.\w+Pub$') { 0 } else { 1 } } })
+    if (-not $cand.Count -and $rest.Count) { return (& $no ('its last build was started {0:yyyy-MM-dd HH:mm}Z and stopped before it was done -- it starts again by itself at most once in {1} h' -f ([datetime]$rest[0].LastStartUtc).ToUniversalTime(), $S.GapEveryHours) $rest[0]) }
     if (-not $cand.Count) { return (& $no '' $null) }
     $row = $cand[0]
     if ($RunDue) { return (& $no 'a pipeline run starts or runs now' $row) }
@@ -699,7 +705,9 @@ SELECT CASE
     WHEN @wait = 0 AND (SELECT COUNT(*) FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State = N'done') < 3
          AND NOT EXISTS (SELECT 1 FROM sidata.PartitionMove WHERE TableName IN (N'Finding', N'Recommendation', N'IssueContext') AND State IN (N'blocked', N'gave-up', N'check-differs', N'waiting-space')
                          -- #1777 Finding's copy giving up is not the end: the next window moves it in place -- nor is no room
-                         AND NOT (TableName = N'Finding' AND State IN (N'gave-up', N'waiting-space'))) THEN 1
+                         AND NOT (TableName = N'Finding' AND State IN (N'gave-up', N'waiting-space'))
+                         -- a difference found after a change-over is checked again once a day
+                         AND NOT (State = N'check-differs' AND UpdatedAt <= DATEADD(hour, -20, SYSUTCDATETIME()))) THEN 1
     WHEN @own = 0 AND ISNULL((SELECT TOP (1) ScopeRows FROM sidata.PartitionMove WHERE TableName = N'(boundaries)'), 0) < ISNULL((SELECT MAX(CollectionId) FROM sidata.Collection), 0) + @lw THEN 1
     WHEN EXISTS (SELECT 1 FROM sidata.Collection AS m WHERE m.Kind = N'Detailed' AND m.RetiredAt IS NOT NULL
                  AND CHARINDEX(CONCAT(N',', m.CollectionId, N','), @skip) = 0

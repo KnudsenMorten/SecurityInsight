@@ -33,6 +33,50 @@ if (-not (Get-Command -Name Test-SIAssetDecision -ErrorAction SilentlyContinue))
 
 $script:SIAssetDecisionFileName = 'asset-decisions.custom.yaml'
 
+# WHAT WAS LAST READ STAYS IN FORCE while a decisions file can't be read (owner 2026-12-29: a risk never gets lower because
+# something was not read). The text of the last good read is kept per file: for this process, and in the database the run
+# already has open (one cfg.InstallState row per file, as SI-SourceStreak.ps1 keeps its counts) for the runs after it.
+if ($null -eq $script:SIAssetDecisionLastText) { $script:SIAssetDecisionLastText = @{} }
+
+function Get-SIAssetDecisionStateName {
+    <# PURE. The cfg.InstallState name of one decisions file: a short hash of its path (a path can be longer than the name may be). #>
+    param([Parameter(Mandatory)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Path.Trim().ToLowerInvariant()))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+    'AssetDecisions:' + $h.Substring(0, 32)
+}
+
+function Get-SIAssetDecisionLastText {
+    <# The text of the last good read of one decisions file; $null = never read, or that can't be told. Never throws. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $name = Get-SIAssetDecisionStateName -Path $Path
+    if ($script:SIAssetDecisionLastText.ContainsKey($name)) { return [string]$script:SIAssetDecisionLastText[$name] }
+    if (-not $global:SI_ProSettingsStore) { return $null }
+    try {
+        if (-not (Get-Command -Name Get-SISourceStreakReadSql -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-SourceStreak.ps1') }
+        $rows = @(& $global:SI_ProSettingsStore.Invoke (Get-SISourceStreakReadSql) @{ Name = $name } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+        if ($rows.Count -eq 0) { return $null }
+        $r0 = $rows[0]
+        $text = if ($r0 -is [System.Collections.IDictionary]) { [string]$r0['Value'] } elseif ($r0.PSObject.Properties['Value']) { [string]$r0.Value } else { [string]$r0 }
+        $script:SIAssetDecisionLastText[$name] = $text
+        return $text
+    } catch { Write-Warning ("operator decisions: what was last read from '{0}' could not be looked up in the database ({1})." -f $Path, $_.Exception.Message); return $null }
+}
+
+function Save-SIAssetDecisionLastText {
+    <# Keeps the text of a good read (an empty file too: then nothing is in force any more). Written only when it changed. Never throws. #>
+    param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyString()][string]$Text)
+    $before = Get-SIAssetDecisionLastText -Path $Path
+    if ($null -ne $before -and $before -ceq [string]$Text) { return }
+    $name = Get-SIAssetDecisionStateName -Path $Path
+    $script:SIAssetDecisionLastText[$name] = [string]$Text
+    if (-not $global:SI_ProSettingsStore -or $global:WhatIfMode) { return }
+    try {
+        if (-not (Get-Command -Name Get-SISourceStreakSaveSql -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared/SI-SourceStreak.ps1') }
+        $null = & $global:SI_ProSettingsStore.Invoke (Get-SISourceStreakSaveSql) ([ordered]@{ Name = $name; Value = [string]$Text; By = 'si-engine (operator decisions)' }) 'nonquery'
+    } catch { Write-Warning ("operator decisions: what was read from '{0}' could not be kept for a later run ({1})." -f $Path, $_.Exception.Message) }
+}
+
 function Get-SIAssetDecisionSource {
     <#
         WHICH files should be read, and in what order.
@@ -151,27 +195,28 @@ function Import-SIAssetDecisions {
     $parseFailed = New-Object System.Collections.Generic.List[object]
     $missing     = New-Object System.Collections.Generic.List[object]
     $read        = New-Object System.Collections.Generic.List[object]
+    $kept        = New-Object System.Collections.Generic.List[object]
 
     $candidates = Get-SIAssetDecisionSource -ExplicitPath $Path -OverlayRoot $OverlayRoot -SolutionRoot $SolutionRoot
 
     foreach ($c in $candidates) {
+        $raw = $null; $good = $false
         if (-not $c.Exists) {
             # Configured but absent is NOT a silent no-op -- audit #29/#34's lesson, and the same shape
             # as Get-SIRuleSet's missing-overlay warning: the run would look clean while every decision
             # the operator wrote is missing. "Configured" is a FILE someone named; an overlay root with
             # no decisions file in it is not a mistake (one verbose line, and nothing is created).
-            if ($c.Configured) { [void]$missing.Add($c) }
-            elseif ($c.Source -eq 'overlay') { Write-Verbose ("operator decisions: no file at the overlay root ({0}) -- none to load from there." -f $c.Path) }
-            continue
+            if (-not $c.Configured) {
+                if ($c.Source -eq 'overlay') { Write-Verbose ("operator decisions: no file at the overlay root ({0}) -- none to load from there." -f $c.Path) }
+                continue
+            }
+            [void]$missing.Add($c)
         }
-
-        $raw = $null
-        try { $raw = Get-Content -LiteralPath $c.Path -Raw -Encoding UTF8 }
-        catch {
-            [void]$parseFailed.Add([pscustomobject]@{ Path = $c.Path; Source = $c.Source; Error = $_.Exception.Message })
-            continue
+        else {
+            try { $raw = Get-Content -LiteralPath $c.Path -Raw -Encoding UTF8 -ErrorAction Stop; $good = $true }
+            catch { [void]$parseFailed.Add([pscustomobject]@{ Path = $c.Path; Source = $c.Source; Error = $_.Exception.Message }) }
+            if ($good -and [string]::IsNullOrWhiteSpace($raw)) { [void]$read.Add($c); Save-SIAssetDecisionLastText -Path $c.Path -Text ''; continue }
         }
-        if ([string]::IsNullOrWhiteSpace($raw)) { [void]$read.Add($c); continue }
 
         # SecurityInsight's own YAML reader (no powershell-yaml module).
         if (-not (Get-Command -Name ConvertFrom-SIYaml -ErrorAction SilentlyContinue)) {
@@ -179,12 +224,18 @@ function Import-SIAssetDecisions {
         }
 
         $doc = $null
-        try { $doc = ConvertFrom-SIYaml -Yaml $raw -SourceName $c.Path }
-        catch {
-            [void]$parseFailed.Add([pscustomobject]@{ Path = $c.Path; Source = $c.Source; Error = $_.Exception.Message })
-            continue
+        if ($good) {
+            try { $doc = ConvertFrom-SIYaml -Yaml $raw -SourceName $c.Path }
+            catch { $good = $false; [void]$parseFailed.Add([pscustomobject]@{ Path = $c.Path; Source = $c.Source; Error = $_.Exception.Message }) }
         }
-        [void]$read.Add($c)
+        if ($good) { [void]$read.Add($c); Save-SIAssetDecisionLastText -Path $c.Path -Text $raw }
+        else {
+            # not there, or not readable: what was last read from it stays in force
+            $raw = Get-SIAssetDecisionLastText -Path $c.Path
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            try { $doc = ConvertFrom-SIYaml -Yaml $raw -SourceName $c.Path } catch { continue }
+            [void]$kept.Add($c)
+        }
 
         # 🪤 SHAPE NORMALISATION, AND THE ORDER OF THESE BRANCHES MATTERS.
         # A YAML list comes back from powershell-yaml as List[object] (verified, PS 5.1) -- NOT an
@@ -234,6 +285,7 @@ function Import-SIAssetDecisions {
         Decisions    = $decisions.ToArray()
         Sources      = $read.ToArray()
         Missing      = $missing.ToArray()
+        Kept         = $kept.ToArray()          # files that could not be read: what was last read from them is in Decisions
         ParseFailed  = $parseFailed.ToArray()
         Rejected     = $rejected.ToArray()
         Lapsed       = $lapsed.ToArray()
@@ -261,10 +313,19 @@ function Write-SIAssetDecisionLoadReport {
         [Parameter()][scriptblock]$Warn = { param($m) Write-Warning $m }
     )
 
+    $keptPaths = @(@($Report.Kept) | Where-Object { $_ } | ForEach-Object { [string]$_.Path })
     foreach ($m in @($Report.Missing)) {
+        if ($keptPaths -contains [string]$m.Path) {
+            & $Warn ("operator decisions: '{0}' is configured ({1}) but does not exist. The decisions last read from it stay in force. Put the file back, or clear the setting to end them." -f $m.Path, $m.Source)
+            continue
+        }
         & $Warn ("operator decisions: '{0}' is configured ({1}) but does not exist. NO decisions were loaded from it -- overrides, exceptions and exemptions in that file are NOT in force. Fix the path or clear the setting." -f $m.Path, $m.Source)
     }
     foreach ($p in @($Report.ParseFailed)) {
+        if ($keptPaths -contains [string]$p.Path) {
+            & $Warn ("operator decisions: FAILED to read '{0}' ({1}). The decisions last read from it stay in force until the file can be read again." -f $p.Path, $p.Error)
+            continue
+        }
         & $Warn ("operator decisions: FAILED to read '{0}' ({1}). Every decision in that file is NOT in force." -f $p.Path, $p.Error)
     }
 

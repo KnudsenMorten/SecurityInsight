@@ -65,7 +65,9 @@ export function initConfirm() {
     if (!(form instanceof HTMLFormElement) || !form.hasAttribute("data-confirm") || form.dataset.confirmed === "1") { return; }
     e.preventDefault();
     var submitter = e.submitter;
-    confirmDialog(form.getAttribute("data-confirm-title"), form.getAttribute("data-confirm"), form.getAttribute("data-confirm-ok")).then(function (ok) {
+    // a button with a question of its own (Discard next to Commit) asks that one, not its form's
+    var asks = submitter && submitter.form === form && submitter.hasAttribute("data-confirm") ? submitter : form;
+    confirmDialog(asks.getAttribute("data-confirm-title"), asks.getAttribute("data-confirm"), asks.getAttribute("data-confirm-ok")).then(function (ok) {
       if (!ok) { return; }
       // Re-submit WITH the button that was pressed: its formaction (asp-page-handler on a button, e.g. Commit vs
       // Discard on Review & commit), formmethod and name/value travel only with the submitter. form.submit() drops

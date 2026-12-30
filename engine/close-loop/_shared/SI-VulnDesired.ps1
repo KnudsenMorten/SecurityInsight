@@ -672,7 +672,11 @@ function Get-SIVulnScopeByReport {
     $legacy = Get-SIVulnOutOfScopeAssets -ReportTiers $CveTiers -SnapshotTiers $SnapshotTiers -ProfileTiers $ProfileTiers -AssetState $AssetState -ReportedAssets $cveAssets
     foreach ($k in @($legacy.Keys)) { $out[$k] = $legacy[$k] }
     # per report: only the reports the target holds records of can close anything
-    $reports = @($Actual | Where-Object { $_ } | ForEach-Object { (& $val $_ 'Report').Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    $reports = @()
+    if ($TierMap.Count -gt 0) {
+        $named = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $reports = @(foreach ($a in $Actual) { if ($a) { $n = ([string]$a.Report).Trim(); if ($n -and $named.Add($n)) { $n } } })
+    }
     foreach ($r in $reports) {
         $tiers = $null; if ($TierMap.ContainsKey($r)) { $tiers = $TierMap[$r] }
         if ($null -eq $tiers -or @($tiers).Count -eq 0) { continue }
@@ -961,6 +965,9 @@ function ConvertTo-SIVulnAssetAlias {
             if ([string]::IsNullOrWhiteSpace($v)) { continue }
             if (-not ($script:SIVulnAliasIdTypes | Where-Object { $_ -ieq $t })) { continue }
             & $claim $v $owner $seen
+            # an Azure resource that was known by its Exposure Graph number only had that number as its asset id ('eg:az:<number>');
+            # it carries its Azure id now, and a record under the former id is still this asset's
+            if ($t -ieq 'ExposureGraphNodeId' -or $t -ieq 'EgNodeId') { & $claim ('eg:az:' + $v) $owner $seen }
         }
     }
     $alias = @{}
@@ -1028,13 +1035,14 @@ function Resolve-SIVulnAssetId {
 }
 
 function Get-SIVulnRunHealthKql {
-    <# The END heartbeats of recent Risk Analysis runs: start time, duration and verdict. #>
+    <# The END heartbeats of recent Risk Analysis runs: start time, duration and verdict. A run whose ONLY fault is a result
+       file that could not be stored (Get-SIExportNotStoredText) has a complete result: it counts as success here. #>
     param([int]$LookbackDays = 3)
     @"
 SI_RunHealth_CL
 | where TimeGenerated > ago($($LookbackDays)d)
 | where Engine == "risk-analysis" and Phase == "End"
-| project StartedAt = CollectionTime, DurationSec = toint(DurationSec), ExitReason = tostring(ExitReason), RunId = tostring(RunId)
+| project StartedAt = CollectionTime, DurationSec = toint(DurationSec), ExitReason = iff(tostring(ExitReason) == "success-partial" and tostring(column_ifexists("ErrorMessage", "")) startswith_cs "The result of this run is complete, only a result file was not stored.", "success", tostring(ExitReason)), RunId = tostring(RunId)
 "@
 }
 
@@ -1212,7 +1220,8 @@ function Get-SIReportQueryHistorySql {
     <#
         The report fingerprints from @since up to the collection at @snap (+5 s): every Detailed verdict with a fingerprint,
         and every verdict of the collection at @snap (with or without one -- a verdict without one is unknown, never "the
-        report is gone"). A database without the column answers no rows (nothing reads as changed).
+        report is gone"). An earlier verdict that is NotComplete is left out: the findings such a night shows can come from the
+        last complete result, so its fingerprint is not the text they were found by. A database without the column answers no rows (nothing reads as changed).
     #>
     @'
 SET NOCOUNT ON;
@@ -1223,7 +1232,7 @@ IF @from IS NULL OR @from > @t SET @from = DATEADD(day, -400, @t);
 -- #692 the carry (the fingerprint a report had before a declared structure-only change) where the column exists
 DECLARE @sql NVARCHAR(MAX) = N'SELECT ReportName, CollectionTime, QueryHash, ' + CASE WHEN COL_LENGTH('sidata.RaReportStatus', 'QueryHashCarry') IS NOT NULL THEN N'QueryHashCarry' ELSE N'CAST(NULL AS NVARCHAR(400))' END + N' AS QueryHashCarry FROM sidata.RaReportStatus
 WHERE Grain = N''Detailed'' AND CollectionTime <= DATEADD(second, 5, @t)
-  AND ((QueryHash IS NOT NULL AND CollectionTime >= DATEADD(day, -1, @from)) OR CollectionTime >= DATEADD(second, -5, @t))';
+  AND ((QueryHash IS NOT NULL AND State <> N''NotComplete'' AND CollectionTime >= DATEADD(day, -1, @from)) OR CollectionTime >= DATEADD(second, -5, @t))';
 EXEC sp_executesql @sql, N'@t DATETIME2(3), @from DATETIME2(3)', @t = @t, @from = @from;
 '@
 }
@@ -1232,8 +1241,8 @@ function Read-SIReportQueryHistory {
     <#
         The report fingerprints for Test-SIReportChangedSince: @( @{ ReportName; CollectionTime (UTC); QueryHash; QueryHashCarry
         (#692 -- the fingerprint(s) it had before a declared structure-only change, ';'; '' = none) } ). -Since:
-        the earliest last sighting the caller asks about. Never throws: a database that cannot be read answers no rows (no
-        record then reads as "report changed" -- the close reasons are as before).
+        the earliest last sighting the caller asks about. THROWS when the database cannot be read: without the fingerprints a
+        changed report's finding would close as solved, so the caller closes nothing that run. A database without the table: no rows.
     #>
     param([scriptblock]$Invoke, $SnapshotTime, $Since = $null, [ValidateSet('rows', 'reader')][string]$Mode = 'rows')
     if (-not $Invoke -or $null -eq $SnapshotTime -or "$SnapshotTime" -eq '') { return @() }
@@ -1245,7 +1254,7 @@ function Read-SIReportQueryHistory {
             $t = & $g $_ 'CollectionTime'
             if ($t -is [datetime]) { $t = [datetime]::SpecifyKind($t, [DateTimeKind]::Utc) }
             [pscustomobject]@{ ReportName = [string](& $g $_ 'ReportName'); CollectionTime = $t; QueryHash = [string](& $g $_ 'QueryHash'); QueryHashCarry = [string](& $g $_ 'QueryHashCarry') } })
-    } catch { @() }
+    } catch { throw ('the report fingerprints did not answer -- {0}' -f $_.Exception.Message) }
 }
 
 function Get-SIVulnRowNames {

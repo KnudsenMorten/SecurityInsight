@@ -23,9 +23,10 @@
     the web app never calls the MCP server and needs no credential for it.
 
     What -Apply does, in the customer's subscription (every call names -SubscriptionId explicitly):
-      1. stages a clean build context (source + the settings catalog; no bin\, obj\ or custom config) and builds both
-         images IN the customer's registry (the registry's own build over ARM: upload slot, upload, scheduleRun, poll)
-         -- no local Docker needed (-SkipBuild reuses -ImageTag);
+      1. started by the install command: stages a clean build context (source + the settings catalog; no bin\, obj\ or custom
+         config) and builds both images IN the customer's registry (the registry's own build over ARM: upload slot, upload,
+         scheduleRun, poll) -- no local Docker needed (-SkipBuild reuses -ImageTag). Started by hand: builds nothing -- each
+         app keeps the image it runs and the rest is repaired; an app that is not there yet comes from the install command;
       2. creates (or reuses) two user-assigned managed identities -- the web app's and the MCP server's -- and grants
          each AcrPull on the registry (the registry's admin user is never used);
       3. with -WorkspaceResourceId: "Log Analytics Reader" on the workspace for both identities;
@@ -183,6 +184,10 @@ $image = '{0}:{1}' -f $ImageName, $ImageTag
 $mcpImage = '{0}:{1}' -f $McpImageName, $ImageTag
 $mode = if ($Apply) { 'APPLY' } else { 'PLAN (nothing is changed; add -Apply)' }
 $script:newGrant = $false
+# An image is made from this folder only for a caller that checked the package (SI-StartedBy.ps1). By hand each app keeps its image
+. ([IO.Path]::Combine($siRoot, 'setup', '_shared', 'SI-StartedBy.ps1'))
+$keepImages = -not $SkipBuild -and -not (Test-SIStartedBy -By launcher) -and -not (Test-SIStartedBy -By updater)
+$keptImage = @{}      # app name -> the full image it runs
 
 # #521: the REST layer (setup's one sign-in, ARM, the registry build) -- no az CLI, no module
 . (Join-Path $PSScriptRoot 'SI-ManagementArm.ps1')
@@ -282,6 +287,15 @@ function Set-ContainerApp {
             throw ('{0} already exists in environment {1}, not {2}. A Container App cannot move: delete it (the Azure portal, or DELETE {3}) and re-run.' -f $Name, ($envOf -split '/')[-1], $EnvironmentName, $path)
         }
     }
+    # an app that must be internal and stands open is closed FIRST, by a write of the ingress only: a refused change of its image
+    # or settings never leaves it open. A close Azure refuses stops the step and says what is true
+    if ($existing -and $Apply -and -not $external -and [bool](Get-SIManagementProp $existing @('properties', 'configuration', 'ingress', 'external'))) {
+        Write-Call 'PATCH' ('{0}  (ingress internal, before anything else)' -f $path)
+        $notClosed = Close-SIManagementAppIngress -Path $path
+        if ($notClosed) { throw ('{0} is still open to the internet, and it must not be. {1} Then run the same command again.' -f $Name, (Get-SIManagementClosedText -CloseError $notClosed -Path $path)) }
+        Write-Host ('  {0}: it stood open to the internet and is closed now (read back)' -f $Name)
+        $existing = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
+    }
     $app = $null
     # #564 THE SECURITY ORDER: written INTERNAL first (an app that is already external and wanted external stays so); the
     # sign-in is verified on what runs; only then external, read back, and an anonymous request must be refused.
@@ -355,10 +369,10 @@ function Get-AppFqdn($App, [string]$Name) {
 
 Write-Host ('SecurityInsight Pro management -- deploy {0}' -f $mode) -ForegroundColor White
 Write-Host ('  subscription {0} / resource group {1}' -f $SubscriptionId, $ResourceGroup)
-Write-Host ('  registry {0}; environment {1}; tag {2}' -f $RegistryName, $EnvironmentName, $ImageTag)
+Write-Host ('  registry {0}; environment {1}{2}' -f $RegistryName, $EnvironmentName, $(if ($keepImages) { '' } else { '; tag ' + $ImageTag }))
 $byRoleText = '(by role: the one the install has, else the standard name)'
-Write-Host ('  web: app {0}, identity {1}, image {2}' -f $AppName, $(if ($IdentityName) { $IdentityName } else { $byRoleText }), $image)
-if (-not $NoMcp) { Write-Host ('  mcp: app {0}, identity {1}, image {2}' -f $McpAppName, $(if ($McpIdentityName) { $McpIdentityName } else { $byRoleText }), $mcpImage) }
+Write-Host ('  web: app {0}, identity {1}, image {2}' -f $AppName, $(if ($IdentityName) { $IdentityName } else { $byRoleText }), $(if ($keepImages) { 'kept as it is' } else { $image }))
+if (-not $NoMcp) { Write-Host ('  mcp: app {0}, identity {1}, image {2}' -f $McpAppName, $(if ($McpIdentityName) { $McpIdentityName } else { $byRoleText }), $(if ($keepImages) { 'kept as it is' } else { $mcpImage })) }
 if (-not (Test-Path -LiteralPath $catalog)) { throw "The settings catalog is missing: $catalog" }
 
 # The sign-in: setup's own REST sign-in (an existing one in this process is reused). -NoLookup plans without one.
@@ -380,6 +394,24 @@ foreach ($r in @(@{ Var = 'IdentityName'; Role = 'webIdentity'; App = $AppName }
     Set-Variable -Name $r.Var -Value $nm
     Write-Host ('  {0}: identity {1}' -f $r.App, $nm)
 }
+if ($keepImages -and $script:lookups) {
+    foreach ($p in @(@{ App = $AppName; Part = 'web app' }) + @($(if (-not $NoMcp) { @{ App = $McpAppName; Part = 'AI tool (the MCP server)' } }))) {
+        $appNow = Get-SIManagementContainerApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $p.App
+        if ($appNow) { $keptImage[$p.App] = [string](Get-SIManagementProp @(Get-SIManagementProp $appNow @('properties', 'template', 'containers'))[0] @('image')) }
+        if ("$($keptImage[$p.App])".Trim()) { continue }
+        if ($Apply -and -not $appNow) { throw (@(Get-SIStartedByHandText -What part -Part $p.Part) -join [Environment]::NewLine) }
+        if ($Apply) { throw ('{0} names no image that can be kept, and a script that is started by hand makes none. Nothing was changed. Ask Invardia support.' -f $p.App) }
+        Write-Host ('  {0} is not there yet: it comes from the install command, not from this script' -f $p.App) -ForegroundColor Yellow
+    }
+}
+
+$siMark = $false
+if ($Apply) {
+    # never beside the automatic update (3.1.132): the same guard as every setup script a person starts; the finally takes the mark away
+    . ([IO.Path]::Combine($siRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+    $siMark = Enter-SISetupGuard -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -UpdaterJob $UpdaterJobName
+}
+try {
 
 # ---------------------------------------------------------------------------------------------------------------
 Write-Step ('0. The Container Apps environment {0}' -f $EnvironmentName)
@@ -413,8 +445,9 @@ if ($cae) {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-Write-Step '1. Build the images in the registry (the registry''s own build over ARM) from a staged, clean context'
-if ($SkipBuild) { Write-Host ('  -SkipBuild: reusing tag {0}' -f $ImageTag) }
+Write-Step $(if ($keepImages) { '1. The images' } else { '1. Build the images in the registry (the registry''s own build over ARM) from a staged, clean context' })
+if ($keepImages) { Write-Host '  started by hand: no image is made. Each app keeps the image it runs, and the rest is repaired; the updater brings a newer one' }
+elseif ($SkipBuild) { Write-Host ('  -SkipBuild: reusing tag {0}' -f $ImageTag) }
 else {
     $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('si-mgmt-build-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     Write-Host ('  stage: {0}' -f $stage)
@@ -532,14 +565,15 @@ if (-not (Get-Command -Name Resolve-SIWebAppAlwaysOn -ErrorAction SilentlyContin
 $webMin = [int](Resolve-SIWebAppAlwaysOn -Setting $WebAppAlwaysOn).MinReplicas
 $webTags = if ($WebAppAlwaysOn) { @{ 'invardia-webapp-alwayson' = $WebAppAlwaysOn } } else { @{} }
 # the version of the images this run built (its own VERSION, staged into the build)
-$codeVersion = if ($SkipBuild) { '' } else { ([IO.File]::ReadAllText((Join-Path $siRoot 'VERSION'))).Trim() }
-$webApp = Set-ContainerApp -Name $AppName -FullImage ('{0}/{1}' -f $loginServer, $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags -CodeVersion $codeVersion
+$fullImage = { param($App, $Built) if ($keepImages) { if ($keptImage[$App]) { $keptImage[$App] } else { '<the image {0} runs>' -f $App } } else { '{0}/{1}' -f $loginServer, $Built } }
+$codeVersion = if ($SkipBuild -or $keepImages) { '' } else { ([IO.File]::ReadAllText((Join-Path $siRoot 'VERSION'))).Trim() }
+$webApp = Set-ContainerApp -Name $AppName -FullImage (& $fullImage $AppName $image) -Identity $webId -Settings (New-Settings $webId -Web) -Sticky -Cpu $Cpu -Memory $Memory -MinReplicas $webMin -Tags $webTags -CodeVersion $codeVersion
 $fqdn = Get-AppFqdn $webApp $AppName
 $mcpApp = $null; $mcpFqdn = $null
 if (-not $NoMcp) {
     # #1510: the MCP server runs only while AI is on (SI_EnableAI) -- minimum replicas 1 then, else 0
     $mcpMin = if ($McpMinReplicas -ge 0) { [Math]::Min(1, $McpMinReplicas) } elseif ("$global:SI_EnableAI".Trim() -match '^(?i)(1|true|on|yes)$') { 1 } else { 0 }
-    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage ('{0}/{1}' -f $loginServer, $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal -MinReplicas $mcpMin -CodeVersion $codeVersion
+    $mcpApp = Set-ContainerApp -Name $McpAppName -FullImage (& $fullImage $McpAppName $mcpImage) -Identity $mcpId -Settings (New-Settings $mcpId) -Cpu $McpCpu -Memory $McpMemory -AppIngress Internal -MinReplicas $mcpMin -CodeVersion $codeVersion
     $mcpFqdn = [string](Get-SIManagementProp $mcpApp @('properties', 'configuration', 'ingress', 'fqdn'))
     if (-not $mcpFqdn) { $mcpFqdn = '{0}.internal.<environment-domain>' -f $McpAppName }
 }
@@ -675,7 +709,21 @@ if ($GrantSql -and $Apply) {
 # #852: the shared sign-in front's store, made as the caller with the database users -- a new install has everything the
 # front 1.3.0 needs before the update moves the web app behind it (the update's step 9g then finds nothing missing)
 Write-Step '6b. The sign-in front''s store (only with -SigninStoreKeyVaultName)'
-if ("$SigninStoreKeyVaultName".Trim() -and $GrantSql -and $Apply) {
+# SECURE-WEB-1: with Microsoft's built-in sign-in on (SI_Web_BuiltInAuth=1) no front runs and the web app needs no right on the
+# Key Vault: no key is made and no right is given (the update's step 9g has the same rule). One that is there is named, never taken away
+$builtInOn = $false
+foreach ($c6 in @(Get-SIManagementProp $webApp @('properties', 'template', 'containers'))) { foreach ($e6 in @(Get-SIManagementProp $c6 @('env'))) { if ($e6 -and [string]$e6.name -eq 'SI_Web_BuiltInAuth' -and "$($e6.value)".Trim() -eq '1') { $builtInOn = $true } } }
+if ($builtInOn) {
+    Write-Host '  the web app signs people in with Microsoft''s own sign-in: it needs no key in the Key Vault, so no key is made and no right is given'
+    if ("$SigninStoreKeyVaultName".Trim() -and $Apply) {
+        . (Join-Path $PSScriptRoot 'SI-SigninFrontStore.ps1')
+        try {
+            $key6 = Get-SISigninStoreKeyPath -VaultId ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.KeyVault/vaults/{2}' -f $SubscriptionId, $ResourceGroup, "$SigninStoreKeyVaultName".Trim())
+            $had6 = Invoke-SIArm -Path ('{0}/providers/Microsoft.Authorization/roleAssignments?$filter={1}' -f $key6, [uri]::EscapeDataString(("principalId eq '{0}'" -f $webId.PrincipalId))) -ApiVersion '2022-04-01' -AllowNotFound
+            if (Test-SISigninStoreRolePresent -Assignments @(Get-SIManagementProp $had6 @('value')) -KeyId $key6 -PrincipalId $webId.PrincipalId) { Write-Host ('  {0} still has the right to use the key signin-front-dp in {1} from before. It is not needed any more; setup leaves it as it is.' -f $IdentityName, "$SigninStoreKeyVaultName".Trim()) -ForegroundColor Yellow }
+        } catch { Write-Host ('  whether {0} still has a right on the key signin-front-dp from before could not be read ({1}); nothing was changed' -f $IdentityName, $_.Exception.Message) -ForegroundColor Yellow }
+    }
+} elseif ("$SigninStoreKeyVaultName".Trim() -and $GrantSql -and $Apply) {
     . (Join-Path $PSScriptRoot 'SI-ManagementSigninFront.ps1')
     $ss = Invoke-SISigninFrontStoreAsCaller -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -KeyVaultName "$SigninStoreKeyVaultName".Trim() `
               -SqlServer $SqlServer -SqlDatabase $SqlDatabase -Identity ([pscustomobject]@{ ClientId = [string]$webId.ClientId; PrincipalId = [string]$webId.PrincipalId; Name = $IdentityName }) -Apply
@@ -707,3 +755,4 @@ else { Write-Host 'Plan only -- nothing was changed. Re-run with -Apply to make 
     # #1098: what the web app's sign-in key step left to the customer (the guided install shows it as a task, never a stop)
     WebKeyRingTasks = @($(if (Get-Variable -Name webKeyRingTasks -ErrorAction SilentlyContinue) { $webKeyRingTasks }))
 }
+} finally { if ($siMark) { Exit-SIDeployMark } }

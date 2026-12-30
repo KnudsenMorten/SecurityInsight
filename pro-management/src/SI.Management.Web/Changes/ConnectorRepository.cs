@@ -50,6 +50,9 @@ public sealed partial class ConnectorRepository
 
     public static string OwnSqlTargetNote => "SecurityInsight's own SQL vulnerability target is always on (apply, create and close): it is SecurityInsight's record of every vulnerability's lifecycle and the source of " + SI.Management.Web.Navigation.NavModel.PathOf("/Management/Closure") + " and " + SI.Management.Web.Navigation.NavModel.PathOf("/Collection/Lifecycle") + ". Test mode would record nothing, so it is not offered.";
 
+    /// The same for a target that is not set up or is switched off: what will happen, never "always on".
+    public static string OwnSqlTargetNoteWhenOff => "Once it is switched on, SecurityInsight records every vulnerability in it: when it was found, fixed and came back. There is no test mode, because a test would record nothing.";
+
     /// The write as it is saved: the own SQL target always apply + create + close; #903 a ServiceNow data-out connector always
     /// apply (data out has no test mode; create / close mean nothing to it); every other connector unchanged.
     public static ConnectorWrite AlwaysOn(ConnectorWrite w) =>
@@ -64,6 +67,8 @@ public sealed partial class ConnectorRepository
 
     [GeneratedRegex(@"^[a-z0-9][a-z0-9\-]{1,62}$", RegexOptions.CultureInvariant)] public static partial Regex NamePattern();
     [GeneratedRegex(@"^[A-Za-z0-9\-]{1,127}$", RegexOptions.CultureInvariant)] private static partial Regex SecretNameChars();
+    /// "name": "text" or "name": bare. A text that is not closed ends with its line.
+    [GeneratedRegex("\"(?<name>(?:[^\"\\\\\\r\\n]|\\\\.)*)\"\\s*:\\s*(?<value>\"(?<text>(?:[^\"\\\\\\r\\n]|\\\\.)*)(?:\"|(?=[\\r\\n]|$))|(?<bare>[^\\s\"{}\\[\\],][^\\r\\n,}\\]]*))", RegexOptions.CultureInvariant)] private static partial Regex JsonPair();
     [GeneratedRegex(@"(?i)(password|passwd|secret|token|apikey|api_key|api-key|credential|bearer|privatekey)", RegexOptions.CultureInvariant)] private static partial Regex SecretKey();
     [GeneratedRegex(@"(?i)Ref$|^tokenUrl$|^idPath$|^itemsPath$|^nextLinkPath$|^totalPath$", RegexOptions.CultureInvariant)] private static partial Regex NotASecretKey();
     [GeneratedRegex(@"\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}", RegexOptions.CultureInvariant)] private static partial Regex Token();
@@ -329,6 +334,21 @@ SELECT N'Saved' AS Outcome;
         return hits;
     }
 
+    /// PURE. The text without the values Validate refuses as a secret, each of them empty: what a page shows again. It works on the
+    /// text and not on what it means, so that it holds for a text that is not valid JSON too, and all the rest stays as it was typed.
+    /// <paramref name="names"/> = the secret references: every value there is a secret's NAME, and what is not one goes.
+    public static string? WithoutSecrets(string? json, bool names) => json is null ? null : JsonPair().Replace(json, m =>
+    {
+        var name = m.Groups["name"].Value; var bare = m.Groups["bare"].Success; var value = bare ? m.Groups["bare"].Value.Trim() : m.Groups["text"].Value;
+        if (bare && value is "true" or "false" or "null") return m.Value;
+        if (string.IsNullOrWhiteSpace(value)) return m.Value;
+        var secret = names ? !IsSecretName(value)
+            : !(bare && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+              && ((SecretKey().IsMatch(name) && !NotASecretKey().IsMatch(name)) || name.Equals("authorization", StringComparison.OrdinalIgnoreCase)
+                  || (name.EndsWith("Ref", StringComparison.OrdinalIgnoreCase) && SI.Management.Web.Settings.SettingsWriter.LooksLikeKey(value)));
+        return secret ? m.Value[..(m.Groups["value"].Index - m.Index)] + "\"\"" : m.Value;
+    });
+
     /// Every {{token}} in a JSON value.
     public static IReadOnlyList<string> TemplateTokens(JsonElement? root)
     {
@@ -359,7 +379,7 @@ SELECT N'Saved' AS Outcome;
         {
             var r = Str(auth, field);
             if (string.IsNullOrWhiteSpace(r)) { why.Add($"mapping.auth.{field} is required for {type}: the name of a secret reference"); return; }
-            if (!refs.Contains(r)) why.Add($"mapping.auth.{field} names '{r}', which is not a secret reference of this connector");
+            if (!refs.Contains(r)) why.Add($"mapping.auth.{field} names {(SI.Management.Web.Settings.SettingsWriter.LooksLikeKey(r) ? "something" : "'" + r + "'")}, which is not a secret reference of this connector");
         }
         switch (type)
         {

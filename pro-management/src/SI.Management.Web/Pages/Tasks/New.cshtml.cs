@@ -44,6 +44,9 @@ public sealed class NewModel : PageModel
     public IReadOnlyList<string> Problems { get; private set; } = Array.Empty<string>();
     public DateOnly Today => _tasks.Today;
     public int Selected { get; private set; }
+    /// How many of the selected findings are not in the collection or not the person's to see: only the number is told.
+    public int LeftOut => Targets.Count == 0 ? 0 : Selected - Targets.Count;
+    public string LeftOutText => $"{Fmt.Int(LeftOut)} of the {Fmt.Int(Selected)} selected findings {(LeftOut == 1 ? "is" : "are")} not in this collection, or not one you may see.";
 
     private TaskForm Form => new(Title, Note, Assignee, Due, Remind, EntraKind, EntraId, EntraName, EntraMail);
 
@@ -62,11 +65,9 @@ public sealed class NewModel : PageModel
         }
         try
         {
-            var targets = new List<GovernanceTarget>();
-            foreach (var id in list)
-                if ((await _q.FindingAsync(C, id, ct)).Data is { } d) targets.Add(await _threads.TargetAsync(d.Finding, ct));
+            var targets = await _threads.ChosenAsync(User, _q, C, list, ct);
             Targets = targets;
-            if (Targets.Count == 0) { Error = "None of the selected findings is in that collection."; return false; }
+            if (Targets.Count == 0) { Error = "None of the selected findings is in that collection, or none is one you may see."; return false; }
             MayAssignEntra = await _tasks.MayAssignEntraAsync(User, ct);
             var depts = Targets.Select(t => t.DepartmentId).Distinct().ToList();
             if (depts.Count == 1 && depts[0] is { } one && await _tasks.Store.ReadyAsync(ct)) People = await _tasks.Store.PeopleAsync(one, ct);
@@ -94,6 +95,8 @@ public sealed class NewModel : PageModel
     public async Task<IActionResult> OnPostSubmitAsync(CancellationToken ct)
     {
         if (!await LoadAsync(Sel, ct)) return Page();
+        // one the person may not use = no task on any of them; the page comes back with the others, ready to send
+        if (LeftOut > 0) { Problems = ["No task was created. The findings below are the ones you can go on with."]; return Page(); }
         // every selected finding must be one the user may write to -- one outside refuses the whole request (403)
         var refused = new List<string>();
         foreach (var t in Targets)

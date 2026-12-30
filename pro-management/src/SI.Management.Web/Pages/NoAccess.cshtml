@@ -13,14 +13,71 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>No access yet - SecurityInsight</title>
+    <title>@(Model.NoDatabase ? "Not set up yet" : Model.Unreadable ? "Disturbance" : Model.GroupsUnread ? "Your groups could not be read" : "No access yet") - SecurityInsight</title>
     @Html.Raw(brand.IconLinks())
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
     <link rel="stylesheet" href="~/css/app.css" asp-append-version="true" />
 </head>
 <body>
 <main class="container" data-no-access>
-    <img class="signin-logo" src="@brand.LightLogo" alt="@brand.LogoAlt" height="44" data-edition="@(brand.Pro ? "pro" : "community")" />
+    <img class="signin-logo" src="@brand.LightLogo" alt="@brand.LogoAlt" height="44" data-edition="@brand.Edition" />
+@if (Model.NoDatabase)
+{
+    <h1>The database is not set up</h1>
+    <div class="notice warn" role="alert" data-access-unreadable="no-database">
+        <p>SecurityInsight keeps its data, and who has access, in a database. This web app has not been told which database that is, so no page can be opened.</p>
+        @if (Model.UnreadableForSuperAdmin)
+        {
+            <p>What to do: run the setup of SecurityInsight again. It fills in the two settings of the web app that are empty now: <code>Estate__SqlServer</code> and <code>Estate__SqlDatabase</code>. Then open this page again.</p>
+        }
+        else
+        {
+            <p>Tell the people who run SecurityInsight in your organisation: the setup has to be run again.</p>
+        }
+    </div>
+}
+else if (Model.UnreadableForSuperAdmin)
+{
+    <h1>The access table could not be read</h1>
+    <div class="notice warn" role="alert" data-access-unreadable="superadmin">
+        <p>SecurityInsight keeps in its own database who has access. That table could not be read just now, so nobody gets in: no data is shown and nothing can be changed. Your own role is not changed.</p>
+        <p>What to do:</p>
+        <ol>
+            <li>Wait a minute and open this page again. A short break of the database ends by itself.</li>
+            <li>In the Azure portal, open the SQL database of SecurityInsight and check that it is online and not full.</li>
+            <li>Check that the web app may still reach it: the network rules (or the private endpoint) of the SQL server, and the database user of the web app.</li>
+            <li>The log of the web app names the exact fault: look for "the access assignments could not be read".</li>
+        </ol>
+        <p>As soon as the table can be read again, everybody has the same role as before.</p>
+    </div>
+}
+else if (Model.Unreadable)
+{
+    <h1>SecurityInsight has a disturbance</h1>
+    <div class="notice warn" role="alert" data-access-unreadable="everyone">
+        <p>Who has access could not be read just now, so no page can be opened. This is a disturbance: nothing is changed in your access.</p>
+        <p>Open this page again in a few minutes. If it stays like this, tell the people who run SecurityInsight in your organisation.</p>
+    </div>
+}
+else if (Model.GroupsUnread)
+{
+    <h1>Your groups could not be read</h1>
+    <div class="notice warn" role="alert" data-groups-unread>
+        <p>You are signed in@(string.IsNullOrWhiteSpace(who) ? "" : " as " + who). The groups you are in could not all be read in the last two hours, so SecurityInsight can't see now whether one of them gives you a role. Nothing is changed in your access.</p>
+        <p>Open this page again in 15 minutes. If it stays like this, ask a SuperAdmin of SecurityInsight to look at the groups on the Access page: it says when each group was read. A SuperAdmin can also add you there by name, then you don't need a group.</p>
+        @if (Model.SuperAdmins.Count > 0)
+        {
+            <ul data-superadmins>
+                @foreach (var s in Model.SuperAdmins)
+                {
+                    <li>@s.Name@(s.Mail is null ? "" : " (" + s.Mail + ")")</li>
+                }
+            </ul>
+        }
+    </div>
+}
+else
+{
     <h1>You have no access to SecurityInsight yet</h1>
     <div class="notice warn" role="status">
         <p>You are signed in@(string.IsNullOrWhiteSpace(who) ? "" : " as " + who), but nobody has given you a role in SecurityInsight.</p>
@@ -45,6 +102,7 @@
         }
         <p>Once you are added, open this page again (it can take a few seconds).</p>
     </div>
+}
 </main>
 </body>
 </html>

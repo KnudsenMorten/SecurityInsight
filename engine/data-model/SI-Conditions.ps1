@@ -37,6 +37,19 @@ function Get-SIItemValue {
     return $null
 }
 
+function Test-SIItemIsList {
+    <# Is the value of a named field itself a list? Get-SIItemValue hands a list of ONE out as its item, so its answer can't tell. #>
+    param($Item, [string]$Name)
+    if ($null -eq $Item -or [string]::IsNullOrEmpty($Name)) { return $false }
+    if ($Item -is [System.Collections.IDictionary]) {
+        if ($Item.Contains($Name)) { return ($Item[$Name] -is [System.Collections.IList]) }
+        foreach ($k in $Item.Keys) { if ([string]::Equals([string]$k, $Name, [StringComparison]::OrdinalIgnoreCase)) { return ($Item[$k] -is [System.Collections.IList]) } }
+        return $false
+    }
+    $p = $Item.PSObject.Properties[$Name]
+    return ($null -ne $p -and $p.Value -is [System.Collections.IList])
+}
+
 function Test-SIValueEmpty {
     param($Value)
     if ($null -eq $Value) { return $true }

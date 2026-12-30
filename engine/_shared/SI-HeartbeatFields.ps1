@@ -47,7 +47,7 @@
                 children, deleted, left, failed } } from cfg.InstallState 'ImagePrune', each value only when known) and revisions,
                 each only when known, in that order
       Mail      { mailJob, lastSentUtc, lastFailedUtc, lastErrorCode, restriction, queued }
-                mailJob present | missing; restriction verified | not-verified | failed -- the two mail outboxes
+                mailJob present | missing (| unknown = the list of jobs could not be read, behind MailJobSendUnknown); restriction verified | not-verified | failed -- the two mail outboxes
                 (cfg.ExemptionMail, cfg.SignInMail), cfg.InstallState 'MailRestriction', the mail step's records, the job by name
       Warnings  [<= 20] { code, sinceUtc } -- code ONLY from data-model/errors.locked.json (si-<area>-<nnnn>): the customer
                 actions SecurityInsight already detects (Get-SIHeartbeatWarnings)
@@ -134,6 +134,10 @@
                 Sources already makes): ConvertFrom-SIHeartbeatWebAppRows. EXACTLY these six keys; ON on every ring (owner:
                 health telemetry on by default for identified installs; anonymous installs send no tick at all); no web app
                 or a read that fails = left out (said once), never zeros that are not known.
+      JobEnds   [<= 40] { job, runs24h, bad24h, badInARow, lastBadUtc, lastGoodUtc, lastBadReason, memoryPeakPercent, readUtc,
+                runsPerDay } (framework JOB-ENDS-1) -- how each of the install's own jobs ended, from Azure's list of its runs:
+                SI-JobEnds.ps1, where every key is explained. A job whose newest runs cannot be read is left out. On
+                for every ring (ConfirmedRings, ONE line).
 
     THE RULES (the same as Collections, #718):
       * identified heartbeats only; each field behind ITS OWN switch (SI_Uplink_Send<Field>, job variable
@@ -144,7 +148,8 @@
         on the record -- a value that does not pass is left out, never sent half-right.
       * each field is read in its OWN try: a field that cannot be read is left out, never the heartbeat.
       * cheap: index reads on the two databases, ONE Container Apps job list (+ the executions of the at most three jobs that
-        are never a step), ONE database GET + ONE metrics read, ONE Log Analytics query per tick.
+        are never a step), ONE database GET + ONE metrics read, ONE Log Analytics query per tick. JobEnds adds one short read per
+        job of the install, one attempt each, inside a time of its own (JobEndsBudgetSec), and stops at the first 429.
       * the identified heartbeat stays under 48 KB: over it, fields are dropped in a fixed order (Get-SIHeartbeatFieldDropOrder)
         and that is said once.
       * a heartbeat Invardia refuses WITH them is sent again once WITHOUT them (Get-SITelemetryOptionalFields).
@@ -166,13 +171,16 @@ if (-not (Get-Command -Name Get-SIRunningImages -ErrorAction SilentlyContinue)) 
 # #1335: Database.tierAdvice -- the measured tier recommendation (the rule and its wire check)
 if (-not (Get-Command -Name Get-SIDatabaseTierAdvice -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-DatabaseTierAdvice.ps1')) }
 
+# framework JOB-ENDS-1: JobEnds -- how the install's jobs ended (uses the contract and the helpers of this file when it runs)
+if (-not (Get-Command -Name Get-SIHeartbeatJobEndsLive -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine($PSScriptRoot, 'SI-JobEnds.ps1')) }
+
 $script:SIHeartbeatFields = @{
     # the fields in the order they go on the record (Published: 2026-10-26, agreed with Invardia -- what customers see)
     # #1567: SignIn (framework HEARTBEAT-FIELDS, Invardia's any-product SIGNIN_STATE_CONTRACT, soft) after Sizing
     # 3.1.86: WebApp (framework WEBAPP-HEALTH-SIGNAL-1 + HEARTBEAT-FIELDS, Invardia's any-product WEBAPP_STATE_CONTRACT) last
     # #1639: TrustLayer (framework CUSTOMER-TRUST-LAYER-1 + HEARTBEAT-FIELDS, soft; LIVE at Invardia since 2026-12-09) after WebApp
     # 3.1.107 (framework HEARTBEAT-FIELDS v17, live at Invardia 2026-12-19): Backup and SettingsChanged last
-    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Backup', 'SettingsChanged', 'Alerts')
+    Names            = @('Pipeline', 'Jobs', 'Sources', 'Database', 'Update', 'Mail', 'Warnings', 'Security', 'Published', 'LastRun', 'DataOut', 'BuildPool', 'UplinkBacklog', 'Sizing', 'ScopedDirectory', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Backup', 'SettingsChanged', 'Alerts', 'JobEnds')
     # REMOVE-ME (#719): the rings whose heartbeat carries each field while its switch is 'auto' -- EVERY ring since 2026-10-17
     # (Invardia's validator has taken the eight fields since its migration 118; owner: "i want data" / "i need to see it in my
     # backend via telemetry"). SI_Uplink_Send<Field> 'off' still turns a field off per install; then drop the switches.
@@ -227,7 +235,10 @@ $script:SIHeartbeatFields = @{
                          SettingsChanged = @(0, 1, 2, 3)
                          # >>> THE SWITCH (#1757, framework HEARTBEAT-FIELDS v11 Alerts with complete): Invardia ACCEPTED SI's
                          # shape 2026-12-21 (closed wire contract) -- every ring from 3.1.110; SI_Uplink_SendAlerts 'off' per install
-                         Alerts = @(0, 1, 2, 3) }
+                         Alerts = @(0, 1, 2, 3)
+                         # >>> THE SWITCH (framework JOB-ENDS-1): JobEnds. On for every ring: Invardia takes it since 2026-12-30.
+                         # SI_Uplink_SendJobEnds 'on' / 'off' (job variable SI_UPLINK_SENDJOBENDS) decides per install
+                         JobEnds = @(0, 1, 2, 3) }
     # #1548: the fields EVERY install sends on every heartbeat, whatever their SI_Uplink_Send<Field> says (the owner wants them
     # daily from every install; a test's -Switch still overrides)
     # 3.1.97: ResourceGroup too (framework HEARTBEAT-FIELDS v14, live at Invardia: "Send resourceGroup from 3.1.97")
@@ -240,7 +251,7 @@ $script:SIHeartbeatFields = @{
     # #1639: TrustLayer (at most ~2.5 KB: 10 certificates, 40 names) goes late -- the trust layer control reads "not known" without it
     # 3.1.107: SettingsChanged and Backup (two small blocks) go early, right after Jobs -- Invardia reads "not told" without them
     # #1757: Alerts right after Backup (Warnings carries the same codes and goes late)
-    DropOrder        = @('Jobs', 'SettingsChanged', 'Backup', 'Alerts', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'ResourceGroup', 'Warnings', 'Pipeline')
+    DropOrder        = @('Jobs', 'SettingsChanged', 'Backup', 'Alerts', 'ScopedDirectory', 'SupportSessions', 'SupportChanges', 'BuildPool', 'Security', 'DataOut', 'LastRun', 'Sources', 'Collections', 'Database', 'Sizing', 'JobEnds', 'Mail', 'Update', 'Published', 'UplinkBacklog', 'SignIn', 'WebApp', 'TrustLayer', 'Repairs', 'ResourceGroup', 'Warnings', 'Pipeline')
     # #1395 LAST-RUN-1 (Invardia's accepted shape, 2026-11-26): the closed lists and caps of LastRun
     LastRunKinds       = @('full', 'manual', 'scheduled', 'resume')
     LastRunResults     = @('complete', 'cancelled', 'failed', 'partial')
@@ -297,6 +308,11 @@ $script:SIHeartbeatFields = @{
     Sources          = @('defender', 'graph', 'azure', 'exposureGraph', 'logAnalytics')
     UpdateResults    = @('succeeded', 'failed', 'nothing-to-do')
     MailJobStates    = @('present', 'missing')
+    # the list of jobs could not be read: 'unknown', never read as missing. Agreed 2026-12-29 (MAIL-JOB-UNKNOWN-1), sent only
+    # once Invardia says it is live there. >>> THE SWITCH: MailJobSendUnknown. $false = never sent; Mail then stays out of that
+    # report, as before.
+    MailJobSendUnknown = $false
+    MailJobUnknown   = 'unknown'
     MailRestrictions = @('verified', 'not-verified', 'failed')
     # #1568 (framework ONE-SENDER-1 D + A1, Invardia's SI_HEARTBEAT_CONTRACT.Mail: sender / drift / mode soft, live since
     # 2026-11-25/26; PIM sends the same three, PIM-Uplink.ps1): after the agreed six, each only when known, in this order --
@@ -492,6 +508,8 @@ $script:SIHeartbeatFields = @{
         # #1757: EXACTLY these keys in this order (resolved24h not sent); each item EXACTLY its seven
         Alerts          = @('complete', 'open', 'level')
         AlertItem       = @('type', 'object', 'severity', 'firstUtc', 'lastUtc', 'count', 'mailed')
+        # framework JOB-ENDS-1: EXACTLY these keys in this order, every one always there (a value that is not known is null)
+        JobEnds         = @('job', 'runs24h', 'bad24h', 'badInARow', 'lastBadUtc', 'lastGoodUtc', 'lastBadReason', 'memoryPeakPercent', 'readUtc', 'runsPerDay')
         # #1548: EXACTLY Invardia's sizingItem fields (heartbeatstate.ts:106-114, the order SI sends them in) -- an item's
         # 'alwaysOn' is NOT one (an unknown key dropped the whole block; WEBAPP-ONDEMAND-1 point 4 reports the choice ONLY as
         # Sizing.webAppAlwaysOn). dtuAvgPct7d / cpuAvgPct7d / cpuMaxPct7d: an sql item only (SIZING_SQL_LOAD, :105)
@@ -551,6 +569,23 @@ $script:SIHeartbeatFields = @{
     MailJob          = 'caj-si-close-loop-mail'
     # #1618: the timer jobs (framework JOB-RUN-LIMIT timer exception; Get-SITimerJobNames) -- each reports its newest run in Jobs
     TimerJobKeys     = @('heartbeat', 'signin-methods', 'image-check', 'image-update')
+    # framework JOB-ENDS-1 (Invardia's heartbeatstate.ts JOB_ENDS_MAX, JOB_PURPOSE, the closed list of reasons and the number caps)
+    JobEndsMax        = 40
+    JobEndsJobPattern = '^[a-z0-9][a-z0-9-]{0,47}$'
+    JobEndsReasons    = @('oom', 'time-limit', 'image', 'failed', 'unknown')
+    JobEndsCountMax   = 100000
+    JobEndsPerDayMax  = 1440
+    # the install's own jobs that are no entry of the job map (config/job-flow.locked.json): the helpers of the updater, the
+    # support link, the database and the queue workers -- fixed names of the product, never a name somebody chose
+    JobEndsMoreKeys   = @('updater-wake', 'image-check', 'image-update', 'index-build', 'dbinit', 'support-query', 'supportsql', 'supportread', 'insidecheck',
+                          'identity-producer', 'identity-worker', 'azure-producer', 'azure-worker', 'endpoint-producer', 'endpoint-worker',
+                          'raworker-detailed', 'raworker-summary')
+    # how far back a bad run is still looked up in the system log, and how late its events can be (as SI-JobFlow.ps1
+    # ContainerEventsLagMinutes); the memory window in hours; the seconds the reads may take together
+    JobEndsReasonDays       = 7
+    JobEndsEventsLagMinutes = 15
+    JobEndsMemoryHours      = 4
+    JobEndsBudgetSec        = 90
     # a metric minute at or above this is "at the limit"
     LimitPct         = 99
     # which collection engine reads which source (run health names the engine, not the source)
@@ -584,6 +619,8 @@ $script:SIHeartbeatFields = @{
                           UpdateWaitsLong = 'si-upd-0806'
                           # #1728: the run an update waited for ended more than 30 minutes ago and the update has not started
                           UpdateWaitsRunEnded = 'si-upd-0826'
+                          # the update job has not looked for updates for more than two days (it did not start, or stopped before it could)
+                          UpdaterStandsStill = 'si-upd-0836'
                           # #1735: the daily copy of the settings has not succeeded for more than 48 hours
                           ConfigBackupOld = 'si-data-1408'
                           # 2026-10-25: a scheduled collection waited for or skipped a pipeline run (information only)
@@ -770,6 +807,8 @@ $script:SIHeartbeatFields = @{
     UpdateSignalHours = 24
     # 2026-10-23: an update that waits for a pipeline run longer than this is a warning (it never cancels and never blocks)
     UpdateWaitsWarnHours = 24
+    # the update job runs every night: older than this = it stands still (si-upd-0836)
+    UpdaterStillWarnHours = 48
     # #1728: ... and one that has still not started this long after the run it waited for ENDED is a warning of its own
     UpdateWaitsEndedMinutes = 30
     # #1735: the newest copy of the settings the daily job took is older than this
@@ -1286,7 +1325,7 @@ function Test-SIHeartbeatField {
             if ($Value.PSObject.Properties['mode'] -and -not (& $inList $Value.mode $c.MailModes $false)) { return ("Mail.mode '{0}' is not in the list" -f $Value.mode) }
             if ($Value.PSObject.Properties['drift'] -and -not ($Value.drift -is [bool])) { return 'Mail.drift is not true / false' }
             # mailJob and restriction are REQUIRED (Invardia drops the whole Mail field when either is null or missing)
-            if (-not (& $inList $Value.mailJob $c.MailJobStates $false)) { return ("Mail.mailJob '{0}' is not in the list (required)" -f $Value.mailJob) }
+            if (-not (& $inList $Value.mailJob (@($c.MailJobStates) + @($(if ($c.MailJobSendUnknown) { $c.MailJobUnknown }) | Where-Object { $_ })) $false)) { return ("Mail.mailJob '{0}' is not in the list (required)" -f $Value.mailJob) }
             if (-not (& $inList $Value.restriction $c.MailRestrictions $false)) { return ("Mail.restriction '{0}' is not in the list (required)" -f $Value.restriction) }
             if ($null -ne $Value.lastErrorCode -and -not (& $inList $Value.lastErrorCode (Get-SIErrorClasses) $false)) { return 'Mail.lastErrorCode is not an error class' }
             foreach ($t in 'lastSentUtc', 'lastFailedUtc') { if (-not (& $isTime $Value.$t)) { return "Mail.$t is not ISO-8601 UTC" } }
@@ -1597,6 +1636,26 @@ function Test-SIHeartbeatField {
             }
             $bytes = Get-SIHeartbeatAlertsBytes -Alerts $Value
             if ($bytes -gt [int]$c.AlertsMaxBytes) { return ('Alerts is {0} bytes as sent (at most {1})' -f $bytes, $c.AlertsMaxBytes) }
+            return ''
+        }
+        'JobEnds' {
+            # framework JOB-ENDS-1 (heartbeatstate.ts): a list of at most 40, each EXACTLY its ten keys, a job at most once
+            $w = & $array $Value $c.JobEndsMax 'JobEnds'; if ($w) { return $w }
+            $seen = @{}
+            $count = { param($v, $max) ($v -is [int] -or $v -is [long]) -and $v -ge 0 -and $v -le $max }
+            foreach ($x in @($Value)) {
+                $w = & $exact $x $c.Fields.JobEnds 'a JobEnds item'; if ($w) { return $w }
+                if (-not ($x.job -is [string] -and $x.job -cmatch $c.JobEndsJobPattern)) { return 'JobEnds.job is not a fixed job name' }
+                if ($seen.ContainsKey($x.job)) { return ('JobEnds repeats {0}' -f $x.job) }
+                $seen[$x.job] = 1
+                if (-not (& $count $x.badInARow $c.JobEndsCountMax)) { return 'JobEnds.badInARow is not a whole number (required)' }
+                foreach ($k in 'runs24h', 'bad24h') { if ($null -ne $x.$k -and -not (& $count $x.$k $c.JobEndsCountMax)) { return ('JobEnds.{0} is not a whole number or null' -f $k) } }
+                if ($null -ne $x.memoryPeakPercent -and -not (& $count $x.memoryPeakPercent 100)) { return 'JobEnds.memoryPeakPercent is not a whole number 0..100 or null' }
+                if ($null -ne $x.runsPerDay -and -not (& $count $x.runsPerDay $c.JobEndsPerDayMax)) { return 'JobEnds.runsPerDay is not a whole number 0..1440 or null' }
+                foreach ($k in 'lastBadUtc', 'lastGoodUtc', 'readUtc') { if (-not (& $isTime $x.$k)) { return ('JobEnds.{0} is not ISO-8601 UTC or null' -f $k) } }
+                if ($null -eq $x.readUtc) { return 'JobEnds.readUtc is missing' }
+                if (-not (& $inList $x.lastBadReason $c.JobEndsReasons $true)) { return 'JobEnds.lastBadReason is not one of the agreed reasons or null' }
+            }
             return ''
         }
         default { return "not a heartbeat field: $Name" }
@@ -4072,7 +4131,8 @@ function ConvertTo-SIHeartbeatMailRestriction {
 
 function Get-SIHeartbeatMail {
     <#
-        PURE. Mail from the cfg rows: mailJob present / missing (-ArmJobs: the job list; $null = not read -> null);
+        PURE. Mail from the cfg rows: mailJob present / missing (-ArmJobs: the job list; $null = not read -> unknown when
+        MailJobSendUnknown is on, else null);
         lastSentUtc = the newest mail handed over by ANY SecurityInsight mail -- cfg.InstallState 'MailLastSent' (written by
         the one transport, Send-SIMail, for every mail: close-loop, Risk Analysis, guard, management summary, exemption,
         ...) or the newest sent mail of the two outboxes, whichever is newer; lastFailedUtc = the newest failed send --
@@ -4126,6 +4186,8 @@ function Get-SIHeartbeatMail {
     $rs = ConvertTo-SIHeartbeatMailRestriction -Json (& $state 'MailRestriction') -Attestation (& $state 'MailRestrictionAttestation')
     if ($rs) { $v.restriction = $rs }
     if (-not $v.Count) { return $null }
+    # mailJob is REQUIRED too: a list of jobs that could not be read must not take what is known about the mail with it
+    if (-not $v.ContainsKey('mailJob') -and $c.MailJobSendUnknown) { $v.mailJob = $c.MailJobUnknown }
     # restriction is REQUIRED by Invardia's validator (verified | not-verified | failed): a null / missing one drops the whole
     # Mail field there (live 2026-10-17: Detail.Dropped = Mail.restriction). Unknown = not verified.
     if (-not $v.ContainsKey('restriction') -or -not "$($v.restriction)".Trim()) { $v.restriction = 'not-verified' }
@@ -4504,6 +4566,8 @@ function Get-SIHeartbeatWarnings {
                         'UpdateState' waits.since, the updater's run gate) -- a warning only; since = when it began to wait
           si-upd-0826   #1728: the run an update waited for ended more than 30 minutes ago, no other run is going, and the update has
                         still not started (Get-SIHeartbeatUpdateWait) -- a warning only; since = when that run ended
+          si-upd-0836   the update job has not looked for updates for more than 48 hours (cfg.InstallState 'UpdateState' lastCheckUtc; it
+                        did not start, or stopped before it could look), and updates are neither switched off nor blocked here; since = when it last looked
           si-data-1408  #1735: the daily job caj-si-config-backup is there on its timer and its newest copy of the settings is older
                         than 48 hours (3.1.107: the job's own record cfg.InstallState 'ConfigBackupState' lastGoodUtc); since =
                         that copy's time, or when the job was last changed when it never took one. Never from an install without
@@ -4703,6 +4767,17 @@ function Get-SIHeartbeatWarnings {
     $u = & $stateRow 'UpdateState'; $uo = & $json $u
     if ($uo -and $uo.PSObject.Properties['error'] -and "$($uo.error)" -match '(?i)db_ddladmin|db_securityadmin|permission was denied|permission denied in database|CREATE TABLE permission|ALTER permission|not have permission') {
         & $add $c.WarningCodes.UpdaterDatabase $(if ($uo.PSObject.Properties['lastCheckUtc']) { $uo.lastCheckUtc } else { Get-SIHeartbeatRowValue $u 'T1' })
+    }
+    # the update job stands still: it writes when it looks for updates, and that time is more than two days old: it did not start, or it
+    # stopped before it could look (cfg.InstallState 'UpdaterTried' says why). It can't say so itself.
+    if ($uo -and $uo.PSObject.Properties['lastCheckUtc']) {
+        $ulast = ConvertTo-SIHeartbeatTime $uo.lastCheckUtc
+        if ($null -ne $ulast -and ($NowUtc - $ulast).TotalHours -gt [double]$c.UpdaterStillWarnHours) {
+            $uh = $null; try { $uh = Get-SIHeartbeatUpdateHold -Rows $Rows } catch { $uh = $null }
+            $uwhy = if ($uh -and $uh.PSObject.Properties['lastResultReason']) { "$($uh.lastResultReason)" } else { '' }
+            $ur = @($c.UpdateHoldReasons)
+            if (-not ($uwhy -and ($uwhy.StartsWith($ur[0]) -or $uwhy.StartsWith($ur[1])))) { & $add $c.WarningCodes.UpdaterStandsStill $ulast }
+        }
     }
     # 2026-10-23: the update has waited more than 24 hours for a pipeline run to end (UpdateState waits.since) -- a warning only
     if ($uo -and $uo.PSObject.Properties['waits'] -and $uo.waits -and $uo.waits.PSObject.Properties['since']) {
@@ -5723,14 +5798,6 @@ function Test-SIHeartbeatResourceGroupName {
     [bool]($Value -is [string] -and $Value -cmatch '^[\p{L}\p{Nd}._\-()]{1,90}$' -and -not $Value.EndsWith('.'))
 }
 
-function Get-SIHeartbeatArmScope {
-    <# The install's subscription and resource group (the jobs, the Pro database): the install record (DATA-SI3-043), else the run's
-       settings. @{ Sub; Rg } -- '' when not known. #>
-    $sub = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
-    $rg = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
-    [pscustomobject]@{ Sub = "$sub".Trim(); Rg = "$rg".Trim() }
-}
-
 function Invoke-SIHeartbeatArmList {
     <# A list from ARM through -Arm { param($Path) } (GET), following nextLink up to -Pages pages. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Path, [int]$Pages = 5)
@@ -5818,7 +5885,10 @@ function New-SIHeartbeatFields {
           # 3.1.86 WEBAPP-HEALTH-SIGNAL-1: the web app's ARM record ($null = no web app: the block is left out) and the system
           # log query { param($Kql) } -> rows (the test seams -- default: the containerApps page this tick read + ONE query
           # through Invoke-SITelemetryLaQuery; a test session reads only through them)
-          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery)
+          $WebAppHealthApp, [scriptblock]$WebAppHealthQuery,
+          # framework JOB-ENDS-1: the system log query { param($Kql) } -> rows (the test seam -- default: ONE query through
+          # Invoke-SITelemetryLaQuery, only when a bad run does not tell itself why it ended); the runs come through -Arm
+          [scriptblock]$JobEndsQuery)
     $out = [ordered]@{}
     $problems = New-Object System.Collections.Generic.List[string]
     try {
@@ -5847,8 +5917,10 @@ function New-SIHeartbeatFields {
         $hbArmCache = @{}
         $hbArmInner = $Arm
         $armApps = if ($Arm) { { param($Path) if ("$Path" -match '/providers/Microsoft\.App/containerApps\?') { if ($hbArmCache.ContainsKey($Path)) { return $hbArmCache[$Path] }; $v = & $hbArmInner $Path; $hbArmCache[$Path] = $v; return $v }; & $hbArmInner $Path } } else { $null }
+        # the same for the runs of a job: Jobs reads some, JobEnds takes those pages again
+        $armExecs = if ($Arm) { { param($Path) if ("$Path" -notmatch '/executions\?') { return (& $hbArmInner $Path) }; if (-not $hbArmCache.ContainsKey($Path)) { $hbArmCache[$Path] = (& $hbArmInner $Path) }; $hbArmCache[$Path] } } else { $null }
         $scope = Get-SIHeartbeatArmScope
-        if ($Arm -and $scope.Sub -and $scope.Rg -and ((& $want @('Jobs', 'Update', 'Mail', 'Warnings')) -or $on['Alerts'])) {
+        if ($Arm -and $scope.Sub -and $scope.Rg -and ((& $want @('Jobs', 'Update', 'Mail', 'Warnings', 'JobEnds')) -or $on['Alerts'])) {
             try {
                 $base = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $scope.Sub, $scope.Rg
                 $armJobs = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}?api-version={1}' -f $base, $c.ArmJobsApi) | ForEach-Object { ConvertFrom-SIHeartbeatArmJob $_ } | Where-Object { $_.Key })
@@ -5860,7 +5932,7 @@ function New-SIHeartbeatFields {
                         # report a stopped run -- caj-si-image-check is no job of the map, so its executions are read here too
                         $timer = ($j.Key -in @($c.TimerJobKeys))
                         if (-not $timer -and ($j.Key -eq 'flow' -or -not $map -or -not $map.Jobs.Contains($j.Key) -or -not $map.Jobs[$j.Key].NeverInFlow)) { continue }
-                        try { $execs[$j.Key] = @(Invoke-SIHeartbeatArmList -Arm $Arm -Path ('{0}/{1}/executions?api-version={2}' -f $base, $j.Name, $c.ArmJobsApi) -Pages $c.ExecutionPages) } catch { $execs[$j.Key] = @() }
+                        try { $execs[$j.Key] = @(Invoke-SIHeartbeatArmList -Arm $armExecs -Path ('{0}/{1}/executions?api-version={2}' -f $base, $j.Name, $c.ArmJobsApi) -Pages $c.ExecutionPages) } catch { $execs[$j.Key] = @() }
                     }
                 }
             } catch { $armJobs = $null; $problems.Add(('the job list could not be read ({0})' -f $_.Exception.Message)) }
@@ -6581,6 +6653,19 @@ function New-SIHeartbeatFields {
                 $all = @(Get-SIHeartbeatWarnings -Rows @($CfgRows) -Sources $sources -NowUtc $NowUtc -ArmJobs $armJobs -ScoreState $ScoreState -CopyRows $copy -SecurityRows $sec -HoldRows $hold -DatabaseSpace $space -All)
                 ConvertTo-SIHeartbeatAlerts -Warnings $all -Catalogue $cat -NowUtc $NowUtc -Read $read
             }
+            # framework JOB-ENDS-1: how the install's jobs ended (SI-JobEnds.ps1), from the ONE job list of this tick + one SHORT
+            # read per job (one attempt, no wait: the heartbeat never waits for it). Nothing read = left out.
+            JobEnds = {
+                if ($null -eq $armJobs) { return }
+                $hbEndsInner = $(if ($armBound) { $hbArmInner } elseif (-not $testSession) { New-SIHeartbeatSizingReader } else { $null })
+                if (-not $hbEndsInner) { $problems.Add('the reader of the jobs'' runs is not loaded -- JobEnds is left out'); return }
+                $endsArm = { param($Path) if ("$Path" -match '/executions\?' -and $hbArmCache.ContainsKey($Path)) { return $hbArmCache[$Path] }; & $hbEndsInner $Path }
+                $endsQuery = if ($JobEndsQuery) { $JobEndsQuery } elseif (-not $testSession -and (Get-Command -Name Invoke-SITelemetryLaQuery -ErrorAction SilentlyContinue)) { { param($Kql) Invoke-SITelemetryLaQuery -Query $Kql } } else { $null }
+                $endsMap = $null; try { $endsMap = Get-SIJobFlowMap } catch { $endsMap = $null }
+                $ends = Get-SIHeartbeatJobEndsLive -ArmJobs $armJobs -MapKeys @($(if ($endsMap) { $endsMap.Jobs.Keys })) -Base $base -Arm $endsArm -Query $endsQuery -NowUtc $NowUtc
+                if ($ends.NotRead) { $problems.Add(('how {0} job(s) ended was not read{1} -- left out of JobEnds' -f $ends.NotRead, $(if ($ends.Throttled) { ' (Azure asked for fewer calls)' } else { '' }))) }
+                , [object[]]@($ends.Items)
+            }
         }
         foreach ($n in $c.Names) {
             if (-not $on[$n]) { continue }
@@ -6592,7 +6677,7 @@ function New-SIHeartbeatFields {
                 # an array field comes back as ONE array (the builders return it with a leading comma)
                 # an empty Jobs / Sources says nothing; an empty Warnings that WAS read is sent as [] (none now)
                 # #1043: an empty DataOut that WAS read is sent as [] too (no outputs: Invardia replaces the list)
-                if ($n -in @('Jobs', 'Sources', 'Warnings', 'DataOut')) { $v = @($v | ForEach-Object { $_ }) ; if (-not $v.Count -and $n -notin @('Warnings', 'DataOut')) { continue }; $v = [object[]]$v }
+                if ($n -in @('Jobs', 'Sources', 'Warnings', 'DataOut', 'JobEnds')) { $v = @($v | ForEach-Object { $_ }) ; if (-not $v.Count -and $n -notin @('Warnings', 'DataOut')) { continue }; $v = [object[]]$v }
                 $why = Test-SIHeartbeatField -Name $n -Value $v
                 if ($why) { $problems.Add(('{0} was left out: {1}' -f $n, $why)); continue }
                 $out[$n] = $v

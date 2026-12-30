@@ -57,6 +57,50 @@ function Get-RASourceTables {
     @($out.Keys | Sort-Object | ForEach-Object { [pscustomobject]@{ Table = [string]$_; Route = [string]$out[$_] } })
 }
 
+# How many days each report looks back in each source table (report -> table -> days, only the ones under 30), set by
+# Get-RASourceTableMap for the count and for the judgement at the end of the same run: a table with rows of three weeks ago is
+# empty for a report that looks at eight days.
+$script:RASourceDays = @{}
+
+function Get-RATableDays {
+    <# PURE. The days -Query looks back in -Table: the ago(<n>d/h/m) of the '| where Timestamp / TimeGenerated > ago(...)' that filters
+       the table itself (a part of the same query over another table says nothing about this one). 30 (the most advanced hunting has)
+       when it has none, more than 30, or one that is not a plain number or a 'let' of one. Read more than once: the longest. #>
+    param([AllowEmptyString()][AllowNull()][string]$Query, [Parameter(Mandatory)][string]$Table)
+    $s = [regex]::Replace([string]$Query, '//[^\r\n]*', '')
+    $s = [regex]::Replace($s, '@?"(?:[^"\\\r\n]|\\.)*"', '""')
+    $s = [regex]::Replace($s, "@?'(?:[^'\\\r\n]|\\.)*'", "''")
+    $span = { param($Text)
+        $x = ([string]$Text).Trim()
+        if ($x -match '^[A-Za-z_]\w*$') { $l = [regex]::Match($s, ('\blet\s+' + $x + '\s*=\s*(\d+\s*[dhm])\s*;')); if ($l.Success) { $x = $l.Groups[1].Value } }
+        if ($x -notmatch '^(\d+)\s*([dhm])$') { return 30.0 }
+        $v = [double]$Matches[1]; if ($Matches[2] -eq 'h') { $v / 24 } elseif ($Matches[2] -eq 'm') { $v / 1440 } else { $v }
+    }
+    $longest = 0.0
+    foreach ($m in [regex]::Matches($s, ('(?m)(?:^|\||\(|,|=|\bunion\b[^|;(,]*?|\bjoin\b[^|;(,]*?)\s*' + [regex]::Escape($Table) + '\b(?!\s*\()'))) {
+        # the operators that follow this table: a filter of its own, or of the union it stands in
+        $days = 30.0; $i = $m.Index + $m.Length; $depth = 0; $n = $s.Length
+        while ($i -lt $n) {
+            $c = $s[$i]
+            if ($c -eq ';' -and $depth -le 0) { break }
+            if ($c -eq '(') { $depth++; $i++; continue }
+            if ($c -eq ')') { if ($depth -gt 0) { $depth-- }; $i++; continue }
+            if ($c -ne '|' -or $depth -gt 0) { $i++; continue }
+            $op = [regex]::Match($s.Substring($i, [Math]::Min(40, $n - $i)), '^\|\s*([A-Za-z-]+)').Groups[1].Value
+            if ($op -notmatch '^(where|extend|project|project-\w+)$') { break }
+            # this operator's own text: to the next pipe, the end of the statement or the bracket it stands in
+            $from = $i + 1; $d = 0; $i++
+            while ($i -lt $n) { $c = $s[$i]; if ($c -eq '(') { $d++ } elseif ($c -eq ')') { if ($d -eq 0) { break }; $d-- } elseif ($d -eq 0 -and ($c -eq '|' -or $c -eq ';')) { break }; $i++ }
+            if ($op -ne 'where') { continue }
+            foreach ($f in [regex]::Matches($s.Substring($from, $i - $from), '\b(?:Timestamp|TimeGenerated)\s*(?:>=?|between\s*\()\s*ago\s*\(([^()]*)\)')) { $v = & $span $f.Groups[1].Value; if ($v -lt $days) { $days = $v } }
+            if ($days -lt 30) { break }
+        }
+        if ($days -gt $longest) { $longest = $days }
+    }
+    if ($longest -le 0) { return 30 }
+    [int][Math]::Min(30, [Math]::Max(1, [Math]::Ceiling($longest)))
+}
+
 function Get-RASourceTableMap {
     <# PURE. The report -> source table map for the reports of the run: -Reports the catalog entries (ReportName,
        ReportQuery), -Names the reports of the run (none = every entry). @{ Reports = @{ report -> [string[]] tables };
@@ -64,7 +108,7 @@ function Get-RASourceTableMap {
     param([AllowEmptyCollection()][object[]]$Reports = @(), [AllowEmptyCollection()][string[]]$Names = @())
     $want = $null
     if (@($Names | Where-Object { $_ }).Count) { $want = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); foreach ($n in $Names) { if ($n) { [void]$want.Add([string]$n) } } }
-    $map = @{}; $routes = @{}
+    $map = @{}; $routes = @{}; $days = @{}
     foreach ($r in @($Reports)) {
         if ($null -eq $r) { continue }
         $name = ''; $q = ''
@@ -76,17 +120,47 @@ function Get-RASourceTableMap {
         if (-not $t.Count) { continue }
         $map[$name] = [string[]]@($t | ForEach-Object { $_.Table })
         foreach ($x in $t) { $routes[$x.Table] = $x.Route }
+        $own = @{}
+        foreach ($x in $t) { $d = Get-RATableDays -Query $q -Table $x.Table; if ($d -lt 30) { $own[$x.Table] = $d } }
+        if ($own.Count) { $days[$name] = $own }
     }
+    $script:RASourceDays = $days
     [pscustomobject]@{ Reports = $map; Routes = $routes }
+}
+
+function Get-RASourceTableDays {
+    <# The days each table is counted over: the shortest of the reports that read it (only tables under 30 days, and only tables whose
+       rows have a time -- Defender's vulnerability tables and the exposure graph are a list of now). #>
+    $out = @{}
+    foreach ($rep in @($script:RASourceDays.Keys)) {
+        foreach ($t in @($script:RASourceDays[$rep].Keys)) {
+            if (-not $t -or $t -match '^(DeviceTvm|DeviceBaselineCompliance|ExposureGraph)') { continue }
+            $d = [int]$script:RASourceDays[$rep][$t]
+            if (-not $out.ContainsKey($t) -or $d -lt [int]$out[$t]) { $out[$t] = $d }
+        }
+    }
+    $out
 }
 
 function Get-RASourceCountKql {
     <# PURE. ONE count query for the tables of one route: each table's rows (a table that does not exist answers nothing,
        isfuzzy -- read as 0). Log Analytics: the 30 days advanced hunting answers by itself. #>
-    param([Parameter(Mandatory)][string[]]$Tables, [ValidateSet('hunting', 'loganalytics')][string]$Route = 'hunting')
+    # -Days: table -> the days its reports look at (Get-RASourceTableDays); such a table answers its rows in those days and its newest row
+    # The empty first leg of the Log Analytics counts: a union where no leg is there is an error, not an empty answer.
+    param([Parameter(Mandatory)][string[]]$Tables, [ValidateSet('hunting', 'loganalytics')][string]$Route = 'hunting', [hashtable]$Days = @{})
+    if (@($Tables | Where-Object { $_ -and $Days.ContainsKey($_) }).Count) {
+        $time = if ($Route -eq 'loganalytics') { 'TimeGenerated' } else { "column_ifexists('Timestamp', now())" }
+        $parts = @(foreach ($t in @($Tables | Where-Object { $_ } | Sort-Object -Unique)) {
+            if ($Days.ContainsKey($t)) { "({0} | where {1} > now(-30d) | summarize SIRows = countif({1} > ago({2}d)), SILast = max({1}) | extend SISourceTable = '{0}')" -f $t, $time, [int]$Days[$t] }
+            elseif ($Route -eq 'loganalytics') { "({0} | where TimeGenerated > now(-30d) | summarize SIRows = count() | extend SISourceTable = '{0}')" -f $t }
+            else { "({0} | summarize SIRows = count() | extend SISourceTable = '{0}')" -f $t }
+        })
+        if ($Route -eq 'loganalytics') { $parts = @('(datatable(SIRows:long, SISourceTable:string)[])') + $parts }
+        return ("union isfuzzy=true `n  " + ($parts -join ",`n  "))
+    }
     $list = (@($Tables | Where-Object { $_ } | Sort-Object -Unique) -join ', ')
     $win = ''
-    if ($Route -eq 'loganalytics') { $win = "`n| where TimeGenerated > ago(30d)" }
+    if ($Route -eq 'loganalytics') { $win = "`n| where TimeGenerated > ago(30d)"; $list = '(datatable(TimeGenerated:datetime)[]), ' + $list }
     ("union withsource=SISourceTable isfuzzy=true {0}{1}`n| summarize SIRows = count() by SISourceTable" -f $list, $win)
 }
 
@@ -106,14 +180,15 @@ function Invoke-RASourceCounts {
            Queries = n; At = UTC }
     #>
     param([hashtable]$Routes = @{}, [Parameter(Mandatory)][scriptblock]$RunQuery, [scriptblock]$Phase, [scriptblock]$Log, [datetime]$NowUtc = [datetime]::UtcNow)
-    $out = [pscustomobject]@{ Counts = @{}; Failed = @{}; Seconds = @{}; Routes = $Routes; Queries = 0; At = $NowUtc.ToUniversalTime() }
+    $out = [pscustomobject]@{ Counts = @{}; Failed = @{}; Seconds = @{}; Routes = $Routes; Queries = 0; At = $NowUtc.ToUniversalTime(); Last = @{} }
+    $tableDays = Get-RASourceTableDays
     foreach ($route in @('hunting', 'loganalytics')) {
         $tables = @(@($Routes.Keys) | Where-Object { [string]$Routes[$_] -eq $route } | Sort-Object)
         if (-not $tables.Count) { continue }
         $out.Queries++
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
-            $rows = @(& $RunQuery $route (Get-RASourceCountKql -Tables $tables -Route $route) | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
+            $rows = @(& $RunQuery $route (Get-RASourceCountKql -Tables $tables -Route $route -Days $tableDays) | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
             $got = @{}
             foreach ($r in $rows) {
                 $t = $null; $n = $null
@@ -124,6 +199,10 @@ function Invoke-RASourceCounts {
                 $tn = (([string]$t) -split '\.')[-1].Trim()
                 $v = 0L; if ($null -ne $n -and -not ($n -is [System.DBNull])) { $v = [long]$n }
                 $got[$tn] = [long]$got[$tn] + $v
+                # the newest row: a table that is empty for a report of eight days may have rows for one of thirty
+                $l = $null
+                if ($r -is [System.Collections.IDictionary]) { $l = $r['SILast'] } elseif ($r.PSObject.Properties['SILast']) { $l = $r.SILast }
+                $l = ConvertTo-RASourceTimeText $l -FromDb; if ($null -ne $l) { $out.Last[$tn] = $l }
             }
             foreach ($t in $tables) { $out.Counts[$t] = $(if ($got.ContainsKey($t)) { [long]$got[$t] } else { 0L }) }
             $sw.Stop(); $out.Seconds[$route] = $sw.Elapsed.TotalSeconds
@@ -193,25 +272,103 @@ function Get-RANoVulnSourceWhy {
     ('no data source yet: Defender vulnerability management has no data in this tenant -- {0} have no rows this run, so the query was not sent; it is looked at again at every run' -f ($vuln -join ', '))
 }
 
+# The reports whose rows come ONLY from Entra's sign-in logs in Log Analytics (SigninLogs, AADNonInteractiveUserSignInLogs), and
+# the days they look back. Those logs are there only when the customer sends them (Entra's diagnostic settings). Without that
+# Log Analytics knows the names and answers "no rows" without an error (seen live 2026-12-29), so an empty answer says nothing.
+$script:RASignInOnlyReports = @('Identity_ServiceAccount_InteractiveSignIn_Detailed', 'Identity_ServiceAccount_InteractiveSignIn_Summary',
+                                'Identity_ServiceAccount_SignIn_NonTrustedLocation_Detailed', 'Identity_ServiceAccount_SignIn_NonTrustedLocation_Summary')
+$script:RASignInReportDays = 90
+$script:RALogAdvice = 'to send them: Microsoft Entra admin center, Monitoring & health, Diagnostic settings, choose the logs and the Log Analytics workspace of Microsoft Sentinel'
+
+function Get-RAEmptyLogs {
+    <# PURE. The Log Analytics tables of -Tables when EVERY one of them was counted this run and has no row; nothing otherwise
+       (one has rows, one was not counted, or the count of the route failed). #>
+    param([AllowEmptyCollection()][AllowNull()][string[]]$Tables = @(), $Counts)
+    if ($null -eq $Counts -or $null -eq $Counts.Counts -or $null -eq $Counts.Routes) { return }
+    if ($null -ne $Counts.Failed -and $Counts.Failed.ContainsKey('loganalytics')) { return }
+    $mine = @(@($Tables) | Where-Object { $_ -and [string]$Counts.Routes[$_] -eq 'loganalytics' } | Sort-Object -Unique)
+    foreach ($t in $mine) { if (-not $Counts.Counts.ContainsKey($t) -or [long]$Counts.Counts[$t] -ne 0) { return } }
+    $mine
+}
+
+function Get-RALogPeriodKql {
+    <# PURE. The rows of ANY account in each sign-in log, over all the days those reports look back. The run's own count looks at 30. #>
+    param([Parameter(Mandatory)][string[]]$Tables)
+    "union isfuzzy=true `n  " + ((@('(datatable(SIRows:long, SISourceTable:string)[])') + @($Tables | Sort-Object -Unique | ForEach-Object {
+        "({0} | where TimeGenerated > ago({1}d) | summarize SIRows = count() | extend SISourceTable = '{0}')" -f $_, $script:RASignInReportDays })) -join ",`n  ")
+}
+
+function Get-RAMissingLogLines {
+    <# PURE. One line per Log Analytics table without a row this run: which reports go on without it, and how to send it. #>
+    param([hashtable]$Map = @{}, $Counts)
+    if ($null -eq $Counts -or $null -eq $Counts.Counts -or $null -eq $Counts.Routes) { return }
+    foreach ($t in @($Counts.Counts.Keys | Where-Object { [string]$Counts.Routes[$_] -eq 'loganalytics' -and [long]$Counts.Counts[$_] -eq 0 } | Sort-Object)) {
+        $reps = @($Map.Keys | Where-Object { @($Map[$_]) -contains $t } | Sort-Object)
+        if ($reps.Count) { '{0} has no rows in Log Analytics: what only that log shows is not in {1} ({2})' -f $t, ($reps -join ', '), $script:RALogAdvice }
+    }
+}
+
+function Get-RANoLogHolds {
+    <#
+        PURE. The findings of a report of $script:RASignInOnlyReports when none of its logs has EVER had a counted row: it finds nothing
+        and had findings before, so nothing of it may close. Held like a silent source, but STEADY: a log the customer does not send
+        is no fault, so the hold never becomes "too long". It ends when a log has rows, or an Admin accepts the logs as empty.
+        A log that had rows before is a silent source (Get-RASilentSourceHolds, -Holds), never this.
+    #>
+    param([hashtable]$Map = @{}, $Counts, [hashtable]$Status = @{}, [hashtable]$Accepted = @{}, [AllowEmptyCollection()][object[]]$Holds = @())
+    $val = { param($r, $n) if ($null -eq $r) { $null } elseif ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+    if ($null -eq $Accepted) { $Accepted = @{} }
+    $held = @($Holds | Where-Object { $_ } | ForEach-Object { [string]$_.Report })
+    foreach ($rep in @($Map.Keys | Where-Object { $script:RASignInOnlyReports -contains $_ -and $held -notcontains $_ } | Sort-Object)) {
+        $logs = @(Get-RAEmptyLogs -Tables @($Map[$rep]) -Counts $Counts)
+        $open = @($logs | Where-Object { @($Accepted[$rep] | ForEach-Object { [string]$_ }) -notcontains $_ })
+        if (-not $open.Count) { continue }
+        $now = & $val $Status[$rep] 'NowRows'; $bef = & $val $Status[$rep] 'BeforeRows'
+        if ($null -eq $now -or $now -is [System.DBNull] -or [long]$now -ne 0 -or $null -eq $bef -or $bef -is [System.DBNull] -or [long]$bef -le 0) { continue }
+        [pscustomobject]@{ Report = [string]$rep; Tables = [string[]]$open; Fallback = $false; Steady = $true
+            Why = ('no data source: {0} had no rows in this or any earlier run, so nobody looked at a sign-in -- the report kept its last result, nothing of it closed ({1}, or accept the log as empty)' -f ($open -join ', '), $script:RALogAdvice) }
+    }
+}
+
 function Resolve-RANoDataSourceReports {
     <#
         3.1.122: the reports of this run that have NO DATA SOURCE YET -- @{ report -> why }, decided ONCE, by the job that
         counted the source tables, before any report runs. A queue worker has no counts of its own: until 3.1.121 it sent the
         query all the same and got HTTP 500, run after run. The answer travels to the workers in the run's manifest.
           -CountGraph    { rows of Get-RAGraphVulnCountKql }: asked at most once, only when a report's own tables are all empty
+          -CountLogs     { param($Kql) rows of Get-RALogPeriodKql }: asked at most once, only when a report of
+                         $script:RASignInOnlyReports finds every log it reads empty. One row of ANY account in the period = the log
+                         comes in, and a report without rows is a true zero; no row at all = no data source.
           -ReadLastGood  { param($Names) report -> @{ Rows } }: the last complete result (Read-RAStreamLastGood)
         Only a report WITHOUT findings at its last complete result (or without one) is in the answer: absence is not
         remediation, one that had findings is sent and held as before. A count or a read that fails puts nothing in it.
         Never throws.
     #>
-    param([AllowEmptyCollection()][string[]]$Names = @(), $Map, $Counts, [scriptblock]$CountGraph, [scriptblock]$ReadLastGood, [scriptblock]$Log)
+    param([AllowEmptyCollection()][string[]]$Names = @(), $Map, $Counts, [scriptblock]$CountGraph, [scriptblock]$ReadLastGood, [scriptblock]$Log, [scriptblock]$CountLogs)
     $out = @{}
     try {
         if ($null -eq $Map -or $null -eq $Counts -or $null -eq $ReadLastGood) { return $out }
+        if ($Log) { foreach ($line in @(Get-RAMissingLogLines -Map $Map -Counts $Counts)) { & $Log 'INFO' $line } }
         $cand = @(@($Names) | Where-Object { $_ -and (Get-RANoVulnSourceWhy -Report $_ -Map $Map -Counts $Counts -GraphVuln 0) } | Select-Object -Unique)
-        if (-not $cand.Count) { return $out }
+        $logsOf = @{}
+        if ($CountLogs) {
+            foreach ($n in @(@($Names) | Where-Object { $_ -and $script:RASignInOnlyReports -contains $_ -and $Map.ContainsKey($_) } | Select-Object -Unique)) {
+                $e = @(Get-RAEmptyLogs -Tables @($Map[$n]) -Counts $Counts); if ($e.Count) { $logsOf[[string]$n] = $e }
+            }
+        }
+        if (-not $cand.Count -and -not $logsOf.Count) { return $out }
+        $why = @{}
+        if ($logsOf.Count) {
+            try {
+                $filled = @(& $CountLogs (Get-RALogPeriodKql -Tables @($logsOf.Values | ForEach-Object { $_ })) | ForEach-Object { $_ } | Where-Object { $null -ne $_ -and [long]$_.SIRows -gt 0 } | ForEach-Object { [string]$_.SISourceTable })
+                foreach ($n in @($logsOf.Keys)) {
+                    if (@($logsOf[$n] | Where-Object { $filled -contains $_ }).Count) { continue }
+                    $why[$n] = 'no data source yet: {0} has no sign-in of anybody in the last {1} days, so it does not come in ({2}); it is looked at again at every run' -f ($logsOf[$n] -join ', '), $script:RASignInReportDays, $script:RALogAdvice
+                }
+            } catch { if ($Log) { & $Log 'WARN' ('source count: the sign-in logs could not be counted over {0} days ({1}) -- the reports are sent as usual' -f $script:RASignInReportDays, $_.Exception.Message) } }
+        }
         $graph = -1L
-        if ($CountGraph -and $Counts.Counts.ContainsKey('ExposureGraphNodes') -and [long]$Counts.Counts['ExposureGraphNodes'] -ne 0) {
+        if ($cand.Count -and $CountGraph -and $Counts.Counts.ContainsKey('ExposureGraphNodes') -and [long]$Counts.Counts['ExposureGraphNodes'] -ne 0) {
             try {
                 $row = @(& $CountGraph | ForEach-Object { $_ } | Where-Object { $null -ne $_ })
                 if ($row.Count -eq 1) {
@@ -220,7 +377,6 @@ function Resolve-RANoDataSourceReports {
                 }
             } catch { if ($Log) { & $Log 'WARN' ('source count: the vulnerabilities in the Exposure Graph could not be counted ({0}) -- the reports are sent as usual' -f $_.Exception.Message) } }
         }
-        $why = @{}
         foreach ($n in $cand) { $w = [string](Get-RANoVulnSourceWhy -Report $n -Map $Map -Counts $Counts -GraphVuln $graph); if ($w) { $why[$n] = $w } }
         if (-not $why.Count) { return $out }
         $last = & $ReadLastGood ([string[]]@($why.Keys))
@@ -264,7 +420,8 @@ function Get-RASourceCountSql {
     <# The T-SQL of the source counts (one place; the real-SQL test runs it against sql\si-data-schema.sql). Every value
        is text (the seam's rule). 'Read': the stored state of the tables named (@tables, JSON). 'Write': this run's state of
        each table counted (@states, JSON) in ONE statement. 'Reports': per report named (@names, JSON) its source count now
-       (this collection, @t / @g) and at its newest earlier COMPLETE run of the same grain (its previous complete run).
+       (this collection, @t / @g) and at its newest earlier COMPLETE run of the same grain (its previous complete run), or a
+       newer one that found rows and could not be counted (Unverified).
        A database without sidata.RaSourceCount answers nothing and changes nothing. #>
     param([Parameter(Mandatory)][ValidateSet('Read', 'Write', 'Reports')][string]$Name)
     switch ($Name) {
@@ -309,7 +466,7 @@ SELECT n.[value] AS ReportName,
        b.R AS BeforeRows, b.T AS BeforeAt
 FROM OPENJSON(@names) n
 OUTER APPLY (SELECT TOP (1) COALESCE(s.ExpectedRows, s.RetrievedRows) AS R, s.CollectionTime AS T FROM sidata.RaReportStatus s
-             WHERE s.Grain = @g AND s.ReportName = n.[value] AND s.State = N'Complete' AND s.CollectionTime < @tt
+             WHERE s.Grain = @g AND s.ReportName = n.[value] AND (s.State = N'Complete' OR (s.State = N'Unverified' AND s.RetrievedRows > 0)) AND s.CollectionTime < @tt
              ORDER BY s.CollectionTime DESC) b;
 '@ }
     }
@@ -401,12 +558,14 @@ function Get-RASilentSourceHolds {
         usual: empty and complete). A report that reads no silent table but a table that could not be counted is held only
         when its source count went from > 0 at its last complete run to 0 now (the fallback; an acceptance never covers it).
     #>
-    param([hashtable]$Map = @{}, [hashtable]$Tables = @{}, [hashtable]$Unknown = @{}, [hashtable]$Status = @{}, [hashtable]$Accepted = @{})
+    param([hashtable]$Map = @{}, [hashtable]$Tables = @{}, [hashtable]$Unknown = @{}, [hashtable]$Status = @{}, [hashtable]$Accepted = @{},
+          [hashtable]$Last = @{}, [datetime]$NowUtc = [datetime]::UtcNow)   # -Last: table -> its newest row, when it is empty only in the days a report looks at
     if ($null -eq $Accepted) { $Accepted = @{} }
     $val = { param($r, $n) if ($null -eq $r) { $null } elseif ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r.PSObject.Properties[$n]) { $r.$n } else { $null } }
     foreach ($rep in @($Map.Keys | Sort-Object)) {
         $ts = @($Map[$rep])
-        $silent = @($ts | Where-Object { $Tables.ContainsKey($_) -and $Tables[$_].Silent } | Sort-Object)
+        $look = if ($script:RASourceDays.ContainsKey($rep)) { $script:RASourceDays[$rep] } else { @{} }
+        $silent = @($ts | Where-Object { $Tables.ContainsKey($_) -and $Tables[$_].Silent -and -not ($Last.ContainsKey($_) -and ($NowUtc.ToUniversalTime() - [datetime]$Last[$_]).TotalDays -lt $(if ($look.ContainsKey($_)) { [int]$look[$_] } else { 30 })) } | Sort-Object)
         if ($silent.Count) {
             $acc = @($Accepted[$rep] | Where-Object { $_ } | ForEach-Object { [string]$_ })
             $open = @($silent | Where-Object { $acc -notcontains $_ })
@@ -441,6 +600,8 @@ function Get-RASilentSourceWarnings {
         $all = @($Map.Keys | Where-Object { @($Map[$_]) -contains $t } | Sort-Object)
         $acc = @($all | Where-Object { @($Accepted[$_] | ForEach-Object { [string]$_ }) -contains $t })
         $reps = @($all | Where-Object { $acc -notcontains $_ })
+        # a report that looks further back than the table is empty is not held: not named
+        if ($script:RASourceDays.Count) { $reps = @($reps | Where-Object { $rn = $_; @($Holds | Where-Object { $_ -and [string]$_.Report -eq [string]$rn }).Count }) }
         if ($acc.Count) { ('source {0} returned no rows this run; {1} -- an Admin accepted it as empty for report(s) {2}: they show empty and complete. Accepted until {0} has rows again.' -f $t, [string]$Tables[$t].Note, ($acc -join ', ')) }
         if (-not $reps.Count) { continue }
         ('source {0} returned no rows this run; {1} -- report(s) {2} kept their last result and nothing of them closed. They are held every run until {0} has rows again. If this source was really retired for this install, an Admin can switch those reports off (Reports > the report > Report it), or accept the empty source for a report (Run health > Risk Analysis reports > Accept as empty).' -f $t, [string]$Tables[$t].Note, ($reps -join ', '))
@@ -451,12 +612,41 @@ function Get-RASilentSourceWarnings {
     }
 }
 
+function Get-RAUncheckedSourceHolds {
+    <#
+        The check for silent sources failed: nobody knows whether a zero is true. Holds the reports that went from rows at their last
+        complete run to none now; when that can't be read either, the reports with a table that counts 0 or was not counted. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, [string]$TimeText, [string]$Grain, [hashtable]$Map = @{}, $Counts, [hashtable]$Accepted = @{}, [string]$Why = '')
+    if ($null -eq $Accepted) { $Accepted = @{} }
+    $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { $r[$n] } elseif ($r.PSObject.Properties[$n]) { $r.$n } else { $null } }
+    $status = $null
+    try {
+        $status = @{}
+        foreach ($r in @(& $Invoke (Get-RASourceCountSql 'Reports') @{ t = $TimeText; g = $Grain; names = (ConvertTo-Json -InputObject @($Map.Keys | Sort-Object) -Compress) } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            $k = [string](& $val $r 'ReportName'); if ($k) { $status[$k] = $r }
+        }
+    } catch { $status = $null }
+    foreach ($rep in @($Map.Keys | Sort-Object)) {
+        $bad = @(@($Map[$rep]) | Where-Object { $_ -and @($Accepted[$rep] | ForEach-Object { [string]$_ }) -notcontains $_ -and (-not $Counts.Counts.ContainsKey($_) -or [long]$Counts.Counts[$_] -eq 0) } | Sort-Object)
+        if (-not $bad.Count) { continue }
+        if ($null -ne $status) {
+            $s = $status[$rep]; if ($null -eq $s) { continue }
+            $now = & $val $s 'NowRows'; $bef = & $val $s 'BeforeRows'
+            if ($now -is [System.DBNull]) { $now = $null }
+            if ($null -eq $bef -or $bef -is [System.DBNull] -or [long]$bef -le 0 -or ($null -ne $now -and [long]$now -gt 0)) { continue }
+        }
+        [pscustomobject]@{ Report = [string]$rep; Tables = [string[]]$bad; Fallback = $true
+            Why = ('whether its sources went silent could not be checked this run ({0}), and {1} gave no rows -- the report kept its last result, nothing of it closed' -f $Why, ($bad -join ', ')) }
+    }
+}
+
 function Invoke-RASilentSourceCheck {
     <#
         The end of the run (the producer, the result in the database): judges this run's source counts (-Counts,
         Invoke-RASourceCounts) against what is stored, writes each counted table's state, and answers the reports to hold
         (Get-RASilentSourceHolds) with the warning lines. -Invoke the database seam; -TimeText / -Grain this collection.
-        Never throws: a database that cannot be read or written holds nothing and says so.
+        Never throws: when it cannot be made, the reports that found nothing are held (Get-RAUncheckedSourceHolds) and it is said.
         @{ Holds; Warnings; Tables; Back; Released; Error } -- Released: the tables of Back whose silence ended without rows
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)][string]$TimeText, [Parameter(Mandatory)][string]$Grain, [hashtable]$Map = @{}, $Counts,
@@ -496,7 +686,9 @@ function Invoke-RASilentSourceCheck {
         }
         foreach ($t in @($counted | Where-Object { [long]$Counts.Counts[$_] -eq 0 -and (& $judgeByEvidence $_) })) {
             $best = $null
-            foreach ($rep in @($Map.Keys | Where-Object { @($Map[$_]) -contains $t } | Sort-Object)) {
+            # a report whose rows come only from the sign-in logs is no evidence for them: earlier versions made its findings without
+            # looking at a sign-in. Its findings are kept by Get-RANoLogHolds
+            foreach ($rep in @($Map.Keys | Where-Object { @($Map[$_]) -contains $t -and $script:RASignInOnlyReports -notcontains $_ } | Sort-Object)) {
                 $s = $status[$rep]; if ($null -eq $s) { continue }
                 $nr = & $val $s 'NowRows'; if ($null -ne $nr -and -not ($nr -is [System.DBNull]) -and [long]$nr -gt 0) { continue }
                 $er = & $val $s 'BeforeRows'; if ($null -eq $er -or $er -is [System.DBNull] -or [long]$er -le 0) { continue }
@@ -512,14 +704,16 @@ function Invoke-RASilentSourceCheck {
         }
         $unknown = @{}
         foreach ($t in @($Counts.Routes.Keys)) { $rt = [string]$Counts.Routes[$t]; if ($Counts.Failed.ContainsKey($rt)) { $unknown[$t] = [string]$Counts.Failed[$rt] } }
-        $out.Holds = @(Get-RASilentSourceHolds -Map $Map -Tables $resolved -Unknown $unknown -Status $status -Accepted $Accepted)
+        $out.Holds = @(Get-RASilentSourceHolds -Map $Map -Tables $resolved -Unknown $unknown -Status $status -Accepted $Accepted -Last $(if ($Counts.PSObject.Properties['Last'] -and $Counts.Last) { $Counts.Last } else { @{} }) -NowUtc $NowUtc)
         $out.Warnings = @(Get-RASilentSourceWarnings -Map $Map -Tables $resolved -Holds $out.Holds -Accepted $Accepted)
+        $noLog = @(Get-RANoLogHolds -Map $Map -Counts $Counts -Status $status -Accepted $Accepted -Holds $out.Holds)
+        if ($noLog.Count) { $out.Holds = @($out.Holds) + $noLog; $out.Warnings = @($out.Warnings) + @($noLog | ForEach-Object { 'report {0}: {1}' -f $_.Report, $_.Why }) }
         $out.Back = @($resolved.Keys | Where-Object { $resolved[$_].Back } | Sort-Object)
         $out.Released = @($resolved.Keys | Where-Object { $resolved[$_].Back -and $resolved[$_].Released } | Sort-Object)
     } catch {
         $out.Error = [string]$_.Exception.Message
-        $out.Holds = @(); $out.Warnings = @()
-        if ($Log) { & $Log 'WARN' ('source count: the silent-source check could not be made this run ({0}) -- no report is held for it' -f $out.Error) }
+        $out.Holds = @(Get-RAUncheckedSourceHolds -Invoke $Invoke -TimeText $TimeText -Grain $Grain -Map $Map -Counts $Counts -Accepted $Accepted -Why $out.Error); $out.Warnings = @()
+        if ($Log) { & $Log 'WARN' ('source count: the silent-source check could not be made this run ({0}) -- {1}' -f $out.Error, $(if ($out.Holds.Count) { 'nobody knows whether a zero is true: {0} report(s) that found nothing keep their last result and nothing of them is closed: {1}' -f $out.Holds.Count, (@($out.Holds | ForEach-Object { $_.Report }) -join ', ') } else { 'no report went from rows to none, so none is held for it' })) }
     }
     $out
 }
@@ -532,11 +726,14 @@ function Add-RADeliberateHold {
        -Kind: a kind of THE list (#902, data-model/hold-kinds.locked.json -- 'silent-source' #900, 'role-read' #899, 'unreadable-slices' #1323); a kind
        that is not in it is NOT kept, so the report stays a real failure (the safe direction). -Names: what the hold is about
        (the silent tables), kept for the stored HoldNames, the uplink item's MissingName and the Admin's acceptance.
+       -Steady: the hold is no fault however long it lasts (Get-RANoLogHolds): it counts as its first run every run, so it never
+       becomes "held too long" and never makes the run partial.
        Kept in -Store (report -> @{ Kind; Whys; Names }). Returns nothing. #>
     param([Parameter(Mandatory)][hashtable]$Store, [Parameter(Mandatory)][string]$Report, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Why,
-          [AllowEmptyCollection()][string[]]$Names = @())
+          [AllowEmptyCollection()][string[]]$Names = @(), [switch]$Steady)
     if (-not (Test-SIHoldKind -Kind $Kind)) { Write-Verbose ("not a hold kind of the list: '{0}' -- {1} stays a real failure" -f $Kind, $Report); return }
     if (-not $Store.ContainsKey($Report)) { $Store[$Report] = @{ Kind = $Kind; Whys = (New-Object System.Collections.Generic.List[string]); Names = (New-Object System.Collections.Generic.List[string]) } }
+    if ($Steady) { $Store[$Report]['Steady'] = $true }
     if (-not $Store[$Report].ContainsKey('Names')) { $Store[$Report].Names = (New-Object System.Collections.Generic.List[string]) }
     if (-not $Store[$Report].Whys.Contains($Why)) { $Store[$Report].Whys.Add($Why) }
     foreach ($n in @($Names | Where-Object { "$_".Trim() })) { if (-not $Store[$Report].Names.Contains([string]$n)) { $Store[$Report].Names.Add([string]$n) } }
@@ -627,11 +824,13 @@ function Remove-RAHoldWithoutResult {
         database says so (-Streak, Read-RAStreamHoldStreak: read, and no kept result): its hold is taken out of -Store, so it is
         a report that is NOT COMPLETE everywhere -- the counts, the run record, its stored verdict, the mail and Run health.
         A kept result that could not be READ changes nothing (never by guess). Outputs the reports it took out.
+        A steady hold (Add-RADeliberateHold -Steady) counts as its first run in -Streak, for every reader of it.
     #>
     param([Parameter(Mandatory)][hashtable]$Store, [hashtable]$Streak = @{})
     if ($null -eq $Streak) { return }
     foreach ($r in @($Store.Keys | Sort-Object)) {
         $s = $Streak[[string]$r]
+        if ($null -ne $s -and $Store[$r]['Steady']) { $s.HeldRuns = 1 }
         if ($null -eq $s -or -not $s.PSObject.Properties['KeptRead'] -or -not $s.KeptRead -or $s.KeptResultAt) { continue }
         $Store.Remove($r)
         [string]$r

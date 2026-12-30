@@ -182,7 +182,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:ExportDestination = 'https://<storacct>.blob.core.windows.net/<container>/'
 
 
-# --- MAIL: how SecurityInsight sends every mail (MAIL-1) ---
+# --- MAIL: how SecurityInsight sends every mail ---
 # sharedMailbox (recommended): an Office 365 shared mailbox, through Microsoft Graph as SecurityInsight's own
 #   identity; Mail.Send is granted in Exchange only, scoped to that mailbox (setup\Set-SIMail.ps1 sets it up).
 # smtp: your own SMTP relay (the settings below). none: no mail. Not set: smtp when SmtpServer is set, else none.
@@ -691,7 +691,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Bootstrap_WebAppMemory        = ''
 # $global:SI_Bootstrap_SqlServiceObjective = ''
 # Whether the web app runs around the clock ($true: one replica always) or starts on demand ($false). Empty = the product's
-# choice (around the clock in this release). Recorded on the app as the tag invardia-webapp-alwayson.
+# choice (on demand). Recorded on the app as the tag invardia-webapp-alwayson.
 # $global:WebAppAlwaysOn               = ''
 
 # Asset tagging (Community edition and Pro): its job runs under its OWN identity, never the read-only collection identity, after the profilers.
@@ -996,7 +996,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # fixed). They get it IN ADDITION to the recipients above; every other guard mail is unchanged. Default: empty.
 # $global:SI_ServiceNowHoldMail_To = @('servicenow-team@contoso.com')
 
-# ---- Data-quality warnings (Pro, #577) -------------------------------------------------------------
+# ---- Data-quality warnings (Pro) -------------------------------------------------------------------
 # Every pipeline run stores its key numbers (assets per source, rows per Risk Analysis report, fill of the key columns,
 # CIs per tier, active CIs, CIs to retire) and compares each with the median of the last 3 runs. A number off its range
 # is shown on the Data quality panel and in the run health -- it never blocks anything. ONE mail a day, only when a
@@ -1054,7 +1054,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Pro_Pipeline_FirstRunRestarts = 2
 # A collection that COMPLETES with far fewer assets than the last good one (down by SI_Pro_DataQuality_AssetDropPercent
 # or more): confirm = keep the last good collection and accept the drop by itself when the next complete collection
-# shows the same level (a real clean-up costs one run); accept = take it as it comes, the safety check only reports.
+# shows the same level and the source said both times that it was read whole (a real clean-up costs one run); accept = take it as it comes, the safety check only reports.
 # $global:SI_Pro_SourceDropout_AssetDropAction = 'confirm'
 # REMOVE-ME once it has run everywhere: the one-time repair of finding lifecycle rows left open or mislabelled before the
 # empty-CI-id fix. off = nothing (the default); count = read only, the data sync's log says how many rows it would change
@@ -1062,7 +1062,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # open under an old asset key that the newest collection reports open under its CI closes as rekeyed. Nothing is deleted.
 # $global:SI_Pro_LifecycleStaleOpenRepair = 'off'
 
-# ---- Guard switches (#414) --------------------------------------------------------------------------
+# ---- Guard switches --------------------------------------------------------------------------------
 # Every safety check can be turned on or off, and its mail turned off (Pro: Settings > Guards). Since the guard relief
 # (2026-10-11) only the two brakes are ON by default: CIs retired by mistake (cmdb.sql.collapse, cmdb.handoff.mass-change)
 # and duplicate vulnerability records (vuln.connector.target-incomplete); every other check is OFF until you switch it on
@@ -1087,7 +1087,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_VulnConnectorCloseCeiling_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_VulnConnectorCloseCeiling_Mail = $true
-# Vulnerabilities: empty result (vuln.connector.empty-snapshot). Off: the step goes on as if the check had not tripped -- an EMPTY result closes the open records it no longer reports, so a failed collection can close every open vulnerability.
+# Vulnerabilities: empty result (vuln.connector.empty-snapshot). Off: no event and no mail. The step itself still holds the closes, because an empty result does not show that anything is fixed.
 # $global:SI_Guard_VulnConnectorEmptySnapshot_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_VulnConnectorEmptySnapshot_Mail = $true
@@ -1099,11 +1099,11 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_VulnConnectorScopeChanged_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_VulnConnectorScopeChanged_Mail = $true
-# Vulnerabilities: Risk Analysis run not finished (vuln.connector.run-incomplete). Off: the step goes on as if the check had not tripped -- records are closed even when the Risk Analysis run behind the results did not finish cleanly.
+# Vulnerabilities: Risk Analysis run not finished (vuln.connector.run-incomplete). Off: no event and no mail. The step itself still holds the closes, because a finding that is missing after a run that did not finish is not known to be fixed.
 # $global:SI_Guard_VulnConnectorRunIncomplete_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_VulnConnectorRunIncomplete_Mail = $true
-# Vulnerabilities: results not known to be complete (vuln.connector.snapshot-incomplete). Off: the step goes on as if the check had not tripped -- absences are counted and records closed even when the newest results are not known to be complete.
+# Vulnerabilities: results not known to be complete (vuln.connector.snapshot-incomplete). Off: no event and no mail. The step itself still holds the closes, because a finding that is missing from results that are not known to be complete is not known to be fixed.
 # $global:SI_Guard_VulnConnectorSnapshotIncomplete_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_VulnConnectorSnapshotIncomplete_Mail = $true
@@ -1123,7 +1123,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_CmdbSqlCollapse_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_CmdbSqlCollapse_Mail = $true
-# CMDB table: empty asset collection (cmdb.sql.empty-snapshot). Off: the step goes on as if the check had not tripped -- an empty asset collection is written too, which can retire every CI.
+# CMDB table: empty asset collection (cmdb.sql.empty-snapshot). Off: no event and no mail. The step itself still retires nothing, because an empty asset collection does not show that an asset is gone.
 # $global:SI_Guard_CmdbSqlEmptySnapshot_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_CmdbSqlEmptySnapshot_Mail = $true
@@ -1159,9 +1159,9 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_AssetPropertiesCollectionChange_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_AssetPropertiesCollectionChange_Mail = $true
-# Collection: far fewer assets from one source (collection.source.asset-drop). Off: a collection with far fewer assets is taken as it comes -- the assets the source no longer lists are marked not seen at once, and their CIs retire after the usual days.
+# Collection: far fewer assets from one source (collection.source.asset-drop). Off: the drop is held in the same way -- data that may be incomplete never makes an asset look gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and names the source.
 # $global:SI_Guard_CollectionSourceAssetDrop_Enabled = $true
-# Its mail: this check never sends a mail -- its event is shown on the Guards page only; a value here changes nothing.
+# Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_CollectionSourceAssetDrop_Mail = $true
 # CI build started while another was running (ci.build.concurrent). Off: no event. The second CI build still waits for the first one, because two builds never write the CIs at the same time.
 # $global:SI_Guard_CiBuildConcurrent_Enabled = $true
@@ -1326,8 +1326,8 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_InternetExposedRanges = @('203.0.113.0/24', '10.50.0.0/16')
 
 # --- container hosting (written by setup; see Bootstrap-ContainerAppJob.ps1) ----
-# Where the containers live -- setup saves these so every update can find them. An install made before 3.0.0
-# records them once with: setup\Invoke-SIContainerUpdate.ps1 -ResourceGroupName <rg> -AcrName <acr> -Save
+# Where the containers live -- setup saves these so every update can find them. The updater
+# job caj-si-updater carries them in its own values; nobody types them in by hand.
 # $global:SI_Bootstrap_SubscriptionId    = '<subscription-id>'
 # $global:SI_Bootstrap_ResourceGroupName = 'rg-securityinsight'
 # $global:SI_Bootstrap_AcrName           = '<acr-name>'
@@ -1414,7 +1414,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_ProtectionScore_GraceDays_CloudResource = 30
 # The protection score's accepted lifecycle for public IP addresses, in days (default 30).
 # $global:SI_ProtectionScore_GraceDays_PublicIp = 30
-# (#860) The accepted lifecycle above is for PATCH findings only (a vulnerability with a vendor fix: a fix release date, a
+# The accepted lifecycle above is for PATCH findings only (a vulnerability with a vendor fix: a fix release date, a
 # recommended update or a patch cycle). Every other finding -- configuration, identity, Azure, attack paths -- has its own
 # grace per asset type, in days; default 0 = it counts as a risk from the day it is found.
 # $global:SI_ProtectionScore_OtherGraceDays_Device = 0
@@ -1424,7 +1424,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_ProtectionScore_OtherGraceDays_CloudResource = 0
 # The protection score's grace for findings on public IPs that are not patches, in days (default 0).
 # $global:SI_ProtectionScore_OtherGraceDays_PublicIp = 0
-# (#1361) The protection score's share of each tier, Tier 0..3 in percent, whatever the number of assets in the tier (an
+# The protection score's share of each tier, Tier 0..3 in percent, whatever the number of assets in the tier (an
 # unclassified asset counts as Tier 3; a tier with no assets hands its share to the others). Default '40,30,20,10'.
 # $global:SI_ProtectionScore_TierShares = '40,30,20,10'
 # The points each open fix costs an asset's health (100), by severity: one fix = one recommended update however many CVEs it
@@ -1433,7 +1433,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # The most points Medium and Low fixes together take from one asset's health (0 = they do not count). Default 20.
 # $global:SI_ProtectionScore_MinorPointsCap = 20
 # The key figures' windows (the Executive overview, report and management mail; every window a figure counts over is a
-# setting -- #859). "Vulnerabilities opened / fixed in the last N days", in days (default 30).
+# setting). "Vulnerabilities opened / fixed in the last N days", in days (default 30).
 # $global:SI_KeyFigures_RecentDays = 30
 # The key figures' mean time to fix is worked out over the vulnerabilities fixed in the last N days (default 90).
 # $global:SI_KeyFigures_MeanTimeToFixDays = 90
@@ -1527,7 +1527,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # CI; a second CI a person tied something to (an exemption, a task, a comment) is listed and never retired. $false = only the
 # newest correlation counts, as before. Default $true.
 # $global:SI_Pro_CmdbSql_LastSeenIds = $true
-# AN ASSET SECURITYINSIGHT NO LONGER SEES (#406): how many days an asset may go unseen before SecurityInsight retires it --
+# AN ASSET SECURITYINSIGHT NO LONGER SEES: how many days an asset may go unseen before SecurityInsight retires it --
 # its open vulnerabilities then close as AssetRetired (never as fixed), its CI is retired, and ServiceNow gets the state
 # (u_si_state). Seen again = active again. Default for every category; each category below can override it. Default 30.
 # $global:SI_Pro_AssetRetire_GraceDays = 30
@@ -1591,7 +1591,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Count exempted findings in the department reports: the department pages, the business owners' monthly report and the
 # technical owners' digest and review. Off by default: exempted findings are left out, and the report says how many.
 # $global:SI_Exempted_InDepartmentReports = $false
-# Asset tagging (#643). Off by default: the asset-tagging rules (e.g. Auto-CanBeOnboarded--Excluded--SI) set no tag anywhere --
+# Asset tagging. Off by default: the asset-tagging rules (e.g. Auto-CanBeOnboarded--Excluded--SI) set no tag anywhere --
 # not on the CIs inside SecurityInsight, not in Defender, Azure or Entra -- and no report treats a device as excluded because
 # of a tagging rule (a tag an earlier tagging run wrote is ignored). Your own exclusion tags keep working. On: the rules
 # apply inside SecurityInsight; writing to your tenant is still the separate SI_Pro_AssetTagging_Apply / SI_AssetTagging_Apply.
@@ -1606,7 +1606,7 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # vulnerability on and off.
 # $global:SI_VulnSync_CloseAfterRuns = 2
 #
-# SERVICENOW -- ONE ROUTE (#914). SecurityInsight never writes ServiceNow configuration items or vulnerable items itself: it
+# SERVICENOW -- ONE ROUTE. SecurityInsight never writes ServiceNow configuration items or vulnerable items itself: it
 # delivers to STAGING -- the hand-off database (SQL views ServiceNow imports through a JDBC data source) or the ServiceNow
 # data-out connector (Import Set tables, the SI_DataOut_ServiceNow* settings above) -- and ServiceNow's own import / transform
 # rules make every change. The older push and its settings (SI_ServiceNow_ImportSetTable, SI_ServiceNow_ImportSetMaxRows,
@@ -2165,8 +2165,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     licence) stop reporting it. On: every check works as set below.
 #   When to change:   Leave it on. Turn it off only for a short time, when the checks stop work you know is right --
 #                     and prefer turning off or tuning the one check that is in the way.
-#   Risk:             Turning this off removes EVERY safety check at once: no step is held or stopped to protect your
-#                     data, whatever happens. Reversible at once: switch it back on; it applies from the next run.
+#   Risk:             Turning this off removes EVERY safety check at once: no check raises an event, and the steps
+#                     that only a check would hold go on. Data that is incomplete, empty or not known still never
+#                     closes a finding or retires an asset. Reversible at once: switch it back on; it applies from the
+#                     next run.
 #   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only for a short time, when the checks stop
 #                     work you know is right -- and prefer turning off or tuning the one check that is in the way.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guards_Enabled/
@@ -2182,9 +2184,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2214,9 +2217,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2247,9 +2251,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2339,9 +2344,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     the CIs at the same time. On: the check works as described on the Guards page.
 #   When to change:   Leave it on: it only reports, and nothing is stopped by it. Turn it off when you do not need to
 #                     know that a CI build had to wait.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on: it only reports, and nothing is stopped by it. Turn it
 #                     off when you do not need to know that a CI build had to wait.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CiBuildConcurrent_Enabled/
@@ -2367,9 +2373,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     however many CIs changed or disappeared. On: the check works as described on the Guards page.
 #   When to change:   Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what
 #                     Off means first.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work
 #                     you know is right -- read what Off means first.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CmdbHandoffMassChange_Enabled/
@@ -2396,9 +2403,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2427,9 +2435,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2453,14 +2462,16 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   What it is for:   The safety check that protects the configuration items (CIs) in your SQL CMDB table: The newest
 #                     asset collection holds no assets at all, so nothing was written or retired.
 #   Default:          Off
-#   If you change it: Off: the step goes on as if the check had not tripped -- an empty asset collection is written
-#                     too, which can retire every CI. On: the check works as described on the Guards page.
+#   If you change it: Off: no event and no mail. The step itself still retires nothing, because an empty asset
+#                     collection does not show that an asset is gone. On: the check works as described on the Guards
+#                     page.
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2490,9 +2501,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     described on the Guards page.
 #   When to change:   Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what
 #                     Off means first.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work
 #                     you know is right -- read what Off means first.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CmdbSqlCollapse_Enabled/
@@ -2520,9 +2532,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2547,30 +2560,30 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     them: One source returned far fewer assets than in its last good collection, although the
 #                     collection completed.
 #   Default:          On
-#   If you change it: Off: a collection with far fewer assets is taken as it comes -- the assets the source no longer
-#                     lists are marked not seen at once, and their CIs retire after the usual days. On: the check
-#                     works as described on the Guards page.
+#   If you change it: Off: the drop is held in the same way -- data that may be incomplete never makes an asset look
+#                     gone, whatever this switch says. Only the mail stops; the run still ends partly succeeded and
+#                     names the source. On: the check works as described on the Guards page.
 #   When to change:   Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what
 #                     Off means first.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work
 #                     you know is right -- read what Off means first.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CollectionSourceAssetDrop_Enabled/
 #
 # Collection: far fewer assets from one source: mail  [SI_Guard_CollectionSourceAssetDrop_Mail]
-#   What it is for:   This safety check never sends a mail: it accepts a real drop by itself on the next complete
-#                     collection, so its event is shown on the Guards page only. This switch changes nothing and is
-#                     not shown on the Settings page.
+#   What it is for:   Whether this safety check sends a mail when it trips.
 #   Default:          On (follows the check: nothing is mailed while the check is off)
 #   If you change it: Off: the event is still shown on the Guards page and kept in run health and the audit trail, but
 #                     no mail is sent for it. The install-wide switch "Mail when a safety check stops a step" still
 #                     applies to every check.
-#   When to change:   Never: this check sends no mail either way.
+#   When to change:   Turn it off for a check whose mails you do not need, instead of turning the check off.
 #   Risk:             Low: no data is changed and the check still works; only its mail stops, so a trip is seen only
 #                     on the Guards page, in run health and in the audit trail. Reversible at once.
-#   Recommended:      Keep the default. Change it when: Never: this check sends no mail either way.
+#   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
+#                     of turning the check off.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CollectionSourceAssetDrop_Mail/
 #
 # Daily flow: job did not start  [SI_Guard_FlowStepStartFailed_Enabled]
@@ -2582,9 +2595,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2613,9 +2627,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2644,9 +2659,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2676,9 +2692,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2709,9 +2726,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: the warning on the Home page and at the top of the pages already says it. Turn
 #                     it on when you also want one event a day on the Guards page; it only warns and nothing is held
 #                     or stopped by it.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: the warning on the Home page and at the top of the pages already says it. Turn it on
 #                     when you also want one event a day on the Guards page; it only warns and nothing is held or
@@ -2741,9 +2759,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2774,9 +2793,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2807,9 +2827,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2839,9 +2860,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2897,9 +2919,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2928,9 +2951,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2959,9 +2983,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -2990,9 +3015,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3021,9 +3047,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3053,9 +3080,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3084,9 +3112,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3116,9 +3145,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3146,9 +3176,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     the check works as described on the Guards page.
 #   When to change:   On by default (owner-approved bucket sizing design): it only warns and never stops a run. Turn
 #                     it off only if you do not want these warnings.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: On by default (owner-approved bucket sizing design): it only warns
 #                     and never stops a run. Turn it off only if you do not want these warnings.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_RaBucketCountJump_Enabled/
@@ -3175,9 +3206,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     the Guards page.
 #   When to change:   Leave it on: it only tells you, and nothing more is stopped by it. Without it a held push is
 #                     shown only on the run and in the daily mail.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on: it only tells you, and nothing more is stopped by it.
 #                     Without it a held push is shown only on the run and in the daily mail.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowPushHeld_Enabled/
@@ -3204,9 +3236,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3235,9 +3268,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3266,9 +3300,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3298,9 +3333,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3329,9 +3365,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3355,15 +3392,15 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   What it is for:   The safety check that protects open vulnerability records: The newest Risk Analysis results held
 #                     no vulnerabilities while records are still open, so nothing was closed.
 #   Default:          Off
-#   If you change it: Off: the step goes on as if the check had not tripped -- an EMPTY result closes the open records
-#                     it no longer reports, so a failed collection can close every open vulnerability. On: the check
-#                     works as described on the Guards page.
+#   If you change it: Off: no event and no mail. The step itself still holds the closes, because an empty result does
+#                     not show that anything is fixed. On: the check works as described on the Guards page.
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3393,9 +3430,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3418,20 +3456,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # Vulnerabilities: results not known to be complete  [SI_Guard_VulnConnectorSnapshotIncomplete_Enabled]
 #   What it is for:   The safety check that protects open vulnerability records: The newest Risk Analysis results are
 #                     not known to be complete, so findings were opened and updated but nothing was closed.
-#   Default:          Off
-#   If you change it: Off: the step goes on as if the check had not tripped -- absences are counted and records closed
-#                     even when the newest results are not known to be complete. On: the check works as described on
-#                     the Guards page.
-#   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
-#                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
-#                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
-#   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
-#                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
-#                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
-#                     stop the step, and mail, again.
+#   Default:          On
+#   If you change it: Off: no event and no mail. The step itself still holds the closes, because a finding that is
+#                     missing from results that are not known to be complete is not known to be fixed. On: the check
+#                     works as described on the Guards page.
+#   When to change:   Leave it on. Turn it off only when you do not want to hear that closing was held -- read what
+#                     Off means first.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
+#   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only when you do not want to hear that
+#                     closing was held -- read what Off means first.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorSnapshotIncomplete_Enabled/
 #
 # Vulnerabilities: results not known to be complete: mail  [SI_Guard_VulnConnectorSnapshotIncomplete_Mail]
@@ -3451,15 +3487,16 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   What it is for:   The safety check that protects open vulnerability records: The Risk Analysis run behind these
 #                     results did not finish cleanly, so nothing was closed.
 #   Default:          Off
-#   If you change it: Off: the step goes on as if the check had not tripped -- records are closed even when the Risk
-#                     Analysis run behind the results did not finish cleanly. On: the check works as described on the
-#                     Guards page.
+#   If you change it: Off: no event and no mail. The step itself still holds the closes, because a finding that is
+#                     missing after a run that did not finish is not known to be fixed. On: the check works as
+#                     described on the Guards page.
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3481,17 +3518,17 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #
 # Vulnerabilities: scope changed  [SI_Guard_VulnConnectorScopeChanged_Enabled]
 #   What it is for:   The safety check that protects open vulnerability records: The scope of the collection changed,
-#                     so records that dropped out of it were not closed.
+#                     so one run closes no vulnerability record.
 #   Default:          Off
-#   If you change it: Off: the step goes on as if the check had not tripped -- records that dropped out of the
-#                     collection scope are closed like any other absent record. On: the check works as described on
-#                     the Guards page.
+#   If you change it: Off: no run is held when the scope changes. Records of assets the scope leaves out stay open all
+#                     the same: they are never closed as fixed. On: the check works as described on the Guards page.
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3521,9 +3558,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     described on the Guards page.
 #   When to change:   Leave it on. Turn it off only when this check keeps stopping work you know is right -- read what
 #                     Off means first.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep it on. Change it when: Leave it on. Turn it off only when this check keeps stopping work
 #                     you know is right -- read what Off means first.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_VulnConnectorTargetIncomplete_Enabled/
@@ -3551,9 +3589,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   When to change:   Off by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
 #                     stop the step, and mail, again.
-#   Risk:             Turning this check off removes a protection: when its condition happens, nothing holds or stops
-#                     the step and no event is raised. Reversible at once: switch it back on; it applies from the next
-#                     run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
 #   Recommended:      Keep the default (off) unless you want this check to hold or stop the step. Change it when: Off
 #                     by default: only the two brakes stay on (CIs retired by mistake, duplicate vulnerability
 #                     records) -- this check is a warning you can switch on. Turn it on when you want it to hold or
@@ -3785,16 +3824,20 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Default:          confirm
 #   If you change it: confirm: the last good collection is kept (nothing is marked not seen), the run goes on, and the
 #                     drop is accepted by itself when the next complete collection of that source shows the same level
-#                     -- a real clean-up takes effect one run later. accept: the collection is taken as it comes and
-#                     the safety check only reports it.
-#   When to change:   Set accept when large clean-ups are normal for you and must show at once.
-#   Risk:             Accept: a source that answered only in part is taken as the truth at once -- the assets it no
-#                     longer lists are marked not seen, and their CIs retire after the usual days. Confirm (the
-#                     default) costs one run when a clean-up is real. A read that falls short of the source's own
-#                     count (where the source gives one) is never taken, whatever is chosen here. Reversible at once;
-#                     it applies from the next collection.
+#                     and the source said both times that it was read whole -- a real clean-up takes effect one run
+#                     later. accept: a drop is taken at once, without waiting for the second collection, when the
+#                     source says that it was read whole. A source that gives no count of its own never says so: with
+#                     both choices its drop waits until a SuperAdmin releases it once on the Guards page, for that
+#                     source only.
+#   When to change:   Set accept when large clean-ups are normal for you and must show at once where the source can
+#                     prove them.
+#   Risk:             Accept: when a source says that it was read whole, the assets it no longer lists are marked not
+#                     seen at once, and their CIs retire after the usual days. Confirm (the default) costs one run
+#                     when a clean-up is real. A drop of a source that gives no count of its own, or a read that falls
+#                     short of that count, is never taken by itself, whatever is chosen here: a SuperAdmin releases it
+#                     once on the Guards page. Reversible at once; it applies from the next collection.
 #   Recommended:      Keep the default. Change it when: Set accept when large clean-ups are normal for you and must
-#                     show at once.
+#                     show at once where the source can prove them.
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_SourceDropout_AssetDropAction/
 #
 # First collection: restarts of a failed step  [SI_Pro_Pipeline_FirstRunRestarts]  (advanced, restarts)
@@ -4743,7 +4786,8 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Default:          No cap of its own; Resource Graph's own limit still applies.
 #   If you change it: Stops reading Resource Graph once the cap is reached, which shortens first runs in large estates
 #                     and limits AI spend. Resources beyond the cap are missing unless the exposure graph returns
-#                     them.
+#                     them. While the cap cuts a run off, that run is not complete: nothing is closed or shown as gone
+#                     because of it, and the run says so.
 #   When to change:   For a first run in a very large estate; remove it afterwards.
 #   Risk:             Changes what is collected from the next run: narrowing it means some assets or data are not
 #                     collected, so they look absent in profiles, CIs and reports (absence is never read as fixed).
@@ -8513,17 +8557,14 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #                     exploited vulnerabilities (CISA BOD 22-01 gives 14 days), or 0 to use the severity alone.
 #   More info:        https://invardia.com/docs/si/settings/SI_Pro_FindingSla_ExploitedDays/
 #
-# Finding history kept (days)  [SI_Data_HistoryDays]  (advanced, days)
-#   What it is for:   How many days of finding history are kept: a collection stays in the history, as it was
-#                     published, until it is that many days old -- also after the clean-up removed its findings.
-#   Default:          30 days
-#   If you change it: 30 (the default): a collection whose findings the clean-up removed stays in the history, as it
-#                     was published, until it is 30 days old, then leaves it by its partition. 0: a collection leaves
-#                     the history with its findings. More days keep more history (more storage).
-#   When to change:   Only when support asks for it; the pages read the kept collections.
-#   Risk:             A higher value keeps the history of removed collections longer (more storage); nothing a page
-#                     shows changes.
-#   Recommended:      30 (the default).
+# Finding history kept (days), no longer used  [SI_Data_HistoryDays]  (advanced, days)
+#   What it is for:   This setting no longer has an effect. The finding history follows the collections that are kept.
+#   Default:          Not used
+#   If you change it: Nothing changes, whatever the value.
+#   When to change:   Never. To keep the findings of more collections, use the setting Collections kept with all their
+#                     findings.
+#   Risk:             None: the value is not read.
+#   Recommended:      Leave it empty.
 #   More info:        https://invardia.com/docs/si/settings/SI_Data_HistoryDays/
 #
 # Full asset metadata: days kept  [SI_AssetProperties_RetentionDays]  (advanced, days)
@@ -9322,9 +9363,9 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_StorageResourceGroup/
 #
 # Update ring  [SI_UpdateRing]
-#   What it is for:   The update ring this installation belongs to: 0 = development, 1 = internal test, 2 = early
-#                     release, 3 = broad. It is shown in the header (UPDATE RING) and recorded with the installation,
-#                     so the ring is known from the day it is installed -- also before the updater job has run.
+#   What it is for:   Pro: Invardia has your installation's ring on record, and the updater follows that ring. The
+#                     ring set here is used by the Community edition only; ask Invardia to change the ring of a Pro
+#                     installation. The rings: 0 = development, 1 = internal test, 2 = early release, 3 = broad.
 #   Default:          Not set: the ring the installation recorded at install time (from its resource-group name),
 #                     until the updater records the ring it updates by
 #   If you change it: The header shows this ring and setup records it as the installation's ring. Once the updater job
@@ -10105,19 +10146,18 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   More info:        https://invardia.com/docs/si/settings/SI_Bootstrap_WebAppMemory/
 #
 # Web app runs around the clock  [WebAppAlwaysOn]  (advanced)
-#   What it is for:   Whether the web app keeps one replica running at all times (true) or starts when someone opens
-#                     it (false).
-#   Default:          Empty: the product's choice -- around the clock (one replica always) in this release.
-#   If you change it: Every update sets the web app's minimum replicas to 1 (true) or 0 (false, with a rule that
-#                     starts a replica on the first request) and records the choice on the app (tag
-#                     invardia-webapp-alwayson). On demand costs less; the first page after a quiet time takes a
-#                     little longer while the web app starts.
-#   When to change:   When the web app is used only now and then and a slower first page is acceptable.
+#   What it is for:   Whether the web app keeps running all the time (true) or starts when someone opens it (false,
+#                     the default). An installation that chose around the clock keeps it.
+#   Default:          On demand: the web app stops when nobody uses it and starts on the first visit.
+#   If you change it: true: one copy of the web app always runs. false: the web app stops when nobody uses it, which
+#                     costs less, and the first page after a quiet time takes some seconds. Every update applies the
+#                     choice.
+#   When to change:   When the web app is used all day and nobody should wait for the first page.
 #   Risk:             Affects how the jobs sign in or which Azure resources they use. A wrong value stops the affected
 #                     jobs at their next run (nothing is changed or deleted); a broader identity or right gives the
 #                     jobs more access than they need. Reversible: correct it and run again.
-#   Recommended:      Keep the default. Change it when: When the web app is used only now and then and a slower first
-#                     page is acceptable.
+#   Recommended:      Keep the default. Change it when: When the web app is used all day and nobody should wait for
+#                     the first page.
 #   More info:        https://invardia.com/docs/si/settings/WebAppAlwaysOn/
 #
 # Web app sign-in client id  [SI_Web_SignInClientId]  (advanced)

@@ -18,7 +18,7 @@
         <ul>
             @foreach (var o in Model.Outcomes)
             {
-                <li><span class="badge @(o.Status == WriteStatus.Saved ? "good" : "bad")">@(o.Status == WriteStatus.Saved ? "written" : o.Status == WriteStatus.Stale ? "not written (changed)" : "refused")</span> @o.Change.Title -- @o.Message</li>
+                <li><span class="badge @(o.Status == WriteStatus.Saved ? "good" : "bad")">@(o.Asked ? "asked for" : o.Status == WriteStatus.Saved ? "written" : o.Status == WriteStatus.Stale ? "not written (changed)" : "refused")</span> @o.Change.Title -- @o.Message</li>
             }
         </ul>
     </section>
@@ -30,7 +30,7 @@
 }
 else
 {
-    <form method="post" data-selectable data-confirm-title="The selected changes" data-confirm="Commit writes the selected changes now, each with your name and reason in the change history. Discard drops them without writing anything.">
+    <form method="post" data-selectable data-confirm-title="Commit the selected changes?" data-confirm="Each selected change is written now, with your name and its reason in the change history." data-confirm-ok="Commit">
         <section class="card" aria-labelledby="h-p">
             <div class="split">
                 <h2 id="h-p">@Model.Previews.Count pending change(s)</h2>
@@ -41,7 +41,7 @@ else
                 Func<object?, Microsoft.AspNetCore.Html.IHtmlContent> commit =
                     @<div class="actions">
                         <button type="submit" asp-page-handler="Commit" formnovalidate>Commit selected</button>
-                        <button type="submit" asp-page-handler="Discard" class="secondary" formnovalidate>Discard selected</button>
+                        <button type="submit" asp-page-handler="Discard" class="secondary" formnovalidate data-confirm-title="Discard the selected changes?" data-confirm="The selected changes are dropped and nothing is written. To get one back, make it again." data-confirm-ok="Discard">Discard selected</button>
                     </div>;
                 var toolbar = new GridToolbar { Id = "changes-tools", Total = Model.Previews.Count, Count = Model.Previews.Count, Noun = "pending change(s)", Actions = commit };
             }
@@ -59,6 +59,13 @@ else
                     </div>
                     @if (p.Problems.Count > 0) { <ul class="problems">@foreach (var w in p.Problems) { <li>@w</li> }</ul> }
                     @if (p.Warnings.Count > 0) { <ul class="warnings">@foreach (var w in p.Warnings) { <li>@w</li> }</ul> }
+                    @if (p.CanCommit && p.AsksSecondYes is { } asks)
+                    {
+                        <div class="notice error" role="alert" data-second-yes>
+                            <p><strong>Switch every safety check off?</strong> @asks</p>
+                            <label><input type="checkbox" name="@SI.Management.Web.Guards.GuardSwitches.ConfirmField" value="@SI.Management.Web.Guards.GuardSwitches.SecondYes" /> Yes, switch them off</label>
+                        </div>
+                    }
                     @if (c.Get("reason") is { Length: > 0 } reason) { <p class="hint">Reason: @reason</p> }
                     <details>
                         <summary>Before → after</summary>

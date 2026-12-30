@@ -172,12 +172,28 @@ public static partial class ItemValidator
             {
                 var kind = k is IDictionary<object, object> km ? S(km, "kind") ?? "" : "";
                 if (!kinds.Contains(kind, StringComparer.OrdinalIgnoreCase)) why.Add($"detection '{did}': '{kind}' is not a detection kind the engine knows");
+                if (k is IDictionary<object, object> pm) why.AddRange(PatternProblems(pm).Select(x => $"detection '{did}': {x}"));
             }
             if (dm is not null && Get(dm, "set") is IDictionary<object, object> sm && Get(sm, "Tier") is { } t)
                 if (t is not string ts || !int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) || n < 0 || n > 3)
                     why.Add($"detection '{did}': Tier must be 0, 1, 2 or 3");
         }
         return why;
+    }
+
+    /// A pattern (a regular expression) the run can not read finds nothing, on no machine, and nobody is told: refused when it is
+    /// typed. The patterns are what RuleEval.ps1 reads as one: names, operating systems, machine tags, and the value of a tag
+    /// with match 'matches' or 'regex'. The run itself goes on with a rule that is stored already (its other patterns count) and says it.
+    public static IEnumerable<string> PatternProblems(IDictionary<object, object> detect)
+    {
+        var all = new[] { "namePatterns", "osPatterns", "machineTagPatterns" }.SelectMany(k => AsList(Get(detect, k)));
+        if (Get(detect, "attribute") is null && (S(detect, "match") ?? "").ToLowerInvariant() is "matches" or "regex") all = all.Concat(AsList(Get(detect, "value")));
+        foreach (var p in all.Select(x => x?.ToString() ?? "").Where(x => x.Trim().Length > 0))
+        {
+            string? bad = null;
+            try { _ = new Regex(p); } catch (ArgumentException ex) { bad = ex.Message; }
+            if (bad is not null) yield return $"the pattern '{p}' can not be read, so it would find nothing: {bad}";
+        }
     }
 
     private static bool Truthy(object? v) => v switch { null => false, string s => s.Length > 0, IList<object> l => l.Count > 0, IDictionary<object, object> => true, _ => true };

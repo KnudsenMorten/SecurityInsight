@@ -27,6 +27,8 @@ public sealed class ClosureModel : PageModel
     public List<QueryInfo> Queries { get; } = new();
     public List<string> Errors { get; } = new();
     public long Opened => Buckets.Sum(b => b.Opened);
+    /// The first run, when it is in the period: what it found is the starting point, never "new".
+    public LifecycleStart? Start { get; private set; }
     public long Closed => Buckets.Sum(b => b.Closed);
     public long Reopened => Buckets.Sum(b => b.Reopened);
     /// #855 W9 (owner 2026-10-21: "we need to be able to trust all data"): the closes by reason -- FIXED (Remediated) is the only
@@ -66,6 +68,7 @@ public sealed class ClosureModel : PageModel
             var r = await await lifecycle;
             Queries.Add(QueryInfo.Sql(r.Query, "New vs closed, open backlog, per period"));
             Buckets = ProDataQueries.Bucket(r.Data, Grain);
+            Start = LifecycleStart.Of(r.Data, DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-Days)));
             var labels = Buckets.Select(b => b.Label).ToList();
             // #855 W9: "closed" was every close -- an asset that retired counted as fixed work. Fixed, asset retired and other
             // closes are their own series; a period from before the split shows its closes as one series, said as such
@@ -134,6 +137,7 @@ public sealed class ClosureModel : PageModel
         {
             _log.LogError(ex, "{What} failed", what);
             Errors.Add($"The {what} could not be read: {ViewerError.Text(ex)}");
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Errors[^1]);
         }
     }
 

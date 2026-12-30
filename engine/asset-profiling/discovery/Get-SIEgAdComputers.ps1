@@ -316,9 +316,12 @@ function Invoke-SIEgAdComputerQuery {
             } else {
                 . (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))) 'auth\Get-SIGraphToken.ps1')
                 $token = Get-SIGraphToken -Resource Graph
-                $resp = Invoke-RestMethod -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -ErrorAction Stop `
+                $resp = Invoke-RestMethod -TimeoutSec 900 -Method Post -Uri 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' -ErrorAction Stop `
                     -Headers @{ Authorization = ('Bearer ' + $token); 'Content-Type' = 'application/json' } -Body (@{ Query = $Kql } | ConvertTo-Json -Compress)
-                $rows = if ($resp.results) { @($resp.results) } elseif ($resp.Results) { @($resp.Results) } else { @() }
+                if ($null -eq $resp -or -not $resp.PSObject.Properties['results']) { throw 'Defender answered without the part that holds the rows' }
+                $rows = @($resp.results)
+                # as many rows as one answer carries: it was cut
+                if ($rows.Count -ge 100000) { throw 'Defender cut the answer at 100,000 rows' }
                 return @{ Ok = $true; Rows = $rows; Error = '' }
             }
         } catch {

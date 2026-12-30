@@ -75,7 +75,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.()-]{1,90}$')][string]$ResourceGroup,
     [string]$SubscriptionId,
     [switch]$Apply,
-    # no right is taken away on any install (owner 2026-12-27): -Apply needs the id of a NEWER owner decision that says otherwise
+    # no right is taken away on any install (owner 2026-12-27): -Apply needs the id of a NEWER owner decision that says otherwise. It is
+    # looked up at Invardia's back office before anything is read or changed: decided by the owner with yes, for this step (context
+    # action 'support-standing-access') and this environment (context environmentHandle or environmentHandles). Not found = refused
     [ValidatePattern('^$|^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')][string]$OwnerDecision = '',
     # db-owner, admin-group (default: both, in that order)
     [string[]]$Steps = @(),
@@ -147,6 +149,31 @@ if (-not $SubscriptionId) { $SubscriptionId = if ($sess) { [string]$sess.Subscri
 if (-not $SupportAppId) { $SupportAppId = if ($sess) { [string]$sess.AppId } else { '' } }
 if (-not $RecordDirectory) { $RecordDirectory = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'si', 'logs', 'cutover') }
 $who = if ($Environment) { " ($Environment)" } else { '' }
+# the decision, looked up: an id alone proves nothing
+function Get-OwnerDecisionProblem([string]$Id, [string]$Handle) {
+    if (-not (Get-Command -Name Invoke-InvardiaStaffBackOffice -ErrorAction SilentlyContinue)) { return 'it could not be looked up: this shell has no Support session (Connect-InvardiaSupport.ps1)' }
+    try {
+        $token = if (Get-Command -Name Get-InvardiaStaffBackOfficeToken -ErrorAction SilentlyContinue) { Get-InvardiaStaffBackOfficeToken } else { $null }
+        $d = Invoke-InvardiaStaffBackOffice -Method GET -Path ('/api/admin/decisions/' + $Id.ToLowerInvariant()) -AccessToken $token
+    } catch { return ('it could not be looked up at Invardia''s back office: {0}' -f (([string]$_.Exception.Message) -split "`n")[0]) }
+    $f = { param([string[]]$Names) foreach ($n in $Names) { if ($null -ne $d -and $d.PSObject.Properties[$n] -and $null -ne $d.$n) { return $d.$n } }; $null }
+    if ([string](& $f @('DecisionId', 'id')) -ine $Id) { return 'Invardia''s back office gave no decision with this id' }
+    if ([string](& $f @('Status')) -ine 'decided') { return 'it is not decided' }
+    if ([string](& $f @('ChosenOptionId')) -notin 'yes', 'approve') { return 'the answer was not yes' }
+    $own = & $f @('DecidedByOwner', 'byOwner')
+    if ($null -ne $own) { if ([string]$own -notin 'True', '1') { return 'it was not decided by the owner' } }
+    elseif ([string](& $f @('DecidedBy')) -ine 'owner') { return 'it can''t be seen that the owner decided it' }
+    $ctx = & $f @('Context')
+    if ([string]$ctx.action -ine 'support-standing-access') { return 'it is about something else, not about support''s standing access' }
+    $for = @(@($ctx.environmentHandle) + @($ctx.environmentHandles) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if (-not $Handle -or $for -notcontains $Handle) { return 'it is not for this environment' }
+    ''
+}
+if ($Apply) {
+    $noDecision = Get-OwnerDecisionProblem -Id $OwnerDecision -Handle $Environment
+    if ($noDecision) { throw ('Refused: the decision {0} was not accepted -- {1}. Nothing was read or changed. Without -OwnerDecision this script shows the plan.' -f $OwnerDecision, $noDecision) }
+    Write-Host ('  the decision {0} was looked up: decided by the owner, yes, for this environment' -f $OwnerDecision) -ForegroundColor Gray
+}
 $S = $seams.Sql; $G = $seams.Graph
 $q = { param([string]$s) "N'" + $s.Replace("'", "''") + "'" }
 function Get-Val($Row, [string]$Name) { $v = Get-SICutoverProp $Row @($Name); if ($null -eq $v) { '' } else { [string]$v } }

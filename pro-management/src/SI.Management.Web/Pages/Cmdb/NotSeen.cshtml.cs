@@ -47,6 +47,7 @@ public sealed class NotSeenModel : SI.Management.Web.Columns.DataViewPageModel
         {
             _log.LogError(ex, "the asset lifecycle could not be read");
             Error = "The assets SecurityInsight no longer sees could not be read from the Pro database: " + ViewerError.Text(ex);
+            SI.Management.Web.Data.ExportSession.CouldNotRead(Error);
         }
     }
 

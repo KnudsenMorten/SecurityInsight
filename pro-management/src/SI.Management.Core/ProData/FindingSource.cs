@@ -296,12 +296,13 @@ public static class FindingSource
     /// cannot read from it now -- the switch is off, or the collection is not served. A collection list marks them "kept in
     /// history, switch on to read" (a read of one stops with si-set-0401, <see cref="GuardStored"/>). Nothing on a database
     /// without the history. Send it inside <see cref="KeepStored"/> (it names the stored table itself).
+    /// Two plain reads (the web app sends nothing else, SqlGuard): first whether the database has the history, then the list.
+    public const string HistoryOnlySchemaSql =
+        "SELECT CASE WHEN OBJECT_ID(N'sidata.HistoryRun') IS NOT NULL AND OBJECT_ID(N'sidata.FindingStateMember') IS NOT NULL AND OBJECT_ID(N'sidata.OneModelOn') IS NOT NULL AND COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NOT NULL THEN 1 ELSE 0 END AS HasHistory";
     public const string HistoryOnlyUnreadableSql =
-        "SET NOCOUNT ON; IF OBJECT_ID(N'sidata.HistoryRun') IS NULL OR OBJECT_ID(N'sidata.FindingStateMember') IS NULL OR OBJECT_ID(N'sidata.OneModelOn') IS NULL OR COL_LENGTH(N'sidata.HistoryRun', N'Serves') IS NULL " +
-        "SELECT CAST(NULL AS nvarchar(64)) AS CollectionId, CAST(NULL AS nvarchar(16)) AS Why WHERE 1 = 0 " +
-        "ELSE EXEC (N'SELECT CONVERT(nvarchar(64), h.CollectionId) AS CollectionId, CASE WHEN EXISTS (SELECT 1 FROM sidata.OneModelOn() AS om WHERE om.[On] = 1) THEN N''not-served'' ELSE N''off'' END AS Why FROM sidata.HistoryRun AS h WHERE NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = h.CollectionId) " +
+        "SELECT CONVERT(nvarchar(64), h.CollectionId) AS CollectionId, CASE WHEN EXISTS (SELECT 1 FROM sidata.OneModelOn() AS om WHERE om.[On] = 1) THEN N'not-served' ELSE N'off' END AS Why FROM sidata.HistoryRun AS h WHERE NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = h.CollectionId) " +
         "AND EXISTS (SELECT 1 FROM sidata.FindingStateMember AS m WHERE m.CollectionId = h.CollectionId) " +
-        "AND NOT (h.Serves = 1 AND EXISTS (SELECT 1 FROM sidata.OneModelOn() AS om WHERE om.[On] = 1))');";
+        "AND NOT (h.Serves = 1 AND EXISTS (SELECT 1 FROM sidata.OneModelOn() AS om WHERE om.[On] = 1))";
 
     /// #1486 where the one warning goes (the host's log; standard error by default). Said ONCE per incident, never per page: a
     /// probe that answers again resets it.

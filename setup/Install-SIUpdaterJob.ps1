@@ -10,7 +10,9 @@
 
     Shows what it would do by default; -Apply makes the changes. Idempotent -- re-running updates in place.
 
-      1. builds the updater image (container/updater) in the customer's registry: si-updater:v<VERSION>-<build>;
+      1. started by the install command: builds the updater image (container/updater) in the customer's registry:
+         si-updater:v<VERSION>-<build>. Started by hand: builds nothing -- the job keeps the image it runs (an older updater
+         moves itself at the next update), and an installation without an updater job gets it from the install command;
       2. ensures the updater identity (a user-assigned managed identity) that Container Apps uses ONLY to resolve the two
          Key Vault-referenced secrets and to pull the image -- every Azure action the updater takes is done
          as the SPN, by certificate;
@@ -30,7 +32,7 @@
     Contributor on the registry and on the resource group; without it the script prints what is required.
     The job also requests and renews the install's licence from Invardia (#239): SI_UPDATER_KEY_VAULT names the vault
     that holds SI-License, the pull token and the request state, and -GrantSpnRoles gives the SPN Key Vault Secrets
-    Officer there. The image is built with the SecurityInsight folder as its context (it carries the licence client).
+    Officer there. The install command builds the image with the SecurityInsight folder as its context (it carries the licence client).
 
     Pro database (#352): an update applies the release's database schema and the grants its code needs BEFORE it rolls any
     code, so the updater's identity needs db_datareader, db_datawriter, db_ddladmin and db_securityadmin on the Pro database.
@@ -102,7 +104,7 @@ param(
     # #352: give the updater's identity its database rights on the Pro database (as the caller -- the server's Entra admin)
     [switch]$GrantSql,
     # an EXISTING job keeps the image it runs (it rolls itself to the version its ring approves); -Image sets one on purpose
-    # (a full reference, or a tag of si-updater in the registry). A new job gets the image this setup builds.
+    # (a full reference, or a tag of si-updater in the registry). A new job gets the image the install command builds.
     [string]$Image,
     [switch]$Apply
 )
@@ -111,6 +113,7 @@ param(
 # framework section 12.7 / 12.10: the documentation link first, a transcript of the run, -WhatIf writes nothing
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Install-SIUpdaterJob' -Quiet:($false)
+$siMark = $false
 if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: no image, identity, role or job is created
 try {
 
@@ -154,6 +157,27 @@ function Grant-SIUpdaterJobRole {
     }
 }
 $script:SIUpdaterGrantsFailed = New-Object System.Collections.Generic.List[string]
+
+function Invoke-SIUpdaterSqlSizeRight {
+    <# 3.1.131: the updater's right to change the size of the install's own database. Contributor on the resource group covers it, so
+       normally nothing is given; where no role of the updater allows it: one custom role on that one database, read back
+       (setup\_shared\SI-SqlSizeRight.ps1). Returns its line; a right that is missing is counted like the others. -Arm: test seam. #>
+    param([Parameter(Mandatory)][string]$ObjectId, [scriptblock]$Arm)
+    if (-not (Get-Command -Name Grant-SISqlSizeRight -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SqlSizeRight.ps1')) }
+    if (-not $Arm) {
+        $Arm = {
+            param($Method, $Path, $ApiVersion, $Body)
+            switch ($Method) {
+                'LIST'  { Invoke-SIArm -Method GET -Path $Path -ApiVersion $ApiVersion -List }
+                'GET'   { Invoke-SIArm -Method GET -Path $Path -ApiVersion $ApiVersion -AllowNotFound }
+                default { Invoke-SIArm -Method $Method -Path $Path -ApiVersion $ApiVersion -Body $Body }
+            }
+        }
+    }
+    $r = Grant-SISqlSizeRight -Arm $Arm -PrincipalId $ObjectId -SubscriptionId $sub -ResourceGroup $ResourceGroupName -Server $ProSqlServer -Database $ProSqlDatabase
+    if ($r.State -in 'FAILED', 'NO-READ') { Write-Warning $r.Line; $script:SIUpdaterGrantsFailed.Add('the size of the Pro database') }
+    $r.Line
+}
 
 function Invoke-SIUpdaterDirectoryRead {
     <# The updater identity's read access to the directory (Microsoft Graph Directory.Read.All) through Grant-SIIdentity -Only
@@ -208,6 +232,9 @@ if (-not $UseManagedIdentity -and (-not "$CertSecretName".Trim() -or -not "$SpnC
 # (container/updater/_shared/SI-UpdaterInvardia.ps1). -Source names the install's edition (invardia = Pro,
 # community = the Community edition) -- DATA-SI3-030: recorded in the database (step 3b), never on the job; the client then asks Invardia's install route when the install has a
 # licence, else -- a Community install -- Invardia's anonymous Community route. Nothing else differs; rings 0-3 for both.
+# An image is made from this folder only for a caller that checked the package (SI-StartedBy.ps1). By hand: the image is kept, the rest is repaired
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-StartedBy.ps1'))
+$mayBuild = (Test-SIStartedBy -By launcher) -or (Test-SIStartedBy -By updater)
 if (-not (Test-Path -LiteralPath (Join-Path $solRoot 'container/updater/_shared/SI-UpdaterInvardia.ps1'))) { throw 'this copy carries no update client -- use a newer release.' }
 if ($UpdateRing -gt 3) { throw "-UpdateRing $UpdateRing is not an update ring (0-3)." }
 # -Image is kept apart: PowerShell names are case-blind, and $image below is the image this setup builds
@@ -225,7 +252,7 @@ Step 'Plan'
 if ($ownSchedule) { Info ("job {0} in {1} (environment {2}), schedule '{3}' UTC (-Schedule: a timer of your own)" -f $JobName, $ResourceGroupName, $EnvName, $Schedule) }
 elseif ($nightly) { Info ("job {0} in {1} (environment {2}), daily at {3} -- '{4}' UTC" -f $JobName, $ResourceGroupName, $EnvName, (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt), $Schedule) }
 else { Info ("job {0} in {1} (environment {2}), daily at 23:00 in the local time of the install's Azure region (read from the environment when applied)" -f $JobName, $ResourceGroupName, $EnvName) }
-Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Image (-Image)" } else { ('a NEW job gets {0}.azurecr.io/si-updater:v{1}-<build>; an EXISTING job keeps the image it runs unless that is an older release (never moved back to this version)' -f $AcrName, $version) }), $IdentityName)
+Info ("image: {0} -- pulled with identity {1}" -f $(if ("$Image".Trim()) { "$Image (-Image)" } elseif (-not $mayBuild) { 'the job keeps the image it runs (started by hand, this script makes no image)' } else { ('a NEW job gets {0}.azurecr.io/si-updater:v{1}-<build>; an EXISTING job keeps the image it runs unless that is an older release (never moved back to this version)' -f $AcrName, $version) }), $IdentityName)
 if ($UseManagedIdentity) { Info ("sign-in: the job's managed identity {0} -- no certificate" -f $IdentityName) }
 else { Info ("secret by Key Vault reference: {0}/{1} (SPN certificate)" -f $KeyVaultName, $CertSecretName) }
 Info ("update source: Invardia -- the same update client for both editions; the install key (SI-Invardia-InstallKey, claimed automatically when missing) and the update state are read from {0} at run time{1}" -f $KeyVaultName, $(if ($Source -eq 'community') { '; without a licence it reads Invardia''s anonymous Community route for its ring (the release zip checked by the signed size and SHA-256)' } else { '' }))
@@ -241,6 +268,9 @@ if (-not $Apply) {
 }
 
 . Initialize-SIUpdaterJobRest
+# never beside the automatic update (3.1.132): the same guard as every setup script a person starts; the finally takes the mark away
+. ([IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+$siMark = Enter-SISetupGuard -SubscriptionId $sub -ResourceGroup $ResourceGroupName -UpdaterJob $JobName
 if ($identityByRole) {
     # IDENTITY-MOVE-1 point 8: the identity the updater job SIGNS IN AS (by client id) wins over "exists in the resource
     # group" -- between an identity move's switch and its clean-up both exist. Read only.
@@ -262,7 +292,7 @@ if ($nightly) {
     if ($nightly.Line) { Info $nightly.Line }
     Info ("nightly update: daily at {0} -- '{1}' UTC" -f (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt), $Schedule)
 }
-Step '1. Build the updater image'
+Step '1. The updater image'
 $acr = Get-SIContainerRegistry -ResourceGroupName $ResourceGroupName -Name $AcrName -SubscriptionId $sub
 if (-not $acr) { throw ("the registry '{0}' was not found in resource group '{1}' (subscription {2})." -f $AcrName, $ResourceGroupName, $sub) }
 . (Join-Path $PSScriptRoot '_shared/SI-UpdaterJobPlan.ps1')
@@ -271,12 +301,14 @@ $release = Get-SISetupRelease -SolutionRoot $solRoot
 $image = '{0}/si-updater:{1}' -f $acr.loginServer, $release.Tag
 # an existing job keeps the image it runs (a re-run for the role grants must never downgrade a self-rolled updater); an older one is raised
 $existing = Get-SIContainerAppJob -ResourceGroupName $ResourceGroupName -Name $JobName -SubscriptionId $sub
+if (-not $existing -and -not $mayBuild) { throw (@(Get-SIStartedByHandText -What part -Part 'updater job') -join [Environment]::NewLine) }
 $runsVersion = Get-SIUpdaterImageVersion -Job $existing -DigestTags { param($Digest)
     foreach ($lib in 'SI-UpdateRest.ps1', 'SI-AcrBuild.ps1') { if (-not (Get-Command -Name $(if ($lib -eq 'SI-AcrBuild.ps1') { 'Get-SIAcrDigestTags' } else { 'New-SIUpdateRestSeam' }) -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', $lib)) } }
     @((Get-SIAcrDigestTags -Rest (New-SIUpdateRestSeam) -LoginServer ([string]$acr.loginServer) -Repo 'si-updater' -Digest $Digest).Tags) }
-$imgPlan = Resolve-SIUpdaterJobImage -Existing $existing -Default $image -Explicit $explicitImage -LoginServer ([string]$acr.loginServer) -Version $version -Runs $runsVersion
+$imgPlan = Resolve-SIUpdaterJobImage -Existing $existing -Default $image -Explicit $explicitImage -LoginServer ([string]$acr.loginServer) -Version $(if ($mayBuild) { $version } else { '' }) -Runs $runsVersion
+if ($imgPlan.Build -and -not $mayBuild) { throw $(if ($explicitImage) { 'The image {0} is made by the install command or the updater, and a script that is started by hand makes none. Nothing was changed. Run it again without -Image: the job keeps the image it runs.' -f $explicitImage } else { 'The updater job {0} names no image that can be kept, and a script that is started by hand makes none. Nothing was changed. Ask Invardia support.' -f $JobName }) }
 if ($imgPlan.Unread) { Write-Warning $imgPlan.Why } else { Info $imgPlan.Why }
-if (-not $imgPlan.Build) { $image = [string]$imgPlan.Image; Info 'no build: the job keeps its image' } else {
+if (-not $imgPlan.Build) { $image = [string]$imgPlan.Image; Info $(if ($mayBuild -or $explicitImage) { 'no build: the job keeps its image' } else { 'no build: the job keeps its image, and the rest is repaired. When the updater is of an older release, it moves itself at the next update' }) } else {
 # The SecurityInsight folder is the context: the licence request step (#239) carries its client from engine/ and setup/.
 # The registry builds it (ACR Tasks over ARM REST: pack + upload + scheduleRun + poll; the .dockerignore honoured); .NET reads
 # long paths, so a deep install path needs no short copy any more. The image name is relative to the registry.
@@ -306,6 +338,7 @@ if ($GrantSpnRoles -and $UseManagedIdentity) {
     foreach ($ra in @(@('Contributor', [string]$acr.id), @('Contributor', $rgId), @('Key Vault Secrets Officer', [string]$kv.id), @('Key Vault Crypto Officer', [string]$kv.id))) {
         $null = Grant-SIUpdaterJobRole -ObjectId ([string]$uami.PrincipalId) -Role $ra[0] -Scope $ra[1]
     }
+    if ($ProSqlServer -and $ProSqlDatabase) { Info ("{0}: {1}" -f $IdentityName, (Invoke-SIUpdaterSqlSizeRight -ObjectId ([string]$uami.PrincipalId))) }
     if (-not $script:SIUpdaterGrantsFailed.Count) { Info "$IdentityName`: Contributor on the registry and the resource group, Key Vault Secrets Officer and Key Vault Crypto Officer on $KeyVaultName" }
     else { Info ("{0}: NOT every right could be given -- missing: {1}" -f $IdentityName, ($script:SIUpdaterGrantsFailed.ToArray() -join '; ')) }
     # Owner 2026-10-17: the updater reads the tenant's size (users, groups, devices, service principals) to size the jobs.
@@ -326,9 +359,25 @@ if ($GrantSpnRoles -and $UseManagedIdentity) {
     $null = Grant-SIUpdaterJobRole -ObjectId $spnOid -Role 'Key Vault Secrets Officer' -Scope ([string]$kv.id)
     # the secret hand-over key: created, read and used (decrypt) inside the vault by the updater
     $null = Grant-SIUpdaterJobRole -ObjectId $spnOid -Role 'Key Vault Crypto Officer' -Scope ([string]$kv.id)
+    if ($ProSqlServer -and $ProSqlDatabase) { Info ("SPN {0}: {1}" -f $SpnClientId, (Invoke-SIUpdaterSqlSizeRight -ObjectId $spnOid)) }
     if (-not $script:SIUpdaterGrantsFailed.Count) { Info "SPN $SpnClientId`: Contributor on the registry and the resource group; Key Vault Secrets Officer (licence requests) and Key Vault Crypto Officer (the secret hand-over key) on $KeyVaultName" }
     else { Info ('SPN {0}: NOT every right could be given -- missing: {1}' -f $SpnClientId, ($script:SIUpdaterGrantsFailed.ToArray() -join '; ')) }
 }
+
+# Without -GrantSpnRoles nothing more is given -- but the person reads which of these rights is missing and where: without them the
+# job is there, and its first update at night fails. Said here and as the last words of this run.
+$rightsToGive = @()
+if (-not $GrantSpnRoles) {
+    $whoOid = if ($UseManagedIdentity) { [string]$uami.PrincipalId } else { try { Resolve-SIPrincipalObjectId -Id $SpnClientId } catch { '' } }
+    $rgScope = '/subscriptions/{0}/resourceGroups/{1}' -f $sub, $ResourceGroupName
+    $rightsToGive = @(foreach ($ra in @(@('Contributor', [string]$acr.id), @('Contributor', $rgScope), @('Key Vault Secrets Officer', [string]$kv.id), @('Key Vault Crypto Officer', [string]$kv.id))) {
+        $why = 'missing'
+        try { if (-not $whoOid) { throw 'who it is could not be read' }; if (Test-SIRoleAssignmentPresent -ObjectId $whoOid -Scope $ra[1] -RoleDefinitionName $ra[0]) { continue } } catch { $why = 'could not be checked' }
+        '{0} on {1} ({2})' -f $ra[0], ($ra[1] -split '/')[-1], $why
+    })
+}
+$rightsSay = if ($rightsToGive.Count) { 'NOT READY: the updater ({0}) needs these rights, and until it has them no update can be installed: {1}. Run this again with -GrantSpnRoles, or let someone who may assign roles in resource group {2} give them.' -f $(if ($UseManagedIdentity) { $IdentityName } else { 'SPN ' + $SpnClientId }), ($rightsToGive -join '; '), $ResourceGroupName } else { '' }
+if ($rightsSay) { Write-Warning $rightsSay }
 
 Step '3. Create or update the job'
 $secretArgs = @()
@@ -483,5 +532,6 @@ if ($script:SIUpdaterGrantsFailed.Count) {
     $missingRights = @($script:SIUpdaterGrantsFailed.ToArray() | Select-Object -Unique)
     throw ("The updater job {0} is installed, but {1} right(s) could not be given to its identity {2}: {3}. Until they are given the updater cannot update this install. Someone who may assign roles in resource group {4} grants them (Azure portal: the scope > Access control (IAM) > Add role assignment > the role > Managed identity > {2}), or runs this command again." -f $JobName, $missingRights.Count, $IdentityName, ($missingRights -join '; '), $ResourceGroupName)
 }
+if ($rightsSay) { Write-Host $rightsSay -ForegroundColor Yellow }
 exit 0
-} finally { Stop-SIScriptRun -Run $siRun }
+} finally { if ($siMark) { Exit-SIDeployMark }; Stop-SIScriptRun -Run $siRun }

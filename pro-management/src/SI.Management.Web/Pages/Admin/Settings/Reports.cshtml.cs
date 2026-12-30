@@ -84,6 +84,8 @@ public sealed class ReportsModel(NotificationService notify, AutoReader autoRead
             a.AfterJson = JsonSerializer.Serialize(after.Columns.ToDictionary(c => c.Id, c => after.Receivers.TryGetValue(c.Id, out var l) ? l : Array.Empty<string>()));
         }
         var r = await notify.SaveGridAsync(s, after, prefs, User.ChangeName(), what, ct);
+        // broken off halfway: what was saved is said, never only that somebody else was first
+        if (!r.Ok && r.Written > 0) return Refused(r.Message);
         if (!r.Ok) return Refused(r.Stale ? "someone changed the list since you opened the page -- reload it and try again" : r.Message);
         return Back(what + ". Each report and alert now goes exactly to the people ticked for it.", true, anchor);
     }

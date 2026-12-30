@@ -79,13 +79,17 @@ public static class ExecWords
         "The risk scores of all findings of the latest scan divided by their number. A risk score combines severity, the asset's tier and risk factors; it has no upper limit. It does not grow just because more assets were scanned.");
     public static readonly KpiText HighestRisk = new("max_risk", "Highest risk score (one finding)", "The single most serious issue – lower is better.",
         "The risk score of the single worst finding of the latest scan.");
-    public static readonly KpiText OpenVulns = new("open_vulns", "Open vulnerabilities", "Known software vulnerabilities (CVEs) per device, tracked until fixed.",
-        "The open items of the vulnerability tracking at the end of the latest day: one per known vulnerability (CVE) per asset, open until SecurityInsight sees it gone or the asset is retired. A device missing one update can have many.");
-    public static readonly KpiText NewVulns = new("new_vulns", "New vulnerabilities, last 7 days", "Weaknesses that appeared in the last 7 days.",
-        "Vulnerability items opened in the last 7 days: a known vulnerability (CVE) seen on an asset for the first time.");
-    public static readonly KpiText FixedVulns = new("fixed_vulns", "Fixed vulnerabilities, last 7 days", "Weaknesses that went away in the last 7 days – more is better.",
-        "Vulnerability items closed as fixed in the last 7 days: the weakness was gone from an asset that was still scanned. Items closed because their asset was retired are not counted.");
+    public static readonly KpiText OpenVulns = new("open_vulns", "Open weaknesses", "Known vulnerabilities and unsafe settings, one per asset, followed until they are gone.",
+        "Every weakness that is open at the end of the latest day, one per asset: a known vulnerability (CVE) on a device, or an unsafe setting on an identity or a resource. It stays open until SecurityInsight sees it gone or the asset is retired. A device missing one update can have many.");
+    public static readonly KpiText NewVulns = new("new_vulns", "New weaknesses, last 7 days", "Weaknesses that appeared in the last 7 days.",
+        "Weaknesses seen on an asset for the first time in the last 7 days. What the very first run found is the starting point and is not counted as new.");
+    /// The first run is in the week: its own line under the value says why "new" is not the number that is open.
+    public static KpiText NewOf(SI.Management.Core.ProData.LifecycleStart? start) => start is null ? NewVulns : NewVulns with { Sub = StartText(start) };
+    public static string StartText(SI.Management.Core.ProData.LifecycleStart start) =>
+        $"The first run found {SI.Management.Web.Pages.Fmt.Int(start.Found)}: that is the starting point, not new. New ones are counted after it.";
+    public static readonly KpiText FixedVulns = new("fixed_vulns", "Fixed weaknesses, last 7 days", "Weaknesses that went away in the last 7 days – more is better.",
+        "Weaknesses closed as fixed in the last 7 days: the weakness was gone from an asset that was still scanned. Those closed because their asset was retired are not counted.");
     /// The days before the close-loop split its closes by reason: only the total is known.
-    public static readonly KpiText ClosedVulns = new("closed_vulns", "Closed vulnerabilities, last 7 days", "Fixed, or the device was retired.",
-        "Vulnerability items closed in the last 7 days: fixed, or their asset was retired. The split by reason comes with the next days of the vulnerability tracking.");
+    public static readonly KpiText ClosedVulns = new("closed_vulns", "Closed weaknesses, last 7 days", "Fixed, or the device was retired.",
+        "Weaknesses closed in the last 7 days: fixed, or their asset was retired. The split by reason comes with the next days.");
 }

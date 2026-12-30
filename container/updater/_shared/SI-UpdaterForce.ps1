@@ -237,7 +237,8 @@ function Invoke-SIUpdaterForceCheck {
         # already made) across the start of the forced updater
         $again = [bool]($st -and (ConvertTo-SIForceUtc $st.raisedAt) -eq (ConvertTo-SIForceUtc $dec.RaisedAt) -and "$($st.phase)" -eq (Get-SIForceUpdateContract).WaitPhase)
         $holdU = if ($again) { $NowUtc.ToUniversalTime().AddMinutes((Get-SIForceUpdateContract).WaitHoldMinutes) } else { $null }
-        $waitRep = if ($again) { $st.waitReportedUtc } else { $null }
+        # (told once per order, also for one whose start was refused before)
+        $waitRep = if ($st -and (ConvertTo-SIForceUtc $st.raisedAt) -eq (ConvertTo-SIForceUtc $dec.RaisedAt)) { $st.waitReportedUtc } else { $null }
         $claimV = New-SIForceStateValue -RaisedAt $dec.RaisedAt -Version $dec.Version -Reason $dec.Reason -Phase 'started' -StartedUtc $NowUtc -Attempts ($dec.Attempts + 1) -HoldUntilUtc $holdU -WaitReportedUtc $waitRep
         if (-not (Invoke-SIForceClaim -Invoke $inv -RaisedAt $dec.RaisedAt -Value $claimV)) { return (& $out 'done' '') }
         if ($again) { Write-UpdLog ('forced update to {0}: the run it waits for was still running at the last try -- tried again now (nothing is cancelled)' -f $dec.Version) }
@@ -254,9 +255,14 @@ function Invoke-SIUpdaterForceCheck {
                 $exec = if ($r -and $r.PSObject.Properties['name'] -and $r.name) { [string]$r.name } elseif ($r -and $r.PSObject.Properties['id'] -and $r.id) { ([string]$r.id -split '/')[-1] } else { '(started)' }
             }
         } catch {
-            # the start was refused: nothing ran -- the claim stays 'started' without an execution, so the next check claims it again (at most 3 times;
-            # a hold it carried ends at its own time)
+            # the start was refused: nothing ran, so it counts as no attempt -- the next check claims it again, until the order is too old (a hold
+            # it carried ends at its own time). Support is told once when the order can't begin for a while.
             $why = $_.Exception.Message
+            $tell = Test-SIForceSayNotBegun -RaisedAt $dec.RaisedAt -WaitReportedUtc $waitRep -NowUtc $NowUtc
+            if ($tell) { $waitRep = $NowUtc }
+            $nbLine = 'NOT updated yet: the forced update to {0} could not be started ({1}) -- it is tried again at every 15-minute check' -f $dec.Version, $why
+            $null = Save-SIUpdaterForceStateSure -Invoke $inv -By $script:SIUpdaterForce.StartedBy -What 'the forced update''s state (start refused)' -Value (New-SIForceStateValue -RaisedAt $dec.RaisedAt -Version $dec.Version -Reason $dec.Reason -Phase $(if ($again) { (Get-SIForceUpdateContract).WaitPhase } else { 'started' }) -StartedUtc $NowUtc -Attempts $dec.Attempts -HoldUntilUtc $holdU -Line $nbLine -WaitReportedUtc $waitRep)
+            if ($tell) { $null = Set-SIUpdaterForceReport -Line $nbLine -Deployed $dep -Version $dec.Version -Ring $ring -InstallKey $key -BaseUrl (Get-SIUpdaterBaseUrl) -Store $Store -Env $Env -Track $Seams['Report'] }
             Write-UpdLog ('WARNING: forced update to {0}: the updater could not be started ({1}) -- the next check tries again' -f $dec.Version, $why)
             return (& $out 'start-failed' $why)
         }
@@ -584,6 +590,25 @@ function Invoke-SIUpdaterForceRun {
         $null = Set-SIUpdaterForceReport -Line $line -Deployed $state.From -Version $ver -Ring $state.Ring -InstallKey $state.Key -BaseUrl (Get-SIUpdaterBaseUrl) -Store $Store -Env $Env -Track $Seams['Report']
         $rc
     }
+    # NOT DONE FOR A REASON THAT MAY PASS: the order stays open and the next check tries again, with no hold on new runs meanwhile.
+    # -NotCounted: the update could not even begin (Invardia's answer was not read) -- no attempt, tried until the order is too old, and
+    # support is told once when that lasts. Else at most MaxAttempts tries, and the last one closes the order with its report ($finish).
+    $laterOrFinish = { param([string]$line, [bool]$notCounted)
+        if (-not $notCounted -and $state.Attempts -ge $c.MaxAttempts) { return (& $finish $line $false 1) }
+        $uf = Invoke-SIUpdaterForceUnfold -Invoke $inv
+        if ($uf) { Write-UpdLog $uf }
+        if ($notCounted) { $state.Attempts = [Math]::Max(0, $state.Attempts - 1) }
+        $tell = $notCounted -and (Test-SIForceSayNotBegun -RaisedAt $raised -WaitReportedUtc $state.WaitReported -NowUtc (& $nowU))
+        if ($tell) { $state.WaitReported = & $nowU }
+        $l2 = '{0} -- the forced update to {1} is tried again at the next 15-minute check' -f $line, $ver
+        $state.Phase = 'started'; $state.Line = $l2
+        $null = Save-SIUpdaterForceStateSure -Invoke $inv -By 'caj-si-updater' -What 'the forced update''s state (tried again)' -Value (New-SIForceStateValue -RaisedAt $raised -Version $ver -Reason $why -Phase 'started' -StartedUtc (& $nowU) -Execution $state.Execution -Attempts $state.Attempts -Line $l2 -WaitReportedUtc $state.WaitReported)
+        $state.Hold = $false
+        Write-UpdLog ('forced update: {0}' -f $l2)
+        if (Get-Command -Name Add-SIUpdaterFailure -ErrorAction SilentlyContinue) { Add-SIUpdaterFailure -Step 'updater' -Text ('forced update: {0}' -f $l2) }
+        if ($tell) { $null = Set-SIUpdaterForceReport -Line $l2 -Deployed $state.From -Version $ver -Ring $state.Ring -InstallKey $state.Key -BaseUrl (Get-SIUpdaterBaseUrl) -Store $Store -Env $Env -Track $Seams['Report'] }
+        1
+    }
     try {
         if (-not $raised -or -not $ver) { Write-UpdLog 'forced update: this run names no force (SI_UPDATER_FORCE_RAISEDAT / SI_UPDATER_FORCE_VERSION) -- nothing is done'; return 0 }
         if (-not $inv) { Write-UpdLog ('forced update to {0}: NOT done -- the Pro database is not open, so new runs could not be held; the nightly update runs as always' -f $ver); return 1 }
@@ -639,7 +664,7 @@ function Invoke-SIUpdaterForceRun {
         Write-UpdLog (Invoke-SIForceQueueClear -Invoke $inv -When 'after the running run ended').Line
         # e. the update: the ring's signed manifest only, and only the signal's version; the one-step data sync folded (#1520 b)
         & $save 'installing'
-        $global:SI_UpdaterForce = @{ Version = $ver; Refused = '' }
+        $global:SI_UpdaterForce = @{ Version = $ver; Refused = ''; NotRead = $false }
         $global:SI_UpdateFullRunFollows = $true   # DATA-SI3-B011: an in-process hand-over for this update only, never the environment
         $urc = 1
         try {
@@ -660,7 +685,9 @@ function Invoke-SIUpdaterForceRun {
                 if ($waits) { return (& $stillRunning ([pscustomobject]@{ Ended = $false; Waited = $wt.Waited; Verdict = 'Wait'; RunId = [string]$waits.RunId; What = (Get-SIUpdaterForceWaitWhat $waits) })) }
             }
             $whyNot = if ($refused) { $refused } else { 'the update ended with exit code {0} and this install still runs {1}' -f $urc, $(if ($readBack) { $readBack } else { 'an unknown release' }) }
-            return (& $finish ('NOT updated: {0}' -f $whyNot) $false 1)
+            # a version this ring does not offer stays "no"; everything else may pass
+            if ($refused -and -not $global:SI_UpdaterForce.NotRead) { return (& $finish ('NOT updated: {0}' -f $whyNot) $false 1) }
+            return (& $laterOrFinish ('NOT updated: {0}' -f $whyNot) ([bool]$global:SI_UpdaterForce.NotRead))
         }
         Write-UpdLog ('forced update: {0} is installed (read back)' -f $ver)
         # g. the queue once more, ONE full run, the hold released, the runner started
@@ -671,7 +698,7 @@ function Invoke-SIUpdaterForceRun {
         & $finish ('{0} installed (from {1}) -- updated + full run started: {2}' -f $ver, $state.From, $fr.Line) $true 0
     } catch {
         $m = $_.Exception.Message
-        if ($state.Phase -notin $c.FinalPhases) { return (& $finish ('NOT updated: the forced update stopped ({0})' -f $m) $false 1) }
+        if ($state.Phase -notin $c.FinalPhases) { return (& $laterOrFinish ('NOT updated: the forced update stopped ({0})' -f $m) $false) }
         Write-UpdLog ('WARNING: forced update: {0}' -f $m); 1
     } finally {
         $global:SI_UpdaterForce = $null

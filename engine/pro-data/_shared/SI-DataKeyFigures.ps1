@@ -583,6 +583,11 @@ SELECT c.CiId, c.Class, $fam, $typ,
        c.AssetType, c.AccountEnabled, c.MfaRegistered, c.LastSignIn, CASE WHEN c.Tier = 0 OR ISNULL(c.PrivilegedAccessCount, 0) > 0 THEN 1 ELSE 0 END,
        COALESCE(NULLIF(c.AzureSubscriptionName, N''), NULLIF(c.AzureSubscriptionId, N'')), c.Name
 FROM sidata.Ci AS c WHERE ISNULL(c.Lifecycle, N'active') <> N'retired';
+-- an active device the customer left out by its tag is no device that still has to be onboarded: the page Not onboarded
+-- (NotOnboardedSql.ExcludedSql) leaves it out too. Its own word here, so it counts in no onboarding figure
+UPDATE d SET Onboarded = N'left_out' FROM #d AS d JOIN sidata.Ci AS c ON c.CiId = d.CiId
+WHERE d.Class = N'device' AND d.Active = 1 AND ISNULL(d.Onboarded, N'') <> N'onboarded'
+  AND LOWER(CASE WHEN ISJSON(c.DocJson) = 1 THEN JSON_VALUE(c.DocJson, '`$.si_is_excluded') END) IN (N'true', N'1');
 -- SI:TIME assets: CIs
 -- #855 (owner 2026-10-21: "we need to be able to trust all data" / "default filter is active, so it should be active only"):
 -- every figure counts the findings of ACTIVE assets only -- a finding on a CI that is not seen or retired is left out here,
@@ -675,14 +680,14 @@ GROUP BY GROUPING SETS ((CASE WHEN d.Typ = N'Server' THEN N'Servers' ELSE N'Othe
 
 -- ==== (3) COVERAGE ================================================================================================
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'not_onboarded', N'', N'', SUM(CASE WHEN ISNULL(Onboarded, N'') <> N'onboarded' THEN 1 ELSE 0 END), SUM(CASE WHEN ISNULL(Onboarded, N'') <> N'onboarded' THEN 1 ELSE 0 END), COUNT(*), 1, NULL
-FROM #d WHERE Class = N'device' AND Active = 1;
+FROM #d WHERE Class = N'device' AND Active = 1 AND ISNULL(Onboarded, N'') <> N'left_out';
 -- #855 W11 / #858 (owner 2026-10-21: "another filter can easily be unonboarded"): the active devices not onboarded, split by
 -- Defender's onboarding status -- can be onboarded (the actionable part), unsupported, insufficient info, offboarded, and
 -- unknown (no status) -- each linked to the CI list's Onboarding filter; the total above stays the sum of the parts
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note)
-SELECT N'coverage', N'not_onboarded_status', s.Dim1, N'', COUNT(*), COUNT(*), (SELECT COUNT(*) FROM #d WHERE Class = N'device' AND Active = 1), 1, NULL
+SELECT N'coverage', N'not_onboarded_status', s.Dim1, N'', COUNT(*), COUNT(*), (SELECT COUNT(*) FROM #d WHERE Class = N'device' AND Active = 1 AND ISNULL(Onboarded, N'') <> N'left_out'), 1, NULL
 FROM (SELECT CASE WHEN ISNULL(Onboarded, N'') IN (N'can_be_onboarded', N'unsupported', N'insufficient_info', N'offboarded') THEN Onboarded ELSE N'unknown' END AS Dim1
-      FROM #d WHERE Class = N'device' AND Active = 1 AND ISNULL(Onboarded, N'') <> N'onboarded') AS s
+      FROM #d WHERE Class = N'device' AND Active = 1 AND ISNULL(Onboarded, N'') NOT IN (N'onboarded', N'left_out')) AS s
 GROUP BY s.Dim1;
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'not_seen_30d', N'', N'', SUM(CONVERT(int, NotSeen)), SUM(CONVERT(int, NotSeen)), COUNT(*), 1, NULL FROM #d WHERE Class = N'device';
 INSERT #kf (Block, Figure, Dim1, Dim2, Value, Assets, Total, Available, Note) SELECT N'coverage', N'azure_vm_no_agent', N'', N'', SUM(CASE WHEN HasMde = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN HasMde = 0 THEN 1 ELSE 0 END), COUNT(*), 1, NULL FROM #d WHERE AzureVm = 1 AND Active = 1;

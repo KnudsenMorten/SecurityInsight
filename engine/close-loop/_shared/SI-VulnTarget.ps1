@@ -443,6 +443,31 @@ function New-SIVulnTargetServiceNow {
         $first = @($results | Where-Object { $_ -and -not $_.Ok } | Select-Object -First 1)
         @{ Ok = ($okN -eq $items.Count); Count = $okN; Error = $(if ($first.Count) { [string]$first[0].Error } else { '' }); Results = $results }
     }
+    # closing in pieces: the same fields and the same words per record as the one-record Update, an answer per record
+    $t | Add-Member -MemberType ScriptMethod -Name CloseMany -Value {
+        param([object[]]$items)   # SysId, Cve, Values, Why
+        $results = New-Object object[] ($items.Count)
+        $reqs = New-Object System.Collections.Generic.List[object]
+        for ($x = 0; $x -lt $items.Count; $x++) {
+            $it = $items[$x]; $sys = [string]$it.SysId
+            if ([string]::IsNullOrWhiteSpace($sys)) { $results[$x] = @{ Ok = $false; Id = ''; Error = ('{0}: no sys_id supplied -- refusing to PATCH an unaddressed record' -f [string]$it.Cve) }; continue }
+            $body = @{}
+            foreach ($k in $it.Values.Keys) { if ($this.Map.Contains($k)) { $body[$this.Map[$k]] = [string]$it.Values[$k] } }
+            $body[$this.Map['CloseReason']] = [string](Get-SIVulnTargetCloseReason -Reason ([string]$it.Values['CloseReason']) -Map $this.CloseReasons)
+            if ($this.ReasonField -and $it.Why) { $body[$this.ReasonField] = [string]$it.Why }
+            $reqs.Add(@{ Index = $x; Key = ('{0} ({1})' -f $sys, [string]$it.Cve); Method = 'PATCH'; Url = ('/api/now/table/{0}/{1}?sysparm_fields=sys_id' -f $this.Table, $sys); Body = $body })
+        }
+        # a PATCH of an existing record to a fixed value: safe to repeat
+        $sent = $this.SendMany($reqs.ToArray(), $true)
+        foreach ($x in @($sent.Keys)) {
+            $s = $sent[$x]
+            if ($s.Fallback) { $o = $this.Update([string]$items[$x].SysId, $items[$x].Values, [string]$items[$x].Why); $results[$x] = @{ Ok = [bool]$o.Ok; Id = [string]$items[$x].SysId; Error = [string]$o.Error }; continue }
+            $results[$x] = @{ Ok = [bool]$s.Ok; Id = [string]$items[$x].SysId; Error = [string]$s.Error }
+        }
+        $okN = @($results | Where-Object { $_ -and $_.Ok }).Count
+        $first = @($results | Where-Object { $_ -and -not $_.Ok } | Select-Object -First 1)
+        @{ Ok = ($okN -eq $items.Count); Count = $okN; Error = $(if ($first.Count) { [string]$first[0].Error } else { '' }); Results = $results }
+    }
     # #217: record how many complete runs a finding has been absent on a seen asset. A PATCH of two fields of an
     # existing record -- safe to repeat, so the batch may be resent after a timeout.
     $t | Add-Member -MemberType ScriptMethod -Name MarkAbsentMany -Value {
@@ -624,6 +649,20 @@ function Get-SIVulnNotAppliedLine {
     }
     'NOT fully applied: {0} change(s) did not land -- the next run retries them.' -f $e.Count
 }
+function Get-SIVulnReopenPos {
+    <#
+        PURE. One answer row of OpenMany -> its position when the record that holds the key is to be opened again: closed as a
+        duplicate, and the target said plainly that the finding is open on no other record of the asset. Everything else, also
+        "not known", is -1: such a record is left as it is.
+    #>
+    param([AllowNull()]$Row)
+    if ($null -eq $Row) { return -1 }
+    $g = { param([string]$n) $v = if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($n)) { $Row[$n] } } elseif ($Row.PSObject.Properties[$n]) { $Row.$n }; if ($null -eq $v -or $v -is [System.DBNull]) { '' } else { [string]$v } }
+    if (-not (& $g 'Pos') -or -not (& $g 'Existing') -or (& $g 'ExistingState') -ne 'Closed') { return -1 }
+    if ((& $g 'ExistingReason').Trim() -notmatch '^(?i)duplicate(\s*:|$)') { return -1 }
+    if ((& $g 'OpenElsewhere') -notin '0', 'False') { return -1 }
+    [int](& $g 'Pos')
+}
 function ConvertFrom-SIVulnSqlOpenAnswer {
     <#
         PURE. #429 -- the SQL target's OpenMany answer (one row per record: Pos, SysId, Existing, ExistingState, Twin) -> the
@@ -631,7 +670,9 @@ function ConvertFrom-SIVulnSqlOpenAnswer {
         whose key the target already holds is NOT opened twice and says so in plain words with the record that holds it; the
         same finding twice in one call is opened once. An answer without rows (an older database seam) = all opened.
     #>
-    param([AllowEmptyCollection()][object[]]$Answer = @(), [int]$Count = 0)
+    # -Reopened: position -> the answer of the write that opened a record again (closed as a duplicate, nobody else carried the
+    # finding). -Records: what was asked, so a refusal names the asset.
+    param([AllowEmptyCollection()][object[]]$Answer = @(), [int]$Count = 0, [hashtable]$Reopened = @{}, [AllowEmptyCollection()][object[]]$Records = @())
     $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($n)) { $o[$n] } else { $null } } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     # every row, also when the seam answers its rows as ONE array (the default seam's ', $out.ToArray()'): each row was taken
     # for one object without a Pos and the whole answer read as 'all opened' (#1538 review, PS-LIST-1)
@@ -648,9 +689,15 @@ function ConvertFrom-SIVulnSqlOpenAnswer {
         if ($exS -and $thisRun) {
             # #1538 opened by THIS run (a redo of the committed chunk): opened, with its record
             $results[$pos] = @{ Ok = $true; Id = $exS; Existing = $false; Error = '' }; $ok++
+        } elseif ($exS -and $Reopened.ContainsKey($pos)) {
+            $rw = $Reopened[$pos]
+            if ($rw.Ok) { $results[$pos] = @{ Ok = $true; Id = $exS; Existing = $false; Reopened = $true; Error = '' }; $ok++ }
+            else { $results[$pos] = @{ Ok = $false; Id = $exS; Existing = $false; Error = ('record {0} could not be opened again: {1}' -f $exS, [string]$rw.Error) } }
         } elseif ($exS) {
             $st = [string](& $get $r 'ExistingState'); if ($st -eq '' -or (& $get $r 'ExistingState') -is [System.DBNull]) { $st = 'unknown' }
             $results[$pos] = @{ Ok = $false; Id = $exS; Existing = $true; Error = ('already recorded on the target as record {0} ({1}) -- not opened twice' -f $exS, $st) }
+            $an = if ($pos -lt $Records.Count) { [string](& $get $Records[$pos] 'AssetName') } else { '' }
+            if ($an) { $results[$pos].Error += (' (asset {0})' -f $an) }
         } elseif ($twS) {
             $results[$pos] = @{ Ok = $false; Id = ''; Existing = $true; Error = 'the same finding twice in one call -- opened once' }
         } else { $results[$pos] = @{ Ok = $true; Id = [string](& $get $r 'SysId'); Existing = $false; Error = '' }; $ok++ }
@@ -732,7 +779,7 @@ function New-SIVulnTargetSql {
         $sleepFn = if ($Sleep) { $Sleep } else { { param($Seconds) Start-Sleep -Seconds $Seconds } }
         $connectFn = $Connect
         $Invoke = {
-            param([string]$sql, $p, [string]$mode, [string]$rerun)
+            param([string]$sql, $p, [string]$mode, [string]$rerun, [int]$limitSeconds = 0)
             $tok = {
                 param([bool]$Fresh)
                 if ($Fresh -or -not $tokenCache.Token -or [datetime]::UtcNow -ge $tokenCache.Until) {
@@ -755,7 +802,7 @@ function New-SIVulnTargetSql {
             while ($true) {
                 $cn = & $openSql -Server $srv -Database $db -Token $tok -Connect $connect
                 try {
-                    $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 0
+                    $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = $limitSeconds
                     if ($p) { foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue('@' + $k, $(if ($null -eq $p[$k]) { [System.DBNull]::Value } else { $p[$k] })) } }
                     switch ($mode) {
                         # 'rows' is the same read (as in New-SIDataSqlInvoke): unanswered, the statement ran and nothing came back
@@ -866,6 +913,12 @@ function New-SIVulnTargetSql {
         # #639 (7): lean records, and each data row let go as soon as it is converted (on a copy of the list -- never the
         # reader's own array), so the whole table is never held twice
         $buf = [object[]]::new($rows.Count); [Array]::Copy([object[]]$rows, $buf, $rows.Count); $rows = $null
+        # all rows at once in the compiled helper (row by row was a third of a page's time where very many records are read)
+        $fx = $null; if ((Get-Command -Name Get-SIVulnFastType -ErrorAction SilentlyContinue) -and (Get-Command -Name New-SIVulnRowMaker -ErrorAction SilentlyContinue)) { $fx = Get-SIVulnFastType }
+        if ($null -ne $fx) {
+            $recs = $fx::SqlRecords($buf, [string[]]@(Get-SIVulnRecordFieldNames), [string[]]@('Component', 'SubCi', 'OsFamily', 'PatchCycle'), [Func[string[], object]] { param($n) New-SIVulnRowMaker -Names $n -PlanFields })
+            if ($null -ne $recs) { return $recs }
+        }
         $makers = @{}
         for ($i = 0; $i -lt $buf.Length; $i++) {
             $r = $buf[$i]; $buf[$i] = $null
@@ -953,20 +1006,28 @@ SELECT CONVERT(nvarchar(36), @id);
         $fv = $fv -replace 'j\.', 'x.'
         $bc = ''; $bv = ''
         if ($this.HasContractColumns -and $this.SiBatchId) { $bc = ', SiBatchId, LastAction'; $bv = ", @SiBatch, N'new'" }
+        # the same asset, said by any of its names: the CI id is often empty here. A machine of the same name counts as the same one, so a
+        # second record is never opened beside the first; the finding then waits, as before
+        $sameAsset = "(NULLIF(x.CiId, '') IS NOT NULL AND o.CiId = x.CiId) OR (NULLIF(x.AssetName, '') IS NOT NULL AND o.AssetName = x.AssetName)"
+        if ($this.HasFindingColumns) { $sameAsset += " OR (NULLIF(x.AssetId, '') IS NOT NULL AND o.AssetId = x.AssetId)" }
         $sql = @"
 SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @in TABLE (Pos int PRIMARY KEY, SysId uniqueidentifier NOT NULL, CorrelationId nvarchar(400), CiId nvarchar(400), AssetName nvarchar(400), Cve nvarchar(100), Severity nvarchar(30)$fcols,
-                   Existing uniqueidentifier NULL, ExistingState nvarchar(20) NULL, Twin int NULL, ThisRun bit NULL);
+                   Existing uniqueidentifier NULL, ExistingState nvarchar(20) NULL, ExistingReason nvarchar(max) NULL, OpenElsewhere bit NULL, Twin int NULL, ThisRun bit NULL);
 INSERT @in (Pos, SysId, CorrelationId, CiId, AssetName, Cve, Severity$($fc))
 SELECT CAST(a.[key] AS int), NEWID(), j.CorrelationId, j.CiId, j.AssetName, j.Cve, j.Severity$fsel
 FROM OPENJSON(@j) a CROSS APPLY OPENJSON(a.[value]) WITH (CorrelationId nvarchar(400), CiId nvarchar(400), AssetName nvarchar(400), Cve nvarchar(100), Severity nvarchar(30)$fw) j;
-UPDATE x SET Existing = v.SysId, ExistingState = v.State
+UPDATE x SET Existing = v.SysId, ExistingState = v.State, ExistingReason = v.CloseReason
 FROM @in x JOIN vuln.VulnerabilityItem v WITH (UPDLOCK, HOLDLOCK) ON v.Source = @Source AND v.CorrelationId = x.CorrelationId AND v.Cve = x.Cve;
+-- a record closed as a duplicate holds the key: is the finding open on ANOTHER record of the same asset? (asked only for those)
+UPDATE x SET OpenElsewhere = CASE WHEN EXISTS (SELECT 1 FROM vuln.VulnerabilityItem AS o WHERE o.Source = @Source AND o.Cve = x.Cve AND o.State = 'Open' AND o.SysId <> x.Existing
+    AND ($sameAsset)) THEN 1 ELSE 0 END
+FROM @in x WHERE x.Existing IS NOT NULL AND x.ExistingState = 'Closed' AND LOWER(LTRIM(x.ExistingReason)) LIKE N'duplicate%';
 -- #1538 a record THIS run already opened (its Open event carries the run id): the SQL helper ran the chunk again after its
 -- COMMIT (Azure SQL 4083) -- answered as opened, never as "not opened twice"
 UPDATE x SET ThisRun = 1 FROM @in x WHERE x.Existing IS NOT NULL AND @RunId IS NOT NULL
-    AND EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = x.Existing AND e.Action = 'Open' AND e.RunId = @RunId);
+    AND EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = x.Existing AND e.Action IN ('Open', 'Reopen') AND e.RunId = @RunId) AND x.ExistingState = 'Open';
 UPDATE x SET Twin = f.Pos FROM @in x CROSS APPLY (SELECT MIN(y.Pos) AS Pos FROM @in y WHERE y.CorrelationId = x.CorrelationId AND y.Cve = x.Cve) f WHERE f.Pos < x.Pos;
 INSERT vuln.VulnerabilityItem (SysId, CorrelationId, CiId, AssetName, Cve, Severity, State, FirstSeen, LastSeen, Source$fc$bc)
 SELECT x.SysId, x.CorrelationId, NULLIF(x.CiId, ''), NULLIF(x.AssetName, ''), x.Cve, NULLIF(x.Severity, ''), 'Open', SYSUTCDATETIME(), SYSUTCDATETIME(), @Source$fv$bv
@@ -974,7 +1035,7 @@ FROM @in x WHERE x.Existing IS NULL AND x.Twin IS NULL;
 INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
 SELECT x.SysId, 'Open', NULL, 'Open', 'Reported by SecurityInsight', @RunId, @Actor FROM @in x WHERE x.Existing IS NULL AND x.Twin IS NULL;
 COMMIT;
-SELECT x.Pos, CONVERT(nvarchar(36), x.SysId) AS SysId, CONVERT(nvarchar(36), x.Existing) AS Existing, x.ExistingState, x.Twin, x.ThisRun FROM @in x ORDER BY x.Pos;
+SELECT x.Pos, CONVERT(nvarchar(36), x.SysId) AS SysId, CONVERT(nvarchar(36), x.Existing) AS Existing, x.ExistingState, x.ExistingReason, x.OpenElsewhere, x.Twin, x.ThisRun FROM @in x ORDER BY x.Pos;
 "@
         $opt = { param($o, [string]$n) if ($o.PSObject.Properties[$n]) { [string]$o.$n } else { '' } }
         $rows = @($records | ForEach-Object { [pscustomobject]@{ CorrelationId = [string]$_.CorrelationId; CiId = [string]$_.CiId; AssetName = [string]$_.AssetName; Cve = [string]$_.Cve; Severity = [string]$_.Severity
@@ -983,7 +1044,21 @@ SELECT x.Pos, CONVERT(nvarchar(36), x.SysId) AS SysId, CONVERT(nvarchar(36), x.E
         $op = [ordered]@{ j = $json; Source = $this.Source; RunId = $this.RunId; Actor = $this.Actor }; if ($bc) { $op['SiBatch'] = [string]$this.SiBatchId }
         try { $answer = @(& $this.Invoke $sql $op 'reader') }
         catch { return @{ Ok = $false; Count = 0; Error = $_.Exception.Message } }
-        ConvertFrom-SIVulnSqlOpenAnswer -Answer $answer -Count $rows.Count
+        # The key is held by a record that was closed as a DUPLICATE, and the finding is open on no other record of the asset:
+        # nobody carries it any more, so that record is opened again (the write of every other reopen) -- before this it was
+        # refused in every run and the finding never got a ticket.
+        $again = @{}
+        foreach ($a in @($answer | ForEach-Object { $_ })) {
+            $pos = Get-SIVulnReopenPos -Row $a
+            if ($pos -lt 0 -or $pos -ge $rows.Count) { continue }
+            $id = [string]$a.Existing; $was = ([string]$a.ExistingReason).Trim(); $x = $rows[$pos]
+            $vals = @{ State = 'Open'; CloseReason = ''; ClosedAt = ''; LastSeen = [datetime]::UtcNow }
+            if ($this.CountsAbsence) { $vals['AbsentRuns'] = 0; $vals['LastAbsentSnapshot'] = '' }
+            foreach ($n in 'Severity', 'AssetName', 'CiId') { if ([string]$x.$n) { $vals[$n] = [string]$x.$n } }
+            $again[$pos] = $this.Update($id, $vals, ("SecurityInsight still reports this finding on {0} and no other record carries it (it was closed as: {1})" -f $(if ($x.AssetName) { $x.AssetName } else { $x.CorrelationId }), $was))
+            $again[$pos]['Id'] = $id
+        }
+        ConvertFrom-SIVulnSqlOpenAnswer -Answer $answer -Count $rows.Count -Reopened $again -Records $rows
     }
     $t | Add-Member -MemberType ScriptMethod -Name TouchMany -Value {
         param([object[]]$items)   # SysId, Severity
@@ -1019,6 +1094,50 @@ SELECT @@ROWCOUNT;
         $tp = [ordered]@{ j = $json }; if ($ct) { $tp['SiBatch'] = [string]$this.SiBatchId }
         try { $n = & $this.Invoke $sql $tp 'scalar' 'rerun'; @{ Ok = $true; Count = [int]$n; Error = '' } }
         catch { @{ Ok = $false; Count = 0; Error = $_.Exception.Message } }
+    }
+    # CLOSING IN PIECES: what Update does for one record -- the state, the reason, the time and the count, and one Close event with
+    # the state it had and the why -- for a chunk in one transaction, with an answer per record. A record that is not there says
+    # so on its own. When the chunk as a whole did not land, its records go one at a time: one bad record never holds the others.
+    $t | Add-Member -MemberType ScriptMethod -Name CloseMany -Value {
+        param([object[]]$items)   # SysId, Values (State, CloseReason, ClosedAt, AbsentRuns, LastAbsentSnapshot), Why
+        $cnt = if ($this.CountsAbsence) { ', AbsentRuns = COALESCE(x.AbsentRuns, i.AbsentRuns), LastAbsentSnapshot = COALESCE(x.Snapshot, i.LastAbsentSnapshot)' } else { '' }
+        $ct = if ($this.HasContractColumns -and $this.SiBatchId) { ', LastAction = NULL, SiBatchId = @SiBatch' } else { '' }
+        $sql = @"
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @in TABLE (Pos int PRIMARY KEY, SysId uniqueidentifier NOT NULL, CloseReason nvarchar(max) NULL, ClosedAt datetime2(7) NULL, AbsentRuns int NULL, Snapshot datetime2(7) NULL, Why nvarchar(max) NULL, WasState nvarchar(20) NULL, Found bit NOT NULL DEFAULT 0, Twin bit NOT NULL DEFAULT 0);
+INSERT @in (Pos, SysId, CloseReason, ClosedAt, AbsentRuns, Snapshot, Why)
+SELECT CAST(a.[key] AS int), j.SysId, NULLIF(j.CloseReason, ''), CONVERT(datetime2(7), NULLIF(j.ClosedAt, ''), 126), j.AbsentRuns, CONVERT(datetime2(7), NULLIF(j.Snapshot, ''), 126), NULLIF(j.Why, '')
+FROM OPENJSON(@j) a CROSS APPLY OPENJSON(a.[value]) WITH (SysId uniqueidentifier, CloseReason nvarchar(max), ClosedAt nvarchar(40), AbsentRuns int, Snapshot nvarchar(40), Why nvarchar(max)) j;
+UPDATE x SET WasState = i.State, Found = 1 FROM @in x JOIN vuln.VulnerabilityItem i WITH (UPDLOCK) ON i.SysId = x.SysId;
+UPDATE x SET Twin = 1 FROM @in x WHERE EXISTS (SELECT 1 FROM @in y WHERE y.SysId = x.SysId AND y.Pos < x.Pos);
+UPDATE i SET State = 'Closed', CloseReason = x.CloseReason, ClosedAt = x.ClosedAt$cnt$ct, UpdatedAt = SYSUTCDATETIME()
+FROM vuln.VulnerabilityItem i JOIN @in x ON x.SysId = i.SysId WHERE x.Twin = 0;
+INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
+SELECT x.SysId, 'Close', x.WasState, 'Closed', x.Why, @RunId, @Actor FROM @in x
+WHERE x.Found = 1 AND x.Twin = 0
+  AND NOT (x.WasState = 'Closed' AND EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = x.SysId AND e.Action = 'Close' AND e.ToState = 'Closed' AND e.RunId = @RunId));
+COMMIT;
+SELECT x.Pos, CAST(x.Found AS int) AS Found FROM @in x ORDER BY x.Pos;
+"@
+        $utcSeen = @{}   # one closing time and one snapshot for all of them: each is read once
+        $utcOne = { param($v) if ("$v") { ([datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal')).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [Globalization.CultureInfo]::InvariantCulture) } else { '' } }
+        foreach ($it in $items) { foreach ($v in $it.Values['ClosedAt'], $it.Values['LastAbsentSnapshot']) { if (-not $utcSeen.ContainsKey("$v")) { $utcSeen["$v"] = & $utcOne $v } } }
+        $rows = @($items | ForEach-Object { [pscustomobject]@{ SysId = [string]$_.SysId; CloseReason = [string]$_.Values['CloseReason']; ClosedAt = $utcSeen["$($_.Values['ClosedAt'])"]
+                                                               AbsentRuns = $(if ($_.Values.ContainsKey('AbsentRuns')) { [int]$_.Values['AbsentRuns'] } else { $null }); Snapshot = $utcSeen["$($_.Values['LastAbsentSnapshot'])"]; Why = [string]$_.Why } })
+        $results = New-Object object[] ($items.Count)
+        $op = [ordered]@{ j = (ConvertTo-Json -InputObject @($rows) -Compress -Depth 3); RunId = $this.RunId; Actor = $this.Actor }; if ($ct) { $op['SiBatch'] = [string]$this.SiBatchId }
+        try {
+            foreach ($r in @(& $this.Invoke $sql $op 'reader' | ForEach-Object { $_ })) {
+                if ($null -eq $r) { continue }
+                $pos = [int]$r.Pos; if ($pos -lt 0 -or $pos -ge $items.Count) { continue }
+                $results[$pos] = if ([int]$r.Found -eq 1) { @{ Ok = $true; Error = '' } } else { @{ Ok = $false; Error = 'no such vulnerability record' } }
+            }
+        } catch { $results = New-Object object[] ($items.Count) }
+        for ($x = 0; $x -lt $items.Count; $x++) { if ($null -eq $results[$x]) { $results[$x] = $this.Update([string]$items[$x].SysId, $items[$x].Values, [string]$items[$x].Why) } }
+        $okN = @($results | Where-Object { $_ -and $_.Ok }).Count
+        $first = @($results | Where-Object { $_ -and -not $_.Ok } | Select-Object -First 1)
+        @{ Ok = ($okN -eq $items.Count); Count = $okN; Error = $(if ($first.Count) { [string]$first[0].Error } else { '' }); Results = $results }
     }
     # #217: the absence count, set-based. Not a state change, so no event row (the close that follows is one).
     $t | Add-Member -MemberType ScriptMethod -Name MarkAbsentMany -Value {
@@ -1172,6 +1291,45 @@ FROM vuln.SyncRun AS s WHERE s.SiBatchId = @BatchId;
 '@.Replace('{CLEARED}', (Get-SIVulnSqlClearedSql))
 }
 
+function Get-SIVulnSqlOwnChangesSql {
+    <#
+        WHAT SOMEBODY AT THE CUSTOMER CHANGED IN THE TABLE ITSELF, written into the history before the run changes anything: a
+        record whose state is not the state its last event left was closed or opened outside SecurityInsight. One event per
+        record, without a run (RunId NULL = not SecurityInsight), with the reason that stands in the record. The table does not
+        say who it was, and the event says that; no trigger on the customer's table (a tool that writes with OUTPUT is refused
+        by SQL Server on a table with one). A record without any event is left alone. Answers Found.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('vuln.VulnerabilityEvent') IS NULL OR OBJECT_ID('vuln.VulnerabilityItem') IS NULL BEGIN SELECT CAST(0 AS int) AS Found; RETURN; END;
+-- first which records differ, from two indexes that hold all it needs (IX_VulnerabilityEvent_At, IX_VulnerabilityItem_StateCve):
+-- read in one go each. Looking up every record's last event one by one took more than the two minutes on a cold database
+IF OBJECT_ID('tempdb..#own') IS NOT NULL DROP TABLE #own;
+SELECT l.SysId, l.ToState, l.[At] INTO #own
+FROM (SELECT SysId, ToState, [At], ROW_NUMBER() OVER (PARTITION BY SysId ORDER BY EventId DESC) AS Nr FROM vuln.VulnerabilityEvent WHERE ToState IS NOT NULL) AS l
+JOIN vuln.VulnerabilityItem AS s ON s.SysId = l.SysId
+WHERE l.Nr = 1 AND s.State IN (N'Open', N'Closed') AND l.ToState <> s.State;
+INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor, [At])
+SELECT i.SysId, CASE WHEN i.State = N'Closed' THEN N'EngineerClose' ELSE N'Reopen' END, e.ToState, i.State,
+       CASE WHEN i.State = N'Closed' THEN LEFT(NULLIF(i.CloseReason, N''), 400) END, NULL, N'Not SecurityInsight: changed in the table itself, by whom is not known',
+       CASE WHEN i.State = N'Closed' AND i.ClosedAt >= e.[At] AND i.ClosedAt <= SYSUTCDATETIME() THEN i.ClosedAt ELSE SYSUTCDATETIME() END
+FROM #own AS e JOIN vuln.VulnerabilityItem AS i ON i.SysId = e.SysId
+WHERE i.State IN (N'Open', N'Closed') AND e.ToState <> i.State;
+SELECT CAST(@@ROWCOUNT AS int) AS Found;
+'@
+}
+
+function Add-SIVulnSqlOwnChanges {
+    <# Runs Get-SIVulnSqlOwnChangesSql before a run changes anything (-Target: New-SIVulnTargetSql). A second time in one run finds nothing. Never throws. #>
+    param([Parameter(Mandatory)]$Target, [scriptblock]$Log)
+    # what was changed in the table itself since the last run goes into the history first (never a reason to stop the run).
+    # At most 2 minutes and once: it is all written or none of it, and what is left goes on the next run
+    try {
+        $own = 0; foreach ($r in @(& $Target.Invoke (Get-SIVulnSqlOwnChangesSql) @{} 'reader' '' 120 | ForEach-Object { $_ })) { if ($r -is [System.Collections.IDictionary] -and $r.Contains('Found')) { $own = [int]$r['Found'] } elseif ($r -and $r.PSObject.Properties['Found']) { $own = [int]$r.Found } }
+        if ($own -gt 0 -and $Log) { & $Log 'INFO' ('{0} record(s) were closed or opened outside SecurityInsight since the last run -- now in the history too' -f $own) }
+    } catch { if ($Log) { & $Log 'WARN' ('what was changed outside SecurityInsight could not be written into the history: {0}' -f $_.Exception.Message) } }
+}
+
 function Start-SIVulnSqlBatch {
     <# The writing row of a SQL connector's run (-Target: New-SIVulnTargetSql). Returns the batch id, '' when not recorded. Never throws. #>
     param([Parameter(Mandatory)]$Target, [Parameter(Mandatory)][string]$Connector, [string]$SolutionVersion = '', [string]$Mode = 'live', [scriptblock]$Log)
@@ -1182,6 +1340,7 @@ function Start-SIVulnSqlBatch {
         if ($n -gt 0 -and $Log) { & $Log 'WARN' ('{0} earlier run(s) of {1} never ended (still writing) -- ended as failed' -f $n, $Connector) }
         # every write of the run from here on stamps the batch id (the batch row exists first: a reader never meets an id it cannot look up)
         if ($Target.PSObject.Properties['SiBatchId']) { $Target.SiBatchId = $bid } else { $Target | Add-Member -NotePropertyName SiBatchId -NotePropertyValue $bid -Force }
+        Add-SIVulnSqlOwnChanges -Target $Target -Log $Log
         return $bid
     } catch { if ($Log) { & $Log 'WARN' ('the run''s batch row (vuln.SyncRun) could not be written: {0}' -f $_.Exception.Message) }; return '' }
 }

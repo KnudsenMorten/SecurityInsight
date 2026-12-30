@@ -20,7 +20,9 @@
       * cfg.SupportGrantOpen    adds the role of the granted level (setup = db_owner, troubleshoot = db_datareader; ALWAYS
                                 the lower of the asked and the consented level) to the Support app's OWN user -- the SID
                                 comes from cfg.SupportConsent, never from a parameter -- with maxUntil at most 8 h ahead.
-                                A new open extends the open markers.
+                                A new open extends the open marker of the SAME role only: a session for looking never makes
+                                the full rights of an earlier one longer (cfg.TR_SupportGrant_OwnEnd holds the same line
+                                where an earlier release's signed procedure is still in place).
       * cfg.SupportGrantClose   removes what the open markers added (PreExisting = 0) and NOTHING ELSE: never removes a user,
                                 never the read-only role si_support_read, never another principal. The Support app's open
                                 sessions are ended (best effort).
@@ -48,16 +50,22 @@ $script:SISupportGrant = [ordered]@{
     Marker       = 'si-support-grant v1'
     # a support session is at most this long (framework rule, owner 2026-11-04): the open procedure and the job both refuse more
     MaxHours     = 8
+    # the number of this release's procedure texts, answered by cfg.SupportGrantStatus (raise it when a text changes and its
+    # earlier hash goes into Earlier): an install that answers a lower one, or none, still has an earlier release's procedures
+    TextNo       = 2
     # the SHA-256 (as the sign step computes it) of each procedure text an EARLIER release created -- exactly these, nothing
     # else: the admin steps drop such a procedure and create it again from this release's text, then sign it. A text that
     # is neither this release's nor listed here (changed by hand) is never dropped; the sign step refuses it.
     Earlier      = [ordered]@{
         # the open procedure as released 2026-11-01..2026-11-05: a session of up to 24 hours
         # ... and as released up to 3.1.81: the consent read BEFORE the lock (#1547, the race with a consent removal)
-        Open   = @('0x7EDB463124FA33DA4FA52CB12B19D7BA1B66ED4CF10A18492740A685DAE18C85', '0x364D1716AA143505A51DCE64AB82C3402B3F08C2C0365850EE1555B860FED942')
+        # ... and as released up to 3.1.130: a later open lengthened every open role, also the one of another level
+        Open   = @('0x7EDB463124FA33DA4FA52CB12B19D7BA1B66ED4CF10A18492740A685DAE18C85', '0x364D1716AA143505A51DCE64AB82C3402B3F08C2C0365850EE1555B860FED942',
+                   '0xA98E626EDE68135C26BEF163F2DF334CAB69858663F06C738CED6F490037C4D2')
         # the status procedure as released up to 3.1.81: the Support app found only through the consent row (#1547: at Read
         # only it read the read-only user as not there)
-        Status = @('0xADA573CF1D1EE233A083BAE42D035D7E5D42C40AF2AE5FA9D0D28DC6723DE734')
+        # ... and as released up to 3.1.130: the end shown was the last end of any role, not the end of the level shown
+        Status = @('0xADA573CF1D1EE233A083BAE42D035D7E5D42C40AF2AE5FA9D0D28DC6723DE734', '0x8D89715C1B70A56316F1BECA25FCEB3840AF73EC95F29B3E82E6AD058A1CA1F3')
     }
     SignerPrefix = 'si_support_signer'
     ReadRole     = 'si_support_read'
@@ -122,11 +130,11 @@ BEGIN
     IF @app IS NULL THROW 51803, N'no consent: the customer has not granted the Invardia Support app access here (Grant-SISupportAccess)', 1;
     SET @sid = CONVERT(varbinary(16), @app);
     SELECT TOP (1) @uid = principal_id, @user = name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND $user;
-    IF @uid IS NULL THROW 51804, N'the Invardia Support app has no database user here -- Install-SISupportGrantProcedure makes it', 1;
+    IF @uid IS NULL THROW 51804, N'the Invardia Support app the customer agreed to has no database user here -- the customer agrees again (Grant-SISupportAccess), which also makes the user', 1;
     SET @granted = CASE WHEN @Level = N'setup' AND @consent = N'setup' THEN N'setup' ELSE N'troubleshoot' END;
     SET @role = CASE @granted WHEN N'setup' THEN N'db_owner' ELSE N'db_datareader' END;
-    -- a new open extends what is open
-    UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND ExpiresUtc < @until;
+    -- a new open extends what is open of ITS OWN role: another level keeps the end it was given
+    UPDATE cfg.SupportJitMarker SET ExpiresUtc = @until WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid AND ExpiresUtc < @until;
     IF (NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid))
     BEGIN
         SET @pre = CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(@role)) THEN 1 ELSE 0 END;
@@ -138,7 +146,7 @@ BEGIN
     COMMIT TRANSACTION;
     -- THE READ-BACK, from the catalog (never from the request)
     SELECT DB_NAME() AS [Database], @granted AS LevelGranted, @role AS RoleName,
-           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL), 126) + N'Z' AS UntilUtc,
+           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = @role AND Sid = @sid), 126) + N'Z' AS UntilUtc,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(@role)) THEN 1 ELSE 0 END AS RoleHeld,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'$rr')) THEN 1 ELSE 0 END AS ReadOnlyHeld;
 END
@@ -245,10 +253,13 @@ BEGIN
            CASE WHEN @uid IS NULL THEN 0 ELSE 1 END AS UserPresent,
            CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'$rr')) THEN 1 ELSE 0 END AS ReadOnlyHeld,
            (SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL) AS JitOpen,
-           CONVERT(nvarchar(19), (SELECT MAX(ExpiresUtc) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL), 126) + N'Z' AS JitUntilUtc,
+           -- the end of the level named beside it (the full rights first), never the later end of another level
+           CONVERT(nvarchar(19), (SELECT TOP (1) ExpiresUtc FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL ORDER BY CASE WHEN RoleName = N'db_owner' THEN 0 ELSE 1 END, ExpiresUtc DESC), 126) + N'Z' AS JitUntilUtc,
            CASE WHEN EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = N'db_owner') THEN N'setup'
                 WHEN EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL) THEN N'troubleshoot' ELSE NULL END AS JitLevel,
            (SELECT COUNT(*) FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND ExpiresUtc <= @now) AS JitOverdue,
+           -- the number of these procedures' text: an answer without it is an earlier release's (Get-SISupportGrantProcedureState)
+           $([int]$script:SISupportGrant.TextNo) AS TextNo,
            CASE WHEN @uid IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.member_principal_id = @uid AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner'))
                  AND NOT EXISTS (SELECT 1 FROM cfg.SupportJitMarker WHERE ClosedUtc IS NULL AND RoleName = N'db_owner' AND PreExisting = 0) THEN 1 ELSE 0 END AS StandingOwner;
 END
@@ -350,6 +361,22 @@ BEGIN
     IF (ISNULL(IS_ROLEMEMBER(N''si_updater''), 0) = 1 OR ISNULL(IS_ROLEMEMBER(N''db_ddladmin''), 0) = 1)
        AND NOT EXISTS (SELECT 1 FROM inserted WHERE Source <> N''customer'' OR ConsentedBy <> N''Invardia portal'') RETURN;
     THROW 51806, N''cfg.SupportConsent: the consent is written by the customer admin (Grant-SISupportAccess) only'', 1;
+END');
+"@)
+    $b.Add(@"
+-- each level keeps the end it was given. The open procedure of releases up to 3.1.130 lengthened EVERY open role with a new
+-- open, and it stays signed in an existing install until an admin renews it: this trigger, which comes with the update, puts a
+-- role back to the last end that was asked for ITS OWN level since it was opened. It only ever makes an end earlier.
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportGrant_OwnEnd ON cfg.SupportGrant AFTER INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted WHERE Action = N''open'')) RETURN;
+    UPDATE m SET ExpiresUtc = g.LastUntil
+      FROM cfg.SupportJitMarker AS m
+     CROSS APPLY (SELECT MAX(s.MaxUntilUtc) AS LastUntil FROM cfg.SupportGrant AS s
+                   WHERE s.Action = N''open'' AND s.AtUtc >= m.AddedUtc
+                     AND s.LevelGranted = CASE m.RoleName WHEN N''db_owner'' THEN N''setup'' ELSE N''troubleshoot'' END) AS g
+     WHERE m.ClosedUtc IS NULL AND g.LastUntil < m.ExpiresUtc;
 END');
 "@)
     foreach ($n in 'Open', 'Close', 'Sweep', 'Status') {

@@ -12,6 +12,8 @@ not edit configuration files.
 - **Cards.** Each category has one card per topic. A card has a title, one sentence about what it controls, its
   fields, and one **Save** button.
 - **Find a setting.** Type a name or any word to filter the cards as you type.
+- **Pick from a list.** A setting with fixed choices, such as time zone, region, update ring and sign-in method, is a
+  list you can search, here and in *Get Started*. A value you set before is kept.
 - **Advanced settings** are folded away. Open them per category, or use *Show every advanced setting*.
 - **(i)** next to a field opens the details: what it does, when to change it, the default, and its internal name.
 - A field you changed carries a dot, and *Reset to default* puts the shipped value back.
@@ -30,8 +32,8 @@ reload.
 A change applies from the next run. Every change is recorded with your name and the value before and after
 (*Operations > Audit trail*).
 
-**Mail addresses** are entered as chips: type an address and press Enter, comma or semicolon. Something that is not an
-address is refused. Press x on a chip to remove it.
+**People and mail addresses.** Type a name to search for the person and pick them from the list, or type an address
+and press Enter. Something that is not an address is refused. Press x to remove an entry.
 
 **Secrets** are never stored on this page. Where a setting needs a password or key, you enter the *name* of the secret
 in the install's Key Vault. The jobs read the secret at run time with their own identity.
@@ -79,7 +81,7 @@ The settings on this card:
 | Automatic licence request | On | Every day the updater job checks the licence. When there is none, it ends within 30 days, or it is in grace, the job asks Invardia for one, checks it and installs it. The result is written to the audit trail and mailed to you. |
 | Licence contact e-mail | Not set | The address Invardia may use about a licence request. |
 | Pro updates from Invardia | On | Twice a day (18:30 and 08:30) the updater job asks Invardia for the release approved for this installation's ring, checks its signature and contents, and applies it. If anything fails, the previous version is restored. A release that needs a manual step first is held and shown here. Off = no feature release and no template pack is installed. Security releases from Invardia are installed also when this is off; a security release brings everything released before it, also features that were held back. A hold, a release that needs a manual step and a stopped updater always win. Microsoft's security images are not part of this switch: they install in any case. Update rings 0 and 1 get no release marked as a security release, so an install there gets nothing while this is off. |
-| Update ring | Not set | Only corrects the ring the header shows. Which ring an installation receives releases on is decided by the update service. |
+| Update ring | Not set | Pro: Invardia has your installation's ring on record, and the updater follows that ring. The ring set here is used by the Community edition only; ask Invardia to change the ring of a Pro installation. Running the install again keeps the ring on record. Community: the ring your installation takes releases from, 2 or 3. |
 | Invardia support link | On | Sends SecurityInsight's health and run results to Invardia support, so support can see problems and updates can roll out: the install's health and one short report per engine run (which engine, whether it ended ok, with warnings or failed, how long it took, and the kind of error). Pro reports are identified by the install's key; secrets are removed before anything is sent. A report that cannot be delivered never fails or slows a run, and is retried next cycle. Off stops ALL reports to Invardia support: health, run results and what update rollout relies on. When you switch it off, Invardia is told once that reports are off for this installation; no reports are sent after that. |
 
 Only a **SuperAdmin** can change the licence settings.

@@ -72,12 +72,20 @@ function ConvertTo-SICanonicalJson {
     if ($null -eq $Value) { return 'null' }
     if ($Value -is [string]) { return (ConvertTo-Json -InputObject $Value -Compress) }
     if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
-    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) {
-        return ([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}', $Value))
+    # every value type before the object test: a date or a number that came through a pipe answers $true to
+    # -is [pscustomobject] as well, and was then written as its properties
+    if ($Value -is [System.ValueType]) {
+        $base = $Value.PSObject.BaseObject
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        if ($base -is [datetime] -or $base -is [System.DateTimeOffset]) { return (ConvertTo-Json -InputObject ($base.ToString('o', $inv)) -Compress) }
+        if ($base -isnot [enum] -and "$($base.GetType().FullName)" -cin 'System.Int32', 'System.Int64', 'System.Double', 'System.Decimal', 'System.Int16', 'System.Byte', 'System.SByte', 'System.UInt16', 'System.UInt32', 'System.UInt64', 'System.Single', 'System.Numerics.BigInteger') {
+            return ([string]::Format($inv, '{0}', $base))
+        }
+        return (ConvertTo-Json -InputObject ([string]$base) -Compress)
     }
     $map = $null
     if ($Value -is [System.Collections.IDictionary]) { $map = @{}; foreach ($k in $Value.get_Keys()) { $map[[string]$k] = $Value[$k] } }
-    elseif ($Value -is [pscustomobject]) { $map = @{}; foreach ($p in $Value.PSObject.Properties) { $map[$p.Name] = $p.Value } }
+    elseif ($Value -is [pscustomobject] -and $Value -isnot [System.Collections.IEnumerable]) { $map = @{}; foreach ($p in $Value.PSObject.Properties) { $map[$p.Name] = $p.Value } }
     if ($null -ne $map) {
         # an explicit ordinal sort -- never Sort-Object over nested arrays, whose @() wrapping differs on PS 5.1
         $keys = [string[]]@($map.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)

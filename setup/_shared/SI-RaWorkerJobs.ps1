@@ -341,6 +341,8 @@ function Invoke-SIRaWorkerJobs {
                 }
                 if ($regPwRef -and -not $regPassword -and -not [string](Get-SIKedaConvertProp $reg @('identity'))) { & $fail 'the registry password of the Risk Analysis job could not be read'; continue }
                 $spec = Get-SIRaWorkerJobSpec -Producer $prod -Plan $row -ResourceGroup $ResourceGroup -SecretArgs $secretArgs -RegistryPassword $regPassword -MaxExecutions $max
+                $empty = @(Get-SINewJobSecretsWithoutValue -Body $spec.Body)
+                if ($empty.Count) { & $fail ('Azure gave no value for the secret {0} of {1} -- a job is never made with an empty secret; check that the secret has a value on that job and that the updater may read it' -f ($empty -join ', '), $row.Producer); continue }
                 # (3) the work queue, through ARM, read back (SI #1268: the resource group's Contributor covers it -- no storage
                 #     data-plane role); the producer creates it on its first run as well
                 $q = New-SIKedaConvertQueue -Call $call -StorageAccountId $stgId -QueueName $spec.QueueName

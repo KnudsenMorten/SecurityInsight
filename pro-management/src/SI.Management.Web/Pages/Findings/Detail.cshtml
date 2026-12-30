@@ -116,7 +116,7 @@
                     }
                     </tbody>
                 </table>
-                <p class="hint" data-utc>Linked by @l.LinkedBy@(l.LinkedAt is { } la ? ", " + Fmt.Time(la) : ""): @l.Reason · @l.Id · in force from the next Risk Analysis run after it was made</p>
+                <p class="hint" data-utc>Linked by @l.LinkedBy@(l.LinkedAt is { } la ? ", " + Fmt.When(la) : ""): @l.Reason · @l.Id · in force from the next Risk Analysis run after it was made</p>
                 @if (isAdmin)
                 {
                     <form method="post" asp-page-handler="Unlink" class="stack" data-unlink>
@@ -130,7 +130,7 @@
         @if (undone.Count > 0)
         {
             <details class="more" data-links-history><summary>Undone links (@undone.Count)</summary>
-                <ul>@foreach (var l in undone) { <li data-link-undone="@l.Id">@string.Join(", ", l.Members.Select(m => m.Id)) into @l.CanonicalId -- linked by @l.LinkedBy@(l.LinkedAt is { } a ? " " + Fmt.Time(a) : "") (@l.Reason); undone by @l.UnlinkedBy@(l.UnlinkedAt is { } u ? " " + Fmt.Time(u) : "") (@l.UnlinkReason)</li> }</ul>
+                <ul>@foreach (var l in undone) { <li data-link-undone="@l.Id" data-utc>@string.Join(", ", l.Members.Select(m => m.Id)) into @l.CanonicalId -- linked by @l.LinkedBy@(l.LinkedAt is { } a ? " " + Fmt.When(a) : "") (@l.Reason); undone by @l.UnlinkedBy@(l.UnlinkedAt is { } u ? " " + Fmt.When(u) : "") (@l.UnlinkReason)</li> }</ul>
             </details>
         }
         @if (isAdmin && active.Count == 0 && Model.LinkOwner is not null)

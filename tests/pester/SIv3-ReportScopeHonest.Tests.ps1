@@ -99,6 +99,8 @@ Describe 'a null tier is handled as the tier it later gets' {
             foreach ($m in [regex]::Matches($own, 'CriticalityTierLevel\s*=\s*case\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)')) {
                 $default = [regex]::Match(($m.Value -replace '\s+', ' '), ',\s*("[^"]*")\s*\)$').Groups[1].Value
                 if ([string]$r.ReportName -like 'Attack_Paths*') {
+                    # the end of the path: a tier that is not known is blank, never the last answer of the list
+                    if ($m.Value -match 'TargetCriticalityTier\b') { ($m.Value -replace '\s+', ' ') | Should -Match 'case\(\s*isnull\(TargetCriticalityTier\), "",' -Because $r.ReportName }
                     $default | Should -BeIn @('""', '"Low - tier 3"') -Because ("{0}: a row without a tier keeps a label the scope filter keeps" -f $r.ReportName)
                 } else {
                     $default | Should -Be '""' -Because ("{0}: a row without a tier is labelled blank (Unknown), never Low - tier 3" -f $r.ReportName)

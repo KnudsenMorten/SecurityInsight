@@ -24,6 +24,7 @@
 #>
 
 # decided at discovery (as SIv3-CiBuildSql): the SQL Describe below is skipped -- and says so -- where no local SQL Server runs
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 # Risk Analysis' SQL path is core (both editions); the SQL block also builds the database from the data schema and checks
 # the data sync's side (adopting what RA wrote) -- both Pro files, so that block runs only where Test-Path finds them

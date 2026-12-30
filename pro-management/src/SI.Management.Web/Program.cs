@@ -154,6 +154,11 @@ builder.Services.AddRateLimiter(o =>
 // #990: a person whose view is limited to some departments reaches only the pages that apply that limit (Auth/DepartmentScopePageFilter.cs)
 builder.Services.AddSingleton<DepartmentScopePageFilter>();
 
+// a list with very many ticks is answered by the page (which says how many it takes), never by an empty error of the server
+const int maxFormValues = 10_000;
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.ValueCountLimit = maxFormValues);
+builder.Services.Configure<Microsoft.AspNetCore.Mvc.MvcOptions>(o => o.MaxModelBindingCollectionSize = maxFormValues);
+
 builder.Services.AddRazorPages(o =>
 {
     // Admin for the whole folder -- except the audit trail (#260), which a Delegated user may open for their scope
@@ -171,8 +176,6 @@ builder.Services.AddRazorPages(o =>
             m.EndpointMetadata.Add(new AuthorizeAttribute(Policies.Admin));
     });
     o.Conventions.AuthorizePage("/Admin/History", Policies.Change);
-    // #822: "Set value" of a secret -- SuperAdmin only (the handler checks it again)
-    o.Conventions.AuthorizePage("/Admin/Secrets/Set", Policies.SuperAdmin);
     // #277: the Guards view (Operations > Guards (safety checks)) -- readers may see what the safety checks held
     o.Conventions.AuthorizePage("/Admin/Guards", Policies.Management);
     // the verification service's data-collection gaps (Operations > Verification): readers see them; deciding is Admin (the handlers check it)
@@ -189,12 +192,8 @@ builder.Services.AddRazorPages(o =>
     o.Conventions.AuthorizePage("/Admin/QuerySplitting", Policies.Management);
     // #641: every report of a Risk Analysis run with its verdict -- readers may view it (the run's report to Invardia links here)
     o.Conventions.AuthorizePage("/Admin/RunHealth/Reports", Policies.Management);
-    // role and scope assignment: SuperAdmin (on top of the folder's Admin)
-    o.Conventions.AuthorizePage("/Admin/Access", Policies.SuperAdmin);
-    // OPEN-04: the signed-request state and the SuperAdmin's signed adoption of the recorded configuration
-    o.Conventions.AuthorizePage("/Admin/SignedRequests", Policies.SuperAdmin);
-    // the guided mail setup (Exchange RBAC for Applications / SMTP relay): SuperAdmin
-    o.Conventions.AuthorizePage("/Admin/Settings/MailSetup", Policies.SuperAdmin);
+    // the pages of a SuperAdmin (on top of their folder's policy): one list, that the refusal page reads too
+    foreach (var page in Policies.SuperAdminPages) o.Conventions.AuthorizePage(page, Policies.SuperAdmin);
     o.Conventions.AuthorizeFolder("/Changes", Policies.Change);
     o.Conventions.AuthorizeFolder("/Management", Policies.Management);
     o.Conventions.AuthorizeFolder("/Findings", Policies.Management);
@@ -238,10 +237,6 @@ builder.Services.AddRazorPages(o =>
     o.Conventions.AuthorizeFolder("/Rules", Policies.Management);
     o.Conventions.AuthorizeFolder("/AssetTagging", Policies.Management);
     o.Conventions.AuthorizeFolder("/SchemaOverlay", Policies.Management);
-    // #1381 (owner 2026-11-25: "hide it if it is not relevant to customers"): the schema overlays (list + editor) are for a
-    // SuperAdmin only -- no menu item; New context available, in the same folder, stays a reader's page
-    o.Conventions.AuthorizePage("/SchemaOverlay/Index", Policies.SuperAdmin);
-    o.Conventions.AuthorizePage("/SchemaOverlay/Edit", Policies.SuperAdmin);
     // #252 exemptions: Admin or Viewer request; who may decide or review is checked per domain by ExemptionWorkflow
     o.Conventions.AuthorizeFolder("/Exemptions", Policies.Management);
     o.Conventions.AuthorizePage("/Chat", Policies.Management);
@@ -508,6 +503,7 @@ builder.Services.AddSingleton<SI.Management.Web.Licensing.IProLicence, SI.Manage
 // LICENCE-DIMENSION: Pro Business / Pro Enterprise and the devices a Business licence covers (header, banner, Licence card)
 builder.Services.AddSingleton<ILicenceUsageSource, LicenceUsageReader>();
 builder.Services.AddSingleton<UpdateStateReader>();
+builder.Services.AddSingleton<SI.Management.Web.Settings.MailNotSentStore>();
 // CR3 (#657): the components of the installed code, Testing / Stable (cfg.ReleaseScope; Settings > Updates)
 builder.Services.AddSingleton<ReleaseComponentsReader>();
 // 3.1.121: why the clean-up's rebuild of the findings table waits (sidata.PartitionMove, read only; Settings > Updates)
@@ -664,6 +660,7 @@ if (AzureSqlExecutor.IsConfigured(estate))
             sp.GetRequiredService<ISqlExecutor>())));
 }
 else builder.Services.AddSingleton<IJobsClient, NotConfiguredJobsClient>();
+builder.Services.AddSingleton<StartsUnderWay>();      // one click, one start: what was asked for and has not shown itself yet
 // #269: the daily job flow's definition + run records (cfg.JobFlow / cfg.FlowRun / cfg.FlowStepRun)
 builder.Services.AddSingleton<IFlowStore, SqlFlowStore>();
 // #636: is the Risk Analysis Summary step on? (the executive view, the wall board, the management summary, Risks > Summary)
@@ -778,6 +775,8 @@ SI.Management.Web.Links.ScriptDocLinkExtensions.UseScriptDocLinks(app);
 // Numbers on screen in the viewer's regional format (their own choice, the installation default, else Accept-Language;
 // en-US fallback) -- display only, see DisplayCulture.
 app.UseRequestLocalization(SI.Management.Web.Pages.DisplayCulture.Options());
+// an address or id that does not exist, opened in a browser: the product's own page, status 404 (before routing: it runs the rest again)
+app.Use((ctx, next) => SI.Management.Web.Navigation.NotFoundPage.Middleware(ctx, () => next()));
 app.UseRouting();
 // CR7 Option A: inside the link area only the endpoints a link session may reach at all (Auth/LinkArea.cs)
 if (linkArea) LinkArea.UseLinkAreaEndpointGate(app);

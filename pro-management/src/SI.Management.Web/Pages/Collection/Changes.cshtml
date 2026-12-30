@@ -41,7 +41,7 @@
     <div class="stat-row" data-change-summary>
         @foreach (var (what, label) in new[] { ("findings", "findings"), ("assets", "assets (CIs)") })
         {
-            @foreach (var k in new[] { "new", "gone", "changed" })
+            @foreach (var k in what == "findings" ? SI.Management.Web.Pages.Collection.ChangesModel.Listed : new[] { "new", "gone", "changed" })
             {
                 <div class="stat" data-what="@what" data-change="@k" title="@SI.Management.Web.Pages.Collection.ChangeWording.Tooltip(k, asset: what == "assets")"><div class="n">@Fmt.Int(Model.Count(what, k))</div><div class="l">@label @SI.Management.Web.Pages.Collection.ChangesModel.SummaryWord(k)</div></div>
             }

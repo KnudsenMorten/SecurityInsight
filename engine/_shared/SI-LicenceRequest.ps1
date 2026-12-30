@@ -340,7 +340,9 @@ function ConvertTo-SILicenceSummaryJson {
         (NVARCHAR(400)): what Get-SILicense verified offline (signature, dates) plus whether it names this tenant. Never
         the licence text or its signature -- the web app shows these facts and reads no secret.
           status      Valid | Grace | Expired | NotYetValid | Invalid | Missing (the verifier's word)
-          tenantOk    true = bound to this tenant or to none; false = bound to others; null = this tenant is not proven
+          tenantOk    true = bound to this tenant; false = bound to others or to none; null = this tenant is not proven -- then a good
+                      licence is recorded as Invalid with that reason: the jobs do not run on it (Test-SIFeatureAvailable), so the
+                      pages are not open on it either
           limits      only for Pro Business: the signed limits ({ "devices": 250 }); absent = Pro Enterprise
     #>
     param([AllowNull()]$License, [AllowNull()][string]$TenantId, [Parameter(Mandatory)][datetime]$NowUtc)
@@ -350,8 +352,10 @@ function ConvertTo-SILicenceSummaryJson {
     if ($st -notin @('Valid', 'Grace', 'Expired', 'NotYetValid', 'Invalid', 'Missing')) { $st = 'Invalid' }
     $ids = @(if ($License) { @($License.TenantIds) | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() } })
     $tenantOk = $null
-    if ($ids.Count -eq 0) { $tenantOk = $true }
+    if ($ids.Count -eq 0) { $tenantOk = $false }   # it names no tenant: valid in no tenant (Test-AitLicenseTenant), so it never makes an install Pro
     elseif ((Test-SILicenceRequestTenantProven $TenantId)) { $tenantOk = ($ids -contains "$TenantId".Trim().ToLowerInvariant()) }
+    $why = $(if ($License) { $License.Reason })
+    if ($null -eq $tenantOk -and $st -in 'Valid', 'Grace') { $st = 'Invalid'; $why = 'it could not be checked for which tenant the licence is' }
     $o = [ordered]@{
         status      = $st
         licenceId   = (& $short $(if ($License) { $License.LicenseId }) 40)
@@ -362,7 +366,7 @@ function ConvertTo-SILicenceSummaryJson {
         validFrom   = (& $day $(if ($License) { $License.ValidFrom }))
         validTo     = (& $day $(if ($License) { $License.ValidTo }))
         graceUntil  = (& $day $(if ($License) { $License.GraceUntil }))
-        reason      = (& $short $(if ($License) { $License.Reason }) 70)
+        reason      = (& $short $why 70)
         verifiedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     }
     # LICENCE-DIMENSION: the signed limits of a Pro Business licence (absent = Pro Enterprise), at most four, as Get-SILicense
@@ -382,6 +386,7 @@ function ConvertTo-SILicenceSummaryJson {
 function Invoke-SILicenceRequestHttp {
     <#
         One POST to Invardia with a JSON body. Returns @{ Status (0 = no answer); Body; RetryAfter; Error }; never throws.
+        It never follows an answer that sends it on (3xx = the status): the web client would give the headers to that server too.
         The pull token goes in the header only, and no error text here can carry it (headers are not in exception text).
     #>
     param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$Body, [AllowNull()][string]$Token, [int]$TimeoutSec = 30,
@@ -394,7 +399,7 @@ function Invoke-SILicenceRequestHttp {
     if ($InstallKey) { $h['X-Invardia-Install-Key'] = $InstallKey }
     $h = Add-SIInvardiaInstallIdHeader -Headers $h -InstallId $InstallId
     try {
-        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $h -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $r = Invoke-WebRequest -Method Post -Uri $Uri -Headers $h -Body $Body -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop
         $content = $r.Content; if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
         return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$content; RetryAfter = 0; Error = '' }
     } catch {
@@ -429,7 +434,8 @@ function Invoke-SILicenceRequest {
           ReadSecret    { param($Name) }  -> text or $null                                         (required)
           WriteSecret   { param($Name, $Value) }                                                   (required)
           TenantId      { }  -> the tenant id from the identity's TOKEN                            (required)
-          Install       { param($Text, $TenantId) } -> @{ Ok; Message }  (setup/Set-SILicense.ps1) (required)
+          Install       { param($Text, $TenantId, $OnPurpose) } -> @{ Ok; Message }  (setup/Set-SILicense.ps1) (required)
+                        ($OnPurpose: Invardia replaced the licence with this one, so it is used also when it ends sooner)
           CurrentLicence{ } -> the installed licence's status (default: Get-SILicense of SI-License)
           Verify        { param($Licence, $TenantId) } -> Test-SILicenceRequestFile result         (default)
           SaveState     { param($CompactJson) }  the Pro database mirror                          (optional)
@@ -504,6 +510,7 @@ function Invoke-SILicenceRequest {
         # seam SupersededBy) -- ask now, once per id
         $sup = ''
         if ($Seams['SupersededBy']) { try { $sup = "$(& $Seams.SupersededBy)".Trim().ToLowerInvariant() } catch { $sup = '' } }
+        $replacedBy = $sup   # the licence Invardia named in place of the one in use, also when it was asked for in an earlier run
         if ($sup -and $sup -eq "$($state.supersededHandled)".Trim().ToLowerInvariant()) { $sup = '' }
         $need = Test-SILicenceRequestNeeded -License $current -TenantId $tenant -NowUtc $now -SupersededBy $sup
         if ($need.ValidTo) { $state.validTo = $need.ValidTo.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { $state.validTo = '' }
@@ -659,7 +666,8 @@ function Invoke-SILicenceRequest {
                         return 'refused'
                     }
                     $ins = $null
-                    try { $ins = & $Seams.Install $v.Text $tenant } catch { $ins = [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message } }
+                    $onPurpose = [bool]($replacedBy -and "$($v.License.LicenseId)".Trim().ToLowerInvariant() -eq $replacedBy)
+                    try { $ins = & $Seams.Install $v.Text $tenant $onPurpose } catch { $ins = [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message } }
                     if (-not $ins -or -not $ins.Ok) {
                         $state.status = 'pending'; $state.nextPollUtc = $now.AddSeconds($poll)
                         $state.lastError = ("the licence verified but could not be installed: {0}" -f $(if ($ins) { $ins.Message } else { 'no result' }))
@@ -668,6 +676,19 @@ function Invoke-SILicenceRequest {
                     }
                     # Read it back: what the engines will read must be the licence just verified.
                     $back = & $readCurrent
+                    # a new licence never makes the installation worse: Set-SILicense kept the one in use (the renewal ends sooner, or
+                    # a better one was put in at the same moment). No failure and nothing to repeat now: asked again after a day.
+                    $keep = if ($back -and "$($back.LicenseId)" -ne "$($v.License.LicenseId)" -and (Get-Command -Name Get-SILicenceKeepReason -ErrorAction SilentlyContinue)) { Get-SILicenceKeepReason -Current $back -New $v.License -TenantId $tenant -EvenIfItEndsSooner:$onPurpose } else { '' }
+                    if ($keep) {
+                        $state.status = 'none'; $state.requestId = ''; $state.nextPollUtc = $null; $state.lastError = ''; $state.reason = ''
+                        $state.nextKnockUtc = $now.AddHours($script:SILicenceRequestCurrentHours)
+                        $state.validTo = $(if ($back.ValidTo) { ([datetime]$back.ValidTo).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { '' })
+                        $state.licenceId = "$($back.LicenseId)"
+                        $state.lastResult = 'kept'
+                        & $Seams.WriteSecret $script:SILicenceRequestSecretToken '-'
+                        & $log 'info' ("the licence Invardia sent was not installed: {0}" -f $keep)
+                        return 'none'
+                    }
                     if (-not $back -or "$($back.Status)" -ne 'Valid' -or "$($back.LicenseId)" -ne "$($v.License.LicenseId)") {
                         $state.status = 'pending'; $state.nextPollUtc = $now.AddSeconds($poll)
                         $state.lastError = 'the licence was written but did not read back as the one verified'
@@ -799,12 +820,12 @@ function New-SILicenceRequestSeams {
         & $tidOf -AccessToken $tok
     }.GetNewClosure()
     $s.Install = {
-        param([string]$Text, [string]$TenantId)
+        param([string]$Text, [string]$TenantId, [bool]$OnPurpose)
         if (-not (Test-Path -LiteralPath $setter)) { return [pscustomobject]@{ Ok = $false; Message = ("{0} is not in this copy ({1})" -f $setterRel, $setter) } }
         $f = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'si-lr-' + [guid]::NewGuid().ToString('N') + '.silicense')
         [IO.File]::WriteAllText($f, $Text, (New-Object System.Text.UTF8Encoding($false)))
         try {
-            $a = @{ Path = $f; VaultName = $vault; TenantId = $TenantId; Confirm = $false }
+            $a = @{ Path = $f; VaultName = $vault; TenantId = $TenantId; Confirm = $false; EvenIfItEndsSooner = $OnPurpose }
             $null = & $setter @a 6>$null
             [pscustomobject]@{ Ok = $true; Message = 'installed' }
         } catch { [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message } }

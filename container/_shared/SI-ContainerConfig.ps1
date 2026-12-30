@@ -682,9 +682,11 @@ function Get-SITickPartBudget {
     [pscustomobject]@{ Minutes = $left; Why = '' }
 }
 
-# #1510 (owner 2026-11-29): the TINY 5- / 15-minute jobs run 0.5 CPU / 1 GiB (the sizing rule's minimum and start for them,
+# #1510 (owner 2026-11-29): the TINY 5- / 15-minute jobs run 0.5 CPU / 1 GiB (the sizing rule's minimum for them,
 # setup\_shared\SI-SizingRule.ps1; an out-of-memory run raises them one step by itself)
+# a NEW install starts the heartbeat and the pipeline runner one size up: they use about 0.9 GiB (measured 2026-12-29), too near 1 GiB
 $script:SITinyJobEngines = @('heartbeat', 'signin-methods', 'flow')
+$script:SITinyJobEnginesAt1Of2 = @('heartbeat', 'flow')
 
 function Get-SIContainerJobResources {
     <#
@@ -709,8 +711,9 @@ function Get-SIContainerJobResources {
     # the users' sign-in methods read in the background: the same short limit -- a run reads for its slice (8 minutes by
     # default, at most 25) and a run that hangs must never keep the next one from starting
     if ($Engine -eq 'signin-methods') { $timeout = Get-SIHeartbeatJobRunLimit }
-    # #1510: the tiny jobs start at 0.5 CPU / 1 GiB (a size the customer set still wins below)
+    # #1510: the tiny jobs start at 0.5 CPU / 1 GiB, the heartbeat and the pipeline runner at 1 / 2 (a size the customer set still wins below)
     if (@($script:SITinyJobEngines) -contains $Engine.Trim().ToLowerInvariant()) { $cpu = '0.5'; $mem = '1.0Gi' }
+    if (@($script:SITinyJobEnginesAt1Of2) -contains $Engine.Trim().ToLowerInvariant()) { $cpu = '1.0'; $mem = '2.0Gi' }
     if ($TenantCounts) {
         $sized = Get-SITenantSizedJobResources -Engine $Engine -Counts $TenantCounts
         if ($sized -and [double]($sized.Memory -replace 'Gi$', '') -gt [double]($mem -replace 'Gi$', '')) {

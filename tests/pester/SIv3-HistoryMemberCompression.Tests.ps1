@@ -15,6 +15,7 @@
         after compression, and the members' pages -- tests\results\member-compression-measure.json.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -461,7 +462,7 @@ Describe 'REAL SQL: the members compressed in the idle window, every row the sam
     }
 }
 
-Describe 'SCALE: the history write''s cost and the members'' reads, before / after compression' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'SCALE: the history write''s cost and the members'' reads, before / after compression' -Tag 'Scale' -Skip:(-not $script:LocalSql) {
     AfterAll { Remove-TestDbs }
     It 'measures the write seconds and the member reads; the write cost rise is said' {
         $rows = if ($env:SI_TEST_MEMBERCOMP_ROWS) { [int]$env:SI_TEST_MEMBERCOMP_ROWS } else { 20000 }
@@ -521,4 +522,4 @@ Describe 'SCALE: the history write''s cost and the members'' reads, before / aft
         $pagesAfter | Should -BeLessThan $pagesBefore
         foreach ($cc in @($w + $w2 | ForEach-Object { $_.C })) { Assert-Same $inv $cc "collection $cc" }
     }
-}
+} }

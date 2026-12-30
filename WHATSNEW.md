@@ -1,5 +1,21 @@
 # What's new in SecurityInsight
 
+## 3.1.135 · 2026-12-30 · Fix-only
+
+Nothing is called solved or gone when we could not see it, setup says what is not finished, and a mail comes once.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Solved only when it is solved** - When a source did not answer or gave only a part, findings, tickets and assets stay as they were, and the run names the source. A finding that your own list hides says so.
+- **Setup and updates say what is not finished** - Setup names what is missing and how to go on. A new installation has its own ticket list from the first run. You get a mail when updates stand still for a week.
+- **What to look at after the update** - Your own exemption can wait for a second person, and tickets of findings that were solved earlier can close in one go. Read the release notes before the update.
+- **A mail comes once** - A mail that was sent is not sent again, and one refused address no longer stops the others. The email settings page lists what was not sent and why.
+- **Reports say what is not known** - A role, a permission, a tier or an exposure that is not known is named. Pages say so when a run was held back. Some findings are new or weigh more, some close because a report changed.
+
 ## 3.1.130 · 2026-12-28 · Fix-only
 
 The rebuild of the findings table notices everyone who waits for it, and starts when there is time.
@@ -208,7 +224,7 @@ None in this version.
 - **AI requests and collection files stay off disk** - AI requests and the asset data in them are never saved to disk. The asset collections write no JSON or Excel files; their records go to the database as before.
 - **Audit trail and logs show only safe values** - The audit trail and the configuration snapshot in the logs show a value only for settings known to be safe. Every other value is hidden and shows its length.
 - **Settings import keeps your web app changes** - Running the install again keeps a setting you changed in the web app and lists each one with both values. Avoid changing settings while the install runs.
-- **Smaller fixes and changes** - The Azure OpenAI key has one Key Vault name, SI-OpenAI-Key, and the older name is still read. The web app has the newest YamlDotNet library with its security fix.
+- **Smaller fixes and changes** - The Azure OpenAI key now has one name in your Key Vault, and the older name still works. A component of the web app was updated.
 
 ## 3.1.110 · 2026-12-21 · Feature update
 
@@ -222,7 +238,7 @@ Invardia sees open problems at once, and the database is quieter after the night
 
 - **The database is quieter after the nightly run** - Old data is now removed at a steady pace before the next run instead of flat out, so the web app keeps its speed. It still finishes well before the next run.
 - **New installations get the standard identity names** - A new installation names its identities id-si and the role. An existing installation keeps the identities it has, and commands show your installation's own identity name.
-- **Smaller fixes and changes** - Two starts of the same run are both remembered, a support-access check that cannot finish three nights in a row is reported, and the setup report carries your links. The documentation covers more.
+- **Smaller fixes and changes** - A run that is started twice is recorded twice and still runs once. A check of support access that fails three nights in a row is reported, and the setup report carries your links.
 
 ## 3.1.109 · 2026-12-21 · Feature update
 
@@ -236,7 +252,7 @@ Invardia support can compare two collections for you, and a run started once is 
 
 - **A run started once is run once** - When Azure moves a run to another machine in its last seconds, the moved start finds its own request and does not queue the run again.
 - **Support requests are read as sent** - A request on the support queue in any other form is refused and never answered.
-- **Smaller fixes and changes** - Every update checks that Invardia support can put a support request on your queue when you allowed support access, and warns when it cannot; the update never fails on it. The speed tests measure with the statistics an installation has.
+- **Smaller fixes and changes** - Every update checks that Invardia support can reach you when you allowed support access, and warns when it cannot. The update never fails because of it.
 
 ## 3.1.108 · 2026-12-20 · Fix-only
 
@@ -542,13 +558,15 @@ New data is shown sooner on the largest installations, and settings are picked f
 ### New features
 
 - **New data is shown sooner** - On the largest installations the newest data is shown as soon as it is collected. The daily mail and the checks then start a little later, because the new data is shown first.
-- **Settings are picked from a searchable list** - Time zone, region, update ring and the other settings with a known set of values are now a list you can search, in Settings and in Get Started.
+- **Settings are picked from a searchable list** - Time zone, region, update ring, sign-in method and other settings with fixed choices are now a list you can search, in Settings and in Get Started. A value you set before is kept.
+- **The status report says more** - The status report to Invardia says how far a running step is and how many records each source delivered. Community installations send none of it.
 
 ### Fixes
 
 - **Pages stay fast on large installations** - The database statistics are kept fresh during long runs, not only when a run ends, so the pages stay fast while new data arrives.
 - **Only finished collections are shown** - On installations that run their jobs on their own schedules, a collection is shown only once its data sync has finished, never while it is still being written.
 - **Clearer status at the top of the pages** - The line at the top of the pages says when the data shown comes from a run that is still finishing its last steps, or whose last steps did not complete.
+- **Licence checks are quieter** - A licence that Invardia confirms as current is kept without an error and is not asked for again at every update.
 
 ## 3.1.87 · 2026-12-09 · Security
 
@@ -1076,7 +1094,7 @@ Large installations finish their runs, a warning shows when data is old, and the
 - **Updates finish and clean up** - An update in a long database step is no longer stopped as having no sign of life. It removes references to deleted managed identities, so new jobs can be created again, and afterwards only the current web app version answers.
 - **Data corrections** - Azure resources moved between resource groups are no longer retired, and any retired come back by themselves. Software update tasks update once, and scope rules also match long product lists, so some match more findings once.
 - **Exports include every row** - Exports include every row, with no 50,000-row limit. An export whose data changed while it ran is refused, never cut short.
-- **Smaller fixes** - The statistics refresh is no longer re-created on each update; the privileged-identity tier no longer says complete when Log Analytics was unreadable; export column titles name their field; capped software lists hold tasks open, with ServiceNow field u_si_software_lists_complete.
+- **Smaller fixes** - A privileged account's tier says when a source could not be read. Column titles in exports are clearer, and ServiceNow tasks stay open while a software list is incomplete.
 
 ## 3.1.51 · 2026-11-25 · Feature update
 
@@ -1287,9 +1305,9 @@ None in this version.
 
 ### Fixes
 
-- **AI off wins over every AI switch** - With AI switched off for your installation, no engine, no AI summary and no tier catalog build uses AI, whatever their own switches say.
-- **No failed run without an AI connection** - When the AI summary is on but the Azure OpenAI connection is not set, the run says so once and builds the Top 50 lists without the summary.
-- **Support can switch AI off** - Support can switch the AI summary and each engine's AI switch off for your installation through the nightly update, never on.
+- **Switching AI off turns it off everywhere** - When you switch AI off for your installation, nothing in SecurityInsight uses AI any more.
+- **Runs no longer fail without an AI connection** - If the AI summary is on but the Azure OpenAI connection is not set, the run says so once and still builds your lists, without the summary.
+- **Support can switch AI off for you** - Support can switch AI off for your installation in the nightly update. Support can never switch it on.
 
 ## 3.1.42 · 2026-11-21 · Feature update
 

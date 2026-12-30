@@ -1301,11 +1301,12 @@ function Invoke-SIDbInit {
         try { $proConsent = @(& $Sql $pro (Get-SIDbInitConsentReadSql) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1 } catch { $proConsent = $null }
         # #1775 (SUPPORT-ACCESS-1): the support level set in the Invardia portal is None (the Pro database's marker) -- this run
         # makes NO Invardia access (the Support app's user, the support read's user), whoever started it
-        $supportNone = $false
+        $supportNone = $false; $supportUnread = $false
         if (Get-Command -Name Get-SISupportLevelNoneCheckSql -ErrorAction SilentlyContinue) {
-            try { $supportNone = ([string](Get-SIDbInitProp (@(& $Sql $pro (Get-SISupportLevelNoneCheckSql) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1) @('Value'))).Trim() -eq 'level-none' } catch { $supportNone = $false }
+            try { $supportNone = ([string](Get-SIDbInitProp (@(& $Sql $pro (Get-SISupportLevelNoneCheckSql) @{} 'rows' | ForEach-Object { $_ }) | Select-Object -First 1) @('Value'))).Trim() -eq 'level-none' }
+            catch { $supportNone = $true; $supportUnread = $true; & $say ('WARNING: the support level could not be read ({0}), and it can be None -- no Invardia access is made in this run; what is there stays as it is, the next run looks again' -f ($_.Exception.Message -split "`n")[0]) }
         }
-        if ($supportNone) { & $say 'the support level is None in the Invardia portal: no Invardia access is made in this run (the customer''s choice)' }
+        if ($supportNone -and -not $supportUnread) { & $say 'the support level is None in the Invardia portal: no Invardia access is made in this run (the customer''s choice)' }
         # 3. the batches, in order
         $plan = Get-SIDbInitPlan -DbInput $in -Users $users -LedgerUsers $ledUsers -ProcedureInstalled $procInstalled -Consent $consent -SupportDatabases $others.ToArray() -ProConsent $proConsent -SupportNone $supportNone
         foreach ($s in $plan.Skipped) { & $say $(if ($s -match 'an update takes no user away') { 'WARNING: not done: {0}' -f $s } else { 'not in this package: {0}' -f $s }) }
@@ -1344,7 +1345,8 @@ function Invoke-SIDbInit {
         $slNote = [string](Get-SIDbInitProp $in @('SupportLevelNote'))
         if ($slNote) { & $say ('WARNING: ' + $slNote) }
         $slIn = Get-SIDbInitProp $in @('SupportLevel')
-        if ($slIn -and [string]$slIn.Mode) {
+        # (a level that could not be read decides nothing here: no user is taken away and none is made)
+        if ($slIn -and [string]$slIn.Mode -and -not $supportUnread) {
             $slDbs = @(@($pro) + @($others.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
             $sl = Invoke-SIDbInitSupportLevel -DbInput $in -Sql $Sql -Databases $slDbs -LevelNone $supportNone
             foreach ($l in @($sl.Lines)) { & $say $l }
@@ -1395,7 +1397,8 @@ function Invoke-SIDbInit {
         if ($srNote) { & $say ('WARNING: ' + $srNote) }
         if ([string](Get-SIDbInitProp $in @('SupportRead'))) {
             # #1775: at None the support read's user is not made (3c-bis removes it); a change back makes it again here
-            $srRes = if ($supportNone) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not made -- the support level is None in the Invardia portal (no Invardia access)'); Why = 'support level None' } }
+            $srRes = if ($supportUnread) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not made in this run -- the support level could not be read'); Why = 'support level not read' } }
+                     elseif ($supportNone) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not made -- the support level is None in the Invardia portal (no Invardia access)'); Why = 'support level None' } }
                      elseif ([string](Get-SIDbInitProp $in @('Steps')) -eq 'grants') { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not done in a grants-only run -- the next full run does it'); Why = 'grants only' } }
                      elseif (-not (Get-Command -Name Invoke-SIDbInitSupportRead -ErrorAction SilentlyContinue)) { [pscustomobject]@{ State = 'skipped'; Views = 0; Lines = @('support read: not in this package'); Why = 'not in this package' } }
                      else { Invoke-SIDbInitSupportRead -Sql $Sql -Database $pro -ClientId ([string]$in.SupportRead) -EngineClientId ([string](@(@(Get-SIDbInitProp $in @('Principals')) | Where-Object { $_ -and [string]$_.Component -eq 'engine' })[0]).ClientId) }
@@ -1620,7 +1623,7 @@ function Get-SIDbInitJobBody {
             }
             template = [ordered]@{ containers = @([ordered]@{
                 name = $n.Container; image = $Image; command = @('pwsh', '-NoProfile', '-NonInteractive', '-File', $n.Entry)
-                resources = [ordered]@{ cpu = 0.5; memory = '1Gi' }; env = $env }) }
+                resources = [ordered]@{ cpu = 2.0; memory = '4Gi' }; env = $env }) }   # the sizing rule's minimum of a light job (SI-SizingRule.ps1): anything less is raised by every update
         }
     }
 }
@@ -2144,12 +2147,21 @@ function Set-SIDbInitIdentity {
 
 function Set-SIDbInitJob {
     <# The job made or brought to -Body (ARM PUT -- idempotent), read back until it is provisioned. Returns @{ Ok; JobId; Job;
-       Problem }. #>
+       Problem }. A size the customer fixed, or the sizing rule gave (its tags on the job), stays: the PUT writes the whole job. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [Parameter(Mandatory)]$Body, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     $n = Get-SIDbInitNames
     $id = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs/{2}' -f $SubscriptionId, $ResourceGroup, $n.Job
     $path = '{0}?api-version={1}' -f $id, $n.AppApi
+    if (-not (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue) -or $null -eq $script:SISizing) { $szLib = Join-Path $PSScriptRoot 'SI-SizingRule.ps1'; if (Test-Path -LiteralPath $szLib) { . $szLib } }
+    if (Get-Command -Name Get-SISizingKeptSize -ErrorAction SilentlyContinue) {
+        $was = $null; try { $was = & $Arm 'GET' $path $null } catch { $was = $null }
+        $kept = Get-SISizingKeptSize -Job $was
+        if ($kept) {
+            $Body.properties.template.containers[0].resources = [ordered]@{ cpu = [double]$kept.Cpu; memory = [string]$kept.Memory }
+            foreach ($tn in (Get-SISizingConfig).OverrideTag, (Get-SISizingConfig).StateTag) { $tv = Get-SISizingTag -Resource $was -Name $tn; if ($tv) { $Body.tags[$tn] = $tv } }
+        }
+    }
     $null = & $Arm 'PUT' $path $Body
     $job = $null
     for ($i = 0; $i -lt 30; $i++) {

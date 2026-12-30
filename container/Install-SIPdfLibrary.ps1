@@ -45,7 +45,7 @@ try {
         if ($PackageSource -match '^https://') {
             $uri = '{0}/{1}/{2}/{1}.{2}.nupkg' -f $PackageSource.TrimEnd('/'), $lid, $ver
             Write-Host ("pdf library: {0} {1} <- {2}" -f $id, $ver, $uri)
-            Invoke-WebRequest -Uri $uri -OutFile $file -UseBasicParsing -MaximumRetryCount 3 -RetryIntervalSec 5
+            Invoke-WebRequest -TimeoutSec 300 -Uri $uri -OutFile $file -UseBasicParsing -MaximumRetryCount 3 -RetryIntervalSec 5
         } else {
             Copy-Item -LiteralPath (Join-Path $PackageSource ('{0}.{1}.nupkg' -f $lid, $ver)) -Destination $file
         }

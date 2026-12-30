@@ -19,11 +19,13 @@ public sealed class DepartmentScopePageFilter(IAccessScope access, SI.Management
         // no estate data: the landing page, the refusal / error pages, the link pages, the person's own preferences, the
         // product documentation, What's new (the release files the app ships, its ?handler=Files too: the same page),
         // "part of Pro" (not /Help: it shows the estate's device count)
-        "/Index", "/NoAccess", "/Denied", "/Error", "/MagicLink", "/MagicLinkRequest", "/Preferences", "/Docs/Index", "/WhatsNew", "/ProOnly",
+        "/Index", "/NoAccess", "/Denied", "/Error", "/NotFound", "/MagicLink", "/MagicLinkRequest", "/Preferences", "/Docs/Index", "/WhatsNew", "/ProOnly",
         // every read limited to the person's departments (the visibility predicate / the department resolver)
         "/Findings/Index", "/Findings/Detail", "/Search", "/Chat", "/Records/Index", "/Summary/Index",
         "/Cis/Index", "/Cis/Detail", "/Cis/NotOnboarded", "/Cis/Findings", "/Cis/Summary",
-        "/Exemptions/Request", "/Changes/Index", "/Admin/History", "/Columns",
+        // (Exemptions and one request: the requests of the person's departments and their own -- ExemptionWorkflow.SeesAsync; the
+        // review of the exemptions in force stays closed, an exemption carries no department)
+        "/Exemptions/Request", "/Exemptions/Index", "/Exemptions/Decide", "/Changes/Index", "/Admin/History", "/Columns",
         // #1277 the remediation tasks per asset and their findings: limited at finding level (RemediationTaskSql.TasksFor / TaskFindingsFor)
         "/Remediations/Tasks", "/Remediations/TaskFindings",
         // owner 2026-11-25 one task's page: the task counted over the findings the person may see, only those findings (RemediationTaskSql.OneTask / FindingsOfTask)
@@ -48,6 +50,21 @@ public sealed class DepartmentScopePageFilter(IAccessScope access, SI.Management
         if (AllowedPages.Contains(p)) return true;
         if (RefusedInFolders.Contains(p)) return false;
         return AllowedFolders.Any(f => p.StartsWith(f, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// Pages on <see cref="AllowedPages"/> that open for such a person only to say that they are not for an account limited to
+    /// departments: what they show can not be limited to a department. The menu leaves them out.
+    public static readonly IReadOnlySet<string> OnlySaysNo = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "/Cis/Index", "/Cis/Detail", "/Cis/NotOnboarded", "/Cis/Findings", "/Cis/Summary", "/Records/Index", "/Summary/Index",
+    };
+
+    /// PURE. Does this page show such a person anything? <see cref="Allowed"/>, minus <see cref="OnlySaysNo"/> and the collection
+    /// views that say the same. The menu offers these pages and no other.
+    public static bool Opens(string? viewEnginePath)
+    {
+        var p = (viewEnginePath ?? "").Trim();
+        return Allowed(p) && !OnlySaysNo.Contains(p) && (!p.StartsWith("/Collection/", StringComparison.OrdinalIgnoreCase) || SI.Management.Web.Pages.Collection.CollectionPageModel.DepartmentScopedViews.Contains(p));
     }
 
     /// Whether this person's view is limited to some rows (then only <see cref="Allowed"/> pages open): a role whose

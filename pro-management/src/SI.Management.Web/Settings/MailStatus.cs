@@ -14,7 +14,13 @@ public interface IMailStatusStore
     Task WriteAttestationAsync(string json, string by, CancellationToken ct);
 }
 
-public sealed record MailStatusSnapshot(MailRestrictionStatus Restriction, MailAttestation? Attestation, MailTestResult? LastTest);
+public sealed record MailStatusSnapshot(MailRestrictionStatus Restriction, MailAttestation? Attestation, MailTestResult? LastTest)
+{
+    /// What the sender wrote down about the newest mail that went and the newest that failed (every mail, not only the test mail).
+    public DateTime? LastSentUtc { get; init; }
+    public DateTime? LastFailedUtc { get; init; }
+    public string? LastFailedError { get; init; }
+}
 
 public sealed class SqlMailStatusStore : IMailStatusStore
 {
@@ -22,7 +28,7 @@ public sealed class SqlMailStatusStore : IMailStatusStore
     public const string AttestationName = "MailRestrictionAttestation";
 
     public const string StateSql = """
-IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Name, Value, UpdatedAt FROM cfg.InstallState WHERE Name IN (N'MailRestriction', N'MailRestrictionAttestation');
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Name, Value, UpdatedAt FROM cfg.InstallState WHERE Name IN (N'MailRestriction', N'MailRestrictionAttestation', N'MailLastSent', N'MailLastFailed');
 """;
 
     public const string LastTestSql = """
@@ -42,10 +48,28 @@ IF OBJECT_ID(N'cfg.SignInMail') IS NOT NULL SELECT TOP (1) ToList, QueuedAt, Sen
         var restriction = state.FirstOrDefault(r => string.Equals(r.Str("Name"), RestrictionName, StringComparison.OrdinalIgnoreCase));
         var attestation = state.FirstOrDefault(r => string.Equals(r.Str("Name"), AttestationName, StringComparison.OrdinalIgnoreCase));
         var test = (await _sql.QueryAsync(LastTestSql, new Dictionary<string, object?>(), ct)).FirstOrDefault(r => r.ContainsKey("QueuedAt"));
+        var (sentAt, _) = Record(state.FirstOrDefault(r => string.Equals(r.Str("Name"), "MailLastSent", StringComparison.OrdinalIgnoreCase))?.Str("Value"));
+        var (failedAt, error) = Record(state.FirstOrDefault(r => string.Equals(r.Str("Name"), "MailLastFailed", StringComparison.OrdinalIgnoreCase))?.Str("Value"));
         return new MailStatusSnapshot(
             MailRestrictionStatus.Parse(restriction?.Str("Value")),
             MailAttestation.Parse(attestation?.Str("Value")),
-            test is null ? null : new MailTestResult(test.Str("ToList"), test.Date("QueuedAt"), test.Date("SentAt"), test.Long("Attempts") ?? 0, test.Str("LastError")));
+            test is null ? null : new MailTestResult(test.Str("ToList"), test.Date("QueuedAt"), test.Date("SentAt"), test.Long("Attempts") ?? 0, test.Str("LastError")))
+        { LastSentUtc = sentAt, LastFailedUtc = failedAt, LastFailedError = error };
+    }
+
+    /// PURE. The sender's record { utc, mode, from, error } (engine/_shared/SI-MailTransport.ps1): the time and the error; not readable = nothing.
+    public static (DateTime? Utc, string? Error) Record(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (null, null);
+        try
+        {
+            using var d = System.Text.Json.JsonDocument.Parse(json);
+            if (d.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) return (null, null);
+            string? S(string n) => d.RootElement.TryGetProperty(n, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+            return (DateTime.TryParse(S("utc"), System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : null, S("error"));
+        }
+        catch (System.Text.Json.JsonException) { return (null, null); }
     }
 
     public async Task WriteAttestationAsync(string json, string by, CancellationToken ct)
@@ -103,8 +127,11 @@ public sealed class MailOverviewLoader
         var clientId = IdentityClientId(rows);
         var identity = clientId is null ? null : "managed identity " + clientId;
         var kept = SmtpKept(rows);
+        // the newest mail that went: any mail, or the test mail on an install whose sender did not write that down yet
+        var sent = snap.LastTest?.SentAt is { } ts && (snap.LastSentUtc is null || ts > snap.LastSentUtc) ? ts : snap.LastSentUtc;
+        var failing = MailFailing.Of(sent, snap.LastFailedUtc, snap.LastFailedError);
         return new MailOverview(mode, from, identity, snap.Restriction, snap.Attestation, snap.LastTest,
-            MailHealth.Evaluate(mode, snap.Restriction, snap.LastTest, from, identity, kept), error, kept);
+            MailHealth.Evaluate(mode, snap.Restriction, snap.LastTest, from, identity, kept, failing), error, kept);
     }
 }
 

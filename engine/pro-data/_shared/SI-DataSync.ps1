@@ -579,6 +579,8 @@ function Invoke-SIDataSyncCore {
                 $result.Tags = Write-SIDataAssetTags -Invoke $Invoke -Items $tagItems -ChunkChars ([ref]$chunk)
                 if ($result.Tags -lt 0) { & $warn 'tags        : the database does not have the asset tag table yet -- run setup\Initialize-SIDataSql.ps1 again to add it.' }
                 else { & $ok ("tags        : the platform tags of {0} CI(s) stored" -f $result.Tags) }
+                $tagsUnread = @($tagItems | Where-Object { "$_".Contains('"Source":"not-read"') }).Count
+                if ($tagsUnread) { & $info ("tags        : the subscription tags of {0} CI(s) could not be read -- those of the last good read stay, and so does the department they gave" -f $tagsUnread) }
             }
             # ---- 4c (b). #1472 (SI_Data_OneModel on) the keys the key map already knows, resolved at the end of the load: a
             # phantom the load wrote again is merged into its asset here, with the merge's own guards and statement (the rows
@@ -1243,6 +1245,8 @@ function Invoke-SIDataSyncCore {
                 $Settings.RetentionDays, $ret.Collections, $ret.Findings, $ret.Recommendations, $ret.Runs, $ret.Assets, $ret.Cutoff)
             # 3.1.83: SQL Server refused a delete beside an index build paused between two idle windows -- the rows stay
             if ($ret.PSObject.Properties['Paused'] -and $ret.Paused) { & $info ("retention   : the removal stopped beside {0} -- the rows past retention stay and the next data sync goes on with them" -f $ret.Paused) }
+            foreach ($pk in @(@(if ($ret.PSObject.Properties['PausedKinds']) { $ret.PausedKinds }) | Where-Object { $_ })) { & $info ('retention   : ' + (Get-SIDataPausedKindLine -Kind $pk)) }
+            foreach ($nr in @(@(if ($ret.PSObject.Properties['NotRemoved']) { $ret.NotRemoved }) | Where-Object { $_ })) { & $warn ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "retention   : collection {0} of {1:yyyy-MM-dd HH:mm} UTC could not be removed ({2}) -- it stays, the others are removed; the next pass tries it again", $nr.CollectionId, $nr.CollectionTime, $nr.Why)) }
             # (scoped review) a load that waits beside a paused index build is never removed as a stale load -- named once it is older than the look-back
             foreach ($dk in @(@(if ($ret.PSObject.Properties['DeferredKept']) { $ret.DeferredKept }) | Where-Object { $_ })) { & $warn ([string]::Format([Globalization.CultureInfo]::InvariantCulture, "retention   : the collection of {0:yyyy-MM-dd HH:mm} UTC has waited since {1} for a removal beside a paused index build -- older than the look-back, it is KEPT until it is loaded or removed by hand", $dk.CollectionTime, $dk.Since)) }
         }
@@ -1457,8 +1461,8 @@ function Get-SIDataUpstreamTrust {
         trusted -- nothing is sent out from it. EXCEPT when the only reason is the identity run's role read (#899 RolesOnly):
         Risk Analysis already holds just the reports that read roles (each keeps its last complete result), the rest is
         whole and trusted. A report that lost parts is NOT this rule: it keeps its last complete result per report.
-        @{ Trusted; Known; Why }. Never throws: a read that fails = Known $false -- NOT held on suspicion (owner: "hold only
-        on real failure"), said by the caller. -Query: the sync's Log Analytics seam { param($kql) rows }.
+        @{ Trusted; Known; Why }. Never throws: a read that fails = NOT trusted (owner 2026-12-29: not known is not whole); an
+        install where no run was recorded yet has nothing to judge, as before. -Query: the sync's Log Analytics seam { param($kql) rows }.
     #>
     param([scriptblock]$Query)
     $ok = { param($why) [pscustomobject]@{ Trusted = $true; Known = $true; Why = $why } }
@@ -1466,13 +1470,14 @@ function Get-SIDataUpstreamTrust {
         return [pscustomobject]@{ Trusted = $true; Known = $false; Why = 'the source runs could not be checked (their check is not loaded)' }
     }
     try {
-        $rows = @(& $Query (Get-SIUpstreamRunHealthKql))
+        $rows = @(Get-SIUpstreamRuns -Query $Query)   # a part whose last line is late is asked for again first
         $o = Get-SIUpstreamOutcome -Rows $rows
         if ([string]$o.ExitReason -ne 'success-partial') { return (& $ok '') }
         if ($o.RolesOnly) { return (& $ok 'only the Entra role read of the identity run was partial -- the reports that read roles keep their last complete result; the rest is whole') }
         return [pscustomobject]@{ Trusted = $false; Known = $true; Why = ('this collection is not trusted: it was {0}' -f [string]$o.Message) }
     } catch {
-        return [pscustomobject]@{ Trusted = $true; Known = $false; Why = [string]$_.Exception.Message }
+        if ($_.Exception.Message -match '(?i)failed to resolve table|SEM0100') { return [pscustomobject]@{ Trusted = $true; Known = $false; Why = [string]$_.Exception.Message } }
+        return [pscustomobject]@{ Trusted = $false; Known = $true; Why = ('it is not known whether the sources were read whole ({0}), so this collection is not trusted' -f [string]$_.Exception.Message) }
     }
 }
 
@@ -2056,6 +2061,8 @@ function Invoke-SIDataLoadRecommendations {
                     $chars += $json.Length + 1
                 }
                 if ($items.Count -gt 0) {
+                    $recLong = Format-SIDataTooLong -Columns (Measure-SIDataTooLong -Sql $recSql -Items $items.ToArray()).Columns
+                    if ($recLong) { & $Log 'WARN' ("  {0}: Defender for Cloud recommendations: {1}" -f $tText, $recLong) }
                     $recState.Written += Write-SIDataJsonRows -Invoke $Invoke -Sql $recSql -Items $items.ToArray() -Params @{ CollectionId = $cid } -ChunkChars $ChunkChars -What 'recommendations'
                 }
                 $chars
@@ -2916,8 +2923,10 @@ function Invoke-SIDataAdoptRaCollection {
     # ---- #855 W10: each finding's CI lifecycle, BEFORE the collection is marked complete and any aggregate is built from it.
     # A failure leaves the collection unstamped (its findings count as active, as before) and never stops the load.
     & $part 'the CI lifecycle of each finding'
+    # It is said in the run record too (Get-SIDataSyncIssues): what counts as active is then not certain.
+    $lifecycleError = ''
     try { $null = Invoke-SIDataCiLifecycleStamp -Invoke $Invoke -CollectionId $cid }
-    catch { & $Log 'WARN' ("  {0}: the CIs' lifecycle was not stamped on the findings ({1}) -- they count as active until the collection is stamped (the newest one is, on the next run)." -f $tText, $_.Exception.Message) }
+    catch { $lifecycleError = $_.Exception.Message; & $Log 'WARN' ("  {0}: the CIs' lifecycle was not stamped on the findings ({1}) -- they count as active until the collection is stamped (the newest one is, on the next run)." -f $tText, $_.Exception.Message) }
     # ---- complete --------------------------------------------------------------------------------------------------
     & $part 'marking it complete'
     $rows = [long](& $Invoke 'SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = CONVERT(int, @CollectionId);' @{ CollectionId = [string]$cid } 'scalar')
@@ -2938,7 +2947,7 @@ function Invoke-SIDataAdoptRaCollection {
     $clock.Stop()
     $seconds = [long][Math]::Round($clock.Elapsed.TotalSeconds)
     & $Log 'OK' ("  completed {0} (written by Risk Analysis): {1} row(s), {2} second(s) -- {3} asset(s), {4} recommendation(s); {5} daily aggregate row(s)" -f $tText, $rows, $seconds, $nAssets, $nRec, $daily)
-    [pscustomobject]@{ CollectionId = $cid; CollectionTime = $Item.CollectionTime; Findings = $rows; Assets = $nAssets; Recommendations = $nRec; Pages = 0; Seconds = $seconds; Evidence = $evidence; KindCoverage = $kindCoverage; WrittenByRiskAnalysis = $true
+    [pscustomobject]@{ CollectionId = $cid; CollectionTime = $Item.CollectionTime; Findings = $rows; Assets = $nAssets; Recommendations = $nRec; Pages = 0; Seconds = $seconds; LifecycleError = $lifecycleError; Evidence = $evidence; KindCoverage = $kindCoverage; WrittenByRiskAnalysis = $true
                        IncompleteReports = $(if ($perReport) { @($carry.Reports | ForEach-Object { [string]$_['ReportName'] }) } else { @() }); IncompleteText = $(if ($perReport) { [string]$carry.Text } else { '' }) }
 }
 
@@ -2996,7 +3005,8 @@ function Invoke-SIDataLoadCollection {
     $planned = Get-SIDataPartitionCount -Rows $Item.Rows -Bytes $Item.Bytes
     $keyOf = @{}
     $findingAssets = @{}
-    $state = @{ Written = 0L; Resolved = 0L }
+    $state = @{ Written = 0L; Resolved = 0L; TooLong = @{}; TooLongReports = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase) }
+    $noteLong = { param([string[]]$texts) $m = Measure-SIDataTooLong -Sql $findingSql -Items $texts; foreach ($k in @($m.Columns.Keys)) { $state.TooLong[$k] = [long]$state.TooLong[$k] + [long]$m.Columns[$k] }; foreach ($k in $m.KeyReports) { [void]$state.TooLongReports.Add($k) } }
     $findingSql = Get-SIDataInsertFindingSql
     $findingKql = {
         param($cuts, $countOnly)
@@ -3025,7 +3035,8 @@ function Invoke-SIDataLoadCollection {
                 $l = $aid.ToLowerInvariant()
                 if (-not $keyOf.ContainsKey($l)) { $keyOf[$l] = (Get-SIDataAssetKey -SIAssetId $aid -Index $Index).Key }
                 $t = $tiers.AssetTier
-                if (-not $findingAssets.ContainsKey($l)) { $findingAssets[$l] = [pscustomobject]@{ SI_AssetId = $aid; AssetName = [string]$r.AssetName; Tier = $t; SecurityDomain = [string]$r.SecurityDomain } }
+                if (([string]$keyOf[$l]).Length -gt 400) { }   # an id longer than the database keeps: no asset can be stored under it (said below)
+                elseif (-not $findingAssets.ContainsKey($l)) { $findingAssets[$l] = [pscustomobject]@{ SI_AssetId = $aid; AssetName = [string]$r.AssetName; Tier = $t; SecurityDomain = [string]$r.SecurityDomain } }
                 elseif ($null -ne $t -and ($null -eq $findingAssets[$l].Tier -or $t -lt $findingAssets[$l].Tier)) { $findingAssets[$l].Tier = $t }
             }
             $json = ConvertTo-SIDataFindingJson -Row $r -KeyOf $keyOf
@@ -3035,11 +3046,13 @@ function Invoke-SIDataLoadCollection {
             # a chunk's worth is ready (the size the database last took in good time): store it and let it go
             $chunkAt = [long]2000000; if ($ChunkChars -and $ChunkChars.Value -gt 0) { $chunkAt = [long]$ChunkChars.Value }
             if ($pending -ge $chunkAt) {
+                & $noteLong $items.ToArray()
                 $state.Written += Write-SIDataJsonRows -Invoke $Invoke -Sql $findingSql -Items $items.ToArray() -Params @{ CollectionId = $cid } -ChunkChars $ChunkChars -What ('findings of ' + $tText)
                 $items.Clear(); $pending = 0L
             }
         }
         if ($items.Count -gt 0) {
+            & $noteLong $items.ToArray()
             $state.Written += Write-SIDataJsonRows -Invoke $Invoke -Sql $findingSql -Items $items.ToArray() -Params @{ CollectionId = $cid } -ChunkChars $ChunkChars -What ('findings of ' + $tText)
         }
         $chars
@@ -3049,6 +3062,21 @@ function Invoke-SIDataLoadCollection {
     if ($state.Resolved -gt 0) { & $Log 'INFO' ("  {0} finding(s) named their asset by a device id another asset carries -- kept on that asset" -f $state.Resolved) }
     if ($written -ne $Item.Rows) {
         throw ("{0}: Log Analytics held {1} row(s) for this collection but {2} were read -- the collection is NOT loaded (an incomplete copy is never shown as a collection)." -f $tText, $Item.Rows, $written)
+    }
+
+    # values too long for their column: counted and said (never the value); a report whose keys are among them is not verified
+    $longText = Format-SIDataTooLong -Columns $state.TooLong
+    if ($longText) {
+        & $Log 'WARN' ("  {0}: {1}" -f $tText, $longText)
+        if ($state.TooLongReports.Count) {
+            $longKeys = Format-SIDataTooLong -Columns $state.TooLong -KeysOnly
+            $longHeld = @(Set-SIDataTooLongHold -Invoke $Invoke -CollectionTime $tText -Reports @($state.TooLongReports) -Why ("can't be verified in this run: " + $longKeys))
+            & $Log 'WARN' ("  {0}: nothing that is missing from {1} is closed on this collection" -f $tText, (@($state.TooLongReports) -join ', '))
+            # it lasts (three collections in a row, as the holds of Risk Analysis): the report, the column and what a person can do
+            foreach ($h in @($longHeld | Where-Object { $_.HeldRuns -ge 3 })) {
+                & $Log 'WARN' ("  report '{0}' could not be verified for {1} Detailed runs in a row, and nothing that is missing from it is closed until it can be: {2}. {3}" -f $h.Report, $h.HeldRuns, $longKeys, (Get-SIDataTooLongAdvice))
+            }
+        }
     }
 
     # ---- the CIs ------------------------------------------------------------------------------------------------
@@ -3087,8 +3115,10 @@ function Invoke-SIDataLoadCollection {
 
     # ---- #855 W10: each finding's CI lifecycle, BEFORE the collection is marked complete and any aggregate is built from it.
     # A failure leaves the collection unstamped (its findings count as active, as before) and never stops the load.
+    # It is said in the run record too (Get-SIDataSyncIssues): what counts as active is then not certain.
+    $lifecycleError = ''
     try { $null = Invoke-SIDataCiLifecycleStamp -Invoke $Invoke -CollectionId $cid }
-    catch { & $Log 'WARN' ("  {0}: the CIs' lifecycle was not stamped on the findings ({1}) -- they count as active until the collection is stamped (the newest one is, on the next run)." -f $tText, $_.Exception.Message) }
+    catch { $lifecycleError = $_.Exception.Message; & $Log 'WARN' ("  {0}: the CIs' lifecycle was not stamped on the findings ({1}) -- they count as active until the collection is stamped (the newest one is, on the next run)." -f $tText, $_.Exception.Message) }
     # ---- complete -----------------------------------------------------------------------------------------------
     $done = [int](& $Invoke (Get-SIDataCompleteCollectionSql) @{ CollectionId = $cid; Rows = [int]$written } 'scalar')
     if ($done -ne 1) { throw ("{0}: the collection could not be marked complete -- the database does not hold all {1} row(s)." -f $tText, $written) }
@@ -3097,7 +3127,7 @@ function Invoke-SIDataLoadCollection {
     $seconds = [long][Math]::Round($clock.Elapsed.TotalSeconds)
     # one plain line per collection: what was loaded, in how many pages, and how long it took
     & $Log 'OK' ("  loaded {0}: {1} row(s) in {2} page(s), {3} second(s) -- {4} asset(s), {5} recommendation(s); {6} daily aggregate row(s) for {7:yyyy-MM-dd}" -f $tText, $written, $read.Pages, $seconds, $nAssets, $nRec, $daily, $Item.CollectionTime)
-    [pscustomobject]@{ CollectionId = $cid; CollectionTime = $Item.CollectionTime; Findings = $written; Assets = $nAssets; Recommendations = $nRec; Pages = $read.Pages; Seconds = $seconds; Evidence = $evidence; EvidenceError = $evidenceError; KindCoverage = $kindCoverage }
+    [pscustomobject]@{ CollectionId = $cid; CollectionTime = $Item.CollectionTime; Findings = $written; Assets = $nAssets; Recommendations = $nRec; Pages = $read.Pages; Seconds = $seconds; LifecycleError = $lifecycleError; Evidence = $evidence; EvidenceError = $evidenceError; KindCoverage = $kindCoverage }
 }
 
 function Test-SIDataOutHoldForStaleFindings {
@@ -3191,6 +3221,10 @@ function Get-SIDataSyncIssues {
     if ($am -and [string](& $get $am 'Status') -eq 'failed') {
         $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the full asset metadata was not stored this run ({0}) -- its snapshots stay in Log Analytics and the next run stores them' -f [string](& $get $am 'Error')) })
     }
+    $rs = & $get $Result 'LifecycleRestamp'
+    if ($rs -and [string](& $get $rs 'Status') -eq 'failed' -and -not @(& $get $Result 'Loaded' | Where-Object { $_ -and [string](& $get $_ 'LifecycleError') })) {
+        $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('which machines are active and which are deleted was not marked on the findings of the newest run ({0}) -- findings of deleted machines count as active until the next data sync marks them' -f [string](& $get $rs 'Error')) })
+    }
     foreach ($l in @(& $get $Result 'Loaded')) {
         if (-not $l) { continue }
         $ee = [string](& $get $l 'EvidenceError')
@@ -3198,6 +3232,13 @@ function Get-SIDataSyncIssues {
             $t = & $get $l 'CollectionTime'
             $tt = if ($t -is [datetime]) { $t.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$t }
             $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('the correlation evidence of the collection of {0} was not written ({1}) -- the collection is loaded; its evidence shows "not computed"' -f $tt, $ee) })
+        }
+        # the lifecycle was not put on the findings: a deleted machine counts as active -- unless this run's second try did it
+        $le = [string](& $get $l 'LifecycleError')
+        if ($le -and "$(& $get $l 'CollectionId')" -notin @(& $get (& $get $Result 'LifecycleRestamp') 'Stamped' | ForEach-Object { "$_" })) {
+            $t = & $get $l 'CollectionTime'
+            $tt = if ($t -is [datetime]) { $t.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { [string]$t }
+            $out.Add([pscustomobject]@{ Level = 'WARNING'; Text = ('which machines are active and which are deleted was not marked on the findings of {0} ({1}) -- findings of deleted machines count as active until a later data sync marks them' -f $tt, $le) })
         }
         # per report: a report the run could not complete is a WARNING on that report, never a hold on the run
         $ir = [string](& $get $l 'IncompleteText')

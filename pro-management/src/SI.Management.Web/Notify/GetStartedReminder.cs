@@ -71,6 +71,7 @@ public static class GetStartedReminderPlan
         if (nowUtc.Hour < hourUtc) return No($"before {hourUtc:00}:00 UTC");
         // mail is an optional step now ("No mail" is a finished choice): without a working mail setup nothing can be sent
         if (gs.Steps.Any(s => s.Id == "mail" && !s.Done)) return No("mail is not set up yet -- Get Started shows that step");
+        if (open.Count == 0 && decisions == 0 && waiting is { Unread: true }) return No(UnreadWhy);
         if (open.Count == 0 && decisions == 0) return No("nothing waits: every required Get Started step is done and no decision is pending");
         var to = Recipients(rows);
         if (to.Count == 0) return No(Confirmation.Of(rows) is not null
@@ -80,6 +81,9 @@ public static class GetStartedReminderPlan
         if (groups.Count == 0) return No("every recipient switched the Waiting for you reminder off on the Notifications page");
         return new Plan(true, "", groups, subject, key);
     }
+
+    /// Then nothing is said about what waits, and the marker stays as it was: the next pass reads again.
+    public const string UnreadWhy = "what waits for a decision could not be read";
 
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
 
@@ -95,7 +99,8 @@ public static class GetStartedReminderPlan
         var sb = new StringBuilder();
         // #728: the summary block first
         var summary = new List<(string, string)>();
-        if (nDecisions > 0) summary.Add(("Decisions waiting", nDecisions.ToString(CultureInfo.InvariantCulture)));
+        if (nDecisions > 0) summary.Add(("Decisions waiting", nDecisions.ToString(CultureInfo.InvariantCulture) + (waiting is { Unread: true } ? " or more (not all could be read)" : "")));
+        else if (waiting is { Unread: true }) summary.Add(("Decisions waiting", "not known, they could not be read"));
         summary.Add(("Required steps open", open.Count.ToString(CultureInfo.InvariantCulture)));
         summary.Add(("Steps done", gs.Done.ToString(CultureInfo.InvariantCulture) + " of " + gs.Total.ToString(CultureInfo.InvariantCulture)));
         summary.Add(("Optional steps open", optional.Count.ToString(CultureInfo.InvariantCulture)));
@@ -148,41 +153,22 @@ public static class GetStartedReminderPlan
 /// The outbox write of the reminder: one row per day and audience group, claimed so that two replicas never send twice.
 public interface IReminderOutbox
 {
-    /// Queues the day's reminder unless one is already queued for that period; true = queued now.
+    /// Queues the day's reminder for every group, or for none (then the next pass does it), unless that period is queued already; true = queued now.
     Task<bool> QueueOnceAsync(string periodKey, IReadOnlyList<(IReadOnlyList<string> To, string Subject, string Html)> mails, CancellationToken ct);
 }
 
 /// <summary>cfg.ReportMail with ReportId 0 (the Get Started reminder -- a management summary's id starts at 1), the outbox
-/// the mail job already sends. The INSERT runs only when no row of that period exists, under a range lock.</summary>
+/// the mail job already sends: every group in one transaction, only when no row of that period exists (ReportMailBatch).</summary>
 public sealed class SqlReminderOutbox(ISqlExecutor sql) : IReminderOutbox
 {
     public const long ReminderReportId = 0;
-    public const string QueueSql = """
-IF OBJECT_ID(N'cfg.ReportMail') IS NULL BEGIN SELECT 0 AS Queued; RETURN; END
-BEGIN TRAN;
-IF EXISTS (SELECT 1 FROM cfg.ReportMail WITH (UPDLOCK, HOLDLOCK) WHERE ReportId = 0 AND PeriodKey = @PeriodKey AND @First = 1)
-BEGIN COMMIT; SELECT 0 AS Queued; RETURN; END
-INSERT cfg.ReportMail (ReportId, PeriodKey, ToList, Subject, BodyHtml, QueuedBy) VALUES (0, @PeriodKey, @ToList, @Subject, @BodyHtml, N'SecurityInsight');
-COMMIT;
-SELECT 1 AS Queued;
-""";
+    public const string ReadySql = "SELECT CASE WHEN OBJECT_ID(N'cfg.ReportMail') IS NULL THEN 0 ELSE 1 END AS Ready;";
 
     public async Task<bool> QueueOnceAsync(string periodKey, IReadOnlyList<(IReadOnlyList<string> To, string Subject, string Html)> mails, CancellationToken ct)
     {
-        var first = true;
-        foreach (var m in mails)
-        {
-            var r = await sql.QueryAsync(QueueSql, new Dictionary<string, object?>
-            {
-                ["PeriodKey"] = periodKey, ["First"] = first ? 1 : 0, ["ToList"] = Cut(string.Join(";", m.To), 2000), ["Subject"] = Cut(m.Subject, 400), ["BodyHtml"] = SI.Management.Core.Mail.MailLayout.Normalize(m.Html),
-            }, ct);
-            if (first && (r.FirstOrDefault()?.Long("Queued") ?? 0) != 1) return false;
-            first = false;
-        }
-        return !first;
+        if ((await sql.QueryAsync(ReadySql, new Dictionary<string, object?>(), ct)).FirstOrDefault()?.Long("Ready") != 1) return false;
+        return await ReportMailBatch.AddAsync(sql, ReminderReportId, periodKey, mails, "SecurityInsight", null, ct);
     }
-
-    private static string Cut(string s, int n) => s.Length > n ? s[..n] : s;
 }
 
 /// <summary>
@@ -194,12 +180,12 @@ public sealed class GetStartedReminderService(GetStartedService getStarted, Noti
     TimeProvider clock, ILogger<GetStartedReminderService> log, SI.Management.Web.Navigation.IBlockingItemSource? blocking = null,
     SI.Management.Web.Licensing.IProLicence? licence = null)
 {
-    /// SI #556: what waits for a decision, from the menu's one source (never fails the pass: unreadable = nothing waits).
+    /// SI #556: what waits for a decision, from the menu's one source (never fails the pass: unreadable = Unread, never "nothing waits").
     private async Task<SI.Management.Web.Navigation.BlockingSummary> WaitingAsync(CancellationToken ct)
     {
         if (blocking is null) return SI.Management.Web.Navigation.BlockingSummary.None;
         try { return await blocking.ReadAsync(ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "waiting decisions"); return SI.Management.Web.Navigation.BlockingSummary.None; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "waiting decisions"); return SI.Management.Web.Navigation.BlockingSummary.None with { Unread = true }; }
     }
 
     public async Task<GetStartedReminderPlan.Plan> RunOnceAsync(CancellationToken ct)
@@ -214,14 +200,14 @@ public sealed class GetStartedReminderService(GetStartedService getStarted, Noti
         var waiting = await WaitingAsync(ct);
         var plan = GetStartedReminderPlan.Decide(gs, state.Rows, state.Prefs, enabled, hour, now, waiting);
         // WEBAPP-ONDEMAND-1: the marker the heartbeat reads -- it wakes this app for the reminder only while one waits
-        await WriteMarkerAsync(MarkerOf(plan), CancellationToken.None);
+        if (plan.Why != GetStartedReminderPlan.UnreadWhy) await WriteMarkerAsync(MarkerOf(plan), CancellationToken.None);
         if (!plan.Send) { log.LogDebug("Waiting for you reminder: not sent -- {Why}", plan.Why); return plan; }
         var baseUrl = (await web.ReadAsync(ct)).PublicBaseUrl;
         string? tenantName = null;
         try { tenantName = (await tenant.ReadAsync(ct))?.Name; } catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "tenant name"); }
         var html = GetStartedReminderPlan.Compose(gs, baseUrl, now, tenantName, waiting);
         // owner 2026-10-28: the Community edition's mail carries the Community edition's name (Pro only while the licence says Pro)
-        html = MailBrand.ForEdition(html, (await SI.Management.Web.Licensing.EditionBrand.CurrentAsync(licence, ct)).Pro);
+        html = MailBrand.ForEdition(html, await SI.Management.Web.Licensing.EditionBrand.CurrentAsync(licence, ct));
         var queued = await outbox.QueueOnceAsync(plan.PeriodKey, plan.Groups.Select(g => (g.To, plan.Subject, html)).ToList(), ct);
         if (!queued) return plan with { Send = false, Why = "already queued today" };
         var waitingText = waiting.Total == 0 ? "" : $"; {waiting.Total} decision(s) waiting ({string.Join(", ", waiting.Items.Select(i => i.Kind + "=" + i.Count.ToString(CultureInfo.InvariantCulture)))})";
@@ -276,7 +262,8 @@ public sealed class GetStartedReminderService(GetStartedService getStarted, Noti
             if (!enabled) { await WriteMarkerAsync("off", ct); return; }
             var gs = await getStarted.EvaluateAsync(fresh: true, ct);
             var waiting = await WaitingAsync(ct);
-            await WriteMarkerAsync(MarkerOf(GetStartedReminderPlan.Decide(gs, state.Rows, state.Prefs, enabled, 0, now, waiting)), ct);
+            var plan = GetStartedReminderPlan.Decide(gs, state.Rows, state.Prefs, enabled, 0, now, waiting);
+            if (plan.Why != GetStartedReminderPlan.UnreadWhy) await WriteMarkerAsync(MarkerOf(plan), ct);
         }
         catch (Exception ex) { log.LogDebug(ex, "the reminder's marker was not refreshed"); }
     }

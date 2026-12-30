@@ -1,4 +1,4 @@
--- #1052 READ ONLY. What the fix will do to an install's CIs, BEFORE it is released: run against the install's SI database
+-- READ ONLY. Computer accounts from Active Directory that are counted as devices, and the assets they build: run against the install's SI database
 -- (sidata) with read rights only. Nothing here writes. Each block answers one question of the data-quality proof.
 
 -- 1. THE WRONG DEVICE CIs: Exposure Graph DEVICE records that are AD computer accounts (AD ids, no device id at all) --
@@ -26,7 +26,7 @@ SELECT MAX(n.AccountDeviceRecords) AS AccountDeviceRecords,
        SUM(CASE WHEN ci.RetiresAtOnce = 1 AND ISNULL(c.CmdbId, N'') <> N'' THEN 1 ELSE 0 END) AS RetiringWithCmdbId
 FROM n LEFT JOIN ci ON 1 = 1 LEFT JOIN sidata.Ci c ON c.CiId = ci.CiId;
 
--- 1b. the same, one row per retiring CI (name, tier, findings) -- the list the owner reads; check that NONE carries a
+-- 1b. the same, one row per retiring CI (name, tier, findings) -- the list to read; check that NONE carries a
 --     Defender, Azure, Entra or Intune link (that would be a real machine and the fix would NOT retire it)
 ;WITH acc AS (
     SELECT r.RecordKey, r.CiId FROM sidata.CiRecord r
@@ -71,7 +71,7 @@ GROUP BY l.Provider, l.NativeId HAVING COUNT(DISTINCT l.CiId) > 1
 ORDER BY l.Provider, l.NativeId;
 
 -- 3c. THE TWINS' FINDINGS: what each merged twin holds now and what moves to its survivor (a finding the survivor
---     already has stays once, on the survivor) -- the counts the owner compares after the first build with the fix
+--     already has stays once, on the survivor) -- the counts to compare after the next build
 ;WITH cand AS (
     SELECT c.CiId FROM sidata.Ci c
     WHERE ISNULL(c.Lifecycle, N'') <> N'retired'

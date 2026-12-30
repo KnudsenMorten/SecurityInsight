@@ -57,7 +57,7 @@ public sealed class ConfigImportFlow(IConfigBackupStore backups, ConfigApplier a
                     ["entity"] = x.Item.Entity.Name, ["op"] = x.Item.RestoreOp, ["record"] = ((x.Item.RestoreOp == "Remove" ? x.Item.Now : x.Item.Backup)!).DeepClone(), ["expected"] = x.Expected,
                 }).ToArray()),
             };
-            var id = await approvals.RequestAsync(ConfigApproval.Restore, $"Import {items.Count} item(s) from {u.FileName} (backup #{backupId})", payload.ToJsonString(), reason, by, correlationId, ct);
+            var id = await approvals.RequestAsync(ConfigApproval.Restore, $"Import {items.Count} item(s) from {u.FileName} (backup #{backupId})", payload.ToJsonString(), reason, user, correlationId, ct);
             return new Outcome(0, backupId, id);
         }
         foreach (var x in items)

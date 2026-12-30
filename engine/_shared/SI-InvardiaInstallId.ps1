@@ -57,6 +57,8 @@ function Select-SIInvardiaFirstInstallId {
     [pscustomobject]@{ First = $first; Newest = $(if ($sorted.Count) { [string]$sorted[-1].Value } else { $null }); Count = $sorted.Count }
 }
 
+. (Join-Path $PSScriptRoot 'SI-OutboundTrust.ps1')   # Test-SINextPage
+
 function Get-SIInvardiaKvInstallIdVersions {
     <#
         The versions of a Key Vault secret over REST (engine\_shared\SI-AzRest.ps1, the run's own sign-in): GET
@@ -67,14 +69,21 @@ function Get-SIInvardiaKvInstallIdVersions {
     param([Parameter(Mandatory)][string]$VaultName, [string]$Name = 'SI-InstallId')
     $uri = 'https://{0}.vault.azure.net/secrets/{1}/versions?api-version=7.4&maxresults=25' -f $VaultName, [uri]::EscapeDataString($Name)
     $items = New-Object System.Collections.Generic.List[object]
-    $pages = 0
+    $pages = 0; $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     while ($uri -and $pages -lt 20) {
         $pages++
+        if (-not $asked.Add($uri)) { throw ("the versions of Key Vault secret '{0}' in '{1}': the same next page was given twice -- the list could not be read whole" -f $Name, $VaultName) }
         $r = Invoke-SIAzRestRequest -Method GET -Uri $uri -Audience KeyVault -AllowNotFound -What ("the versions of Key Vault secret '{0}' in '{1}'" -f $Name, $VaultName)
-        if (-not $r) { break }
+        if (-not $r) {
+            if ($pages -gt 1) { throw ("the versions of Key Vault secret '{0}' in '{1}': a later page was not found (404) -- the list could not be read whole" -f $Name, $VaultName) }
+            break
+        }
         $j = $r.Content | ConvertFrom-Json
         foreach ($v in @($j.value)) { if ($v) { $items.Add($v) } }
-        $uri = if ($j.PSObject.Properties['nextLink'] -and "$($j.nextLink)" -match '^https://') { [string]$j.nextLink } else { $null }
+        $next = if ($j.PSObject.Properties['nextLink']) { "$($j.nextLink)".Trim() } else { '' }
+        # another vault or host is not asked, and half the versions is not the list (the oldest one decides)
+        if ($next) { $pageWhy = Test-SINextPage -Next $next -Asked $uri; if ($pageWhy) { throw ("the versions of Key Vault secret '{0}' in '{1}': {2}" -f $Name, $VaultName, $pageWhy) } }
+        $uri = if ($next) { $next } else { $null }
     }
     $rows = @($items | ForEach-Object {
         $ver = ([string]$_.id).TrimEnd('/').Split('/')[-1]

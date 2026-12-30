@@ -78,6 +78,7 @@ Describe 'the engine applies the customer CVE filter to the vulnerability-manage
         $src = Get-Content -LiteralPath (Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1') -Raw
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
         $fn  = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-CveFilterBlock' }, $true) | Select-Object -First 1
+        . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ExcludeLists.ps1')
         $script:CveFilterBeginMark = '//__CVE_FILTER_BEGIN__'; $script:CveFilterEndMark = '//__CVE_FILTER_END__'
         $script:_CveFilterBeginMark = $script:CveFilterBeginMark; $script:_CveFilterEndMark = $script:CveFilterEndMark
         . ([scriptblock]::Create($fn.Extent.Text))

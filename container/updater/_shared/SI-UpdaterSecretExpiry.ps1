@@ -105,13 +105,15 @@ function Set-SISecretExpiry {
         $root = 'https://{0}.vault.azure.net/' -f $VaultName
         $items = New-Object System.Collections.Generic.List[object]
         $next = '{0}secrets?api-version={1}' -f $root, $script:SISecretExpiryApi
+        $asked = New-Object 'System.Collections.Generic.HashSet[string]'
         for ($page = 0; $next -and $page -lt 200; $page++) {
+            if (-not $asked.Add($next)) { $o.Lines.Add('the secrets of the vault could not be listed whole (the same next page was given twice) -- the next run looks again'); return $o }
             $l = Invoke-SISecretExpiryCall -Rest $Rest -Uri $next
             if ($l.Status -in @(401, 403)) { $o.MissingRight = $true; $o.Lines.Add(('the secrets of the vault may not be listed (HTTP {0}) -- no end date was set' -f $l.Status)); return $o }
             if ($l.Status -lt 200 -or $l.Status -ge 300 -or -not $l.Json) { $o.Lines.Add(('the secrets of the vault could not be listed (HTTP {0}) -- the next run looks again' -f $l.Status)); return $o }
             foreach ($i in @($l.Json.value | Where-Object { $_ })) { $items.Add($i) }
             $next = [string]$l.Json.nextLink
-            if ($next -and -not $next.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $next = '' }   # only ever this vault
+            if ($next) { $nu = $null; if (-not [Uri]::TryCreate($next, [UriKind]::Absolute, [ref]$nu) -or $nu.Scheme -ne 'https' -or $nu.UserInfo -or $nu.Host -ne ([Uri]$root).Host) { $o.Lines.Add('the secrets of the vault could not be listed whole (the vault named a next part at another address) -- the next run looks again'); return $o } }   # only ever this vault
         }
         foreach ($i in $items) {
             $name = ([string]$i.id).TrimEnd('/').Split('/')[-1]

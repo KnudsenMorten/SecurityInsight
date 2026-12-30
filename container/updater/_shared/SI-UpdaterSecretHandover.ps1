@@ -258,7 +258,7 @@ function Set-SIHandoverOldKeyExpiry {
                 if ($v -match '^[0-9A-Za-z]{1,64}$' -and $v -cne $CurrentVersion -and -not (ConvertFrom-SIHandoverUnix $i.attributes.exp)) { $open.Add([pscustomobject]@{ Version = $v; Created = (ConvertFrom-SIHandoverUnix $i.attributes.created) }) }
             }
             $next = [string]$l.Json.nextLink
-            if ($next -and -not $next.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $next = '' }   # only ever this vault
+            if ($next) { $nu = $null; if (-not [Uri]::TryCreate($next, [UriKind]::Absolute, [ref]$nu) -or $nu.Scheme -ne 'https' -or $nu.UserInfo -or $nu.Host -ne ([Uri]$root).Host) { return 'the older versions of the hand-over key could not be read whole (the vault named a next part at another address) -- the next run looks again' } }   # only ever this vault
         }
         if (-not $open.Count) { return }
         $waiting = @(Get-SIPendingSecretRows -Store $Store | ForEach-Object { [string](Get-SIRowValue $_ 'KeyVersion') })

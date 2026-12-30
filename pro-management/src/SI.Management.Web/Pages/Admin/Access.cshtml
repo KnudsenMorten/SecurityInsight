@@ -134,7 +134,7 @@ else
                             var dest = MailForward.Destination(a);
                             var fwd = MailForward.Usable(a.ForwardTo);
                             <tr id="p-@a.PrincipalId" data-principal="@a.PrincipalId" data-source="@(p.FromEntraOnly ? "entra" : a.CarriedOver ? "carried" : "si")" class="@(string.Equals(Model.Saved, a.PrincipalId, StringComparison.OrdinalIgnoreCase) ? "is-saved" : null)" data-saved="@(string.Equals(Model.Saved, a.PrincipalId, StringComparison.OrdinalIgnoreCase) ? "true" : null)">
-                                <td>@a.DisplayName @if (Model.SignInLine(a) is { } sn) { <br /><span class="hint" data-upn title="@sn.Upn">@sn.Text</span> }</td>
+                                <td>@a.DisplayName @if (Model.SignInLine(a) is { } sn) { <br /><span class="hint" data-upn title="@sn.Upn">@sn.Text</span> }@if (Model.GroupReadText(p) is { } gr) { <br /><span class="hint" data-group-read>@gr</span> }</td>
                                 <td>@a.Kind</td>
                                 <td><span class="badge">@AccessClaims.Label(a.Role)</span></td>
                                 @if (AccessClaims.IsScopeBound(a.Role)) { <td class="wrap">@a.Scope.Describe()</td> } else { <td class="nowrap" data-scope-everywhere>everywhere</td> }
@@ -168,7 +168,10 @@ else
     @* 3.1.107 (framework SUPPORT-CHANGE-SIGNED-1 point 7): every support session Invardia Support opened at this install *@
     <section class="card" aria-labelledby="h-support-opens" data-support-opens>
         <h2 id="h-support-opens">Support sessions opened by Invardia Support <span class="badge">@Fmt.Int(Model.SupportOpens.Count)</span></h2>
-        <p class="hint">Each time Invardia Support was given access to this install's databases: when, who at Invardia asked, how much access, until when, the ticket and the Invardia Support app it came through. Access ends by itself at the time shown. The newest 50 are listed.</p>
+        <p class="hint">Each time Invardia Support was given access to this install's databases: when, who at Invardia asked, how much access, until when, the ticket and the Invardia Support app it came through. The access is taken away by SecurityInsight's first job after the time shown: normally within 15 minutes, later if the jobs were stopped. The newest 50 are listed.</p>
+        @if (Model.SupportConsent is null) { <p class="notice warn" role="status" data-support-consent="unknown">Whether Invardia Support may open a support session here could not be read just now.</p> }
+        else if (Model.SupportConsent.Length == 0) { <p data-support-consent="none"><strong>Invardia Support has no access now.</strong> Nobody gave it, so no support session can be opened. A session that stands below was opened earlier.</p> }
+        else { <p data-support-consent="@Model.SupportConsent">Invardia Support may open a support session here. The most it gets: @SI.Management.Web.Pages.Admin.AccessModel.SupportLevelText(Model.SupportConsent).</p> }
         @if (!Model.SupportOpensRead) { <p class="notice warn" role="status" data-support-opens-unread>The support sessions could not be read just now. Try again in a minute.</p> }
         else if (Model.SupportOpens.Count == 0) { <p class="hint" data-support-opens-none>Invardia Support has not opened a support session at this install.</p> }
         else

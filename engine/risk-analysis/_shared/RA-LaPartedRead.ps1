@@ -24,7 +24,9 @@ function Get-RALaPartialVerdict {
           Unresolved -- every leaf is "Failed to resolve table or column expression named 'SI_..._CL'": a `union isfuzzy=true`
                         leg over a SecurityInsight table this workspace does not have (proven on internal Log Analytics
                         2026-10-15: PartialError, innererror severity Warning, the other legs' rows in the answer). The
-                        answer is the WHOLE result -- the missing table has no rows. Tables = the names.
+                        answer is the WHOLE result -- the missing table has no rows. Tables = the names. The same for Entra's
+                        own logs (AuditLogs, SigninLogs, AADNonInteractiveUserSignInLogs), which are there only when the customer
+                        sends them: a report reads them as a leg it can do without.
           Limit      -- a leaf (or the error) names a limit: a result over the row / size limit, a part that ran out of time
                         or memory. The answer is short: the slice is made smaller / the read is cut into parts.
           Other      -- anything else. The answer is short and the cause is not one a smaller slice fixes.
@@ -63,7 +65,7 @@ function Get-RALaPartialVerdict {
     if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) + '...' }
     $code = (@($codes) -join '/')
     # a 'union' leaf says "table expression", a 'where' leaf "table or column expression" (both: the table is not there)
-    $rx = "Failed to resolve table (?:or column )?expression named '(?<t>SI_[A-Za-z0-9_]+_CL)'"
+    $rx = "Failed to resolve table (?:or column )?expression named '(?<t>SI_[A-Za-z0-9_]+_CL|AuditLogs|SigninLogs|AADNonInteractiveUserSignInLogs)'"
     $tables = New-Object System.Collections.Generic.List[string]
     $leafSpecific = @($leaves | Where-Object { $_ -notmatch $generic })
     $allResolve = ($leafSpecific.Count -gt 0)
@@ -96,7 +98,7 @@ function New-RALaPartialError {
 }
 
 function Write-RALaUnresolvedNote {
-    <# Once per table and run: the SI table a query reads where it exists is not in this workspace -- read as no rows. #>
+    <# Once per table and run: the table a query reads where it exists is not in this workspace -- read as no rows. #>
     param([string[]]$Tables = @())
     if (-not $script:_RALaUnresolvedSaid) { $script:_RALaUnresolvedSaid = @{} }
     foreach ($t in @($Tables)) {

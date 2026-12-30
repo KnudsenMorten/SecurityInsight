@@ -226,12 +226,56 @@ function Resolve-ExcludePlaceholders {
     # #211: an exclusion set for THIS report (the web app's Exclusions page, or its file) that its query has no filter for
     # changes nothing -- said once per report, never silent.
     $unused = @(Get-RAUnusedExclusions -Query $Query -ReportName $ReportName)
+    # what the lists of CVEs and configuration ids leave out is noted for the finding lifecycle (engine\_shared\SI-LeftOut.ps1):
+    # left out by a list is not solved. (A list on assets, tags or addresses leaves out the whole asset, not one finding.)
+    if ($global:SI_LeftOut -isnot [hashtable]) { $global:SI_LeftOut = @{} }
+    if ($global:SI_LeftOut[$ReportName] -isnot [hashtable]) { $global:SI_LeftOut[$ReportName] = @{} }
+    $left = $global:SI_LeftOut[$ReportName]; $by = 'the exclusion list of report ' + $ReportName
+    foreach ($k in @($left.Keys | Where-Object { $left[$_] -eq $by })) { $left.Remove($k) }
+    foreach ($token in '__EXCLUDED_CVES__', '__EXCLUDED_CONFIGURATION_IDS__') {
+        if (-not $script:_ExcludeTokenMap.ContainsKey($token)) { continue }
+        $names = @($script:_ExcludeTokenMap[$token])
+        if (@($unused | Where-Object { $names -contains [string]$_.Property }).Count) { continue }
+        foreach ($id in @(Get-ExcludedListForReport -ReportName $ReportName -PropertyNames $names -Token $token)) { $left['|' + $id.Trim()] = $by }
+    }
     if ($unused.Count) {
         $msg = ("[exclude] {0}: these exclusions are set for this report but change nothing, because the report does not filter on them: {1}. Remove them from the report's exclusions (Reports > Exclusions in the web app, or {2}), or set them on a report that filters on them." -f
             $ReportName, (($unused | ForEach-Object { '{0} ({1})' -f $_.Property, $_.Count }) -join ', '), (Split-Path -Leaf ([string](Get-ReportExcludeJson -ReportName $ReportName).Path)))
         if (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 $msg } else { Write-Warning $msg }
     }
     return $Query
+}
+
+function Set-RALeftOutSetting {
+    <# Notes the value a filter setting has in this report's question ('' = off), for the finding lifecycle (engine\_shared\SI-LeftOut.ps1). #>
+    param([Parameter(Mandatory)][string]$ReportName, [Parameter(Mandatory)][string]$Name, $Value)
+    if ($global:SI_LeftOut -isnot [hashtable]) { $global:SI_LeftOut = @{} }
+    if ($global:SI_LeftOut[$ReportName] -isnot [hashtable]) { $global:SI_LeftOut[$ReportName] = @{} }
+    $text = ''; if ($null -ne $Value) { $text = [Convert]::ToString($Value, [Globalization.CultureInfo]::InvariantCulture).Trim() }
+    if (-not $text) { $text = 'off' }
+    $global:SI_LeftOut[$ReportName]['|*setting ' + $Name] = 'the setting {0} ({1})' -f $Name, $text
+}
+
+function Set-RALeftOutAssets {
+    <# Notes the tags and the excluded assets this report leaves out whole assets by (-Active: Get-RAScopeActive), for the finding
+       lifecycle (engine\_shared\SI-LeftOut.ps1): what is left out is not solved. From -Query also whether a computer excluded in
+       Defender leaves this report: it asks for that exclusion itself, or it reads the vulnerability tables, where Microsoft
+       leaves such a computer out. #>
+    param([Parameter(Mandatory)][string]$ReportName, [Parameter(Mandatory)][hashtable]$Active, [AllowEmptyString()][string]$Query = '')
+    if ($global:SI_LeftOut -isnot [hashtable]) { $global:SI_LeftOut = @{} }
+    if ($global:SI_LeftOut[$ReportName] -isnot [hashtable]) { $global:SI_LeftOut[$ReportName] = @{} }
+    $left = $global:SI_LeftOut[$ReportName]
+    foreach ($k in @($left.Keys | Where-Object { ([string]$_).StartsWith('|*tag') -or ([string]$_).StartsWith('|*asset ') -or [string]$_ -eq '|*defender' })) { $left.Remove($k) }
+    $on = { param($p) (-not $Active.Apply) -or [bool]$Active.Apply[$p] }
+    $tags = @(); if (& $on 'assetTags') { $tags = @($Active.ExcludedAssetTags | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) }
+    foreach ($t in $tags) { $left['|*tag ' + ([string]$t).Trim().ToLowerInvariant()] = 'the tag ' + ([string]$t).Trim() }
+    if (-not $tags.Count) { $left['|*tags none'] = 'no tag' }
+    $asked = [regex]::Replace($Query, '(?m)^[ \t]*//.*$', '')
+    if ($asked -match 'DeviceTvm|\bExclusionReason\b') { $left['|*defender'] = 'the exclusion of this computer in Defender' }
+    if (& $on 'excludedAssets') {
+        $ex = Split-RAExcludedAssets -Values @($Active.ExcludedAssets)
+        foreach ($a in @(@($ex.Exact) + @($ex.Prefixes | ForEach-Object { $_ + '*' }))) { if ($a) { $left['|*asset ' + ([string]$a).ToLowerInvariant()] = 'the exclusion list of assets (' + [string]$a + ')' } }
+    }
 }
 
 function Get-RAUnusedExclusions {

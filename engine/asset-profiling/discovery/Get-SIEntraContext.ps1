@@ -402,7 +402,7 @@ function ConvertTo-SIRoleScopeItems {
         if ($info.TenantWide) { $name = 'Tenant' } elseif ($ScopeNames.ContainsKey([string]$info.Id)) { $name = [string]$ScopeNames[[string]$info.Id] }
         $item = [ordered]@{ role = [string]$e.role; roleId = ([string]$e.roleId).ToLowerInvariant(); assignment = [string]$e.assignment
             scopeType = [string]$info.Type; scopeId = [string]$info.Id; scopeName = $name; tenantWide = [bool]$info.TenantWide }
-        if ([string]$e.assignment -eq 'active') {
+        if ([string]$e.assignment -in 'active', 'activated') {
             $ak = '{0}|{1}|{2}' -f $PrincipalId.ToLowerInvariant(), ([string]$e.roleId).ToLowerInvariant(), ([string]$e.scopeId)
             if ($Activated.ContainsKey($ak)) { $item['assignment'] = 'activated'; if ($Activated[$ak]) { $item['activatedUntil'] = $Activated[$ak] } }
         }
@@ -657,35 +657,35 @@ function Get-SICaUserVerdict {
         PURE. Conditional Access for ONE user: @{ policyCount; mfaEnforced; mfaPolicies; excluded }.
           policyCount   enabled policies that apply to the user (included, not excluded)
           mfaEnforced   $true when one of them requires MFA for all cloud apps; $false when none does; left out ($null)
-                        when a group a policy names could not be read (unknown is never "not enforced")
+                        when a group that decides whether a policy is for this user could not be read (unknown is never "not enforced")
           excluded      the enabled policies that WOULD apply to the user but exclude it (id + name) -- a policy that
                         never included the user is not listed
           excludedFromAll  $true when at least one enabled policy would apply and EVERY one of them excludes the user;
                         $false when one applies (or none would apply at all); left out when that cannot be told
         Conditions other than who and which apps (locations, device platforms, risk) are not evaluated.
         -GroupMembers: group id -> HashSet of member ids; -UnknownGroups: groups whose members could not be read;
-        -RoleIds: the role definition ids the user holds tenant-wide.
+        -RoleIds: the role definition ids the user holds tenant-wide. -RolesKnown $false: the roles were not read whole, so whether
+        a policy that names a role is for this user, or leaves the user out, is not known; every other way decides as before.
     #>
     param([Parameter(Mandatory)][string]$UserId, [bool]$IsGuest = $false, [AllowEmptyCollection()][object[]]$Policies = @(), [hashtable]$GroupMembers = @{},
-          $UnknownGroups, $RoleIds)
+          $UnknownGroups, $RoleIds, [bool]$RolesKnown = $true)
     $applies = 0; $unknown = $false
     $mfa = New-Object System.Collections.Generic.List[object]
     $excluded = New-Object System.Collections.Generic.List[object]
     $inGroup = { param($groups) foreach ($g in $groups) { $m = $GroupMembers[[string]$g]; if ($m -and $m.Contains($UserId)) { return $true } }; $false }
-    $hasRole = { param($roles) if ($null -eq $RoleIds) { return $false }; foreach ($r in $roles) { if ($RoleIds.Contains([string]$r)) { return $true } }; $false }
+    $groupUnread = { param($groups) if ($UnknownGroups) { foreach ($g in $groups) { if ($UnknownGroups.Contains([string]$g)) { return $true } } }; $false }
+    $roleUnread = { param($roles) if (-not $RolesKnown) { foreach ($r in $roles) { if ($r) { return $true } } }; $false }
+    $hasRole = { param($roles) if ($null -eq $RoleIds -or -not $RolesKnown) { return $false }; foreach ($r in $roles) { if ($RoleIds.Contains([string]$r)) { return $true } }; $false }
     foreach ($p in @($Policies)) {
         if ($null -eq $p -or -not $p.Enabled) { continue }
-        if ($UnknownGroups) {
-            $dep = $false
-            foreach ($g in $p.IncludeGroups) { if ($UnknownGroups.Contains([string]$g)) { $dep = $true } }
-            foreach ($g in $p.ExcludeGroups) { if ($UnknownGroups.Contains([string]$g)) { $dep = $true } }
-            if ($dep) { $unknown = $true; continue }
-        }
         $inc = $p.IncludeAll -or $p.IncludeUsers.Contains($UserId) -or ($IsGuest -and $p.IncludeGuests) -or (& $inGroup $p.IncludeGroups) -or (& $hasRole $p.IncludeRoles)
-        if (-not $inc) { continue }
+        # who the policy is for comes first: a group that cannot be read decides nothing for a user the policy is not about, nor for
+        # one it leaves out by another way. Only where that group could change the answer the answer is not known
+        if (-not $inc) { if ((& $groupUnread $p.IncludeGroups) -or (& $roleUnread $p.IncludeRoles)) { $unknown = $true }; continue }
         $exc = $p.ExcludeUsers.Contains($UserId) -or ($IsGuest -and $p.ExcludeGuests) -or (& $inGroup $p.ExcludeGroups) -or (& $hasRole $p.ExcludeRoles)
         $ref = [pscustomobject][ordered]@{ id = [string]$p.Id; name = [string]$p.Name }
         if ($exc) { $excluded.Add($ref); continue }
+        if ((& $groupUnread $p.ExcludeGroups) -or (& $roleUnread $p.ExcludeRoles)) { $unknown = $true; continue }
         $applies++
         if ($p.RequiresMfa -and $p.AllApps) { $mfa.Add($ref) }
     }
@@ -1062,8 +1062,14 @@ function Invoke-SIEntraContextCapture {
                 if ($cxGone -gt 0) { Write-SIEntraContextLine ('Conditional Access: {0} group(s) the policies name no longer exist -- they include or exclude no user (the policies still name them; remove them from the policies to tidy up).' -f $cxGone) }
                 if ($cxUnknown.Count -gt 0) { Write-SIEntraContextLine -Warn ('Conditional Access: the members of {0} group(s) the policies name could not be read -- whether MFA is enforced stays unknown for the users those policies would decide.' -f $cxUnknown.Count) }
                 $policyArr = $cxPolicies.ToArray()
+                # were the roles the people hold read whole (their own and those through a group)? Not whole, or nobody can say = not known
+                $cxRolesKnown = [bool](Get-Command -Name Test-SIEntraRoleReadComplete -ErrorAction SilentlyContinue) -and [bool](Test-SIEntraRoleReadComplete -Parts @('Definitions', 'Permanent', 'GroupTypes', 'GroupMembers'))
+                if (-not $cxRolesKnown) {
+                    $cxByRole = @($policyArr | Where-Object { @($_.IncludeRoles | Where-Object { $_ }).Count -or @($_.ExcludeRoles | Where-Object { $_ }).Count }).Count
+                    if ($cxByRole -gt 0) { Write-SIEntraContextLine -Warn ('Conditional Access: {0} policies name a role, and the roles people hold could not be read whole -- whether MFA is enforced stays unknown for the users those policies decide.' -f $cxByRole) }
+                }
                 foreach ($cxU in $cxUsers) {
-                    $cxV = Get-SICaUserVerdict -UserId $cxU -IsGuest ($cxGuests.Contains($cxU)) -Policies $policyArr -GroupMembers $cxMembers -UnknownGroups $cxUnknown -RoleIds $cxRoleIds[$cxU]
+                    $cxV = Get-SICaUserVerdict -UserId $cxU -IsGuest ($cxGuests.Contains($cxU)) -Policies $policyArr -GroupMembers $cxMembers -UnknownGroups $cxUnknown -RoleIds $cxRoleIds[$cxU] -RolesKnown $cxRolesKnown
                     & $cxAdd 'user' $cxU 'ca' ([pscustomobject]$cxV)
                 }
             }

@@ -119,7 +119,7 @@ function Read-SIDefenderSoftwareEvidence {
 
     # the store's state lives in a table: the page block below runs inside Read-SIHuntingPages, where a plain assignment
     # would make a variable of its own
-    $st = @{ Missing = $false; Errors = 0; First = '' }
+    $st = @{ Missing = $false; Errors = 0; First = ''; Lost = (New-Object System.Collections.Generic.List[string]) }
     $byDevice = $res.ByDevice
     $keep = {
         param($rows)
@@ -153,7 +153,7 @@ function Read-SIDefenderSoftwareEvidence {
         if ($Invoke -and -not $st.Missing -and $pageDevs.Count -gt 0) {
             $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $pageDevs.ToArray() -Rows $pageRows.ToArray() -OneModel $OneModel
             if ($w.Missing) { $st.Missing = $true }
-            elseif ($w.Error) { $st.Errors++; if (-not $st.First) { $st.First = [string]$w.Error } }
+            elseif ($w.Error) { $st.Errors++; foreach ($x in $pageDevs) { $st.Lost.Add([string]$x.DeviceId) }; if (-not $st.First) { $st.First = [string]$w.Error } }
             else { $res.Stored += [long]$w.Written }
         }
     }
@@ -171,10 +171,17 @@ function Read-SIDefenderSoftwareEvidence {
     foreach ($fl in $read.Failed) { $res.Failed += [int]$fl.Count }
     if ($Invoke -and -not $st.Missing -and $rest.Count -gt 0) {
         for ($i = 0; $i -lt $rest.Count; $i += 2000) {
-            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices @($rest.ToArray()[$i..([Math]::Min($i + 2000, $rest.Count) - 1)]) -Rows @() -OneModel $OneModel
+            $part = @($rest.ToArray()[$i..([Math]::Min($i + 2000, $rest.Count) - 1)])
+            $w = Write-SISoftwareEvidence -Invoke $Invoke -CollectionTime $CollectionTime -Devices $part -Rows @() -OneModel $OneModel
             if ($w.Missing) { $st.Missing = $true; break }
-            if ($w.Error) { $st.Errors++; if (-not $st.First) { $st.First = [string]$w.Error } }
+            if ($w.Error) { $st.Errors++; foreach ($x in $part) { $st.Lost.Add([string]$x.DeviceId) }; if (-not $st.First) { $st.First = [string]$w.Error } }
         }
+    }
+    # a write that did not arrive leaves the places of an EARLIER run: those devices are unknown now, never shown as today's
+    $older = ''
+    if ($Invoke -and -not $st.Missing -and $st.Lost.Count -gt 0) {
+        $u = Write-SISoftwareEvidenceUnknown -Invoke $Invoke -CollectionTime $CollectionTime -DeviceIds $st.Lost.ToArray() -OneModel $OneModel
+        if ($u.Errors -gt 0) { $older = '; some of them may still show their earlier evidence' }
     }
     $res.Devices = @($byDevice.Keys).Count
     if ($read.Failed.Count -gt 0) {
@@ -182,7 +189,7 @@ function Read-SIDefenderSoftwareEvidence {
         $res.Reason = ('{0} device(s) were not read ({1} -- {2}); their evidence is unknown this run' -f $res.Failed, (Get-SIHuntingFailureKind $fx), [string]$fx.Error)
     }
     if ($st.Missing) { $res.StoreNote = 'the database is not updated yet (sidata.SoftwareEvidence is missing) -- run the updater; the evidence is used by this run only' }
-    elseif ($st.Errors -gt 0) { $res.StoreNote = ('{0} write(s) to the database failed ({1}) -- those devices'' evidence is not stored for this collection' -f $st.Errors, $st.First) }
+    elseif ($st.Errors -gt 0) { $res.StoreNote = ('{0} write(s) to the database failed ({1}) -- those devices'' evidence is not stored for this collection{2}' -f $st.Errors, $st.First, $older) }
     elseif ($Invoke) {
         $ret = Invoke-SISoftwareEvidenceRetention -Invoke $Invoke
         if ($ret.Error) { $res.StoreNote = ('the older evidence could not be removed: {0}' -f $ret.Error) }

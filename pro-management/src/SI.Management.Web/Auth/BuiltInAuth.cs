@@ -225,6 +225,9 @@ public static class BuiltInAuth
         if (BearerRefusal(headers) is { } refused) return (null, refused);
         var id = SI.Management.Web.Audit.SqlSignedRequestWriter.TokenOf(headers[IdTokenHeader]);
         var at = SI.Management.Web.Audit.SqlSignedRequestWriter.TokenOf(headers[AccessTokenHeader]);
+        // a script of a person sends the access token as its bearer; where the platform hands that same token on in the ID token's
+        // place, it is still what it is: checked as an access token
+        if (id is not null && id == SI.Management.Web.Audit.SqlSignedRequestWriter.BearerOf(headers.Authorization.ToString())) { at ??= id; id = null; }
         if (id is null && at is null) return (null, NoToken);
         ClaimsIdentity? verified = null; var why = "";
         if (id is not null) (verified, why) = await verifier.VerifyAsync(id, accessToken: false, ct);
@@ -342,11 +345,31 @@ public sealed class BuiltInAuthHandler : AuthenticationHandler<AuthenticationSch
         return AuthenticateResult.Success(new AuthenticationTicket(p, BuiltInAuth.Scheme));
     }
 
-    protected override Task HandleChallengeAsync(AuthenticationProperties properties)
+    protected override async Task HandleChallengeAsync(AuthenticationProperties properties)
     {
         Response.Headers.CacheControl = "no-store";
-        if (BuiltInAuth.IsNavigation(Request)) Response.Redirect(BuiltInAuth.LoginUrl(Request));
-        else Response.StatusCode = StatusCodes.Status401Unauthorized;
-        return Task.CompletedTask;
+        if (!BuiltInAuth.IsNavigation(Request)) { Response.StatusCode = StatusCodes.Status401Unauthorized; return; }
+        // while Microsoft's keys cannot be read the sign-in itself is good: sent there again, the person would come straight back
+        // here, round and round. Nobody comes in; the page says why
+        if ((await HandleAuthenticateOnceSafeAsync()).Failure?.Message.Contains(BuiltInTokenVerifier.KeysNotRead, StringComparison.Ordinal) == true)
+        {
+            Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            Response.Headers.RetryAfter = "60";
+            Response.ContentType = "text/html; charset=utf-8";
+            if (!HttpMethods.IsHead(Request.Method)) await Response.WriteAsync(CannotCheckPage, Context.RequestAborted);
+            return;
+        }
+        Response.Redirect(BuiltInAuth.LoginUrl(Request));
     }
+
+    private const string CannotCheckPage = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Your sign-in can't be checked now - SecurityInsight</title><link rel="stylesheet" href="/css/site.css" /></head>
+        <body><main class="container">
+        <h1>Your sign-in can't be checked now</h1>
+        <div class="notice warn" role="alert"><p>SecurityInsight can't read the keys of Microsoft that it checks a sign-in with, so no page can be opened. Your account and your access are not changed.</p><p>Open this page again in a few minutes. If it stays like this, tell the person who runs SecurityInsight in your organisation.</p></div>
+        </main></body>
+        </html>
+        """;
 }

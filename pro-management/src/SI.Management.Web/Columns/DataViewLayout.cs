@@ -105,7 +105,7 @@ public sealed class DataViewLayout
         if (http.RequestServices?.GetService<IColumnLayoutStore>() is { } store)
         {
             try { stored = await store.ReadAsync(view, http.User.ChangeName(), ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the column layouts of {View} could not be read; the standard columns are shown", view); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "the column layouts of {View} could not be read; the standard columns are shown", view); SI.Management.Web.Data.ExportSession.CouldNotRead("The chosen columns of this list could not be read from the Pro database."); }
         }
         http.Items[item] = stored;
         return stored;
@@ -182,7 +182,7 @@ public sealed class DataViewLayout
     {
         try { return await views.CatalogAsync(ct); }
         catch (OperationCanceledException) { return null; }
-        catch (Exception ex) { log.LogWarning(ex, "the extra columns of {View} could not be listed", View); return null; }
+        catch (Exception ex) { log.LogWarning(ex, "the extra columns of {View} could not be listed", View); SI.Management.Web.Data.ExportSession.CouldNotRead("The columns this list offers could not be read from the Pro database."); return null; }
     }
 
     /// The chooser (Pages/Shared/_ColumnChooser.cshtml): the view's own columns, then the extras per group.
@@ -265,6 +265,7 @@ public sealed class DataViewLayout
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "the extra columns of {View} could not be read; they are shown empty", View);
+            SI.Management.Web.Data.ExportSession.CouldNotRead("Some of the chosen columns could not be read from the Pro database: " + ViewerError.Text(ex));
         }
         return cells;
     }

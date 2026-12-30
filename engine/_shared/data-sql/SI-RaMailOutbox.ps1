@@ -132,6 +132,28 @@ SELECT @@ROWCOUNT;
 '@
 }
 
+function Get-SIRaMailOutboxPartSql {
+    <# The mail server took the mail for some people and refused an address: only that address stays (@ToJson) and waits; after
+       five tries the mail is finished, and its note says who did not get it. #>
+    @'
+SET NOCOUNT ON;
+UPDATE sidata.RaMailOutbox SET ToJson = @ToJson, State = CASE WHEN Attempts >= 5 THEN N'sent' ELSE N'waiting' END, SentAt = CASE WHEN Attempts >= 5 THEN SYSUTCDATETIME() END,
+       ClaimedAt = NULL, ClaimedBy = NULL, LastError = LEFT(CASE WHEN Attempts >= 5 THEN N'given up after 5 tries: ' ELSE N'' END + @Error, 2000)
+WHERE MailId = CONVERT(bigint, @MailId) AND State = N'sending' AND ClaimedBy = @By;
+SELECT @@ROWCOUNT;
+'@
+}
+
+function Get-SIRaMailOutboxNotKnownSql {
+    <# The answer was lost: it is not known if the mail arrived. A report is not sent a second time -- the row is finished, with that note. #>
+    @'
+SET NOCOUNT ON;
+UPDATE sidata.RaMailOutbox SET State = N'sent', SentAt = SYSUTCDATETIME(), SentBy = @Role, LastError = LEFT(N'not known if it arrived: ' + @Error, 2000), AttachmentBase64 = NULL
+WHERE MailId = CONVERT(bigint, @MailId) AND State = N'sending' AND ClaimedBy = @By;
+SELECT @@ROWCOUNT;
+'@
+}
+
 function Get-SIRaProtectionKeyFiguresSql {
     <# The stored Protection Score of one collection: the rows ConvertFrom-SIProtectionKeyFigures reads. #>
     @'
@@ -323,7 +345,7 @@ function Invoke-SIRaMailOutbox {
             $att = @()
             $b64 = [string](Get-SIRaMailOutboxValue $claimed 'AttachmentBase64')
             if ($b64) {
-                $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('si-ramail-' + [guid]::NewGuid().ToString('N'))
+                $tmpDir = if (Get-Command -Name New-SIMailTempFolder -ErrorAction SilentlyContinue) { New-SIMailTempFolder -Prefix 'si-ramail-' } else { Join-Path ([System.IO.Path]::GetTempPath()) ('si-ramail-' + [guid]::NewGuid().ToString('N')) }
                 $null = New-Item -ItemType Directory -Path $tmpDir -Force
                 $file = Join-Path $tmpDir ([string](Get-SIRaMailOutboxValue $claimed 'AttachmentName'))
                 [System.IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($b64)); $att = @($file)
@@ -331,7 +353,29 @@ function Invoke-SIRaMailOutbox {
             $to = @(); try { $to = @(ConvertFrom-Json -InputObject ([string](Get-SIRaMailOutboxValue $claimed 'ToJson'))) } catch { $to = @() }
             $mail = @{ Subject = [string](Get-SIRaMailOutboxValue $claimed 'Subject'); BodyHtml = $body; To = @($to | ForEach-Object { [string]$_ })
                        From = [string](Get-SIRaMailOutboxValue $claimed 'FromAddress'); Priority = $(if ([string](Get-SIRaMailOutboxValue $claimed 'Priority')) { [string](Get-SIRaMailOutboxValue $claimed 'Priority') } else { 'High' }); Attachments = $att }
+            $global:SI_MailLastOutcome = $null
             $r = $null; try { $r = & $Send $mail } catch { $r = @{ Sent = $false; Error = $_.Exception.Message } }
+            # what the transport said about this mail: an address refused while the others have it, or an answer that was lost
+            $o = $global:SI_MailLastOutcome; $refused = @(); if ($o) { $refused = @($o.Refused | Where-Object { "$_".Trim() }) }
+            if ($refused.Count -or ($o -and $o.Doubt)) {
+                $accepted = $true
+                $why2 = if ($refused.Count) { 'the mail server refused the address {0}; the other receivers have the mail' -f ($refused -join ', ') } else { [string]$o.Error }
+                $sql2 = if ($refused.Count) { Get-SIRaMailOutboxPartSql } else { Get-SIRaMailOutboxNotKnownSql }
+                $p2 = @{ MailId = [string]$mid; By = $By; Error = $why2 }
+                if ($refused.Count) {
+                    # the row names the people; a mail that followed a forward was refused there
+                    $stay = @($mail.To | Where-Object { $t = $_; if ($refused -contains $t) { return $true }; try { $f = @((Resolve-SIMailRecipients -To $t -Map (Get-SIMailForwardMap)).To); [bool](@($f | Where-Object { $refused -contains $_ }).Count) } catch { $false } })
+                    if (-not $stay.Count) { $stay = $refused }
+                    $p2.ToJson = ConvertTo-Json -InputObject @($stay) -Compress
+                } else { $p2.Role = $Role }
+                $werr = ''
+                foreach ($try in 1..3) { try { [void](& $Invoke $sql2 $p2 'scalar'); $werr = ''; break } catch { $werr = $_.Exception.Message; if ($try -lt 3 -and $MarkRetrySeconds -gt 0) { Start-Sleep -Seconds ($MarkRetrySeconds * $try) } } }
+                if ($werr) { try { [void](& $Invoke (Get-SIRaMailOutboxSentNotMarkedSql) @{ MailId = [string]$mid; By = $By; Error = $werr } 'scalar') } catch { } }
+                if ($refused.Count) { $out.Failed++ }
+                $line = "risk analysis mail: the Detailed mail of the run of {0} UTC: {1} -- {2}" -f (Format-SIRaMailOutboxTime $ct), $why2, $(if ($refused.Count) { 'only that address is tried again' } else { 'it is not sent again' })
+                $out.Lines.Add($line); & $Log 'WARN' $line
+                continue
+            }
             if ($r -and [bool](Get-SIRaMailOutboxValue $r 'Sent')) {
                 # review S2: the server ACCEPTED it -- from here it is never put back to waiting (that would send it twice).
                 # Marking it sent is idempotent (only this claimant's 'sending' row): tried again; when it still fails, the row

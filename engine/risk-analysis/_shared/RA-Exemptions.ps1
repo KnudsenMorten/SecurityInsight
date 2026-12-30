@@ -64,6 +64,7 @@ function Get-RAExemptionFor {
         PURE over the cached file. The exemption that covers ONE row of a report, or $null. An exemption covers the row when
           - it applies to this report (it names it, or it is global), AND
           - its asset key (when it has one) equals (case-insensitive) any of the row's asset columns, AND
+            (a NAME is not an id: two machines can have one name, so a name column counts only on a row with no asset id at all)
           - its CVE / configuration id (when it has one) equals any of the row's finding columns -- the file's list plus the
             report's own ConfigurationIdInputName.
         An exemption with an asset and no issue covers every row of that asset; one with an issue and no asset covers that
@@ -77,7 +78,9 @@ function Get-RAExemptionFor {
         if ($p) { [string]$p.Value } else { $null }
     }
     $cands = New-Object System.Collections.Generic.List[object]
-    foreach ($c in $Index.AssetColumns) {
+    $byName = @($Index.AssetColumns) -like '*Name'; $byId = @($Index.AssetColumns) -notlike '*Name'
+    $hasId = $false; foreach ($c in $byId) { if (-not [string]::IsNullOrWhiteSpace((& $valueOf $Row $c))) { $hasId = $true; break } }
+    foreach ($c in $(if ($hasId) { $byId } else { $byName })) {
         $v = & $valueOf $Row $c
         if (-not [string]::IsNullOrWhiteSpace($v)) { $k = $v.ToLowerInvariant(); if ($Index.ByAsset.ContainsKey($k)) { foreach ($e in $Index.ByAsset[$k]) { $cands.Add($e) } } }
     }
@@ -151,6 +154,39 @@ function Set-RAExemptionMarks {
         if (Get-Command -Name Write-Info -ErrorAction SilentlyContinue) { Write-Info $msg } else { Write-Verbose $msg }
     }
     $all
+}
+
+function Get-RAExemptionByNameNote {
+    <#
+        The exemptions in force whose asset key is a machine's NAME and no asset's id: they no longer cover a machine that has
+        an id (Get-RAExemptionFor). One sentence with the number and the page where a person puts them right; '' when there are
+        none. Numbers only, no name. -Invoke: the run's database seam. Never throws: a count that fails is said as a warning.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    $sql = @'
+SET NOCOUNT ON;
+DECLARE @e TABLE (K NVARCHAR(400) COLLATE DATABASE_DEFAULT NOT NULL, IsId BIT NOT NULL DEFAULT 0);
+IF OBJECT_ID(N'cfg.Exemption') IS NOT NULL
+    INSERT @e (K) SELECT LTRIM(RTRIM(AssetKey)) FROM cfg.Exemption
+    WHERE RevokedAt IS NULL AND (ExpiresAt IS NULL OR ExpiresAt > SYSUTCDATETIME()) AND NULLIF(LTRIM(RTRIM(AssetKey)), N'') IS NOT NULL;
+UPDATE e SET IsId = 1 FROM @e AS e
+WHERE EXISTS (SELECT 1 FROM sidata.Ci AS c WHERE c.CiId = e.K) OR EXISTS (SELECT 1 FROM sidata.CiLink AS l WHERE l.NativeId = e.K)
+   OR EXISTS (SELECT 1 FROM sidata.Asset AS a WHERE a.AssetKey = e.K);
+SELECT COUNT(*) AS N FROM @e AS e WHERE e.IsId = 0 AND EXISTS (SELECT 1 FROM sidata.Ci AS c WHERE c.Name = e.K);
+'@
+    try {
+        $row = @(& $Invoke $sql @{} 'reader' | ForEach-Object { $_ })[0]
+        if ($null -eq $row) { throw 'the database gave no number' }
+        $n = [int]$(if ($row -is [System.Collections.IDictionary]) { $row['N'] } else { $row.N })
+    } catch {
+        $msg = "[exempt] the exemptions stored under a machine's name could not be counted: {0}" -f $_.Exception.Message
+        if (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 $msg } else { Write-Warning $msg }
+        return ''
+    }
+    if ($n -le 0) { return '' }
+    $what = "$n exemptions are stored under a machine's name and no longer cover a machine with an id"
+    if ($n -eq 1) { $what = "1 exemption is stored under a machine's name and no longer covers a machine with an id" }
+    "$what (two machines can have one name), so those findings count again. To put it right: open the page Exemptions, where the column 'Asset (CI) key' shows a name; request the exemption again from the machine's findings, then end the old one"
 }
 
 function Test-RARowExempted {

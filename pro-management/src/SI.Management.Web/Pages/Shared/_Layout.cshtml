@@ -36,7 +36,7 @@
     var blocking = BlockingSummary.None;
     if (isReader && !magic && Context.RequestServices.GetService(typeof(IBlockingItemSource)) is IBlockingItemSource blockingSource)
     {
-        try { blocking = await blockingSource.ReadAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { blocking = BlockingSummary.None; }
+        try { blocking = await blockingSource.ReadAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { blocking = BlockingSummary.None with { Unread = true }; }
     }
     // framework LICENCE-DIMENSION: Pro Business / Pro Enterprise in the header, and the device banner from 90 % of what a
     // Business licence covers -- a warning, never a stop. Never fails the page.
@@ -48,7 +48,24 @@
     string Cur(string page) => NavModel.IsCurrent(page, current) ? "page" : "false";
     // THE MENU is Navigation/NavModel.cs -- the one source; a text that names a menu path renders it from there (<nav-ref>).
     var links = NavModel.Items;
-    var navAccess = new NavAccess(isReader, isAdmin, isSuperAdmin, mayChange, User.IsInRole(Roles.Wallboard), deptMember);
+    var navAccess = new NavAccess(isReader, isAdmin, isSuperAdmin, mayChange, User.IsInRole(Roles.Wallboard), deptMember)
+    {
+        // a person who sees some departments only: the pages that refuse them are not offered (Auth/DepartmentScopePageFilter.cs)
+        Limited = await LimitedAsync(),
+    };
+    async Task<bool> LimitedAsync()
+    {
+        if (Context.RequestServices.GetService(typeof(SI.Management.Web.Auth.DepartmentScopePageFilter)) is not SI.Management.Web.Auth.DepartmentScopePageFilter limit) return false;
+        try { return await limit.LimitedAsync(User, Context.RequestAborted); } catch (InvalidOperationException) { return false; }
+    }
+    // the figure next to Exemptions counts, for such a person, only what waits for them -- never the requests of other departments
+    if (navAccess.Limited && blocking.Items.Any(i => i.Kind == "exemption-request"))
+    {
+        var waits = 0;
+        try { if (Context.RequestServices.GetService(typeof(SI.Management.Web.Exemptions.ExemptionWorkflow)) is SI.Management.Web.Exemptions.ExemptionWorkflow exemptionFlow) waits = await exemptionFlow.WaitingForAsync(User, Context.RequestAborted); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { waits = 0; blocking = blocking with { Unread = true }; }
+        blocking = blocking.With("exemption-request", waits);
+    }
     bool Shown(string need) => navAccess.Shown(need);
     // ONE WEB APP, BOTH VERSIONS (owner 2026-10-18): without a Pro licence the paid pages (Licensing/ProFeatures.cs) are left
     // out of the menu and the tab strips -- the server refuses them anyway (ProFeaturePageFilter). With a licence: as before.
@@ -58,10 +75,11 @@
         try { isPro = await proLicence.IsProAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { isPro = false; }
     }
     bool Licensed(string page) => isPro || SI.Management.Web.Licensing.ProFeatures.ForPage(page) is null;
-    bool OpenTo(string page, string need) => Shown(need) && Licensed(page);
-    bool ItemShown(NavItem item) => Shown(item.Need) && (isPro || SI.Management.Web.Licensing.ProFeatures.FirstOpenPage(item, OpenTo) is not null);
-    string ItemPage(NavItem item) => isPro ? item.Page : (SI.Management.Web.Licensing.ProFeatures.FirstOpenPage(item, OpenTo) ?? item.Page);
-    bool MayOpen(string? page) => page is not null && Licensed(page) && NavModel.Find(page) is { } openItem && Shown(openItem.Need) && (NavModel.TabOf(page) is not { } openTab || Shown(openTab.Need));
+    bool OpenTo(string page, string need) => navAccess.Opens(page, need) && Licensed(page);
+    var allOpen = isPro && !navAccess.Limited;
+    bool ItemShown(NavItem item) => Shown(item.Need) && (allOpen || SI.Management.Web.Licensing.ProFeatures.FirstOpenPage(item, OpenTo) is not null);
+    string ItemPage(NavItem item) => allOpen ? item.Page : (SI.Management.Web.Licensing.ProFeatures.FirstOpenPage(item, OpenTo) ?? item.Page);
+    bool MayOpen(string? page) => page is not null && NavModel.Find(page) is { } openItem && OpenTo(page, openItem.Need) && (NavModel.TabOf(page) is not { } openTab || Shown(openTab.Need));
     // WHATS-NEW-1: the newest release this web app ships a What's new for -- the "New" badge compares it with the last one opened
     var whatsNewNewest = SI.Management.Web.Docs.WhatsNewLibrary.Shipped.Newest;
     var toast = TempData["toast"] as string;
@@ -115,7 +133,7 @@
        pill; on the right ONE line (#909): the environment (its details card holds mode, licence, update ring, guard mode,
        tenant, tenant ID), data health, search, pending, tasks, theme, the user menu (preferences, sign out). *@
     <header class="topbar" data-brandbar>
-        <a class="brand" href="/" aria-label="@brand.Product home" data-edition="@(brand.Pro ? "pro" : "community")">
+        <a class="brand" href="/" aria-label="@brand.Product home" data-edition="@brand.Edition">
             <img class="logo" src="@brand.HeaderLogo" alt="" width="167" height="36" />
             <span class="sr-only">@brand.LogoAlt</span>
         </a>
@@ -218,8 +236,8 @@
                         try { dhNow = await dhs.StateAsync(Context.RequestAborted); } catch (Exception ex) when (ex is not OperationCanceledException) { dhNow = null; }
                         if (SI.Management.Web.DataHealth.DataHealthRules.HeaderText(dhNow) is { } dhText)
                         {
-                            <a class="hdr-chip hdr-health@(dhNow!.IsUnhealthy ? " hdr-warn" : "")" href="/Admin/DataHealth" title="@dhText" aria-label="Data health: @dhNow.State" data-hdr-data-health="@dhNow.State">
-                                <span class="hdr-dot" aria-hidden="true"></span><span class="sr-only">Data health: </span><b>@dhNow.State</b>
+                            <a class="hdr-chip hdr-health@(dhNow!.IsUnhealthy ? " hdr-warn" : dhNow.NothingChecked ? " hdr-none" : "")" href="/Admin/DataHealth" title="@dhText" aria-label="Data health: @dhNow.Shown" data-hdr-data-health="@dhNow.Shown">
+                                <span class="hdr-dot" aria-hidden="true"></span><span class="sr-only">Data health: </span><b>@dhNow.Shown</b>
                             </a>
                         }
                     }
@@ -391,6 +409,11 @@
                 }
                 @* PENDING-1: the one line on Home (the wall board) and the Overview's first page -- what blocks, who decides it,
                    and a link to where it is decided for whoever may open that page *@
+                @* a Delegated person whose limit is empty or unreadable sees no data on any page: said here, on every page *@
+                @if (AccessClaims.LimitUnknown(User))
+                {
+                    <div class="notice warn" role="alert" data-limit-unknown>What you may see is limited, but that limit is empty or could not be read, so no data is shown. Ask a SuperAdmin to open your entry on the Access page, choose what you look after and save it.</div>
+                }
                 @if (licUsage is { ShowsBanner: true })
                 {
                     <div class="notice @licUsage.Tone" role="status" data-licence-banner="@licUsage.State">@licUsage.Message</div>
@@ -404,6 +427,7 @@
                 {
                     <partial name="_StaleDataNotice" model="(stale, isAdmin)" />
                 }
+                @if (blocking.Unread && (current == "/Wallboard" || current == "/Management/Index")) { <div class="notice warn" role="status" data-blocking-unread>@BlockingSummary.UnreadText</div> }
                 @if (blocking.Total > 0 && (current == "/Wallboard" || current == "/Management/Index"))
                 {
                     <div class="notice attn" role="status" data-blocking-line>
@@ -420,7 +444,7 @@
                 {
                     foreach (var sourceNote in await SourceNotes.CurrentAsync(default))
                     {
-                        <div class="notice warn" role="status" data-utc data-source-note="@sourceNote.Source">@(sourceNote.Text(t => Fmt.When(t)))</div>
+                        <div class="notice warn" role="status" data-utc data-source-note="@sourceNote.Source">@(sourceNote.Text(t => Fmt.When(t))) @sourceNote.Closing</div>
                     }
                 }
                 @* a data sync is running: the pages show the data from before it until it has finished (what the web app has

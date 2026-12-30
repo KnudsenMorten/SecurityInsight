@@ -344,6 +344,18 @@ function Get-SIRunHealthBuild {
     $out
 }
 
+function Get-SIRunHealthPart {
+    <#
+        PURE. The part of a run that a record is of: @{ Index; Count }. The step that finds the assets of a collection in parts ends
+        before the parts do. When it ended well (-RunContext.PartsFollow, how many parts there are) its END record says so: Index -1,
+        of that many. It is no part itself and never stands for one: every part still has to say how it ended.
+    #>
+    param([Parameter(Mandatory)]$RunContext, [string]$Phase = '', [string]$ExitReason = '')
+    $n = 0L; if ($RunContext.PSObject.Properties['PartsFollow']) { [void][long]::TryParse("$($RunContext.PartsFollow)", [ref]$n) }
+    if ($n -ge 1 -and $Phase -eq 'End' -and $ExitReason -in 'success', 'success-partial') { return @{ Index = -1L; Count = $n } }
+    @{ Index = [long]$RunContext.ShardIndex; Count = [long]$RunContext.ShardCount }
+}
+
 function Send-SIRunHealthRow {
     [CmdletBinding()]
     param(
@@ -445,13 +457,14 @@ function Send-SIRunHealthRow {
         # InvalidPayload validation ('CollectionTime [produced:String, output:DateTime]')
         # and the DCR was never created. Engine-side cast forces consistent type.
         $siBuild = Get-SIRunHealthBuild
+        $part = Get-SIRunHealthPart -RunContext $RunContext -Phase $Phase -ExitReason $rowExit
         $row = [pscustomobject]@{
             CollectionTime    = ConvertTo-SIRunHealthUtc $RunContext.CollectionTime
             RunId             = [string]$RunContext.RunId
             # #1399 a phase with its own name (the run's Defender recommendations: 'azure-recommendations') is its own record
             Engine            = $(if ($RunContext.PSObject.Properties['HealthEngine'] -and [string]$RunContext.HealthEngine) { [string]$RunContext.HealthEngine } else { [string]$RunContext.Engine })
-            ShardIndex        = [long]$RunContext.ShardIndex
-            ShardCount        = [long]$RunContext.ShardCount
+            ShardIndex        = $part.Index
+            ShardCount        = $part.Count
             Phase             = $Phase
             AssetCount        = [long]$AssetCount
             PeakWorkingSetMB  = [long]$peakMb

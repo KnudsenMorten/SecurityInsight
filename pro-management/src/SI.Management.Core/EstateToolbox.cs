@@ -197,7 +197,7 @@ public sealed class EstateToolbox
     {
         if (_ages is null || NoReportData.Contains(name) || o.Source == "not-configured") return o;
         var age = ReportAge.For(await _ages.ReadAsync(ct).ConfigureAwait(false), ProDataFilters.Id(args.Str("collectionId"), "collection"));
-        if (age is null || age.Quiet || JsonNode.Parse(o.ResultJson) is not JsonObject root) return o;
+        if (age is null || age.NothingToSay || JsonNode.Parse(o.ResultJson) is not JsonObject root) return o;
         if (root["notes"] is not JsonArray notes) root["notes"] = notes = new JsonArray();
         notes.Add((JsonNode)JsonValue.Create("how old the data is -- say it in the answer: " + FigureCompleteness.Sentence(age)));
         return o with { ResultJson = root.ToJsonString(Json) };
@@ -208,8 +208,13 @@ public sealed class EstateToolbox
         switch (name)
         {
             // every risk score in an answer is a whole number (the shared ScoreFormat), so a reply quotes it as the pages show it
-            case TopRisks: return Out(Map(await _q.TopRisksAsync(args.Int("top", DefaultTop), ct).ConfigureAwait(false),
-                d => (IReadOnlyList<TopRisk>)d.Select(x => x with { WeightedRiskScore = ScoreFormat.Round(x.WeightedRiskScore) ?? 0 }).ToList()));
+            case TopRisks:
+            {
+                var top = await _q.TopRisksAsync(args.Int("top", DefaultTop), ct).ConfigureAwait(false);
+                // an empty list without a source is not "no asset has a finding": the answer says it is not known yet
+                return Out(Map(top, d => (IReadOnlyList<TopRisk>)d.Select(x => x with { WeightedRiskScore = ScoreFormat.Round(x.WeightedRiskScore) ?? 0 }).ToList()),
+                    top.Known ? null : ["Not known yet: no run is shown in the web app, or its assets are not worked out. Say that it is not known yet, never that there are none."]);
+            }
             case AssetLookup: return Out(Map(await _q.AssetLookupAsync(args.Str("nameOrId") ?? throw new ArgumentException("nameOrId is required."), ct).ConfigureAwait(false),
                 d => d is null ? null : d with { TopFindings = d.TopFindings.Select(f => f with { RiskScore = ScoreFormat.Round(f.RiskScore) ?? 0 }).ToList() }));
             case RiskTrend: return Out(Map(await _q.RiskTrendAsync(args.Int("days", DefaultDays), ct).ConfigureAwait(false),
@@ -285,7 +290,9 @@ public sealed class EstateToolbox
             Skip = args.Int("skip", 0), Take = Math.Clamp(args.Int("top", 25), 1, 100),
         });
         var page = await _pro.FindingsAsync(f, ct).ConfigureAwait(false);
-        if (page.Data.Total == 0 && page.Data.Rows.Count == 0)
+        if (!page.Data.Prepared)
+            notes.Add("the list of findings of this collection is still being prepared: how many there are is not known yet. Ask again in some minutes, or ask with a filter");
+        else if (page.Data.Total == 0 && page.Data.Rows.Count == 0)
         {
             var filters = Describe(("tier", f.Tier), ("severity", f.Severity), ("domain", f.Domain), ("report", f.Report), ("assetKind", f.AssetKind), ("text", f.Text));
             if (filters.Length == 0)
@@ -293,7 +300,7 @@ public sealed class EstateToolbox
             else
             {
                 if (!caller.Scoped) v ??= await TryValuesAsync(collection, ct).ConfigureAwait(false);
-                notes.Add(NoRows(filters, v, "in this collection"));
+                notes.Add(f.Text is null && AllExist(f.Severity, f.Domain, f.Report, v) ? NoneText(filters, v, "in this collection") : NoRows(filters, v, "in this collection"));
             }
         }
         // a risk score in an answer is a whole number (the shared ScoreFormat), as the pages show it
@@ -327,7 +334,7 @@ public sealed class EstateToolbox
             else
             {
                 v ??= await TryFacetsAsync(ct).ConfigureAwait(false);
-                notes.Add(NoRows(filters, v, "in the last 30 days"));
+                notes.Add(AllExist(r.Severity, r.Domain, r.Report, v) ? NoneText(filters, v, $"in the last {r.Days} days") : NoRows(filters, v, "in the last 30 days"));
             }
         }
         // per finding (average, highest) and the top-severity count -- the score total never reaches an answer (#245)
@@ -337,13 +344,21 @@ public sealed class EstateToolbox
     private static string Describe(params (string Name, string? Value)[] filters) =>
         string.Join(", ", filters.Where(f => f.Value is not null).Select(f => $"{f.Name}='{f.Value}'"));
 
+    /// PURE. There is data, and every filter is one of SecurityInsight's own values: then an empty answer is a real "none". A report or
+    /// a text may be a guess at how the data spells it: then "no rows" says nothing (NoRows). A tier or asset kind that is none is refused.
+    private static bool AllExist(string? severity, string? domain, string? report, ValueSet? v) => v is { Severity.Count: > 0 } && report is null
+        && (severity is null || ToolVocabulary.Severities.Contains(severity, StringComparer.OrdinalIgnoreCase))
+        && (domain is null || ToolVocabulary.Domains.Contains(domain, StringComparer.OrdinalIgnoreCase));
+
+    /// Whether the run missed a report stands in the note about the data's age, which every answer carries.
+    private static string NoneText(string filters, ValueSet? v, string where) => $"no rows for {filters}: these are values SecurityInsight uses, and there are none {where}; {Present(v, where)}";
+
     /// The note a filtered query that matched nothing carries: never a bare empty list.
-    internal static string NoRows(string filters, ValueSet? v, string where)
-    {
-        var present = v is null ? "the values present could not be read"
-            : $"values present {where}: severity: {ToolVocabulary.List(v.Severity)}; tier: {ToolVocabulary.List(v.Tier)}; domain: {ToolVocabulary.List(v.Domain)}; report: {ToolVocabulary.List(v.Report)}";
-        return $"no rows for {filters}; {present}. This does NOT mean none exist: re-query with a value present, or without the filter, before answering.";
-    }
+    internal static string NoRows(string filters, ValueSet? v, string where) =>
+        $"no rows for {filters}; {Present(v, where)}. This does NOT mean none exist: re-query with a value present, or without the filter, before answering.";
+
+    private static string Present(ValueSet? v, string where) => v is null ? "the values present could not be read"
+        : $"values present {where}: severity: {ToolVocabulary.List(v.Severity)}; tier: {ToolVocabulary.List(v.Tier)}; domain: {ToolVocabulary.List(v.Domain)}; report: {ToolVocabulary.List(v.Report)}";
 
     /// The values present, per collection, cached for <see cref="ValuesCacheFor"/>.
     public sealed record ValueSet(IReadOnlyList<string> Severity, IReadOnlyList<string> Tier, IReadOnlyList<string> Domain, IReadOnlyList<string> Report,

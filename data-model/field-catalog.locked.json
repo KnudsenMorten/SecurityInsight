@@ -1808,6 +1808,7 @@
       "name": "si_internet_exposed_detail",
       "classes": "device",
       "type": "dynamic",
+      "shape": "object",
       "group": "exposure",
       "level": "both",
       "join": "none",
@@ -1844,6 +1845,7 @@
       "name": "si_hardening",
       "classes": "device",
       "type": "dynamic",
+      "shape": "object",
       "group": "security_controls",
       "level": "both",
       "join": "none",
@@ -3577,7 +3579,7 @@
       },
       "defaultVisible": false,
       "pii": false,
-      "description": "The management-group chain above the subscription as ids, root first (the names: si_management_group_path)."
+      "description": "The ids of all management groups above the Azure subscription, from the tenant root group down to the nearest one (their names: si_management_group_path). A role given on one of them reaches this asset too."
     },
     {
       "name": "si_environment",
@@ -7060,6 +7062,7 @@
       "name": "si_custom_security_attributes",
       "classes": "identity",
       "type": "dynamic",
+      "shape": "object",
       "group": "ownership",
       "level": "both",
       "join": "none",
@@ -7078,6 +7081,7 @@
       "name": "si_extension_attributes",
       "classes": "identity",
       "type": "dynamic",
+      "shape": "object",
       "group": "ownership",
       "level": "both",
       "join": "none",
@@ -8287,6 +8291,24 @@
       "description": "The service principal holds an application permission the privilege tier catalog rates as high risk."
     },
     {
+      "name": "si_permissions_not_read",
+      "classes": "identity",
+      "type": "bool",
+      "group": "identity",
+      "level": "both",
+      "join": "none",
+      "resolution": {
+        "policy": "any_true",
+        "authority": [
+          "entra"
+        ],
+        "staleDays": 30
+      },
+      "defaultVisible": false,
+      "pii": false,
+      "description": "The permissions of the service principal gave no answer when they were read, and no earlier answer is stored. Only there when it is true."
+    },
+    {
       "name": "si_vulns",
       "classes": [
         "public_ip"
@@ -9089,6 +9111,7 @@
       "name": "si_requested_vs_granted_perms",
       "classes": "identity",
       "type": "dynamic",
+      "shape": "object",
       "group": "privilege",
       "level": "both",
       "join": "none",

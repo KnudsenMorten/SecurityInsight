@@ -46,7 +46,7 @@ else
         </div>
         @if (SI.Management.Web.Changes.ConnectorRepository.IsOwnSqlTarget(Model.Kind, Model.Direction))
         {
-            <p class="notice attn" id="own-sql-always-on" data-own-sql-always-on>@(SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNote + (Model.Current is { Mode: "whatif" } ? " It is in test mode now -- it records nothing until you save it (it saves as apply)." : ""))</p>
+            <p class="notice attn" id="own-sql-always-on" data-own-sql-always-on>@((Model.Current is { Enabled: true } ? SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNote : SI.Management.Web.Changes.ConnectorRepository.OwnSqlTargetNoteWhenOff) + (Model.Current is { Mode: "whatif" } ? " It is in test mode now -- it records nothing until you save it (it saves as apply)." : ""))</p>
         }
         @if (Model.IsDataOut)
         {

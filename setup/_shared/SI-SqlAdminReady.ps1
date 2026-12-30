@@ -23,6 +23,8 @@
     No PowerShell module: the REST calls are a scriptblock the caller passes (Invoke-SIAzRestMethod in setup). PS 5.1 safe.
 #>
 
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-OutboundTrust.ps1'))   # where a sign-in may go (Test-SITokenHost)
+
 function Get-SIArmAsyncOperationUrl {
     <# PURE. The URL Azure gave to follow an accepted write: @{ Url; Kind = 'AsyncOperation' | 'Location' }, $null when
        the answer names none (a write that finished at once). -Response: StatusCode + Headers (any dictionary). #>
@@ -43,7 +45,8 @@ function Wait-SIArmAsyncOperation {
         After an ARM write: when Azure answered 201/202 with an operation to follow, polls it until it is FINISHED --
         Azure-AsyncOperation: its status Succeeded (Failed / Canceled THROW with Azure's error); Location: 202 = still
         running, 200/204 = done. A write that finished at once (no operation named) returns at once. Bounded (-TimeoutSec,
-        polls every -PollSec); at the deadline it THROWS. One plain line while it waits (-Print). Returns $true when it
+        polls every -PollSec); at the deadline it THROWS, with why it could not be read when that is so. An address that is
+        not Azure's, or a 403, stops at once: waiting does not change it. One plain line while it waits (-Print). Returns $true when it
         waited on an operation, $false when there was none.
         -Rest { param([string]$Method, [string]$Path) } -> @{ StatusCode; Content } (Invoke-SIAzRestMethod in setup).
     #>
@@ -54,10 +57,12 @@ function Wait-SIArmAsyncOperation {
     $op = Get-SIArmAsyncOperationUrl -Response $Response
     if (-not $op) { return $false }
     $polls = [Math]::Max(1, [int][Math]::Ceiling($TimeoutSec / [double][Math]::Max(1, $PollSec)))
-    $said = $false; $state = 'accepted'
+    $said = $false; $state = 'accepted'; $lastErr = ''
+    $hostWhy = Test-SITokenHost -Resource 'https://management.azure.com/' -Uri $op.Url; if ($hostWhy) { throw ('{0}: whether Azure finished it {1}' -f $What, $hostWhy) }
     for ($i = 0; $i -le $polls; $i++) {
-        $r = $null; try { $r = & $Rest 'GET' $op.Url } catch { $r = $null }
+        $r = $null; try { $r = & $Rest 'GET' $op.Url; $lastErr = '' } catch { $r = $null; $lastErr = [string]$_.Exception.Message }
         $sc = 0; try { $sc = [int]$r.StatusCode } catch { $sc = 0 }
+        if ($sc -eq 403) { throw ('{0}: Azure accepted it, but does not let this sign-in see whether it is finished (403) -- {1}' -f $What, [string]$r.Content) }
         $j = $null; try { if ($r -and "$($r.Content)".Trim()) { $j = [string]$r.Content | ConvertFrom-Json } } catch { $j = $null }
         if ($op.Kind -eq 'AsyncOperation') {
             $st = ''; if ($j -and $j.PSObject.Properties['status']) { $st = [string]$j.status }
@@ -76,7 +81,7 @@ function Wait-SIArmAsyncOperation {
         if (-not $said -and $Print) { & $Print ('       Azure is still applying {0} -- waiting until it is done ...' -f $What); $said = $true }
         if ($Sleep) { & $Sleep $PollSec } else { Start-Sleep -Seconds $PollSec }
     }
-    throw ('{0} is not finished {1} seconds after Azure accepted it (Azure shows: {2}).' -f $What, $TimeoutSec, $state)
+    throw ('{0} is not finished {1} seconds after Azure accepted it (Azure shows: {2}{3}).' -f $What, $TimeoutSec, $state, $(if ($lastErr) { '; the last read failed: ' + $lastErr } else { '' }))
 }
 
 function Test-SISqlAdminIs {

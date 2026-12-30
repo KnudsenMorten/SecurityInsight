@@ -18,7 +18,10 @@
         order that is not newer than the last one is not taken again;
       * a full run that waits already serves the order: no second one is queued;
       * an order whose time ends before the run started is refused, and its own waiting row is taken out of the queue;
-      * nothing is taken where the customer's support level is None.
+      * nothing is taken where the customer's support level is None;
+      * it never waits behind a run that is going, an update that is being installed or a hold on new runs: it is refused, with the reason.
+    AN ORDER THAT DOES NOT COUNT (changed, for another installation or product, ended ...) starts nothing and is answered 'refused' once
+    too: its id is remembered in cfg.InstallState 'RunOrderRefused'. The id beside the signed bytes serves only as the address of that answer.
       * what became of it is answered once per order: POST /api/updates/securityinsight/run-now/<id> { result: started | refused, why }.
         An answer that did not arrive is sent again on the next tick.
     'RunOrder' = { id, state: waiting | started | refused, why, atUtc, orderedBy, orderedAt, expiresAt, queueId, own, reported }.
@@ -31,7 +34,7 @@ if (-not (Get-Command -Name Test-SIInvardiaManifestSignature -ErrorAction Silent
 
 # 503 / 429 + Retry-After on every call to Invardia's update API: the one rule
 if (-not (Get-Command -Name Invoke-SIInvardiaRetry -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-InvardiaRetry.ps1')) }
-$script:SIRunOrder = @{ MaxHours = 24; FutureMinutes = 15; Schema = 'invardia.run-now/1'; Product = 'securityinsight'
+$script:SIRunOrder = @{ MaxHours = 24; FutureMinutes = 15; StaleMinutes = 15; IdPattern = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'; Schema = 'invardia.run-now/1'; Product = 'securityinsight'
                         Fields = @('environmentId', 'expiresAt', 'id', 'orderedAt', 'orderedBy', 'product', 'runType', 'schema') }
 
 function ConvertTo-SIRunOrderTime {
@@ -60,30 +63,36 @@ function ConvertFrom-SIRunOrder {
         its signed bytes only. -EnvironmentId: this installation's own id at Invardia ('' = not known: no order is taken). Never throws.
     #>
     param($Offered, [AllowNull()][object[]]$TrustedKeys, [AllowNull()][AllowEmptyString()][string]$EnvironmentId)
-    $no = { param($w) [pscustomobject]@{ Ok = $false; Reason = [string]$w; Id = ''; OrderedBy = ''; OrderedAt = $null; ExpiresAt = $null } }
+    # (AnswerId: where the refusal is answered -- the signed id when the signature counts, else the one beside it; never used for anything else)
+    $answer = [pscustomobject]@{ Id = '' }
+    $no = { param($w) [pscustomobject]@{ Ok = $false; Reason = [string]$w; Id = ''; AnswerId = [string]$answer.Id; OrderedBy = ''; OrderedAt = $null; ExpiresAt = $null } }
     try {
         $v = { param($n) if ($Offered.PSObject.Properties[$n]) { [string]$Offered.$n } else { '' } }
+        if ((& $v 'id') -cmatch $script:SIRunOrder.IdPattern) { $answer.Id = (& $v 'id') }
         $s = Test-SIInvardiaManifestSignature -ManifestB64 (& $v 'orderB64') -Signature (& $v 'signature') -KeyId (& $v 'keyId') -TrustedKeys $TrustedKeys
         if (-not $s.Ok) { return (& $no ('its signature does not count: ' + $s.Reason)) }
         $m = $s.Manifest
+        $answer.Id = if ($m.PSObject.Properties['id'] -and [string]$m.id -cmatch $script:SIRunOrder.IdPattern) { [string]$m.id } else { '' }
         $names = [string[]]@($m.PSObject.Properties | ForEach-Object { [string]$_.Name }); [Array]::Sort($names, [StringComparer]::Ordinal)
         if (($names -join ',') -cne ($script:SIRunOrder.Fields -join ',')) { return (& $no 'its fields are not the agreed ones') }
         if ([string]$m.schema -cne $script:SIRunOrder.Schema) { return (& $no 'it has another form') }
         if ([string]$m.product -cne $script:SIRunOrder.Product) { return (& $no 'it is for another product') }
         if ([string]$m.runType -cne 'full') { return (& $no 'it is not for a full run') }
-        if (-not "$EnvironmentId".Trim()) { return (& $no 'this installation does not know its own id at Invardia yet') }
+        # (its own id could not be read, or is not known yet: nothing is wrong with the order -- no answer, the next look takes it)
+        if (-not "$EnvironmentId".Trim()) { $answer.Id = ''; return (& $no 'this installation does not know its own id at Invardia yet') }
         if (-not [string]::Equals([string]$m.environmentId, "$EnvironmentId".Trim(), [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'it is for another installation') }
-        if ([string]$m.id -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z') { return (& $no 'its id cannot be read') }
+        if ([string]$m.id -cnotmatch $script:SIRunOrder.IdPattern) { return (& $no 'its id cannot be read') }
         $at = ConvertTo-SIRunOrderTime $m.orderedAt; $until = ConvertTo-SIRunOrderTime $m.expiresAt
         if ($null -eq $at -or $null -eq $until -or $until -le $at -or ($until - $at).TotalHours -gt $script:SIRunOrder.MaxHours) { return (& $no 'its times are not the agreed ones') }
         $by = ([string]$m.orderedBy -replace '[^\p{L}\p{N} .()_-]+', ' ').Trim(); if ($by.Length -gt 80) { $by = $by.Substring(0, 80).Trim() }
-        [pscustomobject]@{ Ok = $true; Reason = ''; Id = [string]$m.id; OrderedBy = $by; OrderedAt = $at; ExpiresAt = $until }
+        [pscustomobject]@{ Ok = $true; Reason = ''; Id = [string]$m.id; AnswerId = [string]$m.id; OrderedBy = $by; OrderedAt = $at; ExpiresAt = $until }
     } catch { & $no $_.Exception.Message }
 }
 
 function Get-SIRunOrderSql {
     <#
-        PURE. ONE batch, one transaction: takes a new order (@Id '' = none came), looks how the last one goes, and answers ONE row:
+        PURE. ONE batch, one transaction: takes a new order (@Id '' = none came), looks how the last one goes, and answers ONE row
+        (@Hold: why new runs are held here, '' = they are not; @StaleMinutes: a run or an update without a sign of life for so long does not go):
         Changed (1 = say it), Id, State, Why, Reported (1 = its answer has arrived). Its three steps: 1. a new order is noted as waiting, or refused;
         2. a waiting order without a queue row gets one (or the full run that waits already); 3. the queue row says what became
         of it. The runner alone starts it.
@@ -103,6 +112,17 @@ IF ISJSON(@cur) = 1
 
 IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.level') = N'none') SET @none = 1;
 
+-- what stands in its way now: a hold on new runs, an update that is being installed, a run that is going. @going = since when that run goes
+DECLARE @way nvarchar(200) = NULLIF(LEFT(@Hold, 200), N''), @going datetime2(0) = NULL, @goingId nvarchar(64) = NULL;
+IF @way IS NULL AND OBJECT_ID(N'cfg.PipelineLock') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.PipelineLock WHERE LockId = N'install' AND Holder LIKE N'caj-si-updater%' AND HeartbeatUtc > DATEADD(minute, -@StaleMinutes, @now))
+    SET @way = N'an update is being installed';
+IF @way IS NULL AND OBJECT_ID(N'cfg.FlowRun') IS NOT NULL
+BEGIN
+    SELECT TOP (1) @going = StartedUtc, @goingId = FlowRunId FROM cfg.FlowRun WHERE EndedUtc IS NULL AND State NOT IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled')
+       AND COALESCE(HeartbeatUtc, StartedUtc) > DATEADD(minute, -@StaleMinutes, @now) ORDER BY StartedUtc;
+    IF @going IS NOT NULL SET @way = N'a run is going';
+END
+
 -- 1. a new order: only one that is newer than the last, and only when the last one has ended and its answer has arrived (or a day has passed since)
 IF @Id <> N'' AND ISNULL(@oid, N'') <> @Id AND (@oid IS NULL OR (@st <> N'waiting' AND (@rep = 1 OR @until < DATEADD(day, -1, @now)))) AND (@at IS NULL OR CONVERT(datetime2(0), @OrderedAt, 126) > @at)
 BEGIN
@@ -110,6 +130,8 @@ BEGIN
     IF OBJECT_ID(N'cfg.PipelineQueue') IS NULL SELECT @st = N'refused', @why = N'this installation has no queue for its runs';
     ELSE IF @none = 1 SELECT @st = N'refused', @why = N'the support level of this installation is None';
     ELSE IF @at > DATEADD(minute, @FutureMinutes, @now) SELECT @st = N'refused', @why = N'the order is dated in the future', @at = @now;   -- (its own date would keep every later order away)
+    ELSE IF @until <= @now SELECT @st = N'refused', @why = N'its time had ended before this installation read it';
+    ELSE IF @way IS NOT NULL SELECT @st = N'refused', @why = @way;
 END
 
 IF @st = N'waiting' AND OBJECT_ID(N'cfg.PipelineQueue') IS NOT NULL
@@ -143,6 +165,12 @@ BEGIN
             IF @own = 1 UPDATE cfg.PipelineQueue SET State = N'Cancelled', CancelledBy = N'Invardia support (the order ended)', EndedUtc = @now WHERE Id = @q AND State = N'Queued';
             SELECT @st = N'refused', @why = CASE WHEN @none = 1 THEN N'the support level of this installation is None' ELSE N'it could not start before its time ended' END, @changed = 1;
         END
+        -- something else came first while it waited: refused, never behind it (a run that started a moment ago may be its own, not noted yet)
+        ELSE IF @way IS NOT NULL AND (@going IS NULL OR @going < DATEADD(minute, -5, @now))
+        BEGIN
+            IF @own = 1 UPDATE cfg.PipelineQueue SET State = N'Cancelled', CancelledBy = N'Invardia support (the order ended)', EndedUtc = @now WHERE Id = @q AND State = N'Queued';
+            SELECT @st = N'refused', @why = @way, @changed = 1;
+        END
     END
 END
 
@@ -154,13 +182,54 @@ BEGIN
     IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, [Version], UpdatedBy) VALUES (N'RunOrder', @v, NULL, N'heartbeat');
 END
 COMMIT;
-SELECT CONVERT(int, @changed) AS Changed, ISNULL(@oid, N'') AS Id, ISNULL(@st, N'') AS State, ISNULL(@why, N'') AS Why, CONVERT(int, @rep) AS Reported;
+SELECT CONVERT(int, @changed) AS Changed, ISNULL(@oid, N'') AS Id, ISNULL(@st, N'') AS State, ISNULL(@why, N'') AS Why, CONVERT(int, @rep) AS Reported, ISNULL(CONVERT(nvarchar(19), @at, 126), N'') AS OrderedAt;
 '@
 }
 
 function Get-SIRunOrderReportedSql {
     <# PURE. The answer about order @Id has arrived at Invardia. #>
     "UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, '$.reported', CONVERT(bit, 1)), UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'heartbeat' WHERE Name = N'RunOrder' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.id') = @Id;"
+}
+
+function Get-SIRunOrderRefusedSql {
+    <# PURE. The order that did not count and was answered: -Read = its id (column Value, '' none), else @Id is remembered. #>
+    param([switch]$Read)
+    if ($Read) { return "IF OBJECT_ID(N'cfg.InstallState') IS NULL SELECT N'' ELSE SELECT ISNULL((SELECT Value FROM cfg.InstallState WHERE Name = N'RunOrderRefused'), N'');" }
+    @'
+SET NOCOUNT ON; SET XACT_ABORT ON;
+BEGIN TRAN;
+UPDATE cfg.InstallState WITH (UPDLOCK, HOLDLOCK) SET Value = @Id, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'heartbeat' WHERE Name = N'RunOrderRefused';
+IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'RunOrderRefused', @Id, N'heartbeat');
+COMMIT;
+'@
+}
+
+function Get-SIRunOrderHold {
+    <# Why new runs are held at this installation now, in words without a name ('' = they are not, or it could not be read: the pipeline
+       runner asks the same before it starts anything). Reads only. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke)
+    try {
+        if (-not (Get-Command -Name Read-SIForceUpdateHold -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-ForceUpdate.ps1')) }
+        if ([bool](Read-SIForceUpdateHold -Invoke $Invoke).Held) { return 'new runs are held until an update is installed' }
+    } catch { }
+    try {
+        if (-not (Get-Command -Name Get-SISignedRequestHold -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SignedRequests.ps1')) }
+        if ([string](Get-SISignedRequestHold -Invoke $Invoke).Hold) { return 'new runs are held until a change made here is confirmed' }
+    } catch { }
+    ''
+}
+
+function Send-SIRunOrderRefusal {
+    <# An order that is not taken at all (-Id: ConvertFrom-SIRunOrder's AnswerId) is answered 'refused' once: remembered when the answer has
+       arrived, sent again on the next look until then. Returns $true when it was answered now. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Invoke, $Context, [AllowEmptyString()][string]$Id, [string]$Why, [scriptblock]$Http)
+    try {
+        if ($Id -cnotmatch $script:SIRunOrder.IdPattern -or -not (Test-SIRunOrderMayAnswer -Context $Context)) { return $false }
+        if ([string](& $Invoke (Get-SIRunOrderRefusedSql -Read) @{} 'scalar') -ceq $Id) { return $false }
+        if (-not (Send-SIRunOrderAnswer -Context $Context -Id $Id -Result 'refused' -Why $Why -Http $Http)) { return $false }
+        $null = & $Invoke (Get-SIRunOrderRefusedSql) @{ Id = $Id } 'nonquery'
+        $true
+    } catch { $false }
 }
 
 function Send-SIRunOrderAnswer {
@@ -206,11 +275,13 @@ function Invoke-SIRunOrderCheck {
             if (-not $PSBoundParameters.ContainsKey('TrustedKeys')) { $TrustedKeys = @((Get-SIInvardiaTrustedKeys).Keys) }
             if (-not $PSBoundParameters.ContainsKey('EnvironmentId')) { $es = Read-SIInvardiaEnvironmentState -Invoke $Invoke; $EnvironmentId = if ($es) { [string]$es.Id } else { '' } }
             $order = ConvertFrom-SIRunOrder -Offered $Offered -TrustedKeys $TrustedKeys -EnvironmentId $EnvironmentId
-            if (-not $order.Ok) { $note = 'run order: an order that came with Invardia''s answer is not taken -- {0}' -f $order.Reason; $order = $null }
+            if (-not $order.Ok) { $note = 'run order: an order that came with Invardia''s answer is not taken -- {0}' -f $order.Reason
+                $null = Send-SIRunOrderRefusal -Invoke $Invoke -Context $Context -Id $order.AnswerId -Why $order.Reason -Http $Http; $order = $null }
         }
         $t = { param($d) if ($d) { ([datetime]$d).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } else { '' } }
         $p = [ordered]@{ Id = $(if ($order) { [string]$order.Id } else { '' }); OrderedBy = $(if ($order) { [string]$order.OrderedBy } else { '' })
-                         OrderedAt = (& $t $(if ($order) { $order.OrderedAt })); ExpiresAt = (& $t $(if ($order) { $order.ExpiresAt })); FutureMinutes = [int]$script:SIRunOrder.FutureMinutes }
+                         OrderedAt = (& $t $(if ($order) { $order.OrderedAt })); ExpiresAt = (& $t $(if ($order) { $order.ExpiresAt })); FutureMinutes = [int]$script:SIRunOrder.FutureMinutes
+                         StaleMinutes = [int]$script:SIRunOrder.StaleMinutes; Hold = $(if ($order) { [string](Get-SIRunOrderHold -Invoke $Invoke) } else { '' }) }
         $row = @(& $Invoke (Get-SIRunOrderSql) $p 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
         if ($null -eq $row) { return (& $out $false '' '' '' $false $note) }
         $g = { param($n) if ($row -is [System.Collections.IDictionary]) { $row[$n] } else { $row.$n } }
@@ -218,7 +289,11 @@ function Invoke-SIRunOrderCheck {
         if ($id -and $st -in @('started', 'refused') -and -not $rep -and (Test-SIRunOrderMayAnswer -Context $Context)) {
             if (Send-SIRunOrderAnswer -Context $Context -Id $id -Result $st -Why $why -Http $Http) { $null = & $Invoke (Get-SIRunOrderReportedSql) @{ Id = $id } 'nonquery'; $rep = $true }
         }
-        if ($order -and $order.Id -cne $id) { $note = 'run order: the order {0} that came with Invardia''s answer is not taken now -- the one before it ({1}) still waits, has no answer at Invardia yet, or is newer' -f $order.Id, $id }
+        if ($order -and $order.Id -cne $id) { $note = 'run order: the order {0} that came with Invardia''s answer is not taken now -- the one before it ({1}) still waits, has no answer at Invardia yet, or is newer' -f $order.Id, $id
+            # the one before it has ended and is answered, and this one was not ordered after it: it is never taken. One ordered later
+            # waits: the look that delivers the answer about the one before it does not take it yet, the next one does
+            $at = [string](& $g 'OrderedAt')
+            if ($rep -and $st -in @('started', 'refused') -and $at -and [string]::CompareOrdinal([string]$p.OrderedAt, $at) -le 0) { $null = Send-SIRunOrderRefusal -Invoke $Invoke -Context $Context -Id $order.Id -Why 'a newer order was taken already' -Http $Http } }
         & $out $changed $id $st $why $rep $(if ($changed) { 'run order: the full run ordered through Invardia ({0}) is {1}{2}' -f $id, $st, $(if ($why) { " -- $why" } else { '' }) } else { $note })
     } catch { & $out $false '' '' '' $false ('run order: not looked at this time ({0}) -- the next look tries again' -f $_.Exception.Message) }
 }

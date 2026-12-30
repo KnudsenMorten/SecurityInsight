@@ -140,7 +140,7 @@ function Set-SIInstallSupportAppDatabase {
     param([Parameter(Mandatory)]$Ctx, [switch]$CheckOnly)
     $app = ''; try { $app = ([string]$Ctx.Values['supportAppId']).Trim() } catch { }
     if (-not $app) { return $null }
-    $out = [ordered]@{ Ok = $false; Member = $null; Databases = @(); Message = ''; Unchecked = '' }
+    $out = [ordered]@{ Ok = $false; Member = $null; Databases = @(); Message = ''; Unchecked = ''; LevelNone = $false }
     try {
         if (-not [string]$Ctx.Facts['sqlServerId']) {
             $out.Unchecked = 'could not be checked: this install has no Pro database server yet'; $out.Message = 'The Invardia Support app''s database access ' + $out.Unchecked + '.'
@@ -155,6 +155,9 @@ function Set-SIInstallSupportAppDatabase {
         $sp = $null; $spWhy = ''
         try { $sp = Get-SISupportAppServicePrincipal -Graph $graph -ClientId $app } catch { $spWhy = 'could not be checked: the directory did not answer ({0})' -f $_.Exception.Message }
         if (-not $sp -and -not $spWhy) { $spWhy = 'the tenant has no service principal for the application {0}' -f $app }
+        # whose app is it: only Invardia's own gets access (Get-SISupportAppOwnership)
+        $script:SIInstallSupportOwn = $null
+        if ($sp) { $script:SIInstallSupportOwn = Get-SISupportAppOwnership -App $sp -ClientId $app -TenantId ([string]$Ctx.Values['tenantId']) }
         if (-not (Get-Command -Name Get-SISupportGrantAdminSteps -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1')) }
         # ---- 1. the just-in-time support grant, with the read-only user (needs no directory: the SID is the client id) ----
         $dbs = @($script:SIInstallProDatabase, $script:SIInstallLedgerDatabase)
@@ -163,10 +166,22 @@ function Set-SIInstallSupportAppDatabase {
         # #1775 (SUPPORT-ACCESS-1): while the support level set in the Invardia portal is None, the guided install makes NO
         # Invardia access -- no support grant, no read-only user (the updater's database setup job removes what is there)
         $script:SIInstallSupportLevelNone = $false
+        # access is made only for an application that is in THIS tenant, and only when the support level could be read: a level
+        # that can't be read can be None. What is there already stays as it is
+        $script:SIInstallSupportNoMake = $(if ($sp) { '' } else { $spWhy })
         Use-SIInstallUserSqlToken -Ctx $Ctx -Action {
-            try { $script:SIInstallSupportLevelNone = (([string](& $sql $script:SIInstallProDatabase (Get-SISupportLevelNoneCheckSql))).Trim() -eq 'level-none') } catch { $script:SIInstallSupportLevelNone = $false }
+            if ($sp -and $script:SIInstallSupportOwn.State -eq 'no-tag') {
+                # the install's own record: an app it already uses is not refused for a missing tag
+                $rec = ''; try { $rec = ([string](& $sql $script:SIInstallProDatabase (Get-SISupportAppRecordReadSql))).Trim() } catch { $rec = '' }
+                $script:SIInstallSupportOwn = Get-SISupportAppOwnership -App $sp -ClientId $app -TenantId ([string]$Ctx.Values['tenantId']) -RecordedAppId $rec
+            }
+            if ($sp -and -not $script:SIInstallSupportOwn.Ok) { $script:SIInstallSupportNoMake = $script:SIInstallSupportOwn.Text }
+            elseif ($sp -and $script:SIInstallSupportOwn.Text) { Write-SIInstallConsole -Ctx $Ctx -Text ('      the Support app: {0}' -f $script:SIInstallSupportOwn.Text) -Color 'Yellow' }
+            try { $script:SIInstallSupportLevelNone = (([string](& $sql $script:SIInstallProDatabase (Get-SISupportLevelNoneCheckSql))).Trim() -eq 'level-none') }
+            catch { $script:SIInstallSupportLevelNone = $false; if (-not $script:SIInstallSupportNoMake) { $script:SIInstallSupportNoMake = 'the support level could not be read ({0}), and it can be None' -f ($_.Exception.Message -split "`n")[0] } }
             if (-not $CheckOnly -and $script:SIInstallSupportLevelNone) { Write-SIInstallConsole -Ctx $Ctx -Text '      the support level is None in the Invardia portal: no Invardia support access is made (the customer''s choice)' -Color 'Gray' }
-            if (-not $CheckOnly -and -not $script:SIInstallSupportLevelNone) {
+            elseif (-not $CheckOnly -and $script:SIInstallSupportNoMake) { Write-SIInstallConsole -Ctx $Ctx -Text ('      no Invardia support access is made now: {0}. Run this step again when that is put right' -f $script:SIInstallSupportNoMake) -Color 'Yellow' }
+            if (-not $CheckOnly -and -not $script:SIInstallSupportLevelNone -and -not $script:SIInstallSupportNoMake) {
                 # 3. recorded for the heartbeat; a record that cannot be written is a line, never a failed step
                 try { $null = & $sql $script:SIInstallProDatabase (Get-SISupportAppRecordSql -ClientId $app -By 'guided install') }
                 catch { Write-SIInstallConsole -Ctx $Ctx -Text ('      the Support app''s client id could not be recorded in the Pro database ({0})' -f $_.Exception.Message) -Color 'Yellow' }
@@ -186,7 +201,7 @@ function Set-SIInstallSupportAppDatabase {
             }
             # 2. READ BACK (both modes): its own user in the read-only role, no db_owner (made here when a grant step above could
             # not make it -- the read-only role only, never more), and the four procedures signed
-            $rows = @(Invoke-SISupportAppReadOnlyAccess -Sql $sql -Databases $dbs -ClientId $app -UserName $name -Apply:(-not $CheckOnly))
+            $rows = @(Invoke-SISupportAppReadOnlyAccess -Sql $sql -Databases $dbs -ClientId $app -UserName $name -Apply:(-not $CheckOnly -and -not $script:SIInstallSupportNoMake))
             foreach ($r in $rows) {
                 $signed = -1
                 if ($r.State -in 'present', 'granted') { try { $signed = [int]([string](& $sql $r.Database (Get-SIInstallSupportGrantSignedSql))).Trim() } catch { $signed = -1 } }
@@ -195,10 +210,13 @@ function Set-SIInstallSupportAppDatabase {
             $script:SIInstallSupportDbResult = $rows
         }
         $res = @($script:SIInstallSupportDbResult); $script:SIInstallSupportDbResult = $null
+        $noMake = [string]$script:SIInstallSupportNoMake; $script:SIInstallSupportNoMake = $null
+        $own = $script:SIInstallSupportOwn; $script:SIInstallSupportOwn = $null
+        $notOurs = [bool]($own -and -not $own.Ok)
         $out.Databases = $res
         $dbOk = [bool]($res.Count -gt 0 -and @($res | Where-Object { $_.State -in 'present', 'granted' -and -not $_.Owner -and $_.Signed -eq 4 }).Count -eq $res.Count)
         # #1775: at None "in place" = no Invardia access -- the read-only user is NOT there (nor db_owner)
-        $levelNone = [bool]$script:SIInstallSupportLevelNone; $script:SIInstallSupportLevelNone = $null
+        $levelNone = [bool]$script:SIInstallSupportLevelNone; $script:SIInstallSupportLevelNone = $null; $out.LevelNone = $levelNone
         if ($levelNone) { $dbOk = [bool]($res.Count -gt 0 -and @($res | Where-Object { $_.State -eq 'missing' -and -not $_.Owner }).Count -eq $res.Count) }
         # ---- the SQL admin group: READ ONLY -- the Support app is never added (SECAUDIT-1a) ----
         $member = $null
@@ -219,13 +237,18 @@ function Set-SIInstallSupportAppDatabase {
         # membership is never made here; one that is there is SAID (Member, the message, the end check's note), never
         # repaired by running this step again -- it is not this step's to remove (Remove-SISupportStandingAccess is)
         # (a tenant without the Support app -- 'failed' -- is not in place: the just-in-time grant has no application to serve)
-        $out.Ok = [bool]($dbOk -and $member.State -ne 'failed')
+        $out.Ok = [bool]($dbOk -and $member.State -ne 'failed' -and ($levelNone -or -not $notOurs))
         if ($out.Ok) { $Ctx.Facts['supportAppDatabase'] = 'ok' } elseif (-not $CheckOnly) { $Ctx.Facts['supportAppDatabase'] = 'not in place' }
         $out.Unchecked = (@(@($res | Where-Object { $_.State -eq 'unchecked' } | ForEach-Object { '{0}: {1}' -f $_.Database, $_.Detail }) + @($(if ($member.State -eq 'unchecked') { 'the admin group: ' + $member.Detail })) | Where-Object { $_ }) -join '; ')
         $sgText = { param($r) if ($r.Signed -eq 4) { 'the 4 support grant procedures signed' } elseif ($r.Signed -ge 0) { '{0} of the 4 support grant procedures signed' -f $r.Signed } else { 'the support grant procedures not read' } }
-        if ($levelNone) { $out.Message = ('The support level is None in the Invardia portal: no Invardia support access -- {0}. {1}.' -f ((@($res | ForEach-Object { '{0}: {1}' -f $_.Database, $_.Detail })) -join '; '), $member.Detail) } else {
+        $stillText = $(if ($levelNone) { Get-SIInstallSupportStillThereText -Databases $res } else { '' })
+        if ($stillText) { $out.Message = '{0} {1}.' -f $stillText, $member.Detail }
+        elseif ($levelNone) { $out.Message = ('The support level is None in the Invardia portal: no Invardia support access -- {0}. {1}.' -f ((@($res | ForEach-Object { '{0}: {1}' -f $_.Database, $_.Detail })) -join '; '), $member.Detail) } else {
         $out.Message = ('The Invardia Support app''s database access, just in time -- its own read-only database user: {0}. {1}.' -f
-            ((@($res | ForEach-Object { '{0}: {1}; {2}' -f $_.Database, $_.Detail, (& $sgText $_) })) -join '; '), $member.Detail) }
+            ((@($res | ForEach-Object { '{0}: {1}; {2}' -f $_.Database, $_.Detail, (& $sgText $_) })) -join '; '), $member.Detail)
+        if ($noMake -and -not $CheckOnly -and -not $dbOk) { $out.Message += (' Nothing was made: {0}. Run this step again when that is put right.' -f $noMake) }
+        elseif ($notOurs) { $out.Message += (' {0}. A user it has in the database is left as it is.' -f ($own.Text.Substring(0, 1).ToUpperInvariant() + $own.Text.Substring(1))) }
+        elseif ($own -and $own.Text) { $out.Message += (' {0}.' -f ($own.Text.Substring(0, 1).ToUpperInvariant() + $own.Text.Substring(1))) } }
     } catch {
         $out.Ok = $false; $out.Unchecked = 'could not be checked: {0}' -f $_.Exception.Message
         $out.Message = 'The Invardia Support app''s database access ' + $out.Unchecked + '.'
@@ -297,6 +320,15 @@ function Confirm-SIInstallSupportAppSignIn {
     } catch { $null }
 }
 
+function Get-SIInstallSupportStillThereText {
+    <# PURE. At the support level None: the sentence for the databases where the Support app still has a user of its own; '' = none was
+       seen. -Databases: the rows of Set-SIInstallSupportAppDatabase. #>
+    param([AllowEmptyCollection()][object[]]$Databases = @())
+    $there = @($Databases | Where-Object { $_ -and "$($_.User)".Trim() } | ForEach-Object { [string]$_.Database })
+    if (-not $there.Count) { return '' }
+    'The support level is None in the Invardia portal, but the Invardia Support app still has its own database user in {0}. The install took nothing away: an update of SecurityInsight removes that user while the level is None.' -f ($there -join ', ')
+}
+
 function Get-SIInstallSupportEndCheck {
     <# THE END-OF-INSTALL CHECK's support part (Get-SIInstallEndCheck calls it where this file is loaded): the Invardia
        Support app in the JUST-IN-TIME state (SECAUDIT-1a, #1374) -- READ from each product database: its own database user
@@ -311,11 +343,12 @@ function Get-SIInstallSupportEndCheck {
         $v = $Ctx.Values
         $done = @($Ctx.State['completed']) + @($Ctx.State['pending'].Keys)
         $from = 'support-app-access'
-        try { $Ctx.Facts.Remove('supportAppDatabaseNote') } catch { }
+        try { $Ctx.Facts.Remove('supportAppDatabaseNote'); $Ctx.Facts.Remove('supportAppStillAdmin'); $Ctx.Facts.Remove('supportAppStillThere') } catch { }
         if ($done -contains 'support-app-access' -and $done -contains 'pro-schema' -and ([string]$v['supportAppId']).Trim()) {
             $sd = Set-SIInstallSupportAppDatabase -Ctx $Ctx -CheckOnly
             if ($sd) {
-                foreach ($d in @($sd.Databases | Where-Object { $_.State -eq 'missing' })) { $bad.Add($from + '|' + ('the Invardia Support app has no read-only database user in {0}: {1}' -f $d.Database, $d.Detail)) }
+                # (at the support level None the user is meant not to be there: that is no fault)
+                foreach ($d in @($sd.Databases | Where-Object { $_.State -eq 'missing' -and -not $sd.LevelNone })) { $bad.Add($from + '|' + ('the Invardia Support app has no read-only database user in {0}: {1}' -f $d.Database, $d.Detail)) }
                 foreach ($d in @($sd.Databases | Where-Object { $_.State -in 'present', 'granted' -and $_.Signed -ge 0 -and $_.Signed -lt 4 })) { $bad.Add($from + '|' + ('the just-in-time support grant is not in place in {0}: {1} of the 4 procedures are signed' -f $d.Database, $d.Signed)) }
                 $owners = @($sd.Databases | Where-Object { $_.Owner } | ForEach-Object { $_.Database })
                 if ($owners.Count) { $bad.Add($from + '|' + ('the Invardia Support app still holds STANDING db_owner in {0} -- not the just-in-time state; the update takes it off where the just-in-time grant reads back, else Invardia support (setup\Remove-SISupportStandingAccess.ps1)' -f ($owners -join ', '))) }
@@ -324,13 +357,19 @@ function Get-SIInstallSupportEndCheck {
                 $asSup = Test-SIInstallRunsAsSupportApp -Ctx $Ctx
                 if ($asSup -and $sd.Member -and $sd.Member.State -eq 'standing') { $bad.Add($from + '|the Invardia Support app this install runs as is still a member of the database admin group -- the end of the install takes it out (the next run tries again)') }
                 $memberNote = if ($sd.Member -and $sd.Member.State -eq 'standing' -and -not $asSup) { ' The Support app is ' + [string]$sd.Member.Detail + '.' } else { '' }
-                $Ctx.Facts['supportAppDatabaseNote'] = $(if ($sd.Unchecked) { 'The Invardia Support app''s database access -- ' + [string]$sd.Unchecked + '.' + $memberNote }
+                if ($memberNote) { $Ctx.Facts['supportAppStillAdmin'] = $true }
+                # at the level None a user that is still there is said, and left: an install takes nothing away
+                $stillText = $(if ($sd.LevelNone) { Get-SIInstallSupportStillThereText -Databases $sd.Databases } else { '' })
+                if ($stillText) { $Ctx.Facts['supportAppStillThere'] = $true }
+                $Ctx.Facts['supportAppDatabaseNote'] = $(if ($sd.Unchecked) { $(if ($stillText) { $stillText + ' ' } else { '' }) + 'The Invardia Support app''s database access -- ' + [string]$sd.Unchecked + '.' + $memberNote }
+                                                         elseif ($stillText) { $stillText + $memberNote }
+                                                         elseif ($sd.LevelNone) { ('The support level is None in the Invardia portal: no Invardia support access.' + $memberNote) }
                                                          elseif ($sd.Ok -and -not $memberNote) { 'The Invardia Support app is in the just-in-time state: its own read-only database user (si_support_read, no db_owner) and the 4 signed support grant procedures were read back from both databases, and the directory says it is not a member of the database admin group.' }
                                                          elseif ($sd.Ok) { 'The Invardia Support app''s own read-only database user (si_support_read, no db_owner) and the 4 signed support grant procedures were read back from both databases.' + $memberNote }
                                                          else { $memberNote.Trim() })
             }
         }
-    } catch { }
+    } catch { try { $Ctx.Facts['supportAppDatabaseNote'] = 'The Invardia Support app''s database access could not be checked: {0}.' -f $_.Exception.Message } catch { } }
     $bad.ToArray()
 }
 
@@ -491,6 +530,8 @@ function Invoke-SIInstallInvardiaKey {
             'exists' { return [pscustomobject]@{ Message = ('{0}.' -f $r.Reason.TrimEnd('.')); Warn = (-not $r.HasKey) } }
             'waiting' { return [pscustomobject]@{ Message = 'Invardia asked to try the connection again later -- the updater claims the install key on a later run.'; Warn = $false } }
             { $_ -in 'conflict', 'forbidden', 'invalid' } { return [pscustomobject]@{ Message = ('The Invardia install key was NOT claimed: {0}' -f $r.Reason); Warn = $true } }
+            # an earlier refusal, not asked again: this install gets no key by itself, so nobody may read that it comes later
+            'held' { return [pscustomobject]@{ Message = ('The Invardia install key was NOT claimed: {0}' -f $r.Reason); Warn = $true } }
             default { return [pscustomobject]@{ Message = ('The Invardia install key was not claimed now ({0}); the updater claims it on its first run.' -f $r.Reason); Warn = $false } }
         }
     } catch {
@@ -794,6 +835,7 @@ function Get-SIInstallSqlPrivateShapeCheck {
         }
         if (@($Done) -contains 'private-network') {
             $s = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SISqlServerNetworkShape' -Arguments ([ordered]@{ ResourceGroupName = [string]$n.ResourceGroup; ServerName = $srv })
+            if (-not $s.Ok) { $Ctx.Facts['sqlShapeNotRead'] = $true }
             if ($s.Ok -and $s.Value) {
                 $pna = [string](Get-SIInstallProp $s.Value 'PublicNetworkAccess')
                 if ($pna -ne 'Disabled') { $out.Add('private-network|' + ('the database server {0} still accepts connections from outside your network (public network access {1}) -- a private install has it Disabled' -f $srv, $(if ($pna) { $pna } else { 'not set, which Azure takes as Enabled' }))) }
@@ -978,10 +1020,11 @@ function Get-SIInstallEndCheck {
         app reach the database server, the web app's address and its reply address on the sign-in registration, the updater
         job and its right to change the install, and the identity on every worker job's queue rule (without it the workers
         never start). Reads only. Returns the problems as plain sentences (none = @()); something that could not be READ
-        is not reported as missing. Never throws.
+        is not reported as missing: it is kept by name in Facts.endCheckNotRead, and the health check says it. Never throws.
     #>
     param([Parameter(Mandatory)]$Ctx)
     $bad = New-Object System.Collections.Generic.List[string]
+    $open = New-Object System.Collections.Generic.List[string]
     try {
         $n = $Ctx.Names; $v = $Ctx.Values; $rg = [string]$n.ResourceGroup
         $done = @($Ctx.State['completed']) + @($Ctx.State['pending'].Keys)
@@ -992,13 +1035,17 @@ function Get-SIInstallEndCheck {
                 # $true / $false; a read that fails throws (Ok = $false) and is then NOT taken for "missing"
                 $r = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Test-SISqlDatabasePresent' -Arguments ([ordered]@{ ResourceGroupName = $rg; ServerName = $n.SqlServer; DatabaseName = $db })
                 if ($r.Ok -and $r.Value -eq $false) { $bad.Add($from + '|' + ('the database {0} is not on {1}' -f $db, $n.SqlServer)) }
+                elseif (-not $r.Ok) { $open.Add(('the database {0} on {1}' -f $db, $n.SqlServer)) }
             }
             $r = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SISqlFirewallRule' -Arguments ([ordered]@{ ResourceGroupName = $rg; ServerName = $n.SqlServer; Name = 'AllowAllWindowsAzureIps' })
+            if (-not $r.Ok) { $open.Add(('the rules of the database server {0}' -f $n.SqlServer)) }
             if ([bool]$v['privateNetwork']) {
                 # #1091 (a private Pro install on 3.0.31): a PRIVATE install's database has its public access closed and its
                 # jobs and web app reach it through its private endpoint -- the rule must NOT be there (owner: "we cannot have
                 # anything public"). Its PRESENCE is the problem; the private-network step takes it away.
+                $Ctx.Facts['sqlShapeNotRead'] = $false
                 foreach ($x in @(Get-SIInstallSqlPrivateShapeCheck -Ctx $Ctx -RuleRead $r -Done $done)) { $bad.Add([string]$x) }
+                if ($Ctx.Facts['sqlShapeNotRead']) { $open.Add(('whether the database server {0} is closed to the internet' -f $n.SqlServer)) }
             }
             elseif ($r.Ok -and -not $r.Value) { $bad.Add($from + '|' + ('the database server {0} has no rule that lets the install''s own jobs and web app in (AllowAllWindowsAzureIps)' -f $n.SqlServer)) }
         }
@@ -1007,18 +1054,20 @@ function Get-SIInstallEndCheck {
             $r = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerApp' -Arguments ([ordered]@{ ResourceGroupName = $rg; Name = (Get-SISetupComponentName -Names $n -Key WebApp) })
             $fqdn = ([string](Get-SIInstallProp (Get-SIInstallProp (Get-SIInstallProp (Get-SIInstallProp $r.Value 'properties') 'configuration') 'ingress') 'fqdn')).Trim()
             if ($r.Ok -and -not $fqdn) { $bad.Add($from + '|the web app has no address') }
+            elseif (-not $r.Ok) { $open.Add('the web app') }
             if ($fqdn -and [string]$Ctx.Facts['webAppId']) {
                 $reg = $null; try { $reg = Invoke-SIInstallGraph -Ctx $Ctx -Uri ("https://graph.microsoft.com/v1.0/applications(appId='{0}')?`$select=web" -f $Ctx.Facts['webAppId']) } catch { $reg = $null }
                 $web = Get-SIInstallProp $reg 'web'
                 if ($web -and $null -ne (Get-SIInstallProp $web 'redirectUris')) {
                     $want = 'https://{0}/signin-oidc' -f $fqdn
                     if (@(@(Get-SIInstallProp $web 'redirectUris') | Where-Object { [string]$_ -ieq $want }).Count -eq 0) { $bad.Add($from + '|' + ('the web app''s sign-in registration does not list its reply address {0} -- nobody can sign in' -f $want)) }
-                }
+                } else { $open.Add('the reply address of the web app''s sign-in registration') }
             }
         }
         $from = 'updater-job'
         if ($done -contains 'updater-job') {
             $r = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerAppJob' -Arguments ([ordered]@{ ResourceGroupName = $rg; Name = (Get-SISetupComponentName -Names $n -Key UpdaterJob) })
+            if (-not $r.Ok) { $open.Add('the updater job') }
             if ($r.Ok -and -not $r.Value) { $bad.Add($from + '|' + ('the updater job {0} is not there' -f (Get-SISetupComponentName -Names $n -Key UpdaterJob))) }
             elseif ($r.Ok) {
                 $ua = Get-SIInstallProp (Get-SIInstallProp $r.Value 'identity') 'userAssignedIdentities'
@@ -1029,12 +1078,14 @@ function Get-SIInstallEndCheck {
                     $scope = '/subscriptions/{0}/resourceGroups/{1}' -f [string]$v['subscriptionId'], $rg
                     $ra = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Test-SIRoleAssignmentPresent' -Arguments ([ordered]@{ ObjectId = $pid_; Scope = $scope; RoleDefinitionName = 'Contributor' })
                     if ($ra.Ok -and $ra.Value -eq $false) { $bad.Add($from + '|' + ('the updater''s identity has no Contributor right on {0} -- it cannot update this install' -f $rg)) }
+                    elseif (-not $ra.Ok) { $open.Add('the updater''s right to change this install') }
                 }
             }
         }
         $from = 'container-jobs'
         if ($done -contains 'container-jobs') {
             $jobs = Invoke-SIInstallArmTry -Ctx $Ctx -Command 'Get-SIContainerAppJobList' -Arguments ([ordered]@{ ResourceGroupName = $rg })
+            if (-not $jobs.Ok) { $open.Add('the worker jobs') }
             foreach ($j in @($jobs.Value | Where-Object { $_ })) {
                 $rules = @(Get-SIInstallProp (Get-SIInstallProp (Get-SIInstallProp (Get-SIInstallProp (Get-SIInstallProp $j 'properties') 'configuration') 'eventTriggerConfig') 'scale') 'rules' | Where-Object { $_ })
                 foreach ($rule in $rules) {
@@ -1046,7 +1097,8 @@ function Get-SIInstallEndCheck {
         }
         # The Invardia Support app's database access (both editions: Get-SIInstallSupportEndCheck)
         if (Get-Command -Name Get-SIInstallSupportEndCheck -ErrorAction SilentlyContinue) { foreach ($x in @(Get-SIInstallSupportEndCheck -Ctx $Ctx)) { if ($x) { $bad.Add([string]$x) } } }
-    } catch { }
+    } catch { $open.Add(('a part of this check that stopped ({0})' -f $_.Exception.Message)) }
+    try { $Ctx.Facts['endCheckNotRead'] = $open.ToArray() } catch { }
     $bad.ToArray()
 }
 
@@ -2014,6 +2066,19 @@ function Invoke-SIInstallDbJob {
         if (-not $job.Ok) { return (& $warn $job.Problem 'Run the install command again: it continues from this step.') }
         $app = ''; try { $app = ([string]$Ctx.Values['supportAppId']).Trim() } catch { $app = '' }
         $support = if ($app -match '^[0-9a-fA-F-]{36}$') { '{0}|{1}' -f $app, 'invardia-support-app' } else { '' }
+        if ($support) {
+            # only Invardia's own app gets its user (Get-SISupportAppOwnership); the rest of the run goes on without it
+            $spObj = $null; $spBad = ''
+            $spGraph = { param([string]$Method, [string]$Uri, $Body) Invoke-SIInstallGraph -Ctx $__siDbCtx -Method $Method -Uri $Uri -Body $Body }
+            try { $spObj = Get-SISupportAppServicePrincipal -Graph $spGraph -ClientId $app } catch { $spBad = 'the directory did not answer ({0})' -f $_.Exception.Message }
+            $spOwn = Get-SISupportAppOwnership -App $spObj -ClientId $app -TenantId ([string]$Ctx.Values['tenantId']) -ReadProblem $spBad
+            if ($spOwn.State -eq 'no-tag') {
+                $spRec = ''; try { $spRec = ([string](Invoke-SIInstallSql -Ctx $Ctx -Server (Get-SIInstallSqlFqdn -Ctx $Ctx) -Database $script:SIInstallProDatabase -Query (Get-SISupportAppRecordReadSql) -Mode 'scalar')).Trim() } catch { $spRec = '' }
+                $spOwn = Get-SISupportAppOwnership -App $spObj -ClientId $app -TenantId ([string]$Ctx.Values['tenantId']) -RecordedAppId $spRec
+            }
+            if ($spOwn.Text) { Write-SIInstallConsole -Ctx $Ctx -Text ('   the Support app: {0}{1}' -f $spOwn.Text, $(if ($spOwn.Ok) { '' } else { '. No Invardia support access is made now; a user that is there is left as it is' })) -Color 'Yellow' }
+            if (-not $spOwn.Ok) { $support = '' }
+        }
         # #1637 (framework PRIVATE-SUPPORT-READ-1): the support read identity made (read back) and named to the run -- the job
         # makes its user, the journal, the views and exactly its approved rights; the Azure side follows below.
         $sqExtra = @{}
@@ -2049,7 +2114,10 @@ function Get-SIInstallDataStepTable {
     $t['preflight-names-pro'] = {
         param($ctx)
         $n = $ctx.Names
-        $srv = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SISqlServer' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; ServerName = $n.SqlServer; ErrorAction = 'SilentlyContinue' })
+        # (Microsoft.Sql never switched on in this subscription: Azure refuses this look in a group that exists, and no server is there)
+        $srv = $null
+        try { $srv = Invoke-SIInstallAz -Ctx $ctx -Command 'Get-SISqlServer' -Arguments ([ordered]@{ ResourceGroupName = $n.ResourceGroup; ServerName = $n.SqlServer; ErrorAction = 'SilentlyContinue' }) }
+        catch { if ($_.Exception.Message -notmatch '\b(MissingSubscriptionRegistration|SubscriptionNotRegistered)\b') { throw } }
         if ($srv) { $ctx.Facts['sqlServerExisted'] = $true; return @() }
         # Before Microsoft.Sql is registered ARM refuses the name check (MissingSubscriptionRegistration): the resource-group
         # step runs this check again right after it registers the provider, before anything is created (framework 12.11d);

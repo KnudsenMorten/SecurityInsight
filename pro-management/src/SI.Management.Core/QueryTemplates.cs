@@ -7,14 +7,10 @@ namespace SI.Management.Core;
 /// escaped KQL string literal). SQL templates take real @parameters instead and contain no placeholder at all.
 ///
 /// Table and column names, with the code that writes them:
-///   SI_RiskAnalysis_Summary_CL                 engine/risk-analysis/Invoke-RiskAnalysis.ps1 (TraceCols, fill plan);
-///       Summary: ImpactedAssetsList + ImpactedAssetIds (aligned arrays, canonicalised by RA-RiskScore.ps1),
-///       CriticalityTier, RiskScoreTotal_Weighted, SecurityDomain, SolutionVersion ("+v3" edition marker);
-///       Detailed: AssetName, AssetId, AssetDetectedInReportName (the report), ConfigurationName, SecuritySeverity.
 ///   SI_Endpoint/Azure/Identity_Profile_CL      the identity map: engine/risk-analysis/_shared/RA-AssetIdentityMap.ps1
 ///       (SI_AssetId, SI_AssetName, AssetType, Tier, AzureResourceId, ExposureGraphNodeId, vendor ids).
-///   sidata.Finding / FindingDaily / AssetDaily  the Detailed result and its day totals (#830: never SI_RiskAnalysis_Detailed_CL
-///       or SI_Trend_CL -- optional outputs, off by default): engine/_shared/data-sql/SI-DataSql.ps1.
+///   sidata.Finding / FindingDaily / AssetDaily  the Detailed result and its day totals (#830: never SI_RiskAnalysis_Detailed_CL,
+///       SI_RiskAnalysis_Summary_CL or SI_Trend_CL -- optional outputs, off by default): engine/_shared/data-sql/SI-DataSql.ps1.
 ///   SI_RunHealth_CL                            engine/asset-profiling/shared/Send-SIRunHealthRow.ps1.
 ///   vuln.VulnerabilityItem / VulnerabilityEvent sql/si-vulnerability-target.sql (+ SI-VulnTarget.ps1 actions).
 ///   cfg.Setting / cfg.ChangeLog                sql/si-pro-settings.sql.
@@ -81,48 +77,6 @@ let _names = _profiles
     | summarize arg_min(_p, _i, _n, _t, _tier) by _il
     | project _il, CanonId = _i, CanonName = _n, CanonType = _t, CanonTier = _tier;
 
-""";
-
-    /// top_risks. The newest v3 Summary snapshot, one row per (finding row, impacted asset), each asset
-    /// resolved to its canonical id through the identity map, then aggregated ON THE ID (name only when no id
-    /// exists) -- Get-RARowAssetKeys / Add-AssetAgg. Ranked like the engine: tier ascending, then weighted score.
-    public static readonly string TopRisks = IdentityMap + """
-let _src = SI_RiskAnalysis_Summary_CL
-    | where TimeGenerated > ago({{SNAP_DAYS}}d)
-    | where tostring(column_ifexists("SolutionVersion", "")) endswith {{EDITION}};
-let _snap = toscalar(_src | summarize max(CollectionTime));
-_src
-| where CollectionTime == _snap
-| where {{COUNTED}}
-| serialize _row = row_number()
-| extend _an = todynamic(column_ifexists("ImpactedAssetsList", dynamic([]))), _ai = todynamic(column_ifexists("ImpactedAssetIds", dynamic([])))
-| extend _aligned = array_length(_ai) == array_length(_an)
-| mv-expand with_itemindex = _ix _name = _an to typeof(string)
-| where isnotempty(_name)
-| extend _raw = iff(_aligned, trim(@"\s+", tostring(_ai[_ix])), "")
-| extend _arm = tolower(replace_regex(_raw, @"^az:", "")), _egk = tolower(extract(@"^(?:eg:az:)?([0-9a-fA-F]{32})$", 1, _raw))
-| extend _k = case(_arm startswith "/subscriptions/", _arm, isnotempty(_egk), _egk, "-")
-| join kind=leftouter (_claims) on _k
-| extend _id = iff(isnotempty(ClaimId), ClaimId, _raw)
-| extend _il = iff(isempty(_id), "-", tolower(_id))
-| join kind=leftouter (_names) on _il
-| extend AssetName = iff(isnotempty(CanonId) and not(_looksId(CanonName) and not(_looksId(_name))), CanonName, _name),
-         AssetId = iff(isnotempty(CanonId), CanonId, _id)
-| extend _key = iff(isempty(AssetId), strcat("name:", tolower(AssetName)), strcat("id:", tolower(AssetId)))
-// one finding row counts ONCE per asset, even when two of its names resolve to the same machine
-| summarize _w = max(todouble(RiskScoreTotal_Weighted)), _rt = min(toint(CriticalityTier)), _dom = take_any(tostring(SecurityDomain)),
-            _nm = take_anyif(AssetName, not(_looksId(AssetName))), _nm2 = take_any(AssetName), _aid = take_any(AssetId), _ct = take_any(CanonTier)
-            by _row, _key
-| summarize WeightedRiskScore = sum(_w), Findings = count(), _rowTier = min(_rt), Domains = make_set(_dom),
-            _nm = take_any(_nm), _nm2 = take_any(_nm2), AssetId = take_any(_aid), _profileTier = take_any(_ct)
-            by _key
-| extend AssetName = iff(isnotempty(_nm), _nm, _nm2),
-         Tier = iff(isnotempty(_profileTier), _profileTier, iff(isnull(_rowTier), "", tostring(_rowTier)))
-| extend _tierSort = iff(Tier matches regex "^[0-9]+$", toint(Tier), 99)
-| sort by _tierSort asc, WeightedRiskScore desc, AssetName asc
-| take {{TOP}}
-| extend Rank = row_number()
-| project Rank, AssetName, AssetId, Tier, WeightedRiskScore, Findings, Domains, SnapshotTime = _snap
 """;
 
     /// asset_lookup. Name or id -> the ONE canonical asset (same resolution order as Resolve-SIAssetIdentity /

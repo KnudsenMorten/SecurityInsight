@@ -61,6 +61,7 @@ public static class WebKeyRingSetup
             services.AddSingleton<IKeyRingKeyWrapper>(sp => new KeyVaultKeyRingWrapper(sp.GetRequiredService<Azure.Core.TokenCredential>(), keyId!.Trim()));
             services.AddOptions<KeyManagementOptions>()
                 .Configure<IServiceProvider>((o, sp) => o.XmlEncryptor = new WrappedKeyXmlEncryptor(sp.GetRequiredService<IKeyRingKeyWrapper>()));
+            services.AddSingleton<IKeyManager>(sp => new RereadingKeyManager(ActivatorUtilities.CreateInstance<XmlKeyManager>(sp)));
             services.AddHostedService(sp => new KeyRingRotation(sp.GetRequiredService<IKeyManager>(),
                 sp.GetRequiredService<IKeyRingKeyWrapper>(),
                 sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<KeyManagementOptions>>().Value.XmlRepository,

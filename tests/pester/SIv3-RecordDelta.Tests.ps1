@@ -9,6 +9,7 @@
     Offline parts: the answer is trusted only when it counts every key asked; otherwise everything is sent whole.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = $false
     try { $script:HasSql = [bool]$env:SI_TEST_LOCALSQL } catch { $script:HasSql = $false }

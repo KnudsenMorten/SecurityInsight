@@ -204,12 +204,13 @@ Describe 'the admin steps ONLY ADD (4a) and sign only this release''s text' {
 }
 
 Describe 'the engine''s and the web app''s rights on the support grant (least privilege)' {
-    It 'the engine: EXECUTE on the four procedures; DENY writes on the three tables; the inventory sees only those EXECUTEs' {
+    It 'the engine: EXECUTE on the four procedures; SELECT on the marks and the grants, nothing on the agreement; DENY writes on the three tables; the inventory sees only those' {
         . (Join-Path $script:SIRoot 'engine\pro-settings\SI-EngineGrants.ps1')
         $rows = Get-SIEngineGrantList
         foreach ($p in (Get-SISupportGrantContract).Procedures) { @($rows | Where-Object { $_.Kind -eq 'object' -and $_.Target -eq $p -and $_.Permission -eq 'EXECUTE' }).Count | Should -Be 1 }
         foreach ($t in (Get-SISupportGrantContract).Tables) {
-            @($rows | Where-Object { $_.Kind -eq 'object' -and $_.Target -eq $t }).Count | Should -Be 0
+            # Invardia 2026-12-29: a repair and an added person are judged by the marks and grants, so the engine reads those two (never the agreement)
+            @($rows | Where-Object { $_.Kind -eq 'object' -and $_.Target -eq $t } | ForEach-Object { $_.Permission }) | Should -Be @(if ($t -in 'cfg.SupportGrant', 'cfg.SupportJitMarker') { 'SELECT' })
             @($rows | Where-Object { $_.Kind -eq 'deny' -and $_.Target -eq $t }).Count | Should -Be 3
         }
         $all = Get-SIEngineSqlReference -SIRoot $script:SIRoot   # answers ONE array (unrolled below)
@@ -224,6 +225,9 @@ Describe 'the engine''s and the web app''s rights on the support grant (least pr
         # SUPPORT-CHANGE-SIGNED-1: the signed support-session open's gate reads the install's own Invardia ids there too (read only)
         @($allowedReads | ForEach-Object { ([string]$_.File).Replace('\', '/') } | Sort-Object -Unique) | Should -Be @('engine/_shared/SI-HeartbeatFields.ps1', 'engine/_shared/SI-SupportAccessAdd.ps1', 'engine/support-grant/SI-SupportChangeVerify.ps1')
         $refs = @($refs | Where-Object { -not ($_.Object -eq 'cfg.SupportQueryInstall' -and $_.Permission -eq 'SELECT') })
+        $sessions = @($refs | Where-Object { $_.Object -in 'cfg.SupportGrant', 'cfg.SupportJitMarker' -and $_.Permission -eq 'SELECT' })
+        @($sessions | ForEach-Object { ([string]$_.File).Replace('\', '/') } | Sort-Object -Unique) | Should -Be @('engine/_shared/SI-SupportAccessAdd.ps1', 'engine/support-grant/SI-SupportGrant.ps1')
+        $refs = @($refs | Where-Object { $_ -notin $sessions })
         # owner decision a916bd92 (2026-12-16, "A) Yes: give the engine EXECUTE on that one procedure"): the ONE new right --
         # EXECUTE on cfg.SupportChangeClaim, called ONLY from the signed open's batch in the gate file (the nonce claimed once in
         # the add-person journal cfg.SupportChangeJournal, in the open's own transaction). No other cfg.Support* procedure.

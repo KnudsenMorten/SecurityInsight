@@ -168,7 +168,7 @@ public sealed class EditModel : PageModel
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the connectors could not be read"); }
         IReadOnlyList<SI.Management.Web.Settings.SettingRow> settings = Array.Empty<SI.Management.Web.Settings.SettingRow>();
         try { if (Svc<SI.Management.Web.Settings.ISettingsStoreReader>() is { } reader) settings = (await reader.ReadSettingsAsync(ct)).Rows; }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the settings could not be read"); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the settings could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The settings could not be read from the Pro database: " + ViewerError.Text(ex)); }
         string? Text(string name) => settings.FirstOrDefault(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } t
             && SI.Management.Web.Settings.SettingJson.ToFormText(t.ValueJson) is { Length: > 0 } v ? v : null;
         // #912 the staging status table in force: no settings row = the default; a row = its value ('' = none)
@@ -285,7 +285,7 @@ public sealed class EditModel : PageModel
             if (!await store.SchemaAsync(ct)) { CiScopeProblem = SI.Management.Web.Reports.SqlReportStore.MissingSchemaMessage; return; }
             CiScopeInForce = (await store.LoadAsync(ct)).ScopeOf(CiScopeDestination);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read"); CiScopeProblem = "The CI scope could not be read: " + ViewerError.Text(ex); return; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read"); CiScopeProblem = "The CI scope could not be read: " + ViewerError.Text(ex); SI.Management.Web.Data.ExportSession.CouldNotRead(CiScopeProblem); return; }
         CiScopePosted = posted is not null;
         CiScope = posted ?? CiScopeInForce;
         if (Svc<SI.Management.Web.Outputs.ServiceNowRowCount>() is not { } counter) return;
@@ -378,7 +378,7 @@ public sealed class EditModel : PageModel
         if (info.Output == "servicenow-ci" && Svc<SI.Management.Web.Reports.IReportStore>() is { } cs)
         {
             try { return await cs.SchemaAsync(ct) ? ((await cs.LoadAsync(ct)).ScopeOf(CiScopeDestination), null) : (null, null); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read"); return (null, null); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the CI scope could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The CI scope could not be read from the Pro database, so it is not known which CIs would be sent."); return (null, null); }
         }
         if (info.Output != "servicenow-vulnerable-item" || Svc<SI.Management.Web.Reports.IReportStore>() is not { } store) return (null, null);
         try
@@ -388,7 +388,7 @@ public sealed class EditModel : PageModel
             var s = st.ScopeOf(info.Destination);
             return (s, s.Resolved(st.Membership()));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the connector scope could not be read"); return (null, null); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the connector scope could not be read"); SI.Management.Web.Data.ExportSession.CouldNotRead("The connector's scope could not be read from the Pro database, so it is not known which rows would be sent."); return (null, null); }
     }
 
     /// The output's columns shipped switched off that no admin switched on (the check shows them as "can be switched on").
@@ -612,6 +612,15 @@ public sealed class EditModel : PageModel
     [SI.Management.Web.Audit.NotAudited("a download of the fixed, fictional sample pack: no customer data, nothing changes")]
     public IActionResult OnGetTestPack() =>
         File(SI.Management.Web.Cmdb.ServiceNowTestPack.Zip(), "application/zip", SI.Management.Web.Cmdb.ServiceNowTestPack.ZipName);
+
+    /// Whatever a button answered: a password typed among the settings or in the place of a secret's name does not stand on the page again.
+    public override void OnPageHandlerExecuted(Microsoft.AspNetCore.Mvc.Filters.PageHandlerExecutedContext context)
+    {
+        if (HttpMethods.IsGet(Request.Method)) return;
+        SettingsJson = ConnectorRepository.WithoutSecrets(SettingsJson, names: false);
+        SecretRefsJson = ConnectorRepository.WithoutSecrets(SecretRefsJson, names: true);
+        MappingJson = ConnectorRepository.WithoutSecrets(MappingJson, names: false);
+    }
 
     // #865: the own SQL vulnerability target is always apply + create + close (ConnectorRepository.AlwaysOn)
     private ConnectorWrite Write(string action) => ConnectorRepository.AlwaysOn(new(Name ?? "", action, (Kind ?? "").Trim().ToLowerInvariant(), (Direction ?? "").Trim().ToLowerInvariant(), Enabled,

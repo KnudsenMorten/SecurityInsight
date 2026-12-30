@@ -9,6 +9,7 @@
 <p class="lede">The same reason, period and approver for every finding below. The owners of each finding's category -- or, when the category has none, of its security domain -- approve or reject the request; one approval is enough. Only an approved exemption applies, from the next Risk Analysis run.</p>
 
 @if (Model.Error is not null) { <div class="notice error" role="alert">@Model.Error</div> }
+@if (Model.LeftOut > 0) { <div class="notice warn" role="status" data-left-out>@Model.LeftOutText</div> }
 @if (Model.Problems.Count > 0)
 {
     <div class="notice error" role="alert" data-problems><ul>@foreach (var p in Model.Problems) { <li>@p</li> }</ul></div>

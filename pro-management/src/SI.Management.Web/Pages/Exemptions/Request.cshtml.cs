@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using SI.Management.Core.ProData;
+using SI.Management.Web.Actions;
 using SI.Management.Web.Auth;
 using SI.Management.Web.Exemptions;
 
@@ -19,7 +20,7 @@ public sealed class RequestModel : PageModel
 {
     public const string FromFindings = "findings";
     public const string FromRows = "rows";
-    private static readonly string[] FindingKeys = ["c", "tier", "sev", "dom", "rep", "kind", "q"];
+    private static readonly string[] FindingKeys = ["c", "tier", "sev", "dom", "rep", "kind", "q", LifecycleFilter.Parameter];
 
     private readonly ExemptionWorkflow _flow;
     private readonly IProDataQueries _findings;
@@ -35,6 +36,10 @@ public sealed class RequestModel : PageModel
     public bool All => Get("all") == "1";
     public IReadOnlyList<FindingRef> Items { get; private set; } = Array.Empty<FindingRef>();
     public long Matching { get; private set; }
+    /// How many of the selected findings are not the person's to ask for: only the number is told, and they are taken out of
+    /// what the form carries on.
+    public int LeftOut { get; private set; }
+    public string LeftOutText => $"{Fmt.Int(LeftOut)} of the {Fmt.Int(LeftOut + Items.Count)} selected findings {(LeftOut == 1 ? "is" : "are")} not one of your departments', so {(LeftOut == 1 ? "it is" : "they are")} not in this request.";
     public string? Error { get; private set; }
     public IReadOnlyList<string> Problems { get; private set; } = Array.Empty<string>();
     public ExemptionSettings.Values Settings { get; private set; } = ExemptionSettings.Values.Defaults;
@@ -49,7 +54,7 @@ public sealed class RequestModel : PageModel
     /// #996: "Approve now" approves one's own request -- offered only where the install allows self-approval.
     public bool MayApproveAny => Settings.AllowSelfApproval && MineToDecide.Count > 0;
     public string Back => Source == FromRows
-        ? (Get("from") is { } p && p.StartsWith("/Collection/", StringComparison.Ordinal) ? p : "/Collection/Rows") + "?" + Query(k => k is not ("src" or "all" or "from"))
+        ? (Get("from") is { } p && p.StartsWith("/Collection/", StringComparison.Ordinal) ? p : "/Collection/Rows") + "?" + Query(k => k is not ("src" or "all" or "from" or FindingSelection.ShownKey))
         : "/Findings?" + Query(k => FindingKeys.Contains(k));
 
     [BindProperty] public string Scope { get; set; } = "finding";
@@ -65,6 +70,7 @@ public sealed class RequestModel : PageModel
 
     private static bool Carried(string k) =>
         k is "src" or "all" or "c" or "tier" or "sev" or "dom" or "rep" or "kind" or "q" or "key" or "sort" or "dir" or "from" or SI.Management.Core.ProData.Exempted.QueryKey
+            or LifecycleFilter.Parameter or SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter or "fix" or GridRequest.AnywhereKey or FindingSelection.ShownKey
         || k.Equals("sel", StringComparison.OrdinalIgnoreCase) || k.StartsWith("f.", StringComparison.OrdinalIgnoreCase);
 
     private void ReadOrigin(IEnumerable<KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues>> pairs, string prefix)
@@ -78,7 +84,19 @@ public sealed class RequestModel : PageModel
         }
     }
 
-    private async Task LoadAsync(CancellationToken ct)
+    /// "All matching" is what the person saw: the form carries the number it opened with, and another number asks for nothing.
+    private void SameAsShown(bool submit)
+    {
+        if (!All || Error is not null) return;
+        var shown = Get(FindingSelection.ShownKey);
+        if (shown is null && !submit) { Origin.Add((FindingSelection.ShownKey, Matching.ToString(CultureInfo.InvariantCulture))); return; }
+        if (FindingSelection.IsShown(shown, Matching)) return;
+        Error = FindingSelection.ListChanged;
+        Items = Array.Empty<FindingRef>();
+        SI.Management.Web.Audit.AuditScope.Current?.Refused(Error);
+    }
+
+    private async Task LoadAsync(CancellationToken ct, bool submit = false)
     {
         Settings = await _flow.SettingsAsync(ct);
         Period ??= ExemptionPeriods.DefaultChoice(Settings.DefaultMonths);
@@ -87,6 +105,7 @@ public sealed class RequestModel : PageModel
             if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet: run the Pro settings setup (setup\\Import-SIProSettings.ps1 -- it only adds)."; return; }
             Roster = await _flow.RosterAsync(ct);
             (Items, Matching) = await ResolveAsync(ct);
+            SameAsShown(submit);
             Items = await _flow.WithCategoriesAsync(Items, ct);
             await AuditBulkRefusalAsync();
             if (Items.Count == 0 && Error is null) Error = All ? "No finding matches this filter." : "Select at least one finding first.";
@@ -169,6 +188,7 @@ public sealed class RequestModel : PageModel
             var spec = CollectionViewSql.Rows;
             var parameters = new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["AssetKey"] = key is null ? null : ProDataFilters.AssetKey(key) };
             var scope = cur.Version;
+            if (All) (spec, parameters, scope) = FindingSelection.ListedRows(cur, Get);
             if (vis is not null)
             {
                 if (!DepartmentScope.CanRestrict(spec)) { Error = "This view cannot be limited to your departments."; return (Array.Empty<FindingRef>(), 0); }
@@ -180,6 +200,15 @@ public sealed class RequestModel : PageModel
             var page = (await _views.ExportAsync(q, ct)).Data;
             if (All && ExemptionBulkGuard.Check(true, page.Total, max) is { Allowed: false } v && page.Total > 0) return Refuse(v.Reason!, page.Total);
             if (page.Total > max) { Error = $"{Fmt.Int(page.Total)} findings match -- at most {Fmt.Int(max)} can be requested at once. Narrow the filter."; return (Array.Empty<FindingRef>(), page.Total); }
+            // selected rows the person's departments leave out: counted without the limit, never read
+            if (!All && vis is not null && page.Total < sel.Count)
+            {
+                var whole = (await _views.ExportAsync(new GridQuery(CollectionViewSql.Rows, new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["AssetKey"] = key is null ? null : ProDataFilters.AssetKey(key) },
+                    cur.Version, new GridRequest { Search = Get("q"), Filters = filters, Selected = sel, Size = 50, SearchAnywhere = GridRequest.IsAnywhere(Get(GridRequest.AnywhereKey)) }), ct)).Data;
+                LeftOut = (int)Math.Max(0, whole.Total - page.Total);
+                var own = page.Rows.Select(r => r.TryGetValue("FindingId", out var v) ? Convert.ToString(v, CultureInfo.InvariantCulture) : null).ToHashSet(StringComparer.Ordinal);
+                if (LeftOut > 0) Origin.RemoveAll(o => o.Key == "sel" && !own.Contains(o.Value));
+            }
             string? S(IReadOnlyDictionary<string, object?> r, string k) => r.TryGetValue(k, out var v) && v is not null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null;
             return (page.Rows.Select(r => new FindingRef(S(r, "FindingId") ?? "", S(r, "AssetKey") ?? "", S(r, "AssetName"), S(r, "ReportName"), S(r, "Cve"),
                 S(r, "ConfigurationId"), S(r, "SecurityDomain"), S(r, "Title"))).ToList(), page.Total);
@@ -201,8 +230,14 @@ public sealed class RequestModel : PageModel
             return (rows.Select(Ref).ToList(), rows.Count);
         }
         var list = new List<FindingRef>();
-        foreach (var id in GetAll("sel").Distinct().Take(GridSql.MaxSelected))
-            if ((await _findings.FindingAsync(c2, id, ct)).Data is { } d && await SeesAsync(mine, d.Finding, ct)) list.Add(Ref(d.Finding));
+        var ticked = GetAll("sel").Distinct().ToList();
+        if (ticked.Count > max) { Error = $"{Fmt.Int(ticked.Count)} findings are selected -- at most {Fmt.Int(max)} can be requested at once. Narrow the selection."; return (list, ticked.Count); }
+        foreach (var id in ticked)
+            if ((await _findings.FindingAsync(c2, id, ct)).Data is { } d)
+            {
+                if (await SeesAsync(mine, d.Finding, ct)) list.Add(Ref(d.Finding));
+                else { LeftOut++; Origin.RemoveAll(o => o.Key == "sel" && o.Value == id); }
+            }
         return (list, list.Count);
     }
 
@@ -251,6 +286,7 @@ public sealed class RequestModel : PageModel
         foreach (var k in FindingKeys) if (Request.Form[k].ToString() is { Length: > 0 } v) Origin.Add((k, v));
         foreach (var v in Request.Form["Sel"]) if (!string.IsNullOrWhiteSpace(v)) Origin.Add(("sel", v!));
         if (Request.Form["all"] == "1") Origin.Add(("all", "1"));
+        if (Request.Form[FindingSelection.ShownKey].ToString() is { Length: > 0 } shown) Origin.Add((FindingSelection.ShownKey, shown));
         await LoadAsync(ct);
     }
 
@@ -258,8 +294,10 @@ public sealed class RequestModel : PageModel
     public async Task<IActionResult> OnPostSubmitAsync(CancellationToken ct)
     {
         ReadOrigin(Request.Form, "o.");
-        await LoadAsync(ct);
+        await LoadAsync(ct, submit: true);
         if (Error is not null) return Page();
+        // one that is not his to ask for = nothing is asked for (decided 29 December 2026); the form comes back with the others
+        if (LeftOut > 0) { Problems = ["Nothing was requested. The findings below are the ones you can go on with."]; return Page(); }
         var form = new RequestForm(Scope, Reason ?? "", Period, CustomDate, Approver, ApproveNow);
         var r = await _flow.RequestAsync(User, form, Items, Source == FromRows ? "collection" : "findings", ct);
         if (!r.Ok) { Problems = r.Problems.Concat(r.Notes).ToList(); return Page(); }

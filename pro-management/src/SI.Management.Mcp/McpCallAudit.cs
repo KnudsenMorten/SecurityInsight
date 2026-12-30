@@ -3,8 +3,13 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+
+// the library marks its outer call pipeline (ResultOrAlternate) as open to change; the version is pinned (packages.lock.json), and only
+// there can a call be seen that the check of the right refuses
+#pragma warning disable MCPEXP002
 
 namespace SI.Management.Mcp;
 
@@ -55,10 +60,20 @@ public static class McpCallAudit
             argumentsSha256 = ArgumentsHash(args),
         });
 
+    /// The refusal of the MCP library's own check of the right on a tool ([Authorize]): it has no exception type or code of its own.
+    private const string Forbidden = "Access forbidden";
+    private static bool IsRefusal(Exception ex) => ex is UnauthorizedAccessException || ex.GetType().Name.Contains("Authoriz", StringComparison.Ordinal)
+        || (ex is McpProtocolException && ex.Message.StartsWith(Forbidden, StringComparison.Ordinal));
+
     /// Runs one tool call (-next) and writes its line through -write, whatever the outcome; an exception is written as
     /// refused (an authorization refusal) or failed, then thrown on unchanged.
     public static async ValueTask<CallToolResult> RunAsync(ClaimsPrincipal? user, string? tool, IDictionary<string, JsonElement>? args,
-        Func<ValueTask<CallToolResult>> next, Action<string> write, TimeProvider? clock = null)
+        Func<ValueTask<CallToolResult>> next, Action<string> write, TimeProvider? clock = null) =>
+        (await RunAnyAsync(user, tool, args, async () => new ResultOrAlternate<CallToolResult>(await next()), write, clock)).Result!;
+
+    /// The same for the pipeline that carries the check of the right (a call may there be answered with another kind of result).
+    public static async ValueTask<ResultOrAlternate<CallToolResult>> RunAnyAsync(ClaimsPrincipal? user, string? tool, IDictionary<string, JsonElement>? args,
+        Func<ValueTask<ResultOrAlternate<CallToolResult>>> next, Action<string> write, TimeProvider? clock = null)
     {
         clock ??= TimeProvider.System;
         var started = Stopwatch.GetTimestamp();
@@ -66,10 +81,10 @@ public static class McpCallAudit
         try
         {
             var result = await next();
-            outcome = result.IsError == true ? "error" : "ok";
+            outcome = !result.IsAlternate && result.Result?.IsError == true ? "error" : "ok";
             return result;
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException || ex.GetType().Name.Contains("Authoriz", StringComparison.Ordinal))
+        catch (Exception ex) when (IsRefusal(ex))
         {
             outcome = "refused";
             throw;
@@ -81,13 +96,22 @@ public static class McpCallAudit
         }
     }
 
-    /// The call-tool filter Program.cs registers (WithRequestFilters / AddCallToolFilter): every tool call goes through RunAsync.
-    public static McpRequestFilter<CallToolRequestParams, CallToolResult> Filter() => next => async (context, ct) =>
+    /// The call-tool filter Program.cs puts outermost: every tool call goes through RunAsync, also one the check of the right refuses.
+    public static McpRequestInvocationFilter<CallToolRequestParams, ResultOrAlternate<CallToolResult>> Filter() => async (context, next, ct) =>
     {
         var services = context.Services;
         var log = services?.GetService(typeof(ILoggerFactory)) is ILoggerFactory f ? f.CreateLogger(LoggerCategory) : null;
         var user = context.User ?? (services?.GetService(typeof(IHttpContextAccessor)) as IHttpContextAccessor)?.HttpContext?.User;
-        return await RunAsync(user, context.Params?.Name, context.Params?.Arguments, () => next(context, ct),
-            line => log?.LogInformation("{AuditLine}", line));
+        void Write(string line) => log?.LogInformation("{AuditLine}", line);
+        // no role in this install, or one this server does not answer: refused here, with the reason, and written as refused.
+        // An access list that could not be read says nothing about the person: that call failed
+        var who = await McpCallerRule.OfAsync(services, user, ct);
+        if (!who.Allowed)
+        {
+            var refusal = new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = who.Why }] };
+            try { Write(Line(user, context.Params?.Name, context.Params?.Arguments, who.Why == McpCallerRule.TableUnreadable ? "failed" : "refused", 0, DateTimeOffset.UtcNow)); } catch { /* the audit line never breaks the call */ }
+            return new ResultOrAlternate<CallToolResult>(refusal);
+        }
+        return await RunAnyAsync(user, context.Params?.Name, context.Params?.Arguments, () => next(context, ct), Write);
     };
 }

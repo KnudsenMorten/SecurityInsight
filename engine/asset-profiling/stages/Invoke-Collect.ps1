@@ -20,6 +20,7 @@ function Get-SIDeviceInfoByName {
     # -ChunkSize: names per hunting query; -RunQuery { param($Kql) rows }: the test seam (default: Advanced Hunting over Graph)
     param([Parameter(Mandatory)][string[]]$DeviceNames, [int]$ChunkSize = 1000, [scriptblock]$RunQuery)
 
+    $script:SIDeviceInfoUnread = New-Object System.Collections.Generic.List[string]   # the names that got no answer (Get-SIDeviceInfoLastKnown)
     if ($DeviceNames.Count -eq 0) { return @{} }
 
     $token = $null
@@ -29,6 +30,7 @@ function Get-SIDeviceInfoByName {
             $token = Get-SIGraphToken -Resource Graph
         } catch {
             Write-Warning ('Get-SIDeviceInfoByName: token failed -- {0}' -f $_.Exception.Message)
+            $script:SIDeviceInfoUnread.AddRange($DeviceNames)
             return @{}
         }
     }
@@ -131,7 +133,7 @@ DeviceInfo
         $part = @($distinctNames[($ci * $size)..([Math]::Min($distinctNames.Count, ($ci + 1) * $size) - 1)])
         $chunkKql = $kql.Replace('__SI_DEVICE_NAMES__', (($part | ForEach-Object { "'$($_ -replace '''', '''''')'" }) -join ','))
         $rows = Invoke-SIDeviceInfoChunk -RunQuery $RunQuery -Kql $chunkKql
-        if ($null -eq $rows) { $again.Add([pscustomobject]@{ Index = $ci; Count = $part.Count; Kql = $chunkKql; Error = [string]$script:SIDeviceInfoChunkError }); continue }
+        if ($null -eq $rows) { $again.Add([pscustomobject]@{ Index = $ci; Count = $part.Count; Names = [string[]]$part; Kql = $chunkKql; Error = [string]$script:SIDeviceInfoChunkError }); continue }
         foreach ($r in @($rows)) { if ($null -ne $r) { $allRows.Add($r) } }
     }
     # A CHUNK THAT FAILED IS ASKED ONCE MORE AT THE END, after every other chunk (the service has had the time of the whole
@@ -146,6 +148,7 @@ DeviceInfo
             continue
         }
         $failed++
+        $script:SIDeviceInfoUnread.AddRange($a.Names)
         Write-Warning ('Get-SIDeviceInfoByName: names {0}-{1} of {2} (chunk {3} of {4}) have no Defender device row this run (asked again at the end of the read) -- the other chunks are kept' -f (($a.Index * $size) + 1), (($a.Index * $size) + $a.Count), $distinctNames.Count, ($a.Index + 1), $chunks)
     }
     if ($failed -and $failed -eq $chunks) { return @{} }
@@ -221,6 +224,60 @@ function Find-SIDeviceInfo {
     }
     if (-not [string]::IsNullOrWhiteSpace($NameKey) -and $Index.ContainsKey($NameKey)) { return $Index[$NameKey] }
     return $null
+}
+
+$script:SIDeviceInfoKeepDays = 7   # how old a last good read may be: the days "open to the internet" counts as fresh (field-catalog, staleDays)
+
+function Get-SIDeviceInfoLastKnown {
+    <# The computers whose Defender details got no answer (-Names), as rows for the record part 'deviceInfo': open to the internet and
+       excluded as the last good read stored them (sidata.CiRecord; this run has not written yet), with its day (KeptFrom). Too old,
+       never read, or no database: NotRead = not known, and no finding about it closes (SI-LeftOut.ps1 Get-SILeftOutAssetSql). #>
+    param([AllowEmptyCollection()][object[]]$Assets = @(), [AllowNull()][string[]]$Names, [scriptblock]$Invoke)
+    $unread = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($Names | Where-Object { $_ })), ([StringComparer]::OrdinalIgnoreCase)
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($a in $Assets) { if ($a.Name -and $unread.Contains([string]$a.Name)) { foreach ($d in [string]$a.MDE_DeviceId, [string]$a.EG_MdeDeviceId) { if ($d.Trim()) { [void]$ids.Add($d.Trim().ToLowerInvariant()) } } } }
+    $rows = New-Object System.Collections.Generic.List[object]
+    try {
+        if (-not (Get-Command -Name New-SIRecordSqlInvoke -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../data-model/SI-RecordSql.ps1') }
+        if (-not $Invoke) { $Invoke = New-SIRecordSqlInvoke }
+        if (-not $Invoke) { throw 'no database is configured' }
+        $sql = @'
+SET NOCOUNT ON;
+SELECT r.RecordKey, r.Name, x.Since, DATEDIFF(DAY, x.Since, SYSUTCDATETIME()) AS Days, JSON_VALUE(d.D, '$.si_internet_exposed') AS OpenV, JSON_VALUE(d.D, '$.si_is_excluded') AS ExclV, w.Detail
+FROM (SELECT i.RecordKey FROM OPENJSON(@ids) j JOIN sidata.CiRecord i ON i.RecordKey = N'mde:' + CONVERT(NVARCHAR(400), j.value) COLLATE DATABASE_DEFAULT
+      UNION SELECT n.RecordKey FROM OPENJSON(@names) j JOIN sidata.CiRecord n ON n.Name = CONVERT(NVARCHAR(400), j.value) COLLATE DATABASE_DEFAULT) k
+JOIN sidata.CiRecord r ON r.RecordKey = k.RecordKey AND r.Provider = N'mde' AND r.RecordType = N'device'
+CROSS APPLY (SELECT CASE WHEN ISJSON(r.DocJson) = 1 THEN r.DocJson END AS D) d
+CROSS APPLY (SELECT COALESCE(JSON_QUERY(d.D, '$.si_internet_exposed_detail[0]'), JSON_QUERY(d.D, '$.si_internet_exposed_detail')) AS Detail) w -- a record stores it as a list of one
+CROSS APPLY (SELECT CONVERT(NVARCHAR(10), ISNULL(TRY_CONVERT(DATE, JSON_VALUE(w.Detail, '$.KeptFrom')), CONVERT(DATE, r.CollectionTime)), 23) AS Since) x;
+'@
+        foreach ($r in @(& $Invoke $sql @{ ids = (ConvertTo-Json -InputObject @($ids) -Compress); names = (ConvertTo-Json -InputObject @($unread) -Compress) } 'rows' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+            $id = ([string]$r.RecordKey) -replace '^mde:', ''; [void]$ids.Remove($id)
+            $row = [ordered]@{ DeviceId = $id; DeviceName = [string]$r.Name }; $why = [ordered]@{}
+            if ([int]$r.Days -le $script:SIDeviceInfoKeepDays) {
+                if ([string]$r.OpenV) { $row['IsInternetFacing'] = [string]$r.OpenV; if ([string]$r.Detail) { foreach ($p in (ConvertFrom-Json -InputObject ([string]$r.Detail)).PSObject.Properties) { $why[$p.Name] = $p.Value } } }
+                if ([string]$r.ExclV) { $row['IsExcluded'] = [string]$r.ExclV }
+                if ($row.Contains('IsInternetFacing') -or $row.Contains('IsExcluded')) { $why['KeptFrom'] = [string]$r.Since }   # only what was kept has a day
+            }
+            if (-not $row.Contains('IsInternetFacing')) { $why['NotRead'] = $true }
+            $row['InternetFacing'] = [pscustomobject]$why; $rows.Add([pscustomobject]$row)
+        }
+    } catch { Write-Warning ('Defender details: what the last good read said could not be looked up -- {0}' -f $_.Exception.Message) }
+    foreach ($d in $ids) { $rows.Add([pscustomobject]@{ DeviceId = $d; DeviceName = ''; InternetFacing = [pscustomobject]@{ NotRead = $true } }) }
+    ConvertTo-SIDeviceInfoIndex -Rows $rows.ToArray()
+}
+
+function Add-SIDeviceInfoLastKnown {
+    <# One such computer (-Row, $null = none) onto its Defender record, and onto -Seen (id -> not known). #>
+    param([AllowNull()]$Row, [Parameter(Mandatory)][hashtable]$Seen)
+    if (-not $Row) { return }
+    $Seen[[string]$Row.DeviceId] = [bool]$Row.InternetFacing.PSObject.Properties['NotRead']
+    if (Test-Path -Path 'function:Add-SIRecordPart') { Add-SIRecordPart -Provider 'mde' -RecordType 'device' -Key ([string]$Row.DeviceId) -Part 'deviceInfo' -Object (ConvertTo-SIDeviceInfoPart -Row $Row) }
+}
+
+function Get-SIDeviceInfoUnreadText {
+    param([int]$Computers, [int]$NotKnown)   # what the run's END record says ('not-read'); nothing when every computer was read
+    if ($Computers) { 'the Defender details of {0} computer(s) could not be read -- {1} keep what the last good read said about "open to the internet" and "excluded" (at most {2} days old); of {3} it is not known, and no finding about a computer open to the internet closes on that' -f $Computers, ($Computers - $NotKnown), $script:SIDeviceInfoKeepDays, $NotKnown }
 }
 
 function Get-SIIdentityEgLookupKeys {
@@ -380,6 +437,7 @@ function Invoke-SICollect {
     # Endpoint engine only -- for identity engine, asset names are UPNs that
     # don't match MDE DeviceName.
     $deviceInfoByName = @{}
+    $lastKnown = @{}; $unreadDevices = @{}   # the computers whose details got no answer: what is known of them; id -> not known?
     # RICH CONTEXT (Defender lane): the Defender device ids whose DeviceInfo row became a record part in the loop below --
     # after the loop their further Defender context (hardening, hardware, networks, alerts, administrator logons) is read
     # in one query and kept as the 'defender' part (Get-SIDefenderDeviceContext.ps1)
@@ -392,6 +450,7 @@ function Invoke-SICollect {
         }
         if ($names.Count -gt 0) {
             $deviceInfoByName = Get-SIDeviceInfoByName -DeviceNames $names.ToArray()
+            if ($script:SIDeviceInfoUnread.Count) { $lastKnown = Get-SIDeviceInfoLastKnown -Assets $assets -Names $script:SIDeviceInfoUnread.ToArray() }
         }
     }
 
@@ -559,6 +618,7 @@ function Invoke-SICollect {
                        elseif ($metadata['MDE_DeviceName']) { ([string]$metadata['MDE_DeviceName']).Split('.')[0].ToLowerInvariant() } `
                        else { $null }
             $di = Find-SIDeviceInfo -Index $deviceInfoByName -DeviceIds @([string]$metadata['MDE_DeviceId'], [string]$metadata['EG_MdeDeviceId']) -NameKey $nameKey
+            if (-not $di) { Add-SIDeviceInfoLastKnown -Row (Find-SIDeviceInfo -Index $lastKnown -DeviceIds @([string]$metadata['MDE_DeviceId'], [string]$metadata['EG_MdeDeviceId']) -NameKey $nameKey) -Seen $unreadDevices }
             if ($di) {
                 # v3 data model: the DeviceInfo row is the 'deviceInfo' part of the device's MDE record (key = its Defender device id)
                 if (Test-Path -Path 'function:Add-SIRecordPart') { Add-SIRecordPart -Provider 'mde' -RecordType 'device' -Key ([string]$di.DeviceId) -Part 'deviceInfo' -Object (ConvertTo-SIDeviceInfoPart -Row $di); [void]$defenderCtxIds.Add([string]$di.DeviceId) }
@@ -644,6 +704,7 @@ function Invoke-SICollect {
             # machine group, AAD-join status, etc.)
             $nameKey = if ($a.Name) { ([string]$a.Name).ToLowerInvariant() } else { $null }
             $di = Find-SIDeviceInfo -Index $deviceInfoByName -DeviceIds @([string]$a.MDE_DeviceId, [string]$a.EG_MdeDeviceId) -NameKey $nameKey
+            if (-not $di) { Add-SIDeviceInfoLastKnown -Row (Find-SIDeviceInfo -Index $lastKnown -DeviceIds @([string]$a.MDE_DeviceId, [string]$a.EG_MdeDeviceId) -NameKey $nameKey) -Seen $unreadDevices }
             if ($di) {
                 # v3 data model: the DeviceInfo row is the 'deviceInfo' part of the device's MDE record (key = its Defender device id)
                 if (Test-Path -Path 'function:Add-SIRecordPart') { Add-SIRecordPart -Provider 'mde' -RecordType 'device' -Key ([string]$di.DeviceId) -Part 'deviceInfo' -Object (ConvertTo-SIDeviceInfoPart -Row $di); [void]$defenderCtxIds.Add([string]$di.DeviceId) }
@@ -973,6 +1034,7 @@ function Invoke-SICollect {
         Proceeding         = $proceed
         DeviceInfoHits     = $devInfoMatches
         EgEnriched         = $egEnriched
+        NotRead            = [string[]]@(Get-SIDeviceInfoUnreadText -Computers $unreadDevices.Count -NotKnown @($unreadDevices.Values | Where-Object { $_ }).Count | Where-Object { $_ })
         Summary            = ('{0} scanned -- {1} cadence-skipped, {2} -> Enrich (DeviceInfo: {3}){4}{5}{6}' -f $assets.Count, $cadenceSkipped, $proceed, $devInfoMatches, $azureNote, $endpointNote, $egNote)
     }
 }

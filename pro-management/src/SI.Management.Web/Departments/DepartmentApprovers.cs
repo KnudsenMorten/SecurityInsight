@@ -195,6 +195,8 @@ public sealed class DepartmentApprovers(DepartmentRepository repo, ILogger<Depar
         }
     }
 
+    public Task<IReadOnlyDictionary<long, int>> DepartmentsOfRequestsAsync(IReadOnlyCollection<long> requestIds, CancellationToken ct) => repo.RequestDepartmentsAsync(requestIds, ct);
+
     public Task<bool> IsBusinessApproverAsync(ClaimsPrincipal user, int departmentId, CancellationToken ct) => IsAsync(user, departmentId, DepartmentRoles.BusinessApprover, ct);
 
     /// <summary>

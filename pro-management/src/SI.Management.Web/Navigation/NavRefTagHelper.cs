@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc.Rendering;
 using Microsoft.AspNetCore.Mvc.ViewFeatures;
 using Microsoft.AspNetCore.Razor.TagHelpers;
+using SI.Management.Web.Auth;
 
 namespace SI.Management.Web.Navigation;
 
@@ -25,9 +26,10 @@ public sealed class NavRefTagHelper : TagHelper
         // a tab of a menu item links to that tab (its own page), and needs both the item and the tab to be shown
         var tab = NavModel.TabOf(Page);
         var user = ViewContext?.HttpContext?.User;
+        var access = user is null ? default : NavAccess.Of(user) with { Limited = (ViewContext!.HttpContext.RequestServices?.GetService(typeof(IAccessScope)) as IAccessScope)?.Visibility(user) is not null };
         var visible = Link && user?.Identity?.IsAuthenticated == true
-            && NavModel.Items.Where(i => i.Page == item.Page).Any(i => NavAccess.Of(user).Shown(i.Need))
-            && (tab is null || NavAccess.Of(user!).Shown(tab.Need));
+            && NavModel.Items.Where(i => i.Page == item.Page).Any(i => access.Opens(tab?.Page ?? i.Page, i.Need))
+            && (tab is null || access.Shown(tab.Need));
         output.TagMode = TagMode.StartTagAndEndTag;
         output.TagName = visible ? "a" : "span";
         output.Attributes.SetAttribute("class", "nav-ref");

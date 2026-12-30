@@ -18,7 +18,7 @@
 <div class="tiles">
     <div class="tile" data-tile="tier0-with-findings">
         <div class="label">Tier-0 assets with findings</div>
-        <div class="value">@Found.AtLeast(all)</div>
+        <div class="value">@(Model.Known ? Found.AtLeast(all) : "not known yet")</div>
         @if (now is not null && first is not null && now.Day != first.Day)
         {
             var d = now.Tier0Exposed - first.Tier0Exposed;
@@ -28,7 +28,7 @@
     </div>
     <div class="tile" data-tile="tier0-in-top">
         <div class="label">...of which among the estate's @Tier0Model.TopN riskiest assets</div>
-        <div class="value">@if (Found.Now.Complete) {<text>@Fmt.Int(Model.Tier0InTop) <span class="muted">of @Fmt.Int(all)</span></text>} else {<text>@Found.Share("")</text>}</div>
+        <div class="value">@if (!Model.Known) {<text>not known yet</text>} else if (Found.Now.Complete) {<text>@Fmt.Int(Model.Tier0InTop) <span class="muted">of @Fmt.Int(all)</span></text>} else {<text>@Found.Share("")</text>}</div>
     </div>
     <div class="tile"><div class="label">Peak in period (per day)</div><div class="value">@(pts.Count == 0 ? "–" : Found.AtLeast(pts.Max(p => p.Tier0Exposed), Found.During(pts[0].Day, pts[^1].Day)))</div></div>
 </div>
@@ -41,8 +41,12 @@
 </section>
 
 <section class="card" aria-labelledby="h-t0list">
-    <h2 id="h-t0list">Every Tier-0 asset with findings (@Found.AtLeast(all)), by estate rank</h2>
-    @if (all == 0)
+    <h2 id="h-t0list">Every Tier-0 asset with findings@(Model.Known ? " (" + Found.AtLeast(all) + ")" : ""), by estate rank</h2>
+    @if (!Model.Known)
+    {
+        <p class="hint" data-tier0-not-known>Not known yet: no run is shown here yet, or its list of assets is not worked out or could not be read. This does not mean that there are none.</p>
+    }
+    else if (all == 0)
     {
         <p class="hint">@Found.Nothing("No Tier-0 asset has a finding in the newest collection.")</p>
     }

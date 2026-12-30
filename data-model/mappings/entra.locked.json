@@ -38,6 +38,7 @@
         "sp": "GET /servicePrincipals",
         "app": "GET /applications (one read for the tenant, owners expanded; discovery/Get-SIEntraContext.ps1): credentials, requestedPermissions (id and name), owners, publisherDomain, notes, federatedIdentityCredentials + hasFederatedCredential (a second read)",
         "owners": "GET /servicePrincipals?$expand=owners: count, items { id, upn, name, type }",
+        "permissionsNotRead": "there only when this read of the application's permissions gave no answer and no earlier answer is stored: notRead (true)",
         "credUsage": "GET beta/reports/appCredentialSignInActivities: items { keyId, lastUsed }",
         "spExtra": "a managed identity's alternativeNames (its Azure resource)",
         "contextReads": "which tenant-wide reads completed: applications, federatedCredentials, delegatedGrants, credentialUse",
@@ -965,6 +966,18 @@
       ]
     },
     {
+      "field": "si_permissions_not_read",
+      "recordTypes": [
+        "service_principal"
+      ],
+      "sources": [
+        "permissionsNotRead.notRead"
+      ],
+      "normalize": [
+        "bool"
+      ]
+    },
+    {
       "field": "si_privilege_tier_permanent",
       "recordTypes": [
         "user",
@@ -1071,11 +1084,14 @@
         "user"
       ],
       "sources": [
-        "profile.AdNestedCriticalGroups"
+        "profile.AdNestedCriticalGroups.data[*].groupName",
+        "profile.AdNestedCriticalGroups[*].groupName"
       ],
       "normalize": [
-        "parse_json"
-      ]
+        "trim"
+      ],
+      "combine": "union",
+      "note": "the profile holds what the graph writes: { type, data: [ JSON text {groupUniqueId, groupName} ] }, or a plain list of groups. The list holds each group's name, as the graph's own item (eg.locked.json) gives it."
     },
     {
       "field": "si_custom_security_attributes",

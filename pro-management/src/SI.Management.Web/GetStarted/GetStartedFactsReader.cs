@@ -75,6 +75,11 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
             .Where(t => t.Facet == CiTierCount.ClassFacet).Select(t => new TierCount(t.Tier, t.N)).ToList());
         var ring = await Try("ring", () => Need<InstallRingReader>().ReadAsync(ct));
         var settings = await Try("settings", async () => (await Need<ISettingsStoreReader>().ReadSettingsAsync(ct)).Rows);
+        var summaries = await Try("summaries", async () =>
+        {
+            var store = Need<SI.Management.Web.MgmtReports.IMgmtReportStore>();
+            return await store.ReadyAsync(ct) ? await store.ListAsync(ct) : Array.Empty<SI.Management.Web.MgmtReports.MgmtReport>();
+        });
         var services = await Try("cmdb", async () =>
         {
             var store = Need<ICmdbStore>();
@@ -94,14 +99,22 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
         InstallNames? names = null;
         try { names = await Need<InstallNamesReader>().ReadAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the install's names record could not be read"); }
+        SI.Management.Web.EnvReport.AzureFacts? azure = null;
+        try { azure = await Need<SI.Management.Web.EnvReport.IAzureFactsReader>().ReadAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the install's Azure resources could not be read"); }
         DateTime? installed = null, runStarted = null;
         try { installed = (await Need<SI.Management.Web.Data.ISqlExecutor>().QueryAsync(InstalledSql, new Dictionary<string, object?>(), ct)).FirstOrDefault()?.Date("CreatedUtc"); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the install's age could not be read"); }
         try { runStarted = GetStartedGuide.RunningSince(await Need<SI.Management.Web.Jobs.IFlowStore>().LastRunAsync(ct), now); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: the pipeline's last run could not be read"); }
 
+        IReadOnlyList<SI.Management.Web.Collection.SourceReads> reads = [];
+        try { reads = SI.Management.Web.Collection.SourceReads.All(await Need<SI.Management.Web.Data.ISqlExecutor>().QueryAsync(SI.Management.Web.Collection.SourceReads.Sql, new Dictionary<string, object?>(), ct)); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogInformation(ex, "Get Started: what each source gave could not be read"); }
+
         return new GetStartedFacts
         {
+            SourceReads = reads,
             NowUtc = now,
             Licence = licence,
             Access = access ?? Array.Empty<AccessAssignment>(),
@@ -118,8 +131,10 @@ public sealed class GetStartedFactsReader : IGetStartedFactsSource
             Connectors = connectors ?? Array.Empty<ConnectorRow>(),
             ConnectorRuns = connectorRuns ?? Array.Empty<ConnectorRunRow>(),
             OpenHolds = holds?.Count(h => h.CanRelease(now)) ?? 0,
+            Summaries = summaries ?? Array.Empty<SI.Management.Web.MgmtReports.MgmtReport>(),
             Settings = settings ?? Array.Empty<SettingRow>(),
             InstallNames = names,
+            Azure = azure,
             EntraRoles = entra,
             InstalledUtc = installed,
             RunStartedUtc = runStarted,

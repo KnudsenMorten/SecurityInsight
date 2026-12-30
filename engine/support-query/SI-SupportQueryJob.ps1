@@ -120,7 +120,7 @@ function Get-SISupportQueryOutcomeLine {
 function Invoke-SISupportQueryJob {
     <#
         ONE EXECUTION (see the header). Returns the exit code: 0 = no message, nothing answerable (no Support app: nothing
-        taken), or one request handled and its outcome posted; 1 = the configuration is wrong, or the outcome could not be
+        taken), or one request handled and its outcome posted; 1 = the configuration or our list of questions is wrong, or the outcome could not be
         posted. Never logs a row value, a token or the request.
           -OpenSql { } -> an OPEN SqlConnection as the read identity ($null = could not)
           -ReadInstall { param($Seam, $Pack) } -> ConvertFrom-SISupportQueryInstallRow's answer (default Read-SISupportQueryInstall)
@@ -146,10 +146,13 @@ function Invoke-SISupportQueryJob {
         $openFailed = $false
         try { $conn = & $OpenSql } catch { $conn = $null; $openFailed = $true; & $Log ('the database could not be opened as the read identity: ' + ($_.Exception.GetType().Name)) }
         $seam = if ($conn) { New-SupportQuerySqlSession -Connection $conn } else { { param($Op) throw 'support-query: no database session' } }
-        $pack = $null; try { $pack = Read-SupportQueryPack -Path $PackPath -Sha256 $PackSha256 } catch { $pack = $null }
+        # without our own list of questions nothing can be read or answered, and that is the reason to name -- not the install's values
+        $pack = $null
+        try { $pack = Read-SupportQueryPack -Path $PackPath -Sha256 $PackSha256 }
+        catch { & $Log ('our list of questions (the query pack) is missing, or is not the one this version was built with -- no request is taken, nothing is read (' + ($_.Exception.Message -replace '\s+', ' ') + ')'); return 1 }
         $inst = $null
         # (without a session the seam throws: the view cannot be read, every value stays empty and a request is refused)
-        if ($pack) { try { $inst = & $ReadInstall $seam $pack } catch { $inst = $null } }
+        try { $inst = & $ReadInstall $seam $pack } catch { $inst = $null }
         if (-not $inst) { $inst = ConvertFrom-SISupportQueryInstallRow -Row $null }
         # #1775 (framework SUPPORT-ACCESS-1): at support level None the read identity's database user is REMOVED by design (no
         # Invardia access) -- its sign-in is refused and nothing can be read. That is "not used", never a failure or an alert:

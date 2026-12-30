@@ -582,7 +582,7 @@ function Get-SIEntraSpContextDerived {
         PURE. The derived values of a service-principal record that come from the identity context parts:
           owners / ownerNames / ownerUpns / ownerIds   the owners of the principal (part 'owners'.items) AND of its
                              application registration (part 'app'.owners), each person once, with where they own
-                             (of = service principal | application | both)
+                             (of = service principal | application | both; when the other side could not be read the text says so)
           ownerCount         both together. A principal whose application has an owner is NOT orphaned. 0 is only said
                              when the application's owners are known (part 'contextReads'.applications, or the app part
                              itself, or a managed identity / another tenant's application); otherwise ownerCountUnknown
@@ -640,6 +640,9 @@ function Get-SIEntraSpContextDerived {
             $n = $spCount + $appOnly
             if ($n -eq 0 -and -not $appKnown) { $out['ownerCountUnknown'] = $true } else { $out['ownerCount'] = $n }
         } elseif ($appOnly -gt 0) { $out['ownerCount'] = $appOnly }
+        # one side was not read: the list is not whole, and no difference between the two sides is proven
+        if ($null -eq $spCount) { foreach ($o in $owners) { if ($o.of -eq 'application') { $o.of = 'application, service principal not read' } } }
+        if (-not $appKnown) { foreach ($o in $owners) { if ($o.of -eq 'service principal') { $o.of = 'service principal, application not read' } } }
     }
 
     # ---- credentials ----
@@ -737,6 +740,21 @@ function Get-SIRecordTenantId {
     return ''
 }
 
+function Remove-SIShadowedParentTags {
+    <# A tag the resource sets ITSELF is never inherited: its name leaves the inherited tags (part 'parentTags', what the tag
+       rules read), so that the value above never decides beside the own one. A tag of its own without a value hides nothing.
+       'parentTagScopes' still lists every level. #>
+    param($Object)
+    $parent = Get-SIDerivedValue $Object 'parentTags'; $own = Get-SIDerivedValue (Get-SIDerivedValue $Object 'resource') 'tags'
+    if ($null -eq $parent -or $null -eq $own) { return }
+    $each = { param($Bag) if ($Bag -is [System.Collections.IDictionary]) { foreach ($k in @($Bag.Keys)) { , @([string]$k, $Bag[$k]) } } else { foreach ($p in $Bag.PSObject.Properties) { , @([string]$p.Name, $p.Value) } } }
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($t in @(& $each $own)) { if (-not [string]::IsNullOrWhiteSpace([string]$t[1])) { [void]$set.Add($t[0].Trim()) } }
+    $left = [ordered]@{}; $gone = $false
+    foreach ($t in @(& $each $parent)) { if ($set.Contains($t[0].Trim())) { $gone = $true } else { $left[$t[0]] = $t[1] } }
+    if ($gone) { $Object | Add-Member -NotePropertyName 'parentTags' -NotePropertyValue $left -Force }
+}
+
 function Add-SIRecordDerivedPart {
     <#
     .SYNOPSIS  PURE. An assembled record object with its 'derived' part added (azure, entra service-principal and Shodan public-IP records);
@@ -745,7 +763,7 @@ function Add-SIRecordDerivedPart {
     param([string]$Provider, [string]$RecordType, $Object, [string]$TenantId = '', [datetime]$Now = [datetime]::UtcNow)
     if ($null -eq $Object) { return $Object }
     $d = $null
-    if ($Provider -eq 'azure') { $d = Get-SIAzureDerived -Object $Object }
+    if ($Provider -eq 'azure') { Remove-SIShadowedParentTags -Object $Object; $d = Get-SIAzureDerived -Object $Object }
     elseif ($Provider -eq 'entra' -and $RecordType -eq 'service_principal') {
         $d = Get-SIEntraSpDerived -Object $Object -TenantId $TenantId -Now $Now
         # identity context (owners of the principal AND its application, the credential list, the managed identity's

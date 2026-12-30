@@ -1,7 +1,7 @@
 # =============================================================================
-#  asset-decisions.custom.sample.yaml   --   SecurityInsight #61
+#  asset-decisions.custom.sample.yaml   --   SecurityInsight
 #
-#  OPERATOR DECISIONS: override / exception / exemption.
+#  YOUR DECISIONS: override / exception / exemption.
 #
 #  TO USE THIS FILE: copy it to  asset-decisions.custom.yaml  in this same
 #  config\ folder. Everything under config\ is customer-owned: it is
@@ -13,7 +13,7 @@
 #    1. $global:SI_AssetDecisionsPath = 'D:\si-data\asset-decisions.custom.yaml'
 #       -- names one file outright. Nothing else is then read.
 #    2. $global:SI_EnrichmentDataRoot = 'D:\si-data'
-#       -- the operator-data overlay. The file is read from the ROOT of that
+#       -- the overlay with your own data. The file is read from the ROOT of that
 #          folder: D:\si-data\asset-decisions.custom.yaml
 #    3. This folder (what you get by just copying the file here).
 #  Options 2 and 3 are ADDITIVE -- both are read when both exist.

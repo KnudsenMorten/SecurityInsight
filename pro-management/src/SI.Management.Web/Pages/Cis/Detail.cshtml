@@ -23,6 +23,9 @@ else
 @if (d is not null && ci is not null)
 {
     var doc = d.Doc;
+    // a machine without data of Defender: a 0 is "not known", never "none"
+    var notKnown = DetailModel.WeaknessesNotKnown(ci, doc);
+    FigureCompleteness? IfNone(double? figure) => notKnown is not null && figure is null or 0 ? new FigureCompleteness(false, false, []) : null;
     @* #1053 the correlation gatekeeper suspects this CI: named with the other CIs of its group, linked to the page that decides *@
     @foreach (var sg in Model.Suspects)
     {
@@ -42,9 +45,10 @@ else
                 <dt>Class</dt><dd>@ci.Class</dd>
                 <dt>Type</dt><dd>@ci.AssetType</dd>
                 <dt>Tier</dt><dd><span class="tierdot t@(DetailModel.TierDot(ci.Tier))"></span>@DetailModel.TierText(ci.Tier)</dd>
-                <dt>Risk score</dt><dd>@Found.Highest(ci.RiskScore)</dd>
-                <dt>Weighted risk score</dt><dd>@Found.Highest(ci.WeightedRiskScore)</dd>
-                <dt>Open findings</dt><dd>@Found.AtLeast(ci.OpenFindings)</dd>
+                <dt>Risk score</dt><dd>@Found.Highest(notKnown is null ? ci.RiskScore : ci.RiskScore ?? 0, IfNone(ci.RiskScore))</dd>
+                <dt>Weighted risk score</dt><dd>@Found.Highest(notKnown is null ? ci.WeightedRiskScore : ci.WeightedRiskScore ?? 0, IfNone(ci.WeightedRiskScore))</dd>
+                <dt>Open findings</dt><dd>@Found.AtLeast(notKnown is null ? ci.OpenFindings : ci.OpenFindings ?? 0, IfNone(ci.OpenFindings))</dd>
+                @if (notKnown is not null) { <dt>Weaknesses</dt><dd data-weaknesses-not-known>@notKnown</dd> }
                 <dt>Internet exposed</dt><dd>@(ci.InternetExposed is null ? "" : ci.InternetExposed.Value ? "yes" : "no")</dd>
                 @* #406 the lifecycle with its evidence: since when, how many days not seen, and why (V3-DATA-MODEL 2.5.5) *@
                 <dt>Lifecycle</dt><dd data-ci-lifecycle-state="@ci.Lifecycle">@CiLifecycleDefinitions.Label(ci.Lifecycle)@if (doc.LifecycleSince is { } lsince) { <text> since </text><span data-ci-lifecycle-since>@Fmt.Time((DateTime?)lsince)</span> }@if (ci.Lifecycle is "not_seen" or "retired" && doc.NotSeenDays is { } nsd) { <text> -- not seen for </text><span data-ci-not-seen-days>@Fmt.Int(nsd)</span><text> day(s)</text> }</dd>
@@ -79,7 +83,7 @@ else
     @* owner 2026-11-18: the CI's remediation tasks, open first *@
     @if (Model.Tasks is { } tasks)
     {
-        <partial name="~/Pages/Shared/_AssetTasks.cshtml" model="tasks" />
+        <partial name="~/Pages/Shared/_AssetTasks.cshtml" model="tasks with { NotKnown = notKnown }" />
     }
 
     var gr = Model.Graph;
@@ -311,13 +315,14 @@ else
             var fTotal = d.FindingsTotal ?? d.FindingsSkip + d.Findings.Count;
             var fPage = d.FindingsSkip / CiSql.FindingsPageSize + 1;
         }
-        <h2 id="h-findings" data-findings-total="@fTotal">Findings (@Found.AtLeast(fTotal))</h2>
+        <h2 id="h-findings" data-findings-total="@fTotal">Findings (@Found.AtLeast(fTotal, IfNone(fTotal)))</h2>
+        @if (notKnown is not null) { <p class="notice warn" role="status">@notKnown</p> }
         @* #1219 (4) a detection excepted on this server: its findings stay, marked here *@
         @if (Model.Software is { } swx && swx.Active.Count > 0)
         {
             <p class="notice warn" role="status" data-findings-excepted>Detection excepted on this server: @(string.Join("; ", swx.Active.Select(e => "rule " + e.RuleId + " for " + e.Software))). The findings of the software stay and are listed below.</p>
         }
-        @if (d.Findings.Count == 0 && fTotal == 0) { <p class="hint">@Found.Nothing("No finding of the newest collection is on this CI.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
+        @if (d.Findings.Count == 0 && fTotal == 0) { <p class="hint">@(notKnown is null ? Found.Nothing("No finding of the newest collection is on this CI.") : "An empty list is no proof that this machine has no weakness.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {
             @if (fTotal > d.Findings.Count || d.FindingsSkip > 0)
@@ -348,9 +353,9 @@ else
             var lc = gr.FindingCounts ?? new CiFindingCounts(gr.FindingsSkip + gr.Findings.Count, gr.Findings.Count(f => f.Status is "open" or "reopened" && !f.Excluded), gr.Findings.Count(f => f.Overdue));
             var lPage = gr.FindingsSkip / CiGraphSql.FindingsPageSize + 1;
         }
-        <h2 id="h-lifecycle" data-lifecycle-total="@lc.Total">Findings and their lifecycle: @Found.AtLeast(lc.Total) in all (@Found.Counted(lc.Open, "open", "open"), @Found.Counted(lc.Overdue, "overdue", "overdue"))</h2>
+        <h2 id="h-lifecycle" data-lifecycle-total="@lc.Total">Findings and their lifecycle: @Found.AtLeast(lc.Total, IfNone(lc.Total)) in all (@Found.Counted(lc.Open, "open", "open", IfNone(lc.Total)), @Found.Counted(lc.Overdue, "overdue", "overdue", IfNone(lc.Total)))</h2>
         @if (!gr.Schema.FindingModel) { <p class="hint">Not available yet: the data sync of this release has not run.</p> }
-        else if (gr.Findings.Count == 0 && lc.Total == 0) { <p class="hint">@Found.Nothing("No finding has been recorded on this CI.")</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
+        else if (gr.Findings.Count == 0 && lc.Total == 0) { <p class="hint">@(notKnown is null ? Found.Nothing("No finding has been recorded on this CI.") : notKnown)</p> <partial name="~/Pages/Shared/_ReportAgeEmpty.cshtml" /> }
         else
         {
             @if (lc.Total > gr.Findings.Count || gr.FindingsSkip > 0)
@@ -359,7 +364,7 @@ else
                     @if (lPage > 1) { <a href="@Model.PageLink(DetailModel.LifecyclePageParameter, lPage - 1, "h-lifecycle")" rel="prev">Previous @Fmt.Int(CiGraphSql.FindingsPageSize)</a> }
                     @if (gr.FindingsSkip + gr.Findings.Count < lc.Total) { <a href="@Model.PageLink(DetailModel.LifecyclePageParameter, lPage + 1, "h-lifecycle")" rel="next" data-lifecycle-next>Next @Fmt.Int(CiGraphSql.FindingsPageSize)</a> }</p>
             }
-            <p class="hint">Every finding on this CI from when it was first found: who owns it, when it is due, whether it is exempted, fixed or reopened, and its ticket. A finding of a disabled account or device that a setting leaves out is kept as it was -- marked excluded, never closed.</p>
+            <p class="hint">Every finding on this CI from when it was first found: who owns it, when it is due, whether it is exempted, fixed or reopened, and its ticket. A finding of a disabled account or device that a setting leaves out is kept as it was -- marked with the setting that leaves it out, never closed.</p>
             <div class="table-wrap">
                 <table data-sortable>
                     <thead><tr><th>Finding</th><th>Severity</th><th>Status</th><th>First found</th><th>Last seen</th><th>Due</th><th>Owner</th><th>Exemption</th><th>Fixed or closed</th><th>Ticket</th></tr></thead>
@@ -369,7 +374,7 @@ else
                             <tr data-finding="@f.FindingKey" data-status="@f.Status" data-overdue="@(f.Overdue ? "1" : "0")">
                                 <td class="wrap">@(f.Title ?? f.FindingKey)<br /><span class="muted mono">@f.FindingKey</span></td>
                                 <td>@SI.Management.Core.ProData.SeverityOrder.Label(f.Severity)</td>
-                                <td>@DetailModel.StatusText(f.Status)@if (f.ReopenCount > 0) { <text> </text><span class="muted">(reopened @Fmt.Int(f.ReopenCount)x)</span> }@if (f.Excluded) { <text> </text><span class="badge">excluded</span> }</td>
+                                <td>@DetailModel.StatusText(f.Status)@if (f.ReopenCount > 0) { <text> </text><span class="muted">(reopened @Fmt.Int(f.ReopenCount)x)</span> }@if (f.Excluded) { <text> </text><span class="badge">@(string.IsNullOrEmpty(f.LeftOutBy) ? "excluded" : f.LeftOutBy)</span> }</td>
                                 <td data-value="@SI.Management.Web.Pages.LocalTime.Iso(f.FirstDetected)">@Fmt.Time(f.FirstDetected)</td>
                                 <td data-value="@SI.Management.Web.Pages.LocalTime.Iso(f.LastSeen)">@Fmt.Time(f.LastSeen)</td>
                                 <td data-value="@SI.Management.Web.Pages.LocalTime.Iso(f.DueAt)">@Fmt.Time(f.DueAt, "date")@if (f.Overdue) { <text> </text><span class="badge warn">overdue</span> }</td>

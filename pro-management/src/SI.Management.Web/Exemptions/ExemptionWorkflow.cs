@@ -48,6 +48,10 @@ public sealed record AskedOf(IReadOnlyList<string> People, string? Department);
 public interface IDepartmentDeciders
 {
     Task<(int DepartmentId, string Name)?> DepartmentOfRequestAsync(long requestId, CancellationToken ct);
+    /// The same for many requests in one read (one that has none is left out). Unlike the read of one it THROWS when it can't be
+    /// read: a list that is short of requests is never shown as if it were whole.
+    Task<IReadOnlyDictionary<long, int>> DepartmentsOfRequestsAsync(IReadOnlyCollection<long> requestIds, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<long, int>>(new Dictionary<long, int>());
     Task<bool> IsBusinessApproverAsync(ClaimsPrincipal user, int departmentId, CancellationToken ct);
     Task<IReadOnlyList<string>> BusinessApproverMailsAsync(int departmentId, CancellationToken ct);
     /// #391: the department's name and business approvers (names + mail addresses) for routing a request made on its own
@@ -182,11 +186,61 @@ public sealed class ExemptionWorkflow
 
     public ExemptionWorkflow(IExemptionStore store, ExemptionSettings settings, IExemptionMailer mailer, ExemptionRepository rules, ILogger<ExemptionWorkflow> log,
         DeepLinks? links = null, TimeProvider? clock = null, IAccessScope? access = null, SI.Management.Web.Audit.IChangeAttributionWriter? attribution = null,
-        IDepartmentDeciders? departments = null)
-    { _store = store; _settings = settings; _mailer = mailer; _rules = rules; _log = log; _links = links; _clock = clock ?? TimeProvider.System; _access = access ?? DefaultAccess; _attribution = attribution; _departments = departments; }
+        IDepartmentDeciders? departments = null, SI.Management.Web.Departments.IDepartmentScopeResolver? scope = null)
+    { _store = store; _settings = settings; _mailer = mailer; _rules = rules; _log = log; _links = links; _clock = clock ?? TimeProvider.System; _access = access ?? DefaultAccess; _attribution = attribution; _departments = departments; _scope = scope; }
 
     /// #335: the department's business approvers decide the requests raised from that department's findings.
     private readonly IDepartmentDeciders? _departments;
+
+    /// Which departments a person sees (null = every one) -- the resolver every department-scoped page asks.
+    private readonly SI.Management.Web.Departments.IDepartmentScopeResolver? _scope;
+
+    /// Null = this person sees every request; else the departments whose requests they see.
+    private async Task<SI.Management.Web.Departments.DepartmentAccess?> LimitAsync(ClaimsPrincipal user, CancellationToken ct)
+    {
+        var mine = _scope is not null ? await _scope.ResolveAsync(user, ct)
+            : _access.Visibility(user) is null ? SI.Management.Web.Departments.DepartmentAccess.Everything : SI.Management.Web.Departments.DepartmentAccess.Nothing;
+        return mine.Unrestricted ? null : mine;
+    }
+
+    /// The department a request is of: the one whose page it was made on, else the one of the finding it was raised from.
+    private async Task<IReadOnlyDictionary<long, int>> DepartmentsOfAsync(IEnumerable<RequestRow> requests, CancellationToken ct)
+    {
+        var known = new Dictionary<long, int>(); var open = new List<long>();
+        foreach (var r in requests) if (r.DepartmentId is { } d) known[r.RequestId] = d; else open.Add(r.RequestId);
+        if (open.Count > 0 && _departments is not null) foreach (var (id, d) in await _departments.DepartmentsOfRequestsAsync(open, ct)) known[id] = d;
+        return known;
+    }
+
+    /// PURE. A person limited to departments sees the requests of those departments, and what they asked for themselves where no
+    /// department is known. A request of another department is never seen, whoever asked and whoever may decide in its domain.
+    private static bool Sees(SI.Management.Web.Departments.DepartmentAccess mine, ClaimsPrincipal user, RequestRow r, IReadOnlyDictionary<long, int> departments) =>
+        departments.TryGetValue(r.RequestId, out var d) ? mine.Sees(d) : IsRequester(user, r);
+
+    /// May this person see this request at all? Throws when it can't be read (then it is not shown and not decided).
+    public async Task<bool> SeesAsync(ClaimsPrincipal user, RequestRow r, CancellationToken ct) =>
+        await LimitAsync(user, ct) is not { } mine || Sees(mine, user, r, await DepartmentsOfAsync([r], ct));
+
+    /// The requests this person sees, newest first; Limited = only those of their departments (and their own).
+    public async Task<(bool Limited, IReadOnlyList<RequestRow> Rows)> RequestsForAsync(ClaimsPrincipal user, string? state, CancellationToken ct)
+    {
+        if (await LimitAsync(user, ct) is not { } mine) return (false, await RequestsAsync(state, ct));
+        var all = await _store.RequestsAsync(state, 2000, ct);
+        var departments = await DepartmentsOfAsync(all, ct);
+        return (true, all.Where(r => Sees(mine, user, r, departments)).ToList());
+    }
+
+    /// How many requests wait for this person's own decision, among those they see (the figure in their menu).
+    public async Task<int> WaitingForAsync(ClaimsPrincipal user, CancellationToken ct)
+    {
+        if (!await ReadyAsync(ct)) return 0;
+        var (_, rows) = await RequestsForAsync(user, ExemptionStates.Requested, ct);
+        if (rows.Count == 0) return 0;
+        var roster = await RosterAsync(ct);
+        var asApprover = await DecidedAsBusinessApproverAsync(user, rows, ct);
+        var s = await _settings.ReadAsync(ct);
+        return rows.Count(r => (MayDecide(user, roster, r) || asApprover.Contains(r.RequestId)) && !OwnWaits(user, r, s));
+    }
 
     /// <summary>
     /// #335: a request raised from a department's governance log ("accept the risk") may ALSO be decided by that
@@ -249,14 +303,18 @@ public sealed class ExemptionWorkflow
     }
 
     /// #391: the ids of the waiting requests among <paramref name="requests"/> this user decides as a business approver of
-    /// the department they were routed to (one membership read per department).
+    /// the department they were routed to, or whose finding they were raised from -- the same rule as the decision itself
+    /// (one membership read per department).
     public async Task<IReadOnlySet<long>> DecidedAsBusinessApproverAsync(ClaimsPrincipal user, IEnumerable<RequestRow> requests, CancellationToken ct)
     {
         var ids = new HashSet<long>();
         var known = new Dictionary<int, bool>();
-        foreach (var r in requests.Where(r => r.State == ExemptionStates.Requested && r.RoutedToDepartment))
+        var waiting = requests.Where(r => r.State == ExemptionStates.Requested).ToList();
+        var raised = waiting.Where(r => !r.RoutedToDepartment).Select(r => r.RequestId).ToList();
+        var from = raised.Count > 0 && _departments is not null ? await _departments.DepartmentsOfRequestsAsync(raised, ct) : new Dictionary<long, int>();
+        foreach (var r in waiting)
         {
-            var d = r.DepartmentId!.Value;
+            if ((r.RoutedToDepartment ? r.DepartmentId : from.TryGetValue(r.RequestId, out var f) ? f : null) is not { } d) continue;
             if (!known.TryGetValue(d, out var yes)) known[d] = yes = await IsBusinessApproverAsync(user, d, ct);
             if (yes) ids.Add(r.RequestId);
         }
@@ -492,7 +550,7 @@ public sealed class ExemptionWorkflow
                 continue;
             }
             var id = await _store.CreateRequestAsync(new NewRequest(domain, reason, expires, approver, source, items, category,
-                routing is null ? null : dept!.DepartmentId, routing, routingNote), by, ct);
+                routing is null ? null : dept!.DepartmentId, routing, routingNote) { RequestedByObjectId = AccessClaims.ObjectId(user)?.Trim().ToLowerInvariant() }, by, ct);
             var row = await _store.RequestAsync(id, ct) ?? new RequestRow(id, domain, reason, expires, approver, ExemptionStates.Requested, by, Now, null, null, null, items.Count, source, category);
             // #391: the department decides only what the request RECORDS as routed to it -- a database whose setup has not
             // added the routing columns yet keeps the request with the security owners, and says so
@@ -563,12 +621,46 @@ public sealed class ExemptionWorkflow
         return $"only the owners of {r.ScopeLabel} (or an Admin) decide this request" + (asked.Count > 0 ? $" -- it is asked of {string.Join(", ", asked)}" : "");
     }
 
-    /// #996: the signed-in person is the one who asked for this request -- by the name the request recorded (the same name
-    /// every change is recorded with, <see cref="UserExtensions.ChangeName"/>), case-insensitive.
-    public static bool IsRequester(ClaimsPrincipal user, RequestRow r)
+    /// #996: is the signed-in person the one who asked for this request? By the account's object id: a new sign-in name does
+    /// not make somebody another person, and somebody else who got the old name is not them (<see cref="RecordedPerson"/>).
+    public static PersonMatch Requester(ClaimsPrincipal user, RequestRow r) => RecordedPerson.Compare(user, r.RequestedByObjectId, r.RequestedBy);
+    public static bool IsRequester(ClaimsPrincipal user, RequestRow r) => Requester(user, r) == PersonMatch.Same;
+
+    /// The person's own request, which another person decides (<see cref="DecideAsync"/> refuses their approval): it does not wait
+    /// for them, and is not in their count.
+    public static bool OwnWaits(ClaimsPrincipal user, RequestRow r, ExemptionSettings.Values s) => !s.AllowSelfApproval && IsRequester(user, r);
+
+    /// Would an approval by this person be refused because they asked, or because it can't be proven that they did not? The same
+    /// two rules as <see cref="DecideAsync"/>; the pages offer no Approve then.
+    public static PersonMatch ApprovalStoppedBy(ClaimsPrincipal user, RequestRow r, ExemptionSettings.Values s) => s.AllowSelfApproval ? PersonMatch.Other : Requester(user, r);
+
+    /// <summary>
+    /// Who besides this person can decide the request: the owners and approvers of its domain or category, the business approvers
+    /// of its department, and the administrators on the Access page (<paramref name="access"/>; a group counts, its members are
+    /// not looked at). Empty = nobody else is known. Null = it could not be read, so nothing is said about it.
+    /// </summary>
+    public async Task<IReadOnlyList<string>?> OtherDecidersAsync(ClaimsPrincipal user, Roster roster, RequestRow r, Func<CancellationToken, Task<IReadOnlyList<AccessAssignment>>> access, CancellationToken ct)
     {
-        var by = user.ChangeName();
-        return by.Length > 0 && string.Equals((r.RequestedBy ?? "").Trim(), by.Trim(), StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            var names = roster.Deciders(r.Domain, r.Category).ToList();
+            var dept = r.RoutedToDepartment ? r.DepartmentId : _departments is null ? null : (await _departments.DepartmentOfRequestAsync(r.RequestId, ct))?.DepartmentId;
+            if (dept is { } d && await DepartmentRouteAsync(d, ct) is { } route) names.AddRange(route.Names.Count > 0 ? route.Names : route.Mails);
+            var mine = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { user.ChangeName(), RosterName(user) };
+            var me = AccessClaims.ObjectId(user);
+            foreach (var a in await access(ct))
+            {
+                if (a.PrincipalType != AccessAssignment.Group && me is { Length: > 0 } && string.Equals(a.PrincipalId, me, StringComparison.OrdinalIgnoreCase))
+                { mine.Add(a.DisplayName); if (a.AccountMail is { } m) mine.Add(m); }
+                else if (a.Role is SiRole.Admin or SiRole.SuperAdmin) names.Add(a.DisplayName);
+            }
+            return names.Where(n => n.Length > 0 && !mine.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex, "who else can decide request {Id} could not be read", r.RequestId);
+            return null;
+        }
     }
 
     public async Task<WriteResult> ApproveAsync(ClaimsPrincipal user, long requestId, string? comment, CancellationToken ct) =>
@@ -581,7 +673,8 @@ public sealed class ExemptionWorkflow
     {
         var by = user.ChangeName();
         var r = await _store.RequestAsync(requestId, ct);
-        if (r is null) return new(WriteStatus.Refused, $"request #{requestId} does not exist");
+        // a request of a department this person does not see reads as one that is not there
+        if (r is null || !await SeesAsync(user, r, ct)) return new(WriteStatus.Refused, $"request #{requestId} does not exist");
         var roster = new Roster(await _store.RolesAsync(ct));
         if (!CanDecide(user, roster, r.Domain, r.Category, _access) && !await DepartmentDecidesAsync(user, r, ct)) return new(WriteStatus.Refused, NotYoursToDecide(roster, r, await AskedOfAsync(roster, r, ct)));
         if (r.State != ExemptionStates.Requested) return new(WriteStatus.Stale, $"request #{requestId} is already {r.State} -- nothing was written");
@@ -589,6 +682,11 @@ public sealed class ExemptionWorkflow
         // SIWeb_ExemptionAllowSelfApproval on); rejecting one's own request stays possible
         if (approve && IsRequester(user, r) && !(await _settings.ReadAsync(ct)).AllowSelfApproval)
             return new(WriteStatus.Refused, $"you asked for request #{requestId} yourself -- another owner or approver (or an Admin) decides it; nothing was written");
+        if (approve && Requester(user, r) == PersonMatch.NotProven && !(await _settings.ReadAsync(ct)).AllowSelfApproval)
+            return new(WriteStatus.Refused, $"SecurityInsight can't prove that {r.RequestedBy}, who asked for request #{requestId}, is somebody else than you (it was asked before SecurityInsight kept the account's id) -- reject it and let it be asked for again; nothing was written");
+        // an exemption never gets in force without an end date where the setting asks for one, also when it was asked for before
+        if (approve && r.ExpiresAt is null && !(await _settings.ReadAsync(ct)).AllowOpenEnded)
+            return new(WriteStatus.Refused, $"request #{requestId} has no end date, and an exemption needs one here -- reject it and let it be asked for again with an end date; nothing was written");
         var c = (comment ?? "").Trim();
         if (c.Length > 400) return new(WriteStatus.Refused, "the comment is longer than 400 characters");
         if (!approve && c.Length < 3) return new(WriteStatus.Refused, "say why it is rejected (at least 3 characters) -- the requester gets the comment");
@@ -631,14 +729,19 @@ public sealed class ExemptionWorkflow
         if (action == ActionEnd && why.Length < 3) return new(WriteStatus.Refused, "say why they end (at least 3 characters)");
         if (why.Length == 0) why = action == ActionKeep ? "reviewed: still needed" : "reviewed: extended";
         DateTime? expires = null;
+        var s = await _settings.ReadAsync(ct);
         if (action == ActionExtend)
         {
-            var (e, err) = ExemptionPeriods.Resolve(period, customDate, await _settings.ReadAsync(ct), Now);
+            var (e, err) = ExemptionPeriods.Resolve(period, customDate, s, Now);
             if (err is not null) return new(WriteStatus.Refused, err);
             expires = e;
         }
         var roster = new Roster(await _store.RolesAsync(ct));
-        var all = (await _store.ExemptionsAsync(5000, ct)).ToDictionary(x => x.ExemptionId);
+        var all = (await _store.ExemptionsOfAsync(ids, ct)).ToDictionary(x => x.ExemptionId);
+        // where a second person was chosen, also for a longer period: who asked, by object id (a record without one: by its name's account)
+        var known = action == ActionExtend && s.SecondPersonChosen
+            ? await _store.ObjectIdsAsync(ids.Distinct().Where(all.ContainsKey).Select(i => all[i]).Where(x => x.CreatedByObjectId is null).Select(x => x.CreatedBy), ct)
+            : new Dictionary<string, string>();
         int done = 0, stale = 0;
         var refused = new List<string>();
         foreach (var id in ids.Distinct())
@@ -648,6 +751,15 @@ public sealed class ExemptionWorkflow
             var state = x.State(Now);
             if (state == ExemptionStates.Ended) { stale++; continue; }
             if (action == ActionKeep && state == ExemptionStates.Expired) { refused.Add($"#{id}: it has expired -- extend it to keep it"); continue; }
+            if (action == ActionKeep && x.ExpiresAt is null && !s.AllowOpenEnded) { refused.Add($"#{id}: it has no end date, and an exemption needs one here -- extend it to an end date, or end it"); continue; }
+            if (action == ActionExtend && s.SecondPersonChosen && IsLonger(x.ExpiresAt, expires)
+                && RecordedPerson.Compare(user, x.CreatedByObjectId ?? known.GetValueOrDefault((x.CreatedBy ?? "").Trim()), x.CreatedBy) is var asker && asker != PersonMatch.Other)
+            {
+                refused.Add(asker == PersonMatch.Same
+                    ? $"#{id}: you asked for it yourself -- another owner (or an Admin) makes it longer; {ExemptionPeriods.Describe(x.ExpiresAt)} still stands"
+                    : $"#{id}: SecurityInsight can't prove that {x.CreatedBy}, who asked for it, is somebody else than you -- end it and ask for a new one; {ExemptionPeriods.Describe(x.ExpiresAt)} still stands");
+                continue;
+            }
             var st = action switch
             {
                 ActionExtend => await _store.ExtendAsync(id, expires, by, why, ct),
@@ -666,9 +778,17 @@ public sealed class ExemptionWorkflow
         return new(done > 0 ? WriteStatus.Saved : refused.Count > 0 ? WriteStatus.Refused : WriteStatus.Stale, msg);
     }
 
+    /// PURE. Does the new end date make the exemption last longer (no end date = for ever)? A shorter one needs nobody else.
+    public static bool IsLonger(DateTime? was, DateTime? becomes) => was is { } old && (becomes is not { } e || e > old);
+
     // ------------------------------------------------------------------------------------------------- reading
 
-    public Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(CancellationToken ct) => _store.ExemptionsAsync(5000, ct);
+    public Task<IReadOnlyList<ExemptionInfo>> ExemptionsAsync(CancellationToken ct) => _store.ExemptionsAsync(MaxListed, ct);
+    /// The most exemptions a page lists (the ones in force go before the ended and expired ones).
+    public const int MaxListed = 5000;
+    /// What a page says when its list may be cut there (null = it holds them all).
+    public static string? ListCutText(int listed) => listed < MaxListed ? null
+        : $"There are more than {SI.Management.Core.ProData.ScoreFormat.Count(MaxListed)} exemptions: this page lists the newest {SI.Management.Core.ProData.ScoreFormat.Count(MaxListed)}, the ones in force first.";
     public Task<IReadOnlyList<RequestRow>> RequestsAsync(string? state, CancellationToken ct) => _store.RequestsAsync(state, 500, ct);
     public Task<RequestRow?> RequestAsync(long id, CancellationToken ct) => _store.RequestAsync(id, ct);
     public Task<IReadOnlyList<RequestItem>> ItemsAsync(long id, CancellationToken ct) => _store.ItemsAsync(id, ct);

@@ -75,6 +75,8 @@ $script:WebWriteGrants = @(
     @{ Object = 'cfg.ViewPin';                 Verbs = 'INSERT, UPDATE, DELETE' }   # a named layout pinned to the menu (My views, or by an Admin for everyone); unpin removes one   # a person's last sort / filters and column widths per data view
     # MAIL-1: the guided mail setup records the Exchange administrator's confirmation (one row, never the table)
     @{ Object = 'cfg.MailRestrictionAttestationSet'; Verbs = 'EXECUTE' }
+    # "Try again" on a mail that was given up (one row back in its queue, only through the procedure; never an UPDATE on a queue)
+    @{ Object = 'cfg.MailQueueAgain';          Verbs = 'EXECUTE' }
     # #1560 V1-PARITY-1: an admin's confirmation of the v2.2 import check (one row of cfg.InstallState, only through the procedure)
     @{ Object = 'cfg.V1ParityConfirm';         Verbs = 'EXECUTE' }
     @{ Object = 'cfg.SupportGrantSweep';       Verbs = 'EXECUTE' }      # #1021: the web app revokes an EXPIRED Support app grant (the signed procedure; never the tables)

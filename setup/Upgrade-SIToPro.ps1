@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Upgrade a container installation to PRO updates: install the updater job, so the containers receive what
+    Upgrade a container installation to PRO updates: set its updater job up for Pro, so the containers receive what
     SecurityInsight releases to your update ring -- from Invardia's update platform -- by themselves from now on.
 
 .DESCRIPTION
@@ -10,13 +10,13 @@
     a Community install without one: Invardia's anonymous Community route):
 
       * An install made before 3.1 (framework PRO-COMMUNITY-SAME) may have no updater job: it was updated by a local
-        script, which is retired.
+        script, which is retired. It gets the job from the install command (the two install lines), not from this script.
       * Pro: the nightly updater job in your own subscription takes what SecurityInsight released to your update ring
         from Invardia's update platform (signed manifests, checked against the keys this release carries) and rolls the
         containers to it. SecurityInsight's own update feed is retired (2026-10-06) -- there is no link to receive.
 
-    This is the switch from the first to the second: it installs (or refreshes) the updater job and records it as the
-    Pro edition's; with the licence installed, the job asks Invardia's install route. It reads the container
+    This is the switch from the first to the second: it refreshes the updater job (its settings, its rights and its ring;
+    the job keeps the image it runs) and records it as the Pro edition's; with the licence installed, the job asks Invardia's install route. It reads the container
     hosting your setup recorded in the install's DATABASE (DATA-SI3-B004: never a settings file) and your engine identity,
     and runs setup\Install-SIUpdaterJob.ps1 with them. On success it records the updater job and the Pro edition there
     (cfg.InstallEditionSet, one way, audited); from then on setup\Invoke-SIContainerUpdate.ps1 leaves the containers to the job.
@@ -39,7 +39,7 @@
 .PARAMETER GrantSpnRoles
     Passed to Install-SIUpdaterJob.ps1: grant the identity what the updater needs on the registry, resource group and vault.
 .PARAMETER Apply
-    Install the updater job. Without it, only the plan is printed.
+    Set the updater job up. Without it, only the plan is printed.
 
 .EXAMPLE
     .\setup\Upgrade-SIToPro.ps1 -UseManagedIdentity -UpdateRing 3            # the plan
@@ -69,7 +69,8 @@ param(
 # framework section 12.7 / 12.10: the documentation link first, a transcript of the run, -WhatIf writes nothing
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-ScriptRun.ps1'))
 $siRun = Start-SIScriptRun -Script 'Upgrade-SIToPro' -Quiet:($false)
-if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: the updater job is not installed
+$siMark = $false
+if ($WhatIfPreference) { $Apply = [switch]$false }   # -WhatIf = the plan: the updater job is not touched
 try {
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent $PSScriptRoot
@@ -86,7 +87,7 @@ $globals = Read-SIContainerHostingSql -Settings $inst.Settings -Store $inst.Stor
 if ($ResourceGroupName -and -not $globals.ContainsKey('SI_Bootstrap_ResourceGroupName')) { $globals['SI_Bootstrap_ResourceGroupName'] = $ResourceGroupName }
 if ($SubscriptionId -and -not $globals.ContainsKey('SI_Bootstrap_SubscriptionId')) { $globals['SI_Bootstrap_SubscriptionId'] = $SubscriptionId }
 if (-not (Resolve-SIContainerUpdateTarget -Globals $globals)) {
-    throw 'This install has no container hosting saved -- the updater job updates CONTAINERS. (An install made before 3.0.0 records its containers once with: .\setup\Invoke-SIContainerUpdate.ps1 -ResourceGroupName <rg> -AcrName <acr> -Save)'
+    throw 'This install has no container hosting saved -- the updater job updates CONTAINERS. Start the updater job (Azure portal > the resource group of SecurityInsight > caj-si-updater > Run now), then run this script again. If this install has no updater job, ask Invardia support.'
 }
 $plan = Get-SIProUpgradePlan -Globals $globals -CertSecretName $CertSecretName -KeyVaultName $KeyVaultName -EnvName $EnvName -UseManagedIdentity:$UseManagedIdentity
 
@@ -98,12 +99,15 @@ if (@($plan.Missing).Count) {
     throw ('Missing: {0}. Pass them as parameters (-KeyVaultName, -EnvName), or set SI_SPN_AppId / SI_SPN_TenantId on the Settings page.' -f (@($plan.Missing) -join ', '))
 }
 if (-not $Apply) {
-    Write-Host '    nothing changed -- re-run with -Apply to install the updater job.'
+    Write-Host '    nothing changed -- re-run with -Apply to set the updater job up for Pro.'
     Write-Host '    From then on the job updates the containers.'
     return
 }
 
 Assert-SISettingStoreCurrent -Store $inst.Store   # 3.1.121: an install not updated yet -- one plain line, before the updater job is touched
+# never beside the automatic update (3.1.132): the same guard as every setup script a person starts; the finally takes the mark away
+. ([IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+$siMark = Enter-SISetupGuard -SubscriptionId ([string]$plan.Args.SubscriptionId) -ResourceGroup ([string]$plan.Args.ResourceGroupName) -UpdaterJob $JobName
 $install = @{} + $plan.Args
 $install['JobName'] = $JobName
 # the updater job reads the install's database (its ring, its switches, the recorded edition)
@@ -127,5 +131,18 @@ if (Test-SIProLicenceSummary -Summary (Read-SIInstallLicenceSummary -Store $inst
     if (-not (Get-Command -Name Get-SIProPartRelative -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-ProParts.ps1')) }   # PUB-6: the ONE seam
     Write-Host ('[--]   the edition is NOT recorded as Pro: no valid SecurityInsight Pro licence for this tenant is installed ({0}). The updater records Pro on its next run once one is.' -f (Get-SIProPartRelative -Name 'licence.set' -Windows)) -ForegroundColor Yellow
 }
-Write-Host ("[OK]   upgraded: '{0}' now updates these containers on your ring ({1}; edition {2})." -f $JobName, $(if ($saved.Changed) { 'recorded in the install''s database' } else { 'already recorded' }), $ed.Outcome) -ForegroundColor Green
-} finally { Stop-SIScriptRun -Run $siRun }
+# The updates come only when a ring is known. Read back as the updater reads it (the recorded ring, the Update ring setting, the
+# resource group's name): one that can't be read is not known, and nothing is made up.
+$ring = $null
+try {
+    if (-not (Get-Command -Name Read-SIInstallRing -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($solRoot, 'engine', '_shared', 'SI-InstallRing.ps1')) }
+    $row = Read-SIInstallRing -Store $inst.Store
+    $ring = if ($row -and $null -ne $row.Ring) { $row.Ring } else { (Resolve-SIInstallRing -Setting (Read-SIUpdateRingSetting -Store $inst.Store) -ResourceGroupName ([string]$plan.Args.ResourceGroupName)).Ring }
+} catch { Write-Warning ('the update ring of this install could not be read ({0})' -f $_.Exception.Message) }
+$how = '{0}; edition {1}' -f $(if ($saved.Changed) { 'recorded in the install''s database' } else { 'already recorded' }), $ed.Outcome
+if ($null -ne $ring) {
+    Write-Host ("[OK]   upgraded: '{0}' now updates these containers on your ring {1} ({2})." -f $JobName, $ring, $how) -ForegroundColor Green
+} else {
+    Write-Host ("[--]   the update job '{0}' is there ({1}), but the update ring of this install is not known: no SecurityInsight Pro update comes yet. Set it with setup\Set-SIInstallRing.ps1 -Ring <0-3>, or as Update ring on the Settings page; the job then updates by itself." -f $JobName, $how) -ForegroundColor Yellow
+}
+} finally { if ($siMark) { Exit-SIDeployMark }; Stop-SIScriptRun -Run $siRun }

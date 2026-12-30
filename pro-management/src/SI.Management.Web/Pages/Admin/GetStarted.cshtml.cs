@@ -94,7 +94,10 @@ public sealed class GetStartedModel : PageModel
     public string RecipientVersion { get; private set; } = "";
 
     /// The permissions step: this install's names for the prefilled fix commands (settings + the Jobs section).
-    public PermissionFixInstall PermissionInstall => GetStartedPermissionFix.Resolve(Result.Facts?.Settings, _jobOptions.Value, Result.Facts?.InstallNames);
+    public PermissionFixInstall PermissionInstall => GetStartedPermissionFix.Resolve(Result.Facts?.Settings, _jobOptions.Value, Result.Facts?.InstallNames, Result.Facts?.Azure);
+
+    /// The ring step of an installation whose ring Invardia has on record: the ring is shown, there is no field and nothing is saved.
+    public bool RingFromInvardia => Current.Id == "ring" && GetStartedGuide.RingFromInvardia(Result.Facts);
 
     public static string Href(string id) => "/Admin/GetStarted?step=" + Uri.EscapeDataString(id);
 
@@ -109,7 +112,7 @@ public sealed class GetStartedModel : PageModel
     private async Task LoadFormAsync(CancellationToken ct)
     {
         var step = Current.Step;
-        if (step.Form == "settings" && step.Fields is { Count: > 0 } names)
+        if (step.Form == "settings" && step.Fields is { Count: > 0 } names && !RingFromInvardia)
         {
             try
             {
@@ -171,21 +174,25 @@ public sealed class GetStartedModel : PageModel
 
     /// #1172: confirms the list of people exactly as it stands (each report's own list written, the confirmation recorded) --
     /// the same save as Reports and alerts; refused when the list changed since the step was opened.
-    private async Task<(bool Ok, string Message)> ConfirmRecipientsAsync(IFormCollection form, CancellationToken ct)
+    /// A list on which nobody receives anything is confirmed only as that choice (<paramref name="nobody"/>).
+    private async Task<(bool Ok, string Message)> ConfirmRecipientsAsync(IFormCollection form, bool nobody, CancellationToken ct)
     {
         var s = await _notify.ReadAsync(ct);
         if (s.Error is not null) return (false, s.Error);
         if (!string.Equals(form["Fingerprint"].ToString(), SI.Management.Web.Notify.RecipientGrid.Fingerprint(s), StringComparison.Ordinal))
             return (false, "Someone changed the list of people since you opened this step -- check it again and confirm.");
         var g = SI.Management.Web.Notify.RecipientGrid.Build(s, _notify.Now);
+        var receiving = g.Receiving.Count;
+        if (nobody && receiving > 0) return (false, "Not saved: the list has people who receive reports. Remove their ticks on Reports and alerts first.");
+        if (!nobody && receiving == 0) return (false, "Not confirmed: nobody on the list receives a report or alert. Choose who gets what first, or choose that nobody gets them.");
         if (SI.Management.Web.Audit.AuditScope.Current is { } audit)
         {
             audit.Target = "/Admin/GetStarted?step=recipients";
             audit.AfterJson = System.Text.Json.JsonSerializer.Serialize(g.Columns.ToDictionary(c => c.Id, c => g.Receivers.TryGetValue(c.Id, out var l) ? l : Array.Empty<string>()));
         }
-        var r = await _notify.SaveGridAsync(s, g, null, User.ChangeName(), "list of people confirmed on Get Started", ct);
+        var r = await _notify.SaveGridAsync(s, g, null, User.ChangeName(), nobody ? "chosen on Get Started: nobody gets the reports" : "list of people confirmed on Get Started", ct, nobody);
         return r.Ok
-            ? (true, g.People.Count == 0 ? "The list is confirmed: no one at your organisation receives a report or alert." : $"The list of people is confirmed: {g.People.Count} {(g.People.Count == 1 ? "person receives" : "people receive")} the reports and alerts ticked for them.")
+            ? (true, nobody ? "Saved: nobody at your organisation receives a report or alert." : $"The list of people is confirmed: {receiving} {(receiving == 1 ? "person receives" : "people receive")} the reports and alerts ticked for them.")
             : (false, "Not confirmed: " + r.Message);
     }
 
@@ -224,7 +231,7 @@ public sealed class GetStartedModel : PageModel
         if (dir == "prev") return Redirect(Href(Previous?.Id ?? step.Id));
 
         string? saved = null;
-        if (step.Form == "settings" && step.Fields is { Count: > 0 } names)
+        if (step.Form == "settings" && step.Fields is { Count: > 0 } names && !RingFromInvardia)
         {
             var r = await _saver.SaveAsync(form, names, User, "/Admin/GetStarted?step=" + step.Id, ct);
             if (!r.Ok) { Errors = r.Errors; Problem = r.Message; await LoadFormAsync(ct); return Page(); }
@@ -253,7 +260,7 @@ public sealed class GetStartedModel : PageModel
         {
             var posted = GetStartedConnector.ReadAll(form);
             var (ok, msg) = await SaveConnectorsAsync(posted, form, ct);
-            if (!ok) { Problem = msg; ConnectorForms = posted; await LoadFormAsync(ct); return Page(); }
+            if (!ok) { Problem = msg; ConnectorForms = GetStartedConnector.ToShow(posted); await LoadFormAsync(ct); return Page(); }
             saved = msg;
             if (action.StartsWith(GetStartedConnector.RunAction, StringComparison.Ordinal))
             {
@@ -263,9 +270,9 @@ public sealed class GetStartedModel : PageModel
             }
         }
 
-        else if (step.Form == "recipients" && action == "confirmrecipients")
+        else if (step.Form == "recipients" && action is "confirmrecipients" or "confirmnobody")
         {
-            var (ok, msg) = await ConfirmRecipientsAsync(form, ct);
+            var (ok, msg) = await ConfirmRecipientsAsync(form, action == "confirmnobody", ct);
             if (!ok) { Problem = msg; await LoadFormAsync(ct); return Page(); }
             saved = msg;
         }
@@ -303,6 +310,7 @@ public sealed class GetStartedModel : PageModel
         var name = form["DisplayName"].ToString().Trim();
         if (name.Length == 0 && _names.CanSearch && await _names.NameOfAsync(id, ct) is { } found) { name = found.Name; type = found.Type; }
         if (name.Length == 0) return (false, "Give the person or group a name.");
+        if (await _names.IsGoneAsync(id, ct)) return (false, "Not saved: " + AccessModel.GoneWords);
         var w = await _access.WriteAsync(new AccessAssignment(id, type, name, role, new AccessScope()), null, User.ChangeName(), "Get Started: who can manage SecurityInsight", ct);
         return w.Status == WriteStatus.Saved ? (true, $"{name} can now manage SecurityInsight ({AccessClaims.Label(role)}).") : (false, "Not saved: " + w.Message);
     }
@@ -417,7 +425,8 @@ public sealed class GetStartedModel : PageModel
             var inFlow = stored.Definition is { } d ? d.Steps.Any(s => s.Job == key) : JobFlow.DefaultOrder.Contains(key);
             if (mode == "flow" && inFlow && jobs.Any(j => j.Name == JobFlow.FlowJob))
                 return await QueueAsync("step", key, label, ct) + " This step turns done when its run has finished well.";
-            var exec = await _jobs.StartAsync(job, ct);
+            var (exec, not) = await HttpContext.RequestServices.GetRequiredService<StartsUnderWay>().StartOnceAsync(_jobs, job, ct);
+            if (not is not null) return $"{label}: {not}.";
             return $"{label} starts now (execution {exec}). This step turns done when its run has finished well.";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

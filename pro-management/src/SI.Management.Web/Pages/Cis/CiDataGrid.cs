@@ -343,7 +343,7 @@ public sealed class SummaryModel : CiDataGridModel
     /// #812: the groups are the data sync's (sidata.CiFindingSummary, after the CI build) -- never grouped here per request.
     protected override async Task<string?> PreparingAsync(CancellationToken ct) => await Cis.SummaryWrittenAsync(ct) switch
     {
-        false => PreparingText,
+        false => SI.Management.Web.Collection.HeldRun.Or(PreparingText),
         null => NoSchemaText,
         _ => null,
     };

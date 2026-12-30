@@ -1,5 +1,5 @@
 {
-  "_note": "SecurityInsight's closed setup lists for the status report Kind=setup (framework 8.7). Ids are stable and lower-case and are never removed: one that is no longer used is marked retired. The release hands this file over to Invardia as setup-catalog.json with the released version.",
+  "_note": "SecurityInsight's closed setup lists for the status report Kind=setup. Ids are stable and lower-case and are never removed: one that is no longer used is marked retired. The release hands this file over to Invardia as setup-catalog.json with the released version.",
   "product": "securityinsight",
   "steps": [
     { "id": "updater-keyvault", "title": "Updater may use its Key Vault hand-over key", "why": "The updater reads its hand-over key from the install's Key Vault; without the right it cannot finish an update.", "fix": "Run the updater setup again with its role grants (the guided install's updater step).", "required": true },
@@ -23,7 +23,7 @@
     { "id": "live-rights-support-read", "title": "Support read identity: approved rights held", "why": "This identity needs the rights in the approved list; a missing right stops the work that uses it.", "fix": "Let the updater run; Invardia support grants what is missing.", "required": false }
   ],
   "findings": [
-    {"id":"si-upd-0815","title":"The container registry uses repository permissions, so security image updates may not read it","why":"Your SecurityInsight container registry is set to repository permissions. The automatic security image update may then be unable to read the images it checks. Your installation keeps running and updates as before; your support partner will look at it with you.","fix":"Read the updater's 'WARNING: si-upd-0815' line and the registry's Role assignment permissions mode in the customer's resource group. Either switch the registry back to RBAC registry permissions, or raise the repository-reader right for the updater identity as a new right for the owner's decision.","productDefect":false}
+    {"id":"si-upd-0815","title":"The container registry uses repository permissions, so security image updates may not read it","why":"Your SecurityInsight container registry is set to repository permissions. The automatic security image update may then be unable to read the images it checks. Your installation keeps running and updates as before; your support partner will look at it with you.","fix":"Read the updater's 'WARNING: si-upd-0815' line and the registry's Role assignment permissions mode in the customer's resource group. Either switch the registry back to RBAC registry permissions, or ask Invardia for the repository-reader right for the updater identity.","productDefect":false}
   ],
   "controls": [
     { "id": "updater-deployed", "title": "Updater deployed", "why": "Without the updater the install never receives the fixes and security updates approved for its ring.", "fix": "Run the guided install again for this environment; it deploys the updater job." },

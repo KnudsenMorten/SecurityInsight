@@ -22,7 +22,30 @@ public static class AccessClaims
     public const string GroupsIncomplete = "si_groups_incomplete";
     public const string LongOid = "http://schemas.microsoft.com/identity/claims/objectidentifier";
 
-    private static readonly string[] Ours = [Role, Scope, Source, GroupsIncomplete, AuthMethods.Claim];
+    /// Set when SecurityInsight's access table could not be read for this request: the person has no role at all then (the
+    /// value says whether Entra gives them SuperAdmin -- such a person is told what to repair, nothing more).
+    public const string Unreadable = "si_access_unreadable";
+
+    /// Set beside <see cref="Unreadable"/> when the reason is that the database itself could not be reached.
+    public const string DatabaseAway = "si_access_database_away";
+
+    private static readonly string[] Ours = [Role, Scope, Source, GroupsIncomplete, AuthMethods.Claim, Unreadable, DatabaseAway];
+
+    /// Whether the access table could not be read for this request.
+    public static bool IsUnreadable(ClaimsPrincipal user) => UnreadableClaim(user) is not null;
+    /// ... because the database itself could not be reached.
+    public static bool IsDatabaseAway(ClaimsPrincipal user) =>
+        user.Identities.Where(i => i.AuthenticationType == IdentityType).Any(i => i.HasClaim(DatabaseAway, "true"));
+    /// ... and Entra gives this person SuperAdmin: the one page that says what is wrong and what to do.
+    public static bool IsUnreadableForSuperAdmin(ClaimsPrincipal user) => UnreadableClaim(user)?.Value == Roles.SuperAdmin;
+    /// Whether a group this person may be in could not be read for this request, so it gave them nothing.
+    public static bool IsGroupsUnread(ClaimsPrincipal user) =>
+        user.Identities.Where(i => i.AuthenticationType == IdentityType).Any(i => i.HasClaim(GroupsIncomplete, "true"));
+    private static Claim? UnreadableClaim(ClaimsPrincipal user) =>
+        user.Identities.Where(i => i.AuthenticationType == IdentityType).SelectMany(i => i.FindAll(Unreadable)).FirstOrDefault();
+
+    /// A Delegated person whose limit is empty or could not be read: they see no data and change nothing, and every page says so.
+    public static bool LimitUnknown(ClaimsPrincipal user) => EffectiveRole(user) == SiRole.Delegated && !Scopes(user).Any(s => s.HasAnchor());
 
     /// The role's name from its definition (<see cref="RoleDefinitions"/>), so a new role needs no change here.
     public static string Label(SiRole r) => RoleDefinitions.Find(r)?.Name ?? "No role";
@@ -205,9 +228,10 @@ public static class DepartmentSessions
 }
 
 /// <summary>
-/// Runs on every authenticated request: reads the portal mapping (cached for seconds) and the user's groups, and adds
-/// the effective role and scopes. When the mapping cannot be read, the user keeps exactly the Entra app role -- an
-/// unreadable store never RAISES anyone.
+/// Runs on every authenticated request: reads the portal mapping (from the database, never kept) and the user's groups, and adds
+/// the effective role and scopes. When the mapping cannot be read, NOBODY has a role for that request (decided 2026-12-29: the
+/// Entra app role is no way round a table that may have taken it away): a person with SuperAdmin in Entra gets one page that
+/// says what is wrong and what to do, everybody else reads that it is a disturbance (Pages/NoAccess).
 /// </summary>
 public sealed class AccessClaimsTransformation : IClaimsTransformation
 {
@@ -216,10 +240,11 @@ public sealed class AccessClaimsTransformation : IClaimsTransformation
     private readonly ILogger<AccessClaimsTransformation> _log;
     private readonly IDepartmentGrants? _departments;
     private readonly SignInAppSharing? _sharing;
+    private readonly Links.WebSettings? _links;
 
     public AccessClaimsTransformation(IAccessStore store, IGroupMembershipSource groups, ILogger<AccessClaimsTransformation> log, IDepartmentGrants? departments = null,
-        SignInAppSharing? sharing = null)
-    { _store = store; _groups = groups; _log = log; _departments = departments; _sharing = sharing; }
+        SignInAppSharing? sharing = null, Links.WebSettings? links = null)
+    { _store = store; _groups = groups; _log = log; _departments = departments; _sharing = sharing; _links = links; }
 
     private static ClaimsPrincipal None(ClaimsPrincipal p) => AccessClaims.Apply(p, SiRole.None, Array.Empty<AccessScope>(), "", false);
 
@@ -248,6 +273,10 @@ public sealed class AccessClaimsTransformation : IClaimsTransformation
     public async Task<ClaimsPrincipal> TransformAsync(ClaimsPrincipal principal)
     {
         if (principal.Identity?.IsAuthenticated != true) return principal;
+        // sign-in links switched off (or the switch can't be read, which reads as off): a session a link started, of either
+        // kind, ends with them -- the request goes on as nobody, as after the session's own end
+        if (_links is not null && LinkArea.IsLinkPrincipal(principal) && !(await _links.ReadAsync(CancellationToken.None)).MagicLinksEnabled)
+            return new ClaimsPrincipal(new ClaimsIdentity());
         // a DEPARTMENT SIGN-IN LINK session (#258): its server-side row decides on every request -- revoked, expired, the
         // advisor revoked or the department retired = no role at all from that request on
         if (DepartmentSessions.IsSession(principal))
@@ -271,13 +300,24 @@ public sealed class AccessClaimsTransformation : IClaimsTransformation
         try
         {
             var all = await _store.ListAsync(CancellationToken.None);
-            if (all.Count > 0 && oid is not null && groups.Count == 0 && AccessClaims.GroupsOverage(principal))
-            {
-                var looked = await _groups.GroupsOfAsync(oid, CancellationToken.None);
-                if (looked is null) incomplete = true; else groups.AddRange(looked);
-            }
-            var matching = all.Where(a => a.Matches(oid, groups)).ToList();
             var carried = await _store.CarriedAsync(CancellationToken.None);
+            var removed = SqlAccessStore.RemovedGroups(carried, all);
+            IReadOnlyList<string> unread = [];
+            if ((all.Count > 0 || removed.Count > 0) && oid is not null && groups.Count == 0 && AccessClaims.GroupsOverage(principal))
+            {
+                var read = await _groups.ReadGroupsAsync(oid, CancellationToken.None);
+                var looked = read?.In;
+                if (looked is null) incomplete = true; else groups.AddRange(looked);
+                // one group that can't be read is left out, and only that one
+                unread = read?.Unread ?? removed.ToList();
+                if (unread.Count > 0) incomplete = true;
+            }
+            // a group that was taken off the Access page: what Entra gives its people does not count any more, whoever of them
+            // signed in before or not, and it is not copied into the table either. What a person was given on the Access page stays.
+            // A removed group whose members can't be read counts the same way: what can't be read never gives more
+            if (app > SiRole.None && oid is not null && (groups.Any(removed.Contains) || unread.Any(removed.Contains)))
+                carried = carried.Append(SqlAccessStore.CarriedKey(oid, app)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var matching = all.Where(a => a.Matches(oid, groups)).ToList();
             // #765: an Entra app role not carried over yet is copied into SecurityInsight's table now, once -- the person
             // keeps exactly the access they had, and from then on the table decides. #999: the same one-install rule as the
             // carry-over at start -- while the directory says the sign-in application is shared by several installs (one
@@ -312,8 +352,12 @@ public sealed class AccessClaimsTransformation : IClaimsTransformation
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log.LogWarning(ex, "the access assignments could not be read; the signed-in user keeps the Entra app role only");
-            return AccessClaims.Apply(principal, app, Array.Empty<AccessScope>(), app > SiRole.None ? "Entra app role" : "", false);
+            _log.LogError(ex, "the access assignments could not be read; nobody has a role until they can be read again");
+            var none = None(principal);
+            var ours = none.Identities.First(i => i.AuthenticationType == AccessClaims.IdentityType);
+            ours.AddClaim(new Claim(AccessClaims.Unreadable, app == SiRole.SuperAdmin ? Roles.SuperAdmin : "true"));
+            if (Pages.ErrorModel.IsDatabaseUnreachable(ex)) ours.AddClaim(new Claim(AccessClaims.DatabaseAway, "true"));
+            return none;
         }
     }
 }

@@ -84,13 +84,17 @@ public sealed class RiskIndexChanges : IStagedChangeHandler
         return edited.Select((r, i) => r with { Precedence = prec[i] }).ToList();
     }
 
-    /// Build (never write) the change. The reasons it is refused, or the change to stage.
-    public async Task<(StagedChange? Change, IReadOnlyList<string> Problems)> NewAsync(IReadOnlyList<RiskIndexRow> edited, string? reason, CancellationToken ct)
+    /// Build (never write) the change. The reasons it is refused, or the change to stage. <paramref name="openedOn"/>: the stamp
+    /// of the index the edits were made on (null = the caller read it just now) -- the whole index is staged, so edits made on an
+    /// older one would undo what somebody else saved since.
+    public async Task<(StagedChange? Change, IReadOnlyList<string> Problems)> NewAsync(IReadOnlyList<RiskIndexRow> edited, string? reason, CancellationToken ct, string? openedOn = null)
     {
         if (!await _store.SchemaAsync(ct)) return (null, new[] { SqlRiskIndexStore.MissingSchemaMessage });
         var state = await _store.LoadAsync(ct);
         if (!state.Editable)
             return (null, new[] { (state.NotEditableReason ?? "the vendor's risk index in this database cannot be changed here") + " -- install the newest template pack (Template releases, or the next update) and stage it again" });
+        if (openedOn is not null && openedOn != state.Stamp)
+            return (null, new[] { "the risk index was changed since you opened this page, and staging your edits would undo that change. Your edits are still in the table below: export them as CSV if you want to keep them, open the Risk index again and make them there" });
         var issues = RiskIndexEditor.Validate(edited);
         if (!RiskIndexEditor.CanStage(issues)) return (null, issues.Where(i => i.Error).Select(i => (i.Row >= 0 ? $"row {i.Row + 1}: " : "") + i.Message).ToList());
         if (string.IsNullOrWhiteSpace(reason) || reason.Trim().Length < 3) return (null, new[] { "give a reason (at least 3 characters)" });

@@ -46,6 +46,7 @@ public sealed class ReviewModel : PageModel
             // #283: both levels -- the domains and the categories I own
             MyDomains = roster.OwnedBy(SI.Management.Web.Exemptions.RosterWho.Of(User)).Select(n => DomainRoles.Label(n.Domain, n.Category)).ToList();
             var all = await _flow.ExemptionsAsync(ct);
+            Notice = ExemptionWorkflow.ListCutText(all.Count);
             var mine = all.Where(e => e.State(Now) != ExemptionStates.Ended && ExemptionWorkflow.CanReview(User, roster, e.DomainKey, e.CategoryKey));
             if (!string.IsNullOrWhiteSpace(Domain)) mine = mine.Where(e => string.Equals(e.DomainKey, Domain, StringComparison.OrdinalIgnoreCase));
             if (!string.IsNullOrWhiteSpace(Category)) mine = mine.Where(e => string.Equals(e.CategoryKey, Category.Trim(), StringComparison.OrdinalIgnoreCase));

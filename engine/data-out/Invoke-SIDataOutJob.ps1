@@ -68,7 +68,7 @@ try {
     try {
         . (Join-Path $siRoot 'engine\_shared\SI-DataHealthHold.ps1')
         $doHold = { param([string]$Connector) Resolve-SIDataHealthHold -Channel $Connector }
-    } catch { Write-DoWarn ("data out  : the data health hold could not be checked ({0}) -- the outputs run as configured" -f $_.Exception.Message) }
+    } catch { $doHold = { param([string]$Connector) [pscustomobject]@{ Held = $true; Reason = 'it could not be checked whether the data is good; nothing is sent until it can be' } }; Write-DoWarn ("data out  : HELD -- it could not be checked whether the data is good ({0}); nothing is sent in this run" -f $_.Exception.Message) }
     # #1560 V1-PARITY-1, THE RUN-TIME CHECK: while the v2.2 import check is open and not confirmed the ServiceNow outputs
     # write nothing (held, one line); every other output as before. No parity record = the hold above unchanged.
     try {
@@ -89,6 +89,9 @@ try {
         $rhEnd.Exit = 'error'; $rhEnd.Message = [string]$global:SI_DataOutJobResult.Why
     } elseif (@($issues | Where-Object { $_ -and [string]$_.Level -eq 'FAILED' }).Count) {
         $rhEnd.Exit = 'success-partial'; $rhEnd.Message = (@($issues | ForEach-Object { [string]$_.Text }) -join ' | ')
+    } elseif ($o -eq 'held' -and [int]$global:SI_DataOutJobResult.Rounds -gt 0) {
+        # every output was held by the data health hold or the import check: each says so on its own page -- told here, not a fault of this run
+        $rhEnd.Message = [string]$global:SI_DataOutJobResult.Why
     } elseif ($o -in @('held', 'no-tables')) {
         $rhEnd.Exit = 'success-partial'; $rhEnd.Message = [string]$global:SI_DataOutJobResult.Why
     } elseif ($o -in @('busy', 'nothing')) {

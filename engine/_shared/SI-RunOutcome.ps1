@@ -154,26 +154,154 @@ function Get-SIRunOutcome {
             [void]$msgs.Add(('column-lag: {0}_CL [{1}]: {2}' -f $tbl, (@($miss) -join ', '), ([string]$note.Message -replace '^column-lag:\s*', '' -replace '\s+\|\s+', ' / ')))
             continue
         }
+        # said on the END record, the run stays whole (Add-SIRunSaidNote)
+        if ($kp -and [string]$kp.Value -eq 'said') { [void]$msgs.Add([string]$note.Message); continue }
+        # A RIGHT THAT WAS NEVER GIVEN is said once a week, with its name. The nights between carry a mark only, and end well; Risk
+        # Analysis reads the mark (Get-SIUpstreamOutcome): the reports on roles close nothing in those nights either.
+        $np = $note.PSObject.Properties['Notice']
+        $how, $right = @(if ($np -and [string]$np.Value) { ([string]$np.Value) -split '\|', 2 } else { '', '' })
+        if ($how -eq 'quiet' -and $right) {
+            [void]$msgs.Add(('entra-roles-known: the right {0} is still missing, as said earlier this week -- the reports on roles close nothing' -f $right))
+            continue
+        }
         $reason = Merge-SIExitReason $reason 'success-partial'
-        [void]$msgs.Add([string]$note.Message)
+        [void]$msgs.Add([string]$note.Message + $(if ($right) { ' -- the reason: SecurityInsight does not have the Microsoft Graph right {0}. Give its identity that right to end this; until then it is said once a week' -f $right } else { '' }))
     }
     [pscustomobject]@{ ExitReason = $reason; Message = (@($msgs) -join ' | '); DatabaseFailed = $dbFailed }
 }
 
 function Get-SIUpstreamRunHealthKql {
     <#
-        The newest END record of each profiling engine within -LookbackHours, for Risk Analysis to check what it is
-        built on. Only END rows: a missing End (a crash) is detected elsewhere.
+        How the newest run of each profiling engine within -LookbackHours ended (one row per engine), for Risk Analysis and the
+        data sync to check what they are built on. Only END rows: a missing End (a crash) is detected elsewhere.
+        A RUN COLLECTED IN PARTS ENDS ONCE PER PART, and the part that ends last knows nothing of the others: the run is as whole
+        as its worst part. One part 'success-partial', or one part that failed (and did not end well when it was run again)
+        while others wrote their rows -> 'success-partial', with what those parts said (also what they said about roles and about
+        columns that were not stored). A part without an END record is not known, so it counts as not whole too, by its number (1 =
+        the first, as in the log); how many parts there are is on their START records too, for the night in which no part has an END yet. The step before the parts writes an END of its own (ShardCount 1): it never stands for part 1. Every part failed:
+        nothing was published, the newest record stands as it is. Parts of one run may carry a collection time up to a minute apart
+        (each takes its own clock), as in Test-SICmdbSqlSnapshotComplete. A run in parts writes one more END when a source is held
+        for a drop ('asset-drop-held:'): that one is said too, and never hides what the parts themselves said.
+        WHICH RUN: the newest one that wrote something. A later start that did not run, was only tried, failed or was slowed down by
+        Microsoft wrote nothing: what the run before it wrote is still what is there. EndedAt is the newest END of any kind.
+        ONE PART: its record looks like the one of the step before it (0 of 1), so that step says itself that parts follow and how
+        many (part -1, Get-SIRunHealthPart), and then every part has to say how it ended. Without that mark (written by 3.1.131 and
+        before) a collection of one part is judged as it was. When the hand-over to the parts failed, no part follows.
     #>
     param([string[]]$Engines = @('endpoint', 'identity', 'azure', 'publicip'), [int]$LookbackHours = 26)
     $list = (@($Engines) | ForEach-Object { '"{0}"' -f ($_ -replace '[^a-z0-9\-]', '') }) -join ', '
     @"
-SI_RunHealth_CL
+let lines = SI_RunHealth_CL
 | where TimeGenerated > ago($($LookbackHours)h)
-| where Phase == "End" and Engine in ($list)
-| summarize arg_max(TimeGenerated, ExitReason, ErrorMessage) by Engine
-| project Engine, ExitReason = tostring(ExitReason), ErrorMessage = tostring(ErrorMessage), EndedAt = TimeGenerated
+| where Phase in ("Start", "End") and Engine in ($list)
+| extend _run = coalesce(column_ifexists("CollectionTime", datetime(null)), TimeGenerated), _id = tostring(RunId), _why = tostring(ErrorMessage)
+| extend _count = tolong(column_ifexists("ShardCount", 1)), _part = tolong(column_ifexists("ShardIndex", 0)), _how = tostring(ExitReason)
+| extend _well = _how in ("success", "success-partial"), _drop = _why startswith "asset-drop-held:" and _why !contains " | "
+| extend _rank = iff(_drop, TimeGenerated - 30d, TimeGenerated);
+let ends = lines | where Phase == "End";
+let begun = lines | where Phase == "Start" and isnotempty(_id) | summarize _begun = max(_count) by Engine, _id;
+let chosen = ends
+| summarize _newest = max(TimeGenerated), arg_max(_rank, _run), _follow = maxif(_count, _part < 0 and _well), _wrote = countif(_well and _part >= 0), _badOne = countif(not(_well) and _part >= 0 and _count <= 1), _badParts = array_length(make_set_if(_part, not(_well) and _count > 1)) by Engine, _id
+| join kind=leftouter begun on Engine, _id
+| extend _handed = iff(isnull(_follow) or (_follow > 1 and _badOne > 0), long(0), _follow)
+| extend _parts = max_of(_handed, iff(coalesce(_begun, long(1)) > 1, _begun, long(0)))
+| extend _ok = _wrote > 0 or (_parts == 1 and _badOne == 0) or (_parts > 1 and _badParts < _parts)
+| extend _order = iff(_ok, _newest, _newest - 60d)
+| summarize arg_max(_order, _run, _id, _parts, _handed, _ok) by Engine
+| project Engine, _last = _run, _lastId = _id, _parts, _handed, _ok;
+ends
+| join kind=inner chosen on Engine
+| where _run between ((_last - 60s) .. (_last + 60s)) or (isnotempty(_id) and _id == _lastId)
+| where not(_ok) or _how !in ("skipped", "dry-run")
+| extend _step = _part < 0 or (_count <= 1 and (_handed != 1 or _drop))
+| extend _said = iff(_how != "success" and isempty(_why), "no reason was recorded", _why)
+| summarize arg_max(_rank, _how, _why), _partial = countif(_how == "success-partial"), _said = make_set_if(_said, _how == "success-partial" or _said contains "entra-roles-" or _said contains "column-lag" or _said contains "app-permissions-"), _count = max(iff(_part < 0, long(1), _count)), _parts = take_any(_parts), _handed = take_any(_handed) by Engine, _part, _step
+| extend _bad = _how !in ("success", "success-partial")
+| extend _text = iff(_bad, strcat(iff(_step, "", strcat("part ", tostring(_part + 1), " failed: ")), iff(isempty(_why), "no reason was recorded", _why)), strcat_array(_said, " | "))
+| summarize arg_max(_rank, _how, _why), _partial = sum(_partial), _failed = countif(_bad), _good = countif(not(_bad) and _part >= 0), _goodParts = countif(not(_bad) and not(_step)), _texts = make_set_if(_text, isnotempty(_text)), _heard = make_set_if(_part + 1, not(_step)), _count = max(_count), _parts = take_any(_parts), _handed = take_any(_handed) by Engine
+| join kind=inner (ends | summarize _ended = max(TimeGenerated) by Engine) on Engine
+| extend _count = max_of(_count, _parts)
+| extend _inParts = _count > 1 or _handed == 1
+| extend _quiet = iff(_inParts, set_difference(range(1, _count, 1), _heard), dynamic([]))
+| extend _silent = array_length(_quiet)
+| extend _wrote = iff(_inParts, _goodParts, _good) > 0 or _silent > 0
+| extend _texts = iff(_silent > 0, array_concat(_texts, pack_array(strcat(iff(_silent == 1, "part ", "parts "), strcat_array(array_slice(_quiet, 0, 19), ", "), iff(_silent > 20, strcat(" and ", tostring(_silent - 20), " more"), ""), " of ", tostring(_count), " did not say how ", iff(_silent == 1, "it", "they"), " ended"))), _texts)
+| project Engine, ExitReason = iff(_wrote and (_partial > 0 or _failed > 0 or _silent > 0), "success-partial", _how), ErrorMessage = iff(_wrote and array_length(_texts) > 0, strcat_array(_texts, " | "), _why), EndedAt = _ended, Quiet = strcat_array(_quiet, ",")
 "@
+}
+
+function Get-SIUpstreamStepSql {
+    <# One guarded read of the settings database: the step of the pipeline that collected each source last (the last 26 hours, as the records above). No row: no pipeline collected it. #>
+    @'
+SET NOCOUNT ON; SET LOCK_TIMEOUT 15000;
+IF OBJECT_ID(N'cfg.FlowStepRun') IS NULL SELECT CAST(NULL AS nvarchar(64)) AS Engine, CAST(NULL AS nvarchar(16)) AS State, CAST(NULL AS datetime2(0)) AS StartedUtc WHERE 1 = 0;
+ELSE SELECT x.Engine, x.State, x.StartedUtc
+     FROM (SELECT e.Engine, s.State, s.StartedUtc, ROW_NUMBER() OVER (PARTITION BY e.Engine ORDER BY s.StartedUtc DESC, s.FlowRunId DESC) AS n
+           FROM cfg.FlowStepRun AS s JOIN (VALUES (N'endpoint'), (N'identity'), (N'azure'), (N'publicip')) AS e (Engine) ON s.Job IN (e.Engine, N'caj-si-' + e.Engine)
+           WHERE s.StartedUtc > DATEADD(hour, -26, SYSUTCDATETIME())) AS x
+     WHERE x.n = 1;
+'@
+}
+
+function Get-SIUpstreamRuns {
+    <#
+        THE ONE READ of how the newest collections ended, for Risk Analysis and for the data sync: the rows Get-SIUpstreamOutcome
+        judges. -Query: the caller's Log Analytics seam { param($kql) rows }.
+        THE LAST LINE OF A PART CAN BE MINUTES LATE, and only that line says whether the part was read whole: the pipeline's step
+        is 'Success' for a part that was read partly as well. So:
+          a part, or a whole collection the pipeline ran, has no last line  -> asked for again every minute, at most 15 times;
+                                                                               still missing = not whole, and said
+          the pipeline knows that this step failed                          -> not whole at once, no waiting. A step that failed
+                                                                               before anything started read nothing: the records of
+                                                                               the night before stand, as before
+        Every line there = one question, no waiting. The next night is judged by its own lines: nothing stays held.
+        An installation that has recorded no collection for 14 days has nothing to wait for, as before. An error of the first
+        question is the caller's; a later one is one lost try.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Query)
+    $utc = { param($v) if ($v -isnot [datetime]) { $v = [datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal') }
+        if ($v.Kind -eq 'Local') { $v.ToUniversalTime() } else { [datetime]::SpecifyKind($v, 'Utc') } }
+    $rows = @(); $said = @{}; $records = $null
+    for ($try = 0; ; $try++) {
+        try { $r = & $Query (Get-SIUpstreamRunHealthKql); $rows = @($r | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { if ($try -eq 0) { throw } }
+        $steps = @{}
+        try {
+            if ($global:SI_ProSettingsStore -and $global:SI_ProSettingsStore.Invoke) {
+                $r = & $global:SI_ProSettingsStore.Invoke (Get-SIUpstreamStepSql) @{} 'reader'   # assigned first, then unwrapped
+                foreach ($s in @($r | ForEach-Object { $_ })) { if ($null -ne $s -and "$($s.Engine)") { $steps["$($s.Engine)"] = @{ State = "$($s.State)"; At = (& $utc $s.StartedUtc) } } }
+            }
+        } catch { if (-not $said['steps']) { $said['steps'] = $true; Write-Warning ('Which collections the pipeline ran could not be read ({0}): a collection of which no line has arrived yet can not be noticed' -f $_.Exception.Message) } }
+        $heard = @{}; foreach ($row in $rows) { $heard["$($row.Engine)"] = if ($row.PSObject.Properties['EndedAt'] -and $row.EndedAt) { & $utc $row.EndedAt } else { [datetime]::MaxValue } }
+        # a collection that ended and of which nothing was heard: what is there is of the night before
+        $unheard = @($steps.Keys | Where-Object { ($steps[$_].State -eq 'Success' -or $script:SIFlowStepFailures -contains $steps[$_].State) -and (-not $heard.ContainsKey($_) -or $heard[$_] -lt $steps[$_].At) } | Sort-Object)
+        if ($unheard.Count -and -not $rows.Count) {
+            if ($null -eq $records) { try { $r = & $Query 'SI_RunHealth_CL | where TimeGenerated > ago(14d) | where Phase == "End" and Engine in ("endpoint", "identity", "azure", "publicip") | take 1 | project Engine'; $records = @($r | ForEach-Object { $_ } | Where-Object { $null -ne $_ }).Count -gt 0 } catch { $records = $true } }
+            if (-not $records) { $unheard = @() }
+        }
+        $failed = @($unheard | Where-Object { $steps[$_].State -ne 'Success' })
+        if ($failed.Count) {
+            $began = @{}
+            try { $r = & $Query 'SI_RunHealth_CL | where TimeGenerated > ago(26h) | where Phase == "Start" | summarize BeganAt = max(TimeGenerated) by Engine'
+                foreach ($s in @($r | ForEach-Object { $_ })) { if ($null -ne $s -and $s.PSObject.Properties['BeganAt'] -and $s.BeganAt) { $began["$($s.Engine)"] = & $utc $s.BeganAt } } } catch { foreach ($e in $failed) { $began[$e] = [datetime]::MaxValue } }
+            $unheard = @($unheard | Where-Object { $failed -notcontains $_ -or ($began.ContainsKey($_) -and $began[$_] -ge $steps[$_].At) })
+        }
+        $wait = [System.Collections.Generic.List[string]]::new()
+        $judged = @(
+            foreach ($row in $rows) {
+                $e = "$($row.Engine)"
+                if ($unheard -contains $e) { continue }
+                $quiet = if ($row.PSObject.Properties['Quiet']) { [string]$row.Quiet } else { '' }
+                if ($quiet -and -not ($steps[$e] -and $script:SIFlowStepFailures -contains $steps[$e].State)) { $wait.Add(('part {0} of the {1} collection' -f ($quiet -replace ',', ', '), $e)) }
+                $row
+            }
+            foreach ($e in $unheard) {
+                if ($steps[$e].State -eq 'Success') { $wait.Add(('the {0} collection' -f $e)) }
+                [pscustomobject]@{ Engine = $e; ExitReason = 'success-partial'; ErrorMessage = 'no part of it said how it ended'; EndedAt = $null }
+            })
+        if ($wait.Count -eq 0 -or $try -ge 15) { return $judged }
+        foreach ($w in $wait) { if (-not $said[$w]) { $said[$w] = $true; Write-Host ('[INFO] The last line of {0} is not in Log Analytics yet -- it is asked for again for up to 15 minutes' -f $w) } }
+        Start-Sleep -Seconds 60
+    }
 }
 
 function Get-SIUpstreamOutcome {
@@ -181,7 +309,8 @@ function Get-SIUpstreamOutcome {
         PURE. Risk Analysis built on a profile whose newest run ended 'success-partial' is itself partial: that run's
         snapshot may lack rows or column values (a post that failed half-way, new columns not stored yet), so a finding
         that is missing tonight is UNKNOWN, not fixed. A profile run that ended 'error' published nothing, so the
-        previous, whole snapshot is still the newest -- older, not incomplete -- and does not count here.
+        previous, whole snapshot is still the newest -- older, not incomplete -- and does not count here (a run in parts of which
+        only some failed did publish: Get-SIUpstreamRunHealthKql says 'success-partial' for it).
         Rows are the result of Get-SIUpstreamRunHealthKql. No rows (no record yet, or it could not be read) changes nothing.
     #>
     param([AllowNull()][object[]]$Rows)
@@ -189,13 +318,24 @@ function Get-SIUpstreamOutcome {
     # rule change yet) -- not a partial run, but their values are NOT KNOWN for it: Risk Analysis keeps what the reports
     # that read them found and closes nothing of them (Resolve-RAColumnLagUpstream). LagColumns = 'Engine|Table|Column'.
     $lag = @(Get-SIColumnLagColumns -Rows $Rows)
-    $bad = @(@($Rows) | Where-Object { $_ -and [string]$_.ExitReason -eq 'success-partial' })
-    if ($bad.Count -eq 0) { return [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false; LagColumns = $lag } }
-    $parts = @($bad | Sort-Object { [string]$_.Engine } | ForEach-Object { "the newest {0} profile run ended '{1}'" -f [string]$_.Engine, [string]$_.ExitReason })
+    # a run that is partial ONLY because a source brought far fewer assets than last time is whole for everything else: what that
+    # source no longer lists is held for itself (its assets and their findings), for as long as nobody accepts the new number --
+    # it must not stop every report, and everything that is sent out, for that long (owner 2026-12-29)
+    $bad = @(@($Rows) | Where-Object { $_ -and [string]$_.ExitReason -eq 'success-partial' -and -not (Test-SIDropOnlyPartialMessage -Message $(if ($_.PSObject.Properties['ErrorMessage']) { [string]$_.ErrorMessage } else { '' })) })
+    # a run that ended well but carries the mark of a right that is missing: partial for the roles, in every night
+    $bad += @(@($Rows) | Where-Object { $_ -and [string]$_.ExitReason -eq 'success' -and [string]$_.Engine -eq 'identity' -and $_.PSObject.Properties['ErrorMessage'] -and [string]$_.ErrorMessage -match '(^|\|\s)entra-roles-known:' })
+    # the permissions of many apps were not read in the newest identity run: the reports that need them keep what they had
+    $noPermissions = @(foreach ($r in @($Rows)) { if ($r -and [string]$r.Engine -eq 'identity' -and $r.PSObject.Properties['ErrorMessage'] -and [string]$r.ErrorMessage -match '(?:^|\|\s)app-permissions-held: (.+?)(?=\s\|\s|$)') { $Matches[1] } }) -join '; '
+    if ($bad.Count -eq 0) { return [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false; LagColumns = $lag; PermissionsHeld = $noPermissions } }
+    $parts = @($bad | Sort-Object { [string]$_.Engine } | ForEach-Object { if ([string]$_.ExitReason -eq 'success') { 'the newest {0} profile run has no right to read all roles' -f [string]$_.Engine } else {
+            # which parts failed or said nothing, in our own words only (what a part itself wrote stays on its record)
+            $said = @(if ($_.PSObject.Properties['ErrorMessage']) { ([string]$_.ErrorMessage) -split '\s\|\s' | ForEach-Object { if ($_ -match '^part \d+ failed(?=:)|^parts? [\d, ]+(and \d+ more )?of \d+ did not say how (it|they) ended$|^no part of it said how it ended$') { $Matches[0] } } })
+            "the newest {0} profile run ended '{1}'{2}" -f [string]$_.Engine, [string]$_.ExitReason, $(if ($said.Count) { ' ({0}: read its log, then start the {1} collection again)' -f ($said -join '; '), [string]$_.Engine } else { '' }) } })
     # #899 RolesOnly: the ONLY reason is that the identity run's Entra role read was not complete (its roles were kept from
     # the stored records) -- Risk Analysis then holds just the reports that read role lists, not the whole run
     $rolesOnly = $true
     foreach ($b in $bad) {
+        if ([string]$b.ExitReason -eq 'success') { continue }      # only the mark
         $em = ''; $p = $b.PSObject.Properties['ErrorMessage']; if ($p) { $em = [string]$p.Value }
         if ([string]$b.Engine -ne 'identity' -or -not (Test-SIRolesOnlyPartialMessage -Message $em)) { $rolesOnly = $false; break }
     }
@@ -204,6 +344,7 @@ function Get-SIUpstreamOutcome {
         Message    = ('built on incomplete profile data: {0} -- findings missing from this run are unknown, not resolved' -f ($parts -join ', '))
         RolesOnly  = $rolesOnly
         LagColumns = $lag
+        PermissionsHeld = $noPermissions
     }
 }
 
@@ -276,11 +417,11 @@ function Get-SIFlowStepVerdict {
                                                               -> not counted
         A RE-RUN from a step (Invardia 2026-11-13: the strict reading): a step this run did not run ('before-rerun') is
         judged by its outcome in the run the re-run continues (PrevState: the newest earlier run of the pipeline in which it
-        ran) -- a failure there, or a step that never finished there, is NOT trusted; when that run cannot be found: not known.
+        ran) -- a failure there, or a step that never finished there, is NOT trusted; when that run cannot be found nobody knows
+        how it ended, and that is NOT trusted either (owner 2026-12-29: never on not known data).
         @{ Known; Trusted; Why; FlowRunId }. Known $false -- the caller then decides from the source runs' records alone,
         as before -- when: no rows / no own step (a run outside the pipeline, an older database); no earlier step at all
-        (a run of one step or one stage: "hold only on real failure" for what cannot be read); a re-run whose earlier run
-        cannot be found.
+        (a run of one step or one stage).
     #>
     param([AllowNull()][object[]]$Rows)
     $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $r[$n] } else { $null } } elseif ($r -and $r.PSObject.Properties[$n]) { $r.$n } else { $null } }
@@ -310,7 +451,10 @@ function Get-SIFlowStepVerdict {
         }
     }
     $fr = [string](& $val $mine[0] 'FlowRunId')
-    if ($judged.Count -eq 0 -and $notFound.Count) { return (& $unknown ('a re-run from a later step: the run it continues could not be found for the {0} step(s)' -f ($notFound.ToArray() -join ', '))) }
+    if ($judged.Count -eq 0 -and $notFound.Count) {
+        return [pscustomobject]@{ Known = $true; Trusted = $false; FlowRunId = $fr
+                                  Why = ('built on a run that was started again from a later step, and it is not known how the {0} step ended -- the next run that collects everything sets it right' -f ($notFound.ToArray() -join ' step and the ')) }
+    }
     if ($judged.Count -eq 0) { return [pscustomobject]@{ Known = $true; Trusted = $true; Why = ''; FlowRunId = $fr } }
     $parts = $judged.ToArray()
     [pscustomobject]@{ Known = $true; Trusted = $false; FlowRunId = $fr
@@ -325,24 +469,52 @@ function Get-SIFlowStepVerdict {
 function Add-SIEntraRolesPartialNote {
     <# The run's note that the Entra role facts are partial this run -- one note per process; a second reason joins it. #>
     param([Parameter(Mandatory)][string]$Message)
-    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = New-Object System.Collections.Generic.List[object] }
+    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
     $code = 'entra-roles-partial'
     $body = ($Message.Trim() -replace ('^' + $code + ':\s*'), '') -replace '\s+\|\s+', ' / '   # the END record joins notes with ' | '
     foreach ($n in $global:SI_LogIngestNotes) {
         if ($n -and $n.PSObject.Properties['Kind'] -and [string]$n.Kind -eq $code) {
-            if (-not ([string]$n.Message).Contains($body)) { $n.Message = [string]$n.Message + ' / ' + $body }
+            if (-not ([string]$n.Message).Contains($body)) { $n.Message = [string]$n.Message + ' / ' + $body; $n.Notice = '' }   # something new is said
             return
         }
     }
-    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = 'entra-roles'; Columns = @(); Message = ($code + ': ' + $body); Kind = $code })
+    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = 'entra-roles'; Columns = @(); Message = ($code + ': ' + $body); Kind = $code; Notice = '' })
+}
+
+# the parts of an END message that never make a run partial
+$script:SIRunSaidOnly = '^(not-read|column-lag|app-permissions-held|app-permissions-shown|shodan-not-asked):'
+
+function Add-SIRunSaidNote {
+    <# Something the run must say while it stays whole: one note per -Code (one of $script:SIRunSaidOnly), the newest text. #>
+    param([Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$Message)
+    if (-not ($global:SI_LogIngestNotes -is [System.Collections.Generic.List[object]])) { $global:SI_LogIngestNotes = [System.Collections.Generic.List[object]]::new() }
+    $text = $Code + ': ' + ($Message -replace '\s+\|\s+', ' / ' -replace '\s+', ' ').Trim()
+    foreach ($n in $global:SI_LogIngestNotes) { if ($n -and [string]$n.Kind -eq 'said' -and ([string]$n.Message).StartsWith($Code + ':')) { $n.Message = $text; return } }
+    [void]$global:SI_LogIngestNotes.Add([pscustomobject]@{ Table = ''; Columns = @(); Message = $text; Kind = 'said'; Notice = '' })
+}
+
+function Set-SIEntraRolesNoteRight {
+    <# Why the roles are not whole: a right that was never given (-Notice from Get-SIEntraRoleRightNotice). No note = nothing to say. #>
+    param([AllowEmptyString()][string]$Notice)
+    foreach ($n in @($global:SI_LogIngestNotes)) { if ($n -and [string]$n.Kind -eq 'entra-roles-partial' -and $n.PSObject.Properties['Notice']) { $n.Notice = $Notice } }
 }
 
 function Test-SIRolesOnlyPartialMessage {
     <# PURE. Is a run partial ONLY for its role read: every ' | ' part of its END message an 'entra-roles-partial:' note (parts that
-       never make a run partial, 'not-read:', do not count)? '' = no. #>
+       never make a run partial, 'not-read:', and a source held for a drop, 'asset-drop-held:', do not count)? '' = no. #>
     param([AllowNull()][AllowEmptyString()][string]$Message)
-    $parts = @(([string]$Message) -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^not-read:' })
+    $parts = @(([string]$Message) -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch $script:SIRunSaidOnly -and $_ -notmatch '^asset-drop-held:' })
     if ($parts.Count -eq 0) { return $false }
-    foreach ($p in $parts) { if ($p -notmatch '^entra-roles-partial:') { return $false } }
+    foreach ($p in $parts) { if ($p -notmatch '^entra-roles-(partial|known):') { return $false } }
+    $true
+}
+
+function Test-SIDropOnlyPartialMessage {
+    <# PURE. Is a run partial ONLY because a source is held for bringing far fewer assets (Add-SIRecordDropNote)? Parts that never
+       make a run partial ('not-read:', 'column-lag:') do not count; any other part, or no text at all = no. #>
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    $parts = @(([string]$Message) -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch $script:SIRunSaidOnly })
+    if ($parts.Count -eq 0) { return $false }
+    foreach ($p in $parts) { if ($p -notmatch '^asset-drop-held:') { return $false } }
     $true
 }

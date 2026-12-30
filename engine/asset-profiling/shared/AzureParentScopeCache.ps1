@@ -67,6 +67,20 @@ function Reset-SIAzureParentScopeCache {
     }
 }
 
+function Search-SIAzGraphAgain {
+    <# One page of an Azure tag read. A page that fails is asked for again twice, after 5 and 15 seconds, before it counts as
+       not read: one bad moment must not leave a whole night without the tags. $global:SI_ArmBusySleep is the test seam. #>
+    [CmdletBinding()] param($Query, $First, $SkipToken)
+    foreach ($wait in 5, 15, 0) {
+        try { $page = Search-SIAzGraph @PSBoundParameters; return , $page }
+        catch {
+            if (-not $wait) { throw }
+            Write-Warning ('Azure tags: a page could not be read ({0}) -- asked again in {1} seconds' -f $_.Exception.Message, $wait)
+            if ($global:SI_ArmBusySleep) { & $global:SI_ArmBusySleep $wait } else { Start-Sleep -Seconds $wait }
+        }
+    }
+}
+
 function _Invoke-SIAzGraphQuerySafe {
     <# Internal helper. Wraps Search-AzGraph with skip-token paging + try/catch.
        Returns @() on failure (so init paths can fall back to empty caches). #>
@@ -79,11 +93,13 @@ function _Invoke-SIAzGraphQuerySafe {
     )
     $rows = New-Object System.Collections.ArrayList
     $skipToken = $null
+    $asked = New-Object 'System.Collections.Generic.HashSet[string]'
     do {
         $params = @{ Query = $Kql; First = $PageSize }
         if ($skipToken) { $params['SkipToken'] = $skipToken }
         try {
-            $page = Search-SIAzGraph @params
+            if ($skipToken -and -not $asked.Add([string]$skipToken)) { throw 'Azure Resource Graph: the same next page was given twice -- the list could not be read whole' }
+            $page = Search-SIAzGraphAgain @params
         } catch {
             Write-Warning ('AzureParentScopeCache: ARG query failed -- {0}. Returning partial ({1} rows).' -f $_.Exception.Message, $rows.Count)
             if ($Level) {
@@ -365,6 +381,12 @@ function Get-SIAzureParentScopeReadError {
     $e = $script:_SIAzureParentScope['ReadErrors']
     if ($e -and $e.ContainsKey($Level)) { return [string]$e[$Level] }
     return ''
+}
+
+function Get-SIAzureSubscriptionTagsUnread {
+    <# What the run says when the subscriptions' tags could not be read ('not-read' on its END record; the night goes on); nothing when they were. #>
+    $e = Get-SIAzureParentScopeReadError -Level 'subscription'
+    if ($e) { 'the tags of the Azure subscriptions could not be read ({0}) -- assets keep the subscription tags, and the department they gave, of the last good read' -f $e }
 }
 
 function Get-SIAzureParentScopeStats {

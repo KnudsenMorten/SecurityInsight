@@ -54,7 +54,7 @@ AfterAll {
     $global:SI_RA_ScoringThreads = $null; $global:SI_RA_ParallelMinRows = $null; $global:RaPerfWarned = $null
 }
 
-Describe '1. the same output as before the change -- every row, column, type, value and order' -Tag 'none' {
+Describe '1. the same output as before the change -- every row, column, type, value and order' -Tag 'memory' {
     BeforeAll {
         # the slice is small enough for the old code (~1 minute) and large enough to be split over the cores
         $global:SI_RA_ParallelMinRows = 500
@@ -155,6 +155,7 @@ Describe '3. no array += inside a loop under engine\risk-analysis' {
             'RA-FactorKeys.ps1|n'                   = 'the three risk rating bands'
             'RA-ProfileAugment.ps1|_rahybridlookups' = 'one entry per lookup of a query (a few)'
             'RA-RiskIndexOrder.ps1|maps'            = 'one map per key pattern of the risk index (a few)'
+            'RA-SummaryBucketMerge.ps1|ids'         = 'the names in one expression or one filter of a query (a handful), added once'
             'RA-RunProgress.ps1|parts'              = 'the parts of one progress value'
         }
         $found = New-Object System.Collections.Generic.List[string]

@@ -259,6 +259,7 @@ Describe 'Per setting: the setting changes the query (or the counted view)' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:SIRoot 'engine\risk-analysis\Invoke-RiskAnalysis.ps1'), [ref]$null, [ref]$null)
         foreach ($fn in 'Resolve-CveFilterBlock') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fn }, $true).Extent.Text)) }
         . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-RiskScore.ps1')
+        . (Join-Path $script:SIRoot 'engine\risk-analysis\_shared\RA-ExcludeLists.ps1')
         $script:_CveFilterBeginMark = '//__CVE_FILTER_BEGIN__'; $script:_CveFilterEndMark = '//__CVE_FILTER_END__'
         function script:Write-Info { param($m) }
         $withBlock = @($script:Scoped | Where-Object { (script:QueryOf $_) -match '//__CVE_FILTER_BEGIN__' })

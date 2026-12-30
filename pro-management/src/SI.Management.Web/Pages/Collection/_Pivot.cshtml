@@ -51,7 +51,7 @@
             </span>
         }
     </div>
-    @if (Model.PivotNote is not null) { <div class="notice warn" role="status" data-pivot-note>@Model.PivotNote</div> }
+    @if (Model.PivotNote is not null) { <div class="notice warn" role="status" data-pivot-note>@SI.Management.Web.Collection.HeldRun.Show(Model.PivotNote)</div> }
     @if (q is not null)
     {
         <p class="hint">Drag a field into Rows, Columns or Filters and a measure into Values -- or use the arrow buttons on each one. Click a column heading to sort. A finding on an asset in two services counts under each of them.</p>

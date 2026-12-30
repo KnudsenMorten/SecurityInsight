@@ -25,6 +25,7 @@
     Offline parts use fakes; NO mail is sent anywhere.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:SqlUp = $false
     if ($env:SI_TEST_LOCALSQL) {

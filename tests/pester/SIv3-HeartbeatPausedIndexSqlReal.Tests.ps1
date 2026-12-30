@@ -3,6 +3,7 @@
     #1720: THE HEARTBEAT'S READ OF PAUSED INDEX BUILDS RUNS ON A REAL SQL SERVER. It failed at every install, every time (SQL error 156: a
     column named Over, a reserved word, not bracketed); the only test compared its text. Here the shipped statement is run.
 #>
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery { $script:HasSql = [bool]($env:SI_TEST_LOCALSQL) }
 BeforeAll {
     $script:SIRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

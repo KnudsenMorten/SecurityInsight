@@ -327,7 +327,8 @@ function Invoke-SIUpdaterLicencePull {
 
         # ---- install (Set-SILicense verifies again and reads back), then read it back once more ----
         $ins = $null
-        try { $ins = & $s.Install $candText $tenant } catch { $ins = [pscustomobject]@{ Ok = $false; Message = (& $err $_) } }
+        # (asked for on purpose, by edition or by name: it is used also when it ends sooner than the licence in force)
+        try { $ins = & $s.Install $candText $tenant $true } catch { $ins = [pscustomobject]@{ Ok = $false; Message = (& $err $_) } }
         if (-not $ins -or -not $ins.Ok) { & $refuse ('the licence verified but could not be installed: {0}' -f $(if ($ins) { $ins.Message } else { 'no result' })) 'failed'; return (& $done) }
         $after = Get-SILicense -SecretText ("$(& $s.ReadSecret 'SI-License')") -TrustedCertsB64 $certs -Now $now
         if (-not $after -or "$($after.Status)" -ne 'Valid' -or "$($after.LicenseId)".Trim().ToLowerInvariant() -ne $newId) {

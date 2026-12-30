@@ -29,6 +29,7 @@
 #>
 
 # #902: the one list of hold kinds (Set-RAStreamReportNotComplete writes only a kind of it)
+if (-not (Get-Command -Name Save-SILeftOut -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-LeftOut.ps1')) }
 if (-not (Get-Command -Name Test-SIHoldKind -ErrorAction SilentlyContinue)) { . ([System.IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '_shared', 'SI-HoldKinds.ps1')) }
 
 # Newtonsoft.Json ships with PowerShell 7; it is loaded on first use of the JSON cmdlets -- made sure of here.
@@ -298,6 +299,13 @@ SELECT 0;
     @'
 SET XACT_ABORT ON;
 DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
+-- sent again after a lost answer: the row this very call stored is answered
+IF 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.Collection AS c WHERE c.Kind = 'Detailed' AND c.CollectionTime = @t AND c.Status = 'Loading' AND c.Source = 'risk-analysis' AND ISNULL(c.RunId, '') = ISNULL(@RunId, '')
+    AND NOT EXISTS (SELECT 1 FROM sidata.Finding AS f WHERE f.CollectionId = c.CollectionId))
+BEGIN
+    SELECT c.CollectionId FROM sidata.Collection AS c WHERE c.Kind = 'Detailed' AND c.CollectionTime = @t;
+    RETURN;
+END;
 IF EXISTS (SELECT 1 FROM sidata.Collection WHERE Kind = 'Detailed' AND CollectionTime = @t)
     THROW 50001, 'a collection with this time already exists', 1;
 DELETE FROM sidata.RaStage WHERE RunKey = @RunKey;
@@ -953,7 +961,9 @@ DECLARE @t datetime2(3) = CONVERT(datetime2(3), @CollectionTime, 126);
 UPDATE sidata.SummaryLoad SET Status = 'Complete', [Rows] = CONVERT(int, @Rows), LoadedAt = SYSUTCDATETIME()
 WHERE CollectionTime = @t AND Status = 'Loading'
   AND (SELECT COUNT_BIG(*) FROM sidata.SummaryRow WHERE CollectionTime = @t) = CONVERT(bigint, @Rows);
-SELECT @@ROWCOUNT;
+DECLARE @n int = @@ROWCOUNT;
+IF @n = 0 AND 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.SummaryLoad WHERE CollectionTime = @t AND Status = 'Complete' AND [Rows] = CONVERT(int, @Rows)) SET @n = 1;
+SELECT @n;
 '@
     }
     @'
@@ -961,7 +971,9 @@ DECLARE @c int = CONVERT(int, @CollectionId);
 UPDATE sidata.Collection SET RaCompletedAt = SYSUTCDATETIME(), [Rows] = CONVERT(int, @Rows), RaPartialReason = NULLIF(LEFT(@Partial, 2000), '')
 WHERE CollectionId = @c AND Status = 'Loading' AND RaCompletedAt IS NULL
   AND (SELECT COUNT_BIG(*) FROM sidata.Finding WHERE CollectionId = @c) = CONVERT(bigint, @Rows);
-SELECT @@ROWCOUNT;
+DECLARE @n int = @@ROWCOUNT;
+IF @n = 0 AND 0 /*sent before*/ = 1 AND EXISTS (SELECT 1 FROM sidata.Collection WHERE CollectionId = @c AND Status = 'Loading' AND RaCompletedAt IS NOT NULL AND [Rows] = CONVERT(int, @Rows)) SET @n = 1;
+SELECT @n;
 '@
 }
 
@@ -1033,6 +1045,7 @@ function Invoke-RAStreamSql {
                 throw
             }
             Start-Sleep -Seconds ([Math]::Min(60, 5 * $a * $a))
+            $Sql = $Sql.Replace('0 /*sent before*/', '1 /*sent before*/')   # its first answer may be lost while it was stored
         }
     }
 }
@@ -1585,7 +1598,7 @@ function Undo-RAStreamBucket {
         $n += [long](@(Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamDeleteBucketSql -Grain $Stream.Grain) -Params $p)[-1])
         $r.Retrieved = [Math]::Max(0L, [long]$r.Retrieved - [long]$Retrieved)
     }
-    if ($r.Account) { foreach ($k in @($Bucket, ('dfc:' + $Bucket))) { if ($r.Account.ContainsKey($k)) { $r.Account.Remove($k) } } }
+    if ($r.Account) { foreach ($k in @($Bucket, ('dfc:' + $Bucket), ('toolong:' + $Bucket))) { if ($r.Account.ContainsKey($k)) { $r.Account.Remove($k) } } }
     $n
 }
 
@@ -1708,7 +1721,17 @@ function Write-RAStreamLoadRows {
     <# #1336 One write of the run's rows: the bulk load (SI-DataBulkLoad.ps1 Write-SIDataLoadRows, SI_Data_BulkLoad) when it
        is loaded, else the JSON chunks as before -- the same statement, the same rows, the same answer (rows written). #>
     param([Parameter(Mandatory)]$Stream, [Parameter(Mandatory)][string]$Sql, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Items,
-          [hashtable]$Params = @{}, [ref]$ChunkChars, [string]$What = 'rows')
+          [hashtable]$Params = @{}, [ref]$ChunkChars, [string]$What = 'rows',
+          # the slice these rows are the result of: what did not fit its column is counted under it (Measure-SIDataTooLong)
+          [string]$Bucket = '')
+    if ($Bucket -and $null -ne $Stream.Current) {
+        $long = Measure-SIDataTooLong -Sql $Sql -Items $Items
+        if ($long.Columns.Count) {
+            $key = 'toolong:' + $Bucket; $had = $(if ($Stream.Current.Account -and $Stream.Current.Account.ContainsKey($key)) { $Stream.Current.Account[$key] } else { @{} })
+            $v = @{}; foreach ($c in @($long.Columns.Keys)) { $v[$c] = [long]$had[$c] + [long]$long.Columns[$c] }
+            Set-RAStreamAccount -Stream $Stream -Bucket $key -Values $v
+        }
+    }
     if (Get-Command -Name Write-SIDataLoadRows -ErrorAction SilentlyContinue) {
         return (Write-SIDataLoadRows -Invoke $Stream.Invoke -Sql $Sql -Items $Items -Params $Params -ChunkChars $ChunkChars -What $What -Log $Stream.Log)
     }
@@ -1727,6 +1750,8 @@ function Write-RAStreamRows {
     $r = $Stream.Current
     if ($null -eq $r) { throw 'Write-RAStreamRows: no report started' }
     $p = @{ CollectionTime = $Stream.TimeText; CollectionId = [string]$Stream.CollectionId; Report = [string]$r.Ordinal; Bucket = $Bucket; RunKey = $Stream.RunKey }
+    # the slice is written anew: what did not fit its column is counted anew too
+    if ($r.Account) { $r.Account.Remove('toolong:' + $Bucket) }
     # a long step is never silent (live 2026-10-16: minutes per slice here, with no line): its time is said when it is long
     $delSw = [System.Diagnostics.Stopwatch]::StartNew()
     $removed = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamDeleteBucketSql -Grain $Stream.Grain) -Params $p
@@ -1762,10 +1787,10 @@ function Write-RAStreamRows {
     $chunk = [ref]$Stream.Chunk
     $what = 'Risk Analysis rows of {0} (bucket {1})' -f $r.Name, $Bucket
     if ($Stream.Grain -eq 'Detailed') {
-        $n = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-RAStreamInsertFindingSql -Typed $Stream.Typed) -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunk -What $what
+        $n = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-RAStreamInsertFindingSql -Typed $Stream.Typed) -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunk -What $what -Bucket $Bucket
     } else {
-        $n = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-RAStreamInsertSummaryRowSql) -Items $items -Params @{ CollectionTime = $Stream.TimeText } -ChunkChars $chunk -What $what
-        if ($assetItems.Count) { $null = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-SIDataSummaryInsertAssetSql) -Items $assetItems -Params @{ CollectionTime = $Stream.TimeText } -ChunkChars $chunk -What ($what + ', impacted assets') }
+        $n = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-RAStreamInsertSummaryRowSql) -Items $items -Params @{ CollectionTime = $Stream.TimeText } -ChunkChars $chunk -What $what -Bucket $Bucket
+        if ($assetItems.Count) { $null = Write-RAStreamLoadRows -Stream $Stream -Sql (Get-SIDataSummaryInsertAssetSql) -Items $assetItems -Params @{ CollectionTime = $Stream.TimeText } -ChunkChars $chunk -What ($what + ', impacted assets') -Bucket $Bucket }
     }
     $Stream.Chunk = $chunk.Value
     Add-RAStreamTime -Stream $Stream -Phase 'insert' -Seconds $insSw.Elapsed.TotalSeconds -Rows ([long]$n)
@@ -1949,6 +1974,11 @@ function Set-RAStreamReportStatus {
             Expected = $(if ($null -ne $Expected) { [string][long]$Expected } else { '' }); Retrieved = $(if ($null -ne $Retrieved) { [string][long]$Retrieved } else { '' })
             Stored = $(if ($null -ne $Stored) { [string][long]$Stored } else { '' }) }
     if ($HoldKind) { $p['HoldKind'] = [string]$HoldKind; $p['HeldRuns'] = [int][Math]::Max(1, $HeldRuns) }
+    # what the customer's lists and rules left out of this report is stored BEFORE its verdict: a report whose list could not be
+    # stored gets no verdict (it throws, and ends as not complete), so nothing the list hides is read as solved. An 'Unverified'
+    # report closes findings too, and the data sync is another program: it knows only what is stored here. With a mark (perhaps
+    # not read to the end) what an earlier run left out stays noted.
+    if ($State -ne 'NotComplete' -and [string]$Stream.Grain -eq 'Detailed') { Save-SILeftOut -Invoke $Stream.Invoke -ReportName $ReportName -At $Stream.TimeText -Done:(-not $HoldKind) }
     # 3.1.121: a verdict that could not be stored is kept (its mark with it), and tried again at the end of the run (Repair-RAStreamVerdicts)
     if ($Stream -is [System.Collections.IDictionary]) { if (-not $Stream.Contains('StatusPending') -or $null -eq $Stream['StatusPending']) { $Stream['StatusPending'] = @{} }; $Stream['StatusPending'][$ReportName] = $p }
     $null = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamStatusSql -Hold:([bool]$HoldKind)) -Params $p
@@ -2108,6 +2138,7 @@ function Stop-RAStreamEarlyLoad {
 }
 
 function Get-RAStreamLastGoodSql {
+    # A run that found rows but could not be counted (Unverified) counts too: the report did find something.
     # #709: per report, its last COMPLETE run before this one -- the rows it retrieved and its query fingerprint (where the
     # database has the column). One statement, the report names as JSON.
     @'
@@ -2116,7 +2147,7 @@ DECLARE @hasHash bit = CASE WHEN COL_LENGTH('sidata.RaReportStatus', 'QueryHash'
 DECLARE @sql nvarchar(max) = N'SELECT s.ReportName, CONVERT(nvarchar(30), s.RetrievedRows) AS Rows, ' + CASE WHEN @hasHash = 1 THEN N'ISNULL(s.QueryHash, N'''')' ELSE N'N''''' END + N' AS QueryHash
 FROM sidata.RaReportStatus s
 JOIN (SELECT ReportName, MAX(CollectionTime) AS T FROM sidata.RaReportStatus
-      WHERE Grain = @g AND State = N''Complete'' AND CollectionTime < @t AND ReportName IN (SELECT [value] FROM OPENJSON(@n))
+      WHERE Grain = @g AND (State = N''Complete'' OR (State = N''Unverified'' AND RetrievedRows > 0)) AND CollectionTime < @t AND ReportName IN (SELECT [value] FROM OPENJSON(@n))
       GROUP BY ReportName) l ON l.ReportName = s.ReportName AND l.T = s.CollectionTime
 WHERE s.Grain = @g;';
 EXEC sp_executesql @sql, N'@t datetime2(3), @g nvarchar(16), @n nvarchar(max)', @t = @t, @g = @Grain, @n = @Names;
@@ -2534,6 +2565,14 @@ function Set-RAStreamAccount {
     foreach ($k in $Values.Keys) { $r.Account[$Bucket][$k] = [long]$Values[$k] }
 }
 
+function Get-RAStreamTooLong {
+    <# PURE. The values of the current report that did not fit their column, over all its slices: @{ 'Severity|30' = <how many> }. #>
+    param([hashtable]$Account)
+    $t = @{}
+    if ($Account) { foreach ($b in @($Account.Keys)) { if (([string]$b).StartsWith('toolong:')) { foreach ($k in @($Account[$b].Keys)) { if (([string]$k).Contains('|')) { $t[[string]$k] = [long]$t[[string]$k] + [long]$Account[$b][$k] } } } } }
+    $t
+}
+
 function Get-RAStreamAccountTotal {
     <# PURE. The report's slices' accounts added up: @{ In; Scope; Excluded; Duplicate; Written }. #>
     param([hashtable]$Account)
@@ -2789,7 +2828,42 @@ function Resolve-RARoleReadUpstream {
     $names = [string[]]@(Get-RARoleReadReports -Reports $Reports -Names $Names)
     if ($names.Count -eq 0) { return $none }
     $why = 'the newest identity run could not read the Entra role assignments completely -- every identity kept its stored roles, so what this report found is kept and nothing of it is closed'
-    [pscustomobject]@{ Outcome = [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false }; Reports = $names; Why = $why }
+    # the columns that were not stored in the same night stay known: Resolve-RAColumnLagUpstream reads them from this outcome
+    $lp = $Outcome.PSObject.Properties['LagColumns']; $lag = @(if ($lp) { $lp.Value })
+    $pp = $Outcome.PSObject.Properties['PermissionsHeld']
+    [pscustomobject]@{ Outcome = [pscustomobject]@{ ExitReason = 'success'; Message = ''; RolesOnly = $false; LagColumns = $lag; PermissionsHeld = [string]$(if ($pp) { $pp.Value }) }; Reports = $names; Why = $why }
+}
+
+function Resolve-RAPermissionUpstream {
+    <#
+        PURE. The permissions of many apps could not be read in the newest identity run (Get-SIUpstreamOutcome PermissionsHeld, counted
+        by SI-SourceStreak.ps1 Invoke-SIAppPermissionStreak): each of those apps would be a new finding in every report that says "not
+        known" about an app. Those reports are NOT COMPLETE this run: they show their last complete result and close nothing; every
+        other report is complete. Which ones: the reports whose own question names the mark, outside the block all identity reports
+        share. A report without a complete result has nothing to show, so it is not held: it shows what was read, with those apps as
+        not known. -ReadLast { param($Names) } says which have one: report -> time, $null = none (Read-RAStreamLastComplete). No
+        answer, or no -ReadLast = not known, and then all of them are held. Returns @{ Reports; Shown (without a result); Why }.
+    #>
+    param($Outcome, [AllowEmptyCollection()][object[]]$Reports = @(), [AllowEmptyCollection()][string[]]$Names = @(), [scriptblock]$ReadLast)
+    $none = [pscustomobject]@{ Reports = [string[]]@(); Shown = [string[]]@(); Why = '' }
+    $pp = if ($null -ne $Outcome) { $Outcome.PSObject.Properties['PermissionsHeld'] }
+    if (-not $pp -or -not [string]$pp.Value) { return $none }
+    $want = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($Names)) { if ($n) { [void]$want.Add([string]$n) } }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Reports)) {
+        if ($null -eq $r) { continue }
+        $name = [string]$r.ReportName; if (-not $name -or ($want.Count -gt 0 -and -not $want.Contains($name))) { continue }
+        $q = [regex]::Replace([string]$r.ReportQuery, '(?s)//__SI_CI_([A-Z]+)_BEGIN__.*?//__SI_CI_\1_END__', '')
+        if ($q -match '(?m)^(?!\s*//).*\bsi_permission_not_read_') { $out.Add($name) }
+    }
+    $held = [string[]]@($out | Sort-Object -Unique); $shown = [string[]]@()
+    $last = $null; if ($ReadLast -and $held.Count) { try { $last = & $ReadLast $held } catch { $last = $null } }
+    if ($last -is [System.Collections.IDictionary]) {
+        $shown = [string[]]@($held | Where-Object { $last.Contains($_) -and $null -eq $last[$_] })
+        $held = [string[]]@($held | Where-Object { $shown -notcontains $_ })
+    }
+    [pscustomobject]@{ Reports = $held; Shown = $shown; Why = ('the newest identity run: ' + [string]$pp.Value) }
 }
 
 # owner 2026-12-07: the columns a collection stamps with the machine that ran it (Invoke-Output's host identity columns) --
@@ -3093,7 +3167,8 @@ function Get-RAStreamCiSql {
 -- (temp tables named apart from the parameters: T-SQL names are case-insensitive)
 SET NOCOUNT ON;
 CREATE TABLE #idList (v nvarchar(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
-INSERT #idList (v) SELECT DISTINCT LEFT(value, 450) FROM OPENJSON(@Ids) WHERE value IS NOT NULL AND value <> '';
+-- (an id over 450 characters is stored as its fingerprint, SI-RecordSql.ps1 Get-SIRecordStoredKey: never cut, two ids can share the first 450)
+INSERT #idList (v) SELECT DISTINCT CASE WHEN LEN(value) > 450 THEN N'sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(value))) AS NVARCHAR(4000))), 2)) ELSE LEFT(value, 450) END FROM OPENJSON(@Ids) WHERE value IS NOT NULL AND value <> '';
 CREATE TABLE #nameList (v nvarchar(400) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 INSERT #nameList (v) SELECT DISTINCT LEFT(value, 400) FROM OPENJSON(@Names) WHERE value IS NOT NULL AND value <> '';
 CREATE TABLE #hit (CiId nvarchar(64) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);

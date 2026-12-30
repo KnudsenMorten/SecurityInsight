@@ -72,6 +72,11 @@ $script:SIJobFlow = @{
     # A RUNNING step that shows no sign of progress is REPORTED, never stopped (owner 2026-10-12: "Warn only"): no new log
     # line and no run-health record for SilentAfterMinutes -> ONE warning for that step in that run. Asked for at most
     # every ProgressCheckMinutes, and only once the step has run that long.
+    # A STATE THAT NOBODY CAN GIVE DOES NOT HOLD THE RUN FOR EVER: the step ends as lost (Failed, class 'job-lost') once Azure
+    # has said for GoneAfterMinutes that it does not know the execution, or its state could not be read for UnreadMaxMinutes
+    # -- or for GoneAfterMinutes past the job's own run limit (Azure lets nothing run longer). Never called done, never started again.
+    GoneAfterMinutes       = 60
+    UnreadMaxMinutes       = 1440
     SilentAfterMinutes     = 120
     ProgressCheckMinutes   = 30
     # the shipped default LAYOUT (CONVERGE-DEFAULTS, framework 12.16): 1 = every step one after the other; 2 = the steps of a
@@ -902,7 +907,8 @@ function Get-SIJobFlowNextSlot {
     if ([string]$Definition.Cadence -eq 'interval') { return $null }
     $after = $AfterUtc.ToUniversalTime()
     $next = $null
-    for ($d = 8; $d -ge 0; $d--) { $c = Get-SIJobFlowLatestSlot -Definition $Definition -NowUtc $after.AddDays($d); if ($c -and $c -gt $after) { $next = $c } }
+    # in steps of half a day: in the night of summer time two slots are only 23 hours apart, and a step of a whole day goes past one
+    for ($h = 192; $h -ge 0; $h -= 12) { $c = Get-SIJobFlowLatestSlot -Definition $Definition -NowUtc $after.AddHours($h); if ($c -and $c -gt $after) { $next = $c } }
     $next
 }
 
@@ -1683,7 +1689,7 @@ function Get-SIJobFlowStepFailure {
         # review round 2: a step that ran until its job's OWN run limit (the pipeline's own sentence on the step record, or
         # the self-healing's "was stopped at its run limit again") has its own code -- class platform-timeout (Get-SIErrorClass)
         elseif ("$rec`n$text" -match "(?i)\bran until its job's own run limit\b|\bwas stopped at its run limit\b") { $code = 'si-flow-1220' }
-        elseif ($cls -eq 'unknown' -and [string]$Step.ErrorClass -eq 'job-failed') { $cls = 'step-unclassified'; $code = 'si-flow-1208' }
+        elseif ($cls -eq 'unknown' -and [string]$Step.ErrorClass -in @('job-failed', 'job-lost')) { $cls = 'step-unclassified'; $code = 'si-flow-1208' }
     }
     if (-not $text) { $text = ('the step {0} ended {1}' -f (Get-SIJobFlowKey ([string]$Step.Job)), ([string]$Step.State).ToLowerInvariant()) }
     [pscustomobject]@{ Step = (Get-SIJobFlowKey ([string]$Step.Job)); Text = $text; ErrorClass = $cls; Code = $code }
@@ -1958,7 +1964,7 @@ function Get-SIPipelineStalledSteps {
         found no sign of progress) }; -LastMinutes: Get-SIPipelineLastStepMinutes; -NowUtc. One entry per stuck step, by
         order: { Step (job key); Order; StartedUtc; AgeMinutes; LastMinutes ($null = not known); ThresholdMinutes; Basis
         last | rule; LastProgressUtc; SinceUtc (when it became stuck) }. A step with recent progress, or still inside its
-        time, is never said.
+        time, is never said. A step whose signs can not be seen at all (no progress, no log check) is said after a day (Unseen).
     #>
     param([object[]]$Steps = @(), [hashtable]$LastMinutes = @{}, [Parameter(Mandatory)][datetime]$NowUtc)
     $r = Get-SIPipelineStallRule
@@ -1971,16 +1977,19 @@ function Get-SIPipelineStalledSteps {
         if ($age -le [double]$th.Minutes) { continue }
         $prog = if ($s.PSObject.Properties['LastProgressUtc']) { ConvertTo-SIPipelineLongRunTime $s.LastProgressUtc } else { $null }
         $silent = [bool]($s.PSObject.Properties['Silent'] -and $s.Silent)
-        $crossed = $start.AddMinutes([double]$th.Minutes)
+        $crossed = $start.AddMinutes([double]$th.Minutes); $unseen = $false
         if ($null -ne $prog) {
             if (($now - $prog).TotalMinutes -lt [double]$r.QuietMinutes) { continue }
             $quietFrom = $prog.AddMinutes([double]$r.QuietMinutes)
         } elseif ($silent) {
             $quietFrom = $crossed
+        } elseif ($age -ge 24 * 60) {
+            # whether it works can not be seen at all: after a day it is named, not waited for in silence
+            $quietFrom = $start.AddDays(1); $unseen = $true
         } else { continue }
         [pscustomobject]@{ Step = $k; Order = [int]$s.Order; StartedUtc = $start; AgeMinutes = [long][Math]::Floor($age)
                            LastMinutes = $(if ($null -ne $th.LastMinutes) { [long][Math]::Round([double]$th.LastMinutes) } else { $null })
-                           ThresholdMinutes = [long][Math]::Ceiling([double]$th.Minutes); Basis = $th.Basis; LastProgressUtc = $prog
+                           ThresholdMinutes = [long][Math]::Ceiling([double]$th.Minutes); Basis = $th.Basis; LastProgressUtc = $prog; Unseen = $unseen
                            SinceUtc = $(if ($quietFrom -gt $crossed) { $quietFrom } else { $crossed }) }
     }
 }
@@ -1992,7 +2001,7 @@ function Get-SIPipelineStalledText {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $h = { param($m) ('{0} h' -f ([double]$m / 60).ToString('0.#', $inv)) }
     $basis = if ($Finding.Basis -eq 'last') { 'its last run here took {0}' -f (& $h $Finding.LastMinutes) } else { 'its last run''s time is not known here, so the rule of {0} applies' -f (& $h $Finding.ThresholdMinutes) }
-    $quiet = if ($Finding.LastProgressUtc) { 'its last sign of progress was at {0} UTC' -f ([datetime]$Finding.LastProgressUtc).ToString('yyyy-MM-dd HH:mm', $inv) } else { 'it has written no sign of progress' }
+    $quiet = if ($Finding.LastProgressUtc) { 'its last sign of progress was at {0} UTC' -f ([datetime]$Finding.LastProgressUtc).ToString('yyyy-MM-dd HH:mm', $inv) } elseif ($Finding.PSObject.Properties['Unseen'] -and $Finding.Unseen) { 'whether it works could not be seen' } else { 'it has written no sign of progress' }
     'step {0} has run for {1}, far past its usual time ({2}), and shows no progress: {3}. Warning only: nothing is stopped, the run goes on. Look at it on Operations > Jobs (si-flow-1204).' -f $Finding.Step, (& $h $Finding.AgeMinutes), $basis, $quiet
 }
 
@@ -2351,6 +2360,11 @@ function Invoke-SIJobFlow {
         [string]$Note = '',
         [string]$FlowRunId,
         [scriptblock]$Heartbeat,
+        # -Held { param($State) } -> $true, or $false when this runner no longer holds the install's lock (it was silent for so
+        # long that the next wake-up took the run over). Asked at every poll and BEFORE every save, so before every start: on
+        # $false this runner starts, stops and saves nothing more and answers Outcome 'TakenOver' -- the other one goes on with
+        # the run. Only a clear $false counts; an ask that fails, or no seam, changes nothing.
+        [scriptblock]$Held,
         # #700: the SecurityInsight version this runner runs (recorded on a NEW run: the updater cancels a run of another
         # version); -Cancelled { param($FlowRunId) } -> $null, or @{ By; Reason } when the run was CANCELLED meanwhile (the
         # web app, a support start of the runner, the updater). Asked at every stage and every poll: a cancelled run starts
@@ -2384,11 +2398,21 @@ function Invoke-SIJobFlow {
         if (-not $Launched -and $Seams.PSObject.Methods['Launched']) { $Launched = { param($j, $s, $x) $Seams.Launched($j, $s, $x) } }
     }
     if (-not $Start -or -not $Poll) { throw 'Invoke-SIJobFlow needs -Seams, or -Start and -Poll' }
+    # is the install still this runner's (-Held)? Once lost, it stays lost for this runner
+    $lockHold = @{ Lost = $false }
+    $askHeld = {
+        if (-not $Held -or $lockHold.Lost) { return }
+        $hdAnswer = @()
+        try { $hdAnswer = @(& $Held $state) } catch { return }
+        if ($hdAnswer.Count -and $hdAnswer[-1] -is [bool] -and -not $hdAnswer[-1]) { $lockHold.Lost = $true }
+    }
+    if ($OnStep) { $onStepGiven = $OnStep; $OnStep = { param($a, $b, $c) if (-not $lockHold.Lost) { & $onStepGiven $a $b $c } } }
     # #882: what worked for a step that ended without success, was cancelled or was closed Interrupted is stopped -- its
     # workers (their runs closed first) and, for a step closed Interrupted by a resumed run (-AlsoRunning), its job's
     # execution that runs now and started since the step did. Never throws; what could not be stopped is said.
     $stopStepWork = {
         param($st, [switch]$AlsoRunning)
+        if ($lockHold.Lost) { return }   # another runner follows this run: what works for it is not ours to stop
         $k = [string]$st.Job
         $since = if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $null }
         if ($AlsoRunning -and $Running -and $Stop) {
@@ -2509,16 +2533,21 @@ function Invoke-SIJobFlow {
             try { $cx = & $Cancelled ([string]$state.FlowRunId); if ($cx) { $cancelHit = $cx } } catch { }
         }
     }
+    # -End: the save that says how the run ENDED. No later save repairs it, so it is tried for twenty minutes more
     $saveNow = {
+        param([switch]$End)
+        # (a cancelled run's lock is released by the cancel: its end is saved all the same)
+        if (-not $cancelHit) { & $askHeld; if ($lockHold.Lost) { return } }
         $state.HeartbeatUtc = ([datetime](& $Now)).ToUniversalTime()
         $svWaits = @($SaveRetryWaits | Where-Object { $null -ne $_ })
+        if ($End -and $svWaits.Count) { $svWaits = @($svWaits) + (@(60) * 20) }
         for ($svTry = 0; ; $svTry++) {
             $svErr = $null
             try { & $Save $state } catch { $svErr = $_ }
             if (-not $svErr) { break }
             $svWhy = (([string]$svErr.Exception.Message) -split "`n")[0].Trim()
             if ($svTry -ge $svWaits.Count) {
-                & $Log 'WARN' ('the run record could not be saved, also after {0} more tries ({1}) -- the run goes on, and its next save writes the whole record' -f $svWaits.Count, $svWhy)
+                & $Log 'WARN' ('the run record could not be saved, also after {0} more tries ({1}) -- {2}' -f $svWaits.Count, $svWhy, $(if ($End) { 'the run has ended; the next wake-up of the pipeline writes its end' } else { 'the run goes on, and its next save writes the whole record' }))
                 break
             }
             & $Log 'WARN' ('the run record could not be saved ({0}) -- trying again in {1} s ({2}/{3})' -f $svWhy, [int]$svWaits[$svTry], ($svTry + 1), $svWaits.Count)
@@ -2647,6 +2676,26 @@ function Invoke-SIJobFlow {
     # the delivery at once was waited for in place, so Risk Analysis and every later step stood still for 6 hours behind
     # it). It is started here and followed by the run's own loop ($pollFirstDelivery); while it runs the step shows
     # Running, so nothing that needs it starts and it cannot start a second time at its own place.
+    # a state that can't be read: step order -> @{ Execution; SinceUtc; GoneUtc (Azure does not know it, since when) }
+    $unread = @{}
+    # '' while the step $st (its execution $Exec) is waited for, else why it is lost. -Readable: its state was read just now
+    $lostWhy = {
+        param($st, [string]$Exec, [bool]$Readable, [string]$Why, [int]$JobMinutes = 0)
+        $uk = [string]$st.Order
+        if ($Readable) { $unread.Remove($uk); return '' }
+        $uNow = ([datetime](& $Now)).ToUniversalTime()
+        if (-not $unread.ContainsKey($uk) -or [string]$unread[$uk].Execution -ne $Exec) { $unread[$uk] = @{ Execution = $Exec; SinceUtc = $uNow; GoneUtc = $null } }
+        $u = $unread[$uk]
+        if ($Why -match '(?is)HTTP(?: Status:)?\s*404\b|\bexecution\b.{0,300}\bnot\s+found\b|ExecutionNotFound') { if (-not $u.GoneUtc) { $u.GoneUtc = $uNow } } else { $u.GoneUtc = $null }
+        $tail = 'how it ended is not known, so the step counts as failed and is not started again'
+        if ($u.GoneUtc -and ($uNow - $u.GoneUtc).TotalMinutes -ge $script:SIJobFlow.GoneAfterMinutes) { return ('Azure no longer knows the execution {0} of this step -- {1}' -f $Exec, $tail) }
+        $min = ($uNow - $u.SinceUtc).TotalMinutes
+        $over = $JobMinutes -gt 0 -and $st.StartedUtc -and ($uNow - ([datetime]$st.StartedUtc).ToUniversalTime()).TotalMinutes -ge $JobMinutes -and $min -ge $script:SIJobFlow.GoneAfterMinutes
+        if ($over -or $min -ge $script:SIJobFlow.UnreadMaxMinutes) {
+            return ('the state of the execution {0} of this step could not be read for {1} minutes{2} -- {3}' -f $Exec, [int]$min, $(if ($Why) { ' (' + ($Why -split "`n")[0].Trim() + ')' } else { '' }), $tail)
+        }
+        ''
+    }
     $firstDelivered = $false
     $fdSide = $null
     $deliverFirst = {
@@ -2656,7 +2705,7 @@ function Invoke-SIJobFlow {
             $fd.RetryReason = (@($fdKeep, $fdWhy) | Where-Object { $_ }) -join ' | '
             $fd.State = 'Starting'; $fd.StartedUtc = ([datetime](& $Now)).ToUniversalTime()
             & $saveNow
-            $fdExec = [string](& $Start $fd.Job)
+            $fdExec = [string](& $startJob $fd)
             $fd.Execution = $fdExec; $fd.State = 'Running'
             & $Log 'WARN' ('step {0} {1}: {2} ({3})' -f $fd.Order, $fd.Job, $fdWhy, $fdExec)
             $fdSide = [pscustomobject]@{ Step = $fd; Build = $st; Exec = $fdExec; Keep = $fdKeep }
@@ -2684,12 +2733,14 @@ function Invoke-SIJobFlow {
     # one look at the delivery at once, from the run's loop: never waits
     $pollFirstDelivery = {
         if ($fdSide -and [string]$fdSide.Step.State -eq 'Running') {
-            $fdStatus = ''
+            $fdStatus = ''; $fdErr = ''
             try {
                 $fdPr = & $Poll $fdSide.Step.Job $fdSide.Exec
                 if ($null -ne $fdPr -and $fdPr -isnot [string] -and $fdPr.PSObject.Properties['Status']) { $fdStatus = [string]$fdPr.Status } else { $fdStatus = [string]$fdPr }
-            } catch { & $Log 'WARN' ('step {0} {1}: its status could not be read ({2}) -- trying again' -f $fdSide.Step.Order, $fdSide.Step.Job, $_.Exception.Message) }
-            if ($fdStatus -match '^(?i)succeeded$') { . $endFirstDelivery $true }
+            } catch { $fdErr = [string]$_.Exception.Message; & $Log 'WARN' ('step {0} {1}: its status could not be read ({2}) -- trying again' -f $fdSide.Step.Order, $fdSide.Step.Job, $fdErr) }
+            $fdLost = & $lostWhy $fdSide.Step $fdSide.Exec ($fdStatus -and $fdStatus -ne 'Unknown') $fdErr
+            if ($fdLost) { & $Log 'WARN' ('step {0} {1}: {2}' -f $fdSide.Step.Order, $fdSide.Step.Job, $fdLost); . $endFirstDelivery $false }
+            elseif ($fdStatus -match '^(?i)succeeded$') { . $endFirstDelivery $true }
             elseif ($fdStatus -match '^(?i)(failed|stopped|degraded|cancelled|canceled)$') { . $endFirstDelivery $false }
         } elseif ($fdSide) { $fdSide = $null }   # the run's own handling took the step over (a cancel): nothing more to follow
     }
@@ -2705,6 +2756,7 @@ function Invoke-SIJobFlow {
     }
     $sourceEnded = {
         param($st)
+        if ($lockHold.Lost) { return }
         if ((Get-SIPipelineStepStage $st) -ne 'collect' -or -not (Test-SIPipelineSourceJob ([string]$st.Job))) { return }
         $k = [string]$st.Job
         $nowU = ([datetime](& $Now)).ToUniversalTime()
@@ -2773,6 +2825,54 @@ function Invoke-SIJobFlow {
             catch { $ipWhat = ('it could not be stopped ({0}) and stops at its next step' -f $_.Exception.Message) }
         }
         & $Log 'WARN' ('step {0} {1}: the data sync''s idle pass ({2}) was still running -- never followed as the step: {3}; the step starts its own run' -f $st.Order, $st.Job, $IdleExecution, $ipWhat)
+    }
+    # the execution of this step's job that runs already, or $null. A look that fails is made again (three looks): one failed
+    # look, and the same collection would run twice
+    $lookRunning = {
+        param($st)
+        if (-not $Running) { return $null }
+        foreach ($lrWait in 5, 15, 0) {
+            try { return (& $Running $st.Job) }
+            catch {
+                $lrWhy = [string]$_.Exception.Message
+                & $Log $(if ($lrWait) { 'INFO' } else { 'WARN' }) ('step {0} {1}: whether its job is already running could not be checked ({2}) -- {3}' -f $st.Order, $st.Job, $lrWhy, $(if ($lrWait) { 'looking again in {0} s' -f $lrWait } else { 'it is started' }))
+                if ($lrWait) { & $Sleep $lrWait }
+            }
+        }
+        $null
+    }
+    # THE ONE START of a step's job. An error is not proof that nothing started: when the answer was lost, or Azure had a fault
+    # of its own, the job is looked for first (at once, after 10 s and after 20 s) and the execution that runs is followed. Only
+    # when the look says that there is none, and the fault was Azure's (busy, or no answer), it is asked again -- at most five
+    # times. A refusal, and a look that can't be made, end the start with the error itself: never a second start on a guess.
+    $startJob = {
+        param($st)
+        if ($lockHold.Lost) { throw 'another runner has taken this run over -- nothing is started here' }
+        $sjFrom = ([datetime](& $Now)).ToUniversalTime()
+        $sjKnown = @(@($state.Steps) | ForEach-Object { [string]$_.Execution } | Where-Object { $_ })
+        for ($sjTry = 1; ; $sjTry++) {
+            $sjErr = $null
+            try { return [string](& $Start $st.Job) } catch { $sjErr = $_ }
+            $sjWhy = ([string]$sjErr.Exception.Message -split "`n")[0]
+            $sjCode = if ([string]$sjErr.Exception.Message -match '(?i)HTTP(?: Status:)?\s*(\d{1,3})\b') { [int]$Matches[1] } else { -1 }
+            if (($sjCode -ge 400 -and $sjCode -lt 500 -and $sjCode -notin 408, 429) -or -not ($Launched -or $Running)) { throw $sjErr }
+            $sjRead = $false
+            foreach ($sjWait in 0, 10, 20) {
+                if ($sjWait) { & $Sleep $sjWait }
+                try {
+                    $sjHit = if ($Launched) { & $Launched ([string]$st.Job) $sjFrom $sjKnown } else { & $Running $st.Job }
+                    $sjRead = $true
+                    if ($sjHit -and [string]$sjHit.Execution -and $sjKnown -notcontains [string]$sjHit.Execution -and -not ($sjHit.PSObject.Properties['Idle'] -and $sjHit.Idle)) {
+                        & $Log 'WARN' ('step {0} {1}: its start gave an error ({2}), but its job did start ({3}) -- that execution is followed, nothing is started twice' -f $st.Order, $st.Job, $sjWhy, $sjHit.Execution)
+                        return [string]$sjHit.Execution
+                    }
+                } catch { $sjRead = $false; & $Log 'INFO' ('step {0} {1}: whether its job started could not be read ({2})' -f $st.Order, $st.Job, ([string]$_.Exception.Message -split "`n")[0]) }
+            }
+            if (-not $sjRead -or $sjTry -ge 5 -or -not ($sjCode -in 0, 408, 429 -or $sjCode -ge 500)) { throw $sjErr }
+            & $Log 'INFO' ('step {0} {1}: could not start ({2}), and none of its job runs -- asked again ({3}/5)' -f $st.Order, $st.Job, $sjWhy, ($sjTry + 1))
+            & $saveNow   # a start that is asked again takes minutes: the run shows that it is alive
+            if ($lockHold.Lost) { throw $sjErr }
+        }
     }
     # one step that may start now ($st, its awaited steps $aw). Dot-sourced: it reads and sets this function's variables;
     # $blocked and $gates are this pass's (computed once for the steps that become ready together, as for one group before)
@@ -2843,13 +2943,10 @@ function Invoke-SIJobFlow {
         $st.State = 'Starting'; $st.StartedUtc = ([datetime](& $Now)).ToUniversalTime()
         if (-not $firstStart.ContainsKey([string]$st.Job)) { $firstStart[[string]$st.Job] = $st.StartedUtc }
         & $saveNow
+        if ($lockHold.Lost) { return }
         try {
             # a job that is already running is not started again: the step follows that execution as its own run
-            $already = $null
-            if ($Running) {
-                try { $already = & $Running $st.Job }
-                catch { $already = $null; & $Log 'INFO' ('step {0} {1}: whether its job is already running could not be checked ({2}) -- it is started' -f $st.Order, $st.Job, $_.Exception.Message) }
-            }
+            $already = & $lookRunning $st
             # 3.1.66 (release review B): the data sync's IDLE pass is never followed as the step (it would end with nothing loaded
             # and the step "Success": a day skipped) -- it is stopped (resumable: the next idle window goes on), the step starts
             if ($already -and $already.PSObject.Properties['Idle'] -and $already.Idle) { . $stopIdlePass $st ([string]$already.Execution); $already = $null }
@@ -2867,7 +2964,7 @@ function Invoke-SIJobFlow {
                 $state.Note = ('{0} {1} was already running ({2}{3}) -- the pipeline followed that run instead of starting another.' -f [string]$state.Note, $st.Job, $st.Execution, $alreadySince).Trim()
                 if ($state.Note.Length -gt 400) { $state.Note = $state.Note.Substring(0, 400) }
             } else {
-                $exec = [string](& $Start $st.Job)
+                $exec = [string](& $startJob $st)
                 $st.Execution = $exec; $st.State = 'Running'
                 & $Log 'INFO' ('step {0} {1}: started ({2})' -f $st.Order, $st.Job, $exec)
             }
@@ -2893,11 +2990,8 @@ function Invoke-SIJobFlow {
         $saOld = [pscustomobject]@{ Job = [string]$st.Job; Order = $st.Order; StartedUtc = $st.StartedUtc; Execution = [string]$st.Execution }
         $st.State = 'Starting'; $st.ErrorClass = ''; $st.Error = ''; $st.EndedUtc = $null; $st.StartedUtc = ([datetime](& $Now)).ToUniversalTime()
         & $saveNow
-        $saLive = $null
-        if ($Running) {
-            try { $saLive = & $Running $st.Job }
-            catch { $saLive = $null; & $Log 'INFO' ('step {0} {1}: whether its job is already running could not be checked ({2}) -- it is started again' -f $st.Order, $st.Job, $_.Exception.Message) }
-        }
+        if ($lockHold.Lost) { throw 'another runner has taken this run over -- nothing is started here' }
+        $saLive = & $lookRunning $st
         # 3.1.66 (release review B): never the data sync's idle pass -- stopped, and the step starts again on its own run
         if ($saLive -and $saLive.PSObject.Properties['Idle'] -and $saLive.Idle) { . $stopIdlePass $st ([string]$saLive.Execution); $saLive = $null }
         $st.Attempts = [int]$st.Attempts + 1
@@ -2910,7 +3004,7 @@ function Invoke-SIJobFlow {
             if ($state.Note.Length -gt 400) { $state.Note = $state.Note.Substring(0, 400) }
         } else {
             & $stopStepWork $saOld
-            $st.Execution = [string](& $Start $st.Job); $st.State = 'Running'
+            $st.Execution = [string](& $startJob $st); $st.State = 'Running'
             & $Log 'INFO' ('step {0} {1}: started again ({2}, attempt {3})' -f $st.Order, $st.Job, $st.Execution, $st.Attempts)
         }
     }
@@ -2918,12 +3012,12 @@ function Invoke-SIJobFlow {
     $pollStep = {
         param($st)
         $tNow = ([datetime](& $Now)).ToUniversalTime()
-        $status = ''; $statusError = ''
+        $status = ''; $statusError = ''; $pollError = ''
         try {
             $pr = & $Poll $st.Job $st.Execution
             # #475: a Collect step in parts answers @{ Status; Error } when its collection failed (the parts named)
             if ($null -ne $pr -and $pr -isnot [string] -and $pr.PSObject.Properties['Status']) { $status = [string]$pr.Status; $statusError = [string]$pr.Error } else { $status = [string]$pr }
-        } catch { & $Log 'WARN' ('step {0} {1}: its status could not be read ({2}) -- trying again' -f $st.Order, $st.Job, $_.Exception.Message) }
+        } catch { $pollError = [string]$_.Exception.Message; & $Log 'WARN' ('step {0} {1}: its status could not be read ({2}) -- trying again' -f $st.Order, $st.Job, $pollError) }
         $ended = $false; $clsEndWhy = ''
         switch -Regex ($status) {
             '^(?i)succeeded$' { $st.State = 'Success'; $ended = $true }
@@ -2963,6 +3057,9 @@ function Invoke-SIJobFlow {
                 & $Log 'WARN' ('step {0} {1}: its execution {2} had ended ({3}) -- closed by the pipeline''s wake-up check; the run goes on by the normal rules' -f $st.Order, $st.Job, $st.Execution, ([string]$row.State).ToLowerInvariant())
             }
         }
+        # A STATE THAT NOBODY CAN GIVE: the step ends as lost, and the run goes on by the normal rules of a failed step
+        $lost = & $lostWhy $st ([string]$st.Execution) ($ended -or ($status -and $status -ne 'Unknown')) $pollError $(if ($jobLimits.ContainsKey([string]$st.Job)) { [int]$jobLimits[[string]$st.Job] } else { 0 })
+        if ($lost) { $st.State = 'Failed'; $st.ErrorClass = 'job-lost'; $st.Error = $lost; $ended = $true }
         if (-not $ended) {
             $lim = & $limitOf $st
             $since = if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $tNow }
@@ -2980,7 +3077,7 @@ function Invoke-SIJobFlow {
             }
             # NO SIGN OF PROGRESS: reported once for this step in this run -- the step keeps running, nothing is stopped
             if (-not $ended -and $Progress -and $SilentAfterMinutes -gt 0 -and ($tNow - $since).TotalMinutes -ge $SilentAfterMinutes -and
-                -not $silentSaid.ContainsKey($sk) -and [string]$st.RetryReason -notmatch 'no sign of progress' -and
+                -not $silentSaid.ContainsKey($sk) -and [string]$st.RetryReason -notmatch 'has shown no sign of progress' -and   # not the words of the time limit, which name it too
                 (-not $progressAsked.ContainsKey($sk) -or ($tNow - [datetime]$progressAsked[$sk]).TotalMinutes -ge $ProgressCheckMinutes)) {
                 $progressAsked[$sk] = $tNow
                 $pg = $null
@@ -2999,7 +3096,7 @@ function Invoke-SIJobFlow {
         # the limit is raised by the update's sizing rule and the step is started again, ONCE in this run.
         # A stop Azure reports for a job at its own run limit is first recorded Interrupted (class 'stopped'): checked here too.
         # (a step held "not known yet" below was asked this on its first pass already)
-        $limitAsked = $deciding.ContainsKey([string]$st.Order) -and [string]$deciding[[string]$st.Order].Execution -eq [string]$st.Execution
+        $limitAsked = [string]$st.ErrorClass -eq 'job-lost' -or ($deciding.ContainsKey([string]$st.Order) -and [string]$deciding[[string]$st.Order].Execution -eq [string]$st.Execution)
         if ($ended -and -not $limitAsked -and $LimitHit -and $RaiseLimit -and ($st.State -in @('Failed', 'TimedOut') -or ($st.State -eq 'Interrupted' -and [string]$st.ErrorClass -eq 'stopped'))) {
             $hit = $null
             try { $hit = & $LimitHit $st.Job $st.Execution $(if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $tNow }) }
@@ -3169,7 +3266,7 @@ function Invoke-SIJobFlow {
         # collection; a platform failure is still started again
         # 3.1.97: never a step its own log names too-large (one answer of Log Analytics refused for its size, si-la-1702 /
         # si-la-1703): started again it reads the same and is refused the same -- the first collection waits for the fix
-        if ($ended -and $FirstRun -and $FirstRunRestarts -gt 0 -and $st.State -in @('Failed', 'TimedOut') -and [string]$st.ErrorClass -notin @('throttled', 'stopped', 'too-large') -and [string]$state.Scope -ne 'step') {
+        if ($ended -and $FirstRun -and $FirstRunRestarts -gt 0 -and $st.State -in @('Failed', 'TimedOut') -and [string]$st.ErrorClass -notin @('throttled', 'stopped', 'too-large', 'job-lost') -and [string]$state.Scope -ne 'step') {
             $mayAgain = $false; try { $mayAgain = Test-SIPipelineFirstRunRestartStep -Step $st -Map $Map } catch { $mayAgain = $false }
             if ($mayAgain) {
                 . $askFirstRun
@@ -3239,6 +3336,8 @@ function Invoke-SIJobFlow {
         # stop after the loop) -- asked before any step starts and at every poll
         . $askCancelled
         if ($cancelHit) { break }
+        & $askHeld
+        if ($lockHold.Lost) { break }
         # the steps that may start now -- together, judged on the run as it is at this moment (as one group was before)
         $ready = New-Object System.Collections.Generic.List[object]
         foreach ($w in @(@($state.Steps) | Where-Object { [string]$_.State -eq 'Waiting' })) { $wa = & $readyOf $w; if ($wa) { $ready.Add([pscustomobject]@{ Step = $w; Awaited = $wa }) } }
@@ -3286,9 +3385,15 @@ function Invoke-SIJobFlow {
     . $askCancelled
     if ($cancelHit) {
         $cut = Set-SIPipelineRunCancelled -State $state -By ([string]$cancelHit.By) -Reason ([string]$cancelHit.Reason) -NowUtc ([datetime](& $Now)).ToUniversalTime() -Stop $Stop -StopWorkers $StopWorkers
-        & $saveNow
+        & $saveNow -End
         & $Log 'WARN' $cut.Text
         $state | Add-Member -NotePropertyName Outcome -NotePropertyValue $decision -Force
+        return $state
+    }
+    # ANOTHER RUNNER HAS THE RUN: this one was silent too long. Its record is the other one's now: nothing is saved or judged here
+    if ($lockHold.Lost) {
+        & $Log 'WARN' ('flow run {0}: this runner no longer holds the install (it was silent too long, and another runner has taken over) -- it starts nothing more and leaves the run to the other one' -f $state.FlowRunId)
+        $state | Add-Member -NotePropertyName Outcome -NotePropertyValue 'TakenOver' -Force
         return $state
     }
     $blocked = Get-SIJobFlowBlocked -State $state -Definition $Definition -Map $Map
@@ -3299,10 +3404,13 @@ function Invoke-SIJobFlow {
     # THE RUN WENT ON WITHOUT A SOURCE: said in plain words in the log and kept in the run's own note (the pipeline page
     # shows the note; the note's column holds 400). The run stays Failed -- its failed step is never shown as succeeded.
     $wentOn = ''
-    try { $wentOn = Get-SIPipelineWentOnText -State $state -Definition $Definition } catch { $wentOn = '' }
+    try {
+        $wentOn = Get-SIPipelineWentOnText -State $state -Definition $Definition
+        if ($wentOn) { . $askFirstRun; if ($isFirstRun) { $wentOn = Get-SIPipelineWentOnText -State $state -Definition $Definition -FirstRun } }
+    } catch { $wentOn = '' }
     if ($wentOn) {
         & $Log 'WARN' $wentOn
-        if ([string]$state.Note -notmatch 'this run went on without') {
+        if ([string]$state.Note -notmatch 'this run went on without|first collection, not complete yet -- ') {
             $state.Note = ('{0} {1}' -f [string]$state.Note, $wentOn).Trim()
             if ($state.Note.Length -gt 400) { $state.Note = $state.Note.Substring(0, 400) }
         }
@@ -3340,7 +3448,12 @@ function Invoke-SIJobFlow {
         $state.Note = ('{0} {1}' -f [string]$state.Note, $deliverHoldWhy).Trim()
         if ($state.Note.Length -gt 400) { $state.Note = $state.Note.Substring(0, 400) }
     }
-    & $saveNow
+    & $saveNow -End
+    if ($lockHold.Lost) {
+        & $Log 'WARN' ('flow run {0}: its end is not written by this runner: it no longer holds the install, another runner has taken over' -f $state.FlowRunId)
+        $state | Add-Member -NotePropertyName Outcome -NotePropertyValue 'TakenOver' -Force
+        return $state
+    }
     & $Log $(if ($state.State -eq 'Succeeded') { 'INFO' } else { 'WARN' }) ('flow run {0}: {1} ({2})' -f $state.FlowRunId, $state.State.ToLowerInvariant(), (Get-SIJobFlowSummary -State $state -NotRun))
     $state | Add-Member -NotePropertyName Outcome -NotePropertyValue $decision -Force
     $state
@@ -3467,7 +3580,8 @@ function New-SIJobFlowArmSeams {
         Needs 'Container Apps Jobs Contributor' on the jobs' resource group (Bootstrap grants it with -GrantIdentityRoles).
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm, [string]$ApiVersion = $script:SIJobFlow.ArmApi)
-    if (-not $Arm) { $Arm = { param($Method, $Path, $Body) Invoke-SIArm -Method $Method -Path $Path -ApiVersion $script:SIJobFlow.ArmApi -Body $Body } }
+    # a START is sent once: sent again by itself after a lost answer, it runs the same job twice (Invoke-SIJobFlow looks first, then asks again)
+    if (-not $Arm) { $Arm = { param($Method, $Path, $Body) $once = @{}; if ($Method -eq 'POST' -and $Path -match '/start$') { $once.MaxAttempts = 1 }; Invoke-SIArm -Method $Method -Path $Path -ApiVersion $script:SIJobFlow.ArmApi -Body $Body @once } }
     # RIGHTS-1 7b part B: a STEP whose job runs as another identity (asset tagging) is started and stopped through its
     # queue once the runner sets WakeSend { param($Target, $Action, $Values, $Reason) } -> $null (the queue start is off: the
     # ARM start / stop below, as before) or Send-SIWakeRequest's answer. A queued start returns no execution name: the job's
@@ -3720,7 +3834,9 @@ function Close-SIJobFlowCancelledRun {
         stop kept starting the step again and wrote the run back to Running. The runner that holds the lock now closes
         such a run on every wake-up while it is the last run:
           - a step still Starting / Running: its execution is stopped (never started again) and the step is closed
-            Interrupted, class 'cancelled' (as the cancel itself closes it);
+            Interrupted, class 'cancelled' (as the cancel itself closes it) -- only once the stop was taken, or nothing of
+            the job runs any more (-Running); a stop that is refused leaves the step open and the next wake-up asks again;
+          - an execution that was asked to stop and still runs is asked again;
           - with -Running: an execution of a step's job that is running NOW and started after the cancel (or, for a run
             written back to Running, after the run started) is stopped too -- the runner that started it is not this run's;
           - a run written back to Running (Revived, Resolve-SIJobFlowRunFinal) is ended Cancelled again (its end now, the
@@ -3741,12 +3857,13 @@ function Close-SIJobFlowCancelledRun {
     $since = if (-not $revived -and $State.EndedUtc) { ([datetime]$State.EndedUtc).ToUniversalTime() } elseif ($State.StartedUtc) { ([datetime]$State.StartedUtc).ToUniversalTime() } else { $null }
     $stopped = New-Object System.Collections.Generic.List[string]
     $failed = New-Object System.Collections.Generic.List[string]
+    $refused = @{}
     $stopOne = {
         param($Job, $Execution)
         $key = '{0} {1}' -f $Job, $Execution
         if ($stopped -contains $key) { return }
         if (-not $Stop) { $failed.Add(('{0}: nothing can stop it here' -f $Job)); return }
-        try { $null = & $Stop $Job $Execution; $stopped.Add($key) } catch { $failed.Add(('{0}: {1}' -f $Job, $_.Exception.Message)) }
+        try { $null = & $Stop $Job $Execution; $stopped.Add($key) } catch { $failed.Add(('{0}: {1}' -f $Job, $_.Exception.Message)); if (-not (Test-SIPipelineStopJobGone -Message ([string]$_.Exception.Message))) { $refused[$key] = $true } }
     }
     foreach ($st in @($State.Steps)) {
         if ($null -eq $st) { continue }
@@ -3754,13 +3871,19 @@ function Close-SIJobFlowCancelledRun {
         $workersOf = {
             if (-not $StopWorkers) { return }
             $ws = if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $since }
-            try { $null = & $StopWorkers $job $ws ([string]$st.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $job, $_.Exception.Message)) }
+            try { $null = & $StopWorkers $job $ws ([string]$st.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $job, $_.Exception.Message)); $refused[('{0} {1}' -f $job, $st.Execution)] = $true }
         }
         if ([string]$st.State -in @('Starting', 'Running')) {
             if ([string]$st.Execution) { & $stopOne $job ([string]$st.Execution) }
             . $workersOf
+            if ($refused[('{0} {1}' -f $job, $st.Execution)]) {
+                # refused: it stays open while something of the job runs, or that can't be read
+                $alive = $true
+                if ($Running -and -not @($failed | Where-Object { $_ -like "$job (its workers)*" }).Count) { try { $alive = [bool](& $Running $job) } catch { $alive = $true } }
+                if ($alive) { continue }
+            }
             $st.State = 'Interrupted'; $st.ErrorClass = 'cancelled'; $st.EndedUtc = $now
-            $st.Error = ('stopped: the run was {0} -- a cancelled run is final, the step is not started again' -f $why)
+            $st.Error = ('asked to stop: the run was {0} -- a cancelled run is final, the step is not started again' -f $why)
             if (([string]$st.Error).Length -gt 1000) { $st.Error = ([string]$st.Error).Substring(0, 1000) }
             $res.Changed = $true
         } elseif ([string]$st.State -eq 'Waiting') {
@@ -3773,7 +3896,7 @@ function Close-SIJobFlowCancelledRun {
             try { $live = & $Running $job } catch { $live = $null }
             # 3.1.66 (release review B): the data sync's idle pass is never a run's step -- not this cancelled run's either
             if ($live -and $live.PSObject.Properties['Idle'] -and $live.Idle) { $live = $null }
-            if ($live -and [string]$live.Execution -and ((-not $since) -or (-not $live.StartedUtc) -or ([datetime]$live.StartedUtc).ToUniversalTime() -ge $since)) {
+            if ($live -and [string]$live.Execution -and ((-not $since) -or ([string]$live.Execution -eq [string]$st.Execution) -or (-not $live.StartedUtc) -or ([datetime]$live.StartedUtc).ToUniversalTime() -ge $since)) {
                 & $stopOne $job ([string]$live.Execution)
                 if ($StopWorkers) { try { $null = & $StopWorkers $job $(if ($live.StartedUtc) { ([datetime]$live.StartedUtc).ToUniversalTime() } else { $since }) ([string]$live.Execution) } catch { $failed.Add(('{0} (its workers): {1}' -f $job, $_.Exception.Message)) } }
             }
@@ -3788,8 +3911,8 @@ function Close-SIJobFlowCancelledRun {
     }
     $res.Stopped = $stopped.ToArray(); $res.StopFailed = $failed.ToArray()
     if ($stopped.Count) { $res.Changed = $true }
-    if ($res.Changed) {
-        if ($Save) { & $Save $State }
+    if ($res.Changed -or $failed.Count) {
+        if ($Save -and $res.Changed) { & $Save $State }
         & $Log 'WARN' ('cancelled run {0} closed: {1} execution(s) asked to stop{2}{3} -- a cancelled run is final' -f $State.FlowRunId, $stopped.Count, $(if ($stopped.Count) { (' ({0})' -f ($stopped -join ', ')) } else { '' }), $(if ($failed.Count) { ('; could not be stopped: {0}' -f ($failed -join '; ')) } else { '' }))
     }
     $res
@@ -3801,7 +3924,7 @@ function Get-SIJobFlowEndedStepStops {
         the execution recorded on the row, and the step's workers -- never what the run going on NOW uses: an execution a
         step of the live run follows (a run can follow a job that was already running), or the workers of a job the live
         run has Starting / Running. -Rows: @(@{ Job; Execution; StartedUtc }); -Live: the last run record when it has not
-        ended ($null = none). Returns @(@{ Job; Execution ('' = none to stop); Workers (bool); SinceUtc; Why }), one per row.
+        ended ($null = none). Returns @(@{ Job; Execution ('' = none to stop); Workers (bool); SinceUtc; Why; Key (<run>|<step>) }), one per row.
     #>
     param([AllowEmptyCollection()][object[]]$Rows = @(), $Live = $null)
     $liveExec = @{}; $liveJobs = @{}
@@ -3820,14 +3943,61 @@ function Get-SIJobFlowEndedStepStops {
         if ($ex -and $liveExec.ContainsKey($ex.ToLowerInvariant())) { $why = 'the run going on now follows this execution'; $ex = '' }
         $wk = -not $liveJobs.ContainsKey($k)
         if (-not $wk -and -not $why) { $why = 'the run going on now runs this job -- its workers are left to it' }
-        [pscustomobject]@{ Job = $k; Execution = $ex; Workers = [bool]$wk; SinceUtc = $r.StartedUtc; Why = $why }
+        [pscustomobject]@{ Job = $k; Execution = $ex; Workers = [bool]$wk; SinceUtc = $r.StartedUtc; Why = $why; Key = $(if ($r.PSObject.Properties['StepOrder']) { '{0}|{1}' -f $r.FlowRunId, $r.StepOrder } else { '' }) }
     })
+}
+
+function Close-SIJobFlowEndedRunSteps {
+    <#
+        Every wake-up of the runner: the steps still open of runs that have ENDED (never the run going on now, never the lock).
+        #882: what may still run for such a step is stopped FIRST -- its recorded execution and its workers (their queue runs
+        closed) -- never what the run going on now follows or runs (Get-SIJobFlowEndedStepStops). A step closed here leaves
+        nothing behind that writes for a run that is over. Then the rows are closed with the reason, in one statement.
+        A STOP THAT IS REFUSED leaves its row open, and the next wake-up asks again: a row written down as ended is never
+        stopped again. It is closed all the same when the execution has ended (Azure's own word), when its job is gone, or
+        when it started more than two days ago (no job of ours runs that long). Nothing here ever stops the wake-up.
+        Returns the number of rows closed.
+    #>
+    param([Parameter(Mandatory)]$Store, $Seams, [scriptblock]$StopWorkers, [scriptblock]$Log = { param($Level, $Message) }, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Store.PSObject.Methods['CloseEndedRunSteps']) { return 0 }
+    $keep = @()
+    if ($Store.PSObject.Methods['EndedRunOpenSteps']) {
+        try {
+            $open = @($Store.EndedRunOpenSteps())
+            $live = $null
+            if ($open.Count) { try { $l = $Store.Load(); if ($l -and [string]$l.State -notin $script:SIPipeline.RunFinished) { $live = $l } } catch { $live = $null } }
+            foreach ($es in @(Get-SIJobFlowEndedStepStops -Rows $open -Live $live)) {
+                if ($null -eq $es) { continue }
+                $refused = $false
+                if ([string]$es.Execution -and $Seams -and $Seams.PSObject.Methods['Stop']) {
+                    try { $null = $Seams.Stop([string]$es.Job, [string]$es.Execution); & $Log 'WARN' ('{0}: execution {1} of a run that has ended was asked to stop' -f $es.Job, $es.Execution) }
+                    catch {
+                        $why = [string]$_.Exception.Message
+                        $state = ''; try { $state = [string]$Seams.Poll([string]$es.Job, [string]$es.Execution) } catch { $state = '' }
+                        $refused = -not (Test-SIPipelineStopJobGone -Message $why) -and $state -notin @('Succeeded', 'Failed', 'Stopped', 'Degraded')
+                        & $Log 'WARN' ('{0}: execution {1} of a run that has ended could not be stopped ({2}){3}' -f $es.Job, $es.Execution, $why, $(if ($refused) { ' -- the next wake-up asks again' } else { '' }))
+                    }
+                }
+                if ($es.Workers -and $StopWorkers) {
+                    try { $null = & $StopWorkers ([string]$es.Job) $es.SinceUtc ([string]$es.Execution) } catch { $refused = $true; & $Log 'WARN' ('{0}: the workers of a run that has ended could not be stopped ({1}) -- the next wake-up asks again' -f $es.Job, $_.Exception.Message) }
+                }
+                if ([string]$es.Why) { & $Log 'INFO' ('{0}: {1}' -f $es.Job, $es.Why) }
+                if ($refused -and [string]$es.Key -and $es.SinceUtc -and ([datetime]$es.SinceUtc).ToUniversalTime() -gt $NowUtc.ToUniversalTime().AddDays(-2)) { $keep += [string]$es.Key }
+            }
+        } catch { & $Log 'WARN' ('what still runs for the open step rows of ended runs could not be read this time: {0}' -f $_.Exception.Message) }
+    }
+    $closed = 0
+    try {
+        $closed = [int]$Store.CloseEndedRunSteps($keep)
+        if ($closed -gt 0) { & $Log 'INFO' ('{0} step row(s) of runs that had already ended were still open -- closed (the run ended before they finished)' -f $closed) }
+    } catch { & $Log 'WARN' ('the open step rows of ended runs could not be closed this time: {0}' -f $_.Exception.Message) }
+    $closed
 }
 
 # ---- Pro: cfg.JobFlow (the definition), cfg.FlowRun + cfg.FlowStepRun (the run records) ------------------------------
 function Get-SIJobFlowSqlText {
     <# The T-SQL of the Pro store (one place; the LocalSql test runs it against sql\si-pro-settings.sql). #>
-    param([Parameter(Mandatory)][ValidateSet('ReadDefinition', 'LastRun', 'LastRunSteps', 'SaveRun', 'SaveStep', 'RunCancelled', 'CloseEndedRunSteps', 'EndedRunOpenSteps', 'RecentRuns', 'RecentSteps', 'CloseOpenStep', 'StepRow')][string]$Name)
+    param([Parameter(Mandatory)][ValidateSet('ReadDefinition', 'LastRun', 'LastRunSteps', 'RunById', 'SaveRun', 'SaveStep', 'RunCancelled', 'CloseEndedRunSteps', 'EndedRunOpenSteps', 'RecentRuns', 'RecentSteps', 'CloseOpenStep', 'StepRow')][string]$Name)
     $recent = [int](Get-SIPipelineLongRunRule).RunsRead
     switch ($Name) {
         # si-flow-1203: the newest run records and their steps -- how long a run and each step usually take here (read once
@@ -3838,6 +4008,7 @@ function Get-SIJobFlowSqlText {
         'ReadDefinition' { "IF OBJECT_ID(N'cfg.JobFlow') IS NULL SELECT CAST(NULL AS nvarchar(max)) AS DefinitionJson, CAST(NULL AS nvarchar(16)) AS Mode ELSE SELECT TOP (1) DefinitionJson, Mode FROM cfg.JobFlow WHERE FlowId = N'daily';" }
         # SELECT *: Scope / Target / RequestedBy / RequestId (#306) exist once the schema is applied again (it only adds)
         'LastRun' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL SELECT TOP (1) * FROM cfg.FlowRun WHERE FlowId = N'daily' ORDER BY StartedUtc DESC;" }
+        'RunById' { "IF OBJECT_ID(N'cfg.FlowRun') IS NOT NULL SELECT * FROM cfg.FlowRun WHERE FlowRunId = @FlowRunId;" }
         # SELECT *: Attempts / RetryReason exist once the schema is applied again (it only adds); a reader without them gets none
         'LastRunSteps' { "SELECT * FROM cfg.FlowStepRun WHERE FlowRunId = @FlowRunId ORDER BY StepOrder;" }
         # #700 + live 2026-10-19 (ring 2): a run that has ENDED in the database (Succeeded, Failed, Stopped, Cancelled) is
@@ -3900,6 +4071,7 @@ IF COL_LENGTH(N'cfg.FlowStepRun', N'Stage') IS NOT NULL
         # executions were long gone. Every wake-up closes them here, in one statement, with the reason: a step that was
         # Starting / Running is Interrupted at the run's end, a step that never started is Skipped. Only rows of runs that
         # have ENDED (Succeeded, Failed, Stopped, Cancelled) are touched -- never the run that is going on, never the lock.
+        # @Keep (';<run>|<step>;...'): the steps whose job refused the stop -- left open, so the next wake-up asks again.
         # Answers Closed (the rows closed).
         'CloseEndedRunSteps' { @'
 SET NOCOUNT ON;
@@ -3912,7 +4084,8 @@ UPDATE s SET
                       ELSE N'closed: the run ended (' + r.State + N') while this step was still open -- its execution '
                            + ISNULL(NULLIF(s.Execution, N''), N'(none recorded)') + N' is not followed any more; the step did not finish in this run' END, 1000)
 FROM cfg.FlowStepRun s JOIN cfg.FlowRun r ON r.FlowRunId = s.FlowRunId
-WHERE r.State IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') AND s.State IN (N'Starting', N'Running', N'Waiting');
+WHERE r.State IN (N'Succeeded', N'Failed', N'Stopped', N'Cancelled') AND s.State IN (N'Starting', N'Running', N'Waiting')
+  AND CHARINDEX(N';' + s.FlowRunId + N'|' + CAST(s.StepOrder AS nvarchar(12)) + N';', @Keep) = 0;
 SELECT @@ROWCOUNT AS Closed;
 '@ }
         # #882: the step rows CloseEndedRunSteps is about to close that had STARTED (Starting / Running) -- read first, so the
@@ -3964,8 +4137,12 @@ function New-SIJobFlowSqlStore {
             $r = @(& $this.Invoke (Get-SIJobFlowSqlText 'ReadDefinition') @{} 'reader' | ConvertTo-SIJobFlowSqlRows)
             if ($r.Count -and "$($r[0].DefinitionJson)" -and -not ($r[0].DefinitionJson -is [DBNull])) { [pscustomobject]@{ Json = [string]$r[0].DefinitionJson; Mode = [string]$r[0].Mode } } else { $null }
         }
-        Load = {
-            $r = @(& $this.Invoke (Get-SIJobFlowSqlText 'LastRun') @{} 'reader' | ConvertTo-SIJobFlowSqlRows)
+        Load = { $this.ReadRun('LastRun', @{}) }
+        # one run by its number ($null = not there): two runs can have the same start time, and Load() then gives either
+        LoadRun = { param($FlowRunId) $this.ReadRun('RunById', @{ FlowRunId = [string]$FlowRunId }) }
+        ReadRun = {
+            param($Which, $With)
+            $r = @(& $this.Invoke (Get-SIJobFlowSqlText $Which) $With 'reader' | ConvertTo-SIJobFlowSqlRows)
             if (-not $r.Count) { return $null }
             $x = $r[0]
             $t = { param($v) if ($null -eq $v -or $v -is [DBNull]) { $null } else { ([datetime]$v).ToUniversalTime() } }
@@ -4012,7 +4189,9 @@ function New-SIJobFlowSqlStore {
         # the open step rows of runs that have ENDED, closed with the reason (Get-SIJobFlowSqlText 'CloseEndedRunSteps');
         # answers how many were closed. The step rows the runner remembers as saved are forgotten: a closed row is the truth.
         CloseEndedRunSteps = {
-            $r = @(& $this.Invoke (Get-SIJobFlowSqlText 'CloseEndedRunSteps') @{} 'reader' | ConvertTo-SIJobFlowSqlRows)
+            param($Keep)
+            $k = ';' + (@(@($Keep) | Where-Object { $_ } | ForEach-Object { '{0};' -f $_ }) -join '')
+            $r = @(& $this.Invoke (Get-SIJobFlowSqlText 'CloseEndedRunSteps') @{ Keep = $k } 'reader' | ConvertTo-SIJobFlowSqlRows)
             $n = 0; if ($r.Count -and $r[0].PSObject.Properties['Closed'] -and -not ($r[0].Closed -is [DBNull])) { $n = [int]$r[0].Closed }
             if ($n -gt 0) { $this.Seen.Clear() }
             $n
@@ -4039,7 +4218,7 @@ function New-SIJobFlowSqlStore {
         # before they are closed, so what may still run for them is stopped. @(@{ FlowRunId; Job; Execution; State; StartedUtc })
         EndedRunOpenSteps = {
             @(& $this.Invoke (Get-SIJobFlowSqlText 'EndedRunOpenSteps') @{} 'reader' | ConvertTo-SIJobFlowSqlRows | ForEach-Object {
-                [pscustomobject]@{ FlowRunId = [string]$_.FlowRunId; Job = [string]$_.Job
+                [pscustomobject]@{ FlowRunId = [string]$_.FlowRunId; StepOrder = [int]$_.StepOrder; Job = [string]$_.Job
                                    Execution = $(if ($_.Execution -is [DBNull] -or $null -eq $_.Execution) { '' } else { [string]$_.Execution })
                                    State = [string]$_.State
                                    StartedUtc = $(if ($_.StartedUtc -is [DBNull] -or $null -eq $_.StartedUtc) { $null } else { ([datetime]$_.StartedUtc).ToUniversalTime() }) } })
@@ -4339,8 +4518,8 @@ function New-SIFlowRunnerSchedulePatchBody {
         PURE. #732: the ARM PATCH that puts caj-si-flow on its schedule, from the job as ARM just returned it (GET): the
         job's WHOLE template as read (the default imageType and the read-only ephemeralStorage left out, as every update
         PATCH does), its configuration with triggerType Schedule and scheduleTriggerConfig { -Cron, its parallelism and
-        completion count }, its run limit (replicaTimeout -- 7 days) and retry limit as read; its tags without the
-        si-disabled-cron a Manual job remembers. NEVER the secrets or the registries (ARM returns secrets without their
+        completion count }, its run limit (replicaTimeout -- 7 days) and retry limit as read; its tags with the
+        si-disabled-cron a Manual job remembers sent empty (Azure keeps a tag that is left out of a PATCH). NEVER the secrets or the registries (ARM returns secrets without their
         values). The input is not changed. Returns an ordered dictionary (ConvertTo-Json it).
     #>
     param([Parameter(Mandatory)]$Job, [string]$Cron = $script:SIJobFlow.TickCron)
@@ -4367,7 +4546,7 @@ function New-SIFlowRunnerSchedulePatchBody {
         if ($Job.tags -is [System.Collections.IDictionary]) { foreach ($k in $Job.tags.Keys) { $tags[[string]$k] = [string]$Job.tags[$k] } }
         else { foreach ($p in $Job.tags.PSObject.Properties) { $tags[$p.Name] = [string]$p.Value } }
     }
-    $tags.Remove('si-disabled-cron')
+    if ($tags.Contains('si-disabled-cron')) { $tags['si-disabled-cron'] = '' }
     [ordered]@{ tags = $tags; properties = [ordered]@{ template = $tpl; configuration = $c2 } }
 }
 
@@ -4660,8 +4839,9 @@ function ConvertTo-SIArmJobTrigger {
         PURE. A Container Apps job as ARM returned it (GET, ConvertFrom-Json) turned into the PATCH body for -Action:
           to-manual    -- triggerType Manual, the cron remembered in the si-disabled-cron tag (exactly what the web app's
                           Disable does -- JobRules.Disabled in JobsClient.cs);
-          to-schedule  -- triggerType Schedule with -Cron (default: the remembered one), the tag removed (JobRules.Enabled).
-        The body carries ONLY what changes: { tags: <the job's tags plus/minus si-disabled-cron>, properties: { configuration:
+          to-schedule  -- triggerType Schedule with -Cron (default: the remembered one), the tag sent EMPTY (JobRules.Enabled): a PATCH is
+                          a JSON merge patch, so a tag that is left out would stay. Empty = nothing remembered.
+        The body carries ONLY what changes: { tags: <the job's tags, si-disabled-cron set or emptied>, properties: { configuration:
         { triggerType, replicaTimeout, manualTriggerConfig | scheduleTriggerConfig } } } -- never the secrets, the template
         or anything else of the job. Why (#269, found live): ARM's GET returns secrets WITHOUT their values, so a PUT of the
         whole resource is refused for any job that has a secret (ContainerAppSecretInvalid -- the Pro jobs carry
@@ -4687,7 +4867,7 @@ function ConvertTo-SIArmJobTrigger {
     } else {
         if (-not $Cron -and $tags.Contains('si-disabled-cron')) { $Cron = [string]$tags['si-disabled-cron'] }
         if ($Cron -notmatch '^[0-9*/,\-]{1,40}( [0-9*/,\-]{1,40}){4}$') { throw ("'{0}' is not a 5-field cron expression" -f $Cron) }
-        $tags.Remove('si-disabled-cron')
+        if ($tags.Contains('si-disabled-cron')) { $tags['si-disabled-cron'] = '' }
         $c.triggerType = 'Schedule'
     }
     if ($cfg.PSObject.Properties['replicaTimeout'] -and $cfg.replicaTimeout) { $c.replicaTimeout = $cfg.replicaTimeout }

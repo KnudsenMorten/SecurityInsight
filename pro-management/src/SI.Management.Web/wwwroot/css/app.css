@@ -804,7 +804,8 @@ ol.meta-snapshots tr[data-change="removed"] td:nth-child(2) { color: var(--bad, 
 .gs-tiers.gs-perms { max-width: none; }
 .gs-perm-fix { margin: .4rem 0 .8rem; }
 .gs-perm-fix pre { margin: .3rem 0; }
-.gs-nav { position: sticky; bottom: 0; display: flex; align-items: center; gap: .6rem; margin: 0 -1.5rem; padding: .8rem 1.5rem; background: var(--surface-1); border-top: 1px solid var(--border); border-radius: 0 0 12px 12px; }
+/* at the end of the card, never over it: a bar that sticks to the window covers the last row of a step's table */
+.gs-nav { display: flex; align-items: center; gap: .6rem; margin: 0 -1.5rem; padding: .8rem 1.5rem; background: var(--surface-1); border-top: 1px solid var(--border); border-radius: 0 0 12px 12px; }
 .gs-nav-spacer { flex: 1; }
 .gs-nav button { white-space: nowrap; }
 .gs-alldone { margin: 0 0 1rem; }
@@ -1055,6 +1056,7 @@ table.cells-fit tr.row-full .cell-clamp[data-cut] { cursor: zoom-out; }
 .th-tools .th-full[aria-pressed=true] { background: var(--brand); color: var(--on-brand, #fff); }
 @media print { table.cells-fit .cell-clamp { display: block; -webkit-line-clamp: unset; overflow: visible; max-width: none; } .row-full-toggle { display: none !important; } }
 .tab-count { color: var(--text-muted); font-weight: 400; }
+.tabs a[aria-current=true] .tab-count, .tabs a[aria-current=page] .tab-count { color: inherit; }   /* on the chosen tab's fill: its white, not the muted grey */
 .add-filter-hint { flex-basis: 100%; margin: 0; }
 
 /* owner 2026-10-19: the column builder of an output, the date filter of "+ Add filter", the pinned views */

@@ -67,7 +67,7 @@ If a scheduled start comes while a manual run is going, it also waits in the que
 
 The updater job runs on its **own schedule, twice a day, at 18:30 and at 08:30 in the local time of the install's Azure
 region** (Danish time when the region is not known), in every mode. Its 15-minute check for security updates of the
-images (`caj-si-image-check`) is not a pipeline step either. The updater is listed on the Jobs page under the jobs that
+images is not a pipeline step either. The updater is listed on the Jobs page under the jobs that
 are not a step of the pipeline, and it cannot be added to the pipeline.
 
 - An update waits while a SecurityInsight job runs.

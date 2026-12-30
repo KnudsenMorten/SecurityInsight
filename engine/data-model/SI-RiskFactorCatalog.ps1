@@ -131,6 +131,35 @@ function Get-SIRiskFactorCiColumns {
     @(foreach ($f in @($Factors.factors)) { if ($f -and [string]$f.appliesTo -eq 'asset' -and [string]$f.evaluatedBy -eq 'catalog' -and (ConvertTo-SIBoolOrNull (Get-SIItemValue $f 'ciColumn')) -eq $true) { [string]$f.id } })
 }
 
+function Get-SIRiskFactorYesNoFields {
+    <# PURE. For a factor with its own column (ciColumn): the yes / no fields its condition reads (is_true, is_false), each
+       with the record types whose sources can give it (the factor's providers): [ { Field; RecordTypes } ]. #>
+    param([Parameter(Mandatory)]$Factor)
+    if ((ConvertTo-SIBoolOrNull (Get-SIItemValue $Factor 'ciColumn')) -ne $true) { return }
+    $prov = Get-SIItemValue $Factor 'providers'
+    $blocks = @(if ($prov -is [System.Collections.IDictionary]) { $prov.Values } elseif ($null -ne $prov) { foreach ($x in $prov.PSObject.Properties) { , $x.Value } })
+    foreach ($leaf in (Get-SIRiskFactorConditionLeaves $Factor.when)) {
+        if ([string](Get-SIItemValue $leaf 'op') -notin 'is_true', 'is_false') { continue }
+        $field = [string](Get-SIItemValue $leaf 'field')
+        $types = @(foreach ($b in $blocks) { foreach ($it in (Get-SIValueList $b)) { if ([string](Get-SIItemValue $it 'siField') -eq $field) { foreach ($t in (Get-SIValueList (Get-SIItemValue $it 'recordTypes'))) { [string]$t } } } })
+        [pscustomobject]@{ Field = $field; RecordTypes = @($types | Select-Object -Unique) }
+    }
+}
+
+function Get-SICiUnreadYesNo {
+    <# PURE. The names of -Fields (Get-SIRiskFactorYesNoFields) that this CI has no value for although a source of its kind
+       can give one: a user has no answer about client secrets, so that is no unread field of his. #>
+    param([Parameter(Mandatory)]$Ci, [AllowEmptyCollection()][object[]]$Fields = @())
+    $type = ''
+    switch ([string](Get-SIItemValue $Ci 'si_class')) {
+        'device' { $type = 'device' }
+        'cloud_resource' { $type = 'azure_resource' }
+        'public_ip' { $type = 'public_ip' }
+        'identity' { $type = $(if ([string](Get-SIItemValue $Ci 'si_identity_type') -in 'user', 'guest') { 'user' } else { 'service_principal' }) }
+    }
+    foreach ($x in $Fields) { if ($x.RecordTypes -contains $type -and $null -eq (ConvertTo-SIBoolOrNull (Get-SIItemValue $Ci $x.Field))) { $x.Field } }
+}
+
 function Merge-SIRiskFactorRanges {
     <#
     .SYNOPSIS  PURE. The condition context's lists with the customer's network ranges added: SI_InternetExposedRanges (a Pro
@@ -263,11 +292,13 @@ function Add-SICiRiskFactorEvidence {
     return $Ci
 }
 function Add-SICiUnknownFactorCounts {
-    <# PURE. #546 -- adds each CI's undecided factors (si_rf_unknown) to -Counts (factor id -> CIs). Returns -Counts. #>
+    <# PURE. #546 -- adds each CI's undecided factors (si_rf_unknown) to -Counts (factor id -> CIs). Returns -Counts.
+       "The password never expires" is a field and no factor: an account it is not known for is counted beside them. #>
     param([Parameter(Mandatory)][hashtable]$Counts, [AllowEmptyCollection()][object[]]$Cis = @())
     foreach ($c in $Cis) {
         if ($null -eq $c) { continue }
         foreach ($id in @(Get-SIItemValue $c 'si_rf_unknown')) { if ($id) { $k = [string]$id; if ($Counts.ContainsKey($k)) { $Counts[$k]++ } else { $Counts[$k] = 1 } } }
+        if (@(Get-SIItemValue $c 'si_unknown_fields') -contains 'si_password_never_expires') { $Counts['password_never_expires'] = 1 + [int]$Counts['password_never_expires'] }
     }
     return $Counts
 }

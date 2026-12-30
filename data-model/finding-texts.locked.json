@@ -701,7 +701,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Reduce what the GitHub workflow identity can reach in Azure: grant it only the roles the pipeline needs on the resource groups it deploys to, use federated (OIDC) credentials instead of stored secrets, and limit the branches and environments allowed to use them.",
-      "si_description": "Credential-driven attack paths from GitHub to Azure targets, prioritized by FINAL TARGET business impact. EG provides the path detection + lateral-movement scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Credential-driven attack paths from GitHub to Azure targets, prioritized by FINAL TARGET business impact. EG provides the path detection + lateral-movement scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0008"
       ],
@@ -722,7 +722,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Reduce what the GitHub workflow identity can reach in Azure: grant it only the roles the pipeline needs on the resource groups it deploys to, use federated (OIDC) credentials instead of stored secrets, and limit the branches and environments allowed to use them.",
-      "si_description": "Per-row detail of credential-driven attack paths from GitHub to Azure targets, prioritized by FINAL TARGET business impact. EG drives path detection + lateral-movement scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Per-row detail of credential-driven attack paths from GitHub to Azure targets, prioritized by FINAL TARGET business impact. EG drives path detection + lateral-movement scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0008"
       ],
@@ -743,7 +743,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Install the security updates for the exploitable vulnerabilities on the internet-facing VM first, then remove its direct public exposure: close inbound ports in its network security group and reach it through a firewall, load balancer or Bastion.",
-      "si_description": "Internet-exposed vulnerable assets prioritized by FINAL TARGET business impact. EG provides the path detection (PublicIP -> ExposedResource <- CVE) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Internet-exposed vulnerable assets prioritized by FINAL TARGET business impact. EG provides the path detection (PublicIP -> ExposedResource <- CVE) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0001"
       ],
@@ -767,7 +767,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Install the security updates for the exploitable vulnerabilities on the internet-facing VM first, then remove its direct public exposure: close inbound ports in its network security group and reach it through a firewall, load balancer or Bastion.",
-      "si_description": "Per-row detail of internet-exposed vulnerable assets prioritized by FINAL TARGET business impact. EG drives path detection (PublicIP -> ExposedResource <- CVE) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Per-row detail of internet-exposed vulnerable assets prioritized by FINAL TARGET business impact. EG drives path detection (PublicIP -> ExposedResource <- CVE) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0001"
       ],
@@ -791,7 +791,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Remove the identity from the group that grants the privileged access, or replace the standing group role assignment with an eligible (PIM) assignment scoped to the resources that need it.",
-      "si_description": "Group-membership privilege paths to Azure resources prioritized by FINAL TARGET business impact. EG provides path detection (Identity -> Group -> Target) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Group-membership privilege paths to Azure resources prioritized by FINAL TARGET business impact. EG provides path detection (Identity -> Group -> Target) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0008",
         "TA0004"
@@ -814,7 +814,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Remove the identity from the group that grants the privileged access, or replace the standing group role assignment with an eligible (PIM) assignment scoped to the resources that need it.",
-      "si_description": "Per-row detail of group-membership privilege paths to Azure resources prioritized by FINAL TARGET business impact. EG drives path detection (Identity -> Group -> Target) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Per-row detail of group-membership privilege paths to Azure resources prioritized by FINAL TARGET business impact. EG drives path detection (Identity -> Group -> Target) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0008",
         "TA0004"
@@ -837,7 +837,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Remove the exposed credentials (keys, connection strings, secrets) from the reachable resource, rotate them, keep them in Key Vault with access by managed identity, and restrict network access to the sensitive data store.",
-      "si_description": "Credential-driven attack paths to sensitive data locations prioritized by FINAL TARGET business impact. EG provides path detection (ExposedCredential -> Identity -> DataLocation <- DataSensitivityScan) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Credential-driven attack paths to sensitive data locations prioritized by FINAL TARGET business impact. EG provides path detection (ExposedCredential -> Identity -> DataLocation <- DataSensitivityScan) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0001",
         "TA0007"
@@ -862,7 +862,7 @@
       "securityDomain": "Azure",
       "source": "report",
       "si_fix_remediation": "Remove the exposed credentials (keys, connection strings, secrets) from the reachable resource, rotate them, keep them in Key Vault with access by managed identity, and restrict network access to the sensitive data store.",
-      "si_description": "Per-row detail of credential-driven attack paths to sensitive data locations prioritized by FINAL TARGET business impact. EG drives path detection (ExposedCredential -> Identity -> DataLocation <- DataSensitivityScan) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey.",
+      "si_description": "Per-row detail of credential-driven attack paths to sensitive data locations prioritized by FINAL TARGET business impact. EG drives path detection (ExposedCredential -> Identity -> DataLocation <- DataSensitivityScan) + scoring + tier; the end assets' CI (SI_CI_CL) gives tier (EG criticality only as fallback), CMDB values and asset risk factors, joined on _ciKey. A target whose tier is not known is listed as such, and counts as tier 2 until it is known.",
       "si_mitre_tactics": [
         "TA0001",
         "TA0007"
@@ -1109,7 +1109,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove owners who are not administrators of the application's tier, or move the ownership to a Tier 0 / Tier 1 administration account; owners can add credentials to the application.",
-      "si_description": "Tier 0 and Tier 1 service principals owned by accounts on a less critical tier -- an owner can add a credential and sign in as the application.",
+      "si_description": "Tier 0 and Tier 1 service principals owned by accounts on a less critical tier -- an owner can add a credential and sign in as the application. An application that holds a role or a permission whose level is not known, or whose rights could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0003",
         "TA0004"
@@ -1130,7 +1130,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove owners who are not administrators of the application's tier, or move the ownership to a Tier 0 / Tier 1 administration account; owners can add credentials to the application.",
-      "si_description": "Tier 0 and Tier 1 service principals owned by accounts on a less critical tier -- an owner can add a credential and sign in as the application.",
+      "si_description": "Tier 0 and Tier 1 service principals owned by accounts on a less critical tier -- an owner can add a credential and sign in as the application. An application that holds a role or a permission whose level is not known, or whose rights could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0003",
         "TA0004"
@@ -1241,7 +1241,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm the application is still used; if not, remove its privileged permissions and credentials and delete the service principal. If it is used, find out why it has not signed in.",
-      "si_description": "Service Principals and Managed Identities with Tier 0/1 permissions (high-privilege app roles or directory roles) that have not authenticated for 180+ days. Dormant privileged workload identities are attractive targets as they may retain permissions long after the business use case has ended.",
+      "si_description": "Service Principals and Managed Identities with Tier 0/1 permissions (high-privilege app roles or directory roles) that have not authenticated for 180+ days. Dormant privileged workload identities are attractive targets as they may retain permissions long after the business use case has ended. One that holds a role or a permission whose level is not known, or whose permissions could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1265,7 +1265,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm the application is still used; if not, remove its privileged permissions and credentials and delete the service principal. If it is used, find out why it has not signed in.",
-      "si_description": "Per-SPN/MI detail for privileged workloads inactive for 180+ days. Includes permission details, credential info, and owner status.",
+      "si_description": "Per-SPN/MI detail for privileged workloads inactive for 180+ days. Includes permission details, credential info, and owner status. One that holds a role or a permission whose level is not known, or whose permissions could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1331,7 +1331,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
-      "si_description": "Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers.",
+      "si_description": "Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers. A role that is always on and whose level is not known is listed too, and so is an account whose privilege could not be read: the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1376,7 +1376,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
-      "si_description": "Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk.",
+      "si_description": "Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1400,7 +1400,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Review the multi-tenant application's permissions: remove the Tier 0/1 permissions it does not need or make it single-tenant, and revoke consent if the publisher is not trusted.",
-      "si_description": "Multi-tenant service principals (accessible from external tenants) with Tier 0/1 permissions. Multi-tenant apps expose credentials and permissions to external party control. If a partner tenant is compromised, the SPN can be leveraged to attack your tenant with full privileges.",
+      "si_description": "Multi-tenant service principals (accessible from external tenants) with Tier 0/1 permissions. Multi-tenant apps expose credentials and permissions to external party control. If a partner tenant is compromised, the SPN can be leveraged to attack your tenant with full privileges. One that holds a role or a permission whose level is not known, or whose permissions could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1422,7 +1422,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
-      "si_description": "External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk.",
+      "si_description": "External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk. A guest who holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1446,7 +1446,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
-      "si_description": "Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts).",
+      "si_description": "Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts). An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1468,7 +1468,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Limit the application's mail access to the mailboxes it needs (Exchange application access policy or RBAC for Applications), or remove the mail permission if it is not used.",
-      "si_description": "Service Principals with mailbox-level Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, MailboxSettings.ReadWrite or equivalent). These permissions allow an app to read all email in the organisation or send as any user - a high-value target for data exfiltration and business email compromise (BEC). SPNs with mailbox access and no active usage are especially concerning.",
+      "si_description": "Service Principals with mailbox-level Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, MailboxSettings.ReadWrite or equivalent). These permissions allow an app to read all email in the organisation or send as any user - a high-value target for data exfiltration and business email compromise (BEC). SPNs with mailbox access and no active usage are especially concerning. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1592,7 +1592,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove RoleManagement.ReadWrite.Directory from the application unless it is a governed role-management tool; grant a narrower permission instead.",
-      "si_description": "Service Principals with the RoleManagement.ReadWrite.Directory Graph permission. This permission allows the SPN to assign ANY Entra ID role to ANY principal, including Global Administrator. A compromised SPN with this permission can immediately elevate any account to full tenant administrator -- the equivalent of a skeleton key to the entire Entra ID tenant. This is arguably the most dangerous single Graph permission that exists. Severity: Very High (fixed).",
+      "si_description": "Service Principals with the RoleManagement.ReadWrite.Directory Graph permission. This permission allows the SPN to assign ANY Entra ID role to ANY principal, including Global Administrator. A compromised SPN with this permission can immediately elevate any account to full tenant administrator -- the equivalent of a skeleton key to the entire Entra ID tenant. This is arguably the most dangerous single Graph permission that exists. Severity: Very High (fixed). An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1614,7 +1614,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove AppRoleAssignment.ReadWrite.All from the application unless it is required: it lets the application grant itself any permission.",
-      "si_description": "Service Principals with AppRoleAssignment.ReadWrite.All permission. This allows the SPN to grant any Graph application permission to any other SPN, including granting itself Global Admin-equivalent permissions such as RoleManagement.ReadWrite.Directory or Directory.ReadWrite.All. A compromised SPN with this permission can bootstrap full tenant takeover in two API calls: grant itself dangerous permissions, then use them. Severity: Very High (fixed).",
+      "si_description": "Service Principals with AppRoleAssignment.ReadWrite.All permission. This allows the SPN to grant any Graph application permission to any other SPN, including granting itself Global Admin-equivalent permissions such as RoleManagement.ReadWrite.Directory or Directory.ReadWrite.All. A compromised SPN with this permission can bootstrap full tenant takeover in two API calls: grant itself dangerous permissions, then use them. Severity: Very High (fixed). An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1636,7 +1636,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove PrivilegedAccess.ReadWrite.AzureAD from the application unless it is a governed PIM management tool.",
-      "si_description": "Service Principals with PrivilegedAccess.ReadWrite.AzureAD permission. This allows the SPN to directly create, modify, or remove PIM role eligibility and assignment schedules. A compromised SPN with this permission can make any account permanently eligible for Global Administrator with no approval workflow, or remove existing PIM assignments to cover tracks. Severity: Very High (fixed) -- direct PIM manipulation capability.",
+      "si_description": "Service Principals with PrivilegedAccess.ReadWrite.AzureAD permission. This allows the SPN to directly create, modify, or remove PIM role eligibility and assignment schedules. A compromised SPN with this permission can make any account permanently eligible for Global Administrator with no approval workflow, or remove existing PIM assignments to cover tracks. Severity: Very High (fixed) -- direct PIM manipulation capability. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1660,7 +1660,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm where the application comes from; remove its high permissions (or the application) if it is not trusted, and require a verified publisher for applications that get Tier 0/1 permissions.",
-      "si_description": "Service Principals with Tier 0/1 permissions whose publisher has not been verified by Microsoft. Unverified publishers are anonymous -- there is no accountability for the code running in your tenant. High-privilege unverified apps represent a supply chain risk: the app developer could push malicious updates, and there is no way to validate the publisher's identity or intent. Severity: High (fixed).",
+      "si_description": "Service Principals with Tier 0/1 permissions whose publisher has not been verified by Microsoft. Unverified publishers are anonymous -- there is no accountability for the code running in your tenant. High-privilege unverified apps represent a supply chain risk: the app developer could push malicious updates, and there is no way to validate the publisher's identity or intent. Severity: High (fixed). An app that holds a role or a permission whose level is not known, or whose rights could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1682,7 +1682,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
-      "si_description": "User accounts created within the last 24 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account.",
+      "si_description": "User accounts created within the last 48 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account. A new account that holds a role whose level is not known, or whose privilege could not be read, is listed too: the row says so and doesn't call the account Tier 0.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1763,7 +1763,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
-      "si_description": "Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation.",
+      "si_description": "Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1782,7 +1782,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
-      "si_description": "Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed).",
+      "si_description": "Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed). An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1839,7 +1839,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
-      "si_description": "Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up.",
+      "si_description": "Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up. An account that may ask for a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -1899,7 +1899,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Install the security updates on the device and stop privileged sign-ins to it: do admin work from a privileged access workstation.",
-      "si_description": "Privileged users (permanent or PIM-eligible Tier 0/1 roles) who are observed authenticating to devices that have high or critical severity CVEs outstanding. When an admin logs on to a vulnerable device, their privileged token/credential is exposed on that device. An attacker who exploits the CVE could harvest the admin credential via memory dumps, token theft, or keylogging. Severity: Very High (fixed) - privileged credential exposure on vulnerable device.",
+      "si_description": "Privileged users (permanent or PIM-eligible Tier 0/1 roles) who are observed authenticating to devices that have high or critical severity CVEs outstanding. When an admin logs on to a vulnerable device, their privileged token/credential is exposed on that device. An attacker who exploits the CVE could harvest the admin credential via memory dumps, token theft, or keylogging. Severity: Very High (fixed) - privileged credential exposure on vulnerable device. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -1923,7 +1923,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Install the security updates on the device and stop privileged sign-ins to it: do admin work from a privileged access workstation.",
-      "si_description": "Per-pair detail: privileged admin and the specific vulnerable device they can authenticate to. Includes CVE score, internet exposure and device risk.",
+      "si_description": "Per-pair detail: privileged admin and the specific vulnerable device they can authenticate to. Includes CVE score, internet exposure and device risk. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0001"
       ],
@@ -1947,7 +1947,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Stop privileged sign-ins to internet-exposed devices: do admin work from a privileged access workstation or jump host and restrict admin logon rights on exposed servers.",
-      "si_description": "Privileged users (Tier 0/1) authenticated to internet-facing devices. Privileged sessions should never occur on internet-exposed assets as these devices have a significantly higher chance of being compromised remotely. Even without CVEs, internet-exposed devices face constant attack attempts. An attacker who breaches an internet-exposed device gains access to any privileged credential or token present on that device. Severity: High (fixed).",
+      "si_description": "Privileged users (Tier 0/1) authenticated to internet-facing devices. Privileged sessions should never occur on internet-exposed assets as these devices have a significantly higher chance of being compromised remotely. Even without CVEs, internet-exposed devices face constant attack attempts. An attacker who breaches an internet-exposed device gains access to any privileged credential or token present on that device. Severity: High (fixed). An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so. A device of which SI could not read whether it is open to the internet is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0001"
       ],
@@ -1971,7 +1971,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Keep Tier 0 accounts on Tier 0 devices (privileged access workstations): deny their logon to lower-tier devices with authentication policies or user rights assignment.",
-      "si_description": "Tier 0 privileged users (Global Admin, Domain Admin etc) authenticating to devices that are NOT classified as Tier 0 assets. Tier 0 admins should only use Tier 0 Privileged Access Workstations (PAWs). Logging on to a standard workstation, developer machine, or shared device exposes Tier 0 credentials to a device with a broader attack surface and potentially lower security controls. Severity: Very High (fixed) - Tier 0 admin on non-PAW device is a tiering violation.",
+      "si_description": "Tier 0 privileged users (Global Admin, Domain Admin etc) authenticating to devices that are NOT classified as Tier 0 assets. Tier 0 admins should only use Tier 0 Privileged Access Workstations (PAWs). Logging on to a standard workstation, developer machine, or shared device exposes Tier 0 credentials to a device with a broader attack surface and potentially lower security controls. Severity: Very High (fixed) - Tier 0 admin on non-PAW device is a tiering violation. An account that holds a role whose level is not known is not listed here: the reports on vulnerable and on internet-exposed devices list it when it can get onto such a device.",
       "si_mitre_tactics": [
         "TA0008"
       ],
@@ -2016,7 +2016,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
-      "si_description": "Per-row detail view for Identity_AdminAccount_NeverUsed_Summary. Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount NeverUsed Summary.",
+      "si_description": "Per-row detail view for Identity_AdminAccount_NeverUsed_Summary. Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount NeverUsed Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -2035,7 +2035,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
-      "si_description": "Per-row detail view for Identity_AdminAccount_OnPremSynced_Summary. Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount OnPremisesSyncEnabled Summary.",
+      "si_description": "Per-row detail view for Identity_AdminAccount_OnPremSynced_Summary. Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount OnPremisesSyncEnabled Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -2054,7 +2054,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Stop privileged sign-ins to internet-exposed devices: do admin work from a privileged access workstation or jump host and restrict admin logon rights on exposed servers.",
-      "si_description": "Per-row detail view for Identity_Admin_LogonTo_InternetExposedDevice_Summary. Privileged users (Tier 0/1) authenticated to internet-facing devices. Privileged sessions should never occur on internet-exposed assets as these devices have a significantly higher chance of being compromised remotely. Even without CVEs, internet-exposed devices face constant attack attempts. An attacker who breaches an internet-exposed device gains access to any privileged credential or token present on that device. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for Admin LogonTo InternetExposedDevice Summary.",
+      "si_description": "Per-row detail view for Identity_Admin_LogonTo_InternetExposedDevice_Summary. Privileged users (Tier 0/1) authenticated to internet-facing devices. Privileged sessions should never occur on internet-exposed assets as these devices have a significantly higher chance of being compromised remotely. Even without CVEs, internet-exposed devices face constant attack attempts. An attacker who breaches an internet-exposed device gains access to any privileged credential or token present on that device. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for Admin LogonTo InternetExposedDevice Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so. A device of which SI could not read whether it is open to the internet is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0001"
       ],
@@ -2078,7 +2078,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Keep Tier 0 accounts on Tier 0 devices (privileged access workstations): deny their logon to lower-tier devices with authentication policies or user rights assignment.",
-      "si_description": "Per-row detail view for Identity_Admin_LogonTo_LowTierDevice_Summary. Tier 0 privileged users (Global Admin, Domain Admin etc) authenticating to devices that are NOT classified as Tier 0 assets. Tier 0 admins should only use Tier 0 Privileged Access Workstations (PAWs). Logging on to a standard workstation, developer machine, or shared device exposes Tier 0 credentials to a device with a broader attack surface and potentially lower security controls. Severity: Very High (fixed) - Tier 0 admin on non-PAW device is a tiering violation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for Admin LogonTo LowTierDevice Summary.",
+      "si_description": "Per-row detail view for Identity_Admin_LogonTo_LowTierDevice_Summary. Tier 0 privileged users (Global Admin, Domain Admin etc) authenticating to devices that are NOT classified as Tier 0 assets. Tier 0 admins should only use Tier 0 Privileged Access Workstations (PAWs). Logging on to a standard workstation, developer machine, or shared device exposes Tier 0 credentials to a device with a broader attack surface and potentially lower security controls. Severity: Very High (fixed) - Tier 0 admin on non-PAW device is a tiering violation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for Admin LogonTo LowTierDevice Summary. An account that holds a role whose level is not known is not listed here: the reports on vulnerable and on internet-exposed devices list it when it can get onto such a device.",
       "si_mitre_tactics": [
         "TA0008"
       ],
@@ -2204,7 +2204,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
-      "si_description": "Per-row detail view for Identity_ExternalUser_PrivilegedRole_Summary. External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ExternalUser PrivilegedRole Summary.",
+      "si_description": "Per-row detail view for Identity_ExternalUser_PrivilegedRole_Summary. External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ExternalUser PrivilegedRole Summary. A guest who holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2270,7 +2270,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Review the multi-tenant application's permissions: remove the Tier 0/1 permissions it does not need or make it single-tenant, and revoke consent if the publisher is not trusted.",
-      "si_description": "Per-row detail view for Identity_MultiTenant_HighPermission_SPN_Summary. Multi-tenant service principals (accessible from external tenants) with Tier 0/1 permissions. Multi-tenant apps expose credentials and permissions to external party control. If a partner tenant is compromised, the SPN can be leveraged to attack your tenant with full privileges. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for MultiTenant HighPermission SPN Summary.",
+      "si_description": "Per-row detail view for Identity_MultiTenant_HighPermission_SPN_Summary. Multi-tenant service principals (accessible from external tenants) with Tier 0/1 permissions. Multi-tenant apps expose credentials and permissions to external party control. If a partner tenant is compromised, the SPN can be leveraged to attack your tenant with full privileges. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for MultiTenant HighPermission SPN Summary. One that holds a role or a permission whose level is not known, or whose permissions could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2292,7 +2292,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
-      "si_description": "Per-row detail view for Identity_NewAccount_ImmediateTier0Role_Summary. User accounts created within the last 24 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for NewAccount ImmediateTier0Role Summary.",
+      "si_description": "Per-row detail view for Identity_NewAccount_ImmediateTier0Role_Summary. User accounts created within the last 48 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for NewAccount ImmediateTier0Role Summary. A new account that holds a role whose level is not known, or whose privilege could not be read, is listed too: the row says so and doesn't call the account Tier 0.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2340,7 +2340,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
-      "si_description": "Per-row detail view for Identity_PIM_EligibleNeverActivated_Summary. Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PIM EligibleNeverActivated Summary.",
+      "si_description": "Per-row detail view for Identity_PIM_EligibleNeverActivated_Summary. Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PIM EligibleNeverActivated Summary. An account that may ask for a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -2359,7 +2359,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
-      "si_description": "Per-row detail view for Identity_PasswordNeverExpires_Privileged_Summary. Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PasswordNeverExpires Privileged Summary.",
+      "si_description": "Per-row detail view for Identity_PasswordNeverExpires_Privileged_Summary. Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PasswordNeverExpires Privileged Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -2383,7 +2383,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
-      "si_description": "Per-row detail view for Identity_PermanentPrivilegedRole_Summary. Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PermanentPrivilegedRole Summary.",
+      "si_description": "Per-row detail view for Identity_PermanentPrivilegedRole_Summary. Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PermanentPrivilegedRole Summary. A role that is always on and whose level is not known is listed too, and so is an account whose privilege could not be read: the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2407,7 +2407,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
-      "si_description": "Per-row detail view for Identity_PrivilegedUser_StalePassword_Summary. Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PrivilegedUser StalePassword Summary.",
+      "si_description": "Per-row detail view for Identity_PrivilegedUser_StalePassword_Summary. Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PrivilegedUser StalePassword Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
       ],
@@ -2429,7 +2429,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove AppRoleAssignment.ReadWrite.All from the application unless it is required: it lets the application grant itself any permission.",
-      "si_description": "Per-row detail view for Identity_SPN_AppRoleAssignmentWrite_Summary. Service Principals with AppRoleAssignment.ReadWrite.All permission. This allows the SPN to grant any Graph application permission to any other SPN, including granting itself Global Admin-equivalent permissions such as RoleManagement.ReadWrite.Directory or Directory.ReadWrite.All. A compromised SPN with this permission can bootstrap full tenant takeover in two API calls: grant itself dangerous permissions, then use them. Severity: Very High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN AppRoleAssignmentWrite Summary.",
+      "si_description": "Per-row detail view for Identity_SPN_AppRoleAssignmentWrite_Summary. Service Principals with AppRoleAssignment.ReadWrite.All permission. This allows the SPN to grant any Graph application permission to any other SPN, including granting itself Global Admin-equivalent permissions such as RoleManagement.ReadWrite.Directory or Directory.ReadWrite.All. A compromised SPN with this permission can bootstrap full tenant takeover in two API calls: grant itself dangerous permissions, then use them. Severity: Very High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN AppRoleAssignmentWrite Summary. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2473,7 +2473,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Limit the application's mail access to the mailboxes it needs (Exchange application access policy or RBAC for Applications), or remove the mail permission if it is not used.",
-      "si_description": "Per-row detail view for Identity_SPN_MailboxAccess_Summary. Service Principals with mailbox-level Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, MailboxSettings.ReadWrite or equivalent). These permissions allow an app to read all email in the organisation or send as any user - a high-value target for data exfiltration and business email compromise (BEC). SPNs with mailbox access and no active usage are especially concerning. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN MailboxAccess Summary.",
+      "si_description": "Per-row detail view for Identity_SPN_MailboxAccess_Summary. Service Principals with mailbox-level Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, MailboxSettings.ReadWrite or equivalent). These permissions allow an app to read all email in the organisation or send as any user - a high-value target for data exfiltration and business email compromise (BEC). SPNs with mailbox access and no active usage are especially concerning. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN MailboxAccess Summary. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2539,7 +2539,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove PrivilegedAccess.ReadWrite.AzureAD from the application unless it is a governed PIM management tool.",
-      "si_description": "Per-row detail view for Identity_SPN_PrivilegedAccessWrite_Summary. Service Principals with PrivilegedAccess.ReadWrite.AzureAD permission. This allows the SPN to directly create, modify, or remove PIM role eligibility and assignment schedules. A compromised SPN with this permission can make any account permanently eligible for Global Administrator with no approval workflow, or remove existing PIM assignments to cover tracks. Severity: Very High (fixed) -- direct PIM manipulation capability. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN PrivilegedAccessWrite Summary.",
+      "si_description": "Per-row detail view for Identity_SPN_PrivilegedAccessWrite_Summary. Service Principals with PrivilegedAccess.ReadWrite.AzureAD permission. This allows the SPN to directly create, modify, or remove PIM role eligibility and assignment schedules. A compromised SPN with this permission can make any account permanently eligible for Global Administrator with no approval workflow, or remove existing PIM assignments to cover tracks. Severity: Very High (fixed) -- direct PIM manipulation capability. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN PrivilegedAccessWrite Summary. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2563,7 +2563,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove RoleManagement.ReadWrite.Directory from the application unless it is a governed role-management tool; grant a narrower permission instead.",
-      "si_description": "Per-row detail view for Identity_SPN_RoleManagementWrite_Summary. Service Principals with the RoleManagement.ReadWrite.Directory Graph permission. This permission allows the SPN to assign ANY Entra ID role to ANY principal, including Global Administrator. A compromised SPN with this permission can immediately elevate any account to full tenant administrator -- the equivalent of a skeleton key to the entire Entra ID tenant. This is arguably the most dangerous single Graph permission that exists. Severity: Very High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN RoleManagementWrite Summary.",
+      "si_description": "Per-row detail view for Identity_SPN_RoleManagementWrite_Summary. Service Principals with the RoleManagement.ReadWrite.Directory Graph permission. This permission allows the SPN to assign ANY Entra ID role to ANY principal, including Global Administrator. A compromised SPN with this permission can immediately elevate any account to full tenant administrator -- the equivalent of a skeleton key to the entire Entra ID tenant. This is arguably the most dangerous single Graph permission that exists. Severity: Very High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN RoleManagementWrite Summary. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2585,7 +2585,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Confirm where the application comes from; remove its high permissions (or the application) if it is not trusted, and require a verified publisher for applications that get Tier 0/1 permissions.",
-      "si_description": "Per-row detail view for Identity_SPN_UnverifiedPublisher_HighPermission_Summary. Service Principals with Tier 0/1 permissions whose publisher has not been verified by Microsoft. Unverified publishers are anonymous -- there is no accountability for the code running in your tenant. High-privilege unverified apps represent a supply chain risk: the app developer could push malicious updates, and there is no way to validate the publisher's identity or intent. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN UnverifiedPublisher HighPermission Summary.",
+      "si_description": "Per-row detail view for Identity_SPN_UnverifiedPublisher_HighPermission_Summary. Service Principals with Tier 0/1 permissions whose publisher has not been verified by Microsoft. Unverified publishers are anonymous -- there is no accountability for the code running in your tenant. High-privilege unverified apps represent a supply chain risk: the app developer could push malicious updates, and there is no way to validate the publisher's identity or intent. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for SPN UnverifiedPublisher HighPermission Summary. An app that holds a role or a permission whose level is not known, or whose rights could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2872,7 +2872,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the privileged roles and group memberships from the disabled account.",
-      "si_description": "Disabled account still has privileged role -- re-enable resurrects access",
+      "si_description": "Disabled account still has privileged role -- re-enable resurrects access An account that holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -2989,7 +2989,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove full mailbox access (full_access_as_app / impersonation) from the application, or scope it to the mailboxes it needs with RBAC for Applications.",
-      "si_description": "SPNs holding Mail.Read / Mail.Send / Mail.ReadWrite as APPLICATION permission (impersonates ANY user mailbox tenant-wide). Common path for phishing-as-a-service compromise.",
+      "si_description": "SPNs holding Mail.Read / Mail.Send / Mail.ReadWrite as APPLICATION permission (impersonates ANY user mailbox tenant-wide). Common path for phishing-as-a-service compromise. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -3116,7 +3116,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove the privileged roles and group memberships from the disabled account.",
-      "si_description": "Identities flagged DisabledPrivilegedUser by the engine -- account disabled but still carries privileged role assignment. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
+      "si_description": "Identities flagged DisabledPrivilegedUser by the engine -- account disabled but still carries privileged role assignment. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting. An account that holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"
@@ -3233,7 +3233,7 @@
       "securityDomain": "Identity",
       "source": "report",
       "si_fix_remediation": "Remove full mailbox access (full_access_as_app / impersonation) from the application, or scope it to the mailboxes it needs with RBAC for Applications.",
-      "si_description": "SPNs holding Mail.Read / Mail.Send / Mail.ReadWrite as APPLICATION permission (impersonates ANY user mailbox tenant-wide). Common path for phishing-as-a-service compromise. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
+      "si_description": "SPNs holding Mail.Read / Mail.Send / Mail.ReadWrite as APPLICATION permission (impersonates ANY user mailbox tenant-wide). Common path for phishing-as-a-service compromise. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting. An app whose permissions could not be read is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
         "TA0003"

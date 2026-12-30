@@ -56,7 +56,7 @@ public static partial class CiColumns
     /// <summary>
     /// #856 the fallback of a nameless CI (<see cref="CiDisplayName"/>): a hidden column every CI grid statement carries, read
     /// for the page's rows only (late) -- never a column a person chooses, filters or sorts on, never exported as the name.
-    /// <paramref name="mode"/>: how the promoted columns are read (Columns: the columns alone, never the CI document).
+    /// <paramref name="mode"/>: how the promoted columns are read (Columns: the CI document only for a CI without a name and an IP address).
     /// </summary>
     public static CiColumn NameFallbackColumn(CiFieldMode mode) =>
         new("si_name_fallback", CiDisplayName.FallbackKey, "Name (fallback)", "identity", GridType.Text, GridFilter.None, false,

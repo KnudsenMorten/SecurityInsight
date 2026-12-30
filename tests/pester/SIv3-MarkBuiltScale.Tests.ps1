@@ -19,11 +19,12 @@
     NO EMOJI IN THIS FILE.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:HasSql = [bool]($env:SI_TEST_LOCALSQL)
 }
 
-Describe 'MARK-BUILT-COST: the end-of-build marks at a large install''s size, before and after (on demand only)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
+if ($env:SI_TEST_SCALE -eq '1') { Describe 'MARK-BUILT-COST: the end-of-build marks at a large install''s size, before and after (on demand only)' -Tag 'Scale' -Skip:(-not $script:HasSql) {
     BeforeAll {
         $script:Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
         . (Join-Path $script:Root 'engine\data-model\SI-RecordCapture.ps1')
@@ -174,4 +175,4 @@ SELECT COUNT_BIG(*) AS N, CONVERT(varchar(64), HASHBYTES('SHA2_256', CAST((SELEC
         $a = Measure-Pass -Sql $script:Seam -All '0'
         Assert-BeforeAfter 'incremental build' $b $a
     }
-}
+} }

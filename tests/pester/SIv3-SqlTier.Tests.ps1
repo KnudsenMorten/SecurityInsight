@@ -308,7 +308,8 @@ Describe 'every update raises an existing install''s databases (Invoke-SISqlTier
         $script:World = New-World -Dbs @((New-Db 'sqldb-si-pro' 'Basic' 'Basic' 'Basic' 5)) -Actions @('*/read')
         $u = Invoke-SISqlTierUpgrade -Rest $script:Rest -SubscriptionId 's1' -ResourceGroup 'rg-si' -Objects 10
         $u.Results[0].Action | Should -Be 'missing-right'
-        $u.Results[0].Line | Should -Match "lacks Microsoft\.Sql/servers/databases/write.*'SQL DB Contributor' on server sql-si.*nothing was changed"
+        $u.Results[0].Line | Should -Match 'lacks Microsoft\.Sql/servers/databases/write.*Install-SIUpdaterJob\.ps1 -GrantSpnRoles again.*nothing was changed'
+        $u.Results[0].Line | Should -Not -Match 'SQL DB Contributor' -Because 'the right is read and write of the one database, never a role on the server'
         @($script:World.Calls | Where-Object { $_ -like 'PATCH *' }).Count | Should -Be 0
     }
     It 'Azure refusing the PATCH (403) says what is missing; another error is a line, and the run never throws' {

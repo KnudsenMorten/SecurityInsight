@@ -34,6 +34,18 @@ public static class Policies
     public const string Admin = "SI.Admin";
     /// Admin > Access (role and scope assignment): SuperAdmin only.
     public const string SuperAdmin = "SI.SuperAdmin";
+    /// THE pages only a SuperAdmin opens: Program.cs closes each of them with <see cref="SuperAdmin"/>, and the refusal page
+    /// (/Denied) reads the same list to tell an Admin which role is missing. A new one is added here, nowhere else.
+    public static readonly IReadOnlyList<string> SuperAdminPages =
+    [
+        "/Admin/Access",                  // role and scope assignment
+        "/Admin/Secrets/Set",             // #822 "Set value" of a secret (the handler checks it again)
+        "/Admin/SignedRequests",          // OPEN-04 the signed-request state and the signed adoption of the recorded configuration
+        "/Admin/Settings/ExportImport",   // the whole configuration out and in
+        "/Admin/Settings/MailSetup",      // the guided mail setup (Exchange RBAC for Applications / SMTP relay)
+        "/SchemaOverlay/Index",           // #1381 the schema overlays (list + editor); New context available, in the same folder, stays a reader's page
+        "/SchemaOverlay/Edit",
+    ];
     /// Review &amp; commit: anyone who may stage a change -- Delegated (their own changes, re-checked against their
     /// scopes on commit), Admin, SuperAdmin.
     public const string Change = "SI.Change";

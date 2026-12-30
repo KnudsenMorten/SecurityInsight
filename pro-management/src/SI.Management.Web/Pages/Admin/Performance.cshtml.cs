@@ -37,9 +37,10 @@ public sealed class PerformanceModel : PageModel
     private readonly ILogger<PerformanceModel> _log;
 
     public PerformanceModel(IPerformanceStore store, IDataHealthStore health, IRunReportsStore reports, SettingsCatalog catalog, SettingsWriter writer,
-        IJobsClient jobs, IOptions<JobsOptions> jobOpts, ILogger<PerformanceModel> log, ISummaryStep? summaryStep = null)
-    { _store = store; _health = health; _reports = reports; _catalog = catalog; _writer = writer; _jobs = jobs; _jobOpts = jobOpts.Value; _log = log; _summaryStep = summaryStep; }
+        IJobsClient jobs, StartsUnderWay underWay, IOptions<JobsOptions> jobOpts, ILogger<PerformanceModel> log, ISummaryStep? summaryStep = null)
+    { _underWay = underWay; _store = store; _health = health; _reports = reports; _catalog = catalog; _writer = writer; _jobs = jobs; _jobOpts = jobOpts.Value; _log = log; _summaryStep = summaryStep; }
 
+    private readonly StartsUnderWay _underWay;
     private readonly ISummaryStep? _summaryStep;
     /// #636: false = the Risk Analysis Summary step is off -- its collection row is left out of the sources.
     public bool SummaryOn { get; internal set; } = true;
@@ -54,6 +55,8 @@ public sealed class PerformanceModel : PageModel
     /// #902: the reports SI held on purpose at their last complete result (never counted as not complete).
     public IReadOnlyList<RunReportRow> HeldReports { get; private set; } = [];
     public bool ReportsKnown { get; private set; }
+    /// The newest runs hold at least one report's verdict (false before the first run: then nothing was "complete").
+    public bool AnyReport { get; private set; }
     public DataHealthView Health { get; private set; } = DataHealthView.Missing0;
     public IReadOnlyList<PerfDatabaseCard> Databases { get; private set; } = [];
     public PerfSize? Web { get; private set; }
@@ -85,7 +88,7 @@ public sealed class PerformanceModel : PageModel
             Follow = unread;
             try { Follow = StartFollow.From(UpdaterJob, Asked, await _jobs.ExecutionsAsync(UpdaterJob, 15, ct), DateTimeOffset.UtcNow); }
             catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the updater's runs could not be read after a start was asked for"); }
-            if (Follow?.State == StartFollow.Waiting) Response.Headers["Refresh"] = StartFollow.RefreshSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (Follow?.LooksAgainAfter is { } again) Response.Headers["Refresh"] = again.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         Prices = PerfPrices.Shipped();
         try { Data = await _store.ReadAsync(ct); }
@@ -100,6 +103,7 @@ public sealed class PerformanceModel : PageModel
         {
             var rr = await _reports.ReadAsync(null, ct);
             ReportsKnown = rr.HasTable;
+            AnyReport = rr.Rows.Count > 0;
             Incomplete = rr.Rows.Where(r => r.NotComplete).ToList();
             HeldReports = rr.Rows.Where(r => r.Held).ToList();
         }
@@ -223,7 +227,8 @@ public sealed class PerformanceModel : PageModel
             return Refused(audit, "Only a SuperAdmin starts the updater. The size asked for is applied at the next update.");
         try
         {
-            var exec = await _jobs.StartAsync(UpdaterJob, ct);
+            var (exec, not) = await _underWay.StartOnceAsync(_jobs, UpdaterJob, ct);
+            if (not is not null) return Toast(true, "The updater was " + not + ". The size asked for is applied at its next run at the latest.");
             if (QueuedStartJobsClient.IsRequested(exec))
             {
                 TempData["toast"] = "The updater was asked to start. It applies the sizes asked for; this page shows them as applied once it is done.";

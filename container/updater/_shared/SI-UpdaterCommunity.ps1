@@ -183,7 +183,7 @@ function Request-SIUpdaterCommunityCode {
     try {
         if (-not (Get-Command -Name Test-SICommunityChannelEntry -ErrorAction SilentlyContinue)) {
             $root = Find-SIUpdaterCommunityRoot
-            if (-not $root) { return (& $res 'refused' 'this updater image does not carry the release checks (engine/_shared/SI-CommunityUpdate.ps1) -- re-run setup/Install-SIUpdaterJob.ps1 to rebuild it') }
+            if (-not $root) { return (& $res 'refused' 'this updater image does not carry the release checks (engine/_shared/SI-CommunityUpdate.ps1) -- run the install command of SecurityInsight again, or ask Invardia support') }
             . ([IO.Path]::Combine($root, 'engine', '_shared', 'SI-CommunityUpdate.ps1'))
         }
         $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim() } else { $script:SIUpdaterCommunityBaseUrl }
@@ -237,7 +237,11 @@ function Save-SIUpdaterCommunityRelease {
         -Seams: Download { param($Url, $OutFile) } (an @{ Status } answer or a throw; default Invoke-SIInvardiaUpdateDownload).
     #>
     param([Parameter(Mandatory)]$Result, [Parameter(Mandatory)][string]$Work, [System.Collections.IDictionary]$Seams = @{}, [int]$Ring = 0)
-    $no = { param($why) [pscustomobject]@{ Ok = $false; Reason = $why; Root = ''; Commit = ''; Version = '' } }
+    $zip = ''; $out = ''
+    # refused = nothing of it stays: the zip and what was unpacked go
+    $no = { param($why)
+        foreach ($p in $zip, $out) { if ($p -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
+        [pscustomobject]@{ Ok = $false; Reason = $why; Root = ''; Commit = ''; Version = '' } }
     try {
         if (-not $Result -or -not $Result.Manifest) { return (& $no 'there is no verified manifest to download') }
         $m = $Result.Manifest
@@ -251,7 +255,8 @@ function Save-SIUpdaterCommunityRelease {
         if (-not (Test-Path -LiteralPath $zip)) { return (& $no 'the download did not complete') }
         $a = Test-InvardiaArchiveFile -Path $zip -ExpectedSha256 ([string]$m.sha256) -ExpectedSize ([long]$m.size)
         if (-not $a.ok) { return (& $no ([string]$a.reason)) }
-        $payload = Expand-SICommunityArchive -ZipPath $zip -Destination (Join-Path $Work ('p-' + [guid]::NewGuid().ToString('N').Substring(0, 6)))
+        $out = Join-Path $Work ('p-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $payload = Expand-SICommunityArchive -ZipPath $zip -Destination $out
         $pv = Get-SICommunityRunningVersion -Root $payload
         if ($pv -ne [string]$m.version) { return (& $no ("the archive says it is {0}, the signed manifest names {1}" -f $pv, $m.version)) }
         foreach ($c in @($script:SICommunityUpdateClientFiles) + @($script:SIUpdaterCommunityRequiredFiles)) {

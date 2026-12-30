@@ -79,7 +79,7 @@ else
                     <p><strong>@a.Title</strong> · asked by @a.RequestedBy @Fmt.Time(a.RequestedUtc) · <span class="badge @(a.State == "pending" ? "warn" : a.State == "approved" ? "ok" : "info")">@(a.IsOpen(now) ? "waiting" : a.State)</span></p>
                     @if (!string.IsNullOrEmpty(a.Reason)) { <p class="hint">Why: @a.Reason</p> }
                     @if (!string.IsNullOrEmpty(a.OutcomeText)) { <p class="hint">@a.OutcomeText</p> }
-                    @if (Model.MayRestore && a.MayDecide(Model.Me, now))
+                    @if (Model.MayRestore && a.MayDecide(User, now))
                     {
                         <form method="post" asp-page-handler="Decide" class="inline-form" data-decide-form>
                             <input type="hidden" name="ApprovalId" value="@a.Id" />
@@ -89,7 +89,7 @@ else
                             <button type="submit" name="Approve" value="false" class="secondary">Reject</button>
                         </form>
                     }
-                    else if (a.IsOpen(now) && string.Equals(a.RequestedBy, Model.Me, StringComparison.OrdinalIgnoreCase))
+                    else if (a.IsOpen(now) && a.Asker(User) == SI.Management.Web.Auth.PersonMatch.Same)
                     {
                         <p class="hint" data-own-request>You asked for this -- another SuperAdmin approves or rejects it.</p>
                     }

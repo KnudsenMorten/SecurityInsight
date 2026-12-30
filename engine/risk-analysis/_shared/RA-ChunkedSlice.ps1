@@ -666,6 +666,7 @@ function Complete-RAChunkSlice {
         Add-RAStreamColumns -Stream $Stream -Columns (Get-RAOutputColumns -Columns @($DesiredColumns))
         $p = @{ CollectionTime = $Stream.TimeText; CollectionId = [string]$Stream.CollectionId; Report = [string]$r.Ordinal; Bucket = $label; RunKey = $Stream.RunKey }
         $delSw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($r.Account) { $r.Account.Remove('toolong:' + $label) }   # written anew: counted anew (Write-RAStreamRows)
         $removed = Invoke-RAStreamSql -Stream $Stream -Sql (Get-RAStreamDeleteBucketSql -Grain $Stream.Grain) -Params $p
         Add-RAStreamTime -Stream $Stream -Phase 'delete' -Seconds $delSw.Elapsed.TotalSeconds
         if ($delSw.Elapsed.TotalSeconds -ge 5) {
@@ -687,7 +688,7 @@ function Complete-RAChunkSlice {
                 $Chunk.Recs[$i] = $null
             }
             $chunkRef = [ref]$Stream.Chunk
-            $written = [long](Write-RAStreamLoadRows -Stream $Stream -Sql $sql -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunkRef -What $what)
+            $written = [long](Write-RAStreamLoadRows -Stream $Stream -Sql $sql -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunkRef -What $what -Bucket $label)
             $Stream.Chunk = $chunkRef.Value
             $items = $null
         } else {
@@ -774,7 +775,7 @@ function Write-RAChunkStagedRows {
         $slot = $null
         if ($items.Count -gt 0) {
             $chunkRef = [ref]$Stream.Chunk
-            $written += [long](Write-RAStreamLoadRows -Stream $Stream -Sql $Sql -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunkRef -What $What)
+            $written += [long](Write-RAStreamLoadRows -Stream $Stream -Sql $Sql -Items $items -Params @{ CollectionId = [string]$Stream.CollectionId } -ChunkChars $chunkRef -What $What -Bucket $Label)
             $Stream.Chunk = $chunkRef.Value
         }
         $items = $null

@@ -9,12 +9,10 @@ namespace SI.Management.Mcp;
 
 public static class McpRoles
 {
-    public const string Admin = "Admin";
-    public const string Viewer = "Viewer";
-    // #253: the web app's top role; SuperAdmin includes everything Admin can do. "Reader" is accepted like "Viewer".
-    public const string SuperAdmin = "SuperAdmin";
-    public const string Reader = "Reader";
+    /// The endpoint: a person's access token for this server. Which role the person has is this install's access table's word.
     public const string ReaderPolicy = "EstateReader";
+    /// settings_read: Admin or SuperAdmin in this install's access table.
+    public const string SettingsPolicy = "SettingsReader";
 }
 
 /// The MCP face of the curated toolbox. Every tool is read-only and returns JSON:
@@ -69,9 +67,9 @@ public sealed class EstateMcpTools(EstateToolbox toolbox, IHttpContextAccessor h
         CancellationToken ct = default)
         => Run(EstateToolbox.RunHealth, new { days }, ct);
 
-    [Authorize(Roles = McpRoles.Admin)]
+    [Authorize(Policy = McpRoles.SettingsPolicy)]
     [McpServerTool(Name = EstateToolbox.SettingsRead, ReadOnly = true, Idempotent = true, Destructive = false, OpenWorld = false)]
-    [Description("Admin only. Current non-secret settings and their change history. Returns the data and the queries it ran." + Untrusted)]
+    [Description("Admin and SuperAdmin only. Current non-secret settings and their change history. Returns the data and the queries it ran." + Untrusted)]
     public Task<string> SettingsRead(
         [Description("One setting name (letters, digits, _); omit for all.")] string? name = null,
         [Description("History days back, 1-365 (default 90).")] int days = EstateToolbox.DefaultDays,

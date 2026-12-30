@@ -249,11 +249,13 @@ function New-SIAzureChildSummary {
 }
 
 function Get-SIAzureEgArmId {
-    <# PURE. The Azure resource id an Exposure Graph node names (EntityIds: { type AzureResourceId; id }), lower case; ''. #>
+    <# PURE. The Azure resource id an Exposure Graph node names (EntityIds: { type AzureResourceId; id }), lower case; ''.
+       The hunting API hands EntityIds back as an array of JSON TEXT, one string per id: each is read. #>
     param($Node)
     $e = Get-SIItemValue $Node 'EntityIds'
     if ($e -is [string]) { $s = $e.Trim(); if ($s.StartsWith('[') -or $s.StartsWith('{')) { try { $e = $s | ConvertFrom-Json } catch { $e = $null } } }
     foreach ($x in @($e)) {
+        if ($x -is [string]) { $s = $x.Trim(); $x = $null; if ($s.StartsWith('{')) { try { $x = $s | ConvertFrom-Json } catch { $x = $null } } }
         if ($null -eq $x) { continue }
         if ([string](Get-SIItemValue $x 'type') -eq 'AzureResourceId') { $id = ([string](Get-SIItemValue $x 'id')).Trim(); if ($id) { return $id.ToLowerInvariant() } }
     }

@@ -231,14 +231,24 @@ function Test-SIInstallNameValue {
     [bool]("$Value".Trim() -match '^[A-Za-z0-9][A-Za-z0-9._-]{1,89}$')
 }
 
+function Test-SIInstallNotUpdaterJob {
+    <# PURE. Is -Name one of the jobs beside the updater that run the updater's code or start it (the 15-minute check, the shared
+       image update, the wake receiver)? Such a job is never the updater, whatever a record or a variable says. #>
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    "$Name".Trim() -in 'caj-si-image-check', 'caj-si-image-update', 'caj-si-updater-wake'
+}
+
 function Get-SIInstallNameProp {
-    <# PURE. One role's value from a record (a hashtable, a parsed JSON object or a JSON string); '' when it has none. #>
+    <# PURE. One role's value from a record (a hashtable, a parsed JSON object or a JSON string); '' when it has none. A record that
+       names the 15-minute check as the updater (the check wrote itself down where none was recorded) names no updater: every reader
+       then takes the updater's own name, and the next update writes the right one. #>
     param([AllowNull()]$Record, [Parameter(Mandatory)][string]$Role)
     if ($null -eq $Record) { return '' }
     if ($Record -is [string]) { $Record = ConvertFrom-SIInstallNamesValue -Value $Record; if ($null -eq $Record) { return '' } }
-    if ($Record -is [System.Collections.IDictionary]) { if ($Record.Contains($Role)) { return "$($Record[$Role])".Trim() } else { return '' } }
-    if ($Record.PSObject.Properties[$Role]) { return "$($Record.$Role)".Trim() }
-    ''
+    $v = if ($Record -is [System.Collections.IDictionary]) { if ($Record.Contains($Role)) { "$($Record[$Role])".Trim() } else { '' } }
+         elseif ($Record.PSObject.Properties[$Role]) { "$($Record.$Role)".Trim() } else { '' }
+    if ($Role -eq 'updater' -and (Test-SIInstallNotUpdaterJob $v)) { return '' }
+    $v
 }
 
 function ConvertFrom-SIInstallNamesValue {
@@ -504,6 +514,14 @@ function Get-SIInstallTopology {
         return ''
     }
     $v
+}
+
+function Get-SIHeartbeatArmScope {
+    <# The install's subscription and resource group (the jobs, the Pro database): the install record (DATA-SI3-043), else the run's
+       settings. @{ Sub; Rg } -- '' when not known. #>
+    $sub = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsSubscriptionId }), [string]$global:SI_AzSubscriptionId) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    $rg = @([string]$(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key jobsResourceGroup }), [string]$global:SI_Bootstrap_ResourceGroupName) | Where-Object { "$_".Trim() } | Select-Object -First 1
+    [pscustomobject]@{ Sub = "$sub".Trim(); Rg = "$rg".Trim() }
 }
 
 function Get-SIInstallTopologyNamesFrom {

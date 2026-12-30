@@ -79,7 +79,7 @@ function Get-SIRunFailureClasses {
     if ([string]::IsNullOrWhiteSpace($Message)) { return @() }
     foreach ($part in ([regex]::Split([string]$Message, '\s\|\s|\r?\n'))) {
         $p = "$part".Trim()
-        if (-not $p -or $p -match '^not-read:') { continue }   # said on the run, never a failure of it
+        if (-not $p -or $p -match '^(not-read|app-permissions-held|app-permissions-shown|shodan-not-asked):') { continue }   # said on the run, never a failure of it
         $c = Get-SIErrorClass -Message $p
         $out.Add($c)
         if ((Get-SIThrottleRule).Classes -contains $c -and $p -match (Get-SIThrottleRule).AccessRegex) { $out.Add('access-refused') }

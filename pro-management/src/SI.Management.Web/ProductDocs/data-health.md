@@ -30,6 +30,10 @@ newest collection is not asked about. What differs only because the source chang
 vulnerability fixed since) is counted and shown separately, never against the margin. A source that could not be read
 in full counts as *not checked*, never as healthy.
 
+**Defender for Cloud is optional per subscription.** A subscription without it counts as a complete answer with no
+findings and never makes your data unhealthy. Findings reported there earlier are kept as not known. They are never
+closed as fixed, and they go on when Defender for Cloud answers again.
+
 **The margin.** A source or report is *anomalous* when more records differ than its margin allows:
 `allowed = max(minimum, floor(checked x percent / 100))`, with a minimum of 5. When the sample covers every record of a
 source, missing and differing records are judged together. For a larger source, the missing records are judged against

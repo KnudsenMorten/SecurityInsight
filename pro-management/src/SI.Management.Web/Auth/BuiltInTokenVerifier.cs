@@ -18,6 +18,7 @@ namespace SI.Management.Web.Auth;
 ///   * it is within its lifetime, strictly (framework AUTH-MODERN-1): Microsoft's library checks exp and nbf with a
 ///     <see cref="ClockSkew"/> of five minutes -- an expired token is refused, however recently it was issued. The page keeps
 ///     the token fresh itself through the platform's /.auth/refresh (wwwroot/js/auth-refresh.js: before exp and once on a 401);
+///   * it is what its place says: an ID token names no scope and no calling application, an access token has a delegated scope;
 ///   * it is a person's: an application's own token (idtyp = app, or an access token without a delegated scope that names a
 ///     calling application) is refused.
 /// Never throws: the identity, or null with why.
@@ -55,6 +56,13 @@ public sealed class BuiltInTokenVerifier
 
     public string? TenantId => _tenant;
 
+    /// Why a good token of the tenant for this app is still no sign-in in the place of the ID token.
+    public const string NotAnIdToken = "an access token is not an ID token";
+    /// Why no token can be checked now: it says nothing about the person or the token.
+    public const string KeysNotRead = "the tenant's signing keys could not be read";
+    /// Why a token that Microsoft's library let through is refused all the same.
+    public const string NotThisTenant = "the token is not of this tenant";
+
     /// <summary>
     /// The verified identity of one token (its own claims, short types), or null with why. <paramref name="accessToken"/>:
     /// the token came as the platform's access token (the calling-application rule applies to it).
@@ -67,18 +75,23 @@ public sealed class BuiltInTokenVerifier
         try
         {
             var keys = await KeysAsync(refresh: false, ct);
-            if (keys is null) return (null, "the tenant's signing keys could not be read");
+            if (keys is null) return (null, KeysNotRead);
             var result = await _handler.ValidateTokenAsync(token, Parameters(keys));
             if (!result.IsValid && _metadata is not null && result.Exception is SecurityTokenSignatureKeyNotFoundException or SecurityTokenInvalidSignatureException)
             {
                 // the keys roll: read the configuration again once (the manager limits how often)
                 keys = await KeysAsync(refresh: true, ct);
-                if (keys is not null) result = await _handler.ValidateTokenAsync(token, Parameters(keys));
+                if (keys is null) return (null, KeysNotRead);
+                result = await _handler.ValidateTokenAsync(token, Parameters(keys));
             }
             if (!result.IsValid || result.SecurityToken is not JsonWebToken jwt) return (null, "the token is not valid: " + Reason(result.Exception));
-            if (!string.Equals(Claim(jwt, "tid"), _tenant, StringComparison.OrdinalIgnoreCase)) return (null, "the token is not of this tenant");
+            if (!string.Equals(Claim(jwt, "tid"), _tenant, StringComparison.OrdinalIgnoreCase)) return (null, NotThisTenant);
             var claims = jwt.Claims.ToList();
             if (string.Equals(Claim(jwt, "idtyp"), "app", StringComparison.OrdinalIgnoreCase)) return (null, "an application's token is not a signed-in person");
+            // ... and the other way round: what Microsoft gave out for a program or for calling the app names the program that asked
+            // (azp / appid) or a scope (scp); the ID token of a person's sign-in never does. The same rule as for the evidence of a
+            // change (SqlSignedRequestWriter), which takes only such a token
+            if (!accessToken && !SI.Management.Web.Audit.SqlSignedRequestWriter.IsIdTokenShaped(token)) return (null, NotAnIdToken);
             if (accessToken && Claim(jwt, "scp") is null && (Claim(jwt, "azp") is not null || Claim(jwt, "appid") is not null))
                 return (null, "an application's token is not a signed-in person");
             // SECURITY-BASELINE-1 v2 point 2: an ID token never counts as the access token -- a person's access token carries

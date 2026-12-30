@@ -140,6 +140,15 @@ public sealed class GuardsModel : PageModel
         [GuardSwitches.Master, "SI_VulnSync_MaxClosePercent", "SI_AssetProperties_ChangeGuardPercent", "SI_GuardMail_Enabled", "SI_GuardMail_To"];
     public IReadOnlyDictionary<string, SettingField> ControlFields { get; private set; } = new Dictionary<string, SettingField>();
     public SettingField? Field(string name) => ControlFields.TryGetValue(name, out var f) ? f : null;
+    /// The checks that use a limit. The limit is watched while one of them is on; with all of them off the page says so.
+    private static readonly IReadOnlyDictionary<string, string[]> LimitChecks = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["SI_VulnSync_MaxClosePercent"] = ["vuln.connector.close-ceiling"],
+        ["SI_AssetProperties_ChangeGuardPercent"] = ["asset.properties.collection-change", "cmdb.handoff.mass-change"],
+    };
+    private IReadOnlySet<string> _limitsOff = new HashSet<string>();
+    /// Nobody watches this limit: every check that uses it is switched off (or all checks are).
+    public bool LimitIsOff(string setting) => _limitsOff.Contains(setting);
     /// Whether the safety checks are on (SI_Guards_Enabled).
     public bool MasterOn { get; private set; } = true;
     /// Changing the safety checks is a SuperAdmin's (everyone who may open the page sees the state).
@@ -156,11 +165,16 @@ public sealed class GuardsModel : PageModel
             foreach (var n in ControlSettings)
                 if (_settingsCatalog.Find(n) is { } s) d[n] = SettingsLayout.Field(s, all[s.Name].ToList(), _settingsCatalog, all);
             ControlFields = d;
+            AsksSecondYes = TempData["guards-second-yes"] is "1";
+            _limitsOff = LimitChecks.Where(l => l.Value.All(id => !GuardSwitches.IsOn(rows, id))).Select(l => l.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // the master alone: IsOn over its row only, for an id no guard has (so only the master can turn it off)
             MasterOn = GuardSwitches.IsOn(rows.Where(r => r.Name.Equals(GuardSwitches.Master, StringComparison.OrdinalIgnoreCase)).ToList(), "master.only.switch");
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "the guard settings could not be read for Control"); }
     }
+
+    /// The save before this page asked for the second yes to switch all checks off: the page shows the question (read once).
+    public bool AsksSecondYes { get; private set; }
 
     /// Control: the switch, the two limits and the mail, saved through the ONE settings save (SettingsSaver: validation, the
     /// version check, the change log; before / after on this request's audit row). SuperAdmin only.
@@ -175,7 +189,9 @@ public sealed class GuardsModel : PageModel
             var names = ControlSettings.Where(n => _settingsCatalog?.Find(n) is not null).ToList();
             var r = await _saver.SaveAsync(Request.Form, names, User, "/Admin/Guards/control", ct);
             _cache?.Remove("si-guard-switches");
-            TempData["toast"] = r.Ok ? (r.Saved == 0 ? "Nothing changed." : r.Message) : r.Message;
+            var asks = r.Errors.TryGetValue(GuardSwitches.Master, out var why) && why == SettingsSaver.AsksSecondYes;
+            if (asks) TempData["guards-second-yes"] = "1";
+            TempData["toast"] = asks ? "Nothing was saved: switching every safety check off needs a second yes, under Control." : r.Ok && r.Saved == 0 ? "Nothing changed." : r.Message;
             TempData["toastKind"] = r.Ok ? "ok" : "error";
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -259,7 +275,25 @@ public sealed class GuardsModel : PageModel
     }
 
     public static readonly (string Value, string Label)[] Windows = [("1", "Last day"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("90", "Last 90 days"), ("all", "All time")];
-    public static readonly IReadOnlyList<string> MailStates = ["sent", "deduped", "pending", "off", "no-recipients", "no-relay", "failed", "accepted", "not-true", "not-checked"];
+    public static readonly IReadOnlyList<string> MailStates = ["sent", "deduped", "pending", "off", "no-recipients", "no-relay", "failed", "accepted", "not-true", "not-checked",
+        "refused", "again", "not-known", "too-old", "given-up"];
+
+    /// What happened to the mail of an alarm, in plain words (the value itself is what the filter uses).
+    public static string MailWords(string? state) => state switch
+    {
+        "no-recipients" => "not sent: no SuperAdmin has a mail address. Add one on Configuration > Access",
+        "refused" => "sent, but one address refused it. It is tried again for that address",
+        "again" or "sending-again" => "not known if it arrived. It is sent once more, marked that it may come twice",
+        "sending" => "being sent",
+        "not-known" => "not known if it arrived: the mail server did not answer, twice",
+        "too-old" => "not sent: older than 7 days when mail could be sent again",
+        "given-up" => "given up: it was tried again and again, and somebody it was for did not get it",
+        "failed" => "not sent yet: it is tried again until the alarm is 7 days old",
+        "no-relay" => "not sent: mail is not set up completely. See Settings > E-mail",
+        _ => state ?? "",
+    };
+    /// Somebody did not get it, or nobody knows: shown in red.
+    public static bool MailLost(string? state) => state is "no-recipients" or "given-up" or "too-old" or "failed" or "no-relay" or "not-known";
 
     /// framework MAIL-TRUE-BEFORE-SENT-1: the two mail states of an alarm read again right before it was sent, in plain words
     /// (the value stays what the filter sends); every other choice is shown as it is.
@@ -267,6 +301,7 @@ public sealed class GuardsModel : PageModel
     {
         "not-true" => "not-true (no longer true when checked again - not sent)",
         "not-checked" => "not-checked (could not be checked again - not sent, our team looks at it)",
+        "refused" or "again" or "not-known" or "too-old" or "given-up" or "no-recipients" or "failed" or "no-relay" => value + " (" + MailWords(value) + ")",
         _ => value,
     } : value;
     public static readonly IReadOnlyList<string> TelemetryStates = ["sent", "pending", "off", "halted", "failed", "no-install-id", "test-session", "accepted"];
@@ -400,7 +435,8 @@ public sealed class GuardsModel : PageModel
             await _attribution.RecordAsync(SI.Management.Web.Audit.ChangeAttribution.CorrelationId(),
                 [new SI.Management.Web.Audit.AttributionEntry(rel.IsCollection ? rel.RunId : "release/" + rel.RunId, by, SI.Management.Web.Audit.AttributionKinds.Release, SI.Management.Web.Audit.AttributionOps.Approve) { Title = what, ApprovedBy = approvedBy }], ct);
         string started;
-        if (_jobs is { IsConfigured: true })
+        if (rel.Job.Length == 0) started = " Run the import before then, or it has to be released again.";
+        else if (_jobs is { IsConfigured: true })
         {
             var env = rel.IsCollection ? new Dictionary<string, string>() : new Dictionary<string, string> { ["SI_VulnSync_ReleaseRunId"] = rel.RunId, ["SI_VulnSync_ReleasedBy"] = by };
             try { started = " " + rel.Job + " was started to apply it now (" + await _jobs.StartWithEnvAsync(rel.Job, env, ct) + ")."; }
@@ -419,7 +455,7 @@ public sealed class GuardsModel : PageModel
         if (_approvals is null) throw new InvalidOperationException("this installation cannot record approvals");
         var payload = new System.Text.Json.Nodes.JsonObject { ["releaseId"] = rel.Id, ["planHash"] = rel.PlanHash, ["hours"] = hours, ["scope"] = scope };
         var title = "Release: " + GuardReleaseText.Sentence(rel);
-        var id = await _approvals.RequestAsync(SI.Management.Web.ChangeJournal.ConfigApproval.GuardRelease, title, payload.ToJsonString(), why, Me, SI.Management.Web.Audit.AuditScope.Current?.CorrelationId, ct);
+        var id = await _approvals.RequestAsync(SI.Management.Web.ChangeJournal.ConfigApproval.GuardRelease, title, payload.ToJsonString(), why, User, SI.Management.Web.Audit.AuditScope.Current?.CorrelationId, ct);
         if (SI.Management.Web.Audit.AuditScope.Current is { } a)
         {
             a.Action = "config.approval.request";
@@ -470,10 +506,10 @@ public sealed class GuardsModel : PageModel
             var req = await _approvals.FindAsync(ApprovalId, ct) ?? throw new ArgumentException("that request does not exist");
             if (SI.Management.Web.Audit.AuditScope.Current is { } a0) { a0.Target = "/Admin/Guards/approval/" + req.Id.ToString(CultureInfo.InvariantCulture); a0.Reason = Reason; a0.AfterJson = System.Text.Json.JsonSerializer.Serialize(new { approve = Approve, kind = req.Kind, requestedBy = req.RequestedBy }); }
             if (req.Kind != SI.Management.Web.ChangeJournal.ConfigApproval.GuardRelease) throw new ArgumentException("that request is not a guard release");
-            if (!req.MayDecide(Me, DateTime.UtcNow)) throw new ArgumentException(string.Equals(req.RequestedBy, Me, StringComparison.OrdinalIgnoreCase) ? "you asked for it -- another SuperAdmin decides" : "it is no longer waiting (decided or expired)");
+            if (req.WhyNot(User, Approve, DateTime.UtcNow) is { } whyNot) throw new ArgumentException(whyNot);
             var p = System.Text.Json.Nodes.JsonNode.Parse(req.PayloadJson) as System.Text.Json.Nodes.JsonObject ?? throw new ArgumentException("the request cannot be read");
             var rel = await _releases.FindAsync(p["releaseId"]?.GetValue<long>() ?? 0, ct) ?? throw new ArgumentException("the held set no longer exists");
-            if (!await _approvals.DecideAsync(req.Id, Approve, Me, string.IsNullOrWhiteSpace(Reason) ? null : Reason.Trim(), ct)) throw new InvalidOperationException("it was decided or expired in the meantime");
+            if (!await _approvals.DecideAsync(req.Id, Approve, User, string.IsNullOrWhiteSpace(Reason) ? null : Reason.Trim(), ct)) throw new InvalidOperationException("it was decided or expired in the meantime");
             if (!Approve)
             {
                 await _approvals.SetOutcomeAsync(req.Id, "rejected", "rejected by " + Me, ct);

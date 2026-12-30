@@ -222,7 +222,9 @@ INSERT #i (CiId, IdType, IdValue)
 SELECT DISTINCT y.CiId, N'Record', LEFT(l.Provider + N':' + l.NativeId, 450)
 FROM sidata.CiLink l
 JOIN #c x ON x.CiId = l.CiId
-JOIN sidata.CiRecord r ON r.RecordKey = l.Provider + N':' + l.NativeId
+CROSS APPLY (VALUES (l.Provider + N':' + l.NativeId),   -- or the fingerprint of an id that is too long (SI-RecordSql.ps1 Get-SIRecordStoredKey)
+                    (CASE WHEN LEN(l.NativeId) > 128 THEN l.Provider + N':sha256:' + LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST(LOWER(LTRIM(RTRIM(l.NativeId))) AS NVARCHAR(4000))), 2)) END)) rk (K)
+JOIN sidata.CiRecord r ON r.RecordKey = rk.K
 JOIN #c o ON o.CiId = r.CiId
 CROSS APPLY (VALUES (l.CiId), (r.CiId)) y(CiId)
 WHERE r.CiId <> l.CiId AND l.Provider NOT IN (N'cmdb', N'servicenow') AND ISNULL(l.RecordType, N'') <> N'child_resource';

@@ -22,17 +22,41 @@ public static class CollectionViewSql
     public static string RatingRank(string col) =>
         $"CASE {col} WHEN N'Critical' THEN 0 WHEN N'High' THEN 1 WHEN N'Moderate' THEN 2 WHEN N'Low' THEN 3 ELSE 4 END";
 
+    /// A CVSS band ("Critical (9.0-10)" ... "None (0)") as a rank, the highest band first.
+    public static string CvssBandRank(string col) =>
+        $"CASE LEFT({col}, 4) WHEN N'Crit' THEN 0 WHEN N'High' THEN 1 WHEN N'Medi' THEN 2 WHEN N'Low ' THEN 3 WHEN N'None' THEN 4 ELSE 5 END";
+
+    /// The severity rank of a column that can be empty (a finding that is not in this run): no severity stays last in both directions.
+    private static string SeverityRankOrNull(string col) => $"NULLIF({SeverityRank(col)}, {SeverityOrder.None})";
+
     private static readonly string TierSort = "CASE WHEN g.[Tier] = N'Unclassified' THEN 9 ELSE TRY_CONVERT(int, g.[Tier]) END";
 
     // ---- the collections a view can open --------------------------------------------------------------------------
 
+    /// One collection's departments as one text ("" = never written): when they were written and by which policy, when the
+    /// aggregates without the accepted findings followed, and the last merge that moved findings to another CI (and so to
+    /// that CI's department) without writing the whole collection again (sidata.ViewState 'departments-moved', written by the
+    /// data sync's department step). Part of <see cref="ViewCollection.Version"/>.
+    public const string DepartmentsMark = """
+CASE WHEN x.ResolvedAt IS NULL THEN N'' ELSE CONCAT(CONVERT(nvarchar(30), x.ResolvedAt, 126), N'!', x.ResolvedVersion, N'!', CONVERT(nvarchar(30), x.ExemptedDerivedAt, 126), N'!',
+               (SELECT TOP (1) dv.Value FROM sidata.ViewState AS dv WHERE dv.Name = N'departments-moved')) END
+""";
+
+    /// ONE short text that moves whenever any collection's departments are written: read before every answer from a kept one.
+    public const string DepartmentsNow = """
+SELECT CONCAT(CONVERT(nvarchar(30), MAX(x.ResolvedAt), 126), N'!', CHECKSUM_AGG(BINARY_CHECKSUM(x.CollectionId, x.ResolvedAt, x.ResolvedVersion)), N'!',
+              (SELECT TOP (1) dv.Value FROM sidata.ViewState AS dv WHERE dv.Name = N'departments-moved')) AS DepartmentsNow
+FROM sidata.Collection AS x WHERE x.ResolvedAt IS NOT NULL;
+""";
+
     /// Complete Detailed collections, newest first, with when the views' aggregates were computed (DerivedAt) and the
     /// next collection's time (the end of "what happened with this collection").
-    public const string Collections = """
+    public const string Collections = $"""
 SELECT TOP (@Top) CONVERT(nvarchar(64), col.CollectionId) AS CollectionId, col.CollectionTime, col.Kind, col.[Rows] AS RowTotal,
-       col.DerivedAt, col.NextTime, col.RiskPartsAt
+       col.DerivedAt, col.NextTime, col.RiskPartsAt, col.DepartmentsMark
 FROM (
     SELECT x.CollectionId, x.CollectionTime, x.Kind, x.[Rows], x.DerivedAt, x.RiskPartsAt,
+           {DepartmentsMark} AS DepartmentsMark,
            LEAD(x.CollectionTime) OVER (ORDER BY x.CollectionTime) AS NextTime
     FROM sidata.Collection AS x
     WHERE x.Status = N'Complete' AND x.Kind = N'Detailed' AND x.RetiredAt IS NULL
@@ -52,9 +76,10 @@ ORDER BY col.CollectionTime DESC;
     /// ONE TRUSTED RUN (owner 2026-10-19): never past the published run -- its collection is the newest a view opens.
     public const string CollectionsReady = $"""
 SELECT TOP (@Top) CONVERT(nvarchar(64), col.CollectionId) AS CollectionId, col.CollectionTime, col.Kind, col.[Rows] AS RowTotal,
-       col.DerivedAt, col.NextTime, col.RiskPartsAt
+       col.DerivedAt, col.NextTime, col.RiskPartsAt, col.DepartmentsMark
 FROM (
     SELECT x.CollectionId, x.CollectionTime, x.Kind, x.[Rows], x.DerivedAt, x.RiskPartsAt,
+           {DepartmentsMark} AS DepartmentsMark,
            LEAD(x.CollectionTime) OVER (ORDER BY x.CollectionTime) AS NextTime
     FROM sidata.Collection AS x
     WHERE x.Status = N'Complete' AND x.Kind = N'Detailed' AND x.RetiredAt IS NULL
@@ -735,7 +760,7 @@ WHERE e.[At] >= @From AND e.[At] < @To AND e.Action <> N'Seen'
         new("Action", "Change", Filter: GridFilter.Values),
         new("Cve", "CVE", Filter: GridFilter.Contains, Search: true),
         new("AssetName", "Asset", Filter: GridFilter.Contains, Search: true),
-        new("Severity", "Severity", Filter: GridFilter.Values),
+        new("Severity", "Severity", Filter: GridFilter.Values, SortSql: SeverityRankOrNull("g.[Severity]")),
         new("FromState", "From"),
         new("ToState", "To"),
         new("Reason", "Reason", Filter: GridFilter.Contains, Search: true),
@@ -826,8 +851,8 @@ LEFT JOIN kbasset AS kba ON kba.AssetKey = ka.AssetKey
         new("Issue", "Issue", Filter: GridFilter.Contains, Search: true),
         new("Title", "Finding", Filter: GridFilter.Contains, Search: true),
         new("ReportName", "Report", Filter: GridFilter.Values),
-        new("SeverityBefore", "Severity before"),
-        new("SeverityAfter", "Severity after", Filter: GridFilter.Values),
+        new("SeverityBefore", "Severity before", SortSql: SeverityRankOrNull("g.[SeverityBefore]")),
+        new("SeverityAfter", "Severity after", Filter: GridFilter.Values, SortSql: SeverityRankOrNull("g.[SeverityAfter]")),
         new("RiskBefore", "Risk before", GridType.Number),
         new("RiskAfter", "Risk after", GridType.Number, GridFilter.Range),
         new("RiskDelta", "Risk change", GridType.Number, GridFilter.Range),
@@ -1068,11 +1093,11 @@ WHERE ai.AssetKey = @AssetKey
 ORDER BY ai.IdentifierType, ai.IdentifierValue;
 """;
 
-    public const string AssetRecommendations = """
+    public static readonly string AssetRecommendations = $"""
 SELECT TOP (200) r.RecommendationId, r.Name, r.Severity
 FROM sidata.Recommendation AS r
 WHERE r.CollectionId = TRY_CONVERT(int, @CollectionId) AND r.AssetKey = @AssetKey
-ORDER BY r.Severity, r.Name;
+ORDER BY {SeverityRank("r.Severity")}, r.Name;
 """;
 
     /// The CI's findings per collection (newest 30): its history -- never past the published run.

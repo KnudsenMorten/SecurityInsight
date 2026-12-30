@@ -200,6 +200,7 @@ function save(form, submitter) {
     return;
   }
   var body = new FormData(form);
+  risky.forEach(function (r) { body.append("confirm:" + r.name, "yes"); });   // the second yes, for the server
   if (submitter && submitter.name) { body.append(submitter.name, submitter.value); }
   var buttons = form.querySelectorAll("button[type=submit]");
   buttons.forEach(function (b) { b.disabled = true; });
@@ -229,9 +230,11 @@ function save(form, submitter) {
     .then(function () { buttons.forEach(function (b) { b.disabled = false; }); });
 }
 
+/// The switch of a field: on a Settings card / Get Started, or on a line of the Guards page.
+var SWITCH = ".set-switch input[type=checkbox], .set-line > label > input[type=checkbox][name^='v:']";
 /// The value a field is about to save, as text: "true"/"false" for a switch, else the control's value.
 function nextValue(fld) {
-  var cb = fld.querySelector(".set-switch input[type=checkbox]");
+  var cb = fld.querySelector(SWITCH);
   if (cb) { return cb.checked ? "true" : "false"; }
   var c = fld.querySelector("select[name^='v:'], input[type=number][name^='v:'], input[type=text][name^='v:']");
   return c ? String(c.value || "").trim() : null;
@@ -240,7 +243,7 @@ function nextValue(fld) {
 /// The value the field showed when the page was drawn (or last saved): the control's own default state -- so an
 /// untouched field never asks, whatever text the row holds.
 function shownValue(fld) {
-  var cb = fld.querySelector(".set-switch input[type=checkbox]");
+  var cb = fld.querySelector(SWITCH);
   if (cb) { return cb.defaultChecked ? "true" : "false"; }
   var sel = fld.querySelector("select[name^='v:']");
   if (sel) { var o = Array.prototype.find.call(sel.options, function (x) { return x.defaultSelected; }); return o ? o.value : ""; }
@@ -250,7 +253,7 @@ function shownValue(fld) {
 
 /// After a save the shown value is the saved one.
 function markShown(fld) {
-  var cb = fld.querySelector(".set-switch input[type=checkbox]");
+  var cb = fld.querySelector(SWITCH);
   if (cb) { cb.defaultChecked = cb.checked; return; }
   var sel = fld.querySelector("select[name^='v:']");
   if (sel) { Array.prototype.forEach.call(sel.options, function (x) { x.defaultSelected = x.selected; }); return; }
@@ -285,19 +288,24 @@ export function initRiskConfirm(root) {
     var submitter = e.submitter;
     confirmDialog("Confirm this change", risky.map(function (r) { return r.title + ": " + r.text; }).join("\n\n"), "Save anyway").then(function (ok) {
       if (!ok) { return; }
+      var yes = risky.map(function (r) {   // the second yes, for the server
+        var h = document.createElement("input"); h.type = "hidden"; h.name = "confirm:" + r.name; h.value = "yes"; form.appendChild(h); return h;
+      });
       form.dataset.riskConfirmed = "1";
       if (typeof form.requestSubmit === "function") { form.requestSubmit(submitter && submitter.form === form ? submitter : undefined); } else { form.submit(); }
+      // what was not sent after all (a number out of range) is asked again next time
+      delete form.dataset.riskConfirmed; yes.forEach(function (h) { h.remove(); });
     });
   }, true);
 }
 
 function riskyChanges(form) {
   var out = [];
-  form.querySelectorAll('.set-field[data-confirm-when]:not([data-confirm-when=""])').forEach(function (fld) {
+  form.querySelectorAll('[data-confirm-when]:not([data-confirm-when=""])').forEach(function (fld) {
     var next = nextValue(fld);
     if (next === null) { return; }
     if (needsConfirmation(fld.getAttribute("data-confirm-when"), shownValue(fld), next)) {
-      out.push({ title: fld.getAttribute("data-title") || fld.getAttribute("data-setting"), text: fld.getAttribute("data-confirm") || "" });
+      out.push({ name: fld.getAttribute("data-setting"), title: fld.getAttribute("data-title") || fld.getAttribute("data-setting"), text: fld.getAttribute("data-confirm") || "" });
     }
   });
   return out;

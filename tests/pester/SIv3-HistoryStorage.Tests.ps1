@@ -23,6 +23,7 @@
         lock and a stale run lock do not.
 #>
 
+if (-not $env:SI_TEST_LOCALSQL -and $env:TEST_SQL_SERVER) { . ([IO.Path]::Combine($PSScriptRoot, '_SITestSql.ps1')); $null = Initialize-SITestSqlEnv }
 BeforeDiscovery {
     $script:LocalSql = $false
     try { $script:LocalSql = [bool]$env:SI_TEST_LOCALSQL -and $null -ne ('System.Data.SqlClient.SqlConnection' -as [type]) } catch { $script:LocalSql = $false }
@@ -160,9 +161,9 @@ Describe 'the schema and the wiring' -Tag 'database' {
         $cat = Get-Content -Raw (Join-Path $script:Root 'config\settings.catalog.locked.json') | ConvertFrom-Json
         $e = @($cat.settings | Where-Object { $_.name -eq 'SI_Data_HistoryDays' })[0]
         # the catalog is the generator's output (SIv3-SettingsCatalogGenerated): a commented-out example has no default value, only
-        # its default TEXT -- the 30 days that apply are the engine's own fallback, checked above (Read-SIDataHistoryDays unset = 30)
+        # its default TEXT; the setting itself is no longer used (checked above)
         $e.default | Should -BeNullOrEmpty
-        [string]$e.defaultText | Should -Be '30 days'
+        [string]$e.defaultText | Should -BeExactly 'Not used'
     }
     It 'the checksum adds exactly, whatever the ranges were' {
         Add-SIDataHistorySum -A '2|10|20|30|40' -B '3|1|2|3|4' | Should -Be '5|11|22|33|44'

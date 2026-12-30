@@ -868,7 +868,8 @@ function Get-SIDataRowTiers {
         PURE (#297). The tiers one finding row gives: FindingTier (stored on the finding: the tier of the asset it is on)
         and AssetTier (what the row may tell about its asset's tier). An ATTACK-PATH row is keyed to its SOURCE asset but
         its CriticalityTier is the path's TARGET tier (the path is scored by what it reaches): the finding takes the
-        source's tier (SourceCriticalityTier) when the row has it, and the target's tier never becomes the asset's tier.
+        source's tier (SourceCriticalityTier); without it the finding has NO tier here (the data sync then takes the one of the
+        asset it is on, Get-SIDataFindingTierFromAssetSql), and the target's tier never becomes the finding's or the asset's.
         Every other row: both are its CriticalityTier, as before.
     #>
     param([Parameter(Mandatory)]$Row)
@@ -877,7 +878,7 @@ function Get-SIDataRowTiers {
     $isPath = ([string](& $get 'IsPath')) -match '^(?i:true|1)$'
     if (-not $isPath) { return [pscustomobject]@{ FindingTier = $t; AssetTier = $t; IsPath = $false } }
     $src = ConvertTo-SIDataTier (& $get 'SourceTier')
-    [pscustomobject]@{ FindingTier = $(if ($null -ne $src) { $src } else { $t }); AssetTier = $src; IsPath = $true }
+    [pscustomobject]@{ FindingTier = $src; AssetTier = $src; IsPath = $true }
 }
 
 function ConvertTo-SIDataFindingJson {

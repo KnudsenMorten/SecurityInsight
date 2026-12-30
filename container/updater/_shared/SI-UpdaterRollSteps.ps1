@@ -63,6 +63,11 @@ function Invoke-SIUpdaterInvardiaPreRoll {
         $lock = Test-SIUpdaterDeployLock -Value $envNow.DeployLock
         if ($lock.Reason) { Write-UpdLog $lock.Reason }
         if ($lock.Locked) { return [pscustomobject]@{ Go = $false; Reason = $lock.Reason; Environment = $envNow } }
+        # this run's own mark, from here to its end (Invoke-SIUpdater takes it away on every way out)
+        if ($envNow.UpdaterId -and (Get-Command -Name Enter-SIUpdaterDeployMark -ErrorAction SilentlyContinue)) {
+            try { Enter-SIUpdaterDeployMark -JobId $envNow.UpdaterId -Arm { param($Method, $Path, $Body) if ($Body) { Invoke-SIUpdaterArm -Method $Method -Path $Path -Body (ConvertTo-Json -InputObject $Body -Depth 6 -Compress) } else { Invoke-SIUpdaterArm -Method $Method -Path $Path } } }
+            catch { Write-UpdLog ("the mark that says this update works could not be written ({0}) -- the update goes on" -f $_.Exception.Message) }
+        }
         if ($NoQuietWait) { return [pscustomobject]@{ Go = $true; Reason = ''; Environment = $envNow } }
         $quiet = Get-SIUpdaterNeedsQuiet -SIRoot $SIRoot
         if ($quiet) {

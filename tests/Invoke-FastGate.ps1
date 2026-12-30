@@ -1569,6 +1569,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 $shardScript = Join-Path $pesterDir '_Invoke-GateShard.ps1'
 # a public copy leaves the private-repository checks out; EVERY gate leaves out the scale benchmarks (tag Scale); a
 # selected suite runs whole otherwise (its Nightly-tagged tests too: there is no nightly run) -- a full run the same
+if ($Scale) { $env:SI_TEST_SCALE = '1' }   # the measurements are registered only when asked for
 $exclude = Get-SIFastGateExcludeTags -Scope $scope -Full:$Full -Hotfix:(-not $Full) -Scale:$Scale
 # framework 12.1 rule 6: a test tagged Windows (the certificate store / Authenticode, the registry, DPAPI, a Windows service,
 # an NTFS junction) runs only on the Windows VM -- on the Linux runner it is left out by tag and said "not run (Windows)"

@@ -136,6 +136,8 @@ public sealed class AuditScope
     public string? BeforeJson { get; set; }
     public string? AfterJson { get; set; }
     public bool WhatIf { get; set; }
+    /// Nothing happened that belongs on the trail (a sign-in link that was opened and not used yet): no row is written.
+    public bool Nothing { get; set; }
     public string? Domain { get; set; }
     public int? DepartmentId { get; set; }
     /// The rows an export carried (null = not counted).

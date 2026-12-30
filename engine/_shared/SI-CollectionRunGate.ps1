@@ -15,9 +15,17 @@
       no pipeline run holds the install                      -> RUN, as today
         (cfg.PipelineLock 'install' has no holder, or no FlowRunId, or its heartbeat is older than 15 minutes -- a runner
         that died never holds a collection back -- or the run it names has ended)
-      the run's step for this job is Starting (the runner saves that BEFORE it starts the job), or Running with THIS
-      execution                                              -> RUN: the pipeline's own collection is never held
-      the run includes this job's step (waiting, running another execution, or already ended)
+      the run's step for this job is Running with THIS execution
+                                                             -> RUN: the pipeline's own collection is never held
+      the run's step for this job is Starting (the runner saves that BEFORE it starts the job, and the name of the execution
+      right after it)                                        -> asked again for under a minute, until the run names its
+                                                                execution. Still not named: the first of the executions that
+                                                                ask takes the collection (cfg.InstallState
+                                                                'CollectionStart:<job>'), any other one is SKIPPED -- a timer
+                                                                that fires in that moment never collects beside the run
+      the run's step for this job FAILED (or ran out of time, or was broken off)
+                                                             -> RUN: the run has no good collection of it
+      the run includes this job's step (waiting, running another execution, or ended well)
                                                              -> SKIP: nothing is collected, nothing is queued, so no
                                                                 worker starts -- the pipeline collects it itself
       the run does not include this job (a run of one step or one stage, or the step is switched off or skipped)
@@ -28,6 +36,8 @@
                                                                 collects (said plainly).
       the state cannot be read / no Pro database             -> RUN, as today: the gate never blocks a collection on its
                                                                 own failure
+      the answer is not whole (a lock without a time, a run without a state)
+                                                             -> RUN, and the log says that the answer was not clear
     SAID: one plain line in the job's log, a 'skipped' run-health row (no guard event -- this is normal operation, as a
     wake-up of the runner during a run is), and cfg.InstallState 'CollectionHeld' { job, exec, run, action, atUtc } that the
     heartbeat turns into the warning si-flow-1202 for 24 hours (P4, nobody acts, no ticket).
@@ -43,8 +53,15 @@ $script:SICollectionRunGate = @{
     SayEverySeconds  = 600
     # the step states of a run that are not the pipeline's own collection of this job: switched off / not run in this run
     NotCovered       = @('Disabled', 'Skipped')
+    # ... and the ones that ended without a good collection: the timer's collection is then the only one
+    NoResult         = @('Failed', 'TimedOut', 'Interrupted')
     RunFinished      = @('Succeeded', 'Failed', 'Stopped', 'Cancelled')
     StateName        = 'CollectionHeld'
+    # a step that is starting: how often and how long is asked which execution the run started, and how long a claim counts
+    StartLooks       = 5
+    StartLookSeconds = 10
+    StartClaimMinutes = 5
+    StartClaimName   = 'CollectionStart:'
     ArmApi           = '2025-07-01'
     # #947 (owner 2026-10-29): A WAITING UPDATE GOES FIRST -- while an update of SecurityInsight waits for this install (the
     # updater's wait mark, tag si-update-waits, kind 'run') or is being installed (the updater holds the install's lock), a
@@ -158,7 +175,7 @@ function Get-SICollectionRunGateTimerSkip {
           * the job has a timer of its own (-JobTrigger Schedule) -- so this execution is the timer's (a Manual job's
             execution was started by the pipeline or by a person, and runs);
           * its engine (-Job) is a step of the pipeline (the stored pipeline's steps; none stored = the default, which has
-            every collect engine). An engine that is no step keeps its timer: that is its only collection.
+            every collect engine). An engine that is no step, or whose step is switched off, keeps its timer: that is its only collection.
         Returns the plain reason, or '' (no skip). Nothing read ($null row) = '' (the gate never blocks on its own failure).
     #>
     param($Row, [string]$Job = '', [string]$JobTrigger = '', [string]$PipelineMode = '')
@@ -172,7 +189,7 @@ function Get-SICollectionRunGateTimerSkip {
     $json = [string](& $v 'FlowJson')
     if ($json.Trim()) {
         $steps = @()
-        try { $d = $json | ConvertFrom-Json; $steps = @(@($d.steps) + @(@($d.stages) | ForEach-Object { @($_.steps) }) | Where-Object { $_ } | ForEach-Object { ([string]$_.job).Trim().ToLowerInvariant() -replace '^caj-si-', '' }) } catch { return '' }
+        try { $d = $json | ConvertFrom-Json; $steps = @(@($d.steps) + @(@($d.stages) | ForEach-Object { @($_.steps) }) | Where-Object { $_ -and $_.enabled -ne $false } | ForEach-Object { ([string]$_.job).Trim().ToLowerInvariant() -replace '^caj-si-', '' }) } catch { return '' }
         if ($steps -notcontains $Job.ToLowerInvariant()) { return '' }
     }
     ('the jobs run as one pipeline and {0} is a step of it: only the pipeline starts its collection -- this execution came from the job''s own timer (a second collection that belongs to no run), so it collected nothing. The next update takes the job off its timer.' -f $Job)
@@ -181,7 +198,8 @@ function Get-SICollectionRunGateTimerSkip {
 function Get-SICollectionRunGateDecision {
     <#
         PURE. THE RULE (see the top of this file) over one row of Get-SICollectionRunGateSql (a hashtable or an object; $null =
-        nothing read). -Self: this execution's name; -Job: its key. Returns @{ Action = Run | Skip | Wait; Reason; RunId }.
+        nothing read). -Self: this execution's name; -Job: its key. Returns @{ Action = Run | Skip | Wait | Starting; Reason; RunId } (Starting: ask
+        again which execution the run started).
     #>
     param($Row, [string]$Self = '', [string]$Job = '', [int]$StaleMinutes = $script:SICollectionRunGate.LockStaleMinutes)
     $v = { param($n)
@@ -201,13 +219,27 @@ function Get-SICollectionRunGateDecision {
         return (& $out 'Skip' 'an update of SecurityInsight is being installed -- this scheduled collection collected nothing; the next slot collects, on the new version' '')
     }
     if (-not $holder -or -not $run) { return (& $out 'Run' 'no pipeline run holds the install' '') }
-    if ($null -eq $age -or [int]$age -gt ($StaleMinutes * 60)) { return (& $out 'Run' ('the pipeline lock of run {0} has not been renewed for more than {1} minutes (its runner stopped) -- the collection runs' -f $run, $StaleMinutes) $run) }
+    # an answer with a part missing says nothing about the runner: the collection runs, and that is said (never "it stopped" or "it ended")
+    $unclear = { param($what) $u = & $out 'Run' ('the answer about pipeline run {0} was not clear ({1} is missing) -- the collection runs as before' -f $run, $what) $run; $u | Add-Member -NotePropertyName Unclear -NotePropertyValue $true; $u }
+    if ($null -eq $age) { return (& $unclear 'when its runner last showed a sign of life') }
+    if ([int]$age -gt ($StaleMinutes * 60)) { return (& $out 'Run' ('the pipeline lock of run {0} has not been renewed for more than {1} minutes (its runner stopped) -- the collection runs' -f $run, $StaleMinutes) $run) }
     $rs = [string](& $v 'RunState')
-    if (-not $rs -or $rs -in $script:SICollectionRunGate.RunFinished) { return (& $out 'Run' ('pipeline run {0} has ended' -f $run) $run) }
+    if (-not $rs) { return (& $unclear 'the state of the run') }
+    if ($rs -in $script:SICollectionRunGate.RunFinished) { return (& $out 'Run' ('pipeline run {0} has ended' -f $run) $run) }
     $ss = [string](& $v 'StepState'); $se = [string](& $v 'StepExecution')
     $rows = 0; $rv = & $v 'StepRows'; if ($null -ne $rv) { $rows = [int]$rv }
-    if ($ss -eq 'Starting') { return (& $out 'Run' ('pipeline run {0} is starting its {1} step -- this is that collection' -f $run, $Job) $run $true) }
+    # (a run that says Running without a name has not named it either)
+    if ($ss -eq 'Starting' -or ($ss -eq 'Running' -and -not $se)) {
+        # which execution the run started stands there in a moment: until then this one may be the timer's
+        if (-not $Self -or $se -eq $Self) { return (& $out 'Run' ('pipeline run {0} is starting its {1} step -- this is that collection' -f $run, $Job) $run $true) }
+        return (& $out 'Starting' ('pipeline run {0} is starting its {1} step and has not named the execution yet' -f $run, $Job) $run)
+    }
     if ($ss -eq 'Running' -and $se -and $Self -and $se -eq $Self) { return (& $out 'Run' ('this is the {0} step of pipeline run {1}' -f $Job, $run) $run $true) }
+    if ($rows -gt 0 -and $ss -in $script:SICollectionRunGate.NoResult) {
+        $d = & $out 'Run' ('pipeline run {0} has no good {1} collection (its step ended as {2}) -- this scheduled collection runs' -f $run, $Job, $ss.ToLowerInvariant()) $run
+        $d | Add-Member -NotePropertyName NoResult -NotePropertyValue $true
+        return $d
+    }
     if ($rows -gt 0 -and $ss -and $ss -notin $script:SICollectionRunGate.NotCovered) {
         $what = switch ($ss) {
             'Waiting' { 'its {0} step is still to come' -f $Job }
@@ -239,6 +271,24 @@ UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), Update
 IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Name, @Value, @By);
 '@
     try { $null = & $Invoke $sql ([ordered]@{ Name = [string]$script:SICollectionRunGate.StateName; Value = $Value; By = $By }) 'nonquery'; $true } catch { $false }
+}
+
+function Get-SICollectionStartClaimSql {
+    <# PURE. One statement: the first execution that asks for @Job of run @Run gets the collection. Answers Owner = the execution that
+       has it. A claim of another run, or an older one (the run started the step once more), is taken over. #>
+    @'
+SET NOCOUNT ON; SET XACT_ABORT ON;
+IF OBJECT_ID(N'cfg.InstallState') IS NULL BEGIN SELECT @Self AS Owner; RETURN; END
+DECLARE @v nvarchar(max), @at datetime2(0);
+BEGIN TRANSACTION;
+SELECT @v = Value, @at = UpdatedAt FROM cfg.InstallState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name;
+IF @v IS NULL
+BEGIN INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Name, @Run + N'|' + @Self, @By); SET @v = @Run + N'|' + @Self; END
+ELSE IF LEFT(@v, LEN(@Run) + 1) <> @Run + N'|' OR @at < DATEADD(minute, -@Minutes, SYSUTCDATETIME())
+BEGIN UPDATE cfg.InstallState SET Value = @Run + N'|' + @Self, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Name = @Name; SET @v = @Run + N'|' + @Self; END
+COMMIT TRANSACTION;
+SELECT SUBSTRING(@v, LEN(@Run) + 2, 400) AS Owner;
+'@
 }
 
 function Get-SICollectionRunGateDeadline {
@@ -281,7 +331,7 @@ function Invoke-SICollectionRunGate {
     }
     if (-not $Invoke) { return (& $res 'Run' 'no Pro database is configured -- the collection runs as before' '' 0) }
     $sql = Get-SICollectionRunGateSql
-    $t0 = ([datetime](& $Now)).ToUniversalTime(); $waiting = $false; $saidAt = $null
+    $t0 = ([datetime](& $Now)).ToUniversalTime(); $waiting = $false; $saidAt = $null; $looks = 0
     while ($true) {
         $row = $null; $err = ''
         try { $row = @(& $Invoke $sql ([ordered]@{ Job = $Job }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0] } catch { $err = $_.Exception.Message }
@@ -294,15 +344,36 @@ function Invoke-SICollectionRunGate {
             return (& $res 'Run' $why '' $waited)
         }
         $d = Get-SICollectionRunGateDecision -Row $row -Self $Self -Job $Job
+        if ($d.Action -eq 'Starting') {
+            if ($looks -lt $script:SICollectionRunGate.StartLooks) { $looks++; & $Sleep $script:SICollectionRunGate.StartLookSeconds; continue }
+            $g = $script:SICollectionRunGate; $owner = $Self
+            try {
+                $c = @(& $Invoke (Get-SICollectionStartClaimSql) ([ordered]@{ Name = $g.StartClaimName + $Job; Run = $d.RunId; Self = $Self; Minutes = [int]$g.StartClaimMinutes; By = 'caj-si-' + $Job }) 'reader' | ForEach-Object { $_ } | Where-Object { $_ })[0]
+                $o = [string]$(if ($c -is [System.Collections.IDictionary]) { $c['Owner'] } elseif ($c) { $c.Owner })
+                if ($o) { $owner = $o }
+            } catch { & $Log 'WARN' ('[no-overlap] which execution collects {0} could not be written down ({1}) -- this one runs' -f $Job, $_.Exception.Message) }
+            if ($owner -ne $Self) {
+                $why = 'pipeline run {0} is starting its {1} step and {2} does that collection -- this one collected nothing (the next slot collects as usual)' -f $d.RunId, $Job, $owner
+                & $Log 'INFO' ('[no-overlap] ' + $why)
+                try { & $Record 'skipped' $d.RunId } catch { }
+                return (& $res 'Skip' $why $d.RunId $waited)
+            }
+            $why = '{0} -- this one takes the collection' -f $d.Reason
+            & $Log 'INFO' ('[no-overlap] ' + $why)
+            return (& $res 'Run' $why $d.RunId $waited)
+        }
         # #947: a waiting update goes first -- every scheduled collection that is not the pipeline's own step holds (SKIP)
         if ($updateHold -and $d.Action -ne 'Skip' -and -not ($d.PSObject.Properties['Own'] -and $d.Own)) {
             & $Log 'INFO' ('[no-overlap] ' + $updateHold)
             try { & $Record 'skipped' $d.RunId } catch { }
             return (& $res 'Skip' $updateHold $d.RunId $waited)
         }
+        if ($d.PSObject.Properties['Unclear']) { & $Log 'WARN' ('[no-overlap] ' + $d.Reason) }
         if ($d.Action -eq 'Run') {
+            if ($d.PSObject.Properties['NoResult']) { & $Log 'INFO' ('[no-overlap] ' + $d.Reason) }
             # #1096: the job's OWN TIMER fired while the jobs run as one pipeline and it is a step of it -- skipped, one line
-            if (-not ($d.PSObject.Properties['Own'] -and $d.Own)) {
+            # (not when that step failed in the run that goes on: nothing is collected twice then)
+            elseif (-not ($d.PSObject.Properties['Own'] -and $d.Own)) {
                 $ts = Get-SICollectionRunGateTimerSkip -Row $row -Job $Job -JobTrigger $JobTrigger -PipelineMode $PipelineMode
                 if ($ts) {
                     & $Log 'INFO' ('[no-overlap] ' + $ts)

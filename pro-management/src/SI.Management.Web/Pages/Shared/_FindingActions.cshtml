@@ -28,6 +28,7 @@
                 @if (guard.Allowed && all.Count > 0 && Model.AllMatching)
                 {
                     <label for="@id-all">All @FindingActionBar.Count(Model.Total) @(Model.Map is null ? "" : Model.Map.RowNoun + " row(s) ")matching the filter:</label>
+                    <input type="hidden" name="@FindingSelection.ShownKey" value="@Model.Total" />
                     <select id="@id-all" name="allAction" data-actions-all-action>
                         @foreach (var a in all) { <option value="@a.Key">@a.Label</option> }
                     </select>
@@ -37,7 +38,7 @@
                 {
                     @* #330: the reason is shown only when asked for ("Why not?"), never as a standing note under every grid *@
                     <button type="button" class="small secondary" disabled aria-disabled="true" data-request-all-disabled aria-describedby="@id-why">Apply to all matching</button>
-                    <details class="bulk-why"><summary>Why not?</summary><span class="bulk-hint" id="@id-why" data-bulk-why>@(guard.Allowed && all.Count > 0 && !Model.AllMatching ? "On this view, tick the " + Model.Map!.RowNoun + " rows to act on -- \"all matching\" is not offered here." : guard.Reason ?? "No action here applies to every matching finding -- select them.")</span></details>
+                    <details class="bulk-why"><summary>Why not?</summary><span class="bulk-hint" id="@id-why" data-bulk-why>@(guard.Allowed && all.Count > 0 && !Model.AllMatching ? "On this view, tick the " + (Model.Map?.RowNoun ?? "finding") + " rows to act on -- \"all matching\" is not offered here." : guard.Reason ?? "No action here applies to every matching finding -- select them.")</span></details>
                 }
             </div>
         }

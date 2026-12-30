@@ -19,6 +19,8 @@ namespace SI.Management.Core.ProData;
 public sealed record ReportAgeFacts(bool Known, bool RunKnown, string? PublishedId, DateTime? PublishedTime, IReadOnlyDictionary<string, PartialMark> Marks)
 {
     public static readonly ReportAgeFacts NotRead = new(false, false, null, null, new Dictionary<string, PartialMark>());
+    /// The copies of the machines and other assets the web app reads are still being brought up to the run shown (PublishedRunState).
+    public bool CiCopiesUpdating { get; init; }
 }
 
 /// <summary>The one source of the ages. NEVER throws (but for a cancelled request): a failed read answers Known = false.</summary>
@@ -56,11 +58,12 @@ public sealed record ReportAge(bool Known, bool Partial, string? CollectionId, D
         var id = string.IsNullOrWhiteSpace(collectionId) ? facts.PublishedId : collectionId.Trim();
         if (id is null && facts.Known && facts.RunKnown) return null;
         var published = id is not null && id == facts.PublishedId;
-        if (!facts.Known || id is null) return new(false, false, id, published ? facts.PublishedTime : null, []);
-        if (!facts.Marks.TryGetValue(id, out var mark)) return new(true, false, id, published ? facts.PublishedTime : null, []);
+        var updating = published && facts.CiCopiesUpdating;
+        if (!facts.Known || id is null) return new(false, false, id, published ? facts.PublishedTime : null, []) { CiCopiesUpdating = updating };
+        if (!facts.Marks.TryGetValue(id, out var mark)) return new(true, false, id, published ? facts.PublishedTime : null, []) { CiCopiesUpdating = updating };
         var known = !mark.PerReport || mark.Reports.Count > 0;
         return new(known, !mark.PerReport, id, published ? facts.PublishedTime : null,
-            mark.ReportsOn(page, report).OrderBy(r => r.FromUtc is null).ThenBy(r => r.FromUtc).ThenBy(r => r.DisplayName, StringComparer.Ordinal).ToList());
+            mark.ReportsOn(page, report).OrderBy(r => r.FromUtc is null).ThenBy(r => r.FromUtc).ThenBy(r => r.DisplayName, StringComparer.Ordinal).ToList()) { CiCopiesUpdating = updating };
     }
 
     /// The reports the page is narrowed to that are switched off in Settings: an empty list of one is not "nothing found".
@@ -70,6 +73,13 @@ public sealed record ReportAge(bool Known, bool Partial, string? CollectionId, D
 
     /// Every report shown is from the run: nothing to add.
     public bool Quiet => Known && !Partial && Reports.Count == 0 && Off.Count == 0;
+
+    /// The machines and other assets were still being brought up to this run. A page says it in its run line; everything else says it here.
+    public bool CiCopiesUpdating { get; init; }
+    public const string CiCopiesUpdatingWords = "its machines and other assets were still being updated, so an asset and its findings can be of two runs";
+
+    /// Nothing at all to say in a file, a mail or an answer.
+    public bool NothingToSay => Quiet && !CiCopiesUpdating;
 
     /// The report whose data is the oldest (null = none has an earlier result).
     public CarriedReport? Oldest => Reports.FirstOrDefault(r => r.FromUtc is not null);
@@ -125,26 +135,28 @@ public sealed record ReportAge(bool Known, bool Partial, string? CollectionId, D
         : (r.DisplayName + " has never been completed: an empty list does not show " + Unknown(r.ReportName) + ".", null, "");
 
     /// The whole sentence as plain text, dates as yyyy-MM-dd ("" = nothing to say): exports, mails and answers.
-    public string Text() => Quiet ? "" : string.Join(". ", Groups.Select(g => g.Lead + string.Join("; ", g.Reports.Select(r =>
+    public string Text() => (Quiet ? CiCopiesUpdating ? "complete" : "" : AgeText()) + (CiCopiesUpdating ? "; " + CiCopiesUpdatingWords : "");
+
+    private string AgeText() => string.Join(". ", Groups.Select(g => g.Lead + string.Join("; ", g.Reports.Select(r =>
     {
         var (before, date, after, since) = Words(r);
         return before + (date is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "") + after + (since is { } n ? n.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "");
-    })))) + (Quiet ? "" : string.Concat(Off.Select(o =>
+    })))) + string.Concat(Off.Select(o =>
     {
         var (before, date, after) = o.Words();
         return "; " + before + (date is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "") + after;
-    })));
+    }));
 
     /// "The run is complete, with ..." for a slide that names the run itself; with a gap only what is missing ("" = nothing to say).
-    public string OfTheRun() => Quiet ? "" : (Gap ? "" : "The run is ") + Text() + ".";
+    public string OfTheRun() => NothingToSay ? "" : (Gap ? "" : "The run is ") + Text() + ".";
 
     /// The sentence with its run ("Run of 2026-12-25 06:00 UTC: complete, with ..."), for an answer or a file without a page around it.
-    public string Sentence() => Quiet ? "" : (RunTime is { } t ? "Run of " + t.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC: " : "The data shown: ") + Text() + ".";
+    public string Sentence() => NothingToSay ? "" : (RunTime is { } t ? "Run of " + t.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC: " : "The data shown: ") + Text() + ".";
 
     /// A file name's part for a file whose columns are fixed by its receiver ("" = nothing to say): "_oldest-device-recommendations-20261219".
     public string FileNamePart()
     {
-        if (Quiet) return "";
+        if (Quiet) return CiCopiesUpdating ? "_assets-being-updated" : "";
         if (!Known) return "_report-ages-not-read";
         if (Reports.Count == 0 && !Partial) return "_switched-off-" + Slug(Off[0].DisplayName);
         if (Oldest is not { FromUtc: { } from } o) return Reports.Count > 0 ? "_no-result-" + Slug(Reports[0].DisplayName) : "_partial";

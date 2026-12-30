@@ -131,6 +131,8 @@ Describe 'Shadow admin, computed from the critical AD groups and the Entra roles
     }
     It 'no critical AD group = false; critical groups not read = UNKNOWN; not a user = UNKNOWN' {
         Get-SIShadowAdminFromProfileRow -Row ([pscustomobject]@{ ObjectType = 'User'; AdNestedCriticalGroups = '[]' }) | Should -BeFalse
+        # the graph's own way to write a list, without a group in it
+        Get-SIShadowAdminFromProfileRow -Row ([pscustomobject]@{ ObjectType = 'User'; AdNestedCriticalGroups = '{"type":"NestedCriticalAdGroups","data":[]}'; EntraRoles_Permanent = '[]'; EntraRoles_Eligible = '[]'; Properties = $script:ReadDone }) | Should -BeFalse
         Get-SIShadowAdminFromProfileRow -Row ([pscustomobject]@{ ObjectType = 'User' }) | Should -BeNullOrEmpty
         Get-SIShadowAdminFromProfileRow -Row ([pscustomobject]@{ ObjectType = 'User'; AdNestedCriticalGroups = '' }) | Should -BeNullOrEmpty
         Get-SIShadowAdminFromProfileRow -Row ([pscustomobject]@{ ObjectType = 'ServicePrincipal'; AdNestedCriticalGroups = '[{"groupName":"Domain Admins"}]' }) | Should -BeNullOrEmpty

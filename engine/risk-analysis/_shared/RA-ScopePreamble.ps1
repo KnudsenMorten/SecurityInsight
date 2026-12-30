@@ -609,7 +609,9 @@ function Get-RAScopeInputs {
                same Get-ExcludedListForReport path (layer 5b materialises them), Community from its files.
     #>
     param([Parameter(Mandatory)][string]$ReportName, [Parameter(Mandatory)][hashtable]$Spec, [AllowEmptyCollection()][object[]]$TierLabels = @(), $Policy)
-    $stale = 30; if (Get-Command -Name Get-RAStaleDays -ErrorAction SilentlyContinue) { $stale = Get-RAStaleDays }
+    # the number of days the customer chose (SI_ActiveStaleDays): a job that has not loaded its reader loads it here, never 30 in silence
+    if (-not (Get-Command -Name Get-RAStaleDays -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'RA-CiContext.ps1') }
+    $stale = Get-RAStaleDays
     $v = Get-RAScopeDefaults -Spec $Spec -TierLabels $TierLabels -StaleDays $stale
     if (-not $Policy -and (Get-Command -Name Get-SIDisabledAssetPolicy -ErrorAction SilentlyContinue)) { $Policy = Get-SIDisabledAssetPolicy }
     if ($Policy) { $v.IncludeDisabled = [bool]$Policy.Effective.RiskAnalysis }
@@ -875,5 +877,6 @@ function Resolve-RAScopePreamble {
         $q = (Resolve-SIDisabledAssetsRaFilter -Query $q -ReportName $ReportName -Policy $Policy -Include ([bool]$active.IncludeDisabled)).Query
     }
     $q = Add-RAFinalScopeFilter -Query $q -Active $active
+    if (Get-Command -Name Set-RALeftOutAssets -ErrorAction SilentlyContinue) { Set-RALeftOutAssets -ReportName $ReportName -Active $active -Query $q }
     return @{ Query = $q; Spec = $spec; Active = $active }
 }

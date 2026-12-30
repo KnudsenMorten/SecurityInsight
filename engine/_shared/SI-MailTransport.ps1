@@ -166,6 +166,7 @@ function Initialize-SIMailTransportState {
     if ($null -eq $script:SIMailProduct) { $script:SIMailProduct = 'SecurityInsight' }
     if ($null -eq $script:SIMailSubjectMax) { $script:SIMailSubjectMax = 120 }
     if ($null -eq $script:SIMailSubjectEnvMax) { $script:SIMailSubjectEnvMax = 48 }
+    if ($null -eq $script:SIMailBusyUntil) { $script:SIMailBusyUntil = [datetime]::MinValue }   # Microsoft Graph asked to wait and did not take a mail: until then one try per mail
     if ($null -eq $script:SIMailForwardSentinels) { $script:SIMailForwardSentinels = @('false', 'none', 'n/a', 'na', 'null', 'nil', 'no', '0', '-', '--', 'empty') }
 }
 
@@ -294,6 +295,21 @@ function Add-SIMailSourceNote {
     $BodyHtml + $p
 }
 
+function Add-SIMailNotAttachedNote {
+    <# PURE. The files that did not come with the mail, as one paragraph at the end of its body, so the reader knows what is
+       missing and why. -Dropped = Get-SIMailAttachmentPlan's; none = the body unchanged. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$BodyHtml, [AllowEmptyCollection()][object[]]$Dropped = @())
+    $says = @(foreach ($g in @(@{ Read = $true; Text = 'Not attached, because the mail would be too large: ' }, @{ Read = $false; Text = 'Not attached, because the file could not be read: ' })) {
+        $n = @($Dropped | Where-Object { $_ -and [bool]$_.Read -eq $g.Read } | ForEach-Object { Split-Path ([string]$_.Path) -Leaf })
+        if ($n.Count) { [System.Net.WebUtility]::HtmlEncode($g.Text + ($n -join ', ')) }
+    })
+    if (-not $says.Count) { return $BodyHtml }
+    $p = '<p data-si-not-attached="1" style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;line-height:1.5;color:#8a4b00;background:#fff4e0;border-left:4px solid #d98a00;padding:8px 12px;margin:12px 24px;">' + ($says -join '<br>') + '</p>'
+    $i = $BodyHtml.LastIndexOf('</body>', [StringComparison]::OrdinalIgnoreCase)
+    if ($i -ge 0) { return $BodyHtml.Substring(0, $i) + $p + $BodyHtml.Substring($i) }
+    $BodyHtml + $p
+}
+
 function Get-SIMailSettings {    <#
         PURE (reads -Globals, else the live $global: settings). Everything a sender needs, for either mode:
         @{ Mode; ModeSource; Off; From; SharedMailbox; ProbeMailbox; Server; Port; UseSsl; From; Anonymous; User; Password;
@@ -413,15 +429,19 @@ function Get-SIMailAttachmentPlan {
     <#
         PURE (reads file sizes). Which attachments go with the mail: the encoded size (base64, ~37% more) of ALL of them
         together must stay within -MaxMb (sharedMailbox: 3 MB, Graph's inline limit; smtp: the relay budget). A file that
-        does not fit is left out, largest first kept out. Returns @{ Include; Dropped (@{ Path; DiskMb; EncodedMb }); MaxMb }.
+        does not fit is left out, largest first kept out; so is a file that is gone or cannot be read (Read = $false).
+        Returns @{ Include; Dropped (@{ Path; DiskMb; EncodedMb; Read }); MaxMb }.
     #>
-    param([string[]]$Paths = @(), [double]$MaxMb = 24, [scriptblock]$SizeOf = { param($p) (Get-Item -LiteralPath $p).Length })
+    param([string[]]$Paths = @(), [double]$MaxMb = 24,
+          [scriptblock]$SizeOf = { param($p) try { $f = [IO.File]::OpenRead((Get-Item -LiteralPath $p -ErrorAction Stop).FullName); try { $f.Length } finally { $f.Dispose() } } catch { $null } })
     $inc = New-Object System.Collections.Generic.List[string]; $drop = New-Object System.Collections.Generic.List[object]
     $budget = $MaxMb * 1MB; $used = 0.0
     foreach ($p in @($Paths | Where-Object { "$_".Trim() })) {
-        $size = [double](& $SizeOf $p); $enc = $size * 1.37
+        $size = & $SizeOf $p
+        if ($null -eq $size) { $drop.Add([pscustomobject]@{ Path = $p; DiskMb = 0; EncodedMb = 0; Read = $false }); continue }
+        $size = [double]$size; $enc = $size * 1.37
         if ($used + $enc -le $budget) { $inc.Add($p); $used += $enc }
-        else { $drop.Add([pscustomobject]@{ Path = $p; DiskMb = [Math]::Round($size / 1MB, 1); EncodedMb = [Math]::Round($enc / 1MB, 1) }) }
+        else { $drop.Add([pscustomobject]@{ Path = $p; DiskMb = [Math]::Round($size / 1MB, 1); EncodedMb = [Math]::Round($enc / 1MB, 1); Read = $true }) }
     }
     [pscustomobject]@{ Include = $inc.ToArray(); Dropped = $drop.ToArray(); MaxMb = $MaxMb }
 }
@@ -465,7 +485,8 @@ function Get-SIMailContentType {
 }
 
 function Invoke-SIMailHttp {
-    <# The default HTTP seam: POST JSON, never throws on a status code. Returns @{ StatusCode; Body }. #>
+    <# The default HTTP seam: POST JSON, never throws on a status code. Returns @{ StatusCode; Body; RetryAfter } (the seconds
+       Microsoft asked to wait before a new try, $null when it did not say). #>
     param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)]$Body, [int]$TimeoutSec = 120)
     Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
     $client = New-Object System.Net.Http.HttpClient
@@ -480,21 +501,89 @@ function Invoke-SIMailHttp {
         $req.Content = $content
         $resp = $client.SendAsync($req).GetAwaiter().GetResult()
         $text = ''; if ($resp.Content) { $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
-        [pscustomobject]@{ StatusCode = [int]$resp.StatusCode; Body = $text }
+        $wait = $null; $ra = $resp.Headers.RetryAfter
+        if ($ra) { if ($null -ne $ra.Delta) { $wait = [Math]::Ceiling($ra.Delta.TotalSeconds) } elseif ($null -ne $ra.Date) { $wait = [Math]::Max(0, [Math]::Ceiling(($ra.Date - [DateTimeOffset]::UtcNow).TotalSeconds)) } }
+        [pscustomobject]@{ StatusCode = [int]$resp.StatusCode; Body = $text; RetryAfter = $wait }
     } finally { $client.Dispose() }
 }
 
 function Get-SIMailGraphToken {
-    <# SecurityInsight's own Graph token: the run's identity (managed identity in a container), else Get-SIGraphToken. #>
+    <# SecurityInsight's own Graph token: the run's identity (managed identity in a container), else Get-SIGraphToken.
+       -Fresh: a new one, never the kept one (Microsoft said that the kept one is too old). #>
+    param([switch]$Fresh)
     Initialize-SIMailTransportState
     if (-not (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue)) {
         $restFile = [IO.Path]::Combine($script:SIMailTransportRoot, 'engine', '_shared', 'SI-AzRest.ps1')
         $li = [IO.Path]::Combine($script:SIMailTransportRoot, 'engine', '_shared', 'SI-LogIngest.ps1')
         if ((Test-Path -LiteralPath $restFile) -and (Test-Path -LiteralPath $li)) { . $li; . $restFile }
     }
-    if (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue) { return (Get-SIAzureToken -Audience Graph) }
+    if (Get-Command -Name Get-SIAzureToken -ErrorAction SilentlyContinue) {
+        if ($Fresh -and (Get-Command -Name Get-SIAzureToken).Parameters.ContainsKey('ForceRefresh')) { return (Get-SIAzureToken -Audience Graph -ForceRefresh) }
+        return (Get-SIAzureToken -Audience Graph)
+    }
     if (Get-Command -Name Get-SIGraphToken -ErrorAction SilentlyContinue) { return (Get-SIGraphToken) }
     throw 'no Microsoft Graph token: SecurityInsight''s sign-in is not loaded'
+}
+
+function Get-SIMailFailureText {
+    <# PURE. An exception with everything inside it, as one line. #>
+    param([AllowNull()]$Exception)
+    $t = New-Object System.Collections.Generic.List[string]; $x = $Exception; $n = 0
+    while ($x -and $n -lt 8) { $m = "$($x.Message)".Trim(); if ($m -and -not @($t | Where-Object { $_.Contains($m) }).Count) { $t.Add($m) }; $x = $x.InnerException; $n++ }
+    $t -join ' | '
+}
+
+function Test-SIMailAnswerLost {
+    <#
+        PURE. Did the connection break while the mail was handed over, so that nobody knows if it was taken? $true only when the
+        text says that an open connection ended. A service that was never reached, a refused connection or sign-in, and a time
+        limit that ran out are NOT that: such a mail counts as not sent and is tried again.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ("$Text" -match '(?i)timed?[ -]?out|timeout|task was cancel|request was cancel|no such host|name or service not known|name resolution|actively refused|connection refused|no connection could be made|unable to connect|unreachable|SSL connection|authentication failed|certificate') { return $false }
+    "$Text" -match '(?i)response ended prematurely|connection (was|has been|is) (unexpectedly |forcibly |prematurely )*(closed|reset|aborted|lost)|connection reset|forcibly closed|transport connection|error while copying content|unexpected end of stream|broken pipe'
+}
+
+function Get-SIMailSmtpRefused {
+    <# PURE. The addresses the mail server refused, from the errors of Send-MailMessage; the others were taken. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Errors = @())
+    $out = New-Object System.Collections.Generic.List[string]; $todo = New-Object System.Collections.Generic.Queue[object]
+    foreach ($e in @($Errors)) { if ($e) { $todo.Enqueue($(if ($e -is [System.Management.Automation.ErrorRecord]) { $e.Exception } else { $e })) } }
+    $n = 0
+    while ($todo.Count -and $n -lt 5000) {
+        $x = $todo.Dequeue(); $n++
+        if ($x -is [System.Net.Mail.SmtpFailedRecipientsException]) { foreach ($i in @($x.InnerExceptions)) { if ($i) { $todo.Enqueue($i) } } }
+        elseif ($x -is [System.Net.Mail.SmtpFailedRecipientException]) { $a = "$($x.FailedRecipient)".Trim().Trim('<', '>'); if ($a -and $out -notcontains $a) { $out.Add($a) } }
+        elseif ($x -is [System.Exception] -and $x.InnerException) { $todo.Enqueue($x.InnerException) }
+    }
+    $out.ToArray()
+}
+
+function Send-SIMailGraphRequest {
+    <#
+        One mail to Microsoft Graph, tried again only when Microsoft surely did NOT take it: "too many requests" (429) and "busy"
+        (503) after the wait it asked for (5 seconds when it did not say), and "the sign-in is too old" (401) with a new sign-in.
+        At most three tries. A longer wait than two minutes is not waited for here: the mail counts as not sent and goes with a
+        later run. Once a mail was refused for being busy, the mails of the next five minutes get one try each, so one report
+        that must wait never holds up the rest. THROWS what the request throws (never tried again: it may have been taken).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$TokenProvider, [Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)]$Body)
+    Initialize-SIMailTransportState
+    $fresh = $false; $resp = $null
+    foreach ($try in 1..3) {
+        try { $tok = [string](& $TokenProvider $fresh) } catch { throw [System.InvalidOperationException]::new('the sign-in failed: ' + (Get-SIMailFailureText $_.Exception)) }
+        $resp = & $Http $Uri $tok $Body
+        $sc = [int]$resp.StatusCode
+        if ($sc -eq 401 -and -not $fresh) { $fresh = $true; continue }
+        if ($sc -notin 429, 503) { return $resp }
+        $wait = 5.0
+        if ($resp.PSObject.Properties['RetryAfter'] -and $null -ne $resp.RetryAfter) { $wait = [double]$resp.RetryAfter }
+        if ($try -eq 3 -or $wait -gt 120 -or [datetime]::UtcNow -lt $script:SIMailBusyUntil) { break }
+        Write-Host ('   Microsoft Graph is busy (HTTP {0}) -- trying again in {1} seconds' -f $sc, $wait)
+        Start-Sleep -Seconds $wait
+    }
+    if ($resp -and [int]$resp.StatusCode -in 429, 503) { $script:SIMailBusyUntil = [datetime]::UtcNow.AddMinutes(5) }
+    $resp
 }
 
 function Get-SIMailGraphError {
@@ -651,12 +740,15 @@ function ConvertTo-SIMailSendRecordJson {
 }
 
 function Get-SIMailSendRecordSql {
-    <# PURE. One row of cfg.InstallState by its key (@Name = MailLastSent | MailLastFailed). #>
+    <# PURE. One row of cfg.InstallState by its key (@Name = MailLastSent | MailLastFailed). A mail that went out ends the
+       trouble the last one had: its old error text goes with it (when it failed stays). #>
 @'
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
 MERGE cfg.InstallState WITH (HOLDLOCK) AS t USING (SELECT @Name AS Name) AS s ON t.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By
 WHEN NOT MATCHED THEN INSERT (Name, Value, UpdatedBy) VALUES (@Name, @Value, @By);
+IF @Name = N'MailLastSent' AND OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    UPDATE cfg.InstallState SET Value = JSON_MODIFY(Value, N'$.error', NULL) WHERE Name = N'MailLastFailed' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.error') IS NOT NULL;
 '@
 }
 
@@ -698,8 +790,10 @@ function Get-SIMailSendRecordInvoke {
 #  account also get the repots but using their normal office"). A person on the Access page (cfg.AccessAssignment) may have
 #  ForwardTo -- "Send SecurityInsight mail to". Send-SIMail applies it to EVERY mail it sends (the jobs' own report and
 #  alert mails, and every mail the web app queued in an outbox: approvals, owners, notifications, management summaries):
-#  a recipient that names that person -- by object id, their own mail / sign-in name, or a name shown that is a mail
-#  address, case-insensitively -- gets the mail at the forward instead, never at both; the list is de-duplicated. Anyone
+#  a recipient that names that person -- by object id or their own mail / sign-in name; a name shown that is a mail
+#  address only when nothing else is known about that person and the address is nobody else's -- gets the mail at the
+#  forward instead, never at both; the list is de-duplicated. An address that two people have (a colleague got the address of
+#  somebody who left) follows a forward only when both have that same one: else the mail stays at the address. Anyone
 #  not in the table is unchanged. The web app validates the address before it is stored (Auth\MailForward.cs, the same
 #  rules and the same test cases: MailForwardTests / SIv3-MailForward.Tests.ps1); a stored value that is not a real
 #  address is never used.
@@ -729,28 +823,41 @@ function ConvertTo-SIMailForward {
 }
 
 function Get-SIMailForwardSql {
-    <# PURE. The people with a forward (no column yet = none: a database one schema version behind). #>
+    <# PURE. The people with a forward or a mail address (no column yet = none: a database one schema version behind). Those
+       without a forward are read too: an address they have is not somebody else's to send on. #>
 @'
 IF OBJECT_ID(N'cfg.AccessAssignment') IS NOT NULL AND COL_LENGTH(N'cfg.AccessAssignment', N'ForwardTo') IS NOT NULL
-    EXEC (N'SELECT PrincipalId, DisplayName, AccountMail, ForwardTo FROM cfg.AccessAssignment WHERE PrincipalType = N''User'' AND ForwardTo IS NOT NULL;');
+    EXEC (N'SELECT PrincipalId, DisplayName, AccountMail, ForwardTo FROM cfg.AccessAssignment WHERE PrincipalType = N''User'' AND (ForwardTo IS NOT NULL OR AccountMail IS NOT NULL OR DisplayName LIKE N''%_@_%'');');
 ELSE
     SELECT CAST(NULL AS nvarchar(64)) AS PrincipalId, CAST(NULL AS nvarchar(256)) AS DisplayName, CAST(NULL AS nvarchar(320)) AS AccountMail, CAST(NULL AS nvarchar(320)) AS ForwardTo WHERE 1 = 0;
 '@
 }
 
 function ConvertTo-SIMailForwardMap {
-    <# PURE. Rows (PrincipalId, DisplayName, AccountMail, ForwardTo) -> @{ '<key, lower-case>' = '<forward>' }: the object id, the
-       account mail and a mail-address name of every person whose forward is a real address. #>
-    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @())
-    $map = @{}
+    <# PURE. Rows (PrincipalId, DisplayName, AccountMail, ForwardTo) -> @{ '<key, lower-case>' = '<forward>' }: the object id and
+       the account mail of every person whose forward is a real address; the shown name only when it is an address, the person
+       has no account mail and nobody else has that address. An address of several people is in it only when they all have the
+       same forward; the others are added to -Unclear (the caller says it). The same rules as the web app's MailForward.cs. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][System.Collections.Generic.List[string]]$Unclear)
+    $map = @{}; $people = New-Object System.Collections.Generic.List[object]; $own = @{}
     foreach ($r in @($Rows)) {
         if (-not $r) { continue }
         $get = { param($n) if ($r -is [System.Collections.IDictionary]) { "$($r[$n])" } elseif ($r.PSObject.Properties[$n]) { "$($r.$n)" } else { '' } }
-        $f = ConvertTo-SIMailForward (& $get 'ForwardTo')
-        if (-not $f) { continue }
-        $keys = @((& $get 'PrincipalId').Trim().ToLowerInvariant())
-        foreach ($n in 'AccountMail', 'DisplayName') { $k = (& $get $n).Trim(); if (Test-SIMailAddress $k) { $keys += $k.ToLowerInvariant() } }
-        foreach ($k in $keys) { if ($k -and -not $map.ContainsKey($k)) { $map[$k] = $f } }
+        $mail = (& $get 'AccountMail').Trim(); $name = (& $get 'DisplayName').Trim()
+        $p = [pscustomobject]@{ Id = (& $get 'PrincipalId').Trim().ToLowerInvariant(); Forward = [string](ConvertTo-SIMailForward (& $get 'ForwardTo'))
+                                Mail = $(if (Test-SIMailAddress $mail) { $mail.ToLowerInvariant() } else { '' }); Name = $(if (Test-SIMailAddress $name) { $name.ToLowerInvariant() } else { '' }) }
+        $people.Add($p); if ($p.Mail) { $own[$p.Mail] = $true }
+    }
+    $byAddress = @{}
+    foreach ($p in $people) {
+        if ($p.Id -and $p.Forward -and -not $map.ContainsKey($p.Id)) { $map[$p.Id] = $p.Forward }
+        $a = if ($p.Mail) { $p.Mail } elseif ($p.Name -and -not $own.ContainsKey($p.Name)) { $p.Name } else { '' }
+        if ($a) { if (-not $byAddress.ContainsKey($a)) { $byAddress[$a] = New-Object System.Collections.Generic.List[string] }; $byAddress[$a].Add($p.Forward) }
+    }
+    foreach ($a in @($byAddress.Keys)) {
+        $f = @($byAddress[$a] | Sort-Object -Unique)
+        if ($f.Count -eq 1) { if ($f[0]) { $map[$a] = $f[0] } }
+        elseif ($null -ne $Unclear) { $Unclear.Add($a) }
     }
     $map
 }
@@ -773,6 +880,46 @@ function Resolve-SIMailRecipients {
     [pscustomobject]@{ To = [string[]]$out.ToArray(); Changed = @($changed.ToArray()) }
 }
 
+function Get-SIMailRefusedPeople {
+    <# The people behind the addresses a mail server refused: who follows a forward ("Send SecurityInsight mail to") was refused at
+       that address, while a queue and a page know the person. Nobody of -To is behind them = the addresses as they are
+       (-OnlyPeople: nobody). Never throws. #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$To = @(), [AllowNull()][AllowEmptyCollection()][string[]]$Refused = @(), [switch]$OnlyPeople)
+    $no = @($Refused | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if (-not $no.Count) { return }
+    $map = @{}; try { $map = Get-SIMailForwardMap } catch { $map = @{} }
+    $people = @($To | Where-Object { "$_".Trim() } | Where-Object { $a = $_; ($no -contains $a) -or @((Resolve-SIMailRecipients -To $a -Map $map).To | Where-Object { $no -contains $_ }).Count })
+    if ($people.Count) { $people } elseif (-not $OnlyPeople) { $no }
+}
+
+function Write-SIMailNotDelivered {
+    <#
+        A MAIL THAT STANDS IN NO QUEUE AND DID NOT REACH SOMEBODY: call this right after the send. When the mail server refused an
+        address while the others have the mail, or its answer was lost, one row goes in sidata.MailSendRecord (Kind 'not-delivered':
+        to whom, which mail, why), and Settings > E-mail lists it with the mails that were not sent. It is not sent again: the
+        next one goes to the corrected address. -Why: another reason than what the last send said. Nothing went wrong = nothing
+        is written. Never throws and never fails a mail.
+    #>
+    param([AllowNull()][scriptblock]$Invoke, [AllowNull()][AllowEmptyCollection()][string[]]$To = @(), [string]$Subject, [string]$Why, [scriptblock]$Log)
+    $who = @($To)
+    if (-not $Why) {
+        $o = $global:SI_MailLastOutcome; if ($null -eq $o) { return }
+        $no = @($o.Refused | Where-Object { "$_".Trim() })
+        if ($no.Count) { $who = @(Get-SIMailRefusedPeople -To $To -Refused $no); $Why = 'not sent: the mail server refused the address {0}; the other receivers have the mail' -f ($no -join ', ') }
+        elseif ($o.Doubt) { $Why = 'not known if it arrived: ' + ([string]$o.Error -replace '^it is not known if the mail arrived: ', '') }
+        else { return }
+    }
+    $line = "'{0}' to {1}: {2}" -f $Subject, ($who -join ', '), $Why
+    if ($Log) { & $Log 'WARN' $line } else { Write-Host ('[WARN] ' + $line) }
+    try {
+        if (-not $Invoke) { $Invoke = Get-SIMailSendRecordInvoke }
+        if (-not $Invoke) { return }
+        $cut = { param([string]$s, [int]$n) if ($s.Length -gt $n) { $s.Substring(0, $n - 3) + '...' } else { $s } }
+        $what = ConvertTo-Json -Compress -InputObject ([ordered]@{ to = (& $cut ($who -join ', ') 500); subject = (& $cut $Subject 200); why = (& $cut $Why 500) })
+        $null = & $Invoke "IF OBJECT_ID(N'sidata.MailSendRecord') IS NOT NULL INSERT sidata.MailSendRecord (MailKey, Kind, State, SentAt, LastError) VALUES (@MailKey, N'not-delivered', N'sent', SYSUTCDATETIME(), @What);" @{ MailKey = 'not-delivered|' + [guid]::NewGuid().ToString('N'); What = $what } 'nonquery'
+    } catch { Write-Host ('   note: that could not be written down for the page Settings > E-mail ({0})' -f $_.Exception.Message) }
+}
+
 function Get-SIMailForwardMap {
     <# The forwards of the people with access, read once per 10 minutes per process: $global:SI_MailForwardMap when a job (or a
        test) set one; else the Pro database through the same seam as the send record (Get-SIMailSendRecordInvoke). Cannot
@@ -785,7 +932,9 @@ function Get-SIMailForwardMap {
     try {
         $inv = if ($Invoke) { $Invoke } else { Get-SIMailSendRecordInvoke }
         # the reader answers its rows as ONE array (', $rows'): unrolled here, so each row is a row
-        if ($inv) { $map = ConvertTo-SIMailForwardMap -Rows @(& $inv (Get-SIMailForwardSql) @{} 'rows' | ForEach-Object { $_ }) }
+        $unclear = New-Object System.Collections.Generic.List[string]
+        if ($inv) { $map = ConvertTo-SIMailForwardMap -Rows @(& $inv (Get-SIMailForwardSql) @{} 'rows' | ForEach-Object { $_ }) -Unclear $unclear }
+        foreach ($a in $unclear) { Write-Host ('   note: {0} is the address of more than one person on the Access page, and they do not have the same "Send SecurityInsight mail to". The forward was not used: the mail goes to the address itself. Remove the person who left on the Access page.' -f $a) }
         $script:SIMailForwardCache = @{ Map = $map; Until = [datetime]::UtcNow.AddMinutes(10) }
     } catch {
         if (-not $script:SIMailForwardWarned) { Write-Host ('   note: the mail forwards of the people with access could not be read ({0}) -- every mail goes to the addresses as given' -f $_.Exception.Message); $script:SIMailForwardWarned = $true }
@@ -797,7 +946,11 @@ function Get-SIMailForwardMap {
 function Send-SIMail {
     <#
         THE send. -Settings from Get-SIMailSettings (or Get-SIGuardSmtp / Get-SICloseLoopMailSmtp, the same object).
-        Returns @{ Sent; Mode; Off; Error; Dropped (attachments left out); Restriction; Text; Pdf (its file name); PdfError }.
+        Returns @{ Sent; Mode; Off; Error; Dropped (attachments left out); Restriction; Text; Pdf (its file name); PdfError;
+        Delivered (who has it); Refused (the addresses the mail server refused while the others have it: Sent is $true, and only
+        these are tried again); Doubt (the answer was lost: Sent is $false, and it is not known if it arrived) }. The same
+        Sent / Delivered / Refused / Doubt / Error stand in $global:SI_MailLastOutcome until the next mail, for a sender that
+        reaches this function through another one.
         NEVER throws; diagnostics are
         written to the host. -Http / -TokenProvider are the Graph seams (tests); -PdfBuilder the PDF seam ({ param($Subject, $Html) @{ Bytes; Error } }); -NoPdf: no PDF (a sign-in mail).
     #>
@@ -811,7 +964,8 @@ function Send-SIMail {
     Initialize-SIMailTransportState
     # Held = 'check-unreadable' when the mail is held ONLY because the send right could not be checked (Microsoft did not
     # give an answer that says anything) -- not a proven refusal; the caller may treat it as a warning, never as sent
-    $res = [ordered]@{ Sent = $false; Mode = [string]$Settings.Mode; Off = [bool]$Settings.Off; Error = $null; Dropped = @(); Restriction = $null; Text = ''; Pdf = $null; PdfError = $null; Held = '' }
+    $res = [ordered]@{ Sent = $false; Mode = [string]$Settings.Mode; Off = [bool]$Settings.Off; Error = $null; Dropped = @(); Restriction = $null; Text = ''; Pdf = $null; PdfError = $null; Held = ''; Delivered = @(); Refused = @(); Doubt = $false }
+    $global:SI_MailLastOutcome = $null
     $fail = { param($m) $res.Error = $m; Write-Host ('   mail NOT sent: ' + $m); [pscustomobject]$res }
     $mode = if ($Settings.Mode) { [string]$Settings.Mode } else { 'smtp' }
     if ($Settings.Off) { Write-Host '   mail is off (SI_Mail_Mode = none) -- not sent'; $res.Error = 'mail is off (SI_Mail_Mode = none)'; return [pscustomobject]$res }
@@ -902,19 +1056,27 @@ function Send-SIMail {
         }
         if (-not $r.AllowsSend) { return (& $fail ('Mail.Send is not restricted to the shared mailbox yet -- SecurityInsight does not send until it is. ' + $r.Detail)) }
         if ($r.State -eq 'legacy-policy') { Write-Host ('   note: ' + $r.Detail) }
-        $plan = Get-SIMailAttachmentPlan -Paths $Attachments -MaxMb ([double]$Settings.MaxAttachmentMb)
+        # Graph takes about 4 MB for the whole request: a long text leaves less room for the files (0.0, not 0: with a whole number
+        # PowerShell takes the whole-number Max and rounds 2.6 MB up to 3)
+        $textMb = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $BodyHtml -Compress)) / 1MB
+        $plan = Get-SIMailAttachmentPlan -Paths $Attachments -MaxMb ([Math]::Max(0.0, [Math]::Min([double]$Settings.MaxAttachmentMb, 3.9 - $textMb)))
         $res.Dropped = @($plan.Dropped)
-        foreach ($d in $plan.Dropped) { Write-Host ('   attachment left out: {0} ({1} MB, ~{2} MB encoded; Microsoft Graph takes at most {3} MB in one mail) -- the file stays where it is' -f (Split-Path $d.Path -Leaf), $d.DiskMb, $d.EncodedMb, $plan.MaxMb) }
+        $BodyHtml = Add-SIMailNotAttachedNote -BodyHtml $BodyHtml -Dropped $plan.Dropped; if (@($plan.Dropped).Count) { $res.Text = ConvertTo-SIMailText -Html $BodyHtml }
+        foreach ($d in @($plan.Dropped | Where-Object { -not $_.Read })) { Write-Host ('   attachment left out: {0} -- the file is gone or cannot be read' -f (Split-Path $d.Path -Leaf)) }
+        foreach ($d in @($plan.Dropped | Where-Object { $_.Read })) { Write-Host ('   attachment left out: {0} ({1} MB, ~{2} MB encoded; Microsoft Graph takes at most {3} MB in one mail) -- the file stays where it is' -f (Split-Path $d.Path -Leaf), $d.DiskMb, $d.EncodedMb, [Math]::Round($plan.MaxMb, 1)) }
         $att = @(); foreach ($p in $plan.Include) { $att += @{ Name = (Split-Path $p -Leaf); ContentType = (Get-SIMailContentType $p); Bytes = [IO.File]::ReadAllBytes($p) } }
         $body = New-SIGraphSendMailBody -To $to -Cc $Cc -Subject $Subject -BodyHtml $BodyHtml -Priority $Priority -Attachments $att
         if (-not $Http) { $Http = { param($u, $t, $b) Invoke-SIMailHttp -Uri $u -Token $t -Body $b } }
-        if (-not $TokenProvider) { $TokenProvider = { Get-SIMailGraphToken } }
+        if (-not $TokenProvider) { $TokenProvider = { param($fresh) if ($fresh) { Get-SIMailGraphToken -Fresh } else { Get-SIMailGraphToken } } }
         Write-Host ("Sending mail (shared mailbox {0}) to {1} with subject '{2}'" -f $Settings.SharedMailbox, ($to -join ', '), $Subject)
         try {
-            $tok = [string](& $TokenProvider)
-            $resp = & $Http ('https://graph.microsoft.com/v1.0/users/{0}/sendMail' -f [uri]::EscapeDataString([string]$Settings.SharedMailbox)) $tok $body
-        } catch { return (& $fail ('Microsoft Graph could not be reached: ' + $_.Exception.Message)) }
-        if ([int]$resp.StatusCode -eq 202) { $res.Sent = $true; return [pscustomobject]$res }
+            $resp = Send-SIMailGraphRequest -Http $Http -TokenProvider $TokenProvider -Uri ('https://graph.microsoft.com/v1.0/users/{0}/sendMail' -f [uri]::EscapeDataString([string]$Settings.SharedMailbox)) -Body $body
+        } catch {
+            $why = Get-SIMailFailureText $_.Exception
+            if ($why -notmatch '^the sign-in failed' -and (Test-SIMailAnswerLost $why)) { $res.Doubt = $true; return (& $fail ('it is not known if the mail arrived: Microsoft Graph did not answer after it was handed over (' + $why + ')')) }
+            return (& $fail ('Microsoft Graph could not be reached: ' + $why))
+        }
+        if ([int]$resp.StatusCode -eq 202) { $res.Sent = $true; $res.Delivered = @(@($to) + @($Cc) | Where-Object { "$_".Trim() }); return [pscustomobject]$res }
         $e = Get-SIMailGraphError -Body ([string]$resp.Body)
         $hint = if ([int]$resp.StatusCode -eq 403) { ' -- SecurityInsight may not send as this mailbox (Exchange role assignment)' } elseif ([int]$resp.StatusCode -eq 413) { ' -- the mail is too large for Microsoft Graph' } else { '' }
         $script:SIMailRestrictionCache.Clear()
@@ -931,6 +1093,23 @@ function Send-SIMail {
     if (-not (Get-Command -Name Send-MailAnonymous -ErrorAction SilentlyContinue)) { return (& $fail 'the SMTP transports (RA-Mail.ps1) are not available') }
     $plan = Get-SIMailAttachmentPlan -Paths $Attachments -MaxMb ([double]$Settings.MaxAttachmentMb)
     $res.Dropped = @($plan.Dropped)
+    foreach ($d in $plan.Dropped) { Write-Host ('   attachment left out: {0} -- {1}' -f (Split-Path $d.Path -Leaf), $(if ($d.Read) { 'the mail would be too large' } else { 'the file is gone or cannot be read' })) }
+    $BodyHtml = Add-SIMailNotAttachedNote -BodyHtml $BodyHtml -Dropped $plan.Dropped; if (@($plan.Dropped).Count) { $res.Text = ConvertTo-SIMailText -Html $BodyHtml }
+    # what the mail server said: some addresses refused while the others have the mail = sent, with the refused ones named; the
+    # connection broke while the mail was handed over = in doubt. $true = said here, nothing else to say.
+    $global:SI_MailSmtpErrors = $null
+    $smtpSaid = { param($errors, [string]$text)
+        $refused = @(Get-SIMailSmtpRefused -Errors $errors)
+        $taken = @($to | Where-Object { $refused -notcontains $_ })
+        if ($refused.Count -and $taken.Count) {
+            $res.Sent = $true; $res.Delivered = $taken; $res.Refused = @($to | Where-Object { $refused -contains $_ })
+            Write-Host ('   warning: the mail server refused the address {0} -- the others have the mail' -f ($res.Refused -join ', ')); return $true
+        }
+        # the line broke while the text was still being written: the server never had the whole mail, so it is not sent
+        if ($text -match '(?i)unable to write data to the transport') { return $false }
+        if (-not $refused.Count -and (Test-SIMailAnswerLost $text)) { $res.Doubt = $true; $res.Error = 'it is not known if the mail arrived: the mail server did not answer after it was handed over (' + $text + ')'; Write-Host ('   ' + $res.Error); return $true }
+        $false
+    }
     $smtpArgs = @{ SmtpServer = [string]$Settings.Server; Port = [int]$Settings.Port; UseSsl = [bool]$Settings.UseSsl; From = [string]$Settings.From; To = $to; Subject = $Subject; BodyHtml = $BodyHtml; Priority = $Priority }
     if (@($plan.Include).Count) { $smtpArgs.Attachments = @($plan.Include) }
     if ($Settings.Anonymous) {
@@ -939,18 +1118,21 @@ function Send-SIMail {
         foreach ($l in $lines) { Write-Host $l }
         $verdict = @($out | Where-Object { $_ -is [bool] }) | Select-Object -Last 1
         if (-not $verdict) {
+            $errs = @($global:SI_MailSmtpErrors | Where-Object { $_ })
+            if ($errs.Count -and (& $smtpSaid $errs (@($errs | ForEach-Object { Get-SIMailFailureText $(if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception } else { $_ }) }) -join ' | '))) { return [pscustomobject]$res }
             $detail = @($lines | Where-Object { $_ -match 'FAILED|Message\s*:|StatusCode|InnerException' } | ForEach-Object { $_.Trim() }) -join ' | '
             if (-not $detail) { $detail = 'the relay did not accept the message' }
             $res.Error = $detail; return [pscustomobject]$res
         }
-        $res.Sent = $true; return [pscustomobject]$res
+        $res.Sent = $true; $res.Delivered = @($to); return [pscustomobject]$res
     }
     try {
         $smtpArgs.Credential = New-Object System.Management.Automation.PSCredential ([string]$Settings.User, (ConvertTo-SecureString ([string]$Settings.Password) -AsPlainText -Force))
         $out = @(Send-MailSecure @smtpArgs -ErrorAction Stop)
         foreach ($l in $out) { Write-Host ([string]$l) }
-        $res.Sent = $true
+        $res.Sent = $true; $res.Delivered = @($to)
     } catch {
+        if (& $smtpSaid @($_) (Get-SIMailFailureText $_.Exception)) { return [pscustomobject]$res }
         $m = $_.Exception.Message
         if ($_.Exception.InnerException) { $m += ' (' + $_.Exception.InnerException.Message + ')' }
         $res.Error = $m
@@ -959,6 +1141,7 @@ function Send-SIMail {
     } finally {
         # #574: the PDF's temp copy goes once the mail is handed over (sent or not)
         if ($pdfPath) { Remove-Item -LiteralPath (Split-Path -Parent $pdfPath) -Recurse -Force -ErrorAction SilentlyContinue }
+        $global:SI_MailLastOutcome = [pscustomobject]@{ Sent = [bool]$res.Sent; Delivered = @($res.Delivered); Refused = @($res.Refused); Doubt = [bool]$res.Doubt; Error = [string]$res.Error }
         # #719: every send leaves its outcome for the heartbeat (cfg.InstallState 'MailLastSent' / 'MailLastFailed'); never fails a mail
         try { $recInv = Get-SIMailSendRecordInvoke; if ($recInv) { $null = Write-SIMailSendRecord -Invoke $recInv -Sent ([bool]$res.Sent) -ErrorText ([string]$res.Error) -Mode $mode -From $(if ($Settings) { [string]$Settings.From } else { '' }) } } catch { }
     }

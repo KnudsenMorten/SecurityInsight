@@ -87,10 +87,12 @@ function Get-SISetupUplinkState {
     # customer-data processing keeps a limit under its interval and reports a stopped run -- they count as ok
     # (TimerJobs = Get-SITimerJobNames, container/_shared/SI-ContainerConfig.ps1). Not an install's job at all: the image patch
     # job (Invardia's resource group) and the sizing probe (a name, never a job) -- never judged.
+    # Two jobs have a short limit of their own on purpose: the support query (900 s, PRIVATE-SUPPORT-READ-1) and the one that only
+    # starts the updater from its queue (300 s). A run of theirs that long is a fault, and they process no customer data.
     RunLimitSec     = 604800
     JobPrefix       = 'caj-si-'
     TimerJobs       = @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check', 'caj-si-image-update')
-    OwnLimitJobs    = @('caj-si-image-patch', 'caj-si-sizing-probe')
+    OwnLimitJobs    = @('caj-si-image-patch', 'caj-si-sizing-probe', 'caj-si-support-query', 'caj-si-updater-wake')
     # #1618 reasonClass (Invardia 2026-12-08, closed list): why a control is 'unknown'. >>> THE SWITCH SendReasonClass: ON since
     # 3.1.87 -- Invardia confirmed its schema takes the key. The ONLY place to change. $false = built and logged, never sent.
     ReasonClasses   = @('no-access', 'not-applicable', 'not-run-yet', 'read-failed', 'not-measured')

@@ -299,7 +299,7 @@ function Get-SIPermissionNoteFromRuns {
     $ws = "$WorkspaceResourceId".Trim().TrimEnd('/')
     if (-not $ws) { return $no }
     try {
-        $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws
+        $url = 'https://management.azure.com{0}/query?api-version=2017-10-01' -f $ws
         $r = & $Rest 'POST' $url (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIPermissionNoteKql) }) -Compress) 'https://management.azure.com/' @{ 'Content-Type' = 'application/json' }
         $code = 0; try { $code = [int]$r.Status } catch { $code = 0 }
         if ($code -lt 200 -or $code -ge 300) { return $no }

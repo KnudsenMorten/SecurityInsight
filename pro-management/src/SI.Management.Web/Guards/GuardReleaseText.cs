@@ -37,6 +37,9 @@ public static partial class GuardReleaseText
     /// A source that brought far fewer assets than last time ('asset-drop/&lt;collection&gt;/&lt;source&gt;/&lt;kind&gt;'), held until somebody accepts the number.
     public static bool IsAssetDrop(GuardRelease r) => string.Equals(r.Kind, "asset-drop", StringComparison.OrdinalIgnoreCase);
 
+    /// A sending of findings to ServiceNow that would change a lot there ('data-out/&lt;output&gt;'), held until a person let it go.
+    public static bool IsDataOut(GuardRelease r) => string.Equals(r.Kind, "data-out", StringComparison.OrdinalIgnoreCase);
+
     /// ... of which the list of business services of the customer's own CMDB ('asset-drop/cmdb-import/&lt;source&gt;/&lt;services | links&gt;'): no asset, and no job of ours reads it.
     public static bool IsCmdbImport(GuardRelease r) => IsAssetDrop(r) && (r.Connector ?? "").StartsWith("asset-drop/cmdb-import/", StringComparison.OrdinalIgnoreCase);
     private static bool IsLinks(GuardRelease r) => (r.Connector ?? "").EndsWith("/links", StringComparison.OrdinalIgnoreCase);
@@ -81,8 +84,20 @@ public static partial class GuardReleaseText
             return $"The asset data from {Source(r)} changed by {(Num(r, "ChangePercent") is { } p ? N(Math.Abs(p), c) + " %" : "an unusual amount")}{(Num(r, "PreviousRows") is { } before ? $" ({N(before, c)} before, {N(r.HeldCount, c)} now)" : "")}. Held so a broken collection doesn't reach your CMDB.";
         if (IsAssetDrop(r))
             return $"{Source(r)}: {N(r.HeldCount, c)} now{(Num(r, "PreviousRows") is { } last ? $", {N(last, c)} last time" : "")}. Held because it isn't known whether the source was read whole; the missing ones stay as they were.";
+        if (IsDataOut(r))
+            return $"{Count(Num(r, "Closes") ?? 0, "finding", "findings", c)} will be closed in ServiceNow under their old entry, and {N(Num(r, "Opens") ?? 0, c)} will be sent as new or opened again. {N(Num(r, "Open") ?? 0, c)} are open there now; the limits are {N(Num(r, "Limit") ?? 0, c)} and {N(Num(r, "LimitOpens") ?? 0, c)}. Nothing is deleted in ServiceNow. "
+                + (Num(r, "First") == 1 ? "This is the first time, so it waits for a person whatever the numbers are. " : "")
+                + (Num(r, "Half") == 1 ? "More than half of what is open there would be closed. " : "")
+                + (r.Fact("Since") is { Length: > 0 } since ? $"It waits since {since} UTC. " : "") + "Machines and tasks go on as usual; the links between tasks and findings wait with the findings. " + AskFirst(r);
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)}{(r.Assets > 0 ? " on " + Count(r.Assets, "device", "devices", c) : "")} would be marked as fixed in {Target(r.Kind)}. Held because that is unusually many at once.";
     }
+
+    /// How much more than the number that was counted a release covers.
+    private static long More(GuardRelease r, string what) => (long)Math.Max(0, (Num(r, what + "UpTo") ?? 0) - (Num(r, what) ?? 0));
+
+    /// Who looks at a held sending before it is released: the run says whether its report reaches Invardia (telemetry and this
+    /// check both on). Without it nobody there knows of it, so it is for this installation to look.
+    private static string AskFirst(GuardRelease r) => Num(r, "Reported") == 1 ? "Ask Invardia before you press this." : "A SuperAdmin of this installation looks at the numbers and lets it go.";
 
     /// What a release does, for the confirm dialog and the Details.
     public static string IfRelease(GuardRelease r, CultureInfo? culture = null)
@@ -98,6 +113,8 @@ public static partial class GuardReleaseText
             return $"The lower number ({N(r.HeldCount, c)}) is accepted once, with the next import of your CMDB: " + (IsLinks(r) ? "the links between services and assets that it no longer lists are removed." : "the services that it no longer lists are retired.") + " A later drop is held again.";
         if (IsAssetDrop(r))
             return $"The lower number ({N(r.HeldCount, c)}) is accepted for this one source, once, with its next read: what it no longer lists is marked not seen, and retires after the usual days. A later drop is held again.";
+        if (IsDataOut(r))
+            return $"This one sending is handed to ServiceNow with the next run: at most {Count(Num(r, "ClosesUpTo") ?? Num(r, "Closes") ?? 0, "finding", "findings", c)} closed under their old entry, and at most {N(Num(r, "OpensUpTo") ?? Num(r, "Opens") ?? 0, c)} new or opened again (what was counted, and a little that would go by itself anyway: {N(More(r, "Closes"), c)} more to close and {N(More(r, "Opens"), c)} more new or opened again). Is it more by then, it waits again. Nothing is deleted in ServiceNow. " + AskFirst(r);
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)} {(r.HeldCount == 1 ? "is" : "are")} marked as fixed in {Target(r.Kind)} with the next run -- only those that are still gone then.";
     }
 
@@ -106,6 +123,7 @@ public static partial class GuardReleaseText
         r.IsCollection ? "Nothing is lost: the next complete Risk Analysis is loaded as normal."
         : IsHandoff(r) ? "Nothing is lost: ServiceNow keeps importing the previous hand-off until a run is back within the limit."
         : IsAssetProperties(r) ? "Nothing is lost: the previous asset data of this source is used until a run is back within the limit."
+        : IsDataOut(r) ? "Until then ServiceNow keeps what it has; nothing is lost."
         : IsCmdbImport(r) ? "Nothing is lost: the services and their links stay as they were. Every import says it again until the list is whole."
         : IsAssetDrop(r) ? "Nothing is lost: the missing assets keep their last known data, none is retired and none of their findings is closed. The run says it every night."
         : "Nothing is lost: the vulnerabilities stay open in your list exactly as they were.";

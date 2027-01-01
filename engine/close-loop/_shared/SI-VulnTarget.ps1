@@ -509,6 +509,7 @@ function New-SIVulnTargetServiceNow {
             $v = @{ CorrelationId = [string]$o.NewId }
             if ($o.NewName) { $v['AssetName'] = [string]$o.NewName }
             if ($o.Retire) { $v['State'] = 'Closed'; $v['CloseReason'] = 'Duplicate'; $v['ClosedAt'] = $now }
+            elseif ($o.Role -ne 'retire' -and $self.CountsAbsence) { $v['AbsentRuns'] = '0'; $v['LastAbsentSnapshot'] = '' }   # counted under the id it had
             $v
         }
         $phase = {
@@ -867,6 +868,13 @@ function New-SIVulnTargetSql {
         foreach ($r in $rows) { if ($null -eq $r) { continue }; $keys.Add([string]$r['K']); $counts.Add([long]$r['N']); $n += [long]$r['N'] }
         [pscustomobject]@{ Keys = $keys.ToArray(); Counts = $counts.ToArray(); Rows = $n; Last = $(if ($keys.Count) { $keys[$keys.Count - 1] } else { $After }); Done = ($keys.Count -lt $Take) }
     }
+    # which of these CI keys hold an OPEN record, and how many: { Key; Open } (a replaced id is followed only while it does)
+    $t | Add-Member -MemberType ScriptMethod -Name OpenKeys -Value {
+        param([string[]]$Ids)
+        $rows = & $this.Invoke 'SELECT CorrelationId AS K, COUNT(*) AS N FROM vuln.VulnerabilityItem WHERE Source = @Source AND State = N''Open'' AND CorrelationId IN (SELECT [value] FROM OPENJSON(@KeyList)) GROUP BY CorrelationId' @{ Source = $this.Source; KeyList = (ConvertTo-Json -InputObject ([string[]]@($Ids)) -Compress) } 'reader'
+        $rows = @($rows)   # the reader hands back ONE array; wrapping the call itself would nest it
+        foreach ($r in $rows) { if ($null -ne $r) { [pscustomobject]@{ Key = [string]$r['K']; Open = [long]$r['N'] } } }
+    }
     $t | Add-Member -MemberType ScriptMethod -Name ReadWhere -Value {
         param([string]$Where, [hashtable]$Params)
         # SELECT * on purpose (#217): a database from before the absence count has no AbsentRuns / LastAbsentSnapshot
@@ -1168,10 +1176,10 @@ SELECT @@ROWCOUNT;
         $sql = @'
 SET XACT_ABORT ON;
 BEGIN TRAN;
-DECLARE @ops TABLE (SysId uniqueidentifier PRIMARY KEY, NewId nvarchar(400) NOT NULL, NewName nvarchar(400) NULL, Retire bit NOT NULL, Why nvarchar(400) NULL);
-INSERT @ops (SysId, NewId, NewName, Retire, Why)
-SELECT j.SysId, j.NewId, NULLIF(j.NewName, ''), j.Retire, LEFT(j.Why, 400)
-FROM OPENJSON(@j) WITH (SysId uniqueidentifier, NewId nvarchar(400), NewName nvarchar(400), Retire bit, Why nvarchar(max)) j;
+DECLARE @ops TABLE (SysId uniqueidentifier PRIMARY KEY, NewId nvarchar(400) NOT NULL, NewName nvarchar(400) NULL, Retire bit NOT NULL, Fresh bit NOT NULL, Why nvarchar(400) NULL);
+INSERT @ops (SysId, NewId, NewName, Retire, Fresh, Why)
+SELECT j.SysId, j.NewId, NULLIF(j.NewName, ''), j.Retire, j.Fresh, LEFT(j.Why, 400)
+FROM OPENJSON(@j) WITH (SysId uniqueidentifier, NewId nvarchar(400), NewName nvarchar(400), Retire bit, Fresh bit, Why nvarchar(max)) j;
 DECLARE @before TABLE (SysId uniqueidentifier PRIMARY KEY, State nvarchar(20));
 INSERT @before (SysId, State)
 SELECT i.SysId, i.State FROM vuln.VulnerabilityItem i WITH (UPDLOCK) JOIN @ops o ON o.SysId = i.SysId WHERE i.Source = @Source;
@@ -1180,7 +1188,7 @@ UPDATE i SET CorrelationId = o.NewId, AssetName = COALESCE(o.NewName, i.AssetNam
        State = CASE WHEN o.Retire = 1 THEN 'Closed' ELSE i.State END,
        CloseReason = CASE WHEN o.Retire = 1 THEN @Reason ELSE i.CloseReason END,
        ClosedAt = CASE WHEN o.Retire = 1 THEN SYSUTCDATETIME() ELSE i.ClosedAt END,
-       UpdatedAt = SYSUTCDATETIME(){CT}
+       UpdatedAt = SYSUTCDATETIME(){ABSENT}{CT}
 FROM vuln.VulnerabilityItem i JOIN @ops o ON o.SysId = i.SysId;
 INSERT vuln.VulnerabilityEvent (SysId, Action, FromState, ToState, Reason, RunId, Actor)
 SELECT o.SysId, CASE WHEN o.Retire = 1 THEN 'Duplicate' ELSE 'Rekey' END, b.State, CASE WHEN o.Retire = 1 THEN 'Closed' ELSE b.State END, o.Why, @RunId, @Actor
@@ -1190,16 +1198,28 @@ WHERE NOT EXISTS (SELECT 1 FROM vuln.VulnerabilityEvent AS e WHERE e.SysId = o.S
 COMMIT;
 SELECT COUNT(*) FROM @ops;
 '@
-        $rows = @($ops | ForEach-Object { [pscustomobject]@{ SysId = [string]$_.SysId; NewId = [string]$_.NewId; NewName = [string]$_.NewName; Retire = [bool]$_.Retire; Why = [string]$_.Why } })
-        $json = ConvertTo-Json -InputObject @($rows) -Compress -Depth 3
-        $one = $null
-        $rk = [ordered]@{ j = $json; Source = $this.Source; Reason = 'Duplicate'; RunId = $this.RunId; Actor = $this.Actor }
+        # a moved record's count of absent runs starts over: it was counted under the id it had
+        $sql = $sql.Replace('{ABSENT}', $(if ($this.CountsAbsence) { ', AbsentRuns = CASE WHEN o.Fresh = 1 THEN 0 ELSE i.AbsentRuns END, LastAbsentSnapshot = CASE WHEN o.Fresh = 1 THEN NULL ELSE i.LastAbsentSnapshot END' } else { '' }))
+        $rk = [ordered]@{ j = ''; Source = $this.Source; Reason = 'Duplicate'; RunId = $this.RunId; Actor = $this.Actor }
         if ($this.HasContractColumns -and $this.SiBatchId) { $sql = $sql.Replace('{CT}', ", SiBatchId = @SiBatch, LastAction = CASE WHEN o.Retire = 1 THEN NULL WHEN i.SiBatchId = @SiBatch THEN i.LastAction END"); $rk['SiBatch'] = [string]$this.SiBatchId } else { $sql = $sql.Replace('{CT}', '') }
-        try { $n = & $this.Invoke $sql $rk 'scalar'; $one = @{ Ok = $true; Error = '' } }
-        catch { $one = @{ Ok = $false; Error = $_.Exception.Message } }
+        $send = {
+            param([int[]]$set)
+            $rk['j'] = ConvertTo-Json -InputObject @($set | ForEach-Object { $o = $ops[$_]; [pscustomobject]@{ SysId = [string]$o.SysId; NewId = [string]$o.NewId; NewName = [string]$o.NewName; Retire = [bool]$o.Retire; Fresh = [bool](-not $o.Retire -and $o.Role -ne 'retire'); Why = [string]$o.Why } }) -Compress -Depth 3
+            try { $null = & $this.Invoke $sql $rk 'scalar'; @{ Ok = $true; Error = '' } } catch { @{ Ok = $false; Error = $_.Exception.Message } }
+        }
         $results = New-Object object[] ($ops.Count)
-        for ($x = 0; $x -lt $ops.Count; $x++) { $results[$x] = $one }
-        @{ Ok = [bool]$one.Ok; Count = $(if ($one.Ok) { $ops.Count } else { 0 }); Error = [string]$one.Error; Results = $results }
+        if ($ops.Count -gt 0) {
+            $all = [int[]]@(0..($ops.Count - 1)); $one = & $send $all
+            foreach ($x in $all) { $results[$x] = $one }
+            # one pair whose key is taken must not hold back the others: only that refusal is asked again, a pair at a time (each
+            # call is a transaction of its own, so a pair still lands whole or not at all)
+            if (-not $one.Ok -and $one.Error -match 'duplicate key') {
+                foreach ($g in @($all | Group-Object { [string]$ops[$_].Pair })) { $set = [int[]]@($g.Group); $one = & $send $set; foreach ($x in $set) { $results[$x] = $one } }
+            }
+        }
+        $okN = @($results | Where-Object { $_.Ok }).Count
+        $bad = @($results | Where-Object { -not $_.Ok } | Select-Object -First 1)
+        @{ Ok = ($okN -eq $ops.Count); Count = $okN; Error = $(if ($bad.Count) { [string]$bad[0].Error } else { '' }); Results = $results }
     }
     $t
 }

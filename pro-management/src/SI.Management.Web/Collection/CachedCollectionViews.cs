@@ -85,6 +85,15 @@ public sealed class CachedCollectionViews : ICollectionViews, IDisposable
     /// #1418 an export's key hash is read live and never kept (a kept one would hide the change it is read to see).
     public Task<ExportKeyHash?> ExportKeyHashAsync(GridQuery query, CancellationToken ct) => _inner.ExportKeyHashAsync(query, ct);
 
+    /// ... but the keys that stand beside a list on the page are those of the list as it was shown: kept like its page, one for
+    /// all its pages and sorts.
+    public Task<ExportKeyHash?> ShownKeyHashAsync(GridQuery query, CancellationToken ct)
+    {
+        query = query with { Request = query.Request with { Sort = null, Desc = null, Page = 1, Size = 50 } };
+        var shape = "keys|" + GridSql.Normalize(query.Spec, query.Request).Shape() + "|" + string.Join("|", query.SourceParameters.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Key + "=" + Fmt(p.Value)));
+        return Get(Key(query.Spec.Name, query.ScopeKey, shape), TtlFor(query.Spec), () => _inner.ExportKeyHashAsync(query, ct));
+    }
+
     /// #1372 a page's choices list (every row, like an export -- but it is the page's own small list, never a person's file):
     /// kept like a grid of its spec, under its own key ("choices"), so a repeat visit reads nothing.
     public Task<QueryResult<GridPage>> ChoicesAsync(GridQuery query, CancellationToken ct)

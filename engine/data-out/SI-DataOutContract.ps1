@@ -174,7 +174,7 @@ function Get-SIDataOutStateMeta {
         'closed' when its state says so.
     #>
     param($Prev, [string]$Grain = 'ci')
-    if ($null -eq $Prev) { return [pscustomobject]@{ Present = $false; Delivered = $false; Base = 'none'; Cells = [ordered]@{}; Class = 'none' } }
+    if ($null -eq $Prev) { return [pscustomobject]@{ Present = $false; Delivered = $false; Base = 'none'; Cells = [ordered]@{}; Class = 'none'; Tries = 0; Arrived = $false } }
     $hash = [string](Get-SIItemValue $Prev 'Hash')
     $json = [string](Get-SIItemValue $Prev 'Json')
     $cells = [ordered]@{}; $meta = @{}
@@ -196,15 +196,16 @@ function Get-SIDataOutStateMeta {
     $base = $cls
     if (-not $delivered) { $base = [string]$meta['__base']; if (-not $base) { $base = 'none' } }
     if ($script:SIDataOutContractClasses -notcontains $base) { $base = 'none' }
-    [pscustomobject]@{ Present = $true; Delivered = [bool]$delivered; Base = $base; Cells = $cells; Class = $cls }
+    $tries = 0; [void][int]::TryParse([string]$meta['__w'], [ref]$tries)
+    [pscustomobject]@{ Present = $true; Delivered = [bool]$delivered; Base = $base; Cells = $cells; Class = $cls; Tries = $tries; Arrived = ([bool]$delivered -and $cls -eq 'closed' -and [string]$meta['__d'] -eq '1') }
 }
 
 function ConvertTo-SIDataOutStateJson {
-    <# PURE. The row as sent + its meta (__c the class after import, __base the class it was sent over, __a the action) as the state row's JSON. #>
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Cells, [Parameter(Mandatory)][string]$Class, [string]$Base = 'none', [string]$Action = '')
+    <# PURE. The row as sent + its meta (__c the class after import, __base the class it was sent over, __a the action, __w how many times it went on a doubt that has a limit) as the state row's JSON. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Cells, [Parameter(Mandatory)][string]$Class, [string]$Base = 'none', [string]$Action = '', [int]$Tries = 0)
     $h = [ordered]@{}
     foreach ($k in $Cells.Keys) { if (-not ([string]$k).StartsWith('__')) { $h[[string]$k] = [string]$Cells[$k] } }
-    $h['__c'] = $Class; $h['__base'] = $Base; $h['__a'] = $Action
+    $h['__c'] = $Class; $h['__base'] = $Base; $h['__a'] = $Action; if ($Tries -gt 0) { $h['__w'] = [string]$Tries }
     ConvertTo-Json -InputObject $h -Compress
 }
 
@@ -563,6 +564,338 @@ function ConvertTo-SIDataOutReplacesMap {
         if ($cur -and $prev -and -not $m.ContainsKey($cur)) { $m[$cur] = $prev }
     }
     $m
+}
+
+# =====================================================================================================================
+#  A FINDING WHOSE CI WAS REPLACED (#914 f): its old key is closed at the target, naming the new entry
+# =====================================================================================================================
+$script:SIDataOutReplacedState = 'Closed'
+$script:SIDataOutReplacedCloseReason = 'Duplicate'   # the value the SQL vulnerability target gives the same case (a re-key's twin)
+$script:SIDataOutReplacedTries = 5   # so many runs a doubt that may never end is repeated: a close nobody can check, a finding no record knows
+
+function Get-SIDataOutReplacedCiSql {
+    <#
+        READ-ONLY, the data database. Every CI that became another one (sidata.AssetIdHistory, rekey / merge; the
+        previous id is a CI -- the new one need not be in sidata.Ci: what may be closed on it is decided per finding):
+        PreviousId, CurrentId, DetectedAt, Back. Back = 1: the previous id is in use as a CI of its own -- a current record
+        builds it, or it is not retired and was seen after the event. A pair a person split again is no replacement.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.AssetIdHistory') IS NULL OR OBJECT_ID('sidata.Ci') IS NULL
+    SELECT CAST(NULL AS nvarchar(400)) AS PreviousId, CAST(NULL AS nvarchar(400)) AS CurrentId, CAST(NULL AS datetime2(3)) AS DetectedAt, 0 AS Back WHERE 1 = 0;
+ELSE BEGIN
+    DECLARE @back TABLE (CiId NVARCHAR(64) NOT NULL PRIMARY KEY);
+    DECLARE @split TABLE (A NVARCHAR(64) NOT NULL, B NVARCHAR(64) NOT NULL);
+    IF OBJECT_ID('sidata.CiGroupMember') IS NOT NULL AND OBJECT_ID('sidata.CiRecord') IS NOT NULL
+        INSERT @back SELECT DISTINCT r.CiId FROM sidata.CiGroupMember AS m JOIN sidata.CiRecord AS r ON r.RecordKey = m.RecordKey
+        WHERE r.CiId IS NOT NULL AND EXISTS (SELECT 1 FROM sidata.AssetIdHistory AS h WHERE h.PreviousId = r.CiId AND h.EventType IN (N'rekey', N'merge'));
+    IF OBJECT_ID('sidata.CiSuspectDecision') IS NOT NULL AND OBJECT_ID('sidata.CiSuspectDecisionRecord') IS NOT NULL
+        INSERT @split SELECT DISTINCT x.CiId, d.SplitFromCiId FROM sidata.CiSuspectDecision AS d
+        JOIN sidata.CiSuspectDecisionRecord AS x ON x.DecisionId = d.DecisionId
+        WHERE d.Verdict = N'same' AND d.Removed = 1 AND d.SplitFromCiId IS NOT NULL AND x.CiId IS NOT NULL;
+    IF OBJECT_ID('sidata.CiSplit') IS NOT NULL
+        INSERT @split SELECT FromCiId, ToCiId FROM sidata.CiSplit WHERE FromCiId IS NOT NULL AND ToCiId IS NOT NULL;
+    SELECT h.PreviousId, h.CurrentId, h.DetectedAt,
+           CASE WHEN EXISTS (SELECT 1 FROM @back AS b WHERE b.CiId = h.PreviousId) OR (ISNULL(c.Lifecycle, N'') <> N'retired' AND c.LastSeen > h.DetectedAt) THEN 1 ELSE 0 END AS Back
+    FROM sidata.AssetIdHistory AS h JOIN sidata.Ci AS c ON c.CiId = h.PreviousId
+    WHERE h.EventType IN (N'rekey', N'merge') AND h.PreviousId <> h.CurrentId
+      AND NOT EXISTS (SELECT 1 FROM @split AS s WHERE (s.A = h.PreviousId AND s.B = h.CurrentId) OR (s.A = h.CurrentId AND s.B = h.PreviousId));
+END;
+'@
+}
+
+function ConvertTo-SIDataOutReplacedMap {
+    <#
+        PURE. Rows (Get-SIDataOutReplacedCiSql) -> every replaced CI id -> the CI it is NOW, a chain followed to its end
+        (a -> b -> c: a and b both answer c). The newest event of an id counts (equal times: the ordinally lowest new id).
+        An id that is in use again is not replaced: Back, or an event as new or newer in which another id became it.
+    #>
+    # -Paths is filled with every id on the way, the old one and the last one included (a row of our own can stand on any of them)
+    param([AllowEmptyCollection()][object[]]$Rows = @(), [System.Collections.IDictionary]$Paths = $null)
+    $cmp = [StringComparer]::OrdinalIgnoreCase
+    $next = New-Object 'System.Collections.Generic.Dictionary[string,string]' $cmp
+    $at = New-Object 'System.Collections.Generic.Dictionary[string,datetime]' $cmp
+    $came = New-Object 'System.Collections.Generic.Dictionary[string,datetime]' $cmp
+    $back = New-Object 'System.Collections.Generic.HashSet[string]' $cmp
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $o = [string](Get-SIItemValue $r 'PreviousId'); $n = [string](Get-SIItemValue $r 'CurrentId')
+        if (-not $o -or -not $n -or $o -ieq $n) { continue }
+        $t = Get-SIItemValue $r 'DetectedAt'; if ($t -isnot [datetime]) { $t = [datetime]::MinValue }
+        if ([string](Get-SIItemValue $r 'Back') -in '1', 'True') { [void]$back.Add($o) }
+        if (-not $came.ContainsKey($n) -or $t -gt $came[$n]) { $came[$n] = $t }
+        if (-not $next.ContainsKey($o) -or $t -gt $at[$o] -or ($t -eq $at[$o] -and [string]::CompareOrdinal($n, $next[$o]) -lt 0)) { $next[$o] = $n; $at[$o] = $t }
+    }
+    foreach ($o in @($next.Keys)) { if ($back.Contains($o) -or ($came.ContainsKey($o) -and $came[$o] -ge $at[$o])) { [void]$next.Remove($o) } }
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,string]' $cmp
+    foreach ($o in @($next.Keys)) {
+        $path = New-Object 'System.Collections.Generic.HashSet[string]' $cmp; $c = $o
+        while ($next.ContainsKey($c) -and $path.Add($c)) { $c = $next[$c] }
+        if (-not $next.ContainsKey($c) -and $null -ne $Paths) { $Paths[$o] = [string[]]@(@($path) + $c) }
+        if (-not $next.ContainsKey($c)) { $map[$o] = $c }   # a circle has no end: none of its ids is known to be replaced
+    }
+    , $map
+}
+
+function Get-SIDataOutReplacedOpenSql {
+    <#
+        READ-ONLY, the settings database. How many findings the target has open (@OutputId) stand on one of the CIs of @KeyList
+        (a JSON array): one range of the table's own key per CI (what starts with '<ci>|'; LIKE, because the order of the signs
+        depends on the database's collation), never the whole output.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.DataOutItem') IS NULL SELECT CONVERT(bigint, 0) AS N;
+ELSE SELECT COUNT_BIG(*) AS N FROM (SELECT DISTINCT REPLACE(REPLACE(REPLACE(k, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'|%' AS Starts FROM OPENJSON(@KeyList) WITH (k nvarchar(400) '$')) AS p
+    INNER LOOP JOIN cfg.DataOutItem AS d WITH (FORCESEEK (PK_DataOutItem (OutputId, ItemKey))) ON d.OutputId = @OutputId AND d.ItemKey LIKE p.Starts
+    CROSS APPLY (SELECT CASE WHEN ISJSON(d.RowJson) = 1 THEN d.RowJson ELSE N'{}' END AS J) AS j
+    CROSS APPLY (SELECT CASE WHEN d.RowHash = REPLICATE('0', 64) THEN ISNULL(JSON_VALUE(j.J, '$.__base'), N'none')
+                             ELSE ISNULL(JSON_VALUE(j.J, '$.__c'), CASE WHEN JSON_VALUE(j.J, '$.u_state') = N'Closed' THEN N'closed' ELSE N'live' END) END AS Has) AS h
+    WHERE h.Has IN (N'live', N'gone');
+'@
+}
+
+function Get-SIDataOutOpenKeysSql {
+    <#
+        READ-ONLY, the settings database. The findings the target has open (@OutputId; the same rule as
+        Get-SIDataOutReplacedOpenSql), a page at a time by key (@Take after @After), and what each was told as last (Has: live,
+        or gone = no longer in our data).
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.DataOutItem') IS NOT NULL
+SELECT TOP (CONVERT(int, @Take)) d.ItemKey, h.Has FROM cfg.DataOutItem AS d
+    CROSS APPLY (SELECT CASE WHEN ISJSON(d.RowJson) = 1 THEN d.RowJson ELSE N'{}' END AS J) AS j
+    CROSS APPLY (SELECT CASE WHEN d.RowHash = REPLICATE('0', 64) THEN ISNULL(JSON_VALUE(j.J, '$.__base'), N'none')
+                             ELSE ISNULL(JSON_VALUE(j.J, '$.__c'), CASE WHEN JSON_VALUE(j.J, '$.u_state') = N'Closed' THEN N'closed' ELSE N'live' END) END AS Has) AS h
+WHERE d.OutputId = @OutputId AND d.ItemKey > @After AND h.Has IN (N'live', N'gone')
+ORDER BY d.ItemKey;
+'@
+}
+
+$script:SIDataOutReplacedNotArrived = @"
+(SELECT DISTINCT k, REPLACE(REPLACE(REPLACE(k, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'|%' AS Starts FROM OPENJSON(@KeyList) WITH (k nvarchar(400) '`$')) AS p
+    INNER LOOP JOIN cfg.DataOutItem AS d WITH (FORCESEEK (PK_DataOutItem (OutputId, ItemKey))) ON d.OutputId = @OutputId AND d.ItemKey LIKE p.Starts
+WHERE d.RowHash = REPLICATE('0', 64) OR ISNULL(JSON_VALUE(CASE WHEN ISJSON(d.RowJson) = 1 THEN d.RowJson ELSE N'{}' END, '`$.__d'), N'') <> N'1';
+"@
+
+function Get-SIDataOutReplacedWaitingSql {
+    <# READ-ONLY, the settings database. The CIs of @KeyList (a JSON array) with a finding that was sent (@OutputId) and is not known to have arrived as closed for a replaced entry: CiId. #>
+    "SET NOCOUNT ON;`nIF OBJECT_ID('cfg.DataOutItem') IS NOT NULL`nSELECT DISTINCT p.k AS CiId FROM " + $script:SIDataOutReplacedNotArrived
+}
+
+function Get-SIDataOutReplacedRowsSql {
+    <# READ-ONLY, the settings database. The state rows of those findings (Get-SIDataOutReplacedWaitingSql), as Get-SIDataOutStatePageSql gives them. #>
+    "SET NOCOUNT ON;`nIF OBJECT_ID('cfg.DataOutItem') IS NOT NULL`nSELECT d.ItemKey, d.RowHash, d.RowJson FROM " + $script:SIDataOutReplacedNotArrived
+}
+
+function Get-SIDataOutReplacedWeekSql {
+    <#
+        READ-ONLY, the settings database. How many findings were closed because another entry replaced theirs in the complete
+        batches of the last 7 days, from the item change log (cfg.ConnectorChange: a finding's key holds a '|', and the reason of
+        such a close starts with 'replaced by'; one that ended because the new entry is outside the scope is 'out of scope' and
+        starts with 'the entry has a new id') together with the batches (cfg.DataOutBatch).
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.ConnectorChange') IS NULL OR OBJECT_ID('cfg.DataOutBatch') IS NULL SELECT CONVERT(bigint, 0) AS N;
+ELSE SELECT COUNT_BIG(*) AS N FROM cfg.ConnectorChange AS c
+WHERE c.ChangedAt >= DATEADD(day, -7, SYSUTCDATETIME()) AND c.ConnectorName = @Connector AND CHARINDEX(N'|', c.ObjectKey) > 1
+  AND ((c.Action = N'closed' AND c.Reason LIKE N'replaced by %') OR (c.Action = N'out of scope' AND c.Reason LIKE N'the entry has a new id,%'))
+  AND EXISTS (SELECT 1 FROM cfg.DataOutBatch AS b WHERE b.RunId = c.RunId AND b.OutputId = @OutputId AND b.State = N'complete' AND ISNULL(b.Mode, N'') <> N'test');
+'@
+}
+
+function Get-SIDataOutScopeOutSql {
+    <#
+        PURE. The findings a scope leaves out for certain, as conditions on the findings page (f = sidata.CiFinding, c =
+        sidata.Ci): @{ Out (each one true = left out); Params }. Only a value that is known and is not on the list counts;
+        what can not be told here is not left out, and Test-SIDataOutInScope / Test-SIDataOutCiOfItemInScope decide on it.
+        -CiScope: the scope of the machines, for the finding's machine.
+    #>
+    param($Scope, $CiScope)
+    $p = @{}; $out = New-Object System.Collections.Generic.List[string]
+    $in = { param($values) $n = 'scope{0}' -f $p.Count; $p[$n] = (ConvertTo-Json -InputObject ([string[]]@($values)) -Compress); "(SELECT LOWER(v) FROM OPENJSON(@$n) WITH (v nvarchar(400) '`$'))" }
+    $known = { param($x) "NULLIF(LTRIM($x), N'') IS NOT NULL AND LEFT(LTRIM($x), 1) <> N'['" }
+    $other = { param($x, $values) "($(& $known $x) AND LOWER(LTRIM(RTRIM($x))) NOT IN $(& $in $values))" }
+    # without a machine it is never sent
+    $out.Add("NULLIF(f.CiId, N'') IS NULL AND NULLIF(JSON_VALUE(f.DocJson, '`$.si_ci_id'), N'') IS NULL")
+    if ($null -ne $Scope) {
+        if (@($Scope.Severities).Count) {
+            $also = @{ veryhigh = 'critical'; medium = 'moderate'; informational = 'info', 'information' }
+            $sev = @(foreach ($s in @($Scope.Severities)) { $s; if ($also.ContainsKey([string]$s)) { $also[[string]$s] } })
+            $out.Add((& $other "REPLACE(REPLACE(REPLACE(f.Severity, N' ', N''), N'-', N''), N'_', N'')" $sev))
+        }
+        if (@($Scope.Tiers).Count) { $out.Add("f.Tier IS NOT NULL AND CONVERT(nvarchar(10), f.Tier) NOT IN $(& $in $Scope.Tiers)") }
+        if (@($Scope.Domains).Count) { $out.Add((& $other 'f.SecurityDomain' $Scope.Domains)) }
+        if ($Scope.ReportFilter) { $out.Add((& $other "JSON_VALUE(f.DocJson, '`$.si_report_name')" @($Scope.Reports))) }
+        foreach ($f in @($Scope.Filters)) {
+            if (-not $f -or [string]$f.Field -notmatch '^[A-Za-z0-9_]+$') { continue }
+            $x = "JSON_VALUE(f.DocJson, '`$.$($f.Field)')"
+            $out.Add((& $other $x $f.Values))
+            # a finding without a value does not pass a filter; a field the row's own columns can fill is decided on the item
+            if ($script:SIDataOutRowFields -notcontains ([string]$f.Field).ToLowerInvariant()) { $out.Add("NULLIF(LTRIM($x), N'') IS NULL AND JSON_QUERY(f.DocJson, '`$.$($f.Field)') IS NULL") }
+        }
+    }
+    if ($null -ne $CiScope) {
+        if (@($CiScope.Tiers).Count) { $out.Add("COALESCE(c.Tier, f.Tier) IS NOT NULL AND CONVERT(nvarchar(10), COALESCE(c.Tier, f.Tier)) NOT IN $(& $in $CiScope.Tiers)") }
+        if (@($CiScope.AssetKinds).Count) { $out.Add("CASE LOWER(LTRIM(RTRIM(c.Class))) WHEN N'device' THEN N'endpoint' WHEN N'identity' THEN N'identity' WHEN N'cloud_resource' THEN N'azure' WHEN N'public_ip' THEN N'publicip' END NOT IN $(& $in $CiScope.AssetKinds)") }
+        $col = @{ si_asset_type = 'c.AssetType'; si_os_family = "JSON_VALUE(c.DocJson, '`$.si_os_family')"; si_class = 'c.Class' }
+        $rule = { param($r, [bool]$match) @(foreach ($f in @($r.Fields)) {
+            $x = $col[[string]$f.Field]
+            if (-not $x) { '1 = 0' } elseif ($match) { "($(& $known $x) AND LOWER(LTRIM(RTRIM($x))) IN $(& $in $f.Values))" } else { & $other $x $f.Values } }) }
+        $must = @($CiScope.CiInclude | Where-Object { $_ })
+        if (@($must | Where-Object { -not @($_.Fields).Count }).Count) { $must = @() }   # a rule without a field: decided on the item
+        if ($must.Count) { $out.Add((@(foreach ($r in $must) { '(' + (@(& $rule $r $false) -join ' OR ') + ')' }) -join ' AND ')) }
+        foreach ($r in @($CiScope.CiExclude | Where-Object { $_ -and @($_.Fields).Count })) { $out.Add((@(& $rule $r $true) -join ' AND ')) }
+    }
+    @{ Out = $out.ToArray(); Params = $p }
+}
+
+function Get-SIDataOutHoldMarkSql {
+    <# READ-ONLY, the settings database. One mark of the stop (cfg.InstallState @Mark): since when this output is held and what was told last, or that the first time of replaced entries is behind it. No row, or an empty value = no. #>
+    "IF OBJECT_ID('cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = @Mark;"
+}
+
+function Get-SIDataOutHoldMarkSetSql {
+    <# The settings database: @Value for @Mark ('' = not held any more). #>
+    @'
+IF OBJECT_ID('cfg.InstallState') IS NULL RETURN;
+UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'data out' WHERE Name = @Mark;
+IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Mark, @Value, N'data out');
+'@
+}
+
+function Get-SIDataOutLargeChangeText {
+    <#
+        PURE. The numbers of a held sending in plain words, for the log, the run and the Guards page's record. -Why: the
+        check could not be done; then there are no numbers and nothing to let go.
+    #>
+    param([hashtable]$Change, [string]$Why = '')
+    $n = { param($v) ([long]$v).ToString('N0', [Globalization.CultureInfo]::InvariantCulture) }
+    $t = 'held before the first row: '
+    if ($Why) { $t += ('{0}. The next run asks again' -f $Why.Trim().TrimEnd('.')) }
+    else {
+        $t += ('{0} finding(s) would be closed in ServiceNow under their old entry, and {1}{2} would be sent as new or opened again. {3} are open there now; the limits are {4} and {5}.' -f (& $n $Change.Closes), $(if ($Change.About) { 'at most ' } else { '' }), (& $n $Change.Opens), (& $n $Change.Open), (& $n $Change.Limit), (& $n $Change.LimitOpens))
+        if ($Change.First) { $t += ' This is the first time that entries are closed because another one replaced them, so it waits for a person whatever the numbers are.' }
+        if ($Change.Half) { $t += ' It would close more than half of what is open there.' }
+        $t += $(if ($Change.Reported) { ' Ask Invardia before you let it go: a SuperAdmin does that' } else { ' A SuperAdmin of this installation looks at the numbers and lets it go' })
+        $t += (' in the web app, Operations > Guards (safety checks); it then goes up to {0} closed and {1} new or opened again. The web app can also be installed later' -f (& $n $Change.ClosesUpTo), (& $n $Change.OpensUpTo))
+    }
+    if ($Change.Since) { $t += ('. Held since {0} UTC' -f $Change.Since) }
+    $t + '. Until then ServiceNow keeps what it has; nothing is lost. Machines and tasks go on as usual; the links between tasks and findings wait with the findings.'
+}
+
+function Get-SIDataOutReplacedDoneSql {
+    <#
+        The settings database: the old keys of @KeyList (a JSON array) were seen to arrive as closed because another entry
+        replaced them (__d in the state row, read as Arrived by Get-SIDataOutStateMeta): they get no second close.
+    #>
+    @'
+SET NOCOUNT ON;
+UPDATE d SET RowJson = JSON_MODIFY(d.RowJson, '$.__d', '1')
+FROM cfg.DataOutItem AS d JOIN (SELECT DISTINCT k FROM OPENJSON(@KeyList) WITH (k nvarchar(380) '$')) AS p ON p.k = d.ItemKey
+WHERE d.OutputId = @OutputId AND ISJSON(d.RowJson) = 1;
+'@
+}
+
+function Get-SIDataOutReplacedLedgerSql {
+    <#
+        READ-ONLY, the data database. What SecurityInsight's own ledger (sidata.CiFindingState) says about the findings of
+        @KeyList (a JSON array of { i, c, k }: a number, the CI, the finding): per number that has a row, IsOpen = 1 when one
+        of them is not closed -- open or reopened, in however many runs it was missing. No row = the ledger does not know it.
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('sidata.CiFindingState') IS NULL SELECT CAST(NULL AS int) AS Nr, 0 AS IsOpen WHERE 1 = 0;
+ELSE BEGIN
+    DECLARE @p TABLE (i INT NOT NULL, c NVARCHAR(450) NOT NULL, k NVARCHAR(256) NOT NULL);
+    INSERT @p SELECT j.i, j.c, CONVERT(NVARCHAR(256), j.k) FROM OPENJSON(@KeyList) WITH (i INT, c NVARCHAR(450), k NVARCHAR(800)) AS j WHERE j.c IS NOT NULL AND j.k IS NOT NULL;
+    SELECT x.i AS Nr, MAX(x.IsOpen) AS IsOpen FROM (
+        SELECT p.i, CASE WHEN s.State = N'closed' THEN 0 ELSE 1 END AS IsOpen FROM @p AS p JOIN sidata.CiFindingState AS s ON s.OwnerKey = p.c AND s.FindingKey = p.k
+        UNION ALL
+        -- a finding kept under its asset, on this CI
+        SELECT p.i, CASE WHEN s.State = N'closed' THEN 0 ELSE 1 END FROM @p AS p JOIN sidata.CiFindingState AS s ON s.CiId = p.c AND s.FindingKey = p.k AND s.OwnerKey <> p.c
+    ) AS x GROUP BY x.i OPTION (RECOMPILE);
+END;
+'@
+}
+
+function Get-SIDataOutEarlierStartSql {
+    <#
+        READ-ONLY, the settings database. Were the findings of the item change log taken in for this output already (Done,
+        cfg.InstallState @Mark = 'done'), from when the log has rows (FirstAt, $null = none; one seek in
+        IX_ConnectorChange_ChangedAt), and how far an earlier run came with what it had found (Progress: ConvertTo-SIDataOutEarlierProgress).
+    #>
+    @'
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.InstallState') IS NULL OR OBJECT_ID('cfg.ConnectorChange') IS NULL OR OBJECT_ID('cfg.DataOutBatch') IS NULL OR OBJECT_ID('cfg.DataOutItem') IS NULL
+    THROW 51570, 'the record of what was sent is not in this database yet', 1;
+IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = @Mark AND Value = N'done') SELECT 1 AS Done, CAST(NULL AS datetime2(3)) AS FirstAt, CAST(NULL AS nvarchar(max)) AS Progress;
+ELSE SELECT 0 AS Done, (SELECT MIN(ChangedAt) FROM cfg.ConnectorChange) AS FirstAt, (SELECT Value FROM cfg.InstallState WHERE Name = @Mark) AS Progress;
+'@
+}
+
+function Get-SIDataOutEarlierPageSql {
+    <#
+        READ-ONLY, the settings database. ONE STRETCH OF TIME (@From up to @To) of the item change log, a range of
+        IX_ConnectorChange_ChangedAt, which holds every column read here (no look-up in the table): per finding of this
+        connector on one of the CIs of @KeyList the newest entry (ChangeId, 0 = none) that it was sent (Sent), sent in a run
+        whose batch is on record (OnRecord), sent to @Target in a batch that ended complete (Arrived), and closed or taken
+        out of scope (Ended; not in a batch on record that did not end complete: the target never got that one).
+    #>
+    @'
+SET NOCOUNT ON;
+SELECT c.ObjectKey AS ItemKey, MAX(c.ObjectName) AS Name,
+       MAX(CASE WHEN s.IsSent = 1 THEN c.ChangeId ELSE 0 END) AS Sent,
+       MAX(CASE WHEN s.IsSent = 1 AND b.RunId IS NOT NULL THEN c.ChangeId ELSE 0 END) AS OnRecord,
+       MAX(CASE WHEN s.IsSent = 1 AND b.Whole = 1 AND c.TargetTable = @Target THEN c.ChangeId ELSE 0 END) AS Arrived,
+       MAX(CASE WHEN c.Action IN (N'closed', N'out of scope') AND (b.RunId IS NULL OR b.Whole = 1) THEN c.ChangeId ELSE 0 END) AS Ended
+FROM cfg.ConnectorChange AS c
+CROSS APPLY (SELECT CASE WHEN c.Action IN (N'written', N'reopened', N'updated') THEN 1 ELSE 0 END AS IsSent) AS s
+JOIN (SELECT DISTINCT k FROM OPENJSON(@KeyList) WITH (k nvarchar(400) '$')) AS p ON p.k = LEFT(c.ObjectKey, CHARINDEX(N'|', c.ObjectKey + N'|') - 1)
+LEFT JOIN (SELECT RunId, MAX(CASE WHEN State = N'complete' THEN 1 ELSE 0 END) AS Whole FROM cfg.DataOutBatch
+           WHERE OutputId = @OutputId AND ISNULL(Mode, N'') <> N'test' GROUP BY RunId) AS b ON b.RunId = c.RunId
+WHERE c.ChangedAt >= CONVERT(datetime2(3), @From, 126) AND c.ChangedAt < CONVERT(datetime2(3), @To, 126)
+  AND c.ConnectorName = @Connector AND CHARINDEX(N'|', c.ObjectKey) > 1
+GROUP BY c.ObjectKey;
+'@
+}
+
+function Get-SIDataOutEarlierMarkSql {
+    <#
+        The settings database: the findings of the item change log were taken in for this output (cfg.InstallState @Mark, @Value =
+        'done'), or how far the reading came (@Value = ConvertTo-SIDataOutEarlierProgress). What is done stays done.
+    #>
+    @'
+UPDATE cfg.InstallState SET Value = @Value, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'data out' WHERE Name = @Mark AND Value <> N'done';
+IF @@ROWCOUNT = 0 AND NOT EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = @Mark)
+    INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Mark, @Value, N'data out');
+'@
+}
+
+function ConvertTo-SIDataOutEarlierProgress {
+    <# PURE. How far the reading of the item change log came (-Next, a UTC time), from when it started, for which table and connector, and what it found so far, as text: a line per finding. #>
+    param([Parameter(Mandatory)][datetime]$Next, [string]$Since = '', [string]$Target = '', [string]$Connector = '', [Parameter(Mandatory)][System.Collections.IDictionary]$Found)
+    $l = New-Object System.Collections.Generic.List[string]
+    $l.Add(("v1`t{0}`t{1}`t{2}`t{3}" -f $Next.ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture), $Since, [uri]::EscapeDataString($Target), [uri]::EscapeDataString($Connector)))
+    foreach ($k in $Found.Keys) { $e = $Found[$k]; $l.Add(("{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f [uri]::EscapeDataString([string]$k), [uri]::EscapeDataString([string]$e.Name), $e.Sent, $e.OnRecord, $e.Arrived, $e.Ended)) }
+    $l -join "`n"
+}
+
+function ConvertFrom-SIDataOutEarlierProgress {
+    <# PURE. ConvertTo-SIDataOutEarlierProgress read back: @{ Next; Since; Found }, or $null when the text is not whole or was read for another table or connector (then the reading starts again). #>
+    param([string]$Text, [string]$Target = '', [string]$Connector = '')
+    if (-not $Text) { return $null }
+    $rows = $Text -split "`n"; $h = $rows[0] -split "`t"; $at = [datetime]::MinValue
+    if ($h.Count -ne 5 -or $h[0] -ne 'v1' -or [uri]::UnescapeDataString($h[3]) -ne $Target -or [uri]::UnescapeDataString($h[4]) -ne $Connector -or -not [datetime]::TryParseExact($h[1], 'yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$at)) { return $null }
+    $f = @{}
+    for ($i = 1; $i -lt $rows.Count; $i++) {
+        $c = $rows[$i] -split "`t"; if ($c.Count -ne 6) { return $null }
+        $f[[uri]::UnescapeDataString($c[0])] = @{ Name = [uri]::UnescapeDataString($c[1]); Sent = [long]$c[2]; OnRecord = [long]$c[3]; Arrived = [long]$c[4]; Ended = [long]$c[5] }
+    }
+    @{ Next = $at; Since = $h[2]; Found = $f }
 }
 
 # =====================================================================================================================

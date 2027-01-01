@@ -404,7 +404,7 @@ public sealed class GuardsModel : PageModel
         if (!string.Equals(PlanHash, rel.PlanHash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("what is held changed since you looked -- open it again and release the plan as it is now");
         var scope = string.Equals(Valid, "hours", StringComparison.OrdinalIgnoreCase) ? "until" : "run";
-        var hours = scope == "until" ? Math.Clamp(Hours, 1, GuardRelease.MaxReleaseHours) : GuardRelease.MaxReleaseHours;
+        var hours = scope == "until" ? Math.Clamp(Hours, 1, rel.MaxHours) : rel.MaxHours;
         return (rel, why, hours, scope);
     }
 
@@ -523,7 +523,7 @@ public sealed class GuardsModel : PageModel
                 await _approvals.SetOutcomeAsync(req.Id, "failed", "the held set changed, expired or was released since it was asked for -- nothing was released", ct);
                 throw new InvalidOperationException("the held set changed, expired or was released since it was asked for -- nothing was released; ask again");
             }
-            var text = await ReleaseNowAsync(rel, req.RequestedBy, req.Reason ?? req.Title, p["hours"]?.GetValue<int>() ?? GuardRelease.MaxReleaseHours, p["scope"]?.GetValue<string>() ?? "run", Me, ct);
+            var text = await ReleaseNowAsync(rel, req.RequestedBy, req.Reason ?? req.Title, p["hours"]?.GetValue<int>() ?? rel.MaxHours, p["scope"]?.GetValue<string>() ?? "run", Me, ct);
             await _approvals.SetOutcomeAsync(req.Id, "applied", $"approved by {Me}: {text}", ct);
             TempData["toast"] = $"Approved: {text}";
             TempData["toastKind"] = "ok";

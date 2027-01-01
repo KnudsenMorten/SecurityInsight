@@ -515,6 +515,33 @@ function Get-RAGpsShapeHash {
     return (Get-RAGpsHex -Text (Get-RAGpsShapeText -Query $Query))
 }
 
+function Get-RAGpsMapVersion {
+    <# PURE. One hash of everything that decides what the run's map in SQL holds: the two questions it was built for, the two
+       reads and the statements that store and walk it. The producer writes it in the run's manifest; a worker uses the map
+       only when its own is the same (Set-RAGpsWorkerMap) -- during an update the two can be of different versions. #>
+    $sql = Get-RAGpsSql
+    $parts = @([string]$script:RAGpsShapeHash.Detailed, [string]$script:RAGpsShapeHash.Summary, (Get-RAGpsNodeKql), (Get-RAGpsEdgeKql), [string]$sql.Nodes, [string]$sql.Edges, [string]$sql.Pick, [string]$sql.Walk)
+    # the white space folded: the line ends of the file say nothing about the map
+    return (Get-RAGpsHex -Text (@($parts | ForEach-Object { [regex]::Replace([string]$_, '\s+', ' ').Trim() }) -join "`n"))
+}
+
+function Set-RAGpsWorkerMap {
+    <# A queue worker takes over what its producer says of the run's map (-Stage = the manifest's GraphStage): loaded by the
+       same version = used; loaded by another one, or by one that does not say which (an older manifest) = NOT used, and the
+       reports that need it are not complete and keep their last complete result, as when it was not loaded at all; failed =
+       the producer's reason. #>
+    param([Parameter(Mandatory)][string]$RunKey, $Stage)
+    if (-not $Stage) { return }
+    if ([string]$Stage['State'] -eq 'failed') { $script:RAGpsSetFailed = [string]$Stage['Error']; return }
+    if ([string]$Stage['State'] -ne 'loaded') { return }
+    if ([string]$Stage['Shape'] -cne (Get-RAGpsMapVersion)) {
+        $script:RAGpsSetFailed = 'a lookup this report needs could not be read -- the attack-path graph of this run was loaded by another version of SecurityInsight than the one this worker runs'
+        if (Get-Command -Name Write-Warn2 -ErrorAction SilentlyContinue) { Write-Warn2 ('{0}. The attack-path reports from vulnerable devices to Azure that this worker makes are not complete this run and keep their last complete result' -f $script:RAGpsSetFailed) }
+        return
+    }
+    $script:RAGpsSet = @{ RunKey = $RunKey; RunNo = [int]$Stage['RunNo']; Nodes = [long]$Stage['Nodes']; Edges = [long]$Stage['Edges'] }
+}
+
 function Get-RAGpsQueryShape {
     <#
         PURE. What one hunting call of the report asks, read from its text: @{ Ok; Why; Grain; Count; Index; RowCount;

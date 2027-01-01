@@ -1,0 +1,29 @@
+{
+  "version": "3.1.137",
+  "date": "2026-12-31",
+  "type": "fix-only",
+  "summary": "An action takes the findings you see, and an entry that got a new key is followed everywhere.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Actions take what you see",
+      "text": "An action on a summary row takes the findings its list counts. When the list changed before you chose Apply to all, nothing is done and the page says so."
+    },
+    {
+      "title": "ServiceNow stays current",
+      "text": "A finding whose machine or resource got a new key goes on under the new key. The row under the old key is closed as a duplicate that names the new one."
+    },
+    {
+      "title": "Fewer attack paths, once",
+      "text": "A path on stored credentials that starts at an asset you left out is not listed any more. It is not counted as solved."
+    },
+    {
+      "title": "Jobs have the right size",
+      "text": "The status report job gets smaller where that is enough. A job that ended because of too little memory can get one size more."
+    },
+    {
+      "title": "Not known is said",
+      "text": "A source without a licence is shown as not known when its earlier numbers could not be read. A job that Azure could not start is normally found within half an hour, and started again once."
+    }
+  ]
+}

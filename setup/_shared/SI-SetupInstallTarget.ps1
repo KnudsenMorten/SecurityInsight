@@ -49,7 +49,8 @@ function Get-SISetupJobPointer {
 function Resolve-SISetupInstall {
     <#
         Which install, and its database: @{ Ok; Server; Database; Source ('parameter' | 'updater-job' | ''); Line }.
-        -Arm: { param([string]$Path) } -> the parsed ARM answer of a GET / list (default Invoke-SIArm). Never throws.
+        -Arm: { param([string]$Path) } -> the parsed ARM answer of a GET / list (default Invoke-SIArm). A next page comes with
+        the query Azure gave it. Every page is read: a list that is not whole names no database (the Line says why). Never throws.
     #>
     param([string]$SqlServer, [string]$SqlDatabase, [string]$SubscriptionId, [string]$ResourceGroupName, [scriptblock]$Arm, [string]$Script = 'this script')
     $out = [pscustomobject]@{ Ok = $false; Server = ''; Database = ''; Source = ''; Line = '' }
@@ -59,10 +60,21 @@ function Resolve-SISetupInstall {
             if (-not $Arm) {
                 $Arm = { param([string]$Path) Invoke-SIArm -Method GET -Path $Path -ApiVersion '2024-03-01' -AllowNotFound }
             }
-            $list = & $Arm ('/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId.Trim(), $ResourceGroupName.Trim())
-            $jobs = if ($list -and $list.PSObject.Properties['value']) { @($list.value) } else { @($list) }
+            $jobs = New-Object System.Collections.Generic.List[object]; $asked = @{}
+            $next = '/subscriptions/{0}/resourceGroups/{1}/providers/Microsoft.App/jobs' -f $SubscriptionId.Trim(), $ResourceGroupName.Trim()
+            while ($next) {
+                if ($asked.ContainsKey($next)) { throw 'the list of its jobs gave the same next page twice, so it could not be read whole' }
+                $asked[$next] = $true
+                $list = & $Arm $next
+                if ($asked.Count -gt 1 -and $null -eq $list) { throw 'a next page of the list of its jobs did not come, so it could not be read whole' }
+                $isList = $list -and $list.PSObject.Properties['value']
+                foreach ($j in @($(if ($isList) { $list.value } else { $list }))) { if ($j) { $jobs.Add($j) } }
+                # the next page is a whole address (a region's own one too): it is asked at the host of the first page, the sign-in goes nowhere else
+                $next = if ($isList -and $list.PSObject.Properties['nextLink']) { "$($list.nextLink)".Trim() -replace '(?i)^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?(?=/)', '' } else { '' }
+                if ($next -and -not $next.StartsWith('/')) { throw 'the next page of the list of its jobs is at another address, so it was not read' }
+            }
             # the updater first (it carries the pointer by design); any other job that carries the same updater pointer after it
-            foreach ($j in @($jobs | Sort-Object { if ("$($_.name)" -match 'updater') { 0 } else { 1 } })) {
+            foreach ($j in @($jobs.ToArray() | Sort-Object { if ("$($_.name)" -match 'updater') { 0 } else { 1 } })) {
                 $p = Get-SISetupJobPointer -Job $j
                 if ($p) { $out.Ok = $true; $out.Server = $p.Server; $out.Database = $p.Database; $out.Source = 'updater-job'; return $out }
             }

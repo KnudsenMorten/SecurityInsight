@@ -211,8 +211,11 @@ function Test-SIGuardOn {
                 $global:SI_GuardOffSaid[$GuardId] = $true
                 # the guard's own switch is set (an empty value = not set)
                 $explicit = -not ($null -eq $ownValue -or ($ownValue -isnot [bool] -and -not ([string]$ownValue).Trim().Trim('$')))
-                $line = if ((-not $master) -or $explicit) { 'guard {0} is off (setting {1}) -- the step goes on without it' -f $GuardId, $(if (-not $master) { $n.Master } else { $n.Enabled }) }
-                        else { 'guard {0} is off by default (switch it on with {1}) -- the step goes on without it' -f $GuardId, $n.Enabled }
+                # a second run of a job that still runs is never started, whatever this switch says (two runs of one job never
+                # run at the same time): off only means that it is not recorded and not mailed
+                $then = if ($GuardId -eq 'job.execution.previous-running') { 'a second run beside one that still runs is still not started; it is only not recorded and not mailed' } else { 'the step goes on without it' }
+                $line = if ((-not $master) -or $explicit) { 'guard {0} is off (setting {1}) -- {2}' -f $GuardId, $(if (-not $master) { $n.Master } else { $n.Enabled }), $then }
+                        else { 'guard {0} is off by default (switch it on with {1}) -- {2}' -f $GuardId, $n.Enabled, $then }
                 # WARN only when a protection that is on by default was switched off (the master, or a default-on guard's switch).
                 # The caller's -Log failing never changes the answer: it was caught below as "on" -- a guard that is OFF read
                 # as on (the SQL CMDB run of 2026-10-22: its logger recursed until the call depth overflowed)
@@ -885,6 +888,8 @@ function Get-SIGuardHeldSentence {
         'collection.source.asset-drop' { if ([long]$Event.HeldCount -gt 0) { return ('{0} asset(s) are missing and stay as they were: nothing was lost, none is retired and none of their findings is closed. You get this mail once; the run says it every night until the source is read whole or a SuperAdmin accepts the new number on the Guards page.' -f $n) } }
         'signedrequest.change.refused' { return ('{0} change(s) hold the next pipeline run until each is undone, or made again signed in.' -f $n) }
     }
+    # nothing of the sending went, and it goes only after a person let it go: never 'on the next good run'
+    if ([string]$Event.GuardId -eq 'dataout.servicenow.large-change') { return 'Until a person lets it go, ServiceNow keeps what it has; nothing is lost.' }
     if ([long]$Event.HeldCount -gt 0) { return ('{0} item(s) were held back. Nothing was lost: they stay as they were and are processed again on the next good run.' -f $n) }
     # a sending held before its first page has no count here (the detail says how many rows wait): never 'nothing was changed'
     if ([string]$Event.GuardId -eq 'dataout.servicenow.push-held') { return 'Nothing was lost: the rows that were not sent wait, and go on the next run once this is fixed.' }
@@ -1056,7 +1061,7 @@ function Resolve-SIGuardHealOutcomesSwitch {
 
 # 3.1.77 (review round 1): the guards whose Outcome 'held' means the WHOLE step was held, whatever its count of items -- the
 # report to Invardia says 'held' (a ticket) even when no row count is known. A function, so it exists in whatever script calls it.
-function Get-SIGuardWholeStepHolds { , @('dataout.servicenow.push-held') }
+function Get-SIGuardWholeStepHolds { , @('dataout.servicenow.push-held', 'dataout.servicenow.large-change') }
 
 function ConvertTo-SIGuardWireOutcome {
     <# PURE. The receiver's GuardOutcome (halted | refused | held | skipped | warning -- GUARD-1.3). A trip that HELD

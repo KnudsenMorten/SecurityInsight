@@ -11,7 +11,7 @@ namespace SI.Management.Web.Navigation;
 /// acknowledgement, gone by itself once decided. Each kind names the page where it is decided and who decides it, so a
 /// person who cannot act sees it too, read-only, with who can.
 /// </summary>
-/// <param name="Kind">guard-hold | approval-guard-release | approval-restore | approval-import | approval-other | exemption-request | template-held</param>
+/// <param name="Kind">guard-hold | guard-hold-invardia (a held sending to ServiceNow: shown, never mailed) | approval-guard-release | approval-restore | approval-import | approval-other | exemption-request | template-held</param>
 /// <param name="Page">The Razor page it is decided on (a menu item or a tab of one); null = no page of its own.</param>
 public sealed record BlockingItem(string Kind, string? Page, int Count, string Text, string WhoCanAct);
 
@@ -73,7 +73,8 @@ public sealed class SqlBlockingItemSource(ISqlExecutor sql, TemplateReleases rel
     public const string CountsSql = """
 DECLARE @r TABLE (Kind NVARCHAR(40) NOT NULL, N INT NOT NULL);
 IF OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL
-    INSERT @r SELECT N'guard-hold', COUNT(*) FROM cfg.GuardRelease WHERE State = N'held' AND ExpiresUtc > SYSUTCDATETIME();
+    INSERT @r SELECT CASE WHEN GuardId = N'dataout.servicenow.large-change' THEN N'guard-hold-invardia' ELSE N'guard-hold' END, COUNT(*) FROM cfg.GuardRelease WHERE State = N'held' AND ExpiresUtc > SYSUTCDATETIME()
+        GROUP BY CASE WHEN GuardId = N'dataout.servicenow.large-change' THEN N'guard-hold-invardia' ELSE N'guard-hold' END;
 IF OBJECT_ID(N'cfg.ConfigApproval') IS NOT NULL
     INSERT @r SELECT N'approval-' + k.K, COUNT(*) FROM cfg.ConfigApproval a
         CROSS APPLY (SELECT CASE WHEN a.Kind = N'restore' AND a.Title LIKE N'Import %' THEN N'import' ELSE a.Kind END AS K) k
@@ -140,6 +141,7 @@ SELECT Kind, N FROM @r WHERE N > 0;
     public static BlockingItem? Of(string kind, int n) => n <= 0 ? null : kind switch
     {
         "guard-hold" => new(kind, "/Admin/Guards", n, Plural(n, "guard hold waits", "guard holds wait") + " for a release", "a SuperAdmin releases it on Guards; an Admin acknowledges it"),
+        InvardiaFirst => new(kind, "/Admin/Guards", n, Plural(n, "sending to ServiceNow waits", "sendings to ServiceNow wait"), "a SuperAdmin looks at its numbers on Guards and releases it there"),
         "approval-" + SI.Management.Web.ChangeJournal.ConfigApproval.GuardRelease => new(kind, "/Admin/Guards", n,
             Plural(n, "guard release waits", "guard releases wait") + " for a second SuperAdmin", "another SuperAdmin than the one who asked approves it on Guards"),
         "approval-" + SI.Management.Web.ChangeJournal.ConfigApproval.Restore => new(kind, "/Admin/Backups", n,
@@ -157,10 +159,13 @@ SELECT Kind, N FROM @r WHERE N > 0;
         _ => null,
     };
 
+    /// The count batch's kind for a held sending to ServiceNow: on the pages, but not in the "Waiting for you" mail.
+    public const string InvardiaFirst = "guard-hold-invardia";
+
     /// The count batch's kind for a configuration import waiting for its second SuperAdmin (approval-import).
     public const string ImportKind = "import";
 
-    private static int Order(string kind) => kind switch { "guard-hold" => 0, "approval-guard-release" => 1, "approval-restore" => 2, "approval-import" => 3, "exemption-request" => 4, "template-held" => 5, _ => 6 };
+    private static int Order(string kind) => kind switch { "guard-hold" => 0, InvardiaFirst => 0, "approval-guard-release" => 1, "approval-restore" => 2, "approval-import" => 3, "exemption-request" => 4, "template-held" => 5, _ => 6 };
 
     private static string Plural(int n, string one, string many) => n.ToString(CultureInfo.InvariantCulture) + " " + (n == 1 ? one : many);
 }

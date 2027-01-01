@@ -1147,6 +1147,10 @@ $global:SI_StorageAccount = '<storage-account-name>'
 # $global:SI_Guard_DataoutServicenowPushHeld_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
 # $global:SI_Guard_DataoutServicenowPushHeld_Mail = $true
+# ServiceNow: large change waits (dataout.servicenow.large-change). Off: no event on the Guards page and no report to Invardia when a sending to ServiceNow waits because it would change a lot. The sending itself still waits until a SuperAdmin lets it go, and the run still says so.
+# $global:SI_Guard_DataoutServicenowLargeChange_Enabled = $true
+# Its mail: this check never mails (it is reported to Invardia).
+# $global:SI_Guard_DataoutServicenowLargeChange_Mail = $true
 # ServiceNow: CIs not accepted (cmdb.servicenow.create-gate). Off: no event and no mail. The rows ServiceNow did not accept are still sent again with the next run.
 # $global:SI_Guard_CmdbServicenowCreateGate_Enabled = $true
 # Its mail: off = the event is still shown on the Guards page, but not mailed.
@@ -3258,6 +3262,36 @@ $global:SI_StorageAccount = '<storage-account-name>'
 #   Recommended:      Keep the default. Change it when: Turn it off for a check whose mails you do not need, instead
 #                     of turning the check off.
 #   More info:        https://invardia.com/docs/si/settings/SI_Guard_CmdbServicenowCreateGate_Mail/
+#
+# ServiceNow: large change waits  [SI_Guard_DataoutServicenowLargeChange_Enabled]
+#   What it is for:   The safety check that protects the records SecurityInsight keeps in ServiceNow: A sending of
+#                     findings to ServiceNow waits, because it would change a lot there at once.
+#   Default:          On
+#   If you change it: Off: no event on the Guards page and no report to Invardia when a sending to ServiceNow waits
+#                     because it would change a lot. The sending itself still waits until a SuperAdmin lets it go, and
+#                     the run still says so. On: the check works as described on the Guards page.
+#   When to change:   Leave it on: it only tells you and Invardia, and nothing more is stopped by it. Without it a
+#                     sending that waits is shown only on the run.
+#   Risk:             Turning this check off removes a protection: no event is raised when its condition happens, and
+#                     what the step then does is described under "Off". Data that is incomplete, empty or not known
+#                     never closes a finding or retires an asset, whatever this switch says. Reversible at once:
+#                     switch it back on; it applies from the next run.
+#   Recommended:      Keep it on. Change it when: Leave it on: it only tells you and Invardia, and nothing more is
+#                     stopped by it. Without it a sending that waits is shown only on the run.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowLargeChange_Enabled/
+#
+# ServiceNow: large change waits: mail  [SI_Guard_DataoutServicenowLargeChange_Mail]
+#   What it is for:   This safety check never sends a mail: it is reported to Invardia, and shown on the Guards page
+#                     and in the menu. This switch changes nothing and is not shown on the Settings page.
+#   Default:          On (follows the check: nothing is mailed while the check is off)
+#   If you change it: Off: the event is still shown on the Guards page and kept in run health and the audit trail, but
+#                     no mail is sent for it. The install-wide switch "Mail when a safety check stops a step" still
+#                     applies to every check.
+#   When to change:   Never: this check sends no mail either way.
+#   Risk:             Low: no data is changed and the check still works; only its mail stops, so a trip is seen only
+#                     on the Guards page, in run health and in the audit trail. Reversible at once.
+#   Recommended:      Keep the default. Change it when: Never: this check sends no mail either way.
+#   More info:        https://invardia.com/docs/si/settings/SI_Guard_DataoutServicenowLargeChange_Mail/
 #
 # ServiceNow: not reachable  [SI_Guard_CmdbServicenowUnreachable_Enabled]
 #   What it is for:   The safety check that protects the configuration items (CIs) in ServiceNow: The ServiceNow

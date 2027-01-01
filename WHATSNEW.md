@@ -1,5 +1,50 @@
 # What's new in SecurityInsight
 
+## 3.1.138 · 2027-01-01 · Fix-only
+
+A large change in what goes to ServiceNow waits until a person has looked at it.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A large change waits for a person** - Before findings go to ServiceNow, SecurityInsight counts how many will be closed under an old key and how many are new. Above the limit no finding goes out until a SuperAdmin releases it on Operations > Guards.
+- **The first time waits for a person** - When some of your machines or resources got a new key, the first sending of findings waits once, whatever the numbers are, unless none is open in ServiceNow yet. The Guards page says whom to ask before you release it.
+- **Nothing is lost meanwhile** - ServiceNow keeps what it has while the findings wait. Machines and tasks go on as usual; the links between tasks and findings wait too, and go by themselves after the findings.
+- **Waits when Microsoft Defender is busy** - Microsoft limits how many questions a tenant can ask Defender each minute. SecurityInsight now waits its turn for longer, so that a busy moment does not leave a collection incomplete.
+
+## 3.1.137 · 2026-12-31 · Fix-only
+
+An action takes the findings you see, and an entry that got a new key is followed everywhere.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Actions take what you see** - An action on a summary row takes the findings its list counts. When the list changed before you chose Apply to all, nothing is done and the page says so.
+- **ServiceNow stays current** - A finding whose machine or resource got a new key goes on under the new key. The row under the old key is closed as a duplicate that names the new one.
+- **Fewer attack paths, once** - A path on stored credentials that starts at an asset you left out is not listed any more. It is not counted as solved.
+- **Jobs have the right size** - The status report job gets smaller where that is enough. A job that ended because of too little memory can get one size more.
+- **Not known is said** - A source without a licence is shown as not known when its earlier numbers could not be read. A job that Azure could not start is normally found within half an hour, and started again once.
+
+## 3.1.136 · 2026-12-31 · Fix-only
+
+When two entries turn out to be the same machine or Azure resource, each finding is listed once.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Listed once** - A finding no longer opens a second time when two entries become one. The copy is put away as a duplicate, not counted as solved, so the number of open findings can go down on the first night.
+- **History stays** - The record that stays keeps its number, its first date and its history, and belongs to the entry that stays.
+- **Accepted risks** - A risk you accepted stays with the entry you gave it for. If that entry is joined with another one, the finding is shown again: accept it there.
+
 ## 3.1.135 · 2026-12-30 · Fix-only
 
 Nothing is called solved or gone when we could not see it, setup says what is not finished, and a mail comes once.

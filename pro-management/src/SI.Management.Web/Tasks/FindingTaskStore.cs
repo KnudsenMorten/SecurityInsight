@@ -81,14 +81,15 @@ ORDER BY f.FindingId;
 """;
 
     /// The tasks whose finding the vulnerability close-loop has CLOSED (and holds no open row for): "finding resolved --
-    /// close the task?". The close-loop's table may not exist (no close-loop): nothing is resolved then.
+    /// close the task?". The close-loop's table may not exist (no close-loop): nothing is resolved then. A record retired as a
+    /// duplicate is no answer: its finding goes on under the id its asset has now.
     private const string ClosedPrelude = """
 DECLARE @closed TABLE (AssetKey nvarchar(400) NOT NULL, Cve nvarchar(256) NOT NULL, ClosedAt datetime2(0) NULL, CloseReason nvarchar(400) NULL);
 IF OBJECT_ID(N'vuln.VulnerabilityItem') IS NOT NULL
     INSERT @closed (AssetKey, Cve, ClosedAt, CloseReason)
     SELECT v.CorrelationId, v.Cve, MAX(v.ClosedAt), MAX(v.CloseReason)
     FROM vuln.VulnerabilityItem AS v
-    WHERE v.State = N'Closed'
+    WHERE v.State = N'Closed' AND ISNULL(v.CloseReason, N'') NOT LIKE N'Duplicate%'
       AND EXISTS (SELECT 1 FROM cfg.FindingTask AS ot WHERE ot.Status = N'open' AND ot.AssetKey = v.CorrelationId AND ot.RecommendationKey = v.Cve)
       AND NOT EXISTS (SELECT 1 FROM vuln.VulnerabilityItem AS o WHERE o.CorrelationId = v.CorrelationId AND o.Cve = v.Cve AND o.State = N'Open')
     GROUP BY v.CorrelationId, v.Cve;

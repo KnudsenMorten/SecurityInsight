@@ -145,7 +145,7 @@ else if (st is not null)
                                             <form method="post" asp-page-handler="@(collection ? "ReleaseCollection" : "Release")" class="stack-form" data-held-release-expert="@rel.Id">
                                                 <input type="hidden" name="ReleaseId" value="@rel.Id" />
                                                 <input type="hidden" name="PlanHash" value="@rel.PlanHash" />
-                                                <partial name="_ReleaseValidity" model="rel.Id" />
+                                                <partial name="_ReleaseValidity" model="rel" />
                                                 <label for="hrx-@rel.Id">Reason (optional)</label>
                                                 <input id="hrx-@rel.Id" name="Reason" type="text" maxlength="1000" value="Released by @Model.Me" />
                                                 <button type="submit" class="secondary">Release with these options</button>

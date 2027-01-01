@@ -578,7 +578,7 @@ if (-not (Get-SIUpdatePointer).Server -and $rest -and -not (Get-SIUpdateTestSett
     try {
         . (Join-Path $PSScriptRoot '_shared/SI-SetupInstallTarget.ps1')
         $ptr = Resolve-SISetupInstall -SubscriptionId $sub -ResourceGroupName $target.ResourceGroupName -Script 'Invoke-SIContainerUpdate' `
-                    -Arm { param([string]$Path) Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com{0}?api-version=2024-03-01' -f $Path) -AllowNotFound }
+                    -Arm { param([string]$Path) Invoke-SIRestJson -Rest $rest -Method GET -Uri ('https://management.azure.com{0}{1}' -f $Path, $(if ($Path -match '[?&]api-version=') { '' } else { '?api-version=2024-03-01' })) -AllowNotFound }
         if ($ptr.Ok) { Set-SIUpdatePointer $ptr.Server $ptr.Database; Info ("the install's database: {0}/{1} (named by its updater job)" -f $ptr.Server, $ptr.Database) }
         else { Warn $ptr.Line }
     } catch { Warn ("the install's database could not be found ({0})" -f $_.Exception.Message) }
@@ -896,6 +896,16 @@ function Invoke-SIUpdateSqlTier {
         $global:SI_UpdateSqlTier = Get-SISqlTierSummaryLine -Upgrade $up
     } catch { Warn ("SQL database size: not checked ({0}) -- the update goes on; the next update tries again." -f $_.Exception.Message) }
 }
+# THE INSTALL'S LOG ANALYTICS WORKSPACE, for the job size, the sizing rule and the permission note: the install record, else
+# the updater's own setting, else the stored setting. '' = not known at all.
+function Get-SIUpdateWorkspaceId {
+    $envOr = { param($n) "$([Environment]::GetEnvironmentVariable($n))".Trim() }
+    # DATA-SI3-043: where the parts of an install stand is the install record's to say (its format is checked there)
+    $ws = $(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { "$(Get-SIInstallTopology -Key workspaceResourceId)".Trim() } else { '' })
+    if (-not $ws) { $ws = & $envOr 'SI_UPDATER_WORKSPACE_RESOURCE_ID' }
+    if (-not $ws -and $globals.ContainsKey('SI_WorkspaceResourceId')) { $ws = "$($globals['SI_WorkspaceResourceId'])".Trim() }
+    $ws
+}
 # #509: THE JOB SIZE (setup/_shared/SI-JobSizing.ps1) -- every update re-applies the sizing rule setup uses at install
 # (Get-SITenantSizedJobResources) to the identity / endpoint / CI build / Risk Analysis jobs, and raises a job whose last run
 # ran out of memory or hit its replica timeout one band. The run limit is not sized: every engine job has the longest one
@@ -931,7 +941,7 @@ function Invoke-SIUpdateJobSizing {
                 } finally { $cn.Dispose() }
             }   # dynamic scope: $proSrv, $proDb come from this function
         }
-        $ws = & $envOr 'SI_UPDATER_WORKSPACE_RESOURCE_ID'; if (-not $ws) { $ws = & $gv 'SI_WorkspaceResourceId' }
+        $ws = Get-SIUpdateWorkspaceId
         $js = Invoke-SIJobSizing -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs @($script:SISqlTierJobs) -Globals $globals `
                 -SqlRows $sqlRows -WorkspaceResourceId $ws -WhatIf:(-not $Apply -or $DetectOnly)
         foreach ($l in @($js.Lines)) { if ($l -match 'NOT raised|not checked') { Warn $l } else { Info $l } }
@@ -1281,7 +1291,7 @@ function Invoke-SIUpdateWebAppSize {
 }
 # #1509 / #1510 THE SIZING RULE (setup/_shared/SI-SizingRule.ps1; framework SIZING-1, the owner's cost round 2026-11-29): every
 # job sized by ONE rule -- the auto-raise first (an out-of-memory run or a peak at 85 % of what it has: one step up), the class
-# minimum, the start size by tenant size, and never a lowering in this version; an override tag
+# minimum, the start size by tenant size, and never a lowering but one: caj-si-heartbeat from 2/4 to 1/2, once, when a week of use shows that it fits; an override tag
 # (invardia-sizing-override) is never changed. The SQL databases: LOWERED only (small S2 / medium S3 / the identity
 # database S0, by the 7-day load rule; a large install never), a pinned one (invardia-sql-tier-pin) never touched. The MCP
 # app runs only while AI is on. Everything measured goes into cfg.InstallState 'Sizing' (the heartbeat's Sizing block, behind
@@ -1292,7 +1302,7 @@ function Invoke-SIUpdateSizingRule {
     try {
         . $lib
         . (Join-Path $PSScriptRoot '_shared/SI-SqlTier.ps1')
-        Step '8g. SIZING RULE (auto-raise first; a job is never made smaller; override / pin tags kept; SQL lowered only)'
+        Step '8g. SIZING RULE (auto-raise first; no job is made smaller but the status report, once; override / pin tags kept; SQL lowered only)'
         $wi = (-not $Apply -or $DetectOnly)
         $envOr = { param($n) $v = [Environment]::GetEnvironmentVariable($n); if ("$v".Trim()) { "$v".Trim() } else { '' } }
         $gv = { param($n) if ($globals.ContainsKey($n) -and "$($globals[$n])".Trim()) { "$($globals[$n])".Trim() } else { '' } }
@@ -1314,20 +1324,21 @@ function Invoke-SIUpdateSizingRule {
             } catch { Info ('sizing: the last sizing record could not be read ({0}) -- the auto-raise history starts again' -f $_.Exception.Message) }
         }
         # the runs that ended out of memory (Container Apps system log), and what the engines recorded of their runs, read once
-        $oom = @(); $rows = @(); $rhRows = @()
-        $ws = & $envOr 'SI_UPDATER_WORKSPACE_RESOURCE_ID'; if (-not $ws) { $ws = & $gv 'SI_WorkspaceResourceId' }
+        $oom = @(); $rows = @(); $rhRows = @(); $logRead = $false
+        $ws = Get-SIUpdateWorkspaceId
         if ($ws) {
             try {
-                $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.TrimEnd('/')
+                $url = 'https://management.azure.com{0}/query?api-version=2017-10-01' -f $ws.TrimEnd('/')
                 $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
                 $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
+                $logRead = $true
             } catch { $oom = @(); Warn ('sizing: which runs ended out of memory could not be read from the log ({0}) -- a job is made larger only by its measured memory; the next update tries again' -f $_.Exception.Message) }
             try { $rhRows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind RunHealthRows) }) -Compress) -What 'the Log Analytics query')) }
             catch { $rhRows = @(); Info ('sizing: what the engines recorded of their runs could not be read from the log ({0}) -- the next update tries again' -f $_.Exception.Message) }
         }
         $jobs = @(Get-SIArmJobList -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName)
         $sr = Invoke-SISizingRule -Rest $rest -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Jobs $jobs -Band $band -Globals $globals `
-                -OomExecutions $oom -SystemLogRows $rows -RunHealthRows $rhRows -State $state -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:$wi -NowUtc $now
+                -OomExecutions $oom -SystemLogRows $rows -RunHealthRows $rhRows -LogRead $logRead -LogKnown ([bool]$ws) -State $state -UpdaterName ([string](Get-SIUpdaterManagedJob -Globals $globals)) -WhatIf:$wi -NowUtc $now
         foreach ($l in @($sr.Lines)) { if ($l -match 'WARNING|NOT ') { Warn $l } else { Info $l } }
         $items = New-Object System.Collections.Generic.List[object]
         foreach ($i in @($sr.Items)) { $items.Add($i) }
@@ -1423,7 +1434,7 @@ function Invoke-SIUpdatePermissionNote {
     if (-not (Test-Path -LiteralPath $lib) -or -not $rest) { return }
     try {
         . $lib
-        $ws = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))".Trim()   # DATA-SI3-043: the install record
+        $ws = Get-SIUpdateWorkspaceId
         $n = Invoke-SIPermissionNote -Rest $rest -Jobs @($script:SISqlTierJobs) -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Globals $globals -WorkspaceResourceId $ws
         if (-not @($n.Lines).Count) { return }
         Step '10. PERMISSIONS (read only)'

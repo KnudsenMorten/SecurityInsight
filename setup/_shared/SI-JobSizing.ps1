@@ -931,13 +931,17 @@ function Invoke-SIJobSizing {
         foreach ($f in $flowDone) { $results.Add($f); $lines.Add([string]$f.Line) }
         return [pscustomobject]@{ Results = $results.ToArray(); Lines = $lines.ToArray(); CountsFrom = '' }
     }
+    $laSaid = @{}   # a log that can not be read is said once, not per question
     $la = {
         param([string]$Kql)
         if (-not $WorkspaceResourceId) { return @() }
         try {
-            $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $WorkspaceResourceId.TrimEnd('/')
+            $url = 'https://management.azure.com{0}/query?api-version=2017-10-01' -f $WorkspaceResourceId.TrimEnd('/')
             return @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $Rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = $Kql }) -Compress) -What 'the Log Analytics query'))
-        } catch { return @() }
+        } catch {
+            if (-not $laSaid['log']) { $laSaid['log'] = $true; $lines.Add(('WARNING: job size: how the last runs ended could not be read from the log ({0}) -- a job that ran out of memory may keep its size; the next update tries again' -f ("$($_.Exception.Message)" -replace '\s+', ' ').Trim())) }
+            return @()
+        }
     }
     try {
         # ---- the tenant's counts: Graph, else the Pro database's records, else the run health ----

@@ -31,13 +31,17 @@ public sealed record GuardRelease(long Id, string GuardId, string Connector, str
     /// Only a HELD set that has not expired can be released -- and only once.
     public bool CanRelease(DateTime nowUtc) => State == "held" && ExpiresUtc is { } e && e > nowUtc;
 
-    /// GUARD-1.6: a release ends by itself -- after one run, or at the time the SuperAdmin chose (at most 24 hours).
+    /// GUARD-1.6: a release ends by itself -- after one run, or at the time the SuperAdmin chose (at most 24 hours; MaxHours).
     public const int MaxReleaseHours = 24;
 
-    /// The latest a release may last: the chosen hours (1-24), never past the held set's own expiry.
+    /// A held sending to ServiceNow: 72 hours. It goes once a night, so a night that fails, or one more, still finds the release.
+    public const int DataOutReleaseHours = 72;
+    public int MaxHours => GuardReleaseText.IsDataOut(this) ? DataOutReleaseHours : MaxReleaseHours;
+
+    /// The latest a release may last: the chosen hours (1 up to MaxHours), never past the held set's own expiry.
     public DateTime ReleaseUntil(DateTime nowUtc, int hours)
     {
-        var until = nowUtc.AddHours(Math.Clamp(hours, 1, MaxReleaseHours));
+        var until = nowUtc.AddHours(Math.Clamp(hours, 1, MaxHours));
         return ExpiresUtc is { } e && e < until ? e : until;
     }
 
@@ -46,6 +50,7 @@ public sealed record GuardRelease(long Id, string GuardId, string Connector, str
     /// -> caj-si-&lt;profiler&gt;; a hold stored before, 'asset-properties/&lt;source&gt;', by the profiler that reads that source).
     public string Job => string.Equals(Kind, "servicenow", StringComparison.OrdinalIgnoreCase) ? "caj-si-asset-vulns-servicenow"
         : string.Equals(Kind, "asset-properties", StringComparison.OrdinalIgnoreCase) ? AssetPropertiesJob(Connector)
+        : GuardReleaseText.IsDataOut(this) ? "caj-si-data-out"   // the job that sends to ServiceNow
         : GuardReleaseText.IsCmdbImport(this) ? ""   // the import runs on the customer's own schedule: nothing to start here
         : GuardReleaseText.IsAssetDrop(this) ? "caj-si-" + ((Connector ?? "").Split('/') is { Length: > 1 } p && p[1] is "endpoint" or "identity" or "azure" or "publicip" ? (Connector ?? "").Split('/')[1] : "endpoint")   // the collection that reads the source
         : string.Equals(Kind, "sql-cmdb", StringComparison.OrdinalIgnoreCase) ? "caj-si-asset-cmdb-sql"

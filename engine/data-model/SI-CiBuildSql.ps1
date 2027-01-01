@@ -1148,17 +1148,20 @@ BEGIN
         (N'si_service_environment', JSON_VALUE(t.DocJson, '$.si_service_environment'), JSON_VALUE(c.DocJson, '$.si_service_environment'), N'services', NULL)
     ) v(Field, OldV, NewV, Src, Rsn)
     WHERE ISNULL(v.OldV, N'') <> ISNULL(v.NewV, N'');
-    -- #495 software: one row per package installed or removed (si_installed_software), on a CI that existed before
+    -- #495 software: one row per package installed or removed (si_installed_software), on a CI that existed before.
+    -- (a CI stored before 3.1.134 can have its one package as a text and not as a list: that text is a package it had)
     INSERT sidata.CiChange (CiId, Field, OldValue, NewValue, Source, Reason, RunId)
     SELECT c.CiId, N'software', LEFT(o.v, 1000), NULL, N'software', N'removed', LEFT(JSON_VALUE(c.DocJson, '$.si_run_id'), 64)
     FROM @c c JOIN @chg x ON x.CiId = c.CiId JOIN sidata.Ci t ON t.CiId = c.CiId
-    CROSS APPLY (SELECT DISTINCT j.value AS v FROM OPENJSON(t.DocJson, '$.si_installed_software') j WHERE j.value IS NOT NULL) o
+    CROSS APPLY (SELECT DISTINCT j.v FROM (SELECT value COLLATE Latin1_General_BIN2 AS v FROM OPENJSON(t.DocJson, '$.si_installed_software')
+        UNION ALL SELECT JSON_VALUE(t.DocJson, '$.si_installed_software') COLLATE Latin1_General_BIN2) j WHERE j.v IS NOT NULL) o
     WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(c.DocJson, '$.si_installed_software') n WHERE n.value = o.v);
     INSERT sidata.CiChange (CiId, Field, OldValue, NewValue, Source, Reason, RunId)
     SELECT c.CiId, N'software', NULL, LEFT(o.v, 1000), N'software', N'installed', LEFT(JSON_VALUE(c.DocJson, '$.si_run_id'), 64)
     FROM @c c JOIN @chg x ON x.CiId = c.CiId JOIN sidata.Ci t ON t.CiId = c.CiId
     CROSS APPLY (SELECT DISTINCT j.value AS v FROM OPENJSON(c.DocJson, '$.si_installed_software') j WHERE j.value IS NOT NULL) o
-    WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(t.DocJson, '$.si_installed_software') n WHERE n.value = o.v);
+    WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(t.DocJson, '$.si_installed_software') n WHERE n.value = o.v)
+      AND ISNULL(JSON_VALUE(t.DocJson, '$.si_installed_software'), N'') COLLATE Latin1_General_BIN2 <> o.v;
     INSERT sidata.CiChange (CiId, Field, OldValue, NewValue, Source, Reason, RunId)
     SELECT c.CiId, N'ci', NULL, N'created', N'ledger', NULL, LEFT(JSON_VALUE(c.DocJson, '$.si_run_id'), 64)
     FROM @c c JOIN @chg x ON x.CiId = c.CiId WHERE NOT EXISTS (SELECT 1 FROM sidata.Ci t WHERE t.CiId = c.CiId);

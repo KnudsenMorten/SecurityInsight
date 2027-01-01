@@ -1,0 +1,21 @@
+{
+  "version": "3.1.136",
+  "date": "2026-12-31",
+  "type": "fix-only",
+  "summary": "When two entries turn out to be the same machine or Azure resource, each finding is listed once.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Listed once",
+      "text": "A finding no longer opens a second time when two entries become one. The copy is put away as a duplicate, not counted as solved, so the number of open findings can go down on the first night."
+    },
+    {
+      "title": "History stays",
+      "text": "The record that stays keeps its number, its first date and its history, and belongs to the entry that stays."
+    },
+    {
+      "title": "Accepted risks",
+      "text": "A risk you accepted stays with the entry you gave it for. If that entry is joined with another one, the finding is shown again: accept it there."
+    }
+  ]
+}

@@ -60,15 +60,18 @@ public sealed class FindingModel : PageModel
     {
         try
         {
+            var access = await _scope.ResolveAsync(User, ct);
+            // somebody with a limit reads the same words for every finding that he can't open
+            string NotHere(string why) => access.Unrestricted ? why : "This finding is not one of your departments', or it is not in the newest collection (fixed, or not loaded yet).";
             if (string.IsNullOrWhiteSpace(Id) && !string.IsNullOrWhiteSpace(Asset) && !string.IsNullOrWhiteSpace(Rec) && Asset.Length <= 400 && Rec.Length <= 256)
             {
                 var (c, id) = await _tasks.Store.LocateAsync(Asset.Trim(), Rec.Trim(), ct);
-                if (id is null) { Error = "This finding is not in the newest collection (fixed, or not loaded yet)."; return false; }
+                if (id is null) { Error = NotHere("This finding is not in the newest collection (fixed, or not loaded yet)."); return false; }
                 C = c; Id = id;
             }
             if (string.IsNullOrWhiteSpace(Id)) { Error = "Open a finding from its department page."; return false; }
             var d = (await _q.FindingAsync(C, Id, ct)).Data;
-            if (d is null) { Error = "There is no such finding in that collection."; return false; }
+            if (d is null) { Error = NotHere("There is no such finding in that collection."); return false; }
             var f = d.Finding;
             if (!await _gov.Repository.TablesExistAsync(ct))
             {
@@ -77,9 +80,8 @@ public sealed class FindingModel : PageModel
                 return false;
             }
             var dept = await _gov.Repository.FindingDepartmentAsync(f.CollectionId, f.FindingId, ct);
-            var access = await _scope.ResolveAsync(User, ct);
             var deptId = dept?.DepartmentId;
-            if (!access.Unrestricted && (deptId is null || !access.Sees(deptId.Value))) { Error = "This finding is not one of your departments'."; return false; }
+            if (!access.Unrestricted && (deptId is null || !access.Sees(deptId.Value))) { Error = NotHere(""); return false; }
             Target = new GovernanceTarget(f, deptId, dept?.DepartmentName, dept?.CollectionId ?? f.CollectionId);
             if (Target.RecommendationKey is { } rk) State = await _gov.Repository.StateAsync(f.AssetKey, rk, ct);
             Flow = await _gov.FlowForAsync(Target, ct);

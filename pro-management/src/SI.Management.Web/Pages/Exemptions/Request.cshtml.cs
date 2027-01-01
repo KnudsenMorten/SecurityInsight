@@ -54,7 +54,7 @@ public sealed class RequestModel : PageModel
     /// #996: "Approve now" approves one's own request -- offered only where the install allows self-approval.
     public bool MayApproveAny => Settings.AllowSelfApproval && MineToDecide.Count > 0;
     public string Back => Source == FromRows
-        ? (Get("from") is { } p && p.StartsWith("/Collection/", StringComparison.Ordinal) ? p : "/Collection/Rows") + "?" + Query(k => k is not ("src" or "all" or "from" or FindingSelection.ShownKey))
+        ? (Get("from") is { } p && p.StartsWith("/Collection/", StringComparison.Ordinal) ? p : "/Collection/Rows") + "?" + Query(k => k is not ("src" or "all" or "from" or FindingSelection.ShownKey or FindingSelection.KeysKey))
         : "/Findings?" + Query(k => FindingKeys.Contains(k));
 
     [BindProperty] public string Scope { get; set; } = "finding";
@@ -70,7 +70,7 @@ public sealed class RequestModel : PageModel
 
     private static bool Carried(string k) =>
         k is "src" or "all" or "c" or "tier" or "sev" or "dom" or "rep" or "kind" or "q" or "key" or "sort" or "dir" or "from" or SI.Management.Core.ProData.Exempted.QueryKey
-            or LifecycleFilter.Parameter or SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter or "fix" or GridRequest.AnywhereKey or FindingSelection.ShownKey
+            or LifecycleFilter.Parameter or SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter or "fix" or GridRequest.AnywhereKey or FindingSelection.ShownKey or FindingSelection.KeysKey
         || k.Equals("sel", StringComparison.OrdinalIgnoreCase) || k.StartsWith("f.", StringComparison.OrdinalIgnoreCase);
 
     private void ReadOrigin(IEnumerable<KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues>> pairs, string prefix)
@@ -84,13 +84,26 @@ public sealed class RequestModel : PageModel
         }
     }
 
-    /// "All matching" is what the person saw: the form carries the number it opened with, and another number asks for nothing.
-    private void SameAsShown(bool submit)
+    /// The keys of everything that matches, in one value (null = not "all matching").
+    private Func<CancellationToken, Task<ExportKeyHash?>>? _allKeys;
+
+    /// Read later under the choice about exempted findings that holds now.
+    private static Func<CancellationToken, Task<ExportKeyHash?>> Counted(Func<CancellationToken, Task<ExportKeyHash?>> read)
+    {
+        var scope = SI.Management.Core.ProData.Exempted.Current;
+        return async ct => { using var _ = SI.Management.Core.ProData.Exempted.Use(scope); return await read(ct); };
+    }
+
+    /// "All matching" is what the person saw: the form carries the number it opened with and which ones they are; another number, or
+    /// other ones, asks for nothing.
+    private async Task SameAsShownAsync(bool submit, CancellationToken ct)
     {
         if (!All || Error is not null) return;
         var shown = Get(FindingSelection.ShownKey);
+        var keys = Get(FindingSelection.KeysKey);
+        if (!submit && keys is null && _allKeys is { } read && Matching > 0 && await FindingSelection.ShownKeysAsync(read, _log, ct) is { } now) Origin.Add((FindingSelection.KeysKey, now));
         if (shown is null && !submit) { Origin.Add((FindingSelection.ShownKey, Matching.ToString(CultureInfo.InvariantCulture))); return; }
-        if (FindingSelection.IsShown(shown, Matching)) return;
+        if (FindingSelection.IsShown(shown, Matching) && (_allKeys is not { } again || await FindingSelection.SameKeysAsync(keys, () => again(ct)))) return;
         Error = FindingSelection.ListChanged;
         Items = Array.Empty<FindingRef>();
         SI.Management.Web.Audit.AuditScope.Current?.Refused(Error);
@@ -105,7 +118,7 @@ public sealed class RequestModel : PageModel
             if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet: run the Pro settings setup (setup\\Import-SIProSettings.ps1 -- it only adds)."; return; }
             Roster = await _flow.RosterAsync(ct);
             (Items, Matching) = await ResolveAsync(ct);
-            SameAsShown(submit);
+            await SameAsShownAsync(submit, ct);
             Items = await _flow.WithCategoriesAsync(Items, ct);
             await AuditBulkRefusalAsync();
             if (Items.Count == 0 && Error is null) Error = All ? "No finding matches this filter." : "Select at least one finding first.";
@@ -198,6 +211,7 @@ public sealed class RequestModel : PageModel
             }
             var q = new GridQuery(spec, parameters, scope, new GridRequest { Search = Get("q"), Filters = filters, Selected = sel, Size = 50, SearchAnywhere = GridRequest.IsAnywhere(Get(GridRequest.AnywhereKey)) });
             var page = (await _views.ExportAsync(q, ct)).Data;
+            if (All) _allKeys = Counted(t => _views.ExportKeyHashAsync(q, t));
             if (All && ExemptionBulkGuard.Check(true, page.Total, max) is { Allowed: false } v && page.Total > 0) return Refuse(v.Reason!, page.Total);
             if (page.Total > max) { Error = $"{Fmt.Int(page.Total)} findings match -- at most {Fmt.Int(max)} can be requested at once. Narrow the filter."; return (Array.Empty<FindingRef>(), page.Total); }
             // selected rows the person's departments leave out: counted without the limit, never read
@@ -226,6 +240,7 @@ public sealed class RequestModel : PageModel
                 Visibility = vis is null ? null : new VisibilityPredicate(vis.Sql, vis.Parameters),
             });
             var rows = (await _findings.ExportAsync(f, max + 1, ct)).Data;
+            _allKeys = Counted(t => _findings.ExportKeyHashAsync(f, null, t));
             if (rows.Count > max) return Refuse(ExemptionBulkGuard.Check(true, rows.Count, max).Reason!.Replace(Fmt.Int(rows.Count) + " findings match", "More than " + Fmt.Int(max) + " findings match"), rows.Count);
             return (rows.Select(Ref).ToList(), rows.Count);
         }
@@ -287,6 +302,7 @@ public sealed class RequestModel : PageModel
         foreach (var v in Request.Form["Sel"]) if (!string.IsNullOrWhiteSpace(v)) Origin.Add(("sel", v!));
         if (Request.Form["all"] == "1") Origin.Add(("all", "1"));
         if (Request.Form[FindingSelection.ShownKey].ToString() is { Length: > 0 } shown) Origin.Add((FindingSelection.ShownKey, shown));
+        if (Request.Form[FindingSelection.KeysKey].ToString() is { Length: > 0 } keys) Origin.Add((FindingSelection.KeysKey, keys));
         await LoadAsync(ct);
     }
 

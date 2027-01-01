@@ -338,6 +338,20 @@ function Invoke-SIDiscover {
         if ((Resolve-SISourceEmptyRelease -Source $n -Engine ([string]$RunContext.Engine) -Rows $known).Action -eq 'accept') { $rowsReleased.Add($n); return }
         Write-SIWarn ("source '{0}': we still know {1} assets from it. They stay as they are until a SuperAdmin accepts under Operations > Guards (safety checks), Held now, that this source is empty; then they can retire." -f $n, $known)
     }
+    # no licence for a source, while what it gave before can't be read: nobody knows whether something is missed, so that is said and
+    # it is judged as any other source without rows ('unknown'), never as one that had none
+    $notKnownBefore = { param($p, [string]$Product, [hashtable]$Pulls)
+        if ($p.RecordsOnly) { return $false }
+        $prov = [string](Get-SIDiscoverySourceProvider -Source ([string]$p.Name))
+        $offNow = @(); if ($prov -and -not (Test-SICollectionProviderEnabled -Provider $prov)) { $offNow = @($prov) }
+        if ((Get-SISourceEmptyVerdict -Source ([string]$p.Name) -Before $rowsKept.Before -SourcesOff $offNow) -ne 'unknown') { return $false }
+        $said = "{0} is not part of this tenant's licences, and what it gave before could not be read ({1})" -f $Product, $rowsKept.Why
+        Write-SIWarn ("discovery source '{0}' gave nothing: {1}. It is not known whether something is missed, so it does NOT count as read whole: nothing from it is read as removed. The next collection that can read it decides." -f $p.Name, $said)
+        if (Get-Command -Name Set-SIRecordPullsIncomplete -ErrorAction SilentlyContinue) { $null = Set-SIRecordPullsIncomplete -Reason ("discovery source '{0}' gave no rows" -f $p.Name) -Provider @(Get-SIDiscoveryPullsOf -Source ([string]$p.Name) -Before $Pulls) }
+        $notComplete.Add(("discovery source '{0}' gave no rows ({1})" -f $p.Name, $said))
+        $srcFailed.Add([string]$p.Name)
+        $true
+    }
     $global:SI_EgPeople = $null
     foreach ($pair in $sources) {
         Write-SIStep ("source '{0}' starting ..." -f $pair.Name)
@@ -359,6 +373,7 @@ function Invoke-SIDiscover {
             # nothing to collect from it, and nothing it holds can be missed (it holds nothing here)
             $srcAbsent = Get-SIDiscoverySourceNotInTenant -Text ('{0} {1}' -f $srcWhy, $(if ($srcErr.ErrorDetails) { [string]$srcErr.ErrorDetails.Message } else { '' }))
             if ($srcAbsent) {
+                if (& $notKnownBefore $pair $srcAbsent $pullsBefore) { $perSourceCounts[$pair.Name] = 0; continue }
                 Write-SIInfo ("discovery source '{0}': not in this tenant -- {1} is not part of this tenant's licences, so there is nothing to collect from it." -f $pair.Name, $srcAbsent)
                 $perSourceCounts[$pair.Name] = 0
                 $rowsNow[[string]$pair.Name] = 0; & $askKnown ([string]$pair.Name)
@@ -391,6 +406,7 @@ function Invoke-SIDiscover {
         if ($notWhole.Count -and $cnt -eq 0 -and -not $srcFailed.Contains([string]$pair.Name)) {
             $srcNotHere = Get-SIDiscoverySourceNotInTenant -Text ($notWhole -join ' ')
             if ($srcNotHere) {
+                if (& $notKnownBefore $pair $srcNotHere $pullsBefore) { $perSourceCounts[$pair.Name] = 0; continue }
                 Write-SIInfo ("discovery source '{0}': not in this tenant -- {1} is not part of this tenant's licences, so there is nothing to collect from it." -f $pair.Name, $srcNotHere)
                 # its own pulls are as they were before it was asked (nothing was read, and nothing is missed)
                 if ($null -ne $global:SIRecordCaptureState -and $global:SIRecordCaptureState.Pulls) {

@@ -21,9 +21,16 @@
         own out-of-memory end) or whose memory peak was at least 85 % of its reserved memory makes the NEXT run one step
         larger (never above 4/8). It never waits for anyone; it is recorded per job (cfg.InstallState 'Sizing', and the
         job's tag si-sizing) with a WARNING line, and it goes into the heartbeat's Sizing block.
-      * LOWERING: THIS VERSION NEVER MAKES A JOB SMALLER. Seven quiet RUNS can be half an hour, and nothing remembers that a job
+      * LOWERING: A JOB IS NEVER MADE SMALLER, WITH ONE EXCEPTION (below). Seven quiet RUNS can be half an hour, and nothing remembers that a job
         needed its size before. The rule still looks (7 quiet runs since the last change that fit the step below with 2 x
         headroom) and says in the job's line that it would fit; the size stays. (The databases: SQL below.)
+      * THE ONE EXCEPTION (owner 2026-12-30: "heartbeat should not require 2 cpu, 1 should be sufficient - chg for all"):
+        caj-si-heartbeat goes from exactly 2/4 to 1/2 at an update, ONCE per installation ($script:SISizing.OnceSmaller,
+        Get-SISizingOnceSmaller). Only when the customer set no size and no override tag, this rule never sized the job (no mark
+        si-sizing, no raise in the record), its memory of the last 7 days was read and stayed at or below 75 % of the new size,
+        and no run that was read failed or ran out of memory. Anything that could not be read: the size stays, and the line says why.
+        The mark si-sizing written with the new size is what remembers it: a job with a mark is never made smaller. So when the
+        15-minute guard raises it again (its raise writes the mark too, and the record), it keeps that size for good.
       * OVERRIDES STICK (framework SIZING-1 point 3, the names in ONE constant: $script:SISizing.OverrideTag / PinTag): a job or
         app tagged invardia-sizing-override 'Cpu:1.0+Memory:2Gi' (CPU 0.25-4 in 0.25 steps, memory 0.5-8 GiB in 0.5 steps) and
         a database tagged invardia-sql-tier-pin '<sku>' (ANY non-empty value pins) are the customer's size: never changed,
@@ -65,6 +72,9 @@ $script:SISizing = @{
     # the memory of a JOB in Azure Monitor. A Container Apps job has only Executions, UsageNanoCores, UsageBytes, RequestedBytes,
     # RequestedCores, RestartCount, TxBytes and RxBytes; WorkingSetBytes is an APP's name -- asked for a job, Azure refuses the read (400)
     JobMemMetric  = 'UsageBytes'
+    # the one job an update makes smaller, once: from exactly the step From to the step To (Ladder), when the highest memory use of the
+    # last 7 days is at most PeakMaxPct of the new size (below RaisePeakPct, so the guard does not raise it again at once)
+    OnceSmaller   = @{ Job = 'caj-si-heartbeat'; From = 2; To = 1; PeakMaxPct = 75; MinSpanDays = 6.5 }
     TinyJobs      = @('caj-si-heartbeat', 'caj-si-signin-methods', 'caj-si-image-check', 'caj-si-flow')
     # tenant size bands (users + groups + service principals + devices)
     SmallBelow    = 5000
@@ -301,6 +311,48 @@ function Get-SISizingRunPeaks {
     @($runs.ToArray() | Sort-Object Start -Descending)
 }
 
+function Get-SISizingOnceSmaller {
+    <#
+        PURE. MAY THE ONE JOB OF $script:SISizing.OnceSmaller BE MADE SMALLER NOW? $null when the question is not about this job, or not
+        about exactly this size (every other job, every other size: as always). Else @{ Lower; Reason }, Lower $true only when ALL of
+        it holds: no override tag (also not a malformed one), no mark si-sizing (-StateTag: any text there = the rule sized it before,
+        up or down), the record of the rule (-State: cfg.InstallState 'Sizing') was read, names the job and has no raise for it, the
+        log is known (-LogKnown), was read (-LogRead) and has no out-of-memory end of it (-SystemLogRows), nothing Azure was asked for is missing
+        (-Unread: why), at least 7 runs were read and every one ended well, and the memory of the week (-Points) is measured and at
+        most PeakMaxPct of the new size. The customer's own size setting is judged before this (Get-SISizingJobDecision).
+    #>
+    param([Parameter(Mandatory)][string]$JobName, [Parameter(Mandatory)]$Current, [object[]]$Runs = @(), [object[]]$Points = @(), [AllowEmptyString()][string]$Override = '',
+          [AllowEmptyString()][string]$StateTag = '', $State, [bool]$LogRead, [bool]$LogKnown = $true, [object[]]$SystemLogRows = @(), [AllowEmptyString()][string]$Unread = '')
+    $o = $script:SISizing.OnceSmaller
+    if ($JobName -ne $o.Job) { return $null }
+    $f = @($script:SISizing.Ladder)[[int]$o.From]; $t = @($script:SISizing.Ladder)[[int]$o.To]
+    if ([double]$Current.Cpu -ne [double]$f.Cpu -or [double]$Current.MemGi -ne [double]$f.MemGi) { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $no = { param($why) [pscustomobject]@{ Lower = $false; Reason = ('it keeps {0} CPU / {1} GiB: {2}' -f ([double]$f.Cpu).ToString('0.##', $inv), ([double]$f.MemGi).ToString('0.##', $inv), $why) } }
+    if ("$Override".Trim()) { return (& $no ('it has the tag {0}' -f $script:SISizing.OverrideTag)) }
+    if ("$StateTag".Trim()) { return (& $no 'this rule gave it a size before') }
+    $item = if ($State -and $State.PSObject.Properties['items']) { @(@($State.items) | Where-Object { $_ -and [string]$_.name -eq $JobName }) | Select-Object -First 1 } else { $null }
+    if (-not $item) { return (& $no 'whether it was made larger before is not known (no record of it could be read)') }
+    if (@(Get-SISizingAutoRaiseHistory -State $State -Name $JobName | Where-Object { $_ }).Count) { return (& $no 'it was made larger before because it needed it') }
+    if ("$Unread".Trim()) { return (& $no ('its use could not be read ({0})' -f "$Unread".Trim())) }
+    if (-not $LogKnown) { return (& $no 'no Log Analytics workspace of this installation is known here, so nothing tells whether a run ended out of memory') }
+    if (-not $LogRead) { return (& $no 'whether a run ended out of memory could not be read from the log') }
+    if (@(@($SystemLogRows) | Where-Object { $_ -and $_.PSObject.Properties['Job'] -and [string]$_.Job -eq $JobName }).Count) { return (& $no 'a run ended out of memory') }
+    $all = @(@($Runs) | Where-Object { $_ })
+    if ($all.Count -lt [int]$script:SISizing.QuietRuns) { return (& $no ('only {0} of its runs could be read' -f $all.Count)) }
+    $bad = @($all | Where-Object { $_.Oom -or $_.Status -ne 'Succeeded' }) | Select-Object -First 1
+    if ($bad) { return (& $no ('its run {0} did not end well' -f $bad.Name)) }
+    # the memory of the whole week, not only of the runs that Azure still lists
+    $mem = @(@($Points) | Where-Object { $_ -and [string]$_.Metric -eq $script:SISizing.JobMemMetric })
+    $days = if ($mem.Count -ge 2) { $m = $mem | Measure-Object -Property At -Minimum -Maximum; ($m.Maximum - $m.Minimum).TotalDays } else { 0 }
+    if ($days -lt [double]$o.MinSpanDays) { return (& $no ('its memory use is measured for {0} days, not for a whole week' -f ([double]$days).ToString('0.#', $inv))) }
+    $peak = [double](@($mem | ForEach-Object { if ($null -ne $_.Max) { [double]$_.Max } else { [double]$_.Avg } }) | Measure-Object -Maximum).Maximum / 1GB
+    $pct = 100 * $peak / [double]$t.MemGi
+    $used = 'in the last 7 days it used at most {0} GiB, {1} % of the {2} GiB of the smaller size' -f $peak.ToString('0.##', $inv), $pct.ToString('0', $inv), ([double]$t.MemGi).ToString('0.##', $inv)
+    if ($pct -gt [double]$o.PeakMaxPct) { return (& $no ('{0} (the limit is {1} %)' -f $used, [int]$o.PeakMaxPct)) }
+    [pscustomobject]@{ Lower = $true; Reason = ('{0}, and no run failed; this is done once' -f $used) }
+}
+
 function Get-SISizingJobDecision {
     <#
         PURE. THE RULE FOR ONE JOB. -Current @{ Cpu; MemGi }; -Runs: Get-SISizingRunPeaks (newest first); -Override: the
@@ -308,13 +360,13 @@ function Get-SISizingJobDecision {
         that are set (the customer's size wins as before); -Failure: the job sizing's own signal of the last run
         (Get-SIJobFailureSignal: out of memory or stopped at its run limit); -RaiseOnly: the 15-minute guard (only the
         auto-raise and the minimum, never a lowering or a start size); -CpuNotRead: Azure did not give the processor use of its
-        runs -- not lowered on the memory alone.
+        runs -- not lowered on the memory alone; -Once: the answer of Get-SISizingOnceSmaller ($null = not that job).
         Returns @{ Action = raise | lower | keep | pinned | customer; Cpu; MemGi; Memory ('2Gi'); From; To; Reason; ReasonCode
         (oom-restart | other, an auto-raise only); AutoRaise (bool); Warn (bool); Line }.
     #>
     param([Parameter(Mandatory)][string]$JobName, [Parameter(Mandatory)][ValidateSet('tiny', 'light', 'heavy')][string]$Class,
           [string]$Band = 'unknown', [Parameter(Mandatory)]$Current, [object[]]$Runs = @(), [AllowEmptyString()][string]$Override = '',
-          [AllowEmptyString()][string]$StateTag = '', [string[]]$CustomerSet = @(), $Failure, [switch]$RaiseOnly, [switch]$CpuNotRead)
+          [AllowEmptyString()][string]$StateTag = '', [string[]]$CustomerSet = @(), $Failure, [switch]$RaiseOnly, [switch]$CpuNotRead, $Once)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $lad = @($script:SISizing.Ladder)
     $curCpu = [double]$Current.Cpu; $curMem = [double]$Current.MemGi
@@ -386,7 +438,9 @@ function Get-SISizingJobDecision {
     if (-not $state -and $cur.Step -lt $lim.Start -and $curMem -lt $lad[$lim.Start].MemGi) {
         return (& $res 'raise' ([int]$lim.Start) ('the start size of a {0} job for a {1} tenant is {2}' -f $Class, $Band, $lad[$lim.Start].Text) '' $false $false)
     }
-    # 5. NEVER LOWERED in this version: only said, when 7 quiet runs fit the step below with 2 x headroom
+    # 4b. THE ONE EXCEPTION: the job of OnceSmaller, once
+    if ($Once) { return (& $res $(if ($Once.Lower) { 'lower' } else { 'keep' }) $(if ($Once.Lower) { [int]$script:SISizing.OnceSmaller.To } else { $null }) ([string]$Once.Reason) '' $false $false) }
+    # 5. NEVER LOWERED: only said, when 7 quiet runs fit the step below with 2 x headroom
     if ($lim.NeverLower -and $cur.Step -gt $lim.Min) { return (& $res 'keep' $null $(if ($Band -eq 'large') { 'a heavy job of a large tenant is never lowered' } else { 'the size of the tenant is not known -- a heavy job is then never lowered' }) '' $false $false) }
     $low = if ($cur.Exact -or $curMem -gt $lad[$cur.Step].MemGi) { $cur.Step - $(if ($cur.Exact) { 1 } else { 0 }) } else { $cur.Step - 1 }
     if ($low -lt $lim.Min) { return (& $res 'keep' $null ('the {0} job minimum' -f $Class) '' $false $false) }
@@ -402,7 +456,7 @@ function Get-SISizingJobDecision {
     }
     if ($CpuNotRead) { return (& $res 'keep' $null 'its processor use could not be read -- never lowered without a measurement' '' $false $false) }
     $peak = (@($last | ForEach-Object { [double]$_.PeakMemGi }) | Measure-Object -Maximum).Maximum
-    & $res 'keep' $null ('{0} quiet runs, peak {1} GiB: {2} would fit, but this version never makes a job smaller' -f $need, ([double]$peak).ToString('0.##', $inv), $s.Text) '' $false $false
+    & $res 'keep' $null ('{0} quiet runs, peak {1} GiB: {2} would fit, but this job is not made smaller' -f $need, ([double]$peak).ToString('0.##', $inv), $s.Text) '' $false $false
 }
 
 function ConvertTo-SISizingRaise {
@@ -533,7 +587,9 @@ function ConvertTo-SISizingStateJson {
     # (webAppIdleHours24h + webAppIdleReadUtc, only when there is one to keep) and webAppChoiceSinceUtc (when the current 24 x 7 /
     # on-demand choice took effect: the app made, or the choice changed); $null = none of them
     param([object[]]$Items = @(), [Parameter(Mandatory)][datetime]$NowUtc, $WebAppAlwaysOn = $null, $WebAppIdle = $null)
-    $it = @(@($Items) | Where-Object { $_ } | Select-Object -First ([int]$script:SISizing.MaxItems))
+    # the job of OnceSmaller first: without its item the rule can not know its raises, so it never falls out of the 40
+    $it = @(@($Items) | Where-Object { $_ }); $one = [string]$script:SISizing.OnceSmaller.Job
+    $it = @(@($it | Where-Object { [string]$_.name -eq $one }) + @($it | Where-Object { [string]$_.name -ne $one }) | Select-Object -First ([int]$script:SISizing.MaxItems))
     $o = [ordered]@{ countedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
     if ($null -ne $WebAppAlwaysOn) { $o.webAppAlwaysOn = [bool]$WebAppAlwaysOn }
     if ($WebAppIdle) {
@@ -689,13 +745,14 @@ function Invoke-SISizingRule {
         the system log / run health say ended out of memory. -State: the cfg.InstallState 'Sizing' read before (the
         auto-raise history). -SystemLogRows / -RunHealthRows: the log's rows themselves (Get-SIJobSizingKql): a job made smaller by
         this rule is not looked at by the job sizing any more, so an out-of-memory end that only they show (no run name in the
-        system log; an engine that caught the error and ended Succeeded) raises it here. -WhatIf: the plan only. -BudgetSeconds: the guard stops looking at more jobs after it.
+        system log; an engine that caught the error and ended Succeeded) raises it here. -LogRead: the system log WAS read (without it the
+        one job of OnceSmaller keeps its size); -LogKnown $false: the update found no workspace at all, and the line says so. -WhatIf: the plan only. -BudgetSeconds: the guard stops looking at more jobs after it.
         Returns @{ Results = @(@{ Job; Action; Line }); Lines; Items (Sizing items of the jobs); Raised; Unread (the
         figures Azure did not give, each said in Lines) }. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$Rest, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [object[]]$Jobs = @(), [string]$Band = 'unknown', [hashtable]$Globals = @{}, [string[]]$OomExecutions = @(), $State, [switch]$RaiseOnly,
-          [switch]$WhatIf, [int]$BudgetSeconds = 0, [string]$UpdaterName = '', [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Failures = @{}, [object[]]$SystemLogRows = @(), [object[]]$RunHealthRows = @(),
+          [switch]$WhatIf, [int]$BudgetSeconds = 0, [string]$UpdaterName = '', [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Failures = @{}, [object[]]$SystemLogRows = @(), [object[]]$RunHealthRows = @(), [bool]$LogRead = $false, [bool]$LogKnown = $true,
           # asked right before a size is written (the job's whole template goes back with it): $false = nothing is written this time
           [scriptblock]$BeforeWrite)
     $results = New-Object System.Collections.Generic.List[object]
@@ -739,7 +796,11 @@ function Invoke-SISizingRule {
             if (-not $fail -and ($RaiseOnly -or -not $e -or (Test-SISizingRuleManaged -Job $j)) -and (Get-Command -Name Get-SIJobFailureSignal -ErrorAction SilentlyContinue)) {
                 $fail = Get-SIJobFailureSignal -JobName $name -Engine $(if ($e) { [string]$e.Engine } else { '' }) -ReplicaTimeout $(if ($e) { [int]$size.ReplicaTimeout } else { 0 }) -Executions $execs -SystemLogRows $SystemLogRows -RunHealthRows $(if ($e) { $RunHealthRows } else { @() })
             }
-            $ch = Get-SISizingJobDecision -JobName $name -Class $class -Band $Band -Current $cur -Runs $runs -Override $override -StateTag $stateTag -CustomerSet $cust -Failure $fail -RaiseOnly:$RaiseOnly -CpuNotRead:(@($bad | Where-Object { $_.Metric -eq 'UsageNanoCores' }).Count -gt 0)
+            $once = if ($RaiseOnly) { $null } else {
+                Get-SISizingOnceSmaller -JobName $name -Current $cur -Runs $runs -Points $pts -Override $override -StateTag $stateTag -State $State -LogRead $LogRead -LogKnown $LogKnown -SystemLogRows $SystemLogRows `
+                    -Unread ([string](@($unread | Where-Object { $_.Job -eq $name } | ForEach-Object { '{0}: {1}' -f $_.What, $_.Why }) | Select-Object -First 1))
+            }
+            $ch = Get-SISizingJobDecision -Once $once -JobName $name -Class $class -Band $Band -Current $cur -Runs $runs -Override $override -StateTag $stateTag -CustomerSet $cust -Failure $fail -RaiseOnly:$RaiseOnly -CpuNotRead:(@($bad | Where-Object { $_.Metric -eq 'UsageNanoCores' }).Count -gt 0)
             $hist = @(Get-SISizingAutoRaiseHistory -State $State -Name $name)
             $pk = @($runs | Select-Object -First ([int]$script:SISizing.QuietRuns) | Where-Object { $null -ne $_.PeakMemGi })
             $peakMem = if ($pk.Count) { (@($pk | ForEach-Object { [double]$_.PeakMemGi }) | Measure-Object -Maximum).Maximum } else { $null }
@@ -764,6 +825,9 @@ function Invoke-SISizingRule {
                     } elseif (-not $ch.RewriteOverride -and $nowOv -and $nowOv.Ok) {
                         $l = 'sizing: {0} keeps its size -- its override tag {1} was set meanwhile; the updater never changes it' -f $name, $script:SISizing.OverrideTag
                         $results.Add([pscustomobject]@{ Job = $name; Action = 'pinned'; Line = $l }); $lines.Add($l)
+                    } elseif ($ch.Action -eq 'lower' -and ((Get-SISizingTag -Resource $now -Name $script:SISizing.StateTag) -or (Get-SISizingTag -Resource $now -Name $script:SISizing.OverrideTag) -or [double](Get-SIJobCurrentSize -Job $now).MemoryGi -ne $cur.MemGi -or [double](Get-SIJobCurrentSize -Job $now).Cpu -ne $cur.Cpu)) {
+                        $l = 'sizing: {0} keeps its size -- it was changed meanwhile' -f $name
+                        $results.Add([pscustomobject]@{ Job = $name; Action = 'keep'; Line = $l }); $lines.Add($l)
                     } else {
                         $p = Invoke-SIJobSizePatch -Rest $Rest -JobUri $uri -JobName $name -Cpu ($ch.Cpu.ToString('0.0#', $inv)) -Memory $ch.Memory -ReplicaTimeout ([int]$size.ReplicaTimeout) -CurrentReplicaTimeout ([int]$size.ReplicaTimeout) -Worker:($name -like '*-worker')
                         foreach ($n in @($p.Lines)) { $lines.Add(('sizing: {0}' -f $n)) }
@@ -788,7 +852,7 @@ function Invoke-SISizingRule {
                 }
             } else {
                 $results.Add([pscustomobject]@{ Job = $name; Action = $ch.Action; Line = $ch.Line })
-                if ($ch.Warn -or $ch.Action -in @('pinned', 'customer')) { $lines.Add($ch.Line) }
+                if ($ch.Warn -or $once -or $ch.Action -in @('pinned', 'customer')) { $lines.Add($ch.Line) }
             }
             $items.Add((New-SISizingItem -Name $name -Kind job -ReservedCpu $reserved.Cpu -ReservedMemGi $reserved.MemGi -PeakCpu7d $peakCpu -PeakMemGi7d $peakMem -AutoRaises $hist -OverridePinned ([bool]($ovParsed -and $ovParsed.Ok -or $ch.RewriteOverride))))
         } catch {

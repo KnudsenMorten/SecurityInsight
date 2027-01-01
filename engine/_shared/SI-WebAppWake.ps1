@@ -236,7 +236,7 @@ function Invoke-SIWebAppWakeProbe {
 function Get-SIWebAppWakeReadSql {
     <# ONE row: the stored record, the Get Started reminder's two settings, whether today's reminder is queued, the web app's
        reminder marker (the newest audit row getstarted.reminder.state, an index seek on IX_AuditEvent_Action) and the holds that
-       wait for a release now. The management reports and their outbox rows are read on their own. Every object read here is
+       wait for a release now (not a held sending to ServiceNow: the reminder leaves it out, so no web app is woken for it). The management reports and their outbox rows are read on their own. Every object read here is
        one the engine already reads (cfg.InstallState, cfg.Setting, cfg.ReportMail, cfg.AuditEvent, cfg.GuardRelease). #>
     @'
 SET NOCOUNT ON;
@@ -249,7 +249,7 @@ BEGIN
 END
 IF OBJECT_ID(N'cfg.ReportMail') IS NOT NULL AND EXISTS (SELECT 1 FROM cfg.ReportMail WHERE ReportId = 0 AND PeriodKey = @TodayKey) SET @queued = 1;
 IF OBJECT_ID(N'cfg.AuditEvent') IS NOT NULL SELECT TOP (1) @marker = Target FROM cfg.AuditEvent WHERE Action = @MarkerAction ORDER BY TsUtc DESC;
-IF OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL SELECT @held = COUNT(*) FROM cfg.GuardRelease WHERE State = N'held' AND ExpiresUtc > SYSUTCDATETIME();
+IF OBJECT_ID(N'cfg.GuardRelease') IS NOT NULL SELECT @held = COUNT(*) FROM cfg.GuardRelease WHERE State = N'held' AND ExpiresUtc > SYSUTCDATETIME() AND GuardId <> N'dataout.servicenow.large-change';
 SELECT @state AS State, @on AS ReminderOn, @hour AS ReminderHour, @queued AS QueuedToday, @marker AS Marker, @held AS Held,
        CASE WHEN OBJECT_ID(N'cfg.ReportMail') IS NOT NULL THEN 1 ELSE 0 END AS HasOutbox;
 '@

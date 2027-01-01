@@ -92,7 +92,7 @@ function Invoke-SIUpdaterSizingGuard {
         $ws = "$($(if (Get-Command -Name Get-SIInstallTopology -ErrorAction SilentlyContinue) { Get-SIInstallTopology -Key workspaceResourceId }))"   # DATA-SI3-043: the install record
         if ($ws.Trim()) {
             try {
-                $url = 'https://management.azure.com{0}/api/query?api-version=2017-10-01' -f $ws.Trim().TrimEnd('/')
+                $url = 'https://management.azure.com{0}/query?api-version=2017-10-01' -f $ws.Trim().TrimEnd('/')
                 $rows = @(ConvertFrom-SILaQueryAnswer (Invoke-SIRestJson -Rest $rest -Method POST -Uri $url -Body (ConvertTo-Json -InputObject ([ordered]@{ query = (Get-SIJobSizingKql -Kind SystemLogs) }) -Compress) -What 'the Log Analytics query'))
                 $oom = @($rows | ForEach-Object { [string]$_.Exec } | Where-Object { $_ } | Select-Object -Unique)
             } catch { $oom = @(); $notRead += ('WARNING: sizing: which runs ended out of memory could not be read from the log ({0}) -- a job is made larger only by its measured memory; the next check tries again' -f $_.Exception.Message) }

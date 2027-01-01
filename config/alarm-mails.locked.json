@@ -463,6 +463,12 @@
       "remeasure": "not needed: measured in the same call"
     },
     {
+      "guard": "dataout.servicenow.large-change",
+      "customerMail": "no (catalog: mail never)",
+      "changesWithinMinutes": "no: the mail states what this run did or measured; that stays true",
+      "remeasure": "not needed: measured in the same call"
+    },
+    {
       "guard": "signedrequest.keys.wait",
       "customerMail": "yes (the install's own recipients)",
       "changesWithinMinutes": "no: mailed only after 24 hours of waiting, or when a setting is missing",

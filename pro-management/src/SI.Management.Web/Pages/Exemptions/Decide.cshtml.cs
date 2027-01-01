@@ -34,7 +34,7 @@ public sealed class DecideModel : PageModel
     /// Who else can decide this person's own request. Empty = nobody is known; null = not asked, or it could not be read.
     public IReadOnlyList<string>? Others { get; private set; }
     public string? Error { get; private set; }
-    /// The request is of a department this person does not see: refused, and not a word of it.
+    /// There is no request to show this person: refused, and not a word of it.
     private bool _hidden;
     private Roster _roster = new(Array.Empty<DomainRoleRow>());
 
@@ -44,12 +44,13 @@ public sealed class DecideModel : PageModel
         try
         {
             if (!await _flow.ReadyAsync(ct)) { Error = "This database does not have the exemption request tables yet."; return; }
+            if (Id <= 0) { Error = "Open a request from the list of exemptions."; return; }
             var r = await _flow.RequestAsync(Id, ct);
-            if (r is null) { Error = $"Request #{Id} does not exist."; return; }
-            if (!await _flow.SeesAsync(User, r, ct))
+            // one answer for both
+            if (r is null || !await _flow.SeesAsync(User, r, ct))
             {
                 _hidden = true;
-                Error = $"Request #{Id} is not one of your departments' requests, so it is not shown.";
+                Error = $"Request #{Id} does not exist, or it is not one of your departments' requests.";
                 Response.StatusCode = StatusCodes.Status403Forbidden;
                 return;
             }

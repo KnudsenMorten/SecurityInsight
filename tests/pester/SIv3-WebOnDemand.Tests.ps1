@@ -160,6 +160,7 @@ Describe 'WEBAPP-ONDEMAND-1 point 8: a wake only for a due item, at most once pe
     It 'point 8 (data quality 7): the reminder wakes only while one waits -- the app''s marker says waiting, or a hold the engine made waits' {
         $now = & $script:Utc '2026-12-13T09:00:00'
         foreach ($m in '', 'none', 'off') { (Get-SIWebAppWakeDue -ReminderOn $true -ReminderHour 7 -ReminderMarker $m -NowUtc $now).Count | Should -Be 0 -Because "marker '$m': nothing waits" }
+        Get-SIWebAppWakeReadSql | Should -Match "cfg\.GuardRelease WHERE State = N'held' .*AND GuardId <> N'dataout\.servicenow\.large-change';" -Because 'the reminder leaves a held sending to ServiceNow out: no web app is woken for it'
         (Get-SIWebAppWakeDue -ReminderOn $true -ReminderHour 7 -ReminderMarker 'none' -HeldDecisions 2 -NowUtc $now).Count | Should -Be 1 -Because 'a hold the engine made waits for its release'
         (Get-SIWebAppWakeDue -ReminderOn $true -ReminderHour 7 -ReminderMarker 'off' -HeldDecisions 2 -NowUtc $now).Count | Should -Be 0 -Because 'the reminder cannot go out at all'
         # a whole day with marker none: no request

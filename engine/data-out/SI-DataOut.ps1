@@ -54,6 +54,7 @@ if (-not (Get-Command -Name Test-SIDisabledIncluded -ErrorAction SilentlyContinu
 # #914 THE DATA-OUT CONTRACT (the action table, the envelope, the clear marker, the requests) and the output scope (#274)
 if (-not (Get-Command -Name Get-SIDataOutContractAction -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-DataOutContract.ps1')) }
 # #1043 THE PROGRESS OF EACH OUTPUT (phases, rows, the batch row's progress columns -- written batched, never in the way of the send)
+if (-not (Get-Command -Name New-SIVulnReleaseStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'close-loop', '_shared', 'SI-VulnRelease.ps1')) }   # the held sendings a SuperAdmin can let go
 if (-not (Get-Command -Name New-SIDataOutProgress -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-DataOutProgress.ps1')) }
 # #961 ALWAYS dot-sourced, never "only when Get-SIOutputScope is missing": the container's entry loads the Pro settings layer
 # (and with it SI-OutputScope.ps1) and then starts this engine with '&' -- the engine SEES Get-SIOutputScope but not the
@@ -422,6 +423,55 @@ function Select-SIDataOutCursorPage {
     @{ Items = @($Items); Frozen = [string[]]@() }
 }
 
+$script:SIDataOutOnlyCisPart = 40   # so many machines a read of Cursor.OnlyCis names at once: each page reads the findings of its part again, so a part is about one page (5,000)
+
+function Select-SIDataOutOnlyCis {
+    <#
+        PURE. A findings page (Get-SIDataOutFindingPageSql) for the machines of Cursor.OnlyCis (their ids) alone; without it the
+        page as it is. A part of the machines at a time (Cursor.OnlyAt), as an indexed table @o that the read starts from: each
+        machine is one seek on CiId, so the cost follows the machines asked for and not all findings. A finding whose machine
+        stands only in its document is read once, after the parts (Cursor.OnlyLoose), by a seek on the rows without a CiId.
+        The open page takes its @Take findings first and looks up the machine and the lifecycle of those alone; every join is
+        a seek for each row (LOOP JOIN), so that the plan never reads the ledger or the machines whole for one part.
+        Returns @{ Sql; Params }.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Cursor, [Parameter(Mandatory)][string]$Sql, [Parameter(Mandatory)][hashtable]$Params)
+    if (-not $Cursor['OnlyCis']) { return @{ Sql = $Sql; Params = $Params } }
+    $ids = [string[]]@($Cursor.OnlyCis); $at = [int]$Cursor['OnlyAt']
+    if (-not $Cursor['OnlyLoose']) { $ids = [string[]]@($ids[$at..([Math]::Min($at + $script:SIDataOutOnlyCisPart, $ids.Count) - 1)]) }
+    $Params['OnlyCis'] = ConvertTo-Json -InputObject $ids -Compress
+    $from = 'FROM sidata.CiFinding AS f'; $order = 'ORDER BY f.CiFindingId;'; $seek = 'WITH (FORCESEEK (CX_CiFinding (CiId)))'
+    if ($Sql.Contains('AS PageOwner')) {
+        $Sql = $Sql.Replace('FROM sidata.CiFindingState AS s', 'FROM @o AS o INNER LOOP JOIN sidata.CiFindingState AS s ON s.CiId = o.k')
+        # the same question in two halves, each one seek
+        $not = 'NOT EXISTS (SELECT 1 FROM sidata.CiFinding AS f WHERE f.FindingKey = s.FindingKey AND {0})'
+        $Sql = $Sql.Replace(($not -f 'COALESCE(f.CiId, N''asset:'' + f.AssetId) = s.OwnerKey'), (($not -f 'f.CiId = s.OwnerKey') + ' AND ' + ($not -f 'f.CiId IS NULL AND N''asset:'' + f.AssetId = s.OwnerKey')))
+    }
+    elseif ($Cursor['OnlyLoose']) { $Sql = $Sql.Replace($from, "$from $seek").Replace($order, "  AND (f.CiId IS NULL OR f.CiId = N'') AND JSON_VALUE(f.DocJson, '`$.si_ci_id') IN (SELECT k FROM @o)`n" + $order) }
+    else {
+        $Sql = $Sql.Replace($from, ("FROM (SELECT TOP (CONVERT(int, @Take)) f.* FROM @o AS o INNER LOOP JOIN sidata.CiFinding AS f $seek ON f.CiId = o.k`n" +
+                                    '      WHERE f.CiFindingId > CONVERT(bigint, @After) ORDER BY f.CiFindingId) AS f'))
+    }
+    $Sql = $Sql.TrimEnd().TrimEnd(';') + "`nOPTION (LOOP JOIN);"
+    $o = "SET NOCOUNT ON;`nDECLARE @o TABLE (k nvarchar(64) NOT NULL PRIMARY KEY WITH (IGNORE_DUP_KEY = ON));`nINSERT @o (k) SELECT k FROM OPENJSON(@OnlyCis) WITH (k nvarchar(64) '`$') WHERE k > N'';`n"
+    @{ Sql = $o + $Sql; Params = $Params }
+}
+
+function Step-SIDataOutOnlyCis {
+    <# The part of Cursor.OnlyCis in hand is read: on to the next one ($true), or there is none (-Part closed has no read of its own for findings without a CiId). $false without OnlyCis. #>
+    param([Parameter(Mandatory)][hashtable]$Cursor, [Parameter(Mandatory)][ValidateSet('open', 'closed')][string]$Part)
+    $c = $Cursor
+    if (-not $c['OnlyCis']) { return $false }
+    $more = $false
+    if (-not $c['OnlyLoose']) {
+        $c['OnlyAt'] = [int]$c['OnlyAt'] + $script:SIDataOutOnlyCisPart
+        if ($c.OnlyAt -lt @($c.OnlyCis).Count) { $more = $true } elseif ($Part -eq 'open') { $c['OnlyLoose'] = $true; $more = $true }
+    }
+    $c.AfterId = 0L; $c.AfterOwner = ''; $c.AfterKey = ''
+    if (-not $more) { $c['OnlyAt'] = 0; $c['OnlyLoose'] = $false }
+    $more
+}
+
 function Get-SIDataOutNextPage {
     <#
         The next page of the cursor (New-SIDataOutItemCursor): @{ Items; Frozen }, or $null when the grain is read. A page may
@@ -505,12 +555,13 @@ function Get-SIDataOutNextPage {
                 return (Select-SIDataOutCursorPage -Cursor $c -Items $items)
             }
             'open' {
-                $a = & $c.Invoke (Get-SIDataOutFindingPageSql -Part open -WithState ([bool]$c.HasState)) @{ Take = $take; After = [string]$c.AfterId } 'reader'; $rows = @(@($a) | Where-Object { $_ }); $a = $null
-                if ($rows.Count -eq 0) { $c.Phase = $(if ($c.HasState) { 'closed' } else { 'done' }); continue }
+                $q = Select-SIDataOutOnlyCis -Cursor $c -Sql (Get-SIDataOutFindingPageSql -Part open -WithState ([bool]$c.HasState)) -Params @{ Take = $take; After = [string]$c.AfterId }
+                $a = & $c.Invoke $q.Sql $q.Params 'reader'; $rows = @(@($a) | Where-Object { $_ }); $a = $null
+                if ($rows.Count -eq 0) { if (-not (Step-SIDataOutOnlyCis -Cursor $c -Part open)) { $c.Phase = $(if ($c.HasState) { 'closed' } else { 'done' }) }; continue }
                 $items = @(foreach ($r in $rows) { ConvertFrom-SIDataOutFindingRow $r })
                 $c.Rows += $rows.Count
                 $c.AfterId = [long]$rows[$rows.Count - 1]['CiFindingId']
-                if ($rows.Count -lt $take) { $c.Phase = $(if ($c.HasState) { 'closed' } else { 'done' }) }
+                if ($rows.Count -lt $take -and -not (Step-SIDataOutOnlyCis -Cursor $c -Part open)) { $c.Phase = $(if ($c.HasState) { 'closed' } else { 'done' }) }
                 $rows = $null
                 return (Select-SIDataOutCursorPage -Cursor $c -Items $items)
             }
@@ -519,17 +570,15 @@ function Get-SIDataOutNextPage {
                 # the first closed page
                 $ck = $(if ($c.ContainsKey('ClosedKeys')) { $c.ClosedKeys } else { $null })
                 if ($ck -and -not $ck.Set) { $ck.Set = Read-SIDataOutClosedKeys -Cursor $c }
-                if ($ck) {
-                    $a = & $c.Invoke (Get-SIDataOutFindingPageSql -Part closed -StateKeysOnly) @{ Take = $take; AfterOwner = [string]$c.AfterOwner; AfterKey = [string]$c.AfterKey; KeyStage = [string]$ck.Set.Id } 'reader'
-                } else {
-                    $a = & $c.Invoke (Get-SIDataOutFindingPageSql -Part closed) @{ Take = $take; AfterOwner = [string]$c.AfterOwner; AfterKey = [string]$c.AfterKey } 'reader'
-                }
+                $p = @{ Take = $take; AfterOwner = [string]$c.AfterOwner; AfterKey = [string]$c.AfterKey }; if ($ck) { $p['KeyStage'] = [string]$ck.Set.Id }
+                $q = Select-SIDataOutOnlyCis -Cursor $c -Sql (Get-SIDataOutFindingPageSql -Part closed -StateKeysOnly:([bool]$ck)) -Params $p
+                $a = & $c.Invoke $q.Sql $q.Params 'reader'
                 $rows = @(@($a) | Where-Object { $_ }); $a = $null
-                if ($rows.Count -eq 0) { $c.Phase = 'done'; if ($ck) { Clear-SIDataOutKeySet -Set $ck.Set }; continue }
+                if ($rows.Count -eq 0) { if (Step-SIDataOutOnlyCis -Cursor $c -Part closed) { continue }; $c.Phase = 'done'; if ($ck) { Clear-SIDataOutKeySet -Set $ck.Set }; continue }
                 $items = @(foreach ($r in $rows) { ConvertFrom-SIDataOutFindingRow $r })
                 $c.Rows += $rows.Count
                 $c.AfterOwner = [string]$rows[$rows.Count - 1]['PageOwner']; $c.AfterKey = [string]$rows[$rows.Count - 1]['FindingKey']
-                if ($rows.Count -lt $take) { $c.Phase = 'done'; if ($ck) { Clear-SIDataOutKeySet -Set $ck.Set } }
+                if ($rows.Count -lt $take -and -not (Step-SIDataOutOnlyCis -Cursor $c -Part closed)) { $c.Phase = 'done'; if ($ck) { Clear-SIDataOutKeySet -Set $ck.Set } }
                 $rows = $null
                 return (Select-SIDataOutCursorPage -Cursor $c -Items $items)
             }
@@ -2307,6 +2356,64 @@ function Close-SIDataOutSnowBatch {
     }
 }
 
+function ConvertTo-SIDataOutSnowRows {
+    <# PURE. Rows as the Import Set API gets them: an empty value is left out, and so is a column the table does not have (Session.SoftMissing). #>
+    param([Parameter(Mandatory)][hashtable]$Session, [AllowEmptyCollection()][object[]]$Rows = @())
+    $s = $Session
+    # an empty value is left out (the Import Set API cannot tell empty from not sent): the clear marker u_si_cleared says
+    # which columns SecurityInsight knows are empty (#914 a)
+    $rows = @(foreach ($r in $Rows) {
+            $h = [ordered]@{}
+            if ($r -is [System.Collections.IDictionary]) { foreach ($k in @($r.Keys)) { if (-not (Test-SIValueEmpty $r[$k])) { $h[[string]$k] = $r[$k] } } }
+            else { foreach ($p in $r.PSObject.Properties) { if (-not (Test-SIValueEmpty $p.Value)) { $h[$p.Name] = $p.Value } } }
+            $h })
+    # a column on by default that the table does not have is not sent (never its value into a column that is not there)
+    if ($s.ContainsKey('SoftMissing') -and @($s.SoftMissing).Count) { foreach ($h in $rows) { foreach ($k in @($s.SoftMissing)) { foreach ($hk in @($h.Keys)) { if ([string]$hk -ieq $k) { $h.Remove($hk) } } } } }
+    $rows
+}
+
+function Compare-SIDataOutSnowRows {
+    <#
+        PURE. Rows (ConvertTo-SIDataOutSnowRows) against the columns of the session's table: @{ Cmp (Compare-SISnowSendColumns);
+        CutOnly = every problem is a value longer than its column }, or $null when the columns were not read.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Session, [AllowEmptyCollection()][object[]]$Rows = @())
+    $s = $Session
+    $cols = $null; if ($s.Check -and $s.Check.Columns) { $cols = $s.Check.Columns }
+    if (-not $cols -or -not $cols.Read) { return $null }
+    $mapState = 'unknown'; if ($s.Check.Mapping) { $mapState = [string]$s.Check.Mapping.State }
+    $cmp = Compare-SISnowSendColumns -Header $s.Header -Rows $Rows -Columns @($cols.Columns) -Mapping $mapState -Table $s.Table -Soft $(if ($s.ContainsKey('Soft')) { [string[]]@($s.Soft) } else { [string[]]@() })
+    $cut = [bool]($cmp.Hold -and $cmp.PSObject.Properties['Cut'] -and @($cmp.Cut).Count -gt 0 -and
+                  @($cmp.Problems).Count -gt 0 -and @(@($cmp.Problems) | Where-Object { [string]$_.Kind -ne 'cut' }).Count -eq 0)
+    @{ Cmp = $cmp; CutOnly = $cut }
+}
+
+function Get-SIDataOutCutIndex {
+    <# PURE. Which of -Rows (indexes) the sending would hold because a value is longer than its column: the same check it makes itself. #>
+    param([Parameter(Mandatory)][hashtable]$Session, [AllowEmptyCollection()][object[]]$Rows = @())
+    if (-not @($Rows).Count) { return }
+    $c = Compare-SIDataOutSnowRows -Session $Session -Rows @(ConvertTo-SIDataOutSnowRows -Session $Session -Rows $Rows)
+    if ($c -and $c.CutOnly) { @($c.Cmp.Cut) | ForEach-Object { [int]$_.Index } | Sort-Object -Unique }
+}
+
+function Set-SIDataOutRowsHeld {
+    <#
+        Rows of a page that do not go because a value is longer than its column (-Held: indexes into Page.Rows), in what the run
+        knows (W): never told as gone, a new entry that did not go lets its old key wait, and a closing row that did not go
+        waits itself. Returns Select-SIDataOutSentPage's answer (the page without them).
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Page, [Parameter(Mandatory)][int[]]$Held)
+    $sel = Select-SIDataOutSentPage -Page $Page -Held $Held -NameCol $W.NameCol
+    # a held row is never told to the target as gone, and a re-keyed record whose new row is held keeps its old key
+    # (its state row stays; the old key gets no gone row while the new row waits)
+    foreach ($hk in @($sel.HeldKeys) + @($sel.Replaces)) { if ($hk) { [void]$W.CutHeldKeys.Add([string]$hk) } }
+    foreach ($rk in @($sel.Replaces)) { if ($rk) { [void]$W.Replaced.Remove([string]$rk) } }
+    # a new entry that did not go: its old key waits. A closing row that did not go: it waits, and goes on the next run
+    foreach ($hk in @($sel.HeldKeys)) { if ($hk -and ($W.NewSent.Remove([string]$hk) -or $W.NewClosed.Remove([string]$hk))) { [void]$W.NewWaits.Add([string]$hk) } }
+    if ($Page.ContainsKey('MovedClosed')) { $W.MovedWaits = [long]$W.MovedWaits + @($Page.MovedClosed).Count - @($sel.Page.MovedClosed).Count }
+    $sel
+}
+
 function Send-SIDataOutSnowPage {
     <#
         ONE PAGE of new and changed rows to the Import Set table (the session's): checked against the table's columns first
@@ -2321,26 +2428,15 @@ function Send-SIDataOutSnowPage {
     #>
     param([Parameter(Mandatory)][hashtable]$Session, [AllowEmptyCollection()][object[]]$Rows = @(), [switch]$HoldCutRows)
     $s = $Session
-    # an empty value is left out (the Import Set API cannot tell empty from not sent): the clear marker u_si_cleared says
-    # which columns SecurityInsight knows are empty (#914 a)
-    $rows = @(foreach ($r in $Rows) {
-            $h = [ordered]@{}
-            if ($r -is [System.Collections.IDictionary]) { foreach ($k in @($r.Keys)) { if (-not (Test-SIValueEmpty $r[$k])) { $h[[string]$k] = $r[$k] } } }
-            else { foreach ($p in $r.PSObject.Properties) { if (-not (Test-SIValueEmpty $p.Value)) { $h[$p.Name] = $p.Value } } }
-            $h })
-    # a column on by default that the table does not have is not sent (never its value into a column that is not there)
-    if ($s.ContainsKey('SoftMissing') -and @($s.SoftMissing).Count) { foreach ($h in $rows) { foreach ($k in @($s.SoftMissing)) { foreach ($hk in @($h.Keys)) { if ([string]$hk -ieq $k) { $h.Remove($hk) } } } } }
+    $rows = @(ConvertTo-SIDataOutSnowRows -Session $s -Rows $Rows)
     $s.Delta += $rows.Count
     if ($rows.Count -eq 0) { return [pscustomobject]@{ Ok = $true; Held = $false; Reason = ''; Errors = @(); HeldIndex = @() } }
     if ($s.Held) { return [pscustomobject]@{ Ok = $false; Held = $true; Reason = $s.Reason; Errors = @(); HeldIndex = @() } }
     $heldIx = @()
-    $cols = $null; if ($s.Check -and $s.Check.Columns) { $cols = $s.Check.Columns }
-    if ($cols -and $cols.Read) {
-        $mapState = 'unknown'; if ($s.Check.Mapping) { $mapState = [string]$s.Check.Mapping.State }
-        $cmp = Compare-SISnowSendColumns -Header $s.Header -Rows $rows -Columns @($cols.Columns) -Mapping $mapState -Table $s.Table -Soft $(if ($s.ContainsKey('Soft')) { [string[]]@($s.Soft) } else { [string[]]@() })
-        $cutOnly = $HoldCutRows -and $cmp.Hold -and $cmp.PSObject.Properties['Cut'] -and @($cmp.Cut).Count -gt 0 -and
-                   @($cmp.Problems).Count -gt 0 -and @(@($cmp.Problems) | Where-Object { [string]$_.Kind -ne 'cut' }).Count -eq 0
-        if ($cutOnly) {
+    $chkd = Compare-SIDataOutSnowRows -Session $s -Rows $rows
+    if ($chkd) {
+        $cmp = $chkd.Cmp
+        if ($HoldCutRows -and $chkd.CutOnly) {
             # hold ONLY the rows with a value that would be cut; the rest of the page goes on (never cut, never left out)
             if (-not $s.ContainsKey('CutHeld') -or $null -eq $s.CutHeld) { $s.CutHeld = [ordered]@{} }
             if (-not $s.ContainsKey('HeldRows')) { $s.HeldRows = 0L }
@@ -2417,7 +2513,7 @@ function Select-SIDataOutSentPage {
     <#
         PURE. A contract page (Invoke-SIDataOutContractPage / Invoke-SIDataOutContractGonePage) without the rows that were
         held (-Held: indexes into Page.Rows): Rows, State and Changes of the held rows left out, the counts per action
-        recounted from what was sent. Page.Gone is kept (those keys are not rows of the page). Returns @{ Page; HeldKeys;
+        recounted from what was sent. Page.Gone is kept, without the key of a held row: that row did not go, so its state row stays. Returns @{ Page; HeldKeys;
         HeldNames; Replaces (the u_si_replaces of held rows) }. -NameCol: the column that names a row.
     #>
     param([Parameter(Mandatory)][hashtable]$Page, [AllowEmptyCollection()][int[]]$Held = @(), [string]$NameCol)
@@ -2457,6 +2553,7 @@ function Select-SIDataOutSentPage {
     $p2.State = $(if ($parallel) { $keepState.ToArray() } else { @($state | Where-Object { $_ -and -not $hkSet.Contains([string]$_['k']) }) })
     $p2.Changes = @(@($Page.Changes) | Where-Object { $_ -and -not $hkSet.Contains([string]$_.ObjectKey) })
     $p2.Counts = $counts
+    foreach ($gn in 'Gone', 'MovedClosed', 'MovedEnds') { if ($p2.ContainsKey($gn)) { $p2[$gn] = @(@($p2[$gn]) | Where-Object { $_ -and -not $hkSet.Contains([string]$_) }) } }
     @{ Page = $p2; HeldKeys = $hk.ToArray(); HeldNames = $hn.ToArray(); Replaces = $rp.ToArray() }
 }
 
@@ -2698,6 +2795,24 @@ function Invoke-SIDataOutContractPage {
     $kept = @(@($Items) | Where-Object { $null -ne $_ -and (Test-SIOutputFilter -Item $_ -Filter $W.Map.filter) })
     if ($kept.Count -eq 0) { return $null }
     if ($grain -eq 'ci_finding') { foreach ($it in $kept) { if (-not [string](Get-SIItemValue $it 'item_key')) { Set-SIDataOutValue $it 'item_key' (Get-SIDataOutItemKeyFull -Grain 'ci_finding' -Item $it) } } }
+    # A closed finding of a replaced CI that is still open under another id on the way is not solved: it is no item of its own,
+    # the pass over what was sent before (Invoke-SIDataOutContractGonePage) decides on it like on one that is not in the run.
+    # Closed everywhere: it goes as an ordinary closed one, with its own reason. A finding that is open in this run under
+    # another id on the way is open, whatever our own record of it says
+    if ($grain -eq 'ci_finding' -and -not $NoState -and $W['Moved']) {
+        foreach ($it in $kept) { $c1 = [string](Get-SIItemValue $it 'si_ci_id'); if ($c1 -and $W.MovedTo.Contains($c1) -and [string](Get-SIItemValue $it 'si_finding_state') -ne 'closed') { [void]$W.NewOpen.Add($c1 + '|' + [string](Get-SIItemValue $it 'si_finding_key')) } }
+        $old = @(for ($i = 0; $i -lt $kept.Count; $i++) {
+            $c0 = [string](Get-SIItemValue $kept[$i] 'si_ci_id')
+            if ($c0 -and $W.Moved.ContainsKey($c0) -and [string](Get-SIItemValue $kept[$i] 'si_finding_state') -eq 'closed') { @{ Nr = $i; Old = $c0; Finding = [string](Get-SIItemValue $kept[$i] 'si_finding_key') } }
+        })
+        if ($old.Count) {
+            $la = Read-SIDataOutReplacedLedger -W $W -Ask $old
+            $later = New-Object 'System.Collections.Generic.HashSet[int]'
+            foreach ($o in $old) { if (-not $la.Read -or $la.Open[[int]$o['Nr']] -or @($W.MovedPath[[string]$o['Old']] | Where-Object { $_ -and $_ -ne $o['Old'] -and $W.NewOpen.Contains([string]$_ + '|' + [string]$o['Finding']) }).Count) { [void]$later.Add([int]$o['Nr']) } }
+            if ($later.Count) { $kept = @(for ($i = 0; $i -lt $kept.Count; $i++) { if (-not $later.Contains($i)) { $kept[$i] } }) }
+            if ($kept.Count -eq 0) { return $null }
+        }
+    }
     $keys = @(foreach ($it in $kept) { Get-SIDataOutItemKey -Grain $grain -Item $it })
     if ($pp) { Add-SIDataOutProgressPart -Progress $pp -Part 'key' -Watch $pw }
     # an item already seen on an earlier page keeps that page's row
@@ -2760,7 +2875,18 @@ function Invoke-SIDataOutContractPage {
         elseif ($grain -eq 'ci_finding' -and -not $ciOf[$i]) { $now = 'held'; $reason = 'the finding has no CI key -- it is held, never sent without its CI'; if (-not $NoState) { $W['NoAsset'] = 1L + [long]$W['NoAsset'] } }
         elseif ($null -ne $ciOk -and -not $ciOk.Contains($ciOf[$i])) { $now = 'held'; $reason = ('its CI ({0}) is not delivered in a complete batch yet -- the item is held, never sent without its CI' -f $ciOf[$i]) }
         else { $now = Get-SIDataOutRecordClass -Grain $grain -Item $it }
+        # which CIs were replaced is not known in this run: a closed finding can be open under another id, so it is not closed on it.
+        # Held, and it goes on the next run that can read it (one the target has closed already, with its own reason, goes as always)
+        $isDone = ($grain -eq 'ci_finding' -and -not $NoState -and $meta.Arrived -and (Get-SIDataOutRecordClass -Grain $grain -Item $it) -eq 'closed')
+        if ($isDone) { $now = 'closed'; $reason = '' }
+        if (-not $isDone -and $now -eq 'closed' -and $grain -eq 'ci_finding' -and -not $NoState -and $W['ReplacedUnread'] -and ($meta.Base -ne 'closed' -or [string]$meta.Cells['u_close_reason'] -eq $script:SIDataOutReplacedCloseReason)) {
+            $now = 'held'; $reason = 'it could not be read which entries were replaced by another -- the target keeps what it has, and it is closed on the next run that can read it'
+            $W.UnreadWaits = [long]$W['UnreadWaits'] + 1
+        }
         $dec = Get-SIDataOutContractAction -Now $now -Base $meta.Base -Resync:([bool]$W.Resync)
+        # closed there because another entry replaced it, and it arrived: that is its last word. Solved under the new id, only that
+        # one is told -- else the target counts one fix twice
+        if ($isDone) { $dec = [pscustomobject]@{ Action = ''; Send = $false; Class = 'closed' } }
         $dm[$i] = @{ Meta = $meta; Now = $now; Reason = $reason; Dec = $dec }
         if ($dec.Send -and -not ($now -eq 'held' -and $meta.Cells.Count)) { $needMap.Add($i) }
     }
@@ -2772,9 +2898,23 @@ function Invoke-SIDataOutContractPage {
         for ($j = 0; $j -lt $needMap.Count; $j++) { $mapped[$needMap[$j]] = $mm[$j] }
     }
     if ($pp) { Add-SIDataOutProgressPart -Progress $pp -Part 'map' -Watch $pw }
+    # a CI with a finding of its own in this run that is not closed is in use, whatever the id history says; known for the
+    # pages read so far and this one, before a row of it names an old key as replaced
+    $oldSeen = $null
+    if ($W['MovedTo'] -and -not $NoState) {
+        for ($i = 0; $i -lt $items2.Count; $i++) { if ($W.Moved.ContainsKey($ciOf[$i]) -and [string](Get-SIItemValue $items2[$i] 'si_finding_state') -ne 'closed') { [void]$W.OldInUse.Add($ciOf[$i]) } }
+        if ($oldKeys.Count) { $oldSeen = Find-SIDataOutKeys -Set $W.Seen -Keys ([string[]]@($oldKeys.Values)) }
+    }
     for ($i = 0; $i -lt $items2.Count; $i++) {
         $it = $items2[$i]; $k = $keys2[$i]
         $meta = $dm[$i].Meta; $now = $dm[$i].Now; $reason = $dm[$i].Reason; $dec = $dm[$i].Dec
+        # what this run does with an entry that takes the place of another one: its old key follows it (the gone pass)
+        if ($W['MovedTo'] -and $W.MovedTo.Contains($ciOf[$i])) {
+            if ($now -eq 'out_of_scope') { [void]$W.NewOut.Add($k) }
+            elseif (-not $dec.Send) { [void]$W.NewWaits.Add($k) }
+            elseif ($dec.Action -eq 'close') { [void]$W.NewClosed.Add($k) }
+            elseif ($dec.Action -ne 'held') { [void]$W.NewSent.Add($k) }
+        }
         if (-not $dec.Send) {
             if ($now -eq 'held') { Add-SIDataOutActionCount -Counts $counts -Action held }
             continue
@@ -2794,7 +2934,15 @@ function Invoke-SIDataOutContractPage {
         $rp = ''
         if ($oldKeys.ContainsKey($k)) {
             $om = Get-SIDataOutStateMeta -Prev $oldState[$oldKeys[$k]] -Grain $grain
-            if ($om.Present -and $om.Class -ne 'gone') {
+            # a finding: the run-wide id history decides (W.Moved), the same one that closes the old key -- so a row never names
+            # as replaced what is in use again, was split, or went to another CI. Not readable: nothing is named, the old key waits
+            $named = $true
+            if ($grain -eq 'ci_finding' -and -not $NoState -and $W.ContainsKey('Moved')) {
+                $named = [bool]($W['Moved'] -and $W.Moved.ContainsKey([string]$repl[$ciOf[$i]]) -and $W.Moved[[string]$repl[$ciOf[$i]]] -ieq $ciOf[$i] -and
+                               -not $W.OldInUse.Contains([string]$repl[$ciOf[$i]]) -and -not ($null -ne $oldSeen -and $oldSeen.Contains([string]$oldKeys[$k])))
+                if (-not $named -and $W['ReplacedUnread']) { [void]$W.Replaced.Add([string]$oldKeys[$k]) }
+            }
+            if ($named -and $om.Present -and $om.Class -ne 'gone' -and -not ($grain -eq 'ci_finding' -and $om.Arrived)) {
                 $rp = [string]$oldKeys[$k]; [void]$W.Replaced.Add($rp)
                 if ($W.ContainsKey('ReplacedBy') -and $null -ne $W.ReplacedBy) { $W.ReplacedBy[$rp] = [string]$k }
             }
@@ -2858,8 +3006,540 @@ IF OBJECT_ID('sidata.CiFindingState') IS NULL SELECT CAST(NULL AS nvarchar(800))
 ELSE SELECT p.k AS ItemKey, s.AbsentRuns FROM OPENJSON(@KeyList) WITH (k nvarchar(800) '$') AS p
      CROSS APPLY (SELECT CHARINDEX(N'|', p.k) AS Bar) AS b
      JOIN sidata.CiFindingState AS s ON s.OwnerKey = CONVERT(nvarchar(450), LEFT(p.k, ISNULL(NULLIF(b.Bar, 0), 1) - 1)) AND s.FindingKey = CONVERT(nvarchar(256), SUBSTRING(p.k, b.Bar + 1, 800))
-     WHERE b.Bar > 1 AND s.State = N'open' AND s.AbsentRuns > 0;
+     WHERE b.Bar > 1 AND s.State IN (N'open', N'reopened') AND s.AbsentRuns > 0;
 '@
+}
+
+function Read-SIDataOutReplacedFindings {
+    <#
+        #914 (f) A FINDING WHOSE CI WAS REPLACED IS CLOSED UNDER ITS OLD KEY. Read once per run, before the first row:
+        W.Moved (every replaced CI id -> the CI it is now), W.MovedPath (every id on the way) and W.MovedNamed (every id the
+        history names as replaced, also one that is in use again) for Invoke-SIDataOutContractGonePage, W.Earlier (what was sent
+        earlier and has no state row any more: Read-SIDataOutEarlierReplaced), and how many findings the target has open on a
+        replaced CI (W.ReplacedOpen, -1 = could not be counted) -- said in the log before anything is sent.
+        W.ReplacedUnread: the history could not be read -- no finding is closed on it this run (W.UnreadWaits), nothing is forgotten,
+        and W.ReplacedOpen is 0. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Session)
+    if ([string]$W.Grain -ne 'ci_finding' -or -not $W.DataInvoke -or -not $W.Store) { return }
+    try {
+        $hist = @(Read-SIDataOutRowList $W.DataInvoke (Get-SIDataOutReplacedCiSql) @{})
+        $paths = @{}; $map = ConvertTo-SIDataOutReplacedMap -Rows $hist -Paths $paths
+        foreach ($h0 in $hist) { if ($h0['PreviousId'] -is [string]) { [void]$W.MovedNamed.Add([string]$h0['PreviousId']) } }
+        if ($map.Count -eq 0) { return }
+        $list = ConvertTo-Json -InputObject ([string[]]@($map.Keys)) -Compress
+        $W.MovedTo = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($v in $map.Values) { [void]$W.MovedTo.Add($v) }
+        $W.Moved = $map; $W.MovedPath = $paths
+    } catch {
+        $W.Moved = $null; $W.MovedTo = $null; $W.ReplacedUnread = $true
+        & $W.Log 'WARN' ('{0}: which entries were replaced by another could not be read ({1}) -- no finding is closed this run that the target may still have open, and none is forgotten; the next run asks again' -f $W.Label, $_.Exception.Message)
+        return
+    }
+    # nothing goes in this run: nothing is announced either
+    if ($W.WhatIf -or $Session.Failed -or $Session.Held -or $Session.Unavailable) { return }
+    try { Read-SIDataOutEarlierReplaced -W $W -KeyList $list }
+    catch { $W.Earlier = @(); $W.EarlierMark = ''; & $W.Log 'WARN' ('{0}: the record of what was sent earlier for replaced entries could not be used ({1}) -- the next run asks again' -f $W.Label, $_.Exception.Message) }
+    # the record not read to its end (said above): its findings do not go in this run, so they are not in the number either
+    $W.ReplacedOpen = -1L
+    $n = [long]@($W.Earlier).Count
+    try { foreach ($r in (Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutReplacedOpenSql) ([ordered]@{ OutputId = $W.OutputId; KeyList = $list }))) { $n += [long]$r['N'] } }
+    catch { & $W.Log 'WARN' ('{0}: how many findings are open at the target for an entry that another one replaced could not be counted ({1}) -- nothing is sent before that is known' -f $W.Label, $_.Exception.Message); return }
+    $W.ReplacedOpen = $n
+    if ($n -gt 0) { & $W.Log 'INFO' ('{0}: {1:N0} finding(s) are open at the target for an entry that another one replaced -- up to that many rows close them under their old id in this batch, each naming its new entry' -f $W.Label, $n) }
+}
+
+# =====================================================================================================================
+#  THE STOP BEFORE A LARGE CHANGE: how much of a findings output will change is known before its first row is sent, and
+#  above the limit the whole sending waits until a person let it go (docs/DESIGN.md, "A large change waits for a person")
+# =====================================================================================================================
+
+# Closing for a replaced entry: 10 %, as for our own closing. New or opened again: 30 %, because a changed id that our history
+# names shows in the closes as well, and a patch day must not wait for a person
+$script:SIDataOutLargeChange = @{ GuardId = 'dataout.servicenow.large-change'; Kind = 'data-out'; Percent = 10; Floor = 200; OpensPercent = 30; OpensFloor = 1000; HalfFrom = 20 }
+
+function Get-SIDataOutLargeChangeLimit {
+    <#
+        PURE. How many findings may be closed for a replaced entry in one sending when -Open are open at the target: 10 %, never
+        under 200 (a small target reaches 10 % with a few new machines, and 200 records can still be looked at and put right by
+        hand). -Opens: how many may be new or opened again: 30 %, never under 1,000.
+    #>
+    param([long]$Open, [switch]$Opens)
+    $g = $script:SIDataOutLargeChange
+    if ($Opens) { return [long][Math]::Max([long]$g.OpensFloor, [long][Math]::Floor($Open * $g.OpensPercent / 100)) }
+    [long][Math]::Max([long]$g.Floor, [long][Math]::Floor($Open * $g.Percent / 100))
+}
+
+function Test-SIDataOutHalfCloses {
+    <# PURE. Would more than half of what is open at the target be closed for replaced entries? From 20 such findings up. #>
+    param([long]$Closes, [long]$Open)
+    $Closes -ge [long]$script:SIDataOutLargeChange.HalfFrom -and 2 * $Closes -gt $Open
+}
+
+function Read-SIDataOutOpenKeys {
+    <#
+        The findings the target has open, a page at a time. Returns how many; into the key set -Set (a set of its own) go those
+        that were last told as open. One told as no longer in the data stays open there, and is opened again when it comes back.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Set)
+    $after = ''; $take = 5000; $n = 0L
+    while ($true) {
+        $rs = @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutOpenKeysSql) @{ OutputId = [string]$W.OutputId; Take = $take; After = $after })
+        if ($rs.Count -eq 0) { break }
+        $last = [string]$rs[$rs.Count - 1]['ItemKey']
+        if ($last -ceq $after) { throw 'the list of what is open at the target does not come to its end' }
+        $n += $rs.Count
+        $null = Add-SIDataOutKeys -Set $Set -Keys ([string[]]@(foreach ($r in $rs) { if ([string]$r['Has'] -eq 'live') { [string]$r['ItemKey'] } }))
+        $after = $last
+        if ($rs.Count -lt $take) { break }
+    }
+    $n
+}
+
+function New-SIDataOutCountCursor {
+    <# A second reader of this run's findings, at their start: the output's own cursor stays where it is. #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $cur = $W.Cursor; $a = @{ Grain = 'ci_finding'; Disabled = $cur.Disabled; PageSize = [int]$cur.PageSize; Stage = $cur.Stage }
+    if ($null -ne $cur.Items) { $a['Items'] = @($cur.Items); $a['FromItems'] = $true }
+    elseif ($cur.Generator) { $a['Generator'] = $cur.Generator; $a['Total'] = [long]$cur.Total }
+    elseif ($cur.Invoke -and -not $cur.Source) { $a['Invoke'] = $cur.Invoke }
+    else { throw 'the findings of this run can not be read twice' }
+    $c = New-SIDataOutItemCursor @a
+    if ($cur['ClosedKeys']) { $c.ClosedKeys = @{ Store = $cur.ClosedKeys.Store; OutputId = $cur.ClosedKeys.OutputId; Set = $null } }
+    $c
+}
+
+function Read-SIDataOutReplacedCloses {
+    <#
+        How many findings this run would close because another entry replaced theirs: the functions of the sending itself
+        (Invoke-SIDataOutContractPage, then Invoke-SIDataOutContractGonePage) over the findings of those machines alone, on a
+        copy of what the run knows. Nothing is sent or stored. What waits (its new entry is not open there, the old id is in use
+        again, ...) is not in the number; one the target has closed with another reason, and that is told as replaced now, is, and
+        so is one whose new entry is outside the scope (the target closes it as out of scope). One that a complete batch closed
+        already and that goes again because nobody could check it is not: it changes nothing there.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $ic = [StringComparer]::OrdinalIgnoreCase
+    $cis = New-Object 'System.Collections.Generic.HashSet[string]' $ic
+    foreach ($r in (Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutReplacedWaitingSql) ([ordered]@{ OutputId = $W.OutputId; KeyList = (ConvertTo-Json -InputObject ([string[]]@($W.Moved.Keys)) -Compress) }))) { [void]$cis.Add([string]$r['CiId']) }
+    $early = @($W.Earlier | Where-Object { $_ }); foreach ($e in $early) { [void]$cis.Add($e.Key.Substring(0, $e.Key.IndexOf('|'))) }
+    if ($cis.Count -eq 0) { return 0L }
+    # every machine on the way from the old id to the one it is now has a say in it
+    $need = New-Object 'System.Collections.Generic.HashSet[string]' $ic
+    foreach ($c0 in $cis) { [void]$need.Add($c0); foreach ($c1 in @($W.MovedPath[$c0]) + @($W.Moved[$c0])) { if ($c1) { [void]$need.Add([string]$c1) } } }
+    $d = $W.Clone()
+    $d.Log = { param($l, $m) }; $d.Progress = $null; $d.PrevDone = $false; $d['CanCheck'] = $false
+    foreach ($n0 in 'MovedWaits', 'MovedUnchecked', 'MovedUnknown', 'NewlyHeld', 'NoAsset', 'UnreadWaits') { $d[$n0] = 0L }
+    foreach ($n0 in 'NewOpen', 'NewWaits', 'NewSent', 'NewClosed', 'NewOut', 'OldInUse') { $d[$n0] = New-Object 'System.Collections.Generic.HashSet[string]' $ic }
+    foreach ($n0 in 'CutHeldKeys', 'Replaced') { $d[$n0] = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal) }
+    $d.ReplacedBy = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+    $d.Seen = New-SIDataOutKeySet -Stage $W.Seen.Stage
+    $n = 0L
+    $count = {
+        param($Rows)
+        $g = Invoke-SIDataOutContractGonePage -W $d -Given $Rows
+        if ($null -eq $g) { return 0L }
+        $ix = @(Get-SIDataOutCutIndex -Session $W.Snow -Rows $g.Rows)
+        if ($ix.Count) { $g = (Set-SIDataOutRowsHeld -W $d -Page $g -Held ([int[]]$ix)).Page }
+        [long]@($g.MovedEnds).Count
+    }
+    try {
+        $c = New-SIDataOutCountCursor -W $W; $c.OnlyCis = [string[]]@($need)
+        while ($null -ne ($pg = Get-SIDataOutNextPage -Cursor $c)) {
+            $its = @(foreach ($it in @($pg.Items)) { if ($null -ne $it -and $need.Contains([string](Get-SIItemValue $it 'si_ci_id'))) { $it } })
+            $r = Invoke-SIDataOutContractPage -W $d -Items $its -Frozen ([string[]]@($pg.Frozen))
+            if ($null -eq $r) { continue }
+            $ix = @(Get-SIDataOutCutIndex -Session $W.Snow -Rows $r.Rows)
+            if ($ix.Count) { $null = Set-SIDataOutRowsHeld -W $d -Page $r -Held ([int[]]$ix) }
+        }
+        $ids = [string[]]@($cis)
+        for ($i = 0; $i -lt $ids.Count; $i += 20) {
+            $part = [string[]]@($ids[$i..([Math]::Min($i + 20, $ids.Count) - 1)])
+            $rs = @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutReplacedRowsSql) ([ordered]@{ OutputId = $W.OutputId; KeyList = (ConvertTo-Json -InputObject $part -Compress) }))
+            for ($j = 0; $j -lt $rs.Count; $j += 5000) { $n += (& $count @($rs[$j..([Math]::Min($j + 5000, $rs.Count) - 1)])) }
+        }
+        for ($i = 0; $i -lt $early.Count; $i += $script:SIDataOutStateChunk) {
+            $st = @(ConvertTo-SIDataOutEarlierState -W $d -Part @($early[$i..([Math]::Min($i + $script:SIDataOutStateChunk, $early.Count) - 1)]))
+            if ($st.Count) { $n += (& $count @(foreach ($s in $st) { @{ ItemKey = $s['k']; RowHash = $s['h']; RowJson = $s['r'] } })) }
+        }
+    } finally { Clear-SIDataOutKeySet -Set $d.Seen }
+    # our own record of the findings could not be read for the number: the sending does not use it either, and those wait
+    if ($d['LedgerWarned'] -and -not $W['LedgerWarned']) { $W['LedgerOff'] = [string]$d['LedgerWarned'] }
+    $n
+}
+
+function Read-SIDataOutOpenings {
+    <#
+        How many findings of this run would go to the target as new or be opened again: open here, in scope, on a machine that
+        was delivered, and not one of -Set (what was last told as open). With a reader of its own; nothing is sent or
+        stored; the keys that are counted are added to -Set, so each counts once.
+        From the data database only the findings that may be one of them are read with their document (what is certainly out of
+        scope, or open at the target, is left out by the query). -Exact: each is mapped as well and compared with the columns
+        of the table, and one that would be held for a too long value is not counted.
+        Returns @{ N; Rows (read with their document) }.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Set, [switch]$Exact)
+    $c = New-SIDataOutCountCursor -W $W
+    $sql = ''; $p = @{}
+    if ($c.Phase -eq 'start') {
+        $state = [int](& $c.Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.CiFindingState') IS NULL THEN 0 ELSE 1 END" @{} 'scalar') -eq 1
+        $out = Get-SIDataOutScopeOutSql -Scope $W.Scope -CiScope $W['CiScope']
+        $p = $out.Params; $more = @(foreach ($o in $out.Out) { "  AND CASE WHEN $o THEN 1 ELSE 0 END = 0" })
+        if ($Set.Stage) {
+            # the item key as Get-SIDataOutItemKeyFull makes it; one longer than 380 is stored as a shortened key: always read
+            $k = "CONVERT(nvarchar(max), CASE WHEN f.CiId > N'' THEN f.CiId ELSE N'asset:' + ISNULL(f.AssetId, N'') END) + N'|' + f.FindingKey"
+            $p['KeyStage'] = [string]$Set.Id
+            $more += "  AND (DATALENGTH($k) / 2 > 380 OR NOT EXISTS (SELECT 1 FROM sidata.DataOutKeyStage AS k WHERE k.StageId = CONVERT(uniqueidentifier, @KeyStage) AND k.ItemKey = CONVERT(nvarchar(380), $k) COLLATE Latin1_General_100_BIN2))"
+        }
+        $end = 'ORDER BY f.CiFindingId;'
+        $sql = (Get-SIDataOutFindingPageSql -Part open -WithState $state).Replace($end, (($more -join "`n") + "`n" + $end))
+    }
+    $n = 0L; $rows = 0L; $after = 0L; $last = $false
+    while (-not $last) {
+        if ($sql) {
+            $p['Take'] = [int]$c.PageSize; $p['After'] = [string]$after
+            $rs = @(Read-SIDataOutRowList $c.Invoke $sql $p); $last = ($rs.Count -lt [int]$c.PageSize)
+            if ($rs.Count -eq 0) { break }
+            $to = [long]$rs[$rs.Count - 1]['CiFindingId']; if ($to -le $after) { throw 'the list of findings does not come to its end' }
+            $after = $to; $rows += $rs.Count
+            $pg = Select-SIDataOutCursorPage -Cursor $c -Items @(foreach ($r in $rs) { ConvertFrom-SIDataOutFindingRow $r })
+        } else { $pg = Get-SIDataOutNextPage -Cursor $c; if ($null -eq $pg) { break }; $rows += @($pg.Items).Count }
+        $may = @(foreach ($it in @($pg.Items)) {
+            if ($null -eq $it -or -not (Test-SIOutputFilter -Item $it -Filter $W.Map.filter)) { continue }
+            $ci = [string](Get-SIItemValue $it 'si_ci_id')
+            if (-not $ci -or (Get-SIDataOutRecordClass -Grain 'ci_finding' -Item $it) -eq 'closed' -or -not (Test-SIDataOutInScope -Grain 'ci_finding' -Item $it -Scope $W.Scope)) { continue }
+            if ($null -ne $W['CiScope'] -and -not (Test-SIDataOutCiOfItemInScope -Item $it -CiScope $W.CiScope)) { continue }
+            @{ Key = (Get-SIDataOutItemKey -Grain 'ci_finding' -Item $it); Ci = $ci; Item = $it }
+        })
+        if ($W['CiCheck'] -and $may.Count) {
+            $there = Get-SIDataOutContractCiDelivered -Store $W.Store -CiKeys ([string[]]@($may | ForEach-Object { $_.Ci } | Select-Object -Unique))
+            $may = @(foreach ($m in $may) { if ($there.Contains($m.Ci)) { $m } })
+        }
+        if (-not $may.Count) { continue }
+        $new = Add-SIDataOutKeys -Set $Set -Keys ([string[]]@(foreach ($m in $may) { $m.Key }))
+        $n += $new.Count
+        if ($Exact -and $new.Count) {
+            $its = @(foreach ($m in $may) { if ($new.Remove($m.Key)) { if (-not [string](Get-SIItemValue $m.Item 'item_key')) { Set-SIDataOutValue $m.Item 'item_key' (Get-SIDataOutItemKeyFull -Grain 'ci_finding' -Item $m.Item) }; $m.Item } })
+            $mapped = @(foreach ($r in @(Invoke-SIOutputMap -Map $W.Map -Items $its -ValueMaps $W.ValueMaps -Context $W.Ctx)) {
+                $row = ConvertTo-SIDataOutOrderedRow $r; foreach ($dk in @($row.Keys)) { $row[$dk] = ConvertTo-SIDataOutWireValue $row[$dk] }
+                $null = Set-SIDataOutEnvelope -Row $row -Output ([string]$W.OutputId) -Action new -BatchId ([string]$W.BatchId); $row })
+            $n -= @(Get-SIDataOutCutIndex -Session $W.Snow -Rows $mapped).Count
+        }
+    }
+    @{ N = $n; Rows = $rows }
+}
+
+function Get-SIDataOutReleaseStore {
+    <# The held sendings a SuperAdmin can let go (cfg.GuardRelease). Throws when the database has no place for them. #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $s = New-SIVulnReleaseStore -Invoke $W.Store.Invoke
+    if (-not $s.Ready()) { throw 'the settings database has no place for held sendings yet' }
+    $s
+}
+
+function Test-SIDataOutLargeChangeReported {
+    <# Does a held sending reach Invardia? Not with this check switched off (then no event is made; the sending is held all the same) or with telemetry off: then nobody there knows of it. #>
+    if ((Get-Command -Name Test-SIGuardOn -ErrorAction Ignore) -and -not (Test-SIGuardOn -GuardId $script:SIDataOutLargeChange.GuardId -Quiet)) { return $false }
+    [bool]((Get-Command -Name Test-SITelemetryEnabled -ErrorAction Ignore) -and (Test-SITelemetryEnabled))
+}
+
+function Test-SIDataOutLargeChange {
+    <#
+        Before the first row of a findings output: may this sending go? Two numbers: the findings that close because another
+        entry replaced theirs (Read-SIDataOutReplacedCloses), and those that go as new or are opened again
+        (Read-SIDataOutOpenings), each against its limit (Get-SIDataOutLargeChangeLimit), and the first also against half of
+        what is open there (Test-SIDataOutHalfCloses).
+        Held: a number above that; the first time that our history names replaced entries for this output, whatever the numbers,
+        until a person let one such sending go and it went (W.LargeChange.FirstMark); a number that can not be read. Not held:
+        nothing is open at the target, a full resync a person asked for (not on that first time), or a person let it go: then
+        up to the two numbers that person saw and a little more, which would go by itself anyway (closing: 10 % of what is open;
+        new or opened again: the limit for closing). The first time, and more than half, only when that person was told so.
+        Fills W.LargeChange (the numbers, Why, First, Since, Release). Returns $true (go) or $false (held). A fault throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $c = $W.LargeChange; $g = $script:SIDataOutLargeChange
+    $markOf = { param($Name) @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutHoldMarkSql) @{ Mark = [string]$Name }) | Select-Object -First 1 | ForEach-Object { [string]$_['Value'] } }
+    $held = & $markOf $c.Mark
+    if ($held) { $c.Kept = ConvertFrom-Json -InputObject $held; $c.Since = [string]$c.Kept.Since }
+    if ([long]$W.ReplacedOpen -lt 0) { $c.Why = 'how many findings would be closed in ServiceNow under their old entry could not be read'; return $false }
+    $replaced = [bool]($W['Moved'] -and $W.Moved.Count)
+    $first = $replaced -and -not (& $markOf $c.FirstMark)
+    if ($W.Resync -and -not $first) { return $true }
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $read = 0L
+    $set = New-SIDataOutKeySet -Stage $W.Seen.Stage
+    try {
+        # what was sent earlier and has no state row any more is open there as well
+        $c.Open = [long](Read-SIDataOutOpenKeys -W $W -Set $set) + @($W.Earlier | Where-Object { $_ }).Count
+        if ($c.Open -eq 0) { return $true }
+        $c.First = $first
+        if ($replaced) { $c.Closes = [long](Read-SIDataOutReplacedCloses -W $W) }
+        $b = Read-SIDataOutOpenings -W $W -Set $set; $c.Opens = [long]$b.N; $read = [long]$b.Rows
+        $c.Limit = Get-SIDataOutLargeChangeLimit -Open $c.Open; $c.LimitOpens = Get-SIDataOutLargeChangeLimit -Open $c.Open -Opens
+        $c.Half = Test-SIDataOutHalfCloses -Closes $c.Closes -Open $c.Open
+        # it would wait: only now the ones that a too long value holds are taken out, which needs the map
+        if ($c.Opens -gt 0 -and ($c.First -or $c.Half -or $c.Closes -gt $c.Limit -or $c.Opens -gt $c.LimitOpens)) {
+            try {
+                Clear-SIDataOutKeySet -Set $set; $null = Read-SIDataOutOpenKeys -W $W -Set $set
+                $b = Read-SIDataOutOpenings -W $W -Set $set -Exact; $c.Opens = [long]$b.N; $read += [long]$b.Rows
+            } catch { $c.About = $true; & $W.Log 'WARN' ('{0}: which of the new or opened again findings a too long value would hold could not be read ({1}) -- the number may include rows that would not go' -f $W.Label, $_.Exception.Message) }
+        }
+    } finally { Clear-SIDataOutKeySet -Set $set }
+    & $W.Log 'INFO' ('{0}: before the first row: {1:N0} finding(s) to close under their old entry, {2:N0} to send as new or open again; {3:N0} are open at the target, the limits are {4:N0} and {5:N0} (counted in {6:N1} s, {7:N0} finding(s) read)' -f $W.Label, $c.Closes, $c.Opens, $c.Open, $c.Limit, $c.LimitOpens, $clock.Elapsed.TotalSeconds, $read)
+    # on top of what a person sees: for closing 10 % of what is open, without the floor (at a small target that would be more than all)
+    $c.ClosesUpTo = $c.Closes + [long][Math]::Floor($c.Open * $g.Percent / 100); $c.OpensUpTo = $c.Opens + $c.Limit
+    # ... and never more than half of what is open, when that is not what the person was told (Test-SIDataOutHalfCloses)
+    if (-not $c.Half) { $c.ClosesUpTo = [Math]::Min([long]$c.ClosesUpTo, [Math]::Max([long]$g.HalfFrom - 1, [long][Math]::Floor($c.Open / 2))) }
+    if (-not $c.First -and -not $c.Half -and $c.Closes -le $c.Limit -and $c.Opens -le $c.LimitOpens) { return $true }
+    # let go by a person: this one sending. A yes covers the first time, and more than half, only when that person was told so
+    $store = Get-SIDataOutReleaseStore -W $W
+    foreach ($r in @($store.Open([string]$c.Connector) | ForEach-Object { $_ } | Where-Object { $_ -and [string]$_.State -eq 'released' -and [string]$_.GuardId -eq $g.GuardId })) {
+        $saw = ConvertFrom-Json -InputObject ([string]$r.ItemsJson)
+        if ($c.Closes -le [long]$saw.ClosesUpTo -and $c.Opens -le [long]$saw.OpensUpTo -and (-not $c.First -or [int]$saw.First -eq 1) -and (-not $c.Half -or [int]$saw.Half -eq 1)) {
+            $c.Release = $r
+            & $W.Log 'INFO' ('{0}: this sending was let go by {1}, for up to {2:N0} to close and {3:N0} new or opened again' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo, [long]$saw.OpensUpTo)
+            return $true
+        }
+        # a number that may be too high does not use up what a person let go
+        if ($c.About) { continue }
+        $store.Finish($r, 'expired', [string]$W.RunId, ('it is more than what was let go: {0} to close and {1} new or opened again' -f $c.Closes, $c.Opens))
+        & $W.Log 'WARN' ('{0}: what {1} let go was for up to {2:N0} to close and {3:N0} new or opened again; this is more, so it waits again' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo, [long]$saw.OpensUpTo)
+    }
+    $false
+}
+
+function Invoke-SIDataOutLargeChangeStop {
+    <#
+        THE STOP (Test-SIDataOutLargeChange), called before the first row. Held: the session is held as by its own check (no row
+        goes, the batch ends held, nothing is recorded as sent, the next run asks again), the numbers are kept as one held
+        sending a SuperAdmin can let go once, and Session.LargeChange tells the alert (Invoke-SIDataOutSnowHoldGuard).
+        A check that fails holds too, and gives nothing to let go. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Session)
+    $W['LargeChange'] = $null
+    if ([string]$W.Grain -ne 'ci_finding' -or -not $W.Store -or $W.WhatIf -or $Session.Failed -or $Session.Held -or $Session.Unavailable) { return }
+    $c = @{ Closes = 0L; Opens = 0L; Open = 0L; Limit = 0L; LimitOpens = 0L; ClosesUpTo = 0L; OpensUpTo = 0L; First = $false; Half = $false; About = $false; Why = ''; Since = ''; Kept = $null; Release = $null; Week = $null
+            Connector = 'data-out/' + [string]$W.OutputId; Mark = 'DataOutHeld.' + [string]$W.OutputId; FirstMark = 'DataOutFirstClose.' + [string]$W.OutputId }
+    $W['LargeChange'] = $c
+    try { if (Test-SIDataOutLargeChange -W $W) { $Session['LargeChangeOk'] = $true; return } }
+    catch { $c.Why = ('the check of how much would change in ServiceNow failed ({0})' -f (([string]$_.Exception.Message -split "`n")[0]).Trim()) }
+    $Session.Held = $true
+    if (-not $c.Since) { $c.Since = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+    $c.Reported = Test-SIDataOutLargeChangeReported
+    $c.Reason = Get-SIDataOutLargeChangeText -Change $c -Why $c.Why
+    $Session.Reason = $c.Reason
+    # told to Invardia until one report went out, and again when a number is more than double what was told
+    $c.Tell = -not ($c.Kept -and [int]$c.Kept.Told -eq 1) -or $c.Closes -gt 2 * [long]$c.Kept.Closes -or $c.Opens -gt 2 * [long]$c.Kept.Opens
+    $Session['LargeChange'] = $c
+    # what the report says about the days before: many small sendings under the limit are seen here
+    try { $c.Week = [long](& $W.Store.Invoke (Get-SIDataOutReplacedWeekSql) @{ OutputId = [string]$W.OutputId; Connector = [string]$W.Entry.connector } 'scalar') }
+    catch { & $W.Log 'INFO' ('{0}: how many findings were closed for replaced entries in the last 7 days could not be read ({1})' -f $W.Label, $_.Exception.Message) }
+    if (-not $c.Why) {
+        try {
+            $facts = ConvertTo-Json -Compress -InputObject ([ordered]@{ Closes = $c.Closes; Opens = $c.Opens; Open = $c.Open; Limit = $c.Limit; LimitOpens = $c.LimitOpens; ClosesUpTo = $c.ClosesUpTo; OpensUpTo = $c.OpensUpTo
+                First = [int]$c.First; Half = [int]$c.Half; Reported = [int]$c.Reported; Since = $c.Since })
+            $store = Get-SIDataOutReleaseStore -W $W; $gid = $script:SIDataOutLargeChange.GuardId
+            $no = $store.Save([pscustomobject]@{ GuardId = $gid; Connector = $c.Connector; ConnectorKind = $script:SIDataOutLargeChange.Kind; RunId = [string]$W.RunId
+                HeldCount = [int][Math]::Min([long][int]::MaxValue, $c.Closes + $c.Opens); SummaryJson = $facts; ItemsJson = $facts })
+            if ($no) { throw $no }
+            $null = $store.Supersede($c.Connector, $gid, [string]$W.RunId, $false, 'a newer run counted again', 'data out')
+        } catch { & $W.Log 'WARN' ('{0}: the held sending could not be put on the Guards page ({1}) -- it can not be let go yet; the next run tries again' -f $W.Label, $_.Exception.Message) }
+    }
+    if (-not $c.Kept) { Save-SIDataOutHeldMark -W $W }
+}
+
+function Save-SIDataOutHeldMark {
+    <# Keeps since when this output is held; -Told: and the numbers of the report that went out just now. Never throws. #>
+    param([Parameter(Mandatory)][hashtable]$W, [switch]$Told)
+    $c = $W.LargeChange
+    $v = [ordered]@{ Since = $c.Since; Told = [int][bool]$Told; Closes = $(if ($Told) { $c.Closes } else { 0L }); Opens = $(if ($Told) { $c.Opens } else { 0L }) }
+    try { [void](& $W.Store.Invoke (Get-SIDataOutHoldMarkSetSql) @{ Mark = $c.Mark; Value = (ConvertTo-Json -Compress -InputObject $v) } 'nonquery') }
+    catch { & $W.Log 'WARN' ('{0}: that this output is held could not be recorded ({1})' -f $W.Label, $_.Exception.Message) }
+}
+
+function Complete-SIDataOutLargeChange {
+    <#
+        After a complete batch: what a person let go is used up, no held sending of this output is left to let go, and it is not
+        held any more. When it was let go as the first time of replaced entries, that time is behind this output (FirstMark; only
+        this sets it). Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $c = $W['LargeChange']
+    if (-not $c -or -not ($c.Release -or $c.Kept)) { return }
+    try {
+        if ($c.Release -and $c.First) { [void](& $W.Store.Invoke (Get-SIDataOutHoldMarkSetSql) @{ Mark = $c.FirstMark; Value = [string]$W.RunId } 'nonquery') }
+        $store = Get-SIDataOutReleaseStore -W $W
+        foreach ($r in @($store.Open([string]$c.Connector) | ForEach-Object { $_ } | Where-Object { $_ -and [string]$_.State -eq 'released' })) {
+            # let go while this run was sending already: this run did not use it, and what it was for has gone
+            if (-not $c.Release -or [string]$r.ReleaseId -ne [string]$c.Release.ReleaseId) { $store.Finish($r, 'expired', [string]$W.RunId, 'a later sending went through without it'); continue }
+            $store.Finish($r, 'applied', [string]$W.RunId, ('handed to ServiceNow: {0} to close under their old entry, {1} new or opened again' -f $c.Closes, $c.Opens))
+            if (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) {
+                [void](Write-SIAuditEvent -Invoke $W.Store.Invoke -Action 'guard.release.apply' -Actor (Get-SIAuditActor -Job 'data out') -ActorSource 'job' -Target ('release/' + [string]$r.RunId) `
+                    -Reason ('released by {0}' -f [string]$r.ReleasedBy) -Log $W.Log -After ([ordered]@{ closes = $c.Closes; opens = $c.Opens; open = $c.Open }))
+            }
+        }
+        $null = $store.Supersede($c.Connector, $script:SIDataOutLargeChange.GuardId, [string]$W.RunId, $false, 'a later sending went through', 'data out')
+        if ($c.Kept) { [void](& $W.Store.Invoke (Get-SIDataOutHoldMarkSetSql) @{ Mark = $c.Mark; Value = '' } 'nonquery') }
+    } catch { & $W.Log 'WARN' ('{0}: that the held sending is done could not be recorded ({1})' -f $W.Label, $_.Exception.Message) }
+}
+
+function Get-SIDataOutLinkWait {
+    <#
+        Must the links between tasks and findings (-Entry) wait in this run? '' = no, else why. A link counts as sent as soon as
+        the import table took it and goes again only when it changes, so it goes only when the finding it names went before it.
+        While the stop holds the findings (-Results: this run's; else its mark in the settings database, which stays through a
+        run in which the findings were not sent, and through a release whose batch did not end complete) nothing of the links goes and
+        nothing is recorded as sent, so all that waited goes by itself after the next complete batch of the findings. It ends as
+        well when the findings output (not one of -Outputs) is off or has no table. A mark that can not be read: they wait this run.
+    #>
+    param([Parameter(Mandatory)]$Entry, $Store, [AllowEmptyCollection()][object[]]$Outputs = @(), [AllowEmptyCollection()][object[]]$Results = @(), [scriptblock]$Log)
+    $table = { param($Of) [string](Get-Variable -Name ([string]$Of.tableSetting) -Scope Global -ValueOnly -ErrorAction SilentlyContinue) }
+    $f = @($Outputs | Where-Object { [string]$_.output -eq 'servicenow-vulnerable-item' }) | Select-Object -First 1
+    # the links not set up: nothing goes, and nothing waits either
+    if (-not $f -or [string]::IsNullOrWhiteSpace((& $table $f)) -or [string]::IsNullOrWhiteSpace((& $table $Entry))) { return '' }
+    $wait = 'the links between tasks and findings wait{0}: the findings they name are held back before a large change. The links go by themselves after the next complete sending of the findings; nothing is lost'
+    $r = @($Results | Where-Object { $_ -and [string]$_.Output -eq [string]$f.output }) | Select-Object -Last 1
+    if ($r) {
+        $state = [string](Get-SIItemValue $r 'StagingStatus')
+        # they went whole in this run: that counts, also when the mark could not be emptied
+        if ($state -eq 'complete' -or (-not $state -and [string]$r.Outcome -eq 'success')) { return '' }
+        if (Get-SIItemValue $r 'HeldByStop') { return ($wait -f '') }
+    }
+    if (-not $Store) { return '' }
+    try { $mark = @(Read-SIDataOutRowList $Store.Invoke (Get-SIDataOutHoldMarkSql) @{ Mark = 'DataOutHeld.' + [string]$f.output }) | Select-Object -First 1 }
+    catch {
+        # the database's own words stand in the log alone: in the run they would read as a fault of ServiceNow
+        if ($Log) { & $Log 'WARN' ('data out  : whether the findings are held could not be read ({0})' -f (([string]$_.Exception.Message -split "`n")[0]).Trim()) }
+        return 'the links between tasks and findings wait: whether the findings they name are held could not be read. The next run asks again; nothing is lost'
+    }
+    if (-not $mark -or -not [string]$mark['Value']) { return '' }
+    $since = ''; try { $since = [string](ConvertFrom-Json -InputObject ([string]$mark['Value'])).Since } catch { $since = '' }
+    $wait -f $(if ($since) { ' (the findings are held since {0} UTC)' -f $since } else { '' })
+}
+
+function Read-SIDataOutReplacedLedger {
+    <#
+        What our own ledger says about findings of replaced CIs (-Ask: @{ Nr; Old; Finding }): @{ Read; Open }, Open[Nr] = $true
+        when any id on the way from the old CI to the one it is now has it open or reopened, $false when it is known and open
+        under none, no entry when no id knows it. A way that is not known counts as open. Read = $false: it could not be read
+        (said once per run). W.LedgerOff: the count before the first row could not read it, so this run does not use it either --
+        nothing goes that was not in the number.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][object[]]$Ask)
+    $open = @{}
+    $list = @(foreach ($m in $Ask) { foreach ($id in @($W.MovedPath[[string]$m['Old']])) { if ($id) { @{ i = [int]$m['Nr']; c = [string]$id; k = [string]$m['Finding'] } } } })
+    try { if ($W['LedgerOff']) { throw [string]$W['LedgerOff'] }; if ($list.Count) { foreach ($l in (Read-SIDataOutRowList $W.DataInvoke (Get-SIDataOutReplacedLedgerSql) @{ KeyList = (ConvertTo-Json -InputObject $list -Compress) })) { $open[[int]$l['Nr']] = ([int]$l['IsOpen'] -eq 1) } } }
+    catch {
+        if (-not $W['LedgerWarned']) { $W['LedgerWarned'] = [string]$_.Exception.Message; & $W.Log 'WARN' ('{0}: whether findings of replaced entries are still open could not be read ({1}) -- one whose new entry the target does not have is not closed this run; the next run asks again' -f $W.Label, $_.Exception.Message) }
+        return @{ Read = $false; Open = @{} }
+    }
+    foreach ($m in $Ask) { if (@($W.MovedPath[[string]$m['Old']]).Count -lt 2) { $open[[int]$m['Nr']] = $true } }
+    @{ Read = $true; Open = $open }
+}
+
+function Read-SIDataOutRowList {
+    <# The rows (dictionaries) of one read through a store's or the data's Invoke. #>
+    param([Parameter(Mandatory)]$Invoke, [Parameter(Mandatory)][string]$Sql, $Params)
+    @(& $Invoke $Sql $Params 'reader') | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] }
+}
+
+function Read-SIDataOutEarlierReplaced {
+    <#
+        ONCE PER OUTPUT (cfg.InstallState, set after a complete batch): the findings of replaced CIs that were sent earlier and
+        have no state row any more. Only the item change log together with the batches is proof: a row of it went, to the
+        table the output writes to today, in a batch that ended complete, and no close and no out-of-scope row came after it.
+        W.Earlier = the proven ones ({ Key; Name }). What is not proven is counted in the log, with the reason, and not sent.
+        The change log is read one day at a time by the index on its time, and the log says how long that took. A day that can
+        not be read is read by the hour; when that fails too, the place and what was found so far are kept in the same mark, and
+        the next run goes on from there.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][string]$KeyList)
+    $W.Earlier = @(); $W.EarlierMark = ''
+    $mark = 'DataOutReplaced.' + [string]$W.OutputId
+    $s0 = @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutEarlierStartSql) @{ Mark = $mark }) | Select-Object -First 1
+    if ($null -eq $s0) { throw 'the settings database gave no answer' }
+    if ([int]$s0['Done'] -eq 1) { $W.EarlierDone = $true; return }
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $days = 0; $all = @{}
+    $from = $s0['FirstAt']; $end = [datetime]::UtcNow.AddMinutes(1); $since = ''; $byHourTo = [datetime]::MinValue
+    if ($from -is [datetime]) {
+        $since = $from.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $kept = $(if ($s0['Progress'] -is [string]) { ConvertFrom-SIDataOutEarlierProgress -Text ([string]$s0['Progress']) -Target ([string]$W.Target) -Connector ([string]$W.Entry.connector) } else { $null })
+        if ($kept) { $all = $kept.Found; $since = [string]$kept.Since; if ($kept.Next -gt $from) { $from = $kept.Next } }
+        while ($from -lt $end) {
+            $to = $(if ($from -lt $byHourTo) { $from.AddHours(1) } else { $from.AddDays(1) })
+            $p = [ordered]@{ OutputId = $W.OutputId; Connector = [string]$W.Entry.connector; Target = [string]$W.Target; KeyList = $KeyList
+                From = $from.ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture); To = $to.ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture) }
+            try { $got = @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutEarlierPageSql) $p) }
+            catch {
+                if ($from -ge $byHourTo) { $byHourTo = $from.AddDays(1); continue }
+                [void](& $W.Store.Invoke (Get-SIDataOutEarlierMarkSql) @{ Mark = $mark; Value = (ConvertTo-SIDataOutEarlierProgress -Next $from -Since $since -Target ([string]$W.Target) -Connector ([string]$W.Entry.connector) -Found $all) } 'nonquery')
+                & $W.Log 'WARN' ('{0}: the record of what was sent earlier for replaced entries was read up to {1} UTC, and not further ({2}) -- the next run goes on from there' -f $W.Label, $from.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture), $_.Exception.Message)
+                return
+            }
+            foreach ($r in $got) {
+                $k = [string]$r['ItemKey']
+                if (-not $all.ContainsKey($k)) { $all[$k] = @{ Name = ''; Sent = 0L; OnRecord = 0L; Arrived = 0L; Ended = 0L } }
+                $e = $all[$k]; if ($r['Name'] -is [string]) { $e.Name = [string]$r['Name'] }
+                foreach ($f in 'Sent', 'OnRecord', 'Arrived', 'Ended') { if ([long]$r[$f] -gt $e[$f]) { $e[$f] = [long]$r[$f] } }
+            }
+            $days += ($to - $from).TotalDays; $from = $to
+        }
+    }
+    $clock.Stop()
+    # closed after it was last sent, or a state row of its own (the pass over what was sent before has it): not one of these
+    $open = [string[]]@(foreach ($k in $all.Keys) { if ($all[$k].Sent -gt $all[$k].Ended) { $k } })
+    $own = Read-SIDataOutContractState -Store $W.Store -OutputId ([string]$W.OutputId) -Keys $open
+    $yes = New-Object System.Collections.Generic.List[object]; $noBatch = 0; $notWhole = 0; $other = 0
+    foreach ($k in $open) {
+        if ($own.ContainsKey($k)) { continue }
+        $e = $all[$k]
+        if ($e.OnRecord -le $e.Ended) { $noBatch++ }
+        elseif ($e.Arrived -le $e.Ended) { $notWhole++ }
+        elseif ($k.Length -ge 380) { $other++ }          # a shortened key: the finding it names can not be read from it
+        else { $yes.Add([pscustomobject]@{ Key = $k; Name = $e.Name }) }
+    }
+    $cis = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($k in $all.Keys) { [void]$cis.Add($k.Substring(0, $k.IndexOf('|'))) }
+    $W.Earlier = $yes.ToArray(); $W.EarlierMark = $mark
+    & $W.Log 'INFO' ('{0}: the record of what was sent earlier for {1:N0} replaced entries was read ({2:N0} day(s), {3:N1} s): {4:N0} finding(s) arrived and were never closed. Not sent, because it can not be shown that they arrived: {5:N0} (no batch on record {6:N0}, the batch did not end complete or went to another table {7:N0}, the key is shortened {8:N0}); {9:N0} of the entries have nothing in the record{10}' -f
+        $W.Label, $W.Moved.Count, $days, $clock.Elapsed.TotalSeconds, $yes.Count, ($noBatch + $notWhole + $other), $noBatch, $notWhole, $other, [Math]::Max(0, $W.Moved.Count - $cis.Count), $(if ($since) { ', which goes back to ' + $since } else { '' }))
+}
+
+function ConvertTo-SIDataOutEarlierState {
+    <#
+        W.Earlier's findings of -Part that this run has not read as an item (W.Seen), each as the state row that says what the
+        target has: { k; h; r }.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][object[]]$Part)
+    $here = Find-SIDataOutKeys -Set $W.Seen -Keys ([string[]]@($Part | ForEach-Object { $_.Key }))
+    $its = @(foreach ($y in $Part) {
+        if ($here.Contains($y.Key)) { continue }
+        $bar = $y.Key.IndexOf('|')
+        [pscustomobject]@{ si_ci_id = $y.Key.Substring(0, $bar); si_finding_key = $y.Key.Substring($bar + 1); si_asset_name = $y.Name; item_key = $y.Key }
+    })
+    if (-not $its.Count) { return }
+    $mm = @(Invoke-SIOutputMap -Map $W.Map -Items $its -ValueMaps $W.ValueMaps -Context $W.Ctx)
+    if ($mm.Count -ne $its.Count) { throw 'the mapped rows do not line up with the items' }
+    for ($j = 0; $j -lt $its.Count; $j++) {
+        # a value that is not known is left out, so the target is never told to empty it
+        $row = ConvertTo-SIDataOutOrderedRow $mm[$j]; $cells = [ordered]@{}
+        foreach ($c in $row.Keys) { $v = Get-SIDataOutRowText (ConvertTo-SIDataOutWireValue $row[$c]); if ($v -and $W.Volatile -notcontains $c) { $cells[$c] = $v } }
+        [ordered]@{ k = $its[$j].item_key; h = (Get-SIDataOutRowHashText -Row $cells); r = (ConvertTo-SIDataOutStateJson -Cells $cells -Class live -Base live) }
+    }
+}
+
+function Add-SIDataOutEarlierReplaced {
+    <#
+        After every item of the run is read: W.Earlier's findings that are not one of them get a state row that says what the
+        target has (open; only the values that are known), so Invoke-SIDataOutContractGonePage closes them like every other
+        one: in the same pages, again after a batch that did not end complete, and out of the state after one that did.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    $all = @($W.Earlier); if (-not $all.Count) { return }
+    for ($i = 0; $i -lt $all.Count; $i += $script:SIDataOutStateChunk) {
+        $st = @(ConvertTo-SIDataOutEarlierState -W $W -Part @($all[$i..([Math]::Min($i + $script:SIDataOutStateChunk, $all.Count) - 1)]))
+        if (-not $st.Count) { continue }
+        [void](& $W.Store.Invoke (Get-SIDataOutStateWriteSql) ([ordered]@{ OutputId = $W.OutputId; RunId = $W.RunId; rows = (ConvertTo-Json -InputObject @($st) -Compress -Depth 4); gone = '[]' }) 'nonquery')
+    }
 }
 
 function Invoke-SIDataOutContractGonePage {
@@ -2870,16 +3550,25 @@ function Invoke-SIDataOutContractGonePage {
         record stays as it is. A CI (owner 2026-11-05, "never delete or stop sending") is never dropped: one the target has
         that is no longer in the data, or whose key another CI replaced, is sent RETIRED (u_si_state retired, u_action close,
         u_si_reason) on every run and its state row stays; only a CI row that was never delivered leaves the state.
+        A finding the target has open whose CI another one replaced (W.Moved) is CLOSED under its old key, naming the new
+        entry; after a complete batch its state row stays, marked as arrived, and gives no row again. Only when the new entry is open there (sent in this run, or
+        before), or when the ledger was read and has the finding open under no id on the way (known there, or the new entry is
+        closed); a new entry that is out of the output's scope takes the old one out of scope with it.
+        Else it is held (W.MovedWaits, said at the end of the run).
         Returns @{ Rows; State; Gone (keys whose state row goes); Changes; Counts } or $null at the end.
+        -Given: these state rows (ItemKey, RowHash, RowJson) instead of the next page (Read-SIDataOutReplacedCloses).
     #>
-    param([Parameter(Mandatory)][hashtable]$W)
-    if (-not $W.Store -or $W.PrevDone) { return $null }
-    $take = [int]$W.PageSize
-    $a = & $W.Store.Invoke (Get-SIDataOutStatePageSql) @{ OutputId = $W.OutputId; Take = $take; After = [string]$W.PrevAfter } 'reader'
-    $rs = @(@($a) | Where-Object { $_ -is [System.Collections.IDictionary] }); $a = $null
-    if ($rs.Count -eq 0) { $W.PrevDone = $true; return $null }
-    $W.PrevAfter = [string]$rs[$rs.Count - 1]['ItemKey']
-    if ($rs.Count -lt $take) { $W.PrevDone = $true }
+    param([Parameter(Mandatory)][hashtable]$W, [object[]]$Given)
+    if ($PSBoundParameters.ContainsKey('Given')) { $rs = @($Given); if ($rs.Count -eq 0) { return $null } }
+    else {
+        if (-not $W.Store -or $W.PrevDone) { return $null }
+        $take = [int]$W.PageSize
+        $a = & $W.Store.Invoke (Get-SIDataOutStatePageSql) @{ OutputId = $W.OutputId; Take = $take; After = [string]$W.PrevAfter } 'reader'
+        $rs = @(@($a) | Where-Object { $_ -is [System.Collections.IDictionary] }); $a = $null
+        if ($rs.Count -eq 0) { $W.PrevDone = $true; return $null }
+        $W.PrevAfter = [string]$rs[$rs.Count - 1]['ItemKey']
+        if ($rs.Count -lt $take) { $W.PrevDone = $true }
+    }
     $keys = [string[]]@($rs | ForEach-Object { [string]$_['ItemKey'] })
     $seen = Find-SIDataOutKeys -Set $W.Seen -Keys $keys
     $frz = Find-SIDataOutKeys -Set $W.FrozenSet -Keys $keys
@@ -2887,6 +3576,8 @@ function Invoke-SIDataOutContractGonePage {
     $car = Find-SIDataOutKeys -Set $W.CarrySet -Keys $keys
     $rows = New-Object System.Collections.Generic.List[object]; $state = New-Object System.Collections.Generic.List[object]; $gone = New-Object System.Collections.Generic.List[string]
     $chs = New-Object System.Collections.Generic.List[object]; $counts = New-SIDataOutActionCounts
+    $mvKeys = New-Object System.Collections.Generic.List[string]   # the old keys this page closes
+    $mvEnds = New-Object System.Collections.Generic.List[string]   # the old keys that end at the target with this page, each the first time
     $kinds = New-Object System.Collections.Generic.List[string]   # #1188 the count of each row (parallel to $rows)
     # a finding that is still open here and was missing in the last run(s): the target reads in how many (not readable = the general reason)
     $missing = @{}
@@ -2897,27 +3588,113 @@ function Invoke-SIDataOutContractGonePage {
             catch { if (-not $W['MissingWarned']) { $W['MissingWarned'] = $true; & $W.Log 'WARN' ('{0}: it could not be read in how many runs a finding was missing ({1}) -- the target reads only that it is not in the data any more' -f $W.Label, $_.Exception.Message) } }
         }
     }
+    # the findings whose CI another one replaced: the key each has there now, what the target has under it, what our ledger says
+    $moved = @{}; $ledger = @{}; $ledgerRead = $true
+    if ([string]$W.Grain -eq 'ci_finding' -and $W['Moved']) {
+        foreach ($r in $rs) {
+            $k = [string]$r['ItemKey']; $bar = $k.IndexOf('|')
+            if ($bar -lt 1 -or $seen.Contains($k) -or -not $W.Moved.ContainsKey($k.Substring(0, $bar))) { continue }
+            # a shortened key does not hold the whole finding: the row as sent does
+            $full = $k
+            if ($k.Length -ge 380) { try { $f0 = [string](ConvertFrom-Json -InputObject ([string]$r['RowJson'])).u_source_record_id; if ($f0.StartsWith($k.Substring(0, $bar + 1), [StringComparison]::Ordinal)) { $full = $f0 } } catch { } }
+            $to = [string]$W.Moved[$k.Substring(0, $bar)]
+            $moved[$k] = @{ Nr = $moved.Count; Old = $k.Substring(0, $bar); Finding = $full.Substring($bar + 1); Ci = $to; Key = (Get-SIDataOutItemKey -Grain 'ci_finding' -Item ([pscustomobject]@{ si_ci_id = $to; si_finding_key = $full.Substring($bar + 1) })) }
+        }
+        if ($moved.Count) {
+            $nk = [string[]]@($moved.Values | ForEach-Object { $_['Key'] })
+            $newState = Read-SIDataOutContractState -Store $W.Store -OutputId ([string]$W.OutputId) -Keys $nk
+            $la = Read-SIDataOutReplacedLedger -W $W -Ask @($moved.Values); $ledger = $la.Open; $ledgerRead = $la.Read
+            $newFrz = Find-SIDataOutKeys -Set $W.FrozenSet -Keys $nk; $newCar = Find-SIDataOutKeys -Set $W.CarrySet -Keys $nk
+        }
+    }
     foreach ($r in $rs) {
         $k = [string]$r['ItemKey']
         if ($seen.Contains($k)) { continue }
         # held this run because a value is longer than its column (or the old key of such a re-keyed record): never gone --
         # its state row stays as it is, and it goes on the next run once the column is wider
-        if ($W.ContainsKey('CutHeldKeys') -and $W.CutHeldKeys -and $W.CutHeldKeys.Contains($k)) { continue }
+        if ($W.ContainsKey('CutHeldKeys') -and $W.CutHeldKeys -and $W.CutHeldKeys.Contains($k)) { if ($moved.ContainsKey($k)) { $W.MovedWaits = [long]$W.MovedWaits + 1 }; continue }
         $meta = Get-SIDataOutStateMeta -Prev ([pscustomobject]@{ Hash = [string]$r['RowHash']; Json = $(if ($r['RowJson'] -is [System.DBNull]) { '' } else { [string]$r['RowJson'] }) }) -Grain $W.Grain
         $isCi = ([string]$W.Grain -eq 'ci')
-        # re-keyed: the new key's row carries u_si_replaces. A vulnerable item's old key gets no row of its own and leaves
-        # the state. A CI's old key NEVER leaves (owner 2026-11-05: "never delete or stop sending"): it keeps its own row,
-        # retired, naming the CI that replaces it -- below.
-        if ($W.Replaced.Contains($k) -and -not $isCi) { $gone.Add($k); continue }
+        # re-keyed: the new key's row carries u_si_replaces, and the old key gets its own row, closed, naming the entry that
+        # replaces it -- below. A CI's old key NEVER leaves (owner 2026-11-05: "never delete or stop sending"); a vulnerable
+        # item's leaves once that row arrived in a complete batch.
+        $mv = $moved[$k]
+        # told as replaced, and it arrived: no row any more. Its state row says so for as long as our own record of it can still
+        # end (that would bring a second close), then it leaves
+        if (-not $isCi -and $meta.Arrived) {
+            $b1 = $k.IndexOf('|'); $named1 = ($b1 -gt 0 -and $W.ContainsKey('MovedNamed') -and $W.MovedNamed.Contains($k.Substring(0, $b1)))
+            if (-not $W['ReplacedUnread'] -and $(if ($mv) { $ledgerRead -and -not $ledger.ContainsKey([int]$mv['Nr']) } else { -not $named1 })) { $gone.Add($k) }
+            continue
+        }
+        $mvWait = ''; $mvClose = $false; $mvOut = $false; $tries = 0
+        if ($W['ReplacedUnread'] -and -not $isCi -and $W.Replaced.Contains($k)) { $W.MovedWaits = [long]$W.MovedWaits + 1; continue }
+        if ($mv) {
+            # closed as replaced by an earlier run and still here = nobody could look whether it arrived: it goes again
+            $again = ($meta.Base -eq 'closed' -and [string]$meta.Cells['u_close_reason'] -eq $script:SIDataOutReplacedCloseReason)
+            # closed there with a reason of its own (solved, retired) -- not right any more when the finding is open under the new id
+            $stale = ($meta.Base -eq 'closed' -and -not $again)
+            # the target never got it, or has it out of scope: there is nothing to close
+            if ($meta.Base -notin 'live', 'gone', 'closed') { $gone.Add($k); continue }
+            $nk1 = [string]$mv['Key']; $newBase = (Get-SIDataOutStateMeta -Prev $newState[$nk1] -Grain 'ci_finding').Base
+            # the target has the new entry OPEN: it went in this run, or an earlier complete batch brought it -- that is enough.
+            # A new entry that is closed (or out of scope) says nothing about a weakness the ledger still has open
+            $newClosed = $W.NewClosed.Contains($nk1) -or ($newBase -eq 'closed' -and -not $W.NewSent.Contains($nk1))
+            $newOpen = -not $newClosed -and ($W.NewSent.Contains($nk1) -or $newBase -eq 'live'); $newHere = $newOpen -or $newClosed
+            if ($stale) {
+                $openHere = $W.NewSent.Contains($nk1) -or ($ledgerRead -and $ledger[[int]$mv['Nr']])
+                if ($ledgerRead -and -not $openHere) { $gone.Add($k); continue }
+                # open here: told as replaced once the target has the new entry open; until then its state row waits
+                if (-not $openHere -or -not $newOpen -or $W.NewOut.Contains($nk1) -or $W.OldInUse.Contains([string]$mv['Old'])) { continue }
+            }
+            # the ledger knows the finding, and no id on the way has it open
+            $over = $ledgerRead -and $ledger.ContainsKey([int]$mv['Nr']) -and -not $ledger[[int]$mv['Nr']]
+            $newCarry = $newCar.Contains($nk1)
+            if (-not $newCarry) { foreach ($cp in $W.CarryPrefixes) { if ($nk1.StartsWith([string]$cp, [StringComparison]::Ordinal)) { $newCarry = $true; break } } }
+            if ($W.OldInUse.Contains([string]$mv['Old'])) { $mvWait = 'the entry has a new id, and the old id is still in use -- the target keeps what it has' }
+            elseif ($again) {
+                # it went before and nobody could check it: a limited number of times, then it is only said. Its state row stays:
+                # in a run that can look at the table it goes once more, and leaves when it was seen to arrive
+                if ($meta.Delivered -and $meta.Tries -ge $script:SIDataOutReplacedTries -and -not $W['CanCheck']) { $W.MovedUnchecked = [long]$W.MovedUnchecked + 1; continue }
+                $tries = $(if ($meta.Delivered) { $meta.Tries + 1 } else { [Math]::Max(1, $meta.Tries) })
+            }
+            elseif ($W.NewWaits.Contains($nk1)) { $mvWait = 'the entry has a new id, and the new one ({0}) is not sent yet -- the target keeps what it has' -f $nk1 }
+            elseif ($W.NewOut.Contains($nk1)) { $mvOut = $true }
+            elseif ($newOpen) { }
+            elseif (-not $newClosed -and -not $over -and $newFrz.Contains($nk1)) { $mvWait = 'the entry has a new id, and that one is disabled and left out by a setting -- the target keeps what it has' }
+            elseif (-not $newClosed -and -not $over -and $newCarry) { $mvWait = 'the report that found it could not complete in the newest run -- the target keeps what it has' }
+            elseif (-not $ledgerRead) { $mvWait = 'the entry has a new id, and it could not be read whether the finding is still open -- the target keeps what it has' }
+            elseif ($ledger[[int]$mv['Nr']]) { $mvWait = 'the entry has a new id, and the finding is still open in SecurityInsight; the new one ({0}) is not open at the target -- the target keeps what it has' -f $nk1 }
+            elseif ($newClosed) { }
+            elseif ($newBase -eq 'out_of_scope') { $mvOut = $true }
+            elseif (-not $ledger.ContainsKey([int]$mv['Nr'])) {
+                # no record of it under either key says that it is over, and none may ever come: held a limited number of times,
+                # then told as one that is no longer in the data -- never closed on it
+                if ($meta.Base -eq 'gone' -or ($meta.Delivered -and $meta.Tries -ge $script:SIDataOutReplacedTries)) { $W.MovedUnknown = [long]$W.MovedUnknown + 1; $mv = $null }
+                else {
+                    $tries = $(if ($meta.Delivered) { $meta.Tries + 1 } else { [Math]::Max(1, $meta.Tries) })
+                    $mvWait = 'the entry has a new id, and SecurityInsight has no record of the finding under any of its ids -- the target keeps what it has'
+                }
+            }
+        }
         # the list of machines is not whole: a machine that is not in it is not known to be gone (the replaced ones are known)
         if ($isCi -and [string]$W['ListShort'] -and -not $W.Replaced.Contains($k)) { continue }
         $isCarry = $car.Contains($k)
         if (-not $isCarry) { foreach ($cp in $W.CarryPrefixes) { if ($k.StartsWith([string]$cp, [StringComparison]::Ordinal)) { $isCarry = $true; break } } }
         $now = 'gone'; $reason = 'not in SecurityInsight''s data any more -- the target keeps the record as it is; SecurityInsight sends no more rows for it'
         if ($missing.ContainsKey($k)) { $reason = 'not found in the last {0} run(s), and not closed in SecurityInsight yet -- the target keeps the record as it is' -f $missing[$k] }
+        # the history names its CI as replaced, and that id is in use again: its state row stays, so that it can still be closed
+        # when the id is given up
+        $bar0 = $k.IndexOf('|'); $namedInUse = (-not $isCi -and $bar0 -gt 0 -and $W.ContainsKey('MovedNamed') -and $W.MovedNamed.Contains($k.Substring(0, $bar0)) -and -not ($W['Moved'] -and $W.Moved.ContainsKey($k.Substring(0, $bar0))))
+        if ($namedInUse -and -not $missing.ContainsKey($k)) { $reason = 'another entry took over this one, and the old id is still in use; the finding is not in this run -- the target keeps the record as it is' }
         $ciRetire = ''
         if ($frz.Contains($k)) { $now = 'held'; $reason = 'the account or device is disabled and left out by a setting -- the target keeps what it has' }
         elseif ($isCarry) { $now = 'held'; $reason = 'the report that found it could not complete in the newest run -- the target keeps what it has' }
+        elseif ($mvWait) { $now = 'held'; $reason = $mvWait }
+        elseif ($mvOut) { $now = 'out_of_scope'; $reason = 'the entry has a new id, and the new one ({0}) is outside the output''s scope -- closed as out of scope' -f [string]$mv['Key'] }
+        elseif ($mv) {
+            $now = 'closed'; $mvClose = $true; if ($tries -lt 1) { $tries = 1 }
+            $reason = 'replaced by {0} -- the entry has a new id; this one is closed because that one takes its place' -f $(if ($newHere) { [string]$mv['Key'] } else { [string]$mv['Ci'] })
+        }
         elseif ($isCi -and $meta.Base -in 'live', 'closed', 'gone') {
             # A CI THE TARGET HAS IS NEVER LEFT AT ITS LAST 'active' ROW (owner 2026-11-05: "otherwise they dont know the
             # state"): a CI that is no longer in SecurityInsight's data -- or whose key another CI replaced -- is sent as
@@ -2928,29 +3705,42 @@ function Invoke-SIDataOutContractGonePage {
             $ciRetire = $(if ($by) { 'replaced by {0} -- the same machine; use that CI' -f $by } elseif ($W.Replaced.Contains($k)) { 'replaced by another CI -- the same machine; use the CI that names this one in u_si_replaces' } else { $script:SIDataOutCiGoneReason })
             $reason = $ciRetire
         }
-        $dec = Get-SIDataOutContractAction -Now $now -Base $meta.Base
+        if ($mv -and $now -eq 'held') { $W.MovedWaits = [long]$W.MovedWaits + 1 }
+        # (a finding told as no longer in the data is still open at the target: it can go out of scope)
+        $dec = Get-SIDataOutContractAction -Now $now -Base $(if ($now -eq 'out_of_scope' -and $meta.Base -eq 'gone') { 'live' } else { $meta.Base })
         if (-not $dec.Send) {
             # NEVER DELIVERED (base none): SecurityInsight never sent it, so its state row goes -- the one delete that is
             # left for a CI. A vulnerable item told already (a delivered gone row) leaves too; an out-of-scope record keeps its row.
-            if (($meta.Base -eq 'none' -and $now -eq 'gone') -or (-not $isCi -and $meta.Class -eq 'gone' -and $meta.Delivered)) { $gone.Add($k) }
+            # (one whose CI was replaced, or when that could not be read, stays: it still has to be closed)
+            if (($meta.Base -eq 'none' -and $now -eq 'gone') -or (-not $isCi -and $meta.Class -eq 'gone' -and $meta.Delivered -and -not $mv -and -not $namedInUse -and -not $W['ReplacedUnread'])) { $gone.Add($k) }
             continue
         }
         # held now, and not by the last complete batch: said once, in the output's line
         if ($now -eq 'held' -and $null -ne $frzL -and $frzL.Contains($k) -and -not ($meta.Delivered -and [string]$r['RowJson'] -match '"__a":"held"')) { $W.NewlyHeld = [long]$W.NewlyHeld + 1 }
         $row = ConvertTo-SIDataOutOrderedRow $meta.Cells
         if ($ciRetire) { if ($row.Contains($script:SIDataOutCiStateColumn)) { $row[$script:SIDataOutCiStateColumn] = 'retired' } }
+        if ($mvClose) {
+            $wasAt = $(if ([string]$row['u_state'] -eq $script:SIDataOutReplacedState) { [string]$row['u_closed_at'] } else { '' })
+            $set = [ordered]@{ u_state = $script:SIDataOutReplacedState; u_close_reason = $script:SIDataOutReplacedCloseReason; u_closed_at = $(if ($wasAt) { $wasAt } else { ConvertTo-SIDataOutWireValue ([datetime]$W.Ctx.RunTime) }) }
+            foreach ($c in $set.Keys) { if (@($W.Header) -contains $c) { $row[$c] = $set[$c] } }
+        }
         $null = Set-SIDataOutEnvelope -Row $row -Output $W.OutputId -Action $dec.Action -BatchId ([string]$W.BatchId) -Reason $reason
-        if ($ciRetire) { $row['u_row_hash'] = Add-SIDataOutReasonToHash -Hash (Get-SIDataOutRowHashText -Row $row) -Reason $ciRetire }
+        if ($ciRetire -or $mvClose) { $row['u_row_hash'] = Add-SIDataOutReasonToHash -Hash (Get-SIDataOutRowHashText -Row $row) -Reason $reason }
+        # with the complete batch that carries this row (Invoke-SIDataOutSnowContract) its state row leaves (out of scope), or is
+        # marked as arrived (closed as replaced)
+        if ($mvOut -and $now -eq 'out_of_scope') { $gone.Add($k) }
+        if ($mvClose) { $mvKeys.Add($k) }
+        if (($mvClose -and -not $again) -or ($mvOut -and $now -eq 'out_of_scope')) { $mvEnds.Add($k) }
         # #1188 one 'held' row of a record no longer in SecurityInsight's data: kept open (the target keeps it), not held
         $kind = Get-SIDataOutCountKind -Now $now -Action $dec.Action
         $rows.Add($row); $kinds.Add($kind); Add-SIDataOutActionCount -Counts $counts -Action $kind
         $cells = [ordered]@{}; foreach ($ck2 in $row.Keys) { $cells[$ck2] = Get-SIDataOutRowText $row[$ck2] }
         $h = [string]$row['u_row_hash']; if (-not $h) { $h = Get-SIDataOutRowHashText -Row $row }
-        $state.Add([ordered]@{ k = $k; h = $h; r = (ConvertTo-SIDataOutStateJson -Cells $cells -Class $dec.Class -Base $meta.Base -Action $dec.Action) })
-        if ($ciRetire -and $meta.Class -ne 'closed') { $chs.Add([pscustomobject]@{ At = [datetime]::UtcNow; Action = 'closed'; ObjectName = $(if ($W.NameCol -and $cells.Contains($W.NameCol)) { [string]$cells[$W.NameCol] } else { '' }); ObjectKey = $k; Finding = ''; TargetKey = $k; Fields = $null; Reason = $reason; Error = '' }) }
-        if ($now -eq 'gone') { $chs.Add([pscustomobject]@{ At = [datetime]::UtcNow; Action = 'removed'; ObjectName = $(if ($W.NameCol -and $cells.Contains($W.NameCol)) { [string]$cells[$W.NameCol] } else { '' }); ObjectKey = $k; Finding = ''; TargetKey = $k; Fields = $null; Reason = $reason; Error = '' }) }
+        $state.Add([ordered]@{ k = $k; h = $h; r = (ConvertTo-SIDataOutStateJson -Cells $cells -Class $dec.Class -Base $meta.Base -Action $dec.Action -Tries $(if ($mvClose -or ($mvWait -and $now -eq 'held')) { $tries } else { 0 })) })
+        if (($ciRetire -or $mvClose) -and $meta.Class -ne 'closed') { $chs.Add([pscustomobject]@{ At = [datetime]::UtcNow; Action = 'closed'; ObjectName = $(if ($W.NameCol -and $cells.Contains($W.NameCol)) { [string]$cells[$W.NameCol] } else { '' }); ObjectKey = $k; Finding = ''; TargetKey = $k; Fields = $null; Reason = $reason; Error = '' }) }
+        if ($now -in 'gone', 'out_of_scope') { $chs.Add([pscustomobject]@{ At = [datetime]::UtcNow; Action = $(if ($now -eq 'gone') { 'removed' } else { 'out of scope' }); ObjectName = $(if ($W.NameCol -and $cells.Contains($W.NameCol)) { [string]$cells[$W.NameCol] } else { '' }); ObjectKey = $k; Finding = ''; TargetKey = $k; Fields = $null; Reason = $reason; Error = '' }) }
     }
-    @{ Rows = $rows.ToArray(); RowKinds = $kinds.ToArray(); State = $state.ToArray(); Gone = $gone.ToArray(); Changes = $chs.ToArray(); Counts = $counts }
+    @{ Rows = $rows.ToArray(); RowKinds = $kinds.ToArray(); State = $state.ToArray(); Gone = $gone.ToArray(); MovedClosed = $mvKeys.ToArray(); MovedEnds = $mvEnds.ToArray(); Changes = $chs.ToArray(); Counts = $counts }
 }
 
 function Add-SIDataOutContractCommit {
@@ -2961,6 +3751,7 @@ function Add-SIDataOutContractCommit {
     # the state rows that go are dropped only once the batch is COMPLETE (Invoke-SIDataOutSnowContract): a re-keyed record's
     # old key must stay until the row that names it in u_si_replaces is delivered
     if ($Page.ContainsKey('Gone')) { foreach ($g in @($Page.Gone)) { if ($g) { $W.ContractGone.Add([string]$g) } } }
+    if ($Page.ContainsKey('MovedClosed')) { $W.MovedClosed = [long]$W.MovedClosed + @($Page.MovedClosed).Count; foreach ($d0 in @($Page.MovedClosed)) { if ($d0) { $W.ContractDone.Add([string]$d0) } } }
     foreach ($c in @($Page.Changes)) { if ($c) { $W.ChangeBuf.Add($c) } }
     if ($W.StateBuf.Count -ge $script:SIDataOutStateChunk -or $W.GoneBuf.Count -ge $script:SIDataOutStateChunk) { Write-SIDataOutCommits -W $W -State }
     if ($W.ChangeBuf.Count -ge $script:SIDataOutChangeChunk) { Write-SIDataOutCommits -W $W -Changes }
@@ -3073,6 +3864,10 @@ function Invoke-SIDataOutSnowContract {
     if (-not $W.ContainsKey('Replaced') -or $null -eq $W.Replaced) { $W.Replaced = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal) }
     # a re-keyed CI's old key -> the key that replaces it (its own retired row names it)
     if (-not $W.ContainsKey('ReplacedBy') -or $null -eq $W.ReplacedBy) { $W.ReplacedBy = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal) }
+    # the CIs that another one replaced (Read-SIDataOutReplacedFindings), and what the run does with the new entries
+    $W.Moved = $null; $W.MovedTo = $null; $W.MovedPath = @{}; $W.ReplacedUnread = $false; $W.UnreadWaits = 0L; $W.ContractDone = (New-Object System.Collections.Generic.List[string]); $W.MovedClosed = 0L; $W.MovedWaits = 0L; $W.Earlier = @(); $W.EarlierMark = ''; $W.EarlierDone = $false; $W.ReplacedOpen = 0L
+    $W.MovedUnchecked = 0L; $W.MovedUnknown = 0L; $W.NewOpen = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+    foreach ($sn0 in 'NewWaits', 'NewSent', 'NewClosed', 'NewOut', 'OldInUse', 'MovedNamed') { $W[$sn0] = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
     $spec = Get-SIDataOutContractSpec -Output $out
     # the contract's columns are always sent, whatever a customer's change to the map removed (they are checked against the
     # staging table like every other column: one that is missing there HOLDS the push)
@@ -3175,6 +3970,9 @@ function Invoke-SIDataOutSnowContract {
         $no = Reset-SIDataOutOrphanState -Store $W.Store -OutputId $out -RunId $W.RunId -Connector ([string]$e.connector)
         if ($no -gt 0) { & $W.Log 'WARN' ('{0}: {1} row(s) of an earlier run that stopped before its batch was complete go again in this batch' -f $e.label, $no) }
     }
+    Read-SIDataOutReplacedFindings -W $W -Session $sn
+    # how much would change at the target, before the first row: above the limit nothing goes until a person let it go
+    Invoke-SIDataOutLargeChangeStop -W $W -Session $sn
     # #1043 the batch has its row: the progress is recorded there from here (batched), and once now
     $prog = $__siContractProg
     if ($prog -and $sn.BatchState -eq 'writing' -and -not $W.WhatIf) { Set-SIDataOutProgressBatch -Progress $prog -Store $W.Store -BatchId ([string]$sn.BatchId); Write-SIDataOutProgress -Progress $prog }
@@ -3188,14 +3986,10 @@ function Invoke-SIDataOutSnowContract {
         # rows held because a value is longer than its column: left out of the page -- never counted as sent, never
         # recorded (no state row: they go again, as new or changed, on the next run), named in the run's reason
         if ($pr.PSObject.Properties['HeldIndex'] -and @($pr.HeldIndex).Count) {
-            $sel = Select-SIDataOutSentPage -Page $pg -Held ([int[]]@($pr.HeldIndex)) -NameCol $W.NameCol
+            $sel = Set-SIDataOutRowsHeld -W $W -Page $pg -Held ([int[]]@($pr.HeldIndex))
             $pg = $sel.Page
             if (-not $sn.ContainsKey('CutHeldNames') -or $null -eq $sn.CutHeldNames) { $sn.CutHeldNames = New-Object System.Collections.Generic.List[string] }
             foreach ($nm in @($sel.HeldNames)) { if ($nm -and $sn.CutHeldNames.Count -lt 5) { $sn.CutHeldNames.Add([string]$nm) } }
-            # a held row is never told to the target as gone, and a re-keyed record whose new row is held keeps its old key
-            # (its state row stays; the old key gets no gone row while the new row waits)
-            foreach ($hk in @($sel.HeldKeys) + @($sel.Replaces)) { if ($hk) { [void]$W.CutHeldKeys.Add([string]$hk) } }
-            foreach ($rk in @($sel.Replaces)) { if ($rk) { [void]$W.Replaced.Remove([string]$rk) } }
         }
         Add-SIDataOutContractCounts -W $W -Session $sn -Page $pg
         # #1043 counted in memory: the rows the target took, the rows this page holds (u_action held, the push held, or --
@@ -3239,8 +4033,11 @@ function Invoke-SIDataOutSnowContract {
     $W.PrevAfter = ''; $W.PrevDone = $false
     $W['ListShort'] = $(if ($allRead) { Get-SIDataOutListShort -W $W } else { '' })
     if ($W['ListShort']) { $W.Res['ListShort'] = [string]$W['ListShort'] }
+    if ($allRead) { Add-SIDataOutEarlierReplaced -W $W }
     while (-not (Write-SIDataOutSnowStop -Session $sn -Log $W.Log -Label $W.Label -Pages $nPages)) {
         Step-SIDataOutProgress -Progress $prog -Phase build
+        # did this run see its own rows arrive? (a close that could not be checked before is worth sending again then)
+        $W['CanCheck'] = [bool]($sn.ContainsKey('ReadBackDone') -and $sn.ReadBackDone -and -not (Test-SIDataOutSnowNotChecked -Session $sn))
         if ($null -eq ($g = Invoke-SIDataOutContractGonePage -W $W)) { break }
         if ($prog) { Step-SIDataOutProgress -Progress $prog -ItemsBuilt (@($g.Rows).Count) }
         $nPages++
@@ -3254,7 +4051,25 @@ function Invoke-SIDataOutSnowContract {
     # a run in which every row landed)
     $whole = ($sn.BatchState -eq 'complete') -or (-not $sn.StatusTable -and -not $sn.Failed -and -not $sn.Held -and $sn.Errors.Count -eq 0 -and $sn.NotAccepted -eq 0)
     # and only when somebody could look whether the rows arrived: else they stay, and are looked at again on the next run
-    if ($whole -and -not (Test-SIDataOutSnowNotChecked -Session $sn) -and $W.Store -and -not $W.WhatIf) { foreach ($g2 in $W.ContractGone) { $W.GoneBuf.Add($g2) } }
+    if ($whole -and -not (Test-SIDataOutSnowNotChecked -Session $sn) -and $W.Store -and -not $W.WhatIf) {
+        # a key that got its last row in this batch: that row is stored first, then taken out (one write would put it back)
+        if ($W.ContractGone.Count -gt 0 -or $W.ContractDone.Count -gt 0) { Write-SIDataOutCommits -W $W -State -Changes }
+        try {
+            for ($d1 = 0; $d1 -lt $W.ContractDone.Count; $d1 += $script:SIDataOutStateChunk) {
+                $part = $W.ContractDone.GetRange($d1, [Math]::Min($script:SIDataOutStateChunk, $W.ContractDone.Count - $d1)).ToArray()
+                [void](& $W.Store.Invoke (Get-SIDataOutReplacedDoneSql) ([ordered]@{ OutputId = $W.OutputId; KeyList = (ConvertTo-Json -InputObject ([string[]]$part) -Compress) }) 'nonquery')
+            }
+        } catch { & $W.Log 'WARN' ('{0}: that findings closed under their old id arrived could not be recorded ({1}) -- the next run sends those once more' -f $W.Label, $_.Exception.Message) }
+        foreach ($g2 in $W.ContractGone) { $W.GoneBuf.Add($g2) }
+    }
+    # what was sent earlier is taken in once: done with this complete batch. When nobody could look whether the rows arrived,
+    # it is done on the next run, which finds each of them with a state row of its own
+    if ($whole -and $W.EarlierMark -and $W.Store -and -not $W.WhatIf -and (-not @($W.Earlier).Count -or -not (Test-SIDataOutSnowNotChecked -Session $sn))) {
+        try { [void](& $W.Store.Invoke (Get-SIDataOutEarlierMarkSql) @{ Mark = [string]$W.EarlierMark; Value = 'done' } 'nonquery') }
+        catch { & $W.Log 'WARN' ('{0}: that the findings sent earlier for replaced entries are done could not be recorded ({1}) -- the next run looks again, and sends none of them twice' -f $W.Label, $_.Exception.Message) }
+    }
+    if ($whole -and -not $W.WhatIf) { Complete-SIDataOutLargeChange -W $W }
+    if ($whole -and [long]$W.MovedClosed -gt 0) { & $W.Log 'INFO' ('{0}: {1:N0} finding(s) closed at the target under their old id: another entry replaced theirs' -f $W.Label, [long]$W.MovedClosed) }
     # #1729 a full resync that went through WITHOUT a staging status table has no batch row: the request is recorded as carried out
     # all the same (the batch id, the mode and the token -- no counts, no end time: nothing reads it as a batch of rows), else
     # every later run would send everything as new again
@@ -3265,7 +4080,9 @@ function Invoke-SIDataOutSnowContract {
     # owner 2026-12-03: a push held as a whole is told at once (guard event + mail); a push that went through clears it
     if (-not $W.WhatIf) {
         if ($sn.Held -and [long]$sn.Delta -eq 0) { $sn['Waiting'] = Get-SIDataOutWaitingRows -Cursor $W.Cursor }
-        $null = Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $W.Log
+        $said = @(Invoke-SIDataOutSnowHoldGuard -Session $sn -Log $W.Log)
+        # told = the report went out; until then every run tells it again
+        if ($sn['LargeChange'] -and $sn.LargeChange.Tell -and @($said | Where-Object { $_ -and $_.PSObject.Properties['Telemetry'] -and [string]$_.Telemetry.State -eq 'sent' }).Count) { Save-SIDataOutHeldMark -W $W -Told }
     }
     $dw
 }
@@ -3420,12 +4237,23 @@ function Invoke-SIDataOutSnowHoldGuard {
         if (-not $Common) { $Common = @{ Engine = 'data-out'; Invoke = (Get-SIGuardProInvoke) } }
         if (-not $Common.ContainsKey('RunId') -and [string]$Session.RunId) { $Common['RunId'] = [string]$Session.RunId }
         if ($Log -and -not $Common.ContainsKey('Log')) { $Common['Log'] = $Log }
+        # held because of how much would change (Invoke-SIDataOutLargeChangeStop): a check of its own, with its own words
+        if ($Session['LargeChange']) {
+            $lc = $Session['LargeChange']
+            # (the job on the report is the catalog's si-datasync, as for the push that is held: its list of jobs is closed and has no name for the sending)
+            $vals = @(@{ Name = 'closes'; Label = 'To close under their old entry'; Measured = [long]$lc.Closes }, @{ Name = 'opens'; Label = 'To send as new or open again'; Measured = [long]$lc.Opens }, @{ Name = 'openThere'; Label = 'Open in ServiceNow'; Measured = [long]$lc.Open })
+            if ($null -ne $lc.Week) { $vals += @{ Name = 'closedLast7Days'; Label = 'Closed under their old entry in the last 7 days'; Measured = [long]$lc.Week } }
+            $call = @{ GuardId = 'dataout.servicenow.large-change'; Outcome = 'held'; Subject = $a.Subject; Detail = ('{0}: {1}' -f $a.Subject, $lc.Reason); HeldCount = [long]$lc.Closes + [long]$lc.Opens; Values = $vals }
+            if (-not $lc.Tell) { $call['NoTelemetry'] = $true }
+            return @(Invoke-SIGuardCalls -Calls @($call) -Common $Common)
+        }
         $gid = 'dataout.servicenow.push-held'
         if ($a.Held) {
             $call = @{ GuardId = $gid; Outcome = 'held'; Subject = $a.Subject; Detail = $a.Detail; HeldCount = [long]$a.HeldCount }
             return @(Invoke-SIGuardCalls -Calls @($call) -Common $Common)
         }
         $checked = @(@{ GuardId = $gid; Subject = $a.Subject; Detail = 'The push to ServiceNow went through again.' })
+        if ($Session['LargeChangeOk']) { $checked += @{ GuardId = 'dataout.servicenow.large-change'; Subject = $a.Subject; Detail = 'It was handed to ServiceNow.' } }
         @(Invoke-SIGuardCalls -Calls @() -Common $Common -Checked $checked -Complete $true)
     } catch {
         try { if ($Log) { & $Log 'WARN' ('the ServiceNow hold alert could not be raised ({0}) -- the push itself is not affected' -f $_.Exception.Message) } } catch { }
@@ -3688,7 +4516,9 @@ function Invoke-SIDataOutWriter {
         $res.Errors = @($dw.Errors | Where-Object { $_ }).Count
         # held by the ServiceNow check (a missing column, a value that would be cut, a mapping by label): what was not sent is
         # not marked as sent, so those rows go on the next run; reported as a failed output of this run
-        if (-not $dw.Ok -and $dw.PSObject.Properties['Held'] -and $dw.Held) { $res.Outcome = 'held'; $res.Why = [string]$dw.Reason; $res['HeldByCheck'] = $true; $res['SentSome'] = ($sent.Written + $sent.Updated) -gt 0 }
+        if (-not $dw.Ok -and $dw.PSObject.Properties['Held'] -and $dw.Held) { $res.Outcome = 'held'; $res.Why = [string]$dw.Reason; $res['HeldByCheck'] = $true; $res['SentSome'] = ($sent.Written + $sent.Updated) -gt 0
+            # held by the stop before a large change: the links to these findings wait too (Get-SIDataOutLinkWait)
+            if ($W.ContainsKey('Snow') -and $W.Snow -and $W.Snow['LargeChange']) { $res['HeldByStop'] = $true } }
         elseif (-not $dw.Ok) { $res.Outcome = 'failed'; $res.Why = [string]$dw.Reason }
         elseif ($res.Errors -gt 0) { $res.Outcome = 'partial'; $res.Why = [string]$dw.Reason }
         elseif ($dw.Reason -and $res.Outcome -ne 'whatif') { $res.Why = [string]$dw.Reason }
@@ -3725,6 +4555,27 @@ function Invoke-SIDataOutWriter {
             $na = ('{0} finding(s) were not sent: they have no known asset, and a vulnerable item without one can not be placed in ServiceNow. You see them in the web app and in the reports; they go by themselves once their asset is known' -f [long]$W['NoAsset'])
             & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $na)
             $res.Why = (@($res.Why, $na) | Where-Object { $_ }) -join ' | '
+        }
+        # which entries were replaced could not be read: said on every such run; with closed findings that wait for it the output is
+        # held in part (as with a list of machines that is not whole), never a success
+        if ($W['ReplacedUnread']) {
+            $ur = 'which entries were replaced by another could not be read in this run: {0:N0} closed finding(s) wait for it. They stay as they are at the target, and are closed on the next run that can read it' -f [long]$W['UnreadWaits']
+            & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $ur)
+            if ([long]$W['UnreadWaits'] -gt 0 -and $res.Outcome -eq 'success') { $res.Outcome = 'held'; $res['HeldByCheck'] = $true; $res['HeldInPart'] = $true }
+            if ($res['HeldInPart']) { $ur = 'held in part: ' + $ur }   # it stands first, so it opens the sentence
+            $both = $(if ($res['HeldInPart']) { @($ur, $res.Why) } else { @($res.Why, $ur) })
+            $res.Why = @($both | Where-Object { $_ }) -join ' | '
+        }
+        # a finding that waits under its old key is said on every run, never left to wait unseen
+        if ([long]$W['MovedWaits'] -gt 0) {
+            $mw = ('{0:N0} finding(s) of an entry that another one replaced wait under their old id: the new entry did not go yet, the finding is still open in SecurityInsight, the old id is still in use, or one of the two is held (a disabled account for as long as it is disabled). The reason is in u_si_reason of each row, and every run looks at them again' -f [long]$W['MovedWaits'])
+            & $Log 'INFO' ('{0}: {1}' -f $Entry.label, $mw)
+            $res.Why = (@($res.Why, $mw) | Where-Object { $_ }) -join ' | '
+        }
+        foreach ($mx in @(
+            if ([long]$W['MovedUnchecked'] -gt 0) { '{0:N0} finding(s) were sent as closed under their old id in {1} runs, and it could never be checked whether that arrived: they are sent again only in a run that can check it. Give the account SecurityInsight signs in with read access to the import table' -f [long]$W['MovedUnchecked'], $script:SIDataOutReplacedTries }
+            if ([long]$W['MovedUnknown'] -gt 0) { '{0:N0} finding(s) of an entry that another one replaced are not known here under any of its ids any more: the target is told once, and keeps them as they are' -f [long]$W['MovedUnknown'] })) {
+            & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $mx); $res.Why = (@($res.Why, $mx) | Where-Object { $_ }) -join ' | '
         }
         Write-SIDataOutCommits -W $W -State -Changes
         # #912 A BATCH THAT DID NOT END COMPLETE IS SENT AGAIN WHOLE: ServiceNow's importer never imports it, so every row this
@@ -4226,6 +5077,17 @@ function Invoke-SIDataOut {
                 continue
             }
             $doGrain = [string]$map.grain
+            # THE LINKS WAIT WITH THE FINDINGS THEY NAME. The catalog's order puts the findings before the links in every run
+            if ($doGrain -eq 'remediation_task_finding' -and -not $WhatIf) {
+                $why = Get-SIDataOutLinkWait -Entry $e -Store $Store -Outputs @($en.Outputs) -Results $results.ToArray() -Log $Log
+                if ($why) {
+                    & $Log 'INFO' ("data out  : {0} waits -- {1}" -f [string]$e.output, $why)
+                    # no HeldByCheck: it is no fault of this output, so no issue of the run
+                    $results.Add([pscustomobject]@{ Output = [string]$e.output; Connector = [string]$e.connector; Outcome = 'held'; Rows = 0; Written = 0; Updated = 0; Removed = 0; Unchanged = 0; Errors = 0; Why = $why; Target = '' })
+                    Write-SIDataOutStateRun -Store $Store -Entry $e -RunId $RunId -Outcome held -Why ('held -- {0}' -f $why) -Log $Log
+                    continue
+                }
+            }
             # THE FINDINGS ARE NOT STORED YET: the published collection has findings, the findings per CI hold none -- this
             # output would write an empty table. It is NOT a success: the last file is kept, nothing is marked "no longer
             # sent" (the last known good data stands) and the run says why -- a warning, the run goes on

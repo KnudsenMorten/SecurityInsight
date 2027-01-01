@@ -64,6 +64,8 @@ public sealed class GuardSwitches
     {
         // #1396: data getting old -- a warning only (Home, the top of the pages for Admins, the Guards page)
         "data.published.stale",
+        // a held sending to ServiceNow: it stands on the Guards page, and is reported to Invardia
+        "dataout.servicenow.large-change",
     };
 
     /// The settings the Settings page does not show: the mail switch of a check that never mails (it would change nothing).

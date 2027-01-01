@@ -1,0 +1,25 @@
+{
+  "version": "3.1.138",
+  "date": "2027-01-01",
+  "type": "fix-only",
+  "summary": "A large change in what goes to ServiceNow waits until a person has looked at it.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A large change waits for a person",
+      "text": "Before findings go to ServiceNow, SecurityInsight counts how many will be closed under an old key and how many are new. Above the limit no finding goes out until a SuperAdmin releases it on Operations > Guards."
+    },
+    {
+      "title": "The first time waits for a person",
+      "text": "When some of your machines or resources got a new key, the first sending of findings waits once, whatever the numbers are, unless none is open in ServiceNow yet. The Guards page says whom to ask before you release it."
+    },
+    {
+      "title": "Nothing is lost meanwhile",
+      "text": "ServiceNow keeps what it has while the findings wait. Machines and tasks go on as usual; the links between tasks and findings wait too, and go by themselves after the findings."
+    },
+    {
+      "title": "Waits when Microsoft Defender is busy",
+      "text": "Microsoft limits how many questions a tenant can ask Defender each minute. SecurityInsight now waits its turn for longer, so that a busy moment does not leave a collection incomplete."
+    }
+  ]
+}

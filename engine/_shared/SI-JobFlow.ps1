@@ -69,6 +69,12 @@ $script:SIJobFlow = @{
     # EvictionSettleMinutes old without an eviction event = not evicted; before that "not known yet" (held as above, at most
     # StartDecideMaxMinutes). Only asked for a failed step whose own log names no error (an evicted engine writes no run log).
     EvictionSettleMinutes      = 2
+    # AN EXECUTION THAT NEVER CAME TO LIFE: Azure can keep calling an execution "Running" although it could not create its
+    # container. A running step is asked about it from NeverAliveFirstLookMinutes after its start, at most every
+    # NeverAliveRecheckMinutes, until its container is seen to start. Said only on Azure's own event of the failed creation
+    # that is ContainerEventsLagMinutes old with nothing after it -- never on the time alone.
+    NeverAliveFirstLookMinutes = 15
+    NeverAliveRecheckMinutes   = 10
     # A RUNNING step that shows no sign of progress is REPORTED, never stopped (owner 2026-10-12: "Warn only"): no new log
     # line and no run-health record for SilentAfterMinutes -> ONE warning for that step in that run. Asked for at most
     # every ProgressCheckMinutes, and only once the step has run that long.
@@ -1361,6 +1367,69 @@ function Read-SIJobFlowContainerStartRows {
     [pscustomobject]@{ Started = $null; Pending = $true }
 }
 
+function Get-SIJobFlowNeverAliveQuery {
+    <#
+        PURE. The KQL that asks the PLATFORM whether the container of the RUNNING execution -Execution came to life: the same
+        events as Get-SIJobFlowContainerStartQuery, for an execution that has no end yet. Scheduled / Started = its replica
+        was given a place / its container started; CreateFailed = Azure's event that the container ended with
+        'ContainerCreateFailure' (seen live: the program in it never began). That event may come without a replica name: it
+        then counts only while no other execution of the job was scheduled in the window (Others). $null for a name that is
+        not an execution name (never put into the query).
+    #>
+    param([Parameter(Mandatory)][string]$Execution, [Parameter(Mandatory)][datetime]$StartedUtc, [Parameter(Mandatory)][datetime]$NowUtc)
+    if ($Execution -notmatch '^[a-z0-9][a-z0-9\-]{2,80}$') { return $null }
+    $job = $Execution -replace '-[a-z0-9]+$', ''
+    # ten minutes before the start: another execution of the job that is still coming up then is seen too
+    $a = $StartedUtc.ToUniversalTime().AddMinutes(-10).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $b = $NowUtc.ToUniversalTime().AddMinutes(5).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    ("ContainerAppSystemLogs | where TimeGenerated between (datetime($a) .. datetime($b)) " +
+     "| where ReplicaName startswith '$Execution-' or JobName == '$job' or Log has '$Execution' " +
+     "| extend Own = ReplicaName startswith '$Execution-' " +
+     "| extend Bad = (Own or isempty(ReplicaName)) and (Reason == 'ContainerCreateFailure' or Log has 'ContainerCreateFailure') " +
+     "| summarize Scheduled = countif(Own and Reason == 'AssigningReplica'), Started = countif(Own and Reason == 'ContainerStarted'), " +
+     "CreateFailed = countif(Bad), CreateFailedOwn = countif(Bad and Own), Others = countif(Reason == 'AssigningReplica' and not(Own)), " +
+     "ScheduledAt = maxif(TimeGenerated, Own and Reason == 'AssigningReplica'), CreateFailedAt = maxif(TimeGenerated, Bad), " +
+     "LastAt = maxif(TimeGenerated, Own or Bad or Log has '$Execution')")
+}
+
+function Read-SIJobFlowNeverAliveRows {
+    <# PURE. Get-SIJobFlowNeverAliveQuery's answer, read at -NowUtc:
+         $true   the execution NEVER CAME TO LIFE: its replica was scheduled, no container of it started, Azure said it could
+                 not create the container, nothing was tried after that, and the last event is at least -LagMinutes old;
+         $false  its container started: it lives;
+         $null   not known -- no events, a container that is still being fetched or started (there is no failed creation then,
+                 however long it takes), a newer try, events too young, or an answer that cannot be read. #>
+    param([AllowNull()][object[]]$Rows, [datetime]$NowUtc = [datetime]::UtcNow, [int]$LagMinutes = $script:SIJobFlow.ContainerEventsLagMinutes)
+    $r = @(@($Rows) | Where-Object { $_ })
+    if (-not $r.Count) { return $null }
+    $r = $r[0]
+    $at = { param($v) if ($v -is [datetime]) { ([datetime]$v).ToUniversalTime() } else { [datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } }
+    try {
+        if ([long]$r.Started -gt 0) { return $false }
+        if ([long]$r.Scheduled -le 0 -or [long]$r.CreateFailed -le 0) { return $null }
+        if ([long]$r.CreateFailedOwn -le 0 -and [long]$r.Others -gt 0) { return $null }   # the failure can be another execution's
+        $bad = & $at $r.CreateFailedAt; $last = & $at $r.LastAt; $placed = & $at $r.ScheduledAt
+        if ($bad -lt $placed) { return $null }                                              # a newer try is on its way
+        if ($last -lt $bad) { $last = $bad }
+        if (($NowUtc.ToUniversalTime() - $last).TotalMinutes -ge $LagMinutes) { return $true }
+    } catch { return $null }
+    $null
+}
+
+function Get-SIJobFlowNeverAliveText {
+    <# PURE. The plain words for an execution that never came to life and was stopped by the pipeline (the log, the step
+       record). THE STEP RECORD CARRIES THIS SENTENCE (RetryReason): by it a resumed runner knows that the stop of this
+       execution was the pipeline's own, not a person's (Test-SIJobFlowNeverAliveSaid). #>
+    param([Parameter(Mandatory)][string]$Execution, [int]$Minutes)
+    'Azure could not create the step''s container and still called the execution running (an Azure platform problem); the pipeline stopped it after {0} minutes (the execution that never came to life: {1})' -f $Minutes, $Execution
+}
+
+function Test-SIJobFlowNeverAliveSaid {
+    <# PURE. Does the step record say that the pipeline itself stopped THIS execution because it never came to life? #>
+    param([AllowNull()][AllowEmptyString()][string]$RetryReason, [AllowNull()][AllowEmptyString()][string]$Execution)
+    [bool]($Execution -and "$RetryReason".Contains(('never came to life: {0})' -f $Execution)))
+}
+
 function Read-SIJobFlowEvictionRows {
     <# PURE. 3.1.97: Get-SIJobFlowContainerStartQuery's answer, read at -NowUtc -> @{ Evicted; Pending }: was THIS execution's
        replica EVICTED by Azure while it ran?
@@ -1421,6 +1490,8 @@ function New-SIJobFlowStartEvidence {
         EndReason (#532): 'throttled' when the engine of THIS execution recorded END 'throttled' and nothing else, 'failed'
         when it recorded another failure, $null when no END record of it was found (yet).
         3.1.97: HasEviction / EvictionPending -- Azure evicted the execution's replica while it ran (Read-SIJobFlowEvictionRows).
+        NeverAlive($Job, $Execution, $StartedUtc, $NowUtc): a RUNNING execution whose container Azure could not create -- $true
+        (it never came to life), $false (its container started), $null (not known). Read-SIJobFlowNeverAliveRows.
         Seams (tests): -Query { param($Kql) } -> rows with Mine / Stamped; -ListBlobs { param($Prefix) } -> blob names.
         Default: Log Analytics as the job's identity (Invoke-SILogLaQuery, -WorkspaceResourceId) and the install's
         storage (Get-SIBlobList, -StorageAccount, container sistaging, prefix run-logs/).
@@ -1429,6 +1500,16 @@ function New-SIJobFlowStartEvidence {
     if (-not $Map) { $Map = Get-SIJobFlowMap }
     $engines = @{}; foreach ($k in @($Map.Jobs.Keys)) { if ($Map.Jobs[$k].Engine) { $engines[[string]$k] = [string]$Map.Jobs[$k].Engine } }
     New-SIJobFlowSeams -Fields @{ Workspace = $WorkspaceResourceId; Account = $StorageAccount; Query = $Query; ListBlobs = $ListBlobs; Engines = $engines } -Methods @{
+        NeverAlive = {
+            param($Job, $Execution, $StartedUtc, $NowUtc)
+            if (-not ($this.Query -or $this.Workspace) -or -not $StartedUtc) { return $null }
+            try {
+                $nq = Get-SIJobFlowNeverAliveQuery -Execution ([string]$Execution) -StartedUtc ([datetime]$StartedUtc) -NowUtc ([datetime]$NowUtc)
+                if (-not $nq) { return $null }
+                $nr = @(if ($this.Query) { & $this.Query $nq } else { Invoke-SILogLaQuery -WorkspaceResourceId $this.Workspace -Query $nq }) | Where-Object { $_ }
+                Read-SIJobFlowNeverAliveRows -Rows @($nr) -NowUtc ([datetime]$NowUtc)
+            } catch { $null }
+        }
         Probe = {
             # $NowUtc: when the runner asks (the platform events are settled against it); default the clock
             param($Job, $Execution, $StartedUtc, $EndedUtc, $NowUtc)
@@ -2567,6 +2648,8 @@ function Invoke-SIJobFlow {
     $overdueSaid = @{}
     # a failed step held "not known yet" (its container's start not settled): step order -> @{ Execution; EndSeenUtc; AskedUtc }
     $deciding = @{}
+    # a running step asked whether its container ever came to life: step order -> @{ Execution; AskedUtc; Lives }
+    $aliveAsked = @{}
     # si-flow-1203: a run / step much longer than usual for this install -- said once (the run: its note says it; a step:
     # its RetryReason), never stopped. The usual lengths are worked out once, from the OTHER runs read (-History).
     $longUsual = $null; $longRunSaid = $false; $longStepSaid = @{}
@@ -3057,6 +3140,11 @@ function Invoke-SIJobFlow {
                 & $Log 'WARN' ('step {0} {1}: its execution {2} had ended ({3}) -- closed by the pipeline''s wake-up check; the run goes on by the normal rules' -f $st.Order, $st.Job, $st.Execution, ([string]$row.State).ToLowerInvariant())
             }
         }
+        # the pipeline itself stopped this execution because it never came to life (below): not a stop from outside (#700)
+        # but a start that failed -- judged by the rules of one, now that Azure says it has ended
+        $notAlive = $ended -and $st.State -in @('Interrupted', 'Failed') -and [string]$st.ErrorClass -in @('stopped', 'job-failed') -and
+            (Test-SIJobFlowNeverAliveSaid -RetryReason ([string]$st.RetryReason) -Execution ([string]$st.Execution))
+        if ($notAlive) { $st.State = 'Failed'; $st.ErrorClass = 'job-failed'; $st.Error = 'Azure could not create the step''s container' }
         # A STATE THAT NOBODY CAN GIVE: the step ends as lost, and the run goes on by the normal rules of a failed step
         $lost = & $lostWhy $st ([string]$st.Execution) ($ended -or ($status -and $status -ne 'Unknown')) $pollError $(if ($jobLimits.ContainsKey([string]$st.Job)) { [int]$jobLimits[[string]$st.Job] } else { 0 })
         if ($lost) { $st.State = 'Failed'; $st.ErrorClass = 'job-lost'; $st.Error = $lost; $ended = $true }
@@ -3091,13 +3179,47 @@ function Invoke-SIJobFlow {
                     if ($OnStep) { try { & $OnStep $state $st 'Silent' } catch { } }
                 }
             }
+            # AN EXECUTION THAT NEVER CAME TO LIFE: Azure calls it running, but its own events say that it could not create the
+            # container. By that evidence only, never by the time it takes: a slow image or a long start has no such event,
+            # and "not known" changes nothing. The execution is STOPPED here and nothing else: the step is started again (or
+            # fails) only on a later pass, once Azure says that this execution has ended -- so never two beside each other.
+            $ak = [string]$st.Order
+            $asked = if ($aliveAsked.ContainsKey($ak) -and [string]$aliveAsked[$ak].Execution -eq [string]$st.Execution) { $aliveAsked[$ak] } else { $null }
+            if ($status -match '^(?i)(running|processing)$' -and $Stop -and $StartEvidence -and $StartEvidence -isnot [scriptblock] -and $StartEvidence.PSObject.Methods['NeverAlive'] -and
+                -not $lockHold.Lost -and ($tNow - $since).TotalMinutes -ge $script:SIJobFlow.NeverAliveFirstLookMinutes -and
+                (-not $asked -or (-not $asked.Lives -and ($tNow - [datetime]$asked.AskedUtc).TotalMinutes -ge $script:SIJobFlow.NeverAliveRecheckMinutes))) {
+                $asked = @{ Execution = [string]$st.Execution; AskedUtc = $tNow; Lives = $false }
+                $aliveAsked[$ak] = $asked
+                $dead = $null
+                try { $dead = $StartEvidence.NeverAlive($st.Job, $st.Execution, $since, $tNow) } catch { $dead = $null }
+                if ($dead -is [bool] -and -not $dead) { $asked.Lives = $true }
+                elseif ($dead -is [bool]) {
+                    # the engine's own records go before Azure's events: a start record or a run log of it means that it lives
+                    $own = $null
+                    try { $own = $StartEvidence.Probe($st.Job, $st.Execution, $since, $tNow, $tNow) } catch { $own = $null }
+                    if ($own -and ($own.HasStartRecord -eq $true -or $own.HasTranscript -eq $true -or $own.HasContainerStarted -eq $true)) { $asked.Lives = $true }
+                    # stopped only when the record was READ and names no start: "not known" leaves it alone, and it is asked again later
+                    elseif ($own -and $own.HasStartRecord -is [bool] -and -not $own.HasStartRecord) {
+                        $deadText = Get-SIJobFlowNeverAliveText -Execution ([string]$st.Execution) -Minutes ([int]($tNow - $since).TotalMinutes)
+                        try {
+                            $null = & $Stop $st.Job ([string]$st.Execution)
+                            # said only after the stop was taken: a stop that failed leaves the step as it is, and it is asked again later
+                            if (-not (Test-SIJobFlowNeverAliveSaid -RetryReason ([string]$st.RetryReason) -Execution ([string]$st.Execution))) {
+                                & $Log 'WARN' ('step {0} {1}: {2}' -f $st.Order, $sk, $deadText)
+                                $st.RetryReason = (@([string]$st.RetryReason, $deadText) | Where-Object { $_ }) -join ' | '
+                                & $saveNow
+                            }
+                        } catch { & $Log 'WARN' ('step {0} {1}: Azure could not create the container of its execution {2}, and that execution could not be stopped ({3}) -- nothing is started beside it; it is tried again later' -f $st.Order, $sk, $st.Execution, $_.Exception.Message) }
+                    }
+                }
+            }
         }
         # SELF-HEALING: the step's job (or the producer / a worker of its collection) was stopped at its OWN run limit --
         # the limit is raised by the update's sizing rule and the step is started again, ONCE in this run.
         # A stop Azure reports for a job at its own run limit is first recorded Interrupted (class 'stopped'): checked here too.
         # (a step held "not known yet" below was asked this on its first pass already)
         $limitAsked = [string]$st.ErrorClass -eq 'job-lost' -or ($deciding.ContainsKey([string]$st.Order) -and [string]$deciding[[string]$st.Order].Execution -eq [string]$st.Execution)
-        if ($ended -and -not $limitAsked -and $LimitHit -and $RaiseLimit -and ($st.State -in @('Failed', 'TimedOut') -or ($st.State -eq 'Interrupted' -and [string]$st.ErrorClass -eq 'stopped'))) {
+        if ($ended -and -not $limitAsked -and -not $notAlive -and $LimitHit -and $RaiseLimit -and ($st.State -in @('Failed', 'TimedOut') -or ($st.State -eq 'Interrupted' -and [string]$st.ErrorClass -eq 'stopped'))) {
             $hit = $null
             try { $hit = & $LimitHit $st.Job $st.Execution $(if ($st.StartedUtc) { ([datetime]$st.StartedUtc).ToUniversalTime() } else { $tNow }) }
             catch { & $Log 'WARN' ('step {0} {1}: whether it was stopped at its run limit could not be checked ({2})' -f $st.Order, $st.Job, $_.Exception.Message) }
@@ -3159,6 +3281,9 @@ function Invoke-SIJobFlow {
             $hasRow = if ($ev -and $ev.PSObject.Properties['HasStartRecord']) { $ev.HasStartRecord } else { $null }
             $hasLog = if ($ev -and $ev.PSObject.Properties['HasTranscript']) { $ev.HasTranscript } else { $null }
             $hasCs = if ($ev -and $ev.PSObject.Properties['HasContainerStarted']) { $ev.HasContainerStarted } else { $null }
+            # Azure's settled events said that it could not create this container, before the pipeline stopped it: a stopped
+            # execution need not get the end event that this answer otherwise waits for
+            if ($notAlive -and $hasCs -ne $true) { $hasCs = $false }
             $csWait = [bool]($ev -and $ev.PSObject.Properties['ContainerStartPending'] -and $ev.ContainerStartPending)
             $pastBound = ($evNow - $endSeen).TotalMinutes -ge $StartDecideMaxMinutes
             $cls = Get-SIJobFlowFailureClass -ErrorClass $st.ErrorClass -HasStartRecord $hasRow -HasTranscript $hasLog -DurationSeconds ($endSeen - $began).TotalSeconds `
@@ -3178,6 +3303,7 @@ function Invoke-SIJobFlow {
             if ($ended -and $cls.Class -eq 'never-started' -and $cls.Retry) {
                 $failedExec = [string]$st.Execution
                 $st.RetryReason = Get-SIJobFlowRetryText -Kind retried -Execution $failedExec
+                if ($notAlive) { $st.RetryReason = '{0} | {1}' -f $st.RetryReason, (Get-SIJobFlowNeverAliveText -Execution $failedExec -Minutes ([int]($endSeen - $began).TotalMinutes)) }
                 & $Log 'WARN' ('step {0} {1}: {2} -- {3}' -f $st.Order, $st.Job, $st.RetryReason, $cls.Why)
                 try {
                     . $startAgain $st; $ended = $false

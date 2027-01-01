@@ -622,7 +622,12 @@ public abstract class CollectionPageModel : PageModel
         if (settings is not null) { try { BulkMax = (await settings.ReadAsync(ct)).BulkMax; } catch (Exception ex) when (ex is not OperationCanceledException) { Log.LogWarning(ex, "exemption settings"); } }
         _narrowed = Narrowed(req) || ActionSource == SI.Management.Web.Actions.SelectionSources.Department;
         Bulk = SI.Management.Web.Exemptions.ExemptionBulkGuard.Check(_narrowed, Grid?.Total ?? 0, BulkMax);
+        // read only where "Apply to all N matching" is offered, so never for more rows than one action may take
+        if (Bulk.Allowed && Grid is { Total: > 0 } && Plan is not null && req.Selected.Count == 0 && ActionSource is { } source
+            && (source != SI.Management.Web.Actions.SelectionSources.Rows || SI.Management.Web.Actions.FindingRowMaps.Of(Plan.Spec.Name) is not { Aggregated: true, AllMatching: false }))
+            _shownKeys = await SI.Management.Web.Actions.FindingSelection.ShownKeysAsync(t => Views.ShownKeyHashAsync(new GridQuery(Plan.Spec, Plan.Parameters, Plan.Scope, req), t), Log, ct);
     }
+    private string? _shownKeys;
 
     private bool _narrowed;
 
@@ -650,7 +655,7 @@ public abstract class CollectionPageModel : PageModel
         var map = ActionSource == SI.Management.Web.Actions.SelectionSources.Rows ? SI.Management.Web.Actions.FindingRowMaps.Of(Plan?.Spec.Name) : null;
         return new SI.Management.Web.Actions.FindingActionBar
         {
-            Source = ActionSource, CollectionId = Current?.CollectionId, StripId = stripId, Total = Grid.Total, Narrowed = _narrowed, BulkMax = BulkMax,
+            Source = ActionSource, CollectionId = Current?.CollectionId, StripId = stripId, Total = Grid.Total, Keys = _shownKeys, Narrowed = _narrowed, BulkMax = BulkMax,
             InGetForm = true, ShowOnlySelected = true, OnlySelected = HttpContext?.Request.Query["sel"].Any(v => !string.IsNullOrWhiteSpace(v)) == true, DepartmentId = ActionDepartment, Hidden = hidden,
             Grid = Plan?.Spec.Name, Map = map is { Aggregated: true } ? map : null,
         };

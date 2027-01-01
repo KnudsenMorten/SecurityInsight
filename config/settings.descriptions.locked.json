@@ -5884,6 +5884,26 @@
       "group": "Guards (safety checks)",
       "needs": "SI_Guard_DataoutServicenowPushHeld_Enabled"
     },
+    "SI_Guard_DataoutServicenowLargeChange_Enabled": {
+      "label": "ServiceNow: large change waits",
+      "purpose": "The safety check that protects the records SecurityInsight keeps in ServiceNow: A sending of findings to ServiceNow waits, because it would change a lot there at once.",
+      "defaultText": "On",
+      "effect": "Off: no event on the Guards page and no report to Invardia when a sending to ServiceNow waits because it would change a lot. The sending itself still waits until a SuperAdmin lets it go, and the run still says so. On: the check works as described on the Guards page.",
+      "whenToChange": "Leave it on: it only tells you and Invardia, and nothing more is stopped by it. Without it a sending that waits is shown only on the run.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guards_Enabled"
+    },
+    "SI_Guard_DataoutServicenowLargeChange_Mail": {
+      "label": "ServiceNow: large change waits: mail",
+      "purpose": "This safety check never sends a mail: it is reported to Invardia, and shown on the Guards page and in the menu. This switch changes nothing and is not shown on the Settings page.",
+      "defaultText": "On (follows the check: nothing is mailed while the check is off)",
+      "effect": "Off: the event is still shown on the Guards page and kept in run health and the audit trail, but no mail is sent for it. The install-wide switch \"Mail when a safety check stops a step\" still applies to every check.",
+      "whenToChange": "Never: this check sends no mail either way.",
+      "advanced": false,
+      "group": "Guards (safety checks)",
+      "needs": "SI_Guard_DataoutServicenowLargeChange_Enabled"
+    },
     "SI_Guard_AssetPropertiesCollectionChange_Enabled": {
       "label": "Asset metadata: large change",
       "purpose": "The safety check that protects the asset metadata handed to your CMDB and vulnerability system: The full asset metadata collected from one source changed by more than the allowed share since the previous run, which looks like a broken collection rather than a real change, so the previous collection of that source was kept for the hand-off.",
@@ -7062,6 +7082,8 @@
               "SI_Guard_CmdbServicenowServiceModel_Mail",
               "SI_Guard_DataoutServicenowPushHeld_Enabled",
               "SI_Guard_DataoutServicenowPushHeld_Mail",
+              "SI_Guard_DataoutServicenowLargeChange_Enabled",
+              "SI_Guard_DataoutServicenowLargeChange_Mail",
               "SI_Guard_AssetPropertiesCollectionChange_Enabled",
               "SI_Guard_AssetPropertiesCollectionChange_Mail",
               "SI_Guard_CollectionSourceAssetDrop_Enabled",

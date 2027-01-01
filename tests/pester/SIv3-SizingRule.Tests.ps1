@@ -192,9 +192,9 @@ Describe 'the minimum, the start size and LOWERING (7 quiet runs, one step, neve
         (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band medium -Current (Cur 2 4)).To | Should -Be '4/8'
         (Get-SISizingJobDecision -JobName 'caj-si-identity' -Class heavy -Band small -Current (Cur 2 4)).Action | Should -Be 'keep'
     }
-    It '7 quiet runs that fit the step below with 2 x headroom: said, and the size stays (this version never makes a job smaller)' {
+    It '7 quiet runs that fit the step below with 2 x headroom: said, and the size stays (this job is not made smaller)' {
         $d = Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 2 4) -Runs @(New-Runs 7 0.4)
-        $d.Action | Should -Be 'keep'; $d.To | Should -Be '2/4'; $d.Line | Should -Match '1/2 would fit, but this version never makes a job smaller'
+        $d.Action | Should -Be 'keep'; $d.To | Should -Be '2/4'; $d.Line | Should -Match '1/2 would fit, but this job is not made smaller'
         (Get-SISizingJobDecision -JobName 'caj-si-heartbeat' -Class tiny -Current (Cur 2 4) -Runs @(New-Runs 6 0.4)).Action | Should -Be 'keep'
     }
     It 'a peak that needs the size (2 x peak above the step below), a failed run, or a run not measured: never lowered' {

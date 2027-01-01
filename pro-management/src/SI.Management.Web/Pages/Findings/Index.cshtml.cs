@@ -203,6 +203,7 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         var settings = HttpContext?.RequestServices.GetService<ExemptionSettings>();
         if (settings is not null) { try { BulkMax = (await settings.ReadAsync(ct)).BulkMax; } catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "exemption settings"); } }
         Bulk = ExemptionBulkGuard.Check(Narrowed, Results?.Total ?? 0, BulkMax);
+        if (Bulk.Allowed && Results is { Total: > 0 }) _shownKeys = await SI.Management.Web.Actions.FindingSelection.ShownKeysAsync(t => _q.ExportKeyHashAsync(f with { Skip = 0 }, null, t), _log, ct);
         // the note counts exactly the exempted findings THIS filter leaves out
         if (ExemptedState is { Ready: true, Include: false } v && HttpContext is not null)
         {
@@ -211,12 +212,14 @@ public sealed class IndexModel : SI.Management.Web.Columns.DataViewPageModel
         }
     }
 
+    private string? _shownKeys;
+
     /// #272: the shared action bar under the list (null = nothing listed). The page's selection form carries the filter
     /// (c, tier, sev, dom, rep, kind, q) and the ticked rows (Sel); the bar adds the source and the #264 tick.
     public SI.Management.Web.Actions.FindingActionBar? ActionBar => Results is not { Total: > 0 } r ? null : new()
     {
         Source = SI.Management.Web.Actions.SelectionSources.Findings, CollectionId = C ?? r.Rows.FirstOrDefault()?.CollectionId, StripId = "quick",
-        Total = r.Total, Narrowed = Narrowed, BulkMax = BulkMax,
+        Total = r.Total, Keys = _shownKeys, Narrowed = Narrowed, BulkMax = BulkMax,
         Hidden = new[] { (Exempted.QueryKey, ExemptedState?.Carry), (LifecycleFilter.Parameter, Lifecycle.QueryValue) }.Where(x => x.Item2 is not null).Select(x => (x.Item1, x.Item2!)).ToList(),
     };
 

@@ -356,12 +356,12 @@ INSERT sidata.Finding (CollectionId, AssetKey, AssetName, ReportName, SecurityDo
                        ExemptionId, ExemptedUntil, ExemptionRequestId,
                        RaReport, RaBucket, RaSeq, RaDedup, RaSort, RaInView, RaTraceHash, RaTraceKey, RaTraceSuffixed, RaFindingKey, RaAssetId, RaAssetTier)
 SELECT CONVERT(int, @CollectionId), NULLIF(j.AssetKey, ''), NULLIF(j.AssetName, ''), NULLIF(j.ReportName, ''), NULLIF(j.SecurityDomain, ''),
-       NULLIF(j.ConfigurationId, ''), NULLIF(j.Cve, ''), NULLIF(j.Title, ''), NULLIF(j.Severity, ''), j.Tier, j.RiskScore, j.DetailJson,
+       NULLIF(j.ConfigurationId, ''), NULLIF(j.Cve, ''), NULLIF(j.Title, ''), CASE WHEN DATALENGTH(j.SeverityWhole) <= 60 THEN NULLIF(j.Severity, '') END, j.Tier, j.RiskScore, j.DetailJson,
        j.ExemptionId, CONVERT(datetime2(0), NULLIF(j.ExemptedUntil, ''), 126), j.ExemptionRequestId,
        j.RaReport, j.RaBucket, j.RaSeq, CONVERT(binary(16), NULLIF(j.RaDedup, ''), 2), j.RaSort, j.RaInView,
        CONVERT(binary(16), NULLIF(j.RaTraceHash, ''), 2), NULLIF(j.RaTraceKey, ''), j.RaTraceSuffixed, NULLIF(j.RaFindingKey, ''), NULLIF(j.RaAssetId, ''), j.RaAssetTier
 FROM OPENJSON(@j) WITH (AssetKey nvarchar(400), AssetName nvarchar(400), ReportName nvarchar(256), SecurityDomain nvarchar(128),
-                        ConfigurationId nvarchar(256), Cve nvarchar(100), Title nvarchar(1000), Severity nvarchar(30), Tier tinyint,
+                        ConfigurationId nvarchar(256), Cve nvarchar(100), Title nvarchar(1000), Severity nvarchar(30), SeverityWhole nvarchar(max) '$.Severity', Tier tinyint,
                         RiskScore float, DetailJson nvarchar(max), ExemptionId bigint, ExemptedUntil nvarchar(40), ExemptionRequestId bigint,
                         RaReport int, RaBucket nvarchar(64), RaSeq bigint, RaDedup varchar(32), RaSort float, RaInView bit,
                         RaTraceHash varchar(32), RaTraceKey nvarchar(450), RaTraceSuffixed bit, RaFindingKey nvarchar(900), RaAssetId nvarchar(400), RaAssetTier tinyint) j;

@@ -18,6 +18,8 @@ public sealed record FindingActionBar
     public required string StripId { get; init; }
     /// How many findings the current filter matches (the "all N matching" count).
     public long Total { get; init; }
+    /// Which ones those are, in one value (<see cref="FindingSelection.KeysKey"/>; null = not read: the number alone is compared).
+    public string? Keys { get; init; }
     public bool Narrowed { get; init; }
     public int BulkMax { get; init; } = ExemptionSettings.Values.Defaults.BulkMax;
     /// The selection form is a GET form (the collection grids): the bar adds the antiforgery token its POST buttons need.

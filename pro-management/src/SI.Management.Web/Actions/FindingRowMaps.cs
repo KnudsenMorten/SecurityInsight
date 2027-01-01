@@ -64,6 +64,9 @@ public sealed record FindingRowMap(string Grid, RowMapKind Kind, string Describe
     /// The grid's parameters for the collection (and the selection's page state, e.g. the service drilled into).
     public Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? Parameters { get; init; }
     public Func<IReadOnlyDictionary<string, object?>, FindingMatch?>? FromRow { get; init; }
+    /// The machines whose findings the list counts for a row, for the choice in the address: the action takes those findings and no
+    /// others. Null = the list counts the findings of every machine the run reported, whatever its lifecycle.
+    public Func<FindingSelection, LifecycleFilter>? Lifecycle { get; init; }
     /// "Apply to all N matching" re-reads the grid with the page's filter: only where the server can rebuild exactly the
     /// rows the page showed (a time-window view -- close-loop events, connector items, what changed -- asks for a selection).
     public bool AllMatching { get; init; }
@@ -83,9 +86,12 @@ public static class FindingRowMaps
 
     private static IReadOnlyDictionary<string, object?> InCollection(ViewCollection c, FindingSelection _) => new Dictionary<string, object?> { ["CollectionId"] = c.CollectionId };
 
-    private static FindingRowMap ByAsset(string grid, string noun, GridSpec spec, Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? p = null, bool all = true, GridSpec? live = null) =>
+    private static FindingRowMap ByAsset(string grid, string noun, GridSpec spec, Func<ViewCollection, FindingSelection, IReadOnlyDictionary<string, object?>>? p = null, bool all = true, GridSpec? live = null, Func<FindingSelection, LifecycleFilter>? lifecycle = null) =>
         new(grid, RowMapKind.FromKey, $"a {noun} = every finding on that asset in this collection", noun)
-        { FromKey = k => new FindingMatch(AssetKey: k), Spec = spec, Parameters = p ?? InCollection, AllMatching = all, Live = live };
+        { FromKey = k => new FindingMatch(AssetKey: k), Spec = spec, Parameters = p ?? InCollection, AllMatching = all, Live = live, Lifecycle = lifecycle };
+
+    /// The rows are of machines in use only (no choice in the address): CollectionViewSql.BuiltOverActive.
+    private static LifecycleFilter InUse(FindingSelection _) => LifecycleFilter.Active;
 
     /// Every grid of the collection and department views, by spec name (a department-restricted spec is "name@dept").
     public static readonly IReadOnlyDictionary<string, FindingRowMap> All = new Dictionary<string, FindingRowMap>(StringComparer.OrdinalIgnoreCase)
@@ -95,11 +101,11 @@ public static class FindingRowMaps
         // #330: one issue's findings, read by exact equality when an aggregated row is resolved (no page shows it)
         ["rowsofissue"] = new("rowsofissue", RowMapKind.Findings, "a row = one finding", "finding"),
         ["rowsoffix"] = new("rowsoffix", RowMapKind.Findings, "a row = one finding", "finding"),
-        ["vulns"] = new("vulns", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the assets in this collection", "CVE")
-        { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.Vulnerabilities, Live = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
+        ["vulns"] = new("vulns", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the active assets in this collection", "CVE")
+        { Lifecycle = InUse, FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.Vulnerabilities, Live = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
         // the same rows grouped live, for an account limited to departments (the header search only)
-        ["vulnslive"] = new("vulnslive", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the assets in this collection", "CVE")
-        { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
+        ["vulnslive"] = new("vulnslive", RowMapKind.FromKey, "a CVE row = every finding of that CVE on the active assets in this collection", "CVE")
+        { Lifecycle = InUse, FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.VulnerabilitiesLive, Parameters = InCollection, AllMatching = true },
         // #290: the mail's Top critical findings -- a row = every finding of that issue (CVE / configuration) in this
         // collection; read back by key through the collection's issues (the list itself is the kept view's, so "all
         // matching" cannot be rebuilt on the server: select the rows).
@@ -107,8 +113,8 @@ public static class FindingRowMaps
         { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.IssueKeys, Parameters = InCollection, AllMatching = false },
         ["issuekeys"] = new("issuekeys", RowMapKind.FromKey, "an issue row = every finding of that CVE / configuration in this collection", "issue")
         { FromKey = k => new FindingMatch(Issue: k), Spec = CollectionViewSql.IssueKeys, Parameters = InCollection, AllMatching = true },
-        ["assets"] = ByAsset("assets", "CI", CollectionViewSql.Assets, live: CollectionViewSql.AssetsLive),
-        ["assetrisk"] = ByAsset("assetrisk", "CI", CollectionViewSql.AssetRisk, live: CollectionViewSql.AssetRiskLive),
+        ["assets"] = ByAsset("assets", "CI", CollectionViewSql.Assets, live: CollectionViewSql.AssetsLive, lifecycle: s => s.Lifecycle),
+        ["assetrisk"] = ByAsset("assetrisk", "CI", CollectionViewSql.AssetRisk, live: CollectionViewSql.AssetRiskLive, lifecycle: s => s.Lifecycle),
         // the Correlation quality drill-down: one row per CI of the collection (its correlation evidence)
         ["correlation"] = ByAsset("correlation", "CI", CorrelationViewSql.Grid),
         ["serviceassets"] = ByAsset("serviceassets", "asset", CollectionViewSql.ServiceAssets, (c, s) => new Dictionary<string, object?> { ["CollectionId"] = c.CollectionId, ["Service"] = s.Get("svc") }),
@@ -163,7 +169,7 @@ public static class FindingRowMaps
         ["cifindings"] = new("cifindings", RowMapKind.FromKey, "a CI finding row = that finding on that CI in the newest collection", "CI finding")
         { FromKey = CiFindingMatch, AllMatching = false },
         ["cisummary"] = new("cisummary", RowMapKind.CiGroup, "a summary row = that finding on every CI of its tier, severity and CMDB group in the newest collection", "finding group")
-        { AllMatching = false },
+        { AllMatching = false, Lifecycle = s => s.Lifecycle },
     };
 
     /// <summary>

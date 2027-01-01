@@ -5973,6 +5973,17 @@ either fails as before (`never-started`) and trips the guard `flow.step.start-fa
 were skipped, else skipped). The VM flow has no such failure: a launcher process that cannot start throws at once
 (`start-failed`), and any exit code is the engine's -- the VM runner gets no probe and retries nothing.
 
+**An execution that never came to life is found by Azure's own word.** Azure can go on calling an execution "Running"
+although it could not create its container. From 15 minutes after a step's start the runner therefore reads the container
+events of that execution, at most every 10 minutes and only until its container is seen to start
+(`Get-SIJobFlowNeverAliveQuery`, `Read-SIJobFlowNeverAliveRows`; the same table, with the same right, as the start check
+above). It acts only when all of this is so: the replica was given a place, no container of it started, Azure recorded
+`ContainerCreateFailure`, nothing was tried after that, the last event is 15 minutes old, and the engine itself left no
+start record and no run log. A slow image or a long start has no such event and is left alone; events that are missing or
+cannot be read mean "not known", and the step goes on as before. The runner then stops that execution, says so in the log
+and the step record, and waits until Azure says that it has ended. Only then is it judged as a failed start, by the same
+rules: started again once, or `never-started`. A stop that fails starts nothing.
+
 **A container Azure stopped while it ran is the platform's too (3.1.97; seen 2026-12-16 at five installs).** Container
 Apps can evict a running replica (its system log: the job's `BackoffLimitExceeded`, then for the replica `PodDeletion`
 and *"... has a failed container ... reason: Evicted By Legion"*). The execution then only says Failed, the engine had
@@ -6544,10 +6555,19 @@ the **image check runs this guard every 15 minutes** (it holds the updater's rig
 `Invoke-SIUpdaterSizingGuard`, its own time budget), the nightly update too. Each raise is a WARNING line, the job's mark
 `si-sizing = <cpu>/<mem>@<utc>` and an entry in `cfg.InstallState 'Sizing'` (newest first, at most 10).
 
-**Lowering**: **this version never makes a job smaller.** Seven quiet runs can be half an hour for a job of every five minutes, and
+**Lowering**: **a job is never made smaller, with one exception (below).** Seven quiet runs can be half an hour for a job of every five minutes, and
 nothing remembers that a job needed its size before. The rule still says in the job's line when 7 quiet runs (succeeded, a measured
 peak whose 2 x fits the step below, CPU peak within it) would fit one step less. When a job runs out of memory (the system log, also without the run's name, or the engine's own record of a run
 that ended Succeeded) the image check makes the next run one step larger within about 15 minutes of the run's end.
+
+**The one exception** (owner 2026-12-30: "heartbeat should not require 2 cpu, 1 should be sufficient - chg for all"): at an update
+`caj-si-heartbeat` goes from exactly 2/4 to 1/2, **once per installation** (`OnceSmaller`, `Get-SISizingOnceSmaller`). All of this must hold:
+no size set by the customer (`SI_Bootstrap_Cpu_Heartbeat` / `_Memory_Heartbeat`) and no override tag; the job has no mark `si-sizing` and the
+record `cfg.InstallState 'Sizing'` was read and has no raise of it (of the at most 40 items this job is always the first); the log was read
+(the workspace: the install record, else the updater's own setting, else `SI_WorkspaceResourceId`: `Get-SIUpdateWorkspaceId`); at least 7 runs were read and none failed or ran out of
+memory; its memory is measured over the week and its highest use is at most **75 %** of the new size. Anything that could not be read = the
+size stays, and the update's log says why ("it keeps 2 CPU / 4 GiB: ..."; no workspace known at all is said as that). The 15-minute guard never does it. The mark `si-sizing = 1/2@<utc>` remembers it: a job with a mark
+is never made smaller, so a job the guard raises again (its raise writes the mark and the record) keeps the larger size.
 
 **A figure Azure does not give is said**: one WARNING line per kind and reason with the jobs, and never "every job has the size the
 rule gives". Every update says it; the image check once in 22 hours per reason (`cfg.InstallState 'SizingUnreadSaid'`).
@@ -13031,7 +13051,11 @@ switches (12d) are stated on every run.
 
 **Sign-in.** `Install-SIUpdaterJob.ps1 -UseManagedIdentity`: the job signs in as its own identity
 `id-si-updater` (`SI_UPDATER_AUTH=ManagedIdentity`) -- no certificate in any vault, as PIM's update job; `-GrantSpnRoles`
-grants that identity Contributor on the registry and resource group and Key Vault Secrets Officer on the vault. A Pro
+grants that identity Contributor on the registry and resource group and Key Vault Secrets Officer on the vault. It also gives
+it *Role Based Access Control Administrator* on the install's resource group (`Invoke-SIUpdaterRbacRight`), only with the
+condition the approved rights list requires (row `updater.azure.RoleAssignmentWrite`; the text is built from the list by
+`Get-SILiveRightsApprovedRbacCondition`): it counts as given when it reads back with that condition, and one that reads back
+otherwise is taken away again. An assignment that is there already is never changed; the updater never writes its own. A Pro
 install also gives it a database user (read the settings, write `cfg.InstallState` and the template tables).
 
 **Schedule.** Daily at 18:30 in the local time of the install's Azure region (`-Schedule` sets a timer of your own), before
@@ -13954,6 +13978,51 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   push clears it. A key value that holds `^` is not read back (not judged). A remediation task (and its links) on an asset that is not a CI carries the asset key
   (`asset:<id>`) as `u_si_correlation_id`, on the push and in the SQL hand-off views alike, so no task row goes with a
   blank id; a CI's rows carry the CI id, as before.
+- **A large change waits for a person** (the findings output, before its first row). Two numbers are counted against how many
+  findings the target has open now (`cfg.DataOutItem`): those that will be closed because another entry replaced theirs, and
+  those that will go as new or be opened again. The limit for closing is 10 % of what is open, never under 200, and never more
+  than half of what is open from 20 closings up. The limit for new or opened again is 30 %, never under 1,000: a patch day must
+  not wait for a person, and a changed id that our history names shows in the closings as well. Above a limit the whole sending is held: no row goes,
+  the batch ends *held*, nothing is recorded as sent, and the next run counts again. A number that can not be read, and a
+  check that fails, hold it as well; machines and tasks go on as usual, the links between tasks and findings wait too (below). Not held: a sending to a target with
+  nothing open, a full resync a person asked for (the first time below excepted), and a test batch.
+  - *The first time*: as soon as our history names replaced entries for an output and something is open at the target, the
+    sending waits whatever the numbers, also when nothing would close and also in a full resync. That ends only when a sending
+    that a person let go as this first time ended complete (`cfg.InstallState` `DataOutFirstClose.<output>`).
+  - *What is counted*: only what really goes. The closings come from the functions of the sending itself, run over the findings
+    of the replaced machines on a copy of what the run knows, so what waits under its old entry is not in the number. An old
+    entry whose new one is outside the scope ends at the target as well, and counts. One that a complete batch closed already
+    and that goes again because nobody could check it does not: it changes nothing there. When the
+    sending would wait, the new or opened again findings are read a second time with the map and the widths of the columns, and
+    those that a too long value holds are taken out; when that fails, the higher number stands and the log says so. What was
+    sent earlier but could not be read to its end does not go in this run, is not counted, and holds nothing.
+  - *The links wait with the findings*: a link between a task and a finding counts as sent as soon as the import table took it,
+    and goes again only when it changes. So it goes only after the finding it names (`Get-SIDataOutLinkWait`). While the
+    findings are held by this stop no link goes, no batch is opened for them and nothing is recorded as sent; the run records the
+    output as *held* with that reason, which is no fault and no issue of the run. Every run asks the findings of the same run
+    first (the catalog's order puts them before the links), then the mark `DataOutHeld.<output>` in `cfg.InstallState`: it stays
+    until a batch of the findings ended complete, also when the release was given and that batch failed. The wait ends by itself
+    with that batch, or when the findings output is switched off or has no table. A mark that can not be read holds the links for that run.
+  - *Letting it go*: the held sending is one row of `cfg.GuardRelease` (safety check `dataout.servicenow.large-change`, connector
+    `data-out/<output>`, the numbers as its plan). A SuperAdmin releases it on *Operations > Guards (safety checks)*; that lasts
+    72 hours (other checks: 24), and the next run uses it, whatever starts that run. It covers one complete batch, for each
+    number up to what was shown and a little that goes by itself anyway: for closing 10 % of what is open (not over half, unless the page said so), for new or opened
+    again the limit for closing. The page shows these two highest numbers. The first time, and more than half, are covered
+    only when the page said so. A batch that fails keeps it, a larger one waits again. Without the web app a held sending can not be let go; the
+    web app can be installed later.
+  - *Who is told*: every run that holds says both numbers and since when, in its log, its result and on the Guards page.
+    Invardia is told until one report went out, and again when a number is more than double what was told (`cfg.InstallState`
+    `DataOutHeld.<output>`). The page and the log say to ask Invardia first; with telemetry or this check switched off nobody
+    there knows of it, and they say that a SuperAdmin of the installation looks at the numbers. The switch turns off the event
+    and the report, never the holding. No mail: the check is marked `"mail": "never"`, the *Waiting for you* mail leaves it
+    out, and a sleeping web app is not woken for it.
+  - *Seven days*: the report carries `closedLast7Days`, the findings closed for replaced entries in complete batches of the last
+    7 days (`Get-SIDataOutReplacedWeekSql`). It is counted from `cfg.ConnectorChange` and `cfg.DataOutBatch`, no table of its own.
+  - *What the count costs*: the keys that are open at the target are read 5,000 at a time into the key staging. Of the
+    findings only those are read with their document that are not among these keys and that the scope does not certainly leave
+    out (`Get-SIDataOutScopeOutSql`); the item itself decides as in the sending. It has a reader of its own, so the sending
+    starts at its first page, and it has no time limit; the log says the seconds and the rows read. The closings read the
+    findings of the replaced machines alone, 40 machines at a time, each by a seek on its id (`Select-SIDataOutOnlyCis`).
 - **The rows it would send (#845)** -- for BOTH ServiceNow outputs, test mode or live: "N rows would be sent" with the
   filter it applies, counted from stored data (the vulnerable items by the scope's indexed count; the CIs by one count of
   the CI table with the output's own filter on the CI's class -- a filter on another field is said and applied by the
@@ -14179,8 +14248,30 @@ by the parity test.
 - **(e) `u_si_contract_version`** = `1` on every batch. Rule: add only; renaming or removing a column, or changing a value's
   meaning, needs a new version.
 - **(f) re-keying.** `sidata.AssetIdHistory` (`rekey` / `merge`, PreviousId -> CurrentId): the new key's row carries
-  `u_si_replaces` = the old key while the old key is in the output's delivered state; the old key gets no row of its
-  own and leaves the state once that batch is complete. Vulnerable items: `<old CI key>|<finding>`.
+  `u_si_replaces` = the old key while the old key is in the output's delivered state. The old key gets its own row too,
+  after the new one. A CI: retired, `close`, on every run. A vulnerable item (`<old CI key>|<finding>`) the target has
+  open: `u_action` `close`, `u_state` `Closed`, `u_close_reason` `Duplicate`, and `u_si_reason` names the entry (or the
+  CI) that takes its place; it goes until it arrived in a complete batch, then its state row is marked as arrived and
+  it gets no row again: solved under the new id, only the new entry is told as fixed. The row leaves when the ledger has
+  no record of the finding any more. A key the target has closed with another reason (`Remediated`, retired) while the
+  finding is open under the new id, here and at the target, is sent as `Duplicate` once too. This holds for
+  every previous id of a CI and for a chain of them. It is closed only when the target has the new entry open (sent in
+  this run or before), or when the finding ledger was read and has it open under no id on the way from the old CI to
+  the one that is there now (it knows the finding, or the new entry is closed). A closed finding of a replaced CI
+  goes with its own close reason only when it is closed under every id on that way; else it is decided like one that
+  is not in the run. A new entry that is outside the output's scope takes the old one out of scope with it, when it
+  is so in this run or when the ledger has no id open. An id that is in use as a CI again (its keys stay in the
+  state, to be closed when it is given up), or has a finding of its own in the run, is not replaced. The same reading
+  decides whether a finding's row names an old key in `u_si_replaces`: an id that is in use again, was split, or went
+  to another CI is not named. In every other case the old key is held (the new entry is held or not in the run, a
+  disabled account, a report that did not complete, a ledger that can not be read), and the run says how many wait. A
+  finding the ledger does not know under either key is held in 5 runs and then told as no longer in the data, never
+  closed. A close whose arrival can not be checked goes 5 times, then the run says so; it goes once more in a run
+  that can look at the table. When the id history can not be read, no finding is closed in that run that the target
+  may still have open: it is held, and the run says how many wait. How many findings this can close is in the log
+  before the first row is sent. A finding sent earlier that has no state row is closed the same way, once, when the
+  item change log and the batches show that it arrived and was not closed since; the others are counted in the log.
+  Nothing is ever deleted at the target.
 - **(g) order and references.** The CI output runs before the vulnerable item output (catalogue order, golden-tested). A
   vulnerable item whose CI key is empty, or not in the CI output's delivered state, is `held` (or not sent when the
   target never had it), reason `its CI is not delivered yet`. With the CI output switched off the check is off and

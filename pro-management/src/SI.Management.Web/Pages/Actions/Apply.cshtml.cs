@@ -79,7 +79,8 @@ public sealed class ApplyModel : PageModel
         // what the person may not see is only counted: no key and no name of it goes out, in the page, the JSON answer or the results
         var refused = new List<FindingActionResult>();
         var unseen = new HashSet<string>(StringComparer.Ordinal);
-        var missing = Resolved.Missing.Select(m => m.Gone ? m : FindingActionResult.NotNamed()).ToList();
+        // somebody with a limit reads the same words for every one that he can't use
+        var missing = Resolved.Missing.Select(m => m.Gone && access.Rows is null ? m : FindingActionResult.NotNamed() with { Gone = m.Gone }).ToList();
         foreach (var t in Resolved.Targets)
         {
             if (!SI.Management.Web.Tasks.FindingThreadService.Sees(access, t)) { unseen.Add(t.Finding.FindingId); refused.Add(FindingActionResult.NotNamed()); continue; }
@@ -95,7 +96,8 @@ public sealed class ApplyModel : PageModel
         // one that may not be changed = nothing is changed for any of them (decided 29 December 2026): the ones that stopped it
         // are named with the reason, a finding the person may not see only counts. A file to download changes nothing: it
         // takes the allowed ones. A finding that is not there any more stops nothing: it is left out and told in the results.
-        var stop = missing.Where(m => !m.Gone).Concat(refused).ToList();
+        var nothingLeft = Resolved.Targets.Count == 0 && access.Rows is not null;
+        var stop = missing.Where(m => !m.Gone || nothingLeft).Concat(refused).ToList();
         if (stop.Count > 0 && !action.Downloads)
         {
             var chosen = Resolved.Targets.Count + Resolved.Missing.Count;

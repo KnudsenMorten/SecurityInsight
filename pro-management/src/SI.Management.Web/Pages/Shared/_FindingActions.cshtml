@@ -29,6 +29,7 @@
                 {
                     <label for="@id-all">All @FindingActionBar.Count(Model.Total) @(Model.Map is null ? "" : Model.Map.RowNoun + " row(s) ")matching the filter:</label>
                     <input type="hidden" name="@FindingSelection.ShownKey" value="@Model.Total" />
+                    @if (Model.Keys is not null) { <input type="hidden" name="@FindingSelection.KeysKey" value="@Model.Keys" /> }
                     <select id="@id-all" name="allAction" data-actions-all-action>
                         @foreach (var a in all) { <option value="@a.Key">@a.Label</option> }
                     </select>

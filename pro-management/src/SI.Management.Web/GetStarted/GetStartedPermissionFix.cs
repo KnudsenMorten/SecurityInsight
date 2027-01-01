@@ -169,12 +169,16 @@ public static class GetStartedPermissionFix
 
     private static string Arg(string name, string value) => " -" + name + " " + (Regex.IsMatch(value, @"^[A-Za-z0-9._/-]+$") ? value : "'" + value.Replace("'", "''") + "'");
 
+    /// Asset tagging has no identity of its own here: what it needs would go to the identity that collects, so there is no command.
+    private const string TaggingAsEngine = "the separate identity for asset tagging";
+
     /// Where a person reads a value the web app does not know.
     private static string FindText(string missing, string? clientId) => missing switch
     {
         "the identity's name" => "The identity's name: in the Azure portal, open Managed Identities and choose the one"
             + (string.IsNullOrEmpty(clientId) ? " SecurityInsight's jobs use" : " with client ID " + clientId) + ".",
         "the install's resource group" => "The resource group: it is on the Overview page of that managed identity.",
+        TaggingAsEngine => "Asset tagging ran as the identity that collects. That one only reads and must stay so: give the asset tagging job an identity of its own first.",
         "the subscription" => "The subscription: it is on the Overview page of SecurityInsight's resource group in the Azure portal.",
         "the Log Analytics workspace" => "The Log Analytics workspace: open it in the Azure portal, choose JSON View on its Overview page and copy the Resource ID.",
         _ => "The app registration's client ID: in the Entra admin center, open App registrations and choose the one SecurityInsight signs in with.",
@@ -204,12 +208,15 @@ public static class GetStartedPermissionFix
         var real = string.IsNullOrEmpty(appId) ? null : install.Identities.FirstOrDefault(i => string.Equals(i.ClientId, appId, StringComparison.OrdinalIgnoreCase));
         var name = real?.Name ?? (tagging ? install.TaggingIdentityName : install.IdentityName);
         var group = real?.ResourceGroup ?? install.ResourceGroup;
+        // -Tagging gives the right to write, and the identity that collects only reads: the two never stand in one command
+        var asEngine = tagging && name is not null && (name.Equals(EngineIdentity, StringComparison.OrdinalIgnoreCase) || name.Equals(install.IdentityName, StringComparison.OrdinalIgnoreCase));
         var appReg = install.AppRegistration && !tagging;
         var missing = new List<string>();
         if (appReg) { if (string.IsNullOrEmpty(appId) || !Guid.IsMatch(appId)) missing.Add("the app registration's client id"); }
         else
         {
-            if (name is null) missing.Add("the identity's name");
+            if (asEngine) missing.Add(TaggingAsEngine);
+            else if (name is null) missing.Add("the identity's name");
             if (group is null) missing.Add("the install's resource group");
         }
         if (install.SubscriptionId is null) missing.Add("the subscription");

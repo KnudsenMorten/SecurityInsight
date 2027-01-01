@@ -406,16 +406,17 @@ SELECT @n;
 }
 
 function Get-SIDataInsertFindingSql {
+    # (a severity longer than its column is left empty: a part of it is another word, that no list or count knows)
     @'
 SET XACT_ABORT ON;
 BEGIN TRAN;
 INSERT sidata.Finding (CollectionId, AssetKey, AssetName, ReportName, SecurityDomain, ConfigurationId, Cve, Title, Severity, Tier, RiskScore, DetailJson,
                        ExemptionId, ExemptedUntil, ExemptionRequestId)
 SELECT @CollectionId, NULLIF(j.AssetKey, ''), NULLIF(j.AssetName, ''), NULLIF(j.ReportName, ''), NULLIF(j.SecurityDomain, ''),
-       NULLIF(j.ConfigurationId, ''), NULLIF(j.Cve, ''), NULLIF(j.Title, ''), NULLIF(j.Severity, ''), j.Tier, j.RiskScore, j.DetailJson,
+       NULLIF(j.ConfigurationId, ''), NULLIF(j.Cve, ''), NULLIF(j.Title, ''), CASE WHEN DATALENGTH(j.SeverityWhole) <= 60 THEN NULLIF(j.Severity, '') END, j.Tier, j.RiskScore, j.DetailJson,
        j.ExemptionId, CONVERT(datetime2(0), NULLIF(j.ExemptedUntil, ''), 126), j.ExemptionRequestId
 FROM OPENJSON(@j) WITH (AssetKey nvarchar(400), AssetName nvarchar(400), ReportName nvarchar(256), SecurityDomain nvarchar(128),
-                        ConfigurationId nvarchar(256), Cve nvarchar(100), Title nvarchar(1000), Severity nvarchar(30), Tier tinyint,
+                        ConfigurationId nvarchar(256), Cve nvarchar(100), Title nvarchar(1000), Severity nvarchar(30), SeverityWhole nvarchar(max) '$.Severity', Tier tinyint,
                         RiskScore float, DetailJson nvarchar(max), ExemptionId bigint, ExemptedUntil nvarchar(40), ExemptionRequestId bigint) j;
 DECLARE @n int = @@ROWCOUNT;
 COMMIT;
@@ -3617,8 +3618,9 @@ COMMIT;
 }
 
 # A TEXT THAT IS LONGER THAN ITS COLUMN. The insert statements read their rows with OPENJSON ... WITH (Name nvarchar(n)): a text
-# of more than n characters is CUT there after n, without an error. The row is stored, so the load goes on; what is not stored whole is
-# counted per column (never the value) and said, and a report whose KEYS are among them can't be compared with its last result.
+# of more than n characters is CUT there after n, without an error (a finding's severity is left empty).
+# The row is stored, so the load goes on; what is not stored whole is counted per column (never the value) and said, and a
+# report whose KEYS are among them can't be compared with its last result.
 # The keys: what the lifecycle, the connectors and the exemptions know a finding by.
 $script:SIDataKeyColumns = @('AssetKey', 'RaAssetId', 'RaFindingKey', 'ConfigurationId', 'Cve', 'ReportName')
 $script:SIDataTooLongRx = @{}

@@ -99,7 +99,7 @@ public static partial class AuditRedaction
         "reason", "Recipients", "recommendation", "ReleaseId", "Remind", "rep", "Report", "Reports", "RequestId", "Return",
         "ReturnTo", "returnUrl", "ReviewAction", "reviewed", "risk", "Role", "rollback", "rows[].Company", "rows[].Name",
         "rows[].Person", "rows[].Remove", "rule", "ruleId", "RuleKey", "run", "S", "scope", "ScopeDomains", "ScopeKinds",
-        "ScopeTiers", "Sections", "sel", "Selected", "set", "sev", "Severities", "Severity", "shared", "show", "shown", "signInId",
+        "ScopeTiers", "Sections", "sel", "Selected", "set", "sev", "Severities", "Severity", "shared", "show", "shown", "shownkeys", "signInId",
         "size", "SmtpPort", "SmtpServer", "SmtpUser", "SmtpUseSsl", "sort", "sortOrder", "source", "src", "Stage",
         "StageRunIfPreviousFailed", "StartTime", "state", "status", "Step", "StepEnabled", "StepKind", "StepOnFailure", "StepSequence", "StepTimeout",
         "StepWithPrevious", "StrictReason", "subcategory", "SwitchOn", "SwitchOutput", "SwitchOutputs", "SwitchTo", "tab",

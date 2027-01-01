@@ -175,6 +175,7 @@ END;
 """;
     public const string LastRealSuperAdminMessage = "the SuperAdmin that would be left can't be counted: a group with nobody in it, a group SecurityInsight could not read in the last two hours, or an account that was deleted or switched off in Entra. Make a person who can sign in SuperAdmin first. If you just did, wait until SecurityInsight has read the names from Entra again";
     public const string GoneMessage = "somebody removed this person or group from the Access page since you opened it -- nothing was written; to give access again, add them as new";
+    public const string StoredMessage = "exactly this is already stored, so nothing was written again (it was saved since you opened the page) -- open it again to see it";
     public const string BusyMessage = "somebody else is changing the access at this moment -- nothing was written; try again in a few seconds";
 
     public const string WriteSql = """
@@ -206,18 +207,22 @@ END;
 DECLARE @decided bit = 1;
 IF OBJECT_ID(N'cfg.AccessCarriedOver') IS NOT NULL
     SET @decided = CASE WHEN (SELECT COUNT(*) FROM cfg.AccessCarriedOver WHERE PrincipalId = @PrincipalId AND Role IN (N'Reader', N'Admin', N'SuperAdmin')) = 3 THEN 1 ELSE 0 END;
-IF @cur = @Expected AND @decided = 1 AND COALESCE(@oldFwd, N'') = COALESCE(@ForwardTo, N'') AND (@hasMail = 0 OR @AccountMail IS NULL OR @AccountMail = COALESCE(@oldMail, N''))
+DECLARE @asSent bit = 0;
+IF @cur IS NOT NULL AND @decided = 1 AND COALESCE(@oldFwd, N'') = COALESCE(@ForwardTo, N'') AND (@hasMail = 0 OR @AccountMail IS NULL OR @AccountMail = COALESCE(@oldMail, N''))
    AND EXISTS (SELECT 1 FROM cfg.AccessAssignment WHERE PrincipalId = @PrincipalId AND PrincipalType = @PrincipalType AND Role = @Role
        AND DisplayName = @DisplayName COLLATE Latin1_General_BIN2 AND COALESCE(ScopeJson, N'') = COALESCE(@ScopeJson, N'') COLLATE Latin1_General_BIN2)
+    SET @asSent = 1;
+IF @cur = @Expected AND @asSent = 1
 BEGIN
     COMMIT;
     SELECT N'Same' AS Outcome;
     RETURN;
 END;
+-- changed since the page was opened, and exactly what is sent now is stored: the button was pressed twice, or the first answer got lost
 IF (@Expected IS NULL AND @cur IS NOT NULL) OR (@Expected IS NOT NULL AND (@cur IS NULL OR @cur <> @Expected))
 BEGIN
     COMMIT;
-    SELECT N'Stale' AS Outcome;
+    SELECT CASE WHEN @asSent = 1 THEN N'Stored' ELSE N'Stale' END AS Outcome;
     RETURN;
 END;
 DECLARE @supersBefore int = (SELECT COUNT(*) FROM cfg.AccessAssignment WHERE Role = N'SuperAdmin');
@@ -597,6 +602,7 @@ IF OBJECT_ID(N'sidata.DirectoryGroupLoad') IS NOT NULL
     {
         "Saved" => new WriteResult(WriteStatus.Saved, saved),
         "Stale" => new WriteResult(WriteStatus.Stale, "the assignment changed since you opened the page -- nothing was written; open it again"),
+        "Stored" => new WriteResult(WriteStatus.Stale, StoredMessage),
         "Gone" => new WriteResult(WriteStatus.Stale, GoneMessage),
         "Busy" => new WriteResult(WriteStatus.Stale, BusyMessage),
         "Missing" => new WriteResult(WriteStatus.Refused, MissingTableMessage),

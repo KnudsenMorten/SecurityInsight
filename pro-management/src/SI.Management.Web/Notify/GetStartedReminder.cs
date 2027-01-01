@@ -54,9 +54,9 @@ public static class GetStartedReminderPlan
 
     private static string Count(int n, string what) => n.ToString(CultureInfo.InvariantCulture) + " " + what + (n == 1 ? "" : "s");
 
-    /// The decisions that wait (the menu's blocking items); none when not given.
+    /// The decisions that wait (the menu's blocking items), without a held sending to ServiceNow: that one is on the pages only. None when not given.
     private static IReadOnlyList<SI.Management.Web.Navigation.BlockingItem> Waiting(SI.Management.Web.Navigation.BlockingSummary? w) =>
-        w?.Items.Where(i => i.Count > 0).ToList() ?? (IReadOnlyList<SI.Management.Web.Navigation.BlockingItem>)Array.Empty<SI.Management.Web.Navigation.BlockingItem>();
+        w?.Items.Where(i => i.Count > 0 && i.Kind != SI.Management.Web.Navigation.SqlBlockingItemSource.InvardiaFirst).ToList() ?? (IReadOnlyList<SI.Management.Web.Navigation.BlockingItem>)Array.Empty<SI.Management.Web.Navigation.BlockingItem>();
 
     public static Plan Decide(GetStartedResult gs, IReadOnlyList<SettingRow> rows, NotificationPrefs prefs, bool enabled, int hourUtc, DateTime nowUtc,
         SI.Management.Web.Navigation.BlockingSummary? waiting = null)

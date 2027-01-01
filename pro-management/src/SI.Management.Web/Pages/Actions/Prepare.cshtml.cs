@@ -61,18 +61,17 @@ public sealed class PrepareModel : PageModel
     [NotAudited("counts the findings a selection stands for; nothing is written")]
     public async Task<IActionResult> OnPostCountAsync(CancellationToken ct)
     {
-        var action = _registry.Find(Request.Form["action"].ToString());
+        var action = _registry.Find(Request.Form["all"] == "1" && Request.Form["allAction"].ToString() is { Length: > 0 } a ? a : Request.Form["action"].ToString());
         if (action is null || !await _registry.MayUseAsync(action, User, ct)) return new JsonResult(new { ok = false, message = "Choose an action you may use." });
-        var sel = FindingSelection.From(Request.Form);
-        // "all matching" is counted by Apply itself (its guard records a refusal) -- the preview is for a selection only
-        if (sel.All) return new JsonResult(new { ok = true, rows = (long?)null, findings = (long?)null, refused = 0, message = (string?)null });
+        // "all matching" too: how many findings its rows stand for is read before the button is pressed (Apply records a refusal)
+        var sel = FindingSelection.From(Request.Form) with { CountOnly = true };
         // #330: a count that fails ANSWERS (ok = false, the reason) -- the dialog shows it instead of "counting..." forever
         try
         {
             var r = await _resolver.ResolveAsync(User, sel, action, ct);
             var summary = r.Error is null ? SelectionSummary.Of(r.Targets.Select(t => t.Finding).ToList(), r.Rows, r.RowNoun) : null;
             object? preview = null;
-            if (summary is not null && r.Targets.Count > 0 && action is IFindingActionPreview p) preview = await p.PreviewAsync(User, r.Targets, sel.DepartmentContext, ct);
+            if (!sel.All && summary is not null && r.Targets.Count > 0 && action is IFindingActionPreview p) preview = await p.PreviewAsync(User, r.Targets, sel.DepartmentContext, ct);
             return new JsonResult(new
             {
                 ok = r.Error is null,

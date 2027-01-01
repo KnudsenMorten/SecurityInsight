@@ -157,6 +157,7 @@ function Grant-SIUpdaterJobRole {
     }
 }
 $script:SIUpdaterGrantsFailed = New-Object System.Collections.Generic.List[string]
+$script:SIUpdaterRbacSay = ''; $script:SIUpdaterRbacOpen = ''   # what Invoke-SIUpdaterRbacRight could not do, and one it could not take away
 
 function Invoke-SIUpdaterSqlSizeRight {
     <# 3.1.131: the updater's right to change the size of the install's own database. Contributor on the resource group covers it, so
@@ -177,6 +178,72 @@ function Invoke-SIUpdaterSqlSizeRight {
     $r = Grant-SISqlSizeRight -Arm $Arm -PrincipalId $ObjectId -SubscriptionId $sub -ResourceGroup $ResourceGroupName -Server $ProSqlServer -Database $ProSqlDatabase
     if ($r.State -in 'FAILED', 'NO-READ') { Write-Warning $r.Line; $script:SIUpdaterGrantsFailed.Add('the size of the Pro database') }
     $r.Line
+}
+
+function Invoke-SIUpdaterRbacRight {
+    <# The updater's right to GIVE SecurityInsight's own identities their roles: Role Based Access Control Administrator on the
+       install's resource group and nowhere else, ONLY with the condition the approved rights list requires (row
+       updater.azure.RoleAssignmentWrite; the text comes from that list, never from here). Given by the person who installs --
+       the updater never writes its own condition. No text, or a text that does not pass SecurityInsight's own check = not given.
+       One that is there is never changed. It counts as given only when it reads back with exactly that condition; one that reads
+       back otherwise is taken away again (only the one made here, by its own id). Returns its line. A failure is kept apart from the
+       other rights ($script:SIUpdaterRbacSay): the updates run without this one, and nobody may add it by hand in the portal, where it
+       would come without its limit. -Arm / -Sleep / -RightsList: test seams. #>
+    param([Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$RgId, [scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, $RightsList)
+    $label = 'Role Based Access Control Administrator on {0}' -f ($RgId.TrimEnd('/') -split '/')[-1]
+    $script:SIUpdaterRbacSay = ''; $script:SIUpdaterRbacOpen = ''
+    $bad = { param($Why) $l = '{0}: {1}' -f $label, $Why; Write-Warning $l; $script:SIUpdaterRbacSay = '{0}. The updates run without it; a right an update cannot give is then said as a support step. Do not add this right by hand: it needs a limit that only this command or SecurityInsight support gives it.' -f $l; $l }
+    if (-not $Arm) {
+        $Arm = { param($Method, $Path, $Body)
+            switch ($Method) {
+                'LIST'  { Invoke-SIArm -Method GET -Path $Path -ApiVersion '2022-04-01' -List }
+                'GET'   { Invoke-SIArm -Method GET -Path $Path -ApiVersion '2022-04-01' -AllowNotFound }
+                default { Invoke-SIArm -Method $Method -Path $Path -ApiVersion '2022-04-01' -Body $Body }
+            } }
+    }
+    $row = $null; $cond = ''; $roleId = ''; $allowed = @()
+    try {
+        foreach ($lib in @('SI-LiveRights.ps1', 'Get-SILiveRightsApprovedRbacCondition'), @('SI-RightRemoval.ps1', 'Read-SIRightsList')) { if (-not (Get-Command -Name $lib[1] -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '_shared', $lib[0])) } }
+        $list = if ($null -ne $RightsList) { $RightsList } else { Read-SIRightsList }
+        $row = @(@($list.identities) | Where-Object { $_ -and "$($_.role)" -eq 'updater' } | ForEach-Object { $_.rights } | Where-Object { $_ -and "$($_.id)" -eq 'updater.azure.RoleAssignmentWrite' })[0]
+        $cond = if ($row) { [string](Get-SILiveRightsApprovedRbacCondition -Row $row) } else { '' }
+        $roleId = if ($row) { "$($row.roleDefinitionId)".Trim().ToLowerInvariant() } else { '' }
+        $allowed = @(if ($row) { Get-SILiveRightsAllowedRbacRoleIds -Row $row })
+        if ($cond -and -not (Test-SILiveRightsRbacCondition -Condition $cond -AllowedRoleIds $allowed).Ok) { $cond = '' }
+    } catch { $cond = '' }
+    if (-not $cond -or -not $roleId) { return (& $bad 'not given, because this copy of SecurityInsight does not say which roles it is limited to') }
+    $rg = $RgId.TrimEnd('/'); $same = { param($c) ("$c" -replace '\s+', '') -ceq ($cond -replace '\s+', '') }
+    $at = { @(& $Arm 'LIST' ("{0}/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '{1}'" -f $rg, $ObjectId) $null) |
+            Where-Object { $_ -and "$($_.properties.principalId)" -ieq $ObjectId -and ("$($_.properties.scope)").TrimEnd('/') -ieq $rg -and ("$($_.properties.roleDefinitionId)" -split '/')[-1] -ieq $roleId } }
+    try {
+        $have = @(& $at)
+        if ($have.Count) {
+            $off = @($have | Where-Object { -not (Test-SILiveRightsRbacCondition -Condition "$($_.properties.condition)" -AllowedRoleIds $allowed).Ok })
+            if (-not $off.Count) { return ('{0}: present' -f $label) }
+            $free = @($off | Where-Object { -not "$($_.properties.condition)".Trim() })
+            if ($free.Count) { $script:SIUpdaterRbacOpen = "$($free[0].id)"; return (& $bad 'it is there WITHOUT any limit. Nothing was changed') }
+            return (& $bad ('it is there with another limit than SecurityInsight asks for. Nothing was changed: SecurityInsight support puts it right ({0})' -f "$($off[0].id)"))
+        }
+        $id = '{0}/providers/Microsoft.Authorization/roleAssignments/{1}' -f $rg, [guid]::NewGuid().ToString()
+        $said = ''
+        try { $null = & $Arm 'PUT' $id @{ properties = @{ roleDefinitionId = ('{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f ($rg -replace '(?i)/resourceGroups/.*$', ''), $roleId); principalId = $ObjectId; principalType = 'ServicePrincipal'; condition = $cond; conditionVersion = '2.0' } } }
+        catch { $said = "$($_.Exception.Message)" }
+        # also after an error: Azure can have made it before its answer was lost (a plain refusal is looked at once)
+        $got = $null; $pauses = if ($said -match '(?i)AuthorizationFailed|Forbidden|\b403\b') { @(0) } else { @(0, 5, 10, 20) }
+        foreach ($pause in $pauses) { if ($pause) { & $Sleep $pause }; try { $got = & $Arm 'GET' $id $null } catch { $got = $null }; if ($got -and $got.properties) { break } }
+        if (-not $got -or -not $got.properties) {
+            if ($said) { return (& $bad ('not given: {0}' -f $said)) }
+            return (& $bad ('Azure took it, but it does not read back yet, so its limit is not checked. Run this again to check it ({0})' -f $id))
+        }
+        if ((& $same $got.properties.condition) -and "$($got.properties.conditionVersion)" -eq '2.0') { return ('{0}: granted, limited to {1} roles, and read back' -f $label, $allowed.Count) }
+        try {
+            $null = & $Arm 'DELETE' $id $null; $left = $true
+            foreach ($pause in 0, 5, 10, 20) { if ($pause) { & $Sleep $pause }; try { $left = & $Arm 'GET' $id $null } catch { $left = $true }; if (-not $left) { break } }
+            if ($left) { throw 'it still reads back, or that could not be read' }
+        }
+        catch { $script:SIUpdaterRbacOpen = $id; return (& $bad ('it reads back WITHOUT its limit and could not be taken away again ({0})' -f $_.Exception.Message)) }
+        & $bad 'it did not read back with its limit, and was taken away again'
+    } catch { & $bad ('not given: {0}' -f $_.Exception.Message) }
 }
 
 function Invoke-SIUpdaterDirectoryRead {
@@ -338,6 +405,7 @@ if ($GrantSpnRoles -and $UseManagedIdentity) {
     foreach ($ra in @(@('Contributor', [string]$acr.id), @('Contributor', $rgId), @('Key Vault Secrets Officer', [string]$kv.id), @('Key Vault Crypto Officer', [string]$kv.id))) {
         $null = Grant-SIUpdaterJobRole -ObjectId ([string]$uami.PrincipalId) -Role $ra[0] -Scope $ra[1]
     }
+    Info ("{0}: {1}" -f $IdentityName, (Invoke-SIUpdaterRbacRight -ObjectId ([string]$uami.PrincipalId) -RgId $rgId))
     if ($ProSqlServer -and $ProSqlDatabase) { Info ("{0}: {1}" -f $IdentityName, (Invoke-SIUpdaterSqlSizeRight -ObjectId ([string]$uami.PrincipalId))) }
     if (-not $script:SIUpdaterGrantsFailed.Count) { Info "$IdentityName`: Contributor on the registry and the resource group, Key Vault Secrets Officer and Key Vault Crypto Officer on $KeyVaultName" }
     else { Info ("{0}: NOT every right could be given -- missing: {1}" -f $IdentityName, ($script:SIUpdaterGrantsFailed.ToArray() -join '; ')) }
@@ -528,6 +596,8 @@ if ($ProSqlServer -and $ProSqlDatabase) {
 Info ("{0} runs '{1}' UTC{3}; start it now from the Azure portal (Container Apps job {0} in resource group {2} -> Run now)" -f $JobName, $Schedule, $ResourceGroupName, $(if ($nightly) { ' = daily at ' + (Get-SINightlyScheduleText -Zone $nightly.Zone -Known $nightly.Known -At $nightly.UpdaterAt) } else { '' }))
 # The job is there, but an updater whose identity lacks a right fails at night: said, with what is missing, and the run
 # ends in an error (safe to run again once someone who may assign roles there has made the grants).
+if ($script:SIUpdaterRbacSay) { Write-Host $script:SIUpdaterRbacSay -ForegroundColor Yellow }
+if ($script:SIUpdaterRbacOpen) { throw ('The updater identity {0} has the right to give roles without its limit. Everything else is done. Remove this role assignment now (resource group {1} > Access control (IAM) > Role assignments): {2}' -f $IdentityName, $ResourceGroupName, $script:SIUpdaterRbacOpen) }
 if ($script:SIUpdaterGrantsFailed.Count) {
     $missingRights = @($script:SIUpdaterGrantsFailed.ToArray() | Select-Object -Unique)
     throw ("The updater job {0} is installed, but {1} right(s) could not be given to its identity {2}: {3}. Until they are given the updater cannot update this install. Someone who may assign roles in resource group {4} grants them (Azure portal: the scope > Access control (IAM) > Add role assignment > the role > Managed identity > {2}), or runs this command again." -f $JobName, $missingRights.Count, $IdentityName, ($missingRights -join '; '), $ResourceGroupName)

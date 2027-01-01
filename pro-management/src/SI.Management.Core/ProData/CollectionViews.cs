@@ -215,6 +215,8 @@ public interface ICollectionViews
     /// #1418 (a)(b) the keys of every row an export of <paramref name="query"/> reads (<see cref="GridSql.KeyHash"/>), read at its
     /// start and its end on the live path. Null = this reader cannot say (a fake): that export keeps its count and doubled-key checks.
     Task<ExportKeyHash?> ExportKeyHashAsync(GridQuery query, CancellationToken ct) => Task.FromResult<ExportKeyHash?>(null);
+    /// The keys of every row a list matches, in one value, as the list was shown (kept as long as its page is).
+    Task<ExportKeyHash?> ShownKeyHashAsync(GridQuery query, CancellationToken ct) => ExportKeyHashAsync(query, ct);
     /// #1372 every row of a small list a page offers as its choices (the task reports' dimension values): read like an export,
     /// but a caching reader keeps it like any grid of its spec (long for an immutable one, briefly otherwise).
     Task<QueryResult<GridPage>> ChoicesAsync(GridQuery query, CancellationToken ct) => ExportAsync(query, ct);

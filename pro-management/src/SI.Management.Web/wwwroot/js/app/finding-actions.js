@@ -116,11 +116,12 @@ export function initFindingActions(bar) {
   var COUNT_TIMEOUT_MS = 30000;
   var counting = 0;
 
-  function countFindings(key, dlg, scope, title) {
+  function countFindings(key, dlg, scope, title, all) {
     var ticket = ++counting;
     var data = new FormData();
     data.append("action", key);
     selectionFields(form, data);
+    if (all) { data.append("all", "1"); }
     var ctl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = setTimeout(function () { if (ctl) { ctl.abort(); } }, COUNT_TIMEOUT_MS);
     function fail(why) {
@@ -145,7 +146,7 @@ export function initFindingActions(bar) {
         }
         if (res.title) { title.textContent = res.title; }
         var parts = [];
-        if (res.rows != null) { parts.push(res.message); } else if (res.findings != null) { parts.push(formatNumber(res.findings) + " selected finding(s)."); }
+        if (res.rows != null) { parts.push(res.message); } else if (res.findings != null) { parts.push(all ? "Every finding matching the filter: " + formatNumber(res.findings) + "." : formatNumber(res.findings) + " selected finding(s)."); }
         if (res.refused > 0) { parts.push(formatNumber(res.refused) + " of the selected row(s) stand for no finding you may act on."); }
         scope.className = "notice";
         scope.textContent = parts.join(" ");
@@ -212,14 +213,12 @@ export function initFindingActions(bar) {
     title.textContent = title.getAttribute("data-label") || title.textContent;
     applyPreview(dlg, null);
     if (allMatching) {
-      // "all matching" is resolved (and guarded) by Apply itself
-      scope.textContent = noun
-        ? "Every " + noun + " row matching the filter: " + formatNumber(n) + " -- each stands for its findings."
-        : "Every finding matching the filter: " + formatNumber(n) + ".";
+      // read again by Apply; here only counted, so the person knows how many findings the rows stand for
+      scope.textContent = "Every " + (noun ? noun + " row" : "finding") + " matching the filter: " + formatNumber(n) + " -- reading what they stand for...";
     } else {
       scope.textContent = formatNumber(n) + " " + (noun ? noun + " row(s)" : "finding(s)") + " selected -- reading what they stand for...";
-      countFindings(key, dlg, scope, title);
     }
+    countFindings(key, dlg, scope, title, allMatching);
     dform.dataset.all = allMatching ? "1" : "0";
     dlg.showModal();
     var first = dform.querySelector("input:not([type=hidden]), select, textarea");

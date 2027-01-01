@@ -1057,8 +1057,8 @@ if ($script:RAScaleRole -eq 'worker') {
     elseif ($__soDfc -and [string]$__soDfc['State'] -eq 'failed') { $script:RADfcSetFailed = [string]$__soDfc['Error'] }
     # #1275 stage 2: the run's attack-path graph, loaded by the producer before any worker started
     $__soGps = $script:RAScaleManifest['GraphStage']
-    if ($__soGps -and [string]$__soGps['State'] -eq 'loaded') { $script:RAGpsSet = @{ RunKey = [string]$script:RAScaleManifest['RunKey']; RunNo = [int]$__soGps['RunNo']; Nodes = [long]$__soGps['Nodes']; Edges = [long]$__soGps['Edges'] } }
-    elseif ($__soGps -and [string]$__soGps['State'] -eq 'failed') { $script:RAGpsSetFailed = [string]$__soGps['Error'] }
+    # (used only when this worker has the same version of the map as the producer)
+    Set-RAGpsWorkerMap -RunKey ([string]$script:RAScaleManifest['RunKey']) -Stage $__soGps
     $__soLockPath = Get-RAScaleOutPath -Engine ([string]$script:RAScaleManifest['Engine']) -RunId $script:RAScaleRunId -Kind lock
     $global:SI_RA_ScaleOutLockPath = $__soLockPath   # the entry point keeps this worker's bucket counts under the same lock
     $script:RAScaleLockPath = $__soLockPath
@@ -4501,7 +4501,7 @@ function Invoke-RAScaleOutProducerPass {
     if (Test-RAGraphStageNeeded -Queries $queries) {
         try {
             $gset = Sync-RAGraphStage -Stream $script:RAStream
-            $gps = @{ State = 'loaded'; Error = ''; RunNo = [int]$gset.RunNo; Nodes = [long]$gset.Nodes; Edges = [long]$gset.Edges }
+            $gps = @{ State = 'loaded'; Error = ''; RunNo = [int]$gset.RunNo; Nodes = [long]$gset.Nodes; Edges = [long]$gset.Edges; Shape = (Get-RAGpsMapVersion) }
         } catch {
             $gps = @{ State = 'failed'; Error = [string]$_.Exception.Message; RunNo = 0; Nodes = 0L; Edges = 0L }
         }

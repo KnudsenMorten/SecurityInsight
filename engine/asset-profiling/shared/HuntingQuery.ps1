@@ -289,10 +289,12 @@ function Invoke-SIHuntingGraphRequest {
     <#
         #882 (A3): ONE Defender hunting request (Microsoft Graph runHuntingQuery), retried: 429 / 5xx / no answer up to
         -MaxAttempts times with the wait Microsoft asks for (Retry-After, else 2, 4, 8 ... s); an expired token (401) renewed
-        once and asked again. Returns @{ Ok; Rows; Error }. Never throws. Seams: -Send { param($Token, $Query) } (throws like
+        once and asked again. BUSY (429): the limit is for the whole tenant (45 questions a minute) and other parts and products
+        use it too, so it is waited out by TIME, not by a number of tries: up to -BusySeconds for one question, and up to
+        -BusySecondsAll for all questions of this process; past either, the number of tries decides, as for the others. Returns @{ Ok; Rows; Error }. Never throws. Seams: -Send { param($Token, $Query) } (throws like
         Invoke-RestMethod), -Token { param([bool]$Force) }, -Sleep.
     #>
-    param([Parameter(Mandatory)][string]$Query, [int]$MaxAttempts = 6, [scriptblock]$Send, [scriptblock]$Token, [scriptblock]$Sleep)
+    param([Parameter(Mandatory)][string]$Query, [int]$MaxAttempts = 6, [scriptblock]$Send, [scriptblock]$Token, [scriptblock]$Sleep, [int]$BusySeconds = 600, [int]$BusySecondsAll = 1800)
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
     if (-not $Token) { $Token = { param([bool]$Force) if ($Force) { Get-SIGraphToken -Resource Graph -ForceRefresh } else { Get-SIGraphToken -Resource Graph } } }
     if (-not $Send) {
@@ -300,7 +302,7 @@ function Invoke-SIHuntingGraphRequest {
             Invoke-RestMethod -TimeoutSec 900 -Method Post -Uri 'https://graph.microsoft.com/beta/security/runHuntingQuery' -Headers @{ Authorization = ('Bearer ' + $Tk) } `
                 -ContentType 'application/json; charset=utf-8' -Body (New-SIGraphJsonBody -Object @{ Query = $Q } -Depth 5) -ErrorAction Stop }
     }
-    $renewed = $false; $attempt = 0; $last = ''
+    $renewed = $false; $attempt = 0; $last = ''; $busy = 0; $busyTries = 0
     while ($attempt -lt $MaxAttempts) {
         $attempt++
         $tk = $null
@@ -321,9 +323,19 @@ function Invoke-SIHuntingGraphRequest {
             $last = ('HTTP {0} {1}' -f $status, $msg).Trim()
             if ($status -eq 401 -and -not $renewed) { $renewed = $true; $attempt--; try { $null = & $Token $true } catch { }; continue }
             if (-not (($status -in 429, 500, 502, 503, 504) -or $status -eq 0)) { break }
-            if ($attempt -ge $MaxAttempts) { break }
             $d = $null
             if (Get-Command -Name Get-SIRetryAfterSeconds -ErrorAction SilentlyContinue) { try { $d = Get-SIRetryAfterSeconds -ErrorRecord $err } catch { $d = $null } }
+            if ($status -eq 429) {
+                # the longer of the header and the seconds the answer names in its text; at least 5, so that a wait of 0 never asks without a pause
+                $w = [Math]::Max(5, [int]$(if ($null -ne $d) { $d } else { [Math]::Min(60, [Math]::Pow(2, $busyTries + 1)) }))
+                if ($msg -match 'again in (\d{1,4}) second') { $w = [Math]::Max($w, [int]$Matches[1] + 1) }
+                if (($busy + $w) -le $BusySeconds -and ([int]$global:SI_HuntingBusyWaited + $w) -le $BusySecondsAll) {
+                    $attempt--; $busyTries++; $busy += $w; $global:SI_HuntingBusyWaited = [int]$global:SI_HuntingBusyWaited + $w
+                    Write-Information -InformationAction Continue -MessageData ('  [INFO] Defender is busy for this tenant (HTTP 429): asked again in {0} s (this question has waited {1} s)' -f $w, $busy)
+                    & $Sleep $w; continue
+                }
+            }
+            if ($attempt -ge $MaxAttempts) { break }
             if ($null -eq $d) { $d = [int][Math]::Min(60, [Math]::Pow(2, $attempt)) }
             & $Sleep $d
         }

@@ -604,7 +604,7 @@ WHERE s.CollectionId = TRY_CONVERT(int, @CollectionId);
 """;
 
     /// <summary>
-    /// The same rows grouped LIVE from the findings -- ONLY for an account limited to departments (the header search): the
+    /// The same rows (of active CIs only, as the data sync writes them) grouped LIVE from the findings -- ONLY for an account limited to departments (the header search): the
     /// pre-computed rows span every department, and a department-limited read restricts the finding rows themselves
     /// (<see cref="DepartmentScope.Restrict(GridSpec, RowVisibility)"/>). Never what the Vulnerabilities page reads.
     /// </summary>
@@ -616,7 +616,7 @@ v AS (
            COUNT_BIG(DISTINCT f.AssetKey) AS Assets, COUNT_BIG(*) AS Findings, MAX(f.RiskScore) AS MaxRisk, SUM(f.RiskScore) AS TotalRisk,
            MIN(f.Tier) AS BestTier, SUM(CASE WHEN f.Tier = 0 THEN 1 ELSE 0 END) AS Tier0Findings
     FROM sidata.Finding AS f
-    WHERE {ThisCollection} AND f.Cve IS NOT NULL
+    WHERE {ThisCollection} AND f.Cve IS NOT NULL AND {LifecycleFilter.Active.Sql("f.CiLifecycle")}
     GROUP BY f.Cve
 ), o AS (
     SELECT i.Cve, COUNT_BIG(*) AS OpenItems, MIN(i.FirstSeen) AS OldestOpen

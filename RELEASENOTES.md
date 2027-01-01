@@ -13,6 +13,85 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.138 — A large change waits for a person before it goes to ServiceNow
+
+This is 3.1.137 with the fixes below. Everything listed under 3.1.137, 3.1.136 and 3.1.135 applies here too.
+
+### Please read before the update
+
+- **The first sending of findings to ServiceNow can wait for you, once.** This is so when some of your machines or resources got a new key
+  and findings are open in ServiceNow already. They then wait until a SuperAdmin has looked at the numbers and releases them on
+  Operations > Guards. The page says whom to ask before you release them. ServiceNow keeps what it has until then, and nothing is lost.
+- **The links between tasks and findings wait with the findings.** They go by themselves after the next complete sending of the
+  findings. Machines and tasks go on as usual. For some time ServiceNow can show a retired machine with its
+  findings still open.
+- **You need the web app to release a held sending.** Without it the sending stays held until the web app is installed.
+
+### Fixes
+
+- **fix: a large change in the findings that go to ServiceNow waits for a person.** SecurityInsight counts before the first row how many findings
+  will be closed under an old key, and how many will go as new or be opened again. Above the limit, or when a number cannot be read,
+  no finding goes out. The Guards page shows both numbers and since when the sending waits.
+- **fix: a release counts for one complete sending.** It covers the numbers you saw and a little more. A larger change waits again.
+- **fix: a finding that is open under its new key is not called solved under the old one.**
+- **fix: a question to Microsoft Defender waits longer when Defender is busy.** Microsoft limits how many questions a tenant can ask each
+  minute. A busy moment does not leave a collection incomplete.
+
+## v3.1.137 — An action takes the findings you see, and a changed entry is followed everywhere
+
+This is a security release.
+
+This is 3.1.136 with the fixes below. Everything listed under 3.1.136 and 3.1.135 applies here too.
+
+### Please read before the update
+
+- **The number of attack paths can go down once.** A path on stored credentials that starts at an asset you left out is not listed any more. It is
+  closed with the reason that the asset is left out or the report changed, never as solved.
+- **A job can get one size larger after the update.** SecurityInsight reads from the log whether a job ran out of memory. Such a job
+  can get one size more, which can cost a little more. A size you set in the settings stays.
+- **The status report job gets smaller, once.** It goes from 2 CPU and 4 GiB to 1 CPU and 2 GiB when a week of its own numbers shows that this is
+  enough. A size you set in the settings or with the tag stays.
+
+### Fixes
+
+- **fix: security improvement.** In the web app.
+- **fix: an action on a summary row takes the findings its list counts.** "Apply to all" also compares which findings the page showed, not only
+  how many. When the list changed in the meantime, nothing is done and the page says so.
+- **fix: what goes to ServiceNow follows an entry that got a new key.** The finding goes on under the new key, and the row under the old key is
+  closed as a duplicate that names the new one. Nothing is deleted there.
+- **fix: a source without a licence is shown as not known when its earlier numbers could not be read.** It is not counted as done.
+- **fix: a job whose container Azure could not start is normally found within half an hour, and started again once.**
+- **fix: the summary of attack paths on stored credentials has one line for each group,** also at a large installation.
+- **fix: a report on attack paths uses only the map its own version made.** Otherwise it is marked as not complete and keeps its last result.
+- **fix: a severity that is too long for its column is left empty and counted.**
+- **fix: the history of an asset has no extra line for a program that an earlier version stored in another form.**
+- **fix: the setup report no longer calls two short job limits wrong.**
+- **fix: setup and the update look through the whole list of jobs to find the database.**
+- **fix: a new installation gives the updater its right to give SecurityInsight's own identities their roles.** It is limited to a fixed list of
+  roles in the installation's own resource group, and it is read back before setup says it is done.
+- **fix: a second press on Save on the Access page says that this is stored already.**
+
+## v3.1.136 — One machine, one list of findings
+
+This is 3.1.135 with the fixes below. Everything listed under 3.1.135 applies here too.
+
+### Please read before the update
+
+- **The number of open findings can go down on the first night.** A finding that was listed twice is listed once. The copy is put away as a
+  duplicate. It is not counted as solved, and the record that stays keeps its number, its first date and its history. A double can stay some
+  nights longer when a run was not complete.
+- **An accepted risk stays with the entry you gave it for.** When SecurityInsight finds out later that two entries are the same machine or the same
+  Azure resource, the finding is shown again on the entry that stays. Accept the risk again there.
+
+### Fixes
+
+- **fix: a finding is listed once when two entries turn out to be the same machine or Azure resource.** Before, it could stay open under the old
+  entry and open a second time under the entry that stays.
+- **fix: the open record of a finding always stays open.** It is never put away for a record that is closed already.
+- **fix: a move that was stopped half way is finished by the next run.** A record whose place is taken does not hold back the others.
+- **fix: the days a finding was not seen are counted again from the day it moved.** The run that moves a finding never closes it.
+- **fix: the run says why a duplicate was not put away.**
+
 ## v3.1.135 — Nothing is called solved when it could not be seen, setup says what is not finished, and a mail comes once
 
 This is a security release.

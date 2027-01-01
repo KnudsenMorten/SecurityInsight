@@ -34,11 +34,29 @@ public sealed record FindingSelection(string Source, string? CollectionId, IRead
     public const int MaxRowKey = 1024;
 
     public static readonly IReadOnlyList<string> OriginKeys =["tier", "sev", "dom", "rep", "kind", "q", "key", "id", "unassigned", "svc", "a", Exempted.QueryKey,
-        LifecycleFilter.Parameter, SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter, "fix", GridRequest.AnywhereKey, ShownKey];
+        LifecycleFilter.Parameter, SI.Management.Web.Pages.Collection.AcceptedLifecycleChoice.Parameter, "fix", GridRequest.AnywhereKey, ShownKey, KeysKey];
 
     /// How many the button "Apply to all N matching" showed: what the server finds must be that many, or nothing is done.
     public const string ShownKey = "shown";
     public const string ListChanged = "The list has changed since you opened it. Load it again and choose once more. Nothing was done.";
+    /// Which ones the list showed: one short value over all their keys (<see cref="ExportKeyHash"/>), whatever their number.
+    public const string KeysKey = "shownkeys";
+    /// How long the page waits for that value. Not read in time = the number alone is compared, as it always is.
+    private static readonly TimeSpan KeysWait = TimeSpan.FromSeconds(5);
+
+    /// The value beside the button "Apply to all N matching"; null = it could not be read (the log says so).
+    public static async Task<string?> ShownKeysAsync(Func<CancellationToken, Task<ExportKeyHash?>> read, ILogger log, CancellationToken ct)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(KeysWait);
+        try { return KeysText(await read(wait.Token)); }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { log.LogWarning(ex, "the keys of a list could not be read in time; \"apply to all\" compares the number only"); return null; }
+    }
+    private static string? KeysText(ExportKeyHash? k) => k is null ? null : k.Rows.ToString(CultureInfo.InvariantCulture) + "." + k.Sum;
+
+    /// The rows that match now are the ones the list showed: read again when the page sent its keys.
+    public static async Task<bool> SameKeysAsync(string? shown, Func<Task<ExportKeyHash?>> read) => shown is null || shown == KeysText(await read());
+
     /// PURE. No number sent = not the number shown.
     public static bool IsShown(string? shown, long found) => long.TryParse(shown, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n == found;
 
@@ -63,6 +81,12 @@ public sealed record FindingSelection(string Source, string? CollectionId, IRead
     }
 
     public string? Get(string k) => Origin.TryGetValue(k, out var v) && v.Count > 0 && !string.IsNullOrWhiteSpace(v[0]) ? v[0].Trim() : null;
+
+    /// The machines the list counted: the lifecycle chosen in its address (none = active only).
+    public LifecycleFilter Lifecycle => LifecycleFilter.Parse(Origin.TryGetValue(LifecycleFilter.Parameter, out var v) ? v : null);
+
+    /// The selection is only counted, before anything is done: a refusal by the limit is no event yet.
+    public bool CountOnly { get; init; }
 
     /// #391: the department whose OWN page the selection was made on (a department's findings grid -- not the Unassigned
     /// queue, not any other grid). The resolver reads the findings from exactly that department's grid, under the user's
@@ -221,17 +245,18 @@ public sealed class FindingSelectionResolver
                 if (!sel.Narrowed)
                 {
                     var why = Guard(action, false, 0, bulkMax).Reason!;
-                    await GuardAsync(action, false, 0, max, why, ct);
+                    if (!sel.CountOnly) await GuardAsync(action, false, 0, max, why, ct);
                     return ResolvedSelection.Fail(why);
                 }
                 (rows, matching) = await AllAsync(user, sel, access, max, ct);
                 var verdict = Guard(action, true, matching, bulkMax);
                 if (!verdict.Allowed)
                 {
-                    if (matching > max) await GuardAsync(action, true, matching, max, verdict.Reason!, ct);
+                    if (matching > max && !sel.CountOnly) await GuardAsync(action, true, matching, max, verdict.Reason!, ct);
                     return ResolvedSelection.Fail(verdict.Reason!, matching);
                 }
-                if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), matching)) return ResolvedSelection.Fail(FindingSelection.ListChanged, matching);
+                if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), matching)
+                    || !await FindingSelection.SameKeysAsync(sel.Get(FindingSelection.KeysKey), () => AllKeysAsync(sel, access, ct))) return ResolvedSelection.Fail(FindingSelection.ListChanged, matching);
             }
             else
             {
@@ -280,23 +305,23 @@ public sealed class FindingSelectionResolver
             if (!sel.Narrowed)
             {
                 var why = Guard(action, false, 0, bulkMax).Reason!;
-                await GuardAsync(action, false, 0, max, why, ct);
+                if (!sel.CountOnly) await GuardAsync(action, false, 0, max, why, ct);
                 return ResolvedSelection.Fail(why);
             }
             // the rows as the page listed them to this person: of the lifecycle chosen, only those of their departments
             var p = new Dictionary<string, object?>(map.Parameters(cur, sel));
             var listed = access.Rows is null ? map.Spec : map.Live ?? map.Spec;
-            var lifecycle = LifecycleFilter.Parse([sel.Get(LifecycleFilter.Parameter)]);
-            var (spec, scope) = Limited(CollectionViewSql.WithLifecycle(listed, lifecycle) ?? listed, p, cur.Version + "|act|lc=" + lifecycle.Key, access);
-            var page = (await _views.ExportAsync(new GridQuery(spec, p, scope,
-                new GridRequest { Search = sel.Get("q"), Filters = sel.GridFilters.ToDictionary(kv => kv.Key, kv => kv.Value), Size = 50, SearchAnywhere = GridRequest.IsAnywhere(sel.Get(GridRequest.AnywhereKey)) }), ct)).Data;
+            var (spec, scope) = Limited(CollectionViewSql.WithLifecycle(listed, sel.Lifecycle) ?? listed, p, cur.Version + "|act|lc=" + sel.Lifecycle.Key, access);
+            var query = new GridQuery(spec, p, scope, AllRequest(sel));
+            var page = (await _views.ExportAsync(query, ct)).Data;
             if (page.Total > max)
             {
                 var why = $"{Rows(page.Total)} match the filter -- that is more than the {Fmt.Int(max)} findings \"{action.Label}\" may change at once, before they are even counted. Narrow the filter.";
-                await GuardAsync(action, true, page.Total, max, why, ct);
+                if (!sel.CountOnly) await GuardAsync(action, true, page.Total, max, why, ct);
                 return ResolvedSelection.Fail(why, page.Total);
             }
-            if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), page.Total)) return ResolvedSelection.Fail(FindingSelection.ListChanged, page.Total);
+            if (!FindingSelection.IsShown(sel.Get(FindingSelection.ShownKey), page.Total)
+                || !await FindingSelection.SameKeysAsync(sel.Get(FindingSelection.KeysKey), () => _views.ExportKeyHashAsync(query, ct))) return ResolvedSelection.Fail(FindingSelection.ListChanged, page.Total);
             read = page.Rows;
             keys = page.Rows.Select(r => Key(r, spec.KeyColumn)).Where(k => k is not null).Select(k => k!).ToList();
         }
@@ -336,11 +361,13 @@ public sealed class FindingSelectionResolver
                 }
                 break;
             case RowMapKind.CiGroup:
-                foreach (var k in keys) matches.Add((k, await CiGroupMatchesAsync(k, ct)));
+                foreach (var k in keys) matches.Add((k, await CiGroupMatchesAsync(k, map.Lifecycle?.Invoke(sel) ?? LifecycleFilter.All, ct)));
                 break;
         }
 
-        // ... and the findings, read once per asset (or once per issue across the assets), under the user's visibility
+        // ... and the findings, read once per asset (or once per issue across the assets), under the user's visibility and of the
+        // machines the list counts: a finding that the list left out is never changed with its row
+        var life = map.Lifecycle?.Invoke(sel);
         var cache = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>>(StringComparer.OrdinalIgnoreCase);
         var found = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
         var missing = new List<FindingActionResult>();
@@ -352,7 +379,7 @@ public sealed class FindingSelectionResolver
                 var ck = m.AssetKey is not null ? "a:" + m.AssetKey : m.Issue is not null ? "i:" + m.Issue : "q:" + m.AssetName;
                 if (!cache.TryGetValue(ck, out var rows))
                 {
-                    rows = await FindingRowsAsync(cur, m.AssetKey, m.AssetKey is null ? m.Issue : null, m.AssetKey is null && m.Issue is null ? m.AssetName : null, access, ct);
+                    rows = await FindingRowsAsync(cur, m.AssetKey, m.AssetKey is null ? m.Issue : null, m.AssetKey is null && m.Issue is null ? m.AssetName : null, life, access, ct);
                     cache[ck] = rows;
                 }
                 foreach (var r in rows.Where(m.Matches))
@@ -368,7 +395,7 @@ public sealed class FindingSelectionResolver
                 var hidden = false;
                 if (access.Rows is not null)
                     foreach (var m in list)
-                        if ((await FindingRowsAsync(cur, m.AssetKey, m.AssetKey is null ? m.Issue : null, m.AssetKey is null && m.Issue is null ? m.AssetName : null, DepartmentAccess.Everything, ct)).Any(m.Matches)) { hidden = true; break; }
+                        if ((await FindingRowsAsync(cur, m.AssetKey, m.AssetKey is null ? m.Issue : null, m.AssetKey is null && m.Issue is null ? m.AssetName : null, life, DepartmentAccess.Everything, ct)).Any(m.Matches)) { hidden = true; break; }
                 missing.Add(new FindingActionResult(key, null, null, false, $"this {map.RowNoun} row stands for no finding in this collection (or none you may see)") { Gone = !hidden });
             }
             if (found.Count > max) break;
@@ -376,7 +403,7 @@ public sealed class FindingSelectionResolver
         if (found.Count > max)
         {
             var why = $"{Rows(keys.Count)} stand for more than {Fmt.Int(max)} findings -- \"{action.Label}\" takes at most {Fmt.Int(max)} at once. Narrow the selection.";
-            if (sel.All) await GuardAsync(action, true, found.Count, max, why, ct);
+            if (sel.All && !sel.CountOnly) await GuardAsync(action, true, found.Count, max, why, ct);
             return ResolvedSelection.Fail(why, found.Count) with { Rows = keys.Count, RowNoun = map.RowNoun };
         }
         var findingRows = await RowsOfAsync(found.Values.ToList(), cur.CollectionId, ct);
@@ -391,11 +418,11 @@ public sealed class FindingSelectionResolver
     /// the CI data's "Findings per CI" rows of exactly that finding, tier, severity and CMDB group, each as that finding on
     /// its CI (<see cref="FindingRowMaps.CiFindingMatch"/>). No CI data = none (the row is listed as standing for no finding).
     /// </summary>
-    private async Task<IReadOnlyList<FindingMatch>> CiGroupMatchesAsync(string key, CancellationToken ct)
+    private async Task<IReadOnlyList<FindingMatch>> CiGroupMatchesAsync(string key, LifecycleFilter lifecycle, CancellationToken ct)
     {
         if (_cis is null || FindingRowMaps.CiSummaryKey(key) is not { } g) return Array.Empty<FindingMatch>();
         var req = new GridRequest { Filters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["FindingKey"] = g.FindingKey }, Size = 50 };
-        var page = (await _cis.GridAsync(CiSql.FindingSpec, req, true, ct)).Data;
+        var page = (await _cis.GridAsync(CiSql.FindingSpecFor(CiSchema.None, lifecycle), req, true, ct)).Data;
         bool Same(IReadOnlyDictionary<string, object?> r, string col, string want) => string.Equals((Key(r, col) ?? "").Trim(), want, StringComparison.OrdinalIgnoreCase);
         return page.Rows
             .Where(r => Same(r, "FindingKey", g.FindingKey) && Same(r, "Tier", g.Tier) && Same(r, "Severity", g.Severity) && Same(r, "CmdbId", g.CmdbId))
@@ -409,13 +436,14 @@ public sealed class FindingSelectionResolver
     /// The collection's finding rows of one asset (exact), of one issue (exact -- #330: never the free-text search, which
     /// scanned every searchable column of the whole collection and ran into the view time limit), or whose text matches
     /// an asset name (the caller keeps only the exact matches) -- limited to the user's departments as every grid read is.
-    private async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> FindingRowsAsync(ViewCollection cur, string? assetKey, string? issue, string? search, DepartmentAccess access, CancellationToken ct)
+    private async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> FindingRowsAsync(ViewCollection cur, string? assetKey, string? issue, string? search, LifecycleFilter? lifecycle, DepartmentAccess access, CancellationToken ct)
     {
         var spec = issue is not null ? CollectionViewSql.RowsOfIssue : CollectionViewSql.Rows;
+        if (lifecycle is not null) spec = CollectionViewSql.WithLifecycle(spec, lifecycle)!;
         var p = issue is not null
             ? new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["Issue"] = issue.Trim() is { Length: > 400 } lng ? lng[..400] : issue.Trim() }
             : new Dictionary<string, object?> { ["CollectionId"] = cur.CollectionId, ["AssetKey"] = assetKey is null ? null : ProDataFilters.AssetKey(assetKey) };
-        var scope = cur.Version;
+        var scope = cur.Version + (lifecycle is null ? "" : "|lc=" + lifecycle.Key);
         if (access.Rows is { } vis)
         {
             if (!DepartmentScope.CanRestrict(spec)) throw new ArgumentException("this view cannot be limited to your departments");
@@ -481,23 +509,36 @@ public sealed class FindingSelectionResolver
         return await RowsOfAsync(page.Rows, sel.CollectionId, ct);
     }
 
+    /// The filter and the search of the list, for everything that matches.
+    private static GridRequest AllRequest(FindingSelection sel) => new()
+    { Search = sel.Get("q"), Filters = sel.GridFilters.ToDictionary(kv => kv.Key, kv => kv.Value), Size = 50, SearchAnywhere = GridRequest.IsAnywhere(sel.Get(GridRequest.AnywhereKey)) };
+
+    private static FindingFilter AllFilter(FindingSelection sel, DepartmentAccess access) => ProDataFilters.Normalize(new FindingFilter
+    {
+        CollectionId = sel.CollectionId, Tier = sel.Get("tier"), Severity = sel.Get("sev"), Domain = sel.Get("dom"), Report = sel.Get("rep"),
+        AssetKind = sel.Get("kind"), Text = sel.Get("q"),
+        Lifecycle = sel.Lifecycle,
+        // the person's departments, also of one who has them without a role
+        Visibility = access.Rows is { } vis ? new VisibilityPredicate(vis.Sql, vis.Parameters) : null,
+    });
+
+    /// The keys of everything <see cref="AllAsync"/> matches, in one value.
+    private async Task<ExportKeyHash?> AllKeysAsync(FindingSelection sel, DepartmentAccess access, CancellationToken ct)
+    {
+        if (sel.Source == SelectionSources.Findings) return await _q.ExportKeyHashAsync(AllFilter(sel, access), null, ct);
+        var g = (await GridAsync(sel, access, ct))!.Value;
+        return await _views.ExportKeyHashAsync(new GridQuery(g.Spec, g.Params, g.Scope, AllRequest(sel)), ct);
+    }
+
     private async Task<(IReadOnlyList<FindingRow>, long)> AllAsync(ClaimsPrincipal user, FindingSelection sel, DepartmentAccess access, int max, CancellationToken ct)
     {
         if (sel.Source == SelectionSources.Findings)
         {
-            var f = ProDataFilters.Normalize(new FindingFilter
-            {
-                CollectionId = sel.CollectionId, Tier = sel.Get("tier"), Severity = sel.Get("sev"), Domain = sel.Get("dom"), Report = sel.Get("rep"),
-                AssetKind = sel.Get("kind"), Text = sel.Get("q"),
-                Lifecycle = LifecycleFilter.Parse([sel.Get(LifecycleFilter.Parameter)]),
-                // the person's departments, also of one who has them without a role
-                Visibility = access.Rows is { } vis ? new VisibilityPredicate(vis.Sql, vis.Parameters) : null,
-            });
-            var rows = (await _q.ExportAsync(f, Math.Max(1, max) + 1, ct)).Data;
+            var rows = (await _q.ExportAsync(AllFilter(sel, access), Math.Max(1, max) + 1, ct)).Data;
             return (rows, rows.Count);
         }
         var g = (await GridAsync(sel, access, ct))!.Value;
-        var page = (await _views.ExportAsync(new GridQuery(g.Spec, g.Params, g.Scope, new GridRequest { Search = sel.Get("q"), Filters = sel.GridFilters.ToDictionary(kv => kv.Key, kv => kv.Value), Size = 50, SearchAnywhere = GridRequest.IsAnywhere(sel.Get(GridRequest.AnywhereKey)) }), ct)).Data;
+        var page = (await _views.ExportAsync(new GridQuery(g.Spec, g.Params, g.Scope, AllRequest(sel)), ct)).Data;
         if (page.Total > max) return (Array.Empty<FindingRow>(), page.Total);
         return (await RowsOfAsync(page.Rows, sel.CollectionId, ct), page.Total);
     }

@@ -11503,8 +11503,10 @@ Reports:
             | extend SourceCiKey = iif(isnotempty(SourceNodeCiKey), SourceNodeCiKey, tolower(tostring(FirstSourceAssetId)))
             | extend TargetCiKey = iif(isnotempty(TargetNodeCiKey), TargetNodeCiKey, tolower(tostring(FinalTargetId)))
             | join kind=leftouter (_ciPeer) on $left.SourceCiKey == $right._peerKey
-            | extend Source_si_ci_id = peer_ci_id, Source_si_tier = peer_tier, Source_si_rf_p = peer_rf_p, Source_si_rf_names = peer_rf_names
+            | extend Source_si_ci_id = peer_ci_id, Source_si_tier = peer_tier, Source_si_rf_p = peer_rf_p, Source_si_rf_names = peer_rf_names, Source_in_scope = tobool(column_ifexists("peer_in_scope", bool(null)))
             | project-away _peerKey, peer_*
+            // a source that is left out (its tag, the excluded assets, an account that is off) starts no path, as a target that is left out ends none
+            | where coalesce(Source_in_scope, true)
             | extend SourceAssetId = iif(isnotempty(Source_si_ci_id), Source_si_ci_id, tostring(FirstSourceAssetId))
             | extend SourceCriticalityTier = toint(coalesce(Source_si_tier, SourceCriticalityTier))
             | extend SourceCriticalityTierLevel = case(isnull(SourceCriticalityTier), "", SourceCriticalityTier == 0, "Critical - tier 0", SourceCriticalityTier == 1, "High - tier 1", SourceCriticalityTier == 2, "Medium - tier 2", "Low - tier 3")
@@ -11672,21 +11674,25 @@ Reports:
                 ConfigurationName,
                 FinalTargetId;
 
-        // Step 12  Summarize to report grain
+        // Step 12  Final output -- ONE summarize to the report grain. The slices cut a group in parts, and the engine puts them
+        // together again by the report's last summarize (RA-SummaryBucketMerge.ps1), so that one has the final names of the group
+        // columns and every value of the group, and each column worked out after it follows from one of those values.
         // cmdbCriticality + cmdbDataSensitivity in by-clause so cmdb-bucketed rows survive.
-        let SummaryMain =
-            CollapsedPaths
-            | summarize
-                ConfigurationId        = strcat_array(array_sort_asc(make_set(strcat_array(CredentialLabels_Path, ";"))), ";"),
-                // the highest severity of the group (by its points), and its most critical tier by the same rule as above
-                _groupScore            = max(AttackPathPriorityScore_Path),
-                CriticalityTier        = iff(countif(isnull(TargetCriticalityTier_Path)) > 0 and coalesce(min(TargetCriticalityTier_Path), 3) > 1, int(null), min(TargetCriticalityTier_Path)),
-                RiskFactor_Consequence = 0,
-                RiskFactor_Probability = max(TargetRiskProb_Path),
-                AssetCount             = dcount(FinalTargetId),
-                TotalIssues            = sum(TotalIssues_Path),
-                ImpactedAssets         = strcat_array(array_sort_asc(make_set(strcat_array(TargetAssets_Path, ";"))), ";"),
-                ImpactedAssetPairs = make_set(strcat(strcat_array(TargetAssets_Path, ";"), "|", tostring(AssetId))),
+        CollapsedPaths
+        | summarize
+            ConfigurationId        = strcat_array(array_sort_asc(make_set(strcat_array(CredentialLabels_Path, ";"))), ";"),
+            // the highest severity of the group (by its points), and its most critical tier by the same rule as above, as one
+            // order -- tier 0, tier 1, not known, tier 2, tier 3 (both stay on the row for the engine, which never gives them out)
+            _groupScore            = max(AttackPathPriorityScore_Path),
+            _groupTierRank         = max(case(TargetCriticalityTier_Path == 0, 4, TargetCriticalityTier_Path == 1, 3, isnull(TargetCriticalityTier_Path), 2, TargetCriticalityTier_Path == 2, 1, 0)),
+            RiskFactor_Consequence = 0,
+            RiskFactor_Probability = max(TargetRiskProb_Path),
+            _detailAll             = make_set(tostring(TargetRiskProbDetailed_Path)),
+            _scoreAll              = make_set(tostring(TargetRiskProbDetailedScore_Path)),
+            AssetCount             = dcount(FinalTargetId),
+            TotalIssues            = sum(TotalIssues_Path),
+            ImpactedAssets         = strcat_array(array_sort_asc(make_set(strcat_array(TargetAssets_Path, ";"))), ";"),
+            ImpactedAssetPairs     = make_set(strcat(strcat_array(TargetAssets_Path, ";"), "|", tostring(AssetId))),
             MdeDeviceId            = min(tostring(column_ifexists("MdeDeviceId",""))),
             EntraAccountObjectId   = min(tostring(column_ifexists("EntraAccountObjectId",""))),
             AzureResourceId        = min(tostring(column_ifexists("AzureResourceId",""))),
@@ -11699,57 +11705,16 @@ Reports:
                 Category,
                 SubCategory,
                 ConfigurationName,
-                cmdbId_Path,
-                cmdbName_Path,
-                cmdbCriticality_Path,
-                cmdbDataSensitivity_Path
-            | extend SecuritySeverity = case(_groupScore >= 90, "Very High", _groupScore >= 60, "High", _groupScore >= 30, "Medium-High", _groupScore >= 15, "Medium", "Low")
-            | extend CriticalityTierLevel = case(isnull(CriticalityTier), "", CriticalityTier == 0, "Critical - tier 0", CriticalityTier == 1, "High - tier 1", CriticalityTier == 2, "Medium - tier 2", "Low - tier 3")
-            | project-away _groupScore
-            | project-rename
                 cmdbId              = cmdbId_Path,
                 cmdbName            = cmdbName_Path,
                 cmdbCriticality     = cmdbCriticality_Path,
-                cmdbDataSensitivity = cmdbDataSensitivity_Path;
-
-        // Step 13  Flatten probability detail strings
-        let SummaryDetail =
-            CollapsedPaths
-            | extend _d = split(tostring(TargetRiskProbDetailed_Path), ";")
-            | mv-expand _d to typeof(string)
-            | extend _d = trim(" ", _d)
-            | where isnotempty(_d)
-            | summarize RiskFactor_Probability_Detailed = strcat_array(array_sort_asc(make_set(_d)), ";")
-              by SecurityDomain, Category, SubCategory, ConfigurationName, cmdbId_Path, cmdbName_Path, cmdbCriticality_Path, cmdbDataSensitivity_Path
-            | project-rename
-                cmdbId              = cmdbId_Path,
-                cmdbName            = cmdbName_Path,
-                cmdbCriticality     = cmdbCriticality_Path,
-                cmdbDataSensitivity = cmdbDataSensitivity_Path;
-
-        let SummaryDetailScore =
-            CollapsedPaths
-            | extend _s = split(tostring(TargetRiskProbDetailedScore_Path), ";")
-            | mv-expand _s to typeof(string)
-            | extend _s = trim(" ", _s)
-            | where isnotempty(_s)
-            | summarize RiskFactor_Probability_DetailedScore = strcat_array(array_sort_asc(make_set(_s)), ";")
-              by SecurityDomain, Category, SubCategory, ConfigurationName, cmdbId_Path, cmdbName_Path, cmdbCriticality_Path, cmdbDataSensitivity_Path
-            | project-rename
-                cmdbId              = cmdbId_Path,
-                cmdbName            = cmdbName_Path,
-                cmdbCriticality     = cmdbCriticality_Path,
-                cmdbDataSensitivity = cmdbDataSensitivity_Path;
-
-        // Step 14  Final output
-        SummaryMain
-        | join kind=leftouter SummaryDetail      on SecurityDomain, Category, SubCategory, ConfigurationName, cmdbId, cmdbName, cmdbCriticality, cmdbDataSensitivity
-        | project-away SecurityDomain1, Category1, SubCategory1, ConfigurationName1, cmdbId1, cmdbName1, cmdbCriticality1, cmdbDataSensitivity1
-        | extend AssetName = coalesce(column_ifexists("AssetName", ""), strcat_array(column_ifexists("SourceAssets_Path", dynamic([])), "; "), strcat_array(column_ifexists("TargetAssets_Path", dynamic([])), "; "), column_ifexists("ImpactedAssets", ""))
-        | extend AssetId   = coalesce(column_ifexists("AssetId", ""),   column_ifexists("TargetAssetId", ""),   column_ifexists("PathKey", ""), strcat_array(column_ifexists("SourceAssets_Path", dynamic([])), "; "))
-        | extend AssetType = coalesce(column_ifexists("AssetType", ""), column_ifexists("FirstGitHubSourceLabel", ""), column_ifexists("ExposedResourceNodeLabel", ""), column_ifexists("CredentialNodeLabel", ""), column_ifexists("IntermediateIdentityLabel", ""), column_ifexists("SourceNodeLabel", ""))
-        | join kind=leftouter SummaryDetailScore on SecurityDomain, Category, SubCategory, ConfigurationName, cmdbId, cmdbName, cmdbCriticality, cmdbDataSensitivity
-        | project-away SecurityDomain1, Category1, SubCategory1, ConfigurationName1, cmdbId1, cmdbName1, cmdbCriticality1, cmdbDataSensitivity1
+                cmdbDataSensitivity = cmdbDataSensitivity_Path
+        | extend SecuritySeverity = case(_groupScore >= 90, "Very High", _groupScore >= 60, "High", _groupScore >= 30, "Medium-High", _groupScore >= 15, "Medium", "Low")
+        | extend CriticalityTier = case(_groupTierRank == 4, int(0), _groupTierRank == 3, int(1), _groupTierRank == 2, int(null), _groupTierRank == 1, int(2), int(3))
+        | extend CriticalityTierLevel = case(_groupTierRank == 4, "Critical - tier 0", _groupTierRank == 3, "High - tier 1", _groupTierRank == 2, "", _groupTierRank == 1, "Medium - tier 2", "Low - tier 3")
+        // every factor of the group once
+        | extend RiskFactor_Probability_Detailed = iff(array_length(_detailAll) == 0, "", strcat_array(array_sort_asc(set_difference(set_union(split(strcat_array(_detailAll, ";"), ";"), dynamic([])), dynamic([""]))), ";"))
+        | extend RiskFactor_Probability_DetailedScore = iff(array_length(_scoreAll) == 0, "", strcat_array(array_sort_asc(set_difference(set_union(split(strcat_array(_scoreAll, ";"), ";"), dynamic([])), dynamic([""]))), ";"))
         | extend AssetName = coalesce(column_ifexists("AssetName", ""), strcat_array(column_ifexists("SourceAssets_Path", dynamic([])), "; "), strcat_array(column_ifexists("TargetAssets_Path", dynamic([])), "; "), column_ifexists("ImpactedAssets", ""))
         | extend AssetId   = coalesce(column_ifexists("AssetId", ""),   column_ifexists("TargetAssetId", ""),   column_ifexists("PathKey", ""), strcat_array(column_ifexists("SourceAssets_Path", dynamic([])), "; "))
         | extend AssetType = coalesce(column_ifexists("AssetType", ""), column_ifexists("FirstGitHubSourceLabel", ""), column_ifexists("ExposedResourceNodeLabel", ""), column_ifexists("CredentialNodeLabel", ""), column_ifexists("IntermediateIdentityLabel", ""), column_ifexists("SourceNodeLabel", ""))
@@ -11782,7 +11747,7 @@ Reports:
             RiskFactor_Weight,
             AssetCount,
             TotalIssues,
-            ImpactedAssets, ImpactedAssetPairs
+            ImpactedAssets, ImpactedAssetPairs, _groupScore, _groupTierRank
         | order by
             RiskScore_Weight_Factor desc,
             RiskFactor_Probability desc,
@@ -12987,8 +12952,10 @@ Reports:
             | extend SourceCiKey = iif(isnotempty(SourceNodeCiKey), SourceNodeCiKey, tolower(tostring(FirstSourceAssetId)))
             | extend TargetCiKey = iif(isnotempty(TargetNodeCiKey), TargetNodeCiKey, tolower(tostring(FinalTargetId)))
             | join kind=leftouter (_ciPeer) on $left.SourceCiKey == $right._peerKey
-            | extend Source_si_ci_id = peer_ci_id, Source_si_tier = peer_tier, Source_si_rf_p = peer_rf_p, Source_si_rf_names = peer_rf_names
+            | extend Source_si_ci_id = peer_ci_id, Source_si_tier = peer_tier, Source_si_rf_p = peer_rf_p, Source_si_rf_names = peer_rf_names, Source_in_scope = tobool(column_ifexists("peer_in_scope", bool(null)))
             | project-away _peerKey, peer_*
+            // a source that is left out (its tag, the excluded assets, an account that is off) starts no path, as a target that is left out ends none
+            | where coalesce(Source_in_scope, true)
             | extend SourceAssetId = iif(isnotempty(Source_si_ci_id), Source_si_ci_id, tostring(FirstSourceAssetId))
             | extend SourceCriticalityTier = toint(coalesce(Source_si_tier, SourceCriticalityTier))
             | extend SourceCriticalityTierLevel = case(isnull(SourceCriticalityTier), "", SourceCriticalityTier == 0, "Critical - tier 0", SourceCriticalityTier == 1, "High - tier 1", SourceCriticalityTier == 2, "Medium - tier 2", "Low - tier 3")

@@ -233,20 +233,46 @@ function Invoke-SIUpdaterSingleRevisionStep {
     $r
 }
 
+function Get-SIUpdaterImageTagVersion {
+    <# PURE. The version in an image's tag ('v3.1.90-<commit>', 'v3.1.90.1-<commit>', also with more behind it) as numbers; -Image: a
+       whole image name or the tag alone. An image named by its digest only: -Mark, the version written beside it. '' = none to read. #>
+    param([AllowEmptyString()][AllowNull()][string]$Image, [AllowEmptyString()][AllowNull()][string]$Mark = '')
+    $name = ("$Image".Trim() -split '/')[-1]
+    $byDigest = $name -match '@sha256:[0-9a-f]{64}$'; $name = ($name -split '@')[0]
+    $tag = if ($name -match ':') { ($name -split ':')[-1] } elseif ($byDigest) { "$Mark".Trim() } else { $name }
+    if ($tag -match '^v?(\d{1,18}(?:\.\d{1,18}){2,3})(?:-[0-9A-Za-z][0-9A-Za-z._-]*)?$') { $Matches[1] } else { '' }
+}
+
 function Invoke-SIUpdaterInvardiaSelfRetry {
     <#
         #350 (c): an earlier run updated SecurityInsight but could not move the updater's own job (tag si-updater-pending =
         the image tag it owes). Retried with the image already in the registry; when it is not there (its build failed) the
         updater keeps its image until the next release, which builds it. Returns the self-roll result, or $null when nothing
         is owed. Never throws.
+        What is owed is dropped when it is not higher than the version the updater runs: an update may have passed it. Only the
+        version of a signed step back that is installed now (-StepBackTo) may be lower. A version that can't be read: no move, said.
     #>
     param([Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$AcrName, [Parameter(Mandatory)][string]$SubscriptionId,
-          [string]$UpdaterJob = 'caj-si-updater')
+          [string]$UpdaterJob = 'caj-si-updater', [AllowEmptyString()][AllowNull()][string]$StepBackTo = '')
     if (-not (Get-Command -Name Get-SIUpdaterEnvironment -ErrorAction SilentlyContinue)) { return $null }
     try {
         $envNow = Get-SIUpdaterEnvironment -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -UpdaterJob $UpdaterJob
         $pending = "$($envNow.SelfPending)".Trim()
         if (-not $pending) { return $null }
+        $owed = Get-SIUpdaterImageTagVersion -Image $pending
+        $has = Get-SIUpdaterImageTagVersion -Image ([string]$envNow.UpdaterImage) -Mark $(if ($envNow.PSObject.Properties['UpdaterCode']) { [string]$envNow.UpdaterCode } else { '' })
+        if (-not $owed -or -not $has) {
+            $why = 'an earlier run left a move to {0}, but the version of {1} can not be read -- the updater is not moved' -f $pending, $(if ($owed) { 'the image it runs' } else { 'that image' })
+            Write-UpdLog ("WARNING: updater: {0}" -f $why)
+            return [pscustomobject]@{ Action = 'skipped'; Reason = $why }
+        }
+        $back = [bool]("$StepBackTo".Trim() -and (Compare-SIInvardiaVersion $owed "$StepBackTo".Trim()) -eq 0)
+        if ((Compare-SIInvardiaVersion $owed $has) -le 0 -and -not ($back -and $owed -ne $has)) {
+            $why = 'the move to {0} that an earlier run left is dropped: the updater runs {1}, which is not older' -f $pending, $has
+            Write-UpdLog ("updater: {0}" -f $why)
+            $null = Save-SIUpdaterSelfRecord -ResourceId $envNow.UpdaterId -SubscriptionId $SubscriptionId -Tags @{ 'si-updater-pending' = ''; 'invardia-updater-pending' = '' }
+            return [pscustomobject]@{ Action = 'dropped'; Reason = $why }
+        }
         Write-UpdLog ("updater: an earlier run could not move the updater to {0} -- trying again" -f $pending)
         $sr = Invoke-SIUpdaterSelfRoll -SIRoot '' -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId -LoginServer $envNow.LoginServer `
             -Tag $pending -JobName $UpdaterJob -JobId $envNow.UpdaterId -CurrentImage $envNow.UpdaterImage

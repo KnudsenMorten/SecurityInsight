@@ -1,0 +1,17 @@
+{
+  "version": "3.1.142",
+  "date": "2027-01-01",
+  "type": "fix-only",
+  "summary": "Every update follows your latest choice for support access. This is a security release.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updates follow your choice for support access",
+      "text": "Every update reads your latest choice for support access, and follows it."
+    },
+    {
+      "title": "Sizes are checked every night",
+      "text": "The updater checks the sizes of the database, the jobs and the web app every night. It uses the sizes you set, and otherwise our own. A size can go up or down, which can change the Azure cost."
+    }
+  ]
+}

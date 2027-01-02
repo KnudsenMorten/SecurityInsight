@@ -16,7 +16,7 @@ asset). This page describes who can reach them and with which rights. The model 
    Grants after a release go through one certificate-signed procedure (below).
 5. **The Invardia Support app.** When you create it, it gets its own database user in a read-only
    role (metadata, health and query plans; no table data) in each database; more comes just in time, through the signed support grant,
-   at most at the level you chose and for at most 8 hours. `Grant-SISupportAccess -Remove` takes it away. An install that
+   at most at the level you chose and for at most 8 hours. `Grant-SISupportAccess -Remove` takes it away, and it stays away until you give it again. An install that
    still has the Support app in the admin group from an earlier release loses that through its updates and one recorded
    support step, which keeps the group as the server's administrator with your own members. The updater is not a member. People get in just in
    time, for example through Privileged Identity Management for Groups with approval and a time limit. The person who
@@ -54,7 +54,8 @@ statement it runs goes through Invardia's audited SQL call.
 ## Grants after a release: the signed grant procedure
 
 A release can add tables, and the components need rights on them. These are applied by **one certificate-signed
-procedure** in the SecurityInsight database, `cfg.ApplyComponentGrants`, which the updater may only EXECUTE:
+procedure** in the SecurityInsight database, `sigrant.ApplyComponentGrants`, which the updater may only EXECUTE. It stands
+in a schema of its own that no SecurityInsight identity may change:
 
 - It applies only the release's shipped grant list, under fixed rules: the grantee is one of SecurityInsight's own
   roles; the permission is SELECT, INSERT, UPDATE, DELETE or EXECUTE; the object is in SecurityInsight's own schemas;
@@ -63,7 +64,8 @@ procedure** in the SecurityInsight database, `cfg.ApplyComponentGrants`, which t
   own role. A component added years later needs no administrator.
 - Its rules are general enough for every future release and are never changed by an update: changing the procedure
   would need an administrator.
-- It is signed with an in-database certificate created once by setup, with its private key removed afterwards. Nothing
+- Setup and the database setup job make it from the text in the release and sign it with an in-database certificate,
+  whose private key is removed afterwards. When it is already exactly that text and signature, it stays. Nothing
   is stored outside the database, and nothing is rotated: the certificate's expiry date is set far in the future.
 
 ## Five years without contact

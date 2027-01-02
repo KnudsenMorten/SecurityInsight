@@ -87,6 +87,7 @@ $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportCutover.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportGrantUpdate.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportWrite.ps1'))
 if (-not (Get-Command -Name Get-SISupportAppServicePrincipal -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SupportSqlAccess.ps1')) }
@@ -106,8 +107,10 @@ if (-not $dbs.Count) { throw 'Give -Databases (the Pro database first). Nothing 
 
 $result = [ordered]@{ Applied = [bool]$Apply; Ok = $false; Lines = New-Object System.Collections.Generic.List[string]; Databases = @(); Roles = @(); Consent = '' }
 $say = { param([string]$c, [string]$t) Write-Host ('  ' + $t) -ForegroundColor $c }
-# each row on its own (callers take [0]), whatever shape the seam answers in
-$call = { param([string]$Db, [string]$Purpose, [string]$Query, [bool]$ReadOnly) @(& $seams.Sql $Server $Db $Query ('SI support grant: ' + $Purpose) $ReadOnly | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
+# each row on its own (callers take [0]), whatever shape the seam answers in. A write of the administrator's tables runs with the
+# product's own triggers only (Get-SIAdminWriteSql); the change log is in the install's own database, the first one given
+$way = New-SIAdminWay -SIRoot $siRoot -SchemaText (Get-SISupportGrantSchemaSql)
+$call = { param([string]$Db, [string]$Purpose, [string]$Query, [bool]$ReadOnly) if (-not $ReadOnly) { $Query = & $way.Write $Query; & $way.Note $Db { param($s) $x = @(& $seams.Sql $Server $Db $s 'SI support grant: which triggers are on' $true | ForEach-Object { $_ })[0]; if ($x) { [string]$x.T } } { param($s) $null = & $seams.Sql $Server $dbs[0] $s 'SI support grant: the change log says which trigger is paused' $false } }; @(& $seams.Sql $Server $Db $Query ('SI support grant: ' + $Purpose) $ReadOnly | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }
 $val = { param($r, $k) if ($null -eq $r) { '' } elseif ($r -is [System.Collections.IDictionary]) { [string]$r[$k] } elseif ($r -is [System.Data.DataRow]) { [string]$r[$k] } elseif ($r.PSObject.Properties[$k]) { [string]$r.$k } else { '' } }
 Write-Host ('SecurityInsight support grant (just in time) -- {0}: {1}{2}' -f $Server, ($dbs -join ', '), $(if ($Apply) { '' } else { ' -- PLAN (nothing is changed; add -Apply)' })) -ForegroundColor Cyan
 
@@ -128,6 +131,17 @@ if (-not $spOwn.Ok) {
     $result.Lines.Add('no user, no consent and no role is made for it; what is there already is left as it is')
 }
 $userName = if ($sp -and $sp.DisplayName) { [string]$sp.DisplayName } else { 'invardia-support-app' }
+# a customer's withdrawal of support access stays until the customer grants again (Grant-SISupportAccess): no user, no consent and
+# no role meanwhile. Not readable = the same
+$noGive = ''
+foreach ($db in $dbs) {
+    try { if ((& $val (@(& $call $db 'did the customer take support access away (read-only)' (Get-SISupportWithdrawnCheckSql) $true)[0]) 'Value').Trim() -eq 'withdrawn') { $noGive = ('the customer took support access away ({0}); only the customer gives it again (Grant-SISupportAccess, or a newer choice in the Invardia portal)' -f $db); break } }
+    catch { if (-not $noGive) { $noGive = ('whether the customer took support access away could not be read in {0} ({1})' -f $db, ($_.Exception.Message -split "`n")[0]) } }
+}
+if ($noGive) {
+    $chosen = @($chosen | Where-Object { $_ -notin 'user', 'consent' })
+    $result.Lines.Add(('no user, no consent and no role is made: {0}' -f $noGive))
+}
 
 # ---- the consent: the Pro database's own (the Invardia portal's level, applied by the updater) -- never a Key Vault role ----
 $level = ''; $source = 'derived'
@@ -149,6 +163,11 @@ $runSteps = {
         $plan = @(Get-SISupportGrantAdminSteps -ClientId $SupportAppId -UserName $userName -Level $(if ($chosen -contains 'consent') { $level } else { '' }) -Source $(if ($source -eq 'customer') { 'customer' } else { 'derived' }) -By ('Invardia support (Install-SISupportGrantProcedure)'))
         $plan = @($plan | Where-Object { $chosen -contains $_.Step } | Sort-Object { $order.IndexOf($_.Step) })
         $i = 0
+        # before the first change in this database: no trigger is on, on the database or on a table written here, that is not the product's
+        if ($Apply -and $plan.Count) {
+            try { $null = & $call $db ('{0}: check that no trigger is on that is not SecurityInsight''s' -f $db) (Get-SIAdminTableCheckSql -Known $way.Known) $false }
+            catch { & $say 'Red' ('{0}: nothing was changed: {1}' -f $db, $_.Exception.Message); $result.Lines.Add(('{0}: the steps failed before the first change: {1}' -f $db, $_.Exception.Message)); continue }
+        }
         foreach ($p in $plan) {
             $i++
             $purpose = '{0}: step {1} of {2} ({3}) -- {4}' -f $db, $i, $plan.Count, $p.Step, $p.Purpose
@@ -200,6 +219,7 @@ if ($chosen -contains 'roles') {
     else { $result.Lines.Add('roles: give -StorageAccount (the install''s storage account) for the queue sender role') }
     foreach ($w in $want) {
         if (-not $spOwn.Ok) { $result.Lines.Add(('roles: {0} -- not given: this is not known to be the Invardia Support app' -f $w.Role)); continue }
+        if ($noGive) { $result.Lines.Add(('roles: {0} -- not given: {1}' -f $w.Role, $noGive)); continue }
         $defId = '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/{1}' -f $SubscriptionId, $w.Id
         try {
             $have = & $seams.Arm 'GET' ('{0}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter={1}' -f $w.Scope, [uri]::EscapeDataString("principalId eq '$($sp.Id)'")) $null

@@ -50,6 +50,7 @@ if (-not $Server -or -not $Database) { throw 'Initialize-SIDataSql: pass -Server
 . (Join-Path $siRoot 'engine\_shared\data-sql\SI-DataSql.ps1')
 # #352: the ONE apply every path uses (setup, the internal build, the product updater) -- list, batching, gate, transaction
 . (Join-Path $siRoot 'engine\pro-settings\SI-ProSchema.ps1')
+. (Join-Path $siRoot 'engine\pro-settings\SI-GrantProcedure.ps1')
 
 $schema = Get-Content -LiteralPath (Join-Path $siRoot 'sql\si-data-schema.sql') -Raw
 $check = Test-SISchemaIsAdditive -Sql $schema
@@ -65,7 +66,7 @@ if ($WhatIfPreference) {
     Write-Host ("-WhatIf: would apply sql\si-data-schema.sql (additive, checked) to {0}/{1}, then the CMDB sync schema. Nothing was written." -f $Server, $Database) -ForegroundColor Yellow
     return
 }
-$invoke = New-SIDataSqlInvoke -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+$invoke = (ConvertTo-SIAdminStore -SIRoot $siRoot -Store ([pscustomobject]@{ Name = $Database; Invoke = (New-SIDataSqlInvoke -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint) })).Invoke
 Write-Host ("[STEP]  applying the data backend schema to {0}/{1}" -f $Server, $Database) -ForegroundColor Cyan
 $applied = Invoke-SIProSchemaApply -SIRoot $siRoot -Invoke $invoke -Names data -Log { param($m) Write-Host $m }
 if ($applied.Action -ne 'applied') { throw ("Initialize-SIDataSql: {0}" -f $applied.Reason) }

@@ -1,0 +1,29 @@
+{
+  "version": "3.1.139",
+  "date": "2027-01-01",
+  "type": "fix-only",
+  "summary": "An attack path ends at something that matters, and a reading that is interrupted goes on.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A lock ends no attack path",
+      "text": "A lock on an Azure resource only protects it from being changed or deleted by mistake. Findings that ended at a lock close as \"Report changed\" after two complete nights. They don't count as fixed."
+    },
+    {
+      "title": "Waits when Azure can't read a table",
+      "text": "Now and then Azure can't read one of SecurityInsight's own tables for a while. The reports then wait for it, an hour at most, and the job page says so."
+    },
+    {
+      "title": "Assets with a new key wait alone",
+      "text": "When findings of an asset with a new key can't be moved yet, only that asset waits for one night. The others go on as usual, and the warning says how many wait."
+    },
+    {
+      "title": "Links in ServiceNow come after their findings",
+      "text": "When findings were not sent completely, the links between tasks and findings wait for the next run."
+    },
+    {
+      "title": "Smaller fixes: device read and Guards page",
+      "text": "When the sign-in ends during a long read of the devices, SecurityInsight signs in again and reads on. Operations > Guards also shows the checks of the asset sync and the mail job."
+    }
+  ]
+}

@@ -31,7 +31,7 @@ function Get-DiscoveryFromExposureGraph {
     . (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))) "auth/Get-SIGraphToken.ps1")
 
     try {
-        $token = Get-SIGraphToken -Resource Graph
+        $null = Get-SIGraphToken -Resource Graph   # can we sign in at all; every request takes the current one itself
     } catch {
         Write-Warning ('ExposureGraph: token acquisition failed -- {0}' -f $_.Exception.Message)
         # not read is never "nothing there": the caller marks this source not complete
@@ -118,8 +118,7 @@ ExposureGraphNodes
         # no answer waited out, an expired token renewed); a failure that stays is thrown, named
         if (-not (Get-Command -Name Invoke-SIHuntingGraphRequest -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\HuntingQuery.ps1') }
         if (-not (Get-Command -Name New-SIGraphJsonBody -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared\SI-GraphRest.ps1') }
-        $egToken = $token
-        $hunt = { param([string]$Query) $a = Invoke-SIHuntingGraphRequest -Query $Query -Token { param([bool]$Force) $egToken }; if (-not $a.Ok) { throw ([string]$a.Error) }; @($a.Rows) }
+        $hunt = { param([string]$Query) $a = Invoke-SIHuntingGraphRequest -Query $Query; if (-not $a.Ok) { throw ([string]$a.Error) }; @($a.Rows) }
         # the bucket count needs the node COUNT. It is retried like every request; when it still fails there is NO fallback to
         # one unbucketed query (at 500,000 nodes it is cut at Microsoft's 100,000-row limit): the discovery is INCOMPLETE
         # this run, said by name, and its nodes are UNKNOWN -- never removed
@@ -161,8 +160,7 @@ ExposureGraphNodes
     # through the SHARED retrying hunting request (429 / 5xx / no answer waited out, an expired token renewed)
     if (-not (Get-Command -Name Invoke-SIHuntingGraphRequest -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent $PSScriptRoot) 'shared\HuntingQuery.ps1') }
     if (-not (Get-Command -Name New-SIGraphJsonBody -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) '_shared\SI-GraphRest.ps1') }
-    $egToken = $token
-    $a = Invoke-SIHuntingGraphRequest -Query $kql -Token { param([bool]$Force) $egToken }
+    $a = Invoke-SIHuntingGraphRequest -Query $kql
     if (-not $a.Ok) {
         Write-Warning ('ExposureGraph: hunting query failed -- {0}' -f $a.Error)
         # not read is never "nothing there": the caller marks this source not complete

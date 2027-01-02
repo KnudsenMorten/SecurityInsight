@@ -701,7 +701,10 @@ if ($GrantSql -and $Apply) {
     # server's administrator may have changed a moment ago
     $cn = Open-SISqlConnectionRetry -Server $SqlServer -Database $SqlDatabase -Token { param([bool]$Fresh) Get-SIManagementToken -Resource 'https://database.windows.net/' }
     try {
-        foreach ($b in $batches) { $cmd = $cn.CreateCommand(); $cmd.CommandText = $b; [void]$cmd.ExecuteNonQuery() }
+        # written as the administrator: the product's own triggers only (SI-GrantProcedure.ps1)
+        if (-not (Get-Command -Name New-SIAdminConnectionWay -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+        $adminSql = New-SIAdminConnectionWay -Connection $cn -SIRoot $siRoot -Database $SqlDatabase
+        foreach ($b in $batches) { $cmd = $cn.CreateCommand(); $cmd.CommandText = (& $adminSql $b); [void]$cmd.ExecuteNonQuery() }
         Write-Host ('  {0} user(s) granted' -f $batches.Count)
     } finally { $cn.Dispose() }
 } elseif (-not $GrantSql) { Write-Host '  -GrantSql not given: run the T-SQL above as the server''s Entra admin.' -ForegroundColor Yellow }

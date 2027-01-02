@@ -1570,8 +1570,10 @@ function Invoke-SIUpdaterFromInvardia {
         # #350 (c): nothing rolled this run, but an earlier run could not move the updater itself -- try that again (the image
         # in the registry; a failed build is rebuilt with the next release). A failure here never fails the run.
         if (-not $imgCheck -and -not $siNow -and -not (Test-SIUpdaterSettingOff -Name 'SI_Updater_SelfUpdate')) {
+            # an updater that still owes a signed step back: the version stepped back to, while the jobs run it
+            $stepTo = if ("$($state.code.rolledBackFrom)".Trim() -and "$($state.code.appliedVersion)".Trim() -and "$runs".Trim() -and (Compare-SIInvardiaVersion "$runs" "$($state.code.appliedVersion)") -eq 0) { [string]$state.code.appliedVersion } else { '' }
             if ($s['SelfRetry']) { $null = & $s.SelfRetry } else { $null = Invoke-SIUpdaterInvardiaSelfRetry -ResourceGroup $ResourceGroup -AcrName $AcrName -SubscriptionId $SubscriptionId `
-                                                                        -UpdaterJob (& $nameOf 'updater') }
+                                                                        -UpdaterJob (& $nameOf 'updater') -StepBackTo $stepTo }
         }
 
         # ---- 3b. a template change that waited while the code rolled, accepted since (a test seam: -AcceptFingerprint; the Template releases page publishes through the templates job) ----

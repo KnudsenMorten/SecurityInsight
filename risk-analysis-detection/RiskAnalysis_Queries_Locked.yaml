@@ -11203,8 +11203,8 @@ Reports:
             | where EdgeLabel in~ ("can authenticate to", "runs on", "has permissions to", "has role on")
             // #690 every Azure resource the identity reaches (any microsoft.* type, startswith ignores case), the subscription and
             // resource group scopes, devices and blob containers -- the fixed list of 21 types left out container registries,
-            // network interfaces, locks, ...
-            | where TargetNodeLabel startswith "microsoft." or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "device", "computer-account", "BlobContainer")
+            // network interfaces, ... A lock or a role assignment is no resource, so it is never the target
+            | where (TargetNodeLabel startswith "microsoft." and not(TargetNodeLabel startswith "microsoft.authorization/")) or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "device", "computer-account", "BlobContainer")
             | where SourceNodeId in (Hop1Edges | distinct TargetNodeId)
             // #677 the slices are cut on the path's FINAL TARGET (TargetNodeId) -- every path is in exactly one slice, and every
             // count over targets adds up over the slices. The CI of both ends is read after this, from _ciPeer.
@@ -12668,8 +12668,8 @@ Reports:
             | where EdgeLabel in~ ("can authenticate to", "runs on", "has permissions to", "has role on")
             // #690 every Azure resource the identity reaches (any microsoft.* type, startswith ignores case), the subscription and
             // resource group scopes, devices and blob containers -- the fixed list of 21 types left out container registries,
-            // network interfaces, locks, ...
-            | where TargetNodeLabel startswith "microsoft." or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "device", "computer-account", "BlobContainer")
+            // network interfaces, ... A lock or a role assignment is no resource, so it is never the target
+            | where (TargetNodeLabel startswith "microsoft." and not(TargetNodeLabel startswith "microsoft.authorization/")) or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "device", "computer-account", "BlobContainer")
             | where SourceNodeId in (Hop1Edges | distinct TargetNodeId)
             // #677 the slices are cut on the path's FINAL TARGET (TargetNodeId) -- every path is in exactly one slice, and every
             // count over targets adds up over the slices. The CI of both ends is read after this, from _ciPeer.
@@ -13805,7 +13805,7 @@ Reports:
         let IdentityAccess =
             ExposureGraphEdges
             | where EdgeLabel in~ ("has permissions to", "has role on")
-            | where TargetNodeLabel startswith "microsoft." or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "BlobContainer")
+            | where (TargetNodeLabel startswith "microsoft." and not(TargetNodeLabel startswith "microsoft.authorization/")) or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "BlobContainer")
             | where SourceNodeId in (WorkloadIdentity | distinct IntermediateNodeId)
             // a subscription or resource group target is replaced by the objects inside it -- once per object, so an object reached
             // directly and through its resource group and subscription is one path (owner 2026-10-19)
@@ -14118,7 +14118,7 @@ Reports:
         let IdentityAccess =
             ExposureGraphEdges
             | where EdgeLabel in~ ("has permissions to", "has role on")
-            | where TargetNodeLabel startswith "microsoft." or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "BlobContainer")
+            | where (TargetNodeLabel startswith "microsoft." and not(TargetNodeLabel startswith "microsoft.authorization/")) or TargetNodeLabel in~ ("subscriptions", "resourcegroups", "BlobContainer")
             | where SourceNodeId in (WorkloadIdentity | distinct IntermediateNodeId)
             // a subscription or resource group target is replaced by the objects inside it -- once per object, so an object reached
             // directly and through its resource group and subscription is one path (owner 2026-10-19)

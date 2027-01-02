@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SecurityInsight Pro: installs the CERTIFICATE-SIGNED GRANT PROCEDURE cfg.ApplyComponentGrants on an EXISTING install,
+    SecurityInsight Pro: installs the CERTIFICATE-SIGNED GRANT PROCEDURE sigrant.ApplyComponentGrants on an EXISTING install,
     so every later update applies its grants without db_securityadmin and without any admin (#672; framework
     DOCS/REQUIREMENTS.md §12.23 SQL-ACCESS P4 / P8 / P9).
 
@@ -19,13 +19,11 @@
       record     the ROLLBACK RECORD, written once: cfg.InstallState 'GrantProcedureBefore' = {"user","roles","procedure",
                  "signer","at"} -- the updater's roles before and whether a procedure was there;
       roles      every compiled component role (si_engine, si_web, si_audit_writer, si_mcp, si_updater, ... the reserved ones);
-      procedure  the procedure (only when missing or another version);
-      sign       a NEW in-database certificate (EXPIRY 2099-12-31, random password never returned), ADD SIGNATURE, the
-                 private key REMOVED -- only when unsigned;
-      rights     the signer certificate user's rights (CONTROL on the product schemas, ALTER ANY USER, ALTER on the
-                 component roles);
-      updater    si_updater may EXECUTE it (+ VIEW DEFINITION, a DENY of ALTER on the procedure), the updater's user into
-                 si_updater;
+      updater    VIEW DEFINITION for si_updater and no right to make a database trigger; the updater's user into si_updater;
+      sign       the procedure from the shipped text, in a schema of its own, compared as a whole and signed with an
+                 in-database certificate (EXPIRY 2099-12-31, random password never returned, the private key REMOVED), the
+                 signer's rights, and EXECUTE for si_updater -- one transaction; kept as it is when it is already so
+                 (the earlier step names procedure and rights mean this step);
     then the READ-BACK (read-only): procedure current + signed + 2099 + private key gone + si_updater EXECUTE + the updater
     a member. Nothing is removed: the updater keeps db_securityadmin, and its next update applies the release's grants
     THROUGH the procedure (it records the outcome in cfg.InstallState 'GrantProcedureLastApply').
@@ -55,8 +53,8 @@ param(
     [string]$UpdaterClientId,
     [string]$Environment = '',
     [switch]$Apply,
-    # ;-separated subset of: record;roles;procedure;sign;rights;updater (default all, in that order)
-    [Parameter(ParameterSetName = 'Install')][string]$Steps = 'record;roles;procedure;sign;rights;updater',
+    # ;-separated subset of: record;roles;updater;sign (default all, in that order)
+    [Parameter(ParameterSetName = 'Install')][string]$Steps = 'record;roles;updater;sign',
     [Parameter(ParameterSetName = 'Rollback')][switch]$Rollback,
     # DATA-SI3-B004: THE WAY BACK for the settings write DENY (engine\pro-settings\SI-SettingWriteDeny.ps1) -- only a DENY THIS
     # release recorded; -LiftReason says why (10 characters or more). A rollback below this release cannot lift it.
@@ -75,6 +73,7 @@ try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
+$way = New-SIAdminWay -SIRoot $siRoot
 
 $who = if ($Environment) { " ($Environment)" } else { '' }
 if (-not $SqlCall) {
@@ -90,14 +89,20 @@ if (-not $SqlCall) {
         if ($r -and $r.PSObject.Properties['Rows']) { , @($r.Rows) } else { , @() }
     }.GetNewClosure()
 }
-$valid = @('record', 'roles', 'procedure', 'sign', 'rights', 'updater')
-$chosen = @($Steps -split '\s*;\s*' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+$valid = @('record', 'roles', 'updater', 'sign')
+# (procedure and rights: the steps of a release before 3.1.140, now one with sign)
+$chosen = @($Steps -split '\s*;\s*' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() } | ForEach-Object { if ($_ -in 'procedure', 'rights') { 'sign' } else { $_ } } | Select-Object -Unique)
 $bad = @($chosen | Where-Object { $_ -notin $valid })
 if ($bad.Count) { throw ("Refused: unknown step(s) {0} -- the steps are {1} (;-separated). Nothing was sent." -f ($bad -join ', '), ($valid -join ';')) }
 $u = "N'" + $UpdaterUser.Replace("'", "''") + "'"
 
 function Invoke-Step([string]$Purpose, [string]$Query, [switch]$ReadOnly) {
     Write-Host ("  {0}" -f $Purpose)
+    # a write of the administrator runs with the product's own triggers only
+    if (-not $ReadOnly) {
+        $Query = & $way.Write $Query
+        & $way.Note $Database { param($s) $x = @(& $SqlCall $s 'SI signed grant procedure: which triggers are on' $true | ForEach-Object { $_ })[0]; if ($x) { [string]$x.T } } { param($s) $null = & $SqlCall $s 'SI signed grant procedure: the change log says which trigger is paused' $false }
+    }
     , @(& $SqlCall $Query ('SI signed grant procedure{0}: {1}' -f $who, $Purpose) ([bool]$ReadOnly) | ForEach-Object { $_ })
 }
 function Read-State([string]$Purpose) {
@@ -119,6 +124,7 @@ if ($UpdaterClientId) {
 $before = Read-State -Purpose 'read the state before (read-only)'
 $result.State = $before
 
+# a write of cfg.InstallState runs with the product's own triggers only
 $recordSql = @"
 SET XACT_ABORT ON;
 DECLARE @u sysname = $u;
@@ -144,6 +150,8 @@ switch ($PSCmdlet.ParameterSetName) {
         # the steps run in their fixed order, whatever order -Steps named them in
         $plan = @($plan | Sort-Object { $valid.IndexOf($_.Step) })
         $n = $plan.Count; $i = 0
+        # before the first change, whatever steps were chosen: the product's tables are tables, and no foreign key carries a write on
+        if ($Apply) { $null = Invoke-Step -Purpose 'check: the tables are SecurityInsight''s own' -Query (Get-SIAdminTableCheckSql -Known $way.Known) }
         foreach ($p in $plan) {
             $i++
             $purpose = 'step {0} of {1} ({2}) -- {3}' -f $i, $n, $p.Step, $p.Purpose
@@ -165,7 +173,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $result.State = $after
         $ready = Test-SIGrantProcedureReady -State $after -RequireUpdaterMember
         $result.Ok = $ready.Ok
-        $result.Lines = if ($ready.Ok) { @(('in place: cfg.ApplyComponentGrants signed by {0} (expires {1}, private key removed); {2} may EXECUTE it. db_securityadmin stays: the update no longer needs it, and no right is taken away.' -f $after.Signer, $after.Expiry, $UpdaterUser)) } else { $ready.Lines }
+        $result.Lines = if ($ready.Ok) { @(('in place: sigrant.ApplyComponentGrants signed by {0} (expires {1}, private key removed); {2} may EXECUTE it. db_securityadmin stays: the update no longer needs it, and no right is taken away.' -f $after.Signer, $after.Expiry, $UpdaterUser)) } else { $ready.Lines }
     }
     'LiftSettingWriteDeny' {
         # DATA-SI3-B004: the settings write DENY lifted -- only one this SAME release recorded (the record's version = this

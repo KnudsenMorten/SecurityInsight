@@ -572,11 +572,28 @@ function Test-SIVulnSnapshotKeysPresent {
     , $set
 }
 
+function Add-SIVulnPageKeyOf {
+    <#
+        Into -Map: asset id (lower) -> every CI key the page's rows of that asset were stored under (SI_PageKey). Both page readers
+        fill it (Read-SIVulnSnapshotPage, Read-SIVulnSetBasedPage): with it a finding whose CI key moved holds its own keys, not
+        the page. An asset can be stored under more than one key, and then all of them are named.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Map, [AllowEmptyCollection()][object[]]$Rows = @())
+    foreach ($r in $Rows) {
+        if ($null -eq $r) { continue }
+        if ($r -is [System.Collections.IDictionary]) { $a = [string]$r['AssetId']; $k = [string]$r['SI_PageKey'] } else { $a = [string]$r.AssetId; $k = [string]$r.SI_PageKey }
+        if (-not $a -or -not $k) { continue }
+        $a = $a.Trim().ToLowerInvariant()
+        if (-not $Map.ContainsKey($a)) { $Map[$a] = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+        [void]$Map[$a].Add($k.Trim())
+    }
+}
+
 function Read-SIVulnSnapshotPage {
     <#
         #850 the snapshot rows of ONE page of CI keys (-Keys: sidata.Finding.AssetKey values), folded exactly as
         Read-SIVulnSnapshotSql folds the whole collection: @{ Rows (the KQL-shaped rows); Assets; RowsRead; PageKeyOf
-        (asset id lower -> the CI key the row was stored under) }. Throws on a database failure (the page is then unknown).
+        (asset id lower -> every CI key its rows were stored under) }. Throws on a database failure (the page is then unknown).
     #>
     param([Parameter(Mandatory)][scriptblock]$Invoke, [Parameter(Mandatory)]$Snapshot, [AllowEmptyCollection()][string[]]$Keys = @())
     $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $r[$n] } else { $null } } else { $p = $r.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } } }
@@ -591,7 +608,7 @@ function Read-SIVulnSnapshotPage {
         if (-not $Snapshot.Typed) {
             $page = @(foreach ($p in $page) { $h = @{ SI_PageKey = (& $val $p 'SI_PageKey') }; for ($i = 0; $i -lt $cols.Count; $i++) { $h[$cols[$i]] = & $val $p ('c' + $i) }; $h })
         }
-        foreach ($p in $page) { $a = [string](& $val $p 'AssetId'); if ($a) { $pageKeyOf[$a.ToLowerInvariant()] = [string](& $val $p 'SI_PageKey') } }
+        Add-SIVulnPageKeyOf -Map $pageKeyOf -Rows $page
         Add-SIVulnSnapshotRows -Acc $acc -Rows @($page)
         $page = $null
     }

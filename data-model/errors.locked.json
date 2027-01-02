@@ -3272,5 +3272,57 @@
     ],
     "lesson": "A job whose result nobody looks at needs an age of its last good result.",
     "since": "3.1.106"
+  },
+  {
+    "code": "si-cmdb-0705",
+    "title": "Some findings wait because their asset got a new key",
+    "causeClass": "count-less",
+    "appliesTo": {
+      "capabilities": [
+        "cmdb"
+      ],
+      "licences": []
+    },
+    "customerText": "The asset of some findings has a new key. In this run SecurityInsight can't tell which ticket belongs to them, so the findings of these assets are not opened, changed or closed in this run. Nothing is lost. All other assets are handled as usual, and the next run handles these too.",
+    "internalNote": "#1131. Get-SIVulnMovedHold (SI-VulnPaged.ps1): the stored CI key of a finding is not the key the correlation map gives now. Both keys are held for one run. The run says how many findings and CI keys. Since 3.1.139 only the keys concerned are held; before, the set-based page reader named no stored key and the whole page was held. The same keys night after night = the correlation gives another key than the data sync stores: look at the map of that asset.",
+    "whoActs": "nobody",
+    "priority": "P4",
+    "opensTicket": false,
+    "action": "none",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "nobody",
+        "text": "Nothing to do. The next run handles these findings. If the same warning stays for several nights, contact support."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.139"
+  },
+  {
+    "code": "si-la-1704",
+    "title": "Azure could not read the asset table for an hour",
+    "causeClass": "platform-5xx",
+    "appliesTo": {
+      "capabilities": [],
+      "licences": []
+    },
+    "customerText": "Azure refused every question to one of SecurityInsight's own tables, also a plain count of it. The run waited for up to an hour and then went on. The reports that read the table keep their last complete result, and nothing of them is closed. The other reports are done as usual. You don't have to do anything; the next run reads the table again.",
+    "internalNote": "Seen 2026-12-31: 45 minutes, 400 SEM0100 \"Failed to resolve scalar expression named <a column nobody asked for>\" on SI_CI_CL | count, right after a new column was added; it came back by itself. Wait-RATableReady (engine/risk-analysis/_shared/RA-TableReady.ps1) asks every 3 minutes, at most 60.",
+    "whoActs": "support",
+    "priority": "P3",
+    "opensTicket": true,
+    "action": "support",
+    "fixedIn": null,
+    "waitForFix": false,
+    "steps": [
+      {
+        "who": "support",
+        "text": "Ask the table for its count again. Answered: the next run is complete, close the ticket when it is. Still refused after the next run: open a case at Microsoft with the workspace, the time and the correlation id of the answer."
+      }
+    ],
+    "lesson": null,
+    "since": "3.1.139"
   }
 ]

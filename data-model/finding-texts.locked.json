@@ -1150,7 +1150,7 @@
       "id": "Identity_NoMFA_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Register the user for multifactor authentication (phishing-resistant methods preferred) and require it with a Conditional Access policy that covers all users.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Register the user for multifactor authentication (phishing-resistant methods preferred) and require it with a Conditional Access policy that covers all other users.",
       "si_description": "All enabled users with no MFA registration, across all tiers. Excludes accounts created within the last 7 days. Severity scales with tier.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1174,7 +1174,7 @@
       "id": "Identity_StaleUser_NoLogin180Days_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Confirm with the manager whether the account is still needed; disable it if not, and delete it after your retention period. Recurring access reviews catch inactive accounts automatically.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Confirm with the manager whether the account is still needed; disable it if not, and delete it after your retention period. Recurring access reviews catch inactive accounts automatically.",
       "si_description": "Enabled user accounts with no interactive or non-interactive sign-in for 180+ days. Excludes guest/B2B accounts (handled separately). Stale privileged accounts are particularly dangerous as they may be forgotten but still retain active permissions.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1196,7 +1196,7 @@
       "id": "Identity_StaleUser_NoLogin180Days_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Confirm with the manager whether the account is still needed; disable it if not, and delete it after your retention period. Recurring access reviews catch inactive accounts automatically.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Confirm with the manager whether the account is still needed; disable it if not, and delete it after your retention period. Recurring access reviews catch inactive accounts automatically.",
       "si_description": "Per-user detail for enabled accounts with no sign-in for 180+ days. Excludes guest/B2B. Includes last sign-in dates, role details, and tier.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1330,7 +1330,7 @@
       "id": "Identity_PermanentPrivilegedRole_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
       "si_description": "Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers. A role that is always on and whose level is not known is listed too, and so is an account whose privilege could not be read: the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -1354,7 +1354,7 @@
       "id": "Identity_ShadowAdmin_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the account from the on-premises privileged group (including nested membership); if the access is needed, document it and manage it through your privileged access process.",
+      "si_fix_remediation": "First name and test an emergency account in Active Directory, for example the built-in Administrator of the domain; never change that account or the last member of Domain Admins. Remove the account from the on-premises privileged group (including nested membership); if the access is needed, document it and manage it through your privileged access process.",
       "si_description": "Users classified as shadow admins: they hold Tier 0/1 AD group membership (e.g. Domain Admins inherited via group nesting) but have no visible Entra ID role assignments. These accounts exercise privileged AD access that may not be tracked by standard Entra ID governance tooling, creating a blind spot in access reviews and PIM coverage.",
       "si_mitre_tactics": [
         "TA0004"
@@ -1375,7 +1375,7 @@
       "id": "Identity_PasswordNeverExpires_Privileged_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. Leave that account as it is: a password that does not expire is right for it. Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
       "si_description": "Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1421,7 +1421,7 @@
       "id": "Identity_ExternalUser_PrivilegedRole_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
       "si_description": "External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk. A guest who holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -1445,7 +1445,7 @@
       "id": "Identity_PrivilegedUser_StalePassword_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. Change the password of that account only when you can test the new sign-in at once. Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
       "si_description": "Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts). An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1489,7 +1489,7 @@
       "id": "Identity_HighValueTarget_MDIRisk_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Investigate the account in Microsoft Defender for Identity: review its risk signals, reset its credentials and revoke sessions if compromise is suspected, and confirm its privileged access is still required.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, so that a reset or a block here never locks everybody out. Investigate the account in Microsoft Defender for Identity: review its risk signals, reset its credentials and revoke sessions if compromise is suspected, and confirm its privileged access is still required.",
       "si_description": "Identities flagged by Microsoft Defender for Identity as high or critical risk, cross-referenced with our asset tier classification. MDI risk signals include observed lateral movement, credential exposure, anomalous behaviour, and UEBA scoring. When a Tier 0/1 identity has elevated MDI risk, it indicates an active or recent threat that requires immediate investigation.",
       "si_mitre_tactics": [
         "TA0008"
@@ -1510,7 +1510,7 @@
       "id": "Identity_PrivilegedUser_SignIn_NonTrustedLocation_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the sign-ins with the user; if they are not expected, revoke sessions and reset credentials. Limit privileged sign-ins to trusted locations or compliant devices with Conditional Access.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Verify the sign-ins with the user; if they are not expected, revoke sessions and reset credentials. Limit privileged sign-ins to trusted locations or compliant devices with Conditional Access.",
       "si_description": "Privileged users (Tier 0/1) who have successfully signed in from a network location that is NOT defined as a trusted named location in Conditional Access. Admin accounts should only authenticate from managed, trusted networks (corporate VPN, PAW networks, known office IPs). Sign-in from an untrusted location on a privileged account is a strong indicator of credential compromise, policy bypass, or an admin using personal devices/networks for privileged tasks. Severity: Very High (fixed).",
       "si_mitre_tactics": [
         "TA0006"
@@ -1534,7 +1534,7 @@
       "id": "Identity_PrivilegedUser_SignIn_NonTrustedLocation_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the sign-ins with the user; if they are not expected, revoke sessions and reset credentials. Limit privileged sign-ins to trusted locations or compliant devices with Conditional Access.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Verify the sign-ins with the user; if they are not expected, revoke sessions and reset credentials. Limit privileged sign-ins to trusted locations or compliant devices with Conditional Access.",
       "si_description": "Per-user detail: privileged accounts with non-trusted location sign-ins. Shows sign-in count, IPs, countries, and last occurrence.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1553,7 +1553,7 @@
       "id": "Identity_ServiceAccount_SignIn_NonTrustedLocation_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the sign-ins; limit the service account to trusted locations with Conditional Access and rotate its credentials if the sign-ins are unexplained.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Verify the sign-ins; limit the service account to trusted locations with Conditional Access and rotate its credentials if the sign-ins are unexplained.",
       "si_description": "Accounts classified as service accounts by MDI (MDI_IsServiceAccount = true) that have successfully authenticated from non-trusted network locations. Service accounts are expected to authenticate exclusively from known, trusted infrastructure (application servers, automation agents). Authentication from an untrusted location strongly suggests the service account credentials have been harvested and are being used by a threat actor. Severity: High (fixed).",
       "si_mitre_tactics": [
         "TA0006"
@@ -1681,7 +1681,7 @@
       "id": "Identity_NewAccount_ImmediateTier0Role_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
       "si_description": "User accounts created within the last 48 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account. A new account that holds a role whose level is not known, or whose privilege could not be read, is listed too: the row says so and doesn't call the account Tier 0.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1700,7 +1700,7 @@
       "id": "Identity_DisabledAccount_ActivePIMAssignment_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the eligible and active PIM role assignments from the disabled account (part of the leaver process).",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the eligible and active PIM role assignments from the disabled account (part of the leaver process).",
       "si_description": "Disabled user accounts that still have PIM eligible role assignments active. When an account is disabled (e.g. employee leaving), all role assignments should be removed as part of the offboarding process. An eligible assignment on a disabled account means the account could be re-enabled and immediately used to activate privileged access -- a common post-compromise technique. Severity: High (fixed).",
       "si_mitre_tactics": [
         "TA0006"
@@ -1719,7 +1719,7 @@
       "id": "Identity_ServiceAccount_InteractiveSignIn_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Stop interactive use of the service account: block interactive sign-in (Conditional Access or logon rights), rotate its password and give the person a personal account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Stop interactive use of the service account: block interactive sign-in (Conditional Access or logon rights), rotate its password and give the person a personal account.",
       "si_description": "Accounts classified by MDI as service accounts (MDI_IsServiceAccount = true) that have interactive human sign-ins recorded in SigninLogs. Service accounts should authenticate exclusively via non-interactive flows (daemon credentials, managed identity, service principal). Interactive logins indicate the service account credentials are being used by a human -- either a shared password problem, a developer using service credentials to bypass controls, or a threat actor who harvested the credentials and is performing hands-on-keyboard activity. Severity: High (fixed).",
       "si_mitre_tactics": [
         "TA0004",
@@ -1741,7 +1741,7 @@
       "id": "Identity_HighMDIInvestigationPriority_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Investigate the account in Microsoft Defender for Identity (its alerts and unusual activities); reset its credentials and revoke sessions if compromise is suspected.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, so that a reset or a block here never locks everybody out. Investigate the account in Microsoft Defender for Identity (its alerts and unusual activities); reset its credentials and revoke sessions if compromise is suspected.",
       "si_description": "Active accounts with MDI Investigation Priority Percentile in the top 10% (MDI_InvestigationPriorityPct >= 90). MDI calculates this score based on observed anomalous behaviours, lateral movement signals, unusual access patterns, and UEBA risk scoring. A high investigation priority means MDI has observed behaviour that warrants review. When this is combined with a privileged identity, it represents a potentially active threat that requires immediate attention. Severity: High (fixed).",
       "si_mitre_tactics": [
         "TA0008"
@@ -1762,7 +1762,7 @@
       "id": "Identity_AdminAccount_OnPremSynced_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
       "si_description": "Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1781,7 +1781,7 @@
       "id": "Identity_AdminAccount_NeverUsed_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
       "si_description": "Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed). An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1800,7 +1800,7 @@
       "id": "Identity_TooManyGlobalAdmins_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Reduce Global Administrators to the few who need it (Microsoft recommends fewer than five, plus break-glass accounts): move the others to least-privilege roles and make Global Administrator eligible in PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Reduce Global Administrators to the few who need it (Microsoft recommends fewer than five, plus break-glass accounts): move the others to least-privilege roles and make Global Administrator eligible in PIM.",
       "si_description": "Detects when the organisation has more than 5 active Global Administrator accounts. Microsoft recommends 2-5 Global Admins maximum. Each additional Global Admin increases the attack surface proportionally. Organisations with 10+ Global Admins typically have role assignment hygiene problems and lack a formal review process. Severity: High (fixed) - excessive Global Admin count is always a significant risk.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1838,7 +1838,7 @@
       "id": "Identity_PIM_EligibleNeverActivated_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
       "si_description": "Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up. An account that may ask for a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -1857,7 +1857,7 @@
       "id": "Identity_PIM_DuplicateRoleAssignment_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the permanent assignment and keep only the eligible (PIM) assignment of the same role.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the permanent assignment and keep only the eligible (PIM) assignment of the same role.",
       "si_description": "Users who have the same Entra ID role assigned both permanently AND as PIM eligible. This is a misconfiguration: the permanent assignment makes the PIM eligible one redundant and indicates the PIM policy was not followed. The permanent assignment should be removed and only the PIM eligible retained. Severity: Medium-High (fixed) - redundant permanent assignment defeats PIM purpose.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2015,7 +2015,7 @@
       "id": "Identity_AdminAccount_NeverUsed_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Confirm whether the privileged account is needed; if not, remove its roles and disable it. If it is needed, make the role eligible in PIM instead of permanent.",
       "si_description": "Per-row detail view for Identity_AdminAccount_NeverUsed_Summary. Privileged accounts (Tier 0/1) created more than 14 days ago that have never signed in. Unused privileged accounts represent dormant attack surface - they hold permissions but have no operational owner actively monitoring them. Common cause: accounts created for a project that never started, or provisioned for a consultant who never onboarded. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount NeverUsed Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2034,7 +2034,7 @@
       "id": "Identity_AdminAccount_OnPremSynced_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Replace the synchronised admin account with a cloud-only admin account, and remove privileged Entra roles from synchronised accounts.",
       "si_description": "Per-row detail view for Identity_AdminAccount_OnPremSynced_Summary. Privileged admin accounts (Tier 0/1) that are synchronised from on-premises AD rather than being cloud-only. Admin accounts should be cloud-native to avoid on-prem compromise pivoting to cloud. A compromised AD environment (e.g. via ransomware) can directly take over cloud admin accounts that are synced from AD. Severity: Very High - on-prem sync of privileged accounts breaks cloud/AD separation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AdminAccount OnPremisesSyncEnabled Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2098,7 +2098,7 @@
       "id": "Identity_NoMFA_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Register the user for multifactor authentication (phishing-resistant methods preferred) and require it with a Conditional Access policy that covers all users.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Register the user for multifactor authentication (phishing-resistant methods preferred) and require it with a Conditional Access policy that covers all other users.",
       "si_description": "Per-row detail view for Identity_AnyUser_NoMFA_Summary. All enabled users with no MFA registration, across all tiers. Excludes accounts created within the last 7 days. Severity scales with tier. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for AnyUser NoMFA Summary.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2160,7 +2160,7 @@
       "id": "Identity_DisabledAccount_ActivePIMAssignment_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the eligible and active PIM role assignments from the disabled account (part of the leaver process).",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the eligible and active PIM role assignments from the disabled account (part of the leaver process).",
       "si_description": "Per-row detail view for Identity_DisabledAccount_ActivePIMAssignment_Summary. Disabled user accounts that still have PIM eligible role assignments active. When an account is disabled (e.g. employee leaving), all role assignments should be removed as part of the offboarding process. An eligible assignment on a disabled account means the account could be re-enabled and immediately used to activate privileged access -- a common post-compromise technique. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for DisabledAccount ActivePIMAssignment Summary.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2203,7 +2203,7 @@
       "id": "Identity_ExternalUser_PrivilegedRole_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the privileged role from the external or guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
       "si_description": "Per-row detail view for Identity_ExternalUser_PrivilegedRole_Summary. External/B2B guest users with Tier 0/1 Entra ID roles. External identities should never hold privileged directory roles. Their accounts are governed by their home tenant's security posture which may be significantly lower than yours. A compromised partner account with Global Admin in your tenant is a catastrophic risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ExternalUser PrivilegedRole Summary. A guest who holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2227,7 +2227,7 @@
       "id": "Identity_HighMDIInvestigationPriority_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Investigate the account in Microsoft Defender for Identity (its alerts and unusual activities); reset its credentials and revoke sessions if compromise is suspected.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, so that a reset or a block here never locks everybody out. Investigate the account in Microsoft Defender for Identity (its alerts and unusual activities); reset its credentials and revoke sessions if compromise is suspected.",
       "si_description": "Per-row detail view for Identity_HighMDIInvestigationPriority_Summary. Active accounts with MDI Investigation Priority Percentile in the top 10% (MDI_InvestigationPriorityPct >= 90). MDI calculates this score based on observed anomalous behaviours, lateral movement signals, unusual access patterns, and UEBA risk scoring. A high investigation priority means MDI has observed behaviour that warrants review. When this is combined with a privileged identity, it represents a potentially active threat that requires immediate attention. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for HighMDIInvestigationPriority Summary.",
       "si_mitre_tactics": [
         "TA0008"
@@ -2248,7 +2248,7 @@
       "id": "Identity_HighValueTarget_MDIRisk_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Investigate the account in Microsoft Defender for Identity: review its risk signals, reset its credentials and revoke sessions if compromise is suspected, and confirm its privileged access is still required.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, so that a reset or a block here never locks everybody out. Investigate the account in Microsoft Defender for Identity: review its risk signals, reset its credentials and revoke sessions if compromise is suspected, and confirm its privileged access is still required.",
       "si_description": "Per-row detail view for Identity_HighValueTarget_MDIRisk_Summary. Identities flagged by Microsoft Defender for Identity as high or critical risk, cross-referenced with our asset tier classification. MDI risk signals include observed lateral movement, credential exposure, anomalous behaviour, and UEBA scoring. When a Tier 0/1 identity has elevated MDI risk, it indicates an active or recent threat that requires immediate investigation. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for HighValueTarget MDIRisk Summary.",
       "si_mitre_tactics": [
         "TA0008"
@@ -2291,7 +2291,7 @@
       "id": "Identity_NewAccount_ImmediateTier0Role_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Verify the new account and its Tier 0 role with the person who assigned it; if it is not authorised, remove the role, disable the account and investigate.",
       "si_description": "Per-row detail view for Identity_NewAccount_ImmediateTier0Role_Summary. User accounts created within the last 48 hours that already have a Tier 0 Entra ID role assigned. In a healthy environment, newly created accounts go through a provisioning workflow and role assignments require approval. Immediate Tier 0 role on a brand-new account indicates either a provisioning process bypass, a compromised privileged account creating rogue admin accounts, or a misconfigured automation script with excessive initial permissions. Severity: Very High (fixed) -- immediate Tier 0 access on new account. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for NewAccount ImmediateTier0Role Summary. A new account that holds a role whose level is not known, or whose privilege could not be read, is listed too: the row says so and doesn't call the account Tier 0.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2315,7 +2315,7 @@
       "id": "Identity_PIM_DuplicateRoleAssignment_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the permanent assignment and keep only the eligible (PIM) assignment of the same role.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the permanent assignment and keep only the eligible (PIM) assignment of the same role.",
       "si_description": "Per-row detail view for Identity_PIM_DuplicateRoleAssignment_Summary. Users who have the same Entra ID role assigned both permanently AND as PIM eligible. This is a misconfiguration: the permanent assignment makes the PIM eligible one redundant and indicates the PIM policy was not followed. The permanent assignment should be removed and only the PIM eligible retained. Severity: Medium-High (fixed) - redundant permanent assignment defeats PIM purpose. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PIM DuplicateRoleAssignment Summary.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2339,7 +2339,7 @@
       "id": "Identity_PIM_EligibleNeverActivated_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the eligible role assignment the person has never activated, or confirm with them that it is still needed.",
       "si_description": "Per-row detail view for Identity_PIM_EligibleNeverActivated_Summary. Users with PIM-eligible Tier 0/1 role assignments that have never been activated (no interactive sign-in with the role active). Eligible roles that are never used suggest the assignment is unnecessary and should be removed to reduce blast radius. This also applies to identities with eligible roles but no sign-in at all. Severity: Medium (fixed) - eligible roles are safer than permanent but unused assignments still represent unnecessary standing access that should be cleaned up. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PIM EligibleNeverActivated Summary. An account that may ask for a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2358,7 +2358,7 @@
       "id": "Identity_PasswordNeverExpires_Privileged_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. Leave that account as it is: a password that does not expire is right for it. Remove the password-never-expires setting from the privileged account, rotate its password and move it to passwordless or phishing-resistant MFA sign-in.",
       "si_description": "Per-row detail view for Identity_PasswordNeverExpires_Privileged_Summary. Privileged accounts with password-never-expires flag set. While passwordless and MFA mitigate this, a non-expiring password on a privileged account means a compromised credential remains valid indefinitely. Combined with no MFA or stale sign-in, this represents a critical unmanaged risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PasswordNeverExpires Privileged Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2382,7 +2382,7 @@
       "id": "Identity_PermanentPrivilegedRole_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
       "si_description": "Per-row detail view for Identity_PermanentPrivilegedRole_Summary. Privileged users with permanent (non-PIM) role assignments. Best practice requires all Tier 0/1 roles to be assigned via PIM (just-in-time) to reduce the standing attack surface. Permanent assignments mean the role is always active, even when not in use, providing a persistent target for attackers. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PermanentPrivilegedRole Summary. A role that is always on and whose level is not known is listed too, and so is an account whose privilege could not be read: the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2406,7 +2406,7 @@
       "id": "Identity_PrivilegedUser_StalePassword_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. Change the password of that account only when you can test the new sign-in at once. Rotate the privileged account's password now and move the account to passwordless or phishing-resistant MFA sign-in.",
       "si_description": "Per-row detail view for Identity_PrivilegedUser_StalePassword_Summary. Privileged accounts whose password has not been changed in over 365 days. Long-lived passwords increase the window of exploitation if credentials were exposed in a breach that was never detected. Applies to accounts where password authentication is still a factor (non-passwordless-only accounts). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for PrivilegedUser StalePassword Summary. An account whose privilege could not be read, or that holds a role whose level is not known, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2606,7 +2606,7 @@
       "id": "Identity_ServiceAccount_InteractiveSignIn_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Stop interactive use of the service account: block interactive sign-in (Conditional Access or logon rights), rotate its password and give the person a personal account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Stop interactive use of the service account: block interactive sign-in (Conditional Access or logon rights), rotate its password and give the person a personal account.",
       "si_description": "Per-row detail view for Identity_ServiceAccount_InteractiveSignIn_Summary. Accounts classified by MDI as service accounts (MDI_IsServiceAccount = true) that have interactive human sign-ins recorded in SigninLogs. Service accounts should authenticate exclusively via non-interactive flows (daemon credentials, managed identity, service principal). Interactive logins indicate the service account credentials are being used by a human -- either a shared password problem, a developer using service credentials to bypass controls, or a threat actor who harvested the credentials and is performing hands-on-keyboard activity. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ServiceAccount InteractiveSignIn Summary.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2628,7 +2628,7 @@
       "id": "Identity_ServiceAccount_SignIn_NonTrustedLocation_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Verify the sign-ins; limit the service account to trusted locations with Conditional Access and rotate its credentials if the sign-ins are unexplained.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Verify the sign-ins; limit the service account to trusted locations with Conditional Access and rotate its credentials if the sign-ins are unexplained.",
       "si_description": "Per-row detail view for Identity_ServiceAccount_SignIn_NonTrustedLocation_Summary. Accounts classified as service accounts by MDI (MDI_IsServiceAccount = true) that have successfully authenticated from non-trusted network locations. Service accounts are expected to authenticate exclusively from known, trusted infrastructure (application servers, automation agents). Authentication from an untrusted location strongly suggests the service account credentials have been harvested and are being used by a threat actor. Severity: High (fixed). Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ServiceAccount SignIn NonTrustedLocation Summary.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2647,7 +2647,7 @@
       "id": "Identity_ShadowAdmin_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the account from the on-premises privileged group (including nested membership); if the access is needed, document it and manage it through your privileged access process.",
+      "si_fix_remediation": "First name and test an emergency account in Active Directory, for example the built-in Administrator of the domain; never change that account or the last member of Domain Admins. Remove the account from the on-premises privileged group (including nested membership); if the access is needed, document it and manage it through your privileged access process.",
       "si_description": "Per-row detail view for Identity_ShadowAdmin_Summary. Users classified as shadow admins: they hold Tier 0/1 AD group membership (e.g. Domain Admins inherited via group nesting) but have no visible Entra ID role assignments. These accounts exercise privileged AD access that may not be tracked by standard Entra ID governance tooling, creating a blind spot in access reviews and PIM coverage. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for ShadowAdmin Summary.",
       "si_mitre_tactics": [
         "TA0004"
@@ -2690,7 +2690,7 @@
       "id": "Identity_TooManyGlobalAdmins_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Reduce Global Administrators to the few who need it (Microsoft recommends fewer than five, plus break-glass accounts): move the others to least-privilege roles and make Global Administrator eligible in PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Reduce Global Administrators to the few who need it (Microsoft recommends fewer than five, plus break-glass accounts): move the others to least-privilege roles and make Global Administrator eligible in PIM.",
       "si_description": "Per-row detail view for Identity_TooManyGlobalAdmins_Summary. Detects when the organisation has more than 5 active Global Administrator accounts. Microsoft recommends 2-5 Global Admins maximum. Each additional Global Admin increases the attack surface proportionally. Organisations with 10+ Global Admins typically have role assignment hygiene problems and lack a formal review process. Severity: High (fixed) - excessive Global Admin count is always a significant risk. Detailed emits one row per affected asset (PrimaryEntityId-keyed), suitable for ticket creation, remediation tracking, and per-asset evidence. Per-identity detail view for TooManyGlobalAdmins Summary.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2849,7 +2849,7 @@
       "id": "Identity_Departed_AccountStillEnabled_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Disable the departed person's account, revoke its sessions, remove its group memberships and roles, and delete it after your retention period.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Disable the departed person's account, revoke its sessions, remove its group memberships and roles, and delete it after your retention period.",
       "si_description": "Users whose EmployeeLeaveDateTime is in the past but the account is still enabled. HR off-boarding gap; common attack path.",
       "si_mitre_tactics": [
         "TA0006"
@@ -2871,7 +2871,7 @@
       "id": "Identity_DisabledPrivilegedUser_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged roles and group memberships from the disabled account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the privileged roles and group memberships from the disabled account.",
       "si_description": "Disabled account still has privileged role -- re-enable resurrects access An account that holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2895,7 +2895,7 @@
       "id": "Identity_DisabledUser_StillInCriticalGroup_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the disabled account from the critical (privileged) groups.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the disabled account from the critical (privileged) groups.",
       "si_description": "Disabled account still has privileged group / role -- re-enable resurrects privilege",
       "si_mitre_tactics": [
         "TA0004"
@@ -2916,7 +2916,7 @@
       "id": "Identity_GuestWithPrivilegedRole_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged role from the guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the privileged role from the guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
       "si_description": "External guest holds Entra role assignment",
       "si_mitre_tactics": [
         "TA0004",
@@ -2940,7 +2940,7 @@
       "id": "Identity_PrivilegedRole_PermanentNotEligible_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
       "si_description": "Users / SPNs holding PERMANENT (always-on) privileged role assignments instead of PIM-eligible. Standing privilege violates JIT/JEA.",
       "si_mitre_tactics": [
         "TA0004",
@@ -2964,7 +2964,7 @@
       "id": "Identity_PrivilegedUser_NoConditionalAccess_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Bring the privileged user under Conditional Access: a policy that requires phishing-resistant MFA (and a compliant device) for admin roles, without an exclusion for this account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Bring the privileged user under Conditional Access: a policy that requires phishing-resistant MFA (and a compliant device) for admin roles. Exclude no other account.",
       "si_description": "Privileged users whose recent successful sign-ins did NOT trigger any Conditional Access policy. Effectively bypasses CA enforcement.",
       "si_mitre_tactics": [
         "TA0006"
@@ -3053,7 +3053,7 @@
       "id": "Identity_AdNestedCriticalGroup_NoEntraRole_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Review the nested membership that puts the account in a critical AD group; remove it if it is not needed and document any that stays.",
+      "si_fix_remediation": "First name and test an emergency account in Active Directory, for example the built-in Administrator of the domain; never change that account or the last member of Domain Admins. Review the nested membership that puts the account in a critical AD group; remove it if it is not needed and document any that stays.",
       "si_description": "User has on-prem AD critical-group membership but no Entra role -- privilege is invisible to Entra-only audits",
       "si_mitre_tactics": [
         "TA0004"
@@ -3074,7 +3074,7 @@
       "id": "Identity_HighRiskFactorComposite4Plus_Detailed",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Work through the account's risk factors, most severe first (missing MFA, privileged role, stale sign-in, old password); each one removed lowers the account's risk.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Work through the account's risk factors, most severe first (missing MFA, privileged role, stale sign-in, old password); each one removed lowers the account's risk.",
       "si_description": "Identities with 4+ risk factors flagged. Above the I16 threshold (3+) -- these are the worst offenders.",
       "si_mitre_tactics": [
         "TA0006"
@@ -3093,7 +3093,7 @@
       "id": "Identity_Departed_AccountStillEnabled_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Disable the departed person's account, revoke its sessions, remove its group memberships and roles, and delete it after your retention period.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Disable the departed person's account, revoke its sessions, remove its group memberships and roles, and delete it after your retention period.",
       "si_description": "Users whose EmployeeLeaveDateTime is in the past but the account is still enabled. HR off-boarding gap; common attack path. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0006"
@@ -3115,7 +3115,7 @@
       "id": "Identity_DisabledPrivilegedUser_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged roles and group memberships from the disabled account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the privileged roles and group memberships from the disabled account.",
       "si_description": "Identities flagged DisabledPrivilegedUser by the engine -- account disabled but still carries privileged role assignment. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting. An account that holds a role whose level is not known, or whose privilege could not be read, is listed too, and the row says so.",
       "si_mitre_tactics": [
         "TA0004",
@@ -3139,7 +3139,7 @@
       "id": "Identity_DisabledUser_StillInCriticalGroup_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the disabled account from the critical (privileged) groups.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role. If this disabled account is your emergency account, enable and test it instead of taking its role; never take the role from the last Global Administrator. Remove the disabled account from the critical (privileged) groups.",
       "si_description": "Disabled users still in critical AD nested groups OR with active Entra roles. Cleanup gap; account re-enable would resurrect privilege. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0004"
@@ -3160,7 +3160,7 @@
       "id": "Identity_GuestWithPrivilegedRole_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Remove the privileged role from the guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Remove the privileged role from the guest account; if the person needs admin access, give them a member account in this tenant governed by PIM.",
       "si_description": "B2B Guest users (UserType=Guest) holding ANY Entra role -- guests should never have privileged roles. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0004",
@@ -3184,7 +3184,7 @@
       "id": "Identity_PrivilegedRole_PermanentNotEligible_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Convert the permanent (active) role assignment to an eligible assignment in Privileged Identity Management, with MFA, justification and a time limit on activation.",
       "si_description": "Users / SPNs holding PERMANENT (always-on) privileged role assignments instead of PIM-eligible. Standing privilege violates JIT/JEA. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0004",
@@ -3208,7 +3208,7 @@
       "id": "Identity_PrivilegedUser_NoConditionalAccess_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Bring the privileged user under Conditional Access: a policy that requires phishing-resistant MFA (and a compliant device) for admin roles, without an exclusion for this account.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role, give it a phishing-resistant sign-in of its own (passkey or certificate), and keep it out of every Conditional Access policy that could lock it out. Bring the privileged user under Conditional Access: a policy that requires phishing-resistant MFA (and a compliant device) for admin roles. Exclude no other account.",
       "si_description": "Privileged users whose recent successful sign-ins did NOT trigger any Conditional Access policy. Effectively bypasses CA enforcement. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0006"
@@ -3297,7 +3297,7 @@
       "id": "Identity_AdNestedCriticalGroup_NoEntraRole_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Review the nested membership that puts the account in a critical AD group; remove it if it is not needed and document any that stays.",
+      "si_fix_remediation": "First name and test an emergency account in Active Directory, for example the built-in Administrator of the domain; never change that account or the last member of Domain Admins. Review the nested membership that puts the account in a critical AD group; remove it if it is not needed and document any that stays.",
       "si_description": "Users in an AD nested critical group (Domain Admins / Schema Admins / Enterprise Admins via nesting) but holding NO Entra role. Indicates AD-side privilege that isn't visible in Entra-only audits. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0004"
@@ -3318,7 +3318,7 @@
       "id": "Identity_HighRiskFactorComposite4Plus_Summary",
       "securityDomain": "Identity",
       "source": "report",
-      "si_fix_remediation": "Work through the account's risk factors, most severe first (missing MFA, privileged role, stale sign-in, old password); each one removed lowers the account's risk.",
+      "si_fix_remediation": "First name and test an emergency account with a permanent Global Administrator role; never change that account or the last Global Administrator. Work through the account's risk factors, most severe first (missing MFA, privileged role, stale sign-in, old password); each one removed lowers the account's risk.",
       "si_description": "Identities with 4+ risk factors flagged. Above the I16 threshold (3+) -- these are the worst offenders. Summary emits one row per finding type (Category x Subcategory x ConfigurationName), with AssetCount/TotalIssues/ImpactedAssets aggregated -- suitable for dashboards and exec reporting.",
       "si_mitre_tactics": [
         "TA0006"

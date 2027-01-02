@@ -83,7 +83,11 @@ COPY config/settings.catalog.locked.json /si/config/
 COPY engine/pro-settings/SI-OutputColumnWrite.ps1 /si/engine/pro-settings/
 # DATA-SI3-B004: the post-roll step that takes the direct write on cfg.Setting away (container/updater/_shared/SI-UpdaterSettingDeny.ps1)
 COPY engine/pro-settings/SI-SettingWriteDeny.ps1 engine/pro-settings/SI-SettingsHistory.ps1 /si/engine/pro-settings/
+# whether the customer took support access away (Start-SIUpdater.ps1, the support query step): the statement that reads it
+COPY engine/pro-settings/SI-SupportGrantSql.ps1 /si/engine/pro-settings/
 COPY data-model/outputs/ /si/data-model/outputs/
+# the codes its failure report to Invardia names (engine/_shared/SI-UplinkCauses.ps1)
+COPY data-model/errors.locked.json /si/data-model/
 COPY config/data-out.locked.json /si/config/
 # ... and SI_UPDATER_REPORTS (owner 2026-11-19): the shipped report catalog and the mandatory controls the allow-list is
 # derived from (the item writer is SI-OutputColumnWrite.ps1 above)

@@ -431,6 +431,10 @@ function Send-RARunHealthEnd {
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAFindingsRunNote)) {
         $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { [string]$script:RAFindingsRunNote } else { ($ErrorMessage + ' | ' + [string]$script:RAFindingsRunNote) }
     }
+    # Azure refused the asset table for longer than the run waits (Wait-RATableReady); the exit is what the reports made of it
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:RATableRunNote)) {
+        $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { [string]$script:RATableRunNote } else { ($ErrorMessage + ' | ' + [string]$script:RATableRunNote) }
+    }
     # exemptions that name a machine by its name: said on the run record too; the exit stays (Get-RAExemptionByNameNote)
     if (-not [string]::IsNullOrWhiteSpace([string]$script:RAExemptionRunNote)) {
         $ErrorMessage = if ([string]::IsNullOrWhiteSpace($ErrorMessage)) { [string]$script:RAExemptionRunNote } else { ($ErrorMessage + ' | ' + [string]$script:RAExemptionRunNote) }
@@ -790,6 +794,7 @@ function Invoke-SISentinelLakeQuery {
 . (Join-Path $PSScriptRoot '_shared/RA-SqlStream.ps1')
 . ([System.IO.Path]::Combine($PSScriptRoot, '..', '_shared', 'SI-StepPhase.ps1'))   # #873 A: the [phases] times also go to cfg.StepPhaseTime
 . (Join-Path $PSScriptRoot '_shared/RA-SilentSource.ps1')          # #900 a source that went silent holds the reports reading it
+. (Join-Path $PSScriptRoot '_shared/RA-TableReady.ps1')            # Azure refuses the asset table for a while: the reports wait for it
 . (Join-Path $PSScriptRoot '_shared/RA-KpiTally.ps1')             # the key figures' tally: one copy, counted in the AI summary's pass when it reads every row
 . (Join-Path $PSScriptRoot '_shared/RA-TopListsSql.ps1')          # #1212 the Top 50 lists and the key figures worked out in the database (set-based)
 foreach ($__raSqlDep in @('../_shared/data-sql/SI-DataModel.ps1', '../_shared/data-sql/SI-DataSql.ps1', '../_shared/data-sql/SI-DataSummary.ps1', '../asset-trend/_shared/SI-TrendRollup.ps1', '_shared/RA-Findings.ps1')) {
@@ -4214,6 +4219,23 @@ if ($global:SI_ProSettingsStore -and $global:SI_ProSettingsStore.Invoke) {
         $script:RASourceAcceptRows = @(); $script:RASourceAccepted = @{}
         Write-Warn2 ("source acceptance: the acceptances could not be read this run ({0}) -- none applies, a report reading a silent source is held as usual" -f $_.Exception.Message)
     }
+}
+
+# THE ASSET TABLE CAN BE READ, or the run waits for it (RA-TableReady.ps1): asked once before the first report, by the producer only -- its workers get
+# their work after it. Only when a report of this run reads the table. Never fails the run.
+$script:RATableRunNote = ''
+if ($script:RAScaleRole -ne 'worker') {
+    try {
+        $__twNames = @($global:RA_TemplateReportNames | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $__twReads = @(@($global:Exposure_Reports) | Where-Object { (-not $__twNames.Count -or $__twNames -contains [string]$_.ReportName) -and ((@($_.ReportQuery) -join "`n") -match '\bSI_CI_CL\b') }).Count -gt 0
+        $__twWs = [string](@($global:SI_DefenderWorkspaceResourceId, $global:SI_RiskAnalysis_WorkspaceResourceId, $global:SI_WorkspaceResourceId, $global:WorkspaceResourceId) | Where-Object { "$_".Trim() } | Select-Object -First 1)
+        if ($__twReads -and $__twWs) {
+            $__tw = Wait-RATableReady -Table 'SI_CI_CL' -Ask { Invoke-LogAnalyticsKqlQuery -WorkspaceResourceId $__twWs -Query 'SI_CI_CL | count' -TimeoutSec 300 } `
+                -Say { param($l, $m) if ($l -eq 'WARN') { Write-Warn2 $m } else { Write-Info $m } } `
+                -Show { param($m) if ($null -ne $script:RAStream -and $script:RAStream.Invoke) { $null = Write-SIStepProgress -Invoke $script:RAStream.Invoke -Phase $m -Force } }
+            if (-not $__tw.Ready) { $script:RATableRunNote = Format-RATableRefusedText -Table 'SI_CI_CL' -Seconds $__tw.Waited }
+        }
+    } catch { Write-Info ('the asset table could not be asked before the reports ({0}) -- they start as usual' -f $_.Exception.Message) }
 }
 
 # #900 A SOURCE THAT WENT SILENT HOLDS THE REPORTS THAT READ IT (owner 2026-10-25): every source table the reports of this run
@@ -9382,6 +9404,7 @@ Use the finding rollup's AffectedAssetCount + TopAffectedAssets to pick remediat
 
 Rules:
 - Do NOT write generic advice. Every action must tie back to ConfigName [ConfigId] and concrete assets from the rollup.
+- Every action that removes, reduces, disables or makes eligible an administrator role, or that limits how an administrator signs in, MUST say first: name and test an emergency account with a permanent Global Administrator role, and never change that account or the last Global Administrator.
 - Do NOT merge multiple findings into one line.
 - Do NOT invent or hallucinate assets / findings outside the rollups provided.
 - Keep the output concise. No long paragraphs.

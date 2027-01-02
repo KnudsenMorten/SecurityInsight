@@ -75,6 +75,8 @@ $script:SIEngineDenies = @(
     @{ Object = 'cfg.SupportConsent';    Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.SupportGrant';      Verbs = 'INSERT, UPDATE, DELETE' }
     @{ Object = 'cfg.SupportJitMarker';  Verbs = 'INSERT, UPDATE, DELETE' }
+    # a customer's withdrawal of support access stays until the customer grants again: written by the customer's admin only
+    @{ Object = 'cfg.SupportWithdrawal'; Verbs = 'INSERT, UPDATE, DELETE' }
     # #1637: the support query's own install values and the updater's check of its job -- written ONLY by the updater; the
     # support read identity reads them through its view (a value the engine could write would let it choose the job's scope)
     @{ Object = 'cfg.SupportQueryInstall'; Verbs = 'INSERT, UPDATE, DELETE' }
@@ -334,6 +336,10 @@ $script:SIEngineNotEngine = @(
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantStateSql'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'ConvertFrom-SISupportGrantState'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportStandingOffSql'; Why = 'the Support app''s standing db_owner read, run only by the database setup job (caj-si-dbinit) when the updater names the Support app -- never by the engine' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportWithdrawalSchemaParts'; Why = 'a customer''s withdrawal of support access: the database setup job and the customer''s own script, as the database''s administrator -- never the engine' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportWithdrawalPortalGrantSql'; Why = 'a customer''s withdrawal of support access: the database setup job and the customer''s own script, as the database''s administrator -- never the engine' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportWithdrawalWriteSql'; Why = 'a customer''s withdrawal of support access: the database setup job and the customer''s own script, as the database''s administrator -- never the engine' }
+    @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportWithdrawnCheckSql'; Why = 'did the customer take support access away: read by the customer''s own script and the setup as the database''s administrator, and by the updater as itself -- never the engine' }
     @{ File = 'engine/pro-settings/SI-SupportGrantSql.ps1';     Function = 'Get-SISupportGrantErrorResult'; Why = 'the support grant''s schema, procedures and admin steps: setup, the guided install and the updater (the engine calls only Get-SISupportGrantCallSql)' }
     @{ File = 'engine/_shared/SI-ReleaseControl.ps1';           Function = 'Get-SIReleaseScopeSaveSql';     Why = 'the updater (Save-SIReleaseScopeRecords: the component fingerprints of the release it installed)' }
 )

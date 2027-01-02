@@ -875,7 +875,8 @@ IF @have IS NOT NULL AND @have = @Sha256 BEGIN COMMIT; SELECT 'Same' AS Outcome;
 -- the same version with the same CONTENT (rebuilt by a later release: only the code version / commit differ) is the same
 -- pack -- the text staged first is kept
 IF @have IS NOT NULL AND @haveFp = @Fingerprint BEGIN COMMIT; SELECT 'Same' AS Outcome; RETURN; END;
-IF @have IS NOT NULL BEGIN ROLLBACK; SELECT 'Conflict' AS Outcome; RETURN; END;
+-- (COMMIT: nothing is written yet, and a ROLLBACK would end the transaction of an administrator's sender too, Get-SIAdminWriteSql)
+IF @have IS NOT NULL BEGIN COMMIT; SELECT 'Conflict' AS Outcome; RETURN; END;
 INSERT cfg.TemplatePackStaged (PackVersion, CodeVersion, Sha256, Fingerprint, Ring, Origin, IsFull, ItemCount, ScopeJson, PackJson, StagedBy)
 VALUES (@PackVersion, @CodeVersion, @Sha256, @Fingerprint, @Ring, @Origin, @IsFull, @ItemCount, @ScopeJson, @PackJson, @By);
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)

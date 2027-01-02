@@ -1,0 +1,29 @@
+{
+  "version": "3.1.140",
+  "date": "2027-01-01",
+  "type": "fix-only",
+  "summary": "Support access stays as you chose it. This is a security release.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support access stays as you chose it",
+      "text": "When you take support access away, it stays away until you give it again: with the script Grant-SISupportAccess, or in the portal. In the portal, choose None first and then the level."
+    },
+    {
+      "title": "Name an emergency account first",
+      "text": "The advice on administrator accounts now starts with naming and testing an emergency account. Never change that account or the last Global Administrator."
+    },
+    {
+      "title": "Security improvement in the database",
+      "text": "The product's own database procedure is checked against the shipped text at every administrator run. A trigger of your own does not run with what the setup writes, and the change log names it."
+    },
+    {
+      "title": "Nothing goes back by itself",
+      "text": "After a finished update, SecurityInsight doesn't go back to an older version by itself."
+    },
+    {
+      "title": "New findings never wait",
+      "text": "New findings, and findings that are opened again, go to ServiceNow without waiting for a person, however many there are. Only findings that close under an old key can wait."
+    }
+  ]
+}

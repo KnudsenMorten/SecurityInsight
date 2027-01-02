@@ -63,7 +63,8 @@ if ($WhatIfPreference) {
 if (-not $Store) {
     if (-not $Server -or -not $Database) { throw 'the Pro database is not configured: give -Server and -Database (the install''s database -- settings are never read from a file)' }
     . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
-    $Store = New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+    . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
+    $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint)
 }
 $cfgSetting = $(if (Test-Path -Path 'variable:global:SI_UpdateRing') { $global:SI_UpdateRing } else { $null })
 $res = Invoke-SIRecordInstallRing -Store $Store -Ring $(if ($Ring) { $Ring } else { $null }) -RingSource parameter -ConfigSetting $cfgSetting `

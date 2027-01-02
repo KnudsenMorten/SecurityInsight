@@ -44,7 +44,7 @@ public sealed partial class GuardCatalog
         "schema.gate.refused",                   // a database change that removes data
         "vuln.connector.empty-snapshot", "vuln.connector.collapse",   // an empty or collapsed result about to close good records
         "cmdb.sql.empty-snapshot", "cmdb.sql.collapse",               // ... or retire good CIs
-        "dataout.servicenow.large-change",       // many records in ServiceNow closed, opened again or created at once
+        "dataout.servicenow.large-change",       // many findings in ServiceNow closed at once under their old entry
         "datasync.collection.held",              // only a run that failed outright (a partial run is loaded, marked partial)
     };
 

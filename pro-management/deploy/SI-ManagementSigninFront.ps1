@@ -115,6 +115,10 @@ function Invoke-SISigninFrontStoreAsCaller {
             try { while ($rd.Read()) { $o = [ordered]@{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $o[$rd.GetName($i)] = $rd.GetValue($i) }; [pscustomobject]$o } } finally { $rd.Dispose() }
         } finally { $cn.Dispose() }
     }   # dynamic scope: $srv, $SqlDatabase come from this function
+    # written as the administrator: the product's own triggers only (SI-GrantProcedure.ps1)
+    $siRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))
+    if (-not (Get-Command -Name ConvertTo-SIAdminStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+    $sql = (ConvertTo-SIAdminStore -SIRoot $siRoot -Store ([pscustomobject]@{ Name = $SqlDatabase; Invoke = $sql })).Invoke
     $a = @{ Arm = $arm; Sql = $sql; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; VaultName = $KeyVaultName
             SqlServer = $srv; SqlDatabase = $SqlDatabase; Identity = $Identity; Apply = [bool]$Apply; Log = $Log }
     if ($Sleep) { $a.Sleep = $Sleep }

@@ -263,9 +263,9 @@ function Get-SIDataResetSql {
         Beat / Release (@Holder, @What) | External | Settings | Truncate / Reseed / DeleteBatch / Count (-Table, -Value, -Rows)
         | CountMany (-Tables).
     #>
-    param([Parameter(Mandatory)][ValidateSet('Location', 'Inventory', 'ForeignKeys', 'Gate', 'Beat', 'Release', 'External', 'Settings', 'Truncate', 'TruncateBatch', 'AbortResumable', 'Reseed', 'DeleteBatch', 'CountMany')][string]$Name,
+    param([Parameter(Mandatory)][ValidateSet('Location', 'Inventory', 'ForeignKeys', 'Gate', 'Beat', 'Release', 'External', 'Settings', 'Truncate', 'TruncateBatch', 'PausedBuilds', 'Reseed', 'DeleteBatch', 'CountMany')][string]$Name,
           [string[]]$Schemas = @(), [string]$Table, [decimal]$Value = 0, [int]$Rows = 0, [string[]]$Tables = @(), [switch]$Claim,
-          # TruncateBatch: the tables, each @{ Name; HasIdentity; IdentCurrent; IdentIncr } (a plan entry)
+          # TruncateBatch / PausedBuilds: the tables, each @{ Name; HasIdentity; IdentCurrent; IdentIncr } (a plan entry)
           [object[]]$Batch = @())
     $c = Get-SIDataResetContract
     switch ($Name) {
@@ -392,21 +392,14 @@ SELECT @batches AS LiveBatches, @items AS ConnectorItems, @live AS LiveConnector
         }
         'Truncate' { '/*si-datareset:truncate*/ TRUNCATE TABLE {0};' -f (ConvertTo-SIDataResetQuoted $Table) }
         'TruncateBatch' {
-            # #1148: SEVERAL quick empties as ONE statement (one audited action per batch, not one per table): a paused
-            # resumable index build on any of them aborted first (it blocks TRUNCATE; outside the transaction -- ALTER INDEX
-            # ... ABORT cannot run inside one), then ONE transaction: each TRUNCATE and its reseed (the ids continue where they
-            # were). XACT_ABORT: any refusal rolls the whole batch back -- the caller then empties its tables one by one.
-            # Answers how many paused index builds were aborted.
+            # #1148: SEVERAL quick empties as ONE statement (one audited action per batch, not one per table), in ONE
+            # transaction: each TRUNCATE and its reseed (the ids continue where they were). XACT_ABORT: any refusal rolls the
+            # whole batch back -- the caller then empties its tables one by one. A paused index build on one of them blocks it:
+            # those are aborted before, each as a statement of its own (PausedBuilds).
             $items = @($Batch | Where-Object { $_ })
             if (-not $items.Count) { throw 'a batch needs at least one table' }
-            $ids = (@($items | ForEach-Object { "OBJECT_ID(N'{0}')" -f (ConvertTo-SIDataResetQuoted ([string]$_.Name)).Replace("'", "''") })) -join ', '
             $sb = New-Object System.Text.StringBuilder
             [void]$sb.AppendLine('/*si-datareset:truncatebatch*/ SET NOCOUNT ON; SET XACT_ABORT ON;')
-            [void]$sb.AppendLine("DECLARE @s nvarchar(max) = N'', @n int = 0;")
-            [void]$sb.AppendLine("IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL")
-            [void]$sb.AppendLine("    SELECT @s = @s + N'ALTER INDEX ' + QUOTENAME(name) + N' ON ' + QUOTENAME(OBJECT_SCHEMA_NAME(object_id)) + N'.' + QUOTENAME(OBJECT_NAME(object_id)) + N' ABORT; ', @n = @n + 1")
-            [void]$sb.AppendLine("      FROM sys.index_resumable_operations WHERE object_id IN ($ids);")
-            [void]$sb.AppendLine('IF @n > 0 EXEC (@s);')
             [void]$sb.AppendLine('BEGIN TRAN;')
             foreach ($it in $items) {
                 $q = ConvertTo-SIDataResetQuoted ([string]$it.Name)
@@ -416,24 +409,17 @@ SELECT @batches AS LiveBatches, @items AS ConnectorItems, @live AS LiveConnector
                     [void]$sb.AppendLine(("DBCC CHECKIDENT (N'{0}', RESEED, {1}) WITH NO_INFOMSGS;" -f $q.Replace("'", "''"), ([decimal]::Truncate([decimal]$it.IdentCurrent + $inc)).ToString([Globalization.CultureInfo]::InvariantCulture)))
                 }
             }
-            [void]$sb.AppendLine('COMMIT;')
-            [void]$sb.Append('SELECT @n AS Aborted;')
+            [void]$sb.Append('COMMIT;')
             $sb.ToString()
         }
-        'AbortResumable' {
-            # a PAUSED resumable index build / rebuild on the table (the index build job pauses when a run starts) makes SQL refuse
-            # TRUNCATE ("... in resumable index rebuild state"): it is aborted first -- on an emptied table the half-built index
-            # has no value, and the index build job makes it again. Answers how many were aborted.
-            $q = ConvertTo-SIDataResetQuoted $Table
-            @"
-/*si-datareset:abortresumable*/ SET NOCOUNT ON;
-DECLARE @s nvarchar(max) = N'', @n int = 0;
-IF OBJECT_ID(N'sys.index_resumable_operations') IS NOT NULL
-    SELECT @s = @s + N'ALTER INDEX ' + QUOTENAME(name) + N' ON $q ABORT; ', @n = @n + 1
-      FROM sys.index_resumable_operations WHERE object_id = OBJECT_ID(N'$($q.Replace("'", "''"))');
-IF @n > 0 EXEC (@s);
-SELECT @n AS Aborted;
-"@
+        'PausedBuilds' {
+            # READ ONLY. A PAUSED resumable index build / rebuild on a table (the index build job pauses when a run starts) makes SQL
+            # refuse TRUNCATE ("... in resumable index rebuild state"): it is aborted first -- on an emptied table the half-built
+            # index has no value, and the index build job makes it again. One row each: the statement that aborts it (Abort). It is
+            # sent alone: an ABORT runs in no transaction, and whoever sends it has to see what it is (Get-SIAdminWriteSql).
+            $ids = (@($Batch | Where-Object { $_ } | ForEach-Object { "OBJECT_ID(N'{0}')" -f (ConvertTo-SIDataResetQuoted ([string]$_.Name)).Replace("'", "''") })) -join ', '
+            if (-not $ids) { throw 'at least one table is needed' }
+            "/*si-datareset:pausedbuilds*/ SET NOCOUNT ON; SELECT N'ALTER INDEX ' + QUOTENAME(name) + N' ON ' + QUOTENAME(OBJECT_SCHEMA_NAME(object_id)) + N'.' + QUOTENAME(OBJECT_NAME(object_id)) + N' ABORT;' AS [Abort] FROM sys.index_resumable_operations WHERE object_id IN ($ids);"
         }
         'Reseed' {
             $q = ConvertTo-SIDataResetQuoted $Table
@@ -579,7 +565,8 @@ function New-SIDataResetSupportStore {
         }
         , @($rows)
     }.GetNewClosure()
-    [pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $sqlArgs.Server, $Database); Invoke = $inv }
+    if (-not (Get-Command -Name ConvertTo-SIAdminStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+    ConvertTo-SIAdminStore -SIRoot ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))) -Store ([pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $sqlArgs.Server, $Database); Invoke = $inv })
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -759,6 +746,15 @@ function Invoke-SIDataReset {
         # counts again under the lock: the plan's numbers may have moved since
         $plan = & $build
         $keptBefore = @{}; foreach ($k in $plan.Kept) { $keptBefore[$k.Db + ':' + $k.Name] = $k.Rows }
+        # the paused index builds of these tables aborted, each as a statement of its own; returns how many
+        $abort = {
+            param($inv, [object[]]$Entries, [string]$What)
+            $n = 0
+            foreach ($p in @(& $call $inv (Get-SIDataResetSql -Name PausedBuilds -Batch $Entries) @{} 'reader' ('{0}: the paused index builds' -f $What) | ForEach-Object { $_ } | Where-Object { $null -ne $_ })) {
+                $null = & $call $inv ([string](Get-SIDataResetField $p 'Abort')) @{} 'nonquery' ('{0}: a paused index build aborted' -f $What); $n++
+            }
+            $n
+        }
         # ONE table, on its own (the delete tables, an empty table, and a quick-empty batch that a foreign key refused)
         $one = {
             param($e)
@@ -770,8 +766,7 @@ function Invoke-SIDataReset {
                 $method = 'empty'
             } elseif ($method -eq 'truncate') {
                 # a paused resumable index build on the table blocks TRUNCATE: aborted first, said once
-                $ab = @(& $call $inv2 (Get-SIDataResetSql -Name AbortResumable -Table $e.Name) @{} 'reader' ('{0}: the paused index builds' -f $e.Name)) | Select-Object -First 1
-                $abN = [int](Get-SIDataResetField $ab 'Aborted')
+                $abN = [int](& $abort $inv2 @($e) $e.Name)
                 if ($abN -gt 0) { & $Log 'INFO' ('  {0}: {1} paused index build(s) aborted first (they block the quick empty; the index build job makes them again)' -f $e.Name, $abN) }
                 try {
                     $null = & $call $inv2 (Get-SIDataResetSql -Name Truncate -Table $e.Name) @{} 'nonquery' ('{0}: the quick empty' -f $e.Name)
@@ -825,7 +820,8 @@ function Invoke-SIDataReset {
                 & $beat -Force
                 $sw = [Diagnostics.Stopwatch]::StartNew()
                 try {
-                    $ab = @(& $call $inv2 (Get-SIDataResetSql -Name TruncateBatch -Batch $chunk) @{} 'reader' ('the quick empty of {0} table(s) (batch {1} of {2})' -f $chunk.Count, ($b + 1), $nb)) | Select-Object -First 1
+                    $abN = [int](& $abort $inv2 $chunk ('batch {0} of {1}' -f ($b + 1), $nb))
+                    $null = & $call $inv2 (Get-SIDataResetSql -Name TruncateBatch -Batch $chunk) @{} 'nonquery' ('the quick empty of {0} table(s) (batch {1} of {2})' -f $chunk.Count, ($b + 1), $nb)
                 } catch {
                     $em = (([string]$_.Exception.Message) -split "`n")[0]
                     # ONLY the database's own refusal by a foreign key sends the batch's tables one by one (each with its own
@@ -835,7 +831,6 @@ function Invoke-SIDataReset {
                     foreach ($e in $chunk) { & $one $e }
                     continue
                 }
-                $abN = [int](Get-SIDataResetField $ab 'Aborted')
                 if ($abN -gt 0) { & $Log 'INFO' ('  batch {0} of {1}: {2} paused index build(s) aborted first (they block the quick empty; the index build job makes them again)' -f ($b + 1), $nb, $abN) }
                 $per = [Math]::Round($sw.Elapsed.TotalSeconds / $chunk.Count, 1)
                 foreach ($e in $chunk) {

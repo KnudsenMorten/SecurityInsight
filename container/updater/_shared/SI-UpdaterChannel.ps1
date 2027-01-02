@@ -19,11 +19,11 @@ function Get-SIUpdaterEnvironment {
     $jobs = @(Get-SIUpdaterJobs -ResourceGroup $ResourceGroup -SubscriptionId $SubscriptionId) | Where-Object { $_ }
     $images = New-Object System.Collections.Generic.List[string]
     $names = New-Object System.Collections.Generic.List[string]
-    $record = $null; $updaterId = ''; $deployLock = ''; $updaterImage = ''; $selfPending = ''
+    $record = $null; $updaterId = ''; $deployLock = ''; $updaterImage = ''; $updaterCode = ''; $selfPending = ''
     foreach ($j in $jobs) {
         $img = ''; try { $img = [string]$j.properties.template.containers[0].image } catch { }
         if ([string]$j.name -eq $UpdaterJob) {
-            $updaterId = [string]$j.id; $updaterImage = $img
+            $updaterId = [string]$j.id; $updaterImage = $img; $updaterCode = Get-SIUpdaterJobMark -Job $j -Name 'invardia-code-version'
             $t = $j.tags
             if ($t) { $record = [pscustomobject]@{ Version = "$($t.'si-installed')"; Commit = "$($t.'si-installed-commit')" }; $deployLock = "$($t.'si-deploy-running')"; $selfPending = "$($t.'si-updater-pending')".Trim() }
             continue
@@ -31,7 +31,7 @@ function Get-SIUpdaterEnvironment {
         if (Test-SIUpdaterEngineJob -Name ([string]$j.name) -Image $img -ImageMark (Get-SIUpdaterJobMark -Job $j -Name 'invardia-image') -LoginServer ([string]$acr.loginServer)) { $images.Add($img); $names.Add([string]$j.name) }
     }
     [pscustomobject]@{ LoginServer = [string]$acr.loginServer; Images = $images.ToArray(); JobNames = $names.ToArray(); Record = $record; UpdaterId = $updaterId; DeployLock = $deployLock
-        UpdaterImage = $updaterImage; SelfPending = $selfPending }
+        UpdaterImage = $updaterImage; UpdaterCode = $updaterCode; SelfPending = $selfPending }
 }
 
 function Save-SIUpdaterInstalledRecord {

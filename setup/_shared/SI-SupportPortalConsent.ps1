@@ -91,16 +91,34 @@ function ConvertFrom-SISupportPortalAnswer {
     # SUPPORT-ACCESS-1 point 3 (additive): the support session open now (supportConsent.sessionId) -- a lower-case GUID, else ''
     $sid = ("" + (& $get $sc 'sessionId')).Trim().ToLowerInvariant()
     if ($sid -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $sid = '' }
-    [pscustomobject]@{ Ok = $true; Level = $lv; AppId = $app; EnvironmentId = $envId; AppIdCleared = [bool]$appCleared; EnvironmentIdCleared = [bool]$envCleared; SessionId = $sid; Why = '' }
+    # supportConsent.levelSetUtc + levelSetBy (both or neither): the time counts only as the CUSTOMER's own choice, in UTC; anything
+    # else -- staff, default, one of the two missing, a time without its zone -- is no time ($null)
+    $setUtc = $null
+    if (("" + (& $get $sc 'levelSetBy')) -ceq 'customer') {
+        $at = & $get $sc 'levelSetUtc'
+        if ($at -is [datetime]) { if ($at.Kind -ne [DateTimeKind]::Unspecified) { $setUtc = $at.ToUniversalTime() } }   # PowerShell 7 reads an ISO time as a date
+        elseif ("$at" -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|\+00:00)$') {
+            $dt = [datetime]::MinValue
+            if ([datetime]::TryParse("$at", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$dt)) { $setUtc = $dt }
+        }
+    }
+    [pscustomobject]@{ Ok = $true; Level = $lv; CustomerSetUtc = $setUtc; AppId = $app; EnvironmentId = $envId; AppIdCleared = [bool]$appCleared; EnvironmentIdCleared = [bool]$envCleared; SessionId = $sid; Why = '' }
 }
 
 function Get-SISupportPortalConsentSql {
     <# PURE. THE write (parameters @Level: troubleshoot | setup | '' = no row (none, and read); @MarkLevel: the level the marker
        records -- none | read | troubleshoot | setup (#1540); @AppId: '' = keep the recorded one; @By), then the marker
-       cfg.InstallState 'SupportConsentPortal'. ONE row back: Outcome (applied | removed | unchanged | no-app), PrevLevel,
+       cfg.InstallState 'SupportConsentPortal'. A customer's withdrawal of support access stays until the customer grants
+       again, whatever level comes in: no row, the marker says none with the time of the withdrawal (Outcome withdrawn).
+       -CustomerSetUtc: when the customer chose the level in the portal. Only a choice AFTER the withdrawal (equal = not after), not
+       more than five minutes ahead of the database's clock, grants again: recorded, and the level is applied (Lifted = 1).
+       A recorded level whose row is no longer there, and no record of why: nothing is written (Outcome held), only None is.
+       ONE row back: Outcome (applied | removed | unchanged | no-app | withdrawn | held), PrevLevel,
        PrevBy, PrevMark (the level the marker recorded before; '' = none recorded), Level, Consent (the row now:
        level|source|by; '' = none). #>
-    @'
+    param([AllowNull()]$CustomerSetUtc = $null)
+    $ls = if ($CustomerSetUtc -is [datetime]) { "N'" + $CustomerSetUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [Globalization.CultureInfo]::InvariantCulture) + "'" } else { 'NULL' }
+    "DECLARE @ls datetime2(7) = TRY_CONVERT(datetime2(7), $ls, 126);`n" + @'
 SET XACT_ABORT ON;
 DECLARE @pl nvarchar(16), @pb nvarchar(256), @pa uniqueidentifier, @app uniqueidentifier, @o nvarchar(16), @pm nvarchar(16) = N'', @lk int;
 -- #1547: the SAME lock the signed open takes before it reads the consent -- a removal and an open never cross
@@ -110,7 +128,24 @@ IF @lk < 0 THROW 51805, N'the support grant lock was not free within 60 seconds 
 SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
 SELECT @pm = ISNULL(CASE WHEN ISJSON(Value) = 1 THEN LEFT(JSON_VALUE(Value, N'$.level'), 16) END, N'') FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
 SET @app = COALESCE(TRY_CONVERT(uniqueidentifier, NULLIF(@AppId, N'')), @pa);
-IF ISNULL(@Level, N'') = N''
+DECLARE @wk nvarchar(16), @wu nvarchar(40), @wt datetime2(7), @lift int = 0;
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+    SELECT TOP (1) @wk = Kind, @wt = AtUtc, @wu = CONVERT(nvarchar(19), AtUtc, 126) + N'Z' FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+IF @wk = N'withdrawn' AND @ls > @wt AND @ls <= DATEADD(minute, 5, SYSUTCDATETIME()) AND @MarkLevel IN (N'read', N'troubleshoot', N'setup') AND (ISNULL(@Level, N'') = N'' OR @app IS NOT NULL)
+BEGIN
+    INSERT cfg.SupportWithdrawal (Kind, Via, AppId, LevelSetUtc) VALUES (N'granted', N'Invardia portal', @app, @ls);
+    SELECT @wk = N'granted', @lift = 1;
+END
+IF @wk IS NULL
+    SELECT @wk = N'withdrawn', @wu = LEFT(JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'$.withdrawnUtc'), 40) FROM cfg.InstallState
+    WHERE Name = N'SupportConsentPortal' AND JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'$.withdrawnUtc') IS NOT NULL;
+IF @wk = N'withdrawn'
+BEGIN
+    DELETE FROM cfg.SupportConsent WHERE Id = 1;
+    SET @o = N'withdrawn';
+END
+ELSE IF @wk IS NULL AND @pl IS NULL AND @pm IN (N'troubleshoot', N'setup') AND NOT (ISNULL(@Level, N'') = N'' AND ISNULL(@MarkLevel, N'') = N'none') SET @o = N'held';
+ELSE IF ISNULL(@Level, N'') = N''
 BEGIN
     IF @pl IS NULL SET @o = N'unchanged';
     ELSE BEGIN DELETE FROM cfg.SupportConsent WHERE Id = 1; SET @o = N'removed'; END
@@ -127,15 +162,15 @@ BEGIN
     UPDATE cfg.SupportConsent SET AppId = @app, [Level] = @Level, Source = N'customer', ConsentedBy = N'Invardia portal', ConsentedUtc = SYSUTCDATETIME() WHERE Id = 1;
     SET @o = N'applied';
 END
-IF @o <> N'no-app'
+IF @o NOT IN (N'no-app', N'held')
 BEGIN
-    DECLARE @ml nvarchar(16) = CASE WHEN ISNULL(@Level, N'') <> N'' THEN @Level WHEN @MarkLevel = N'read' THEN N'read' ELSE N'none' END;
-    DECLARE @mark nvarchar(400) = LEFT(N'{"level":"' + @ml + N'","checkedUtc":"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z"}', 400);
+    DECLARE @ml nvarchar(16) = CASE WHEN @o = N'withdrawn' THEN N'none' WHEN ISNULL(@Level, N'') <> N'' THEN @Level WHEN @MarkLevel = N'read' THEN N'read' ELSE N'none' END;
+    DECLARE @mark nvarchar(400) = LEFT(N'{"level":"' + @ml + N'","checkedUtc":"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z"' + CASE WHEN @o = N'withdrawn' THEN N',"withdrawnUtc":"' + @wu + N'"' ELSE N'' END + N'}', 400);
     UPDATE cfg.InstallState SET Value = @mark, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = LEFT(@By, 256) WHERE Name = N'SupportConsentPortal';
     IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportConsentPortal', @mark, LEFT(@By, 256));
 END
 COMMIT TRANSACTION;
-SELECT @o AS Outcome, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy, @pm AS PrevMark, ISNULL(@Level, N'') AS [Level],
+SELECT @o AS Outcome, @lift AS Lifted, ISNULL(@pl, N'') AS PrevLevel, ISNULL(@pb, N'') AS PrevBy, @pm AS PrevMark, ISNULL(@Level, N'') AS [Level],
        ISNULL((SELECT [Level] + N'|' + Source + N'|' + ConsentedBy FROM cfg.SupportConsent WHERE Id = 1), N'') AS Consent;
 '@
 }
@@ -154,7 +189,8 @@ SELECT @l AS LevelOn;
 function Invoke-SISupportPortalConsent {
     <#
         The level set in the Invardia portal, applied (see the header). @{ Action (applied | removed | unchanged | no-app |
-        planned | skipped | failed); Level; Line; Change (@{ From; To } or $null) }. Never throws; nothing is changed when
+        withdrawn | held | planned | skipped | failed); Level; Line; Change (@{ From; To } or $null) }. withdrawn: Level and
+        AnswerLevel are 'none' -- what the caller gives support follows the customer. Never throws; nothing is changed when
         Invardia cannot be read. Every change is READ BACK.
     #>
     param([Parameter(Mandatory)][scriptblock]$Get, [Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyString()][string]$InstallKey,
@@ -193,10 +229,21 @@ function Invoke-SISupportPortalConsent {
         # the heartbeat closes it at its next tick (#1540 b)
         $what = if ($p.Level -in 'read', 'none') { (' -- {0}: no new support session can open; one still open is closed by the heartbeat at its next tick' -f $(if ($p.Level -eq 'read') { 'the standing read-only access only' } else { 'no support access: the Support app''s and the support read''s database users are removed by the database setup job' })) } else { '' }
         # 'reader': the updater's Pro store reads rows only in that mode (any other mode runs the statement without an answer)
-        $r = @(& $Sql (Get-SISupportPortalConsentSql) @{ Level = $rowLevel; MarkLevel = $p.Level; AppId = $p.AppId; By = 'caj-si-updater' } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+        $r = @(& $Sql (Get-SISupportPortalConsentSql -CustomerSetUtc $p.CustomerSetUtc) @{ Level = $rowLevel; MarkLevel = $p.Level; AppId = $p.AppId; By = 'caj-si-updater' } 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
         $o = & $val $r 'Outcome'; $now = & $val $r 'Consent'; $pm = & $val $r 'PrevMark'
         $from = if (& $val $r 'PrevLevel') { '{0} ({1})' -f (& $val $r 'PrevLevel'), (& $val $r 'PrevBy') } elseif ($pm -eq 'read') { 'read' } else { 'none' }
+        # granted again by the customer's own newer choice in the portal: said with the level
+        if ((& $val $r 'Lifted') -eq '1') { $what += ' -- the customer chose it in the portal after taking support access away here, so support access is given again' }
         switch ($o) {
+            'withdrawn' {
+                $asked = $p.Level; $p.Level = 'none'
+                if ($now) { return (& $out 'failed' 'none' ('support consent: the customer took support access away here, but the consent still reads {0} -- the next update tries again' -f $now) $null) }
+                return (& $out 'withdrawn' 'none' ('support consent: the customer took support access away here. It stays so{0} until the customer gives it again: the customer''s admin runs setup\Grant-SISupportAccess.ps1, or sets the level in the portal to None first and then to the level (the same level chosen again does not count as a new choice)' -f $(if ($asked -ne 'none') { ', also with the level {0} in the Invardia portal,' -f $asked } else { '' })) `
+                    $(if ($from -ne 'none') { [pscustomobject]@{ From = $from; To = 'none' } } else { $null }))
+            }
+            'held' {
+                return (& $out 'held' $p.Level ('WARNING: support consent: the level {0} was set here earlier, but the consent is no longer there and no record says why -- the level {1} of the Invardia portal is NOT written, and nothing is taken away. To give support access, or to end it for good: the customer''s admin runs setup\Grant-SISupportAccess.ps1 (its help names the switch), or sets the level to None in the portal (and then to another one to give it)' -f $pm, $p.Level) $null)
+            }
             'unchanged' {
                 # no row before and none now: none <-> read is still a change of the level (the marker), said and audited
                 if (-not $rowLevel -and $from -ne $p.Level) {
@@ -212,7 +259,7 @@ function Invoke-SISupportPortalConsent {
             }
             'applied' {
                 if ($now -ne ('{0}|customer|{1}' -f $p.Level, $c.By)) { return (& $out 'failed' $p.Level ('support consent (Invardia portal): level {0} sent, but the row reads {1} -- the next update tries again' -f $p.Level, $(if ($now) { $now } else { 'nothing' })) $null) }
-                return (& $out 'applied' $p.Level ('support consent (Invardia portal): {0} -> {1} (the level set in the Invardia portal), read back' -f $from, $p.Level) ([pscustomobject]@{ From = $from; To = $p.Level }))
+                return (& $out 'applied' $p.Level ('support consent (Invardia portal): {0} -> {1} (the level set in the Invardia portal){2}, read back' -f $from, $p.Level, $what) ([pscustomobject]@{ From = $from; To = $p.Level }))
             }
             default { return (& $out 'failed' $p.Level 'support consent (Invardia portal): the database gave no answer -- the next update tries again' $null) }
         }
@@ -245,6 +292,10 @@ BEGIN
     BEGIN TRANSACTION;
     EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
     IF @lk < 0 THROW 51805, N'the support grant lock was not free within 60 seconds -- nothing was changed', 1;
+    DECLARE @k nvarchar(16);
+    -- (the updater may not read that table in every database: there the table's own trigger refuses)
+    IF ISNULL(HAS_PERMS_BY_NAME(N'cfg.SupportWithdrawal', N'OBJECT', N'SELECT'), 0) = 1 SELECT TOP (1) @k = Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+    IF @k = N'withdrawn' AND ISNULL(@Level, N'') <> N'' THROW 51806, N'cfg.SupportConsent: the customer took support access away; it stays so until the customer gives it again', 1;
     SELECT @pl = [Level], @pb = ConsentedBy, @pa = AppId, @ps = Source FROM cfg.SupportConsent WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1;
     IF ISNULL(@Level, N'') = N''
     BEGIN
@@ -308,6 +359,8 @@ function Invoke-SISupportConsentMirror {
                 $res.Add([pscustomobject]@{ Database = $d; Action = $o; Consent = $now })
                 if ($o -in 'applied', 'removed') { $lines.Add(('support consent: {0} now {1} (the Pro database''s, from the Invardia portal), read back' -f $d, $(if ($level) { $level } else { 'none' }))) }
             } catch {
+                # a customer's withdrawal still recorded there: the database setup job brings the customer's newer choice there, with the consent
+                if ("$($_.Exception.Message)" -match 'the customer took support access away') { $lines.Add(('support consent: {0} still records that the customer took support access away -- the database setup job brings a newer choice of the customer there' -f $d)); $res.Add([pscustomobject]@{ Database = $d; Action = 'withdrawn'; Consent = '' }); continue }
                 $lines.Add(('WARNING: support consent: {0} was not mirrored ({1}) -- the next run tries again' -f $d, (($_.Exception.Message -split "`n")[0])))
                 $res.Add([pscustomobject]@{ Database = $d; Action = 'failed'; Consent = '' })
             }

@@ -3054,19 +3054,19 @@ function Read-SIDataOutReplacedFindings {
 #  above the limit the whole sending waits until a person let it go (docs/DESIGN.md, "A large change waits for a person")
 # =====================================================================================================================
 
-# Closing for a replaced entry: 10 %, as for our own closing. New or opened again: 30 %, because a changed id that our history
-# names shows in the closes as well, and a patch day must not wait for a person
-$script:SIDataOutLargeChange = @{ GuardId = 'dataout.servicenow.large-change'; Kind = 'data-out'; Percent = 10; Floor = 200; OpensPercent = 30; OpensFloor = 1000; HalfFrom = 20 }
+# Closing for a replaced entry: 10 %, as for our own closing. New or opened again has no limit: one patch round or one new attack
+# path can open a million findings in a night, and that must not wait for a person. CountSeconds: how long that number may be
+# counted, as it is only told
+$script:SIDataOutLargeChange = @{ GuardId = 'dataout.servicenow.large-change'; Kind = 'data-out'; Percent = 10; Floor = 200; HalfFrom = 20; CountSeconds = 120 }
 
 function Get-SIDataOutLargeChangeLimit {
     <#
         PURE. How many findings may be closed for a replaced entry in one sending when -Open are open at the target: 10 %, never
         under 200 (a small target reaches 10 % with a few new machines, and 200 records can still be looked at and put right by
-        hand). -Opens: how many may be new or opened again: 30 %, never under 1,000.
+        hand).
     #>
-    param([long]$Open, [switch]$Opens)
+    param([long]$Open)
     $g = $script:SIDataOutLargeChange
-    if ($Opens) { return [long][Math]::Max([long]$g.OpensFloor, [long][Math]::Floor($Open * $g.OpensPercent / 100)) }
     [long][Math]::Max([long]$g.Floor, [long][Math]::Floor($Open * $g.Percent / 100))
 }
 
@@ -3174,59 +3174,72 @@ function Read-SIDataOutOpenings {
         was delivered, and not one of -Set (what was last told as open). With a reader of its own; nothing is sent or
         stored; the keys that are counted are added to -Set, so each counts once.
         From the data database only the findings that may be one of them are read with their document (what is certainly out of
-        scope, or open at the target, is left out by the query). -Exact: each is mapped as well and compared with the columns
-        of the table, and one that would be held for a too long value is not counted.
-        Returns @{ N; Rows (read with their document) }.
+        scope, or open at the target, is left out by the query).
+        The number is only told and holds nothing, so it may not cost much either: after CountSeconds the count stops, and a
+        failure ends it as well. Never throws. Returns @{ N; Rows (read with their document); Why (the count is not whole, N is the least; '' = whole) }.
     #>
-    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Set, [switch]$Exact)
-    $c = New-SIDataOutCountCursor -W $W
-    $sql = ''; $p = @{}
-    if ($c.Phase -eq 'start') {
-        $state = [int](& $c.Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.CiFindingState') IS NULL THEN 0 ELSE 1 END" @{} 'scalar') -eq 1
-        $out = Get-SIDataOutScopeOutSql -Scope $W.Scope -CiScope $W['CiScope']
-        $p = $out.Params; $more = @(foreach ($o in $out.Out) { "  AND CASE WHEN $o THEN 1 ELSE 0 END = 0" })
-        if ($Set.Stage) {
-            # the item key as Get-SIDataOutItemKeyFull makes it; one longer than 380 is stored as a shortened key: always read
-            $k = "CONVERT(nvarchar(max), CASE WHEN f.CiId > N'' THEN f.CiId ELSE N'asset:' + ISNULL(f.AssetId, N'') END) + N'|' + f.FindingKey"
-            $p['KeyStage'] = [string]$Set.Id
-            $more += "  AND (DATALENGTH($k) / 2 > 380 OR NOT EXISTS (SELECT 1 FROM sidata.DataOutKeyStage AS k WHERE k.StageId = CONVERT(uniqueidentifier, @KeyStage) AND k.ItemKey = CONVERT(nvarchar(380), $k) COLLATE Latin1_General_100_BIN2))"
+    param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Set)
+    $n = 0L; $rows = 0L; $why = ''; $most = [int]$script:SIDataOutLargeChange.CountSeconds; $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $c = New-SIDataOutCountCursor -W $W
+        $sql = ''; $p = @{}
+        if ($c.Phase -eq 'start') {
+            $state = [int](& $c.Invoke "SELECT CASE WHEN OBJECT_ID(N'sidata.CiFindingState') IS NULL THEN 0 ELSE 1 END" @{} 'scalar') -eq 1
+            $out = Get-SIDataOutScopeOutSql -Scope $W.Scope -CiScope $W['CiScope']
+            $p = $out.Params; $more = @(foreach ($o in $out.Out) { "  AND CASE WHEN $o THEN 1 ELSE 0 END = 0" })
+            if ($Set.Stage) {
+                # the item key as Get-SIDataOutItemKeyFull makes it; one longer than 380 is stored as a shortened key: always read
+                $k = "CONVERT(nvarchar(max), CASE WHEN f.CiId > N'' THEN f.CiId ELSE N'asset:' + ISNULL(f.AssetId, N'') END) + N'|' + f.FindingKey"
+                $p['KeyStage'] = [string]$Set.Id
+                $more += "  AND (DATALENGTH($k) / 2 > 380 OR NOT EXISTS (SELECT 1 FROM sidata.DataOutKeyStage AS k WHERE k.StageId = CONVERT(uniqueidentifier, @KeyStage) AND k.ItemKey = CONVERT(nvarchar(380), $k) COLLATE Latin1_General_100_BIN2))"
+            }
+            $end = 'ORDER BY f.CiFindingId;'
+            $sql = (Get-SIDataOutFindingPageSql -Part open -WithState $state).Replace($end, (($more -join "`n") + "`n" + $end))
         }
-        $end = 'ORDER BY f.CiFindingId;'
-        $sql = (Get-SIDataOutFindingPageSql -Part open -WithState $state).Replace($end, (($more -join "`n") + "`n" + $end))
-    }
-    $n = 0L; $rows = 0L; $after = 0L; $last = $false
-    while (-not $last) {
-        if ($sql) {
-            $p['Take'] = [int]$c.PageSize; $p['After'] = [string]$after
-            $rs = @(Read-SIDataOutRowList $c.Invoke $sql $p); $last = ($rs.Count -lt [int]$c.PageSize)
-            if ($rs.Count -eq 0) { break }
-            $to = [long]$rs[$rs.Count - 1]['CiFindingId']; if ($to -le $after) { throw 'the list of findings does not come to its end' }
-            $after = $to; $rows += $rs.Count
-            $pg = Select-SIDataOutCursorPage -Cursor $c -Items @(foreach ($r in $rs) { ConvertFrom-SIDataOutFindingRow $r })
-        } else { $pg = Get-SIDataOutNextPage -Cursor $c; if ($null -eq $pg) { break }; $rows += @($pg.Items).Count }
-        $may = @(foreach ($it in @($pg.Items)) {
-            if ($null -eq $it -or -not (Test-SIOutputFilter -Item $it -Filter $W.Map.filter)) { continue }
-            $ci = [string](Get-SIItemValue $it 'si_ci_id')
-            if (-not $ci -or (Get-SIDataOutRecordClass -Grain 'ci_finding' -Item $it) -eq 'closed' -or -not (Test-SIDataOutInScope -Grain 'ci_finding' -Item $it -Scope $W.Scope)) { continue }
-            if ($null -ne $W['CiScope'] -and -not (Test-SIDataOutCiOfItemInScope -Item $it -CiScope $W.CiScope)) { continue }
-            @{ Key = (Get-SIDataOutItemKey -Grain 'ci_finding' -Item $it); Ci = $ci; Item = $it }
-        })
-        if ($W['CiCheck'] -and $may.Count) {
-            $there = Get-SIDataOutContractCiDelivered -Store $W.Store -CiKeys ([string[]]@($may | ForEach-Object { $_.Ci } | Select-Object -Unique))
-            $may = @(foreach ($m in $may) { if ($there.Contains($m.Ci)) { $m } })
+        $after = 0L; $last = $false
+        while (-not $last) {
+            $left = $most - $clock.Elapsed.TotalSeconds
+            if ($left -le 0) { $why = 'it took longer than {0} seconds' -f $most; break }
+            if ($sql) {
+                $p['Take'] = [int]$c.PageSize; $p['After'] = [string]$after; $p['SICommandTimeoutSec'] = [int][Math]::Ceiling($left)
+                $rs = @(Read-SIDataOutRowList $c.Invoke $sql $p); $last = ($rs.Count -lt [int]$c.PageSize)
+                if ($rs.Count -eq 0) { break }
+                $to = [long]$rs[$rs.Count - 1]['CiFindingId']; if ($to -le $after) { throw 'the list of findings does not come to its end' }
+                $after = $to; $rows += $rs.Count
+                $pg = Select-SIDataOutCursorPage -Cursor $c -Items @(foreach ($r in $rs) { ConvertFrom-SIDataOutFindingRow $r })
+            } else { $pg = Get-SIDataOutNextPage -Cursor $c; if ($null -eq $pg) { break }; $rows += @($pg.Items).Count }
+            $may = @(foreach ($it in @($pg.Items)) {
+                if ($null -eq $it -or -not (Test-SIOutputFilter -Item $it -Filter $W.Map.filter)) { continue }
+                $ci = [string](Get-SIItemValue $it 'si_ci_id')
+                if (-not $ci -or (Get-SIDataOutRecordClass -Grain 'ci_finding' -Item $it) -eq 'closed' -or -not (Test-SIDataOutInScope -Grain 'ci_finding' -Item $it -Scope $W.Scope)) { continue }
+                if ($null -ne $W['CiScope'] -and -not (Test-SIDataOutCiOfItemInScope -Item $it -CiScope $W.CiScope)) { continue }
+                @{ Key = (Get-SIDataOutItemKey -Grain 'ci_finding' -Item $it); Ci = $ci; Item = $it }
+            })
+            if ($W['CiCheck'] -and $may.Count) {
+                $there = Get-SIDataOutContractCiDelivered -Store $W.Store -CiKeys ([string[]]@($may | ForEach-Object { $_.Ci } | Select-Object -Unique))
+                $may = @(foreach ($m in $may) { if ($there.Contains($m.Ci)) { $m } })
+            }
+            if (-not $may.Count) { continue }
+            $n += (Add-SIDataOutKeys -Set $Set -Keys ([string[]]@(foreach ($m in $may) { $m.Key }))).Count
         }
-        if (-not $may.Count) { continue }
-        $new = Add-SIDataOutKeys -Set $Set -Keys ([string[]]@(foreach ($m in $may) { $m.Key }))
-        $n += $new.Count
-        if ($Exact -and $new.Count) {
-            $its = @(foreach ($m in $may) { if ($new.Remove($m.Key)) { if (-not [string](Get-SIItemValue $m.Item 'item_key')) { Set-SIDataOutValue $m.Item 'item_key' (Get-SIDataOutItemKeyFull -Grain 'ci_finding' -Item $m.Item) }; $m.Item } })
-            $mapped = @(foreach ($r in @(Invoke-SIOutputMap -Map $W.Map -Items $its -ValueMaps $W.ValueMaps -Context $W.Ctx)) {
-                $row = ConvertTo-SIDataOutOrderedRow $r; foreach ($dk in @($row.Keys)) { $row[$dk] = ConvertTo-SIDataOutWireValue $row[$dk] }
-                $null = Set-SIDataOutEnvelope -Row $row -Output ([string]$W.OutputId) -Action new -BatchId ([string]$W.BatchId); $row })
-            $n -= @(Get-SIDataOutCutIndex -Session $W.Snow -Rows $mapped).Count
-        }
-    }
-    @{ N = $n; Rows = $rows }
+    } catch { $why = (([string]$_.Exception.Message -split "`n")[0]).Trim() }
+    @{ N = $n; Rows = $rows; Why = $why }
+}
+
+function Test-SIDataOutReplacedSentBefore {
+    <#
+        Did a complete sending of this output close findings for a replaced entry before (Get-SIDataOutReplacedEverSql: the
+        installation's own record)? Then the first time is behind it, and that is kept (W.LargeChange.FirstMark), so the change
+        log is asked only until it says yes. No record, or one that can not be read within a minute: $false. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    try { $found = @(Read-SIDataOutRowList $W.Store.Invoke (Get-SIDataOutReplacedEverSql) @{ OutputId = [string]$W.OutputId; Connector = [string]$W.Entry.connector; SICommandTimeoutSec = 60 })[0] }
+    catch { & $W.Log 'WARN' ('{0}: whether findings were closed for replaced entries before could not be read ({1}) -- this sending counts as the first time' -f $W.Label, (([string]$_.Exception.Message -split "`n")[0]).Trim()); return $false }
+    if (-not $found) { return $false }
+    & $W.Log 'INFO' ('{0}: the complete sending of run {1} closed findings for replaced entries already, so this is not the first time' -f $W.Label, $found['RunId'])
+    try { [void](& $W.Store.Invoke (Get-SIDataOutHoldMarkSetSql) @{ Mark = $W.LargeChange.FirstMark; Value = [string]$found['RunId'] } 'nonquery') }
+    catch { & $W.Log 'INFO' ('{0}: that the first time is behind this output could not be kept ({1}); the next run reads it again' -f $W.Label, $_.Exception.Message) }
+    $true
 }
 
 function Get-SIDataOutReleaseStore {
@@ -3245,15 +3258,15 @@ function Test-SIDataOutLargeChangeReported {
 
 function Test-SIDataOutLargeChange {
     <#
-        Before the first row of a findings output: may this sending go? Two numbers: the findings that close because another
-        entry replaced theirs (Read-SIDataOutReplacedCloses), and those that go as new or are opened again
-        (Read-SIDataOutOpenings), each against its limit (Get-SIDataOutLargeChangeLimit), and the first also against half of
-        what is open there (Test-SIDataOutHalfCloses).
+        Before the first row of a findings output: may this sending go? One number decides: the findings that close because
+        another entry replaced theirs (Read-SIDataOutReplacedCloses), against its limit (Get-SIDataOutLargeChangeLimit) and
+        against half of what is open there (Test-SIDataOutHalfCloses). Those that go as new or are opened again
+        (Read-SIDataOutOpenings) are counted to be told, and hold nothing.
         Held: a number above that; the first time that our history names replaced entries for this output, whatever the numbers,
-        until a person let one such sending go and it went (W.LargeChange.FirstMark); a number that can not be read. Not held:
-        nothing is open at the target, a full resync a person asked for (not on that first time), or a person let it go: then
-        up to the two numbers that person saw and a little more, which would go by itself anyway (closing: 10 % of what is open;
-        new or opened again: the limit for closing). The first time, and more than half, only when that person was told so.
+        until one such sending went (W.LargeChange.FirstMark: let go by a person, or on record from before,
+        Test-SIDataOutReplacedSentBefore); a number that can not be read. Not held: nothing is open at the target, a full resync
+        a person asked for (not on that first time), or a person let it go: then up to the number of closings that person saw and
+        10 % of what is open on top, which would go by itself anyway. The first time, and more than half, only when that person was told so.
         Fills W.LargeChange (the numbers, Why, First, Since, Release). Returns $true (go) or $false (held). A fault throws.
     #>
     param([Parameter(Mandatory)][hashtable]$W)
@@ -3263,7 +3276,7 @@ function Test-SIDataOutLargeChange {
     if ($held) { $c.Kept = ConvertFrom-Json -InputObject $held; $c.Since = [string]$c.Kept.Since }
     if ([long]$W.ReplacedOpen -lt 0) { $c.Why = 'how many findings would be closed in ServiceNow under their old entry could not be read'; return $false }
     $replaced = [bool]($W['Moved'] -and $W.Moved.Count)
-    $first = $replaced -and -not (& $markOf $c.FirstMark)
+    $first = $replaced -and -not (& $markOf $c.FirstMark) -and -not (Test-SIDataOutReplacedSentBefore -W $W)
     if ($W.Resync -and -not $first) { return $true }
     $clock = [Diagnostics.Stopwatch]::StartNew(); $read = 0L
     $set = New-SIDataOutKeySet -Stage $W.Seen.Stage
@@ -3273,36 +3286,28 @@ function Test-SIDataOutLargeChange {
         if ($c.Open -eq 0) { return $true }
         $c.First = $first
         if ($replaced) { $c.Closes = [long](Read-SIDataOutReplacedCloses -W $W) }
-        $b = Read-SIDataOutOpenings -W $W -Set $set; $c.Opens = [long]$b.N; $read = [long]$b.Rows
-        $c.Limit = Get-SIDataOutLargeChangeLimit -Open $c.Open; $c.LimitOpens = Get-SIDataOutLargeChangeLimit -Open $c.Open -Opens
+        $c.Limit = Get-SIDataOutLargeChangeLimit -Open $c.Open
         $c.Half = Test-SIDataOutHalfCloses -Closes $c.Closes -Open $c.Open
-        # it would wait: only now the ones that a too long value holds are taken out, which needs the map
-        if ($c.Opens -gt 0 -and ($c.First -or $c.Half -or $c.Closes -gt $c.Limit -or $c.Opens -gt $c.LimitOpens)) {
-            try {
-                Clear-SIDataOutKeySet -Set $set; $null = Read-SIDataOutOpenKeys -W $W -Set $set
-                $b = Read-SIDataOutOpenings -W $W -Set $set -Exact; $c.Opens = [long]$b.N; $read += [long]$b.Rows
-            } catch { $c.About = $true; & $W.Log 'WARN' ('{0}: which of the new or opened again findings a too long value would hold could not be read ({1}) -- the number may include rows that would not go' -f $W.Label, $_.Exception.Message) }
-        }
+        $b = Read-SIDataOutOpenings -W $W -Set $set; $c.Opens = [long]$b.N; $c.About = [bool]$b.Why; $read = [long]$b.Rows
+        if ($c.About) { & $W.Log 'INFO' ('{0}: how many findings go as new or are opened again was not counted to the end ({1}); that number holds nothing' -f $W.Label, $b.Why) }
     } finally { Clear-SIDataOutKeySet -Set $set }
-    & $W.Log 'INFO' ('{0}: before the first row: {1:N0} finding(s) to close under their old entry, {2:N0} to send as new or open again; {3:N0} are open at the target, the limits are {4:N0} and {5:N0} (counted in {6:N1} s, {7:N0} finding(s) read)' -f $W.Label, $c.Closes, $c.Opens, $c.Open, $c.Limit, $c.LimitOpens, $clock.Elapsed.TotalSeconds, $read)
-    # on top of what a person sees: for closing 10 % of what is open, without the floor (at a small target that would be more than all)
-    $c.ClosesUpTo = $c.Closes + [long][Math]::Floor($c.Open * $g.Percent / 100); $c.OpensUpTo = $c.Opens + $c.Limit
+    & $W.Log 'INFO' ('{0}: before the first row: {1:N0} finding(s) to close under their old entry, {2} to send as new or open again; {3:N0} are open at the target, the limit for closing is {4:N0} (counted in {5:N1} s, {6:N0} finding(s) read)' -f $W.Label, $c.Closes, (Get-SIDataOutOpensText -Change $c), $c.Open, $c.Limit, $clock.Elapsed.TotalSeconds, $read)
+    # on top of what a person sees: 10 % of what is open, without the floor (at a small target that would be more than all)
+    $c.ClosesUpTo = $c.Closes + [long][Math]::Floor($c.Open * $g.Percent / 100)
     # ... and never more than half of what is open, when that is not what the person was told (Test-SIDataOutHalfCloses)
     if (-not $c.Half) { $c.ClosesUpTo = [Math]::Min([long]$c.ClosesUpTo, [Math]::Max([long]$g.HalfFrom - 1, [long][Math]::Floor($c.Open / 2))) }
-    if (-not $c.First -and -not $c.Half -and $c.Closes -le $c.Limit -and $c.Opens -le $c.LimitOpens) { return $true }
+    if (-not $c.First -and -not $c.Half -and $c.Closes -le $c.Limit) { return $true }
     # let go by a person: this one sending. A yes covers the first time, and more than half, only when that person was told so
     $store = Get-SIDataOutReleaseStore -W $W
     foreach ($r in @($store.Open([string]$c.Connector) | ForEach-Object { $_ } | Where-Object { $_ -and [string]$_.State -eq 'released' -and [string]$_.GuardId -eq $g.GuardId })) {
         $saw = ConvertFrom-Json -InputObject ([string]$r.ItemsJson)
-        if ($c.Closes -le [long]$saw.ClosesUpTo -and $c.Opens -le [long]$saw.OpensUpTo -and (-not $c.First -or [int]$saw.First -eq 1) -and (-not $c.Half -or [int]$saw.Half -eq 1)) {
+        if ($c.Closes -le [long]$saw.ClosesUpTo -and (-not $c.First -or [int]$saw.First -eq 1) -and (-not $c.Half -or [int]$saw.Half -eq 1)) {
             $c.Release = $r
-            & $W.Log 'INFO' ('{0}: this sending was let go by {1}, for up to {2:N0} to close and {3:N0} new or opened again' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo, [long]$saw.OpensUpTo)
+            & $W.Log 'INFO' ('{0}: this sending was let go by {1}, for up to {2:N0} to close' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo)
             return $true
         }
-        # a number that may be too high does not use up what a person let go
-        if ($c.About) { continue }
-        $store.Finish($r, 'expired', [string]$W.RunId, ('it is more than what was let go: {0} to close and {1} new or opened again' -f $c.Closes, $c.Opens))
-        & $W.Log 'WARN' ('{0}: what {1} let go was for up to {2:N0} to close and {3:N0} new or opened again; this is more, so it waits again' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo, [long]$saw.OpensUpTo)
+        $store.Finish($r, 'expired', [string]$W.RunId, ('it is more than what was let go: {0} to close' -f $c.Closes))
+        & $W.Log 'WARN' ('{0}: what {1} let go was for up to {2:N0} to close; this is more, so it waits again' -f $W.Label, $r.ReleasedBy, [long]$saw.ClosesUpTo)
     }
     $false
 }
@@ -3317,7 +3322,7 @@ function Invoke-SIDataOutLargeChangeStop {
     param([Parameter(Mandatory)][hashtable]$W, [Parameter(Mandatory)][hashtable]$Session)
     $W['LargeChange'] = $null
     if ([string]$W.Grain -ne 'ci_finding' -or -not $W.Store -or $W.WhatIf -or $Session.Failed -or $Session.Held -or $Session.Unavailable) { return }
-    $c = @{ Closes = 0L; Opens = 0L; Open = 0L; Limit = 0L; LimitOpens = 0L; ClosesUpTo = 0L; OpensUpTo = 0L; First = $false; Half = $false; About = $false; Why = ''; Since = ''; Kept = $null; Release = $null; Week = $null
+    $c = @{ Closes = 0L; Opens = 0L; Open = 0L; Limit = 0L; ClosesUpTo = 0L; First = $false; Half = $false; About = $false; Why = ''; Since = ''; Kept = $null; Release = $null; Week = $null
             Connector = 'data-out/' + [string]$W.OutputId; Mark = 'DataOutHeld.' + [string]$W.OutputId; FirstMark = 'DataOutFirstClose.' + [string]$W.OutputId }
     $W['LargeChange'] = $c
     try { if (Test-SIDataOutLargeChange -W $W) { $Session['LargeChangeOk'] = $true; return } }
@@ -3335,7 +3340,7 @@ function Invoke-SIDataOutLargeChangeStop {
     catch { & $W.Log 'INFO' ('{0}: how many findings were closed for replaced entries in the last 7 days could not be read ({1})' -f $W.Label, $_.Exception.Message) }
     if (-not $c.Why) {
         try {
-            $facts = ConvertTo-Json -Compress -InputObject ([ordered]@{ Closes = $c.Closes; Opens = $c.Opens; Open = $c.Open; Limit = $c.Limit; LimitOpens = $c.LimitOpens; ClosesUpTo = $c.ClosesUpTo; OpensUpTo = $c.OpensUpTo
+            $facts = ConvertTo-Json -Compress -InputObject ([ordered]@{ Closes = $c.Closes; Opens = $c.Opens; OpensAbout = [int]$c.About; Open = $c.Open; Limit = $c.Limit; ClosesUpTo = $c.ClosesUpTo
                 First = [int]$c.First; Half = [int]$c.Half; Reported = [int]$c.Reported; Since = $c.Since })
             $store = Get-SIDataOutReleaseStore -W $W; $gid = $script:SIDataOutLargeChange.GuardId
             $no = $store.Save([pscustomobject]@{ GuardId = $gid; Connector = $c.Connector; ConnectorKind = $script:SIDataOutLargeChange.Kind; RunId = [string]$W.RunId
@@ -3359,8 +3364,7 @@ function Save-SIDataOutHeldMark {
 function Complete-SIDataOutLargeChange {
     <#
         After a complete batch: what a person let go is used up, no held sending of this output is left to let go, and it is not
-        held any more. When it was let go as the first time of replaced entries, that time is behind this output (FirstMark; only
-        this sets it). Never throws.
+        held any more. When it was let go as the first time of replaced entries, that time is behind this output (FirstMark). Never throws.
     #>
     param([Parameter(Mandatory)][hashtable]$W)
     $c = $W['LargeChange']
@@ -3382,10 +3386,28 @@ function Complete-SIDataOutLargeChange {
     } catch { & $W.Log 'WARN' ('{0}: that the held sending is done could not be recorded ({1})' -f $W.Label, $_.Exception.Message) }
 }
 
+function Save-SIDataOutReplacedWeek {
+    <#
+        At the end of a run of a findings output, its changes stored: how many findings were closed for a replaced entry in the last 7 days
+        (Get-SIDataOutReplacedWeekSql), kept as one number in cfg.InstallState. The heartbeat reads that number: it runs every 15 minutes and must
+        not read the change log for it. Without a staging status table the batches are not on record, so the number is not known and nothing is
+        kept. A count that takes more than a minute is given up. Never throws.
+    #>
+    param([Parameter(Mandatory)][hashtable]$W)
+    if ([string]$W.Grain -ne 'ci_finding' -or -not $W.Store -or $W.WhatIf -or -not $W['Snow'] -or -not $W.Snow.StatusTable) { return }
+    try {
+        $n = & $W.Store.Invoke (Get-SIDataOutReplacedWeekSql) @{ OutputId = [string]$W.OutputId; Connector = [string]$W.Entry.connector; SICommandTimeoutSec = 60 } 'scalar'
+        if ($null -eq $n -or $n -is [System.DBNull]) { return }
+        [void](& $W.Store.Invoke (Get-SIDataOutHoldMarkSetSql) @{ Mark = ('DataOutClosedWeek.' + [string]$W.OutputId); Value = ([long]$n).ToString([Globalization.CultureInfo]::InvariantCulture) } 'nonquery')
+    } catch { & $W.Log 'INFO' ('{0}: how many findings were closed for replaced entries in the last 7 days could not be kept ({1})' -f $W.Label, $_.Exception.Message) }
+}
+
 function Get-SIDataOutLinkWait {
     <#
         Must the links between tasks and findings (-Entry) wait in this run? '' = no, else why. A link counts as sent as soon as
         the import table took it and goes again only when it changes, so it goes only when the finding it names went before it.
+        The findings of this run did not go as a whole (-Results: the batch did not end complete, or nothing of them was sent): the
+        links wait, whatever the reason. Without a staging status table a run in which single rows were refused does not hold them.
         While the stop holds the findings (-Results: this run's; else its mark in the settings database, which stays through a
         run in which the findings were not sent, and through a release whose batch did not end complete) nothing of the links goes and
         nothing is recorded as sent, so all that waited goes by itself after the next complete batch of the findings. It ends as
@@ -3397,21 +3419,23 @@ function Get-SIDataOutLinkWait {
     # the links not set up: nothing goes, and nothing waits either
     if (-not $f -or [string]::IsNullOrWhiteSpace((& $table $f)) -or [string]::IsNullOrWhiteSpace((& $table $Entry))) { return '' }
     $wait = 'the links between tasks and findings wait{0}: the findings they name are held back before a large change. The links go by themselves after the next complete sending of the findings; nothing is lost'
+    $notWhole = ''
     $r = @($Results | Where-Object { $_ -and [string]$_.Output -eq [string]$f.output }) | Select-Object -Last 1
     if ($r) {
         $state = [string](Get-SIItemValue $r 'StagingStatus')
         # they went whole in this run: that counts, also when the mark could not be emptied
         if ($state -eq 'complete' -or (-not $state -and [string]$r.Outcome -eq 'success')) { return '' }
         if (Get-SIItemValue $r 'HeldByStop') { return ($wait -f '') }
+        if ($state -or ([string]$r.Outcome -in 'failed', 'held', 'source-empty' -and -not (Get-SIItemValue $r 'HeldInPart'))) { $notWhole = 'the links between tasks and findings wait: the findings they name did not go as a whole in this run. The links go by themselves after the next complete sending of the findings; nothing is lost' }
     }
-    if (-not $Store) { return '' }
+    if (-not $Store) { return $notWhole }
     try { $mark = @(Read-SIDataOutRowList $Store.Invoke (Get-SIDataOutHoldMarkSql) @{ Mark = 'DataOutHeld.' + [string]$f.output }) | Select-Object -First 1 }
     catch {
         # the database's own words stand in the log alone: in the run they would read as a fault of ServiceNow
         if ($Log) { & $Log 'WARN' ('data out  : whether the findings are held could not be read ({0})' -f (([string]$_.Exception.Message -split "`n")[0]).Trim()) }
         return 'the links between tasks and findings wait: whether the findings they name are held could not be read. The next run asks again; nothing is lost'
     }
-    if (-not $mark -or -not [string]$mark['Value']) { return '' }
+    if (-not $mark -or -not [string]$mark['Value']) { return $notWhole }
     $since = ''; try { $since = [string](ConvertFrom-Json -InputObject ([string]$mark['Value'])).Since } catch { $since = '' }
     $wait -f $(if ($since) { ' (the findings are held since {0} UTC)' -f $since } else { '' })
 }
@@ -4604,6 +4628,8 @@ function Invoke-SIDataOutWriter {
                 if ($res.Contains('ImportUnread')) { [string]$res.ImportUnread })
             foreach ($t in $nc) { & $Log 'WARN' ('{0}: {1}' -f $Entry.label, $t); $res.Why = (@($res.Why, $t) | Where-Object { $_ }) -join ' | ' }
         }
+        # the last thing of the run: nothing waits for it
+        Save-SIDataOutReplacedWeek -W $W
     } catch {
         $res.Outcome = 'failed'; $res.Why = $_.Exception.Message
     } finally {

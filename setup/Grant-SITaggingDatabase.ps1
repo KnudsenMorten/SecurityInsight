@@ -47,6 +47,7 @@ try {
 $ErrorActionPreference = 'Stop'
 $siRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $siRoot 'engine\pro-settings\SI-ProSchema.ps1')
+. (Join-Path $siRoot 'engine\pro-settings\SI-GrantProcedure.ps1')
 
 function Initialize-SIGrantSignIn {
     # #521: setup's own REST sign-in (an existing one in this process is reused; else a person signs in -- Cloud Shell or the
@@ -97,7 +98,7 @@ $cn = New-Object System.Data.SqlClient.SqlConnection ("Server=tcp:{0},1433;Datab
 $cn.AccessToken = $tok
 $cn.Open()
 try {
-    $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql
+    $cmd = $cn.CreateCommand(); $cmd.CommandText = (& (New-SIAdminConnectionWay -Connection $cn -SIRoot $siRoot -Database $SqlDatabase) $sql)
     $rd = $cmd.ExecuteReader()
     try {
         if ($rd.Read()) {

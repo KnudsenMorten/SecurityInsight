@@ -526,6 +526,9 @@ Describe '#1212: identical results -- the row-by-row rollup and the database for
         $r = Invoke-NewRollup -Stream $s -Ai $false
         $r.R.Status | Should -Be 'declined'
         $r.R.Why | Should -Match 'asset list'
+        # the line names the field and its report, never a value of it
+        $r.R.Why | Should -Match "'ImpactedAssetsList' in the report '[^']+'"
+        $r.R.Seconds | Should -BeGreaterThan 0
         @($r.R.TopAssets).Count | Should -Be 0
         $r.R.KpiState | Should -BeNullOrEmpty
         Format-RATopListsLine -Result $r.R | Should -Match 'read row by row as before'

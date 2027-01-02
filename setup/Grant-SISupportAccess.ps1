@@ -42,6 +42,11 @@
     -Remove takes every one of these away again (the group membership, its own database users, the consent and the
     ownership): the CUSTOMER's off-switch for the Support app (framework section 4.1a). Only -Remove takes a right away: a
     run at another level gives what is missing and says what it kept.
+    -Remove is also WRITTEN DOWN, with its time, in every product database: support access stays taken away -- through updates,
+    repairs and the level in the Invardia portal -- until YOU give it again: run this script without -Remove, or choose a level
+    in the Invardia portal afterwards. In the portal choose None first and then the level: choosing the same level again is not
+    a new choice, and support access stays taken away. -Remove ends the signed read-only support queries as well (the app's
+    right on the queue si-support-query and the query job's database user).
     -WhatIf shows the plan and changes nothing. A grant this account cannot make is printed as a ready-to-run task for
     someone who can, and the script exits 1; nothing is half-done silently.
 
@@ -63,6 +68,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$AppId,
     [ValidateSet('troubleshoot', 'setup')][string]$Level = 'troubleshoot',
     [switch]$Remove,
+    # for the product's own callers (the install): support access the customer took away stays away -- nothing is given, exit 0
+    [switch]$KeepWithdrawal,
     # refused since 3.1.99 (framework SQLADMIN-SUPPORT-NEVER-1): kept only so an old command gets a plain answer
     [switch]$LegacyStandingAccess,
     # RETIRED (DATA-SI3-B004): no settings file is read -- given, it is refused with one line
@@ -97,11 +104,24 @@ if (-not (Get-SISetupAzureContext)) { $null = Connect-SISetupAzure }
 # #1151 SEC-01: the support grant's admin steps and read-back -- the ONE source the database setup job, the guided install and
 # Install-SISupportGrantProcedure run (engine\pro-settings ships in both editions)
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1'))
+# what an administrator writes runs with the product's own triggers only (Get-SIAdminWriteSql)
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 if (-not (Get-Command -Name Get-SISupportAppOwnership -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($siRoot, 'engine', '_shared', 'SI-SupportSqlAccess.ps1')) }
+. ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportAppDatabase.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1'))
 # DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's settings from its DATABASE -- never a settings file
 if ("$ConfigPath".Trim()) { throw '-ConfigPath is no longer read: give -SqlServer and -SqlDatabase of the install (or -SubscriptionId and -ResourceGroupName).' }
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SetupInstallTarget.ps1'))
-$inst = Use-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $(if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id }) -ResourceGroupName $ResourceGroupName -Script 'Grant-SISupportAccess'
+$instSub = $(if ($SubscriptionId) { $SubscriptionId } else { [string](Get-SISetupAzureContext).Subscription.Id })
+$instWhy = ''
+try { $inst = Use-SISetupInstallSettings -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $instSub -ResourceGroupName $ResourceGroupName -Script 'Grant-SISupportAccess' }
+catch {
+    # -Remove goes on with what it can reach: the customer may always end support access
+    if (-not $Remove) { throw }
+    $instWhy = ($_.Exception.Message -split "`n")[0]
+    $instAt = Resolve-SISetupInstall -SqlServer $SqlServer -SqlDatabase $SqlDatabase -SubscriptionId $instSub -ResourceGroupName $ResourceGroupName -Script 'Grant-SISupportAccess'
+    $inst = [pscustomobject]@{ Server = [string]$instAt.Server; Database = [string]$instAt.Database; Settings = @{}; Store = $null }
+}
 if (-not $ManagementAppId -and $global:SI_Management_AppId) { $ManagementAppId = [string]$global:SI_Management_AppId }
 
 $tasks = New-Object System.Collections.Generic.List[string]
@@ -152,10 +172,93 @@ if (-not $Remove) {
 }
 Write-Host ('SecurityInsight -- {0} support access for "{1}" ({2}){3}' -f $(if ($Remove) { 'REMOVING' } else { $Level }), $sp.displayName, $AppId, $(if ($WhatIfPreference) { ' -- plan only (-WhatIf)' } else { '' }))
 
+# ---- 0. THE CUSTOMER'S CHOICE, WRITTEN DOWN FIRST ----
+# A customer's withdrawal of support access stays until the customer grants again: recorded in every product database before
+# anything else is done (cfg.SupportWithdrawal; made here when the install does not have it yet).
+$sqlServer = [string]$inst.Server   # DATA-SI3-B004: the install's database as resolved above
+$dbs = @(@([string]$inst.Database, [string]$global:SI_LedgerDatabase, [string]$global:SI_Pro_DataSqlDatabase) | Where-Object { $_ } | Select-Object -Unique)
+$wdKnown = @(Get-SIAdminTableTriggers -SIRoot $siRoot -SchemaText (Get-SISupportGrantSchemaSql))
+# one statement in one database, one answer (its first value), read to the end: an error after the answer counts too
+$wdRun = {
+    param([string]$Db, [string]$Sql)
+    $Sql = Get-SIAdminWriteSql -Query $Sql -Known $wdKnown
+    $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$Db;Encrypt=True;Connect Timeout=30;")
+    $cn.AccessToken = Get-Token 'https://database.windows.net/'; $cn.Open()
+    try {
+        $c = $cn.CreateCommand(); $c.CommandText = $Sql; $c.CommandTimeout = 600
+        $rd = $c.ExecuteReader(); $v = ''
+        try { if ($rd.Read()) { $v = [string]$rd.GetValue(0) }; while ($rd.NextResult()) { } } finally { $rd.Dispose() }
+        $v
+    } finally { $cn.Dispose() }
+}
+# a trigger that is not part of SecurityInsight neither stops this script nor runs with it: it is named
+$wdSay = {
+    param([string]$Db)
+    foreach ($l in @(Write-SIAdminPausedNote -Known $wdKnown -Database $Db -By (Get-SIAuditActor) -Read { param($s) & $wdRun $Db $s } -Write { param($s) if (-not $WhatIfPreference) { & $wdRun ([string]$inst.Database) $s } })) { Show 'note' ('{0}: {1}' -f $Db, $l) }
+}
+$wdAudit = {
+    param([string]$Text, [string]$Level, [string]$Reason)
+    if ($inst.Store) { $null = Write-SIAuditEvent -Store $inst.Store -Action 'support.consent.applied' -Actor (Get-SIAuditActor) -ActorSource 'setup' -Target '/cfg/SupportConsent' -Reason $Reason -OutcomeText $Text -After ([ordered]@{ level = $Level }) }
+}
+if ($Remove) {
+    if ($instWhy) { $failed++; Show 'FAILED' ("the install's own database could not be read ({0}) -- what can be reached is taken away below" -f $instWhy) }
+    $wdMain = $false; $wdNew = $false; $wdPortal = ''
+    foreach ($db in $dbs) {
+        try { & $wdSay $db } catch { $null = $_ }   # not readable: what follows says it
+        if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'write down that support access is taken away')) { Show 'plan' ("{0}: write down that support access is taken away" -f $db); $wdMain = $true; continue }
+        try {
+            $w = ([string](& $wdRun $db (Get-SISupportWithdrawalWriteSql -Kind withdrawn -AppId $AppId))) -split '\|'
+            if ($w.Count -lt 4 -or $w[0] -cne 'withdrawn') { throw 'it does not read back' }
+            Show 'recorded' ("{0}: support access is taken away since {1}; it stays so until you give it again" -f $db, $w[1])
+            if ($db -eq [string]$inst.Database) { $wdMain = $true; $wdNew = $w[3] -eq '1'; $wdPortal = $w[2] }
+        } catch { $failed++; Show 'FAILED' ("{0}: that support access is taken away is not written down -- {1}" -f $db, ($_.Exception.Message -split "`n")[0]); $tasks.Add(("# database {0}: run this script again with -Remove as the SQL Entra admin" -f $db)) }
+    }
+    if (-not $wdMain) {
+        if (-not $dbs.Count) { $failed++ }
+        Show 'NOTE' 'The withdrawal is NOT recorded. Set the level to None in the Invardia portal: without it an update can give support access again. Then run this script again when the database answers.'
+    }
+    elseif ($wdPortal -in 'read', 'troubleshoot', 'setup') { Show 'note' ("the level in the Invardia portal was {0}: nothing here follows it any more. Set it to None there now, so that it shows your choice" -f $wdPortal) }
+    if ($wdMain) { Show 'note' 'To give support access again later: run this script without -Remove, or choose a level in the Invardia portal. In the portal choose None FIRST and then the level: the same level chosen again is not a new choice, and support access then stays taken away' }
+    if ($wdNew) { & $wdAudit 'support access taken away by the customer (-Remove)' 'none' 'the customer took support access away' }
+}
+else {
+    $wdAt = New-Object System.Collections.Generic.List[string]; $wdWhy = ''
+    foreach ($db in $dbs) {
+        try { if (([string](& $wdRun $db (Get-SISupportWithdrawnCheckSql))).Trim() -eq 'withdrawn') { $wdAt.Add($db) } }
+        catch { $wdWhy = '{0}: {1}' -f $db, ($_.Exception.Message -split "`n")[0] }
+    }
+    if ($wdAt.Count -and $KeepWithdrawal) {
+        Show 'kept' ("support access was taken away by the customer ({0}) -- nothing is given. To give it again, the customer's admin runs this script: Grant-SISupportAccess.ps1 -AppId {1} -Level {2} (or chooses None and then a level in the Invardia portal)" -f ($wdAt -join ', '), $AppId, $Level)
+        exit 0
+    }
+    if ($wdWhy) {
+        Write-Warning ('No support access was given: whether it was taken away could not be read ({0}). Nothing was changed; run this again when the database answers.' -f $wdWhy)
+        exit 1
+    }
+    # before the first change: what is written here are tables, and no foreign key carries it on to another one
+    foreach ($db in $dbs) {
+        try { $null = & $wdRun $db (Get-SIAdminTableCheckSql -Known $wdKnown); & $wdSay $db }
+        catch { Write-Warning ('No support access was given: {0}: {1}' -f $db, ($_.Exception.Message -split "`n")[0]); exit 1 }
+    }
+    if ($wdAt.Count) {
+        $wdSess = $null; if (Get-Command -Name Get-SISupportSession -ErrorAction SilentlyContinue) { $wdSess = Get-SISupportSession }
+        if ($wdSess) { throw 'No support access was given: the customer took it away, and only the customer gives it again -- not an Invardia support session. Nothing was changed.' }
+        foreach ($db in $wdAt) {
+            if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'write down that support access is given again')) { Show 'plan' ("{0}: write down that support access is given again" -f $db); continue }
+            $w = ([string](& $wdRun $db (Get-SISupportWithdrawalWriteSql -Kind granted -AppId $AppId))) -split '\|'
+            if ($w[0] -cne 'granted') { throw ('{0}: that support access is given again does not read back. Nothing was given; run this again' -f $db) }
+            Show 'recorded' ("{0}: support access is given again since {1}" -f $db, $w[1])
+        }
+        if (-not $WhatIfPreference) { & $wdAudit ('support access given again by the customer: {0}' -f $Level) $Level 'the customer gave support access again' }
+    }
+}
+
 # ---- 1. Key Vault ----
-$kvName = [string]$global:SI_KeyVaultName
+$kvNames = @(@([string]$global:SI_KeyVaultName) | Where-Object { $_ })
+# the install's settings not readable (-Remove): the vaults of its resource group
+if (-not $kvNames.Count -and $instWhy -and $ResourceGroupName) { $kvNames = @(Get-SIArmResource -ResourceType 'Microsoft.KeyVault/vaults' -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object { [string]$_.Name } | Where-Object { $_ }) }
 if ($spGone) { Show 'gone' 'the app is deleted in Entra: its Azure roles, group membership and ownerships are gone with it -- its users in the databases are removed here' }
-elseif ($kvName) {
+elseif ($kvNames.Count) { foreach ($kvName in $kvNames) {
     $kv = Get-SIKeyVault -VaultName $kvName -ErrorAction SilentlyContinue
     if (-not $kv) { Show 'MISSING' "Key Vault $kvName not found"; $failed++ }
     else {
@@ -179,11 +282,10 @@ elseif ($kvName) {
             elseif ($have.Count) { Show 'kept' "$role on $kvName (from another level; to end it: run this with -Remove, then again at the level you want)" }
         }
     }
-} else { Show 'skipped' 'no Key Vault in this install (SI_KeyVaultName)' }
+} } elseif ($instWhy) { $failed++; Show 'UNKNOWN' 'the install''s Key Vault is not known: give -ResourceGroupName, or take the role of the app away in the Azure portal (Key vault > Access control (IAM))' }
+else { Show 'skipped' 'no Key Vault in this install (SI_KeyVaultName)' }
 
 # ---- 2. Pro database(s) ----
-$sqlServer = [string]$inst.Server   # DATA-SI3-B004: the install's database as resolved above
-$dbs = @(@([string]$inst.Database, [string]$global:SI_LedgerDatabase, [string]$global:SI_Pro_DataSqlDatabase) | Where-Object { $_ } | Select-Object -Unique)
 # 3.1.121: -Remove names what it could not look at: an install record that is not readable, or names no identity database
 if ($Remove -and -not ([string]$inst.Settings['SI_LedgerDatabase']).Trim()) {
     $failed++; Show 'UNKNOWN' 'the identity database: the install record could not be read or does not name it -- the support user in it was not looked for'
@@ -199,24 +301,43 @@ if ($sqlServer -and $dbs.Count) {
     # The user itself (WITHOUT db_owner) and its read-only role come from the support grant's admin steps in 2b below.
     # The DROP below runs ONLY with -Remove: the customer's own off-switch.
     if ($Remove) {
-        $sqlTok = Get-Token 'https://database.windows.net/'
         # one statement in one database, one answer: the drop below and the read-back at the end
-        $userSql = {
-            param([string]$Database, [string]$Query)
-            $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$Database;Encrypt=True;Connect Timeout=30;")
-            $cn.AccessToken = $sqlTok; $cn.Open()
-            try { $c = $cn.CreateCommand(); $c.CommandText = $Query; $c.ExecuteScalar() } finally { $cn.Dispose() }
-        }
+        $userSql = $wdRun
         $userCheckSql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid AND principal_id > 4) THEN 'present' WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1 OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER ANY USER') = 1 THEN 'gone' ELSE 'hidden' END;"
         foreach ($db in $dbs) {
-            $sql = "SET XACT_ABORT ON; IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid AND principal_id > 4) BEGIN DECLARE @n sysname = (SELECT name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4); DECLARE @s nvarchar(300) = N'DROP USER ' + QUOTENAME(@n); EXEC (@s); SELECT 'removed'; END ELSE SELECT 'absent';"
+            $sql = Get-SISupportUserDropSql -Sid $sid
             if (-not $PSCmdlet.ShouldProcess("$db on $sqlServer", 'drop the support user')) { Show 'plan' ("{0}: drop the support user" -f $db); continue }
             try {
-                Show ([string](& $userSql $db $sql)) ("{0}: support user" -f $db)
+                # its open sessions end too: a session goes on with what it had when it signed in
+                $r = Remove-SISupportUserNow -Run { param($s) & $userSql $db $s } -Sid $sid
+                $left = Get-SISupportSessionLeftText $r
+                if ($left) { $failed++; Show 'FAILED' ("{0}: support user {1}, but {2}" -f $db, $r.State, $left); $tasks.Add(("# database {0}: run this script again with -Remove as the SQL Entra admin: it ends the sessions that are open" -f $db)) }
+                else { Show $r.State ("{0}: support user{1}" -f $db, $(if ($r.Ended) { ", and {0} open session(s) of it ended" -f $r.Ended } else { '' })) }
             } catch {
                 $failed++; Show 'FAILED' ("{0}: {1}" -f $db, $_.Exception.Message)
                 $tasks.Add(("-- as the SQL Entra admin, in database {0}:`n{1}" -f $db, $sql))
             }
+        }
+        # the signed read-only support queries: their job's own user in the install's database (an update makes it again once
+        # support access is given again)
+        $rdDb = [string]$inst.Database; $rdUser = 'id-si-support-read'
+        if (-not $PSCmdlet.ShouldProcess("$rdDb on $sqlServer", "drop the user of the support queries ($rdUser)")) { Show 'plan' ("{0}: drop the user of the support queries ({1})" -f $rdDb, $rdUser) }
+        else {
+            # its id from Azure: a run before this one may have dropped the user and left a session, and only the id finds that
+            $rdSid = ''
+            try {
+                $rdId = @(Get-SIArmResource -ResourceType 'Microsoft.ManagedIdentity/userAssignedIdentities' -Name $rdUser -ErrorAction SilentlyContinue)
+                if ($rdId.Count -eq 1) { $rdSid = '0x' + ((([guid][string]((Invoke-SIAzRestMethod -Method GET -Path ($rdId[0].ResourceId + '?api-version=2023-01-31')).Content | ConvertFrom-Json).properties.clientId).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '') }
+            } catch { $rdSid = '' }
+            try {
+                $r = Remove-SISupportUserNow -Run { param($s) & $userSql $rdDb $s } -UserName $rdUser -KnownSid $rdSid
+                $rdNow = $r.State; $left = Get-SISupportSessionLeftText $r
+                if ($rdNow -notin 'removed', 'absent') { throw 'it is still there' }
+                # no user and no such identity found: nothing to take away, but no proof about a session either
+                if ($rdNow -eq 'absent' -and -not $rdSid -and $r.Left -lt 0) { Show $rdNow ("{0}: the user of the support queries ({1}); {2}" -f $rdDb, $rdUser, $left) }
+                elseif ($left) { throw ('{0}, but {1}' -f $rdNow, $left) }
+                else { Show $rdNow ("{0}: the user of the support queries ({1}); support can read nothing through them" -f $rdDb, $rdUser) }
+            } catch { $failed++; Show 'FAILED' ("{0}: the user of the support queries ({1}) -- {2}" -f $rdDb, $rdUser, ($_.Exception.Message -split "`n")[0]); $tasks.Add(("# database {0}: run this script again with -Remove as the SQL Entra admin" -f $rdDb)) }
         }
     }
     # (a) membership of the server's Entra admin GROUP: NEVER added (SQLADMIN-SUPPORT-NEVER-1), taken
@@ -281,12 +402,12 @@ if ($sqlServer -and $dbs.Count) {
     $sgRun = {
         # -Row: the first row (a read-back), else one scalar
         param([string]$Db, [string]$Sql, [switch]$Row)
+        if (-not $Row) { return (& $wdRun $Db $Sql) }   # a write: see section 0
         $cn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServer,1433;Database=$Db;Encrypt=True;Connect Timeout=30;")
         $cn.AccessToken = $sgTok; $cn.Open()
         try {
             $c = $cn.CreateCommand(); $c.CommandText = $Sql; $c.CommandTimeout = 0
-            if ($Row) { $t = New-Object System.Data.DataTable; $t.Load($c.ExecuteReader()); if ($t.Rows.Count) { $t.Rows[0] } else { $null } }
-            else { [string]$c.ExecuteScalar() }
+            $t = New-Object System.Data.DataTable; $t.Load($c.ExecuteReader()); if ($t.Rows.Count) { $t.Rows[0] } else { $null }
         } finally { $cn.Dispose() }
     }
     # #1151 SEC-01: THE JUST-IN-TIME PATH ITSELF, in each product database, BEFORE the consent -- the support grant's admin
@@ -357,7 +478,14 @@ ELSE SELECT CASE WHEN EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1) THE
     $sgRg = [string]$global:SI_Bootstrap_ResourceGroupName
     $sgAcct = [string]$global:SI_StorageAccount
     $sgScopes = @()
-    if ($sgAcct -and -not $spGone) { $a = @(Get-SIArmResource -ResourceType 'Microsoft.Storage/storageAccounts' -Name $sgAcct -ErrorAction SilentlyContinue)[0]; if ($a) { $sgScopes += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Scope = ($a.ResourceId + '/queueServices/default/queues/si-support-requests'); Keep = $true } } }
+    $sgStores = @()
+    if ($sgAcct -and -not $spGone) { $sgStores = @(@(Get-SIArmResource -ResourceType 'Microsoft.Storage/storageAccounts' -Name $sgAcct -ErrorAction SilentlyContinue) | Where-Object { $_ } | Select-Object -First 1) }
+    elseif ($instWhy -and $ResourceGroupName -and -not $spGone) { $sgStores = @(@(Get-SIArmResource -ResourceType 'Microsoft.Storage/storageAccounts' -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue) | Where-Object { $_ }) }
+    foreach ($a in $sgStores) {
+        $sgScopes += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Scope = ($a.ResourceId + '/queueServices/default/queues/si-support-requests'); Keep = $true }
+        # the signed read-only support queries: the updater gives this right at the agreed level; only -Remove takes it away here
+        if ($Remove) { $sgScopes += [pscustomobject]@{ Role = 'Storage Queue Data Message Sender'; Scope = ($a.ResourceId + '/queueServices/default/queues/si-support-query'); Keep = $true } }
+    }
     # #1154 (framework §5.5): the job is STARTED BY ITS QUEUE -- no right on it is ever given. #1832: a start right an earlier
     # release gave (Container Apps Jobs Operator) is KEPT; only -Remove, the customer's off-switch, takes it away.
     $j = @(Get-SIArmResource -ResourceType 'Microsoft.App/jobs' -Name 'caj-si-support-grant' -ErrorAction SilentlyContinue)[0]

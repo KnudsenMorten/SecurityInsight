@@ -13,6 +13,93 @@ SecurityInsight Pro and the Pro trial install from invardia.com, never from GitH
 [invardia.com/trial](https://invardia.com/trial/), and your installation page there gives your two lines.
 <!-- /install lines -->
 
+## v3.1.142 — Updates follow your choice for support access
+
+This is a security release.
+
+3.1.141, 3.1.140 and 3.1.139 were not released by themselves: everything listed under 3.1.141 and 3.1.140 below comes with this version, also what to read
+before the update. Everything listed under 3.1.138, 3.1.137, 3.1.136 and 3.1.135 applies as well.
+
+### Fixes
+
+- **fix: every update reads your latest choice for support access, and follows it.**
+- **fix: the updater checks the sizes of the database, the jobs and the web app every night**, also when there is no new version. It uses the sizes you set, and otherwise our own. A size can go up or down, and that can change the Azure cost.
+- **fix: the updater's own failure report to Invardia names the error code.**
+
+## v3.1.141 — The database setup puts its own old link right
+
+This is a security release.
+
+3.1.140 and 3.1.139 were not released by themselves: everything listed under 3.1.140 below comes with this version, also what to read before the
+update. Everything listed under 3.1.138, 3.1.137, 3.1.136 and 3.1.135 applies as well.
+
+### Fixes
+
+- **fix: the database setup puts an old link between two of its own tables into its present form.** Before, it stopped there and changed nothing. No row is
+  touched. Any other link that deletes rows along still stops the setup, and the log names it.
+- **fix: the update no longer warns about database rights that only an administrator's step needs.**
+
+## v3.1.140 — Support access stays as you chose it
+
+This is a security release.
+
+3.1.139 was not released by itself: what it brings comes with this version and is listed here too. Everything listed under 3.1.138, 3.1.137,
+3.1.136 and 3.1.135 applies as well.
+
+### Please read before the update
+
+- **The advice on administrator accounts starts with an emergency account.** The texts in the reports and on the findings say first to name and test an
+  emergency account, and never to change that account or the last Global Administrator. Tasks already open in ServiceNow keep their old text until they change.
+- **Your own database triggers do not run with what the setup writes.** When your database has a trigger that is not part of SecurityInsight, each write of
+  the setup that would start it switches it off and on again in the same transaction. For everybody else it stays on. The change log names the trigger and the
+  time. If a trigger can not be switched off, that step is not done, and the log says why.
+- **To give support access again in the portal after you took it away: choose None first, then the level.**
+- **Some attack-path findings close after two complete nights, as "Report changed".** They are the ones that ended at a lock on an Azure resource.
+  Nothing was solved, and they don't count as fixed. A path to the resource itself stays.
+
+### Fixes
+
+- **fix: when you take support access away, it stays away until you give it again.** You give it again with the script Grant-SISupportAccess or with a level
+  you choose yourself in the portal. Database sessions of support that are still open are ended too, and the script says so when one is left.
+- **fix: security improvement.** The product's own database procedure is checked against the shipped text at every administrator run.
+- **fix: nothing goes back to an older version by itself after a finished update.**
+- **fix: many new findings go to ServiceNow without waiting for a person.** A round of updates or a new vulnerability can open very many findings in one
+  night. Only findings that are closed because another entry replaced them are counted for the stop.
+- **fix: the first time waits only once.** When a complete sending has already closed findings for replaced entries, the first-time stop is behind you.
+
+### Also in this version, from 3.1.139
+
+- **fix: a lock is no longer the end of an attack path.** A lock only protects a resource from being changed or deleted by mistake.
+- **fix: findings of one asset with a new key no longer hold back other assets.** Only the assets concerned wait for one night.
+- **fix: the Guards page also shows the checks of the asset sync and of the mail job.**
+- **When Azure can't read one of our tables for a while, the reports wait for it.** They wait an hour at most, and the job page says so.
+- **fix: a long read of the devices renews its sign-in when it ends half way.**
+- The links between remediation tasks and findings in ServiceNow wait for the next run when the findings themselves were not sent completely.
+- When Defender asks for a pause while the assets are read, SecurityInsight waits the time Defender names, within a limit.
+- When the Top 50 lists take long, the log names the field and the report that cause it.
+
+## v3.1.139 — An attack path ends at something that matters
+
+This is 3.1.138 with the fixes below. Everything listed under 3.1.138, 3.1.137, 3.1.136 and 3.1.135 applies here too.
+
+### Please read before the update
+
+- **Some attack-path findings close after two complete nights, as "Report changed".** They are the ones that ended at a lock on an Azure resource.
+  Nothing was solved, and they don't count as fixed. A path to the resource itself stays.
+
+### Fixes
+
+- **fix: a lock is no longer the end of an attack path.** A lock only protects a resource from being changed or deleted by mistake. This holds
+  for the reports on stored credentials and on managed identities, as it already did for the other attack-path reports.
+- **fix: findings of one asset with a new key no longer hold back other assets.** Only the assets concerned wait for one night. The warning says how
+  many wait, and it has its own code, si-cmdb-0705.
+- **fix: the Guards page also shows the checks of the asset sync and of the mail job.** Those two jobs didn't record them.
+- **When Azure can't read one of our tables for a while, the reports wait for it.** They wait an hour at most, and the job page says so.
+- **fix: a long read of the devices renews its sign-in when it ends half way.**
+- The links between remediation tasks and findings in ServiceNow now wait for the next run when the findings themselves were not sent completely.
+- When Defender asks for a pause while the assets are read, SecurityInsight waits the time Defender names, within a limit.
+- When the Top 50 lists take long, the log now names the field and the report that cause it.
+
 ## v3.1.138 — A large change waits for a person before it goes to ServiceNow
 
 This is 3.1.137 with the fixes below. Everything listed under 3.1.137, 3.1.136 and 3.1.135 applies here too.
@@ -129,8 +216,9 @@ This is 3.1.130 with the fixes below. Everything listed under 3.1.130, 3.1.129, 
 - **Expect some new findings, and some that close, on the first nights.** Several reports name more than before, and two name less. See "Fixes:
   reports" below. When you use a ticket connector, new findings give new tickets. Where the daily mail is on, it gives the number.
 - **A few findings about sign-ins on vulnerable computers close and open again under the right person.** Their first date starts again.
-- **change: an attack path to something without a tier says "tier not known" and counts as tier 2** until the tier is known. The severity and
-  the score of such a finding can go up without a change at your side.
+- **change: an attack path to something without a tier says "tier not known" and counts as tier 2.** Some kinds of
+  resources have no tier in SecurityInsight yet. The severity and the score of such a finding can go up without a change at your side. The
+  protection score can go down a little for the same reason.
 - **change: an administrator who signs in on a computer of which SecurityInsight could not read whether it is open to the internet is listed too.**
   The line says that it is not known. It ends when the computer is read and is not open.
 - **change: an app that was made in your own tenant and whose publisher is not verified counts as Medium** while the level of its permissions is

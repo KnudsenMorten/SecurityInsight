@@ -64,7 +64,10 @@ function Get-SICutoverProp {
 function New-SICutoverSeams {
     <# The three seams over the open Invardia Support session (refused without one), or the given test seams.
        -Reason is recorded with every call. #>
-    param([scriptblock]$Arm, [scriptblock]$Sql, [scriptblock]$Graph, [Parameter(Mandatory)][string]$Reason)
+    # -InstallDatabase: where the change log is (the install's own database). Not given = the database of the statement; without a change log there, that is said.
+    # A caller that learns it later sets .Where.InstallDatabase of what comes back
+    param([scriptblock]$Arm, [scriptblock]$Sql, [scriptblock]$Graph, [Parameter(Mandatory)][string]$Reason, [string]$InstallDatabase = '')
+    $where = @{ InstallDatabase = $InstallDatabase }
     $needSession = (-not $Arm) -or (-not $Sql) -or (-not $Graph)
     if ($needSession) {
         $sess = if (Get-Command -Name Get-SISupportSession -ErrorAction SilentlyContinue) { Get-SISupportSession } else { $null }
@@ -98,9 +101,20 @@ function New-SICutoverSeams {
         }.GetNewClosure()
     }
     if (-not $Sql) {
+        # the Support app is an administrator of the database while a grant is open: what it writes runs with the product's own triggers only
+        if (-not (Get-Command -Name New-SIAdminWay -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+        $way = New-SIAdminWay -SIRoot ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..')))
         $Sql = {
             param([string]$Server, [string]$Database, [string]$Query, [string]$Reason, [bool]$ReadOnly)
-            $r = Invoke-InvardiaSupportSql -Server $Server -Database $Database -Query $Query -Reason $(if ($Reason) { $Reason } else { $why }) -ReadOnly:$ReadOnly
+            $say = if ($Reason) { $Reason } else { $why }; $srv = $Server; $db = $Database; $logDb = if ($where.InstallDatabase) { [string]$where.InstallDatabase } else { $Database }
+            if (-not $ReadOnly) {
+                $new = & $way.Write $Query
+                if ($new -cne $Query) {
+                    & $way.Note $db { param($s) $x = @((Invoke-InvardiaSupportSql -Server $srv -Database $db -Query $s -Reason $say -ReadOnly).Rows)[0]; if ($x) { [string]$x.T } }.GetNewClosure() { param($s) $null = Invoke-InvardiaSupportSql -Server $srv -Database $logDb -Query $s -Reason $say }.GetNewClosure()
+                    $Query = $new
+                }
+            }
+            $r = Invoke-InvardiaSupportSql -Server $srv -Database $db -Query $Query -Reason $say -ReadOnly:$ReadOnly
             if ($r -and $r.PSObject.Properties['Rows']) { , @($r.Rows) } else { , @() }
         }.GetNewClosure()
     }
@@ -119,7 +133,7 @@ function New-SICutoverSeams {
             $r.Content | ConvertFrom-Json
         }.GetNewClosure()
     }
-    [pscustomobject]@{ Arm = $Arm; Sql = $Sql; Graph = $Graph; Reason = $Reason }
+    [pscustomobject]@{ Arm = $Arm; Sql = $Sql; Graph = $Graph; Reason = $Reason; Where = $where }
 }
 
 function Get-SICutoverArmList {

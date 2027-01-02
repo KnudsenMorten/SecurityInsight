@@ -93,6 +93,7 @@ $why = ([string]$Reason).Trim()
 if ($why.Length -lt 10) { throw 'say why the setting is changed (-Reason, at least 10 characters): it is kept in the change log' }
 
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SupportWrite.ps1'))
 . ([IO.Path]::Combine($PSScriptRoot, '_shared', 'SI-SettingStoreCurrent.ps1'))
 $catalog = @((Get-Content -Raw -LiteralPath ([IO.Path]::Combine($siRoot, 'config', 'settings.catalog.locked.json')) | ConvertFrom-Json).settings)
@@ -135,7 +136,7 @@ if (-not $Store) {
         if (-not (Get-Command -Name Invoke-InvardiaSupportSql -ErrorAction SilentlyContinue)) { throw '-SupportSql needs the Invardia Support session (Connect-InvardiaSupport.ps1) open in this shell: Invoke-InvardiaSupportSql was not found. Nothing was written.' }
         $Store = New-SIProSettingSupportStore -Server $SqlServer -Database $Database -Reason ('SecurityInsight setting {0}: {1}' -f $Name, $why)
     } else {
-        $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+        $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint)
     }
 }
 Assert-SISettingStoreCurrent -Store $Store   # 3.1.121: an install not updated yet -- one plain line, before anything is changed

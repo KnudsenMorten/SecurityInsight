@@ -293,6 +293,27 @@ SELECT @n AS N, (SELECT COUNT_BIG(*) FROM #ra WHERE FindingId > $([long]$Lo) AND
 "@
 }
 
+function Get-RATopOddSql {
+    <#
+        PURE. Which field of which report made rows odd (Get-RATopRangeSql, Odd): out of the first 1,000 odd rows the read names that hold a list
+        or an object, and the asset-list names that hold anything. Names only, never a value.
+    #>
+    param([Parameter(Mandatory)][int]$CollectionId, [bool]$WithAi)
+    $q = { param($n) "N'" + ([string]$n).Replace("'", "''") + "'" }
+    $read = (@(Get-RATopReadNames -WithAi $WithAi | ForEach-Object { $_ } | ForEach-Object { & $q $_ }) -join ', ')
+    $list = (@($script:RATopListCols | ForEach-Object { & $q $_ }) -join ', ')
+    @"
+SET NOCOUNT ON;
+SELECT TOP (3) x.Field, x.Report, COUNT_BIG(*) AS N FROM (
+    SELECT CONVERT(nvarchar(200), k.[key]) AS Field, CONVERT(nvarchar(300), COALESCE(f.ReportName, o.KRep, N'')) AS Report
+    FROM (SELECT TOP (1000) FindingId, KRep FROM #ra WHERE Odd = 1 ORDER BY FindingId) o
+    INNER JOIN sidata.Finding f ON f.CollectionId = $([int]$CollectionId) AND f.FindingId = o.FindingId
+    CROSS APPLY OPENJSON(f.DetailJson) k
+    WHERE (k.[type] IN (4, 5) AND k.[key] IN ($read)) OR (k.[type] <> 0 AND k.[value] <> N'' AND k.[key] IN ($list))
+) x GROUP BY x.Field, x.Report ORDER BY COUNT_BIG(*) DESC, x.Field, x.Report;
+"@
+}
+
 function Get-RATopPrepareSql {
     <#
         PURE. After the last range: the key-figure and patch keys, the (asset x ConfigBucket) collapse of a *_Detailed report
@@ -718,7 +739,15 @@ function Invoke-RATopListsInSql {
                 }
             }
             $res.Rows = $rows
-            if ($odd -gt 0) { $res.Why = 'a stored row carries an asset list or a list / object value the lists read as one value'; return }
+            if ($odd -gt 0) {
+                $res.Why = 'a stored row carries an asset list or a list / object value the lists read as one value'
+                # which one: without it nobody can put the report right. Only for the line -- a failure here changes nothing
+                try {
+                    $where = @(foreach ($x in @(& $rd (Get-RATopOddSql -CollectionId $cid -WithAi $WithAi))) { "'{0}' in the report '{1}'" -f [string]$x['Field'], [string]$x['Report'] })
+                    if ($where.Count) { $res.Why += (': ' + ($where -join ', ')) }
+                } catch { }
+                return
+            }
             if ($ViewRows -ge 0 -and $rows -ne $ViewRows) { $res.Why = ('{0} rows read, the run counted {1} (collection {2}, finding ids {3}..{4}, {5} range(s))' -f $rows, $ViewRows, $cid, $lo, $hi, [int]$res.Ranges); return }
             # ---- the scores: each distinct text through ConvertTo-RADouble ----
             $res.Step = 'the scores'
@@ -769,7 +798,7 @@ function Invoke-RATopListsInSql {
         $null = & $inv $null $null 'session' $onSession
         $psw.Restart()
         $out.Rows = [long]$res.Rows; $out.Ranges = [int]$res.Ranges; $out.Kept = [long]$res.Kept; $out.NoAsset = [long]$res.NoAsset
-        if (-not $res.Done) { $out.Why = $(if ($res.Why) { [string]$res.Why } else { 'the database pass did not finish' }); return [pscustomobject]$out }
+        if (-not $res.Done) { $out.Why = $(if ($res.Why) { [string]$res.Why } else { 'the database pass did not finish' }); $out.Seconds = $clock.Elapsed.TotalSeconds; return [pscustomobject]$out }
 
         # ---- the Top assets, shaped as the row loop's aggregates (Add-AssetAgg) ----
         $itemsBy = @{}
@@ -847,7 +876,7 @@ function Invoke-RATopListsInSql {
             }
         }
         $KpiState.Rows = $total
-        if ($total -ne $out.Rows) { $out.Why = ('the key figures counted {0} rows of {1}' -f $total, $out.Rows); return [pscustomobject]$out }
+        if ($total -ne $out.Rows) { $out.Why = ('the key figures counted {0} rows of {1}' -f $total, $out.Rows); $out.Seconds = $clock.Elapsed.TotalSeconds; return [pscustomobject]$out }
         $KpiState.Complete = $true
         & $lap 'shaped in PowerShell'
         $out.TopAssets = $assets.ToArray(); $out.TopFindings = $findings.ToArray(); $out.KpiState = $KpiState

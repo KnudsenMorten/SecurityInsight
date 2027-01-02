@@ -3821,7 +3821,7 @@ END');
 IF OBJECT_ID(N'cfg.UpdaterWakeState') IS NULL
 CREATE TABLE cfg.UpdaterWakeState (
     Name      NVARCHAR(64)   NOT NULL CONSTRAINT PK_UpdaterWakeState PRIMARY KEY
-                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease')),
+                             CONSTRAINT CK_UpdaterWakeState_Name CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease', N'DbJobSupportLevelTry')),
     Value     NVARCHAR(4000) NOT NULL CONSTRAINT DF_UpdaterWakeState_Value DEFAULT N'',
     UpdatedAt DATETIME2(0)   NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedAt DEFAULT SYSUTCDATETIME(),
     UpdatedBy NVARCHAR(256)  NOT NULL CONSTRAINT DF_UpdaterWakeState_UpdatedBy DEFAULT N''
@@ -3878,6 +3878,15 @@ ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT CK_UpdaterWakeState_All;
 
 IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%InstalledRelease%')
 ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Every CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease'));
+
+-- when the updater last started the database setup job for the support level, and how often (DbJobSupportLevelTry): without the name on the
+-- list the row was refused, and the wait between two starts did not hold. Every check of this table is a list of names: the older ones are
+-- switched off, the full one is added once.
+IF COL_LENGTH('cfg.UpdaterWakeState', 'Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('cfg.UpdaterWakeState') AND is_disabled = 0 AND definition LIKE '%DbJobSupportLevelTry%')
+BEGIN
+    ALTER TABLE cfg.UpdaterWakeState NOCHECK CONSTRAINT ALL;
+    ALTER TABLE cfg.UpdaterWakeState ADD CONSTRAINT CK_UpdaterWakeState_Each CHECK (Name IN (N'UpdaterWakeQueue', N'UpdaterWakeRights', N'UpdaterWakeDrift', N'UpdaterWakeImage', N'UpdaterWakeExecutions', N'EngineJobGrants', N'UpdaterRelease', N'DbJobPostRoll', N'UpdaterWakeLimit', N'UpdaterWakeOff', N'InstalledRelease', N'DbJobSupportLevelTry'));
+END
 
 -- >>> GENERATED SUPPORT GRANT (engine\pro-settings\SI-SupportGrantSql.ps1, Get-SISupportGrantSchemaSql) -- do not edit by hand
 
@@ -3955,6 +3964,54 @@ BEGIN
                    WHERE s.Action = N''open'' AND s.AtUtc >= m.AddedUtc
                      AND s.LevelGranted = CASE m.RoleName WHEN N''db_owner'' THEN N''setup'' ELSE N''troubleshoot'' END) AS g
      WHERE m.ClosedUtc IS NULL AND g.LastUntil < m.ExpiresUtc;
+END');
+
+-- a customer's withdrawal of support access stays until the customer grants again: the newest row counts, rows are only added
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NULL
+CREATE TABLE cfg.SupportWithdrawal (
+    Id           BIGINT           IDENTITY(1,1) NOT NULL CONSTRAINT PK_SupportWithdrawal PRIMARY KEY,
+    AtUtc        DATETIME2(7)     NOT NULL CONSTRAINT DF_SupportWithdrawal_AtUtc DEFAULT SYSUTCDATETIME(),
+    Kind         NVARCHAR(16)     NOT NULL CONSTRAINT CK_SupportWithdrawal_Kind CHECK (Kind IN (N'withdrawn', N'granted')),
+    Via          NVARCHAR(64)     NOT NULL,
+    AppId        UNIQUEIDENTIFIER NULL,
+    ByLogin      NVARCHAR(256)    NOT NULL CONSTRAINT DF_SupportWithdrawal_ByLogin DEFAULT ORIGINAL_LOGIN(),
+    LevelSetUtc  DATETIME2(7)     NULL
+);
+
+-- the database owner (the customer's admin) adds a row; the updater only the customer's own newer choice in the Invardia portal;
+-- nobody changes or removes one
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL AND ISNULL(HAS_PERMS_BY_NAME(N'cfg.SupportWithdrawal', N'OBJECT', N'ALTER'), 0) = 1
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Kept ON cfg.SupportWithdrawal AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM deleted) THROW 51806, N''cfg.SupportWithdrawal: rows are only ever added'', 1;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    IF (NOT EXISTS (SELECT 1 FROM inserted)) RETURN;
+    IF (ISNULL(IS_ROLEMEMBER(N''si_updater''), 0) = 1 OR ISNULL(IS_ROLEMEMBER(N''db_ddladmin''), 0) = 1) AND (SELECT COUNT(*) FROM inserted) = 1
+       AND EXISTS (SELECT 1 FROM inserted AS i CROSS APPLY (SELECT TOP (1) w.Kind, w.AtUtc FROM cfg.SupportWithdrawal AS w WHERE w.Id < i.Id ORDER BY w.Id DESC) AS p
+                   WHERE i.Kind = N''granted'' AND i.Via = N''Invardia portal'' AND p.Kind = N''withdrawn'' AND i.LevelSetUtc > p.AtUtc AND i.LevelSetUtc <= DATEADD(minute, 5, SYSUTCDATETIME())) RETURN;
+    THROW 51806, N''cfg.SupportWithdrawal: written by the customer admin (Grant-SISupportAccess), or by the updater for a newer choice of the customer in the Invardia portal, only'', 1;
+END');
+
+-- while the newest row says withdrawn, no consent is written, whoever writes
+IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL AND OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Consent ON cfg.SupportConsent AFTER INSERT, UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted)) RETURN;
+    IF ISNULL((SELECT TOP (1) Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC), N'''') = N''withdrawn''
+        THROW 51806, N''cfg.SupportConsent: the customer took support access away; it stays so until the customer gives it again'', 1;
+END');
+
+-- ... and the support level this install records stays None
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Level ON cfg.InstallState AFTER INSERT, UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted WHERE Name = N''SupportConsentPortal'')) RETURN;
+    IF ISNULL((SELECT TOP (1) Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC), N'''') <> N''withdrawn'' RETURN;
+    IF EXISTS (SELECT 1 FROM inserted WHERE Name = N''SupportConsentPortal'' AND ISNULL(JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N''$.level''), N'''') <> N''none'')
+        THROW 51806, N''cfg.InstallState: the customer took support access away; the support level stays None until the customer gives it again'', 1;
 END');
 
 -- si-support-grant v1: created once, never altered (that would drop its signature)

@@ -71,6 +71,7 @@ DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid
 -- without the table refuses the whole batch and the user is never made)
 DECLARE @levelNone bit = 0;
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1;
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.SupportWithdrawal WHERE Kind = N'withdrawn' AND Id = (SELECT MAX(Id) FROM cfg.SupportWithdrawal)) SET @levelNone = 1;
 IF @levelNone = 0
 BEGIN
 IF @n IS NULL BEGIN EXEC (N'CREATE USER [$un] WITH SID = $sid, TYPE = E'); SET @n = N'$uq'; END
@@ -97,33 +98,94 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + $(& $has 
 
 function Get-SISupportLevelNoneSetSql {
     <# PURE. T-SQL that sets @levelNone: 1 = this database's marker says the support level is None (cfg.InstallState
-       'SupportConsentPortal', written by the updater from the Invardia portal; the Pro database only -- elsewhere 0).
+       'SupportConsentPortal', written by the updater from the Invardia portal; the Pro database only), or the customer took
+       support access away and did not give it again (the newest row of cfg.SupportWithdrawal, in any product database).
        TWO statements on purpose: SQL Server refuses ONE statement that both checks for the table and reads it where the table
        is missing (the sign-in database).
        Invoke-SISupportAppReadOnlyAccess carries the same text inline (the support SQL job carries it word for word; a test
        holds the two equal). #>
-    "DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.level') = N'none') SET @levelNone = 1;"
+    "DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'$.level') = N'none') SET @levelNone = 1; IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.SupportWithdrawal WHERE Kind = N'withdrawn' AND Id = (SELECT MAX(Id) FROM cfg.SupportWithdrawal)) SET @levelNone = 1;"
 }
 
 function Get-SISupportLevelNoneCheckSql {
-    <# PURE. READ ONLY, one scalar: 'level-none' = this database's marker says the support level is None, else ''. #>
+    <# PURE. READ ONLY, one scalar: 'level-none' = this database says the support level is None (Get-SISupportLevelNoneSetSql), else ''. #>
     "SET NOCOUNT ON; $(Get-SISupportLevelNoneSetSql) SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
+}
+
+function Get-SISupportSessionListSql {
+    <# PURE. READ ONLY, one scalar: the open sessions of one user in this database, by its SID (0x...): '57,61'; '' = none; '?' = this sign-in may not
+       see them. Also after the user is dropped: an open session keeps the SID. #>
+    param([Parameter(Mandatory)][ValidatePattern('^0x[0-9A-Fa-f]{2,170}$')][string]$Sid)
+    "SELECT CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DATABASE STATE') = 1 THEN ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), session_id), N',') FROM sys.dm_exec_sessions WHERE (original_security_id = $Sid OR security_id = $Sid) AND database_id = DB_ID() AND session_id <> @@SPID), N'') ELSE N'?' END AS Value;"
+}
+
+function Stop-SISupportSession {
+    <#
+        Ends the open sessions of one user (-Sid) in one database, and counts what is left. Each KILL is a statement of its own: it can't be part of a
+        transaction, and an administrator's sender lets a KILL alone through as it is (Get-SIAdminWriteSql).
+        -Run { param($sql) } -> the first value, in that database. Returns @{ Ended; Left (-1 = not known); Why }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Run, [Parameter(Mandatory)][string]$Sid, [int]$Tries = 6, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $seen = @{}; $why = ''; $ids = @()
+    for ($i = 1; $i -le $Tries; $i++) {
+        try { $t = ([string](& $Run (Get-SISupportSessionListSql -Sid $Sid))).Trim() }
+        catch { return [pscustomobject]@{ Ended = 0; Left = -1; Why = ($_.Exception.Message -split "`n")[0] } }
+        if ($t -eq '?') { return [pscustomobject]@{ Ended = 0; Left = -1; Why = 'this sign-in may not see the sessions of the database' } }
+        $ids = @($t -split ',' | Where-Object { $_ -match '^[0-9]{1,9}$' })
+        if (-not $ids.Count) { return [pscustomobject]@{ Ended = $seen.Count; Left = 0; Why = '' } }
+        if ($i -eq $Tries) { break }   # the last look only counts
+        foreach ($id in $ids) { $seen[$id] = 1; try { $null = & $Run "KILL $id;" } catch { $why = ($_.Exception.Message -split "`n")[0] } }
+        $null = & $Sleep 1
+    }
+    [pscustomobject]@{ Ended = @($seen.Keys | Where-Object { $_ -notin $ids }).Count; Left = $ids.Count; Why = $(if ($why) { $why } else { 'the database did not end it in time' }) }
+}
+
+function Get-SISupportSessionLeftText {
+    <# PURE. What is said after the user is gone: '' = none of its sessions is open. #>
+    param([Parameter(Mandatory)]$Stopped)
+    if ($Stopped.Left -eq 0) { '' }
+    elseif ($Stopped.Left -lt 0) { 'whether a session of it is still open is NOT KNOWN ({0})' -f $Stopped.Why }
+    else { '{0} open session(s) of it are STILL THERE ({1})' -f $Stopped.Left, $Stopped.Why }
+}
+
+function Get-SISupportUserDropSql {
+    <# PURE. In one database: DROP USER by SID. One scalar: 'removed' | 'absent'. #>
+    param([Parameter(Mandatory)][ValidatePattern('^0x[0-9A-Fa-f]{2,170}$')][string]$Sid)
+    "SET XACT_ABORT ON; IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $Sid AND principal_id > 4) BEGIN DECLARE @n sysname = (SELECT name FROM sys.database_principals WHERE sid = $Sid AND principal_id > 4); DECLARE @s nvarchar(300) = N'DROP USER ' + QUOTENAME(@n); EXEC (@s); SELECT 'removed'; END ELSE SELECT 'absent';"
+}
+
+function Remove-SISupportUserNow {
+    <# The customer's own off-switch (Grant-SISupportAccess -Remove), one user in one database, by -Sid or by -UserName: its open sessions end, the user is
+       dropped, and what came in meanwhile ends too. -KnownSid: with -UserName, its SID as the directory has it: when the user is gone already, its sessions are
+       looked for by that. Returns @{ State removed | absent; Ended; Left (-1 = not known); Why }. Throws when the drop does. #>
+    param([Parameter(Mandatory)][scriptblock]$Run, [string]$Sid = '', [string]$UserName = '', [string]$KnownSid = '', [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    if (-not $Sid) {
+        if ($UserName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw 'Remove-SISupportUserNow: a SID or a safe user name is needed' }
+        $Sid = ([string](& $Run "SELECT ISNULL((SELECT CONVERT(nvarchar(200), sid, 1) FROM sys.database_principals WHERE name = N'$UserName' AND type IN ('E', 'X', 'S')), N'') AS Value;")).Trim()
+        if (-not $Sid) { $Sid = $KnownSid }
+        if (-not $Sid) { return [pscustomobject]@{ State = 'absent'; Ended = 0; Left = -1; Why = 'its id is not known here' } }
+    }
+    $first = Stop-SISupportSession -Run $Run -Sid $Sid -Sleep $Sleep
+    $state = ([string](& $Run (Get-SISupportUserDropSql -Sid $Sid))).Trim()
+    $last = Stop-SISupportSession -Run $Run -Sid $Sid -Sleep $Sleep
+    [pscustomobject]@{ State = $state; Ended = $first.Ended + $last.Ended; Left = $last.Left; Why = $last.Why }
 }
 
 function Get-SISupportUserRemoveSql {
     <#
         PURE. #1775: in ONE database, the support user -- by SID (-ClientId: the Support app; its user under any name) or by
-        NAME (-UserName: id-si-support-read, a contained Entra user) -- REMOVED: its sessions in this database ended (best
-        effort), every role membership taken off (si_support_read for the Support app), then DROP USER, read back. Never
-        anyone else. KEPT (nothing changed) when:
+        NAME (-UserName: id-si-support-read, a contained Entra user) -- REMOVED: every role membership taken off
+        (si_support_read for the Support app), then DROP USER, read back. Never anyone else. Its open sessions are ended by the
+        caller before and after it (Stop-SISupportSession: a KILL is a statement of its own). -Check: changes nothing, and says
+        ready where it would remove. KEPT (nothing changed) when:
           level-changed  this database's marker says the level is no longer None (the Pro database: a change back between the
                          updater's decision and this run never drops)
           protected      the SID is dbo's or one of -ProtectedClientIds (the install's own identities, the job's own)
           grant-open     a just-in-time support grant is still open for it (the heartbeat closes it at None; the next run drops)
           owns           it owns a schema or an object (DROP USER would fail; said, never forced)
-        ONE row: State (removed | absent | kept), Why, User.
+        ONE row: State (removed | absent | kept | ready), Why, User, Sid (0x...; '' = not known).
     #>
-    param([string]$ClientId = '', [string]$UserName = '', [string[]]$ProtectedClientIds = @())
+    param([string]$ClientId = '', [string]$UserName = '', [string[]]$ProtectedClientIds = @(), [switch]$Check)
     $hex = { param($c) '0x' + ((([guid]$c).ToByteArray() | ForEach-Object { $_.ToString('X2') }) -join '') }
     if ($ClientId) { $sidExpr = & $hex $ClientId }
     elseif ($UserName -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { $sidExpr = "(SELECT sid FROM sys.database_principals WHERE name = N'$UserName' AND type IN ('E', 'X', 'S'))" }
@@ -134,7 +196,7 @@ function Get-SISupportUserRemoveSql {
 SET NOCOUNT ON;
 DECLARE @sid varbinary(85) = $sidExpr;
 DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = @sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
-DECLARE @state nvarchar(16) = N'', @why nvarchar(400) = N'', @s nvarchar(600), @x nvarchar(128), @spid int;
+DECLARE @state nvarchar(16) = N'', @why nvarchar(400) = N'', @s nvarchar(600), @x nvarchar(128);
 $(Get-SISupportLevelNoneSetSql)
 DECLARE @openGrants int = NULL;   -- NULL = not read: the user stays
 IF OBJECT_ID(N'cfg.SupportJitMarker') IS NULL SET @openGrants = 0; ELSE SELECT @openGrants = COUNT(*) FROM cfg.SupportJitMarker WHERE Sid = @sid AND ClosedUtc IS NULL AND ExpiresUtc > SYSUTCDATETIME();
@@ -149,13 +211,9 @@ ELSE IF @openGrants > 0
     SELECT @state = N'kept', @why = N'grant-open: a support grant is still open for it -- the heartbeat closes it at None, the next run removes the user';
 ELSE IF EXISTS (SELECT 1 FROM sys.schemas WHERE principal_id = DATABASE_PRINCIPAL_ID(@n)) OR EXISTS (SELECT 1 FROM sys.objects WHERE principal_id = DATABASE_PRINCIPAL_ID(@n))
     SELECT @state = N'kept', @why = N'owns: it owns a schema or an object -- not removed (Invardia support moves the ownership first)';
+$(if ($Check) { "ELSE IF 1 = 1 SET @state = N'ready';" })
 ELSE
 BEGIN
-    -- its sessions in this database, ended (best effort, as the signed close does)
-    DECLARE k CURSOR LOCAL FAST_FORWARD FOR SELECT session_id FROM sys.dm_exec_sessions WHERE (original_security_id = @sid OR security_id = @sid) AND session_id <> @@SPID;
-    OPEN k; FETCH NEXT FROM k INTO @spid;
-    WHILE @@FETCH_STATUS = 0 BEGIN BEGIN TRY SET @s = N'KILL ' + CONVERT(nvarchar(12), @spid) + N';'; EXEC (@s); END TRY BEGIN CATCH END CATCH; FETCH NEXT FROM k INTO @spid; END
-    CLOSE k; DEALLOCATE k;
     -- every role membership taken off (si_support_read for the Support app), then the user
     DECLARE r CURSOR LOCAL FAST_FORWARD FOR SELECT rp.name FROM sys.database_role_members AS m JOIN sys.database_principals AS rp ON rp.principal_id = m.role_principal_id WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@n);
     OPEN r; FETCH NEXT FROM r INTO @x;
@@ -165,7 +223,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = @sid) SELECT @state = N'kept', @why = N'the user is still there after the drop';
     ELSE SET @state = N'removed';
 END
-SELECT @state AS State, @why AS Why, ISNULL(@n, N'') AS [User];
+SELECT @state AS State, @why AS Why, ISNULL(@n, N'') AS [User], ISNULL(CONVERT(nvarchar(200), @sid, 1), N'') AS Sid;
 "@
 }
 
@@ -212,7 +270,7 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
     # word for word; the same text as Get-SISupportLevelNoneSetSql, a test holds them equal)
     $levelNone = $false; $levelUnread = ''
     if ($Apply) {
-        $noneQ = "SET NOCOUNT ON; DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1; SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
+        $noneQ = "SET NOCOUNT ON; DECLARE @levelNone bit = 0; IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND ISJSON(Value) = 1 AND JSON_VALUE(Value, N'`$.level') = N'none') SET @levelNone = 1; IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL IF EXISTS (SELECT 1 FROM cfg.SupportWithdrawal WHERE Kind = N'withdrawn' AND Id = (SELECT MAX(Id) FROM cfg.SupportWithdrawal)) SET @levelNone = 1; SELECT CASE WHEN @levelNone = 1 THEN N'level-none' ELSE N'' END AS Value;"
         foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
             try { if (([string](& $Sql $db $noneQ)).Trim() -eq 'level-none') { $levelNone = $true } }
             catch {
@@ -224,7 +282,7 @@ SELECT ISNULL((SELECT TOP (1) u.name COLLATE DATABASE_DEFAULT + N'|' + CASE WHEN
     }
     # a level that can't be read can be None: no user is made in ANY database (one that is there stays as it is)
     $unreadNote = ' -- not made: the support level could not be read ({0}), and it can be None; run this again' -f $levelUnread
-    $noneNote = ' -- not made: the support level is None in the Invardia portal (no Invardia access, the customer''s choice)'
+    $noneNote = ' -- not made: the support level is None (no Invardia access, the customer''s choice: set in the Invardia portal, or support access taken away here)'
     foreach ($db in @($Databases | Where-Object { $_ } | Select-Object -Unique)) {
         $row = { param($s, $u, $o, $d) [pscustomobject]@{ Database = $db; State = $s; User = [string]$u; Owner = [bool]$o; Detail = [string]$d } }
         $have = $null; $readWhy = ''

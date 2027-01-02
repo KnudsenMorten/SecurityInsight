@@ -1,0 +1,13 @@
+{
+  "version": "3.1.141",
+  "date": "2027-01-01",
+  "type": "fix-only",
+  "summary": "The database setup puts its own old link right. This is a security release, and it brings everything listed under 3.1.140 and 3.1.139.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The database setup repairs its own link",
+      "text": "An old link between two of SecurityInsight's own tables gets its present form, where the setup stopped before. No row is touched. Any other link that deletes rows along still stops the setup, by name."
+    }
+  ]
+}

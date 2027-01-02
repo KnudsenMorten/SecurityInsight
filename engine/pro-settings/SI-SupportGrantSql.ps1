@@ -293,7 +293,7 @@ function Get-SISupportGrantReleasedSha256 {
 
 function Get-SISupportGrantSchemaSql {
     <#
-        PURE. THE SCHEMA BLOCK -- the tables, the consent trigger and the four procedures, created ONCE (each guarded statement
+        PURE. THE SCHEMA BLOCK -- the tables, their triggers and the four procedures, created ONCE (each guarded statement
         its own blank-line batch). sql\si-pro-settings.sql carries it between the GENERATED SUPPORT GRANT markers, word for
         word; the admin step runs it on the identity ledger and the data database (which the updater does not reach).
         Additive only; nothing here alters a procedure that is there (that would drop its signature).
@@ -379,12 +379,174 @@ BEGIN
      WHERE m.ClosedUtc IS NULL AND g.LastUntil < m.ExpiresUtc;
 END');
 "@)
+    foreach ($w in @(Get-SISupportWithdrawalSchemaParts)) { $b.Add($w) }
     foreach ($n in 'Open', 'Close', 'Sweep', 'Status') {
         $text = (Get-SISupportGrantProcedureText -Name $n).Replace("'", "''")
         $b.Add(("-- {0}: created once, never altered (that would drop its signature)`nIF OBJECT_ID(N'cfg.SupportGrant{1}') IS NULL EXEC (N'{2}');" -f $script:SISupportGrant.Marker, $n, $text.TrimEnd()))
     }
     # LF only, whatever line endings this file was checked out with (the schema file's block is compared with it)
     ($b.ToArray() -join "`n`n") -replace "`r`n", "`n"
+}
+
+function Get-SISupportWithdrawalSchemaParts {
+    <#
+        PURE. A customer's withdrawal of support access stays until the customer grants again: the table cfg.SupportWithdrawal
+        (the newest row counts) and the triggers that hold to it, one guarded statement each. Part of the schema block above;
+        setup\Grant-SISupportAccess.ps1 also runs them itself, at an install that does not have the table yet
+        (Get-SISupportWithdrawalWriteSql). The triggers on cfg.SupportConsent and cfg.InstallState are triggers of their OWN: the
+        schema of an earlier release does not take them away. They read the table without an OBJECT_ID() guard: a writer that
+        has no right on the table would read NULL there. All three are named cfg.TR_SupportWithdrawal_*.
+        The customer's other way to grant again is a newer choice in the Invardia portal: the updater adds that row, and the
+        trigger takes it only when the portal's time of the choice is after the withdrawal (equal = the withdrawal stays).
+    #>
+    @"
+-- a customer's withdrawal of support access stays until the customer grants again: the newest row counts, rows are only added
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NULL
+CREATE TABLE cfg.SupportWithdrawal (
+    Id           BIGINT           IDENTITY(1,1) NOT NULL CONSTRAINT PK_SupportWithdrawal PRIMARY KEY,
+    AtUtc        DATETIME2(7)     NOT NULL CONSTRAINT DF_SupportWithdrawal_AtUtc DEFAULT SYSUTCDATETIME(),
+    Kind         NVARCHAR(16)     NOT NULL CONSTRAINT CK_SupportWithdrawal_Kind CHECK (Kind IN (N'withdrawn', N'granted')),
+    Via          NVARCHAR(64)     NOT NULL,
+    AppId        UNIQUEIDENTIFIER NULL,
+    ByLogin      NVARCHAR(256)    NOT NULL CONSTRAINT DF_SupportWithdrawal_ByLogin DEFAULT ORIGINAL_LOGIN(),
+    LevelSetUtc  DATETIME2(7)     NULL
+);
+"@
+    @"
+-- the database owner (the customer's admin) adds a row; the updater only the customer's own newer choice in the Invardia portal;
+-- nobody changes or removes one
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL AND ISNULL(HAS_PERMS_BY_NAME(N'cfg.SupportWithdrawal', N'OBJECT', N'ALTER'), 0) = 1
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Kept ON cfg.SupportWithdrawal AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM deleted) THROW 51806, N''cfg.SupportWithdrawal: rows are only ever added'', 1;
+    IF ISNULL(IS_ROLEMEMBER(N''db_owner''), 0) = 1 RETURN;
+    IF (NOT EXISTS (SELECT 1 FROM inserted)) RETURN;
+    IF (ISNULL(IS_ROLEMEMBER(N''si_updater''), 0) = 1 OR ISNULL(IS_ROLEMEMBER(N''db_ddladmin''), 0) = 1) AND (SELECT COUNT(*) FROM inserted) = 1
+       AND EXISTS (SELECT 1 FROM inserted AS i CROSS APPLY (SELECT TOP (1) w.Kind, w.AtUtc FROM cfg.SupportWithdrawal AS w WHERE w.Id < i.Id ORDER BY w.Id DESC) AS p
+                   WHERE i.Kind = N''granted'' AND i.Via = N''Invardia portal'' AND p.Kind = N''withdrawn'' AND i.LevelSetUtc > p.AtUtc AND i.LevelSetUtc <= DATEADD(minute, 5, SYSUTCDATETIME())) RETURN;
+    THROW 51806, N''cfg.SupportWithdrawal: written by the customer admin (Grant-SISupportAccess), or by the updater for a newer choice of the customer in the Invardia portal, only'', 1;
+END');
+"@
+    @"
+-- while the newest row says withdrawn, no consent is written, whoever writes
+IF OBJECT_ID(N'cfg.SupportConsent') IS NOT NULL AND OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Consent ON cfg.SupportConsent AFTER INSERT, UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted)) RETURN;
+    IF ISNULL((SELECT TOP (1) Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC), N'''') = N''withdrawn''
+        THROW 51806, N''cfg.SupportConsent: the customer took support access away; it stays so until the customer gives it again'', 1;
+END');
+"@
+    @"
+-- ... and the support level this install records stays None
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL AND OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+EXEC (N'CREATE OR ALTER TRIGGER cfg.TR_SupportWithdrawal_Level ON cfg.InstallState AFTER INSERT, UPDATE AS
+BEGIN
+    SET NOCOUNT ON;
+    IF (NOT EXISTS (SELECT 1 FROM inserted WHERE Name = N''SupportConsentPortal'')) RETURN;
+    IF ISNULL((SELECT TOP (1) Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC), N'''') <> N''withdrawn'' RETURN;
+    IF EXISTS (SELECT 1 FROM inserted WHERE Name = N''SupportConsentPortal'' AND ISNULL(JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N''`$.level''), N'''') <> N''none'')
+        THROW 51806, N''cfg.InstallState: the customer took support access away; the support level stays None until the customer gives it again'', 1;
+END');
+"@
+}
+
+function Get-SISupportWithdrawnCheckSql {
+    <# PURE. READ ONLY, one scalar, for any product database: 'withdrawn' = the customer took support access away and did not
+       give it again (the newest row; without a row, the mark on the recorded level), else ''. Each table is read by a
+       statement of its own: a database may have neither. -RecordOnly: cfg.SupportWithdrawal only, never the install's state. #>
+    param([switch]$RecordOnly)
+    if ($RecordOnly) {
+        return @'
+SET NOCOUNT ON;
+DECLARE @wk nvarchar(16) = N'';
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL SELECT TOP (1) @wk = Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+SELECT CASE WHEN @wk = N'withdrawn' THEN N'withdrawn' ELSE N'' END AS Value;
+'@
+    }
+    @'
+SET NOCOUNT ON;
+DECLARE @wk nvarchar(16);
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL SELECT TOP (1) @wk = Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+IF @wk IS NULL AND OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    SELECT @wk = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'$.withdrawnUtc') IS NOT NULL THEN N'withdrawn' END FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
+SELECT CASE WHEN @wk = N'withdrawn' THEN N'withdrawn' ELSE N'' END AS Value;
+'@
+}
+
+function Get-SISupportWithdrawalPortalGrantSql {
+    <#
+        PURE. The customer's newer choice in the Invardia portal, brought from the Pro database into the other product databases by
+        the database setup job (their owner). -Read: READ ONLY, one scalar from the Pro database: the time of that choice when its
+        newest row is one ('' = none). Else the copy (@LevelSetUtc): only where the newest row is an older withdrawal.
+    #>
+    param([switch]$Read)
+    if ($Read) {
+        return @'
+SET NOCOUNT ON;
+DECLARE @v nvarchar(80) = N'';
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+    SELECT TOP (1) @v = CASE WHEN Kind = N'granted' AND Via = N'Invardia portal' AND LevelSetUtc IS NOT NULL THEN CONVERT(nvarchar(30), LevelSetUtc, 126) ELSE N'' END FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+SELECT @v AS Value;
+'@
+    }
+    @'
+SET NOCOUNT ON;
+DECLARE @n int = 0, @ls datetime2(7) = TRY_CONVERT(datetime2(7), @LevelSetUtc, 126);
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL
+BEGIN
+    INSERT cfg.SupportWithdrawal (Kind, Via, LevelSetUtc)
+    SELECT N'granted', N'Invardia portal', @ls FROM (SELECT TOP (1) Kind, AtUtc FROM cfg.SupportWithdrawal ORDER BY Id DESC) AS p WHERE p.Kind = N'withdrawn' AND p.AtUtc < @ls;
+    SET @n = @@ROWCOUNT;
+END
+SELECT CONVERT(nvarchar(4), @n) AS Value;
+'@
+}
+
+function Get-SISupportWithdrawalWriteSql {
+    <#
+        PURE. ONE product database, as its owner (the customer's admin, setup\Grant-SISupportAccess.ps1): the customer's choice
+        recorded in one transaction, under the lock the signed open takes, then read back. The table and its triggers are made
+        where they are not there. A withdrawal always adds a row: what was chosen in the portal since the one before is older than
+        this one, and stays without effect. Giving again adds one only when the newest row is not that already.
+          withdrawn   the support level this install records becomes None, with the time of the withdrawal
+          granted     that record goes; the next update writes the level set in the Invardia portal again
+        One scalar: '<kind>|<time, UTC>|<the support level that was recorded before>|<1 = a row was added, 0 = it stood there already>'.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('withdrawn', 'granted')][string]$Kind, [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$AppId)
+    $app = ([guid]$AppId).ToString()
+    $only = if ($Kind -eq 'granted') { "IF ISNULL((SELECT TOP (1) Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC), N'') <> N'granted'`n    " } else { '' }
+    $state = if ($Kind -eq 'withdrawn') {
+        @'
+    DECLARE @mark nvarchar(400) = (SELECT TOP (1) N'{"level":"none","checkedUtc":"' + CONVERT(nvarchar(19), SYSUTCDATETIME(), 126) + N'Z","withdrawnUtc":"' + CONVERT(nvarchar(19), AtUtc, 126) + N'Z"}' FROM cfg.SupportWithdrawal ORDER BY Id DESC);
+    UPDATE cfg.InstallState SET Value = @mark, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = N'Grant-SISupportAccess' WHERE Name = N'SupportConsentPortal';
+    IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (N'SupportConsentPortal', @mark, N'Grant-SISupportAccess');
+'@
+    } else {
+        @'
+    DELETE FROM cfg.InstallState WHERE Name = N'SupportConsentPortal' AND JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'$.withdrawnUtc') IS NOT NULL;
+'@
+    }
+    @"
+SET NOCOUNT ON; SET XACT_ABORT ON;
+IF SCHEMA_ID(N'cfg') IS NULL EXEC (N'CREATE SCHEMA cfg');
+$(@(Get-SISupportWithdrawalSchemaParts) -join "`n")
+DECLARE @lk int, @pl nvarchar(16) = N'', @new int = 0;
+BEGIN TRANSACTION;
+EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+IF @lk < 0 THROW 51805, N'support access is being opened or closed right now, and it was not finished within 60 seconds. Nothing was recorded: run this again', 1;
+$($only)INSERT cfg.SupportWithdrawal (Kind, Via, AppId) VALUES (N'$Kind', N'Grant-SISupportAccess', CONVERT(uniqueidentifier, N'$app'));
+SET @new = @@ROWCOUNT;
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+BEGIN
+    SELECT @pl = ISNULL(LEFT(JSON_VALUE(CASE WHEN ISJSON(Value) = 1 THEN Value END, N'`$.level'), 16), N'') FROM cfg.InstallState WHERE Name = N'SupportConsentPortal';
+$state
+END
+COMMIT TRANSACTION;
+SELECT TOP (1) Kind + N'|' + CONVERT(nvarchar(19), AtUtc, 126) + N'Z|' + @pl + N'|' + CASE WHEN @new > 0 THEN N'1' ELSE N'0' END AS Value FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+"@
 }
 
 function Get-SISupportGrantSchemaFileBlock {
@@ -428,8 +590,9 @@ function Get-SISupportGrantAdminSteps {
                    with the Support app in it: the standing read-only access 4a requires BEFORE anything is made JIT
           consent  the consent row (-Level, -Source customer | derived) -- a customer consent replaces a derived one; a
                    derived one never replaces a customer one
-          sign     only a procedure whose text is THIS release's is signed (else refused, nothing signed); a new
-                   certificate (2099, private key removed) whose user is in db_owner -- only when not signed yet; then (#1374)
+          sign     ONE transaction: only a procedure whose text is THIS release's is signed (else refused, nothing changed),
+                   and the text is compared again after the signature; a new certificate (2099, private key removed) whose
+                   user is in db_owner -- only when the four do not carry such a signature yet; then (#1374)
                    every predecessor support signer certificate that signs nothing is dropped with its db_owner user
           grants   EXECUTE as the contract says (si_engine, si_web), DENY of writes on the three tables to the product's
                    roles, DENY ALTER on the procedures to si_updater
@@ -443,10 +606,17 @@ function Get-SISupportGrantAdminSteps {
     $un = $UserName.Replace(']', ']]'); $uq = $UserName.Replace("'", "''")
     $byq = ([string]$By).Replace("'", "''"); if ($byq.Length -gt 200) { $byq = $byq.Substring(0, 200) }
     $rr = $c.ReadRole; $px = $c.SignerPrefix
+    # a customer's withdrawal of support access stays until the customer grants again: no user and no consent is made meanwhile
+    $kept = @"
+DECLARE @wd nvarchar(16);
+IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL SELECT TOP (1) @wd = Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC;
+IF @wd = N'withdrawn' BEGIN SELECT N'withdrawn' AS Value; RETURN; END
+"@
     $steps = [System.Collections.Generic.List[object]]::new()
     $steps.Add([pscustomobject]@{ Step = 'schema'; Purpose = 'the support grant tables, the consent trigger and the four procedures (created once, never altered; an earlier release''s procedure is replaced by this release''s)'
-        Sql = (Get-SISupportGrantRenewSql) + "`n`n" + (Get-SISupportGrantSchemaSql) + "`nSELECT N'schema' AS Value;" })
+        Sql = (Get-SISupportGrantTriggerCheckSql) + (Get-SISupportGrantRenewSql) + "`n`n" + (Get-SISupportGrantSchemaSql) + "`nSELECT N'schema' AS Value;" })
     $steps.Add([pscustomobject]@{ Step = 'user'; Purpose = ('the Support app''s own database user and the standing READ-ONLY role {0} (metadata, health and query plans; no table data)' -f $rr); Sql = @"
+$kept
 DECLARE @s nvarchar(400);
 DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K'));
 IF @n IS NULL BEGIN EXEC (N'CREATE USER [$($un.Replace("'", "''"))] WITH SID = $sid, TYPE = E'); SET @n = N'$uq'; END
@@ -464,6 +634,7 @@ SELECT @n + N'|' + CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members AS 
     if ($Level) {
         $guard = if ($Source -eq 'derived') { "AND NOT EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1 AND Source = N'customer')" } else { '' }
         $steps.Add([pscustomobject]@{ Step = 'consent'; Purpose = ('the customer''s consent: level {0} ({1})' -f $Level, $Source); Sql = @"
+$kept
 IF NOT EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1)
     INSERT cfg.SupportConsent (Id, AppId, [Level], Source, ConsentedBy) VALUES (1, CONVERT(uniqueidentifier, N'$(([guid]$ClientId).ToString())'), N'$Level', N'$Source', N'$byq');
 ELSE IF NOT EXISTS (SELECT 1 FROM cfg.SupportConsent WHERE Id = 1 AND AppId = CONVERT(uniqueidentifier, N'$(([guid]$ClientId).ToString())') AND [Level] = N'$Level' AND Source = N'$Source') $guard
@@ -472,15 +643,21 @@ SELECT [Level] + N'|' + Source AS Value FROM cfg.SupportConsent WHERE Id = 1;
 "@ })
     }
     $hashes = foreach ($n in 'Open', 'Close', 'Sweep', 'Status') { "(N'cfg.SupportGrant$n', $(Get-SISupportGrantProcedureSha256 -Name $n))" }
+    $signed = Get-SISupportGrantOwnSignatureSql
     $steps.Add([pscustomobject]@{ Step = 'sign'; Purpose = 'sign the four procedures with a new in-database certificate in db_owner (expiry 2099, private key removed) -- only this release''s text, only when unsigned; a predecessor support signer that signs nothing is dropped with its user (#1374)'; Sql = @"
-DECLARE @want TABLE (Name sysname PRIMARY KEY, Sha varbinary(32));
+SET XACT_ABORT ON;
+DECLARE @want TABLE (Name sysname PRIMARY KEY, Sha varbinary(32));   -- a table variable stands alone in its DECLARE
+DECLARE @lk int;
 INSERT @want (Name, Sha) VALUES $($hashes -join ', ');
+BEGIN TRANSACTION;
+EXEC @lk = sys.sp_getapplock @Resource = N'si-support-grant', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+IF @lk < 0 THROW 51805, N'another support grant holds the lock -- try again', 1;
+$(Get-SISupportGrantTriggerCheckSql)
 IF EXISTS (SELECT 1 FROM @want AS w WHERE OBJECT_ID(w.Name) IS NULL)
     THROW 51807, N'a support grant procedure is missing -- run the schema step first; nothing was signed', 1;
-IF EXISTS (SELECT 1 FROM @want AS w WHERE HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(w.Name)), NCHAR(13), N'')) <> w.Sha)
+IF EXISTS (SELECT 1 FROM @want AS w WHERE ISNULL(HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(w.Name)), NCHAR(13), N'')), 0x) <> w.Sha)
     THROW 51807, N'a support grant procedure is not this release''s text (changed by hand?) -- nothing was signed', 1;
-IF EXISTS (SELECT 1 FROM @want AS w WHERE NOT EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint
-                                                     WHERE cp.major_id = OBJECT_ID(w.Name) AND c.name LIKE N'$px%'))
+IF EXISTS (SELECT 1 FROM @want AS w WHERE NOT EXISTS ($signed))
 BEGIN
     DECLARE @s nvarchar(max), @name sysname;
     DECLARE @cert sysname = N'${px}_' + FORMAT(SYSUTCDATETIME(), 'yyyyMMddHHmmssfff');
@@ -494,15 +671,23 @@ BEGIN
     OPEN w; FETCH NEXT FROM w INTO @name;
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        -- an earlier support signature on the procedure goes first (one signer per procedure)
+        -- every earlier support signature on the procedure goes first (one signer per procedure)
         DECLARE @old sysname = (SELECT TOP (1) c.name FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(@name) AND c.name LIKE N'$px%');
-        IF @old IS NOT NULL BEGIN SET @s = N'DROP SIGNATURE FROM ' + @name + N' BY CERTIFICATE ' + QUOTENAME(@old) + N';'; EXEC sys.sp_executesql @s; END
+        WHILE @old IS NOT NULL
+        BEGIN
+            SET @s = N'DROP ' + CASE WHEN EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(@name) AND c.name = @old AND cp.crypt_type = 'SPVC') THEN N'' ELSE N'COUNTER ' END
+                   + N'SIGNATURE FROM ' + @name + N' BY CERTIFICATE ' + QUOTENAME(@old) + N';'; EXEC sys.sp_executesql @s;
+            SET @old = (SELECT TOP (1) c.name FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(@name) AND c.name LIKE N'$px%');
+        END
         SET @s = N'ADD SIGNATURE TO ' + @name + N' BY CERTIFICATE ' + QUOTENAME(@cert) + N' WITH PASSWORD = ' + QUOTENAME(@pw, '''') + N';';
         EXEC sys.sp_executesql @s;
         FETCH NEXT FROM w INTO @name;
     END
     CLOSE w; DEALLOCATE w;
     SET @s = N'ALTER CERTIFICATE ' + QUOTENAME(@cert) + N' REMOVE PRIVATE KEY;'; EXEC sys.sp_executesql @s;
+    -- what is signed now is still this release's text
+    IF EXISTS (SELECT 1 FROM @want AS w WHERE ISNULL(HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(w.Name)), NCHAR(13), N'')), 0x) <> w.Sha OR NOT EXISTS ($signed))
+        THROW 51807, N'a support grant procedure changed while it was signed -- nothing was signed', 1;
 END
 -- #1374: a PREDECESSOR support signer that signs nothing any more (after a re-sign above, or a leftover of an earlier one --
 -- seen live 2026-11-25: a 2026-11-04 signer signed nothing) is dropped in this same batch: first its certificate-mapped user
@@ -519,8 +704,8 @@ BEGIN
     FETCH NEXT FROM oldsig INTO @oldc;
 END
 CLOSE oldsig; DEALLOCATE oldsig;
-SELECT CONVERT(nvarchar(10), COUNT(*)) AS Value FROM @want AS w WHERE EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint
-                                                     WHERE cp.major_id = OBJECT_ID(w.Name) AND c.name LIKE N'$px%' AND c.pvt_key_encryption_type = 'NA');
+COMMIT TRANSACTION;
+SELECT CONVERT(nvarchar(10), COUNT(*)) AS Value FROM @want AS w WHERE EXISTS ($signed);
 "@ })
     $g = New-Object System.Collections.Generic.List[string]
     foreach ($role in $c.Execute.Keys) {
@@ -534,6 +719,30 @@ SELECT CONVERT(nvarchar(10), COUNT(*)) AS Value FROM @want AS w WHERE EXISTS (SE
     $g.Add("SELECT N'grants' AS Value;")
     $steps.Add([pscustomobject]@{ Step = 'grants'; Purpose = 'EXECUTE for the engine (open, close, sweep, status) and the web app (sweep); no product role may write the three tables; the updater may not alter the procedures'; Sql = ($g.ToArray() -join "`n") })
     $steps.ToArray()
+}
+
+function Get-SISupportGrantTriggerCheckSql {
+    <# PURE. The same check as Get-SIAdminTriggerCheckSql (SI-GrantProcedure.ps1; this file is also used without that one): a
+       trigger on the whole database that is on and is not the product's stops the steps before anything is changed. #>
+    @'
+DECLARE @siTrigger nvarchar(2000) = (SELECT STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(name)), N', ') FROM sys.triggers WHERE parent_class = 0 AND is_disabled = 0 AND is_ms_shipped = 0);
+IF @siTrigger IS NOT NULL
+BEGIN
+    SET @siTrigger = N'database trigger ' + LEFT(@siTrigger, 120) + N' is on and is not part of SecurityInsight; nothing was changed. '
+        + N'Turn it off while this runs (DISABLE TRIGGER ... ON DATABASE), or remove it if nobody knows it.';
+    THROW 51673, @siTrigger, 1;
+END
+
+'@
+}
+
+function Get-SISupportGrantOwnSignatureSql {
+    <# PURE. The subquery "w.Name is signed by the product's own support signer": its certificate has no private key left, runs to
+       2099, and its user is in db_owner (only an administrator puts it there) -- a certificate that only has the name is not one. #>
+    $px = $script:SISupportGrant.SignerPrefix
+    "SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint JOIN sys.database_principals AS su ON su.sid = c.sid AND su.[type] = 'C'`n" +
+    "           JOIN sys.database_role_members AS sm ON sm.member_principal_id = su.principal_id AND sm.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner')`n" +
+    "           WHERE cp.class = 1 AND cp.major_id = OBJECT_ID(w.Name) AND cp.crypt_type = 'SPVC' AND c.name LIKE N'$px%' AND c.pvt_key_encryption_type = 'NA' AND c.expiry_date >= '20991231'"
 }
 
 function Get-SISupportGrantStateSql {
@@ -555,8 +764,7 @@ SELECT DB_NAME() AS [Database],
        (SELECT COUNT(*) FROM (VALUES (N'cfg.SupportConsent'), (N'cfg.SupportGrant'), (N'cfg.SupportJitMarker')) AS t(n) WHERE OBJECT_ID(t.n) IS NOT NULL) AS Tables,
        (SELECT COUNT(*) FROM @want WHERE OBJECT_ID(Name) IS NOT NULL) AS Procedures,
        (SELECT COUNT(*) FROM @want AS w WHERE HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(OBJECT_ID(w.Name)), NCHAR(13), N'')) = w.Sha) AS [Current],
-       (SELECT COUNT(*) FROM @want AS w WHERE EXISTS (SELECT 1 FROM sys.crypt_properties AS cp JOIN sys.certificates AS c ON c.thumbprint = cp.thumbprint
-           WHERE cp.major_id = OBJECT_ID(w.Name) AND c.name LIKE N'$px%' AND c.pvt_key_encryption_type = 'NA' AND c.expiry_date >= '20991231')) AS Signed,
+       (SELECT COUNT(*) FROM @want AS w WHERE EXISTS ($(Get-SISupportGrantOwnSignatureSql))) AS Signed,
        CASE WHEN EXISTS (SELECT 1 FROM sys.certificates AS c JOIN sys.database_principals AS u ON u.sid = c.sid
                          JOIN sys.database_role_members AS m ON m.member_principal_id = u.principal_id AND m.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner')
                          WHERE c.name LIKE N'$px%') THEN 1 ELSE 0 END AS SignerOwner,

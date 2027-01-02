@@ -662,9 +662,10 @@ BEGIN TRAN;
 DECLARE @state nvarchar(16), @oldHash char(64), @newHash char(64), @newVersion nvarchar(32);
 SELECT @state = State, @oldHash = BaseHash FROM cfg.ItemOverride WITH (UPDLOCK, HOLDLOCK) WHERE Kind = @Kind AND ItemKey = @Key;
 SELECT @newHash = ContentHash, @newVersion = [Version] FROM cfg.Template WHERE Kind = @Kind AND ItemKey = @Key AND RetiredAt IS NULL;
-IF @state IS NULL OR @state <> 'override' BEGIN ROLLBACK; SELECT 'NotOverridden' AS Outcome; RETURN; END;
-IF @newHash IS NULL BEGIN ROLLBACK; SELECT 'NoTemplate' AS Outcome; RETURN; END;
-IF @Expected IS NOT NULL AND @newHash <> @Expected BEGIN ROLLBACK; SELECT 'Stale' AS Outcome; RETURN; END;
+-- (COMMIT: nothing is written yet, and a ROLLBACK would end the transaction of an administrator's sender too, Get-SIAdminWriteSql)
+IF @state IS NULL OR @state <> 'override' BEGIN COMMIT; SELECT 'NotOverridden' AS Outcome; RETURN; END;
+IF @newHash IS NULL BEGIN COMMIT; SELECT 'NoTemplate' AS Outcome; RETURN; END;
+IF @Expected IS NOT NULL AND @newHash <> @Expected BEGIN COMMIT; SELECT 'Stale' AS Outcome; RETURN; END;
 UPDATE cfg.ItemOverride SET BaseHash = @newHash, BaseVersion = @newVersion, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @By WHERE Kind = @Kind AND ItemKey = @Key;
 INSERT cfg.ChangeLog (Name, Scope, Kind, Action, OldValue, NewValue, ChangedBy, Reason)
 VALUES (@Key, 'item', @Kind, 'Set', CONCAT('base:', COALESCE(@oldHash, '(none)')), CONCAT('base:', @newHash, ' (', @newVersion, ')'), @By, @Reason);

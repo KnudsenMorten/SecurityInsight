@@ -29,7 +29,8 @@ function Get-SISupportGrantSql {
     <# PURE. The batch for ONE database: the Support app (by -Sid, its client id as 0x<16 bytes>) in the read-only role
        si_support_read where the database has it, and the consent at -Level where the database carries cfg.SupportConsent
        -- that table is named ONLY inside the sp_executesql text. Ends with ONE scalar: the consent as recorded
-       ("setup (customer)"), or "no support grant here yet (the update brings it)". #>
+       ("setup (customer)"), or "no support grant here yet (the update brings it)". While the customer's withdrawal of support
+       access stands in the database, nothing is given: refused in the same batch. #>
     param([Parameter(Mandatory)][ValidatePattern('^0x[0-9A-Fa-f]{32}$')][string]$Sid,
           [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$AppId,
           [Parameter(Mandatory)][ValidateSet('troubleshoot', 'setup')][string]$Level)
@@ -38,6 +39,8 @@ function Get-SISupportGrantSql {
             "ELSE UPDATE cfg.SupportConsent SET AppId = @a, [Level] = @l, Source = N'customer', ConsentedBy = N'Grant-SISupportAccess', ConsentedUtc = SYSUTCDATETIME() WHERE Id = 1; " +
             "SELECT @o = ISNULL((SELECT [Level] + N' (' + Source + N')' FROM cfg.SupportConsent WHERE Id = 1), N'');").Replace("'", "''")
     @(
+        "DECLARE @k nvarchar(16); IF OBJECT_ID(N'cfg.SupportWithdrawal') IS NOT NULL SELECT TOP (1) @k = Kind FROM cfg.SupportWithdrawal ORDER BY Id DESC;",
+        "IF @k = N'withdrawn' THROW 51806, N'the customer took support access away; it stays so until the customer gives it again -- nothing was given', 1;",
         "DECLARE @n sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $Sid AND principal_id > 4 AND type NOT IN ('R', 'A', 'C', 'K')), @s nvarchar(400);",
         "IF @n IS NOT NULL AND DATABASE_PRINCIPAL_ID(N'si_support_read') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_role_members AS m WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'si_support_read') AND m.member_principal_id = DATABASE_PRINCIPAL_ID(@n)) BEGIN SET @s = N'ALTER ROLE [si_support_read] ADD MEMBER ' + QUOTENAME(@n) + N';'; EXEC (@s); END",
         "DECLARE @r nvarchar(400) = N'no support grant here yet (the update brings it)';",

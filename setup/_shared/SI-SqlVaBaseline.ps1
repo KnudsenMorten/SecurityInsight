@@ -41,8 +41,8 @@ function Get-SISqlVaNames {
         HighImpactRoles     = @('bulkadmin', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator')
         SupportSignerPrefix = 'si_support_signer'
         SupportProcedures   = @('cfg.SupportGrantOpen', 'cfg.SupportGrantClose', 'cfg.SupportGrantSweep', 'cfg.SupportGrantStatus')
-        GrantSignerPrefix   = 'si_grant_signer'
-        GrantProcedures     = @('cfg.ApplyComponentGrants')
+        GrantSignerPrefix   = 'si_component_signer'
+        GrantProcedures     = @('sigrant.ApplyComponentGrants')
         Components          = @('engine', 'web', 'mcp', 'tagging', 'updater')
         # THE BOUND of the record roles, per component and rights-list scope: what the release's rights list gives (its
         # sql-role rights' db_* words) -- the updater image and the Community edition do not carry the rights list itself, so

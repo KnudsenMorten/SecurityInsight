@@ -85,15 +85,19 @@ public static partial class GuardReleaseText
         if (IsAssetDrop(r))
             return $"{Source(r)}: {N(r.HeldCount, c)} now{(Num(r, "PreviousRows") is { } last ? $", {N(last, c)} last time" : "")}. Held because it isn't known whether the source was read whole; the missing ones stay as they were.";
         if (IsDataOut(r))
-            return $"{Count(Num(r, "Closes") ?? 0, "finding", "findings", c)} will be closed in ServiceNow under their old entry, and {N(Num(r, "Opens") ?? 0, c)} will be sent as new or opened again. {N(Num(r, "Open") ?? 0, c)} are open there now; the limits are {N(Num(r, "Limit") ?? 0, c)} and {N(Num(r, "LimitOpens") ?? 0, c)}. Nothing is deleted in ServiceNow. "
+            return $"{Count(Num(r, "Closes") ?? 0, "finding", "findings", c)} will be closed in ServiceNow under their old entry; the limit is {N(Num(r, "Limit") ?? 0, c)}. {N(Num(r, "Open") ?? 0, c)} are open there now. {Opens(r, c)} will be sent as new or opened again; there is no limit for those. Nothing is deleted in ServiceNow. "
                 + (Num(r, "First") == 1 ? "This is the first time, so it waits for a person whatever the numbers are. " : "")
                 + (Num(r, "Half") == 1 ? "More than half of what is open there would be closed. " : "")
                 + (r.Fact("Since") is { Length: > 0 } since ? $"It waits since {since} UTC. " : "") + "Machines and tasks go on as usual; the links between tasks and findings wait with the findings. " + AskFirst(r);
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)}{(r.Assets > 0 ? " on " + Count(r.Assets, "device", "devices", c) : "")} would be marked as fixed in {Target(r.Kind)}. Held because that is unusually many at once.";
     }
 
-    /// How much more than the number that was counted a release covers.
-    private static long More(GuardRelease r, string what) => (long)Math.Max(0, (Num(r, what + "UpTo") ?? 0) - (Num(r, what) ?? 0));
+    /// How many closings more than the number that was counted a release covers.
+    private static long More(GuardRelease r) => (long)Math.Max(0, (Num(r, "ClosesUpTo") ?? 0) - (Num(r, "Closes") ?? 0));
+
+    /// How many are new or opened again: only told, so the run stops counting after a while (OpensAbout: the number is the least, or not known).
+    private static string Opens(GuardRelease r, CultureInfo c) =>
+        Num(r, "OpensAbout") != 1 ? N(Num(r, "Opens") ?? 0, c) : Num(r, "Opens") is > 0 and { } n ? "At least " + N(n, c) : "An unknown number";
 
     /// Who looks at a held sending before it is released: the run says whether its report reaches Invardia (telemetry and this
     /// check both on). Without it nobody there knows of it, so it is for this installation to look.
@@ -114,7 +118,7 @@ public static partial class GuardReleaseText
         if (IsAssetDrop(r))
             return $"The lower number ({N(r.HeldCount, c)}) is accepted for this one source, once, with its next read: what it no longer lists is marked not seen, and retires after the usual days. A later drop is held again.";
         if (IsDataOut(r))
-            return $"This one sending is handed to ServiceNow with the next run: at most {Count(Num(r, "ClosesUpTo") ?? Num(r, "Closes") ?? 0, "finding", "findings", c)} closed under their old entry, and at most {N(Num(r, "OpensUpTo") ?? Num(r, "Opens") ?? 0, c)} new or opened again (what was counted, and a little that would go by itself anyway: {N(More(r, "Closes"), c)} more to close and {N(More(r, "Opens"), c)} more new or opened again). Is it more by then, it waits again. Nothing is deleted in ServiceNow. " + AskFirst(r);
+            return $"This one sending is handed to ServiceNow with the next run: at most {Count(Num(r, "ClosesUpTo") ?? Num(r, "Closes") ?? 0, "finding", "findings", c)} closed under their old entry (what was counted, and a little that would go by itself anyway: {N(More(r), c)} more). Is it more by then, it waits again. What is new or opened again goes too, without a limit. Nothing is deleted in ServiceNow. " + AskFirst(r);
         return $"{Count(r.HeldCount, "vulnerability", "vulnerabilities", c)} {(r.HeldCount == 1 ? "is" : "are")} marked as fixed in {Target(r.Kind)} with the next run -- only those that are still gone then.";
     }
 

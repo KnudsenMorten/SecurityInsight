@@ -177,9 +177,15 @@ function Set-SIInstallSupportAppDatabase {
             }
             if ($sp -and -not $script:SIInstallSupportOwn.Ok) { $script:SIInstallSupportNoMake = $script:SIInstallSupportOwn.Text }
             elseif ($sp -and $script:SIInstallSupportOwn.Text) { Write-SIInstallConsole -Ctx $Ctx -Text ('      the Support app: {0}' -f $script:SIInstallSupportOwn.Text) -Color 'Yellow' }
-            try { $script:SIInstallSupportLevelNone = (([string](& $sql $script:SIInstallProDatabase (Get-SISupportLevelNoneCheckSql))).Trim() -eq 'level-none') }
+            # (None set in the Invardia portal stands in the Pro database; support access the customer took away in any of them)
+            try { foreach ($lvDb in $dbs) { if (([string](& $sql $lvDb (Get-SISupportLevelNoneCheckSql))).Trim() -eq 'level-none') { $script:SIInstallSupportLevelNone = $true; break } } }
             catch { $script:SIInstallSupportLevelNone = $false; if (-not $script:SIInstallSupportNoMake) { $script:SIInstallSupportNoMake = 'the support level could not be read ({0}), and it can be None' -f ($_.Exception.Message -split "`n")[0] } }
-            if (-not $CheckOnly -and $script:SIInstallSupportLevelNone) { Write-SIInstallConsole -Ctx $Ctx -Text '      the support level is None in the Invardia portal: no Invardia support access is made (the customer''s choice)' -Color 'Gray' }
+            # before the first change: nothing that is not the product's runs with what is made here
+            if (-not $CheckOnly -and -not $script:SIInstallSupportLevelNone -and -not $script:SIInstallSupportNoMake) {
+                try { $script:SIInstallSupportNoMake = Get-SIInstallForeignTriggerText -Ctx $Ctx -Databases $dbs }
+                catch { $script:SIInstallSupportNoMake = 'the databases could not be looked at first ({0})' -f ($_.Exception.Message -split "`n")[0] }
+            }
+            if (-not $CheckOnly -and $script:SIInstallSupportLevelNone) { Write-SIInstallConsole -Ctx $Ctx -Text '      the support level is None: no Invardia support access is made (the customer''s choice)' -Color 'Gray' }
             elseif (-not $CheckOnly -and $script:SIInstallSupportNoMake) { Write-SIInstallConsole -Ctx $Ctx -Text ('      no Invardia support access is made now: {0}. Run this step again when that is put right' -f $script:SIInstallSupportNoMake) -Color 'Yellow' }
             if (-not $CheckOnly -and -not $script:SIInstallSupportLevelNone -and -not $script:SIInstallSupportNoMake) {
                 # 3. recorded for the heartbeat; a record that cannot be written is a line, never a failed step
@@ -243,7 +249,7 @@ function Set-SIInstallSupportAppDatabase {
         $sgText = { param($r) if ($r.Signed -eq 4) { 'the 4 support grant procedures signed' } elseif ($r.Signed -ge 0) { '{0} of the 4 support grant procedures signed' -f $r.Signed } else { 'the support grant procedures not read' } }
         $stillText = $(if ($levelNone) { Get-SIInstallSupportStillThereText -Databases $res } else { '' })
         if ($stillText) { $out.Message = '{0} {1}.' -f $stillText, $member.Detail }
-        elseif ($levelNone) { $out.Message = ('The support level is None in the Invardia portal: no Invardia support access -- {0}. {1}.' -f ((@($res | ForEach-Object { '{0}: {1}' -f $_.Database, $_.Detail })) -join '; '), $member.Detail) } else {
+        elseif ($levelNone) { $out.Message = ('The support level is None: no Invardia support access -- {0}. {1}.' -f ((@($res | ForEach-Object { '{0}: {1}' -f $_.Database, $_.Detail })) -join '; '), $member.Detail) } else {
         $out.Message = ('The Invardia Support app''s database access, just in time -- its own read-only database user: {0}. {1}.' -f
             ((@($res | ForEach-Object { '{0}: {1}; {2}' -f $_.Database, $_.Detail, (& $sgText $_) })) -join '; '), $member.Detail)
         if ($noMake -and -not $CheckOnly -and -not $dbOk) { $out.Message += (' Nothing was made: {0}. Run this step again when that is put right.' -f $noMake) }
@@ -326,7 +332,7 @@ function Get-SIInstallSupportStillThereText {
     param([AllowEmptyCollection()][object[]]$Databases = @())
     $there = @($Databases | Where-Object { $_ -and "$($_.User)".Trim() } | ForEach-Object { [string]$_.Database })
     if (-not $there.Count) { return '' }
-    'The support level is None in the Invardia portal, but the Invardia Support app still has its own database user in {0}. The install took nothing away: an update of SecurityInsight removes that user while the level is None.' -f ($there -join ', ')
+    'The support level is None, but the Invardia Support app still has its own database user in {0}. The install took nothing away: an update of SecurityInsight removes that user while the level is None.' -f ($there -join ', ')
 }
 
 function Get-SIInstallSupportEndCheck {
@@ -363,7 +369,7 @@ function Get-SIInstallSupportEndCheck {
                 if ($stillText) { $Ctx.Facts['supportAppStillThere'] = $true }
                 $Ctx.Facts['supportAppDatabaseNote'] = $(if ($sd.Unchecked) { $(if ($stillText) { $stillText + ' ' } else { '' }) + 'The Invardia Support app''s database access -- ' + [string]$sd.Unchecked + '.' + $memberNote }
                                                          elseif ($stillText) { $stillText + $memberNote }
-                                                         elseif ($sd.LevelNone) { ('The support level is None in the Invardia portal: no Invardia support access.' + $memberNote) }
+                                                         elseif ($sd.LevelNone) { ('The support level is None: no Invardia support access.' + $memberNote) }
                                                          elseif ($sd.Ok -and -not $memberNote) { 'The Invardia Support app is in the just-in-time state: its own read-only database user (si_support_read, no db_owner) and the 4 signed support grant procedures were read back from both databases, and the directory says it is not a member of the database admin group.' }
                                                          elseif ($sd.Ok) { 'The Invardia Support app''s own read-only database user (si_support_read, no db_owner) and the 4 signed support grant procedures were read back from both databases.' + $memberNote }
                                                          else { $memberNote.Trim() })
@@ -2323,6 +2329,7 @@ function Get-SIInstallDataStepTable {
                 Name = $db; Target = $sqlTier; Location = [string]$ctx.Values['sqlLocation']; SubscriptionId = $sub })
             if (-not $r.Ok) { throw (New-SIInstallFailure -Message ('The database {0} could not be created: {1}' -f $db, $r.Error) -Command $ctx.ResumeCommand -ActionText 'Run the install command again: it continues from this step.') }
         }
+        Assert-SIInstallNoForeignTrigger -Ctx $ctx
         Use-SIInstallUserSqlToken -Ctx $ctx -Action {
             # #695: the first sign-ins after the administrator was set wait out a server that does not know it yet
             Assert-SIInstallScriptOk -Ctx $ctx -What 'The vulnerability tables' -Result (Invoke-SIInstallSqlScriptAfterAdmin -Ctx $ctx -RelativePath 'setup/Initialize-SIVulnTargetSql.ps1' -Arguments (Get-SIInstallSqlArgs -Ctx $ctx))
@@ -2383,6 +2390,7 @@ function Get-SIInstallDataStepTable {
         # #250: the schema (cfg.TemplatePackStaged included), names and CMDB ownership carried over to configuration (#251),
         # and the default templates installed -- or adopted -- as template pack 1.0, so the web app shows what runs.
         $res = $null
+        Assert-SIInstallNoForeignTrigger -Ctx $ctx
         Use-SIInstallUserSqlToken -Ctx $ctx -Action {
             $a = Get-SIInstallSqlArgs -Ctx $ctx; $a.InstallDefault = $true; $a.PassThru = $true
             $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Publish-SITemplates.ps1' -Arguments $a
@@ -2407,6 +2415,7 @@ function Get-SIInstallDataStepTable {
         # import and the ring recorded below carry it (never ring 3 over it). A new database has none: ring 3, as before. A
         # read that FAILED writes no ring at all (the configuration's ring is left out, the ring record is not written).
         $null = Read-SIInstallRecordedRing -Ctx $ctx
+        Assert-SIInstallNoForeignTrigger -Ctx $ctx
         # DATA-SI3-B004 (framework DATA-IN-SQL-1): the install's settings go into the DATABASE -- never a file. The table the guided
         # install keeps (its answers over the shipped base) is written through the import's guard (DATA-SI3-019): a value changed
         # in the web app since the last run is KEPT, an import-owned row is rewritten; the edition is recorded (one way). Every

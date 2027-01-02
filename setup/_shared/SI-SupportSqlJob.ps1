@@ -35,19 +35,29 @@ $script:SISsjAppApi = '2025-07-01'
 $script:SISsjSqlApi = '2021-11-01'
 $script:SISsjMiApi  = '2023-01-31'
 
+if (-not (Get-Command -Name Get-SIAdminPausedDatabaseSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+
 function Get-SISupportSqlJobTag { [ordered]@{ Name = 'si-one-time-job'; Value = 'support-sql-access' } }
 
 function Get-SISupportSqlJobFunctionNames {
-    <# PURE. The functions the job carries, word for word, in load order. Nothing else runs inside. #>
+    <# PURE. The functions the job carries, in load order. Nothing else runs inside. #>
     # #1374 SECAUDIT-1a: the READ-ONLY user only (si_support_read) -- the job never carries a db_owner statement
     @('ConvertTo-SISqlSidFromClientId', 'ConvertFrom-SISupportAppReadRoleAnswer', 'Get-SISupportAppReadOnlyAccessSql',
-      'Get-SISupportAppRightHint', 'Invoke-SISupportAppReadOnlyAccess')
+      'Get-SISupportAppRightHint', 'Invoke-SISupportAppReadOnlyAccess', 'Get-SIAdminPausedDatabaseSql',
+      # what the job writes goes the administrator's one way, and a trigger that is paused is said and has its line in the change log
+      'Get-SIAdminSchemaNames', 'Get-SIAdminTableBadSql', 'Get-SIAdminWriteSql', 'Get-SISupportSqlJobPausedSql', 'Write-SIAdminPausedNote')
+}
+
+function Get-SISupportSqlJobPausedSql {
+    <# PURE. READ ONLY, for Write-SIAdminPausedNote: what this job pauses. It makes a user and a role and writes no row, so that is a trigger on the whole database only. #>
+    param([object[]]$Known = @(), [string[]]$Schemas = @())
+    "SELECT t.name AS Name, N'the whole database' AS [Table], 0 AS Own FROM sys.triggers AS t WHERE t.parent_class = 0 AND t.is_disabled = 0 AND t.is_ms_shipped = 0 ORDER BY t.name;"
 }
 
 function Get-SISupportSqlJobScript {
     <#
         PURE (reads only the functions loaded in this process). The PowerShell the one-time job runs: the grant functions
-        word for word, a token from the container's managed-identity endpoint for the identity SI_SUPPORTSQL_MI_CLIENT_ID,
+        statement for statement (their remarks are left out), a token from the container's managed-identity endpoint for the identity SI_SUPPORTSQL_MI_CLIENT_ID,
         the SQL client of PowerShell 7, ONE call of Invoke-SISupportAppReadOnlyAccess -Apply over SI_SUPPORTSQL_DATABASES,
         and ONE result line "[supportsql] RESULT {json}". Exit 0 only when every database READ BACK its user in the
         read-only role si_support_read. NEVER db_owner (framework SECAUDIT-1a, #1374): admin comes only just in time.
@@ -67,11 +77,24 @@ function Get-SISsjToken {
     $u = '{0}?resource={1}&api-version=2019-08-01&client_id={2}' -f $env:IDENTITY_ENDPOINT, [uri]::EscapeDataString('https://database.windows.net/'), $mi
     [string](Invoke-RestMethod -Method GET -Uri $u -Headers @{ 'X-IDENTITY-HEADER' = [string]$env:IDENTITY_HEADER }).access_token
 }
-$sql = {
+$plain = {
     param([string]$Database, [string]$Query)
     $c = New-Object System.Data.SqlClient.SqlConnection(('Server=tcp:{0},1433;Database={1};Encrypt=True;TrustServerCertificate=False;Connect Timeout=30' -f $server, $Database))
     $c.AccessToken = Get-SISsjToken
     try { $c.Open(); $cmd = $c.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 0; [string]$cmd.ExecuteScalar() } finally { $c.Dispose() }
+}
+# the change log is in the install's own database: the one of these that has it
+$log = @{ Db = '' }; $notes = New-Object System.Collections.Generic.List[string]; $noted = @{}
+$sql = {
+    param([string]$Database, [string]$Query)
+    $new = Get-SIAdminWriteSql -Query $Query
+    if ($new -cne $Query -and -not $noted[$Database]) {
+        $noted[$Database] = $true
+        if (-not $log.Db) { foreach ($x in $dbs) { try { if ((& $plain $x "SELECT CASE WHEN OBJECT_ID(N'cfg.AuditEvent', N'U') IS NULL THEN 0 ELSE 1 END;") -eq '1') { $log.Db = $x; break } } catch { $null = $_ } } }
+        $at = if ($log.Db) { $log.Db } else { $Database }; $of = $Database
+        foreach ($n in @(Write-SIAdminPausedNote -Database $of -By 'caj-si-supportsql' -List ${function:Get-SISupportSqlJobPausedSql} -Read { param($s) & $plain $of $s } -Write { param($s) & $plain $at $s })) { $notes.Add(('{0}: {1}' -f $of, $n)); Write-Host ('[supportsql] {0}: {1}' -f $of, $n) }
+    }
+    & $plain $Database $new
 }
 $rows = @()
 $ok = $false
@@ -80,22 +103,34 @@ try {
     $rows = @(Invoke-SISupportAppReadOnlyAccess -Sql $sql -Databases $dbs -ClientId $app -UserName $user -Apply)
     $ok = ($rows.Count -eq $dbs.Count) -and -not @($rows | Where-Object { $_.State -notin 'present', 'granted' }).Count
     $state = if (-not $ok) { 'failed' } elseif (@($rows | Where-Object { $_.State -eq 'granted' }).Count) { 'granted' } else { 'unchanged' }
-    Write-Output ('[supportsql] RESULT ' + ([ordered]@{ state = $state; databases = @($rows | ForEach-Object { [ordered]@{ database = $_.Database; state = $_.State; owner = [bool]$_.Owner; detail = $_.Detail } }) } | ConvertTo-Json -Depth 5 -Compress))
+    Write-Output ('[supportsql] RESULT ' + ([ordered]@{ state = $state; databases = @($rows | ForEach-Object { [ordered]@{ database = $_.Database; state = $_.State; owner = [bool]$_.Owner; detail = $_.Detail } }); notes = @($notes) } | ConvertTo-Json -Depth 5 -Compress))
 } catch {
-    Write-Output ('[supportsql] RESULT ' + ([ordered]@{ state = 'failed'; reason = [string]$_.Exception.Message } | ConvertTo-Json -Compress))
+    Write-Output ('[supportsql] RESULT ' + ([ordered]@{ state = 'failed'; reason = [string]$_.Exception.Message; notes = @($notes) } | ConvertTo-Json -Compress))
 }
 if ($ok) { exit 0 } else { exit 1 }
 '@)
-    $l -join "`n"
+    # without the remarks: the script travels in the start command of the container
+    $text = $l -join "`n"; $tok = $null; $bad = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$bad)
+    if (@($bad).Count) { throw ('Get-SISupportSqlJobScript: the script can not be read ({0})' -f @($bad)[0].Message) }
+    $sb = New-Object System.Text.StringBuilder($text)
+    foreach ($k in @($tok | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object -Property @{ Expression = { $_.Extent.StartOffset } } -Descending)) { $null = $sb.Remove($k.Extent.StartOffset, $k.Extent.EndOffset - $k.Extent.StartOffset) }
+    $sb.ToString()
 }
 
 function ConvertTo-SISupportSqlJobCommand {
-    <# PURE. The container's start command: pwsh with the script as an encoded command (UTF-16LE, base64) -- no file in
-       the image, nothing quoted wrong. #>
+    <# PURE. The container's start command: pwsh with a short start text as an encoded command (UTF-16LE, base64) that unpacks the script (gzip, base64),
+       looks that it is byte for byte this one (SHA-256) and runs it. One that can't be unpacked is a failed result line, as the caller reads it, and
+       exit 1; a script that ends without an exit code of its own is exit 1 too. No file in the image, nothing quoted wrong. #>
     param([Parameter(Mandatory)][string]$Script)
-    @('pwsh', '-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script)))
+    $b = [Text.Encoding]::UTF8.GetBytes($Script); $ms = New-Object System.IO.MemoryStream
+    $gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Compress); $gz.Write($b, 0, $b.Length); $gz.Dispose()
+    $sha = [System.Security.Cryptography.SHA256]::Create(); try { $hash = [BitConverter]::ToString($sha.ComputeHash($b)).Replace('-', '') } finally { $sha.Dispose() }
+    $start = 'try{$o=[IO.MemoryStream]::new();[IO.Compression.GZipStream]::new([IO.MemoryStream]::new([Convert]::FromBase64String(''' + [Convert]::ToBase64String($ms.ToArray()) + ''')),[IO.Compression.CompressionMode]::Decompress).CopyTo($o);$b=$o.ToArray();' +
+             'if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)) -ne ''' + $hash + '''){throw ''it is not the one that was sent''};$s=[scriptblock]::Create([Text.Encoding]::UTF8.GetString($b))}' +
+             'catch{''[supportsql] RESULT ''+(@{state=''failed'';reason="the script of the job could not be unpacked: $($_.Exception.Message)"}|ConvertTo-Json -Compress);exit 1};& $s;exit 1'
+    @('pwsh', '-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($start)))
 }
-
 function Get-SISupportSqlJobBody {
     <# PURE. The one-time job: in -EnvironmentId, manual trigger, one replica, no retry, the two identities only, the image
        pulled the way the engine job pulls it, tagged as a one-time job. #>

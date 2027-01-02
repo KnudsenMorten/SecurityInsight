@@ -54,6 +54,8 @@ if (Test-Path -LiteralPath $siMarkFile) { . $siMarkFile }
 . ([IO.Path]::Combine($PSScriptRoot, 'SI-CustomerKeys.ps1'))
 # framework INSTALL-1: a Pro install without a licence parks its jobs until the licence is assigned (engine/_shared, free)
 . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-AssignedLicence.ps1'))
+# what the one who installs writes in the administrator's tables runs with the product's own triggers only (Get-SIAdminWriteSql)
+. ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 # #427: a failed step reaches Invardia's uplink (engine/_shared/SI-TelemetrySend.ps1). A missing or broken file only means no report.
 try {
     $siInstallTelemetryLib = [IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-TelemetrySend.ps1')
@@ -1251,7 +1253,13 @@ function Get-SIInstallDefaultSeams {
             $cn.AccessToken = $Token
             try {
                 $cn.Open(); $c = $cn.CreateCommand(); $c.CommandText = $Query; $c.CommandTimeout = 0
-                if ($Mode -eq 'nonquery') { [void]$c.ExecuteNonQuery() } else { $c.ExecuteScalar() }
+                if ($Mode -eq 'nonquery') { [void]$c.ExecuteNonQuery() }
+                else {
+                    # the first value, read to the end: an error after the answer counts too
+                    $rd = $c.ExecuteReader(); $v = $null
+                    try { if ($rd.Read()) { $v = $rd.GetValue(0) }; while ($rd.NextResult()) { } } finally { $rd.Dispose() }
+                    $v
+                }
             } finally { $cn.Dispose() }
         }
         Script        = {
@@ -1631,6 +1639,8 @@ function Invoke-SIInstallSql {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database, [Parameter(Mandatory)][string]$Query, [ValidateSet('scalar', 'nonquery')][string]$Mode = 'scalar')
     # #564: this machine may reach the database (the install-owned AllowSetupHost rule, at the CURRENT public address)
     Open-SIInstallSqlHostWindow -Ctx $Ctx
+    if ($null -eq $script:SIInstallKnownTriggers) { $script:SIInstallKnownTriggers = @(Get-SIAdminTableTriggers -SIRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))) }
+    $Query = Get-SIAdminWriteSql -Query $Query -Known $script:SIInstallKnownTriggers   # the product's own triggers only
     # A firewall rule set a moment ago, or a server whose administrator just changed, refuses the sign-in for a short
     # while: ONLY "Login failed" / 18456 / 40615 is waited for (6 x 20 s, a new token each time); anything else -- a
     # wrong statement, a database that is not there -- is thrown at once.
@@ -1645,6 +1655,40 @@ function Invoke-SIInstallSql {
         }
     }
     $out
+}
+
+function Get-SIInstallForeignTriggerText {
+    <# '' or what stands in these databases in the place of a table of the product: it would be written as the one who installs. A
+       trigger that is not the product's doesn't stop the install: it doesn't run with what is written here (Get-SIAdminWriteSql);
+       it is said, and written in the change log. A new database has none. Throws when it can't be read. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string[]]$Databases)
+    $known = @(Get-SIAdminTableTriggers -SIRoot (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
+    foreach ($db in $Databases) {
+        try { $null = Invoke-SIInstallSql -Ctx $Ctx -Server (Get-SIInstallSqlFqdn -Ctx $Ctx) -Database $db -Mode 'scalar' -Query (Get-SIAdminTableCheckSql -Known $known) }
+        catch { if ($_.Exception.Message -match 'not part of SecurityInsight') { return ('{0}: {1}' -f $db, ($_.Exception.GetBaseException().Message -split "`n")[0].Trim().TrimEnd('.')) }; throw }
+        $srvOf = Get-SIInstallSqlFqdn -Ctx $Ctx
+        foreach ($l in @(Write-SIAdminPausedNote -Known $known -Database $db -Read { param($s) Invoke-SIInstallSql -Ctx $Ctx -Server $srvOf -Database $db -Mode 'scalar' -Query $s } `
+                    -Write { param($s) Invoke-SIInstallSql -Ctx $Ctx -Server $srvOf -Database $script:SIInstallProDatabase -Mode 'nonquery' -Query $s })) { Write-SIInstallConsole -Ctx $Ctx -Text ('      {0}: {1}' -f $db, $l) -Color 'Yellow' }
+    }
+    ''
+}
+
+function Assert-SIInstallNoForeignTrigger {
+    <# Before the first change of a step that writes the databases: the install stops there, with the name and what to do. Looked at
+       once in a run. A database that does not answer is no such finding: the step's own calls wait for it, or say it. #>
+    param([Parameter(Mandatory)]$Ctx)
+    if ($Ctx.Cache -and $Ctx.Cache['foreignTriggersLooked']) { return }
+    $__siTrgCtx = $Ctx; $script:SIInstallTriggerText = ''
+    try {
+        Use-SIInstallUserSqlToken -Ctx $Ctx -Action {
+            # a server whose administrator was set moments ago does not let the sign-in in yet (as Invoke-SIInstallSqlScriptAfterAdmin)
+            $script:SIInstallTriggerText = [string](Invoke-SISqlLoginRetry -Action { Get-SIInstallForeignTriggerText -Ctx $__siTrgCtx -Databases $script:SIInstallProDatabase, $script:SIInstallLedgerDatabase } `
+                    -AdminSetAt $__siTrgCtx.Facts['sqlAdminSetAt'] -Now $__siTrgCtx.Seams.Now -Sleep $__siTrgCtx.Seams.Sleep -Print { param([string]$Text) Write-SIInstallConsole -Ctx $__siTrgCtx -Text $Text -Color 'DarkYellow' })
+        }
+    } catch { Write-SIInstallConsole -Ctx $Ctx -Text ('      the databases could not be looked at before this step ({0})' -f ($_.Exception.Message -split "`n")[0]) -Color 'Yellow'; return }
+    $text = $script:SIInstallTriggerText; $script:SIInstallTriggerText = $null
+    if ($text) { throw (New-SIInstallFailure -Message ('The install stopped before it changed the databases. {0}.' -f $text) -ActionText 'Remove what is named there, then run the install command again: it continues from this step.' -Command $Ctx.ResumeCommand) }
+    if ($Ctx.Cache) { $Ctx.Cache['foreignTriggersLooked'] = $true }
 }
 
 $script:SIInstallSqlHostRule = 'AllowSetupHost'
@@ -3594,7 +3638,7 @@ function Get-SIInstallStepTable {
         $app = [string]$ctx.Values['supportAppId']
         if (-not $app) { return (New-SIInstallResult -State 'skipped' -Message 'No Invardia Support app was given: no support access is granted.') }
         $level = if ($ctx.Values['supportAccess']) { [string]$ctx.Values['supportAccess'] } else { 'troubleshoot' }
-        $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Grant-SISupportAccess.ps1' -Arguments ([ordered]@{ AppId = $app; Level = $level; SqlServer = (Get-SIInstallSqlFqdn -Ctx $ctx); SqlDatabase = $script:SIInstallProDatabase; SubscriptionId = [string]$ctx.Values['subscriptionId']; ResourceGroupName = $ctx.Names.ResourceGroup })
+        $r = Invoke-SIInstallScript -Ctx $ctx -RelativePath 'setup/Grant-SISupportAccess.ps1' -Arguments ([ordered]@{ AppId = $app; Level = $level; SqlServer = (Get-SIInstallSqlFqdn -Ctx $ctx); SqlDatabase = $script:SIInstallProDatabase; SubscriptionId = [string]$ctx.Values['subscriptionId']; ResourceGroupName = $ctx.Names.ResourceGroup; KeepWithdrawal = $true })
         $self = './setup/Grant-SISupportAccess.ps1 -AppId {0} -Level {1}' -f $app, $level
         # THE SUPPORT APP AFTER THE INSTALL: A STANDING READ-ONLY USER, ADMIN ONLY JUST IN TIME (both editions -- support is
         # never Pro-only, framework PRO-COMMUNITY-SAME; framework SECAUDIT-1a, #1374) -- whoever runs the install, and
@@ -3620,6 +3664,7 @@ function Get-SIInstallStepTable {
             return (New-SIInstallResult -State 'warning' -Message (('The Invardia Support app has {0} access, but its just-in-time database access (its own read-only database user and the signed support grant) is not in place.' -f $level) + $dbText) `
                 -Action ([ordered]@{ text = 'Run in this install''s folder, as an administrator of the database server:'; command = (@($self) + $dbCmd) -join "`n" }))
         }
+        if ($sd -and $sd.LevelNone) { return (New-SIInstallResult -State 'skipped' -Message ([string]$sd.Message)) }
         New-SIInstallResult -Message (('The Invardia Support app has {0} access.' -f $level) + $dbText)
     }
 

@@ -1,5 +1,62 @@
 # What's new in SecurityInsight
 
+## 3.1.142 · 2027-01-01 · Fix-only
+
+Every update follows your latest choice for support access. This is a security release.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Updates follow your choice for support access** - Every update reads your latest choice for support access, and follows it.
+- **Sizes are checked every night** - The updater checks the sizes of the database, the jobs and the web app every night. It uses the sizes you set, and otherwise our own. A size can go up or down, which can change the Azure cost.
+
+## 3.1.141 · 2027-01-01 · Fix-only
+
+The database setup puts its own old link right. This is a security release, and it brings everything listed under 3.1.140 and 3.1.139.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The database setup repairs its own link** - An old link between two of SecurityInsight's own tables gets its present form, where the setup stopped before. No row is touched. Any other link that deletes rows along still stops the setup, by name.
+
+## 3.1.140 · 2027-01-01 · Fix-only
+
+Support access stays as you chose it. This is a security release.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Support access stays as you chose it** - When you take support access away, it stays away until you give it again: with the script Grant-SISupportAccess, or in the portal. In the portal, choose None first and then the level.
+- **Name an emergency account first** - The advice on administrator accounts now starts with naming and testing an emergency account. Never change that account or the last Global Administrator.
+- **Security improvement in the database** - The product's own database procedure is checked against the shipped text at every administrator run. A trigger of your own does not run with what the setup writes, and the change log names it.
+- **Nothing goes back by itself** - After a finished update, SecurityInsight doesn't go back to an older version by itself.
+- **New findings never wait** - New findings, and findings that are opened again, go to ServiceNow without waiting for a person, however many there are. Only findings that close under an old key can wait.
+
+## 3.1.139 · 2027-01-01 · Fix-only
+
+An attack path ends at something that matters, and a reading that is interrupted goes on.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **A lock ends no attack path** - A lock on an Azure resource only protects it from being changed or deleted by mistake. Findings that ended at a lock close as "Report changed" after two complete nights. They don't count as fixed.
+- **Waits when Azure can't read a table** - Now and then Azure can't read one of SecurityInsight's own tables for a while. The reports then wait for it, an hour at most, and the job page says so.
+- **Assets with a new key wait alone** - When findings of an asset with a new key can't be moved yet, only that asset waits for one night. The others go on as usual, and the warning says how many wait.
+- **Links in ServiceNow come after their findings** - When findings were not sent completely, the links between tasks and findings wait for the next run.
+- **Smaller fixes: device read and Guards page** - When the sign-in ends during a long read of the devices, SecurityInsight signs in again and reads on. Operations > Guards also shows the checks of the asset sync and the mail job.
+
 ## 3.1.138 · 2027-01-01 · Fix-only
 
 A large change in what goes to ServiceNow waits until a person has looked at it.

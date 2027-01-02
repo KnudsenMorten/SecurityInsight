@@ -103,6 +103,7 @@ if ($InstallPath) {
 if ($RetireFiles -and -not $Apply) { throw '-RetireFiles needs -Apply: files are retired only after their content is in the database' }
 . (Join-Path $siRoot 'engine\pro-settings\SI-ProSettings.ps1')
 . (Join-Path $siRoot 'engine\pro-settings\SI-V1Parity.ps1')
+. (Join-Path $siRoot 'engine\pro-settings\SI-GrantProcedure.ps1')
 
 $catalog = @(Get-SISettingsCatalog -SIRoot $siRoot)
 $plan = Get-SIProImportPlan -SIRoot $siRoot -Catalog $catalog
@@ -143,7 +144,7 @@ if ($misplaced.Count) { Write-Host ("[WARN] {0} exclusion file(s) in config\ hav
 # ---- configuration items: only what differs from the templates ----
 $store = $null
 if ($Server -and $Database) {
-    try { $store = New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint }
+    try { $store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint) }
     catch { if ($Apply) { throw }; Write-Host ("[WARN] the Pro database cannot be reached from here ({0}) -- planning without it" -f $_.Exception.Message) -ForegroundColor Yellow }
 }
 # #250: -Apply -CreateSchema is a setup path: the schema (cfg.TemplatePackStaged included), the #251 carry-over and the

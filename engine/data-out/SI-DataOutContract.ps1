@@ -690,21 +690,44 @@ function Get-SIDataOutReplacedRowsSql {
     "SET NOCOUNT ON;`nIF OBJECT_ID('cfg.DataOutItem') IS NOT NULL`nSELECT d.ItemKey, d.RowHash, d.RowJson FROM " + $script:SIDataOutReplacedNotArrived
 }
 
+# what the record says of a finding that ended at the target because another entry replaced its own (c = cfg.ConnectorChange: a
+# finding's key holds a '|', the reason of such a close starts with 'replaced by', and one that ended because the new entry is
+# outside the scope is 'out of scope' and starts with 'the entry has a new id'), and of a sending that arrived whole and was no
+# test (b = cfg.DataOutBatch)
+$script:SIDataOutReplacedEnded = @{
+    Row   = "CHARINDEX(N'|', c.ObjectKey) > 1`n  AND ((c.Action = N'closed' AND c.Reason LIKE N'replaced by %') OR (c.Action = N'out of scope' AND c.Reason LIKE N'the entry has a new id,%'))"
+    Batch = "b.OutputId = @OutputId AND b.State = N'complete' AND ISNULL(b.Mode, N'') <> N'test'"
+}
+
 function Get-SIDataOutReplacedWeekSql {
     <#
         READ-ONLY, the settings database. How many findings were closed because another entry replaced theirs in the complete
-        batches of the last 7 days, from the item change log (cfg.ConnectorChange: a finding's key holds a '|', and the reason of
-        such a close starts with 'replaced by'; one that ended because the new entry is outside the scope is 'out of scope' and
-        starts with 'the entry has a new id') together with the batches (cfg.DataOutBatch).
+        batches of the last 7 days, from the item change log together with the batches (SIDataOutReplacedEnded).
     #>
-    @'
+    @"
 SET NOCOUNT ON;
 IF OBJECT_ID('cfg.ConnectorChange') IS NULL OR OBJECT_ID('cfg.DataOutBatch') IS NULL SELECT CONVERT(bigint, 0) AS N;
 ELSE SELECT COUNT_BIG(*) AS N FROM cfg.ConnectorChange AS c
-WHERE c.ChangedAt >= DATEADD(day, -7, SYSUTCDATETIME()) AND c.ConnectorName = @Connector AND CHARINDEX(N'|', c.ObjectKey) > 1
-  AND ((c.Action = N'closed' AND c.Reason LIKE N'replaced by %') OR (c.Action = N'out of scope' AND c.Reason LIKE N'the entry has a new id,%'))
-  AND EXISTS (SELECT 1 FROM cfg.DataOutBatch AS b WHERE b.RunId = c.RunId AND b.OutputId = @OutputId AND b.State = N'complete' AND ISNULL(b.Mode, N'') <> N'test');
-'@
+WHERE c.ChangedAt >= DATEADD(day, -7, SYSUTCDATETIME()) AND c.ConnectorName = @Connector AND $($script:SIDataOutReplacedEnded.Row)
+  AND EXISTS (SELECT 1 FROM cfg.DataOutBatch AS b WHERE b.RunId = c.RunId AND $($script:SIDataOutReplacedEnded.Batch));
+"@
+}
+
+function Get-SIDataOutReplacedEverSql {
+    <#
+        READ-ONLY, the settings database. The newest run on record (RunId; no row = none) whose complete sending of this output
+        closed a finding because another entry replaced its own (SIDataOutReplacedEnded; the change log keeps its rows 90 days
+        unless a setting says otherwise). It asks whether there is one, not how many: the sendings newest first, only those that
+        closed something, and of each the rows of its own run by the index on the run.
+    #>
+    @"
+SET NOCOUNT ON;
+IF OBJECT_ID('cfg.ConnectorChange') IS NOT NULL AND OBJECT_ID('cfg.DataOutBatch') IS NOT NULL
+SELECT TOP (1) b.RunId FROM cfg.DataOutBatch AS b INNER LOOP JOIN cfg.ConnectorChange AS c ON c.ConnectorName = @Connector AND c.RunId = b.RunId
+WHERE $($script:SIDataOutReplacedEnded.Batch) AND (b.CloseRows > 0 OR b.OutOfScopeRows > 0)
+  AND $($script:SIDataOutReplacedEnded.Row)
+ORDER BY b.StartedAt DESC;
+"@
 }
 
 function Get-SIDataOutScopeOutSql {
@@ -767,6 +790,13 @@ IF @@ROWCOUNT = 0 INSERT cfg.InstallState (Name, Value, UpdatedBy) VALUES (@Mark
 '@
 }
 
+function Get-SIDataOutOpensText {
+    <# PURE. How many findings go as new or are opened again, in words: the number, the least when the count did not come to its end (About), or that it is not known. #>
+    param([Parameter(Mandatory)][hashtable]$Change)
+    if ($Change.About -and [long]$Change.Opens -eq 0) { return 'an unknown number' }
+    $(if ($Change.About) { 'at least ' } else { '' }) + ([long]$Change.Opens).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Get-SIDataOutLargeChangeText {
     <#
         PURE. The numbers of a held sending in plain words, for the log, the run and the Guards page's record. -Why: the
@@ -777,11 +807,11 @@ function Get-SIDataOutLargeChangeText {
     $t = 'held before the first row: '
     if ($Why) { $t += ('{0}. The next run asks again' -f $Why.Trim().TrimEnd('.')) }
     else {
-        $t += ('{0} finding(s) would be closed in ServiceNow under their old entry, and {1}{2} would be sent as new or opened again. {3} are open there now; the limits are {4} and {5}.' -f (& $n $Change.Closes), $(if ($Change.About) { 'at most ' } else { '' }), (& $n $Change.Opens), (& $n $Change.Open), (& $n $Change.Limit), (& $n $Change.LimitOpens))
+        $t += ('{0} finding(s) would be closed in ServiceNow under their old entry; the limit is {1}. {2} are open there now. As new or opened again it would send {3}; there is no limit for those.' -f (& $n $Change.Closes), (& $n $Change.Limit), (& $n $Change.Open), (Get-SIDataOutOpensText -Change $Change))
         if ($Change.First) { $t += ' This is the first time that entries are closed because another one replaced them, so it waits for a person whatever the numbers are.' }
         if ($Change.Half) { $t += ' It would close more than half of what is open there.' }
         $t += $(if ($Change.Reported) { ' Ask Invardia before you let it go: a SuperAdmin does that' } else { ' A SuperAdmin of this installation looks at the numbers and lets it go' })
-        $t += (' in the web app, Operations > Guards (safety checks); it then goes up to {0} closed and {1} new or opened again. The web app can also be installed later' -f (& $n $Change.ClosesUpTo), (& $n $Change.OpensUpTo))
+        $t += (' in the web app, Operations > Guards (safety checks); it then goes up to {0} closed. The web app can also be installed later' -f (& $n $Change.ClosesUpTo))
     }
     if ($Change.Since) { $t += ('. Held since {0} UTC' -f $Change.Since) }
     $t + '. Until then ServiceNow keeps what it has; nothing is lost. Machines and tasks go on as usual; the links between tasks and findings wait with the findings.'

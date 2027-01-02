@@ -19,7 +19,8 @@
 $script:SISetupInstallTargetRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # what the functions below use, loaded HERE (the caller's scope) -- a file dot-sourced inside a function would vanish with it
 foreach ($__sit in @(@('New-SIProSettingsStore', 'engine\pro-settings\SI-ProSettings.ps1'), @('Set-SIProSetting', 'engine\pro-settings\SI-ProSettingWrite.ps1'),
-                      @('Read-SIProSolutionSettings', 'engine\_shared\SI-ProAutomation.ps1'), @('Get-SIRecordedEdition', 'engine\_shared\SI-InstallEdition.ps1'))) {
+                      @('Read-SIProSolutionSettings', 'engine\_shared\SI-ProAutomation.ps1'), @('Get-SIRecordedEdition', 'engine\_shared\SI-InstallEdition.ps1'),
+                      @('ConvertTo-SIAdminStore', 'engine\pro-settings\SI-GrantProcedure.ps1'))) {
     if (-not (Get-Command -Name $__sit[0] -ErrorAction SilentlyContinue)) { $__p = [IO.Path]::Combine($script:SISetupInstallTargetRoot, $__sit[1]); if (Test-Path -LiteralPath $__p) { . $__p } }
 }
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath ([IO.Path]::Combine($PSScriptRoot, 'SI-SetupArm.ps1')))) { . ([IO.Path]::Combine($PSScriptRoot, 'SI-SetupArm.ps1')) }
@@ -88,9 +89,10 @@ function New-SISetupSqlStore {
     <#
         The install's database as WHOEVER SETUP SIGNED IN AS (the person, the app, the support session): a store whose
         connections carry the setup sign-in's database token (Get-SIAzureToken, setup\_shared\SI-SetupAzure.ps1). -Token: a token
-        seam (tests).
+        seam (tests). Whoever installs is an administrator of the database: all it writes goes as Get-SIAdminWriteSql says, with the
+        product's own triggers only. -Component: the store of an identity of the product itself (the update), which is none.
     #>
-    param([Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database, [scriptblock]$Token)
+    param([Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database, [scriptblock]$Token, [switch]$Component)
     if (-not $Token) {
         $Token = {
             $t = Get-SIAzureToken -Resource 'https://database.windows.net/'
@@ -100,7 +102,8 @@ function New-SISetupSqlStore {
     }
     $srv = if ($Server -match '\.') { $Server } else { $Server + '.database.windows.net' }
     # the shared store makes the connections (its retried open, its fresh-token open) with this token -- none of our own
-    New-SIProSettingsStore -Server $srv -Database $Database -AccessToken $Token
+    $store = New-SIProSettingsStore -Server $srv -Database $Database -AccessToken $Token
+    if ($Component) { $store } else { ConvertTo-SIAdminStore -Store $store -SIRoot $script:SISetupInstallTargetRoot }
 }
 
 function Read-SISetupInstallSettings {

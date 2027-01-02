@@ -1451,7 +1451,7 @@ dropped: the databases, every user, role, grant and the signed grant procedure s
 - **How:** TRUNCATE where no foreign key points at the table, else DELETE in batches whose size is measured and adapted;
   identity values continue where they were, so a kept record that names an old id never meets a new row.
 - **Few statements, retried on a passing answer (#1148).** The quick empties go first, as few statements: up to 25 tables
-  per statement (`TruncateBatch`: the paused resumable index builds of those tables aborted first, outside the transaction,
+  per statement (`TruncateBatch`: the paused resumable index builds of those tables aborted first, each as a statement of its own,
   then one transaction with each TRUNCATE and its reseed, `XACT_ABORT`), so one audited Support action covers a batch, not a
   table. The per-table rows stay in the log, the result and the audit row; the read-back is unchanged. The delete tables
   follow one by one in the plan's order (no table of the set points at a quick-empty table, so the order holds). Every
@@ -1739,6 +1739,11 @@ of it is used. No fixed number of parts or rows: the plan follows what was measu
 answer can hold cannot be cut: the read stops (si-la-1702; the asset is named in the job's own log only). Log Analytics'
 refusal of an answer for its size carries the service's words for a failure on its own side too; it is never read again as
 one, and when such a refusal still reaches the end of a step it is class too-large, si-la-1703 -- never the platform's.
+
+**The asset table is asked for before the first report (3.1.139).** Log Analytics can refuse a table for a while although its rows are there. Before
+the reports the producer reads SI_CI_CL once, when a report of the run needs it. Refused: it asks again every three minutes, for one hour at most,
+and the job page says that it waits for Azure. After that hour the reports that don't need the table run, the others keep their last complete result,
+and there is one ticket, si-la-1704 (`engine/risk-analysis/_shared/RA-TableReady.ps1`). A refusal in the middle of the reports is as before.
 
 **A temporary answer from SecurityInsight's own database is the platform's.** A report that failed on one is reported as a
 temporary service failure, also when the answer did not pass through the retry that normally labels it. A database failure
@@ -4818,7 +4823,8 @@ then SI's text, never guessed:
   RiskDescription); the Defender for Cloud reports the assessment's remediation;
 - every other report's how-to-fix text is data: `si_fix_remediation` on its finding-texts item. Risk Analysis
   (`RA-RiskScore.ps1`, next to the MITRE / compliance fill) sets it on a row that has none; the row's own fix always wins.
-  In SI_Finding_CL, `si_remediation` (the generic HOW) and `si_fix_remediation` fill each other.
+  In SI_Finding_CL, `si_remediation` (the generic HOW) and `si_fix_remediation` fill each other. Advice that takes a right
+  from an administrator, or limits the sign-in, begins with a tested emergency account (27 reports, and a rule in the AI prompt).
 The new columns are born si_ (the Risk Analysis output rename keeps a si_ name as it is). In the Pro database the data
 sync derives `sidata.Finding` FixRemediation / FixRecommendedUpdate / FixRecommendedUpdateId / AffectedSoftware from the
 stored row (DetailJson) with the other views' columns (`Get-SIDataDeriveFindingSql -Fix`, only when
@@ -7714,7 +7720,8 @@ Its Support app is an app registration you create in your own tenant, and you ch
   audit logs.
 - **A private database** is reached from inside your network only: see *Support access to a private database* in
   [A3b](#a3b-private-networking----an-option-setup-builds).
-- **Your off-switch.** `setup\Grant-SISupportAccess.ps1 -Remove` takes the access away again.
+- **Your off-switch.** `setup\Grant-SISupportAccess.ps1 -Remove` takes the access away again. It stays away until you give it
+  again; each time is one row in `cfg.SupportWithdrawal`, and the newest one counts.
 
 #### Support adds a person (a signed request)
 
@@ -12397,7 +12404,7 @@ design. VA1258 lists the database owners other than `dbo`, which includes the su
 `si_support_signer_<stamp>`. VA2108 lists the members of the high-impact roles (bulkadmin, db_accessadmin, db_securityadmin,
 db_ddladmin, db_backupoperator) and of db_owner, which includes the updater's db_ddladmin, and db_securityadmin while the
 signed grant procedure is off. VA2129 lists the signed modules: the four support grant procedures, and
-`cfg.ApplyComponentGrants`. The install answers them with a baseline of **exactly** its own rows, and nothing else
+`sigrant.ApplyComponentGrants` (its earlier name in `cfg` is not signed). The install answers them with a baseline of **exactly** its own rows, and nothing else
 (`setup/_shared/SI-SqlVaBaseline.ps1`, pure).
 
 - **The grant record (the database setup job).** Only `caj-si-dbinit` adds a fixed-role member or a signature, so it is the job
@@ -12970,7 +12977,7 @@ step: the engine keeps db_datareader + db_datawriter there.
   read back. What this install's updater may not give (no user, or no read access, without the procedure) is ONE warning
   naming `setup\Grant-SITaggingDatabase.ps1 -Apply`, which stays as the fallback. Never a stop, never throws.
 
-**Grants in a later release -- the certificate-signed grant procedure `cfg.ApplyComponentGrants`** (#672; framework §12.23
+**Grants in a later release -- the certificate-signed grant procedure `sigrant.ApplyComponentGrants`** (#672; framework §12.23
 P4 + P9 "five years without contact"; BUILT 2026-10-15, not merged, not run on
 any install). ~95% of installs have no Support app and no contact: after setup the SQL admin group may be EMPTY for years,
 so every update's schema AND grants are applied by the updater's OWN contained user -- no admin, no person. Code:
@@ -12992,7 +12999,61 @@ so every update's schema AND grants are applied by the updater's OWN contained u
   `si_mcp`, updater `si_updater`, tagging `si_tagging`, templates `si_templates`, and RESERVED for later components (P9
   point 3) loader `si_loader`, api `si_api`, worker `si_worker`, report `si_report`. Every role is created once by the
   admin run (AUTHORIZATION dbo), so the procedure never creates a role.
-- **The certificate.** Created by the admin run, INSIDE the database: `si_grant_signer_<utc>`, EXPIRY_DATE 2099-12-31, a
+- **Made from the shipped text (3.1.140).** The product's own database procedure is made from the shipped text at every
+  admin run. It stands in the schema `sigrant`, owned by dbo: every component role is denied to change or drop what stands
+  there, to move it out or to take the schema over. An object there that is not the product's own stops the next admin run
+  before it changes anything, and the run names what to remove. In one
+  transaction the run compares the whole text and the signature (one certificate of the product, owned by dbo, private key
+  gone). Both as shipped: it stays, so the security assessment's baseline keeps its entry. Anything else: dropped, created,
+  signed with a new certificate, compared again. The signer's rights go to the user of exactly that certificate, found by
+  thumbprint; other signers of the product go. A failure leaves everything as it was. The four support procedures follow the
+  same rule in their sign step, without being dropped (their text comes from the schema step).
+  - **The earlier name.** `cfg.ApplyComponentGrants` is an unsigned caller of the procedure: the same parameter, rows and
+    return value, no right of its own. The run makes it in the same transaction, takes every signature from it, and takes
+    away the earlier signer (`si_grant_signer_...`) with its user when it signs nothing else. The support procedures have a
+    signer of their own (`si_support_signer_...`).
+  - **The way back.** The caller carries no marker, so the database setup of the version before makes its own text there and
+    signs that; the next run of this version puts the caller back. The signer here has a name that version does not look for:
+    it drops every certificate named like its own, which fails for one in use. This version's updater that puts an older
+    release in sends that release's statements to the procedure in `sigrant` (`Get-SIUpdaterGrantStore`). The updater uses
+    the earlier name only where the database setup did not run yet.
+  - **What stands under the earlier name is said.** Before its first change the database setup job looks at it and writes one
+    line when it is not the caller: the text and signature of a release before 3.1.140 (one text in all of them, known by its
+    SHA-256) are expected after an update or a way back; anything else is a warning. The line never holds the text.
+  - **A first update that fails.** The database setup before the roll runs in the image the engine jobs run then, so in the
+    version before's own: the schema `sigrant` and the caller come only after the roll. Until then the version before finds
+    its own signed procedure and needs no repair. After the roll nothing goes back by itself; a signed step back ends with
+    that version's own database setup after the roll, which makes and signs its text.
+  - **Database triggers.** The product has none on the database as a whole, no schema file makes one, and si_updater is denied
+    to make one. If the product ever needs one, the administrator's job makes it, never a schema file. One that is on is not
+    ours: it never stops the work, and is paused for each write of the administrator as below. The grant procedure's own admin
+    run looks once more and stops, by name, when one is on all the same.
+  - **Triggers and the administrator's writes.** Every statement that the setup, the database setup job or a script sends as
+    the administrator goes through ONE function, `Get-SIAdminWriteSql` (`engine\pro-settings\SI-GrantProcedure.ps1`). No list
+    of tables is kept: they are read from the statement and from the schema file. What is not clearly a plain read, and not
+    clearly known, counts as a write of everything. One transaction: the tables are held, also an empty one (for that time
+    nobody adds a first row to it); a trigger or procedure of this release is made again when its text differs; any other
+    trigger that is on, on a table or on the whole database, is paused; the statement runs; each is on again before the
+    commit. An error or a connection that breaks leaves everything as it was. One that is off stays off.
+    - Pausing waits at most 10 seconds at a time for a table in use, three times. Then nothing is written and the error says
+      why. With nothing to pause there is no such wait.
+    - It can't be paused: nothing is written. A statement that runs in no transaction (`ALTER DATABASE`, a resumable index
+      build) is not done while a trigger is on the whole database, and the log says so. That is the setting for asynchronous
+      statistics, snapshot isolation and the large index builds: each is a warning and is tried again at the next run.
+    - A statement in this way never rolls back by itself outside an error handler: that would end the one transaction too. A `KILL` alone is sent
+      as it is: it runs in no transaction, and no trigger hears it. Who takes the support user away ends its open sessions that way, before and
+      after, and counts what is left; one that stays is said, and is no success. The job keeps the count beside "removed" in its own row
+      (`DbJobSupportLevel`: `left`, `readLeft`, `readSid`): the setup step is then not ok, the updater starts the job again with its normal wait until
+      nothing is left, and the change log says what is open and later that it is gone. "removed" itself stays: a change back makes the user again from it.
+    - The log names each trigger once for a run, and the change log in the web app has one line for each run and trigger
+      (`database.trigger.pause`), written before the work, so also when the work then fails. It is written in the install's own database; where
+      that is not possible, or the triggers can't be read, the output has a warning. A trigger is the product's own by its
+      name, its table and its text together: one of ours with another text has its line too, and it is made again.
+    - What still stops the work before its first change: something else than a table under the name of one of ours, and a
+      foreign key that carries a delete or an update of ours on to another table.
+    - The update itself runs as the updater's identity, which is no administrator: its statements are sent as they are. Started
+      by hand, the update script changes nothing.
+- **The certificate.** Created by the admin run, INSIDE the database: `si_component_signer_<utc>`, EXPIRY_DATE 2099-12-31, a
   random password generated inside SQL and never returned, ADD SIGNATURE, then the PRIVATE KEY REMOVED -- nothing stored,
   rotated or maintained (owner 2026-10-15: "Keep the in-database certificate"). Its user holds exactly what the procedure
   exercises: CONTROL on each product schema that is in the database, ALTER ANY USER, ALTER on each component role (never
@@ -13005,7 +13066,7 @@ so every update's schema AND grants are applied by the updater's OWN contained u
   longer exists; keeping a key the updater could use would make the updater an admin again. So the procedure is FROZEN: a
   release never ships a changed one (it is in no schema file, a test enforces it, and si_updater is DENIED ALTER on it so
   an update cannot drop the signature by accident). A new version is installed only by the admin run (setup / the cut-over):
-  it re-creates the procedure when the marker (`si-component-grants v1`) differs, drops the old signer certificate and user,
+  it re-creates the procedure when its text differs, drops the old signer certificate and user,
   signs with a new certificate -- earlier grants stay (grantor dbo). A design that needs a changed procedure at a
   no-contact install is a design error (P9 point 2); an install whose procedure is older keeps using it (its rules are
   general) and the updater says so once per run.
@@ -13030,7 +13091,7 @@ so every update's schema AND grants are applied by the updater's OWN contained u
   install.
 - **Existing installs**: `setup/Install-SIGrantProcedure.ps1`, run per environment by Invardia support through the Support
   app, every statement through Invardia's audited `Invoke-InvardiaSupportSql` (refuses without it). PLAN by default (a
-  read-only state read; prints every statement); `-Apply` runs `-Steps` (default `record;roles;procedure;sign;rights;updater`,
+  read-only state read; prints every statement); `-Apply` runs `-Steps` (default `record;roles;updater;sign`,
   one call per step with its purpose line), then the read-back (current, signed, 2099, private key gone, si_updater
   EXECUTE, the updater a member). The rollback record `cfg.InstallState 'GrantProcedureBefore'` = {user, roles before,
   procedure there before, at}. db_securityadmin STAYS: no switch takes it away. `-Rollback` puts db_securityadmin back if the record had it, takes the
@@ -13239,8 +13300,8 @@ suite, ~4,000 tests, on a test VM at 99% CPU); a one-file fix (`config/guard-cat
 | dotnet | the BUILD always; the web tests only for the classes that cover the changed web files (named after it, or whose code names its class, its route or the file); the whole web suite only for a shared piece (Program.cs, `Pages/Shared`, navigation, authorization, project files) | same |
 | VM lane | `hotfix` (Invardia priority lane: never waits at `-Start`, AboveNormal CPU), clean-up + `-Stop` detached | `release` (priority lane), same |
 | beside the gate | the support scripts build in their own process (was ~1 min after the gate) | same |
-| after the roll | THE HOSTED CHECK + automatic ROLL-BACK | same |
-| live smoke (5b) | the jobs that RUN the changed code on every ring-1 canary at once, 5-min time box; a failed run or a log line such as "CIs could not be built" / a SQL schema error = LIVE SMOKE FAILED -> ROLL-BACK | same, 30-min time box; a red live smoke FAILS the release, no roll-back |
+| after the roll | THE HOSTED CHECK; red = the release fails, nothing goes back by itself | same |
+| live smoke (5b) | the jobs that RUN the changed code on every ring-1 canary at once, 5-min time box; a failed run or a log line such as "CIs could not be built" / a SQL schema error = LIVE SMOKE FAILED: the release fails, nothing goes back by itself | same, 30-min time box |
 | target | released at Invardia <= 10 min; live and checked on ring 1 <= 15 min -- shown, met or MISSED | the same marks; it may take longer |
 
 **The hosted check** (step 5, after the updater's roll): every job there before the roll is still there and every engine
@@ -13248,8 +13309,11 @@ job runs `si-orchestrator:v<released version>-...`; the updater job records the 
 newest revision is the ready, healthy one and `/healthz` answers 200 (asked for up to `-HostedCheckSeconds`); the settings
 page `/Admin/Settings` answers through the whole pipeline -- the sign-in challenge (302 / 401), never a 5xx or 404 (it
 needs a signed-in person to RENDER; there is no anonymous back door, by design); the MCP server's revision is healthy.
-**The roll-back** (step 6, automatic; `-NoRollback` switches it off): when the roll or the hosted check fails, the
-version the ring ran before (`release-state.json`) is released to the ring again (`Publish-SIRelease -ReleaseOnly`: a new,
+**After a finished roll nothing goes back by itself**, whatever the hosted check or the live smoke says, on every ring: the
+release FAILS, says what is red and prints the command with which a person goes back, with what the release notes say about
+security releases between the two versions ("not known" when they can't be read).
+**The roll-back** (step 6; `-NoRollback` switches it off) is automatic only when the roll did NOT finish (the updater run was
+not good and its job still records another version; a record that can't be read = nothing goes back): the version the ring ran before (`release-state.json`) is released to the ring again (`Publish-SIRelease -ReleaseOnly`: a new,
 higher sequence -- the vendor's deliberate roll-back, UPDATE-1.7), the updater rolls it and the hosted check runs on it;
 the result says `ROLLED BACK to <version>` and the release still FAILS. No previous version recorded = said, fix forward.
 A database step (#352) is not undone by a roll-back -- schema changes stay additive.
@@ -13978,24 +14042,29 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   push clears it. A key value that holds `^` is not read back (not judged). A remediation task (and its links) on an asset that is not a CI carries the asset key
   (`asset:<id>`) as `u_si_correlation_id`, on the push and in the SQL hand-off views alike, so no task row goes with a
   blank id; a CI's rows carry the CI id, as before.
-- **A large change waits for a person** (the findings output, before its first row). Two numbers are counted against how many
-  findings the target has open now (`cfg.DataOutItem`): those that will be closed because another entry replaced theirs, and
-  those that will go as new or be opened again. The limit for closing is 10 % of what is open, never under 200, and never more
-  than half of what is open from 20 closings up. The limit for new or opened again is 30 %, never under 1,000: a patch day must
-  not wait for a person, and a changed id that our history names shows in the closings as well. Above a limit the whole sending is held: no row goes,
-  the batch ends *held*, nothing is recorded as sent, and the next run counts again. A number that can not be read, and a
+- **A large change waits for a person** (the findings output, before its first row). One number is counted against how many
+  findings the target has open now (`cfg.DataOutItem`): those that will be closed because another entry replaced theirs. The
+  limit is 10 % of what is open, never under 200, and never more than half of what is open from 20 closings up. What goes as new
+  or is opened again has no limit: one patch round (1,000 fixes on 1,000 machines) or a new attack path opens a million findings in
+  a night and closes them again later, and nobody has to be there for that. The stop is for a fault of our own, and a changed id
+  that our history names shows in the closings. Above the limit the whole sending is held: no row goes,
+  the batch ends *held*, nothing is recorded as sent, and the next run counts again. A number of closings that can not be read, and a
   check that fails, hold it as well; machines and tasks go on as usual, the links between tasks and findings wait too (below). Not held: a sending to a target with
   nothing open, a full resync a person asked for (the first time below excepted), and a test batch.
   - *The first time*: as soon as our history names replaced entries for an output and something is open at the target, the
-    sending waits whatever the numbers, also when nothing would close and also in a full resync. That ends only when a sending
-    that a person let go as this first time ended complete (`cfg.InstallState` `DataOutFirstClose.<output>`).
+    sending waits whatever the numbers, also when nothing would close and also in a full resync. That ends when a sending
+    that a person let go as this first time ended complete (`cfg.InstallState` `DataOutFirstClose.<output>`). It does not apply when our
+    own record shows a complete sending of this output, no test batch, that closed at least one finding for a replaced entry
+    (`Get-SIDataOutReplacedEverSql`: `cfg.ConnectorChange`, kept 90 days by default, with `cfg.DataOutBatch`, never cleaned up). That is asked only while the
+    mark is not there, for a minute at most, and a yes writes the mark. No such record, or none that can be read = the first time.
+    The limit and the half hold as always.
   - *What is counted*: only what really goes. The closings come from the functions of the sending itself, run over the findings
     of the replaced machines on a copy of what the run knows, so what waits under its old entry is not in the number. An old
     entry whose new one is outside the scope ends at the target as well, and counts. One that a complete batch closed already
-    and that goes again because nobody could check it does not: it changes nothing there. When the
-    sending would wait, the new or opened again findings are read a second time with the map and the widths of the columns, and
-    those that a too long value holds are taken out; when that fails, the higher number stands and the log says so. What was
+    and that goes again because nobody could check it does not: it changes nothing there. What was
     sent earlier but could not be read to its end does not go in this run, is not counted, and holds nothing.
+  - *How many go as new or are opened again* is only told: in the log, on the page and in the report. A finding that a too long value
+    holds back is in it. The count stops after 120 seconds and may fail; then the texts say *at least N* or *an unknown number*.
   - *The links wait with the findings*: a link between a task and a finding counts as sent as soon as the import table took it,
     and goes again only when it changes. So it goes only after the finding it names (`Get-SIDataOutLinkWait`). While the
     findings are held by this stop no link goes, no batch is opened for them and nothing is recorded as sent; the run records the
@@ -14003,11 +14072,13 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
     first (the catalog's order puts them before the links), then the mark `DataOutHeld.<output>` in `cfg.InstallState`: it stays
     until a batch of the findings ended complete, also when the release was given and that batch failed. The wait ends by itself
     with that batch, or when the findings output is switched off or has no table. A mark that can not be read holds the links for that run.
+    From 3.1.139 the links also wait in a run in which the findings did not go as a whole for any other reason: the batch did not end
+    complete, or nothing of them was sent. Without a staging status table, single refused rows do not hold the links.
   - *Letting it go*: the held sending is one row of `cfg.GuardRelease` (safety check `dataout.servicenow.large-change`, connector
     `data-out/<output>`, the numbers as its plan). A SuperAdmin releases it on *Operations > Guards (safety checks)*; that lasts
-    72 hours (other checks: 24), and the next run uses it, whatever starts that run. It covers one complete batch, for each
-    number up to what was shown and a little that goes by itself anyway: for closing 10 % of what is open (not over half, unless the page said so), for new or opened
-    again the limit for closing. The page shows these two highest numbers. The first time, and more than half, are covered
+    72 hours (other checks: 24), and the next run uses it, whatever starts that run. It covers one complete batch, up to the
+    number of closings that was shown and a little that goes by itself anyway: 10 % of what is open (not over half, unless the page
+    said so). The page shows this highest number. What is new or opened again goes too. The first time, and more than half, are covered
     only when the page said so. A batch that fails keeps it, a larger one waits again. Without the web app a held sending can not be let go; the
     web app can be installed later.
   - *Who is told*: every run that holds says both numbers and since when, in its log, its result and on the Guards page.
@@ -14021,7 +14092,7 @@ Operator review 2026-10-09: *"i want ai integration on, what to choose ... there
   - *What the count costs*: the keys that are open at the target are read 5,000 at a time into the key staging. Of the
     findings only those are read with their document that are not among these keys and that the scope does not certainly leave
     out (`Get-SIDataOutScopeOutSql`); the item itself decides as in the sending. It has a reader of its own, so the sending
-    starts at its first page, and it has no time limit; the log says the seconds and the rows read. The closings read the
+    starts at its first page; the log says the seconds and the rows read. Only the closings have no time limit: they read the
     findings of the replaced machines alone, 40 machines at a time, each by a seek on its id (`Select-SIDataOutOnlyCis`).
 - **The rows it would send (#845)** -- for BOTH ServiceNow outputs, test mode or live: "N rows would be sent" with the
   filter it applies, counted from stored data (the vulnerable items by the scope's indexed count; the CIs by one count of
@@ -14418,7 +14489,8 @@ Adding the next field is a mapping item and an output column; no table column, n
   ImpactedAssetIds) or a list / object where one value is read, a Protection Score counted in the run, a row count other
   than the run's, any error. A Summary run (few rows) and a run in memory keep the row loop. The pass says one line with
   its time ("Top 50 lists and key figures: worked out in the database in N s (...)") and its phase row; a decline writes
-  its reason as a phase row too ("after the reports: the Top 50 lists declined: <why>", #1275, measurement only).
+  its reason as a phase row too ("after the reports: the Top 50 lists declined: <why>", #1275, measurement only). When the reason is a list
+  or an object where one value is read, the line also names the field and the report (3.1.139, `Get-RATopOddSql`).
   **#1275 (4): a report whose column is a read column in ANOTHER CASE is no longer declined** (live 2026-11-17: one report's
   'CVE' -- the patch cycle reads 'Cve' -- sent 1.56 M rows of a large install to the row loop, ~4.8 h). PowerShell reads
   'CVE' as 'Cve' (PSObject properties ignore case); OPENJSON reads exact names, so the range statement now reads every
@@ -14450,7 +14522,8 @@ Adding the next field is a mapping item and an output column; no table column, n
   place is no setting since the settings live in the database, so nobody wrote the row at a new install. The guided install makes the row when
   it writes the settings (`Write-SIInstallSettingsToDatabase`, before the first run) and the update where it is missing, with the same call and the
   same content as the import; not when the newest `cfg.ChangeLog` row about it is a removal. Without a target the ticket step stops with
-  `si-cmdb-0704`. The two pages say plainly why they are empty
+  `si-cmdb-0704`. When findings of an asset with a new key can't be moved in a run, only the assets concerned wait for the next run; the warning
+  says how many keys wait and has the code `si-cmdb-0705` (3.1.139). The two pages say plainly why they are empty
   (`Changes/OwnSqlTargetStatus.cs` over `cfg.Connector` + `cfg.ConnectorRun`): not set up, switched off, in test mode, not
   run yet, or its last run failed / was a test run -- never just "0".
 

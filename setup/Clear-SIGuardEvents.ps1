@@ -61,10 +61,11 @@ if ($why.Length -gt 1000) { $why = $why.Substring(0, 1000) }
 if (-not $AcknowledgeAll) { throw 'nothing to do: give -AcknowledgeAll (every open guard event is acknowledged; held data is never touched)' }
 
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1'))
 if (-not $Store) {
     if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
-    $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+    $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint)
 }
 
 # The open events: no acknowledgement covers them -- the web app's rule (SqlGuardEventStore.Source, the OUTER APPLY).

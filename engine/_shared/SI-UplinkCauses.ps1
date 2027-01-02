@@ -459,6 +459,10 @@ function Get-SIRunFaultRules {
         $rules.Add([pscustomobject]@{ Key = 'upstream-snapshot-partial'; Code = 'si-cmdb-0703'; Pattern = [string]$p.UpstreamSnapshot })
         # the ticket step has no connector to write to: its own code, never the general one for a missing setting (si-flow-1219)
         $rules.Add([pscustomobject]@{ Key = 'no-ticket-list'; Code = 'si-cmdb-0704'; Pattern = [string]$p.NoTicketList })
+        # Azure refused the asset table for longer than the run waits
+        $rules.Add([pscustomobject]@{ Key = 'table-refused'; Code = 'si-la-1704'; Pattern = [string]$p.TableRefused })
+        # findings held for one run because their asset got another CI key
+        $rules.Add([pscustomobject]@{ Key = 'key-moved'; Code = 'si-cmdb-0705'; Pattern = [string]$p.KeyMoved })
     }
     # 3.1.83 (Invardia task, live text): a discovery source of a collection did not complete -- the engine's Discover line
     # "INCOMPLETE -- discovery source '<X>' did not complete (<reason>)", or "... was not read whole (<reason>)" (Invoke-Discover.ps1). LAST (review round 2): a

@@ -91,7 +91,7 @@ function Get-SIAuditClearFields {
     'guard', 'guards', 'held', 'how', 'identityLedger', 'index', 'initiatedBy', 'job', 'jobRun', 'kept', 'KeptChecked', 'KeptFewer',
     'KeptGrew', 'KeptSysId', 'Kind', 'kinds', 'LastSeen', 'level', 'lockReleased', 'mail', 'markedPartial', 'mb',
     'measured', 'merge', 'merged', 'metadataRows', 'method', 'missing', 'Mode', 'months', 'Name', 'noChange',
-    'NotClosing', 'NotEmpty', 'NotSent', 'notStopped', 'Oid', 'Ok', 'op', 'Opened', 'outcome', 'partial',
+    'NotClosing', 'NotEmpty', 'NotSent', 'notStopped', 'Oid', 'Ok', 'op', 'open', 'Opened', 'outcome', 'partial',
     'pausedMinutes', 'percent', 'pipeline', 'principals', 'PlanClose', 'PlanOpen', 'PlanReopen', 'PlanUpdate', 'purged',
     'reactivate', 'read', 'readBack', 'reason', 'release', 'records', 'refused', 'Released', 'ReleasedBy', 'removed', 'Reopened',
     'reports', 'request', 'requestedBy', 'requestId', 'result', 'retentionDays', 'retire', 'retireAfterRuns',

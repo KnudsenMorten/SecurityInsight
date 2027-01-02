@@ -753,7 +753,8 @@ function Get-SIUpdateRegistryHold {
 # waited for, then refused in words; else its mark goes on the updater job and the updater waits for its next run. The updater
 # starts this same script itself (an older image too): it never waits for itself. The finally at the end takes the mark away.
 if ($rest -and $Apply -and -not $DetectOnly -and ($SizingOnly -or $Force -or -not (Get-SIUpdaterManagedJob -Globals $globals))) {
-    . ([IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1'))
+    # the updater has it loaded already, and its own copy of the release doesn't hold this folder
+    if (-not (Get-Command -Name Test-SIDeployMarkInUpdater -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($solRoot, 'container', 'updater', '_shared', 'SI-UpdateChannel.ps1')) }
     if (-not (Test-SIDeployMarkInUpdater)) {
         $markRest = $rest
         $siMark = Enter-SIDeployMark -SubscriptionId $sub -ResourceGroup $target.ResourceGroupName -Who update -UpdaterJob ([string](Get-SIUpdaterManagedJob -Globals $globals)) -Say { param($t) Info $t } `

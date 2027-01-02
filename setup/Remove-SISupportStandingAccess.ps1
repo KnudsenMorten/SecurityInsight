@@ -331,7 +331,7 @@ else {
     }
 }
 if (-not $dbs.Count) { throw 'Refused: the install names no product database -- give -Databases (the Pro database first). Nothing was changed.' }
-$proDb = $dbs[0]
+$proDb = $dbs[0]; $seams.Where.InstallDatabase = $proDb   # where the change log is
 
 Write-Host ('SecurityInsight -- the Support app''s standing admin{0}: {1}{2}' -f $who, $Server, $(if ($Apply) { '' } else { ' -- PLAN (nothing is changed; add -Apply)' })) -ForegroundColor Cyan
 

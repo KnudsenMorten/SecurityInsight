@@ -91,7 +91,7 @@ if (-not $ClientId) {
     $ClientId = [string]$id.ClientId
 }
 if (-not $UserName) { $UserName = $IdentityName }
-$sql = Get-SIUpdaterDatabaseAccessSql -UserName $UserName -ClientId $ClientId -NoSecurityAdmin:$signedGrants
+$sql = (Get-SIUpdaterDatabaseAccessSql -UserName $UserName -ClientId $ClientId -NoSecurityAdmin:$signedGrants)
 $procBatches = if ($signedGrants) { @(Get-SIGrantProcedureAdminSql -UpdaterUser $UserName) } else { @() }
 Write-Host ("== The updater's database rights on {0}/{1} (identity {2}, client id {3})" -f $SqlServer, $SqlDatabase, $UserName, $ClientId) -ForegroundColor Cyan
 Write-Host (($sql -split "`n" | ForEach-Object { '    ' + $_.TrimEnd() }) -join "`n") -ForegroundColor DarkGray
@@ -112,7 +112,9 @@ $cn = Open-SISqlConnectionRetry -Server $SqlServer -Database $SqlDatabase -Token
     else { ([string](Get-SISetupAccessToken -Resource 'https://database.windows.net/' -ForceRefresh:$Fresh)).Trim() }
 }
 try {
-    $cmd = $cn.CreateCommand(); $cmd.CommandText = $sql
+    # a trigger that is not the product's does not run with what this person writes (Get-SIAdminWriteSql)
+    $way = New-SIAdminConnectionWay -Connection $cn -SIRoot $siRoot -Database $SqlDatabase
+    $cmd = $cn.CreateCommand(); $cmd.CommandText = (& $way $sql)
     $rd = $cmd.ExecuteReader()
     try {
         if ($rd.Read()) {
@@ -125,7 +127,7 @@ try {
     # the full model: the roles, the procedure, its signature and the updater's EXECUTE (each batch idempotent)
     if ($signedGrants) {
         foreach ($b in @(Get-SIGrantProcedureAdminSql -UpdaterUser $dbUser)) {
-            $cmd = $cn.CreateCommand(); $cmd.CommandText = $b.Sql; $cmd.CommandTimeout = 0; [void]$cmd.ExecuteNonQuery()
+            $cmd = $cn.CreateCommand(); $cmd.CommandText = (& $way $b.Sql); $cmd.CommandTimeout = 0; [void]$cmd.ExecuteNonQuery()
             Write-Host ("  signed grant procedure: {0}" -f $b.Purpose) -ForegroundColor Green
         }
     }

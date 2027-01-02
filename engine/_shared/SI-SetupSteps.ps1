@@ -199,6 +199,12 @@ function Get-SISetupSteps {
         if ($supportNone) {
             $slr = ConvertFrom-SISetupStepJson ([string](Get-SISetupStepRowValue $StateRows 'DbJobSupportLevel'))
             $slDone = [bool]($slr -and "$($slr.level)" -eq 'none' -and "$($slr.state)" -in 'removed', 'absent')
+            # the sessions the job found still open after the removal (a row without these fields: an older job's, as before)
+            $n = 0; $unread = $false
+            if ($slDone) {
+                $lefts = @(@(if ($slr.PSObject.Properties['left']) { "$($slr.left)" -split ';' | ForEach-Object { ($_ -split ':')[-1] } }) + @(if ($slr.PSObject.Properties['readLeft']) { "$($slr.readLeft)" }) | Where-Object { $_ })
+                foreach ($x in $lefts) { if ($x -match '^[0-9]{1,6}$') { $n += [int]$x } else { $unread = $true } }
+            }
             $seen = $false
             if ($null -ne $SupportGrant -and $SupportGrant.PSObject.Properties['Rows']) {
                 foreach ($r in @($SupportGrant.Rows | Where-Object { $null -ne $_ })) {
@@ -207,7 +213,9 @@ function Get-SISetupSteps {
                 }
             }
             $at = ConvertTo-SISetupStepUtc $(if ($slr -and $slr.PSObject.Properties['at']) { $slr.at } else { $NowUtc })
-            if ($slDone -and -not $seen) { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'ok' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal: no Invardia access. The Support app''s and the support read''s database users are absent everywhere; the support read is not used.') }
+            if ($slDone -and -not $seen -and $n) { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'missing' -CheckedAt $at -Detail ('Support is set to None in the Invardia portal and the database users are removed, but {0} open session(s) of support could not be ended yet; the next update run tries again.' -f $n)) }
+            elseif ($slDone -and -not $seen -and $unread) { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'unknown' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal and the database users are removed; whether a session of support is still open is not known. The next update run looks again.') }
+            elseif ($slDone -and -not $seen) { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'ok' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal: no Invardia access. The Support app''s and the support read''s database users are absent everywhere; the support read is not used.') }
             else { & $add (New-SISetupStep -Key 'support-grant-jit' -State 'missing' -CheckedAt $at -Detail 'Support is set to None in the Invardia portal, but the Support app''s or the support read''s database user is still there; the updater''s database setup job removes it.') }
         }
     } catch { }

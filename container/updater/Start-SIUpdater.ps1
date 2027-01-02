@@ -1236,6 +1236,14 @@ function Invoke-SIUpdaterSupportQueryStep {
         # the level (EVERY kind) and the app written ONLY from Invardia's own answer this run
         $ivLevel = if ("$InvardiaLevel".Trim().ToLowerInvariant() -in 'none', 'read', 'troubleshoot', 'setup') { "$InvardiaLevel".Trim().ToLowerInvariant() } else { '' }
         $level = if ($ivLevel) { $ivLevel } else { $recLevel }
+        # a customer's withdrawal of support access stays until the customer grants again: read from the database itself (Invardia may
+        # not have answered this run). Not readable = no right is given and none is taken in this run
+        try {
+            if (-not (Get-Command -Name Get-SISupportWithdrawnCheckSql -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $dir)), 'engine', 'pro-settings', 'SI-SupportGrantSql.ps1')) }
+            $wdRow = @(& $Store.Invoke (Get-SISupportWithdrawnCheckSql -RecordOnly) @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ })[0]
+            $wdNow = if ($null -eq $wdRow) { '' } elseif ($wdRow -is [System.Collections.IDictionary]) { [string]$wdRow['Value'] } else { [string]$wdRow.Value }
+            if ($wdNow -eq 'withdrawn') { $ivLevel = 'none'; $level = 'none' }
+        } catch { $ivLevel = ''; $level = ''; Write-UpdLog ('WARNING: support query: whether the customer took support access away could not be read ({0}) -- no right is given or taken in this run' -f (($_.Exception.Message -split "`n")[0])) }
         $resolve = { param($app) if (-not $app) { return '' }; try { [string](Resolve-SISupportGrantPrincipal -Rest (Get-SIUpdaterRest) -AppId $app) } catch { '' } }
         $spUnread = $false
         if ($null -eq $SupportPrincipalId) { $SupportPrincipalId = ''; if ($InvardiaAppId) { try { $SupportPrincipalId = [string](Resolve-SISupportGrantPrincipal -Rest (Get-SIUpdaterRest) -AppId $InvardiaAppId -Unread ([ref]$spUnread)) } catch { $spUnread = $true } } }
@@ -2853,7 +2861,7 @@ function Invoke-SIUpdaterCore {
                 if ($pc.Change -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
                     try {
                         $null = Write-SIAuditEvent -Invoke $proStore.Invoke -Action 'support.consent.applied' -Actor 'caj-si-updater' -ActorSource 'job' -Target '/cfg/SupportConsent' `
-                            -Reason 'the level set in the Invardia portal' -OutcomeText ('support consent: {0} -> {1}' -f $pc.Change.From, $pc.Change.To) `
+                            -Reason $(if ($pc.Action -eq 'withdrawn') { 'the customer took support access away' } else { 'the level set in the Invardia portal' }) -OutcomeText ('support consent: {0} -> {1}' -f $pc.Change.From, $pc.Change.To) `
                             -Before ([ordered]@{ level = $pc.Change.From }) -After ([ordered]@{ level = $pc.Change.To })
                     } catch { Write-UpdLog ('support consent: the audit row could not be written ({0})' -f $_.Exception.Message) }
                 }
@@ -2872,18 +2880,9 @@ function Invoke-SIUpdaterCore {
                     $global:SI_UpdaterStep = 'support-consent'
                     $slSleep = if (Get-Command -Name Invoke-SIUpdaterBeatingSleep -ErrorAction SilentlyContinue) { { param($s) Invoke-SIUpdaterBeatingSleep -Seconds ([int]$s) -What 'the database setup job' } } else { { param($s) Start-Sleep -Seconds $s } }
                     $slRes = Invoke-SIUpdaterSupportLevelDbInit -SIRoot $siAutoRoot -Store $proStore -ResourceGroup $rg -SubscriptionId $sub -Env $Env -Seams @{ Sleep = $slSleep }
-                    if ($slRes -and [string]$slRes.Action -eq 'ok' -and -not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { $auLib2 = Join-Path $siAutoRoot 'engine/pro-settings/SI-Audit.ps1'; if (Test-Path -LiteralPath $auLib2) { try { . $auLib2 } catch { } } }
-                    if ($slRes -and [string]$slRes.Action -eq 'ok' -and (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) {
-                        try {
-                            $slRec = [string](@(& $proStore.Invoke "IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL SELECT Value FROM cfg.InstallState WHERE Name = N'DbJobSupportLevel';" @{} 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { $_['Value'] } else { $_.Value } }) | Select-Object -First 1)
-                            $slO = if ($slRec) { $slRec | ConvertFrom-Json } else { $null }
-                            if ($slO -and [string]$slO.state -in 'removed', 'restored') {
-                                $null = Write-SIAuditEvent -Invoke $proStore.Invoke -Action 'support.consent.applied' -Actor 'caj-si-updater' -ActorSource 'job' -Target '/cfg/SupportConsent' -Reason 'the level set in the Invardia portal' `
-                                    -OutcomeText $(if ([string]$slO.level -eq 'none') { 'support level None: the Invardia Support app''s read-only user and the support read''s user removed from every SecurityInsight database, read back' } else { 'support level no longer None: the Invardia Support app''s read-only user made again where None removed it, read back' }) `
-                                    -After ([ordered]@{ level = [string]$slO.level; state = [string]$slO.state; app = [string]$slO.app; read = $(if ($slO.PSObject.Properties['read']) { [string]$slO.read } else { '' }) })
-                            }
-                        } catch { Write-UpdLog ('support level: the audit row could not be written ({0})' -f $_.Exception.Message) }
-                    }
+                    if (-not (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue)) { $auLib2 = Join-Path $siAutoRoot 'engine/pro-settings/SI-Audit.ps1'; if (Test-Path -LiteralPath $auLib2) { try { . $auLib2 } catch { } } }
+                    # in the customer's change log: what was done, a session that is still open, and later that it is gone
+                    if (Get-Command -Name Write-SIAuditEvent -ErrorAction SilentlyContinue) { $null = Write-SIUpdaterSupportLevelAudit -Invoke $proStore.Invoke -Ran ([bool]($slRes -and [string]$slRes.Action -eq 'ok')) }
                 }
             } catch { Write-UpdLog ('WARNING: support consent (Invardia portal): not applied ({0}) -- the next run tries again' -f $_.Exception.Message) }
         }

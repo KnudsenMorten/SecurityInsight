@@ -45,8 +45,11 @@ database steps through SecurityInsight's own database setup job.
    https://invardia.com/docs/invardia/scripts/New-InvardiaSupportApp/.
 2. Choose *Troubleshoot* or *Setup* in the guided install, or give it later with SecurityInsight's
    `Grant-SISupportAccess` script (https://invardia.com/docs/si/scripts/Grant-SISupportAccess/).
-3. Take it away with `Grant-SISupportAccess -Remove`: every grant, its database user and your consent go. Or delete
-   the app registration, or disable it in Invardia's customer portal.
+3. Take it away with `Grant-SISupportAccess -Remove`: every grant, its database user, your consent and the signed support
+   queries go. SecurityInsight records it with the time, and it stays so: no update or repair gives support access again.
+   Only you do: run the script without `-Remove`, or choose a level in Invardia's customer portal afterwards. In the portal
+   choose *None* first and then the level; the same level chosen again is not a new choice. Or delete the app
+   registration, or disable it in the portal.
 
 ## Its secret, under your control
 

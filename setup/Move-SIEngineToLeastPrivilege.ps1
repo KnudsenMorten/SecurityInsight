@@ -115,6 +115,7 @@ if ($ResourceGroup) {
                                 DbUsers = @(); AdminGroup = $null; AdminGroupMembers = @(); AdminGroupMemberOf = @(); Problems = @() }
 }
 if (-not $Database) { $Database = 'sqldb-si-pro'; $shape.Database = $Database }
+$seams.Where.InstallDatabase = $(if ([string]$shape.Database) { [string]$shape.Database } else { $Database })   # where the change log is
 if (-not $Server) { throw 'Refused: the database server is not known -- give -ResourceGroup (the install''s jobs name it) or -Server. Nothing was changed.' }
 if (-not $EngineUser) { throw 'Refused: the engine''s database user is not known -- the jobs name no engine identity (SI_UAMI_ClientId); give -EngineUser. Nothing was changed.' }
 $shape = Add-SIInstallSqlShape -Shape $shape -Sql $seams.Sql -Graph $(if ($ResourceGroup) { $seams.Graph } else { $null }) -Reason ('SI engine least privilege{0}: read the database users (read-only)' -f $who)

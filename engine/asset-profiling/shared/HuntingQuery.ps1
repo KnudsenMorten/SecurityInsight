@@ -28,6 +28,8 @@
 # Azure access: plain REST, no PowerShell modules (engine/_shared/SI-AzRest.ps1).
 if (-not (Get-Command -Name Invoke-SIArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-AzRest.ps1') }
 if (-not (Get-Command -Name Read-SILaParts -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '../../_shared/SI-LaParts.ps1') }
+# how long Microsoft asks to wait: without it a busy Defender was asked again after 5 s whatever its answer said
+if (-not (Get-Command -Name Get-SIRetryAfterSeconds -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Invoke-SIPagedRest.ps1') }
 
 function Invoke-SIHuntingQuery {
     [CmdletBinding()]

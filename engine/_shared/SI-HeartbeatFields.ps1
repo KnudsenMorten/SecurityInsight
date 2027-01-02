@@ -382,6 +382,9 @@ $script:SIHeartbeatFields = @{
     # >>> THE SWITCH (#1188): DataOutSendKeptOpen. $true = the agreed fourteen keys + rowsKeptOpen (the last key); $false = the
     # >>> fourteen only (a fallback should Invardia ever refuse the key). The ONLY place to change.
     DataOutKeptOpenField = 'rowsKeptOpen'
+    # findings closed in the last 7 days because another entry replaced their machine: a whole number, the very last key of an entry and only when known
+    # (Invardia accepts it since 2026-12-31). Counted by the sending at its end (Save-SIDataOutReplacedWeek); older than 8 days = not known
+    DataOutReplacedWeekField = 'rowsClosedReplaced7d'
     DataOutSendKeptOpen  = $true
     # the pipeline's progress and estimated end -- extra keys of Pipeline, after its agreed seven, behind their own switch
     # (SI_Uplink_SendPipelineEta). ON by default on every ring (owner 2026-10-17); a refusal resends Pipeline without them.
@@ -1449,6 +1452,10 @@ function Test-SIHeartbeatField {
                 # assigned first: the function answers ONE string[] (', [string[]]'), which @( ) would wrap as one element
                 $doNames = Get-SIHeartbeatDataOutFieldNames; $doNames = [string[]]$doNames
                 if ($x -and -not ($x -is [string]) -and -not ($x -is [System.Collections.IDictionary])) { foreach ($on in @($c.DataOutTrustFields)) { if ($x.PSObject.Properties[$on]) { $doNames += $on } } }
+                if ($x -and $x.PSObject.Properties[[string]$c.DataOutReplacedWeekField]) {
+                    $doNames += [string]$c.DataOutReplacedWeekField
+                    if ($null -eq $x.([string]$c.DataOutReplacedWeekField) -or -not (& $isInt $x.([string]$c.DataOutReplacedWeekField))) { return ("DataOut.{0} is not a whole number >= 0 (left out when not known)" -f $c.DataOutReplacedWeekField) }
+                }
                 $w = & $exact $x $doNames 'a DataOut entry'; if ($w) { return $w }
                 foreach ($on in @($c.DataOutTrustFields)) { if ($x.PSObject.Properties[$on] -and ($null -eq $x.$on -or -not (& $isTime $x.$on))) { return ("DataOut.{0} is not ISO-8601 UTC (left out when not known)" -f $on) } }
                 if ($c.DataOutSendKeptOpen -and -not (& $isInt $x.($c.DataOutKeptOpenField))) { return ("DataOut.{0} is not a whole number >= 0" -f $c.DataOutKeptOpenField) }
@@ -5108,6 +5115,9 @@ IF OBJECT_ID(N'cfg.ConnectorRun') IS NOT NULL
 -- #1237 the data sync's record of its newest decision on the collection's trust (one row, its primary key)
 IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
     INSERT @r (K, EndedAt, Reason) SELECT N'trust', UpdatedAt, LEFT(Value, 1000) FROM cfg.InstallState WHERE Name = N'DataOutTrust';
+IF OBJECT_ID(N'cfg.InstallState') IS NOT NULL
+    INSERT @r (K, OutputId, EndedAt, Reason) SELECT N'week', SUBSTRING(Name, 19, 64), UpdatedAt, LEFT(Value, 20) FROM cfg.InstallState
+    WHERE Name LIKE N'DataOutClosedWeek.%' AND UpdatedAt >= DATEADD(day, -8, SYSUTCDATETIME());
 SELECT K, OutputId, BatchId, RunId, State, HeldSince, StartedAt, EndedAt, Phase, RowsPlanned, RowsSent, RowsHeld, KeptOpenRows, LastProgressUtc, Reason FROM @r;
 '@).Replace('__HSCOL__', $hsCol).Replace('__HSEXPR__', $hsExpr)
 }
@@ -5169,11 +5179,13 @@ function Get-SIHeartbeatDataOut {
     $c = $script:SIHeartbeatFields
     $v = { param($r, $n) $x = Get-SIHeartbeatRowValue $r $n; if ($x -is [DBNull]) { $null } else { $x } }
     $byOut = [ordered]@{}
-    $trust = $null
+    $trust = $null; $week = @{}
+    $weekKey = [string]$c.DataOutReplacedWeekField
     foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
         if ([string](& $v $r 'K') -eq 'trust') { if ($null -eq $trust) { $trust = Get-SIHeartbeatDataOutTrust -Row $r }; continue }
         $o = ([string](& $v $r 'OutputId')).Trim().ToLowerInvariant()
         if (-not ($o -cmatch '^[a-z0-9-]{1,64}$')) { continue }
+        if ([string](& $v $r 'K') -eq 'week') { if ([string](& $v $r 'Reason') -cmatch '^\d{1,15}$') { $week[$o] = [long]$Matches[0] }; continue }
         if (-not $byOut.Contains($o)) { $byOut[$o] = @{ Batch = $null; Run = $null } }
         $k = [string](& $v $r 'K')
         if ($k -notin 'batch', 'run') { continue }
@@ -5208,7 +5220,9 @@ function Get-SIHeartbeatDataOut {
             # #1188 prepared: the kept-open rows (not seen this run) -- only sent while DataOutSendKeptOpen is on
             $e[[string]$c.DataOutKeptOpenField] = & $int (& $v $b 'KeptOpenRows')
             $sortAt = $(if ($null -ne $since) { $since } else { $NowUtc })
-            $entries.Add([pscustomobject]@{ Running = $true; At = $sortAt; Entry = (New-SIHeartbeatOrdered -Names (Get-SIHeartbeatDataOutFieldNames) -Values $e) })
+            $names = [string[]](Get-SIHeartbeatDataOutFieldNames)
+            if ($week.ContainsKey($o)) { $e[$weekKey] = $week[$o]; $names += $weekKey }
+            $entries.Add([pscustomobject]@{ Running = $true; At = $sortAt; Entry = (New-SIHeartbeatOrdered -Names $names -Values $e) })
             continue
         }
         # the newest finished run of the output: its run row, else the batch's own end
@@ -5253,6 +5267,7 @@ function Get-SIHeartbeatDataOut {
             foreach ($k in @($c.DataOutTrustFields)) { if ($trust.$k) { $e[$k] = [string]$trust.$k; $names = @($names) + @([string]$k) } }
             $at = $holdAt
         }
+        if ($week.ContainsKey($o)) { $e[$weekKey] = $week[$o]; $names = @($names) + @($weekKey) }
         $entries.Add([pscustomobject]@{ Running = $false; At = $at; Entry = (New-SIHeartbeatOrdered -Names $names -Values $e) })
     }
     , [object[]]@($entries | Sort-Object -Property @{ Expression = { $_.Running }; Descending = $true }, @{ Expression = { $_.At }; Descending = $true } | Select-Object -First ([int]$c.MaxDataOut) | ForEach-Object { $_.Entry })

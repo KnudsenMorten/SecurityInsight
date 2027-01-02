@@ -173,6 +173,7 @@ if ($InstallPath) {
 }
 . (Join-Path $siRoot 'engine\pro-settings\SI-ProSettings.ps1')
 . (Join-Path $siRoot 'engine\pro-settings\SI-TemplatePacks.ps1')
+. (Join-Path $siRoot 'engine\pro-settings\SI-GrantProcedure.ps1')
 
 if (@($PackPath, $FromStaged, $RollbackToVersion | Where-Object { $_ }).Count -gt 1) { throw 'give ONE source: -PackPath, -FromStaged or -RollbackToVersion' }
 if ($InstallDefault) {
@@ -231,7 +232,7 @@ $finish = {
 }
 
 if (-not $Store -and $Server -and $Database) {
-    try { $Store = New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint }
+    try { $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $Server -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint) }
     catch { if ($Apply -or $FromStaged -or $RollbackToVersion -or $Stage) { throw }; Write-Host ("[WARN] the Pro database cannot be reached from here ({0}) -- planning without it" -f $_.Exception.Message) -ForegroundColor Yellow }
 }
 if ($Apply -and -not $Store) { throw 'nothing written: -Apply needs the Pro database (SI_ProSqlServer / SI_ProSqlDatabase, or -Server / -Database)' }

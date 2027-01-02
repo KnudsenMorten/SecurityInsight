@@ -332,7 +332,7 @@ param(
 # https://invardia.com/support/si/ says 'pro' (release\Build-SISupportScripts.ps1 Set-SIInstallLauncherStamp). One line.
 $script:SIInstallChannel = 'community'
 # the release version this copy was built with (stamped by the build; empty in the repository)
-$__siLauncherVersion = '3.1.138'
+$__siLauncherVersion = '3.1.142'
 # THE CODE THE LAUNCHER USES (both editions, framework PRO-COMMUNITY-SAME): SecurityInsight's own setup sign-in
 # (setup/_shared/SI-SetupAzure.ps1 and what it loads) and its updater's package check (engine/_shared/SI-InvardiaUpdate.ps1
 # with its update-signing keys). release\Build-SISupportScripts.ps1 EMBEDS them below this line in the copy handed to
@@ -8484,7 +8484,7 @@ $__siLauncherFiles['auth/Find-SICertificate.ps1'] = @{ Sha256 = '3778fc328c239b4
 |    return [pscustomobject]@{ Thumbprint = [string]$cert.Thumbprint; PfxPath = $pfxPath }
 |}
 '@ }
-$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '7a523faa3d9aab37d40c52ba2b0486187e9192432530ab22326f76b2547cc49e'; Text = @'
+$__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '001832d974c39ce8f5a85f3da5490e5bdadbccc06763d81f65d8b8241b957dd5'; Text = @'
 |#Requires -Version 5.1
 |<#
 |    SecurityInsight -- WHAT KIND OF FAILURE WAS IT: one error class per failed run, for the telemetry `run` record.
@@ -8913,6 +8913,10 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '7a523faa3d
 |    if ($t -match '(?i)\b(MAIL|SMTP) PRE-FLIGHT FAILED\b') { return 'config-missing' }
 |    # the ticket step has no connector to write to (si-cmdb-0704)
 |    if ($t -match (Get-SIOwnWarningPatternsState).NoTicketList) { return 'config-missing' }
+|    # the service refused the asset table for longer than the run waits (si-la-1704)
+|    if ($t -match (Get-SIOwnWarningPatternsState).TableRefused) { return 'platform-5xx' }
+|    # findings held for one run because their asset got another CI key (si-cmdb-0705)
+|    if ($t -match (Get-SIOwnWarningPatternsState).KeyMoved) { return 'upstream-partial' }
 |    if ($t -match '(?i)SecurityInsight Pro: .*settings database|in the settings database are not valid|settings documents could not be prepared') { return 'settings-error' }
 |    if ($t -match '(?i)\blicen[cs]e\b.*\b(invalid|not valid|expired|signature verification FAILED|tampered|no entitlement|not readable|could not be read|does not include feature|names no SecurityInsight Pro edition|does not list it)\b|no \.(pimlicense|silicense|aitlicense)|not an AutomateIT licence|signature verification FAILED.*licensing key') { return 'licence-invalid' }
 |
@@ -9019,6 +9023,8 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '7a523faa3d
 |                                  kept here so the classifier, the run fault codes and the data sync's retry read ONE pattern)
 |          StepEvicted             the pipeline's sentence for a step whose container Azure stopped (Get-SIJobFlowEvictedText)
 |          NoTicketList            the ticket step of an install that has no connector to write to (Invoke-SIVulnLoop.ps1)
+|          TableRefused            the run that waited for the asset table in vain (Format-RATableRefusedText, RA-TableReady.ps1)
+|          KeyMoved                the findings held because their asset got another CI key (Format-SIVulnMovedHoldText, SI-VulnPaged.ps1)
 |    #>
 |    if ($null -eq $script:SIOwnWarningPatterns) { $script:SIOwnWarningPatterns = [pscustomobject]@{
 |        UpstreamPartial        = '(?i)\bbuilt on incomplete profile data\b|\bpartial snapshot -- '
@@ -9031,6 +9037,8 @@ $__siLauncherFiles['engine/_shared/SI-ErrorClass.ps1'] = @{ Sha256 = '7a523faa3d
 |        LaAnswerTooLarge       = '(?i)E_QUERY_RESULT_SET_TOO_LARGE|\b0x80DA0003\b'
 |        StepEvicted            = '(?i)\bAzure stopped the step''s container while it ran\b'
 |        NoTicketList           = '(?i)\bthe vulnerability tickets have no list to be written to\b'
+|        TableRefused           = '(?i)\bAzure refused the table SI_\w+ for \d+ minutes\b'
+|        KeyMoved               = '(?i)\bfinding\(s\) are stored under another CI key than the correlation map gives them now\b'
 |    } }
 |    $script:SIOwnWarningPatterns
 |}

@@ -182,12 +182,15 @@ SET NOCOUNT ON; SET XACT_ABORT ON;
 DECLARE @old int = (SELECT principal_id FROM sys.database_principals WHERE sid = $OldSid);
 DECLARE @newId int = (SELECT principal_id FROM sys.database_principals WHERE sid = $NewSid);
 DECLARE @new sysname = USER_NAME(@newId), @me sysname = USER_NAME();
+-- inside the transaction of an administrator's sender (Get-SIAdminWriteSql) only this part goes back, and the reason still reaches the caller
+DECLARE @outer int = @@TRANCOUNT;
+IF @outer > 0 SET XACT_ABORT OFF;
 DECLARE @out TABLE (N int IDENTITY(1, 1), Module nvarchar(400), Action nvarchar(10), Why nvarchar(2000));
 DECLARE @marks TABLE (M nvarchar(200));
 INSERT @marks (M) $mk;
 IF @old IS NOT NULL
 BEGIN
-    DECLARE @id int, @name nvarchar(400), @t nvarchar(max), @mark nvarchar(200), @before nvarchar(max), @after nvarchar(max), @p int;
+    DECLARE @id int, @name nvarchar(400), @t nvarchar(max), @mark nvarchar(200), @before nvarchar(max), @after nvarchar(max), @p int, @may int;
     DECLARE mods CURSOR LOCAL FAST_FORWARD FOR SELECT m.object_id FROM sys.sql_modules AS m WHERE m.execute_as_principal_id = @old;
     OPEN mods; FETCH NEXT FROM mods INTO @id;
     WHILE @@FETCH_STATUS = 0
@@ -210,8 +213,19 @@ BEGIN
             IF @p > 0 SET @t = STUFF(@t, @p, 6, N'CREATE OR ALTER');
             SET @before = ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), CONCAT(p.grantee_principal_id, N':', p.permission_name, N':', p.state)), N',') WITHIN GROUP (ORDER BY p.grantee_principal_id, p.permission_name, p.state)
                                   FROM sys.database_permissions AS p WHERE p.class = 1 AND p.major_id = @id), N'');
+            -- asked before it is tried: a refusal of SQL Server itself ends the whole transaction, and then no answer reaches the caller
+            SET @may = 1;   -- (asking fails: it is tried, as below; no answer = the new user does not see it: no)
             BEGIN TRY
-                BEGIN TRAN;
+                EXECUTE AS USER = @new;
+                SET @may = ISNULL(HAS_PERMS_BY_NAME(@name, N'OBJECT', N'ALTER'), 0);
+                REVERT;
+            END TRY
+            BEGIN CATCH IF USER_NAME() <> @me REVERT; END CATCH
+            IF @may = 0
+                INSERT @out (Module, Action, Why) VALUES (@name, N'kept', N'it could not be made as the new user: ' + @new + N' has no permission to change it');
+            ELSE
+            BEGIN TRY
+                IF @outer = 0 BEGIN TRAN; ELSE SAVE TRAN siModule;
                 EXECUTE AS USER = @new;
                 EXEC (@t);
                 REVERT;
@@ -223,12 +237,13 @@ BEGIN
                     THROW 50012, N'its marker does not read back', 1;
                 IF @after <> @before
                     THROW 50013, N'its permissions do not read back as they were', 1;
-                COMMIT;
+                IF @outer = 0 COMMIT;
                 INSERT @out (Module, Action, Why) VALUES (@name, N'moved', N'it now runs as ' + @new + N' (read back: the new user, its marker, its permissions)');
             END TRY
             BEGIN CATCH
                 IF USER_NAME() <> @me REVERT;
-                IF @@TRANCOUNT > 0 ROLLBACK;
+                IF @outer > 0 AND XACT_STATE() = -1 THROW;   -- nothing can go on in it: the error itself is what the caller gets
+                IF @outer > 0 ROLLBACK TRAN siModule; ELSE IF @@TRANCOUNT > 0 ROLLBACK;
                 INSERT @out (Module, Action, Why) VALUES (@name, N'kept', N'it could not be made as the new user: ' + ERROR_MESSAGE());
             END CATCH
         END

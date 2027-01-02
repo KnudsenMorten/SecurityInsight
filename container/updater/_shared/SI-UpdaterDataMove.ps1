@@ -1303,7 +1303,7 @@ function New-SIDataMoveStore {
     # the shared store, its retried open on a temporary Azure SQL answer), with the update's own token
     if (-not (Get-Command -Name New-SISetupSqlStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), '..', 'setup', '_shared', 'SI-SetupInstallTarget.ps1')) }
     $tok = $Token
-    New-SISetupSqlStore -Server $Server.Trim() -Database $Database.Trim() -Token { $t = ([string](& $tok)).Trim(); if (-not $t) { throw 'no access token for the database' }; $t }.GetNewClosure()
+    New-SISetupSqlStore -Component -Server $Server.Trim() -Database $Database.Trim() -Token { $t = ([string](& $tok)).Trim(); if (-not $t) { throw 'no access token for the database' }; $t }.GetNewClosure()
 }
 
 function Read-SIDataMoveState {

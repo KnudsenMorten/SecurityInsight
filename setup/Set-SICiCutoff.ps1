@@ -138,6 +138,7 @@ if (-not $InsideNetwork) {
 
 # ---- THE DATABASE --------------------------------------------------------------------------------------------------
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-Audit.ps1'))
 if (-not $Store) {
     if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }
@@ -169,9 +170,9 @@ if (-not $Store) {
             }
             , @($rows)
         }.GetNewClosure()
-        $Store = [pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $sqlArgs.Server, $Database); Invoke = $supInvoke }
+        $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store ([pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $sqlArgs.Server, $Database); Invoke = $supInvoke })
     } else {
-        $Store = New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+        $Store = ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $SqlServer -Database $Database -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint)
     }
 }
 $rowsOf = { param([string]$sql, $p) @(& $Store.Invoke $sql $(if ($p) { $p } else { @{} }) 'reader' | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) }

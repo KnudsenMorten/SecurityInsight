@@ -268,7 +268,8 @@ function New-SIProSettingSupportStore {
         if ($Mode -eq 'nonquery') { if ($null -ne $res -and $res.PSObject.Properties['RowsAffected']) { return [int]$res.RowsAffected }; return 0 }
         , @($rows)
     }.GetNewClosure()
-    [pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $srv, $Database); Invoke = $inv }
+    if (-not (Get-Command -Name ConvertTo-SIAdminStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+    ConvertTo-SIAdminStore -SIRoot ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))) -Store ([pscustomobject]@{ Name = ('{0}/{1} (Invardia Support app)' -f $srv, $Database); Invoke = $inv })
 }
 
 function ConvertTo-SISupportVersion {

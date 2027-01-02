@@ -125,10 +125,11 @@ if (-not $InsideNetwork) {
 
 # ---- THE DATABASES ---------------------------------------------------------------------------------------------------
 . ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-ProSettings.ps1'))
+. ([IO.Path]::Combine($siRoot, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1'))
 $open = {
     param([string]$Server, [string]$Db, [string]$What)
     if ($SupportSql) { return (New-SIDataResetSupportStore -Server $Server -Database $Db -Reason ('SecurityInsight fresh start of the data ({0}): {1}' -f $What, $why)) }
-    New-SIProSettingsStore -Server $Server -Database $Db -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint
+    ConvertTo-SIAdminStore -SIRoot $siRoot -Store (New-SIProSettingsStore -Server $Server -Database $Db -AppId $AppId -TenantId $TenantId -CertThumbprint $CertThumbprint)
 }
 if (-not $Store) {
     if (-not $SqlServer -or -not $Database) { throw 'the Pro database is not configured: give -SqlServer and -Database (the install''s database -- settings are never read from a file)' }

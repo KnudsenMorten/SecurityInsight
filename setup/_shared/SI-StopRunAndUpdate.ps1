@@ -377,13 +377,21 @@ function ConvertTo-SIStopRunRows {
     }
 }
 
+function New-SIStopRunAdminSql {
+    <# The seam of somebody who is an administrator of the database: what it writes runs with the product's own triggers only. #>
+    param([Parameter(Mandatory)][string]$Database, [Parameter(Mandatory)][scriptblock]$Invoke)
+    $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if (-not (Get-Command -Name ConvertTo-SIAdminStore -ErrorAction SilentlyContinue)) { . ([IO.Path]::Combine($root, 'engine', 'pro-settings', 'SI-GrantProcedure.ps1')) }
+    (ConvertTo-SIAdminStore -SIRoot $root -Store ([pscustomobject]@{ Name = $Database; Invoke = $Invoke })).Invoke
+}
+
 function New-SIStopRunSupportSql {
     <# The (sql, params, mode) seam over Invardia's audited SQL path (Invoke-InvardiaSupportSql): reads read-only, every
        statement with -Reason in the customer's audit log. -Invoke replaces Invoke-InvardiaSupportSql (tests). #>
     param([Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Database, [Parameter(Mandatory)][string]$Reason, [scriptblock]$Invoke)
     if (-not $Invoke) { $Invoke = { param($Server, $Database, $Query, $Reason, [bool]$ReadOnly) Invoke-InvardiaSupportSql -Server $Server -Database $Database -Query $Query -Reason $Reason -ReadOnly:$ReadOnly } }
     $inline = ${function:ConvertTo-SIStopRunInlineSql}; $rowsOf = ${function:ConvertTo-SIStopRunRows}
-    {
+    $send = {
         param([string]$Query, $Params, [string]$Mode)
         $r = & $Invoke $Server $Database (& $inline -Query $Query -Params $Params) $Reason ($Mode -eq 'reader')
         $rows = @(& $rowsOf -Rows @($(if ($r -and $r.PSObject.Properties['Rows']) { $r.Rows } else { $r })))
@@ -391,6 +399,7 @@ function New-SIStopRunSupportSql {
         if ($Mode -eq 'nonquery') { return 0 }
         , $rows
     }.GetNewClosure()
+    New-SIStopRunAdminSql -Database $Database -Invoke $send
 }
 
 function New-SIStopRunTokenSql {
@@ -401,7 +410,7 @@ function New-SIStopRunTokenSql {
         . ([IO.Path]::Combine((Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), 'engine', '_shared', 'SI-SqlRetry.ps1'))
     }
     $open = ${function:Open-SISqlConnectionRetry}
-    {
+    $send = {
         param([string]$Query, $Params, [string]$Mode)
         $cn = & $open -Server $Server -Database $Database -Token $Token -Waits @(5, 10)
         try {
@@ -416,6 +425,7 @@ function New-SIStopRunTokenSql {
             , $rows.ToArray()
         } finally { $cn.Dispose() }
     }.GetNewClosure()
+    New-SIStopRunAdminSql -Database $Database -Invoke $send
 }
 
 function Get-SIStopRunDatabase {
